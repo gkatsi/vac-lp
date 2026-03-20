@@ -1,0 +1,70 @@
+use vac_lp::ticks::{costs, TickCounter};
+
+// ── TickCounter basic behaviour ───────────────────────────────────────────────
+
+#[test]
+fn starts_at_zero() {
+    let t = TickCounter::new(1000);
+    assert_eq!(t.elapsed(), 0);
+    assert!(!t.budget_exceeded());
+}
+
+#[test]
+fn charge_accumulates() {
+    let mut t = TickCounter::new(1000);
+    t.charge(100);
+    t.charge(200);
+    assert_eq!(t.elapsed(), 300);
+}
+
+#[test]
+fn budget_exceeded_when_equal() {
+    let mut t = TickCounter::new(100);
+    t.charge(100);
+    assert!(t.budget_exceeded());
+}
+
+#[test]
+fn budget_exceeded_when_over() {
+    let mut t = TickCounter::new(100);
+    t.charge(150);
+    assert!(t.budget_exceeded());
+}
+
+#[test]
+fn budget_not_exceeded_below() {
+    let mut t = TickCounter::new(100);
+    t.charge(99);
+    assert!(!t.budget_exceeded());
+}
+
+#[test]
+fn unlimited_never_exceeded() {
+    let mut t = TickCounter::unlimited();
+    t.charge(u64::MAX / 2);
+    assert!(!t.budget_exceeded());
+}
+
+#[test]
+fn reset_clears_elapsed() {
+    let mut t = TickCounter::new(1000);
+    t.charge(500);
+    t.reset();
+    assert_eq!(t.elapsed(), 0);
+    assert!(!t.budget_exceeded());
+}
+
+// ── Cost constants are non-zero ───────────────────────────────────────────────
+
+#[test]
+fn cost_constants_nonzero() {
+    assert!(costs::KNAPSACK_SORT_ALPHA > 0);
+    assert!(costs::KNAPSACK_SORT_BETA > 0);
+    assert!(costs::PROP_ALPHA > 0);
+    assert!(costs::PROP_BETA > 0);
+    assert!(costs::RESOLUTION_ALPHA > 0);
+    assert!(costs::RESOLUTION_BETA > 0);
+    assert!(costs::EPT_ALPHA > 0);
+    assert!(costs::F0IC_CONSTRAINT_BETA > 0);
+    assert!(costs::VAC_ITERATION > 0);
+}
