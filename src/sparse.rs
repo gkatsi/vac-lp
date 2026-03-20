@@ -1,0 +1,162 @@
+//! Sparse matrix formats for the constraint matrix (§4.1).
+//!
+//! `ConstraintMatrix` is CSR (rows = constraints, cols = 0/1 variables).
+//! `VariableIndex` is CSC (cols = 0/1 variables, rows = constraints).
+//!
+//! Both are built atomically from the same constraint list via `build`.
+//! Slack variables (one per inequality constraint, coefficient -1) are
+//! implicit — they are identified by `ConstraintId`, not stored here.
+
+use crate::model::{ConstraintId, VarId};
+
+/// CSR representation of the constraint matrix.
+///
+/// Only stores coefficients for 0/1 variables. The slack variable for
+/// inequality constraint `i` (coefficient -1) is implicit and identified
+/// by `ConstraintId(i)`. Use `is_equality[i]` to check whether constraint
+/// `i` has a slack.
+pub struct ConstraintMatrix {
+    /// `row_start[i]..row_start[i+1]` is the range in `col_idx`/`coeff`
+    /// for constraint `i`. Length = num_constraints + 1.
+    row_start: Vec<u32>,
+    /// Column (variable) indices for each non-zero entry.
+    col_idx: Vec<u32>,
+    /// Coefficients for each non-zero entry.
+    coeff: Vec<i64>,
+    /// RHS value for each constraint (after slack introduction).
+    rhs: Vec<i64>,
+    /// `true` if the constraint is an equality (no slack variable).
+    /// `false` if it is an inequality (has implicit slack `s_i ≥ 0`).
+    is_equality: Vec<bool>,
+}
+
+/// CSC index: for each 0/1 variable, which constraints contain it.
+pub struct VariableIndex {
+    /// `col_start[j]..col_start[j+1]` is the range in `row_idx` for
+    /// variable `j`. Length = num_vars + 1.
+    col_start: Vec<u32>,
+    /// Constraint indices for each entry.
+    row_idx: Vec<u32>,
+}
+
+/// A single constraint entry used as input to `build`.
+pub struct ConstraintEntry {
+    /// Variable indices and their coefficients. May be unsorted.
+    pub vars: Vec<(VarId, i64)>,
+    pub rhs: i64,
+    pub is_equality: bool,
+}
+
+/// Build both CSR and CSC atomically from a list of constraints.
+///
+/// `num_vars` is the total number of 0/1 variables (VarId range 0..num_vars).
+/// Entries with coefficient 0 are silently dropped.
+pub fn build(
+    constraints: &[ConstraintEntry],
+    num_vars: usize,
+) -> (ConstraintMatrix, VariableIndex) {
+    let nc = constraints.len();
+    let nv = num_vars;
+
+    // ── CSR ─────────────────────────────────────────────────────────────────
+    let mut row_start = Vec::with_capacity(nc + 1);
+    let mut col_idx_csr: Vec<u32> = Vec::new();
+    let mut coeff_csr: Vec<i64> = Vec::new();
+    let mut rhs_vec = Vec::with_capacity(nc);
+    let mut is_equality_vec = Vec::with_capacity(nc);
+
+    row_start.push(0u32);
+    for entry in constraints {
+        for &(var, c) in &entry.vars {
+            if c != 0 {
+                col_idx_csr.push(var.0);
+                coeff_csr.push(c);
+            }
+        }
+        row_start.push(col_idx_csr.len() as u32);
+        rhs_vec.push(entry.rhs);
+        is_equality_vec.push(entry.is_equality);
+    }
+
+    let csr = ConstraintMatrix {
+        row_start,
+        col_idx: col_idx_csr.clone(),
+        coeff: coeff_csr.clone(),
+        rhs: rhs_vec,
+        is_equality: is_equality_vec,
+    };
+
+    // ── CSC ─────────────────────────────────────────────────────────────────
+    // Count entries per variable column.
+    let mut col_count = vec![0u32; nv];
+    for &j in &col_idx_csr {
+        col_count[j as usize] += 1;
+    }
+
+    // Prefix sum to get col_start.
+    let mut col_start = Vec::with_capacity(nv + 1);
+    col_start.push(0u32);
+    for &c in &col_count {
+        col_start.push(col_start.last().unwrap() + c);
+    }
+
+    // Fill row_idx.
+    let nnz = col_idx_csr.len();
+    let mut row_idx_csc = vec![0u32; nnz];
+    let mut fill_pos = col_start[..nv].to_vec(); // current write position per column
+
+    for i in 0..nc {
+        let start = csr.row_start[i] as usize;
+        let end = csr.row_start[i + 1] as usize;
+        for k in start..end {
+            let j = csr.col_idx[k] as usize;
+            row_idx_csc[fill_pos[j] as usize] = i as u32;
+            fill_pos[j] += 1;
+        }
+    }
+
+    let csc = VariableIndex {
+        col_start,
+        row_idx: row_idx_csc,
+    };
+
+    (csr, csc)
+}
+
+// ── Accessors ────────────────────────────────────────────────────────────────
+
+impl ConstraintMatrix {
+    /// Number of constraints.
+    pub fn num_constraints(&self) -> usize {
+        self.is_equality.len()
+    }
+
+    /// Iterate over `(VarId, coeff)` pairs for constraint `i`.
+    pub fn row(&self, i: ConstraintId) -> impl Iterator<Item = (VarId, i64)> + '_ {
+        let start = self.row_start[i.0 as usize] as usize;
+        let end = self.row_start[i.0 as usize + 1] as usize;
+        (start..end).map(|k| (VarId(self.col_idx[k]), self.coeff[k]))
+    }
+
+    pub fn rhs(&self, i: ConstraintId) -> i64 {
+        self.rhs[i.0 as usize]
+    }
+
+    pub fn is_equality(&self, i: ConstraintId) -> bool {
+        self.is_equality[i.0 as usize]
+    }
+}
+
+impl VariableIndex {
+    /// Number of variables indexed.
+    pub fn num_vars(&self) -> usize {
+        self.col_start.len().saturating_sub(1)
+    }
+
+    /// Iterate over `ConstraintId`s that contain variable `j`.
+    pub fn constraints_of(&self, j: VarId) -> impl Iterator<Item = ConstraintId> + '_ {
+        let start = self.col_start[j.0 as usize] as usize;
+        let end = self.col_start[j.0 as usize + 1] as usize;
+        (start..end).map(|k| ConstraintId(self.row_idx[k]))
+    }
+}

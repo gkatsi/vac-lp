@@ -1,0 +1,203 @@
+use vac_lp::model::{ConstraintId, ModelBuilder, VarId};
+
+// ── VarId / ConstraintId ─────────────────────────────────────────────────────
+
+#[test]
+fn var_ids_are_sequential() {
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    let y = b.add_variable(2);
+    let z = b.add_variable(3);
+    assert_eq!(x, VarId(0));
+    assert_eq!(y, VarId(1));
+    assert_eq!(z, VarId(2));
+}
+
+#[test]
+fn constraint_ids_are_sequential() {
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    let y = b.add_variable(1);
+    let c0 = b.add_constraint(&[(x, 1), (y, 1)], 1, false);
+    let c1 = b.add_constraint(&[(x, 1)], 1, true);
+    assert_eq!(c0, ConstraintId(0));
+    assert_eq!(c1, ConstraintId(1));
+}
+
+// ── Model dimensions ─────────────────────────────────────────────────────────
+
+#[test]
+fn empty_model() {
+    let m = ModelBuilder::new().build();
+    assert_eq!(m.num_vars, 0);
+    assert_eq!(m.num_constraints, 0);
+}
+
+#[test]
+fn single_inequality() {
+    // x1 + x2 + x3 >= 1
+    let mut b = ModelBuilder::new();
+    let x: Vec<_> = (0..3).map(|_| b.add_variable(1)).collect();
+    b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false);
+    let m = b.build();
+    assert_eq!(m.num_vars, 3);
+    assert_eq!(m.num_constraints, 1);
+}
+
+// ── CSR correctness ──────────────────────────────────────────────────────────
+
+#[test]
+fn csr_coefficients() {
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    let y = b.add_variable(2);
+    b.add_constraint(&[(x, 3), (y, 5)], 4, false);
+    let m = b.build();
+    let c0 = ConstraintId(0);
+    let entries: Vec<_> = m.matrix.row(c0).collect();
+    assert_eq!(entries.len(), 2);
+    // Order of iteration within a row follows insertion order.
+    assert!(entries.contains(&(VarId(0), 3)));
+    assert!(entries.contains(&(VarId(1), 5)));
+}
+
+#[test]
+fn csr_rhs() {
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    b.add_constraint(&[(x, 1)], 7, false);
+    let m = b.build();
+    assert_eq!(m.matrix.rhs(ConstraintId(0)), 7);
+}
+
+#[test]
+fn csr_is_equality_flags() {
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    let y = b.add_variable(1);
+    b.add_constraint(&[(x, 1)], 1, false); // inequality
+    b.add_constraint(&[(y, 1)], 1, true);  // equality
+    let m = b.build();
+    assert!(!m.matrix.is_equality(ConstraintId(0)));
+    assert!(m.matrix.is_equality(ConstraintId(1)));
+}
+
+#[test]
+fn csr_zero_coefficients_dropped() {
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    let y = b.add_variable(1);
+    b.add_constraint(&[(x, 0), (y, 2)], 1, false);
+    let m = b.build();
+    let entries: Vec<_> = m.matrix.row(ConstraintId(0)).collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0], (VarId(1), 2));
+}
+
+#[test]
+fn csr_multiple_constraints() {
+    // C0: x + y >= 1
+    // C1: y + z = 2
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    let y = b.add_variable(1);
+    let z = b.add_variable(1);
+    b.add_constraint(&[(x, 1), (y, 1)], 1, false);
+    b.add_constraint(&[(y, 1), (z, 1)], 2, true);
+    let m = b.build();
+    assert_eq!(m.matrix.num_constraints(), 2);
+    let c0: Vec<_> = m.matrix.row(ConstraintId(0)).collect();
+    let c1: Vec<_> = m.matrix.row(ConstraintId(1)).collect();
+    assert_eq!(c0.len(), 2);
+    assert_eq!(c1.len(), 2);
+}
+
+// ── CSC correctness ──────────────────────────────────────────────────────────
+
+#[test]
+fn csc_variable_appears_in_correct_constraints() {
+    // C0: x + y >= 1
+    // C1: y + z = 2
+    // x appears in: C0 only
+    // y appears in: C0, C1
+    // z appears in: C1 only
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    let y = b.add_variable(1);
+    let z = b.add_variable(1);
+    b.add_constraint(&[(x, 1), (y, 1)], 1, false);
+    b.add_constraint(&[(y, 1), (z, 1)], 2, true);
+    let m = b.build();
+
+    let cx: Vec<_> = m.var_index.constraints_of(x).collect();
+    let cy: Vec<_> = m.var_index.constraints_of(y).collect();
+    let cz: Vec<_> = m.var_index.constraints_of(z).collect();
+
+    assert_eq!(cx, vec![ConstraintId(0)]);
+    assert!(cy.contains(&ConstraintId(0)));
+    assert!(cy.contains(&ConstraintId(1)));
+    assert_eq!(cy.len(), 2);
+    assert_eq!(cz, vec![ConstraintId(1)]);
+}
+
+#[test]
+fn csc_variable_in_no_constraints() {
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    let _y = b.add_variable(1); // not used in any constraint
+    b.add_constraint(&[(x, 1)], 1, false);
+    let m = b.build();
+    let cy: Vec<_> = m.var_index.constraints_of(VarId(1)).collect();
+    assert!(cy.is_empty());
+}
+
+#[test]
+fn csc_num_vars() {
+    let mut b = ModelBuilder::new();
+    for _ in 0..5 {
+        b.add_variable(1);
+    }
+    let m = b.build();
+    assert_eq!(m.var_index.num_vars(), 5);
+}
+
+// ── CSR/CSC consistency ───────────────────────────────────────────────────────
+
+/// For every (var, constraint) pair in CSR, verify CSC contains the constraint
+/// for that variable.
+#[test]
+fn csr_csc_consistency() {
+    let mut b = ModelBuilder::new();
+    let vars: Vec<_> = (0..4).map(|_| b.add_variable(1)).collect();
+    // C0: x0 + 2*x1 + x3 >= 3
+    b.add_constraint(&[(vars[0], 1), (vars[1], 2), (vars[3], 1)], 3, false);
+    // C1: x1 + x2 = 1
+    b.add_constraint(&[(vars[1], 1), (vars[2], 1)], 1, true);
+    // C2: x0 + x2 + x3 >= 2
+    b.add_constraint(&[(vars[0], 1), (vars[2], 1), (vars[3], 1)], 2, false);
+    let m = b.build();
+
+    for ci in 0..m.num_constraints {
+        let cid = ConstraintId(ci as u32);
+        for (vid, _) in m.matrix.row(cid) {
+            let found = m.var_index.constraints_of(vid).any(|c| c == cid);
+            assert!(
+                found,
+                "var {:?} in CSR row {:?} but not in CSC column",
+                vid, cid
+            );
+        }
+    }
+}
+
+// ── Objective coefficients ───────────────────────────────────────────────────
+
+#[test]
+fn objective_coefficients_preserved() {
+    let mut b = ModelBuilder::new();
+    b.add_variable(3);
+    b.add_variable(7);
+    b.add_variable(0);
+    let m = b.build();
+    assert_eq!(m.obj, vec![3, 7, 0]);
+}
