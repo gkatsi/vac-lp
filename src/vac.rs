@@ -168,6 +168,16 @@ pub fn vac(
         });
 
         if !improved {
+            // If no variable has a reduced cost strictly below theta, halving
+            // theta can never expose a new variable to fix: stop early.
+            let any_below = (0..nv).any(|j_idx| {
+                let j = crate::model::VarId(j_idx as u32);
+                let m = rc.rc0(j).max(rc.rc1(j));
+                m > Rational::zero() && m < theta
+            });
+            if !any_below {
+                break;
+            }
             // No progress at this theta level — halve theta.
             theta /= Rational::from(2i64);
             rc.reset_rounding_zero_flags();

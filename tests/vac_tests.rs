@@ -2,7 +2,7 @@ use vac_lp::model::ModelBuilder;
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::ticks::TickCounter;
-use vac_lp::vac::{StopReason, vac};
+use vac_lp::vac::{StopReason, VacEvent, vac};
 
 // ── Worked example §2.9: min x0+x1+x2 s.t. x0+x1+x2>=1 ─────────────────────
 //
@@ -177,4 +177,48 @@ fn theta_halving_increases_bound() {
     );
 
     assert_eq!(rc.delta_zero(), r(2));
+}
+
+// ── Early termination: no costs strictly in (0, theta) ───────────────────────
+
+#[test]
+fn stops_early_when_no_costs_below_theta() {
+    // x0 + 2*x1 >= 2, obj=[1, 3].
+    //
+    // After F0IC: rc0(x0)=1/2, all other rcs=0, delta_zero=3.
+    // theta = 1/2.  At theta=1/2: x0 is fixed (rc0=1/2 >= theta). Propagation
+    // forces x1=1. No conflict. improved=false.
+    //
+    // All positive rcs are {1/2} = {theta}; none are strictly less than theta.
+    // Therefore halving theta can never expose a new variable to fix, so VAC
+    // must stop immediately after the single theta-level pass.
+    //
+    // Without the optimisation the loop halves theta ~20 times (from 1/2 down
+    // to epsilon = 1e-6) emitting a Theta event each time.
+    let mut b = ModelBuilder::new();
+    let x0 = b.add_variable(1);
+    let x1 = b.add_variable(3);
+    b.add_constraint(&[(x0, 1), (x1, 2)], 2, false);
+    let model = b.build();
+
+    let mut rc = ReducedCosts::new(&[1, 3], 1);
+    let mut theta_events = 0u32;
+    vac(
+        &model.matrix,
+        &model.var_index,
+        &mut rc,
+        &mut TickCounter::unlimited(),
+        &mut |event| {
+            if matches!(event, VacEvent::Theta { .. }) {
+                theta_events += 1;
+            }
+        },
+    );
+
+    // With early termination: exactly 1 Theta event.
+    // Without it: ~20 events (halving 1/2 → 1/4 → … → < 1e-6).
+    assert_eq!(
+        theta_events, 1,
+        "expected 1 theta-level pass, got {theta_events}"
+    );
 }
