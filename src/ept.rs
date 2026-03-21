@@ -5,6 +5,8 @@
 
 use num_traits::Zero;
 
+#[allow(unused_imports)]
+use crate::charge_span;
 use crate::conflict::Direction;
 use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
@@ -86,7 +88,7 @@ pub fn compute_step_size(
 
     if n_nonzero > 0 {
         let log2n = (u64::BITS - n_nonzero.leading_zeros()) as u64;
-        ticks.charge(KNAPSACK_SORT_ALPHA * n_nonzero * log2n + KNAPSACK_SORT_BETA * n_nonzero);
+        charge_span!(ticks, KNAPSACK_SORT_ALPHA * n_nonzero * log2n + KNAPSACK_SORT_BETA * n_nonzero, "knapsack_sort");
     }
 
     let mut breakpoints: Vec<(Rational, Rational)> = Vec::new();
@@ -159,7 +161,7 @@ pub fn apply_ept(
         .iter()
         .filter(|&&j| dir.coeff(j) != zero)
         .count() as u64;
-    ticks.charge(EPT_ALPHA * n_dirty);
+    charge_span!(ticks, EPT_ALPHA * n_dirty, "ept_apply");
 
     // Update variables.
     for &j in dir.dirty_vars() {

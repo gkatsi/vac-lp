@@ -6,6 +6,8 @@
 
 use num_traits::Zero;
 
+#[allow(unused_imports)]
+use crate::charge_span;
 use crate::model::{ConstraintId, VarId};
 use crate::rational::{checked_add, checked_div, checked_mul, Rational};
 use crate::reduced_costs::ReducedCosts;
@@ -204,7 +206,7 @@ pub fn analyze_conflict(
                 // Collect E's row once (used for tick charge and iteration).
                 let e_row: Vec<(VarId, i64)> = matrix.row(e_id).collect();
                 let nnz = e_row.len() as u64;
-                ticks.charge(RESOLUTION_ALPHA * nnz + RESOLUTION_BETA);
+                charge_span!(ticks, RESOLUTION_ALPHA * nnz + RESOLUTION_BETA, "conflict_resolution");
 
                 // Find a_{E,j}.
                 let a_e_j = e_row

@@ -3,10 +3,17 @@ name = "vac-lp"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+crate-type = ["rlib", "staticlib"]
+
 [dependencies]
 num-rational = "0.4"
 num-traits = "0.2"
 num-integer = "0.1"
+cxx = "1"
+
+[build-dependencies]
+cxx-build = "1"
 
 [dev-dependencies]
 proptest = "1"

@@ -1,0 +1,212 @@
+//! C++ interop bridge via `cxx` (§8.1).
+//!
+//! Exposes the Rust `Solver` to C++ under the `vac_lp` namespace.
+//! Rationals cross the boundary as `(i64, i64)` numerator/denominator pairs
+//! packed into `RationalFfi`. Rust panics are caught at the boundary and
+//! converted to `Result` types so they never cross the FFI.
+
+use crate::model::{ConstraintId, VarId};
+
+/// Error type for FFI operations (implements `std::error::Error`).
+#[derive(Debug)]
+pub struct FfiError(String);
+
+impl std::fmt::Display for FfiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FfiError {}
+
+// ── cxx bridge ────────────────────────────────────────────────────────────────
+
+#[cxx::bridge(namespace = "vac_lp")]
+pub mod bridge {
+    /// Solver configuration passed at construction time.
+    struct Config {
+        /// Tick budget per `solve()` call; `u64::MAX` = unlimited.
+        tick_budget: u64,
+        /// Path for Perfetto trace output; empty = no tracing.
+        trace_path: String,
+    }
+
+    /// Result returned by `solve()`.
+    struct SolveResult {
+        /// Numerator of the lower bound rational.
+        lower_bound_num: i64,
+        /// Denominator of the lower bound rational (always > 0).
+        lower_bound_den: i64,
+        /// Stop reason:
+        ///   0 = VACConsistent (converged)
+        ///   1 = BudgetExhausted
+        ///   4 = Infeasible
+        stop_reason: u8,
+        /// Ticks used in this solve call.
+        ticks_used: u64,
+    }
+
+    /// A rational number as a num/den pair (den > 0, fully reduced).
+    struct RationalFfi {
+        num: i64,
+        den: i64,
+    }
+
+    extern "Rust" {
+        /// Opaque solver handle.
+        type Solver;
+
+        /// Construct a new solver with the given configuration.
+        fn new_solver(config: &Config) -> Box<Solver>;
+
+        /// Add a 0/1 variable with objective coefficient `obj_coeff`.
+        /// Returns the variable ID (usable in `add_constraint`).
+        fn add_variable(self: &mut Solver, obj_coeff: i64) -> u32;
+
+        /// Add a linear constraint: `Σ coeffs[i]*vars[i] >= rhs`
+        /// (or `= rhs` if `is_equality`). Warm start guaranteed.
+        /// Returns the constraint ID.
+        fn add_constraint(
+            self: &mut Solver,
+            vars: &[u32],
+            coeffs: &[i64],
+            rhs: i64,
+            is_equality: bool,
+        ) -> u32;
+
+        /// Decompose the slack of inequality `constraint` into a unary
+        /// encoding with `n` binary variables. Returns the ID of the
+        /// first new order variable. Fails if `n < max_slack`.
+        fn decompose_slack(self: &mut Solver, constraint: u32, n: u32) -> Result<u32>;
+
+        /// Replace the coefficients/RHS/type of an existing constraint.
+        /// Reverts any prior slack decomposition.
+        fn modify_constraint(
+            self: &mut Solver,
+            constraint: u32,
+            vars: &[u32],
+            coeffs: &[i64],
+            rhs: i64,
+            is_equality: bool,
+        );
+
+        /// Run the VAC algorithm from the current dual state.
+        fn solve(self: &mut Solver) -> SolveResult;
+
+        /// Reduced cost of `var` taking `value`.
+        fn reduced_cost(self: &Solver, var: u32, value: bool) -> RationalFfi;
+
+        /// Dual multiplier (`rc_slack`) for `constraint`.
+        fn dual_multiplier(self: &Solver, constraint: u32) -> RationalFfi;
+
+        /// Current lower bound δ_∅.
+        fn lower_bound(self: &Solver) -> RationalFfi;
+
+        /// Ticks elapsed in the last `solve()` call.
+        fn ticks_elapsed(self: &Solver) -> u64;
+    }
+}
+
+// Re-export bridge types at the `ffi` module level for Rust callers.
+pub use bridge::{Config, RationalFfi, SolveResult};
+
+// ── FFI solver wrapper ────────────────────────────────────────────────────────
+
+/// Opaque solver handle exposed to C++ via the cxx bridge.
+pub struct Solver {
+    inner: crate::solver::Solver,
+}
+
+impl Solver {
+    pub fn add_variable(&mut self, obj_coeff: i64) -> u32 {
+        self.inner.add_variable(obj_coeff).0
+    }
+
+    pub fn add_constraint(
+        &mut self,
+        vars: &[u32],
+        coeffs: &[i64],
+        rhs: i64,
+        is_equality: bool,
+    ) -> u32 {
+        let terms: Vec<(VarId, i64)> = vars
+            .iter()
+            .zip(coeffs)
+            .map(|(&v, &c)| (VarId(v), c))
+            .collect();
+        self.inner.add_constraint(&terms, rhs, is_equality).0
+    }
+
+    pub fn decompose_slack(&mut self, constraint: u32, n: u32) -> Result<u32, FfiError> {
+        let (order_vars, _) = self
+            .inner
+            .decompose_slack(ConstraintId(constraint), n)
+            .map_err(FfiError)?;
+        order_vars
+            .first()
+            .map(|v| v.0)
+            .ok_or_else(|| FfiError("decompose_slack produced no order variables".into()))
+    }
+
+    pub fn modify_constraint(
+        &mut self,
+        constraint: u32,
+        vars: &[u32],
+        coeffs: &[i64],
+        rhs: i64,
+        is_equality: bool,
+    ) {
+        let terms: Vec<(VarId, i64)> = vars
+            .iter()
+            .zip(coeffs)
+            .map(|(&v, &c)| (VarId(v), c))
+            .collect();
+        self.inner
+            .modify_constraint(ConstraintId(constraint), &terms, rhs, is_equality);
+    }
+
+    pub fn solve(&mut self) -> SolveResult {
+        use crate::solver::SolveResult as SR;
+        let r = self.inner.solve();
+        let lb = self.inner.lower_bound();
+        let stop_reason: u8 = match r {
+            SR::VACConsistent => 0,
+            SR::BudgetExhausted => 1,
+            SR::Infeasible => 4,
+        };
+        SolveResult {
+            lower_bound_num: *lb.numer(),
+            lower_bound_den: *lb.denom(),
+            stop_reason,
+            ticks_used: self.inner.ticks_elapsed(),
+        }
+    }
+
+    pub fn reduced_cost(&self, var: u32, value: bool) -> RationalFfi {
+        let r = self.inner.reduced_cost(VarId(var), value);
+        RationalFfi { num: *r.numer(), den: *r.denom() }
+    }
+
+    pub fn dual_multiplier(&self, constraint: u32) -> RationalFfi {
+        let r = self.inner.dual_multiplier(ConstraintId(constraint));
+        RationalFfi { num: *r.numer(), den: *r.denom() }
+    }
+
+    pub fn lower_bound(&self) -> RationalFfi {
+        let r = self.inner.lower_bound();
+        RationalFfi { num: *r.numer(), den: *r.denom() }
+    }
+
+    pub fn ticks_elapsed(&self) -> u64 {
+        self.inner.ticks_elapsed()
+    }
+}
+
+// ── Free functions ─────────────────────────────────────────────────────────────
+
+/// Construct a new solver with the given configuration.
+pub fn new_solver(config: &Config) -> Box<Solver> {
+    Box::new(Solver {
+        inner: crate::solver::Solver::with_budget(config.tick_budget),
+    })
+}

@@ -2,6 +2,8 @@
 
 use num_traits::Zero;
 
+#[allow(unused_imports)]
+use crate::charge_span;
 use crate::conflict::{analyze_conflict, ConflictAnalysisResult, Direction};
 use crate::ept::{apply_ept, compute_step_size, EptStepResult};
 use crate::knapsack::{solve_knapsack, KnapsackVar};
@@ -204,7 +206,7 @@ fn foic_pass(
     for idx in 0..matrix.num_constraints() {
         let c_id = ConstraintId(idx as u32);
 
-        ticks.charge(F0IC_CONSTRAINT_BETA);
+        charge_span!(ticks, F0IC_CONSTRAINT_BETA, "f0ic_constraint");
 
         // Build knapsack variables from this constraint row.
         let vars: Vec<KnapsackVar> = matrix

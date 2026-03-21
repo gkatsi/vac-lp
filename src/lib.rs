@@ -1,5 +1,6 @@
 pub mod conflict;
 pub mod ept;
+pub mod ffi;
 pub mod knapsack;
 pub mod lp_parser;
 pub mod model;
@@ -9,5 +10,6 @@ pub mod reduced_costs;
 pub mod solver;
 pub mod sparse;
 pub mod ticks;
+pub mod trace;
 pub mod trail;
 pub mod vac;

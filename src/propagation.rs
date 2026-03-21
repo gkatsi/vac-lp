@@ -4,6 +4,8 @@
 //! 2. Feasibility check and bound-tightening.
 //! 3. Knapsack LP propagation.
 
+#[allow(unused_imports)]
+use crate::charge_span;
 use crate::knapsack::{solve_knapsack, KnapsackVar};
 use crate::model::ConstraintId;
 use crate::rational::Rational;
@@ -46,7 +48,7 @@ pub fn propagate_constraint(
     let nnz = row.len() as u64;
     let is_eq = matrix.is_equality(c_id);
 
-    ticks.charge(PROP_ALPHA * nnz + PROP_BETA);
+    charge_span!(ticks, PROP_ALPHA * nnz + PROP_BETA, "constraint_prop");
 
     // ── Step 1: Compute residual ────────────────────────────────────────────
 
