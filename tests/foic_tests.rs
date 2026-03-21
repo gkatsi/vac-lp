@@ -218,3 +218,67 @@ fn fractional_step_size() {
     assert_eq!(rc.delta_zero(), rat(1, 2));
     assert_eq!(rc.rc_slack(c0), rat(1, 2));
 }
+
+// ── Equality rhs=0 with zero-rc variable: delta_zero must not go negative ─────
+
+#[test]
+fn equality_rhs_zero_zero_rc_variable_nonnegative_bound() {
+    // C: x0 + x1 - x2 = 0 (equality, rhs=0). obj=[3, 0, 3].
+    //
+    // LP: min 3x0 + 0*x1 + 3x2 s.t. x0+x1-x2=0, x0,x1,x2 in {0,1}.
+    // Only feasible with equality: x0=x1=x2=0 (cost=0) or x2=1 & x0+x1=1.
+    // LP lower bound = 0 (all zero satisfies).
+    //
+    // Knapsack for this equality constraint with rhs=0:
+    //   remaining=0. Phase B: first positive-a var is x1 (ratio=0, cheapest).
+    //   y_c must be bounded by ratio(x1)=0, not by the last-sorted var (ratio=3).
+    //   Without fix: y_c=3, k=3. Applying k=3 to x1 (rc1=0): rc1_after=-3,
+    //   shift=-3. delta_zero goes negative (-3). WRONG.
+    //   With fix: y_c=0, k=0. Skip. delta_zero stays at 0. CORRECT.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(3), b.add_variable(0), b.add_variable(3)];
+    b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], -1)], 0, true); // equality
+    let model = b.build();
+
+    let mut rc = ReducedCosts::new(&[3, 0, 3], 1);
+    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
+
+    assert!(
+        rc.delta_zero() >= rat(0, 1),
+        "lower bound went negative: {}",
+        rc.delta_zero()
+    );
+}
+
+// ── Large-cost: overflow handled with i128 intermediates ─────────────────────
+
+#[test]
+fn large_cost_overflow_handled_safely() {
+    // C: 6*x0 + x1 >= 7,  obj = [1537228672809129301, 1].
+    //
+    // Knapsack y_c = 1537228672809129301/6.
+    // apply_constraint_ept would compute k * rhs = (L/6)*7:
+    //   numerator L*7 = 10_760_600_709_663_905_107 > i64::MAX.
+    //
+    // With i128 intermediates the overflow is detected; the EPT is skipped and
+    // both variables are flagged rounding_zero so the invariant delta_zero >= 0
+    // is preserved.
+    let mut b = ModelBuilder::new();
+    let x0 = b.add_variable(1537228672809129301_i64);
+    let x1 = b.add_variable(1);
+    let _c0 = b.add_constraint(&[(x0, 6), (x1, 1)], 7, false);
+    let model = b.build();
+
+    let mut rc = ReducedCosts::new(&[1537228672809129301_i64, 1], 1);
+    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
+
+    // EPT skipped: bound stays non-negative (lower-bound invariant intact).
+    assert!(
+        rc.delta_zero() >= rat(0, 1),
+        "lower bound went negative: {}",
+        rc.delta_zero()
+    );
+    // Both variables flagged so the VAC loop skips them at the current theta.
+    assert!(rc.rounding_zero(x0), "x0 should be flagged rounding_zero");
+    assert!(rc.rounding_zero(x1), "x1 should be flagged rounding_zero");
+}

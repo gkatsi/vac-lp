@@ -114,6 +114,11 @@ impl Trail {
             .copied()
     }
 
+    /// Iterate over trail variables from most-recently-pushed to first-pushed.
+    pub fn iter_rev(&self) -> impl Iterator<Item = VarId> + '_ {
+        self.literals.iter().rev().map(|&lit| Self::decode(lit).0)
+    }
+
     /// Number of assignments currently on the trail.
     pub fn len(&self) -> usize {
         self.literals.len()

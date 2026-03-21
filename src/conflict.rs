@@ -165,35 +165,25 @@ pub fn analyze_conflict(
     dir.rhs = sigma * Rational::from(matrix.rhs(conflict_c));
 
     // ── Resolution loop ────────────────────────────────────────────────────
+    //
+    // Walk the trail backwards (latest → earliest). For each variable j on
+    // the trail, if j is in the current direction with active_rc < θ, process
+    // it immediately. Variables added to the direction by Propagated resolution
+    // are always at earlier trail positions, so a single backwards pass
+    // processes them in the correct order — O(trail + total_row_sizes).
 
-    loop {
-        // Collect variables that need attention:
-        //   |c_j| > 0, rc on active side < θ, not rounding_zero, on trail.
-        let qualifying: Vec<VarId> = dir
-            .dirty_vars
-            .iter()
-            .filter_map(|&j| {
-                let c_j = dir.coeff[j.0 as usize];
-                if c_j == zero {
-                    return None;
-                }
-                if rc.rounding_zero(j) {
-                    return None;
-                }
-                if !trail.is_fixed(j) {
-                    return None;
-                }
-                let active_rc = if c_j > zero { rc.rc1(j) } else { rc.rc0(j) };
-                if active_rc < theta { Some(j) } else { None }
-            })
-            .collect();
-
-        let j = match trail.latest_in_trail(&qualifying) {
-            Some(v) => v,
-            None => break,
-        };
-
+    for j in trail.iter_rev() {
         let c_j = dir.coeff[j.0 as usize];
+        if c_j == zero {
+            continue;
+        }
+        if rc.rounding_zero(j) {
+            continue;
+        }
+        let active_rc = if c_j > zero { rc.rc1(j) } else { rc.rc0(j) };
+        if active_rc >= theta {
+            continue;
+        }
 
         match trail.reason(j) {
             Reason::Decision => {

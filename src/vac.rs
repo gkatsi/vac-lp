@@ -10,6 +10,7 @@ use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::ConstraintId;
 use crate::propagation::{PropResult, propagate_constraint};
 use crate::rational::Rational;
+use crate::rational::{checked_add_wide, checked_mul_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::{ConstraintMatrix, VariableIndex};
 use crate::ticks::{TickCounter, costs::F0IC_CONSTRAINT_BETA};
@@ -264,9 +265,10 @@ fn foic_pass(matrix: &ConstraintMatrix, rc: &mut ReducedCosts, ticks: &mut TickC
             continue;
         }
 
-        // Apply EPT for this constraint.
-        apply_constraint_ept(c_id, matrix, k, rc);
-        improved = true;
+        // Apply EPT for this constraint (returns false and flags vars on overflow).
+        if apply_constraint_ept(c_id, matrix, k, rc) {
+            improved = true;
+        }
     }
 
     improved
@@ -274,20 +276,101 @@ fn foic_pass(matrix: &ConstraintMatrix, rc: &mut ReducedCosts, ticks: &mut TickC
 
 /// Apply a direct EPT for step size `k` along constraint `c_id`.
 ///
-/// Updates:
-/// - Each variable j in row c_id: `apply_ept_variable(j, k * a_j)`.
-/// - `rc_slack[c_id] += k`.
-/// - `δ_∅ += k * b_{c_id}`.
+/// **All arithmetic is pre-checked using i128 intermediates before any state
+/// is modified.**  This covers every Ratio<i64> cross-multiplication that
+/// would otherwise be unchecked:
+///   - `k × a_j` for each variable
+///   - the node-consistency update `s + k×a_j` and `rc1 - k×a_j`
+///   - the per-variable δ_∅ shift and its accumulation
+///   - `k × rhs` and the final `δ_∅ + total_increment`
+///   - the new `rc_slack + k`
+///
+/// If any step overflows i64, the EPT is skipped entirely: all variables in
+/// the row are flagged `rounding_zero` (suppressed until θ is halved) and the
+/// function returns `false`.  No state is changed on failure.
+///
+/// Returns `true` when the EPT was successfully applied.
 fn apply_constraint_ept(
     c_id: ConstraintId,
     matrix: &ConstraintMatrix,
     k: Rational,
     rc: &mut ReducedCosts,
-) {
-    for (j, a_j) in matrix.row(c_id) {
-        rc.apply_ept_variable(j, k * Rational::from(a_j));
+) -> bool {
+    let zero = Rational::zero();
+
+    // ── Helper: flag all row variables and return false ───────────────────
+    macro_rules! overflow {
+        () => {{
+            for (j, _) in matrix.row(c_id) {
+                rc.set_rounding_zero(j, true);
+            }
+            return false;
+        }};
     }
-    let old_slack = rc.rc_slack(c_id);
-    rc.set_rc_slack(c_id, old_slack + k);
-    rc.add_delta_zero(k * Rational::from(matrix.rhs(c_id)));
+
+    // ── Pre-check rc_slack update ─────────────────────────────────────────
+    let new_slack = match checked_add_wide(rc.rc_slack(c_id), k) {
+        Some(v) => v,
+        None => overflow!(),
+    };
+
+    // ── Pre-check k × rhs ─────────────────────────────────────────────────
+    let rhs_product = match checked_mul_wide(k, Rational::from(matrix.rhs(c_id))) {
+        Some(v) => v,
+        None => overflow!(),
+    };
+
+    // ── Pre-check per-variable updates and accumulate δ_∅ increment ──────
+    let mut dz_increment = zero;
+    let mut var_updates: Vec<(crate::model::VarId, Rational)> = Vec::new();
+
+    for (j, a_j) in matrix.row(c_id) {
+        // k × a_j
+        let k_aj = match checked_mul_wide(k, Rational::from(a_j)) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+
+        let s = rc.rc_signed(j);
+        let rc0 = if s > zero { s } else { zero };
+        let rc1 = if s < zero { -s } else { zero };
+
+        // rc1_after = rc1 − k_aj  (= rc1 + (−k_aj))
+        let rc1_after = match checked_add_wide(rc1, -k_aj) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+        let shift = rc0.min(rc1_after);
+
+        // new signed value
+        let new_s = match checked_add_wide(s, k_aj) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+
+        // accumulate δ_∅ shift
+        dz_increment = match checked_add_wide(dz_increment, shift) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+
+        var_updates.push((j, new_s));
+    }
+
+    // ── Check total δ_∅ increment and final δ_∅ value ────────────────────
+    let total_dz_increment = match checked_add_wide(dz_increment, rhs_product) {
+        Some(v) => v,
+        None => overflow!(),
+    };
+    if checked_add_wide(rc.delta_zero(), total_dz_increment).is_none() {
+        overflow!();
+    }
+
+    // ── All checks passed — apply atomically ─────────────────────────────
+    for (j, new_s) in var_updates {
+        rc.set_signed(j, new_s);
+    }
+    rc.set_rc_slack(c_id, new_slack);
+    rc.add_delta_zero(total_dz_increment);
+    true
 }

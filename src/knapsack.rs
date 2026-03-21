@@ -114,7 +114,16 @@ pub fn solve_knapsack(
             // remaining = 0: Phase B.
             if v.a_j > 0 {
                 match rc_slack {
-                    None => break 'scan,
+                    None => {
+                        // Equality: no slack to absorb. y_c is bounded from
+                        // above by this variable's ratio (the cheapest
+                        // positive-a variable). Only record if Phase A didn't
+                        // already establish y_c from a split.
+                        if y_c.is_none() {
+                            y_c = Some(r_i);
+                        }
+                        break 'scan;
+                    }
                     Some(sp) => {
                         if r_i < sp {
                             remaining -= contribution;

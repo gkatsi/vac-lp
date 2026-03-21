@@ -184,6 +184,27 @@ fn not_empty_after_enqueue() {
     assert!(!q.is_empty());
 }
 
+// ── Trail: iter_rev ──────────────────────────────────────────────────────────
+
+#[test]
+fn iter_rev_yields_vars_in_reverse_push_order() {
+    let mut t = Trail::new(4);
+    let c0 = ConstraintId(0);
+    t.push_decision(VarId(0), true);
+    t.push_propagated(VarId(1), false, c0);
+    t.push_decision(VarId(2), true);
+    t.push_propagated(VarId(3), false, c0);
+
+    let result: Vec<VarId> = t.iter_rev().collect();
+    assert_eq!(result, vec![VarId(3), VarId(2), VarId(1), VarId(0)]);
+}
+
+#[test]
+fn iter_rev_empty_trail_yields_nothing() {
+    let t = Trail::new(4);
+    assert_eq!(t.iter_rev().count(), 0);
+}
+
 #[test]
 fn clear_empties_queue() {
     let mut q = PropQueue::new(4);

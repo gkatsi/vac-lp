@@ -56,6 +56,90 @@ pub fn checked_div(a: Rational, b: Rational) -> Result<Rational, Overflow> {
     a.checked_mul(&recip).ok_or(Overflow)
 }
 
+/// `a + b` using i128 intermediates.
+///
+/// Returns `None` when the fully-reduced result does not fit in `Ratio<i64>`.
+pub fn checked_add_wide(a: Rational, b: Rational) -> Option<Rational> {
+    #[inline]
+    fn gcd(mut a: u128, mut b: u128) -> u128 {
+        while b != 0 {
+            let t = b;
+            b = a % b;
+            a = t;
+        }
+        a
+    }
+
+    let an = *a.numer() as i128;
+    let ad = *a.denom() as i128; // positive
+    let bn = *b.numer() as i128;
+    let bd = *b.denom() as i128; // positive
+
+    // Reduce across denominators first to keep the common denominator small.
+    let g = gcd(ad.unsigned_abs(), bd.unsigned_abs()) as i128;
+    let lcm = (ad / g) * bd; // positive; fits in i128 for i64 inputs
+
+    let num = an * (bd / g) + bn * (ad / g);
+
+    let g2 = gcd(num.unsigned_abs(), lcm.unsigned_abs()) as i128;
+    let (num_f, den_f) = if g2 > 1 {
+        (num / g2, lcm / g2)
+    } else {
+        (num, lcm)
+    };
+
+    Some(Rational::new_raw(
+        i64::try_from(num_f).ok()?,
+        i64::try_from(den_f).ok()?,
+    ))
+}
+
+/// `a * b` using i128 intermediates for cross-cancellation and multiplication.
+///
+/// Unlike [`checked_mul`], which relies on `num_traits::CheckedMul` and can
+/// still overflow on large-but-valid inputs, this function promotes all
+/// components to i128 before multiplying and only fails if the **fully
+/// reduced** result's numerator or denominator does not fit back in i64.
+///
+/// Returns `None` when the result is unrepresentable as `Ratio<i64>`.
+pub fn checked_mul_wide(a: Rational, b: Rational) -> Option<Rational> {
+    #[inline]
+    fn gcd(mut a: u128, mut b: u128) -> u128 {
+        while b != 0 {
+            let t = b;
+            b = a % b;
+            a = t;
+        }
+        a
+    }
+
+    let an = *a.numer() as i128;
+    let ad = *a.denom() as i128; // always positive
+    let bn = *b.numer() as i128;
+    let bd = *b.denom() as i128; // always positive
+
+    // Cross-cancel before multiplying to keep values small.
+    let g1 = gcd(an.unsigned_abs(), bd.unsigned_abs()) as i128;
+    let g2 = gcd(bn.unsigned_abs(), ad.unsigned_abs()) as i128;
+
+    let num = (an / g1) * (bn / g2);
+    let den = (ad / g2) * (bd / g1); // positive
+
+    // Reduce the product.
+    let g = gcd(num.unsigned_abs(), den.unsigned_abs()) as i128;
+    let (num_f, den_f) = if g > 1 {
+        (num / g, den / g)
+    } else {
+        (num, den)
+    };
+
+    // Only fail if the reduced result truly does not fit in i64.
+    Some(Rational::new_raw(
+        i64::try_from(num_f).ok()?,
+        i64::try_from(den_f).ok()?,
+    ))
+}
+
 // ── Rounding helpers ─────────────────────────────────────────────────────────
 
 /// Round `r` toward zero (truncate), returning an integer.
