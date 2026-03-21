@@ -3,10 +3,11 @@
 //! Usage: vac-lp [OPTIONS] <input.lp>
 //!
 //! Options:
-//!   --tick-budget <N>   Tick budget (0 = unlimited, default: 0)
-//!   --theta-min <R>     Minimum theta / epsilon (default: use library default)
+//!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
+//!   --theta-min <R>        Minimum theta / epsilon (default: use library default)
 //!   --output-format <fmt>  text (default) or json
-//!   -q, --quiet         Only output the bound value
+//!   --trace <path>         Write Perfetto trace to <path> (requires feature = "tracing")
+//!   -q, --quiet            Only output the bound value
 
 use std::env;
 use std::fs;
@@ -22,6 +23,8 @@ fn main() {
     let mut tick_budget: u64 = u64::MAX;
     let mut output_format = OutputFormat::Text;
     let mut quiet = false;
+    #[cfg_attr(not(feature = "tracing"), allow(unused_mut, unused_variables, unused_assignments))]
+    let mut trace_path: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -58,6 +61,22 @@ fn main() {
             }
             "-q" | "--quiet" => {
                 quiet = true;
+            }
+            "--trace" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --trace requires a path");
+                    process::exit(1);
+                }
+                #[cfg(feature = "tracing")]
+                {
+                    trace_path = Some(args[i].clone());
+                }
+                #[cfg(not(feature = "tracing"))]
+                {
+                    let _ = &args[i]; // accepted but ignored without tracing feature
+                    eprintln!("warning: --trace ignored (rebuild with --features tracing)");
+                }
             }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option: {}", arg);
@@ -122,7 +141,20 @@ fn main() {
         );
     }
 
+    #[cfg(feature = "tracing")]
+    if let Some(ref p) = trace_path {
+        vac_lp::trace::set_trace_output(std::path::PathBuf::from(p));
+    }
+
     let result = solver.solve();
+
+    #[cfg(feature = "tracing")]
+    if trace_path.is_some() {
+        let n = vac_lp::trace::finish_trace();
+        if !quiet {
+            eprintln!("trace: {} events written to {}", n, trace_path.as_deref().unwrap());
+        }
+    }
 
     let stop_str = match &result {
         SolveResult::VACConsistent => "VAC-consistent",

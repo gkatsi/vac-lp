@@ -186,3 +186,28 @@ fn modify_constraint_changes_rhs() {
     // With x0,x1 in {0,1}: max lhs = 2 < 3, so infeasible.
     assert_eq!(result.stop_reason, 4, "expected Infeasible");
 }
+
+// ── tracing via Config.trace_path ────────────────────────────────────────────
+
+/// When Config.trace_path is non-empty and the tracing feature is active,
+/// solve() writes a non-empty .pftrace file to that path.
+#[cfg(feature = "tracing")]
+#[test]
+fn trace_path_in_config_produces_pftrace_file() {
+    let tmp = std::env::temp_dir().join("vac_ffi_test_trace.pftrace");
+    let _ = std::fs::remove_file(&tmp); // clean up from any prior run
+
+    let cfg = Config {
+        tick_budget: u64::MAX,
+        trace_path: tmp.to_str().unwrap().to_string(),
+    };
+    let mut solver = new_solver(&cfg);
+    let x0 = solver.add_variable(1);
+    let x1 = solver.add_variable(1);
+    solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
+    solver.solve();
+
+    assert!(tmp.exists(), "pftrace file should have been created");
+    assert!(tmp.metadata().unwrap().len() > 0, "pftrace file should be non-empty");
+    let _ = std::fs::remove_file(&tmp);
+}
