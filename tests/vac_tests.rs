@@ -20,7 +20,13 @@ fn worked_example_delta_zero_is_one() {
 
     let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
     let mut ticks = TickCounter::unlimited();
-    let reason = vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+    let reason = vac(
+        &model.matrix,
+        &model.var_index,
+        &mut rc,
+        &mut ticks,
+        &mut |_| {},
+    );
 
     assert!(
         matches!(
@@ -57,7 +63,13 @@ fn infeasible_returns_infeasible() {
     let mut rc = ReducedCosts::new(&[0], 1);
     rc.set_signed(x, r(-2)); // rc0=0, rc1=2
     let mut ticks = TickCounter::unlimited();
-    let reason = vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+    let reason = vac(
+        &model.matrix,
+        &model.var_index,
+        &mut rc,
+        &mut ticks,
+        &mut |_| {},
+    );
 
     assert!(
         matches!(reason, StopReason::Infeasible),
@@ -77,7 +89,13 @@ fn budget_exhaustion_stops_early() {
 
     let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
     let mut ticks = TickCounter::new(0); // Tiny budget
-    let reason = vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+    let reason = vac(
+        &model.matrix,
+        &model.var_index,
+        &mut rc,
+        &mut ticks,
+        &mut |_| {},
+    );
 
     assert!(
         matches!(reason, StopReason::BudgetExhausted),
@@ -98,7 +116,13 @@ fn deterministic_output() {
     let run = || {
         let mut rc = ReducedCosts::new(&[1, 2], 1);
         let mut ticks = TickCounter::unlimited();
-        vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+        vac(
+            &model.matrix,
+            &model.var_index,
+            &mut rc,
+            &mut ticks,
+            &mut |_| {},
+        );
         rc.delta_zero()
     };
 
@@ -117,7 +141,13 @@ fn two_independent_constraints() {
 
     let mut rc = ReducedCosts::new(&[1, 1], 2);
     let mut ticks = TickCounter::unlimited();
-    vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+    vac(
+        &model.matrix,
+        &model.var_index,
+        &mut rc,
+        &mut ticks,
+        &mut |_| {},
+    );
 
     assert_eq!(rc.delta_zero(), r(2));
 }
@@ -138,7 +168,13 @@ fn theta_halving_increases_bound() {
 
     let mut rc = ReducedCosts::new(&[1, 1], 1);
     let mut ticks = TickCounter::unlimited();
-    vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+    vac(
+        &model.matrix,
+        &model.var_index,
+        &mut rc,
+        &mut ticks,
+        &mut |_| {},
+    );
 
     assert_eq!(rc.delta_zero(), r(2));
 }

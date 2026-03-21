@@ -8,13 +8,14 @@
 //!   --output-format <fmt>  text (default) or json
 //!   --trace <path>         Write Perfetto trace to <path>
 //!   -q, --quiet            Only output the bound value
+//!   --verb                 Print progress: one line per VAC theta-level pass
 
 use std::env;
 use std::fs;
 use std::process;
 
 use vac_lp::lp_parser::parse_lp;
-use vac_lp::solver::{SolveResult, Solver};
+use vac_lp::solver::{IterPhase, SolveResult, Solver};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -23,6 +24,7 @@ fn main() {
     let mut tick_budget: u64 = u64::MAX;
     let mut output_format = OutputFormat::Text;
     let mut quiet = false;
+    let mut verbose = false;
     let mut trace_path: Option<String> = None;
 
     let mut i = 1;
@@ -61,6 +63,9 @@ fn main() {
             "-q" | "--quiet" => {
                 quiet = true;
             }
+            "--verb" => {
+                verbose = true;
+            }
             "--trace" => {
                 i += 1;
                 if i >= args.len() {
@@ -92,11 +97,15 @@ fn main() {
             eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
             eprintln!("  --output-format <fmt> text (default) or json");
             eprintln!("  -q, --quiet           Only output the bound value");
+            eprintln!("  --verb                Print one line per VAC/F0IC iteration");
             process::exit(1);
         }
     };
 
     // Read and parse input file.
+    if verbose {
+        eprintln!("reading {input_path} ...");
+    }
     let content = match fs::read_to_string(&input_path) {
         Ok(c) => c,
         Err(e) => {
@@ -136,7 +145,23 @@ fn main() {
         vac_lp::trace::set_trace_output(std::path::PathBuf::from(p));
     }
 
-    let result = solver.solve();
+    let mut iter_num = 0u64;
+    let result = if verbose {
+        solver.solve_verbose(|info| {
+            iter_num += 1;
+            let phase = match info.phase {
+                IterPhase::Foic => "f0ic",
+                IterPhase::Vac => "vac ",
+            };
+            eprintln!(
+                "{phase} {:4}  bound={:<12}  theta={:<12}  \
+                 Δbound={:<12}  ticks={:>10}  Δticks={:>10}",
+                iter_num, info.bound, info.theta, info.bound_delta, info.ticks, info.ticks_delta,
+            );
+        })
+    } else {
+        solver.solve()
+    };
 
     if let Some(ref p) = trace_path {
         let n = vac_lp::trace::finish_trace();

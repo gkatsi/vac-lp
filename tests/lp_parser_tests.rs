@@ -32,6 +32,7 @@ End
         &model.var_index,
         &mut rc,
         &mut TickCounter::unlimited(),
+        &mut |_| {},
     );
     assert_eq!(rc.delta_zero(), r(1));
 }

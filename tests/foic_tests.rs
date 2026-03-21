@@ -23,7 +23,7 @@ fn worked_example_delta_zero_is_one() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
-    foic(&model.matrix, &mut rc, &mut unlimited());
+    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
 
     assert_eq!(rc.delta_zero(), r(1));
     assert_eq!(rc.rc_slack(_c0), r(1));
@@ -46,7 +46,7 @@ fn two_independent_constraints_delta_zero_is_two() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[1, 1], 2);
-    foic(&model.matrix, &mut rc, &mut unlimited());
+    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
 
     assert_eq!(rc.delta_zero(), r(2));
     assert_eq!(rc.rc_slack(_c0), r(1));
@@ -138,7 +138,7 @@ fn multi_pass_converges() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[1, 1], 2);
-    foic(&model.matrix, &mut rc, &mut unlimited());
+    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
 
     // delta_zero = 2 (from C0's k=1 * b=2 = 2; C1 adds nothing)
     assert_eq!(rc.delta_zero(), r(2));
@@ -159,7 +159,7 @@ fn budget_exhaustion_stops_early() {
 
     let mut rc = ReducedCosts::new(&[1], 1);
     let mut t = TickCounter::new(0); // 0-tick budget
-    foic(&model.matrix, &mut rc, &mut t);
+    foic(&model.matrix, &mut rc, &mut t, &mut |_| {});
 
     // With 0 budget, nothing should have been applied
     assert_eq!(rc.delta_zero(), r(0));
@@ -185,7 +185,7 @@ fn equality_constraint_foic() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[2, 1], 1);
-    foic(&model.matrix, &mut rc, &mut unlimited());
+    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
 
     // EPT applies k=1 to all vars: rc[x1][1] -= 1*1=0, rc[x0][1] -= 1*1 → 2-1=1.
     // δ_∅ += k*b = 1*1=1. rc_slack[C] += 1.
@@ -213,7 +213,7 @@ fn fractional_step_size() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[1, 1], 1);
-    foic(&model.matrix, &mut rc, &mut unlimited());
+    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
 
     assert_eq!(rc.delta_zero(), rat(1, 2));
     assert_eq!(rc.rc_slack(c0), rat(1, 2));

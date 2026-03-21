@@ -15,6 +15,18 @@ use crate::sparse::{ConstraintMatrix, VariableIndex};
 use crate::ticks::{TickCounter, costs::F0IC_CONSTRAINT_BETA};
 use crate::trail::{PropQueue, Trail};
 
+/// Progress event emitted by [`vac`] and [`foic`].
+pub enum VacEvent {
+    /// An F∅IC pass completed and improved the bound.
+    Foic { bound: Rational, ticks: u64 },
+    /// A VAC outer theta-level pass completed.
+    Theta {
+        bound: Rational,
+        theta: Rational,
+        ticks: u64,
+    },
+}
+
 /// Why `vac` stopped.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StopReason {
@@ -31,14 +43,17 @@ pub enum StopReason {
 /// - `ε` = 1/1_000_000 (minimum theta threshold).
 /// - Automatically selects initial θ = max(rc[j][v]) over all variables/sides.
 /// - Halves θ when a theta level finds no improvement.
+/// - Emits [`VacEvent::Foic`] after each improving F∅IC pass and
+///   [`VacEvent::Theta`] at the end of each outer-loop VAC pass.
 pub fn vac(
     matrix: &ConstraintMatrix,
     var_index: &VariableIndex,
     rc: &mut ReducedCosts,
     ticks: &mut TickCounter,
+    on_event: &mut dyn FnMut(VacEvent),
 ) -> StopReason {
     // F∅IC preprocessing.
-    foic(matrix, rc, ticks);
+    foic(matrix, rc, ticks, on_event);
     if ticks.budget_exceeded() {
         return StopReason::BudgetExhausted;
     }
@@ -146,6 +161,12 @@ pub fn vac(
             }
         }
 
+        on_event(VacEvent::Theta {
+            bound: rc.delta_zero(),
+            theta,
+            ticks: ticks.elapsed(),
+        });
+
         if !improved {
             // No progress at this theta level — halve theta.
             theta /= Rational::from(2i64);
@@ -176,7 +197,13 @@ fn initial_theta(nv: usize, rc: &ReducedCosts) -> Rational {
 /// with current reduced costs. If the knapsack dual multiplier y_c exceeds
 /// rc_slack[C], apply an EPT with step k = y_c - rc_slack[C].
 /// Repeat until no constraint improves.
-pub fn foic(matrix: &ConstraintMatrix, rc: &mut ReducedCosts, ticks: &mut TickCounter) {
+/// Emits [`VacEvent::Foic`] after each improving pass.
+pub fn foic(
+    matrix: &ConstraintMatrix,
+    rc: &mut ReducedCosts,
+    ticks: &mut TickCounter,
+    on_event: &mut dyn FnMut(VacEvent),
+) {
     loop {
         if ticks.budget_exceeded() {
             return;
@@ -185,6 +212,10 @@ pub fn foic(matrix: &ConstraintMatrix, rc: &mut ReducedCosts, ticks: &mut TickCo
         if !improved {
             return;
         }
+        on_event(VacEvent::Foic {
+            bound: rc.delta_zero(),
+            ticks: ticks.elapsed(),
+        });
     }
 }
 

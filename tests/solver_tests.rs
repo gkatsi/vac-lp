@@ -1,5 +1,5 @@
 use vac_lp::rational::{r, rat};
-use vac_lp::solver::{SolveResult, Solver};
+use vac_lp::solver::{IterPhase, IterationInfo, SolveResult, Solver};
 
 // ── Basic API: worked example §2.9 ───────────────────────────────────────────
 
@@ -173,4 +173,55 @@ fn modify_constraint_warm_start() {
         "bound should be non-negative after relax"
     );
     let _ = bound_before;
+}
+
+// ── solve_verbose reports per-theta-pass progress ─────────────────────────────
+
+#[test]
+fn solve_verbose_reports_iterations() {
+    // Use obj=[1,2]: after F∅IC x0 absorbs the constraint, leaving rc1(x1)=1>0,
+    // so initial_theta=1 and the VAC loop body executes at least once.
+    let mut s = Solver::new();
+    let x0 = s.add_variable(1);
+    let x1 = s.add_variable(2);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+
+    let mut iters: Vec<IterationInfo> = Vec::new();
+    let result = s.solve_verbose(|info| iters.push(info));
+
+    assert_eq!(result, SolveResult::VACConsistent);
+    assert!(!iters.is_empty(), "should report at least one iteration");
+    // Bounds are non-decreasing across iterations.
+    for w in iters.windows(2) {
+        assert!(w[1].bound >= w[0].bound, "bounds must be non-decreasing");
+    }
+    // Ticks are strictly increasing (each iteration does work).
+    for w in iters.windows(2) {
+        assert!(w[1].ticks > w[0].ticks, "ticks must increase");
+    }
+    // Final bound is 1.
+    assert_eq!(iters.last().unwrap().bound, r(1));
+}
+
+#[test]
+fn solve_verbose_reports_foic_iterations() {
+    // Same instance: F∅IC does real work (tightens bound from 0 to 1),
+    // so at least one F∅IC iteration must be reported.
+    let mut s = Solver::new();
+    let x0 = s.add_variable(1);
+    let x1 = s.add_variable(2);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+
+    let mut iters: Vec<IterationInfo> = Vec::new();
+    s.solve_verbose(|info| iters.push(info));
+
+    let foic_count = iters.iter().filter(|i| i.phase == IterPhase::Foic).count();
+    assert!(foic_count >= 1, "should report at least one F∅IC iteration");
+
+    // All F∅IC iterations precede all VAC iterations.
+    let first_vac = iters.iter().position(|i| i.phase == IterPhase::Vac);
+    let last_foic = iters.iter().rposition(|i| i.phase == IterPhase::Foic);
+    if let (Some(fv), Some(lf)) = (first_vac, last_foic) {
+        assert!(lf < fv, "F∅IC iterations must precede VAC iterations");
+    }
 }

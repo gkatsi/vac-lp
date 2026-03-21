@@ -11,7 +11,34 @@ use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::{ConstraintEntry, build};
 use crate::ticks::TickCounter;
-use crate::vac::{StopReason, vac};
+use crate::vac::{StopReason, VacEvent, vac};
+
+/// Which phase of the solver produced this progress event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IterPhase {
+    /// F∅IC preprocessing pass.
+    Foic,
+    /// VAC outer theta-level pass.
+    Vac,
+}
+
+/// Progress snapshot reported by [`Solver::solve_verbose`] after each event.
+pub struct IterationInfo {
+    /// Which phase produced this event.
+    pub phase: IterPhase,
+    /// Current lower bound δ_∅.
+    pub bound: Rational,
+    /// Current theta threshold. Zero for [`IterPhase::Foic`] events.
+    pub theta: Rational,
+    /// Increase in bound since the previous event in this `solve()` call
+    /// (or relative to the bound at solve entry for the first event).
+    pub bound_delta: Rational,
+    /// Total ticks elapsed since the start of this `solve()` call.
+    pub ticks: u64,
+    /// Ticks charged since the previous event in this `solve()` call
+    /// (or since solve entry for the first event).
+    pub ticks_delta: u64,
+}
 
 /// Why the solver stopped.
 #[derive(Debug, PartialEq, Eq)]
@@ -103,9 +130,47 @@ impl Solver {
 
     /// Run VAC from the current state. Resets the tick counter.
     pub fn solve(&mut self) -> SolveResult {
+        self.solve_impl(&mut |_| {})
+    }
+
+    /// Run VAC, calling `on_iter(info)` after each F∅IC pass and VAC theta-level pass.
+    pub fn solve_verbose<F: FnMut(IterationInfo)>(&mut self, on_iter: F) -> SolveResult {
+        self.solve_impl(on_iter)
+    }
+
+    fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
         let mut ticks = TickCounter::new(self.budget);
         let (matrix, var_index) = self.build_sparse();
-        let reason = vac(&matrix, &var_index, &mut self.rc, &mut ticks);
+        let mut prev_bound = self.rc.delta_zero();
+        let mut prev_ticks = 0u64;
+        let reason = vac(
+            &matrix,
+            &var_index,
+            &mut self.rc,
+            &mut ticks,
+            &mut |event| {
+                let (phase, bound, theta, total_ticks) = match event {
+                    VacEvent::Foic { bound, ticks: t } => {
+                        (IterPhase::Foic, bound, Rational::zero(), t)
+                    }
+                    VacEvent::Theta {
+                        bound,
+                        theta,
+                        ticks: t,
+                    } => (IterPhase::Vac, bound, theta, t),
+                };
+                on_iter(IterationInfo {
+                    phase,
+                    bound,
+                    theta,
+                    bound_delta: bound - prev_bound,
+                    ticks: total_ticks,
+                    ticks_delta: total_ticks - prev_ticks,
+                });
+                prev_bound = bound;
+                prev_ticks = total_ticks;
+            },
+        );
         self.last_ticks = ticks.elapsed();
         match reason {
             StopReason::VACConsistent => SolveResult::VACConsistent,
