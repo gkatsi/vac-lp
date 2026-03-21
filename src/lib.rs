@@ -1,10 +1,12 @@
 pub mod conflict;
 pub mod ept;
 pub mod knapsack;
+pub mod lp_parser;
 pub mod model;
 pub mod propagation;
 pub mod rational;
 pub mod reduced_costs;
+pub mod solver;
 pub mod sparse;
 pub mod ticks;
 pub mod trail;

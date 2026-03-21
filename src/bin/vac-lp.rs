@@ -1,0 +1,201 @@
+//! Standalone VAC-LP solver binary (§9).
+//!
+//! Usage: vac-lp [OPTIONS] <input.lp>
+//!
+//! Options:
+//!   --tick-budget <N>   Tick budget (0 = unlimited, default: 0)
+//!   --theta-min <R>     Minimum theta / epsilon (default: use library default)
+//!   --output-format <fmt>  text (default) or json
+//!   -q, --quiet         Only output the bound value
+
+use std::env;
+use std::fs;
+use std::process;
+
+use vac_lp::lp_parser::parse_lp;
+use vac_lp::solver::{Solver, SolveResult};
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+
+    let mut input_file: Option<String> = None;
+    let mut tick_budget: u64 = u64::MAX;
+    let mut output_format = OutputFormat::Text;
+    let mut quiet = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tick-budget" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --tick-budget requires a value");
+                    process::exit(1);
+                }
+                match args[i].parse::<u64>() {
+                    Ok(0) => tick_budget = u64::MAX,
+                    Ok(n) => tick_budget = n,
+                    Err(_) => {
+                        eprintln!("error: invalid tick budget: {}", args[i]);
+                        process::exit(1);
+                    }
+                }
+            }
+            "--output-format" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --output-format requires a value");
+                    process::exit(1);
+                }
+                output_format = match args[i].as_str() {
+                    "text" => OutputFormat::Text,
+                    "json" => OutputFormat::Json,
+                    fmt => {
+                        eprintln!("error: unknown output format: {}", fmt);
+                        process::exit(1);
+                    }
+                };
+            }
+            "-q" | "--quiet" => {
+                quiet = true;
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("error: unknown option: {}", arg);
+                process::exit(1);
+            }
+            path => {
+                if input_file.is_some() {
+                    eprintln!("error: multiple input files specified");
+                    process::exit(1);
+                }
+                input_file = Some(path.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let input_path = match input_file {
+        Some(p) => p,
+        None => {
+            eprintln!("Usage: vac-lp [OPTIONS] <input.lp>");
+            eprintln!("Options:");
+            eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
+            eprintln!("  --output-format <fmt> text (default) or json");
+            eprintln!("  -q, --quiet           Only output the bound value");
+            process::exit(1);
+        }
+    };
+
+    // Read and parse input file.
+    let content = match fs::read_to_string(&input_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: cannot read {}: {}", input_path, e);
+            process::exit(1);
+        }
+    };
+
+    let (model, lp_warning) = match parse_lp(&content) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("parse error: {}", e);
+            process::exit(1);
+        }
+    };
+
+    if !lp_warning.is_empty() && !quiet {
+        eprintln!("warning: {}", lp_warning);
+    }
+
+    // Build solver from model.
+    let mut solver = Solver::with_budget(tick_budget);
+    for &c in &model.obj {
+        solver.add_variable(c);
+    }
+    for i in 0..model.num_constraints {
+        let c_id = vac_lp::model::ConstraintId(i as u32);
+        let terms: Vec<_> = model.matrix.row(c_id).collect();
+        solver.add_constraint(&terms, model.matrix.rhs(c_id), model.matrix.is_equality(c_id));
+    }
+
+    let result = solver.solve();
+
+    let stop_str = match &result {
+        SolveResult::VACConsistent => "VAC-consistent",
+        SolveResult::Infeasible => "infeasible",
+        SolveResult::BudgetExhausted => "budget-exhausted",
+    };
+
+    let bound = solver.lower_bound();
+    let ticks = solver.ticks_elapsed();
+
+    match output_format {
+        OutputFormat::Text => {
+            if quiet {
+                println!("{}", bound);
+            } else {
+                println!("Lower bound: {}", bound);
+                println!("Ticks: {}", ticks);
+                println!("Stop reason: {}", stop_str);
+
+                println!();
+                println!("Dual solution:");
+                for i in 0..model.num_constraints {
+                    let c_id = vac_lp::model::ConstraintId(i as u32);
+                    println!("  constraint {}: {}", i, solver.dual_multiplier(c_id));
+                }
+
+                println!();
+                println!("Reduced costs:");
+                for j in 0..model.num_vars {
+                    let v = vac_lp::model::VarId(j as u32);
+                    println!(
+                        "  x{}: rc[0]={} rc[1]={}",
+                        j,
+                        solver.reduced_cost(v, false),
+                        solver.reduced_cost(v, true)
+                    );
+                }
+            }
+        }
+        OutputFormat::Json => {
+            let dual: Vec<String> = (0..model.num_constraints)
+                .map(|i| {
+                    let c_id = vac_lp::model::ConstraintId(i as u32);
+                    let m = solver.dual_multiplier(c_id);
+                    format!(
+                        "{{\"num\":{},\"den\":{}}}",
+                        m.numer(),
+                        m.denom()
+                    )
+                })
+                .collect();
+            let rc_list: Vec<String> = (0..model.num_vars)
+                .map(|j| {
+                    let v = vac_lp::model::VarId(j as u32);
+                    let rc0 = solver.reduced_cost(v, false);
+                    let rc1 = solver.reduced_cost(v, true);
+                    format!(
+                        "{{\"rc0\":{{\"num\":{},\"den\":{}}},\"rc1\":{{\"num\":{},\"den\":{}}}}}",
+                        rc0.numer(), rc0.denom(),
+                        rc1.numer(), rc1.denom()
+                    )
+                })
+                .collect();
+            println!(
+                "{{\"lower_bound\":{{\"num\":{},\"den\":{}}},\"ticks\":{},\"stop_reason\":\"{}\",\"dual\":[{}],\"reduced_costs\":[{}]}}",
+                bound.numer(), bound.denom(),
+                ticks,
+                stop_str,
+                dual.join(","),
+                rc_list.join(",")
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OutputFormat {
+    Text,
+    Json,
+}
