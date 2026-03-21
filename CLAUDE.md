@@ -1,0 +1,97 @@
+# CLAUDE.md — VAC-LP
+
+## Build and test
+
+```bash
+cargo fmt --all                                          # format
+cargo clippy --workspace --all-targets -- -D warnings   # lint (zero warnings)
+cargo test --workspace                                   # all tests
+cargo test -p vac-lp --features tracing                 # tracing-feature tests
+cargo build -p vac-lp --bin vac-lp                      # standalone binary
+cargo bench --bench vac_bench -- --test                 # compile-check benchmarks
+```
+
+CI (`.gitlab-ci.yml`) runs exactly these checks in order: lint → test → bench.
+All must pass before merging.
+
+## Project structure
+
+```
+src/           Core library (rlib + staticlib for C++ linking)
+  rational.rs     Exact arithmetic: Rational = Ratio<i64>
+  model.rs        VarId, ConstraintId, ModelBuilder
+  sparse.rs       CSR (ConstraintMatrix) and CSC (VariableIndex)
+  reduced_costs.rs  rc[j], rc_slack[i], delta_zero
+  ticks.rs        Deterministic tick budget and cost constants
+  trail.rs        Assignment trail and PropQueue
+  knapsack.rs     Continuous knapsack LP solver
+  propagation.rs  Three-phase constraint propagation
+  conflict.rs     CDCL-style conflict analysis → Direction
+  ept.rs          Elementary projection, step-size computation
+  vac.rs          Main VAC loop and F∅IC preprocessing
+  solver.rs       Public Solver API (incremental, warm-start)
+  lp_parser.rs    CPLEX .lp format parser
+  trace.rs        Perfetto tracing (feature = "tracing")
+  ffi.rs          C++ interop via cxx bridge
+  bin/vac-lp.rs   CLI binary
+
+tools/calibrate/  Standalone tick-calibration tool
+tests/            Integration and unit tests (one file per module)
+benches/          Criterion benchmarks
+instances/        CPLEX .lp test instances
+```
+
+## Algorithm terminology
+
+- **δ_∅** (`delta_zero`) — the global lower bound accumulated so far.
+- **rc[j]** — signed reduced cost for variable j: `rc[j] = rc[j][0] − rc[j][1]`.
+  - `rc0(j) = max(−rc[j], 0)` — cost of setting x_j = 0.
+  - `rc1(j) = max( rc[j], 0)` — cost of setting x_j = 1.
+- **rc_slack[i]** — dual multiplier for constraint i (also called the slack reduced cost).
+- **θ (theta)** — variable-fixing threshold; halved each pass when no progress.
+- **EPT** — Elementary Projection Transform: updates rc, rc_slack, delta_zero by applying a direction.
+- **Direction** — a set of per-constraint coefficients d_E computed by conflict analysis.
+- **F∅IC** — preprocessing pass that tightens the bound constraint-by-constraint before the VAC loop.
+
+## Key invariants
+
+- **Node consistency**: after every EPT, `rc0(j) ≥ 0` and `rc1(j) ≥ 0` for all j.
+- **Dual feasibility**: `Σ_i rc_slack[i] * a_{ij} + signed_rc[j] = obj[j]` for all j.
+- **Lower bound**: `delta_zero ≤ LP_opt` always; it increases monotonically.
+- **Determinism**: tick charges are integer constants; given the same instance, the solver
+  always produces the same output regardless of platform clock.
+- **Rational arithmetic**: all intermediate values use exact `Ratio<i64>`; overflow is
+  detected conservatively and triggers a rounding-zero reset rather than incorrect bounds.
+
+## Coding conventions
+
+- Section references like `§4.2` point to `PLAN.md` or `IMPLEMENTATION.md`.
+- Newtypes `VarId(u32)` and `ConstraintId(u32)` are used everywhere; never pass bare integers
+  where an ID is expected.
+- `ReducedCosts` is the single source of truth for all dual state; do not cache rc values
+  outside it.
+- Tests use `r(n)` / `rat(n, d)` helpers from `rational.rs` and `Rational::from`.
+- The `tracing` feature adds zero overhead when disabled: `SpanGuard` is a ZST.
+- C++ interop: rationals cross the FFI as `(i64, i64)` num/den pairs (`RationalFfi`);
+  Rust panics must not cross the bridge.
+
+## Adding a new charge point
+
+1. Pick cost constants in `ticks.rs` (`ALPHA` = per-item, `BETA` = fixed overhead).
+2. Call `ticks.charge(n * ALPHA + BETA)` at the appropriate site in the algorithm.
+3. Add a `charge_span!("name", tick_amount)` call in `trace.rs` wrappers if tracing
+   for the calibration tool is desired.
+4. Update `ticks_tests.rs` to assert the new constants are non-zero.
+
+## Incremental usage pattern
+
+```rust
+let mut solver = Solver::new();
+let x = solver.add_variable(1);   // warm-start guaranteed
+let c = solver.add_constraint(&[(x, 1)], 1, false);
+solver.solve();                    // converge
+solver.add_constraint(...);        // incremental: preserves dual state
+solver.solve();                    // continues from prior bound
+```
+
+`decompose_slack` and `modify_constraint` also support incremental use; see `solver.rs`.
