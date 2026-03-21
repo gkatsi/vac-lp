@@ -33,13 +33,23 @@ fn single_var_is_split_not_forced() {
 }
 
 #[test]
-fn single_var_not_forced() {
-    // a=1, c=3, rc_slack=2, residual=1
-    // ratio c/a = 3 > rc_slack=2 → slack absorbs residual; y_c = rc_slack = 2.
-    // rc_knapsack(x0) = c - y_c * a = 3 - 2*1 = 1 > 0 → forced to 0.
-    let res = solve_knapsack(&[var(0, 1, r(3))], Some(r(2)), r(1), &mut ticks());
+fn single_var_above_slack_forced_to_zero() {
+    // a=1, c=3, rc_slack=2, residual=0.
+    // remaining=0 → Phase B. ratio=3 >= rc_slack=2 → slack boundary. y_c=2.
+    // rc_knapsack(x0) = 3 - 2*1 = 1 > 0 → forced to 0.
+    let res = solve_knapsack(&[var(0, 1, r(3))], Some(r(2)), r(0), &mut ticks());
     assert_eq!(res.y_c, r(2));
     assert_eq!(res.forced, vec![(VarId(0), false)]);
+}
+
+#[test]
+fn single_var_required_is_split() {
+    // a=1, c=3, rc_slack=2, residual=1.
+    // lhs_max=1=residual: x0 is the only way to fill; it is the split variable.
+    // y_c=3, rc_knapsack=0 → not forced.
+    let res = solve_knapsack(&[var(0, 1, r(3))], Some(r(2)), r(1), &mut ticks());
+    assert_eq!(res.y_c, r(3));
+    assert!(res.forced.is_empty());
 }
 
 // ── Multi-variable examples ───────────────────────────────────────────────────
@@ -81,14 +91,13 @@ fn all_vars_below_slack_price_forced_to_one() {
 
 #[test]
 fn slack_absorbs_all() {
-    // a=[1,1], c=[3,4], rc_slack=2, residual=2
-    // All ratios > rc_slack → slack absorbs everything. y_c = rc_slack = 2.
-    // rc_knapsack(x0) = 3-2=1>0 → forced to 0
-    // rc_knapsack(x1) = 4-2=2>0 → forced to 0
+    // a=[1,1], c=[3,4], rc_slack=2, residual=0.
+    // remaining=0 → Phase B. x0(ratio=3>=2) → slack boundary. y_c=2.
+    // Both forced to 0.
     let res = solve_knapsack(
         &[var(0, 1, r(3)), var(1, 1, r(4))],
         Some(r(2)),
-        r(2),
+        r(0),
         &mut ticks(),
     );
     assert_eq!(res.y_c, r(2));

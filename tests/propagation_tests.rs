@@ -1,0 +1,300 @@
+use vac_lp::model::{ConstraintId, ModelBuilder, VarId};
+use vac_lp::propagation::{propagate_constraint, PropResult};
+use vac_lp::rational::r;
+use vac_lp::reduced_costs::ReducedCosts;
+use vac_lp::ticks::TickCounter;
+use vac_lp::trail::{PropQueue, Trail};
+
+// Helpers ─────────────────────────────────────────────────────────────────────
+
+fn ticks() -> TickCounter {
+    TickCounter::unlimited()
+}
+
+// ── Step 1: Undershoot conflict ───────────────────────────────────────────────
+
+#[test]
+fn undershoot_conflict_all_fixed_zero() {
+    // C: x0 + x1 + x2 ≥ 1 (stored as x0+x1+x2 - s = 1, inequality).
+    // Fix all to 0. residual=1, lhs_max=0 < 1 → conflict (undershoot).
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1), b.add_variable(1)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(3);
+    trail.push_decision(x[0], false);
+    trail.push_decision(x[1], false);
+    trail.push_decision(x[2], false);
+
+    let rc = ReducedCosts::new(&[1, 1, 1], 1);
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    assert!(matches!(res, PropResult::Conflict { constraint: _, overshoot: false }));
+}
+
+#[test]
+fn undershoot_conflict_partially_fixed() {
+    // C: x0 + x1 ≥ 1. Fix x0=0. Free: x1 (a=1). residual=1.
+    // lhs_max = 1 = residual, no conflict. Force: lhs_max - a_1 = 0 < 1 → force x1=1.
+    // Then re-propagate: all fixed, residual=0, lhs_max=0. 0 >= 0 OK.
+    // Actually let's fix BOTH to 0 after: x0=0, fix x1=0 → conflict here.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    trail.push_decision(x[0], false);
+    trail.push_decision(x[1], false);
+
+    let rc = ReducedCosts::new(&[1, 1], 1);
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    assert!(matches!(res, PropResult::Conflict { constraint: _, overshoot: false }));
+}
+
+// ── Step 2: Overshoot conflict (equality) ────────────────────────────────────
+
+#[test]
+fn overshoot_conflict_equality() {
+    // C: x0 + x1 = 1 (equality). Fix x0=1, x1=1.
+    // residual = 1 - 1 - 1 = -1. No free vars. lhs_min=0 > -1 → overshoot conflict.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    trail.push_decision(x[0], true);
+    trail.push_decision(x[1], true);
+
+    let rc = ReducedCosts::new(&[1, 1], 1);
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    assert!(matches!(res, PropResult::Conflict { constraint: _, overshoot: true }));
+}
+
+#[test]
+fn inequality_lhs_min_exceeds_residual_is_not_conflict() {
+    // C: x0 + x1 ≥ 1 (inequality). Fix x0=1, x1=1.
+    // residual = 1 - 1 - 1 = -1. No free vars. lhs_min=0 > -1 → slack absorbs, OK.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    trail.push_decision(x[0], true);
+    trail.push_decision(x[1], true);
+
+    let rc = ReducedCosts::new(&[1, 1], 1);
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    assert!(matches!(res, PropResult::Ok));
+}
+
+// ── Step 2: Bound tightening (forcing) ───────────────────────────────────────
+
+#[test]
+fn force_positive_coeff_to_one() {
+    // C: x0 + x1 + x2 ≥ 2. Fix x1=0, x2=0. residual=2. Free: x0 (a=1).
+    // lhs_max = 1 < 2 → undershoot conflict? No: lhs_max=1 < residual=2 → conflict.
+    // Let's use: C: x0 + x1 ≥ 1. Fix x0=0. Free: x1. lhs_max=1=residual.
+    // lhs_max - a_1 = 0 < 1 → force x1=1.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    trail.push_decision(x[0], false);
+
+    let rc = ReducedCosts::new(&[1, 1], 1);
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    assert!(matches!(res, PropResult::Ok));
+    assert!(trail.is_fixed(x[1]));
+    assert_eq!(trail.value(x[1]), Some(true));
+}
+
+#[test]
+fn force_positive_coeff_to_zero_overshoot() {
+    // C: x0 + x1 = 1 (equality). Fix x0=1. Free: x1 (a=1).
+    // residual = 1 - 1 = 0. lhs_min = 0 = residual. lhs_min + a_1 = 1 > 0 → force x1=0.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    trail.push_decision(x[0], true);
+
+    let rc = ReducedCosts::new(&[1, 1], 1);
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    assert!(matches!(res, PropResult::Ok));
+    assert!(trail.is_fixed(x[1]));
+    assert_eq!(trail.value(x[1]), Some(false));
+}
+
+#[test]
+fn contradiction_with_trail_is_conflict() {
+    // C: x0 + x1 ≥ 1. x0=0 fixed. Force x1=1.
+    // But x1 is already fixed to 0 → contradiction conflict.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    trail.push_decision(x[0], false);
+    trail.push_decision(x[1], false); // x1 pre-fixed to 0
+
+    let rc = ReducedCosts::new(&[1, 1], 1);
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    // lhs_max=0 < residual=1 → undershoot conflict
+    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    assert!(matches!(res, PropResult::Conflict { .. }));
+}
+
+// ── Step 3: Knapsack propagation ──────────────────────────────────────────────
+
+#[test]
+fn knapsack_forces_expensive_var_to_zero() {
+    // C: x0 + x1 ≥ 1 (inequality). All free. rc[x0]=-3 (signed), rc[x1]=-0 (signed).
+    // c_0 = -rc_signed(x0) = 3, c_1 = 0. rc_slack[C] = 0.
+    // Knapsack: sort by c/a: x1(0), x0(3). rc_slack=0.
+    // y_c = 0 (slack boundary). rc_knapsack(x0) = 3 - 0 = 3 > 0 → force x0=0.
+    // rc_knapsack(x1) = 0 - 0 = 0 → split.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(3), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    let mut rc = ReducedCosts::new(&[3, 0], 1);
+    // rc_slack starts at 0 by default
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &mut rc, &mut queue, &mut t);
+    assert!(matches!(res, PropResult::Ok));
+    assert!(trail.is_fixed(x[0]));
+    assert_eq!(trail.value(x[0]), Some(false));
+}
+
+#[test]
+fn knapsack_forces_cheap_var_to_one() {
+    // C: x0 + x1 ≥ 1 (inequality). All free. c_0 = 0, c_1 = 3. rc_slack[C] = 2.
+    // Knapsack: sort by ratio: x0(0), x1(3). residual=1.
+    // Phase A: x0 ratio 0 < rc_slack 2. contribution=1 >= remaining=1 → split at x0. y_c = 0.
+    // rc_knapsack(x0) = 0 - 0*1 = 0 → split, not forced.
+    // rc_knapsack(x1) = 3 - 0*1 = 3 > 0 → forced 0.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(3)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    let mut rc = ReducedCosts::new(&[0, 3], 1);
+    rc.set_rc_slack(c, r(2));
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &mut rc, &mut queue, &mut t);
+    assert!(matches!(res, PropResult::Ok));
+    assert_eq!(trail.value(x[0]), None); // split variable, not forced
+    assert_eq!(trail.value(x[1]), Some(false)); // rc_knapsack > 0 → forced 0
+}
+
+// ── Enqueuing ────────────────────────────────────────────────────────────────
+
+#[test]
+fn forced_vars_constraints_enqueued() {
+    // C0: x0 + x1 ≥ 1. C1: x1 + x2 ≥ 1.
+    // Propagate C0 with x0=0 fixed. Force x1=1.
+    // x1 is in C1 → C1 must be enqueued (not C0).
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1), b.add_variable(1)];
+    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c1 = b.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(3);
+    trail.push_decision(x[0], false);
+
+    let rc = ReducedCosts::new(&[1, 1, 1], 2);
+    let mut queue = PropQueue::new(2);
+    let mut t = ticks();
+
+    propagate_constraint(c0, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+
+    assert!(trail.is_fixed(x[1]));
+    // C1 should be enqueued (x1 was forced and is in C1)
+    // C0 should not be re-enqueued (it's the current constraint)
+    let mut dequeued = Vec::new();
+    while let Some(c) = queue.dequeue() {
+        dequeued.push(c);
+    }
+    assert!(dequeued.contains(&c1));
+    assert!(!dequeued.contains(&c0));
+}
+
+// ── Tick counter ─────────────────────────────────────────────────────────────
+
+#[test]
+fn ticks_charged_for_propagation() {
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    let rc = ReducedCosts::new(&[1, 1], 1);
+    let mut queue = PropQueue::new(1);
+    let mut t = TickCounter::new(u64::MAX);
+
+    propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    assert!(t.elapsed() > 0);
+}
+
+// ── No-op on fully satisfied constraint ──────────────────────────────────────
+
+#[test]
+fn satisfied_constraint_no_conflict() {
+    // C: x0 + x1 ≥ 1. x0 = 1 fixed. residual = 0.
+    // lhs_max = 1 (x1 free), lhs_min = 0. 1 >= 0 and 0 <= 0. OK, no structural conflict.
+    // Knapsack: free vars = {x1}, c_1 = 0 (rc_signed=0 → cost=0), rc_slack=0.
+    // Phase B: x1 ratio = 0/1 = 0. rc_slack = 0. ratio >= rc_slack → y_c = 0.
+    // rc_knapsack(x1) = 0 - 0*1 = 0 → split, not forced.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    trail.push_decision(x[0], true);
+
+    let rc = ReducedCosts::new(&[0, 0], 1);
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    assert!(matches!(res, PropResult::Ok));
+    assert!(!trail.is_fixed(x[1]));
+}

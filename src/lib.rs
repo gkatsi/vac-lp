@@ -1,5 +1,8 @@
+pub mod conflict;
+pub mod ept;
 pub mod knapsack;
 pub mod model;
+pub mod propagation;
 pub mod rational;
 pub mod reduced_costs;
 pub mod sparse;
