@@ -6,7 +6,6 @@
 cargo fmt --all                                          # format
 cargo clippy --workspace --all-targets -- -D warnings   # lint (zero warnings)
 cargo test --workspace                                   # all tests
-cargo test -p vac-lp --features tracing                 # tracing-feature tests
 cargo build -p vac-lp --bin vac-lp                      # standalone binary
 cargo bench --bench vac_bench -- --test                 # compile-check benchmarks
 ```
@@ -31,7 +30,7 @@ src/           Core library (rlib + staticlib for C++ linking)
   vac.rs          Main VAC loop and F∅IC preprocessing
   solver.rs       Public Solver API (incremental, warm-start)
   lp_parser.rs    CPLEX .lp format parser
-  trace.rs        Perfetto tracing (feature = "tracing")
+  trace.rs        Perfetto tracing (always compiled in)
   ffi.rs          C++ interop via cxx bridge
   bin/vac-lp.rs   CLI binary
 
@@ -71,7 +70,8 @@ instances/        CPLEX .lp test instances
 - `ReducedCosts` is the single source of truth for all dual state; do not cache rc values
   outside it.
 - Tests use `r(n)` / `rat(n, d)` helpers from `rational.rs` and `Rational::from`.
-- The `tracing` feature adds zero overhead when disabled: `SpanGuard` is a ZST.
+- Tracing is always compiled in. Overhead when no trace output is installed: one TLS
+  read + `RefCell` borrow per `charge_span!` call, ~3–5 ns each.
 - C++ interop: rationals cross the FFI as `(i64, i64)` num/den pairs (`RationalFfi`);
   Rust panics must not cross the bridge.
 

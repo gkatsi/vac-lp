@@ -116,7 +116,6 @@ pub use bridge::{Config, RationalFfi, SolveResult};
 pub struct Solver {
     inner: crate::solver::Solver,
     /// Path to write Perfetto trace after each `solve()`. Empty = disabled.
-    #[cfg_attr(not(feature = "tracing"), allow(dead_code))]
     trace_path: String,
 }
 
@@ -171,14 +170,12 @@ impl Solver {
     pub fn solve(&mut self) -> SolveResult {
         use crate::solver::SolveResult as SR;
 
-        #[cfg(feature = "tracing")]
         if !self.trace_path.is_empty() {
             crate::trace::set_trace_output(std::path::PathBuf::from(&self.trace_path));
         }
 
         let r = self.inner.solve();
 
-        #[cfg(feature = "tracing")]
         if !self.trace_path.is_empty() {
             crate::trace::finish_trace();
         }

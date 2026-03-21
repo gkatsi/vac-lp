@@ -465,7 +465,7 @@ fn main() {
     }
 
     if all_events.is_empty() {
-        eprintln!("No events collected. Check that vac-lp was built with --features tracing.");
+        eprintln!("No events collected. Run vac-lp with --trace to enable tracing.");
         std::process::exit(1);
     }
 

@@ -39,11 +39,6 @@ test:
   script:
     - cargo test --workspace
 
-test-tracing:
-  stage: test
-  script:
-    - cargo test -p vac-lp --features tracing
-
 binary-smoke:
   stage: test
   script:

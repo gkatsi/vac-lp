@@ -186,10 +186,10 @@ Reduced costs:
 
 ## Perfetto tracing
 
-Build with the `tracing` feature to emit a Perfetto `.pftrace` file for profiling:
+Pass `--trace <path>` to emit a Perfetto `.pftrace` file for profiling:
 
 ```
-cargo run --features tracing --bin vac-lp -- --trace out.pftrace instance.lp
+cargo run --bin vac-lp -- --trace out.pftrace instance.lp
 ```
 
 Open `out.pftrace` in [Perfetto UI](https://ui.perfetto.dev) to inspect per-charge-point

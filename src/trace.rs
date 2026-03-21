@@ -1,31 +1,24 @@
 //! Perfetto tracing support (§7.1).
 //!
-//! Enabled by the `tracing` Cargo feature. When disabled, `SpanGuard` is a
-//! zero-sized type and `charge_span!` compiles to just `ticks.charge(amount)`.
+//! `set_trace_output(path)` installs a thread-local `TraceWriter`.
+//! `charge_span!` records instant events to the thread-local writer.
+//! `finish_trace()` serialises the accumulated events to a `.pftrace` file
+//! and returns the number of events written.
 //!
-//! When `tracing` is enabled:
-//! - `set_trace_output(path)` installs a thread-local `TraceWriter`.
-//! - `charge_span!` records instant events to the thread-local writer.
-//! - `finish_trace()` serialises the accumulated events to a `.pftrace` file
-//!   and returns the number of events written.
+//! When no trace output has been installed (the common case), `charge_span!`
+//! does a single thread-local check that short-circuits immediately.
+
+pub use tracing_impl::{finish_trace, record_charge, set_trace_output};
 
 // ── SpanGuard ────────────────────────────────────────────────────────────────
 
-/// Zero-sized span guard.  Without the `tracing` feature this is a no-op
-/// marker type used only so that `charge_span!` has a uniform return type.
-#[cfg(not(feature = "tracing"))]
-#[derive(Default)]
-pub struct SpanGuard;
-
-/// Span guard with tracing enabled.  Holds a reference counted handle to the
-/// thread-local writer so the drop can emit a span-end event if needed.
-#[cfg(feature = "tracing")]
+/// Span guard returned by `charge_span!`. Currently unused at drop time.
 pub struct SpanGuard {
     _name: &'static str,
 }
 
-#[cfg(feature = "tracing")]
 impl SpanGuard {
+    #[allow(dead_code)]
     pub(crate) fn new(name: &'static str) -> Self {
         Self { _name: name }
     }
@@ -33,23 +26,14 @@ impl SpanGuard {
 
 // ── charge_span! macro ────────────────────────────────────────────────────────
 
-/// Charge `$amount` ticks to `$ticks` and (with `tracing` feature) record an
-/// instant trace event named `$name`.
+/// Charge `$amount` ticks to `$ticks` and record an instant trace event
+/// named `$name` if a trace output has been installed on this thread.
 ///
 /// ```no_run
 /// use vac_lp::{charge_span, ticks::TickCounter};
 /// let mut t = TickCounter::new(u64::MAX);
 /// charge_span!(t, 42u64, "example");
 /// ```
-#[cfg(not(feature = "tracing"))]
-#[macro_export]
-macro_rules! charge_span {
-    ($ticks:expr, $amount:expr, $name:literal) => {
-        $ticks.charge($amount)
-    };
-}
-
-#[cfg(feature = "tracing")]
 #[macro_export]
 macro_rules! charge_span {
     ($ticks:expr, $amount:expr, $name:literal) => {{
@@ -59,12 +43,8 @@ macro_rules! charge_span {
     }};
 }
 
-// ── Tracing implementation (feature = "tracing") ─────────────────────────────
+// ── Tracing implementation ────────────────────────────────────────────────────
 
-#[cfg(feature = "tracing")]
-pub use tracing_impl::{finish_trace, record_charge, set_trace_output};
-
-#[cfg(feature = "tracing")]
 mod tracing_impl {
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -82,7 +62,7 @@ mod tracing_impl {
     // ── Thread-local state ────────────────────────────────────────────────────
 
     thread_local! {
-        static WRITER: RefCell<Option<ThreadWriter>> = RefCell::new(None);
+        static WRITER: RefCell<Option<ThreadWriter>> = const { RefCell::new(None) };
     }
 
     struct ThreadWriter {

@@ -189,9 +189,7 @@ fn modify_constraint_changes_rhs() {
 
 // ── tracing via Config.trace_path ────────────────────────────────────────────
 
-/// When Config.trace_path is non-empty and the tracing feature is active,
-/// solve() writes a non-empty .pftrace file to that path.
-#[cfg(feature = "tracing")]
+/// When Config.trace_path is non-empty, solve() writes a non-empty .pftrace file.
 #[test]
 fn trace_path_in_config_produces_pftrace_file() {
     let tmp = std::env::temp_dir().join("vac_ffi_test_trace.pftrace");
