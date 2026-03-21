@@ -18,7 +18,9 @@ use crate::vac::{StopReason, VacEvent, vac};
 pub enum IterPhase {
     /// F∅IC preprocessing pass.
     Foic,
-    /// VAC outer theta-level pass.
+    /// EPT step applied inside the VAC inner loop.
+    VacStep,
+    /// VAC outer theta-level pass completed.
     Vac,
 }
 
@@ -153,6 +155,11 @@ impl Solver {
                     VacEvent::Foic { bound, ticks: t } => {
                         (IterPhase::Foic, bound, Rational::zero(), t)
                     }
+                    VacEvent::Step {
+                        bound,
+                        theta,
+                        ticks: t,
+                    } => (IterPhase::VacStep, bound, theta, t),
                     VacEvent::Theta {
                         bound,
                         theta,

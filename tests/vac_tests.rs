@@ -222,3 +222,40 @@ fn stops_early_when_no_costs_below_theta() {
         "expected 1 theta-level pass, got {theta_events}"
     );
 }
+
+// ── Step events emitted after each inner-loop EPT ────────────────────────────
+
+#[test]
+fn step_events_emitted_after_each_ept() {
+    // x0 >= 1, obj=[0].  We manually set rc1(x0)=2 via set_signed and
+    // rc_slack[C0]=2 so F0IC sees k = y_c - rc_slack = 2 - 2 = 0 and skips.
+    // After F0IC: theta = max(rc0, rc1) over vars = 2.
+    // VAC virtual phase (theta=2): rc1(x0)=2 >= theta → fix x0=0.
+    // Propagation: C0 has LHS_max=0 < residual=1 → undershoot conflict.
+    // Conflict analysis → EPT k applied → Step event emitted.
+    // Total: at least 1 Step event.
+    use vac_lp::model::ConstraintId;
+    let mut b = ModelBuilder::new();
+    let x0 = b.add_variable(0);
+    let _c0 = b.add_constraint(&[(x0, 1)], 1, false);
+    let model = b.build();
+
+    let mut rc = ReducedCosts::new(&[0], 1);
+    rc.set_signed(x0, r(-2)); // rc1(x0) = 2
+    rc.set_rc_slack(ConstraintId(0), r(2)); // F0IC: k = y_c - 2 = 0 → skip
+
+    let mut step_events = 0u32;
+    vac(
+        &model.matrix,
+        &model.var_index,
+        &mut rc,
+        &mut TickCounter::unlimited(),
+        &mut |event| {
+            if matches!(event, VacEvent::Step { .. }) {
+                step_events += 1;
+            }
+        },
+    );
+
+    assert!(step_events >= 1, "expected Step events, got {step_events}");
+}

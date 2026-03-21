@@ -151,6 +151,7 @@ fn main() {
             iter_num += 1;
             let phase = match info.phase {
                 IterPhase::Foic => "f0ic",
+                IterPhase::VacStep => "step",
                 IterPhase::Vac => "vac ",
             };
             eprintln!(

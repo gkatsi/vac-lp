@@ -20,6 +20,12 @@ use crate::trail::{PropQueue, Trail};
 pub enum VacEvent {
     /// An F∅IC pass completed and improved the bound.
     Foic { bound: Rational, ticks: u64 },
+    /// An EPT step was applied inside the VAC inner loop.
+    Step {
+        bound: Rational,
+        theta: Rational,
+        ticks: u64,
+    },
     /// A VAC outer theta-level pass completed.
     Theta {
         bound: Rational,
@@ -158,6 +164,11 @@ pub fn vac(
                 EptStepResult::Step(k) => {
                     apply_ept(&dir, k, rc, ticks);
                     improved = true;
+                    on_event(VacEvent::Step {
+                        bound: rc.delta_zero(),
+                        theta,
+                        ticks: ticks.elapsed(),
+                    });
                 }
             }
         }
