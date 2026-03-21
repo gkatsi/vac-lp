@@ -23,7 +23,10 @@ fn main() {
     let mut tick_budget: u64 = u64::MAX;
     let mut output_format = OutputFormat::Text;
     let mut quiet = false;
-    #[cfg_attr(not(feature = "tracing"), allow(unused_mut, unused_variables, unused_assignments))]
+    #[cfg_attr(
+        not(feature = "tracing"),
+        allow(unused_mut, unused_variables, unused_assignments)
+    )]
     let mut trace_path: Option<String> = None;
 
     let mut i = 1;
@@ -152,7 +155,11 @@ fn main() {
     if trace_path.is_some() {
         let n = vac_lp::trace::finish_trace();
         if !quiet {
-            eprintln!("trace: {} events written to {}", n, trace_path.as_deref().unwrap());
+            eprintln!(
+                "trace: {} events written to {}",
+                n,
+                trace_path.as_deref().unwrap()
+            );
         }
     }
 

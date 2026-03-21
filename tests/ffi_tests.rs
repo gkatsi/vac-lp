@@ -208,6 +208,9 @@ fn trace_path_in_config_produces_pftrace_file() {
     solver.solve();
 
     assert!(tmp.exists(), "pftrace file should have been created");
-    assert!(tmp.metadata().unwrap().len() > 0, "pftrace file should be non-empty");
+    assert!(
+        tmp.metadata().unwrap().len() > 0,
+        "pftrace file should be non-empty"
+    );
     let _ = std::fs::remove_file(&tmp);
 }
