@@ -3,7 +3,9 @@
 //! `ConstraintMatrix` is CSR (rows = constraints, cols = 0/1 variables).
 //! `VariableIndex` is CSC (cols = 0/1 variables, rows = constraints).
 //!
-//! Both are built atomically from the same constraint list via `build`.
+//! `ConstraintMatrix` is built incrementally via `empty` + `push_row`.
+//! `VariableIndex` is built from a `ConstraintMatrix` via `build_csc`.
+//! `build` constructs both atomically from a slice of `ConstraintEntry`s.
 //! Slack variables (one per inequality constraint, coefficient -1) are
 //! implicit — they are identified by `ConstraintId`, not stored here.
 
@@ -55,41 +57,24 @@ pub fn build(
     constraints: &[ConstraintEntry],
     num_vars: usize,
 ) -> (ConstraintMatrix, VariableIndex) {
-    let nc = constraints.len();
-    let nv = num_vars;
-
-    // ── CSR ─────────────────────────────────────────────────────────────────
-    let mut row_start = Vec::with_capacity(nc + 1);
-    let mut col_idx_csr: Vec<u32> = Vec::new();
-    let mut coeff_csr: Vec<i64> = Vec::new();
-    let mut rhs_vec = Vec::with_capacity(nc);
-    let mut is_equality_vec = Vec::with_capacity(nc);
-
-    row_start.push(0u32);
+    let mut csr = ConstraintMatrix::empty();
     for entry in constraints {
-        for &(var, c) in &entry.vars {
-            if c != 0 {
-                col_idx_csr.push(var.0);
-                coeff_csr.push(c);
-            }
-        }
-        row_start.push(col_idx_csr.len() as u32);
-        rhs_vec.push(entry.rhs);
-        is_equality_vec.push(entry.is_equality);
+        csr.push_row(&entry.vars, entry.rhs, entry.is_equality);
     }
+    let csc = build_csc(&csr, num_vars);
+    (csr, csc)
+}
 
-    let csr = ConstraintMatrix {
-        row_start,
-        col_idx: col_idx_csr.clone(),
-        coeff: coeff_csr.clone(),
-        rhs: rhs_vec,
-        is_equality: is_equality_vec,
-    };
+/// Build the CSC index from an existing CSR constraint matrix.
+///
+/// `num_vars` must cover every variable index stored in `matrix`.
+pub fn build_csc(matrix: &ConstraintMatrix, num_vars: usize) -> VariableIndex {
+    let nv = num_vars;
+    let nc = matrix.num_constraints();
 
-    // ── CSC ─────────────────────────────────────────────────────────────────
     // Count entries per variable column.
     let mut col_count = vec![0u32; nv];
-    for &j in &col_idx_csr {
+    for &j in &matrix.col_idx {
         col_count[j as usize] += 1;
     }
 
@@ -101,31 +86,53 @@ pub fn build(
     }
 
     // Fill row_idx.
-    let nnz = col_idx_csr.len();
+    let nnz = matrix.col_idx.len();
     let mut row_idx_csc = vec![0u32; nnz];
-    let mut fill_pos = col_start[..nv].to_vec(); // current write position per column
+    let mut fill_pos = col_start[..nv].to_vec();
 
     for i in 0..nc {
-        let start = csr.row_start[i] as usize;
-        let end = csr.row_start[i + 1] as usize;
+        let start = matrix.row_start[i] as usize;
+        let end = matrix.row_start[i + 1] as usize;
         for k in start..end {
-            let j = csr.col_idx[k] as usize;
+            let j = matrix.col_idx[k] as usize;
             row_idx_csc[fill_pos[j] as usize] = i as u32;
             fill_pos[j] += 1;
         }
     }
 
-    let csc = VariableIndex {
+    VariableIndex {
         col_start,
         row_idx: row_idx_csc,
-    };
-
-    (csr, csc)
+    }
 }
 
 // ── Accessors ────────────────────────────────────────────────────────────────
 
 impl ConstraintMatrix {
+    /// Create an empty constraint matrix with no rows.
+    pub fn empty() -> Self {
+        Self {
+            row_start: vec![0u32],
+            col_idx: Vec::new(),
+            coeff: Vec::new(),
+            rhs: Vec::new(),
+            is_equality: Vec::new(),
+        }
+    }
+
+    /// Append a new constraint row. Entries with coefficient 0 are dropped.
+    pub fn push_row(&mut self, terms: &[(VarId, i64)], rhs: i64, is_equality: bool) {
+        for &(var, c) in terms {
+            if c != 0 {
+                self.col_idx.push(var.0);
+                self.coeff.push(c);
+            }
+        }
+        self.row_start.push(self.col_idx.len() as u32);
+        self.rhs.push(rhs);
+        self.is_equality.push(is_equality);
+    }
+
     /// Number of constraints.
     pub fn num_constraints(&self) -> usize {
         self.is_equality.len()

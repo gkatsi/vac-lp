@@ -9,7 +9,7 @@ use num_traits::Zero;
 use crate::model::{ConstraintId, VarId};
 use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
-use crate::sparse::{ConstraintEntry, build};
+use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
 use crate::vac::{StopReason, VacEvent, vac};
 
@@ -73,12 +73,14 @@ pub struct Solver {
     obj: Vec<i64>,
     /// Constraint data (in order).
     constraints: Vec<ConstraintData>,
-    /// Current reduced costs. Rebuilt on structural changes.
+    /// CSR representation of the constraint matrix, kept up-to-date on every
+    /// structural change. The CSC (`VariableIndex`) is derived from this at
+    /// solve time when `csc_dirty` is true.
+    matrix: ConstraintMatrix,
+    /// True when the CSR has changed since the last CSC build.
+    csc_dirty: bool,
+    /// Current reduced costs. Grown incrementally alongside `obj`/`constraints`.
     rc: ReducedCosts,
-    /// Number of variables the current `rc` was built for.
-    rc_nv: usize,
-    /// Number of constraints the current `rc` was built for.
-    rc_nc: usize,
     /// Budget per `solve()` call (u64::MAX = unlimited).
     budget: u64,
     /// Ticks elapsed in the most recent `solve()` call.
@@ -96,9 +98,9 @@ impl Solver {
         Self {
             obj: Vec::new(),
             constraints: Vec::new(),
+            matrix: ConstraintMatrix::empty(),
+            csc_dirty: false,
             rc: ReducedCosts::new(&[], 0),
-            rc_nv: 0,
-            rc_nc: 0,
             budget,
             last_ticks: 0,
         }
@@ -108,7 +110,8 @@ impl Solver {
     pub fn add_variable(&mut self, obj_coeff: i64) -> VarId {
         let id = VarId(self.obj.len() as u32);
         self.obj.push(obj_coeff);
-        self.rebuild_rc();
+        self.rc.push_variable(obj_coeff);
+        self.csc_dirty = true;
         id
     }
 
@@ -126,7 +129,9 @@ impl Solver {
             is_equality,
             decomposition: None,
         });
-        self.rebuild_rc();
+        self.matrix.push_row(terms, rhs, is_equality);
+        self.rc.push_constraint();
+        self.csc_dirty = true;
         id
     }
 
@@ -142,11 +147,12 @@ impl Solver {
 
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
         let mut ticks = TickCounter::new(self.budget);
-        let (matrix, var_index) = self.build_sparse();
+        let var_index = build_csc(&self.matrix, self.obj.len());
+        self.csc_dirty = false;
         let mut prev_bound = self.rc.delta_zero();
         let mut prev_ticks = 0u64;
         let reason = vac(
-            &matrix,
+            &self.matrix,
             &var_index,
             &mut self.rc,
             &mut ticks,
@@ -251,12 +257,14 @@ impl Solver {
         for _ in 0..n {
             let v = VarId(self.obj.len() as u32);
             self.obj.push(0);
+            self.rc.push_variable(0);
             order_vars.push(v);
         }
         let mut excess_vars = Vec::with_capacity((n as usize).saturating_sub(1));
         for _ in 0..n.saturating_sub(1) {
             let v = VarId(self.obj.len() as u32);
             self.obj.push(0);
+            self.rc.push_variable(0);
             excess_vars.push(v);
         }
 
@@ -271,19 +279,25 @@ impl Solver {
 
         // Add chain constraints o_k - e_k = o_{k+1}.
         let mut chain_constraints = Vec::new();
-        for k in 0..(n as usize).saturating_sub(1) {
+        let chain_terms: Vec<_> = (0..(n as usize).saturating_sub(1))
+            .map(|k| {
+                vec![
+                    (order_vars[k], 1i64),
+                    (excess_vars[k], -1i64),
+                    (order_vars[k + 1], -1i64),
+                ]
+            })
+            .collect();
+        for terms in &chain_terms {
             let chain_id = ConstraintId(self.constraints.len() as u32);
             chain_constraints.push(chain_id);
             self.constraints.push(ConstraintData {
-                terms: vec![
-                    (order_vars[k], 1),
-                    (excess_vars[k], -1),
-                    (order_vars[k + 1], -1),
-                ],
+                terms: terms.clone(),
                 rhs: 0,
                 is_equality: true,
                 decomposition: None,
             });
+            self.rc.push_constraint();
         }
 
         // Record decomposition.
@@ -293,8 +307,8 @@ impl Solver {
             chain_constraints,
         });
 
-        // Rebuild rc with new vars/constraints; set inherited dual on order vars.
-        self.rebuild_rc();
+        // Rebuild CSR (constraint data changed); set inherited dual on order vars.
+        self.rebuild_matrix();
         for &ov in &order_vars {
             self.rc.set_signed(ov, -old_rc_slack); // rc1(o_k) = old_rc_slack
         }
@@ -323,8 +337,6 @@ impl Solver {
             // for now we do a state reset. Structural cleanup of chain
             // constraints is left for future work.
             self.rc = ReducedCosts::new(&self.obj, self.constraints.len());
-            self.rc_nv = self.obj.len();
-            self.rc_nc = self.constraints.len();
         }
 
         let cd = &mut self.constraints[c_id.0 as usize];
@@ -332,61 +344,22 @@ impl Solver {
         cd.rhs = rhs;
         cd.is_equality = is_equality;
 
-        self.rebuild_rc();
+        self.rebuild_matrix();
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
 
-    fn build_sparse(
-        &self,
-    ) -> (
-        crate::sparse::ConstraintMatrix,
-        crate::sparse::VariableIndex,
-    ) {
-        let entries: Vec<ConstraintEntry> = self
-            .constraints
-            .iter()
-            .map(|cd| ConstraintEntry {
-                vars: cd.terms.clone(),
-                rhs: cd.rhs,
-                is_equality: cd.is_equality,
-            })
-            .collect();
-        build(&entries, self.obj.len())
-    }
-
-    /// Rebuild `rc` to match current variable/constraint count.
-    /// Preserves existing signed rc values and rc_slack for
-    /// variables/constraints that already existed.
-    fn rebuild_rc(&mut self) {
-        let nv = self.obj.len();
-        let nc = self.constraints.len();
-
-        let old_rc = std::mem::replace(&mut self.rc, ReducedCosts::new(&self.obj, nc));
-        let old_nv = self.rc_nv;
-        let old_nc = self.rc_nc;
-
-        // Restore old signed rc values.
-        for j in 0..old_nv.min(nv) {
-            let var = VarId(j as u32);
-            self.rc.set_signed(var, old_rc.rc_signed(var));
+    /// Rebuild the CSR from `self.constraints` (used after modify/decompose).
+    fn rebuild_matrix(&mut self) {
+        self.matrix = ConstraintMatrix::empty();
+        for cd in &self.constraints {
+            self.matrix.push_row(&cd.terms, cd.rhs, cd.is_equality);
         }
-        // Restore old rc_slack values.
-        for i in 0..old_nc.min(nc) {
-            let c = ConstraintId(i as u32);
-            self.rc.set_rc_slack(c, old_rc.rc_slack(c));
-        }
-        // Restore delta_zero.
-        self.rc.add_delta_zero(old_rc.delta_zero());
-
-        self.rc_nv = nv;
-        self.rc_nc = nc;
+        self.csc_dirty = true;
     }
 
     fn _reset_state(&mut self) {
         self.rc = ReducedCosts::new(&self.obj, self.constraints.len());
-        self.rc_nv = self.obj.len();
-        self.rc_nc = self.constraints.len();
     }
 }
 

@@ -95,6 +95,21 @@ impl ReducedCosts {
         self.rounding_zero_slack[i.0 as usize]
     }
 
+    // ── Incremental growth ────────────────────────────────────────────────────
+
+    /// Append a new variable with objective coefficient `obj_coeff`.
+    /// Initial state: rc1 = obj_coeff, rc0 = 0 (signed = -obj_coeff).
+    pub fn push_variable(&mut self, obj_coeff: i64) {
+        self.rc.push(r(-obj_coeff));
+        self.rounding_zero.push(false);
+    }
+
+    /// Append a new constraint (slack dual multiplier = 0, not rounding-zero).
+    pub fn push_constraint(&mut self) {
+        self.rc_slack.push(Rational::zero());
+        self.rounding_zero_slack.push(false);
+    }
+
     // ── Mutators ──────────────────────────────────────────────────────────────
 
     pub fn set_signed(&mut self, j: VarId, value: Rational) {
