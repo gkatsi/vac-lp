@@ -1,4 +1,4 @@
-use vac_lp::lp_parser::{parse_lp, ParseError};
+use vac_lp::lp_parser::{ParseError, parse_lp};
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
 
@@ -27,7 +27,12 @@ End
     use vac_lp::ticks::TickCounter;
     use vac_lp::vac::vac;
     let mut rc = rc;
-    vac(&model.matrix, &model.var_index, &mut rc, &mut TickCounter::unlimited());
+    vac(
+        &model.matrix,
+        &model.var_index,
+        &mut rc,
+        &mut TickCounter::unlimited(),
+    );
     assert_eq!(rc.delta_zero(), r(1));
 }
 
@@ -72,7 +77,6 @@ End
     assert_eq!(model.obj, vec![2, -3, 1, -1]);
     // Check constraint coefficients via matrix
     use vac_lp::model::ConstraintId;
-    let row: Vec<_> = model.matrix.row(ConstraintId(0)).collect();
     // Variables order matches declaration order in Binary
     assert_eq!(model.matrix.rhs(ConstraintId(0)), 0);
 }

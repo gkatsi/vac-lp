@@ -12,7 +12,11 @@ fn cpp_bridge_tests_pass() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
     // Locate the static library: target/{profile}/libvac_lp.a
-    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
     let target_dir = manifest_dir.join("target");
     let target_profile = target_dir.join(profile);
     let lib_path = target_profile.join("libvac_lp.a");

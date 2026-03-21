@@ -1,10 +1,14 @@
-use vac_lp::knapsack::{solve_knapsack, KnapsackVar};
+use vac_lp::knapsack::{KnapsackVar, solve_knapsack};
 use vac_lp::model::VarId;
 use vac_lp::rational::{r, rat};
 use vac_lp::ticks::TickCounter;
 
 fn var(id: u32, a_j: i64, c_j: impl Into<vac_lp::rational::Rational>) -> KnapsackVar {
-    KnapsackVar { id: VarId(id), a_j, c_j: c_j.into() }
+    KnapsackVar {
+        id: VarId(id),
+        a_j,
+        c_j: c_j.into(),
+    }
 }
 
 fn ticks() -> TickCounter {

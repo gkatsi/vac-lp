@@ -13,7 +13,7 @@ use std::fs;
 use std::process;
 
 use vac_lp::lp_parser::parse_lp;
-use vac_lp::solver::{Solver, SolveResult};
+use vac_lp::solver::{SolveResult, Solver};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -115,7 +115,11 @@ fn main() {
     for i in 0..model.num_constraints {
         let c_id = vac_lp::model::ConstraintId(i as u32);
         let terms: Vec<_> = model.matrix.row(c_id).collect();
-        solver.add_constraint(&terms, model.matrix.rhs(c_id), model.matrix.is_equality(c_id));
+        solver.add_constraint(
+            &terms,
+            model.matrix.rhs(c_id),
+            model.matrix.is_equality(c_id),
+        );
     }
 
     let result = solver.solve();
@@ -163,11 +167,7 @@ fn main() {
                 .map(|i| {
                     let c_id = vac_lp::model::ConstraintId(i as u32);
                     let m = solver.dual_multiplier(c_id);
-                    format!(
-                        "{{\"num\":{},\"den\":{}}}",
-                        m.numer(),
-                        m.denom()
-                    )
+                    format!("{{\"num\":{},\"den\":{}}}", m.numer(), m.denom())
                 })
                 .collect();
             let rc_list: Vec<String> = (0..model.num_vars)
@@ -177,14 +177,17 @@ fn main() {
                     let rc1 = solver.reduced_cost(v, true);
                     format!(
                         "{{\"rc0\":{{\"num\":{},\"den\":{}}},\"rc1\":{{\"num\":{},\"den\":{}}}}}",
-                        rc0.numer(), rc0.denom(),
-                        rc1.numer(), rc1.denom()
+                        rc0.numer(),
+                        rc0.denom(),
+                        rc1.numer(),
+                        rc1.denom()
                     )
                 })
                 .collect();
             println!(
                 "{{\"lower_bound\":{{\"num\":{},\"den\":{}}},\"ticks\":{},\"stop_reason\":\"{}\",\"dual\":[{}],\"reduced_costs\":[{}]}}",
-                bound.numer(), bound.denom(),
+                bound.numer(),
+                bound.denom(),
                 ticks,
                 stop_str,
                 dual.join(","),

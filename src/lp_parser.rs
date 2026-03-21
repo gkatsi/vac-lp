@@ -66,12 +66,18 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
         let line_lower = line.to_lowercase();
 
         // Detect section keywords (may span two tokens for "Subject To").
-        if line_lower == "minimize" || line_lower.starts_with("minimize ") || line_lower.starts_with("minimize\t") {
+        if line_lower == "minimize"
+            || line_lower.starts_with("minimize ")
+            || line_lower.starts_with("minimize\t")
+        {
             minimize = true;
             section = Section::Objective;
             continue;
         }
-        if line_lower == "maximize" || line_lower.starts_with("maximize ") || line_lower.starts_with("maximize\t") {
+        if line_lower == "maximize"
+            || line_lower.starts_with("maximize ")
+            || line_lower.starts_with("maximize\t")
+        {
             minimize = false;
             section = Section::Objective;
             continue;
@@ -190,8 +196,7 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
 
     let model = b.build();
     let warning = if integrality_warning {
-        "Solving LP relaxation — integrality constraints are relaxed to [0,1] bounds."
-            .to_string()
+        "Solving LP relaxation — integrality constraints are relaxed to [0,1] bounds.".to_string()
     } else {
         String::new()
     };
@@ -228,9 +233,9 @@ fn strip_label(s: &str) -> &str {
     let word_end = s
         .find(|c: char| !c.is_alphanumeric() && c != '_')
         .unwrap_or(s.len());
-    let after = s[word_end..].trim_start_matches(|c: char| c == ' ' || c == '\t');
+    let after = s[word_end..].trim_start_matches([' ', '\t']);
     if after.starts_with(':') {
-        after[1..].trim_start()
+        after.strip_prefix(':').unwrap().trim_start()
     } else {
         s
     }

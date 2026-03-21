@@ -13,7 +13,7 @@
 use num_traits::Zero;
 
 use crate::model::{ConstraintId, VarId};
-use crate::rational::{r, Rational};
+use crate::rational::{Rational, r};
 
 pub struct ReducedCosts {
     /// Signed reduced cost: rc[j] = rc[j][0] - rc[j][1].
@@ -49,14 +49,22 @@ impl ReducedCosts {
     #[inline]
     pub fn rc0(&self, j: VarId) -> Rational {
         let s = self.rc[j.0 as usize];
-        if s > Rational::zero() { s } else { Rational::zero() }
+        if s > Rational::zero() {
+            s
+        } else {
+            Rational::zero()
+        }
     }
 
     /// Cost of setting x_j = 1:  max(-rc_signed, 0).
     #[inline]
     pub fn rc1(&self, j: VarId) -> Rational {
         let s = self.rc[j.0 as usize];
-        if s < Rational::zero() { -s } else { Rational::zero() }
+        if s < Rational::zero() {
+            -s
+        } else {
+            Rational::zero()
+        }
     }
 
     /// Raw signed value `rc[j][0] - rc[j][1]`.
@@ -134,8 +142,16 @@ impl ReducedCosts {
     ///   rc1_after > 0, both sides positive → shift > 0 → delta_zero increases (gain).
     pub fn apply_ept_variable(&mut self, j: VarId, k_times_c_j: Rational) {
         let s = self.rc[j.0 as usize];
-        let rc0 = if s > Rational::zero() { s } else { Rational::zero() };
-        let rc1 = if s < Rational::zero() { -s } else { Rational::zero() };
+        let rc0 = if s > Rational::zero() {
+            s
+        } else {
+            Rational::zero()
+        };
+        let rc1 = if s < Rational::zero() {
+            -s
+        } else {
+            Rational::zero()
+        };
         let rc1_after = rc1 - k_times_c_j;
         let shift = rc0.min(rc1_after);
         self.rc[j.0 as usize] = s + k_times_c_j;

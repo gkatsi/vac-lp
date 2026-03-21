@@ -4,15 +4,15 @@ use num_traits::Zero;
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::conflict::{analyze_conflict, ConflictAnalysisResult, Direction};
-use crate::ept::{apply_ept, compute_step_size, EptStepResult};
-use crate::knapsack::{solve_knapsack, KnapsackVar};
+use crate::conflict::{ConflictAnalysisResult, Direction, analyze_conflict};
+use crate::ept::{EptStepResult, apply_ept, compute_step_size};
+use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::ConstraintId;
-use crate::propagation::{propagate_constraint, PropResult};
+use crate::propagation::{PropResult, propagate_constraint};
 use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::{ConstraintMatrix, VariableIndex};
-use crate::ticks::{costs::F0IC_CONSTRAINT_BETA, TickCounter};
+use crate::ticks::{TickCounter, costs::F0IC_CONSTRAINT_BETA};
 use crate::trail::{PropQueue, Trail};
 
 /// Why `vac` stopped.
@@ -98,9 +98,14 @@ pub fn vac(
             let mut conflict: Option<(ConstraintId, bool)> = None;
 
             while let Some(c_id) = queue.dequeue() {
-                match propagate_constraint(c_id, matrix, var_index, &mut trail, rc, &mut queue, ticks) {
+                match propagate_constraint(
+                    c_id, matrix, var_index, &mut trail, rc, &mut queue, ticks,
+                ) {
                     PropResult::Ok => {}
-                    PropResult::Conflict { constraint, overshoot } => {
+                    PropResult::Conflict {
+                        constraint,
+                        overshoot,
+                    } => {
                         conflict = Some((constraint, overshoot));
                         break;
                     }
@@ -116,14 +121,7 @@ pub fn vac(
 
             // ── Phase 3: Conflict analysis ─────────────────────────────────
             let ca_result = analyze_conflict(
-                conflict_c,
-                overshoot,
-                matrix,
-                &trail,
-                rc,
-                theta,
-                &mut dir,
-                ticks,
+                conflict_c, overshoot, matrix, &trail, rc, theta, &mut dir, ticks,
             );
 
             if matches!(ca_result, ConflictAnalysisResult::Abort) {
@@ -150,7 +148,7 @@ pub fn vac(
 
         if !improved {
             // No progress at this theta level — halve theta.
-            theta = theta / Rational::from(2i64);
+            theta /= Rational::from(2i64);
             rc.reset_rounding_zero_flags();
         }
     }
@@ -178,11 +176,7 @@ fn initial_theta(nv: usize, rc: &ReducedCosts) -> Rational {
 /// with current reduced costs. If the knapsack dual multiplier y_c exceeds
 /// rc_slack[C], apply an EPT with step k = y_c - rc_slack[C].
 /// Repeat until no constraint improves.
-pub fn foic(
-    matrix: &ConstraintMatrix,
-    rc: &mut ReducedCosts,
-    ticks: &mut TickCounter,
-) {
+pub fn foic(matrix: &ConstraintMatrix, rc: &mut ReducedCosts, ticks: &mut TickCounter) {
     loop {
         if ticks.budget_exceeded() {
             return;
@@ -195,11 +189,7 @@ pub fn foic(
 }
 
 /// Single pass over all constraints. Returns `true` if any constraint improved.
-fn foic_pass(
-    matrix: &ConstraintMatrix,
-    rc: &mut ReducedCosts,
-    ticks: &mut TickCounter,
-) -> bool {
+fn foic_pass(matrix: &ConstraintMatrix, rc: &mut ReducedCosts, ticks: &mut TickCounter) -> bool {
     let zero = Rational::zero();
     let mut improved = false;
 

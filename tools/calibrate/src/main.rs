@@ -122,7 +122,11 @@ fn parse_packet(data: &[u8]) -> Option<CalibrationEvent> {
     let te_data = track_event?;
 
     let (name, tick_amount) = parse_track_event(te_data)?;
-    Some(CalibrationEvent { name, timestamp_ns: ts, tick_amount })
+    Some(CalibrationEvent {
+        name,
+        timestamp_ns: ts,
+        tick_amount,
+    })
 }
 
 /// Extract (name, tick_amount) from a TrackEvent body.
@@ -189,7 +193,11 @@ fn parse_debug_annotation_tick_amount(data: &[u8]) -> Option<u64> {
         }
     }
 
-    if da_name.as_deref() == Some("tick_amount") { da_value } else { None }
+    if da_name.as_deref() == Some("tick_amount") {
+        da_value
+    } else {
+        None
+    }
 }
 
 // ── Protobuf decoding primitives ──────────────────────────────────────────────
@@ -218,7 +226,7 @@ fn read_tag(data: &[u8], pos: usize) -> Option<(u32, u8, usize)> {
     Some((field, wire_type, p))
 }
 
-fn read_length_delimited<'a>(data: &'a [u8], pos: usize) -> Option<(&'a [u8], usize)> {
+fn read_length_delimited(data: &[u8], pos: usize) -> Option<(&[u8], usize)> {
     let (len, p) = read_varint(data, pos)?;
     let end = p + len as usize;
     Some((data.get(p..end)?, end))
@@ -332,15 +340,18 @@ pub fn calibrate(events: &[CalibrationEvent], threshold: f64) -> CalibrationRepo
 
     charge_points.sort_by(|a, b| a.name.cmp(&b.name));
 
-    CalibrationReport { charge_points, threshold }
+    CalibrationReport {
+        charge_points,
+        threshold,
+    }
 }
 
 // ── Report printer ────────────────────────────────────────────────────────────
 
 fn print_report(report: &CalibrationReport) {
     println!(
-        "{:<24} {:>7} {:>14} {:>16} {:>7}  {}",
-        "Charge Point", "Count", "Total Ticks", "Total Time(ms)", "R²", "Status"
+        "{:<24} {:>7} {:>14} {:>16} {:>7}  Status",
+        "Charge Point", "Count", "Total Ticks", "Total Time(ms)", "R²"
     );
     println!("{}", "-".repeat(80));
 
@@ -355,7 +366,10 @@ fn print_report(report: &CalibrationReport) {
 
     let any_warn = report.charge_points.iter().any(|s| !s.ok);
     if any_warn {
-        println!("\nWARN: one or more charge points have R² < {:.2}", report.threshold);
+        println!(
+            "\nWARN: one or more charge points have R² < {:.2}",
+            report.threshold
+        );
     } else {
         println!("\nAll charge points OK (R² ≥ {:.2})", report.threshold);
     }
@@ -413,7 +427,10 @@ fn main() {
     for instance in &instances {
         let trace_path = tmp_dir.join(format!(
             "vac_calibrate_{}.pftrace",
-            instance.file_stem().and_then(|s| s.to_str()).unwrap_or("trace")
+            instance
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("trace")
         ));
 
         // Run vac-lp with tracing.
@@ -437,11 +454,7 @@ fn main() {
         match std::fs::read(&trace_path) {
             Ok(bytes) => {
                 let events = parse_pftrace(&bytes);
-                eprintln!(
-                    "{}: {} events",
-                    instance.display(),
-                    events.len()
-                );
+                eprintln!("{}: {} events", instance.display(), events.len());
                 all_events.extend(events);
                 let _ = std::fs::remove_file(&trace_path);
             }
@@ -472,7 +485,10 @@ mod tests {
         loop {
             let b = (v & 0x7F) as u8;
             v >>= 7;
-            if v == 0 { out.push(b); break; }
+            if v == 0 {
+                out.push(b);
+                break;
+            }
             out.push(b | 0x80);
         }
     }
@@ -480,15 +496,20 @@ mod tests {
         write_varint_t(out, ((field as u64) << 3) | (wire_type as u64));
     }
     fn write_uint64_t(out: &mut Vec<u8>, field: u32, v: u64) {
-        write_tag_t(out, field, 0); write_varint_t(out, v);
+        write_tag_t(out, field, 0);
+        write_varint_t(out, v);
     }
-    fn write_uint32_t(out: &mut Vec<u8>, field: u32, v: u32) { write_uint64_t(out, field, v as u64); }
+    fn write_uint32_t(out: &mut Vec<u8>, field: u32, v: u32) {
+        write_uint64_t(out, field, v as u64);
+    }
     fn write_bytes_t(out: &mut Vec<u8>, field: u32, data: &[u8]) {
         write_tag_t(out, field, 2);
         write_varint_t(out, data.len() as u64);
         out.extend_from_slice(data);
     }
-    fn write_string_t(out: &mut Vec<u8>, field: u32, s: &str) { write_bytes_t(out, field, s.as_bytes()); }
+    fn write_string_t(out: &mut Vec<u8>, field: u32, s: &str) {
+        write_bytes_t(out, field, s.as_bytes());
+    }
 
     const TRACK_UUID: u64 = 0x7661_636c_7000_0001;
 
@@ -547,9 +568,9 @@ mod tests {
     #[test]
     fn parse_multiple_events_in_order() {
         let raw = &[
-            ("knapsack_sort",   1_000, 10),
+            ("knapsack_sort", 1_000, 10),
             ("constraint_prop", 2_000, 20),
-            ("knapsack_sort",   3_000, 30),
+            ("knapsack_sort", 3_000, 30),
         ];
         let data = make_pftrace(raw);
         let events = parse_pftrace(&data);
@@ -588,19 +609,59 @@ mod tests {
     #[test]
     fn calibrate_groups_by_charge_point() {
         let events = vec![
-            CalibrationEvent { name: "knapsack_sort".into(),   timestamp_ns: 1_000, tick_amount: 10 },
-            CalibrationEvent { name: "constraint_prop".into(), timestamp_ns: 2_000, tick_amount: 20 },
-            CalibrationEvent { name: "knapsack_sort".into(),   timestamp_ns: 3_000, tick_amount: 10 },
-            CalibrationEvent { name: "constraint_prop".into(), timestamp_ns: 4_000, tick_amount: 20 },
-            CalibrationEvent { name: "knapsack_sort".into(),   timestamp_ns: 5_000, tick_amount: 10 },
-            CalibrationEvent { name: "constraint_prop".into(), timestamp_ns: 6_000, tick_amount: 20 },
-            CalibrationEvent { name: "knapsack_sort".into(),   timestamp_ns: 7_000, tick_amount: 10 },
-            CalibrationEvent { name: "constraint_prop".into(), timestamp_ns: 8_000, tick_amount: 20 },
+            CalibrationEvent {
+                name: "knapsack_sort".into(),
+                timestamp_ns: 1_000,
+                tick_amount: 10,
+            },
+            CalibrationEvent {
+                name: "constraint_prop".into(),
+                timestamp_ns: 2_000,
+                tick_amount: 20,
+            },
+            CalibrationEvent {
+                name: "knapsack_sort".into(),
+                timestamp_ns: 3_000,
+                tick_amount: 10,
+            },
+            CalibrationEvent {
+                name: "constraint_prop".into(),
+                timestamp_ns: 4_000,
+                tick_amount: 20,
+            },
+            CalibrationEvent {
+                name: "knapsack_sort".into(),
+                timestamp_ns: 5_000,
+                tick_amount: 10,
+            },
+            CalibrationEvent {
+                name: "constraint_prop".into(),
+                timestamp_ns: 6_000,
+                tick_amount: 20,
+            },
+            CalibrationEvent {
+                name: "knapsack_sort".into(),
+                timestamp_ns: 7_000,
+                tick_amount: 10,
+            },
+            CalibrationEvent {
+                name: "constraint_prop".into(),
+                timestamp_ns: 8_000,
+                tick_amount: 20,
+            },
         ];
         let report = calibrate(&events, 0.85);
         assert_eq!(report.charge_points.len(), 2);
-        let ks = report.charge_points.iter().find(|s| s.name == "knapsack_sort").unwrap();
-        let cp = report.charge_points.iter().find(|s| s.name == "constraint_prop").unwrap();
+        let ks = report
+            .charge_points
+            .iter()
+            .find(|s| s.name == "knapsack_sort")
+            .unwrap();
+        let cp = report
+            .charge_points
+            .iter()
+            .find(|s| s.name == "constraint_prop")
+            .unwrap();
         assert_eq!(ks.count, 4);
         assert_eq!(cp.count, 4);
     }
@@ -626,9 +687,21 @@ mod tests {
     #[test]
     fn calibrate_totals_are_correct() {
         let events = vec![
-            CalibrationEvent { name: "ept_apply".into(), timestamp_ns: 1_000, tick_amount: 5  },
-            CalibrationEvent { name: "ept_apply".into(), timestamp_ns: 3_000, tick_amount: 10 },
-            CalibrationEvent { name: "ept_apply".into(), timestamp_ns: 7_000, tick_amount: 20 },
+            CalibrationEvent {
+                name: "ept_apply".into(),
+                timestamp_ns: 1_000,
+                tick_amount: 5,
+            },
+            CalibrationEvent {
+                name: "ept_apply".into(),
+                timestamp_ns: 3_000,
+                tick_amount: 10,
+            },
+            CalibrationEvent {
+                name: "ept_apply".into(),
+                timestamp_ns: 7_000,
+                tick_amount: 20,
+            },
         ];
         let report = calibrate(&events, 0.85);
         let stat = &report.charge_points[0];

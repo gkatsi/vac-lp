@@ -15,8 +15,8 @@ use crate::charge_span;
 use crate::model::VarId;
 use crate::rational::Rational;
 use crate::ticks::{
-    costs::{KNAPSACK_SORT_ALPHA, KNAPSACK_SORT_BETA},
     TickCounter,
+    costs::{KNAPSACK_SORT_ALPHA, KNAPSACK_SORT_BETA},
 };
 
 pub struct KnapsackVar {
@@ -40,7 +40,11 @@ pub fn solve_knapsack(
     let n = vars.len() as u64;
     if n > 0 {
         let log2n = u64::BITS as u64 - n.leading_zeros() as u64;
-        charge_span!(ticks, KNAPSACK_SORT_ALPHA * n * log2n + KNAPSACK_SORT_BETA * n, "knapsack_sort");
+        charge_span!(
+            ticks,
+            KNAPSACK_SORT_ALPHA * n * log2n + KNAPSACK_SORT_BETA * n,
+            "knapsack_sort"
+        );
     }
 
     let mut order: Vec<usize> = (0..vars.len()).collect();
@@ -78,7 +82,6 @@ pub fn solve_knapsack(
             if v.a_j > 0 {
                 if contribution >= remaining {
                     y_c = Some(r_i);
-                    remaining = zero;
                     break 'scan;
                 }
                 remaining -= contribution;
@@ -90,7 +93,6 @@ pub fn solve_knapsack(
                 // contribution <= remaining means |a_j| >= |remaining| — overshoots 0.
                 if contribution <= remaining {
                     y_c = Some(r_i);
-                    remaining = zero;
                     break 'scan;
                 }
                 remaining -= contribution; // remaining moves toward 0 (increases)

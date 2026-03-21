@@ -1,5 +1,5 @@
-use vac_lp::conflict::{analyze_conflict, Direction};
-use vac_lp::ept::{apply_ept, compute_step_size, EptStepResult};
+use vac_lp::conflict::{Direction, analyze_conflict};
+use vac_lp::ept::{EptStepResult, apply_ept, compute_step_size};
 use vac_lp::model::ModelBuilder;
 use vac_lp::rational::{r, rat};
 use vac_lp::reduced_costs::ReducedCosts;
@@ -55,7 +55,16 @@ fn setup_worked_example() -> (ReducedCosts, Direction, vac_lp::model::Constraint
     let rc = ReducedCosts::new(&[1, 1, 1], 1);
     let theta = r(1);
     let mut dir = Direction::new(3, 1);
-    analyze_conflict(c0, false, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    analyze_conflict(
+        c0,
+        false,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
     (rc, dir, c0)
 }
 
@@ -101,7 +110,16 @@ fn setup_bottleneck() -> (ReducedCosts, Direction) {
     rc.set_rounding_zero(x[2], true);
     let theta = r(1);
     let mut dir = Direction::new(3, 1);
-    analyze_conflict(c0, false, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    analyze_conflict(
+        c0,
+        false,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
     (rc, dir)
 }
 
@@ -119,8 +137,8 @@ fn negative_coeff_projection_gain() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true);   // rc_signed=2, rc0=2
-    trail.push_decision(x[1], false);  // rc_signed=-2, rc1=2
+    trail.push_decision(x[0], true); // rc_signed=2, rc0=2
+    trail.push_decision(x[1], false); // rc_signed=-2, rc1=2
 
     let mut rc = ReducedCosts::new(&[0, 0], 1);
     rc.set_signed(x[0], r(2));
@@ -128,11 +146,24 @@ fn negative_coeff_projection_gain() {
     let theta = r(1);
 
     let mut dir = Direction::new(2, 1);
-    analyze_conflict(e0, true, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    analyze_conflict(
+        e0,
+        true,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
     // Direction: c_x0=-1, c_x1=1, eq_weight[e0]=-1, rhs=1.
 
     let step = compute_step_size(&dir, &mut rc, &mut ticks());
-    assert!(matches!(step, EptStepResult::Step(k) if k == r(2)), "expected k=2, got {:?}", step);
+    assert!(
+        matches!(step, EptStepResult::Step(k) if k == r(2)),
+        "expected k=2, got {:?}",
+        step
+    );
 
     apply_ept(&dir, r(2), &mut rc, &mut ticks());
     // δ_∅: k*R=2, plus shift from x0 (c_x<0, gain): shift=min(rc0=2, rc1_after=0+2=2)=2
@@ -162,7 +193,16 @@ fn infeasible_when_unbounded() {
     let theta = r(1);
 
     let mut dir = Direction::new(1, 1);
-    analyze_conflict(c0, true, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    analyze_conflict(
+        c0,
+        true,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
     // c_x=1, R=3 → infeasible (slope stays at 2 after all breakpoints)
 
     let result = compute_step_size(&dir, &mut rc, &mut ticks());

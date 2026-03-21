@@ -1,5 +1,5 @@
 use vac_lp::rational::{r, rat};
-use vac_lp::solver::{Solver, SolveResult};
+use vac_lp::solver::{SolveResult, Solver};
 
 // ── Basic API: worked example §2.9 ───────────────────────────────────────────
 
@@ -13,14 +13,17 @@ fn worked_example_via_solver_api() {
 
     let result = s.solve();
     assert!(
-        matches!(result, SolveResult::VACConsistent | SolveResult::BudgetExhausted),
+        matches!(
+            result,
+            SolveResult::VACConsistent | SolveResult::BudgetExhausted
+        ),
         "expected VACConsistent, got {:?}",
         result
     );
     assert_eq!(s.lower_bound(), r(1));
     assert_eq!(s.dual_multiplier(_c0), r(1));
     assert_eq!(s.reduced_cost(x0, false), r(0)); // rc[x0][0] = 0
-    assert_eq!(s.reduced_cost(x0, true), r(0));  // rc[x0][1] = 0 (drained)
+    assert_eq!(s.reduced_cost(x0, true), r(0)); // rc[x0][1] = 0 (drained)
 }
 
 // ── Solve returns Infeasible for infeasible LP ────────────────────────────────
@@ -57,7 +60,12 @@ fn incremental_bound_nondecreasing() {
     s.solve();
     let bound2 = s.lower_bound();
 
-    assert!(bound2 >= bound1, "bound should not decrease: {} vs {}", bound2, bound1);
+    assert!(
+        bound2 >= bound1,
+        "bound should not decrease: {} vs {}",
+        bound2,
+        bound1
+    );
 }
 
 // ── ticks_elapsed increases after solve ───────────────────────────────────────
@@ -121,7 +129,11 @@ fn decompose_slack_creates_vars_and_constraints() {
     let c0 = s.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
 
     let result = s.decompose_slack(c0, 2);
-    assert!(result.is_ok(), "decompose_slack should succeed: {:?}", result);
+    assert!(
+        result.is_ok(),
+        "decompose_slack should succeed: {:?}",
+        result
+    );
     let (order_vars, excess_vars) = result.unwrap();
     assert_eq!(order_vars.len(), 2, "should have 2 order vars");
     assert_eq!(excess_vars.len(), 1, "should have 1 excess var (n-1)");
@@ -156,6 +168,9 @@ fn modify_constraint_warm_start() {
     let bound_after = s.lower_bound();
 
     // Relaxing constraint allows bound to stay same or increase
-    assert!(bound_after >= r(0), "bound should be non-negative after relax");
+    assert!(
+        bound_after >= r(0),
+        "bound should be non-negative after relax"
+    );
     let _ = bound_before;
 }

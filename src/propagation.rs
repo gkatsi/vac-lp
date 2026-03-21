@@ -6,14 +6,14 @@
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::knapsack::{solve_knapsack, KnapsackVar};
+use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::ConstraintId;
 use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::{ConstraintMatrix, VariableIndex};
 use crate::ticks::{
-    costs::{PROP_ALPHA, PROP_BETA},
     TickCounter,
+    costs::{PROP_ALPHA, PROP_BETA},
 };
 use crate::trail::{PropQueue, Trail};
 
@@ -55,7 +55,11 @@ pub fn propagate_constraint(
     let mut residual = Rational::from(matrix.rhs(c_id));
     for &(j, a_j) in &row {
         if trail.is_fixed(j) {
-            let val = if trail.value(j) == Some(true) { 1i64 } else { 0i64 };
+            let val = if trail.value(j) == Some(true) {
+                1i64
+            } else {
+                0i64
+            };
             residual -= Rational::from(a_j * val);
         }
     }
@@ -77,10 +81,16 @@ pub fn propagate_constraint(
     }
 
     if lhs_max < residual {
-        return PropResult::Conflict { constraint: c_id, overshoot: false };
+        return PropResult::Conflict {
+            constraint: c_id,
+            overshoot: false,
+        };
     }
     if is_eq && lhs_min > residual {
-        return PropResult::Conflict { constraint: c_id, overshoot: true };
+        return PropResult::Conflict {
+            constraint: c_id,
+            overshoot: true,
+        };
     }
 
     // Collect forcings before applying (avoids borrow split on trail).
@@ -109,7 +119,11 @@ pub fn propagate_constraint(
     let kn_vars: Vec<KnapsackVar> = row
         .iter()
         .filter(|&&(j, _)| !trail.is_fixed(j))
-        .map(|&(j, a_j)| KnapsackVar { id: j, a_j, c_j: rc.knapsack_cost(j) })
+        .map(|&(j, a_j)| KnapsackVar {
+            id: j,
+            a_j,
+            c_j: rc.knapsack_cost(j),
+        })
         .collect();
 
     let slack_price = if is_eq { None } else { Some(rc.rc_slack(c_id)) };
@@ -126,7 +140,10 @@ pub fn propagate_constraint(
     for (j, val) in forcings {
         if let Some(&prev) = seen.get(&j.0) {
             if prev != val {
-                return PropResult::Conflict { constraint: c_id, overshoot: false };
+                return PropResult::Conflict {
+                    constraint: c_id,
+                    overshoot: false,
+                };
             }
         } else {
             seen.insert(j.0, val);
@@ -139,7 +156,10 @@ pub fn propagate_constraint(
 
         if trail.is_fixed(j) {
             if trail.value(j) != Some(val) {
-                return PropResult::Conflict { constraint: c_id, overshoot: false };
+                return PropResult::Conflict {
+                    constraint: c_id,
+                    overshoot: false,
+                };
             }
             continue; // already fixed to same value
         }

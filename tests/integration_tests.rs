@@ -1,13 +1,15 @@
 //! Integration tests (§11.2): known-optimal bounds, incrementality,
 //! determinism, and regression guard on the tiny/small instances.
 
-use vac_lp::solver::{Solver, SolveResult};
 use vac_lp::model::VarId;
 use vac_lp::rational::Rational;
+use vac_lp::solver::{SolveResult, Solver};
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
-fn r(n: i64) -> Rational { Rational::from(n) }
+fn r(n: i64) -> Rational {
+    Rational::from(n)
+}
 
 fn add_vars(s: &mut Solver, objs: &[i64]) -> Vec<u32> {
     objs.iter().map(|&c| s.add_variable(c).0).collect()
@@ -30,7 +32,7 @@ fn add_eq(s: &mut Solver, pairs: &[(u32, i64)], rhs: i64) {
 fn worked_example_lb_is_one() {
     let mut s = Solver::new();
     let xs = add_vars(&mut s, &[1, 1, 1]);
-    add_ineq(&mut s, &[(xs[0],1),(xs[1],1),(xs[2],1)], 1);
+    add_ineq(&mut s, &[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1);
     assert_eq!(s.solve(), SolveResult::VACConsistent);
     assert_eq!(s.lower_bound(), r(1));
 }
@@ -40,8 +42,8 @@ fn worked_example_lb_is_one() {
 fn two_constraints_lb_is_one() {
     let mut s = Solver::new();
     let xs = add_vars(&mut s, &[1, 1, 1]);
-    add_ineq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
-    add_ineq(&mut s, &[(xs[1],1),(xs[2],1)], 1);
+    add_ineq(&mut s, &[(xs[0], 1), (xs[1], 1)], 1);
+    add_ineq(&mut s, &[(xs[1], 1), (xs[2], 1)], 1);
     assert_eq!(s.solve(), SolveResult::VACConsistent);
     assert!(s.lower_bound() >= r(1), "lb={}", s.lower_bound());
 }
@@ -51,7 +53,7 @@ fn two_constraints_lb_is_one() {
 fn equality_lb_is_two() {
     let mut s = Solver::new();
     let xs = add_vars(&mut s, &[2, 3]);
-    add_eq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
+    add_eq(&mut s, &[(xs[0], 1), (xs[1], 1)], 1);
     assert_eq!(s.solve(), SolveResult::VACConsistent);
     assert!(s.lower_bound() >= r(2), "lb={}", s.lower_bound());
 }
@@ -61,10 +63,10 @@ fn equality_lb_is_two() {
 fn chain4_lb_is_two() {
     let mut s = Solver::new();
     let xs = add_vars(&mut s, &[1, 1, 1, 1]);
-    add_ineq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
-    add_ineq(&mut s, &[(xs[1],1),(xs[2],1)], 1);
-    add_ineq(&mut s, &[(xs[2],1),(xs[3],1)], 1);
-    add_ineq(&mut s, &[(xs[3],1),(xs[0],1)], 1);
+    add_ineq(&mut s, &[(xs[0], 1), (xs[1], 1)], 1);
+    add_ineq(&mut s, &[(xs[1], 1), (xs[2], 1)], 1);
+    add_ineq(&mut s, &[(xs[2], 1), (xs[3], 1)], 1);
+    add_ineq(&mut s, &[(xs[3], 1), (xs[0], 1)], 1);
     assert_eq!(s.solve(), SolveResult::VACConsistent);
     assert_eq!(s.lower_bound(), r(2));
 }
@@ -75,11 +77,11 @@ fn chain4_lb_is_two() {
 fn covering5_lb_is_two() {
     let mut s = Solver::new();
     let xs = add_vars(&mut s, &[1, 1, 1, 1, 1]);
-    add_ineq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
-    add_ineq(&mut s, &[(xs[1],1),(xs[2],1)], 1);
-    add_ineq(&mut s, &[(xs[2],1),(xs[3],1)], 1);
-    add_ineq(&mut s, &[(xs[3],1),(xs[4],1)], 1);
-    add_ineq(&mut s, &[(xs[4],1),(xs[0],1)], 1);
+    add_ineq(&mut s, &[(xs[0], 1), (xs[1], 1)], 1);
+    add_ineq(&mut s, &[(xs[1], 1), (xs[2], 1)], 1);
+    add_ineq(&mut s, &[(xs[2], 1), (xs[3], 1)], 1);
+    add_ineq(&mut s, &[(xs[3], 1), (xs[4], 1)], 1);
+    add_ineq(&mut s, &[(xs[4], 1), (xs[0], 1)], 1);
     assert_eq!(s.solve(), SolveResult::VACConsistent);
     assert_eq!(s.lower_bound(), r(2));
 }
@@ -90,7 +92,7 @@ fn covering5_lb_is_two() {
 fn repeated_solve_nondecreasing_bound() {
     let mut s = Solver::new();
     let xs = add_vars(&mut s, &[1, 1, 1]);
-    add_ineq(&mut s, &[(xs[0],1),(xs[1],1),(xs[2],1)], 1);
+    add_ineq(&mut s, &[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1);
 
     s.solve();
     let lb1 = s.lower_bound();
@@ -107,16 +109,21 @@ fn repeated_solve_nondecreasing_bound() {
 fn incremental_add_constraint_nondecreasing() {
     let mut s = Solver::new();
     let xs = add_vars(&mut s, &[1, 1, 1, 1]);
-    add_ineq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
+    add_ineq(&mut s, &[(xs[0], 1), (xs[1], 1)], 1);
     s.solve();
     let lb1 = s.lower_bound();
 
     // Adding a second constraint can only improve (or maintain) the bound.
-    add_ineq(&mut s, &[(xs[2],1),(xs[3],1)], 1);
+    add_ineq(&mut s, &[(xs[2], 1), (xs[3], 1)], 1);
     s.solve();
     let lb2 = s.lower_bound();
 
-    assert!(lb2 >= lb1, "adding a constraint must not decrease lb: {} < {}", lb2, lb1);
+    assert!(
+        lb2 >= lb1,
+        "adding a constraint must not decrease lb: {} < {}",
+        lb2,
+        lb1
+    );
 }
 
 // ── determinism ───────────────────────────────────────────────────────────────
@@ -126,11 +133,11 @@ fn two_runs_give_identical_bound() {
     let build = || {
         let mut s = Solver::new();
         let xs = add_vars(&mut s, &[1, 1, 1, 1, 1]);
-        add_ineq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
-        add_ineq(&mut s, &[(xs[1],1),(xs[2],1)], 1);
-        add_ineq(&mut s, &[(xs[2],1),(xs[3],1)], 1);
-        add_ineq(&mut s, &[(xs[3],1),(xs[4],1)], 1);
-        add_ineq(&mut s, &[(xs[4],1),(xs[0],1)], 1);
+        add_ineq(&mut s, &[(xs[0], 1), (xs[1], 1)], 1);
+        add_ineq(&mut s, &[(xs[1], 1), (xs[2], 1)], 1);
+        add_ineq(&mut s, &[(xs[2], 1), (xs[3], 1)], 1);
+        add_ineq(&mut s, &[(xs[3], 1), (xs[4], 1)], 1);
+        add_ineq(&mut s, &[(xs[4], 1), (xs[0], 1)], 1);
         s.solve();
         s.lower_bound()
     };
@@ -142,7 +149,7 @@ fn two_runs_give_identical_ticks() {
     let run = || {
         let mut s = Solver::new();
         let xs = add_vars(&mut s, &[1, 1, 1]);
-        add_ineq(&mut s, &[(xs[0],1),(xs[1],1),(xs[2],1)], 1);
+        add_ineq(&mut s, &[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1);
         s.solve();
         s.ticks_elapsed()
     };
@@ -156,7 +163,7 @@ fn two_runs_give_identical_ticks() {
 fn regression_worked_example_converges() {
     let mut s = Solver::new();
     let xs = add_vars(&mut s, &[1, 1, 1]);
-    add_ineq(&mut s, &[(xs[0],1),(xs[1],1),(xs[2],1)], 1);
+    add_ineq(&mut s, &[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1);
     let result = s.solve();
     assert_eq!(result, SolveResult::VACConsistent);
 }
@@ -182,7 +189,7 @@ fn dual_feasibility_worked_example() {
     let mut s = Solver::new();
     let xs = add_vars(&mut s, &[1, 1, 1]);
     let c0 = {
-        let terms = [(VarId(xs[0]),1),(VarId(xs[1]),1),(VarId(xs[2]),1)];
+        let terms = [(VarId(xs[0]), 1), (VarId(xs[1]), 1), (VarId(xs[2]), 1)];
         s.add_constraint(&terms, 1, false)
     };
     s.solve();

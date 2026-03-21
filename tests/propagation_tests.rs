@@ -1,5 +1,5 @@
-use vac_lp::model::{ConstraintId, ModelBuilder, VarId};
-use vac_lp::propagation::{propagate_constraint, PropResult};
+use vac_lp::model::ModelBuilder;
+use vac_lp::propagation::{PropResult, propagate_constraint};
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::ticks::TickCounter;
@@ -31,8 +31,22 @@ fn undershoot_conflict_all_fixed_zero() {
     let mut queue = PropQueue::new(1);
     let mut t = ticks();
 
-    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
-    assert!(matches!(res, PropResult::Conflict { constraint: _, overshoot: false }));
+    let res = propagate_constraint(
+        c,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
+    assert!(matches!(
+        res,
+        PropResult::Conflict {
+            constraint: _,
+            overshoot: false
+        }
+    ));
 }
 
 #[test]
@@ -54,8 +68,22 @@ fn undershoot_conflict_partially_fixed() {
     let mut queue = PropQueue::new(1);
     let mut t = ticks();
 
-    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
-    assert!(matches!(res, PropResult::Conflict { constraint: _, overshoot: false }));
+    let res = propagate_constraint(
+        c,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
+    assert!(matches!(
+        res,
+        PropResult::Conflict {
+            constraint: _,
+            overshoot: false
+        }
+    ));
 }
 
 // ── Step 2: Overshoot conflict (equality) ────────────────────────────────────
@@ -77,8 +105,22 @@ fn overshoot_conflict_equality() {
     let mut queue = PropQueue::new(1);
     let mut t = ticks();
 
-    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
-    assert!(matches!(res, PropResult::Conflict { constraint: _, overshoot: true }));
+    let res = propagate_constraint(
+        c,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
+    assert!(matches!(
+        res,
+        PropResult::Conflict {
+            constraint: _,
+            overshoot: true
+        }
+    ));
 }
 
 #[test]
@@ -98,7 +140,15 @@ fn inequality_lhs_min_exceeds_residual_is_not_conflict() {
     let mut queue = PropQueue::new(1);
     let mut t = ticks();
 
-    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    let res = propagate_constraint(
+        c,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
     assert!(matches!(res, PropResult::Ok));
 }
 
@@ -122,7 +172,15 @@ fn force_positive_coeff_to_one() {
     let mut queue = PropQueue::new(1);
     let mut t = ticks();
 
-    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    let res = propagate_constraint(
+        c,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
     assert!(matches!(res, PropResult::Ok));
     assert!(trail.is_fixed(x[1]));
     assert_eq!(trail.value(x[1]), Some(true));
@@ -144,7 +202,15 @@ fn force_positive_coeff_to_zero_overshoot() {
     let mut queue = PropQueue::new(1);
     let mut t = ticks();
 
-    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    let res = propagate_constraint(
+        c,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
     assert!(matches!(res, PropResult::Ok));
     assert!(trail.is_fixed(x[1]));
     assert_eq!(trail.value(x[1]), Some(false));
@@ -168,7 +234,15 @@ fn contradiction_with_trail_is_conflict() {
     let mut t = ticks();
 
     // lhs_max=0 < residual=1 → undershoot conflict
-    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    let res = propagate_constraint(
+        c,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
     assert!(matches!(res, PropResult::Conflict { .. }));
 }
 
@@ -187,12 +261,20 @@ fn knapsack_forces_expensive_var_to_zero() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    let mut rc = ReducedCosts::new(&[3, 0], 1);
+    let rc = ReducedCosts::new(&[3, 0], 1);
     // rc_slack starts at 0 by default
     let mut queue = PropQueue::new(1);
     let mut t = ticks();
 
-    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &mut rc, &mut queue, &mut t);
+    let res = propagate_constraint(
+        c,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
     assert!(matches!(res, PropResult::Ok));
     assert!(trail.is_fixed(x[0]));
     assert_eq!(trail.value(x[0]), Some(false));
@@ -216,7 +298,15 @@ fn knapsack_forces_cheap_var_to_one() {
     let mut queue = PropQueue::new(1);
     let mut t = ticks();
 
-    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &mut rc, &mut queue, &mut t);
+    let res = propagate_constraint(
+        c,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
     assert!(matches!(res, PropResult::Ok));
     assert_eq!(trail.value(x[0]), None); // split variable, not forced
     assert_eq!(trail.value(x[1]), Some(false)); // rc_knapsack > 0 → forced 0
@@ -242,7 +332,15 @@ fn forced_vars_constraints_enqueued() {
     let mut queue = PropQueue::new(2);
     let mut t = ticks();
 
-    propagate_constraint(c0, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    propagate_constraint(
+        c0,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
 
     assert!(trail.is_fixed(x[1]));
     // C1 should be enqueued (x1 was forced and is in C1)
@@ -269,7 +367,15 @@ fn ticks_charged_for_propagation() {
     let mut queue = PropQueue::new(1);
     let mut t = TickCounter::new(u64::MAX);
 
-    propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    propagate_constraint(
+        c,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
     assert!(t.elapsed() > 0);
 }
 
@@ -294,7 +400,15 @@ fn satisfied_constraint_no_conflict() {
     let mut queue = PropQueue::new(1);
     let mut t = ticks();
 
-    let res = propagate_constraint(c, &model.matrix, &model.var_index, &mut trail, &rc, &mut queue, &mut t);
+    let res = propagate_constraint(
+        c,
+        &model.matrix,
+        &model.var_index,
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
     assert!(matches!(res, PropResult::Ok));
     assert!(!trail.is_fixed(x[1]));
 }

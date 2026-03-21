@@ -9,9 +9,9 @@ use num_traits::Zero;
 use crate::model::{ConstraintId, VarId};
 use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
-use crate::sparse::{build, ConstraintEntry};
+use crate::sparse::{ConstraintEntry, build};
 use crate::ticks::TickCounter;
-use crate::vac::{vac, StopReason};
+use crate::vac::{StopReason, vac};
 
 /// Why the solver stopped.
 #[derive(Debug, PartialEq, Eq)]
@@ -118,7 +118,11 @@ impl Solver {
 
     /// Reduced cost for `(var, value)`.
     pub fn reduced_cost(&self, var: VarId, value: bool) -> Rational {
-        if value { self.rc.rc1(var) } else { self.rc.rc0(var) }
+        if value {
+            self.rc.rc1(var)
+        } else {
+            self.rc.rc0(var)
+        }
     }
 
     /// Dual multiplier (`rc_slack[i]`) for constraint `i`.
@@ -161,8 +165,8 @@ impl Solver {
             if cd.decomposition.is_some() {
                 return Err("already decomposed".to_string());
             }
-            let max_slack = (cd.terms.iter().map(|&(_, c)| c.max(0)).sum::<i64>() - cd.rhs)
-                .max(0) as u32;
+            let max_slack =
+                (cd.terms.iter().map(|&(_, c)| c.max(0)).sum::<i64>() - cd.rhs).max(0) as u32;
             if n < max_slack {
                 return Err(format!("n={} < max_slack={}", n, max_slack));
             }
@@ -261,7 +265,12 @@ impl Solver {
 
     // ── Private helpers ───────────────────────────────────────────────────────
 
-    fn build_sparse(&self) -> (crate::sparse::ConstraintMatrix, crate::sparse::VariableIndex) {
+    fn build_sparse(
+        &self,
+    ) -> (
+        crate::sparse::ConstraintMatrix,
+        crate::sparse::VariableIndex,
+    ) {
         let entries: Vec<ConstraintEntry> = self
             .constraints
             .iter()
@@ -281,10 +290,7 @@ impl Solver {
         let nv = self.obj.len();
         let nc = self.constraints.len();
 
-        let old_rc = std::mem::replace(
-            &mut self.rc,
-            ReducedCosts::new(&self.obj, nc),
-        );
+        let old_rc = std::mem::replace(&mut self.rc, ReducedCosts::new(&self.obj, nc));
         let old_nv = self.rc_nv;
         let old_nc = self.rc_nc;
 

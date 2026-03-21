@@ -3,10 +3,13 @@
 //! These tests exercise the Rust-side adapter functions that wrap `Solver`
 //! for the cxx bridge. They do not compile or invoke C++ code.
 
-use vac_lp::ffi::{new_solver, Config};
+use vac_lp::ffi::{Config, new_solver};
 
 fn default_config() -> Config {
-    Config { tick_budget: u64::MAX, trace_path: String::new() }
+    Config {
+        tick_budget: u64::MAX,
+        trace_path: String::new(),
+    }
 }
 
 // ── worked example ──────────────────────────────────────────────────────────
@@ -33,7 +36,10 @@ fn ticks_used_is_reported() {
     solver.add_variable(1);
     solver.add_constraint(&[0, 1], &[1, 1], 1, false);
     let result = solver.solve();
-    assert!(result.ticks_used > 0, "ticks should be positive after solving");
+    assert!(
+        result.ticks_used > 0,
+        "ticks should be positive after solving"
+    );
 }
 
 // ── two-constraint instance ──────────────────────────────────────────────────
@@ -51,7 +57,7 @@ fn two_constraint_lower_bound_is_two() {
     assert_eq!(result.stop_reason, 0);
     // Both constraints require at least 1 active variable each; lb >= 1 per constraint.
     assert!(
-        result.lower_bound_num * 1 >= result.lower_bound_den,
+        result.lower_bound_num >= result.lower_bound_den,
         "lb should be >= 1"
     );
 }
@@ -122,7 +128,10 @@ fn lower_bound_accessor_matches_solve_result() {
 
 #[test]
 fn budget_exhausted_stop_reason_is_one() {
-    let cfg = Config { tick_budget: 0, trace_path: String::new() };
+    let cfg = Config {
+        tick_budget: 0,
+        trace_path: String::new(),
+    };
     let mut solver = new_solver(&cfg);
     solver.add_variable(1);
     solver.add_constraint(&[0], &[1], 1, false);
@@ -155,7 +164,10 @@ fn decompose_slack_fails_when_n_too_small() {
     let c0 = solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
     // max_slack = 2 - 1 = 1, n=0 < 1 is invalid.
     let result = solver.decompose_slack(c0, 0);
-    assert!(result.is_err(), "decompose_slack should fail for n < max_slack");
+    assert!(
+        result.is_err(),
+        "decompose_slack should fail for n < max_slack"
+    );
 }
 
 // ── modify_constraint ────────────────────────────────────────────────────────

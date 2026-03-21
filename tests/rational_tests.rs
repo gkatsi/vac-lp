@@ -1,6 +1,6 @@
 use vac_lp::rational::{
-    checked_add, checked_div, checked_mul, checked_sub, floor_toward_zero, r, rat, Overflow,
-    Rational,
+    Overflow, Rational, checked_add, checked_div, checked_mul, checked_sub, floor_toward_zero, r,
+    rat,
 };
 
 // ── Basic construction and normalization ─────────────────────────────────────
@@ -168,9 +168,8 @@ proptest! {
     ) {
         let a = rat(n1, d1);
         let b = rat(n2, d2);
-        match checked_add(a, b) {
-            Ok(result) => prop_assert_eq!(result, a + b),
-            Err(Overflow) => {} // overflow: no claim
+        if let Ok(result) = checked_add(a, b) {
+            prop_assert_eq!(result, a + b)
         }
     }
 

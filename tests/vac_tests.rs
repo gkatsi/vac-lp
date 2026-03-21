@@ -2,7 +2,7 @@ use vac_lp::model::ModelBuilder;
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::ticks::TickCounter;
-use vac_lp::vac::{vac, StopReason};
+use vac_lp::vac::{StopReason, vac};
 
 // ── Worked example §2.9: min x0+x1+x2 s.t. x0+x1+x2>=1 ─────────────────────
 //
@@ -23,7 +23,10 @@ fn worked_example_delta_zero_is_one() {
     let reason = vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
 
     assert!(
-        matches!(reason, StopReason::VACConsistent | StopReason::BudgetExhausted),
+        matches!(
+            reason,
+            StopReason::VACConsistent | StopReason::BudgetExhausted
+        ),
         "expected VACConsistent or BudgetExhausted, got {:?}",
         reason
     );

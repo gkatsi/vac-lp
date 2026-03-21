@@ -76,7 +76,7 @@ fn csr_is_equality_flags() {
     let x = b.add_variable(1);
     let y = b.add_variable(1);
     b.add_constraint(&[(x, 1)], 1, false); // inequality
-    b.add_constraint(&[(y, 1)], 1, true);  // equality
+    b.add_constraint(&[(y, 1)], 1, true); // equality
     let m = b.build();
     assert!(!m.matrix.is_equality(ConstraintId(0)));
     assert!(m.matrix.is_equality(ConstraintId(1)));

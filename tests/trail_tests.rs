@@ -73,7 +73,10 @@ fn reason_decision() {
 fn reason_propagated() {
     let mut trail = Trail::new(4);
     trail.push_propagated(VarId(0), true, ConstraintId(5));
-    assert!(matches!(trail.reason(VarId(0)), Reason::Propagated(ConstraintId(5))));
+    assert!(matches!(
+        trail.reason(VarId(0)),
+        Reason::Propagated(ConstraintId(5))
+    ));
 }
 
 // ── Trail: latest_in_trail ────────────────────────────────────────────────────

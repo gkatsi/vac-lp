@@ -184,17 +184,26 @@ impl Solver {
 
     pub fn reduced_cost(&self, var: u32, value: bool) -> RationalFfi {
         let r = self.inner.reduced_cost(VarId(var), value);
-        RationalFfi { num: *r.numer(), den: *r.denom() }
+        RationalFfi {
+            num: *r.numer(),
+            den: *r.denom(),
+        }
     }
 
     pub fn dual_multiplier(&self, constraint: u32) -> RationalFfi {
         let r = self.inner.dual_multiplier(ConstraintId(constraint));
-        RationalFfi { num: *r.numer(), den: *r.denom() }
+        RationalFfi {
+            num: *r.numer(),
+            den: *r.denom(),
+        }
     }
 
     pub fn lower_bound(&self) -> RationalFfi {
         let r = self.inner.lower_bound();
-        RationalFfi { num: *r.numer(), den: *r.denom() }
+        RationalFfi {
+            num: *r.numer(),
+            den: *r.denom(),
+        }
     }
 
     pub fn ticks_elapsed(&self) -> u64 {

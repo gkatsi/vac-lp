@@ -11,8 +11,8 @@ use crate::conflict::Direction;
 use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
 use crate::ticks::{
-    costs::{EPT_ALPHA, KNAPSACK_SORT_ALPHA, KNAPSACK_SORT_BETA},
     TickCounter,
+    costs::{EPT_ALPHA, KNAPSACK_SORT_ALPHA, KNAPSACK_SORT_BETA},
 };
 
 /// Outcome of step-size computation.
@@ -88,7 +88,11 @@ pub fn compute_step_size(
 
     if n_nonzero > 0 {
         let log2n = (u64::BITS - n_nonzero.leading_zeros()) as u64;
-        charge_span!(ticks, KNAPSACK_SORT_ALPHA * n_nonzero * log2n + KNAPSACK_SORT_BETA * n_nonzero, "knapsack_sort");
+        charge_span!(
+            ticks,
+            KNAPSACK_SORT_ALPHA * n_nonzero * log2n + KNAPSACK_SORT_BETA * n_nonzero,
+            "knapsack_sort"
+        );
     }
 
     let mut breakpoints: Vec<(Rational, Rational)> = Vec::new();
@@ -118,10 +122,10 @@ pub fn compute_step_size(
 
     for (k_t, delta) in &breakpoints {
         // Hard cap takes priority over the next breakpoint.
-        if let Some(cap) = hard_cap {
-            if cap < *k_t {
-                return EptStepResult::Step(cap);
-            }
+        if let Some(cap) = hard_cap
+            && cap < *k_t
+        {
+            return EptStepResult::Step(cap);
         }
         slope += delta;
         if slope <= zero {
@@ -147,12 +151,7 @@ pub fn compute_step_size(
 /// - Each dirty inequality slack i: `rc_slack[i] -= k × d_i`.
 /// - Each dirty equality weight i: `rc_slack[i] += k × eq_weight[i]`.
 /// - `δ_∅ += k × R`.
-pub fn apply_ept(
-    dir: &Direction,
-    k: Rational,
-    rc: &mut ReducedCosts,
-    ticks: &mut TickCounter,
-) {
+pub fn apply_ept(dir: &Direction, k: Rational, rc: &mut ReducedCosts, ticks: &mut TickCounter) {
     let zero = Rational::zero();
 
     // Charge for updating dirty variables.
@@ -200,11 +199,11 @@ pub fn apply_ept(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conflict::{analyze_conflict, ConflictAnalysisResult};
+    use crate::conflict::{ConflictAnalysisResult, analyze_conflict};
     use crate::model::ModelBuilder;
     use crate::rational::r;
-    use crate::trail::Trail;
     use crate::ticks::TickCounter;
+    use crate::trail::Trail;
 
     fn ticks() -> TickCounter {
         TickCounter::unlimited()
@@ -266,11 +265,23 @@ mod tests {
         trail.push_decision(x[1], false);
         let rc_init = crate::reduced_costs::ReducedCosts::new(&[1, 1], 1);
         let mut dir = crate::conflict::Direction::new(2, 1);
-        let cr = analyze_conflict(c0, false, &model.matrix, &trail, &rc_init, r(1), &mut dir, &mut ticks());
+        let cr = analyze_conflict(
+            c0,
+            false,
+            &model.matrix,
+            &trail,
+            &rc_init,
+            r(1),
+            &mut dir,
+            &mut ticks(),
+        );
         assert!(matches!(cr, ConflictAnalysisResult::Ok));
         let mut rc = crate::reduced_costs::ReducedCosts::new(&[1, 1], 1);
         // d_C0 = -1 (not >0), so rounding_zero_slack check is not triggered.
         let result = compute_step_size(&dir, &mut rc, &mut ticks());
-        assert!(matches!(result, EptStepResult::Step(_)), "should not Discard for d<0 slack");
+        assert!(
+            matches!(result, EptStepResult::Step(_)),
+            "should not Discard for d<0 slack"
+        );
     }
 }

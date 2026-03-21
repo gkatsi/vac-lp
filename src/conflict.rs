@@ -9,12 +9,12 @@ use num_traits::Zero;
 #[allow(unused_imports)]
 use crate::charge_span;
 use crate::model::{ConstraintId, VarId};
-use crate::rational::{checked_add, checked_div, checked_mul, Rational};
+use crate::rational::{Rational, checked_add, checked_div, checked_mul};
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::ConstraintMatrix;
 use crate::ticks::{
-    costs::{RESOLUTION_ALPHA, RESOLUTION_BETA},
     TickCounter,
+    costs::{RESOLUTION_ALPHA, RESOLUTION_BETA},
 };
 use crate::trail::{Reason, Trail};
 
@@ -122,6 +122,7 @@ pub enum ConflictAnalysisResult {
 ///
 /// `overshoot = true` means the conflict was an overshoot (equality,
 /// `LHS_min > residual`, σ = −1); `false` means undershoot (σ = +1).
+#[allow(clippy::too_many_arguments)]
 pub fn analyze_conflict(
     conflict_c: ConstraintId,
     overshoot: bool,
@@ -135,7 +136,11 @@ pub fn analyze_conflict(
     dir.reset();
 
     let zero = Rational::zero();
-    let sigma: Rational = if overshoot { Rational::from(-1i64) } else { Rational::from(1i64) };
+    let sigma: Rational = if overshoot {
+        Rational::from(-1i64)
+    } else {
+        Rational::from(1i64)
+    };
 
     // ── Initialise direction from conflicting constraint ───────────────────
 
@@ -179,11 +184,7 @@ pub fn analyze_conflict(
                     return None;
                 }
                 let active_rc = if c_j > zero { rc.rc1(j) } else { rc.rc0(j) };
-                if active_rc < theta {
-                    Some(j)
-                } else {
-                    None
-                }
+                if active_rc < theta { Some(j) } else { None }
             })
             .collect();
 
@@ -206,7 +207,11 @@ pub fn analyze_conflict(
                 // Collect E's row once (used for tick charge and iteration).
                 let e_row: Vec<(VarId, i64)> = matrix.row(e_id).collect();
                 let nnz = e_row.len() as u64;
-                charge_span!(ticks, RESOLUTION_ALPHA * nnz + RESOLUTION_BETA, "conflict_resolution");
+                charge_span!(
+                    ticks,
+                    RESOLUTION_ALPHA * nnz + RESOLUTION_BETA,
+                    "conflict_resolution"
+                );
 
                 // Find a_{E,j}.
                 let a_e_j = e_row

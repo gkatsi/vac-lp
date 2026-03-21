@@ -31,7 +31,10 @@ impl TickCounter {
     }
 
     pub fn unlimited() -> Self {
-        Self { elapsed: 0, budget: u64::MAX }
+        Self {
+            elapsed: 0,
+            budget: u64::MAX,
+        }
     }
 
     #[inline(always)]

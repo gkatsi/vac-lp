@@ -1,4 +1,4 @@
-use vac_lp::ticks::{costs, TickCounter};
+use vac_lp::ticks::{TickCounter, costs};
 
 // ── TickCounter basic behaviour ───────────────────────────────────────────────
 
@@ -57,6 +57,7 @@ fn reset_clears_elapsed() {
 // ── Cost constants are non-zero ───────────────────────────────────────────────
 
 #[test]
+#[allow(clippy::assertions_on_constants)]
 fn cost_constants_nonzero() {
     assert!(costs::KNAPSACK_SORT_ALPHA > 0);
     assert!(costs::KNAPSACK_SORT_BETA > 0);

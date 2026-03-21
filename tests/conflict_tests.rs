@@ -1,4 +1,4 @@
-use vac_lp::conflict::{analyze_conflict, ConflictAnalysisResult, Direction};
+use vac_lp::conflict::{ConflictAnalysisResult, Direction, analyze_conflict};
 use vac_lp::model::ModelBuilder;
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
@@ -32,7 +32,16 @@ fn worked_example_undershoot_no_resolution() {
     let theta = r(1);
 
     let mut dir = Direction::new(3, 1);
-    let result = analyze_conflict(c0, false, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    let result = analyze_conflict(
+        c0,
+        false,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
     assert_eq!(dir.rhs, r(1));
@@ -57,21 +66,30 @@ fn overshoot_equality_no_resolution() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true);   // rc_signed=2 → rc0=2 >= θ → fix x0=1
-    trail.push_decision(x[1], false);  // rc_signed=-2 → rc1=2 >= θ → fix x1=0
+    trail.push_decision(x[0], true); // rc_signed=2 → rc0=2 >= θ → fix x0=1
+    trail.push_decision(x[1], false); // rc_signed=-2 → rc1=2 >= θ → fix x1=0
 
     let mut rc = ReducedCosts::new(&[0, 0], 1);
-    rc.set_signed(x[0], r(2));  // rc0=2, rc1=0
+    rc.set_signed(x[0], r(2)); // rc0=2, rc1=0
     rc.set_signed(x[1], r(-2)); // rc0=0, rc1=2
     let theta = r(1);
 
     let mut dir = Direction::new(2, 1);
-    let result = analyze_conflict(c0, true, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    let result = analyze_conflict(
+        c0,
+        true,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
     assert_eq!(dir.rhs, r(1));
     assert_eq!(dir.coeff(x[0]), r(-1)); // σ×a_0 = -1×1 = -1
-    assert_eq!(dir.coeff(x[1]), r(1));  // σ×a_1 = -1×(-1) = 1
+    assert_eq!(dir.coeff(x[1]), r(1)); // σ×a_1 = -1×(-1) = 1
     assert_eq!(dir.slack_coeff(c0), r(0)); // equality: no slack
     assert_eq!(dir.eq_weight(c0), r(-1)); // σ=-1 set on equality
 }
@@ -99,7 +117,7 @@ fn resolution_against_inequality() {
     let model = b.build();
 
     let mut trail = Trail::new(3);
-    trail.push_decision(x[0], false);  // rc_signed=-2 → rc1=2 >= θ → fix x0=0
+    trail.push_decision(x[0], false); // rc_signed=-2 → rc1=2 >= θ → fix x0=0
     trail.push_decision(x[2], false);
     trail.push_propagated(x[1], false, c0);
 
@@ -109,12 +127,21 @@ fn resolution_against_inequality() {
     let theta = r(1);
 
     let mut dir = Direction::new(3, 2);
-    let result = analyze_conflict(c1, false, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    let result = analyze_conflict(
+        c1,
+        false,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
     assert_eq!(dir.rhs, r(1));
     assert_eq!(dir.coeff(x[0]), r(1));
-    assert_eq!(dir.coeff(x[1]), r(0));  // eliminated
+    assert_eq!(dir.coeff(x[1]), r(0)); // eliminated
     assert_eq!(dir.coeff(x[2]), r(1));
     assert_eq!(dir.slack_coeff(c0), r(-1));
     assert_eq!(dir.slack_coeff(c1), r(-1));
@@ -145,27 +172,36 @@ fn resolution_equality_and_complement_substitution() {
     // Result: c_0=-1, c_1=0, c_2=1, eq_weight[E0]=1, d_C1=-1, R=1.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
-    let e0 = b.add_constraint(&[(x[0], 1), (x[1], -1)], 1, true);  // equality
-    let c1 = b.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false);  // inequality
+    let e0 = b.add_constraint(&[(x[0], 1), (x[1], -1)], 1, true); // equality
+    let c1 = b.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false); // inequality
     let model = b.build();
 
     let mut trail = Trail::new(3);
-    trail.push_decision(x[0], true);   // rc_signed=2 → rc0=2 >= θ → fix x0=1
-    trail.push_decision(x[2], false);  // rc_signed=-2 → rc1=2 >= θ → fix x2=0
+    trail.push_decision(x[0], true); // rc_signed=2 → rc0=2 >= θ → fix x0=1
+    trail.push_decision(x[2], false); // rc_signed=-2 → rc1=2 >= θ → fix x2=0
     trail.push_propagated(x[1], false, e0);
 
     let mut rc = ReducedCosts::new(&[0, 0, 0], 2);
-    rc.set_signed(x[0], r(2));  // rc0=2, rc1=0
+    rc.set_signed(x[0], r(2)); // rc0=2, rc1=0
     rc.set_signed(x[2], r(-2)); // rc0=0, rc1=2
     let theta = r(1);
 
     let mut dir = Direction::new(3, 2);
-    let result = analyze_conflict(c1, false, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    let result = analyze_conflict(
+        c1,
+        false,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
     assert_eq!(dir.rhs, r(1));
-    assert_eq!(dir.coeff(x[0]), r(-1));  // complement substituted
-    assert_eq!(dir.coeff(x[1]), r(0));   // eliminated
+    assert_eq!(dir.coeff(x[0]), r(-1)); // complement substituted
+    assert_eq!(dir.coeff(x[1]), r(0)); // eliminated
     assert_eq!(dir.coeff(x[2]), r(1));
     assert_eq!(dir.slack_coeff(c1), r(-1));
     assert_eq!(dir.eq_weight(e0), r(1)); // resolution multiplier for equality
@@ -188,12 +224,12 @@ fn abort_when_rhs_nonpositive() {
     // E0: x0+x1=1. x0=1 (decision). λ=-1. R += -1×1 = -1 → R=0. Abort!
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let e0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true);  // equality, rhs=1
-    let c_conflict = b.add_constraint(&[(x[1], 1)], 1, false);  // x1 >= 1
+    let e0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true); // equality, rhs=1
+    let c_conflict = b.add_constraint(&[(x[1], 1)], 1, false); // x1 >= 1
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true);   // decision
+    trail.push_decision(x[0], true); // decision
     trail.push_propagated(x[1], false, e0); // x1=0 propagated by e0
 
     let mut rc = ReducedCosts::new(&[0, 0], 2);
@@ -201,7 +237,16 @@ fn abort_when_rhs_nonpositive() {
     let theta = r(1);
 
     let mut dir = Direction::new(2, 2);
-    let result = analyze_conflict(c_conflict, false, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    let result = analyze_conflict(
+        c_conflict,
+        false,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
 
     // After resolution: R = 1 + (-1×1) = 0 → Abort.
     // Then c_0 = -1 which would need complement substitution giving c_0=1, R=-1 -> also Abort.
@@ -226,20 +271,29 @@ fn abort_on_overflow() {
     //   c_0 += (-L) × 3 = -3L → overflow → Abort.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let e0 = b.add_constraint(&[(x[0], 3), (x[1], 1)], 0, true);  // equality
-    let c_conflict = b.add_constraint(&[(x[1], L)], L, false);     // L*x1 >= L
+    let e0 = b.add_constraint(&[(x[0], 3), (x[1], 1)], 0, true); // equality
+    let c_conflict = b.add_constraint(&[(x[1], L)], L, false); // L*x1 >= L
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true);         // rc0=2>=θ → fix x0=1
-    trail.push_propagated(x[1], false, e0);  // x1=0 propagated by E0
+    trail.push_decision(x[0], true); // rc0=2>=θ → fix x0=1
+    trail.push_propagated(x[1], false, e0); // x1=0 propagated by E0
 
     let mut rc = ReducedCosts::new(&[0, 0], 2);
     rc.set_signed(x[0], r(2));
     let theta = r(1);
 
     let mut dir = Direction::new(2, 2);
-    let result = analyze_conflict(c_conflict, false, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    let result = analyze_conflict(
+        c_conflict,
+        false,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
 
     assert!(matches!(result, ConflictAnalysisResult::Abort));
 }
@@ -267,7 +321,16 @@ fn ticks_charged_for_resolution() {
 
     let mut t = TickCounter::new(u64::MAX);
     let mut dir = Direction::new(3, 2);
-    analyze_conflict(c1, false, &model.matrix, &trail, &rc, theta, &mut dir, &mut t);
+    analyze_conflict(
+        c1,
+        false,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut t,
+    );
     assert!(t.elapsed() > 0);
 }
 
@@ -292,11 +355,29 @@ fn direction_reset_clears_state() {
     let mut dir = Direction::new(2, 1);
 
     // First analysis
-    analyze_conflict(c0, false, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    analyze_conflict(
+        c0,
+        false,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
     assert_eq!(dir.coeff(x[0]), r(1));
 
     // Second analysis — should see fresh state (reset happens internally).
-    analyze_conflict(c0, false, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    analyze_conflict(
+        c0,
+        false,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
     assert_eq!(dir.rhs, r(1));
     assert_eq!(dir.coeff(x[0]), r(1));
     assert_eq!(dir.coeff(x[1]), r(1));
@@ -321,7 +402,16 @@ fn dirty_lists_populated() {
     let theta = r(1);
 
     let mut dir = Direction::new(2, 1);
-    analyze_conflict(c0, false, &model.matrix, &trail, &rc, theta, &mut dir, &mut ticks());
+    analyze_conflict(
+        c0,
+        false,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+    );
 
     // dirty_vars contains x0 and x1 (coeff != 0 after analysis)
     let dv: Vec<_> = dir.dirty_vars().to_vec();

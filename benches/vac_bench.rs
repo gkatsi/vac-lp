@@ -1,7 +1,7 @@
 //! Criterion benchmarks (§11.4): knapsack solver, full VAC, rational throughput.
 
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
-use vac_lp::knapsack::{solve_knapsack, KnapsackVar};
+use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use vac_lp::knapsack::{KnapsackVar, solve_knapsack};
 use vac_lp::model::VarId;
 use vac_lp::rational::Rational;
 use vac_lp::solver::Solver;
@@ -15,7 +15,11 @@ fn r(n: i64) -> Rational {
 
 fn make_uniform_knapsack(n: usize) -> Vec<KnapsackVar> {
     (0..n)
-        .map(|i| KnapsackVar { id: VarId(i as u32), a_j: 1, c_j: r(1) })
+        .map(|i| KnapsackVar {
+            id: VarId(i as u32),
+            a_j: 1,
+            c_j: r(1),
+        })
         .collect()
 }
 
@@ -78,7 +82,7 @@ fn bench_rational(c: &mut Criterion) {
         b.iter(|| {
             let mut acc = r(0);
             for i in 1..=1000i64 {
-                acc = acc + r(i) / r(i + 1);
+                acc += r(i) / r(i + 1);
             }
             black_box(acc)
         });
@@ -89,7 +93,7 @@ fn bench_rational(c: &mut Criterion) {
         b.iter(|| {
             let mut acc = r(1);
             for &v in &vals {
-                acc = acc * v;
+                acc *= v;
             }
             black_box(acc)
         });
