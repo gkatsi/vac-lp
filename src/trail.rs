@@ -1,0 +1,169 @@
+//! Trail (assignment stack) and propagation queue (§4.4, §4.5).
+
+use std::collections::VecDeque;
+
+use crate::model::{ConstraintId, VarId};
+
+const NOT_ON_TRAIL: u32 = u32::MAX;
+
+/// Why a variable was fixed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// Fixed in the virtual phase (rc ≥ θ).
+    Decision,
+    /// Forced by propagation on this constraint.
+    Propagated(ConstraintId),
+}
+
+/// Chronological assignment stack.
+///
+/// Each variable appears at most once. Position lookup is O(1) via the
+/// `position` array (indexed by VarId).
+pub struct Trail {
+    /// Literals in push order.  Encoding: (1+var)*(2*value-1)
+    ///   (var, true)  →  (var+1) as i32
+    ///   (var, false) → -(var+1) as i32
+    literals: Vec<i32>,
+    /// `position[j]` = index in `literals` where VarId(j) was pushed,
+    /// or NOT_ON_TRAIL if not yet fixed.
+    position: Vec<u32>,
+    /// `reason[j]` = why VarId(j) was fixed (valid only if on trail).
+    reason: Vec<Reason>,
+}
+
+impl Trail {
+    pub fn new(num_vars: usize) -> Self {
+        Self {
+            literals: Vec::new(),
+            position: vec![NOT_ON_TRAIL; num_vars],
+            reason: vec![Reason::Decision; num_vars],
+        }
+    }
+
+    // ── Encoding helpers ──────────────────────────────────────────────────
+
+    /// Encode `(var, value)` as a literal integer.
+    #[inline]
+    pub fn encode(var: VarId, value: bool) -> i32 {
+        let base = (var.0 + 1) as i32;
+        if value { base } else { -base }
+    }
+
+    /// Decode a literal back to `(VarId, value)`.
+    #[inline]
+    pub fn decode(lit: i32) -> (VarId, bool) {
+        if lit > 0 {
+            (VarId((lit - 1) as u32), true)
+        } else {
+            (VarId((-lit - 1) as u32), false)
+        }
+    }
+
+    // ── Mutation ──────────────────────────────────────────────────────────
+
+    /// Push a decision assignment.
+    pub fn push_decision(&mut self, var: VarId, value: bool) {
+        let pos = self.literals.len() as u32;
+        self.position[var.0 as usize] = pos;
+        self.reason[var.0 as usize] = Reason::Decision;
+        self.literals.push(Self::encode(var, value));
+    }
+
+    /// Push a propagated assignment.
+    pub fn push_propagated(&mut self, var: VarId, value: bool, constraint: ConstraintId) {
+        let pos = self.literals.len() as u32;
+        self.position[var.0 as usize] = pos;
+        self.reason[var.0 as usize] = Reason::Propagated(constraint);
+        self.literals.push(Self::encode(var, value));
+    }
+
+    /// Clear the trail (unfix all variables).
+    pub fn clear(&mut self) {
+        self.literals.clear();
+        self.position.fill(NOT_ON_TRAIL);
+    }
+
+    // ── Query ─────────────────────────────────────────────────────────────
+
+    pub fn is_fixed(&self, var: VarId) -> bool {
+        self.position[var.0 as usize] != NOT_ON_TRAIL
+    }
+
+    /// Return the fixed value of `var`, or `None` if not fixed.
+    pub fn value(&self, var: VarId) -> Option<bool> {
+        let pos = self.position[var.0 as usize];
+        if pos == NOT_ON_TRAIL {
+            return None;
+        }
+        let (_, val) = Self::decode(self.literals[pos as usize]);
+        Some(val)
+    }
+
+    /// Return the reason `var` was fixed (valid only if `is_fixed`).
+    pub fn reason(&self, var: VarId) -> Reason {
+        self.reason[var.0 as usize].clone()
+    }
+
+    /// Among the given variables that are on the trail, return the one
+    /// pushed latest (highest position index). Returns `None` if none
+    /// are on the trail.
+    pub fn latest_in_trail(&self, vars: &[VarId]) -> Option<VarId> {
+        vars.iter()
+            .filter(|&&v| self.is_fixed(v))
+            .max_by_key(|&&v| self.position[v.0 as usize])
+            .copied()
+    }
+
+    /// Number of assignments currently on the trail.
+    pub fn len(&self) -> usize {
+        self.literals.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.literals.is_empty()
+    }
+}
+
+// ── Propagation queue ─────────────────────────────────────────────────────────
+
+/// FIFO constraint propagation queue with deduplication.
+pub struct PropQueue {
+    queue: VecDeque<ConstraintId>,
+    in_queue: Vec<bool>,
+}
+
+impl PropQueue {
+    pub fn new(num_constraints: usize) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            in_queue: vec![false; num_constraints],
+        }
+    }
+
+    /// Enqueue a constraint. No-op if already in the queue.
+    pub fn enqueue(&mut self, id: ConstraintId) {
+        if !self.in_queue[id.0 as usize] {
+            self.in_queue[id.0 as usize] = true;
+            self.queue.push_back(id);
+        }
+    }
+
+    /// Dequeue the next constraint, or `None` if empty.
+    /// Clears the `in_queue` flag so the constraint can be re-enqueued.
+    pub fn dequeue(&mut self) -> Option<ConstraintId> {
+        self.queue.pop_front().inspect(|id| {
+            self.in_queue[id.0 as usize] = false;
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Drain the queue and reset all flags.
+    pub fn clear(&mut self) {
+        while let Some(id) = self.queue.pop_front() {
+            self.in_queue[id.0 as usize] = false;
+        }
+    }
+}
