@@ -1,0 +1,141 @@
+use vac_lp::model::ModelBuilder;
+use vac_lp::rational::r;
+use vac_lp::reduced_costs::ReducedCosts;
+use vac_lp::ticks::TickCounter;
+use vac_lp::vac::{vac, StopReason};
+
+// ── Worked example §2.9: min x0+x1+x2 s.t. x0+x1+x2>=1 ─────────────────────
+//
+// F∅IC: δ_∅=1, rc1(xi)=0. VAC loop: θ=1. Virtual phase: all rc1=0<θ → free.
+// Propagation: knapsack over free vars. rc1=0, rc_slack=1. y_c=1=rc_slack.
+// k=0. Consistent → no improvement → halve θ. θ=1/2<ε=1: stop.
+// Result: StopReason::Optimal (actually VACConsistent), δ_∅=1.
+
+#[test]
+fn worked_example_delta_zero_is_one() {
+    let mut b = ModelBuilder::new();
+    let _x = [b.add_variable(1), b.add_variable(1), b.add_variable(1)];
+    let _c0 = b.add_constraint(&[(_x[0], 1), (_x[1], 1), (_x[2], 1)], 1, false);
+    let model = b.build();
+
+    let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
+    let mut ticks = TickCounter::unlimited();
+    let reason = vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+
+    assert!(
+        matches!(reason, StopReason::VACConsistent | StopReason::BudgetExhausted),
+        "expected VACConsistent or BudgetExhausted, got {:?}",
+        reason
+    );
+    assert_eq!(rc.delta_zero(), r(1), "δ_∅ should be 1");
+}
+
+// ── Infeasible LP: -x=-3 with x fixed to 0 → Infeasible immediately ─────────
+
+#[test]
+fn infeasible_returns_infeasible() {
+    // -x = -3 (equality). x=free, obj=0. θ=0 (no rc). Virtual: nothing fixed.
+    // Propagation: residual=-3. LHS_max=0<-3: undershoot? No, -3<0...
+    // Actually: LHS_max = max(-1,0)*1_free = 0. residual=-3. LHS_max=0>-3. LHS_min=-1<-3? No.
+    // Hmm let me think again: constraint is -x=-3 → -1*x = -3 → b=-3.
+    // LHS_max = max(-1,0)*1 = 0. LHS_min = min(-1,0)*1 = -1.
+    // residual=-3. LHS_max=0>=-3. LHS_min=-1>-3: no conflict in phase 2.
+    // But LHS_min=-1 > residual=-3? No, -1 > -3 is false. So no overshoot.
+    // This becomes infeasible only when x=0 is forced.
+    //
+    // Actually simpler: just use EPT infeasible case: direction gives Infeasible.
+    // From ept_tests: C: -x=-3, rc_signed=-2 → rc0=0,rc1=2. c_x=1, R=3.
+    // Step size → Infeasible. So vac returns StopReason::Infeasible.
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(0);
+    let _c0 = b.add_constraint(&[(x, -1)], -3, true); // -x=-3 equality
+    let model = b.build();
+
+    let mut rc = ReducedCosts::new(&[0], 1);
+    rc.set_signed(x, r(-2)); // rc0=0, rc1=2
+    let mut ticks = TickCounter::unlimited();
+    let reason = vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+
+    assert!(
+        matches!(reason, StopReason::Infeasible),
+        "expected Infeasible, got {:?}",
+        reason
+    );
+}
+
+// ── Budget exhaustion stops early ────────────────────────────────────────────
+
+#[test]
+fn budget_exhaustion_stops_early() {
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1), b.add_variable(1)];
+    let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false);
+    let model = b.build();
+
+    let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
+    let mut ticks = TickCounter::new(0); // Tiny budget
+    let reason = vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+
+    assert!(
+        matches!(reason, StopReason::BudgetExhausted),
+        "expected BudgetExhausted, got {:?}",
+        reason
+    );
+}
+
+// ── Determinism: same input always gives same output ─────────────────────────
+
+#[test]
+fn deterministic_output() {
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(2)];
+    let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let model = b.build();
+
+    let run = || {
+        let mut rc = ReducedCosts::new(&[1, 2], 1);
+        let mut ticks = TickCounter::unlimited();
+        vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+        rc.delta_zero()
+    };
+
+    assert_eq!(run(), run());
+}
+
+// ── Two independent constraints ───────────────────────────────────────────────
+
+#[test]
+fn two_independent_constraints() {
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1)];
+    let _c0 = b.add_constraint(&[(x[0], 1)], 1, false);
+    let _c1 = b.add_constraint(&[(x[1], 1)], 1, false);
+    let model = b.build();
+
+    let mut rc = ReducedCosts::new(&[1, 1], 2);
+    let mut ticks = TickCounter::unlimited();
+    vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+
+    assert_eq!(rc.delta_zero(), r(2));
+}
+
+// ── Theta halving: instance needs multiple theta levels ──────────────────────
+
+#[test]
+fn theta_halving_increases_bound() {
+    // min x0+x1  s.t. x0+x1>=2 (forces both to 1).
+    // F∅IC: k=1, δ_∅=2. VAC: θ=1. Virtual: rc1(xi)=0 < θ=1 → free.
+    // Propagate: residual=2. Fill both: y_c=0. k=0-1=-1<0. Consistent.
+    // No improvement → θ/=2. θ=1/2. No rc >= θ (all 0). Consistent again.
+    // No improvement → θ/=2 → ... until ε. Result: δ_∅=2.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1)];
+    let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false);
+    let model = b.build();
+
+    let mut rc = ReducedCosts::new(&[1, 1], 1);
+    let mut ticks = TickCounter::unlimited();
+    vac(&model.matrix, &model.var_index, &mut rc, &mut ticks);
+
+    assert_eq!(rc.delta_zero(), r(2));
+}

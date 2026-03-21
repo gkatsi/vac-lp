@@ -8,3 +8,4 @@ pub mod reduced_costs;
 pub mod sparse;
 pub mod ticks;
 pub mod trail;
+pub mod vac;
