@@ -1,4 +1,5 @@
 use vac_lp::lp_parser::{ParseError, parse_lp};
+use vac_lp::model::VarId;
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
 
@@ -33,6 +34,8 @@ End
         &mut rc,
         &mut TickCounter::unlimited(),
         &mut |_| {},
+        None,
+        &mut Vec::<(VarId, bool)>::new(),
     );
     assert_eq!(rc.delta_zero(), r(1));
 }

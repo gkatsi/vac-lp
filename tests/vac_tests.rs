@@ -1,4 +1,4 @@
-use vac_lp::model::ModelBuilder;
+use vac_lp::model::{ModelBuilder, VarId};
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::ticks::TickCounter;
@@ -26,6 +26,8 @@ fn worked_example_delta_zero_is_one() {
         &mut rc,
         &mut ticks,
         &mut |_| {},
+        None,
+        &mut Vec::<(VarId, bool)>::new(),
     );
 
     assert!(
@@ -69,6 +71,8 @@ fn infeasible_returns_infeasible() {
         &mut rc,
         &mut ticks,
         &mut |_| {},
+        None,
+        &mut Vec::<(VarId, bool)>::new(),
     );
 
     assert!(
@@ -95,6 +99,8 @@ fn budget_exhaustion_stops_early() {
         &mut rc,
         &mut ticks,
         &mut |_| {},
+        None,
+        &mut Vec::<(VarId, bool)>::new(),
     );
 
     assert!(
@@ -122,6 +128,8 @@ fn deterministic_output() {
             &mut rc,
             &mut ticks,
             &mut |_| {},
+            None,
+            &mut Vec::<(VarId, bool)>::new(),
         );
         rc.delta_zero()
     };
@@ -147,6 +155,8 @@ fn two_independent_constraints() {
         &mut rc,
         &mut ticks,
         &mut |_| {},
+        None,
+        &mut Vec::<(VarId, bool)>::new(),
     );
 
     assert_eq!(rc.delta_zero(), r(2));
@@ -174,6 +184,8 @@ fn theta_halving_increases_bound() {
         &mut rc,
         &mut ticks,
         &mut |_| {},
+        None,
+        &mut Vec::<(VarId, bool)>::new(),
     );
 
     assert_eq!(rc.delta_zero(), r(2));
@@ -213,6 +225,8 @@ fn stops_early_when_no_costs_below_theta() {
                 theta_events += 1;
             }
         },
+        None,
+        &mut Vec::<(VarId, bool)>::new(),
     );
 
     // With early termination: exactly 1 Theta event.
@@ -255,6 +269,8 @@ fn step_events_emitted_after_each_ept() {
                 step_events += 1;
             }
         },
+        None,
+        &mut Vec::<(VarId, bool)>::new(),
     );
 
     assert!(step_events >= 1, "expected Step events, got {step_events}");

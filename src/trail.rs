@@ -83,6 +83,16 @@ impl Trail {
         self.position.fill(NOT_ON_TRAIL);
     }
 
+    /// Truncate the trail to `len` entries, unfixing variables pushed after
+    /// position `len`. O(entries removed).
+    pub fn truncate(&mut self, len: usize) {
+        for &lit in &self.literals[len..] {
+            let (j, _) = Self::decode(lit);
+            self.position[j.0 as usize] = NOT_ON_TRAIL;
+        }
+        self.literals.truncate(len);
+    }
+
     // ── Query ─────────────────────────────────────────────────────────────
 
     pub fn is_fixed(&self, var: VarId) -> bool {

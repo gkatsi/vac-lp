@@ -4,7 +4,7 @@
 //!
 //! Options:
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
-//!   --theta-min <R>        Minimum theta / epsilon (default: use library default)
+//!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
 //!   --output-format <fmt>  text (default) or json
 //!   --trace <path>         Write Perfetto trace to <path>
 //!   -q, --quiet            Only output the bound value
@@ -15,6 +15,7 @@ use std::fs;
 use std::process;
 
 use vac_lp::lp_parser::parse_lp;
+use vac_lp::rational::Rational;
 use vac_lp::solver::{IterPhase, SolveResult, Solver};
 
 fn main() {
@@ -22,6 +23,7 @@ fn main() {
 
     let mut input_file: Option<String> = None;
     let mut tick_budget: u64 = u64::MAX;
+    let mut upper_bound: Option<Rational> = None;
     let mut output_format = OutputFormat::Text;
     let mut quiet = false;
     let mut verbose = false;
@@ -41,6 +43,20 @@ fn main() {
                     Ok(n) => tick_budget = n,
                     Err(_) => {
                         eprintln!("error: invalid tick budget: {}", args[i]);
+                        process::exit(1);
+                    }
+                }
+            }
+            "--upper-bound" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --upper-bound requires a value");
+                    process::exit(1);
+                }
+                match args[i].parse::<i64>() {
+                    Ok(n) => upper_bound = Some(Rational::from(n)),
+                    Err(_) => {
+                        eprintln!("error: invalid upper bound: {}", args[i]);
                         process::exit(1);
                     }
                 }
@@ -95,6 +111,7 @@ fn main() {
             eprintln!("Usage: vac-lp [OPTIONS] <input.lp>");
             eprintln!("Options:");
             eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
+            eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
             eprintln!("  --output-format <fmt> text (default) or json");
             eprintln!("  -q, --quiet           Only output the bound value");
             eprintln!("  --verb                Print one line per VAC/F0IC iteration");
@@ -128,6 +145,9 @@ fn main() {
 
     // Build solver from model.
     let mut solver = Solver::with_budget(tick_budget);
+    if let Some(ub) = upper_bound {
+        solver.set_upper_bound(ub);
+    }
     for &c in &model.obj {
         solver.add_variable(c);
     }
@@ -156,8 +176,14 @@ fn main() {
             };
             eprintln!(
                 "{phase} {:4}  bound={:<12}  theta={:<12}  \
-                 Δbound={:<12}  ticks={:>10}  Δticks={:>10}",
-                iter_num, info.bound, info.theta, info.bound_delta, info.ticks, info.ticks_delta,
+                 Δbound={:<12}  ticks={:>10}  Δticks={:>10}  fixed={:>6}",
+                iter_num,
+                info.bound,
+                info.theta,
+                info.bound_delta,
+                info.ticks,
+                info.ticks_delta,
+                info.num_fixed_literals,
             );
         })
     } else {
@@ -207,6 +233,15 @@ fn main() {
                         solver.reduced_cost(v, true)
                     );
                 }
+
+                let fixed = solver.fixed_literals();
+                if !fixed.is_empty() {
+                    println!();
+                    println!("Fixed literals ({}):", fixed.len());
+                    for &(v, val) in fixed {
+                        println!("  x{} = {}", v.0, val as u8);
+                    }
+                }
             }
         }
         OutputFormat::Json => {
@@ -231,14 +266,20 @@ fn main() {
                     )
                 })
                 .collect();
+            let fixed_list: Vec<String> = solver
+                .fixed_literals()
+                .iter()
+                .map(|&(v, val)| format!("{{\"var\":{},\"val\":{}}}", v.0, val as u8))
+                .collect();
             println!(
-                "{{\"lower_bound\":{{\"num\":{},\"den\":{}}},\"ticks\":{},\"stop_reason\":\"{}\",\"dual\":[{}],\"reduced_costs\":[{}]}}",
+                "{{\"lower_bound\":{{\"num\":{},\"den\":{}}},\"ticks\":{},\"stop_reason\":\"{}\",\"dual\":[{}],\"reduced_costs\":[{}],\"fixed_literals\":[{}]}}",
                 bound.numer(),
                 bound.denom(),
                 ticks,
                 stop_str,
                 dual.join(","),
-                rc_list.join(",")
+                rc_list.join(","),
+                fixed_list.join(",")
             );
         }
     }

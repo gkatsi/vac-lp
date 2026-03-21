@@ -1,4 +1,4 @@
-use vac_lp::model::ModelBuilder;
+use vac_lp::model::{ModelBuilder, VarId};
 use vac_lp::rational::{r, rat};
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::ticks::TickCounter;
@@ -23,7 +23,16 @@ fn worked_example_delta_zero_is_one() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
-    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
+    foic(
+        &model.matrix,
+        &mut rc,
+        &mut unlimited(),
+        &mut |_| {},
+        None,
+        0,
+        &mut Vec::<Option<bool>>::new(),
+        &mut Vec::<(VarId, bool)>::new(),
+    );
 
     assert_eq!(rc.delta_zero(), r(1));
     assert_eq!(rc.rc_slack(_c0), r(1));
@@ -46,7 +55,16 @@ fn two_independent_constraints_delta_zero_is_two() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[1, 1], 2);
-    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
+    foic(
+        &model.matrix,
+        &mut rc,
+        &mut unlimited(),
+        &mut |_| {},
+        None,
+        0,
+        &mut Vec::<Option<bool>>::new(),
+        &mut Vec::<(VarId, bool)>::new(),
+    );
 
     assert_eq!(rc.delta_zero(), r(2));
     assert_eq!(rc.rc_slack(_c0), r(1));
@@ -138,7 +156,16 @@ fn multi_pass_converges() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[1, 1], 2);
-    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
+    foic(
+        &model.matrix,
+        &mut rc,
+        &mut unlimited(),
+        &mut |_| {},
+        None,
+        0,
+        &mut Vec::<Option<bool>>::new(),
+        &mut Vec::<(VarId, bool)>::new(),
+    );
 
     // delta_zero = 2 (from C0's k=1 * b=2 = 2; C1 adds nothing)
     assert_eq!(rc.delta_zero(), r(2));
@@ -159,7 +186,16 @@ fn budget_exhaustion_stops_early() {
 
     let mut rc = ReducedCosts::new(&[1], 1);
     let mut t = TickCounter::new(0); // 0-tick budget
-    foic(&model.matrix, &mut rc, &mut t, &mut |_| {});
+    foic(
+        &model.matrix,
+        &mut rc,
+        &mut t,
+        &mut |_| {},
+        None,
+        0,
+        &mut Vec::<Option<bool>>::new(),
+        &mut Vec::<(VarId, bool)>::new(),
+    );
 
     // With 0 budget, nothing should have been applied
     assert_eq!(rc.delta_zero(), r(0));
@@ -185,7 +221,16 @@ fn equality_constraint_foic() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[2, 1], 1);
-    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
+    foic(
+        &model.matrix,
+        &mut rc,
+        &mut unlimited(),
+        &mut |_| {},
+        None,
+        0,
+        &mut Vec::<Option<bool>>::new(),
+        &mut Vec::<(VarId, bool)>::new(),
+    );
 
     // EPT applies k=1 to all vars: rc[x1][1] -= 1*1=0, rc[x0][1] -= 1*1 → 2-1=1.
     // δ_∅ += k*b = 1*1=1. rc_slack[C] += 1.
@@ -213,7 +258,16 @@ fn fractional_step_size() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[1, 1], 1);
-    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
+    foic(
+        &model.matrix,
+        &mut rc,
+        &mut unlimited(),
+        &mut |_| {},
+        None,
+        0,
+        &mut Vec::<Option<bool>>::new(),
+        &mut Vec::<(VarId, bool)>::new(),
+    );
 
     assert_eq!(rc.delta_zero(), rat(1, 2));
     assert_eq!(rc.rc_slack(c0), rat(1, 2));
@@ -241,7 +295,16 @@ fn equality_rhs_zero_zero_rc_variable_nonnegative_bound() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[3, 0, 3], 1);
-    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
+    foic(
+        &model.matrix,
+        &mut rc,
+        &mut unlimited(),
+        &mut |_| {},
+        None,
+        0,
+        &mut Vec::<Option<bool>>::new(),
+        &mut Vec::<(VarId, bool)>::new(),
+    );
 
     assert!(
         rc.delta_zero() >= rat(0, 1),
@@ -270,7 +333,16 @@ fn large_cost_overflow_handled_safely() {
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&[1537228672809129301_i64, 1], 1);
-    foic(&model.matrix, &mut rc, &mut unlimited(), &mut |_| {});
+    foic(
+        &model.matrix,
+        &mut rc,
+        &mut unlimited(),
+        &mut |_| {},
+        None,
+        0,
+        &mut Vec::<Option<bool>>::new(),
+        &mut Vec::<(VarId, bool)>::new(),
+    );
 
     // EPT skipped: bound stays non-negative (lower-bound invariant intact).
     assert!(

@@ -7,7 +7,7 @@ use crate::charge_span;
 use crate::conflict::{ConflictAnalysisResult, Direction, analyze_conflict};
 use crate::ept::{EptStepResult, apply_ept, compute_step_size};
 use crate::knapsack::{KnapsackVar, solve_knapsack};
-use crate::model::ConstraintId;
+use crate::model::{ConstraintId, VarId};
 use crate::propagation::{PropResult, propagate_constraint};
 use crate::rational::Rational;
 use crate::rational::{checked_add_wide, checked_mul_wide};
@@ -19,18 +19,24 @@ use crate::trail::{PropQueue, Trail};
 /// Progress event emitted by [`vac`] and [`foic`].
 pub enum VacEvent {
     /// An F∅IC pass completed and improved the bound.
-    Foic { bound: Rational, ticks: u64 },
+    Foic {
+        bound: Rational,
+        ticks: u64,
+        num_fixed: usize,
+    },
     /// An EPT step was applied inside the VAC inner loop.
     Step {
         bound: Rational,
         theta: Rational,
         ticks: u64,
+        num_fixed: usize,
     },
     /// A VAC outer theta-level pass completed.
     Theta {
         bound: Rational,
         theta: Rational,
         ticks: u64,
+        num_fixed: usize,
     },
 }
 
@@ -45,6 +51,62 @@ pub enum StopReason {
     BudgetExhausted,
 }
 
+/// Check a single variable for a reduced-cost fixing opportunity.
+/// If `delta_zero + rc[j][v] >= ub`, appends the fixing to `list` and `set`. O(1).
+#[inline]
+fn rc_fix_check_one(
+    j: VarId,
+    rc: &ReducedCosts,
+    ub: Rational,
+    set: &mut [Option<bool>],
+    list: &mut Vec<(VarId, bool)>,
+) {
+    if set[j.0 as usize].is_some() {
+        return;
+    }
+    let fix_val = if rc.delta_zero() + rc.rc0(j) >= ub {
+        Some(true)
+    } else if rc.delta_zero() + rc.rc1(j) >= ub {
+        Some(false)
+    } else {
+        None
+    };
+    if let Some(v) = fix_val {
+        set[j.0 as usize] = Some(v);
+        list.push((j, v));
+    }
+}
+
+/// Scan all variables for reduced-cost fixing opportunities.
+/// If `delta_zero + rc[j][v] >= ub`, variable `j` is fixed to `1-v`.
+/// New fixings are appended to `list` and recorded in `set`. O(nv).
+#[allow(clippy::needless_range_loop)] // index needed for write-back
+fn rc_fix_scan(
+    nv: usize,
+    rc: &ReducedCosts,
+    ub: Rational,
+    set: &mut [Option<bool>],
+    list: &mut Vec<(VarId, bool)>,
+) {
+    for j_idx in 0..nv {
+        if set[j_idx].is_some() {
+            continue;
+        }
+        let j = VarId(j_idx as u32);
+        let fix_val = if rc.delta_zero() + rc.rc0(j) >= ub {
+            Some(true) // setting x_j=0 costs >= ub → fix x_j=1
+        } else if rc.delta_zero() + rc.rc1(j) >= ub {
+            Some(false) // setting x_j=1 costs >= ub → fix x_j=0
+        } else {
+            None
+        };
+        if let Some(v) = fix_val {
+            set[j_idx] = Some(v);
+            list.push((j, v));
+        }
+    }
+}
+
 /// Run the full VAC algorithm: F∅IC preprocessing then the theta-schedule loop.
 ///
 /// - `ε` = 1/1_000_000 (minimum theta threshold).
@@ -52,21 +114,40 @@ pub enum StopReason {
 /// - Halves θ when a theta level finds no improvement.
 /// - Emits [`VacEvent::Foic`] after each improving F∅IC pass and
 ///   [`VacEvent::Theta`] at the end of each outer-loop VAC pass.
+/// - When `upper_bound` is provided, performs reduced-cost fixing after every
+///   EPT step and appends newly fixed `(VarId, value)` pairs to `rc_fixed`.
 pub fn vac(
     matrix: &ConstraintMatrix,
     var_index: &VariableIndex,
     rc: &mut ReducedCosts,
     ticks: &mut TickCounter,
     on_event: &mut dyn FnMut(VacEvent),
+    upper_bound: Option<Rational>,
+    rc_fixed: &mut Vec<(VarId, bool)>,
 ) -> StopReason {
+    let nc = matrix.num_constraints();
+    let nv = var_index.num_vars();
+
+    // Build rc_fixed_set from the incoming rc_fixed list.
+    let mut rc_fixed_set: Vec<Option<bool>> = vec![None; nv];
+    for &(j, v) in rc_fixed.iter() {
+        rc_fixed_set[j.0 as usize] = Some(v);
+    }
+
     // F∅IC preprocessing.
-    foic(matrix, rc, ticks, on_event);
+    foic(
+        matrix,
+        rc,
+        ticks,
+        on_event,
+        upper_bound,
+        nv,
+        &mut rc_fixed_set,
+        rc_fixed,
+    );
     if ticks.budget_exceeded() {
         return StopReason::BudgetExhausted;
     }
-
-    let nc = matrix.num_constraints();
-    let nv = var_index.num_vars();
 
     let epsilon = Rational::new(1i64, 1_000_000i64);
 
@@ -77,6 +158,13 @@ pub fn vac(
     let mut trail = Trail::new(nv);
     let mut queue = PropQueue::new(nc);
     let mut dir = Direction::new(nv, nc);
+
+    // Seed the trail with all RC-fixed literals found during F∅IC.
+    // `in_trail` tracks how many rc_fixed entries have been pushed to the trail.
+    for &(j, v) in rc_fixed.iter() {
+        trail.push_decision(j, v);
+    }
+    let mut in_trail = rc_fixed.len();
 
     while theta >= epsilon {
         if ticks.budget_exceeded() {
@@ -90,17 +178,25 @@ pub fn vac(
                 return StopReason::BudgetExhausted;
             }
 
-            // ── Phase 1: Virtual phase ─────────────────────────────────────
-            trail.clear();
+            // ── Restore persistent state ───────────────────────────────────
+            // Truncate back to the RC-fixed prefix, then push any newly
+            // discovered RC-fixed literals (found during a previous EPT step).
+            trail.truncate(in_trail);
+            for &(j, v) in &rc_fixed[in_trail..] {
+                trail.push_decision(j, v);
+            }
+            in_trail = rc_fixed.len();
             queue.clear();
 
+            // ── Phase 1: Virtual phase ─────────────────────────────────────
             for j_idx in 0..nv {
                 let j = crate::model::VarId(j_idx as u32);
+                if trail.is_fixed(j) {
+                    continue; // already fixed by RC fixing
+                }
                 if rc.rounding_zero(j) {
                     continue;
                 }
-                // rc[j][0] = max(signed, 0). rc[j][0] >= theta → rc_signed >= theta → fix j=1
-                // rc[j][1] = max(-signed, 0). rc[j][1] >= theta → -signed >= theta → fix j=0
                 if rc.rc0(j) >= theta {
                     trail.push_decision(j, true);
                 } else if rc.rc1(j) >= theta {
@@ -108,7 +204,13 @@ pub fn vac(
                 }
             }
 
-            // Initialize propagation queue with all constraints containing a fixed var.
+            // Initialize propagation queue: RC-fixed constraints first so they
+            // are propagated before theta-based fixings.
+            for &(j, _) in &rc_fixed[..in_trail] {
+                for c_id in var_index.constraints_of(j) {
+                    queue.enqueue(c_id);
+                }
+            }
             for c_idx in 0..nc {
                 let c_id = ConstraintId(c_idx as u32);
                 if matrix.row(c_id).any(|(j, _)| trail.is_fixed(j)) {
@@ -164,10 +266,14 @@ pub fn vac(
                 EptStepResult::Step(k) => {
                     apply_ept(&dir, k, rc, ticks);
                     improved = true;
+                    if let Some(ub) = upper_bound {
+                        rc_fix_scan(nv, rc, ub, &mut rc_fixed_set, rc_fixed);
+                    }
                     on_event(VacEvent::Step {
                         bound: rc.delta_zero(),
                         theta,
                         ticks: ticks.elapsed(),
+                        num_fixed: rc_fixed.len(),
                     });
                 }
             }
@@ -177,6 +283,7 @@ pub fn vac(
             bound: rc.delta_zero(),
             theta,
             ticks: ticks.elapsed(),
+            num_fixed: rc_fixed.len(),
         });
 
         if !improved {
@@ -220,29 +327,43 @@ fn initial_theta(nv: usize, rc: &ReducedCosts) -> Rational {
 /// rc_slack[C], apply an EPT with step k = y_c - rc_slack[C].
 /// Repeat until no constraint improves.
 /// Emits [`VacEvent::Foic`] after each improving pass.
+#[allow(clippy::too_many_arguments)]
 pub fn foic(
     matrix: &ConstraintMatrix,
     rc: &mut ReducedCosts,
     ticks: &mut TickCounter,
     on_event: &mut dyn FnMut(VacEvent),
+    upper_bound: Option<Rational>,
+    nv: usize,
+    rc_fixed_set: &mut [Option<bool>],
+    rc_fixed: &mut Vec<(VarId, bool)>,
 ) {
     loop {
         if ticks.budget_exceeded() {
             return;
         }
-        let improved = foic_pass(matrix, rc, ticks);
+        let improved = foic_pass(matrix, rc, ticks, upper_bound, nv, rc_fixed_set, rc_fixed);
         if !improved {
             return;
         }
         on_event(VacEvent::Foic {
             bound: rc.delta_zero(),
             ticks: ticks.elapsed(),
+            num_fixed: rc_fixed.len(),
         });
     }
 }
 
 /// Single pass over all constraints. Returns `true` if any constraint improved.
-fn foic_pass(matrix: &ConstraintMatrix, rc: &mut ReducedCosts, ticks: &mut TickCounter) -> bool {
+fn foic_pass(
+    matrix: &ConstraintMatrix,
+    rc: &mut ReducedCosts,
+    ticks: &mut TickCounter,
+    upper_bound: Option<Rational>,
+    nv: usize,
+    rc_fixed_set: &mut [Option<bool>],
+    rc_fixed: &mut Vec<(VarId, bool)>,
+) -> bool {
     let zero = Rational::zero();
     let mut improved = false;
 
@@ -277,9 +398,17 @@ fn foic_pass(matrix: &ConstraintMatrix, rc: &mut ReducedCosts, ticks: &mut TickC
         }
 
         // Apply EPT for this constraint (returns false and flags vars on overflow).
-        if apply_constraint_ept(c_id, matrix, k, rc) {
+        // δ_∅ is updated before variables inside, so targeted per-variable
+        // checks are valid immediately after each variable is committed.
+        if apply_constraint_ept(c_id, matrix, k, rc, upper_bound, rc_fixed_set, rc_fixed) {
             improved = true;
         }
+    }
+
+    // Full scan catches variables made fixable by δ_∅ increases that did not
+    // involve their own reduced cost changing.
+    if improved && let Some(ub) = upper_bound {
+        rc_fix_scan(nv, rc, ub, rc_fixed_set, rc_fixed);
     }
 
     improved
@@ -306,6 +435,9 @@ fn apply_constraint_ept(
     matrix: &ConstraintMatrix,
     k: Rational,
     rc: &mut ReducedCosts,
+    upper_bound: Option<Rational>,
+    rc_fixed_set: &mut [Option<bool>],
+    rc_fixed: &mut Vec<(VarId, bool)>,
 ) -> bool {
     let zero = Rational::zero();
 
@@ -377,11 +509,18 @@ fn apply_constraint_ept(
         overflow!();
     }
 
-    // ── All checks passed — apply atomically ─────────────────────────────
-    for (j, new_s) in var_updates {
-        rc.set_signed(j, new_s);
-    }
-    rc.set_rc_slack(c_id, new_slack);
+    // ── All checks passed — apply: δ_∅ first, then per-variable ─────────
     rc.add_delta_zero(total_dz_increment);
+    rc.set_rc_slack(c_id, new_slack);
+    if let Some(ub) = upper_bound {
+        for (j, new_s) in var_updates {
+            rc.set_signed(j, new_s);
+            rc_fix_check_one(j, rc, ub, rc_fixed_set, rc_fixed);
+        }
+    } else {
+        for (j, new_s) in var_updates {
+            rc.set_signed(j, new_s);
+        }
+    }
     true
 }

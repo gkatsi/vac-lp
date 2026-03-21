@@ -40,6 +40,8 @@ pub struct IterationInfo {
     /// Ticks charged since the previous event in this `solve()` call
     /// (or since solve entry for the first event).
     pub ticks_delta: u64,
+    /// Number of variables fixed by reduced-cost fixing so far in this `solve()` call.
+    pub num_fixed_literals: usize,
 }
 
 /// Why the solver stopped.
@@ -81,6 +83,10 @@ pub struct Solver {
     csc_dirty: bool,
     /// Current reduced costs. Grown incrementally alongside `obj`/`constraints`.
     rc: ReducedCosts,
+    /// Upper bound on the optimum used for reduced-cost fixing (if set).
+    upper_bound: Option<Rational>,
+    /// Variables fixed by reduced-cost fixing in the most recent `solve()` call.
+    fixed_literals: Vec<(VarId, bool)>,
     /// Budget per `solve()` call (u64::MAX = unlimited).
     budget: u64,
     /// Ticks elapsed in the most recent `solve()` call.
@@ -101,6 +107,8 @@ impl Solver {
             matrix: ConstraintMatrix::empty(),
             csc_dirty: false,
             rc: ReducedCosts::new(&[], 0),
+            upper_bound: None,
+            fixed_literals: Vec::new(),
             budget,
             last_ticks: 0,
         }
@@ -151,26 +159,31 @@ impl Solver {
         self.csc_dirty = false;
         let mut prev_bound = self.rc.delta_zero();
         let mut prev_ticks = 0u64;
+        let mut rc_fixed: Vec<(VarId, bool)> = Vec::new();
         let reason = vac(
             &self.matrix,
             &var_index,
             &mut self.rc,
             &mut ticks,
             &mut |event| {
-                let (phase, bound, theta, total_ticks) = match event {
-                    VacEvent::Foic { bound, ticks: t } => {
-                        (IterPhase::Foic, bound, Rational::zero(), t)
-                    }
+                let (phase, bound, theta, total_ticks, num_fixed) = match event {
+                    VacEvent::Foic {
+                        bound,
+                        ticks: t,
+                        num_fixed,
+                    } => (IterPhase::Foic, bound, Rational::zero(), t, num_fixed),
                     VacEvent::Step {
                         bound,
                         theta,
                         ticks: t,
-                    } => (IterPhase::VacStep, bound, theta, t),
+                        num_fixed,
+                    } => (IterPhase::VacStep, bound, theta, t, num_fixed),
                     VacEvent::Theta {
                         bound,
                         theta,
                         ticks: t,
-                    } => (IterPhase::Vac, bound, theta, t),
+                        num_fixed,
+                    } => (IterPhase::Vac, bound, theta, t, num_fixed),
                 };
                 on_iter(IterationInfo {
                     phase,
@@ -179,17 +192,42 @@ impl Solver {
                     bound_delta: bound - prev_bound,
                     ticks: total_ticks,
                     ticks_delta: total_ticks - prev_ticks,
+                    num_fixed_literals: num_fixed,
                 });
                 prev_bound = bound;
                 prev_ticks = total_ticks;
             },
+            self.upper_bound,
+            &mut rc_fixed,
         );
         self.last_ticks = ticks.elapsed();
+        self.fixed_literals = rc_fixed;
         match reason {
             StopReason::VACConsistent => SolveResult::VACConsistent,
             StopReason::Infeasible => SolveResult::Infeasible,
             StopReason::BudgetExhausted => SolveResult::BudgetExhausted,
         }
+    }
+
+    // ── Upper bound / RC fixing ────────────────────────────────────────────────
+
+    /// Set an upper bound on the optimum. After each EPT step in `solve()`,
+    /// any variable whose reduced cost satisfies `delta_zero + rc[j][v] >= ub`
+    /// is permanently fixed to `1-v`. The fixed literals are accessible via
+    /// [`fixed_literals`](Self::fixed_literals) after the call returns.
+    pub fn set_upper_bound(&mut self, ub: Rational) {
+        self.upper_bound = Some(ub);
+    }
+
+    /// Clear the upper bound set by [`set_upper_bound`](Self::set_upper_bound).
+    pub fn clear_upper_bound(&mut self) {
+        self.upper_bound = None;
+    }
+
+    /// Variables fixed by reduced-cost fixing in the most recent `solve()` call.
+    /// Each entry is `(VarId, value)` where `value` is the forced assignment.
+    pub fn fixed_literals(&self) -> &[(VarId, bool)] {
+        &self.fixed_literals
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────────
