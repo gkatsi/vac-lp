@@ -298,6 +298,152 @@ end
     assert!(result.is_ok(), "case-insensitive parse failed");
 }
 
+// ── Multi-line constraints ────────────────────────────────────────────────────
+
+/// Operator and RHS on the continuation line.
+#[test]
+fn multiline_constraint_operator_on_continuation() {
+    let input = "
+Minimize
+  obj: x1 + x2 + x3
+
+Subject To
+  c1: x1 + x2
+      + x3 >= 1
+
+Binary
+  x1 x2 x3
+
+End
+";
+    let (model, _) = parse_lp(input).unwrap();
+    assert_eq!(model.num_constraints, 1, "should parse as one constraint");
+    assert_eq!(model.num_vars, 3);
+    use vac_lp::model::ConstraintId;
+    assert_eq!(model.matrix.rhs(ConstraintId(0)), 1);
+    let row: Vec<_> = model.matrix.row(ConstraintId(0)).collect();
+    assert_eq!(row.len(), 3, "all three terms should be in the constraint");
+}
+
+/// Multiple multi-line constraints in sequence; label signals new constraint.
+#[test]
+fn multiline_constraint_two_constraints_with_labels() {
+    let input = "
+Minimize
+  obj: x1 + x2 + x3 + x4
+
+Subject To
+  c1: x1
+      + x2 >= 1
+  c2: x3
+      + x4 >= 1
+
+Binary
+  x1 x2 x3 x4
+
+End
+";
+    let (model, _) = parse_lp(input).unwrap();
+    assert_eq!(model.num_constraints, 2, "should parse as two constraints");
+}
+
+/// Constraint without a label, split across lines.
+#[test]
+fn multiline_constraint_no_label() {
+    let input = "
+Minimize
+  obj: x1 + x2
+
+Subject To
+  x1
+  + x2 >= 1
+
+Binary
+  x1 x2
+
+End
+";
+    let (model, _) = parse_lp(input).unwrap();
+    assert_eq!(model.num_constraints, 1);
+    use vac_lp::model::ConstraintId;
+    let row: Vec<_> = model.matrix.row(ConstraintId(0)).collect();
+    assert_eq!(row.len(), 2);
+}
+
+// ── Error messages include line numbers ───────────────────────────────────────
+
+#[test]
+fn error_includes_line_number() {
+    // No leading newline so lines are deterministic:
+    // 1: Minimize  2: obj  3: (blank)  4: Subject To  5: c1 (float here)
+    let input = "Minimize\n  obj: x1\n\nSubject To\n  c1: x1 >= 1.5\n\nBinary\n  x1\n\nEnd\n";
+    let result = parse_lp(input);
+    match result {
+        Err(ParseError::FloatCoefficient(msg)) => {
+            assert!(
+                msg.contains("line 5"),
+                "expected 'line 5' in error message, got: {:?}",
+                msg
+            );
+        }
+        Err(e) => panic!("expected FloatCoefficient error, got: {}", e),
+        Ok(_) => panic!("expected error, got Ok"),
+    }
+}
+
+// ── Unlabeled single-variable bound constraint following a complete constraint ─
+
+#[test]
+fn bound_constraint_after_complete_constraint() {
+    // A variable-bound line (no label, single variable, operator, RHS) that
+    // immediately follows a complete labeled constraint must be treated as a
+    // separate constraint, not appended to the previous one.
+    let input = "
+Minimize
+  obj: x1 + x2
+
+Subject To
+  c1: x1 + x2 >= 1
+  x2 >= 0
+
+Binary
+  x1 x2
+
+End
+";
+    let (model, _) = parse_lp(input).unwrap();
+    assert_eq!(model.num_constraints, 2);
+}
+
+// ── New unlabeled constraint after a complete constraint ──────────────────────
+
+/// A constraint whose LHS spans many continuation lines starts with no label
+/// and no operator; the previous constraint is already complete. This must
+/// begin a new group, not be appended to the finished one.
+#[test]
+fn unlabeled_multiline_constraint_after_complete_constraint() {
+    let input = "
+Minimize
+  obj: x1 + x2 + x3
+
+Subject To
+  c1: x1 >= 1
+  +1 x2
+  +1 x3 >= 1
+
+Binary
+  x1 x2 x3
+
+End
+";
+    let (model, _) = parse_lp(input).unwrap();
+    assert_eq!(model.num_constraints, 2);
+    use vac_lp::model::ConstraintId;
+    assert_eq!(model.matrix.rhs(ConstraintId(1)), 1);
+    let row: Vec<_> = model.matrix.row(ConstraintId(1)).collect();
+    assert_eq!(row.len(), 2);
+}
+
 // ── Variables declared out of order in constraints vs Binary ─────────────────
 
 #[test]

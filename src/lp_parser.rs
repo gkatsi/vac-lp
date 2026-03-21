@@ -20,6 +20,21 @@ pub enum ParseError {
     Syntax(String),
 }
 
+impl ParseError {
+    /// Prepend "line N: " to the message inside the error.
+    fn with_line(self, line: usize) -> Self {
+        match self {
+            ParseError::FloatCoefficient(s) => {
+                ParseError::FloatCoefficient(format!("line {}: {}", line, s))
+            }
+            ParseError::MissingSection(s) => {
+                ParseError::MissingSection(format!("line {}: {}", line, s))
+            }
+            ParseError::Syntax(s) => ParseError::Syntax(format!("line {}: {}", line, s)),
+        }
+    }
+}
+
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -49,8 +64,9 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
     let mut section = Section::None;
 
     // We accumulate multi-word section headers specially; store pending obj/constraint text.
-    let mut pending_obj_lines: Vec<String> = Vec::new();
-    let mut pending_constraint_lines: Vec<String> = Vec::new();
+    // Each entry carries the 1-based source line number for error reporting.
+    let mut pending_obj_lines: Vec<(String, usize)> = Vec::new();
+    let mut pending_constraint_lines: Vec<(String, usize)> = Vec::new();
     let mut pending_binary_lines: Vec<String> = Vec::new();
 
     let lines: Vec<&str> = input.lines().collect();
@@ -112,10 +128,10 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
         match section {
             Section::None => {} // ignore
             Section::Objective => {
-                pending_obj_lines.push(line.to_string());
+                pending_obj_lines.push((line.to_string(), i));
             }
             Section::SubjectTo => {
-                pending_constraint_lines.push(line.to_string());
+                pending_constraint_lines.push((line.to_string(), i));
             }
             Section::Bounds => {} // ignore
             Section::Binary => {
@@ -133,17 +149,44 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
     //  sections come first in processing order.)
 
     // ── Parse objective ───────────────────────────────────────────────────────
-    for line in &pending_obj_lines {
+    for (line, line_num) in &pending_obj_lines {
         // Strip optional "obj:" label.
         let line = strip_label(line);
-        let terms = parse_terms(line, &mut var_order, &mut var_map)?;
+        let terms =
+            parse_terms(line, &mut var_order, &mut var_map).map_err(|e| e.with_line(*line_num))?;
         obj_terms.extend(terms);
     }
 
     // ── Parse constraints ─────────────────────────────────────────────────────
-    for line in &pending_constraint_lines {
-        let line = strip_label(line);
-        let rc = parse_constraint(line, &mut var_order, &mut var_map)?;
+    // Join continuation lines: a new constraint starts only when the current
+    // accumulated group is complete (contains an operator) AND the new line
+    // carries a label. Otherwise the new line is a continuation.
+    let mut constraint_groups: Vec<(String, usize)> = Vec::new();
+    let mut current_group = String::new();
+    let mut current_line_num = 0usize;
+    for (line, line_num) in &pending_constraint_lines {
+        let complete = current_group.contains(">=")
+            || current_group.contains("<=")
+            || current_group.contains('=');
+        if !current_group.is_empty() && complete {
+            constraint_groups.push((current_group.clone(), current_line_num));
+            current_group = line.clone();
+            current_line_num = *line_num;
+        } else if current_group.is_empty() {
+            current_group = line.clone();
+            current_line_num = *line_num;
+        } else {
+            current_group.push(' ');
+            current_group.push_str(line);
+        }
+    }
+    if !current_group.is_empty() {
+        constraint_groups.push((current_group, current_line_num));
+    }
+    for (group, line_num) in &constraint_groups {
+        let line = strip_label(group);
+        let rc = parse_constraint(line, &mut var_order, &mut var_map)
+            .map_err(|e| e.with_line(*line_num))?;
         raw_constraints.push(rc);
     }
 
