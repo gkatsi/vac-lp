@@ -1,0 +1,239 @@
+# VAC-LP
+
+A Rust library that computes feasible dual lower bounds for 0/1 linear programs
+with integer coefficients. It implements a variant of Virtual Arc Consistency (VAC)
+specialized for linear constraints, using CDCL-style conflict analysis to extract
+improving dual directions.
+
+The solver is not a general-purpose LP solver. It targets LP relaxations of integer
+programs arising in MaxSAT, WCSP, and similar combinatorial optimization contexts,
+and is designed to be called repeatedly as a preprocessing or bounding component
+inside a larger solver.
+
+## Key properties
+
+- **Feasibility guarantee**: the returned dual solution is always valid; the lower
+  bound never exceeds the true LP optimum.
+- **Incrementality**: `add_variable`, `add_constraint`, and `decompose_slack` all
+  warm-start from the current dual state; repeated `solve()` calls are idempotent
+  once VAC-consistent.
+- **Determinism**: time is measured in abstract ticks rather than wall-clock time,
+  so results are reproducible across machines and runs.
+- **Exact arithmetic**: all dual values are `Ratio<i64>`; no floating-point rounding
+  errors can produce an invalid bound.
+- **C++ interop**: the library exposes a `cxx`-based FFI and builds as both an `rlib`
+  and a static library (`libvac_lp.a`).
+
+## Algorithm overview
+
+The solver implements F∅IC + VAC as described in:
+
+- Cooper et al., "Soft arc consistency revisited", *AIJ* 174 (2010) 449–478. — VAC and
+  the θ-scheduling optimization (VAC_ε).
+- Montalbano, de Givry, Katsirelos, "Multiple-choice knapsack constraint in graphical
+  models", *CPAIOR* 2022. — F∅IC for PB constraints, knapsack LP solving, and EPTs
+  for linear constraints.
+- Montalbano, de Givry, Katsirelos, "Virtual Arc Consistency for
+  Linear Constraints in Cost Function Networks". *ICTAI* 2025 — VAC
+  for linear constraints with a slightly more complicated algorithm.
+- Dlask & Werner, "Bounding linear programs by constraint propagation", *CP* 2020. —
+  BCA generalization of VAC to arbitrary linear constraints.
+
+At a high level:
+
+1. **F∅IC**: for each constraint in order, run the continuous knapsack LP and apply
+   the resulting Equivalence Preserving Transformation (EPT) to tighten the dual.
+2. **VAC loop**: pick a threshold θ and virtually fix all variables
+   whose reduced cost exceeds θ. Propagate, detect conflicts, use
+   linear combinations of existing constraints to analyze each
+   conflict and get an improving direction, solve another knapsack LP
+   to find the maximum feasible step, then apply the EPT for that
+   direction with the computed step. Repeat until no conflicts remain
+   at the current θ (or we exhaust precision), then halve θ.
+3. **Termination**: stop when θ is negligibly small (VAC-consistent), when the problem
+   is found infeasible, or when the tick budget is exhausted.
+
+All computations are made with exact bounded rationals. Exceeding the
+precision of the rational type cuts off progress in that direction.
+
+## Rust API
+
+Add to `Cargo.toml`:
+
+```toml
+[dependencies]
+vac-lp = { path = "path/to/vac-lp" }
+```
+
+```rust
+use vac_lp::model::VarId;
+use vac_lp::solver::{Solver, SolveResult};
+
+let mut solver = Solver::new();
+
+// Add variables with objective coefficients.
+let x0 = solver.add_variable(1);
+let x1 = solver.add_variable(2);
+let x2 = solver.add_variable(3);
+
+// Add constraints: Σ terms >= rhs  (is_equality = false for >=, true for =).
+solver.add_constraint(&[(x0, 1), (x1, 1), (x2, 1)], 1, false);
+
+match solver.solve() {
+    SolveResult::VACConsistent => {
+        println!("Lower bound: {}", solver.lower_bound());
+    }
+    SolveResult::Infeasible     => println!("Infeasible"),
+    SolveResult::BudgetExhausted => println!("Partial: {}", solver.lower_bound()),
+}
+
+// Access the dual solution.
+let c0 = vac_lp::model::ConstraintId(0);
+println!("dual[0] = {}", solver.dual_multiplier(c0));
+println!("rc(x0=0) = {}", solver.reduced_cost(x0, false));
+println!("rc(x0=1) = {}", solver.reduced_cost(x0, true));
+```
+
+### Tick budget
+
+To bound solver time, create the solver with a tick budget:
+
+```rust
+let mut solver = Solver::with_budget(1_000_000);
+```
+
+Ticks are deterministic integer counters calibrated to approximate wall-clock time on
+a target machine. 
+
+### Incremental use
+
+Structural changes warm-start the dual solution:
+
+```rust
+solver.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+solver.solve();
+let lb1 = solver.lower_bound();
+
+solver.add_constraint(&[(x1, 1), (x2, 1)], 1, false);  // warm-start preserved
+solver.solve();                                           // continues from lb1
+let lb2 = solver.lower_bound();                          // lb2 >= lb1
+```
+
+### Slack decomposition
+
+For MaxSAT integration, a continuous slack can be decomposed into a unary encoding:
+
+```rust
+let c = solver.add_constraint(&[(x0, 1), (x1, 2)], 1, false);
+// max_slack = 1 + 2 − 1 = 2; n must be >= max_slack.
+let (order_vars, equality_vars) = solver.decompose_slack(c, 2).unwrap();
+```
+
+## C++ API
+
+The library exposes a `cxx`-based bridge. Add it to your build system (see `build.rs`
+and `cxx/src/test.cc` for a complete example) and include the generated headers:
+
+```cpp
+#include "vac_lp/src/ffi.rs.h"
+
+vac_lp::Config cfg{ .tick_budget = UINT64_MAX, .trace_path = "" };
+auto solver = vac_lp::new_solver(cfg);
+
+uint32_t x0 = solver->add_variable(1);
+uint32_t x1 = solver->add_variable(1);
+rust::Slice<const uint32_t> vars{ &x0, 2 };
+rust::Slice<const int64_t>  cfs { (int64_t[]){1, 1}, 2 };
+solver->add_constraint(vars, cfs, 1, false);
+
+auto result = solver->solve();
+// result.stop_reason: 0=VACConsistent, 1=BudgetExhausted, 4=Infeasible
+// result.lower_bound_num / result.lower_bound_den: the dual bound
+```
+
+The static library is built automatically by Cargo: `target/debug/libvac_lp.a` (or
+`target/release/libvac_lp.a`). Link it with `-lpthread -ldl`.
+
+## Standalone binary
+
+```
+cargo build --bin vac-lp
+./target/debug/vac-lp [OPTIONS] <input.lp>
+
+Options:
+  --tick-budget <N>         Tick budget per solve (0 = unlimited)
+  --output-format <fmt>     text (default) or json
+  -q, --quiet               Print only the lower bound value
+```
+
+The input format is a subset of CPLEX `.lp` with integer coefficients. The binary
+solves the LP relaxation (integrality is relaxed to [0, 1] bounds).
+
+```
+$ ./target/debug/vac-lp instances/tiny/worked_example.lp
+Lower bound: 1
+Ticks: 28
+Stop reason: VAC-consistent
+
+Dual solution:
+  constraint 0: 1
+
+Reduced costs:
+  x0: rc[0]=0 rc[1]=0
+  x1: rc[0]=0 rc[1]=0
+  x2: rc[0]=0 rc[1]=0
+```
+
+## Perfetto tracing
+
+Build with the `tracing` feature to emit a Perfetto `.pftrace` file for profiling:
+
+```
+cargo run --features tracing --bin vac-lp -- --trace out.pftrace instance.lp
+```
+
+Open `out.pftrace` in [Perfetto UI](https://ui.perfetto.dev) to inspect per-charge-point
+tick usage.
+
+## Tick calibration tool
+
+The `vac-calibrate` binary estimates the wall-time cost of each tick unit on the current
+machine by running the solver on a set of instances with tracing enabled and fitting a
+linear regression:
+
+```
+cargo build -p vac-calibrate
+./target/debug/vac-calibrate [--binary <vac-lp>] [--threshold <r2>] <instances...>
+```
+
+Output example:
+
+```
+Charge Point             Count   Total Ticks   Total Time(ms)      R²  Status
+--------------------------------------------------------------------------------
+ept_apply                  128           512          103.200   0.9821  OK
+knapsack_sort              512         32768          214.500   0.9654  OK
+prop                      1024         65536          389.100   0.7830  WARN
+
+WARN: one or more charge points have R² < 0.85
+```
+
+A `WARN` status indicates that the tick model for that charge point is poorly linear on
+this hardware; the cost constants in `src/ticks.rs` may need adjustment.
+
+This is primarily meant to be used during development to measure time
+deterministically, approximating actual performance on *some* real
+machine, not to adjust to each individual user's hardware.
+
+## Building
+
+**Requirements**: Rust stable (edition 2024), `g++` for the C++ bridge tests (optional).
+
+```bash
+cargo build                           # debug build
+cargo build --release                 # optimised build
+cargo test --workspace                # full test suite
+cargo clippy --workspace -- -D warnings  # lints (must be clean)
+```
+
+CI is configured in `.gitlab-ci.yml` and runs fmt, clippy, tests, and bench on every push.
