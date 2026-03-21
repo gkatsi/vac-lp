@@ -1,0 +1,8 @@
+[package]
+name = "vac-calibrate"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "vac-calibrate"
+path = "src/main.rs"

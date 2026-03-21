@@ -1,0 +1,60 @@
+default:
+  image: rust:latest
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq g++
+    - rustup component add rustfmt clippy
+
+variables:
+  CARGO_HOME: $CI_PROJECT_DIR/.cargo
+  RUST_BACKTRACE: "1"
+
+cache:
+  key: $CI_COMMIT_REF_SLUG
+  paths:
+    - .cargo/registry
+    - .cargo/git
+    - target/
+
+stages:
+  - lint
+  - test
+  - bench
+
+# ── Lint ──────────────────────────────────────────────────────────────────────
+
+fmt:
+  stage: lint
+  script:
+    - cargo fmt --all -- --check
+
+clippy:
+  stage: lint
+  script:
+    - cargo clippy --workspace --all-targets -- -D warnings
+
+# ── Test ──────────────────────────────────────────────────────────────────────
+
+test:
+  stage: test
+  script:
+    - cargo test --workspace
+
+test-tracing:
+  stage: test
+  script:
+    - cargo test -p vac-lp --features tracing
+
+binary-smoke:
+  stage: test
+  script:
+    - cargo build -p vac-lp --bin vac-lp
+    - cargo run -p vac-lp --bin vac-lp -- instances/tiny/worked_example.lp
+    - cargo run -p vac-lp --bin vac-lp -- --output-format json instances/tiny/worked_example.lp
+    - cargo build -p vac-calibrate
+
+# ── Bench (compile check only) ────────────────────────────────────────────────
+
+bench-build:
+  stage: bench
+  script:
+    - cargo bench --bench vac_bench -- --test

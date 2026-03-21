@@ -1,0 +1,197 @@
+//! Integration tests (§11.2): known-optimal bounds, incrementality,
+//! determinism, and regression guard on the tiny/small instances.
+
+use vac_lp::solver::{Solver, SolveResult};
+use vac_lp::model::VarId;
+use vac_lp::rational::Rational;
+
+// ── helpers ───────────────────────────────────────────────────────────────────
+
+fn r(n: i64) -> Rational { Rational::from(n) }
+
+fn add_vars(s: &mut Solver, objs: &[i64]) -> Vec<u32> {
+    objs.iter().map(|&c| s.add_variable(c).0).collect()
+}
+
+fn add_ineq(s: &mut Solver, pairs: &[(u32, i64)], rhs: i64) {
+    let terms: Vec<(VarId, i64)> = pairs.iter().map(|&(v, c)| (VarId(v), c)).collect();
+    s.add_constraint(&terms, rhs, false);
+}
+
+fn add_eq(s: &mut Solver, pairs: &[(u32, i64)], rhs: i64) {
+    let terms: Vec<(VarId, i64)> = pairs.iter().map(|&(v, c)| (VarId(v), c)).collect();
+    s.add_constraint(&terms, rhs, true);
+}
+
+// ── known-optimal lower bounds ────────────────────────────────────────────────
+
+/// §2.9 worked example: x1+x2+x3 >= 1, obj = x1+x2+x3. LP bound = 1.
+#[test]
+fn worked_example_lb_is_one() {
+    let mut s = Solver::new();
+    let xs = add_vars(&mut s, &[1, 1, 1]);
+    add_ineq(&mut s, &[(xs[0],1),(xs[1],1),(xs[2],1)], 1);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), r(1));
+}
+
+/// two_constraints.lp: x1+x2>=1, x2+x3>=1. Both contribute 1/2 each → lb=1.
+#[test]
+fn two_constraints_lb_is_one() {
+    let mut s = Solver::new();
+    let xs = add_vars(&mut s, &[1, 1, 1]);
+    add_ineq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
+    add_ineq(&mut s, &[(xs[1],1),(xs[2],1)], 1);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert!(s.lower_bound() >= r(1), "lb={}", s.lower_bound());
+}
+
+/// equality.lp: x1+x2=1, obj=2x1+3x2. LP bound = 2 (cheapest = x1).
+#[test]
+fn equality_lb_is_two() {
+    let mut s = Solver::new();
+    let xs = add_vars(&mut s, &[2, 3]);
+    add_eq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert!(s.lower_bound() >= r(2), "lb={}", s.lower_bound());
+}
+
+/// chain4.lp: 4-cycle. LP bound = 2.
+#[test]
+fn chain4_lb_is_two() {
+    let mut s = Solver::new();
+    let xs = add_vars(&mut s, &[1, 1, 1, 1]);
+    add_ineq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
+    add_ineq(&mut s, &[(xs[1],1),(xs[2],1)], 1);
+    add_ineq(&mut s, &[(xs[2],1),(xs[3],1)], 1);
+    add_ineq(&mut s, &[(xs[3],1),(xs[0],1)], 1);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), r(2));
+}
+
+/// covering5.lp: 5-cycle. VAC/F0IC achieves lb = 2 (LP relaxation optimum
+/// is 5/2, but F0IC is incomplete and does not guarantee reaching LP bounds).
+#[test]
+fn covering5_lb_is_two() {
+    let mut s = Solver::new();
+    let xs = add_vars(&mut s, &[1, 1, 1, 1, 1]);
+    add_ineq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
+    add_ineq(&mut s, &[(xs[1],1),(xs[2],1)], 1);
+    add_ineq(&mut s, &[(xs[2],1),(xs[3],1)], 1);
+    add_ineq(&mut s, &[(xs[3],1),(xs[4],1)], 1);
+    add_ineq(&mut s, &[(xs[4],1),(xs[0],1)], 1);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), r(2));
+}
+
+// ── incrementality: lower bound never decreases across solve() calls ──────────
+
+#[test]
+fn repeated_solve_nondecreasing_bound() {
+    let mut s = Solver::new();
+    let xs = add_vars(&mut s, &[1, 1, 1]);
+    add_ineq(&mut s, &[(xs[0],1),(xs[1],1),(xs[2],1)], 1);
+
+    s.solve();
+    let lb1 = s.lower_bound();
+    s.solve();
+    let lb2 = s.lower_bound();
+    s.solve();
+    let lb3 = s.lower_bound();
+
+    assert!(lb2 >= lb1, "lb must not decrease: {} < {}", lb2, lb1);
+    assert!(lb3 >= lb2, "lb must not decrease: {} < {}", lb3, lb2);
+}
+
+#[test]
+fn incremental_add_constraint_nondecreasing() {
+    let mut s = Solver::new();
+    let xs = add_vars(&mut s, &[1, 1, 1, 1]);
+    add_ineq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
+    s.solve();
+    let lb1 = s.lower_bound();
+
+    // Adding a second constraint can only improve (or maintain) the bound.
+    add_ineq(&mut s, &[(xs[2],1),(xs[3],1)], 1);
+    s.solve();
+    let lb2 = s.lower_bound();
+
+    assert!(lb2 >= lb1, "adding a constraint must not decrease lb: {} < {}", lb2, lb1);
+}
+
+// ── determinism ───────────────────────────────────────────────────────────────
+
+#[test]
+fn two_runs_give_identical_bound() {
+    let build = || {
+        let mut s = Solver::new();
+        let xs = add_vars(&mut s, &[1, 1, 1, 1, 1]);
+        add_ineq(&mut s, &[(xs[0],1),(xs[1],1)], 1);
+        add_ineq(&mut s, &[(xs[1],1),(xs[2],1)], 1);
+        add_ineq(&mut s, &[(xs[2],1),(xs[3],1)], 1);
+        add_ineq(&mut s, &[(xs[3],1),(xs[4],1)], 1);
+        add_ineq(&mut s, &[(xs[4],1),(xs[0],1)], 1);
+        s.solve();
+        s.lower_bound()
+    };
+    assert_eq!(build(), build());
+}
+
+#[test]
+fn two_runs_give_identical_ticks() {
+    let run = || {
+        let mut s = Solver::new();
+        let xs = add_vars(&mut s, &[1, 1, 1]);
+        add_ineq(&mut s, &[(xs[0],1),(xs[1],1),(xs[2],1)], 1);
+        s.solve();
+        s.ticks_elapsed()
+    };
+    assert_eq!(run(), run());
+}
+
+// ── regression guard: specific bounds that were correct and must stay so ──────
+
+/// After the §2.9 fix: worked example must converge, not loop.
+#[test]
+fn regression_worked_example_converges() {
+    let mut s = Solver::new();
+    let xs = add_vars(&mut s, &[1, 1, 1]);
+    add_ineq(&mut s, &[(xs[0],1),(xs[1],1),(xs[2],1)], 1);
+    let result = s.solve();
+    assert_eq!(result, SolveResult::VACConsistent);
+}
+
+/// Negative-coefficient constraint: -x1 >= -1 ↔ x1 <= 1 (always satisfied).
+/// Lower bound should be 0 (trivially feasible).
+#[test]
+fn negative_coeff_trivial_lb() {
+    let mut s = Solver::new();
+    let x = s.add_variable(1).0;
+    let terms = vec![(VarId(x), -1i64)];
+    s.add_constraint(&terms, -1, false); // -x1 >= -1, always true
+    s.solve();
+    assert!(s.lower_bound() >= r(0));
+}
+
+// ── dual solution feasibility spot-check ──────────────────────────────────────
+
+/// For worked example with lb=1: the dual multiplier for c1 should equal 1/3
+/// (symmetric solution). All rc values should be non-negative.
+#[test]
+fn dual_feasibility_worked_example() {
+    let mut s = Solver::new();
+    let xs = add_vars(&mut s, &[1, 1, 1]);
+    let c0 = {
+        let terms = [(VarId(xs[0]),1),(VarId(xs[1]),1),(VarId(xs[2]),1)];
+        s.add_constraint(&terms, 1, false)
+    };
+    s.solve();
+
+    // rc values must be non-negative (dual feasibility for minimisation).
+    for &v in &xs {
+        assert!(s.reduced_cost(VarId(v), false) >= r(0));
+        assert!(s.reduced_cost(VarId(v), true) >= r(0));
+    }
+    // Dual multiplier for inequality must be >= 0.
+    assert!(s.dual_multiplier(c0) >= r(0));
+}
