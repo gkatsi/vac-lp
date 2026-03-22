@@ -40,6 +40,7 @@ pub fn compute_step_size(
     dir: &Direction,
     rc: &mut ReducedCosts,
     ticks: &mut TickCounter,
+    rc_fixed_set: &[Option<bool>],
 ) -> EptStepResult {
     let zero = Rational::zero();
 
@@ -103,6 +104,10 @@ pub fn compute_step_size(
         if c_j == zero {
             continue;
         }
+        // RC-fixed: infinite reduced cost in the forbidden direction → no breakpoint.
+        if rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
+            continue;
+        }
         if c_j > zero {
             // Breakpoint where rc1(j) is exhausted.
             let k_val = rc.rc1(j) / c_j;
@@ -151,21 +156,29 @@ pub fn compute_step_size(
 /// - Each dirty inequality slack i: `rc_slack[i] -= k × d_i`.
 /// - Each dirty equality weight i: `rc_slack[i] += k × eq_weight[i]`.
 /// - `δ_∅ += k × R`.
-pub fn apply_ept(dir: &Direction, k: Rational, rc: &mut ReducedCosts, ticks: &mut TickCounter) {
+pub fn apply_ept(
+    dir: &Direction,
+    k: Rational,
+    rc: &mut ReducedCosts,
+    ticks: &mut TickCounter,
+    rc_fixed_set: &[Option<bool>],
+) {
     let zero = Rational::zero();
 
-    // Charge for updating dirty variables.
+    // Charge for updating dirty variables (excluding RC-fixed ones).
     let n_dirty = dir
         .dirty_vars()
         .iter()
-        .filter(|&&j| dir.coeff(j) != zero)
+        .filter(|&&j| {
+            dir.coeff(j) != zero && rc_fixed_set.get(j.0 as usize).copied().flatten().is_none()
+        })
         .count() as u64;
     charge_span!(ticks, EPT_ALPHA * n_dirty, "ept_apply");
 
-    // Update variables.
+    // Update free variables only; RC-fixed variables have infinite reduced cost.
     for &j in dir.dirty_vars() {
         let c_j = dir.coeff(j);
-        if c_j != zero {
+        if c_j != zero && rc_fixed_set.get(j.0 as usize).copied().flatten().is_none() {
             rc.apply_ept_variable(j, k * c_j);
         }
     }
@@ -274,11 +287,12 @@ mod tests {
             r(1),
             &mut dir,
             &mut ticks(),
+            &[],
         );
         assert!(matches!(cr, ConflictAnalysisResult::Ok));
         let mut rc = crate::reduced_costs::ReducedCosts::new(&[1, 1], 1);
         // d_C0 = -1 (not >0), so rounding_zero_slack check is not triggered.
-        let result = compute_step_size(&dir, &mut rc, &mut ticks());
+        let result = compute_step_size(&dir, &mut rc, &mut ticks(), &[]);
         assert!(
             matches!(result, EptStepResult::Step(_)),
             "should not Discard for d<0 slack"

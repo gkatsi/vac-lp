@@ -41,6 +41,7 @@ fn worked_example_undershoot_no_resolution() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
@@ -84,6 +85,7 @@ fn overshoot_equality_no_resolution() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
@@ -136,6 +138,7 @@ fn resolution_against_inequality() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
@@ -196,6 +199,7 @@ fn resolution_equality_and_complement_substitution() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
@@ -246,6 +250,7 @@ fn abort_when_rhs_nonpositive() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
     );
 
     // After resolution: R = 1 + (-1×1) = 0 → Abort.
@@ -293,6 +298,7 @@ fn abort_on_overflow() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Abort));
@@ -330,6 +336,7 @@ fn ticks_charged_for_resolution() {
         theta,
         &mut dir,
         &mut t,
+        &[],
     );
     assert!(t.elapsed() > 0);
 }
@@ -364,6 +371,7 @@ fn direction_reset_clears_state() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
     );
     assert_eq!(dir.coeff(x[0]), r(1));
 
@@ -377,6 +385,7 @@ fn direction_reset_clears_state() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
     );
     assert_eq!(dir.rhs, r(1));
     assert_eq!(dir.coeff(x[0]), r(1));
@@ -411,6 +420,7 @@ fn dirty_lists_populated() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
     );
 
     // dirty_vars contains x0 and x1 (coeff != 0 after analysis)

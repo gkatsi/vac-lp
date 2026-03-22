@@ -122,6 +122,10 @@ pub enum ConflictAnalysisResult {
 ///
 /// `overshoot = true` means the conflict was an overshoot (equality,
 /// `LHS_min > residual`, σ = −1); `false` means undershoot (σ = +1).
+///
+/// RC-fixed variables (those with `rc_fixed_set[j] = Some(v)`) are treated as
+/// absent: their constant contribution `σ · a_j · v` is folded into the RHS
+/// instead of adding them to the direction.
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_conflict(
     conflict_c: ConstraintId,
@@ -132,6 +136,7 @@ pub fn analyze_conflict(
     theta: Rational,
     dir: &mut Direction,
     ticks: &mut TickCounter,
+    rc_fixed_set: &[Option<bool>],
 ) -> ConflictAnalysisResult {
     dir.reset();
 
@@ -146,12 +151,18 @@ pub fn analyze_conflict(
 
     for (j, a_j) in matrix.row(conflict_c) {
         let c_j = sigma * Rational::from(a_j);
-        if c_j != zero {
-            if dir.coeff[j.0 as usize] == zero {
-                dir.dirty_vars.push(j);
-            }
-            dir.coeff[j.0 as usize] = c_j;
+        if c_j == zero {
+            continue;
         }
+        // RC-fixed: substitute constant value into RHS; don't add to direction.
+        if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+            dir.rhs -= c_j * Rational::from(v as i64);
+            continue;
+        }
+        if dir.coeff[j.0 as usize] == zero {
+            dir.dirty_vars.push(j);
+        }
+        dir.coeff[j.0 as usize] = c_j;
     }
 
     if matrix.is_equality(conflict_c) {
@@ -175,6 +186,12 @@ pub fn analyze_conflict(
     for j in trail.iter_rev() {
         let c_j = dir.coeff[j.0 as usize];
         if c_j == zero {
+            continue;
+        }
+        // RC-fixed variable introduced during resolution: substitute and eliminate.
+        if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+            dir.rhs -= c_j * Rational::from(v as i64);
+            dir.coeff[j.0 as usize] = zero;
             continue;
         }
         if rc.rounding_zero(j) {

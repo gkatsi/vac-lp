@@ -245,7 +245,15 @@ pub fn vac(
 
             // ── Phase 3: Conflict analysis ─────────────────────────────────
             let ca_result = analyze_conflict(
-                conflict_c, overshoot, matrix, &trail, rc, theta, &mut dir, ticks,
+                conflict_c,
+                overshoot,
+                matrix,
+                &trail,
+                rc,
+                theta,
+                &mut dir,
+                ticks,
+                &rc_fixed_set,
             );
 
             if matches!(ca_result, ConflictAnalysisResult::Abort) {
@@ -254,7 +262,7 @@ pub fn vac(
             }
 
             // ── Phase 4: Compute step size ─────────────────────────────────
-            match compute_step_size(&dir, rc, ticks) {
+            match compute_step_size(&dir, rc, ticks, &rc_fixed_set) {
                 EptStepResult::Infeasible => {
                     return StopReason::Infeasible;
                 }
@@ -264,7 +272,7 @@ pub fn vac(
                     continue;
                 }
                 EptStepResult::Step(k) => {
-                    apply_ept(&dir, k, rc, ticks);
+                    apply_ept(&dir, k, rc, ticks, &rc_fixed_set);
                     improved = true;
                     if let Some(ub) = upper_bound {
                         rc_fix_scan(nv, rc, ub, &mut rc_fixed_set, rc_fixed);
@@ -372,13 +380,23 @@ fn foic_pass(
 
         charge_span!(ticks, F0IC_CONSTRAINT_BETA, "f0ic_constraint");
 
-        // Build knapsack variables from this constraint row.
+        // Build knapsack variables from this constraint row, excluding RC-fixed
+        // variables. Fixed variables contribute a_j·v_j to the LHS as a
+        // constant, so we subtract that from the residual instead.
+        let mut residual = Rational::from(matrix.rhs(c_id));
         let vars: Vec<KnapsackVar> = matrix
             .row(c_id)
-            .map(|(j, a_j)| KnapsackVar {
-                id: j,
-                a_j,
-                c_j: rc.knapsack_cost(j),
+            .filter_map(|(j, a_j)| {
+                if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+                    residual -= Rational::from(a_j) * Rational::from(v as i64);
+                    None
+                } else {
+                    Some(KnapsackVar {
+                        id: j,
+                        a_j,
+                        c_j: rc.knapsack_cost(j),
+                    })
+                }
             })
             .collect();
 
@@ -389,7 +407,6 @@ fn foic_pass(
             Some(rc.rc_slack(c_id))
         };
 
-        let residual = Rational::from(matrix.rhs(c_id));
         let kr = solve_knapsack(&vars, rc_slack_opt, residual, ticks);
 
         let k = kr.y_c - rc.rc_slack(c_id);
@@ -457,13 +474,15 @@ fn apply_constraint_ept(
         None => overflow!(),
     };
 
-    // ── Pre-check k × rhs ─────────────────────────────────────────────────
-    let rhs_product = match checked_mul_wide(k, Rational::from(matrix.rhs(c_id))) {
+    // ── Pre-check k × rhs (will be reduced by fixed-variable contributions) ─
+    let mut rhs_product = match checked_mul_wide(k, Rational::from(matrix.rhs(c_id))) {
         Some(v) => v,
         None => overflow!(),
     };
 
     // ── Pre-check per-variable updates and accumulate δ_∅ increment ──────
+    // RC-fixed variables are absent: their constant LHS contribution a_j·v_j
+    // is subtracted from the rhs_product instead of updating their rc.
     let mut dz_increment = zero;
     let mut var_updates: Vec<(crate::model::VarId, Rational)> = Vec::new();
 
@@ -473,6 +492,19 @@ fn apply_constraint_ept(
             Some(v) => v,
             None => overflow!(),
         };
+
+        // RC-fixed: fold k·a_j·v_j into the rhs adjustment; skip rc update.
+        if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+            let fixed_contribution = match checked_mul_wide(k_aj, Rational::from(v as i64)) {
+                Some(fv) => fv,
+                None => overflow!(),
+            };
+            rhs_product = match checked_add_wide(rhs_product, -fixed_contribution) {
+                Some(v) => v,
+                None => overflow!(),
+            };
+            continue;
+        }
 
         let s = rc.rc_signed(j);
         let rc0 = if s > zero { s } else { zero };
