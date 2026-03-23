@@ -145,6 +145,7 @@ fn main() {
 
     // Build solver from model.
     let mut solver = Solver::with_budget(tick_budget);
+    solver.set_var_names(model.var_names.clone());
     if let Some(ub) = upper_bound {
         solver.set_upper_bound(ub);
     }

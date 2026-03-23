@@ -6,7 +6,7 @@
 
 use num_traits::Zero;
 
-use crate::model::{ConstraintId, VarId};
+use crate::model::{ConstraintId, Problem, VarId};
 use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::{ConstraintMatrix, build_csc};
@@ -91,6 +91,8 @@ pub struct Solver {
     budget: u64,
     /// Ticks elapsed in the most recent `solve()` call.
     last_ticks: u64,
+    /// Optional variable names (from LP parser) used in debug output.
+    var_names: Vec<String>,
 }
 
 impl Solver {
@@ -111,7 +113,14 @@ impl Solver {
             fixed_literals: Vec::new(),
             budget,
             last_ticks: 0,
+            var_names: Vec::new(),
         }
+    }
+
+    /// Set variable names for debug output (e.g. from the LP parser).
+    /// `names[j]` is the name of `VarId(j as u32)`.
+    pub fn set_var_names(&mut self, names: Vec<String>) {
+        self.var_names = names;
     }
 
     /// Add a variable. Returns its `VarId`.
@@ -160,9 +169,13 @@ impl Solver {
         let mut prev_bound = self.rc.delta_zero();
         let mut prev_ticks = 0u64;
         let mut rc_fixed: Vec<(VarId, bool)> = Vec::new();
+        let problem = Problem {
+            matrix: &self.matrix,
+            var_index: &var_index,
+            var_names: &self.var_names,
+        };
         let reason = vac(
-            &self.matrix,
-            &var_index,
+            &problem,
             &mut self.rc,
             &mut ticks,
             &mut |event| {

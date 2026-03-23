@@ -214,6 +214,7 @@ mod tests {
     use super::*;
     use crate::conflict::{ConflictAnalysisResult, analyze_conflict};
     use crate::model::ModelBuilder;
+    use crate::propagation::ConflictKind;
     use crate::rational::r;
     use crate::ticks::TickCounter;
     use crate::trail::Trail;
@@ -280,13 +281,14 @@ mod tests {
         let mut dir = crate::conflict::Direction::new(2, 1);
         let cr = analyze_conflict(
             c0,
-            false,
+            ConflictKind::Undershoot,
             &model.matrix,
             &trail,
             &rc_init,
             r(1),
             &mut dir,
             &mut ticks(),
+            &[],
             &[],
         );
         assert!(matches!(cr, ConflictAnalysisResult::Ok));

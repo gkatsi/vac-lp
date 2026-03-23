@@ -1,5 +1,6 @@
 use vac_lp::conflict::{ConflictAnalysisResult, Direction, analyze_conflict};
 use vac_lp::model::ModelBuilder;
+use vac_lp::propagation::ConflictKind;
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::ticks::TickCounter;
@@ -34,13 +35,14 @@ fn worked_example_undershoot_no_resolution() {
     let mut dir = Direction::new(3, 1);
     let result = analyze_conflict(
         c0,
-        false,
+        ConflictKind::Undershoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
 
@@ -78,13 +80,14 @@ fn overshoot_equality_no_resolution() {
     let mut dir = Direction::new(2, 1);
     let result = analyze_conflict(
         c0,
-        true,
+        ConflictKind::Overshoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
 
@@ -131,13 +134,14 @@ fn resolution_against_inequality() {
     let mut dir = Direction::new(3, 2);
     let result = analyze_conflict(
         c1,
-        false,
+        ConflictKind::Undershoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
 
@@ -192,13 +196,14 @@ fn resolution_equality_and_complement_substitution() {
     let mut dir = Direction::new(3, 2);
     let result = analyze_conflict(
         c1,
-        false,
+        ConflictKind::Undershoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
 
@@ -209,6 +214,58 @@ fn resolution_equality_and_complement_substitution() {
     assert_eq!(dir.coeff(x[2]), r(1));
     assert_eq!(dir.slack_coeff(c1), r(-1));
     assert_eq!(dir.eq_weight(e0), r(1)); // resolution multiplier for equality
+}
+
+// ── No double-use of a reason constraint ─────────────────────────────────────
+
+#[test]
+fn no_double_resolution_via_same_reason_constraint() {
+    // C0 (reason):   x0 + x1 >= 1  (RHS=1)
+    // C1 (conflict): x0 - x1 >= 0  (RHS=0, undershoot when x0=0 and x1=1)
+    //
+    // Trail: x0=0 Propagated(C0), x1=1 Propagated(C0)  — same reason.
+    // rc1(x0)=5 (expensive to set 1), rc(x1)=0.
+    // theta=10 > rc1(x0)=5, so without the fix x0 would be "resolved" too.
+    //
+    // Direction from C1 (σ=1): c_{x0}=1, c_{x1}=-1, rhs=0.
+    // Trail reversed → x1 first, then x0.
+    //   x1 (c=-1): Propagated(C0). λ=1. c_{x0}→2, rhs→1. Mark C0 used.
+    //   x0 (c=2):  Propagated(C0) — already used → skip (leave c_{x0}=2).
+    // Without fix: resolve x0 via C0 too: λ=-2, rhs→-1 → Abort.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(5), b.add_variable(0)];
+    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c1 = b.add_constraint(&[(x[0], 1), (x[1], -1)], 0, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    trail.push_propagated(x[0], false, c0);
+    trail.push_propagated(x[1], true, c0);
+
+    let rc = ReducedCosts::new(&[5, 0], 2);
+    let theta = r(10);
+
+    let mut dir = Direction::new(2, 2);
+    let result = analyze_conflict(
+        c1,
+        ConflictKind::Undershoot,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+        &[],
+        &[],
+    );
+
+    assert!(
+        matches!(result, ConflictAnalysisResult::Ok),
+        "expected Ok, got Abort (double-resolution via C0 cancels rhs)"
+    );
+    assert_eq!(dir.rhs, r(1));
+    assert_eq!(dir.coeff(x[0]), r(2)); // x0 left as boundary variable
+    assert_eq!(dir.coeff(x[1]), r(0)); // x1 resolved away
 }
 
 // ── R ≤ 0 defensive check → Abort ────────────────────────────────────────────
@@ -243,13 +300,14 @@ fn abort_when_rhs_nonpositive() {
     let mut dir = Direction::new(2, 2);
     let result = analyze_conflict(
         c_conflict,
-        false,
+        ConflictKind::Undershoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
 
@@ -291,13 +349,14 @@ fn abort_on_overflow() {
     let mut dir = Direction::new(2, 2);
     let result = analyze_conflict(
         c_conflict,
-        false,
+        ConflictKind::Undershoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
 
@@ -329,13 +388,14 @@ fn ticks_charged_for_resolution() {
     let mut dir = Direction::new(3, 2);
     analyze_conflict(
         c1,
-        false,
+        ConflictKind::Undershoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut t,
+        &[],
         &[],
     );
     assert!(t.elapsed() > 0);
@@ -364,7 +424,7 @@ fn direction_reset_clears_state() {
     // First analysis
     analyze_conflict(
         c0,
-        false,
+        ConflictKind::Undershoot,
         &model.matrix,
         &trail,
         &rc,
@@ -372,19 +432,21 @@ fn direction_reset_clears_state() {
         &mut dir,
         &mut ticks(),
         &[],
+        &[],
     );
     assert_eq!(dir.coeff(x[0]), r(1));
 
     // Second analysis — should see fresh state (reset happens internally).
     analyze_conflict(
         c0,
-        false,
+        ConflictKind::Undershoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
     assert_eq!(dir.rhs, r(1));
@@ -413,13 +475,14 @@ fn dirty_lists_populated() {
     let mut dir = Direction::new(2, 1);
     analyze_conflict(
         c0,
-        false,
+        ConflictKind::Undershoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
 

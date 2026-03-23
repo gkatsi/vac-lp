@@ -1,4 +1,4 @@
-use vac_lp::model::{ModelBuilder, VarId};
+use vac_lp::model::{ModelBuilder, Problem, VarId};
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::ticks::TickCounter;
@@ -21,8 +21,11 @@ fn worked_example_delta_zero_is_one() {
     let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
     let mut ticks = TickCounter::unlimited();
     let reason = vac(
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut rc,
         &mut ticks,
         &mut |_| {},
@@ -66,8 +69,11 @@ fn infeasible_returns_infeasible() {
     rc.set_signed(x, r(-2)); // rc0=0, rc1=2
     let mut ticks = TickCounter::unlimited();
     let reason = vac(
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut rc,
         &mut ticks,
         &mut |_| {},
@@ -94,8 +100,11 @@ fn budget_exhaustion_stops_early() {
     let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
     let mut ticks = TickCounter::new(0); // Tiny budget
     let reason = vac(
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut rc,
         &mut ticks,
         &mut |_| {},
@@ -123,8 +132,11 @@ fn deterministic_output() {
         let mut rc = ReducedCosts::new(&[1, 2], 1);
         let mut ticks = TickCounter::unlimited();
         vac(
-            &model.matrix,
-            &model.var_index,
+            &Problem {
+                matrix: &model.matrix,
+                var_index: &model.var_index,
+                var_names: &[],
+            },
             &mut rc,
             &mut ticks,
             &mut |_| {},
@@ -150,8 +162,11 @@ fn two_independent_constraints() {
     let mut rc = ReducedCosts::new(&[1, 1], 2);
     let mut ticks = TickCounter::unlimited();
     vac(
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut rc,
         &mut ticks,
         &mut |_| {},
@@ -179,8 +194,11 @@ fn theta_halving_increases_bound() {
     let mut rc = ReducedCosts::new(&[1, 1], 1);
     let mut ticks = TickCounter::unlimited();
     vac(
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut rc,
         &mut ticks,
         &mut |_| {},
@@ -216,8 +234,11 @@ fn stops_early_when_no_costs_below_theta() {
     let mut rc = ReducedCosts::new(&[1, 3], 1);
     let mut theta_events = 0u32;
     vac(
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut rc,
         &mut TickCounter::unlimited(),
         &mut |event| {
@@ -234,6 +255,72 @@ fn stops_early_when_no_costs_below_theta() {
     assert_eq!(
         theta_events, 1,
         "expected 1 theta-level pass, got {theta_events}"
+    );
+}
+
+// ── Consecutive k=0 discards via variable-breakpoint path ────────────────────
+//
+// Reproduces the infinite-loop bug: resolution through an equality introduces
+// unfixed variables (v1..v5) with c_j > 0 and rc1=0 into the direction.  Their
+// zero-breakpoints drain the slope to ≤ 0 at k=0 (variable path, not slack).
+// Nothing changes between iterations → same conflict → same direction → loop.
+//
+// Model (9 variables, 3 constraints):
+//   C0: a + b >= 2                              (conflict constraint)
+//   C1: 3a - v1 - v2 - v3 - v4 - v5 - p = 1   (equality; forces a=1 when p=0)
+//   C2: q - b >= 0                              (forces b=0 when q=0)
+//   obj:  a=0, b=0, v1..v5=0, p=2, q=2
+//   theta=2: p,q virtually fixed to 0.
+//
+// Direction after conflict analysis: c_q=1, c_p=1/3, c_v1..v5=1/3, R=5/3.
+// Slope at k=0: R - 5*(1/3) = 0 ≤ 0. Discard. No slack hard cap.
+#[test]
+fn consecutive_variable_breakpoint_discards() {
+    let mut b = ModelBuilder::new();
+    // Variables: a, b, v1..v5, p, q. Objectives all 0 except p=2, q=2.
+    let a = b.add_variable(0);
+    let bv = b.add_variable(0);
+    let v1 = b.add_variable(0);
+    let v2 = b.add_variable(0);
+    let v3 = b.add_variable(0);
+    let v4 = b.add_variable(0);
+    let v5 = b.add_variable(0);
+    let p = b.add_variable(2);
+    let q = b.add_variable(2);
+
+    // C0: a + b >= 2
+    b.add_constraint(&[(a, 1), (bv, 1)], 2, false);
+    // C1: 3a - v1 - v2 - v3 - v4 - v5 - p = 1 (equality)
+    b.add_constraint(
+        &[
+            (a, 3),
+            (v1, -1),
+            (v2, -1),
+            (v3, -1),
+            (v4, -1),
+            (v5, -1),
+            (p, -1),
+        ],
+        1,
+        true,
+    );
+    // C2: q - b >= 0
+    b.add_constraint(&[(q, 1), (bv, -1)], 0, false);
+
+    let model = b.build();
+    let mut rc = ReducedCosts::new(&[0, 0, 0, 0, 0, 0, 0, 2, 2], 3);
+    let mut ticks = TickCounter::unlimited();
+    vac(
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
+        &mut rc,
+        &mut ticks,
+        &mut |_| {},
+        None,
+        &mut Vec::<(VarId, bool)>::new(),
     );
 }
 
@@ -260,8 +347,11 @@ fn step_events_emitted_after_each_ept() {
 
     let mut step_events = 0u32;
     vac(
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut rc,
         &mut TickCounter::unlimited(),
         &mut |event| {

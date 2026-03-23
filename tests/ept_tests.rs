@@ -1,6 +1,7 @@
 use vac_lp::conflict::{Direction, analyze_conflict};
 use vac_lp::ept::{EptStepResult, apply_ept, compute_step_size};
 use vac_lp::model::ModelBuilder;
+use vac_lp::propagation::ConflictKind;
 use vac_lp::rational::{r, rat};
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::ticks::TickCounter;
@@ -57,13 +58,14 @@ fn setup_worked_example() -> (ReducedCosts, Direction, vac_lp::model::Constraint
     let mut dir = Direction::new(3, 1);
     analyze_conflict(
         c0,
-        false,
+        ConflictKind::Undershoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
     (rc, dir, c0)
@@ -113,13 +115,14 @@ fn setup_bottleneck() -> (ReducedCosts, Direction) {
     let mut dir = Direction::new(3, 1);
     analyze_conflict(
         c0,
-        false,
+        ConflictKind::Undershoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
     (rc, dir)
@@ -150,13 +153,14 @@ fn negative_coeff_projection_gain() {
     let mut dir = Direction::new(2, 1);
     analyze_conflict(
         e0,
-        true,
+        ConflictKind::Overshoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
     // Direction: c_x0=-1, c_x1=1, eq_weight[e0]=-1, rhs=1.
@@ -198,13 +202,14 @@ fn infeasible_when_unbounded() {
     let mut dir = Direction::new(1, 1);
     analyze_conflict(
         c0,
-        true,
+        ConflictKind::Overshoot,
         &model.matrix,
         &trail,
         &rc,
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
         &[],
     );
     // c_x=1, R=3 → infeasible (slope stays at 2 after all breakpoints)

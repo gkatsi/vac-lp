@@ -7,12 +7,12 @@ use crate::charge_span;
 use crate::conflict::{ConflictAnalysisResult, Direction, analyze_conflict};
 use crate::ept::{EptStepResult, apply_ept, compute_step_size};
 use crate::knapsack::{KnapsackVar, solve_knapsack};
-use crate::model::{ConstraintId, VarId};
-use crate::propagation::{PropResult, propagate_constraint};
+use crate::model::{ConstraintId, Problem, VarId};
+use crate::propagation::{ConflictKind, PropResult, propagate_constraint};
 use crate::rational::Rational;
 use crate::rational::{checked_add_wide, checked_mul_wide};
 use crate::reduced_costs::ReducedCosts;
-use crate::sparse::{ConstraintMatrix, VariableIndex};
+use crate::sparse::ConstraintMatrix;
 use crate::ticks::{TickCounter, costs::F0IC_CONSTRAINT_BETA};
 use crate::trail::{PropQueue, Trail};
 
@@ -117,16 +117,15 @@ fn rc_fix_scan(
 /// - When `upper_bound` is provided, performs reduced-cost fixing after every
 ///   EPT step and appends newly fixed `(VarId, value)` pairs to `rc_fixed`.
 pub fn vac(
-    matrix: &ConstraintMatrix,
-    var_index: &VariableIndex,
+    problem: &Problem<'_>,
     rc: &mut ReducedCosts,
     ticks: &mut TickCounter,
     on_event: &mut dyn FnMut(VacEvent),
     upper_bound: Option<Rational>,
     rc_fixed: &mut Vec<(VarId, bool)>,
 ) -> StopReason {
-    let nc = matrix.num_constraints();
-    let nv = var_index.num_vars();
+    let nc = problem.matrix.num_constraints();
+    let nv = problem.var_index.num_vars();
 
     // Build rc_fixed_set from the incoming rc_fixed list.
     let mut rc_fixed_set: Vec<Option<bool>> = vec![None; nv];
@@ -136,7 +135,7 @@ pub fn vac(
 
     // F∅IC preprocessing.
     foic(
-        matrix,
+        problem.matrix,
         rc,
         ticks,
         on_event,
@@ -172,6 +171,7 @@ pub fn vac(
         }
 
         let mut improved = false;
+        let mut consecutive_discards: u32 = 0;
 
         loop {
             if ticks.budget_exceeded() {
@@ -189,6 +189,13 @@ pub fn vac(
             queue.clear();
 
             // ── Phase 1: Virtual phase ─────────────────────────────────────
+            let vn = |j: VarId| -> String {
+                problem
+                    .var_names
+                    .get(j.0 as usize)
+                    .cloned()
+                    .unwrap_or_else(|| format!("x{}", j.0))
+            };
             for j_idx in 0..nv {
                 let j = crate::model::VarId(j_idx as u32);
                 if trail.is_fixed(j) {
@@ -198,8 +205,10 @@ pub fn vac(
                     continue;
                 }
                 if rc.rc0(j) >= theta {
+                    eprintln!("[VIRT] {}=1 (rc0={} >= theta={})", vn(j), rc.rc0(j), theta);
                     trail.push_decision(j, true);
                 } else if rc.rc1(j) >= theta {
+                    eprintln!("[VIRT] {}=0 (rc1={} >= theta={})", vn(j), rc.rc1(j), theta);
                     trail.push_decision(j, false);
                 }
             }
@@ -207,30 +216,33 @@ pub fn vac(
             // Initialize propagation queue: RC-fixed constraints first so they
             // are propagated before theta-based fixings.
             for &(j, _) in &rc_fixed[..in_trail] {
-                for c_id in var_index.constraints_of(j) {
+                for c_id in problem.var_index.constraints_of(j) {
                     queue.enqueue(c_id);
                 }
             }
             for c_idx in 0..nc {
                 let c_id = ConstraintId(c_idx as u32);
-                if matrix.row(c_id).any(|(j, _)| trail.is_fixed(j)) {
+                if problem.matrix.row(c_id).any(|(j, _)| trail.is_fixed(j)) {
                     queue.enqueue(c_id);
                 }
             }
 
             // ── Phase 2: Propagation ───────────────────────────────────────
-            let mut conflict: Option<(ConstraintId, bool)> = None;
+            let mut conflict: Option<(ConstraintId, ConflictKind)> = None;
 
             while let Some(c_id) = queue.dequeue() {
                 match propagate_constraint(
-                    c_id, matrix, var_index, &mut trail, rc, &mut queue, ticks,
+                    c_id,
+                    problem,
+                    &mut trail,
+                    rc,
+                    Some(theta),
+                    &mut queue,
+                    ticks,
                 ) {
                     PropResult::Ok => {}
-                    PropResult::Conflict {
-                        constraint,
-                        overshoot,
-                    } => {
-                        conflict = Some((constraint, overshoot));
+                    PropResult::Conflict { constraint, kind } => {
+                        conflict = Some((constraint, kind));
                         break;
                     }
                 }
@@ -241,39 +253,94 @@ pub fn vac(
                 break;
             }
 
-            let (conflict_c, overshoot) = conflict.unwrap();
+            let (conflict_c, kind) = conflict.unwrap();
 
             // ── Phase 3: Conflict analysis ─────────────────────────────────
             let ca_result = analyze_conflict(
                 conflict_c,
-                overshoot,
-                matrix,
+                kind,
+                problem.matrix,
                 &trail,
                 rc,
                 theta,
                 &mut dir,
                 ticks,
                 &rc_fixed_set,
+                problem.var_names,
             );
 
             if matches!(ca_result, ConflictAnalysisResult::Abort) {
                 // Arithmetic overflow or R<=0: discard this direction, continue.
+                consecutive_discards = 0; // different path, not the same stuck loop
                 continue;
             }
 
             // ── Phase 4: Compute step size ─────────────────────────────────
             match compute_step_size(&dir, rc, ticks, &rc_fixed_set) {
                 EptStepResult::Infeasible => {
+                    eprintln!("[EPT] infeasible");
                     return StopReason::Infeasible;
                 }
                 EptStepResult::Discard => {
                     // k=0 bottleneck already handled by compute_step_size
                     // (sets rounding_zero_slack flags). Continue.
+                    let zero = crate::rational::Rational::zero();
+                    let vn = |j: VarId| -> String {
+                        problem
+                            .var_names
+                            .get(j.0 as usize)
+                            .cloned()
+                            .unwrap_or_else(|| format!("x{}", j.0))
+                    };
+                    let bottleneck_vars: Vec<_> = dir
+                        .dirty_vars()
+                        .iter()
+                        .filter(|&&j| {
+                            (dir.coeff(j) > zero && rc.rc1(j) == zero)
+                                || (dir.coeff(j) < zero && rc.rc0(j) == zero)
+                        })
+                        .map(|&j| format!("{}(c={})", vn(j), dir.coeff(j)))
+                        .collect();
+                    let total_vars = dir
+                        .dirty_vars()
+                        .iter()
+                        .filter(|&&j| dir.coeff(j) != zero)
+                        .count();
+                    let slack_info: Vec<_> = dir
+                        .dirty_slacks()
+                        .iter()
+                        .filter(|&&i| dir.slack_coeff(i) > zero)
+                        .map(|&i| {
+                            format!(
+                                "C{}:d={} rc_slack={} rz={}",
+                                i.0,
+                                dir.slack_coeff(i),
+                                rc.rc_slack(i),
+                                rc.rounding_zero_slack(i),
+                            )
+                        })
+                        .collect();
+                    eprintln!(
+                        "[EPT] discard (k=0)  vars={} bottleneck=[{}]  slacks: {}",
+                        total_vars,
+                        bottleneck_vars.join(", "),
+                        slack_info.join(", "),
+                    );
+                    consecutive_discards += 1;
+                    assert!(
+                        consecutive_discards <= 1,
+                        "BUG: consecutive k=0 discards at theta={theta} — \
+                         same direction produced twice with no progress. \
+                         vars={total_vars} slacks=[{}]",
+                        slack_info.join(", "),
+                    );
                     continue;
                 }
                 EptStepResult::Step(k) => {
+                    eprintln!("[EPT] step k={}", k);
                     apply_ept(&dir, k, rc, ticks, &rc_fixed_set);
                     improved = true;
+                    consecutive_discards = 0;
                     if let Some(ub) = upper_bound {
                         rc_fix_scan(nv, rc, ub, &mut rc_fixed_set, rc_fixed);
                     }
@@ -295,18 +362,23 @@ pub fn vac(
         });
 
         if !improved {
-            // If no variable has a reduced cost strictly below theta, halving
-            // theta can never expose a new variable to fix: stop early.
-            let any_below = (0..nv).any(|j_idx| {
+            // Next theta is the smaller of theta/2 and the largest rc strictly
+            // below theta. The halving ensures geometric convergence; the rc
+            // jump skips past regions where no variable would be newly fixed.
+            let zero = Rational::zero();
+            let half_theta = theta / Rational::from(2i64);
+            let mut best_rc = zero;
+            for j_idx in 0..nv {
                 let j = crate::model::VarId(j_idx as u32);
                 let m = rc.rc0(j).max(rc.rc1(j));
-                m > Rational::zero() && m < theta
-            });
-            if !any_below {
+                if m > zero && m < theta && m > best_rc {
+                    best_rc = m;
+                }
+            }
+            if best_rc <= zero {
                 break;
             }
-            // No progress at this theta level — halve theta.
-            theta /= Rational::from(2i64);
+            theta = half_theta.min(best_rc);
             rc.reset_rounding_zero_flags();
         }
     }

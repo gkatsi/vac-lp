@@ -1,5 +1,5 @@
 use vac_lp::lp_parser::{ParseError, parse_lp};
-use vac_lp::model::VarId;
+use vac_lp::model::{Problem, VarId};
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
 
@@ -29,8 +29,11 @@ End
     use vac_lp::vac::vac;
     let mut rc = rc;
     vac(
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut rc,
         &mut TickCounter::unlimited(),
         &mut |_| {},

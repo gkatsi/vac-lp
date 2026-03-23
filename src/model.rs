@@ -17,6 +17,17 @@ pub struct VarId(pub u32);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct ConstraintId(pub u32);
 
+/// Read-only view of a problem instance, bundling the three non-mutable
+/// inputs that travel together through the VAC algorithm.
+pub struct Problem<'a> {
+    /// Constraint matrix (CSR).
+    pub matrix: &'a ConstraintMatrix,
+    /// Variable index (CSC, derived from matrix).
+    pub var_index: &'a VariableIndex,
+    /// Original variable names from the LP file (empty when not available).
+    pub var_names: &'a [String],
+}
+
 /// The built model: constraint matrix plus associated metadata.
 pub struct Model {
     pub matrix: ConstraintMatrix,
@@ -27,6 +38,8 @@ pub struct Model {
     pub num_vars: usize,
     /// Number of constraints.
     pub num_constraints: usize,
+    /// Original variable names in declaration order (empty when built from ModelBuilder directly).
+    pub var_names: Vec<String>,
 }
 
 /// Builder for constructing a `Model` incrementally.
@@ -94,6 +107,7 @@ impl ModelBuilder {
             obj: self.obj,
             num_vars,
             num_constraints,
+            var_names: Vec::new(),
         }
     }
 }

@@ -9,6 +9,7 @@ use num_traits::Zero;
 #[allow(unused_imports)]
 use crate::charge_span;
 use crate::model::{ConstraintId, VarId};
+use crate::propagation::ConflictKind;
 use crate::rational::{Rational, checked_add, checked_div, checked_mul};
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::ConstraintMatrix;
@@ -117,11 +118,49 @@ pub enum ConflictAnalysisResult {
     Abort,
 }
 
+/// Mark trail-fixed variables that are in the "clausal reason" for a conflict
+/// or propagation on constraint `c_id`.
+///
+/// For undershoot/LP-dual (overshoot=false): marks variable j when
+/// `max(a_j, 0) − a_j·val_j > 0` — the assignment decreases the LHS.
+///
+/// For overshoot (overshoot=true, equality only): marks variable j when
+/// `a_j·val_j − min(a_j, 0) > 0` — the assignment increases the LHS beyond
+/// the minimum.
+///
+/// `exclude` is skipped (the propagated variable in propagation reasons).
+fn mark_reason(
+    c_id: ConstraintId,
+    overshoot: bool,
+    matrix: &ConstraintMatrix,
+    trail: &Trail,
+    marked: &mut [bool],
+    exclude: Option<VarId>,
+) {
+    for (j, a_j) in matrix.row(c_id) {
+        if Some(j) == exclude || !trail.is_fixed(j) {
+            continue;
+        }
+        let val = if trail.value(j) == Some(true) {
+            1i64
+        } else {
+            0i64
+        };
+        let damage = if overshoot {
+            a_j * val - a_j.min(0)
+        } else {
+            a_j.max(0) - a_j * val
+        };
+        if damage > 0 {
+            marked[j.0 as usize] = true;
+        }
+    }
+}
+
 /// Analyse the conflict at `conflict_c` and fill `dir` with the resulting
 /// direction. Internally resets `dir` before use.
 ///
-/// `overshoot = true` means the conflict was an overshoot (equality,
-/// `LHS_min > residual`, σ = −1); `false` means undershoot (σ = +1).
+/// `kind` determines σ: `Overshoot` → σ = −1, otherwise σ = +1.
 ///
 /// RC-fixed variables (those with `rc_fixed_set[j] = Some(v)`) are treated as
 /// absent: their constant contribution `σ · a_j · v` is folded into the RHS
@@ -129,7 +168,7 @@ pub enum ConflictAnalysisResult {
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_conflict(
     conflict_c: ConstraintId,
-    overshoot: bool,
+    kind: ConflictKind,
     matrix: &ConstraintMatrix,
     trail: &Trail,
     rc: &ReducedCosts,
@@ -137,11 +176,19 @@ pub fn analyze_conflict(
     dir: &mut Direction,
     ticks: &mut TickCounter,
     rc_fixed_set: &[Option<bool>],
+    var_names: &[String],
 ) -> ConflictAnalysisResult {
     dir.reset();
 
+    let vname = |j: VarId| -> String {
+        var_names
+            .get(j.0 as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("x{}", j.0))
+    };
+
     let zero = Rational::zero();
-    let sigma: Rational = if overshoot {
+    let sigma: Rational = if kind.overshoot() {
         Rational::from(-1i64)
     } else {
         Rational::from(1i64)
@@ -175,6 +222,134 @@ pub fn analyze_conflict(
 
     dir.rhs = sigma * Rational::from(matrix.rhs(conflict_c));
 
+    {
+        let lhs = matrix
+            .row(conflict_c)
+            .map(|(k, a)| {
+                let val = match trail.value(k) {
+                    Some(true) => "1",
+                    Some(false) => "0",
+                    None => "U",
+                };
+                if a == 1 {
+                    format!("{}[{}]", vname(k), val)
+                } else if a == -1 {
+                    format!("-{}[{}]", vname(k), val)
+                } else {
+                    format!("{}{}[{}]", a, vname(k), val)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("+")
+            .replace("+-", "-");
+        let rel = if matrix.is_equality(conflict_c) {
+            "="
+        } else {
+            "≥"
+        };
+        eprintln!(
+            "[CA] init: conflict C{} ({}{}{}) {} rhs={}",
+            conflict_c.0,
+            lhs,
+            rel,
+            matrix.rhs(conflict_c),
+            match kind {
+                ConflictKind::Undershoot => "undershoot",
+                ConflictKind::Overshoot => "overshoot",
+                ConflictKind::LpDual => "LP-dual",
+            },
+            dir.rhs,
+        );
+
+        // Print reduced costs of variables in the conflict constraint.
+        if kind == ConflictKind::LpDual {
+            // Collect unfixed variables with their knapsack ratio c_j/a_j, sorted.
+            let mut vars: Vec<(VarId, i64, Rational)> = matrix
+                .row(conflict_c)
+                .filter(|&(k, _)| !trail.is_fixed(k))
+                .map(|(k, a)| (k, a, rc.knapsack_cost(k)))
+                .collect();
+            vars.sort_by(|a, b| {
+                let ra = if a.1 != 0 {
+                    a.2 / Rational::from(a.1)
+                } else {
+                    Rational::from(i64::MAX)
+                };
+                let rb = if b.1 != 0 {
+                    b.2 / Rational::from(b.1)
+                } else {
+                    Rational::from(i64::MAX)
+                };
+                ra.cmp(&rb)
+            });
+            // Greedy scan to find the split variable (same logic as knapsack solver).
+            let mut residual = Rational::from(matrix.rhs(conflict_c));
+            for &(k, a_k, _) in &vars {
+                if trail.is_fixed(k) && trail.value(k) == Some(true) {
+                    residual -= Rational::from(a_k);
+                }
+            }
+            let mut remaining = residual;
+            let mut split_id: Option<VarId> = None;
+            for &(k, a_k, _) in &vars {
+                let contribution = Rational::from(a_k);
+                if remaining > zero {
+                    if a_k > 0 {
+                        if contribution >= remaining {
+                            split_id = Some(k);
+                            break;
+                        }
+                        remaining -= contribution;
+                    }
+                } else if remaining < zero {
+                    if a_k < 0 {
+                        if contribution <= remaining {
+                            split_id = Some(k);
+                            break;
+                        }
+                        remaining -= contribution;
+                    }
+                } else if a_k > 0 {
+                    split_id = Some(k);
+                    break;
+                }
+            }
+            let parts: Vec<String> = vars
+                .iter()
+                .map(|&(k, a, c)| {
+                    let ratio = if a != 0 {
+                        format!("{}", c / Rational::from(a))
+                    } else {
+                        "∞".to_string()
+                    };
+                    let marker = if split_id == Some(k) { ">>" } else { "  " };
+                    format!(
+                        "{}{}(a={} rc0={} rc1={} ratio={})",
+                        marker,
+                        vname(k),
+                        a,
+                        rc.rc0(k),
+                        rc.rc1(k),
+                        ratio,
+                    )
+                })
+                .collect();
+            eprintln!(
+                "[CA] LP-dual vars (sorted by ratio): rc_slack={}",
+                rc.rc_slack(conflict_c),
+            );
+            for p in &parts {
+                eprintln!("[CA]   {}", p);
+            }
+        } else {
+            let parts: Vec<String> = matrix
+                .row(conflict_c)
+                .map(|(k, _)| format!("{}(rc0={} rc1={})", vname(k), rc.rc0(k), rc.rc1(k),))
+                .collect();
+            eprintln!("[CA] rcs: {}", parts.join(" "));
+        }
+    }
+
     // ── Resolution loop ────────────────────────────────────────────────────
     //
     // Walk the trail backwards (latest → earliest). For each variable j on
@@ -182,6 +357,44 @@ pub fn analyze_conflict(
     // it immediately. Variables added to the direction by Propagated resolution
     // are always at earlier trail positions, so a single backwards pass
     // processes them in the correct order — O(trail + total_row_sizes).
+    //
+    // Each constraint is used at most once for resolution. Re-using a constraint
+    // would cancel the RHS contribution from the first use (same multipliers,
+    // opposite sign), driving R toward 0. The conflict constraint is pre-marked
+    // used to prevent circular resolution; this also subsumes the earlier
+    // `e_id == conflict_c` guard.
+    let nc = matrix.num_constraints();
+    let mut used_for_resolution = vec![false; nc];
+    used_for_resolution[conflict_c.0 as usize] = true;
+
+    // ── Clausal reason marking ──────────────────────────────────────────
+    //
+    // Only resolve variables that are part of the "removal chain": literals
+    // whose trail assignment *decreases* the slack of the conflicting (or
+    // explaining) constraint. This prevents resolution from pulling in
+    // variables through equality constraints that don't contribute to the
+    // conflict, which would introduce zero-breakpoint variables and cause
+    // infinite k=0 discard loops.
+    let nv = dir.coeff.len();
+    let mut marked = vec![false; nv];
+    mark_reason(
+        conflict_c,
+        kind.overshoot(),
+        matrix,
+        trail,
+        &mut marked,
+        None,
+    );
+    eprintln!(
+        "[CA] reason: {}",
+        marked
+            .iter()
+            .enumerate()
+            .filter(|&(_, &m)| m)
+            .map(|(i, _)| vname(VarId(i as u32)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
 
     for j in trail.iter_rev() {
         let c_j = dir.coeff[j.0 as usize];
@@ -190,29 +403,102 @@ pub fn analyze_conflict(
         }
         // RC-fixed variable introduced during resolution: substitute and eliminate.
         if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+            eprintln!(
+                "[CA] {}: rc-fixed={}, substitute c_j={} → rhs {}->{}",
+                vname(j),
+                v as u8,
+                c_j,
+                dir.rhs,
+                dir.rhs - c_j * Rational::from(v as i64)
+            );
             dir.rhs -= c_j * Rational::from(v as i64);
             dir.coeff[j.0 as usize] = zero;
             continue;
         }
         if rc.rounding_zero(j) {
+            eprintln!("[CA] {}: skip (rounding_zero)", vname(j));
             continue;
         }
         let active_rc = if c_j > zero { rc.rc1(j) } else { rc.rc0(j) };
         if active_rc >= theta {
+            eprintln!(
+                "[CA] {}: skip (active_rc={} >= theta={})",
+                vname(j),
+                active_rc,
+                theta
+            );
             continue;
         }
-
         match trail.reason(j) {
             Reason::Decision => {
                 // Complement substitution: x_j = 1 - (1-x_j).
                 // R -= c_j (use old c_j), then negate c_j.
+                // No marking check: complement substitution is always safe
+                // (doesn't introduce new variables into the direction).
+                eprintln!(
+                    "[CA] {}: complement-subst c_j={} → -{}, rhs {}->{}",
+                    vname(j),
+                    c_j,
+                    c_j,
+                    dir.rhs,
+                    dir.rhs - c_j
+                );
                 dir.rhs -= c_j;
                 dir.coeff[j.0 as usize] = -c_j;
                 // j remains in dirty_vars (coeff flipped, still non-zero)
             }
             Reason::Propagated(e_id) => {
+                // Only resolve variables that are in the clausal reason.
+                // This prevents resolution from pulling in zero-breakpoint
+                // variables through equality constraints that don't contribute
+                // to the conflict.
+                if !marked[j.0 as usize] {
+                    eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
+                    continue;
+                }
+                // Each constraint is used at most once. Re-using a constraint
+                // would cancel the RHS gain from the first use (second λ is
+                // the negative of the first). The conflict constraint is
+                // pre-marked, so this also covers the circular-resolution case.
+                if used_for_resolution[e_id.0 as usize] {
+                    eprintln!(
+                        "[CA] {}: skip (C{} already used for resolution)",
+                        vname(j),
+                        e_id.0
+                    );
+                    continue;
+                }
+                used_for_resolution[e_id.0 as usize] = true;
                 // Collect E's row once (used for tick charge and iteration).
                 let e_row: Vec<(VarId, i64)> = matrix.row(e_id).collect();
+                eprintln!(
+                    "[CA] {}: resolve via C{} ({}{}) c_j={} active_rc={}",
+                    vname(j),
+                    e_id.0,
+                    e_row
+                        .iter()
+                        .map(|(k, a)| format!(
+                            "{}{}",
+                            if *a == 1 {
+                                "".to_string()
+                            } else if *a == -1 {
+                                "-".to_string()
+                            } else {
+                                a.to_string()
+                            },
+                            vname(*k)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join("+")
+                        .replace("+-", "-"),
+                    if matrix.is_equality(e_id) {
+                        format!("={}", matrix.rhs(e_id))
+                    } else {
+                        format!(">={}", matrix.rhs(e_id))
+                    },
+                    c_j,
+                    active_rc,
+                );
                 let nnz = e_row.len() as u64;
                 charge_span!(
                     ticks,
@@ -226,6 +512,14 @@ pub fn analyze_conflict(
                     .find(|(k, _)| *k == j)
                     .map(|(_, a)| *a)
                     .expect("explaining constraint must contain resolved variable");
+
+                // Mark the clausal reason for this propagation: which other
+                // fixed variables contributed to forcing j?
+                // Undershoot forcing: (a_e_j > 0 && val=true) or (a_e_j < 0 && val=false)
+                // Overshoot forcing (equality only): the complement.
+                let val_j = trail.value(j).unwrap_or(false);
+                let prop_overshoot = matrix.is_equality(e_id) && ((a_e_j > 0) != val_j);
+                mark_reason(e_id, prop_overshoot, matrix, trail, &mut marked, Some(j));
 
                 // λ = -c_j / a_{E,j}
                 let lambda = match checked_div(-c_j, Rational::from(a_e_j)) {
@@ -286,18 +580,42 @@ pub fn analyze_conflict(
                     Ok(v) => v,
                     Err(_) => return ConflictAnalysisResult::Abort,
                 };
+                let old_rhs = dir.rhs;
                 dir.rhs = match checked_add(dir.rhs, rhs_delta) {
                     Ok(v) => v,
                     Err(_) => return ConflictAnalysisResult::Abort,
                 };
+                eprintln!(
+                    "[CA]   λ={} rhs: {}→{}  dir: {}",
+                    lambda,
+                    old_rhs,
+                    dir.rhs,
+                    dir.dirty_vars
+                        .iter()
+                        .filter(|&&k| dir.coeff[k.0 as usize] != zero)
+                        .map(|&k| format!("{}={}", vname(k), dir.coeff[k.0 as usize]))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
             }
         }
     }
 
     // Defensive check: discard direction if R ≤ 0.
     if dir.rhs <= zero {
+        eprintln!("[CA] abort: R={} <= 0", dir.rhs);
         return ConflictAnalysisResult::Abort;
     }
 
+    eprintln!(
+        "[CA] done: rhs={} vars: {}",
+        dir.rhs,
+        dir.dirty_vars
+            .iter()
+            .filter(|&&j| dir.coeff[j.0 as usize] != zero)
+            .map(|&j| format!("{}={}", vname(j), dir.coeff[j.0 as usize]))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     ConflictAnalysisResult::Ok
 }

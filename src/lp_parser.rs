@@ -237,7 +237,8 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
         }
     }
 
-    let model = b.build();
+    let mut model = b.build();
+    model.var_names = var_order;
     let warning = if integrality_warning {
         "Solving LP relaxation — integrality constraints are relaxed to [0,1] bounds.".to_string()
     } else {

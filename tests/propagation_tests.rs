@@ -1,6 +1,6 @@
-use vac_lp::model::ModelBuilder;
-use vac_lp::propagation::{PropResult, propagate_constraint};
-use vac_lp::rational::r;
+use vac_lp::model::{ModelBuilder, Problem};
+use vac_lp::propagation::{ConflictKind, PropResult, propagate_constraint};
+use vac_lp::rational::{r, rat};
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::ticks::TickCounter;
 use vac_lp::trail::{PropQueue, Trail};
@@ -33,10 +33,14 @@ fn undershoot_conflict_all_fixed_zero() {
 
     let res = propagate_constraint(
         c,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
@@ -44,7 +48,7 @@ fn undershoot_conflict_all_fixed_zero() {
         res,
         PropResult::Conflict {
             constraint: _,
-            overshoot: false
+            kind: ConflictKind::Undershoot
         }
     ));
 }
@@ -70,10 +74,14 @@ fn undershoot_conflict_partially_fixed() {
 
     let res = propagate_constraint(
         c,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
@@ -81,7 +89,7 @@ fn undershoot_conflict_partially_fixed() {
         res,
         PropResult::Conflict {
             constraint: _,
-            overshoot: false
+            kind: ConflictKind::Undershoot
         }
     ));
 }
@@ -107,10 +115,14 @@ fn overshoot_conflict_equality() {
 
     let res = propagate_constraint(
         c,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
@@ -118,7 +130,7 @@ fn overshoot_conflict_equality() {
         res,
         PropResult::Conflict {
             constraint: _,
-            overshoot: true
+            kind: ConflictKind::Overshoot
         }
     ));
 }
@@ -142,10 +154,14 @@ fn inequality_lhs_min_exceeds_residual_is_not_conflict() {
 
     let res = propagate_constraint(
         c,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
@@ -156,28 +172,31 @@ fn inequality_lhs_min_exceeds_residual_is_not_conflict() {
 
 #[test]
 fn force_positive_coeff_to_one() {
-    // C: x0 + x1 + x2 ≥ 2. Fix x1=0, x2=0. residual=2. Free: x0 (a=1).
-    // lhs_max = 1 < 2 → undershoot conflict? No: lhs_max=1 < residual=2 → conflict.
-    // Let's use: C: x0 + x1 ≥ 1. Fix x0=0. Free: x1. lhs_max=1=residual.
-    // lhs_max - a_1 = 0 < 1 → force x1=1.
+    // C: x0 + x1 ≥ 1. Fix x0=0. Free: x1 (a=1). residual=1.
+    // lhs_max=1=residual, no undershoot. lhs_max - a_1 = 0 < 1 → force x1=1.
+    // Costs=0 so knapsack y_c=0 = rc_slack=0, LP conflict not triggered.
     let mut b = ModelBuilder::new();
-    let x = [b.add_variable(1), b.add_variable(1)];
+    let x = [b.add_variable(0), b.add_variable(0)];
     let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
     let model = b.build();
 
     let mut trail = Trail::new(2);
     trail.push_decision(x[0], false);
 
-    let rc = ReducedCosts::new(&[1, 1], 1);
+    let rc = ReducedCosts::new(&[0, 0], 1);
     let mut queue = PropQueue::new(1);
     let mut t = ticks();
 
     let res = propagate_constraint(
         c,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
@@ -190,24 +209,29 @@ fn force_positive_coeff_to_one() {
 fn force_positive_coeff_to_zero_overshoot() {
     // C: x0 + x1 = 1 (equality). Fix x0=1. Free: x1 (a=1).
     // residual = 1 - 1 = 0. lhs_min = 0 = residual. lhs_min + a_1 = 1 > 0 → force x1=0.
+    // Costs=0 so knapsack y_c=0 = rc_slack=0, LP conflict not triggered.
     let mut b = ModelBuilder::new();
-    let x = [b.add_variable(1), b.add_variable(1)];
+    let x = [b.add_variable(0), b.add_variable(0)];
     let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true);
     let model = b.build();
 
     let mut trail = Trail::new(2);
     trail.push_decision(x[0], true);
 
-    let rc = ReducedCosts::new(&[1, 1], 1);
+    let rc = ReducedCosts::new(&[0, 0], 1);
     let mut queue = PropQueue::new(1);
     let mut t = ticks();
 
     let res = propagate_constraint(
         c,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
@@ -236,10 +260,14 @@ fn contradiction_with_trail_is_conflict() {
     // lhs_max=0 < residual=1 → undershoot conflict
     let res = propagate_constraint(
         c,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
@@ -268,10 +296,14 @@ fn knapsack_forces_expensive_var_to_zero() {
 
     let res = propagate_constraint(
         c,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
@@ -300,10 +332,14 @@ fn knapsack_forces_cheap_var_to_one() {
 
     let res = propagate_constraint(
         c,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
@@ -328,16 +364,21 @@ fn forced_vars_constraints_enqueued() {
     let mut trail = Trail::new(3);
     trail.push_decision(x[0], false);
 
-    let rc = ReducedCosts::new(&[1, 1, 1], 2);
+    // Costs=0 so knapsack y_c=0 = rc_slack=0; LP conflict not triggered.
+    let rc = ReducedCosts::new(&[0, 0, 0], 2);
     let mut queue = PropQueue::new(2);
     let mut t = ticks();
 
     propagate_constraint(
         c0,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
@@ -351,6 +392,52 @@ fn forced_vars_constraints_enqueued() {
     }
     assert!(dequeued.contains(&c1));
     assert!(!dequeued.contains(&c0));
+}
+
+// ── Step 3: Knapsack LP conflict ──────────────────────────────────────────────
+
+#[test]
+fn knapsack_lp_conflict_when_y_c_exceeds_rc_slack() {
+    // C: x0 + x1 >= 1 (inequality). Both free. knapsack_cost(x0)=5, (x1)=5.
+    // rc_slack[C] = 0.
+    // Knapsack: sort by ratio 5/1=5. Phase A: first var contribution=1 >= remaining=1
+    // → split at ratio 5. y_c = 5 > rc_slack = 0 → LP conflict.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(5), b.add_variable(5)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    let rc = ReducedCosts::new(&[5, 5], 1);
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(
+        c,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
+        &mut trail,
+        &rc,
+        None,
+        &mut queue,
+        &mut t,
+    );
+    assert!(
+        matches!(
+            res,
+            PropResult::Conflict {
+                constraint: _,
+                kind: ConflictKind::LpDual
+            }
+        ),
+        "expected LP conflict, got {res:?}"
+    );
+    // No variables should have been propagated onto the trail.
+    assert!(!trail.is_fixed(x[0]));
+    assert!(!trail.is_fixed(x[1]));
 }
 
 // ── Tick counter ─────────────────────────────────────────────────────────────
@@ -369,10 +456,14 @@ fn ticks_charged_for_propagation() {
 
     propagate_constraint(
         c,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
@@ -402,13 +493,110 @@ fn satisfied_constraint_no_conflict() {
 
     let res = propagate_constraint(
         c,
-        &model.matrix,
-        &model.var_index,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
         &mut trail,
         &rc,
+        None,
         &mut queue,
         &mut t,
     );
     assert!(matches!(res, PropResult::Ok));
     assert!(!trail.is_fixed(x[1]));
+}
+
+// ── Theta-gated LP-rc: knapsack forcing suppressed when y_c ≤ θ ─────────────
+
+#[test]
+fn lp_rc_forcing_suppressed_when_y_c_within_theta() {
+    // x1 + x2 = 1 (equality). rc1(x1) = 1/10, rc1(x2) = 1/2. theta = 1.
+    // Both variables are free (rc < theta).
+    //
+    // Knapsack: c_1 = 1/10, c_2 = 1/2. Ratios: x1=1/10, x2=1/2.
+    // Split at x1 (fills residual=1). y_c = 1/10.
+    // rc_knapsack(x2) = 1/2 - 1/10 = 2/5 > 0 → would force x2=0.
+    //
+    // But y_c = 1/10 < theta = 1: the LP deduction is within the virtual-phase
+    // budget. With the theta gate, the forcing is suppressed and x2 stays free.
+    // Without the gate, x2 would be spuriously forced to 0.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true); // equality
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    let mut rc = ReducedCosts::new(&[0, 0], 1);
+    rc.set_signed(x[0], rat(-1, 10)); // rc1(x1) = 1/10
+    rc.set_signed(x[1], rat(-1, 2)); // rc1(x2) = 1/2
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(
+        c,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
+        &mut trail,
+        &rc,
+        Some(r(1)), // theta = 1: gate LP-rc forcings
+        &mut queue,
+        &mut t,
+    );
+    assert!(matches!(res, PropResult::Ok));
+    // x2 must NOT be forced — the knapsack's y_c = 1/10 < theta = 1.
+    assert!(
+        !trail.is_fixed(x[1]),
+        "x2 should not be forced when y_c < theta"
+    );
+    assert!(
+        !trail.is_fixed(x[0]),
+        "x1 should not be forced when y_c < theta"
+    );
+}
+
+#[test]
+fn lp_rc_forcing_active_when_y_c_exceeds_theta() {
+    // Same costs but theta = None (no gate) and inequality with rc_slack >= y_c
+    // so no LP-dual conflict fires, only forcings.
+    //
+    // x1 + x2 >= 1 (inequality). rc_slack = 1 (>= y_c = 1/10).
+    // Knapsack: y_c = 1/10. rc_knapsack(x2) = 1/2 - 1/10 = 2/5 > 0 → force x2=0.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false); // inequality
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    let mut rc = ReducedCosts::new(&[0, 0], 1);
+    rc.set_signed(x[0], rat(-1, 10)); // rc1(x1) = 1/10, knapsack_cost = 1/10
+    rc.set_signed(x[1], rat(-1, 2)); // rc1(x2) = 1/2, knapsack_cost = 1/2
+    rc.set_rc_slack(c, r(1)); // rc_slack = 1 >= y_c, so no LP-dual conflict
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(
+        c,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+        },
+        &mut trail,
+        &rc,
+        None, // no theta gate: all LP deductions active
+        &mut queue,
+        &mut t,
+    );
+    assert!(matches!(res, PropResult::Ok));
+    // x2 SHOULD be forced to 0 (rc_knapsack > 0).
+    assert!(
+        trail.is_fixed(x[1]),
+        "x2 should be forced when theta gate is off"
+    );
+    assert_eq!(trail.value(x[1]), Some(false));
 }
