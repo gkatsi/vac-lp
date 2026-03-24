@@ -55,6 +55,45 @@ fn worked_example_undershoot_no_resolution() {
     assert_eq!(dir.eq_weight(c0), r(0)); // inequality: no eq_weight
 }
 
+#[test]
+fn rc_fixed_literals_shift_initial_conflict_rhs() {
+    // C0: x0 + x1 >= 2. With x0 RC-fixed to 1 and x1 fixed to 0 on the trail,
+    // the residual conflict is just x1 >= 1, so conflict analysis must start
+    // from rhs = 1 rather than the original rhs = 2.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    trail.push_decision(x[0], true);
+    trail.push_decision(x[1], false);
+
+    let rc = ReducedCosts::new(&[0, 2], 1);
+    let theta = r(1);
+    let rc_fixed_set = vec![Some(true), None];
+
+    let mut dir = Direction::new(2, 1);
+    let result = analyze_conflict(
+        c0,
+        ConflictKind::Undershoot,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+        &rc_fixed_set,
+        &[],
+    );
+
+    assert!(matches!(result, ConflictAnalysisResult::Ok));
+    assert_eq!(dir.rhs, r(1));
+    assert_eq!(dir.coeff(x[0]), r(0));
+    assert_eq!(dir.coeff(x[1]), r(1));
+    assert_eq!(dir.slack_coeff(c0), r(-1));
+}
+
 // ── Overshoot conflict on equality ───────────────────────────────────────────
 
 #[test]

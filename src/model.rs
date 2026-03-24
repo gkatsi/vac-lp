@@ -24,6 +24,8 @@ pub struct Problem<'a> {
     pub matrix: &'a ConstraintMatrix,
     /// Variable index (CSC, derived from matrix).
     pub var_index: &'a VariableIndex,
+    /// Objective coefficients (indexed by VarId).
+    pub obj: &'a [i64],
     /// Original variable names from the LP file (empty when not available).
     pub var_names: &'a [String],
 }

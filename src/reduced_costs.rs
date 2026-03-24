@@ -124,6 +124,10 @@ impl ReducedCosts {
         self.delta_zero += delta;
     }
 
+    pub fn set_delta_zero(&mut self, value: Rational) {
+        self.delta_zero = value;
+    }
+
     pub fn set_rounding_zero(&mut self, j: VarId, flag: bool) {
         self.rounding_zero[j.0 as usize] = flag;
     }

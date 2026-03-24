@@ -45,6 +45,10 @@ optimal.
   constraint in graphical models", CPAIOR 2022. Defines F∅IC for PB
   constraints, knapsack LP solving, and EPTs for linear constraints.
   **[MCKP paper]**
+- Montalbano, de Givry, Katsirelos, "Virtual Arc Consistency for
+  Linear Constraints in Cost Function Networks". *ICTAI* 2025 — VAC
+  for linear constraints with a slightly more complicated
+  algorithm. **[VAC-Lin paper]**
 - Dlask & Werner, "Bounding linear programs by constraint
   propagation", CP 2020. BCA generalization of VAC for arbitrary LPs.
   **[DW paper]**

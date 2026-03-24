@@ -196,6 +196,8 @@ pub fn analyze_conflict(
 
     // ── Initialise direction from conflicting constraint ───────────────────
 
+    dir.rhs = sigma * Rational::from(matrix.rhs(conflict_c));
+
     for (j, a_j) in matrix.row(conflict_c) {
         let c_j = sigma * Rational::from(a_j);
         if c_j == zero {
@@ -219,8 +221,6 @@ pub fn analyze_conflict(
         dir.slack_coeff[conflict_c.0 as usize] = -sigma;
         dir.dirty_slacks.push(conflict_c);
     }
-
-    dir.rhs = sigma * Rational::from(matrix.rhs(conflict_c));
 
     {
         let lhs = matrix

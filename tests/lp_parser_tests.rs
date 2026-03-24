@@ -33,6 +33,7 @@ End
             matrix: &model.matrix,
             var_index: &model.var_index,
             var_names: &[],
+            obj: &model.obj,
         },
         &mut rc,
         &mut TickCounter::unlimited(),

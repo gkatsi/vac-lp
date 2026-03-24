@@ -25,6 +25,7 @@ fn worked_example_delta_zero_is_one() {
     let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
     foic(
         &model.matrix,
+        &model.obj,
         &mut rc,
         &mut unlimited(),
         &mut |_| {},
@@ -57,6 +58,7 @@ fn two_independent_constraints_delta_zero_is_two() {
     let mut rc = ReducedCosts::new(&[1, 1], 2);
     foic(
         &model.matrix,
+        &model.obj,
         &mut rc,
         &mut unlimited(),
         &mut |_| {},
@@ -158,6 +160,7 @@ fn multi_pass_converges() {
     let mut rc = ReducedCosts::new(&[1, 1], 2);
     foic(
         &model.matrix,
+        &model.obj,
         &mut rc,
         &mut unlimited(),
         &mut |_| {},
@@ -188,6 +191,7 @@ fn budget_exhaustion_stops_early() {
     let mut t = TickCounter::new(0); // 0-tick budget
     foic(
         &model.matrix,
+        &model.obj,
         &mut rc,
         &mut t,
         &mut |_| {},
@@ -223,6 +227,7 @@ fn equality_constraint_foic() {
     let mut rc = ReducedCosts::new(&[2, 1], 1);
     foic(
         &model.matrix,
+        &model.obj,
         &mut rc,
         &mut unlimited(),
         &mut |_| {},
@@ -260,6 +265,7 @@ fn fractional_step_size() {
     let mut rc = ReducedCosts::new(&[1, 1], 1);
     foic(
         &model.matrix,
+        &model.obj,
         &mut rc,
         &mut unlimited(),
         &mut |_| {},
@@ -297,6 +303,7 @@ fn equality_rhs_zero_zero_rc_variable_nonnegative_bound() {
     let mut rc = ReducedCosts::new(&[3, 0, 3], 1);
     foic(
         &model.matrix,
+        &model.obj,
         &mut rc,
         &mut unlimited(),
         &mut |_| {},
@@ -316,16 +323,16 @@ fn equality_rhs_zero_zero_rc_variable_nonnegative_bound() {
 // ── Large-cost: overflow handled with i128 intermediates ─────────────────────
 
 #[test]
-fn large_cost_overflow_handled_safely() {
+#[should_panic(expected = "step size too large")]
+fn large_cost_overflow_panics() {
     // C: 6*x0 + x1 >= 7,  obj = [1537228672809129301, 1].
     //
     // Knapsack y_c = 1537228672809129301/6.
     // apply_constraint_ept would compute k * rhs = (L/6)*7:
     //   numerator L*7 = 10_760_600_709_663_905_107 > i64::MAX.
     //
-    // With i128 intermediates the overflow is detected; the EPT is skipped and
-    // both variables are flagged rounding_zero so the invariant delta_zero >= 0
-    // is preserved.
+    // This overflow indicates a step-size bug — it should panic rather than
+    // silently discard the EPT.
     let mut b = ModelBuilder::new();
     let x0 = b.add_variable(1537228672809129301_i64);
     let x1 = b.add_variable(1);
@@ -335,6 +342,7 @@ fn large_cost_overflow_handled_safely() {
     let mut rc = ReducedCosts::new(&[1537228672809129301_i64, 1], 1);
     foic(
         &model.matrix,
+        &model.obj,
         &mut rc,
         &mut unlimited(),
         &mut |_| {},
@@ -343,14 +351,4 @@ fn large_cost_overflow_handled_safely() {
         &mut Vec::<Option<bool>>::new(),
         &mut Vec::<(VarId, bool)>::new(),
     );
-
-    // EPT skipped: bound stays non-negative (lower-bound invariant intact).
-    assert!(
-        rc.delta_zero() >= rat(0, 1),
-        "lower bound went negative: {}",
-        rc.delta_zero()
-    );
-    // Both variables flagged so the VAC loop skips them at the current theta.
-    assert!(rc.rounding_zero(x0), "x0 should be flagged rounding_zero");
-    assert!(rc.rounding_zero(x1), "x1 should be flagged rounding_zero");
 }

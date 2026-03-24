@@ -910,6 +910,7 @@ dependencies = [
  "criterion",
  "cxx",
  "cxx-build",
+ "num-bigint",
  "num-integer",
  "num-rational",
  "num-traits",

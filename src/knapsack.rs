@@ -13,7 +13,7 @@ use num_traits::Zero;
 #[allow(unused_imports)]
 use crate::charge_span;
 use crate::model::VarId;
-use crate::rational::Rational;
+use crate::rational::{Rational, checked_add_wide, checked_div_wide, checked_mul_wide};
 use crate::ticks::{
     TickCounter,
     costs::{KNAPSACK_SORT_ALPHA, KNAPSACK_SORT_BETA},
@@ -47,8 +47,17 @@ pub fn solve_knapsack(
         );
     }
 
+    // Compute ratios; variables whose ratio overflows are marked None
+    // and sorted last (infinitely expensive).
+    let ratios: Vec<Option<Rational>> = vars.iter().map(ratio).collect();
+
     let mut order: Vec<usize> = (0..vars.len()).collect();
-    order.sort_by(|&i, &j| ratio(&vars[i]).cmp(&ratio(&vars[j])));
+    order.sort_by(|&i, &j| match (ratios[i], ratios[j]) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
 
     let zero = Rational::zero();
     let mut remaining = residual;
@@ -74,7 +83,11 @@ pub fn solve_knapsack(
 
     'scan: for &i in &order {
         let v = &vars[i];
-        let r_i = ratio(v);
+        // Skip variables with overflowed ratios — they are infinitely expensive.
+        let r_i = match ratios[i] {
+            Some(r) => r,
+            None => break 'scan,
+        };
         let contribution = Rational::from(v.a_j);
 
         if remaining > zero {
@@ -141,13 +154,21 @@ pub fn solve_knapsack(
     // Default y_c if loop completed without explicit split.
     let y_c = y_c.unwrap_or_else(|| match rc_slack {
         Some(sp) => sp,
-        None => order.last().map(|&i| ratio(&vars[i])).unwrap_or(zero),
+        None => order.last().and_then(|&i| ratios[i]).unwrap_or(zero),
     });
 
     // Pass 2: rc_knapsack = c_j - y_c * a_j
     let mut forced = Vec::new();
     for v in vars {
-        let rc_k = v.c_j - y_c * Rational::from(v.a_j);
+        // Use checked arithmetic to avoid overflow when y_c or c_j is large.
+        let y_a = match checked_mul_wide(y_c, Rational::from(v.a_j)) {
+            Some(v) => v,
+            None => continue, // overflow: skip forcing this variable
+        };
+        let rc_k = match checked_add_wide(v.c_j, -y_a) {
+            Some(v) => v,
+            None => continue,
+        };
         if rc_k > zero {
             forced.push((v.id, false));
         } else if rc_k < zero {
@@ -159,10 +180,10 @@ pub fn solve_knapsack(
 }
 
 #[inline]
-fn ratio(v: &KnapsackVar) -> Rational {
+fn ratio(v: &KnapsackVar) -> Option<Rational> {
     if v.a_j == 0 {
-        Rational::from(i64::MAX)
+        Some(Rational::from(i64::MAX))
     } else {
-        v.c_j / Rational::from(v.a_j)
+        checked_div_wide(v.c_j, Rational::from(v.a_j))
     }
 }

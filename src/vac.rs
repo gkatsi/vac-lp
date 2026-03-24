@@ -1,6 +1,6 @@
 //! VAC algorithm: F∅IC preprocessing and full VAC loop (§2.2, §2.3a).
 
-use num_traits::Zero;
+use num_traits::{Signed, Zero};
 
 #[allow(unused_imports)]
 use crate::charge_span;
@@ -107,6 +107,108 @@ fn rc_fix_scan(
     }
 }
 
+/// Verify dual-solution invariants; panics on any violation.
+///
+/// Checks:
+/// 1. **Dual feasibility**: `Σ_i rc_slack[i] * a_{ij} = rc_signed[j] + obj[j]`  for all j.
+/// 2. **Bound correctness**: `delta_zero = Σ_i rc_slack[i] * b_i − Σ_j rc0(j)`.
+/// 3. **Dual sign**: `rc_slack[i] ≥ 0` for every inequality constraint.
+///
+/// Uses `BigRational` for accumulation to avoid i64 overflow in the sums.
+fn verify_dual(
+    matrix: &ConstraintMatrix,
+    obj: &[i64],
+    rc: &ReducedCosts,
+    rc_fixed_set: &[Option<bool>],
+    label: &str,
+) {
+    use num_bigint::BigInt;
+    use num_rational::Ratio as BigRatio;
+    type BigRational = BigRatio<BigInt>;
+
+    fn to_big(r: Rational) -> BigRational {
+        BigRational::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()))
+    }
+
+    let big_zero = BigRational::new(BigInt::from(0i64), BigInt::from(1i64));
+    let zero = Rational::zero();
+    let nv = obj.len();
+    let nc = matrix.num_constraints();
+
+    // 1. Dual feasibility: accumulate Σ_i rc_slack[i] * a_{ij} per variable.
+    //    Only checked for unfixed variables (RC-fixed vars have stale rc_signed).
+    let mut lhs = vec![big_zero.clone(); nv];
+    for i_raw in 0..nc {
+        let i = ConstraintId(i_raw as u32);
+        let y_i = to_big(rc.rc_slack(i));
+        for (j, a_j) in matrix.row(i) {
+            lhs[j.0 as usize] += &y_i * BigInt::from(a_j);
+        }
+    }
+    for j_raw in 0..nv {
+        // Skip RC-fixed variables: their rc_signed is intentionally stale.
+        if rc_fixed_set.get(j_raw).copied().flatten().is_some() {
+            continue;
+        }
+        let j = VarId(j_raw as u32);
+        let expected = to_big(rc.rc_signed(j)) + BigRational::from(BigInt::from(obj[j_raw]));
+        if lhs[j_raw] != expected {
+            eprintln!("[{label}] dual feasibility violated for var {j_raw}:");
+            eprintln!(
+                "  Σ rc_slack*a = {}, rc_signed + obj = {}",
+                lhs[j_raw], expected
+            );
+            eprintln!("  rc_signed = {}, obj = {}", rc.rc_signed(j), obj[j_raw]);
+            eprintln!("  diff = {}", &lhs[j_raw] - &expected);
+            for ci in 0..nc {
+                let ci_id = ConstraintId(ci as u32);
+                let y = rc.rc_slack(ci_id);
+                if y == zero {
+                    continue;
+                }
+                for (vj, a) in matrix.row(ci_id) {
+                    if vj.0 as usize == j_raw {
+                        let contrib = to_big(y) * BigInt::from(a);
+                        eprintln!("  C{}: rc_slack={} * a={} = {}", ci, y, a, contrib);
+                    }
+                }
+            }
+            panic!("[{label}] dual feasibility violated for var {j_raw}");
+        }
+    }
+
+    // 2. Bound correctness: delta_zero = Σ_i rc_slack[i] * b_i − Σ_j rc0(j).
+    let mut bound = big_zero.clone();
+    for i_raw in 0..nc {
+        let i = ConstraintId(i_raw as u32);
+        bound += to_big(rc.rc_slack(i)) * BigInt::from(matrix.rhs(i));
+    }
+    for j_raw in 0..nv {
+        bound -= to_big(rc.rc0(VarId(j_raw as u32)));
+    }
+    let dz = to_big(rc.delta_zero());
+    assert!(
+        dz == bound,
+        "[{label}] bound mismatch: delta_zero={}, but dual bound={} (diff={})",
+        dz,
+        bound,
+        &dz - &bound,
+    );
+
+    // 3. Dual sign: rc_slack[i] >= 0 for inequality constraints.
+    for i_raw in 0..nc {
+        let i = ConstraintId(i_raw as u32);
+        if !matrix.is_equality(i) {
+            assert!(
+                rc.rc_slack(i) >= zero,
+                "[{label}] rc_slack[{}] = {} < 0 for inequality constraint",
+                i_raw,
+                rc.rc_slack(i),
+            );
+        }
+    }
+}
+
 /// Run the full VAC algorithm: F∅IC preprocessing then the theta-schedule loop.
 ///
 /// - `ε` = 1/1_000_000 (minimum theta threshold).
@@ -136,6 +238,7 @@ pub fn vac(
     // F∅IC preprocessing.
     foic(
         problem.matrix,
+        problem.obj,
         rc,
         ticks,
         on_event,
@@ -154,6 +257,7 @@ pub fn vac(
     let mut theta = initial_theta(nv, rc);
 
     // Pre-allocate reusable structures.
+    let mut step_count = 0u32; // temporary: counts EPT steps for debugging
     let mut trail = Trail::new(nv);
     let mut queue = PropQueue::new(nc);
     let mut dir = Direction::new(nv, nc);
@@ -339,6 +443,22 @@ pub fn vac(
                 EptStepResult::Step(k) => {
                     eprintln!("[EPT] step k={}", k);
                     apply_ept(&dir, k, rc, ticks, &rc_fixed_set);
+                    step_count += 1;
+                    if upper_bound.is_some() {
+                        assert!(
+                            step_count < 19,
+                            "BUG: reached step 19 without verify_dual catching anything — \
+                             verification is buggy (bound={})",
+                            rc.delta_zero()
+                        );
+                        verify_dual(
+                            problem.matrix,
+                            problem.obj,
+                            rc,
+                            &rc_fixed_set,
+                            &format!("VAC step {} k={}", step_count, k),
+                        );
+                    }
                     improved = true;
                     consecutive_discards = 0;
                     if let Some(ub) = upper_bound {
@@ -410,6 +530,7 @@ fn initial_theta(nv: usize, rc: &ReducedCosts) -> Rational {
 #[allow(clippy::too_many_arguments)]
 pub fn foic(
     matrix: &ConstraintMatrix,
+    obj: &[i64],
     rc: &mut ReducedCosts,
     ticks: &mut TickCounter,
     on_event: &mut dyn FnMut(VacEvent),
@@ -422,9 +543,21 @@ pub fn foic(
         if ticks.budget_exceeded() {
             return;
         }
-        let improved = foic_pass(matrix, rc, ticks, upper_bound, nv, rc_fixed_set, rc_fixed);
+        let improved = foic_pass(
+            matrix,
+            obj,
+            rc,
+            ticks,
+            upper_bound,
+            nv,
+            rc_fixed_set,
+            rc_fixed,
+        );
         if !improved {
             return;
+        }
+        if upper_bound.is_some() {
+            verify_dual(matrix, obj, rc, rc_fixed_set, "FOIC pass");
         }
         on_event(VacEvent::Foic {
             bound: rc.delta_zero(),
@@ -435,8 +568,10 @@ pub fn foic(
 }
 
 /// Single pass over all constraints. Returns `true` if any constraint improved.
+#[allow(clippy::too_many_arguments)]
 fn foic_pass(
     matrix: &ConstraintMatrix,
+    _obj: &[i64],
     rc: &mut ReducedCosts,
     ticks: &mut TickCounter,
     upper_bound: Option<Rational>,
@@ -481,7 +616,10 @@ fn foic_pass(
 
         let kr = solve_knapsack(&vars, rc_slack_opt, residual, ticks);
 
-        let k = kr.y_c - rc.rc_slack(c_id);
+        let k = match checked_add_wide(kr.y_c, -rc.rc_slack(c_id)) {
+            Some(v) => v,
+            None => continue, // overflow in y_c - rc_slack; skip this constraint
+        };
         if k <= zero {
             continue;
         }
@@ -519,6 +657,14 @@ fn foic_pass(
 /// function returns `false`.  No state is changed on failure.
 ///
 /// Returns `true` when the EPT was successfully applied.
+/// Maximum magnitude for rc_signed after an EPT update.
+///
+/// Keeps i64::MAX / 4 headroom so that downstream arithmetic (conflict
+/// analysis, EPT step-size, knapsack) can cross-multiply without overflow.
+/// When an update would push any variable's |rc_signed| past this limit the
+/// entire constraint EPT is rejected, same as an arithmetic overflow.
+const RC_SAFE_MAX: i64 = i64::MAX / 4;
+
 fn apply_constraint_ept(
     c_id: ConstraintId,
     matrix: &ConstraintMatrix,
@@ -529,14 +675,15 @@ fn apply_constraint_ept(
     rc_fixed: &mut Vec<(VarId, bool)>,
 ) -> bool {
     let zero = Rational::zero();
+    let rc_safe_max = Rational::from(RC_SAFE_MAX);
 
-    // ── Helper: flag all row variables and return false ───────────────────
+    // ── Helper: overflow in FOIC EPT is a bug (step size too large) ─────
     macro_rules! overflow {
         () => {{
-            for (j, _) in matrix.row(c_id) {
-                rc.set_rounding_zero(j, true);
-            }
-            return false;
+            panic!(
+                "apply_constraint_ept: overflow on C{} with k={} — step size too large (bug in knapsack or FOIC)",
+                c_id.0, k
+            );
         }};
     }
 
@@ -595,6 +742,11 @@ fn apply_constraint_ept(
             None => overflow!(),
         };
 
+        // Reject if new rc would leave insufficient headroom for downstream ops.
+        if new_s > rc_safe_max || new_s < -rc_safe_max {
+            overflow!();
+        }
+
         // accumulate δ_∅ shift
         dz_increment = match checked_add_wide(dz_increment, shift) {
             Some(v) => v,
@@ -609,21 +761,42 @@ fn apply_constraint_ept(
         Some(v) => v,
         None => overflow!(),
     };
-    if checked_add_wide(rc.delta_zero(), total_dz_increment).is_none() {
+    let new_delta_zero = match checked_add_wide(rc.delta_zero(), total_dz_increment) {
+        Some(v) => v,
+        None => overflow!(),
+    };
+
+    // Reject if the new bound would exceed the headroom limit.
+    if new_delta_zero > rc_safe_max || new_delta_zero < -rc_safe_max {
         overflow!();
     }
 
     // ── All checks passed — apply: δ_∅ first, then per-variable ─────────
-    rc.add_delta_zero(total_dz_increment);
+    rc.set_delta_zero(new_delta_zero);
     rc.set_rc_slack(c_id, new_slack);
     if let Some(ub) = upper_bound {
         for (j, new_s) in var_updates {
+            let old_s = rc.rc_signed(j);
             rc.set_signed(j, new_s);
+            // Watchpoint: track large rc changes on low-index variables
+            if (new_s - old_s).abs() > Rational::from(100_000i64) {
+                eprintln!(
+                    "[FOIC-WATCH] C{} var={} rc_signed: {} -> {} (k={})",
+                    c_id.0, j.0, old_s, new_s, k
+                );
+            }
             rc_fix_check_one(j, rc, ub, rc_fixed_set, rc_fixed);
         }
     } else {
         for (j, new_s) in var_updates {
+            let old_s = rc.rc_signed(j);
             rc.set_signed(j, new_s);
+            if (new_s - old_s).abs() > Rational::from(100_000i64) {
+                eprintln!(
+                    "[FOIC-WATCH] C{} var={} rc_signed: {} -> {} (k={})",
+                    c_id.0, j.0, old_s, new_s, k
+                );
+            }
         }
     }
     true

@@ -172,6 +172,7 @@ impl Solver {
         let problem = Problem {
             matrix: &self.matrix,
             var_index: &var_index,
+            obj: &self.obj,
             var_names: &self.var_names,
         };
         let reason = vac(

@@ -140,6 +140,25 @@ pub fn checked_mul_wide(a: Rational, b: Rational) -> Option<Rational> {
     ))
 }
 
+/// `a / b` using i128 intermediates, same approach as [`checked_mul_wide`].
+///
+/// Returns `None` when `b` is zero or the reduced result exceeds i64.
+pub fn checked_div_wide(a: Rational, b: Rational) -> Option<Rational> {
+    if b.is_zero() {
+        return None;
+    }
+    // a / b  =  a * (b_denom / b_numer)
+    // Normalize the reciprocal so the denominator is positive
+    // (Ratio<i64> invariant required for correct Ord).
+    let (bn, bd) = (*b.numer(), *b.denom());
+    let recip = if bn < 0 {
+        Rational::new_raw(-bd, -bn)
+    } else {
+        Rational::new_raw(bd, bn)
+    };
+    checked_mul_wide(a, recip)
+}
+
 // ── Rounding helpers ─────────────────────────────────────────────────────────
 
 /// Round `r` toward zero (truncate), returning an integer.

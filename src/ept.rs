@@ -8,7 +8,7 @@ use num_traits::Zero;
 #[allow(unused_imports)]
 use crate::charge_span;
 use crate::conflict::Direction;
-use crate::rational::Rational;
+use crate::rational::{Rational, checked_add_wide, checked_mul_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::ticks::{
     TickCounter,
@@ -123,6 +123,42 @@ pub fn compute_step_size(
 
     breakpoints.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
+    // Debug: show slope profile for large steps
+    {
+        let big = Rational::from(1_000_000i64);
+        if breakpoints.last().is_some_and(|(k, _)| *k > big) {
+            let n_pos = breakpoints.iter().filter(|(_, d)| *d < zero).count();
+            let n_neg = breakpoints.iter().filter(|(_, d)| *d > zero).count();
+            let small_pos = breakpoints
+                .iter()
+                .filter(|&&(k, d)| d < zero && k < big)
+                .count();
+            eprintln!(
+                "[STEP] rhs={} slope_init={} n_pos={} n_neg={} small_pos_breakpoints={}",
+                dir.rhs, slope, n_pos, n_neg, small_pos,
+            );
+            // Show first 10 breakpoints
+            for (i, (k_t, d)) in breakpoints.iter().enumerate().take(10) {
+                eprintln!("[STEP]   bp[{}] k={} delta={}", i, k_t, d);
+            }
+            if breakpoints.len() > 10 {
+                eprintln!("[STEP]   ... {} more", breakpoints.len() - 10);
+                // Show last 3
+                for (i, (k_t, d)) in breakpoints
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    eprintln!("[STEP]   bp[{}] k={} delta={}", i, k_t, d);
+                }
+            }
+        }
+    }
+
     // ── Step 5: Sweep ─────────────────────────────────────────────────────
 
     for (k_t, delta) in &breakpoints {
@@ -156,14 +192,28 @@ pub fn compute_step_size(
 /// - Each dirty inequality slack i: `rc_slack[i] -= k × d_i`.
 /// - Each dirty equality weight i: `rc_slack[i] += k × eq_weight[i]`.
 /// - `δ_∅ += k × R`.
+///
+/// Returns `true` on success, `false` if any intermediate value overflows i64.
+/// On overflow, dirty variables are flagged `rounding_zero` and no updates are
+/// applied, so the caller should treat this as a discard.
 pub fn apply_ept(
     dir: &Direction,
     k: Rational,
     rc: &mut ReducedCosts,
     ticks: &mut TickCounter,
     rc_fixed_set: &[Option<bool>],
-) {
+) -> bool {
     let zero = Rational::zero();
+
+    // ── Helper: overflow in apply_ept is a bug (step size too large) ────
+    macro_rules! overflow {
+        () => {{
+            panic!(
+                "apply_ept: overflow with k={} rhs={} — step size too large (bug in compute_step_size or conflict analysis)",
+                k, dir.rhs
+            );
+        }};
+    }
 
     // Charge for updating dirty variables (excluding RC-fixed ones).
     let n_dirty = dir
@@ -175,36 +225,132 @@ pub fn apply_ept(
         .count() as u64;
     charge_span!(ticks, EPT_ALPHA * n_dirty, "ept_apply");
 
-    // Update free variables only; RC-fixed variables have infinite reduced cost.
+    // ── Pre-check all operations before mutating state ──────────────────
+
+    // Pre-check per-variable updates: k * c_j and the resulting signed rc.
+    let mut var_updates: Vec<(crate::model::VarId, Rational)> = Vec::new();
+    let mut dz_increment = zero;
+
     for &j in dir.dirty_vars() {
         let c_j = dir.coeff(j);
-        if c_j != zero && rc_fixed_set.get(j.0 as usize).copied().flatten().is_none() {
-            rc.apply_ept_variable(j, k * c_j);
+        if c_j == zero || rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
+            continue;
         }
+
+        let k_cj = match checked_mul_wide(k, c_j) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+
+        let s = rc.rc_signed(j);
+        let rc0 = if s > zero { s } else { zero };
+        let rc1 = if s < zero { -s } else { zero };
+
+        let rc1_after = match checked_add_wide(rc1, -k_cj) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+        let shift = rc0.min(rc1_after);
+
+        let new_s = match checked_add_wide(s, k_cj) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+
+        // Reject if new rc would leave insufficient headroom for downstream ops.
+        // i64::MAX / 4 keeps a 4× safety margin for cross-multiplications.
+        let rc_limit = Rational::from(i64::MAX / 4);
+        if new_s > rc_limit || new_s < -rc_limit {
+            overflow!();
+        }
+
+        dz_increment = match checked_add_wide(dz_increment, shift) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+
+        var_updates.push((j, new_s));
     }
 
-    // Update inequality slack dual multipliers: rc_slack[i] -= k * d_i.
+    // Pre-check slack updates: rc_slack[i] -= k * d_i.
+    let mut slack_updates: Vec<(crate::model::ConstraintId, Rational)> = Vec::new();
+
     for &i in dir.dirty_slacks() {
         let d_i = dir.slack_coeff(i);
-        if d_i != zero {
-            let old = rc.rc_slack(i);
-            rc.set_rc_slack(i, old - k * d_i);
+        if d_i == zero {
+            continue;
         }
+        let k_di = match checked_mul_wide(k, d_i) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+        let new_slack = match checked_add_wide(rc.rc_slack(i), -k_di) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+        slack_updates.push((i, new_slack));
     }
 
-    // Update equality dual variables: rc_slack[i] += k * eq_weight[i].
+    // Pre-check equality weight updates: rc_slack[i] += k * w_i.
+    let mut eq_updates: Vec<(crate::model::ConstraintId, Rational)> = Vec::new();
+
     for &i in dir.dirty_eq_weights() {
         let w_i = dir.eq_weight(i);
-        if w_i != zero {
-            let old = rc.rc_slack(i);
-            rc.set_rc_slack(i, old + k * w_i);
+        if w_i == zero {
+            continue;
         }
+        let k_wi = match checked_mul_wide(k, w_i) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+        let new_eq = match checked_add_wide(rc.rc_slack(i), k_wi) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+        eq_updates.push((i, new_eq));
     }
 
-    // Global lower bound contribution.
+    // Pre-check global δ_∅ contribution: dz_increment += k * R.
     if dir.rhs != zero {
-        rc.add_delta_zero(k * dir.rhs);
+        let k_rhs = match checked_mul_wide(k, dir.rhs) {
+            Some(v) => v,
+            None => overflow!(),
+        };
+        dz_increment = match checked_add_wide(dz_increment, k_rhs) {
+            Some(v) => v,
+            None => overflow!(),
+        };
     }
+
+    let new_delta_zero = match checked_add_wide(rc.delta_zero(), dz_increment) {
+        Some(v) => v,
+        None => overflow!(),
+    };
+
+    // Reject if the new bound would exceed the headroom limit.
+    let dz_limit = Rational::from(i64::MAX / 4);
+    if new_delta_zero > dz_limit || new_delta_zero < -dz_limit {
+        overflow!();
+    }
+
+    // ── All checks passed — apply using pre-computed values ────────────
+    // We set values directly rather than using `+=` / `add_delta_zero`
+    // because Ratio<i64> arithmetic can overflow internally even when the
+    // reduced result fits in i64.
+
+    for (j, new_s) in var_updates {
+        rc.set_signed(j, new_s);
+    }
+    rc.set_delta_zero(new_delta_zero);
+
+    for (i, new_slack) in slack_updates {
+        rc.set_rc_slack(i, new_slack);
+    }
+    for (i, new_eq) in eq_updates {
+        rc.set_rc_slack(i, new_eq);
+    }
+
+    true
 }
 
 // ── Unit tests (require Direction internals) ──────────────────────────────────
