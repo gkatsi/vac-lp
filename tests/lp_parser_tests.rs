@@ -1,5 +1,5 @@
 use vac_lp::lp_parser::{ParseError, parse_lp};
-use vac_lp::model::{Problem, VarId};
+use vac_lp::model::{ConstraintId, Problem, VarId};
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
 
@@ -21,7 +21,7 @@ End
 ";
     let (model, _warning) = parse_lp(input).unwrap();
     assert_eq!(model.num_vars, 3);
-    assert_eq!(model.num_constraints, 1);
+    assert_eq!(model.num_constraints, 7);
     assert_eq!(model.obj, vec![1, 1, 1]);
     let rc = ReducedCosts::new(&model.obj, model.num_constraints);
     // After vac: delta_zero should be 1
@@ -84,7 +84,6 @@ End
     let (model, _) = parse_lp(input).unwrap();
     assert_eq!(model.obj, vec![2, -3, 1, -1]);
     // Check constraint coefficients via matrix
-    use vac_lp::model::ConstraintId;
     // Variables order matches declaration order in Binary
     assert_eq!(model.matrix.rhs(ConstraintId(0)), 0);
 }
@@ -106,7 +105,6 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    use vac_lp::model::ConstraintId;
     assert!(model.matrix.is_equality(ConstraintId(0)));
 }
 
@@ -128,7 +126,6 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    use vac_lp::model::ConstraintId;
     // -x1 - x2 >= -1
     assert_eq!(model.matrix.rhs(ConstraintId(0)), -1);
     let row: Vec<_> = model.matrix.row(ConstraintId(0)).collect();
@@ -172,7 +169,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 1);
+    assert_eq!(model.num_constraints, 3);
 }
 
 // ── Multiple constraints ──────────────────────────────────────────────────────
@@ -193,7 +190,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 2);
+    assert_eq!(model.num_constraints, 6);
 }
 
 // ── Error: float coefficient rejected ────────────────────────────────────────
@@ -286,6 +283,124 @@ End
     );
 }
 
+#[test]
+fn missing_bounds_warning_and_canonical_bounds_added() {
+    let input = "
+Minimize
+  obj: x1 + x2
+
+Subject To
+  c1: x1 + x2 >= 1
+
+End
+";
+    let (model, warning) = parse_lp(input).unwrap();
+    assert!(
+        warning.contains("Normalizing all user variables"),
+        "expected bounds warning, got: {:?}",
+        warning
+    );
+    assert_eq!(model.num_constraints, 5);
+    assert_eq!(model.matrix.rhs(ConstraintId(1)), 0);
+    assert_eq!(
+        model.matrix.row(ConstraintId(1)).collect::<Vec<_>>(),
+        vec![(VarId(0), 1)]
+    );
+    assert_eq!(model.matrix.rhs(ConstraintId(2)), -1);
+    assert_eq!(
+        model.matrix.row(ConstraintId(2)).collect::<Vec<_>>(),
+        vec![(VarId(0), -1)]
+    );
+}
+
+#[test]
+fn explicit_boolean_bounds_do_not_warn_about_normalization() {
+    let input = "
+Minimize
+  obj: x1
+
+Subject To
+  c1: x1 >= 1
+
+Bounds
+  0 <= x1 <= 1
+
+End
+";
+    let (_model, warning) = parse_lp(input).unwrap();
+    assert!(
+        !warning.contains("Normalizing all user variables"),
+        "did not expect bounds warning, got: {:?}",
+        warning
+    );
+}
+
+#[test]
+fn non_boolean_bounds_warning_emitted() {
+    let input = "
+Minimize
+  obj: x1
+
+Subject To
+  c1: x1 >= 1
+
+Bounds
+  x1 <= 2
+
+End
+";
+    let (_model, warning) = parse_lp(input).unwrap();
+    assert!(
+        warning.contains("Non-[0,1] bounds"),
+        "expected non-boolean bounds warning, got: {:?}",
+        warning
+    );
+}
+
+#[test]
+fn compact_upper_bound_syntax_is_accepted() {
+    let input = "
+Minimize
+  obj: x1
+
+Subject To
+  c1: x1 >= 1
+
+Bounds
+  x1<=1
+
+End
+";
+    let (_model, warning) = parse_lp(input).unwrap();
+    assert!(
+        warning.contains("Non-[0,1] bounds") || warning.is_empty(),
+        "expected successful parse, got warning: {:?}",
+        warning
+    );
+}
+
+#[test]
+fn compact_interval_bound_syntax_is_accepted() {
+    let input = "
+Minimize
+  obj: x1
+
+Subject To
+  c1: x1 >= 1
+
+Bounds
+  0<=x1<=1
+
+End
+";
+    let (_model, warning) = parse_lp(input).unwrap();
+    assert!(
+        !warning.contains("Normalizing all user variables"),
+        "did not expect normalization warning, got: {:?}",
+        warning
+    );
+}
+
 // ── Section keywords are case-insensitive ─────────────────────────────────────
 
 #[test]
@@ -325,9 +440,8 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 1, "should parse as one constraint");
+    assert_eq!(model.num_constraints, 7, "should add canonical bounds");
     assert_eq!(model.num_vars, 3);
-    use vac_lp::model::ConstraintId;
     assert_eq!(model.matrix.rhs(ConstraintId(0)), 1);
     let row: Vec<_> = model.matrix.row(ConstraintId(0)).collect();
     assert_eq!(row.len(), 3, "all three terms should be in the constraint");
@@ -352,7 +466,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 2, "should parse as two constraints");
+    assert_eq!(model.num_constraints, 10, "should add canonical bounds");
 }
 
 /// Constraint without a label, split across lines.
@@ -372,8 +486,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 1);
-    use vac_lp::model::ConstraintId;
+    assert_eq!(model.num_constraints, 5);
     let row: Vec<_> = model.matrix.row(ConstraintId(0)).collect();
     assert_eq!(row.len(), 2);
 }
@@ -420,7 +533,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 2);
+    assert_eq!(model.num_constraints, 6);
 }
 
 // ── New unlabeled constraint after a complete constraint ──────────────────────
@@ -445,8 +558,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 2);
-    use vac_lp::model::ConstraintId;
+    assert_eq!(model.num_constraints, 8);
     assert_eq!(model.matrix.rhs(ConstraintId(1)), 1);
     let row: Vec<_> = model.matrix.row(ConstraintId(1)).collect();
     assert_eq!(row.len(), 2);

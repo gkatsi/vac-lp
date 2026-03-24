@@ -1,7 +1,7 @@
 //! CPLEX `.lp` format parser (§10).
 //!
 //! Parses a subset of the CPLEX LP format: `Minimize`/`Maximize`,
-//! `Subject To`, `Bounds` (ignored), `Binary`/`Generals`, `End`.
+//! `Subject To`, `Bounds`, `Binary`/`Generals`, `End`.
 //! All coefficients and RHS values must be integers — floats are rejected.
 //! `Maximize` negates the objective.
 
@@ -46,9 +46,6 @@ impl std::fmt::Display for ParseError {
 }
 
 /// Parse a CPLEX `.lp` file. Returns `(Model, warning_message)`.
-///
-/// The `warning_message` is non-empty if integrality constraints were
-/// encountered (`Binary`/`Generals` sections) — the LP relaxation is solved.
 pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
     // ── Pass 1: split into labeled lines, detect section boundaries ──────────
     let mut minimize = true;
@@ -67,6 +64,7 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
     // Each entry carries the 1-based source line number for error reporting.
     let mut pending_obj_lines: Vec<(String, usize)> = Vec::new();
     let mut pending_constraint_lines: Vec<(String, usize)> = Vec::new();
+    let mut pending_bound_lines: Vec<(String, usize)> = Vec::new();
     let mut pending_binary_lines: Vec<String> = Vec::new();
 
     let lines: Vec<&str> = input.lines().collect();
@@ -133,7 +131,9 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
             Section::SubjectTo => {
                 pending_constraint_lines.push((line.to_string(), i));
             }
-            Section::Bounds => {} // ignore
+            Section::Bounds => {
+                pending_bound_lines.push((line.to_string(), i));
+            }
             Section::Binary => {
                 pending_binary_lines.push(line.to_string());
             }
@@ -190,6 +190,23 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
         raw_constraints.push(rc);
     }
 
+    // ── Parse bounds ─────────────────────────────────────────────────────────
+    let mut bounds: HashMap<String, ExplicitBounds> = HashMap::new();
+    for (line, line_num) in &pending_bound_lines {
+        let line = strip_label(line);
+        let parsed = parse_bound(line, &mut var_order, &mut var_map);
+        let (var_name, lower, upper) = parsed.map_err(|e| e.with_line(*line_num))?;
+        let entry = bounds.entry(var_name).or_default();
+        if let Some(lb) = lower {
+            entry.lower = Some(lb);
+            entry.has_lower = true;
+        }
+        if let Some(ub) = upper {
+            entry.upper = Some(ub);
+            entry.has_upper = true;
+        }
+    }
+
     // ── Register variables from Binary section (new vars only) ───────────────
     for line in &pending_binary_lines {
         for word in line.split_whitespace() {
@@ -237,15 +254,53 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
         }
     }
 
+    for idx in 0..nv {
+        let var = crate::model::VarId(idx as u32);
+        b.add_constraint(&[(var, 1)], 0, false);
+        b.add_constraint(&[(var, -1)], -1, false);
+    }
+
     let mut model = b.build();
     model.var_names = var_order;
-    let warning = if integrality_warning {
-        "Solving LP relaxation — integrality constraints are relaxed to [0,1] bounds.".to_string()
-    } else {
-        String::new()
-    };
+    let mut warnings: Vec<String> = Vec::new();
+    if integrality_warning {
+        warnings.push(
+            "Solving LP relaxation — integrality constraints are relaxed to [0,1] bounds."
+                .to_string(),
+        );
+    }
 
-    Ok((model, warning))
+    let mut missing_bounds_vars: Vec<&str> = Vec::new();
+    let mut non_boolean_bounds_vars: Vec<&str> = Vec::new();
+    for name in &model.var_names {
+        match bounds.get(name) {
+            Some(explicit)
+                if explicit.has_lower
+                    && explicit.has_upper
+                    && explicit.lower == Some(0)
+                    && explicit.upper == Some(1) => {}
+            Some(_) => non_boolean_bounds_vars.push(name),
+            None => missing_bounds_vars.push(name),
+        }
+    }
+    if !missing_bounds_vars.is_empty() || !non_boolean_bounds_vars.is_empty() {
+        let mut msg = "Normalizing all user variables to explicit 0 <= x <= 1 bounds.".to_string();
+        if !missing_bounds_vars.is_empty() {
+            msg.push_str(&format!(
+                " Missing explicit [0,1] bounds for: {}.",
+                missing_bounds_vars.join(", ")
+            ));
+        }
+        if !non_boolean_bounds_vars.is_empty() {
+            msg.push_str(&format!(
+                " Non-[0,1] bounds for: {}.",
+                non_boolean_bounds_vars.join(", ")
+            ));
+        }
+        warnings.push(msg);
+    }
+
+    Ok((model, warnings.join(" ")))
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -270,6 +325,14 @@ struct RawConstraint {
     terms: Vec<(i64, String)>,
     op: Op,
     rhs: i64,
+}
+
+#[derive(Default)]
+struct ExplicitBounds {
+    lower: Option<i64>,
+    upper: Option<i64>,
+    has_lower: bool,
+    has_upper: bool,
 }
 
 /// Strip an optional "name:" label from the front of a line.
@@ -310,6 +373,94 @@ fn parse_constraint(
 
     let terms = parse_terms(lhs_str.trim(), var_order, var_map)?;
     Ok(RawConstraint { terms, op, rhs })
+}
+
+fn parse_bound_number(s: &str) -> Result<i64, ParseError> {
+    if s.contains('.') {
+        return Err(ParseError::FloatCoefficient(s.to_string()));
+    }
+    s.parse::<i64>()
+        .map_err(|_| ParseError::Syntax(format!("bad bound: {}", s)))
+}
+
+fn ensure_var_registered(
+    var_name: &str,
+    var_order: &mut Vec<String>,
+    var_map: &mut HashMap<String, usize>,
+) -> String {
+    if !var_map.contains_key(var_name) {
+        var_map.insert(var_name.to_string(), var_order.len());
+        var_order.push(var_name.to_string());
+    }
+    var_name.to_string()
+}
+
+fn parse_bound(
+    s: &str,
+    var_order: &mut Vec<String>,
+    var_map: &mut HashMap<String, usize>,
+) -> Result<(String, Option<i64>, Option<i64>), ParseError> {
+    let mut normalized = String::with_capacity(s.len() + 8);
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '<' | '>' if i + 1 < chars.len() && chars[i + 1] == '=' => {
+                normalized.push(' ');
+                normalized.push(chars[i]);
+                normalized.push('=');
+                normalized.push(' ');
+                i += 2;
+            }
+            '=' => {
+                normalized.push(' ');
+                normalized.push('=');
+                normalized.push(' ');
+                i += 1;
+            }
+            c => {
+                normalized.push(c);
+                i += 1;
+            }
+        }
+    }
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    match tokens.as_slice() {
+        [var, free] if free.eq_ignore_ascii_case("free") => {
+            let var_name = ensure_var_registered(var, var_order, var_map);
+            Ok((var_name, None, None))
+        }
+        [lo, "<=", var, "<=", hi] => {
+            let lower = parse_bound_number(lo)?;
+            let upper = parse_bound_number(hi)?;
+            let var_name = ensure_var_registered(var, var_order, var_map);
+            Ok((var_name, Some(lower), Some(upper)))
+        }
+        [lhs, "<=", rhs] => {
+            if let Ok(lower) = parse_bound_number(lhs) {
+                let var_name = ensure_var_registered(rhs, var_order, var_map);
+                return Ok((var_name, Some(lower), None));
+            }
+            let upper = parse_bound_number(rhs)?;
+            let var_name = ensure_var_registered(lhs, var_order, var_map);
+            Ok((var_name, None, Some(upper)))
+        }
+        [lhs, ">=", rhs] => {
+            if let Ok(upper) = parse_bound_number(lhs) {
+                let var_name = ensure_var_registered(rhs, var_order, var_map);
+                return Ok((var_name, None, Some(upper)));
+            }
+            let lower = parse_bound_number(rhs)?;
+            let var_name = ensure_var_registered(lhs, var_order, var_map);
+            Ok((var_name, Some(lower), None))
+        }
+        [var, "=", val] => {
+            let bound = parse_bound_number(val)?;
+            let var_name = ensure_var_registered(var, var_order, var_map);
+            Ok((var_name, Some(bound), Some(bound)))
+        }
+        _ => Err(ParseError::Syntax(format!("unsupported bound: {}", s))),
+    }
 }
 
 /// Parse a linear expression string into `(coeff, var_name)` pairs.

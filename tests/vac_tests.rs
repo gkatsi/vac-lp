@@ -336,22 +336,25 @@ fn consecutive_variable_breakpoint_discards() {
 
 #[test]
 fn step_events_emitted_after_each_ept() {
-    // x0 >= 1, obj=[0].  We manually set rc1(x0)=2 via set_signed and
-    // rc_slack[C0]=2 so F0IC sees k = y_c - rc_slack = 2 - 2 = 0 and skips.
-    // After F0IC: theta = max(rc0, rc1) over vars = 2.
-    // VAC virtual phase (theta=2): rc1(x0)=2 >= theta → fix x0=0.
-    // Propagation: C0 has LHS_max=0 < residual=1 → undershoot conflict.
-    // Conflict analysis → EPT k applied → Step event emitted.
+    // C0: x0 + x1 >= 1, C1: x0 - x1 = 0, obj=[0,0].
+    //
+    // No root bound propagation fires on the empty trail.
+    // We manually set rc1(x0)=2 and rc_slack[C1]=2 so F0IC skips.
+    // VAC virtual phase (theta=2): x0 is fixed to 0.
+    // Bound propagation on C1 forces x1=0, which conflicts with C0.
+    // Conflict analysis then produces a genuine EPT step, which must emit a
+    // Step event even with the new pre-virtual bound-propagation phase.
     // Total: at least 1 Step event.
-    use vac_lp::model::ConstraintId;
     let mut b = ModelBuilder::new();
     let x0 = b.add_variable(0);
-    let _c0 = b.add_constraint(&[(x0, 1)], 1, false);
+    let x1 = b.add_variable(0);
+    let _c0 = b.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+    let c1 = b.add_constraint(&[(x0, 1), (x1, -1)], 0, true);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[0], 1);
+    let mut rc = ReducedCosts::new(&[0, 0], 2);
     rc.set_signed(x0, r(-2)); // rc1(x0) = 2
-    rc.set_rc_slack(ConstraintId(0), r(2)); // F0IC: k = y_c - 2 = 0 → skip
+    rc.set_rc_slack(c1, r(2)); // F0IC on C1: k = y_c - 2 = 0 → skip
 
     let mut step_events = 0u32;
     vac(

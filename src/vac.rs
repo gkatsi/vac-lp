@@ -8,7 +8,7 @@ use crate::conflict::{ConflictAnalysisResult, Direction, analyze_conflict};
 use crate::ept::{EptStepResult, apply_ept, compute_step_size};
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Problem, VarId};
-use crate::propagation::{ConflictKind, PropResult, propagate_constraint};
+use crate::propagation::{ConflictKind, PropResult, propagate_bounds_only, propagate_constraint};
 use crate::rational::Rational;
 use crate::rational::{checked_add_wide, checked_mul_wide};
 use crate::reduced_costs::ReducedCosts;
@@ -105,6 +105,60 @@ fn rc_fix_scan(
             list.push((j, v));
         }
     }
+}
+
+fn rebuild_root_bound_closure(
+    problem: &Problem<'_>,
+    rc: &ReducedCosts,
+    ticks: &mut TickCounter,
+    rc_fixed: &[(VarId, bool)],
+    trail: &mut Trail,
+    queue: &mut PropQueue,
+) -> Option<(ConstraintId, ConflictKind)> {
+    trail.clear();
+    queue.clear();
+
+    for &(j, v) in rc_fixed {
+        trail.push_decision(j, v);
+    }
+    for c_idx in 0..problem.matrix.num_constraints() {
+        queue.enqueue(ConstraintId(c_idx as u32));
+    }
+
+    while let Some(c_id) = queue.dequeue() {
+        match propagate_bounds_only(c_id, problem, trail, rc, queue, ticks) {
+            PropResult::Ok => {}
+            PropResult::Conflict { constraint, kind } => return Some((constraint, kind)),
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_root_bound_closure(
+    problem: &Problem<'_>,
+    rc: &ReducedCosts,
+    ticks: &mut TickCounter,
+    rc_fixed: &[(VarId, bool)],
+    root_trail: &mut Trail,
+    root_closure_valid: &mut bool,
+    root_closure_rc_fixed_len: &mut usize,
+    queue: &mut PropQueue,
+) -> Result<(), StopReason> {
+    if !*root_closure_valid || rc_fixed.len() != *root_closure_rc_fixed_len {
+        if rebuild_root_bound_closure(problem, rc, ticks, rc_fixed, root_trail, queue).is_some() {
+            return Err(StopReason::Infeasible);
+        }
+        *root_closure_valid = true;
+        *root_closure_rc_fixed_len = rc_fixed.len();
+    }
+
+    if ticks.budget_exceeded() {
+        return Err(StopReason::BudgetExhausted);
+    }
+
+    Ok(())
 }
 
 /// Verify dual-solution invariants; panics on any violation.
@@ -235,6 +289,23 @@ pub fn vac(
         rc_fixed_set[j.0 as usize] = Some(v);
     }
 
+    let mut root_trail = Trail::new(nv);
+    let mut queue = PropQueue::new(nc);
+    let mut root_closure_valid = false;
+    let mut root_closure_rc_fixed_len = 0usize;
+    if let Err(reason) = ensure_root_bound_closure(
+        problem,
+        rc,
+        ticks,
+        rc_fixed,
+        &mut root_trail,
+        &mut root_closure_valid,
+        &mut root_closure_rc_fixed_len,
+        &mut queue,
+    ) {
+        return reason;
+    }
+
     // F∅IC preprocessing.
     foic(
         problem.matrix,
@@ -258,16 +329,7 @@ pub fn vac(
 
     // Pre-allocate reusable structures.
     let mut step_count = 0u32; // temporary: counts EPT steps for debugging
-    let mut trail = Trail::new(nv);
-    let mut queue = PropQueue::new(nc);
     let mut dir = Direction::new(nv, nc);
-
-    // Seed the trail with all RC-fixed literals found during F∅IC.
-    // `in_trail` tracks how many rc_fixed entries have been pushed to the trail.
-    for &(j, v) in rc_fixed.iter() {
-        trail.push_decision(j, v);
-    }
-    let mut in_trail = rc_fixed.len();
 
     while theta >= epsilon {
         if ticks.budget_exceeded() {
@@ -282,14 +344,22 @@ pub fn vac(
                 return StopReason::BudgetExhausted;
             }
 
-            // ── Restore persistent state ───────────────────────────────────
-            // Truncate back to the RC-fixed prefix, then push any newly
-            // discovered RC-fixed literals (found during a previous EPT step).
-            trail.truncate(in_trail);
-            for &(j, v) in &rc_fixed[in_trail..] {
-                trail.push_decision(j, v);
+            match ensure_root_bound_closure(
+                problem,
+                rc,
+                ticks,
+                rc_fixed,
+                &mut root_trail,
+                &mut root_closure_valid,
+                &mut root_closure_rc_fixed_len,
+                &mut queue,
+            ) {
+                Ok(()) => {}
+                Err(reason) => return reason,
             }
-            in_trail = rc_fixed.len();
+
+            // ── Restore persistent state ───────────────────────────────────
+            let mut trail = root_trail.clone();
             queue.clear();
 
             // ── Phase 1: Virtual phase ─────────────────────────────────────
@@ -317,13 +387,6 @@ pub fn vac(
                 }
             }
 
-            // Initialize propagation queue: RC-fixed constraints first so they
-            // are propagated before theta-based fixings.
-            for &(j, _) in &rc_fixed[..in_trail] {
-                for c_id in problem.var_index.constraints_of(j) {
-                    queue.enqueue(c_id);
-                }
-            }
             for c_idx in 0..nc {
                 let c_id = ConstraintId(c_idx as u32);
                 if problem.matrix.row(c_id).any(|(j, _)| trail.is_fixed(j)) {

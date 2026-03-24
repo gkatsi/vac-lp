@@ -44,6 +44,48 @@ fn infeasible_lp_detected() {
     );
 }
 
+#[test]
+fn root_bound_propagation_runs_before_foic() {
+    let mut s = Solver::new();
+    let t0 = s.add_variable(0);
+    let d0 = s.add_variable(0);
+    let d1 = s.add_variable(0);
+    let t1 = s.add_variable(1614);
+    s.add_constraint(&[(d0, 1), (d1, 1)], 1, false);
+    s.add_constraint(&[(t0, -1), (t1, -1)], 0, false);
+    s.add_constraint(&[(t0, 1), (d0, -1)], 0, false);
+    s.add_constraint(&[(t1, 1), (d1, -1)], 0, true);
+
+    let result = s.solve();
+    assert_eq!(result, SolveResult::Infeasible);
+}
+
+#[test]
+fn bound_propagation_precedes_virtual_phase_after_foic() {
+    let mut s = Solver::new();
+    let t16 = s.add_variable(1619);
+    let t10 = s.add_variable(1591);
+    let d9 = s.add_variable(0);
+    let d10 = s.add_variable(0);
+    let d16 = s.add_variable(0);
+    let t9 = s.add_variable(0);
+    s.add_constraint(&[(d9, 1), (d10, 1), (d16, 1)], 1, false);
+    s.add_constraint(&[(t9, -1), (t10, -1)], 0, false);
+    s.add_constraint(&[(t9, 1), (d9, -1)], 0, false);
+    s.add_constraint(&[(d10, -1)], 0, false);
+    s.add_constraint(&[(t16, 1), (d16, -1)], 0, true);
+    s.set_upper_bound(r(100000000));
+
+    let mut iters: Vec<IterationInfo> = Vec::new();
+    let result = s.solve_verbose(|info| iters.push(info));
+
+    assert_eq!(result, SolveResult::VACConsistent);
+    assert!(
+        !iters.iter().any(|i| i.phase == IterPhase::VacStep),
+        "root bound propagation should prevent the bad VAC step"
+    );
+}
+
 // ── Incremental: add constraint, solve again, bound non-decreasing ────────────
 
 #[test]

@@ -19,6 +19,7 @@ pub enum Reason {
 ///
 /// Each variable appears at most once. Position lookup is O(1) via the
 /// `position` array (indexed by VarId).
+#[derive(Clone)]
 pub struct Trail {
     /// Literals in push order.  Encoding: (1+var)*(2*value-1)
     ///   (var, true)  →  (var+1) as i32
@@ -127,6 +128,11 @@ impl Trail {
     /// Iterate over trail variables from most-recently-pushed to first-pushed.
     pub fn iter_rev(&self) -> impl Iterator<Item = VarId> + '_ {
         self.literals.iter().rev().map(|&lit| Self::decode(lit).0)
+    }
+
+    /// Iterate over trail variables in push order.
+    pub fn iter(&self) -> impl Iterator<Item = VarId> + '_ {
+        self.literals.iter().map(|&lit| Self::decode(lit).0)
     }
 
     /// Number of assignments currently on the trail.

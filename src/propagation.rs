@@ -59,6 +59,35 @@ pub fn propagate_constraint(
     queue: &mut PropQueue,
     ticks: &mut TickCounter,
 ) -> PropResult {
+    propagate_constraint_impl(c_id, problem, trail, rc, theta, true, queue, ticks)
+}
+
+/// Propagate only the bound-consistency part of a constraint.
+///
+/// This runs steps 1 and 2 of propagation, but skips the LP reduced-cost
+/// deductions and LP-dual conflict checks from step 3.
+pub fn propagate_bounds_only(
+    c_id: ConstraintId,
+    problem: &Problem<'_>,
+    trail: &mut Trail,
+    rc: &ReducedCosts,
+    queue: &mut PropQueue,
+    ticks: &mut TickCounter,
+) -> PropResult {
+    propagate_constraint_impl(c_id, problem, trail, rc, None, false, queue, ticks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propagate_constraint_impl(
+    c_id: ConstraintId,
+    problem: &Problem<'_>,
+    trail: &mut Trail,
+    rc: &ReducedCosts,
+    theta: Option<Rational>,
+    lp_enabled: bool,
+    queue: &mut PropQueue,
+    ticks: &mut TickCounter,
+) -> PropResult {
     let vname = |j: crate::model::VarId| -> String {
         problem
             .var_names
@@ -163,6 +192,57 @@ pub fn propagate_constraint(
                 forcings.push((j, true, false));
             }
         }
+    }
+
+    if !lp_enabled {
+        // ── Apply forcings ───────────────────────────────────────────────────
+        let mut seen = std::collections::HashMap::new();
+        for (j, val, is_lp) in forcings {
+            if let Some(&(prev, _)) = seen.get(&j.0) {
+                if prev != val {
+                    return PropResult::Conflict {
+                        constraint: c_id,
+                        kind: ConflictKind::Undershoot,
+                    };
+                }
+            } else {
+                seen.insert(j.0, (val, is_lp));
+            }
+        }
+
+        for (&raw_id, &(val, is_lp)) in &seen {
+            use crate::model::VarId;
+            let j = VarId(raw_id);
+
+            if trail.is_fixed(j) {
+                if trail.value(j) != Some(val) {
+                    return PropResult::Conflict {
+                        constraint: c_id,
+                        kind: ConflictKind::Undershoot,
+                    };
+                }
+                continue;
+            }
+
+            let reason = if is_lp { "LP-rc" } else { "bound" };
+            eprintln!(
+                "[PROP] C{} ({}) → {}={} [{}]",
+                c_id.0,
+                constraint_str,
+                vname(j),
+                val as u8,
+                reason,
+            );
+            trail.push_propagated(j, val, c_id);
+
+            for other_c in problem.var_index.constraints_of(j) {
+                if other_c != c_id {
+                    queue.enqueue(other_c);
+                }
+            }
+        }
+
+        return PropResult::Ok;
     }
 
     // ── Step 3: Knapsack LP propagation ─────────────────────────────────────
