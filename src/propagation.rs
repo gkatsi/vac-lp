@@ -44,6 +44,72 @@ pub enum PropResult {
     },
 }
 
+struct PreparedPropagation {
+    row: Vec<(crate::model::VarId, i64)>,
+    residual: Rational,
+    is_eq: bool,
+    constraint_str: String,
+    forcings: Vec<(crate::model::VarId, bool, bool)>,
+}
+
+fn apply_forcings(
+    c_id: ConstraintId,
+    constraint_str: &str,
+    problem: &Problem<'_>,
+    trail: &mut Trail,
+    queue: &mut PropQueue,
+    forcings: Vec<(crate::model::VarId, bool, bool)>,
+    vname: &impl Fn(crate::model::VarId) -> String,
+) -> PropResult {
+    let mut seen = std::collections::HashMap::new();
+    for (j, val, is_lp) in forcings {
+        if let Some(&(prev, _)) = seen.get(&j.0) {
+            if prev != val {
+                return PropResult::Conflict {
+                    constraint: c_id,
+                    kind: ConflictKind::Undershoot,
+                };
+            }
+        } else {
+            seen.insert(j.0, (val, is_lp));
+        }
+    }
+
+    for (&raw_id, &(val, is_lp)) in &seen {
+        use crate::model::VarId;
+        let j = VarId(raw_id);
+
+        if trail.is_fixed(j) {
+            if trail.value(j) != Some(val) {
+                return PropResult::Conflict {
+                    constraint: c_id,
+                    kind: ConflictKind::Undershoot,
+                };
+            }
+            continue;
+        }
+
+        let reason = if is_lp { "LP-rc" } else { "bound" };
+        eprintln!(
+            "[PROP] C{} ({}) → {}={} [{}]",
+            c_id.0,
+            constraint_str,
+            vname(j),
+            val as u8,
+            reason,
+        );
+        trail.push_propagated(j, val, c_id);
+
+        for other_c in problem.var_index.constraints_of(j) {
+            if other_c != c_id {
+                queue.enqueue(other_c);
+            }
+        }
+    }
+
+    PropResult::Ok
+}
+
 /// Propagate constraint `c_id`.
 ///
 /// Reads the trail to determine which variables are fixed, computes the
@@ -59,7 +125,59 @@ pub fn propagate_constraint(
     queue: &mut PropQueue,
     ticks: &mut TickCounter,
 ) -> PropResult {
-    propagate_constraint_impl(c_id, problem, trail, rc, theta, true, queue, ticks)
+    let mut prepared = match prepare_constraint_propagation(c_id, problem, trail, ticks) {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
+    };
+
+    let kn_vars: Vec<KnapsackVar> = prepared
+        .row
+        .iter()
+        .filter(|&&(j, _)| !trail.is_fixed(j))
+        .map(|&(j, a_j)| KnapsackVar {
+            id: j,
+            a_j,
+            c_j: rc.knapsack_cost(j),
+        })
+        .collect();
+
+    let slack_price = if prepared.is_eq {
+        None
+    } else {
+        Some(rc.rc_slack(c_id))
+    };
+    let kr = solve_knapsack(&kn_vars, slack_price, prepared.residual, ticks);
+
+    let lp_active = theta.is_none_or(|th| kr.y_c > th);
+    if kr.y_c > rc.rc_slack(c_id) && lp_active {
+        return PropResult::Conflict {
+            constraint: c_id,
+            kind: ConflictKind::LpDual,
+        };
+    }
+
+    if lp_active {
+        for (j, val) in kr.forced {
+            prepared.forcings.push((j, val, true));
+        }
+    }
+
+    let vname = |j: crate::model::VarId| -> String {
+        problem
+            .var_names
+            .get(j.0 as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("x{}", j.0))
+    };
+    apply_forcings(
+        c_id,
+        &prepared.constraint_str,
+        problem,
+        trail,
+        queue,
+        prepared.forcings,
+        &vname,
+    )
 }
 
 /// Propagate only the bound-consistency part of a constraint.
@@ -74,20 +192,35 @@ pub fn propagate_bounds_only(
     queue: &mut PropQueue,
     ticks: &mut TickCounter,
 ) -> PropResult {
-    propagate_constraint_impl(c_id, problem, trail, rc, None, false, queue, ticks)
+    let prepared = match prepare_constraint_propagation(c_id, problem, trail, ticks) {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
+    };
+    let vname = |j: crate::model::VarId| -> String {
+        problem
+            .var_names
+            .get(j.0 as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("x{}", j.0))
+    };
+    let _ = rc;
+    apply_forcings(
+        c_id,
+        &prepared.constraint_str,
+        problem,
+        trail,
+        queue,
+        prepared.forcings,
+        &vname,
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn propagate_constraint_impl(
+fn prepare_constraint_propagation(
     c_id: ConstraintId,
     problem: &Problem<'_>,
     trail: &mut Trail,
-    rc: &ReducedCosts,
-    theta: Option<Rational>,
-    lp_enabled: bool,
-    queue: &mut PropQueue,
     ticks: &mut TickCounter,
-) -> PropResult {
+) -> Result<PreparedPropagation, PropResult> {
     let vname = |j: crate::model::VarId| -> String {
         problem
             .var_names
@@ -160,16 +293,16 @@ fn propagate_constraint_impl(
     }
 
     if lhs_max < residual {
-        return PropResult::Conflict {
+        return Err(PropResult::Conflict {
             constraint: c_id,
             kind: ConflictKind::Undershoot,
-        };
+        });
     }
     if is_eq && lhs_min > residual {
-        return PropResult::Conflict {
+        return Err(PropResult::Conflict {
             constraint: c_id,
             kind: ConflictKind::Overshoot,
-        };
+        });
     }
 
     // Collect forcings before applying (avoids borrow split on trail).
@@ -194,140 +327,11 @@ fn propagate_constraint_impl(
         }
     }
 
-    if !lp_enabled {
-        // ── Apply forcings ───────────────────────────────────────────────────
-        let mut seen = std::collections::HashMap::new();
-        for (j, val, is_lp) in forcings {
-            if let Some(&(prev, _)) = seen.get(&j.0) {
-                if prev != val {
-                    return PropResult::Conflict {
-                        constraint: c_id,
-                        kind: ConflictKind::Undershoot,
-                    };
-                }
-            } else {
-                seen.insert(j.0, (val, is_lp));
-            }
-        }
-
-        for (&raw_id, &(val, is_lp)) in &seen {
-            use crate::model::VarId;
-            let j = VarId(raw_id);
-
-            if trail.is_fixed(j) {
-                if trail.value(j) != Some(val) {
-                    return PropResult::Conflict {
-                        constraint: c_id,
-                        kind: ConflictKind::Undershoot,
-                    };
-                }
-                continue;
-            }
-
-            let reason = if is_lp { "LP-rc" } else { "bound" };
-            eprintln!(
-                "[PROP] C{} ({}) → {}={} [{}]",
-                c_id.0,
-                constraint_str,
-                vname(j),
-                val as u8,
-                reason,
-            );
-            trail.push_propagated(j, val, c_id);
-
-            for other_c in problem.var_index.constraints_of(j) {
-                if other_c != c_id {
-                    queue.enqueue(other_c);
-                }
-            }
-        }
-
-        return PropResult::Ok;
-    }
-
-    // ── Step 3: Knapsack LP propagation ─────────────────────────────────────
-
-    let kn_vars: Vec<KnapsackVar> = row
-        .iter()
-        .filter(|&&(j, _)| !trail.is_fixed(j))
-        .map(|&(j, a_j)| KnapsackVar {
-            id: j,
-            a_j,
-            c_j: rc.knapsack_cost(j),
-        })
-        .collect();
-
-    let slack_price = if is_eq { None } else { Some(rc.rc_slack(c_id)) };
-    let kr = solve_knapsack(&kn_vars, slack_price, residual, ticks);
-
-    // LP conflict: y_c > rc_slack means the constraint's dual multiplier should
-    // increase. When inside the virtual phase (theta is Some), only act when y_c
-    // also exceeds theta — otherwise the LP deduction is within the virtual-phase
-    // budget and would cause spurious conflicts that abort with R ≤ 0.
-    let lp_active = theta.is_none_or(|th| kr.y_c > th);
-    if kr.y_c > rc.rc_slack(c_id) && lp_active {
-        return PropResult::Conflict {
-            constraint: c_id,
-            kind: ConflictKind::LpDual,
-        };
-    }
-
-    if lp_active {
-        for (j, val) in kr.forced {
-            forcings.push((j, val, true));
-        }
-    }
-
-    // ── Apply forcings ───────────────────────────────────────────────────────
-
-    // Deduplicate: for each var, keep the first forcing encountered.
-    // If two forcings disagree for the same var, that is a contradiction.
-    let mut seen = std::collections::HashMap::new();
-    for (j, val, is_lp) in forcings {
-        if let Some(&(prev, _)) = seen.get(&j.0) {
-            if prev != val {
-                return PropResult::Conflict {
-                    constraint: c_id,
-                    kind: ConflictKind::Undershoot,
-                };
-            }
-        } else {
-            seen.insert(j.0, (val, is_lp));
-        }
-    }
-
-    for (&raw_id, &(val, is_lp)) in &seen {
-        use crate::model::VarId;
-        let j = VarId(raw_id);
-
-        if trail.is_fixed(j) {
-            if trail.value(j) != Some(val) {
-                return PropResult::Conflict {
-                    constraint: c_id,
-                    kind: ConflictKind::Undershoot,
-                };
-            }
-            continue; // already fixed to same value
-        }
-
-        let reason = if is_lp { "LP-rc" } else { "bound" };
-        eprintln!(
-            "[PROP] C{} ({}) → {}={} [{}]",
-            c_id.0,
-            constraint_str,
-            vname(j),
-            val as u8,
-            reason,
-        );
-        trail.push_propagated(j, val, c_id);
-
-        // Enqueue all other constraints containing j.
-        for other_c in problem.var_index.constraints_of(j) {
-            if other_c != c_id {
-                queue.enqueue(other_c);
-            }
-        }
-    }
-
-    PropResult::Ok
+    Ok(PreparedPropagation {
+        row,
+        residual,
+        is_eq,
+        constraint_str,
+        forcings,
+    })
 }

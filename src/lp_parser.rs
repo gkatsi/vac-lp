@@ -254,16 +254,16 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
         }
     }
 
-    let mut effective_bounds: Vec<EffectiveBounds> = Vec::with_capacity(nv);
+    let mut normalized_bounds: Vec<NormalizedBounds> = Vec::with_capacity(nv);
     for name in &var_order {
-        let eff = normalize_bounds(bounds.get(name))
+        let normalized = normalize_bounds(bounds.get(name))
             .map_err(|e| ParseError::Syntax(format!("bounds for {}: {}", name, e)))?;
-        effective_bounds.push(eff);
+        normalized_bounds.push(normalized);
     }
-    for (idx, eff) in effective_bounds.iter().enumerate() {
+    for (idx, normalized) in normalized_bounds.iter().enumerate() {
         let var = crate::model::VarId(idx as u32);
-        b.add_constraint(&[(var, 1)], eff.lower, false);
-        b.add_constraint(&[(var, -1)], -eff.upper, false);
+        b.add_constraint(&[(var, 1)], normalized.effective.lower, false);
+        b.add_constraint(&[(var, -1)], -normalized.effective.upper, false);
     }
 
     let mut model = b.build();
@@ -279,26 +279,10 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
     let mut missing_bounds_vars: Vec<&str> = Vec::new();
     let mut non_boolean_bounds_vars: Vec<&str> = Vec::new();
     for (idx, name) in model.var_names.iter().enumerate() {
-        match bounds.get(name) {
-            Some(explicit)
-                if effective_bounds[idx].lower == 0
-                    && effective_bounds[idx].upper == 1
-                    && explicit.has_lower
-                    && explicit.has_upper
-                    && explicit.lower == Some(0)
-                    && explicit.upper == Some(1) => {}
-            Some(explicit)
-                if explicit.has_lower
-                    && explicit.has_upper
-                    && explicit.lower == Some(0)
-                    && explicit.upper == Some(0) => {}
-            Some(explicit)
-                if explicit.has_lower
-                    && explicit.has_upper
-                    && explicit.lower == Some(1)
-                    && explicit.upper == Some(1) => {}
-            Some(_) => non_boolean_bounds_vars.push(name),
-            None => missing_bounds_vars.push(name),
+        match normalized_bounds[idx].warning {
+            BoundsWarning::None => {}
+            BoundsWarning::Missing => missing_bounds_vars.push(name),
+            BoundsWarning::NonBoolean => non_boolean_bounds_vars.push(name),
         }
     }
     if !missing_bounds_vars.is_empty() || !non_boolean_bounds_vars.is_empty() {
@@ -357,6 +341,19 @@ struct ExplicitBounds {
 struct EffectiveBounds {
     lower: i64,
     upper: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundsWarning {
+    None,
+    Missing,
+    NonBoolean,
+}
+
+#[derive(Clone, Copy)]
+struct NormalizedBounds {
+    effective: EffectiveBounds,
+    warning: BoundsWarning,
 }
 
 /// Strip an optional "name:" label from the front of a line.
@@ -487,7 +484,7 @@ fn parse_bound(
     }
 }
 
-fn normalize_bounds(explicit: Option<&ExplicitBounds>) -> Result<EffectiveBounds, ParseError> {
+fn normalize_bounds(explicit: Option<&ExplicitBounds>) -> Result<NormalizedBounds, ParseError> {
     let lower_decl = explicit.and_then(|b| b.lower).unwrap_or(0);
     let upper_decl = explicit.and_then(|b| b.upper).unwrap_or(1);
 
@@ -519,7 +516,24 @@ fn normalize_bounds(explicit: Option<&ExplicitBounds>) -> Result<EffectiveBounds
         )));
     }
 
-    Ok(EffectiveBounds { lower, upper })
+    let warning = match explicit {
+        None => BoundsWarning::Missing,
+        Some(explicit)
+            if explicit.has_lower
+                && explicit.has_upper
+                && ((explicit.lower == Some(0) && explicit.upper == Some(1))
+                    || (explicit.lower == Some(0) && explicit.upper == Some(0))
+                    || (explicit.lower == Some(1) && explicit.upper == Some(1))) =>
+        {
+            BoundsWarning::None
+        }
+        Some(_) => BoundsWarning::NonBoolean,
+    };
+
+    Ok(NormalizedBounds {
+        effective: EffectiveBounds { lower, upper },
+        warning,
+    })
 }
 
 /// Parse a linear expression string into `(coeff, var_name)` pairs.

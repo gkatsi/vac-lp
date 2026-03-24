@@ -135,32 +135,62 @@ fn rebuild_root_bound_closure(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ensure_root_bound_closure(
-    problem: &Problem<'_>,
-    rc: &ReducedCosts,
-    ticks: &mut TickCounter,
-    rc_fixed: &[(VarId, bool)],
-    root_trail: &mut Trail,
-    root_closure_valid: &mut bool,
-    root_closure_rc_fixed_len: &mut usize,
-    queue: &mut PropQueue,
-) -> Result<bool, StopReason> {
-    let mut refreshed = false;
-    if !*root_closure_valid || rc_fixed.len() != *root_closure_rc_fixed_len {
-        if rebuild_root_bound_closure(problem, rc, ticks, rc_fixed, root_trail, queue).is_some() {
-            return Err(StopReason::Infeasible);
+struct RootClosureCache {
+    root_trail: Trail,
+    trail: Trail,
+    queue: PropQueue,
+    valid: bool,
+    rc_fixed_len: usize,
+    root_len: usize,
+}
+
+impl RootClosureCache {
+    fn new(num_vars: usize, num_constraints: usize) -> Self {
+        Self {
+            root_trail: Trail::new(num_vars),
+            trail: Trail::new(num_vars),
+            queue: PropQueue::new(num_constraints),
+            valid: false,
+            rc_fixed_len: 0,
+            root_len: 0,
         }
-        *root_closure_valid = true;
-        *root_closure_rc_fixed_len = rc_fixed.len();
-        refreshed = true;
     }
 
-    if ticks.budget_exceeded() {
-        return Err(StopReason::BudgetExhausted);
-    }
+    fn prepare_pass<'a>(
+        &'a mut self,
+        problem: &Problem<'_>,
+        rc: &ReducedCosts,
+        ticks: &mut TickCounter,
+        rc_fixed: &[(VarId, bool)],
+    ) -> Result<(&'a mut Trail, &'a mut PropQueue), StopReason> {
+        if !self.valid || rc_fixed.len() != self.rc_fixed_len {
+            if rebuild_root_bound_closure(
+                problem,
+                rc,
+                ticks,
+                rc_fixed,
+                &mut self.root_trail,
+                &mut self.queue,
+            )
+            .is_some()
+            {
+                return Err(StopReason::Infeasible);
+            }
+            self.valid = true;
+            self.rc_fixed_len = rc_fixed.len();
+            self.trail.reset_from(&self.root_trail);
+            self.root_len = self.trail.len();
+        } else {
+            self.trail.truncate(self.root_len);
+        }
 
-    Ok(refreshed)
+        if ticks.budget_exceeded() {
+            return Err(StopReason::BudgetExhausted);
+        }
+
+        self.queue.clear();
+        Ok((&mut self.trail, &mut self.queue))
+    }
 }
 
 /// Verify dual-solution invariants; panics on any violation.
@@ -291,28 +321,11 @@ pub fn vac(
         rc_fixed_set[j.0 as usize] = Some(v);
     }
 
-    let mut root_trail = Trail::new(nv);
-    let mut trail = Trail::new(nv);
-    let mut queue = PropQueue::new(nc);
-    let mut root_closure_valid = false;
-    let mut root_closure_rc_fixed_len = 0usize;
-    let mut root_len = 0usize;
-    if let Err(reason) = ensure_root_bound_closure(
-        problem,
-        rc,
-        ticks,
-        rc_fixed,
-        &mut root_trail,
-        &mut root_closure_valid,
-        &mut root_closure_rc_fixed_len,
-        &mut queue,
-    )
-    .map(|refreshed| {
-        if refreshed {
-            trail.reset_from(&root_trail);
-            root_len = trail.len();
-        }
-    }) {
+    let mut root_cache = RootClosureCache::new(nv, nc);
+    if let Err(reason) = root_cache
+        .prepare_pass(problem, rc, ticks, rc_fixed)
+        .map(|_| ())
+    {
         return reason;
     }
 
@@ -354,28 +367,10 @@ pub fn vac(
                 return StopReason::BudgetExhausted;
             }
 
-            match ensure_root_bound_closure(
-                problem,
-                rc,
-                ticks,
-                rc_fixed,
-                &mut root_trail,
-                &mut root_closure_valid,
-                &mut root_closure_rc_fixed_len,
-                &mut queue,
-            ) {
-                Ok(refreshed) => {
-                    if refreshed {
-                        trail.reset_from(&root_trail);
-                        root_len = trail.len();
-                    } else {
-                        trail.truncate(root_len);
-                    }
-                }
+            let (trail, queue) = match root_cache.prepare_pass(problem, rc, ticks, rc_fixed) {
+                Ok(state) => state,
                 Err(reason) => return reason,
-            }
-
-            queue.clear();
+            };
 
             // ── Phase 1: Virtual phase ─────────────────────────────────────
             let vn = |j: VarId| -> String {
@@ -413,15 +408,7 @@ pub fn vac(
             let mut conflict: Option<(ConstraintId, ConflictKind)> = None;
 
             while let Some(c_id) = queue.dequeue() {
-                match propagate_constraint(
-                    c_id,
-                    problem,
-                    &mut trail,
-                    rc,
-                    Some(theta),
-                    &mut queue,
-                    ticks,
-                ) {
+                match propagate_constraint(c_id, problem, trail, rc, Some(theta), queue, ticks) {
                     PropResult::Ok => {}
                     PropResult::Conflict { constraint, kind } => {
                         conflict = Some((constraint, kind));
@@ -442,7 +429,7 @@ pub fn vac(
                 conflict_c,
                 kind,
                 problem.matrix,
-                &trail,
+                trail,
                 rc,
                 theta,
                 &mut dir,
