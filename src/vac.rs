@@ -145,20 +145,22 @@ fn ensure_root_bound_closure(
     root_closure_valid: &mut bool,
     root_closure_rc_fixed_len: &mut usize,
     queue: &mut PropQueue,
-) -> Result<(), StopReason> {
+) -> Result<bool, StopReason> {
+    let mut refreshed = false;
     if !*root_closure_valid || rc_fixed.len() != *root_closure_rc_fixed_len {
         if rebuild_root_bound_closure(problem, rc, ticks, rc_fixed, root_trail, queue).is_some() {
             return Err(StopReason::Infeasible);
         }
         *root_closure_valid = true;
         *root_closure_rc_fixed_len = rc_fixed.len();
+        refreshed = true;
     }
 
     if ticks.budget_exceeded() {
         return Err(StopReason::BudgetExhausted);
     }
 
-    Ok(())
+    Ok(refreshed)
 }
 
 /// Verify dual-solution invariants; panics on any violation.
@@ -290,9 +292,11 @@ pub fn vac(
     }
 
     let mut root_trail = Trail::new(nv);
+    let mut trail = Trail::new(nv);
     let mut queue = PropQueue::new(nc);
     let mut root_closure_valid = false;
     let mut root_closure_rc_fixed_len = 0usize;
+    let mut root_len = 0usize;
     if let Err(reason) = ensure_root_bound_closure(
         problem,
         rc,
@@ -302,7 +306,13 @@ pub fn vac(
         &mut root_closure_valid,
         &mut root_closure_rc_fixed_len,
         &mut queue,
-    ) {
+    )
+    .map(|refreshed| {
+        if refreshed {
+            trail.reset_from(&root_trail);
+            root_len = trail.len();
+        }
+    }) {
         return reason;
     }
 
@@ -354,12 +364,17 @@ pub fn vac(
                 &mut root_closure_rc_fixed_len,
                 &mut queue,
             ) {
-                Ok(()) => {}
+                Ok(refreshed) => {
+                    if refreshed {
+                        trail.reset_from(&root_trail);
+                        root_len = trail.len();
+                    } else {
+                        trail.truncate(root_len);
+                    }
+                }
                 Err(reason) => return reason,
             }
 
-            // ── Restore persistent state ───────────────────────────────────
-            let mut trail = root_trail.clone();
             queue.clear();
 
             // ── Phase 1: Virtual phase ─────────────────────────────────────

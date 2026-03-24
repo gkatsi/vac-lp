@@ -198,11 +198,11 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
         let (var_name, lower, upper) = parsed.map_err(|e| e.with_line(*line_num))?;
         let entry = bounds.entry(var_name).or_default();
         if let Some(lb) = lower {
-            entry.lower = Some(lb);
+            entry.lower = Some(entry.lower.map_or(lb, |prev| prev.max(lb)));
             entry.has_lower = true;
         }
         if let Some(ub) = upper {
-            entry.upper = Some(ub);
+            entry.upper = Some(entry.upper.map_or(ub, |prev| prev.min(ub)));
             entry.has_upper = true;
         }
     }
@@ -254,10 +254,16 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
         }
     }
 
-    for idx in 0..nv {
+    let mut effective_bounds: Vec<EffectiveBounds> = Vec::with_capacity(nv);
+    for name in &var_order {
+        let eff = normalize_bounds(bounds.get(name))
+            .map_err(|e| ParseError::Syntax(format!("bounds for {}: {}", name, e)))?;
+        effective_bounds.push(eff);
+    }
+    for (idx, eff) in effective_bounds.iter().enumerate() {
         let var = crate::model::VarId(idx as u32);
-        b.add_constraint(&[(var, 1)], 0, false);
-        b.add_constraint(&[(var, -1)], -1, false);
+        b.add_constraint(&[(var, 1)], eff.lower, false);
+        b.add_constraint(&[(var, -1)], -eff.upper, false);
     }
 
     let mut model = b.build();
@@ -272,12 +278,24 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
 
     let mut missing_bounds_vars: Vec<&str> = Vec::new();
     let mut non_boolean_bounds_vars: Vec<&str> = Vec::new();
-    for name in &model.var_names {
+    for (idx, name) in model.var_names.iter().enumerate() {
         match bounds.get(name) {
+            Some(explicit)
+                if effective_bounds[idx].lower == 0
+                    && effective_bounds[idx].upper == 1
+                    && explicit.has_lower
+                    && explicit.has_upper
+                    && explicit.lower == Some(0)
+                    && explicit.upper == Some(1) => {}
             Some(explicit)
                 if explicit.has_lower
                     && explicit.has_upper
                     && explicit.lower == Some(0)
+                    && explicit.upper == Some(0) => {}
+            Some(explicit)
+                if explicit.has_lower
+                    && explicit.has_upper
+                    && explicit.lower == Some(1)
                     && explicit.upper == Some(1) => {}
             Some(_) => non_boolean_bounds_vars.push(name),
             None => missing_bounds_vars.push(name),
@@ -333,6 +351,12 @@ struct ExplicitBounds {
     upper: Option<i64>,
     has_lower: bool,
     has_upper: bool,
+}
+
+#[derive(Clone, Copy)]
+struct EffectiveBounds {
+    lower: i64,
+    upper: i64,
 }
 
 /// Strip an optional "name:" label from the front of a line.
@@ -461,6 +485,41 @@ fn parse_bound(
         }
         _ => Err(ParseError::Syntax(format!("unsupported bound: {}", s))),
     }
+}
+
+fn normalize_bounds(explicit: Option<&ExplicitBounds>) -> Result<EffectiveBounds, ParseError> {
+    let lower_decl = explicit.and_then(|b| b.lower).unwrap_or(0);
+    let upper_decl = explicit.and_then(|b| b.upper).unwrap_or(1);
+
+    if upper_decl < 0 {
+        return Err(ParseError::Syntax(format!(
+            "upper bound {} is below 0",
+            upper_decl
+        )));
+    }
+    if lower_decl > 1 {
+        return Err(ParseError::Syntax(format!(
+            "lower bound {} is above 1",
+            lower_decl
+        )));
+    }
+    if lower_decl > upper_decl {
+        return Err(ParseError::Syntax(format!(
+            "lower bound {} exceeds upper bound {}",
+            lower_decl, upper_decl
+        )));
+    }
+
+    let lower = lower_decl.max(0);
+    let upper = upper_decl.min(1);
+    if lower > upper {
+        return Err(ParseError::Syntax(format!(
+            "normalized bounds [{} , {}] are infeasible",
+            lower, upper
+        )));
+    }
+
+    Ok(EffectiveBounds { lower, upper })
 }
 
 /// Parse a linear expression string into `(coeff, var_name)` pairs.

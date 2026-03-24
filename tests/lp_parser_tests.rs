@@ -401,6 +401,153 @@ End
     );
 }
 
+#[test]
+fn explicit_zero_point_bound_is_accepted() {
+    let input = "
+Minimize
+  obj: x1
+
+Subject To
+  c1: x1 >= 0
+
+Bounds
+  x1 = 0
+
+End
+";
+    let (model, warning) = parse_lp(input).unwrap();
+    assert!(
+        !warning.contains("Non-[0,1] bounds"),
+        "did not expect non-boolean warning, got: {:?}",
+        warning
+    );
+    assert_eq!(model.matrix.rhs(ConstraintId(1)), 0);
+    assert_eq!(model.matrix.rhs(ConstraintId(2)), 0);
+}
+
+#[test]
+fn explicit_one_point_bound_is_accepted() {
+    let input = "
+Minimize
+  obj: x1
+
+Subject To
+  c1: x1 >= 0
+
+Bounds
+  x1 = 1
+
+End
+";
+    let (model, warning) = parse_lp(input).unwrap();
+    assert!(
+        !warning.contains("Non-[0,1] bounds"),
+        "did not expect non-boolean warning, got: {:?}",
+        warning
+    );
+    assert_eq!(model.matrix.rhs(ConstraintId(1)), 1);
+    assert_eq!(model.matrix.rhs(ConstraintId(2)), -1);
+}
+
+#[test]
+fn non_boolean_bounds_are_clamped_into_boolean_range() {
+    let input = "
+Minimize
+  obj: x1
+
+Subject To
+  c1: x1 >= 0
+
+Bounds
+  -2 <= x1 <= 3
+
+End
+";
+    let (model, warning) = parse_lp(input).unwrap();
+    assert!(
+        warning.contains("Non-[0,1] bounds"),
+        "expected non-boolean warning, got: {:?}",
+        warning
+    );
+    assert_eq!(model.matrix.rhs(ConstraintId(1)), 0);
+    assert_eq!(model.matrix.rhs(ConstraintId(2)), -1);
+}
+
+#[test]
+fn upper_bound_below_zero_is_rejected() {
+    let input = "
+Minimize
+  obj: x1
+
+Subject To
+  c1: x1 >= 0
+
+Bounds
+  x1 <= -1
+
+End
+";
+    let result = parse_lp(input);
+    assert!(matches!(result, Err(ParseError::Syntax(_))));
+}
+
+#[test]
+fn lower_bound_above_one_is_rejected() {
+    let input = "
+Minimize
+  obj: x1
+
+Subject To
+  c1: x1 >= 0
+
+Bounds
+  x1 >= 2
+
+End
+";
+    let result = parse_lp(input);
+    assert!(matches!(result, Err(ParseError::Syntax(_))));
+}
+
+#[test]
+fn repeated_bounds_are_intersected() {
+    let input = "
+Minimize
+  obj: x1
+
+Subject To
+  c1: x1 >= 0
+
+Bounds
+  x1 <= 0
+  x1 <= 1
+
+End
+";
+    let (model, _warning) = parse_lp(input).unwrap();
+    assert_eq!(model.matrix.rhs(ConstraintId(1)), 0);
+    assert_eq!(model.matrix.rhs(ConstraintId(2)), 0);
+}
+
+#[test]
+fn contradictory_repeated_bounds_are_rejected() {
+    let input = "
+Minimize
+  obj: x1
+
+Subject To
+  c1: x1 >= 0
+
+Bounds
+  x1 >= 1
+  x1 <= 0
+
+End
+";
+    let result = parse_lp(input);
+    assert!(matches!(result, Err(ParseError::Syntax(_))));
+}
+
 // ── Section keywords are case-insensitive ─────────────────────────────────────
 
 #[test]

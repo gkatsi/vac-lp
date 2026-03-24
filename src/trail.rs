@@ -84,6 +84,20 @@ impl Trail {
         self.position.fill(NOT_ON_TRAIL);
     }
 
+    /// Replace the current trail with `other` in O(len(self) + len(other)).
+    ///
+    /// This avoids cloning the dense `position` / `reason` buffers for every
+    /// restart: only variables that are on either trail are touched.
+    pub fn reset_from(&mut self, other: &Trail) {
+        self.truncate(0);
+        self.literals.extend_from_slice(&other.literals);
+        for (idx, &lit) in other.literals.iter().enumerate() {
+            let (j, _) = Self::decode(lit);
+            self.position[j.0 as usize] = idx as u32;
+            self.reason[j.0 as usize] = other.reason[j.0 as usize].clone();
+        }
+    }
+
     /// Truncate the trail to `len` entries, unfixing variables pushed after
     /// position `len`. O(entries removed).
     pub fn truncate(&mut self, len: usize) {
