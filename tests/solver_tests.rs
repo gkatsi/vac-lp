@@ -1,3 +1,4 @@
+use vac_lp::lp_parser::parse_lp;
 use vac_lp::rational::{r, rat};
 use vac_lp::solver::{IterPhase, IterationInfo, SolveResult, Solver};
 
@@ -84,6 +85,32 @@ fn bound_propagation_precedes_virtual_phase_after_foic() {
         !iters.iter().any(|i| i.phase == IterPhase::VacStep),
         "root bound propagation should prevent the bad VAC step"
     );
+}
+
+#[test]
+fn complement_row_prevents_dual_feasibility_violation_regression() {
+    let input = include_str!("../test_instances/dual_feasibility_violation-3.lp");
+    let (model, _warning) = parse_lp(input).unwrap();
+
+    let mut s = Solver::new();
+    s.set_var_names(model.var_names.clone());
+    s.set_upper_bound(r(100000000));
+    for &c in &model.obj {
+        s.add_variable(c);
+    }
+    for i in 0..model.num_constraints {
+        let c_id = vac_lp::model::ConstraintId(i as u32);
+        let terms: Vec<_> = model.matrix.row(c_id).collect();
+        s.add_constraint(
+            &terms,
+            model.matrix.rhs(c_id),
+            model.matrix.is_equality(c_id),
+        );
+    }
+
+    let result = s.solve();
+    assert_eq!(result, SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), r(1621));
 }
 
 // ── Incremental: add constraint, solve again, bound non-decreasing ────────────

@@ -176,6 +176,8 @@ pub fn analyze_conflict(
     dir: &mut Direction,
     ticks: &mut TickCounter,
     rc_fixed_set: &[Option<bool>],
+    complement_rows: &[Option<ConstraintId>],
+    complement_vars: &[Option<VarId>],
     var_names: &[String],
 ) -> ConflictAnalysisResult {
     dir.reset();
@@ -419,7 +421,7 @@ pub fn analyze_conflict(
             eprintln!("[CA] {}: skip (rounding_zero)", vname(j));
             continue;
         }
-        let active_rc = if c_j > zero { rc.rc1(j) } else { rc.rc0(j) };
+        let active_rc = rc.assignment_cost(j, c_j > zero, complement_vars);
         if active_rc >= theta {
             eprintln!(
                 "[CA] {}: skip (active_rc={} >= theta={})",
@@ -431,21 +433,121 @@ pub fn analyze_conflict(
         }
         match trail.reason(j) {
             Reason::Decision => {
-                // Complement substitution: x_j = 1 - (1-x_j).
-                // R -= c_j (use old c_j), then negate c_j.
-                // No marking check: complement substitution is always safe
-                // (doesn't introduce new variables into the direction).
-                eprintln!(
-                    "[CA] {}: complement-subst c_j={} → -{}, rhs {}->{}",
-                    vname(j),
-                    c_j,
-                    c_j,
-                    dir.rhs,
-                    dir.rhs - c_j
-                );
-                dir.rhs -= c_j;
-                dir.coeff[j.0 as usize] = -c_j;
-                // j remains in dirty_vars (coeff flipped, still non-zero)
+                if let Some(e_id) = complement_rows.get(j.0 as usize).copied().flatten() {
+                    if used_for_resolution[e_id.0 as usize] {
+                        eprintln!(
+                            "[CA] {}: skip (C{} already used for resolution)",
+                            vname(j),
+                            e_id.0
+                        );
+                        continue;
+                    }
+                    used_for_resolution[e_id.0 as usize] = true;
+                    let e_row: Vec<(VarId, i64)> = matrix.row(e_id).collect();
+                    eprintln!(
+                        "[CA] {}: resolve via complement C{} ({}={}) c_j={} active_rc={}",
+                        vname(j),
+                        e_id.0,
+                        e_row
+                            .iter()
+                            .map(|(k, a)| format!(
+                                "{}{}",
+                                if *a == 1 {
+                                    "".to_string()
+                                } else if *a == -1 {
+                                    "-".to_string()
+                                } else {
+                                    a.to_string()
+                                },
+                                vname(*k)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join("+")
+                            .replace("+-", "-"),
+                        matrix.rhs(e_id),
+                        c_j,
+                        active_rc,
+                    );
+                    let nnz = e_row.len() as u64;
+                    charge_span!(
+                        ticks,
+                        RESOLUTION_ALPHA * nnz + RESOLUTION_BETA,
+                        "conflict_resolution"
+                    );
+
+                    let a_e_j = e_row
+                        .iter()
+                        .find(|(k, _)| *k == j)
+                        .map(|(_, a)| *a)
+                        .expect("complement constraint must contain resolved variable");
+                    let lambda = match checked_div(-c_j, Rational::from(a_e_j)) {
+                        Ok(v) => v,
+                        Err(_) => return ConflictAnalysisResult::Abort,
+                    };
+
+                    for &(k, a_k) in &e_row {
+                        if k == j {
+                            continue;
+                        }
+                        let term = match checked_mul(lambda, Rational::from(a_k)) {
+                            Ok(v) => v,
+                            Err(_) => return ConflictAnalysisResult::Abort,
+                        };
+                        let old = dir.coeff[k.0 as usize];
+                        let new_val = match checked_add(old, term) {
+                            Ok(v) => v,
+                            Err(_) => return ConflictAnalysisResult::Abort,
+                        };
+                        if old == zero && new_val != zero {
+                            dir.dirty_vars.push(k);
+                        }
+                        dir.coeff[k.0 as usize] = new_val;
+                    }
+                    dir.coeff[j.0 as usize] = zero;
+
+                    let old_ew = dir.eq_weight[e_id.0 as usize];
+                    let new_ew = match checked_add(old_ew, lambda) {
+                        Ok(v) => v,
+                        Err(_) => return ConflictAnalysisResult::Abort,
+                    };
+                    if old_ew == zero && new_ew != zero {
+                        dir.dirty_eq_weights.push(e_id);
+                    }
+                    dir.eq_weight[e_id.0 as usize] = new_ew;
+
+                    let rhs_delta = match checked_mul(lambda, Rational::from(matrix.rhs(e_id))) {
+                        Ok(v) => v,
+                        Err(_) => return ConflictAnalysisResult::Abort,
+                    };
+                    let old_rhs = dir.rhs;
+                    dir.rhs = match checked_add(dir.rhs, rhs_delta) {
+                        Ok(v) => v,
+                        Err(_) => return ConflictAnalysisResult::Abort,
+                    };
+                    eprintln!(
+                        "[CA]   λ={} rhs: {}→{}  dir: {}",
+                        lambda,
+                        old_rhs,
+                        dir.rhs,
+                        dir.dirty_vars
+                            .iter()
+                            .filter(|&&k| dir.coeff[k.0 as usize] != zero)
+                            .map(|&k| format!("{}={}", vname(k), dir.coeff[k.0 as usize]))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                    );
+                } else {
+                    eprintln!(
+                        "[CA] {}: decision-subst={} c_j={} → rhs {}->{}",
+                        vname(j),
+                        trail.value(j).unwrap_or(false) as u8,
+                        c_j,
+                        dir.rhs,
+                        dir.rhs - c_j * Rational::from(trail.value(j).unwrap_or(false) as i64)
+                    );
+                    dir.rhs -= c_j * Rational::from(trail.value(j).unwrap_or(false) as i64);
+                    dir.coeff[j.0 as usize] = zero;
+                }
             }
             Reason::Propagated(e_id) => {
                 // Only resolve variables that are in the clausal reason.

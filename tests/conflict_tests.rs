@@ -44,6 +44,8 @@ fn worked_example_undershoot_no_resolution() {
         &mut ticks(),
         &[],
         &[],
+        &[],
+        &[],
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
@@ -84,6 +86,8 @@ fn rc_fixed_literals_shift_initial_conflict_rhs() {
         &mut dir,
         &mut ticks(),
         &rc_fixed_set,
+        &[],
+        &[],
         &[],
     );
 
@@ -126,6 +130,8 @@ fn overshoot_equality_no_resolution() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
+        &[],
         &[],
         &[],
     );
@@ -182,6 +188,8 @@ fn resolution_against_inequality() {
         &mut ticks(),
         &[],
         &[],
+        &[],
+        &[],
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
@@ -195,44 +203,37 @@ fn resolution_against_inequality() {
     assert_eq!(dir.eq_weight(c1), r(0)); // inequality
 }
 
-// ── Resolution against equality + complement substitution ────────────────────
+// ── Resolution against equality + explicit complement row ────────────────────
 
 #[test]
 fn resolution_equality_and_complement_substitution() {
-    // E0 (equality, C0): x0-x1=1 → x0=1 fixed by decision. x1 forced to 0.
-    // C1 (inequality): x1+x2>=1 → conflict.
-    // Trail: x0=1 (decision, rc[x0][0]=2), x2=0 (decision, rc[x2][1]=2),
-    //         x1=0 (propagated by E0).
-    // rc[x1] = 0 everywhere.
-    //
-    // Conflict analysis on C1: σ=1. c_1=1, c_2=1, d_C1=-1, R=1.
-    // x1: |c_1|=1, rc[x1][1]=0<θ, propagated by E0 (equality).
-    //   λ = -1/a_{E0,x1} = -1/(-1) = 1.
-    //   c_0 += 1×a_{E0,x0}=1 → c_0=1. c_1=0.
-    //   eq_weight[E0] += 1. R += 1×1=1 → R=2.
-    // x0: c_0=1>0, active literal x0=1, rc[x0][1]=max(-2,0)=0 < θ.
-    //   x0 is decision → complement substitution.
-    //   R -= c_0 = 2-1 = 1. c_0 = -1.
-    //   Active literal x0=0, rc[x0][0]=2 >= θ. ✓
-    // x2: c_2=1, rc[x2][1]=2>=θ. ✓
-    // Result: c_0=-1, c_1=0, c_2=1, eq_weight[E0]=1, d_C1=-1, R=1.
+    // E0 resolves x1 out of the conflict row. The explicit complement row
+    // x0 + x0bar = 1 then resolves the decision literal x0, moving the
+    // direction onto x0bar instead of flipping x0 in place.
     let mut b = ModelBuilder::new();
-    let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
+    let x = [
+        b.add_variable(0),
+        b.add_variable(0),
+        b.add_variable(0),
+        b.add_variable(0),
+    ];
     let e0 = b.add_constraint(&[(x[0], 1), (x[1], -1)], 1, true); // equality
     let c1 = b.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false); // inequality
+    let ec = b.add_constraint(&[(x[0], 1), (x[3], 1)], 1, true); // x0 + x0bar = 1
     let model = b.build();
 
-    let mut trail = Trail::new(3);
+    let mut trail = Trail::new(4);
     trail.push_decision(x[0], true); // rc_signed=2 → rc0=2 >= θ → fix x0=1
     trail.push_decision(x[2], false); // rc_signed=-2 → rc1=2 >= θ → fix x2=0
     trail.push_propagated(x[1], false, e0);
 
-    let mut rc = ReducedCosts::new(&[0, 0, 0], 2);
+    let mut rc = ReducedCosts::new(&[0, 0, 0, 0], 3);
     rc.set_signed(x[0], r(2)); // rc0=2, rc1=0
     rc.set_signed(x[2], r(-2)); // rc0=0, rc1=2
     let theta = r(1);
 
-    let mut dir = Direction::new(3, 2);
+    let mut dir = Direction::new(4, 3);
+    let complement_rows = vec![Some(ec), None, None, Some(ec)];
     let result = analyze_conflict(
         c1,
         ConflictKind::Undershoot,
@@ -243,16 +244,20 @@ fn resolution_equality_and_complement_substitution() {
         &mut dir,
         &mut ticks(),
         &[],
+        &complement_rows,
+        &[],
         &[],
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
     assert_eq!(dir.rhs, r(1));
-    assert_eq!(dir.coeff(x[0]), r(-1)); // complement substituted
+    assert_eq!(dir.coeff(x[0]), r(0)); // eliminated by complement equality
     assert_eq!(dir.coeff(x[1]), r(0)); // eliminated
     assert_eq!(dir.coeff(x[2]), r(1));
+    assert_eq!(dir.coeff(x[3]), r(-1)); // moved onto x0bar
     assert_eq!(dir.slack_coeff(c1), r(-1));
     assert_eq!(dir.eq_weight(e0), r(1)); // resolution multiplier for equality
+    assert_eq!(dir.eq_weight(ec), r(-1)); // resolution multiplier for complement equality
 }
 
 // ── No double-use of a reason constraint ─────────────────────────────────────
@@ -294,6 +299,8 @@ fn no_double_resolution_via_same_reason_constraint() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
+        &[],
         &[],
         &[],
     );
@@ -348,6 +355,8 @@ fn abort_when_rhs_nonpositive() {
         &mut ticks(),
         &[],
         &[],
+        &[],
+        &[],
     );
 
     // After resolution: R = 1 + (-1×1) = 0 → Abort.
@@ -397,6 +406,8 @@ fn abort_on_overflow() {
         &mut ticks(),
         &[],
         &[],
+        &[],
+        &[],
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Abort));
@@ -436,6 +447,8 @@ fn ticks_charged_for_resolution() {
         &mut t,
         &[],
         &[],
+        &[],
+        &[],
     );
     assert!(t.elapsed() > 0);
 }
@@ -472,6 +485,8 @@ fn direction_reset_clears_state() {
         &mut ticks(),
         &[],
         &[],
+        &[],
+        &[],
     );
     assert_eq!(dir.coeff(x[0]), r(1));
 
@@ -485,6 +500,8 @@ fn direction_reset_clears_state() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
+        &[],
         &[],
         &[],
     );
@@ -521,6 +538,8 @@ fn dirty_lists_populated() {
         theta,
         &mut dir,
         &mut ticks(),
+        &[],
+        &[],
         &[],
         &[],
     );

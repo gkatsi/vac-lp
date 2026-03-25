@@ -435,6 +435,8 @@ pub fn vac(
                 &mut dir,
                 ticks,
                 &rc_fixed_set,
+                problem.complement_rows,
+                problem.complement_vars,
                 problem.var_names,
             );
 
@@ -445,7 +447,7 @@ pub fn vac(
             }
 
             // ── Phase 4: Compute step size ─────────────────────────────────
-            match compute_step_size(&dir, rc, ticks, &rc_fixed_set) {
+            match compute_step_size(&dir, rc, ticks, &rc_fixed_set, problem.complement_vars) {
                 EptStepResult::Infeasible => {
                     eprintln!("[EPT] infeasible");
                     return StopReason::Infeasible;
@@ -510,12 +512,6 @@ pub fn vac(
                     apply_ept(&dir, k, rc, ticks, &rc_fixed_set);
                     step_count += 1;
                     if upper_bound.is_some() {
-                        assert!(
-                            step_count < 19,
-                            "BUG: reached step 19 without verify_dual catching anything — \
-                             verification is buggy (bound={})",
-                            rc.delta_zero()
-                        );
                         verify_dual(
                             problem.matrix,
                             problem.obj,

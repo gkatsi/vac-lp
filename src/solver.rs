@@ -71,9 +71,9 @@ struct Decomposition {
 
 /// High-level VAC solver.
 pub struct Solver {
-    /// Objective coefficients for each variable.
+    /// Objective coefficients for each internal variable.
     obj: Vec<i64>,
-    /// Constraint data (in order).
+    /// Constraint data for both exposed and hidden internal constraints.
     constraints: Vec<ConstraintData>,
     /// CSR representation of the constraint matrix, kept up-to-date on every
     /// structural change. The CSC (`VariableIndex`) is derived from this at
@@ -91,7 +91,17 @@ pub struct Solver {
     budget: u64,
     /// Ticks elapsed in the most recent `solve()` call.
     last_ticks: u64,
-    /// Optional variable names (from LP parser) used in debug output.
+    /// Public variable -> primary internal variable.
+    public_to_internal_var: Vec<VarId>,
+    /// Internal variable -> (public variable, is_complement).
+    internal_to_public_var: Vec<(VarId, bool)>,
+    /// Public constraint -> internal constraint.
+    public_to_internal_constraint: Vec<ConstraintId>,
+    /// Complement equality row for each internal variable.
+    complement_rows: Vec<Option<ConstraintId>>,
+    /// Complement variable for each internal variable.
+    complement_vars: Vec<Option<VarId>>,
+    /// Optional names for public variables (from LP parser).
     var_names: Vec<String>,
 }
 
@@ -113,6 +123,11 @@ impl Solver {
             fixed_literals: Vec::new(),
             budget,
             last_ticks: 0,
+            public_to_internal_var: Vec::new(),
+            internal_to_public_var: Vec::new(),
+            public_to_internal_constraint: Vec::new(),
+            complement_rows: Vec::new(),
+            complement_vars: Vec::new(),
             var_names: Vec::new(),
         }
     }
@@ -125,11 +140,36 @@ impl Solver {
 
     /// Add a variable. Returns its `VarId`.
     pub fn add_variable(&mut self, obj_coeff: i64) -> VarId {
-        let id = VarId(self.obj.len() as u32);
+        let public = VarId(self.public_to_internal_var.len() as u32);
+        let primary = VarId(self.obj.len() as u32);
+        let complement = VarId(self.obj.len() as u32 + 1);
+
         self.obj.push(obj_coeff);
+        self.obj.push(0);
         self.rc.push_variable(obj_coeff);
+        self.rc.push_variable(0);
+        self.public_to_internal_var.push(primary);
+        self.internal_to_public_var.push((public, false));
+        self.internal_to_public_var.push((public, true));
+        self.complement_rows.push(None);
+        self.complement_rows.push(None);
+        self.complement_vars.push(Some(complement));
+        self.complement_vars.push(Some(primary));
+
+        let complement_c = ConstraintId(self.constraints.len() as u32);
+        self.constraints.push(ConstraintData {
+            terms: vec![(primary, 1), (complement, 1)],
+            rhs: 1,
+            is_equality: true,
+            decomposition: None,
+        });
+        self.matrix
+            .push_row(&[(primary, 1), (complement, 1)], 1, true);
+        self.rc.push_constraint();
+        self.complement_rows[primary.0 as usize] = Some(complement_c);
+        self.complement_rows[complement.0 as usize] = Some(complement_c);
         self.csc_dirty = true;
-        id
+        public
     }
 
     /// Add a constraint. Returns its `ConstraintId`.
@@ -139,15 +179,18 @@ impl Solver {
         rhs: i64,
         is_equality: bool,
     ) -> ConstraintId {
-        let id = ConstraintId(self.constraints.len() as u32);
+        let id = ConstraintId(self.public_to_internal_constraint.len() as u32);
+        let internal_terms = self.translate_terms(terms);
+        let internal_id = ConstraintId(self.constraints.len() as u32);
         self.constraints.push(ConstraintData {
-            terms: terms.to_vec(),
+            terms: internal_terms.clone(),
             rhs,
             is_equality,
             decomposition: None,
         });
-        self.matrix.push_row(terms, rhs, is_equality);
+        self.matrix.push_row(&internal_terms, rhs, is_equality);
         self.rc.push_constraint();
+        self.public_to_internal_constraint.push(internal_id);
         self.csc_dirty = true;
         id
     }
@@ -169,11 +212,14 @@ impl Solver {
         let mut prev_bound = self.rc.delta_zero();
         let mut prev_ticks = 0u64;
         let mut rc_fixed: Vec<(VarId, bool)> = Vec::new();
+        let var_names = self.internal_var_names();
         let problem = Problem {
             matrix: &self.matrix,
             var_index: &var_index,
             obj: &self.obj,
-            var_names: &self.var_names,
+            var_names: &var_names,
+            complement_rows: &self.complement_rows,
+            complement_vars: &self.complement_vars,
         };
         let reason = vac(
             &problem,
@@ -215,7 +261,7 @@ impl Solver {
             &mut rc_fixed,
         );
         self.last_ticks = ticks.elapsed();
-        self.fixed_literals = rc_fixed;
+        self.fixed_literals = self.project_fixed_literals(&rc_fixed);
         match reason {
             StopReason::VACConsistent => SolveResult::VACConsistent,
             StopReason::Infeasible => SolveResult::Infeasible,
@@ -248,16 +294,14 @@ impl Solver {
 
     /// Reduced cost for `(var, value)`.
     pub fn reduced_cost(&self, var: VarId, value: bool) -> Rational {
-        if value {
-            self.rc.rc1(var)
-        } else {
-            self.rc.rc0(var)
-        }
+        let var = self.public_to_internal_var[var.0 as usize];
+        self.rc.assignment_cost(var, value, &self.complement_vars)
     }
 
     /// Dual multiplier (`rc_slack[i]`) for constraint `i`.
     pub fn dual_multiplier(&self, constraint: ConstraintId) -> Rational {
-        self.rc.rc_slack(constraint)
+        self.rc
+            .rc_slack(self.public_to_internal_constraint[constraint.0 as usize])
     }
 
     /// Current lower bound δ_∅.
@@ -272,7 +316,8 @@ impl Solver {
 
     /// Directly set the signed rc for a variable. For test setup only.
     pub fn set_signed_rc(&mut self, var: VarId, value: Rational) {
-        self.rc.set_signed(var, value);
+        self.rc
+            .set_signed(self.public_to_internal_var[var.0 as usize], value);
     }
 
     // ── Incrementality ────────────────────────────────────────────────────────
@@ -288,7 +333,8 @@ impl Solver {
         n: u32,
     ) -> Result<(Vec<VarId>, Vec<VarId>), String> {
         {
-            let cd = &self.constraints[c_id.0 as usize];
+            let internal_c = self.public_to_internal_constraint[c_id.0 as usize];
+            let cd = &self.constraints[internal_c.0 as usize];
             if cd.is_equality {
                 return Err("cannot decompose equality constraint".to_string());
             }
@@ -302,30 +348,28 @@ impl Solver {
             }
         }
 
-        let old_rc_slack = self.rc.rc_slack(c_id);
+        let internal_c = self.public_to_internal_constraint[c_id.0 as usize];
+        let old_rc_slack = self.rc.rc_slack(internal_c);
 
         // Allocate order + excess variables.
         let mut order_vars = Vec::with_capacity(n as usize);
         for _ in 0..n {
-            let v = VarId(self.obj.len() as u32);
-            self.obj.push(0);
-            self.rc.push_variable(0);
+            let v = self.add_variable(0);
             order_vars.push(v);
         }
         let mut excess_vars = Vec::with_capacity((n as usize).saturating_sub(1));
         for _ in 0..n.saturating_sub(1) {
-            let v = VarId(self.obj.len() as u32);
-            self.obj.push(0);
-            self.rc.push_variable(0);
+            let v = self.add_variable(0);
             excess_vars.push(v);
         }
 
         // Modify original constraint: becomes equality, order vars replace slack.
         {
-            let cd = &mut self.constraints[c_id.0 as usize];
+            let cd = &mut self.constraints[internal_c.0 as usize];
             cd.is_equality = true;
             for &ov in &order_vars {
-                cd.terms.push((ov, -1));
+                cd.terms
+                    .push((self.public_to_internal_var[ov.0 as usize], -1));
             }
         }
 
@@ -334,9 +378,15 @@ impl Solver {
         let chain_terms: Vec<_> = (0..(n as usize).saturating_sub(1))
             .map(|k| {
                 vec![
-                    (order_vars[k], 1i64),
-                    (excess_vars[k], -1i64),
-                    (order_vars[k + 1], -1i64),
+                    (self.public_to_internal_var[order_vars[k].0 as usize], 1i64),
+                    (
+                        self.public_to_internal_var[excess_vars[k].0 as usize],
+                        -1i64,
+                    ),
+                    (
+                        self.public_to_internal_var[order_vars[k + 1].0 as usize],
+                        -1i64,
+                    ),
                 ]
             })
             .collect();
@@ -353,7 +403,7 @@ impl Solver {
         }
 
         // Record decomposition.
-        self.constraints[c_id.0 as usize].decomposition = Some(Decomposition {
+        self.constraints[internal_c.0 as usize].decomposition = Some(Decomposition {
             order_vars: order_vars.clone(),
             excess_vars: excess_vars.clone(),
             chain_constraints,
@@ -362,9 +412,10 @@ impl Solver {
         // Rebuild CSR (constraint data changed); set inherited dual on order vars.
         self.rebuild_matrix();
         for &ov in &order_vars {
-            self.rc.set_signed(ov, -old_rc_slack); // rc1(o_k) = old_rc_slack
+            self.rc
+                .set_signed(self.public_to_internal_var[ov.0 as usize], -old_rc_slack);
         }
-        self.rc.set_rc_slack(c_id, Rational::zero());
+        self.rc.set_rc_slack(internal_c, Rational::zero());
 
         Ok((order_vars, excess_vars))
     }
@@ -378,12 +429,16 @@ impl Solver {
         rhs: i64,
         is_equality: bool,
     ) {
+        let internal_c = self.public_to_internal_constraint[c_id.0 as usize];
         // If decomposed, revert: the order/excess vars are removed.
         // Full reset is conservative but safe.
-        if self.constraints[c_id.0 as usize].decomposition.is_some() {
+        if self.constraints[internal_c.0 as usize]
+            .decomposition
+            .is_some()
+        {
             // Remove vars added by decomposition (all vars after original count).
             // For simplicity, do a full reset of rc state.
-            self.constraints[c_id.0 as usize].decomposition = None;
+            self.constraints[internal_c.0 as usize].decomposition = None;
             // Remove chain constraints (they were appended at the end).
             // Truncate back to the state before decomposition is complex;
             // for now we do a state reset. Structural cleanup of chain
@@ -391,8 +446,9 @@ impl Solver {
             self.rc = ReducedCosts::new(&self.obj, self.constraints.len());
         }
 
-        let cd = &mut self.constraints[c_id.0 as usize];
-        cd.terms = terms.to_vec();
+        let translated = self.translate_terms(terms);
+        let cd = &mut self.constraints[internal_c.0 as usize];
+        cd.terms = translated;
         cd.rhs = rhs;
         cd.is_equality = is_equality;
 
@@ -410,6 +466,44 @@ impl Solver {
         self.csc_dirty = true;
     }
 
+    fn translate_terms(&self, terms: &[(VarId, i64)]) -> Vec<(VarId, i64)> {
+        terms
+            .iter()
+            .map(|&(v, c)| (self.public_to_internal_var[v.0 as usize], c))
+            .collect()
+    }
+
+    fn internal_var_names(&self) -> Vec<String> {
+        let mut names = vec![String::new(); self.obj.len()];
+        for (public_idx, &internal) in self.public_to_internal_var.iter().enumerate() {
+            let base = self
+                .var_names
+                .get(public_idx)
+                .cloned()
+                .unwrap_or_else(|| format!("x{}", public_idx));
+            names[internal.0 as usize] = base.clone();
+            names[internal.0 as usize + 1] = format!("{base}__bar");
+        }
+        names
+    }
+
+    fn project_fixed_literals(&self, rc_fixed: &[(VarId, bool)]) -> Vec<(VarId, bool)> {
+        let mut projected: Vec<Option<bool>> = vec![None; self.public_to_internal_var.len()];
+        for &(internal, value) in rc_fixed {
+            let (public, is_complement) = self.internal_to_public_var[internal.0 as usize];
+            let public_value = if is_complement { !value } else { value };
+            match &mut projected[public.0 as usize] {
+                Some(prev) => debug_assert_eq!(*prev, public_value),
+                slot @ None => *slot = Some(public_value),
+            }
+        }
+        projected
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, v)| v.map(|value| (VarId(i as u32), value)))
+            .collect()
+    }
+
     fn _reset_state(&mut self) {
         self.rc = ReducedCosts::new(&self.obj, self.constraints.len());
     }
@@ -418,5 +512,51 @@ impl Solver {
 impl Default for Solver {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rational::r;
+
+    #[test]
+    fn decompose_slack_chain_rows_use_internal_ids() {
+        let mut s = Solver::new();
+        let x0 = s.add_variable(1);
+        let x1 = s.add_variable(1);
+        let c0 = s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+
+        let (order_vars, excess_vars) = s.decompose_slack(c0, 2).unwrap();
+        let internal_c = s.public_to_internal_constraint[c0.0 as usize];
+        let decomp = s.constraints[internal_c.0 as usize]
+            .decomposition
+            .as_ref()
+            .unwrap();
+        let chain = decomp.chain_constraints[0];
+        let terms = &s.constraints[chain.0 as usize].terms;
+
+        assert_eq!(
+            terms,
+            &vec![
+                (s.public_to_internal_var[order_vars[0].0 as usize], 1),
+                (s.public_to_internal_var[excess_vars[0].0 as usize], -1),
+                (s.public_to_internal_var[order_vars[1].0 as usize], -1),
+            ]
+        );
+    }
+
+    #[test]
+    fn reduced_cost_reports_full_public_assignment_cost() {
+        let mut s = Solver::new();
+        let x = s.add_variable(0);
+        let internal = s.public_to_internal_var[x.0 as usize];
+        let complement = VarId(internal.0 + 1);
+
+        s.rc.set_signed(internal, r(3));
+        s.rc.set_signed(complement, r(-5));
+
+        assert_eq!(s.reduced_cost(x, false), r(8));
+        assert_eq!(s.reduced_cost(x, true), r(0));
     }
 }
