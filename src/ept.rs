@@ -33,28 +33,16 @@ pub enum EptStepResult {
 /// 1. Hard constraints from `d_i > 0` inequality slacks (k ≤ rc_slack[i] / d_i).
 /// 2. Breakpoints from direction variables (positive-coeff breakpoints at rc1/c_j,
 ///    negative-coeff breakpoints at rc0/|c_j|).
-///
-/// Sets `rounding_zero_slack` on bottleneck constraints when k = 0 is forced by
-/// a slack with `rc_slack[i] = 0` and `d_i > 0`.
 pub fn compute_step_size(
     dir: &Direction,
-    rc: &mut ReducedCosts,
+    rc: &ReducedCosts,
     ticks: &mut TickCounter,
     rc_fixed_set: &[Option<bool>],
     complement_vars: &[Option<crate::model::VarId>],
 ) -> EptStepResult {
     let zero = Rational::zero();
 
-    // ── Step 1: Pre-existing rounding_zero_slack bottleneck ───────────────
-
-    for &i in dir.dirty_slacks() {
-        let d_i = dir.slack_coeff(i);
-        if d_i > zero && rc.rounding_zero_slack(i) {
-            return EptStepResult::Discard;
-        }
-    }
-
-    // ── Step 2: Compute hard_cap from d_i > 0 slacks ──────────────────────
+    // ── Step 1: Compute hard_cap from d_i > 0 slacks ──────────────────────
 
     let mut hard_cap: Option<Rational> = None;
     for &i in dir.dirty_slacks() {
@@ -68,19 +56,22 @@ pub fn compute_step_size(
         }
     }
 
-    // ── Step 3: Zero hard_cap → rounding_zero_slack and discard ──────────
+    // ── Step 2: Zero hard_cap is a solver bug ────────────────────────────
 
     if hard_cap == Some(zero) {
-        for &i in dir.dirty_slacks() {
-            let d_i = dir.slack_coeff(i);
-            if d_i > zero && rc.rc_slack(i) == zero {
-                rc.set_rounding_zero_slack(i, true);
-            }
-        }
-        return EptStepResult::Discard;
+        let offenders: Vec<_> = dir
+            .dirty_slacks()
+            .iter()
+            .filter(|&&i| dir.slack_coeff(i) > zero && rc.rc_slack(i) == zero)
+            .map(|&i| format!("C{}:d={}", i.0, dir.slack_coeff(i)))
+            .collect();
+        panic!(
+            "compute_step_size: slack bottleneck forces k=0 (bug): {}",
+            offenders.join(", ")
+        );
     }
 
-    // ── Step 4: Collect breakpoints and compute initial slope ─────────────
+    // ── Step 3: Collect breakpoints and compute initial slope ─────────────
 
     let n_nonzero = dir
         .dirty_vars()
@@ -160,7 +151,7 @@ pub fn compute_step_size(
         }
     }
 
-    // ── Step 5: Sweep ─────────────────────────────────────────────────────
+    // ── Step 4: Sweep ─────────────────────────────────────────────────────
 
     for (k_t, delta) in &breakpoints {
         // Hard cap takes priority over the next breakpoint.
@@ -205,8 +196,9 @@ pub fn apply_ept(
     rc_fixed_set: &[Option<bool>],
 ) -> bool {
     let zero = Rational::zero();
+    let rc_limit = Rational::from(i64::MAX / 4);
 
-    // ── Helper: overflow in apply_ept is a bug (step size too large) ────
+    // ── Helper: non-variable overflow in apply_ept is a bug ──────────────
     macro_rules! overflow {
         () => {{
             panic!(
@@ -215,6 +207,8 @@ pub fn apply_ept(
             );
         }};
     }
+
+    let mut rounding_offenders: Vec<crate::model::VarId> = Vec::new();
 
     // Charge for updating dirty variables (excluding RC-fixed ones).
     let n_dirty = dir
@@ -240,7 +234,10 @@ pub fn apply_ept(
 
         let k_cj = match checked_mul_wide(k, c_j) {
             Some(v) => v,
-            None => overflow!(),
+            None => {
+                rounding_offenders.push(j);
+                continue;
+            }
         };
 
         let s = rc.rc_signed(j);
@@ -249,20 +246,26 @@ pub fn apply_ept(
 
         let rc1_after = match checked_add_wide(rc1, -k_cj) {
             Some(v) => v,
-            None => overflow!(),
+            None => {
+                rounding_offenders.push(j);
+                continue;
+            }
         };
         let shift = rc0.min(rc1_after);
 
         let new_s = match checked_add_wide(s, k_cj) {
             Some(v) => v,
-            None => overflow!(),
+            None => {
+                rounding_offenders.push(j);
+                continue;
+            }
         };
 
         // Reject if new rc would leave insufficient headroom for downstream ops.
         // i64::MAX / 4 keeps a 4× safety margin for cross-multiplications.
-        let rc_limit = Rational::from(i64::MAX / 4);
         if new_s > rc_limit || new_s < -rc_limit {
-            overflow!();
+            rounding_offenders.push(j);
+            continue;
         }
 
         dz_increment = match checked_add_wide(dz_increment, shift) {
@@ -271,6 +274,15 @@ pub fn apply_ept(
         };
 
         var_updates.push((j, new_s));
+    }
+
+    if !rounding_offenders.is_empty() {
+        rounding_offenders.sort_unstable();
+        rounding_offenders.dedup();
+        for j in rounding_offenders {
+            rc.set_rounding_zero(j, true);
+        }
+        return false;
     }
 
     // Pre-check slack updates: rc_slack[i] -= k * d_i.
@@ -387,67 +399,16 @@ mod tests {
     /// So variable-bottleneck-discard (k=0 via slope) can't happen with a single conflict
     /// constraint and no resolution. Would need resolved c_j > R. Skip this case in unit tests.
     ///
-    /// Instead: test the rounding_zero_slack Discard path.
+    /// Instead: test the zero-hard-cap assertion directly.
     #[test]
-    fn rounding_zero_slack_forces_discard() {
-        // Setup: direction with d_i > 0 for some slack i, rc_slack[i] = 0.
-        // Use: C1 conflict (undershoot), no variables in direction other than the ones handled.
-        // Artificial: build direction via analyze_conflict, then manually add a slack with d>0 via
-        // a resolution step that produces λ<0.
-        //
-        // Simplest unit test: use a direction that has slack_coeff > 0 via a special scenario.
-        // Since we're in the module, we could set direction fields directly if they were pub(crate).
-        // For now, test by calling compute_step_size where we know d_i>0 via the constraint structure.
-        //
-        // Actually, let's just test the early-return path for rounding_zero_slack=true.
-        // Build any direction, then manually set rounding_zero_slack on a constraint the direction
-        // references, and ensure compute_step_size returns Discard.
-        //
-        // Use the worked example direction: d_C0 = -1 (not >0). No d>0 in that direction.
-        // Can't easily trigger d>0 via analyze_conflict.
-        //
-        // Verify the early-return with a d_C0 that we force positive by using overshoot on
-        // inequality... but inequalities don't get overshoot conflicts.
-        //
-        // ACCEPT: rounding_zero_slack path is tested via the early-return logic.
-        // This test verifies the rounding_zero_slack pre-check by manually setting the flag
-        // before calling compute_step_size. Since the direction needs a d_i > 0 term, we use
-        // a direction built via analyze_conflict and then assert that compute_step_size
-        // does NOT early-return for d_i < 0 (normal case). The actual d>0 path requires
-        // more complex analysis scenarios and is covered by the integration flow.
-        //
-        // Placeholder test: ensure d_i < 0 (normal undershoot) doesn't trigger early Discard.
-        let mut b = ModelBuilder::new();
-        let x = [b.add_variable(1), b.add_variable(1)];
-        let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
-        let model = b.build();
-        let mut trail = Trail::new(2);
-        trail.push_decision(x[0], false);
-        trail.push_decision(x[1], false);
-        let rc_init = crate::reduced_costs::ReducedCosts::new(&[1, 1], 1);
-        let mut dir = crate::conflict::Direction::new(2, 1);
-        let cr = analyze_conflict(
-            c0,
-            ConflictKind::Undershoot,
-            &model.matrix,
-            &trail,
-            &rc_init,
-            r(1),
-            &mut dir,
-            &mut ticks(),
-            &[],
-            &[],
-            &[],
-            &[],
-        );
-        assert!(matches!(cr, ConflictAnalysisResult::Ok));
-        let mut rc = crate::reduced_costs::ReducedCosts::new(&[1, 1], 1);
-        // d_C0 = -1 (not >0), so rounding_zero_slack check is not triggered.
-        let result = compute_step_size(&dir, &mut rc, &mut ticks(), &[], &[]);
-        assert!(
-            matches!(result, EptStepResult::Step(_)),
-            "should not Discard for d<0 slack"
-        );
+    #[should_panic(expected = "slack bottleneck forces k=0")]
+    fn zero_hard_cap_slack_is_a_bug() {
+        let mut dir = crate::conflict::Direction::new(0, 1);
+        dir.set_slack_coeff_for_test(crate::model::ConstraintId(0), r(1));
+        dir.rhs = r(1);
+
+        let rc = crate::reduced_costs::ReducedCosts::new(&[], 1);
+        let _ = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
     }
 
     #[test]
@@ -485,7 +446,7 @@ mod tests {
         );
         assert!(matches!(cr, ConflictAnalysisResult::Ok));
 
-        let step = compute_step_size(&dir, &mut rc, &mut ticks(), &[], &complement_vars);
+        let step = compute_step_size(&dir, &rc, &mut ticks(), &[], &complement_vars);
         assert!(
             matches!(step, EptStepResult::Step(k) if k == r(2)),
             "expected breakpoint at the real assignment cost, got {:?}",

@@ -108,6 +108,14 @@ impl Direction {
         self.dirty_eq_weights.clear();
         self.rhs = zero;
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_slack_coeff_for_test(&mut self, i: ConstraintId, value: Rational) {
+        if self.slack_coeff[i.0 as usize] == Rational::zero() && value != Rational::zero() {
+            self.dirty_slacks.push(i);
+        }
+        self.slack_coeff[i.0 as usize] = value;
+    }
 }
 
 /// Result of conflict analysis.

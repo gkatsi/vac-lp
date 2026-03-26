@@ -453,8 +453,7 @@ pub fn vac(
                     return StopReason::Infeasible;
                 }
                 EptStepResult::Discard => {
-                    // k=0 bottleneck already handled by compute_step_size
-                    // (sets rounding_zero_slack flags). Continue.
+                    // Variable zero-breakpoint discard. Nothing changes.
                     let zero = crate::rational::Rational::zero();
                     let vn = |j: VarId| -> String {
                         problem
@@ -483,11 +482,10 @@ pub fn vac(
                         .filter(|&&i| dir.slack_coeff(i) > zero)
                         .map(|&i| {
                             format!(
-                                "C{}:d={} rc_slack={} rz={}",
+                                "C{}:d={} rc_slack={}",
                                 i.0,
                                 dir.slack_coeff(i),
                                 rc.rc_slack(i),
-                                rc.rounding_zero_slack(i),
                             )
                         })
                         .collect();
@@ -509,7 +507,11 @@ pub fn vac(
                 }
                 EptStepResult::Step(k) => {
                     eprintln!("[EPT] step k={}", k);
-                    apply_ept(&dir, k, rc, ticks, &rc_fixed_set);
+                    if !apply_ept(&dir, k, rc, ticks, &rc_fixed_set) {
+                        eprintln!("[EPT] abandoned: marked offending variables rounding_zero");
+                        consecutive_discards = 0;
+                        continue;
+                    }
                     step_count += 1;
                     if upper_bound.is_some() {
                         verify_dual(
@@ -713,9 +715,9 @@ fn foic_pass(
 ///   - `k × rhs` and the final `δ_∅ + total_increment`
 ///   - the new `rc_slack + k`
 ///
-/// If any step overflows i64, the EPT is skipped entirely: all variables in
-/// the row are flagged `rounding_zero` (suppressed until θ is halved) and the
-/// function returns `false`.  No state is changed on failure.
+/// If updating some variable rc would become unrepresentable, the EPT is
+/// skipped entirely: those variables are flagged `rounding_zero` and the
+/// function returns `false`. No state is changed on failure.
 ///
 /// Returns `true` when the EPT was successfully applied.
 /// Maximum magnitude for rc_signed after an EPT update.
@@ -738,7 +740,7 @@ fn apply_constraint_ept(
     let zero = Rational::zero();
     let rc_safe_max = Rational::from(RC_SAFE_MAX);
 
-    // ── Helper: overflow in FOIC EPT is a bug (step size too large) ─────
+    // ── Helper: non-variable overflow in FOIC EPT is a bug ──────────────
     macro_rules! overflow {
         () => {{
             panic!(
@@ -747,6 +749,8 @@ fn apply_constraint_ept(
             );
         }};
     }
+
+    let mut rounding_offenders: Vec<VarId> = Vec::new();
 
     // ── Pre-check rc_slack update ─────────────────────────────────────────
     let new_slack = match checked_add_wide(rc.rc_slack(c_id), k) {
@@ -770,7 +774,10 @@ fn apply_constraint_ept(
         // k × a_j
         let k_aj = match checked_mul_wide(k, Rational::from(a_j)) {
             Some(v) => v,
-            None => overflow!(),
+            None => {
+                rounding_offenders.push(j);
+                continue;
+            }
         };
 
         // RC-fixed: fold k·a_j·v_j into the rhs adjustment; skip rc update.
@@ -793,19 +800,26 @@ fn apply_constraint_ept(
         // rc1_after = rc1 − k_aj  (= rc1 + (−k_aj))
         let rc1_after = match checked_add_wide(rc1, -k_aj) {
             Some(v) => v,
-            None => overflow!(),
+            None => {
+                rounding_offenders.push(j);
+                continue;
+            }
         };
         let shift = rc0.min(rc1_after);
 
         // new signed value
         let new_s = match checked_add_wide(s, k_aj) {
             Some(v) => v,
-            None => overflow!(),
+            None => {
+                rounding_offenders.push(j);
+                continue;
+            }
         };
 
         // Reject if new rc would leave insufficient headroom for downstream ops.
         if new_s > rc_safe_max || new_s < -rc_safe_max {
-            overflow!();
+            rounding_offenders.push(j);
+            continue;
         }
 
         // accumulate δ_∅ shift
@@ -815,6 +829,15 @@ fn apply_constraint_ept(
         };
 
         var_updates.push((j, new_s));
+    }
+
+    if !rounding_offenders.is_empty() {
+        rounding_offenders.sort_unstable();
+        rounding_offenders.dedup();
+        for j in rounding_offenders {
+            rc.set_rounding_zero(j, true);
+        }
+        return false;
     }
 
     // ── Check total δ_∅ increment and final δ_∅ value ────────────────────

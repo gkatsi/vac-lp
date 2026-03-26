@@ -18,8 +18,8 @@ fn worked_example_step_size_is_one() {
     // min x0+x1+x2 s.t. x0+x1+x2>=1. All fixed to 0.
     // Direction: c_0=c_1=c_2=1, d_C0=-1, R=1. rc[xi][1]=1.
     // Breakpoints all at 1. Initial slope=1. At k=1: slope=1-3=-2<=0. k=1.
-    let (mut rc, mut dir, c0) = setup_worked_example();
-    let result = compute_step_size(&dir, &mut rc, &mut ticks(), &[], &[]);
+    let (rc, mut dir, c0) = setup_worked_example();
+    let result = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
     assert!(matches!(result, EptStepResult::Step(k) if k == r(1)));
     let _ = (c0, &mut dir);
 }
@@ -28,7 +28,7 @@ fn worked_example_step_size_is_one() {
 fn worked_example_ept_applied() {
     // After EPT k=1: rc[xi][1]=0. rc_slack[C0]=1. delta_zero=1.
     let (mut rc, mut dir, c0) = setup_worked_example();
-    compute_step_size(&dir, &mut rc, &mut ticks(), &[], &[]); // side-effect free here (k>0)
+    compute_step_size(&dir, &rc, &mut ticks(), &[], &[]); // side-effect free here (k>0)
     apply_ept(&dir, r(1), &mut rc, &mut ticks(), &[]);
 
     let x0 = vac_lp::model::VarId(0);
@@ -80,8 +80,7 @@ fn bottleneck_step_size_is_half() {
     // Direction: 10x+10y+z-s=10. rc[x][1]=rc[y][1]=5, rc[z]=0.
     // Breakpoints: z at 0, x,y at 1/2. Initial slope=10. After z:9. After x,y:-11. k=1/2.
     let (rc, mut dir) = setup_bottleneck();
-    let mut rc = rc;
-    let result = compute_step_size(&dir, &mut rc, &mut ticks(), &[], &[]);
+    let result = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
     assert!(matches!(result, EptStepResult::Step(k) if k == rat(1, 2)));
     let _ = &mut dir;
 }
@@ -171,7 +170,7 @@ fn negative_coeff_projection_gain() {
     );
     // Direction: c_x0=-1, c_x1=1, eq_weight[e0]=-1, rhs=1.
 
-    let step = compute_step_size(&dir, &mut rc, &mut ticks(), &[], &[]);
+    let step = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
     assert!(
         matches!(step, EptStepResult::Step(k) if k == r(2)),
         "expected k=2, got {:?}",
@@ -222,7 +221,7 @@ fn infeasible_when_unbounded() {
     );
     // c_x=1, R=3 → infeasible (slope stays at 2 after all breakpoints)
 
-    let result = compute_step_size(&dir, &mut rc, &mut ticks(), &[], &[]);
+    let result = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
     assert!(matches!(result, EptStepResult::Infeasible));
 }
 
@@ -238,10 +237,23 @@ fn ticks_charged_for_ept() {
 }
 
 #[test]
+fn unrepresentable_variable_update_marks_rounding_zero_and_abandons_ept() {
+    let (mut rc, dir, _c0) = setup_worked_example();
+    let huge_k = r(i64::MAX / 4 + 2);
+
+    let applied = apply_ept(&dir, huge_k, &mut rc, &mut ticks(), &[]);
+    assert!(!applied, "EPT should be abandoned");
+    for j in 0..3u32 {
+        assert!(rc.rounding_zero(vac_lp::model::VarId(j)));
+    }
+    assert_eq!(rc.delta_zero(), r(0), "state should remain unchanged");
+}
+
+#[test]
 fn ticks_charged_for_step_size() {
-    let (mut rc, mut dir, _c0) = setup_worked_example();
+    let (rc, mut dir, _c0) = setup_worked_example();
     let mut t = TickCounter::new(u64::MAX);
-    compute_step_size(&dir, &mut rc, &mut t, &[], &[]);
+    compute_step_size(&dir, &rc, &mut t, &[], &[]);
     assert!(t.elapsed() > 0);
     let _ = &mut dir;
 }
@@ -324,8 +336,8 @@ fn hard_constraint_caps_step_size() {
     // The hard_constraint_caps_step_size test will be tested as a unit test inside ept.rs.
     //
     // Placeholder: verify basic step size works without hard constraint.
-    let (mut rc, mut dir, _c0) = setup_worked_example();
-    let result = compute_step_size(&dir, &mut rc, &mut ticks(), &[], &[]);
+    let (rc, mut dir, _c0) = setup_worked_example();
+    let result = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
     assert!(matches!(result, EptStepResult::Step(_)));
     let _ = &mut dir;
 }

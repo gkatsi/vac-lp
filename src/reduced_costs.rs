@@ -22,10 +22,10 @@ pub struct ReducedCosts {
     rc_slack: Vec<Rational>,
     /// Global lower bound δ_∅.
     delta_zero: Rational,
-    /// Set when a variable's rc is too small for progress at current θ.
+    /// Set when a variable should be ignored for the remainder of the current
+    /// solve/theta phase because an attempted EPT would make its rc
+    /// unrepresentable.
     rounding_zero: Vec<bool>,
-    /// Set when an inequality slack bottlenecks the step size.
-    rounding_zero_slack: Vec<bool>,
 }
 
 impl ReducedCosts {
@@ -39,7 +39,6 @@ impl ReducedCosts {
             rc_slack: vec![Rational::zero(); num_constraints],
             delta_zero: Rational::zero(),
             rounding_zero: vec![false; obj.len()],
-            rounding_zero_slack: vec![false; num_constraints],
         }
     }
 
@@ -113,10 +112,6 @@ impl ReducedCosts {
         self.rounding_zero[j.0 as usize]
     }
 
-    pub fn rounding_zero_slack(&self, i: ConstraintId) -> bool {
-        self.rounding_zero_slack[i.0 as usize]
-    }
-
     // ── Incremental growth ────────────────────────────────────────────────────
 
     /// Append a new variable with objective coefficient `obj_coeff`.
@@ -126,10 +121,9 @@ impl ReducedCosts {
         self.rounding_zero.push(false);
     }
 
-    /// Append a new constraint (slack dual multiplier = 0, not rounding-zero).
+    /// Append a new constraint (slack dual multiplier = 0).
     pub fn push_constraint(&mut self) {
         self.rc_slack.push(Rational::zero());
-        self.rounding_zero_slack.push(false);
     }
 
     // ── Mutators ──────────────────────────────────────────────────────────────
@@ -154,14 +148,9 @@ impl ReducedCosts {
         self.rounding_zero[j.0 as usize] = flag;
     }
 
-    pub fn set_rounding_zero_slack(&mut self, i: ConstraintId, flag: bool) {
-        self.rounding_zero_slack[i.0 as usize] = flag;
-    }
-
     /// Reset all rounding-zero flags (called on θ decrease).
     pub fn reset_rounding_zero_flags(&mut self) {
         self.rounding_zero.iter_mut().for_each(|f| *f = false);
-        self.rounding_zero_slack.iter_mut().for_each(|f| *f = false);
     }
 
     // ── EPT update with folded node-consistency projection ────────────────────

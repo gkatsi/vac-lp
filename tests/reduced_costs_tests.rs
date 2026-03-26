@@ -50,9 +50,6 @@ fn init_flags_false() {
     for i in 0..3u32 {
         assert!(!rc.rounding_zero(VarId(i)));
     }
-    for i in 0..2u32 {
-        assert!(!rc.rounding_zero_slack(ConstraintId(i)));
-    }
 }
 
 // ── Signed representation invariants ─────────────────────────────────────────
@@ -123,22 +120,13 @@ fn set_and_reset_rounding_zero() {
 }
 
 #[test]
-fn set_rounding_zero_slack() {
-    let mut rc = ReducedCosts::new(&[], 1);
-    rc.set_rounding_zero_slack(ConstraintId(0), true);
-    assert!(rc.rounding_zero_slack(ConstraintId(0)));
-}
-
-#[test]
 fn reset_rounding_zero_flags() {
     let mut rc = ReducedCosts::new(&[1, 2], 2);
     rc.set_rounding_zero(VarId(0), true);
     rc.set_rounding_zero(VarId(1), true);
-    rc.set_rounding_zero_slack(ConstraintId(0), true);
     rc.reset_rounding_zero_flags();
     assert!(!rc.rounding_zero(VarId(0)));
     assert!(!rc.rounding_zero(VarId(1)));
-    assert!(!rc.rounding_zero_slack(ConstraintId(0)));
 }
 
 // ── EPT variable update with projection ──────────────────────────────────────

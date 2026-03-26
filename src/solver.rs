@@ -260,6 +260,7 @@ impl Solver {
             self.upper_bound,
             &mut rc_fixed,
         );
+        self.rc.reset_rounding_zero_flags();
         self.last_ticks = ticks.elapsed();
         self.fixed_literals = self.project_fixed_literals(&rc_fixed);
         match reason {
