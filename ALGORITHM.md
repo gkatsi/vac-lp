@@ -244,8 +244,9 @@ direction by walking backward on the trail.
 
 Important implemented choices:
 
-- reduced-cost-fixed variables are treated as constants
-- virtual decisions are terminal and are substituted as constants
+- virtual decisions are terminal: they are not resolved further, but they also
+  remain in the direction as signed literals rather than being substituted as
+  constants
 - propagated variables are resolved through their reason row
 - equalities contribute signed resolution weights
 - inequalities contribute slack-direction coefficients
@@ -261,12 +262,25 @@ Negative variable coefficients are allowed and preserved. The solver does not
 try to rewrite the direction so that every variable coefficient becomes
 positive.
 
+Reduced-cost-fixed literals are also allowed to remain in the direction. They
+are handled later through the current variable bounds rather than being folded
+out during conflict analysis.
+
 ## 10. EPT Step Size
 
 Given a direction, the solver computes the maximal improving step by combining:
 
 - hard caps from inequality slack multipliers
 - variable breakpoints from exhausted reduced costs
+- the current variable bounds induced by reduced-cost fixing
+
+Before breakpoints are considered, the solver computes an effective RHS
+
+`R_eff = R - sum_fixed c_j v_j`
+
+where the sum ranges over variables whose current bound has already fixed them
+to `v_j`. So reduced-cost-fixed literals remain in the symbolic direction, but
+their contribution is treated as constant in the restricted problem.
 
 Breakpoints use the signed interpretation directly:
 
@@ -275,6 +289,9 @@ Breakpoints use the signed interpretation directly:
 
 So a direction term like `-5 x_j` is handled directly as pressure on the
 `x_j = 0` side. No complement rewrite is involved.
+
+For variables already fixed by current bounds, there is no breakpoint: their
+effect is already absorbed into `R_eff`.
 
 The step-size logic can return:
 
@@ -304,6 +321,10 @@ Applying a step updates:
 - equality multipliers
 - the global lower bound
 
+The lower-bound increment uses the same effective RHS as step sizing, so
+currently fixed literals contribute through their fixed value rather than
+through reduced-cost updates.
+
 All arithmetic is checked before state is mutated. If the only problem is that
 some variable reduced-cost updates would become unrepresentable, the whole EPT
 is abandoned and those variables are marked `rounding_zero`. Other accepted
@@ -318,6 +339,11 @@ When an upper bound is available, the solver performs reduced-cost fixing:
 - the opposite value is recorded as fixed
 
 Those fixings become part of the root closure before subsequent VAC passes.
+
+Algorithmically, they also tighten the current bounds used by EPT step sizing
+and application. They do not remove literals from the symbolic direction; they
+change how those literals are interpreted when computing the effective RHS of
+the restricted problem.
 
 ## 13. What Most Distinguishes the Implemented Solver
 
