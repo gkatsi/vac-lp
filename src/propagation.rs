@@ -62,6 +62,7 @@ fn apply_forcings(
     vname: &impl Fn(crate::model::VarId) -> String,
 ) -> PropResult {
     let mut seen = std::collections::HashMap::new();
+    let mut ordered = Vec::new();
     for (j, val, is_lp) in forcings {
         if let Some(&(prev, _)) = seen.get(&j.0) {
             if prev != val {
@@ -72,13 +73,11 @@ fn apply_forcings(
             }
         } else {
             seen.insert(j.0, (val, is_lp));
+            ordered.push((j, val, is_lp));
         }
     }
 
-    for (&raw_id, &(val, is_lp)) in &seen {
-        use crate::model::VarId;
-        let j = VarId(raw_id);
-
+    for (j, val, is_lp) in ordered {
         if trail.is_fixed(j) {
             if trail.value(j) != Some(val) {
                 return PropResult::Conflict {

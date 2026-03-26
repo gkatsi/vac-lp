@@ -211,6 +211,43 @@ fn force_positive_coeff_to_one() {
 }
 
 #[test]
+fn simultaneous_forcings_preserve_discovery_order() {
+    // C: x0 + x1 + x2 >= 2. With x0=0, both x1 and x2 are forced to 1 by
+    // bound propagation. They should be pushed in row/discovery order, not in
+    // hash iteration order.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 2, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(3);
+    trail.push_decision(x[0], false);
+
+    let rc = ReducedCosts::new(&[0, 0, 0], 1);
+    let mut queue = PropQueue::new(1);
+    let mut t = ticks();
+
+    let res = propagate_constraint(
+        c,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+            obj: &model.obj,
+        },
+        &mut trail,
+        &rc,
+        None,
+        &mut queue,
+        &mut t,
+    );
+
+    assert!(matches!(res, PropResult::Ok));
+    let trail_vars: Vec<_> = trail.iter().collect();
+    assert_eq!(trail_vars, vec![x[0], x[1], x[2]]);
+}
+
+#[test]
 fn force_positive_coeff_to_zero_overshoot() {
     // C: x0 + x1 = 1 (equality). Fix x0=1. Free: x1 (a=1).
     // residual = 1 - 1 = 0. lhs_min = 0 = residual. lhs_min + a_1 = 1 > 0 → force x1=0.
