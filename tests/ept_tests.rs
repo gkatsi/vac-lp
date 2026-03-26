@@ -66,7 +66,6 @@ fn setup_worked_example() -> (ReducedCosts, Direction, vac_lp::model::Constraint
         &mut dir,
         &mut ticks(),
         &[],
-        &[],
     );
     (rc, dir, c0)
 }
@@ -121,7 +120,6 @@ fn setup_bottleneck() -> (ReducedCosts, Direction) {
         &mut dir,
         &mut ticks(),
         &[],
-        &[],
     );
     (rc, dir)
 }
@@ -158,7 +156,6 @@ fn negative_coeff_projection_gain() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
         &[],
     );
     // Direction: c_x0=-1, c_x1=1, eq_weight[e0]=-1, rhs=1.
@@ -207,7 +204,6 @@ fn infeasible_when_unbounded() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
         &[],
     );
     // c_x=1, R=3 → infeasible (slope stays at 2 after all breakpoints)
@@ -331,4 +327,47 @@ fn hard_constraint_caps_step_size() {
     let result = compute_step_size(&dir, &rc, &mut ticks(), &[]);
     assert!(matches!(result, EptStepResult::Step(_)));
     let _ = &mut dir;
+}
+
+#[test]
+fn rc_fixed_literals_shift_effective_rhs_in_step_size_and_ept() {
+    // C: x0 + x1 >= 2 with x0 already fixed to 1 by reduced-cost fixing.
+    // Conflict analysis keeps x0 in the direction, but step sizing / EPT must
+    // use the current bound x0=1, so the effective row is x1 >= 1.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(1)];
+    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    trail.push_decision(x[0], true);
+    trail.push_decision(x[1], false);
+
+    let rc = ReducedCosts::new(&[0, 1], 1);
+    let theta = r(1);
+    let mut dir = Direction::new(2, 1);
+    analyze_conflict(
+        c0,
+        ConflictKind::Undershoot,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+        &[],
+    );
+
+    let rc_fixed_set = vec![Some(true), None];
+    let step = compute_step_size(&dir, &rc, &mut ticks(), &rc_fixed_set);
+    assert!(
+        matches!(step, EptStepResult::Step(k) if k == r(1)),
+        "expected residual step on x1 only, got {:?}",
+        step
+    );
+
+    let mut rc = rc;
+    assert!(apply_ept(&dir, r(1), &mut rc, &mut ticks(), &rc_fixed_set));
+    assert_eq!(rc.delta_zero(), r(1));
+    assert_eq!(rc.rc1(x[1]), r(0));
 }

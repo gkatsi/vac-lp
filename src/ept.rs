@@ -27,6 +27,20 @@ pub enum EptStepResult {
     Infeasible,
 }
 
+fn effective_rhs(dir: &Direction, rc_fixed_set: &[Option<bool>]) -> Option<Rational> {
+    let mut rhs = dir.rhs;
+    for &j in dir.dirty_vars() {
+        let c_j = dir.coeff(j);
+        if c_j == Rational::zero() {
+            continue;
+        }
+        if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+            rhs = checked_add_wide(rhs, -c_j * Rational::from(v as i64))?;
+        }
+    }
+    Some(rhs)
+}
+
 /// Compute the optimal EPT step size along `dir`.
 ///
 /// Performs the piecewise-linear sweep:
@@ -87,8 +101,11 @@ pub fn compute_step_size(
         );
     }
 
+    let Some(rhs) = effective_rhs(dir, rc_fixed_set) else {
+        return EptStepResult::Discard;
+    };
     let mut breakpoints: Vec<(Rational, Rational)> = Vec::new();
-    let mut slope = dir.rhs; // initial slope = R (starts with zero c_j<0 contribution)
+    let mut slope = rhs; // initial slope = effective R (starts with zero c_j<0 contribution)
 
     for &j in dir.dirty_vars() {
         let c_j = dir.coeff(j);
@@ -126,7 +143,7 @@ pub fn compute_step_size(
                 .count();
             eprintln!(
                 "[STEP] rhs={} slope_init={} n_pos={} n_neg={} small_pos_breakpoints={}",
-                dir.rhs, slope, n_pos, n_neg, small_pos,
+                rhs, slope, n_pos, n_neg, small_pos,
             );
             // Show first 10 breakpoints
             for (i, (k_t, d)) in breakpoints.iter().enumerate().take(10) {
@@ -322,9 +339,14 @@ pub fn apply_ept(
         eq_updates.push((i, new_eq));
     }
 
-    // Pre-check global δ_∅ contribution: dz_increment += k * R.
-    if dir.rhs != zero {
-        let k_rhs = match checked_mul_wide(k, dir.rhs) {
+    let rhs = match effective_rhs(dir, rc_fixed_set) {
+        Some(v) => v,
+        None => overflow!(),
+    };
+
+    // Pre-check global δ_∅ contribution: dz_increment += k * effective R.
+    if rhs != zero {
+        let k_rhs = match checked_mul_wide(k, rhs) {
             Some(v) => v,
             None => overflow!(),
         };

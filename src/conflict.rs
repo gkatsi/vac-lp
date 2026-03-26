@@ -168,10 +168,6 @@ fn mark_reason(
 /// direction. Internally resets `dir` before use.
 ///
 /// `kind` determines σ: `Overshoot` → σ = −1, otherwise σ = +1.
-///
-/// RC-fixed variables (those with `rc_fixed_set[j] = Some(v)`) are treated as
-/// absent: their constant contribution `σ · a_j · v` is folded into the RHS
-/// instead of adding them to the direction.
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_conflict(
     conflict_c: ConstraintId,
@@ -182,7 +178,6 @@ pub fn analyze_conflict(
     theta: Rational,
     dir: &mut Direction,
     ticks: &mut TickCounter,
-    rc_fixed_set: &[Option<bool>],
     var_names: &[String],
 ) -> ConflictAnalysisResult {
     dir.reset();
@@ -208,11 +203,6 @@ pub fn analyze_conflict(
     for (j, a_j) in matrix.row(conflict_c) {
         let c_j = sigma * Rational::from(a_j);
         if c_j == zero {
-            continue;
-        }
-        // RC-fixed: substitute constant value into RHS; don't add to direction.
-        if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
-            dir.rhs -= c_j * Rational::from(v as i64);
             continue;
         }
         if dir.coeff[j.0 as usize] == zero {
@@ -408,20 +398,6 @@ pub fn analyze_conflict(
         if c_j == zero {
             continue;
         }
-        // RC-fixed variable introduced during resolution: substitute and eliminate.
-        if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
-            eprintln!(
-                "[CA] {}: rc-fixed={}, substitute c_j={} → rhs {}->{}",
-                vname(j),
-                v as u8,
-                c_j,
-                dir.rhs,
-                dir.rhs - c_j * Rational::from(v as i64)
-            );
-            dir.rhs -= c_j * Rational::from(v as i64);
-            dir.coeff[j.0 as usize] = zero;
-            continue;
-        }
         if rc.rounding_zero(j) {
             eprintln!("[CA] {}: skip (rounding_zero)", vname(j));
             continue;
@@ -438,16 +414,7 @@ pub fn analyze_conflict(
         }
         match trail.reason(j) {
             Reason::Decision => {
-                eprintln!(
-                    "[CA] {}: decision-subst={} c_j={} → rhs {}->{}",
-                    vname(j),
-                    trail.value(j).unwrap_or(false) as u8,
-                    c_j,
-                    dir.rhs,
-                    dir.rhs - c_j * Rational::from(trail.value(j).unwrap_or(false) as i64)
-                );
-                dir.rhs -= c_j * Rational::from(trail.value(j).unwrap_or(false) as i64);
-                dir.coeff[j.0 as usize] = zero;
+                eprintln!("[CA] {}: keep decision literal c_j={}", vname(j), c_j);
             }
             Reason::Propagated(e_id) => {
                 // Only resolve variables that are in the clausal reason.

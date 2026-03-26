@@ -434,7 +434,6 @@ pub fn vac(
                 theta,
                 &mut dir,
                 ticks,
-                &rc_fixed_set,
                 problem.var_names,
             );
 
