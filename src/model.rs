@@ -28,10 +28,6 @@ pub struct Problem<'a> {
     pub obj: &'a [i64],
     /// Original variable names from the LP file (empty when not available).
     pub var_names: &'a [String],
-    /// Complement equality row for each 0/1 variable, when available.
-    pub complement_rows: &'a [Option<ConstraintId>],
-    /// Complement variable for each 0/1 variable, when available.
-    pub complement_vars: &'a [Option<VarId>],
 }
 
 /// The built model: constraint matrix plus associated metadata.

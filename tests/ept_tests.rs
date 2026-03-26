@@ -19,7 +19,7 @@ fn worked_example_step_size_is_one() {
     // Direction: c_0=c_1=c_2=1, d_C0=-1, R=1. rc[xi][1]=1.
     // Breakpoints all at 1. Initial slope=1. At k=1: slope=1-3=-2<=0. k=1.
     let (rc, mut dir, c0) = setup_worked_example();
-    let result = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
+    let result = compute_step_size(&dir, &rc, &mut ticks(), &[]);
     assert!(matches!(result, EptStepResult::Step(k) if k == r(1)));
     let _ = (c0, &mut dir);
 }
@@ -28,7 +28,7 @@ fn worked_example_step_size_is_one() {
 fn worked_example_ept_applied() {
     // After EPT k=1: rc[xi][1]=0. rc_slack[C0]=1. delta_zero=1.
     let (mut rc, mut dir, c0) = setup_worked_example();
-    compute_step_size(&dir, &rc, &mut ticks(), &[], &[]); // side-effect free here (k>0)
+    compute_step_size(&dir, &rc, &mut ticks(), &[]); // side-effect free here (k>0)
     apply_ept(&dir, r(1), &mut rc, &mut ticks(), &[]);
 
     let x0 = vac_lp::model::VarId(0);
@@ -67,8 +67,6 @@ fn setup_worked_example() -> (ReducedCosts, Direction, vac_lp::model::Constraint
         &mut ticks(),
         &[],
         &[],
-        &[],
-        &[],
     );
     (rc, dir, c0)
 }
@@ -80,7 +78,7 @@ fn bottleneck_step_size_is_half() {
     // Direction: 10x+10y+z-s=10. rc[x][1]=rc[y][1]=5, rc[z]=0.
     // Breakpoints: z at 0, x,y at 1/2. Initial slope=10. After z:9. After x,y:-11. k=1/2.
     let (rc, mut dir) = setup_bottleneck();
-    let result = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
+    let result = compute_step_size(&dir, &rc, &mut ticks(), &[]);
     assert!(matches!(result, EptStepResult::Step(k) if k == rat(1, 2)));
     let _ = &mut dir;
 }
@@ -109,8 +107,7 @@ fn setup_bottleneck() -> (ReducedCosts, Direction) {
     trail.push_decision(x[2], false);
 
     let mut rc = ReducedCosts::new(&[5, 5, 0], 1);
-    // z has rc0=rc1=0 < θ=1 → virtual phase would set rounding_zero to break
-    // the complement-substitution cycle in analyze_conflict.
+    // z has rc0=rc1=0 < θ=1, so this setup marks it rounding_zero directly.
     rc.set_rounding_zero(x[2], true);
     let theta = r(1);
     let mut dir = Direction::new(3, 1);
@@ -123,8 +120,6 @@ fn setup_bottleneck() -> (ReducedCosts, Direction) {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
-        &[],
         &[],
         &[],
     );
@@ -165,12 +160,10 @@ fn negative_coeff_projection_gain() {
         &mut ticks(),
         &[],
         &[],
-        &[],
-        &[],
     );
     // Direction: c_x0=-1, c_x1=1, eq_weight[e0]=-1, rhs=1.
 
-    let step = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
+    let step = compute_step_size(&dir, &rc, &mut ticks(), &[]);
     assert!(
         matches!(step, EptStepResult::Step(k) if k == r(2)),
         "expected k=2, got {:?}",
@@ -216,12 +209,10 @@ fn infeasible_when_unbounded() {
         &mut ticks(),
         &[],
         &[],
-        &[],
-        &[],
     );
     // c_x=1, R=3 → infeasible (slope stays at 2 after all breakpoints)
 
-    let result = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
+    let result = compute_step_size(&dir, &rc, &mut ticks(), &[]);
     assert!(matches!(result, EptStepResult::Infeasible));
 }
 
@@ -253,7 +244,7 @@ fn unrepresentable_variable_update_marks_rounding_zero_and_abandons_ept() {
 fn ticks_charged_for_step_size() {
     let (rc, mut dir, _c0) = setup_worked_example();
     let mut t = TickCounter::new(u64::MAX);
-    compute_step_size(&dir, &rc, &mut t, &[], &[]);
+    compute_step_size(&dir, &rc, &mut t, &[]);
     assert!(t.elapsed() > 0);
     let _ = &mut dir;
 }
@@ -337,7 +328,7 @@ fn hard_constraint_caps_step_size() {
     //
     // Placeholder: verify basic step size works without hard constraint.
     let (rc, mut dir, _c0) = setup_worked_example();
-    let result = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
+    let result = compute_step_size(&dir, &rc, &mut ticks(), &[]);
     assert!(matches!(result, EptStepResult::Step(_)));
     let _ = &mut dir;
 }

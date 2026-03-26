@@ -33,8 +33,6 @@ End
             matrix: &model.matrix,
             var_index: &model.var_index,
             var_names: &[],
-            complement_rows: &[],
-            complement_vars: &[],
             obj: &model.obj,
         },
         &mut rc,

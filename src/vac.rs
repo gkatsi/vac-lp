@@ -435,8 +435,6 @@ pub fn vac(
                 &mut dir,
                 ticks,
                 &rc_fixed_set,
-                problem.complement_rows,
-                problem.complement_vars,
                 problem.var_names,
             );
 
@@ -447,7 +445,7 @@ pub fn vac(
             }
 
             // ── Phase 4: Compute step size ─────────────────────────────────
-            match compute_step_size(&dir, rc, ticks, &rc_fixed_set, problem.complement_vars) {
+            match compute_step_size(&dir, rc, ticks, &rc_fixed_set) {
                 EptStepResult::Infeasible => {
                     eprintln!("[EPT] infeasible");
                     return StopReason::Infeasible;

@@ -72,28 +72,6 @@ impl ReducedCosts {
         self.rc[j.0 as usize]
     }
 
-    /// Semantic cost of assigning `j = value`, including its explicit
-    /// complement variable when one exists.
-    #[inline]
-    pub fn assignment_cost(
-        &self,
-        j: VarId,
-        value: bool,
-        complement_vars: &[Option<VarId>],
-    ) -> Rational {
-        let own = if value { self.rc1(j) } else { self.rc0(j) };
-        match complement_vars.get(j.0 as usize).copied().flatten() {
-            Some(k) => {
-                if value {
-                    own + self.rc0(k)
-                } else {
-                    own + self.rc1(k)
-                }
-            }
-            None => own,
-        }
-    }
-
     /// Knapsack cost `c_j = rc[j][1] - rc[j][0] = -rc_signed`.
     #[inline]
     pub fn knapsack_cost(&self, j: VarId) -> Rational {

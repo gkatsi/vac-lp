@@ -38,7 +38,6 @@ pub fn compute_step_size(
     rc: &ReducedCosts,
     ticks: &mut TickCounter,
     rc_fixed_set: &[Option<bool>],
-    complement_vars: &[Option<crate::model::VarId>],
 ) -> EptStepResult {
     let zero = Rational::zero();
 
@@ -102,13 +101,13 @@ pub fn compute_step_size(
         }
         if c_j > zero {
             // Breakpoint where rc1(j) is exhausted.
-            let k_val = rc.assignment_cost(j, true, complement_vars) / c_j;
+            let k_val = rc.rc1(j) / c_j;
             breakpoints.push((k_val, -c_j));
         } else {
             // c_j < 0: gain |c_j| per unit of k until rc0(j) is exhausted.
             let abs_c = -c_j;
             slope += abs_c; // initial slope includes gain from this direction term
-            let k_val = rc.assignment_cost(j, false, complement_vars) / abs_c;
+            let k_val = rc.rc0(j) / abs_c;
             breakpoints.push((k_val, -abs_c));
         }
     }
@@ -371,12 +370,8 @@ pub fn apply_ept(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conflict::{ConflictAnalysisResult, analyze_conflict};
-    use crate::model::ModelBuilder;
-    use crate::propagation::ConflictKind;
     use crate::rational::r;
     use crate::ticks::TickCounter;
-    use crate::trail::Trail;
 
     fn ticks() -> TickCounter {
         TickCounter::unlimited()
@@ -408,49 +403,6 @@ mod tests {
         dir.rhs = r(1);
 
         let rc = crate::reduced_costs::ReducedCosts::new(&[], 1);
-        let _ = compute_step_size(&dir, &rc, &mut ticks(), &[], &[]);
-    }
-
-    #[test]
-    fn complement_breakpoint_uses_full_assignment_cost() {
-        let mut b = ModelBuilder::new();
-        let x = b.add_variable(0);
-        let xbar = b.add_variable(0);
-        let e0 = b.add_constraint(&[(x, 1), (xbar, 1)], 1, true);
-        let c0 = b.add_constraint(&[(xbar, 1)], 1, false);
-        let model = b.build();
-
-        let mut trail = Trail::new(2);
-        trail.push_decision(x, true);
-        trail.push_propagated(xbar, false, e0);
-
-        let mut rc = crate::reduced_costs::ReducedCosts::new(&[0, 0], 2);
-        let complement_vars = vec![Some(xbar), Some(x)];
-        rc.set_signed(x, r(2)); // rc0(x)=2
-        rc.set_signed(xbar, r(0)); // raw rc1(xbar)=0, real rc1(xbar)=2
-
-        let mut dir = crate::conflict::Direction::new(2, 2);
-        let cr = analyze_conflict(
-            c0,
-            ConflictKind::Undershoot,
-            &model.matrix,
-            &trail,
-            &rc,
-            r(1),
-            &mut dir,
-            &mut ticks(),
-            &[],
-            &[Some(e0), Some(e0)],
-            &complement_vars,
-            &[],
-        );
-        assert!(matches!(cr, ConflictAnalysisResult::Ok));
-
-        let step = compute_step_size(&dir, &rc, &mut ticks(), &[], &complement_vars);
-        assert!(
-            matches!(step, EptStepResult::Step(k) if k == r(2)),
-            "expected breakpoint at the real assignment cost, got {:?}",
-            step
-        );
+        let _ = compute_step_size(&dir, &rc, &mut ticks(), &[]);
     }
 }
