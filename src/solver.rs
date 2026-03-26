@@ -6,8 +6,9 @@
 
 use num_traits::Zero;
 
+use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Problem, VarId};
-use crate::rational::Rational;
+use crate::rational::{Rational, checked_add_wide, checked_mul_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
@@ -95,6 +96,9 @@ pub struct Solver {
     public_to_internal_constraint: Vec<ConstraintId>,
     /// Optional names for public variables (from LP parser).
     var_names: Vec<String>,
+    /// True when a structural constraint edit requires warm-start revalidation
+    /// before the next `solve()`.
+    warm_start_dirty: bool,
 }
 
 impl Solver {
@@ -117,6 +121,7 @@ impl Solver {
             last_ticks: 0,
             public_to_internal_constraint: Vec::new(),
             var_names: Vec::new(),
+            warm_start_dirty: false,
         }
     }
 
@@ -169,6 +174,7 @@ impl Solver {
 
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
         let mut ticks = TickCounter::new(self.budget);
+        self.revalidate_warm_start_if_needed();
         let var_index = build_csc(&self.matrix, self.obj.len());
         self.csc_dirty = false;
         let mut prev_bound = self.rc.delta_zero();
@@ -407,6 +413,7 @@ impl Solver {
         cd.is_equality = is_equality;
 
         self.rebuild_matrix();
+        self.warm_start_dirty = true;
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
@@ -418,6 +425,91 @@ impl Solver {
             self.matrix.push_row(&cd.terms, cd.rhs, cd.is_equality);
         }
         self.csc_dirty = true;
+    }
+
+    fn revalidate_warm_start_if_needed(&mut self) {
+        if !self.warm_start_dirty {
+            return;
+        }
+
+        let Some((signed, delta_zero)) = self.try_rebuild_warm_start_state() else {
+            self.rc = ReducedCosts::new(&self.obj, self.constraints.len());
+            self.warm_start_dirty = false;
+            return;
+        };
+
+        for (j_idx, slot) in signed.iter().enumerate() {
+            self.rc.set_signed(VarId(j_idx as u32), *slot);
+        }
+        self.rc.set_delta_zero(delta_zero);
+        self.rc.reset_rounding_zero_flags();
+        self.warm_start_dirty = false;
+    }
+
+    fn try_rebuild_warm_start_state(&self) -> Option<(Vec<Rational>, Rational)> {
+        let zero = Rational::zero();
+
+        // Sign-feasibility is necessary but not sufficient.
+        for i_raw in 0..self.matrix.num_constraints() {
+            let i = ConstraintId(i_raw as u32);
+            if !self.matrix.is_equality(i) && self.rc.rc_slack(i) < Rational::zero() {
+                return None;
+            }
+        }
+
+        let mut signed = vec![zero; self.obj.len()];
+        let mut delta_zero = zero;
+
+        for i_raw in 0..self.matrix.num_constraints() {
+            let i = ConstraintId(i_raw as u32);
+            let y = self.rc.rc_slack(i);
+            let rhs_term = checked_mul_wide(y, Rational::from(self.matrix.rhs(i)))?;
+            delta_zero = checked_add_wide(delta_zero, rhs_term)?;
+            for (j, a) in self.matrix.row(i) {
+                let contrib = checked_mul_wide(y, Rational::from(a))?;
+                signed[j.0 as usize] = checked_add_wide(signed[j.0 as usize], contrib)?;
+            }
+        }
+
+        for (j_idx, slot) in signed.iter_mut().enumerate() {
+            let neg_obj = checked_mul_wide(Rational::from(self.obj[j_idx]), Rational::from(-1))?;
+            *slot = checked_add_wide(*slot, neg_obj)?;
+        }
+
+        // Keep a warm start only if every current multiplier is still within
+        // the row price that F∅IC would accept. F∅IC can raise multipliers,
+        // never lower them.
+        let mut ticks = TickCounter::unlimited();
+        for i_raw in 0..self.matrix.num_constraints() {
+            let i = ConstraintId(i_raw as u32);
+            let mut vars = Vec::new();
+            for (j, a_j) in self.matrix.row(i) {
+                let c_j = checked_mul_wide(signed[j.0 as usize], Rational::from(-1))?;
+                vars.push(KnapsackVar { id: j, a_j, c_j });
+            }
+            let kr = solve_knapsack(
+                &vars,
+                if self.matrix.is_equality(i) {
+                    None
+                } else {
+                    Some(self.rc.rc_slack(i))
+                },
+                Rational::from(self.matrix.rhs(i)),
+                &mut ticks,
+            );
+            if self.rc.rc_slack(i) > kr.y_c {
+                return None;
+            }
+        }
+
+        for s in &signed {
+            if *s > zero {
+                let neg_rc0 = checked_mul_wide(*s, Rational::from(-1))?;
+                delta_zero = checked_add_wide(delta_zero, neg_rc0)?;
+            }
+        }
+
+        Some((signed, delta_zero))
     }
 
     fn internal_var_names(&self) -> Vec<String> {

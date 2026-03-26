@@ -320,6 +320,9 @@ pub fn vac(
     for &(j, v) in rc_fixed.iter() {
         rc_fixed_set[j.0 as usize] = Some(v);
     }
+    if let Some(ub) = upper_bound {
+        rc_fix_scan(nv, rc, ub, &mut rc_fixed_set, rc_fixed);
+    }
 
     let mut root_cache = RootClosureCache::new(nv, nc);
     if let Err(reason) = root_cache

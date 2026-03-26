@@ -86,6 +86,18 @@ fn bound_propagation_precedes_virtual_phase_after_foic() {
     );
 }
 
+#[test]
+fn initial_reduced_cost_fixing_runs_before_first_vac_pass() {
+    let mut s = Solver::new();
+    let x = s.add_variable(10);
+    s.set_upper_bound(r(5));
+
+    let result = s.solve();
+
+    assert_eq!(result, SolveResult::VACConsistent);
+    assert_eq!(s.fixed_literals(), &[(x, false)]);
+}
+
 // ── Incremental: add constraint, solve again, bound non-decreasing ────────────
 
 #[test]
@@ -215,6 +227,64 @@ fn modify_constraint_warm_start() {
         "bound should be non-negative after relax"
     );
     let _ = bound_before;
+}
+
+#[test]
+fn modify_constraint_revalidates_warm_start_before_initial_rc_fixing() {
+    let mut s = Solver::new();
+    let x = s.add_variable(10);
+    let c0 = s.add_constraint(&[(x, 1)], 1, false);
+
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), r(10));
+
+    s.modify_constraint(c0, &[(x, -1)], 0, false);
+    s.set_upper_bound(r(5));
+
+    let result = s.solve();
+
+    assert_eq!(result, SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), r(0));
+    assert_eq!(s.fixed_literals(), &[(x, false)]);
+}
+
+#[test]
+fn modify_constraint_drops_unrepairable_warm_start() {
+    let mut s = Solver::new();
+    let x = s.add_variable(10);
+    let c0 = s.add_constraint(&[(x, 1)], 1, false);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+
+    s.modify_constraint(c0, &[(x, 4)], 1, false);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+
+    let mut fresh = Solver::new();
+    let x_fresh = fresh.add_variable(10);
+    fresh.add_constraint(&[(x_fresh, 4)], 1, false);
+    assert_eq!(fresh.solve(), SolveResult::VACConsistent);
+
+    assert_eq!(s.lower_bound(), rat(5, 2));
+    assert_eq!(s.lower_bound(), fresh.lower_bound());
+}
+
+#[test]
+fn warm_start_revalidation_overflow_falls_back_to_cold_solve() {
+    let big = i64::MAX / 4;
+
+    let mut s = Solver::new();
+    let x = s.add_variable(big);
+    let c0 = s.add_constraint(&[(x, 1)], 1, false);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+
+    s.modify_constraint(c0, &[(x, 5)], 1, false);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+
+    let mut fresh = Solver::new();
+    let x_fresh = fresh.add_variable(big);
+    fresh.add_constraint(&[(x_fresh, 5)], 1, false);
+    assert_eq!(fresh.solve(), SolveResult::VACConsistent);
+
+    assert_eq!(s.lower_bound(), fresh.lower_bound());
 }
 
 // ── solve_verbose reports per-theta-pass progress ─────────────────────────────
