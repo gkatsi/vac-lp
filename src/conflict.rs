@@ -115,6 +115,41 @@ impl Direction {
         }
         self.slack_coeff[i.0 as usize] = value;
     }
+
+    pub fn add_slack_coeff(
+        &mut self,
+        i: ConstraintId,
+        delta: Rational,
+    ) -> Result<(), crate::rational::Overflow> {
+        let old = self.slack_coeff[i.0 as usize];
+        let new_val = checked_add(old, delta)?;
+        if old == Rational::zero() && new_val != Rational::zero() {
+            self.dirty_slacks.push(i);
+        }
+        self.slack_coeff[i.0 as usize] = new_val;
+        Ok(())
+    }
+
+    pub fn add_eq_weight(
+        &mut self,
+        i: ConstraintId,
+        delta: Rational,
+    ) -> Result<(), crate::rational::Overflow> {
+        let old = self.eq_weight[i.0 as usize];
+        let new_val = checked_add(old, delta)?;
+        if old == Rational::zero() && new_val != Rational::zero() {
+            self.dirty_eq_weights.push(i);
+        }
+        self.eq_weight[i.0 as usize] = new_val;
+        Ok(())
+    }
+
+    pub fn set_coeff(&mut self, j: VarId, value: Rational) {
+        if self.coeff[j.0 as usize] == Rational::zero() && value != Rational::zero() {
+            self.dirty_vars.push(j);
+        }
+        self.coeff[j.0 as usize] = value;
+    }
 }
 
 /// Result of conflict analysis.

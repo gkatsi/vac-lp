@@ -41,7 +41,7 @@ fn single_inequality() {
     b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false);
     let m = b.build();
     assert_eq!(m.num_vars, 3);
-    assert_eq!(m.num_constraints, 1);
+    assert_eq!(m.num_constraints, 7);
 }
 
 // ── CSR correctness ──────────────────────────────────────────────────────────
@@ -105,7 +105,7 @@ fn csr_multiple_constraints() {
     b.add_constraint(&[(x, 1), (y, 1)], 1, false);
     b.add_constraint(&[(y, 1), (z, 1)], 2, true);
     let m = b.build();
-    assert_eq!(m.matrix.num_constraints(), 2);
+    assert_eq!(m.matrix.num_constraints(), 8);
     let c0: Vec<_> = m.matrix.row(ConstraintId(0)).collect();
     let c1: Vec<_> = m.matrix.row(ConstraintId(1)).collect();
     assert_eq!(c0.len(), 2);
@@ -133,11 +133,13 @@ fn csc_variable_appears_in_correct_constraints() {
     let cy: Vec<_> = m.var_index.constraints_of(y).collect();
     let cz: Vec<_> = m.var_index.constraints_of(z).collect();
 
-    assert_eq!(cx, vec![ConstraintId(0)]);
+    assert!(cx.contains(&ConstraintId(0)));
+    assert_eq!(cx.len(), 3);
     assert!(cy.contains(&ConstraintId(0)));
     assert!(cy.contains(&ConstraintId(1)));
-    assert_eq!(cy.len(), 2);
-    assert_eq!(cz, vec![ConstraintId(1)]);
+    assert_eq!(cy.len(), 4);
+    assert!(cz.contains(&ConstraintId(1)));
+    assert_eq!(cz.len(), 3);
 }
 
 #[test]
@@ -148,7 +150,30 @@ fn csc_variable_in_no_constraints() {
     b.add_constraint(&[(x, 1)], 1, false);
     let m = b.build();
     let cy: Vec<_> = m.var_index.constraints_of(VarId(1)).collect();
-    assert!(cy.is_empty());
+    assert_eq!(cy.len(), 2);
+}
+
+#[test]
+fn missing_domain_rows_are_added_once() {
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    b.add_constraint(&[(x, 1)], 0, false);
+    let m = b.build();
+
+    assert_eq!(m.num_constraints, 2);
+    assert_eq!(m.matrix.rhs(ConstraintId(0)), 0);
+    assert_eq!(m.matrix.rhs(ConstraintId(1)), -1);
+}
+
+#[test]
+fn existing_domain_rows_are_not_duplicated() {
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    b.add_constraint(&[(x, 1)], 0, false);
+    b.add_constraint(&[(x, -1)], -1, false);
+    let m = b.build();
+
+    assert_eq!(m.num_constraints, 2);
 }
 
 #[test]

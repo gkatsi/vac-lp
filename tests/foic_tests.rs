@@ -22,7 +22,7 @@ fn worked_example_delta_zero_is_one() {
     let _c0 = b.add_constraint(&[(_x[0], 1), (_x[1], 1), (_x[2], 1)], 1, false);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     foic(
         &model.matrix,
         &model.obj,
@@ -55,7 +55,7 @@ fn two_independent_constraints_delta_zero_is_two() {
     let _c1 = b.add_constraint(&[(x[1], 1)], 1, false);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[1, 1], 2);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     foic(
         &model.matrix,
         &model.obj,
@@ -157,7 +157,7 @@ fn multi_pass_converges() {
     let _c1 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[1, 1], 2);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     foic(
         &model.matrix,
         &model.obj,
@@ -187,7 +187,7 @@ fn budget_exhaustion_stops_early() {
     let _c0 = b.add_constraint(&[(x, 1)], 1, false);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[1], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut t = TickCounter::new(0); // 0-tick budget
     foic(
         &model.matrix,
@@ -224,7 +224,7 @@ fn equality_constraint_foic() {
     let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true); // equality
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[2, 1], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     foic(
         &model.matrix,
         &model.obj,
@@ -262,7 +262,7 @@ fn fractional_step_size() {
     let c0 = b.add_constraint(&[(x[0], 2), (x[1], 2)], 1, false);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[1, 1], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     foic(
         &model.matrix,
         &model.obj,
@@ -300,7 +300,7 @@ fn equality_rhs_zero_zero_rc_variable_nonnegative_bound() {
     b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], -1)], 0, true); // equality
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[3, 0, 3], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     foic(
         &model.matrix,
         &model.obj,
@@ -339,7 +339,7 @@ fn large_cost_overflow_panics() {
     let _c0 = b.add_constraint(&[(x0, 6), (x1, 1)], 7, false);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[1537228672809129301_i64, 1], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     foic(
         &model.matrix,
         &model.obj,

@@ -1,4 +1,9 @@
 //! VAC algorithm: F∅IC preprocessing and full VAC loop (§2.2, §2.3a).
+//!
+//! This module exposes the low-level [`vac`] entry point used by the higher
+//! level [`crate::solver::Solver`]. Direct callers are responsible for
+//! supplying a normalized Boolean LP model, including the canonical domain
+//! rows `x >= 0` and `-x >= -1` for every Boolean variable.
 
 use num_traits::{Signed, Zero};
 
@@ -10,11 +15,11 @@ use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{ConflictKind, PropResult, propagate_bounds_only, propagate_constraint};
 use crate::rational::Rational;
-use crate::rational::{checked_add_wide, checked_mul_wide};
+use crate::rational::{checked_add, checked_add_wide, checked_div, checked_mul, checked_mul_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::ConstraintMatrix;
 use crate::ticks::{TickCounter, costs::F0IC_CONSTRAINT_BETA};
-use crate::trail::{PropQueue, Trail};
+use crate::trail::{PropQueue, Reason, Trail};
 
 /// Progress event emitted by [`vac`] and [`foic`].
 pub enum VacEvent {
@@ -162,7 +167,7 @@ impl RootClosureCache {
         rc: &ReducedCosts,
         ticks: &mut TickCounter,
         rc_fixed: &[(VarId, bool)],
-    ) -> Result<(&'a mut Trail, &'a mut PropQueue), StopReason> {
+    ) -> Result<(&'a mut Trail, &'a mut PropQueue, usize), StopReason> {
         if !self.valid || rc_fixed.len() != self.rc_fixed_len {
             if rebuild_root_bound_closure(
                 problem,
@@ -189,8 +194,230 @@ impl RootClosureCache {
         }
 
         self.queue.clear();
-        Ok((&mut self.trail, &mut self.queue))
+        Ok((&mut self.trail, &mut self.queue, self.root_len))
     }
+}
+
+fn find_domain_bound_rows(
+    matrix: &ConstraintMatrix,
+    nv: usize,
+) -> (Vec<Option<ConstraintId>>, Vec<Option<ConstraintId>>) {
+    let mut lower = vec![None; nv];
+    let mut upper = vec![None; nv];
+    for c_idx in 0..matrix.num_constraints() {
+        let c_id = ConstraintId(c_idx as u32);
+        if matrix.is_equality(c_id) {
+            continue;
+        }
+        let row: Vec<_> = matrix.row(c_id).collect();
+        if row.len() != 1 {
+            continue;
+        }
+        let (j, a_j) = row[0];
+        match (a_j, matrix.rhs(c_id)) {
+            (1, 0) => lower[j.0 as usize] = Some(c_id),
+            (-1, -1) => upper[j.0 as usize] = Some(c_id),
+            _ => {}
+        }
+    }
+    (lower, upper)
+}
+
+fn weaken_direction_with_root_units(
+    matrix: &ConstraintMatrix,
+    trail: &Trail,
+    root_len: usize,
+    lower_bounds: &[Option<ConstraintId>],
+    upper_bounds: &[Option<ConstraintId>],
+    dir: &mut Direction,
+    rc: &ReducedCosts,
+) -> bool {
+    enum CandidateResult {
+        Applied,
+        NotApplicable,
+        Overflow,
+    }
+
+    let zero = Rational::zero();
+    let vars = dir.dirty_vars().to_vec();
+
+    for j in vars {
+        let c_j = dir.coeff(j);
+        if c_j == zero {
+            continue;
+        }
+        let active_rc = if c_j > zero { rc.rc1(j) } else { rc.rc0(j) };
+        if active_rc != zero {
+            continue;
+        }
+        let Some(pos) = trail.position(j) else {
+            continue;
+        };
+        if pos >= root_len {
+            continue;
+        }
+        let Reason::Propagated(reason_c) = trail.reason(j) else {
+            continue;
+        };
+        let Some(val_j) = trail.value(j) else {
+            continue;
+        };
+
+        let row: Vec<_> = matrix.row(reason_c).collect();
+        let Some(a_j) = row.iter().find(|(k, _)| *k == j).map(|(_, a)| *a) else {
+            continue;
+        };
+
+        let try_apply = |dir: &mut Direction,
+                         reason_mult: Rational,
+                         unit_coeff: Rational,
+                         unit_rhs: Rational,
+                         use_lower_for_positive: bool|
+         -> CandidateResult {
+            use std::collections::HashMap;
+
+            let matches_unit = if !val_j {
+                unit_coeff < zero && unit_rhs == zero
+            } else {
+                unit_coeff > zero && unit_rhs == unit_coeff
+            };
+            if !matches_unit {
+                return CandidateResult::NotApplicable;
+            }
+
+            let Some(alpha) = checked_div(-c_j, unit_coeff).ok() else {
+                return CandidateResult::Overflow;
+            };
+            if alpha < zero {
+                return CandidateResult::NotApplicable;
+            }
+
+            let Some(reason_delta) = checked_mul(alpha, reason_mult).ok() else {
+                return CandidateResult::Overflow;
+            };
+            let mut slack_updates: HashMap<ConstraintId, Rational> = HashMap::new();
+            let mut eq_updates: HashMap<ConstraintId, Rational> = HashMap::new();
+            if matrix.is_equality(reason_c) {
+                eq_updates.insert(reason_c, reason_delta);
+            } else {
+                slack_updates.insert(reason_c, -reason_delta);
+            }
+
+            for &(k, a_k) in &row {
+                if k == j || a_k == 0 {
+                    continue;
+                }
+                let (bound_row, mult) = if use_lower_for_positive {
+                    if a_k > 0 {
+                        (
+                            lower_bounds[k.0 as usize].unwrap_or_else(|| {
+                                panic!("missing lower bound row for var {}", k.0)
+                            }),
+                            a_k,
+                        )
+                    } else {
+                        (
+                            upper_bounds[k.0 as usize].unwrap_or_else(|| {
+                                panic!("missing upper bound row for var {}", k.0)
+                            }),
+                            -a_k,
+                        )
+                    }
+                } else if a_k > 0 {
+                    (
+                        upper_bounds[k.0 as usize]
+                            .unwrap_or_else(|| panic!("missing upper bound row for var {}", k.0)),
+                        a_k,
+                    )
+                } else {
+                    (
+                        lower_bounds[k.0 as usize]
+                            .unwrap_or_else(|| panic!("missing lower bound row for var {}", k.0)),
+                        -a_k,
+                    )
+                };
+                let Some(bound_delta) = checked_mul(alpha, Rational::from(mult)).ok() else {
+                    return CandidateResult::Overflow;
+                };
+                let prev = slack_updates.remove(&bound_row).unwrap_or(zero);
+                let Some(total) = checked_add(prev, -bound_delta).ok() else {
+                    return CandidateResult::Overflow;
+                };
+                slack_updates.insert(bound_row, total);
+            }
+
+            let Some(rhs_delta) = checked_mul(alpha, unit_rhs).ok() else {
+                return CandidateResult::Overflow;
+            };
+            let Some(new_rhs) = checked_add(dir.rhs, rhs_delta).ok() else {
+                return CandidateResult::Overflow;
+            };
+            for (&i, &delta) in &eq_updates {
+                if checked_add(dir.eq_weight(i), delta).is_err() {
+                    return CandidateResult::Overflow;
+                }
+            }
+            for (&i, &delta) in &slack_updates {
+                if checked_add(dir.slack_coeff(i), delta).is_err() {
+                    return CandidateResult::Overflow;
+                }
+            }
+
+            for (i, delta) in eq_updates {
+                if dir.add_eq_weight(i, delta).is_err() {
+                    return CandidateResult::Overflow;
+                }
+            }
+            for (i, delta) in slack_updates {
+                if dir.add_slack_coeff(i, delta).is_err() {
+                    return CandidateResult::Overflow;
+                }
+            }
+            dir.rhs = new_rhs;
+            dir.set_coeff(j, zero);
+            CandidateResult::Applied
+        };
+
+        let Some(upper_sum) = row
+            .iter()
+            .filter(|(k, _)| *k != j)
+            .try_fold(0i64, |acc, &(_, a_k)| acc.checked_add(a_k.max(0)))
+        else {
+            return false;
+        };
+        let cand1_coeff = Rational::from(a_j);
+        let Some(cand1_rhs_i64) = matrix.rhs(reason_c).checked_sub(upper_sum) else {
+            return false;
+        };
+        let cand1_rhs = Rational::from(cand1_rhs_i64);
+        match try_apply(dir, Rational::from(1), cand1_coeff, cand1_rhs, false) {
+            CandidateResult::Applied => continue,
+            CandidateResult::Overflow => return false,
+            CandidateResult::NotApplicable => {}
+        }
+
+        if matrix.is_equality(reason_c) {
+            let Some(lower_sum) = row
+                .iter()
+                .filter(|(k, _)| *k != j)
+                .try_fold(0i64, |acc, &(_, a_k)| acc.checked_add(a_k.min(0)))
+            else {
+                return false;
+            };
+            let cand2_coeff = Rational::from(-a_j);
+            let Some(cand2_rhs_i64) = lower_sum.checked_sub(matrix.rhs(reason_c)) else {
+                return false;
+            };
+            let cand2_rhs = Rational::from(cand2_rhs_i64);
+            if let CandidateResult::Overflow =
+                try_apply(dir, Rational::from(-1), cand2_coeff, cand2_rhs, true)
+            {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 /// Verify dual-solution invariants; panics on any violation.
@@ -297,6 +524,15 @@ fn verify_dual(
 
 /// Run the full VAC algorithm: F∅IC preprocessing then the theta-schedule loop.
 ///
+/// Expert-level API. Most callers should prefer [`crate::solver::Solver`],
+/// which normalizes missing Boolean domain rows before solving.
+///
+/// Direct callers must provide a normalized Boolean model:
+/// - every Boolean variable must have explicit domain rows `x >= 0` and
+///   `-x >= -1`
+/// - `problem.var_index` must match `problem.matrix`
+/// - `rc` must be sized for the matrix/variable dimensions in `problem`
+///
 /// - `ε` = 1/1_000_000 (minimum theta threshold).
 /// - Automatically selects initial θ = max(rc[j][v]) over all variables/sides.
 /// - Halves θ when a theta level finds no improvement.
@@ -325,6 +561,7 @@ pub fn vac(
     }
 
     let mut root_cache = RootClosureCache::new(nv, nc);
+    let (lower_bounds, upper_bounds) = find_domain_bound_rows(problem.matrix, nv);
     if let Err(reason) = root_cache
         .prepare_pass(problem, rc, ticks, rc_fixed)
         .map(|_| ())
@@ -363,6 +600,7 @@ pub fn vac(
         }
 
         let mut improved = false;
+        let mut theta_blocked = false;
         let mut consecutive_discards: u32 = 0;
 
         loop {
@@ -370,10 +608,11 @@ pub fn vac(
                 return StopReason::BudgetExhausted;
             }
 
-            let (trail, queue) = match root_cache.prepare_pass(problem, rc, ticks, rc_fixed) {
-                Ok(state) => state,
-                Err(reason) => return reason,
-            };
+            let (trail, queue, root_len) =
+                match root_cache.prepare_pass(problem, rc, ticks, rc_fixed) {
+                    Ok(state) => state,
+                    Err(reason) => return reason,
+                };
 
             // ── Phase 1: Virtual phase ─────────────────────────────────────
             let vn = |j: VarId| -> String {
@@ -446,6 +685,16 @@ pub fn vac(
                 continue;
             }
 
+            let weakened = weaken_direction_with_root_units(
+                problem.matrix,
+                trail,
+                root_len,
+                &lower_bounds,
+                &upper_bounds,
+                &mut dir,
+                rc,
+            );
+
             // ── Phase 4: Compute step size ─────────────────────────────────
             match compute_step_size(&dir, rc, ticks, &rc_fixed_set) {
                 EptStepResult::Infeasible => {
@@ -503,6 +752,10 @@ pub fn vac(
                          vars={total_vars} slacks=[{}]",
                         slack_info.join(", "),
                     );
+                    if !weakened {
+                        theta_blocked = true;
+                        break;
+                    }
                     continue;
                 }
                 EptStepResult::Step(k) => {
@@ -544,7 +797,7 @@ pub fn vac(
             num_fixed: rc_fixed.len(),
         });
 
-        if !improved {
+        if !improved || theta_blocked {
             // Next theta is the smaller of theta/2 and the largest rc strictly
             // below theta. The halving ensures geometric convergence; the rc
             // jump skips past regions where no variable would be newly fixed.

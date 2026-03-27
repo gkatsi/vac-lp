@@ -143,23 +143,13 @@ fn main() {
         eprintln!("warning: {}", lp_warning);
     }
 
+    let num_constraints = model.num_constraints;
+    let num_vars = model.num_vars;
+
     // Build solver from model.
-    let mut solver = Solver::with_budget(tick_budget);
-    solver.set_var_names(model.var_names.clone());
+    let mut solver = Solver::from_model_with_budget(model, tick_budget);
     if let Some(ub) = upper_bound {
         solver.set_upper_bound(ub);
-    }
-    for &c in &model.obj {
-        solver.add_variable(c);
-    }
-    for i in 0..model.num_constraints {
-        let c_id = vac_lp::model::ConstraintId(i as u32);
-        let terms: Vec<_> = model.matrix.row(c_id).collect();
-        solver.add_constraint(
-            &terms,
-            model.matrix.rhs(c_id),
-            model.matrix.is_equality(c_id),
-        );
     }
 
     if let Some(ref p) = trace_path {
@@ -218,14 +208,14 @@ fn main() {
 
                 println!();
                 println!("Dual solution:");
-                for i in 0..model.num_constraints {
+                for i in 0..num_constraints {
                     let c_id = vac_lp::model::ConstraintId(i as u32);
                     println!("  constraint {}: {}", i, solver.dual_multiplier(c_id));
                 }
 
                 println!();
                 println!("Reduced costs:");
-                for j in 0..model.num_vars {
+                for j in 0..num_vars {
                     let v = vac_lp::model::VarId(j as u32);
                     println!(
                         "  x{}: rc[0]={} rc[1]={}",
@@ -246,14 +236,14 @@ fn main() {
             }
         }
         OutputFormat::Json => {
-            let dual: Vec<String> = (0..model.num_constraints)
+            let dual: Vec<String> = (0..num_constraints)
                 .map(|i| {
                     let c_id = vac_lp::model::ConstraintId(i as u32);
                     let m = solver.dual_multiplier(c_id);
                     format!("{{\"num\":{},\"den\":{}}}", m.numer(), m.denom())
                 })
                 .collect();
-            let rc_list: Vec<String> = (0..model.num_vars)
+            let rc_list: Vec<String> = (0..num_vars)
                 .map(|j| {
                     let v = vac_lp::model::VarId(j as u32);
                     let rc0 = solver.reduced_cost(v, false);

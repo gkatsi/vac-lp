@@ -29,7 +29,7 @@ fn worked_example_undershoot_no_resolution() {
     trail.push_decision(x[2], false);
 
     // obj=[1,1,1] → rc_signed=-1 → rc1=1 >= θ=1 → decisions to fix to 0.
-    let rc = ReducedCosts::new(&[1, 1, 1], 1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);
 
     let mut dir = Direction::new(3, 1);
@@ -71,7 +71,7 @@ fn overshoot_equality_no_resolution() {
     trail.push_decision(x[0], true); // rc_signed=2 → rc0=2 >= θ → fix x0=1
     trail.push_decision(x[1], false); // rc_signed=-2 → rc1=2 >= θ → fix x1=0
 
-    let mut rc = ReducedCosts::new(&[0, 0], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(2)); // rc0=2, rc1=0
     rc.set_signed(x[1], r(-2)); // rc0=0, rc1=2
     let theta = r(1);
@@ -124,7 +124,7 @@ fn resolution_against_inequality() {
     trail.push_decision(x[2], false);
     trail.push_propagated(x[1], false, c0);
 
-    let mut rc = ReducedCosts::new(&[0, 0, 0], 2);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(-2)); // rc0=0, rc1=2
     rc.set_signed(x[2], r(-2)); // rc0=0, rc1=2
     let theta = r(1);
@@ -179,7 +179,7 @@ fn no_double_resolution_via_same_reason_constraint() {
     trail.push_propagated(x[0], false, c0);
     trail.push_propagated(x[1], true, c0);
 
-    let rc = ReducedCosts::new(&[5, 0], 2);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(10);
 
     let mut dir = Direction::new(2, 2);
@@ -229,7 +229,7 @@ fn abort_when_rhs_nonpositive() {
     trail.push_decision(x[0], true); // decision
     trail.push_propagated(x[1], false, e0); // x1=0 propagated by e0
 
-    let mut rc = ReducedCosts::new(&[0, 0], 2);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(2)); // rc0=2 >= θ=1 → decision to fix x0=1
     let theta = r(1);
 
@@ -276,7 +276,7 @@ fn abort_on_overflow() {
     trail.push_decision(x[0], true); // rc0=2>=θ → fix x0=1
     trail.push_propagated(x[1], false, e0); // x1=0 propagated by E0
 
-    let mut rc = ReducedCosts::new(&[0, 0], 2);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(2));
     let theta = r(1);
 
@@ -312,7 +312,7 @@ fn ticks_charged_for_resolution() {
     trail.push_decision(x[2], false);
     trail.push_propagated(x[1], false, c0);
 
-    let mut rc = ReducedCosts::new(&[0, 0, 0], 2);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(-2));
     rc.set_signed(x[2], r(-2));
     let theta = r(1);
@@ -348,7 +348,7 @@ fn direction_reset_clears_state() {
     trail.push_decision(x[0], false);
     trail.push_decision(x[1], false);
 
-    let rc = ReducedCosts::new(&[1, 1], 1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);
 
     let mut dir = Direction::new(2, 1);
@@ -399,7 +399,7 @@ fn dirty_lists_populated() {
     trail.push_decision(x[0], false);
     trail.push_decision(x[1], false);
 
-    let rc = ReducedCosts::new(&[1, 1], 1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);
 
     let mut dir = Direction::new(2, 1);

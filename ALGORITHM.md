@@ -33,6 +33,19 @@ domain:
 So the solver works on a Boolean model with explicit bound constraints, not on
 an unrestricted LP.
 
+For models built programmatically, the same invariant is enforced at solve
+time:
+
+- if canonical Boolean bound rows are missing, the solver inserts them before
+  solving
+- these inserted rows become ordinary constraints in the working model
+- therefore solving can make later public constraint IDs non-consecutive with
+  only the user-authored rows
+
+The low-level `vac()` entry point is therefore an expert interface: direct
+callers are expected to provide an already normalized Boolean model with those
+bound rows present.
+
 ## 3. Internal Rows and Slack Variables
 
 Every inequality
@@ -163,6 +176,10 @@ The solver performs pure bound propagation:
 This propagation is trail-based and reason-preserving. It is not itself a dual
 update. Its role is to expose root implications and root conflicts early,
 before the VAC virtual phase explores avoidable states.
+
+This root closure relies on the canonical Boolean domain rows being present in
+the working model, whether they came from parsing or were inserted by the
+solver before the `solve()` call.
 
 ### 6.2 F∅IC Preprocessing
 
@@ -311,6 +328,32 @@ then the cap is `k = 0`.
 In the current algorithm this is treated as a bug, not as a suppressible
 zero-progress case. The intended invariant is that such a direction should not
 be produced by the maintained dual/conflict-analysis pipeline.
+
+### 10.2 Root-Unit Weakening
+
+After conflict analysis, the solver may weaken the derived direction using
+root-valid unit consequences:
+
+- only literals fixed in the root-closure prefix are considered
+- only propagated root literals are used, not virtual decisions
+- only zero-active-cost literals are targeted
+- the weakening uses the propagation reason row together with the explicit
+  Boolean bound rows
+
+Algorithmically, this is an LP-valid cleanup step that removes zero-cost root
+literal baggage from the direction when the corresponding unit consequence is
+already available at the root.
+
+The rewrite is atomic:
+
+- if it can be represented exactly, the weakened direction replaces the
+  original one
+- if the weakening arithmetic is unrepresentable, the original direction is
+  kept unchanged
+
+If weakening fails and the original direction still has only a zero step at
+the current `theta`, the solver abandons that `theta` level and decreases
+`theta` rather than rediscovering the same blocked direction forever.
 
 ## 11. Applying an EPT
 

@@ -129,6 +129,16 @@ impl Trail {
         self.reason[var.0 as usize].clone()
     }
 
+    /// Return the push position of `var` on the trail, or `None` if unfixed.
+    pub fn position(&self, var: VarId) -> Option<usize> {
+        let pos = self.position[var.0 as usize];
+        if pos == NOT_ON_TRAIL {
+            None
+        } else {
+            Some(pos as usize)
+        }
+    }
+
     /// Among the given variables that are on the trail, return the one
     /// pushed latest (highest position index). Returns `None` if none
     /// are on the trail.

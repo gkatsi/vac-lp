@@ -61,6 +61,22 @@ pub struct ModelBuilder {
     constraints: Vec<ConstraintEntry>,
 }
 
+fn has_explicit_domain_row(entry: &ConstraintEntry) -> Option<(VarId, bool)> {
+    if entry.is_equality {
+        return None;
+    }
+    let mut nonzero = entry.vars.iter().filter(|(_, c)| *c != 0);
+    let &(var, coeff) = nonzero.next()?;
+    if nonzero.next().is_some() {
+        return None;
+    }
+    match (coeff, entry.rhs) {
+        (1, 0) => Some((var, true)),
+        (-1, -1) => Some((var, false)),
+        _ => None,
+    }
+}
+
 impl ModelBuilder {
     pub fn new() -> Self {
         Self::default()
@@ -99,10 +115,43 @@ impl ModelBuilder {
     }
 
     /// Finalise and build the model. Consumes the builder.
+    ///
+    /// Every Boolean variable is guaranteed to have explicit domain rows
+    /// `x >= 0` and `-x >= -1`. Missing rows are appended automatically so
+    /// they are available to propagation and dual reasoning.
     pub fn build(self) -> Model {
         let num_vars = self.obj.len();
-        let num_constraints = self.constraints.len();
-        let (matrix, var_index) = sparse::build(&self.constraints, num_vars);
+        let mut constraints = self.constraints;
+        let mut has_lower = vec![false; num_vars];
+        let mut has_upper = vec![false; num_vars];
+        for entry in &constraints {
+            if let Some((var, lower)) = has_explicit_domain_row(entry) {
+                if lower {
+                    has_lower[var.0 as usize] = true;
+                } else {
+                    has_upper[var.0 as usize] = true;
+                }
+            }
+        }
+        for idx in 0..num_vars {
+            let var = VarId(idx as u32);
+            if !has_lower[idx] {
+                constraints.push(ConstraintEntry {
+                    vars: vec![(var, 1)],
+                    rhs: 0,
+                    is_equality: false,
+                });
+            }
+            if !has_upper[idx] {
+                constraints.push(ConstraintEntry {
+                    vars: vec![(var, -1)],
+                    rhs: -1,
+                    is_equality: false,
+                });
+            }
+        }
+        let num_constraints = constraints.len();
+        let (matrix, var_index) = sparse::build(&constraints, num_vars);
         Model {
             matrix,
             var_index,

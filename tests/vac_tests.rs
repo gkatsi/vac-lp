@@ -1,5 +1,5 @@
 use vac_lp::model::{ModelBuilder, Problem, VarId};
-use vac_lp::rational::r;
+use vac_lp::rational::{r, rat};
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::ticks::TickCounter;
 use vac_lp::vac::{StopReason, VacEvent, vac};
@@ -18,7 +18,7 @@ fn worked_example_delta_zero_is_one() {
     let _c0 = b.add_constraint(&[(_x[0], 1), (_x[1], 1), (_x[2], 1)], 1, false);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut ticks = TickCounter::unlimited();
     let reason = vac(
         &Problem {
@@ -66,7 +66,7 @@ fn infeasible_returns_infeasible() {
     let _c0 = b.add_constraint(&[(x, -1)], -3, true); // -x=-3 equality
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[0], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x, r(-2)); // rc0=0, rc1=2
     let mut ticks = TickCounter::unlimited();
     let reason = vac(
@@ -99,7 +99,7 @@ fn budget_exhaustion_stops_early() {
     let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[1, 1, 1], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut ticks = TickCounter::new(0); // Tiny budget
     let reason = vac(
         &Problem {
@@ -132,7 +132,7 @@ fn deterministic_output() {
     let model = b.build();
 
     let run = || {
-        let mut rc = ReducedCosts::new(&[1, 2], 1);
+        let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
         let mut ticks = TickCounter::unlimited();
         vac(
             &Problem {
@@ -163,7 +163,7 @@ fn two_independent_constraints() {
     let _c1 = b.add_constraint(&[(x[1], 1)], 1, false);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[1, 1], 2);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut ticks = TickCounter::unlimited();
     vac(
         &Problem {
@@ -196,7 +196,7 @@ fn theta_halving_increases_bound() {
     let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[1, 1], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut ticks = TickCounter::unlimited();
     vac(
         &Problem {
@@ -237,7 +237,7 @@ fn stops_early_when_no_costs_below_theta() {
     b.add_constraint(&[(x0, 1), (x1, 2)], 2, false);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[1, 3], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut theta_events = 0u32;
     vac(
         &Problem {
@@ -257,11 +257,13 @@ fn stops_early_when_no_costs_below_theta() {
         &mut Vec::<(VarId, bool)>::new(),
     );
 
-    // With early termination: exactly 1 Theta event.
-    // Without it: ~20 events (halving 1/2 → 1/4 → … → < 1e-6).
-    assert_eq!(
-        theta_events, 1,
-        "expected 1 theta-level pass, got {theta_events}"
+    // With the optimization and explicit Boolean bounds, this now either stops
+    // before the theta loop or after a single theta-level pass.
+    // Without early termination it would still emit ~20 events
+    // (halving 1/2 → 1/4 → … → < 1e-6).
+    assert!(
+        theta_events <= 1,
+        "expected at most 1 theta-level pass, got {theta_events}"
     );
 }
 
@@ -315,7 +317,7 @@ fn consecutive_variable_breakpoint_discards() {
     b.add_constraint(&[(q, 1), (bv, -1)], 0, false);
 
     let model = b.build();
-    let mut rc = ReducedCosts::new(&[0, 0, 0, 0, 0, 0, 0, 2, 2], 3);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut ticks = TickCounter::unlimited();
     vac(
         &Problem {
@@ -352,7 +354,7 @@ fn step_events_emitted_after_each_ept() {
     let c1 = b.add_constraint(&[(x0, 1), (x1, -1)], 0, true);
     let model = b.build();
 
-    let mut rc = ReducedCosts::new(&[0, 0], 2);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x0, r(-2)); // rc1(x0) = 2
     rc.set_rc_slack(c1, r(2)); // F0IC on C1: k = y_c - 2 = 0 → skip
 
@@ -376,4 +378,53 @@ fn step_events_emitted_after_each_ept() {
     );
 
     assert!(step_events >= 1, "expected Step events, got {step_events}");
+}
+
+#[test]
+fn root_unit_weakening_restores_nonzero_step() {
+    let mut b = ModelBuilder::new();
+    let a = b.add_variable(1);
+    let b0 = b.add_variable(0);
+    let c = b.add_variable(0);
+    let d = b.add_variable(0);
+    let e = b.add_variable(0);
+    let f = b.add_variable(0);
+    let g = b.add_variable(0);
+    let h = b.add_variable(0);
+    let i = b.add_variable(0);
+    let j = b.add_variable(0);
+    let k = b.add_variable(0);
+    let y = b.add_variable(0);
+
+    b.add_constraint(&[(g, 1), (f, 1)], 1, false);
+    b.add_constraint(&[(j, 1), (k, -1)], 0, false);
+    b.add_constraint(&[(j, -1), (f, 1)], 0, false);
+    b.add_constraint(&[(e, -1), (d, 1)], 0, false);
+    b.add_constraint(&[(h, 1), (g, -1)], 0, false);
+    b.add_constraint(&[(e, 1), (f, -1)], 0, false);
+    b.add_constraint(&[(b0, -1), (c, -1)], 0, false);
+    b.add_constraint(&[(h, -1), (i, 1)], 0, false);
+    b.add_constraint(&[(y, -1), (k, 1)], 0, false);
+    b.add_constraint(&[(b0, 1), (a, 1), (d, -1)], 0, false);
+    b.add_constraint(&[(c, 1), (y, 1), (i, -1)], 0, false);
+
+    let model = b.build();
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut ticks = TickCounter::unlimited();
+    let reason = vac(
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+            obj: &model.obj,
+        },
+        &mut rc,
+        &mut ticks,
+        &mut |_| {},
+        None,
+        &mut Vec::<(VarId, bool)>::new(),
+    );
+
+    assert_eq!(reason, StopReason::VACConsistent);
+    assert_eq!(rc.delta_zero(), rat(1, 2));
 }

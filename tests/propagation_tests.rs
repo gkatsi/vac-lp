@@ -18,7 +18,7 @@ fn undershoot_conflict_all_fixed_zero() {
     // C: x0 + x1 + x2 ≥ 1 (stored as x0+x1+x2 - s = 1, inequality).
     // Fix all to 0. residual=1, lhs_max=0 < 1 → conflict (undershoot).
     let mut b = ModelBuilder::new();
-    let x = [b.add_variable(1), b.add_variable(1), b.add_variable(1)];
+    let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
     let c = b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false);
     let model = b.build();
 
@@ -27,8 +27,8 @@ fn undershoot_conflict_all_fixed_zero() {
     trail.push_decision(x[1], false);
     trail.push_decision(x[2], false);
 
-    let rc = ReducedCosts::new(&[1, 1, 1], 1);
-    let mut queue = PropQueue::new(1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -69,8 +69,8 @@ fn undershoot_conflict_partially_fixed() {
     trail.push_decision(x[0], false);
     trail.push_decision(x[1], false);
 
-    let rc = ReducedCosts::new(&[1, 1], 1);
-    let mut queue = PropQueue::new(1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -111,8 +111,8 @@ fn overshoot_conflict_equality() {
     trail.push_decision(x[0], true);
     trail.push_decision(x[1], true);
 
-    let rc = ReducedCosts::new(&[1, 1], 1);
-    let mut queue = PropQueue::new(1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -151,8 +151,8 @@ fn inequality_lhs_min_exceeds_residual_is_not_conflict() {
     trail.push_decision(x[0], true);
     trail.push_decision(x[1], true);
 
-    let rc = ReducedCosts::new(&[1, 1], 1);
-    let mut queue = PropQueue::new(1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -187,8 +187,8 @@ fn force_positive_coeff_to_one() {
     let mut trail = Trail::new(2);
     trail.push_decision(x[0], false);
 
-    let rc = ReducedCosts::new(&[0, 0], 1);
-    let mut queue = PropQueue::new(1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -223,8 +223,8 @@ fn simultaneous_forcings_preserve_discovery_order() {
     let mut trail = Trail::new(3);
     trail.push_decision(x[0], false);
 
-    let rc = ReducedCosts::new(&[0, 0, 0], 1);
-    let mut queue = PropQueue::new(1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -260,8 +260,8 @@ fn force_positive_coeff_to_zero_overshoot() {
     let mut trail = Trail::new(2);
     trail.push_decision(x[0], true);
 
-    let rc = ReducedCosts::new(&[0, 0], 1);
-    let mut queue = PropQueue::new(1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -296,8 +296,8 @@ fn contradiction_with_trail_is_conflict() {
     trail.push_decision(x[0], false);
     trail.push_decision(x[1], false); // x1 pre-fixed to 0
 
-    let rc = ReducedCosts::new(&[1, 1], 1);
-    let mut queue = PropQueue::new(1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     // lhs_max=0 < residual=1 → undershoot conflict
@@ -333,9 +333,9 @@ fn knapsack_forces_expensive_var_to_zero() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    let rc = ReducedCosts::new(&[3, 0], 1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     // rc_slack starts at 0 by default
-    let mut queue = PropQueue::new(1);
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -370,9 +370,9 @@ fn knapsack_forces_cheap_var_to_one() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    let mut rc = ReducedCosts::new(&[0, 3], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_rc_slack(c, r(2));
-    let mut queue = PropQueue::new(1);
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -402,7 +402,7 @@ fn forced_vars_constraints_enqueued() {
     // Propagate C0 with x0=0 fixed. Force x1=1.
     // x1 is in C1 → C1 must be enqueued (not C0).
     let mut b = ModelBuilder::new();
-    let x = [b.add_variable(1), b.add_variable(1), b.add_variable(1)];
+    let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
     let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
     let c1 = b.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false);
     let model = b.build();
@@ -411,8 +411,8 @@ fn forced_vars_constraints_enqueued() {
     trail.push_decision(x[0], false);
 
     // Costs=0 so knapsack y_c=0 = rc_slack=0; LP conflict not triggered.
-    let rc = ReducedCosts::new(&[0, 0, 0], 2);
-    let mut queue = PropQueue::new(2);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     propagate_constraint(
@@ -455,8 +455,8 @@ fn knapsack_lp_conflict_when_y_c_exceeds_rc_slack() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    let rc = ReducedCosts::new(&[5, 5], 1);
-    let mut queue = PropQueue::new(1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -498,8 +498,8 @@ fn ticks_charged_for_propagation() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    let rc = ReducedCosts::new(&[1, 1], 1);
-    let mut queue = PropQueue::new(1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = TickCounter::new(u64::MAX);
 
     propagate_constraint(
@@ -536,8 +536,8 @@ fn satisfied_constraint_no_conflict() {
     let mut trail = Trail::new(2);
     trail.push_decision(x[0], true);
 
-    let rc = ReducedCosts::new(&[0, 0], 1);
-    let mut queue = PropQueue::new(1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -578,10 +578,10 @@ fn lp_rc_forcing_suppressed_when_y_c_within_theta() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    let mut rc = ReducedCosts::new(&[0, 0], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], rat(-1, 10)); // rc1(x1) = 1/10
     rc.set_signed(x[1], rat(-1, 2)); // rc1(x2) = 1/2
-    let mut queue = PropQueue::new(1);
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(
@@ -623,11 +623,11 @@ fn lp_rc_forcing_active_when_y_c_exceeds_theta() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    let mut rc = ReducedCosts::new(&[0, 0], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], rat(-1, 10)); // rc1(x1) = 1/10, knapsack_cost = 1/10
     rc.set_signed(x[1], rat(-1, 2)); // rc1(x2) = 1/2, knapsack_cost = 1/2
     rc.set_rc_slack(c, r(1)); // rc_slack = 1 >= y_c, so no LP-dual conflict
-    let mut queue = PropQueue::new(1);
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
     let mut t = ticks();
 
     let res = propagate_constraint(

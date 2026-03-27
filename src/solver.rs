@@ -7,7 +7,7 @@
 use num_traits::Zero;
 
 use crate::knapsack::{KnapsackVar, solve_knapsack};
-use crate::model::{ConstraintId, Problem, VarId};
+use crate::model::{ConstraintId, Model, Problem, VarId};
 use crate::rational::{Rational, checked_add_wide, checked_mul_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::{ConstraintMatrix, build_csc};
@@ -125,6 +125,56 @@ impl Solver {
         }
     }
 
+    /// Build a solver directly from an existing normalized model.
+    ///
+    /// Unlike incremental construction via [`add_variable`](Self::add_variable),
+    /// this path reuses the model rows as-is and does not append domain rows.
+    ///
+    /// The public constraint mapping follows the imported model row order.
+    /// When the model already contains canonical domain constraints (for
+    /// example after [`ModelBuilder::build`](crate::model::ModelBuilder::build)
+    /// or LP parsing), those synthetic rows remain visible through
+    /// [`dual_multiplier`](Self::dual_multiplier), and later
+    /// [`add_constraint`](Self::add_constraint) calls return IDs after them.
+    pub fn from_model_with_budget(model: Model, budget: u64) -> Self {
+        let Model {
+            matrix,
+            obj,
+            num_vars: _,
+            num_constraints: _,
+            var_names,
+            var_index: _,
+        } = model;
+        let num_constraints = matrix.num_constraints();
+        let constraints = (0..num_constraints)
+            .map(|i| {
+                let c_id = ConstraintId(i as u32);
+                ConstraintData {
+                    terms: matrix.row(c_id).collect(),
+                    rhs: matrix.rhs(c_id),
+                    is_equality: matrix.is_equality(c_id),
+                    decomposition: None,
+                }
+            })
+            .collect();
+        Self {
+            obj: obj.clone(),
+            constraints,
+            matrix,
+            csc_dirty: false,
+            rc: ReducedCosts::new(&obj, num_constraints),
+            upper_bound: None,
+            fixed_literals: Vec::new(),
+            budget,
+            last_ticks: 0,
+            public_to_internal_constraint: (0..num_constraints)
+                .map(|i| ConstraintId(i as u32))
+                .collect(),
+            var_names,
+            warm_start_dirty: false,
+        }
+    }
+
     /// Set variable names for debug output (e.g. from the LP parser).
     /// `names[j]` is the name of `VarId(j as u32)`.
     pub fn set_var_names(&mut self, names: Vec<String>) {
@@ -136,11 +186,26 @@ impl Solver {
         let id = VarId(self.obj.len() as u32);
         self.obj.push(obj_coeff);
         self.rc.push_variable(obj_coeff);
+        for &(coeff, rhs) in &[(1, 0), (-1, -1)] {
+            self.constraints.push(ConstraintData {
+                terms: vec![(id, coeff)],
+                rhs,
+                is_equality: false,
+                decomposition: None,
+            });
+            self.matrix.push_row(&[(id, coeff)], rhs, false);
+            self.rc.push_constraint();
+        }
         self.csc_dirty = true;
         id
     }
 
     /// Add a constraint. Returns its `ConstraintId`.
+    ///
+    /// Constraint IDs are allocated from the solver's current public row set.
+    /// Calls to [`solve`](Self::solve) may append missing canonical Boolean
+    /// domain rows, so later IDs are not guaranteed to be consecutive with
+    /// only the user-authored constraints.
     pub fn add_constraint(
         &mut self,
         terms: &[(VarId, i64)],
@@ -163,6 +228,11 @@ impl Solver {
     }
 
     /// Run VAC from the current state. Resets the tick counter.
+    ///
+    /// Before solving, the solver adds any missing canonical Boolean domain
+    /// rows `x >= 0` and `-x >= -1`. These rows become part of the public
+    /// constraint set, so solving can cause later [`add_constraint`](Self::add_constraint)
+    /// calls to return IDs after newly inserted synthetic rows.
     pub fn solve(&mut self) -> SolveResult {
         self.solve_impl(&mut |_| {})
     }
@@ -174,6 +244,7 @@ impl Solver {
 
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
         let mut ticks = TickCounter::new(self.budget);
+        self.ensure_domain_rows_present();
         self.revalidate_warm_start_if_needed();
         let var_index = build_csc(&self.matrix, self.obj.len());
         self.csc_dirty = false;
@@ -427,6 +498,59 @@ impl Solver {
         self.csc_dirty = true;
     }
 
+    fn append_public_constraint(
+        &mut self,
+        terms: Vec<(VarId, i64)>,
+        rhs: i64,
+        is_equality: bool,
+    ) -> ConstraintId {
+        let internal_id = ConstraintId(self.constraints.len() as u32);
+        self.constraints.push(ConstraintData {
+            terms: terms.clone(),
+            rhs,
+            is_equality,
+            decomposition: None,
+        });
+        self.matrix.push_row(&terms, rhs, is_equality);
+        self.rc.push_constraint();
+        self.public_to_internal_constraint.push(internal_id);
+        self.csc_dirty = true;
+        self.warm_start_dirty = true;
+        internal_id
+    }
+
+    fn ensure_domain_rows_present(&mut self) {
+        let nv = self.obj.len();
+        let mut has_lower = vec![false; nv];
+        let mut has_upper = vec![false; nv];
+        for cd in &self.constraints {
+            if cd.is_equality {
+                continue;
+            }
+            let mut nonzero = cd.terms.iter().filter(|(_, c)| *c != 0);
+            let Some(&(var, coeff)) = nonzero.next() else {
+                continue;
+            };
+            if nonzero.next().is_some() {
+                continue;
+            }
+            match (coeff, cd.rhs) {
+                (1, 0) => has_lower[var.0 as usize] = true,
+                (-1, -1) => has_upper[var.0 as usize] = true,
+                _ => {}
+            }
+        }
+        for idx in 0..nv {
+            let var = VarId(idx as u32);
+            if !has_lower[idx] {
+                self.append_public_constraint(vec![(var, 1)], 0, false);
+            }
+            if !has_upper[idx] {
+                self.append_public_constraint(vec![(var, -1)], -1, false);
+            }
+        }
+    }
+
     fn revalidate_warm_start_if_needed(&mut self) {
         if !self.warm_start_dirty {
             return;
@@ -538,6 +662,7 @@ impl Default for Solver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ModelBuilder;
     use crate::rational::r;
 
     #[test]
@@ -573,5 +698,47 @@ mod tests {
         s.rc.set_signed(x, r(3));
         assert_eq!(s.reduced_cost(x, false), r(3));
         assert_eq!(s.reduced_cost(x, true), r(0));
+    }
+
+    #[test]
+    fn from_model_reuses_existing_rows_without_duplication() {
+        let mut b = ModelBuilder::new();
+        let x = b.add_variable(1);
+        b.add_constraint(&[(x, 1)], 1, false);
+        let model = b.build();
+        let expected = model.num_constraints;
+
+        let s = Solver::from_model_with_budget(model, u64::MAX);
+
+        assert_eq!(s.constraints.len(), expected);
+        assert_eq!(s.matrix.num_constraints(), expected);
+        assert_eq!(s.public_to_internal_constraint.len(), expected);
+    }
+
+    #[test]
+    fn solve_adds_missing_domain_rows_for_imported_models() {
+        use crate::sparse;
+
+        let constraints = vec![crate::sparse::ConstraintEntry {
+            vars: vec![(VarId(0), 1)],
+            rhs: 1,
+            is_equality: false,
+        }];
+        let (matrix, var_index) = sparse::build(&constraints, 1);
+        let model = Model {
+            matrix,
+            var_index,
+            obj: vec![1],
+            num_vars: 1,
+            num_constraints: 1,
+            var_names: Vec::new(),
+        };
+
+        let mut s = Solver::from_model_with_budget(model, u64::MAX);
+        let result = s.solve();
+
+        assert_eq!(result, SolveResult::VACConsistent);
+        assert_eq!(s.matrix.num_constraints(), 3);
+        assert_eq!(s.public_to_internal_constraint.len(), 3);
     }
 }

@@ -53,7 +53,7 @@ fn setup_worked_example() -> (ReducedCosts, Direction, vac_lp::model::Constraint
     trail.push_decision(x[1], false);
     trail.push_decision(x[2], false);
 
-    let rc = ReducedCosts::new(&[1, 1, 1], 1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);
     let mut dir = Direction::new(3, 1);
     analyze_conflict(
@@ -105,7 +105,7 @@ fn setup_bottleneck() -> (ReducedCosts, Direction) {
     trail.push_decision(x[1], false);
     trail.push_decision(x[2], false);
 
-    let mut rc = ReducedCosts::new(&[5, 5, 0], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     // z has rc0=rc1=0 < θ=1, so this setup marks it rounding_zero directly.
     rc.set_rounding_zero(x[2], true);
     let theta = r(1);
@@ -141,7 +141,7 @@ fn negative_coeff_projection_gain() {
     trail.push_decision(x[0], true); // rc_signed=2, rc0=2
     trail.push_decision(x[1], false); // rc_signed=-2, rc1=2
 
-    let mut rc = ReducedCosts::new(&[0, 0], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(2));
     rc.set_signed(x[1], r(-2));
     let theta = r(1);
@@ -190,7 +190,7 @@ fn infeasible_when_unbounded() {
     let mut trail = Trail::new(1);
     trail.push_decision(x[0], false); // rc1=2>=θ → fix x=0
 
-    let mut rc = ReducedCosts::new(&[0], 1);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(-2)); // rc0=0, rc1=2
     let theta = r(1);
 
@@ -343,7 +343,7 @@ fn rc_fixed_literals_shift_effective_rhs_in_step_size_and_ept() {
     trail.push_decision(x[0], true);
     trail.push_decision(x[1], false);
 
-    let rc = ReducedCosts::new(&[0, 1], 1);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);
     let mut dir = Direction::new(2, 1);
     analyze_conflict(
