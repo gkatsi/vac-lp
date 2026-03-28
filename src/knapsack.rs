@@ -63,12 +63,20 @@ pub fn solve_knapsack(
     let mut transformed_residual = residual;
     for v in vars {
         if v.a_j < 0 {
-            let w_j = v
-                .a_j
-                .checked_neg()
-                .expect("knapsack coefficient i64::MIN is unsupported");
-            transformed_residual = checked_add_wide(transformed_residual, Rational::from(w_j))
-                .expect("transformed knapsack residual overflowed");
+            let Some(w_j) = v.a_j.checked_neg() else {
+                return KnapsackResult {
+                    y_c: rc_slack.unwrap_or_else(Rational::zero),
+                    forced: Vec::new(),
+                };
+            };
+            let Some(next_residual) = checked_add_wide(transformed_residual, Rational::from(w_j))
+            else {
+                return KnapsackResult {
+                    y_c: rc_slack.unwrap_or_else(Rational::zero),
+                    forced: Vec::new(),
+                };
+            };
+            transformed_residual = next_residual;
             transformed.push(TransformedVar {
                 id: v.id,
                 w_j,
@@ -154,6 +162,16 @@ fn solve_positive_knapsack(
         if remaining > zero {
             // Phase A: fill the knapsack.
             if contribution > remaining {
+                if let Some(sp) = rc_slack {
+                    let beneficial_via_slack =
+                        checked_add_wide(r_i, sp).is_some_and(|sum| sum <= zero);
+                    if beneficial_via_slack {
+                        chosen[i] = true;
+                        remaining -= contribution;
+                        phase_b_used = true;
+                        continue 'scan;
+                    }
+                }
                 y_c = Some(r_i);
                 split_idx = Some(i);
                 break 'scan;
@@ -315,7 +333,6 @@ fn solve_positive_knapsack(
                 || phase_b_used
                 || split_idx.is_some_and(|i| vars[i].complemented))
                 && !single_complemented_var));
-
     let mut forced = Vec::new();
     for (i, v) in vars.iter().enumerate() {
         if suppress_complement_forcing && v.complemented {
@@ -333,7 +350,7 @@ fn solve_positive_knapsack(
             }
             split
         } else if single_complemented_var && used_fallback && v.complemented {
-            rc_slack.map_or(y_c, |sp| -sp)
+            rc_slack.map_or_else(|| ratio(v).unwrap_or(y_c), |sp| -sp)
         } else {
             y_c
         };
