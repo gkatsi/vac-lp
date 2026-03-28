@@ -424,7 +424,9 @@ pub fn analyze_conflict(
     // conflict, which would introduce zero-breakpoint variables and cause
     // infinite k=0 discard loops.
     let nv = dir.coeff.len();
+    let nc = matrix.num_constraints();
     let (lower_bounds, upper_bounds) = find_domain_bound_rows(matrix, nv);
+    let mut resolved_by_reason: Vec<Vec<VarId>> = vec![Vec::new(); nc];
     let mut marked = vec![false; nv];
     mark_reason(
         conflict_c,
@@ -536,16 +538,19 @@ pub fn analyze_conflict(
                 let prop_overshoot = matrix.is_equality(e_id) && ((a_e_j > 0) != val_j);
                 mark_reason(e_id, prop_overshoot, matrix, trail, &mut marked, Some(j));
 
-                // Sibling weakening: when the same row propagated several
-                // literals, resolve on the pivot using a weakened form of the
-                // row that discharges the sibling propagated literals through
-                // their canonical Boolean bound rows.
+                // Reuse weakening: when the same row is used again later in
+                // conflict analysis, weaken away only those sibling literals
+                // that were already resolved through this row earlier.
                 let sigma = if prop_overshoot { -1i64 } else { 1i64 };
                 let mut weakened_vars = vec![false; nv];
                 let mut weakened_bounds: Vec<(ConstraintId, Rational)> = Vec::new();
                 let mut weakened_rhs_delta = zero;
+                let previously_resolved = &resolved_by_reason[e_id.0 as usize];
                 for &(k, a_k) in &e_row {
-                    if k == j || trail.reason(k) != Reason::Propagated(e_id) {
+                    if k == j
+                        || trail.reason(k) != Reason::Propagated(e_id)
+                        || !previously_resolved.contains(&k)
+                    {
                         continue;
                     }
                     let Some(val_k) = trail.value(k) else {
@@ -661,6 +666,9 @@ pub fn analyze_conflict(
                     Ok(v) => v,
                     Err(_) => return ConflictAnalysisResult::Abort,
                 };
+                if !resolved_by_reason[e_id.0 as usize].contains(&j) {
+                    resolved_by_reason[e_id.0 as usize].push(j);
+                }
                 eprintln!(
                     "[CA]   λ={} rhs: {}→{}  dir: {}",
                     lambda,

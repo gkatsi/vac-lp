@@ -18,6 +18,31 @@ use vac_lp::lp_parser::parse_lp;
 use vac_lp::rational::Rational;
 use vac_lp::solver::{IterPhase, SolveResult, Solver};
 
+fn format_rational_decimal(r: &Rational) -> String {
+    const SCALE: i128 = 1_000_000;
+
+    let num = *r.numer() as i128;
+    let den = *r.denom() as i128;
+    let neg = num < 0;
+    let abs_num = num.abs();
+
+    let mut int_part = abs_num / den;
+    let scaled_frac = (abs_num % den) * SCALE;
+    let mut frac = scaled_frac / den;
+    let frac_rem = scaled_frac % den;
+
+    // Round to nearest at the printed precision.
+    if frac_rem * 2 >= den {
+        frac += 1;
+        if frac == SCALE {
+            int_part += 1;
+            frac = 0;
+        }
+    }
+
+    format!("{}{}.{:06}", if neg { "-" } else { "" }, int_part, frac)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
@@ -165,12 +190,16 @@ fn main() {
                 IterPhase::VacStep => "step",
                 IterPhase::Vac => "vac ",
             };
+            let bound_dec = format_rational_decimal(&info.bound);
+            let theta_dec = format_rational_decimal(&info.theta);
             eprintln!(
-                "{phase} {:4}  bound={:<12}  theta={:<12}  \
+                "{phase} {:4}  bound={:<12} ({})  theta={:<12} ({})  \
                  Δbound={:<12}  ticks={:>10}  Δticks={:>10}  fixed={:>6}",
                 iter_num,
                 info.bound,
+                bound_dec,
                 info.theta,
+                theta_dec,
                 info.bound_delta,
                 info.ticks,
                 info.ticks_delta,
