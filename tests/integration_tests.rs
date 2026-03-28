@@ -1,6 +1,9 @@
 //! Integration tests (§11.2): known-optimal bounds, incrementality,
 //! determinism, and regression guard on the tiny/small instances.
 
+use std::fs;
+
+use vac_lp::lp_parser::parse_lp;
 use vac_lp::model::VarId;
 use vac_lp::rational::Rational;
 use vac_lp::solver::{SolveResult, Solver};
@@ -166,6 +169,16 @@ fn regression_worked_example_converges() {
     add_ineq(&mut s, &[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1);
     let result = s.solve();
     assert_eq!(result, SolveResult::VACConsistent);
+}
+
+#[test]
+fn regression_zero_updates_fixture_converges() {
+    let input = fs::read_to_string("test_instances/zero-updates-3.lp").unwrap();
+    let (model, _warning) = parse_lp(&input).unwrap();
+    let mut s = Solver::from_model_with_budget(model, u64::MAX);
+    let result = s.solve();
+    assert_eq!(result, SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), r(1));
 }
 
 /// Negative-coefficient constraint: -x1 >= -1 ↔ x1 <= 1 (always satisfied).

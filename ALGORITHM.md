@@ -199,10 +199,10 @@ For a fixed `theta`, the solver:
 
 1. starts from the current root closure
 2. virtually fixes variables whose active reduced cost is at least `theta`
-3. propagates consequences
-4. if a conflict is found, extracts a direction
-5. computes the best EPT step along that direction
-6. applies the step, updates the lower bound, and repeats
+3. propagates consequences; see Section 7
+4. if a conflict is found, extracts a direction; see Sections 8 and 9
+5. computes the best EPT step along that direction; see Section 10
+6. applies the step, updates the lower bound, and repeats; see Section 11
 
 If a `theta` level produces no improvement, `theta` is decreased and
 `rounding_zero` is reset. Concretely, the next `theta` is the smaller of:
@@ -251,6 +251,36 @@ reason discipline matters because:
 - fixed literals that were irrelevant to the propagation are not supposed to
   pollute the derived direction
 
+Before resolving through a propagation reason, the solver specializes that
+reason to the propagated literal currently being eliminated.
+
+Start from the source reason row `E` and a propagated pivot literal `x_j`.
+If the same row `E` also propagated sibling literals `x_k`, those sibling
+literals are discharged through the canonical Boolean bound rows that fix them
+at their propagated values. The weakened reason is the inequality implied by:
+
+- the original source row `E`
+- the bound rows for the sibling literals propagated by `E`
+
+So the weakening is not an arbitrary deletion of literals. It is a valid
+derived inequality obtained by combining the source row with bound rows. If the
+source row is an equality, only the one-sided inequality that actually forced
+`x_j` is kept.
+
+This weakening is per propagated literal, not per original row. Different
+propagated literals explained by the same source constraint can therefore have
+different weakened reasons.
+
+Example:
+
+- source row: `-x - y + d >= 0`
+- bound used in the propagation proof: `d = 0`
+- weakened reason for propagating `x = 0`: `-x >= 0`
+- weakened reason for propagating `y = 0`: `-y >= 0`
+
+The two weakened reasons come from the same source row, but they are distinct
+derived inequalities tailored to different propagated literals.
+
 This is one of the main differences between the implemented algorithm and a
 naive linear-resolution scheme.
 
@@ -264,9 +294,43 @@ Important implemented choices:
 - virtual decisions are terminal: they are not resolved further, but they also
   remain in the direction as signed literals rather than being substituted as
   constants
-- propagated variables are resolved through their reason row
+- propagated variables are resolved through a per-literal weakened form of
+  their reason row when such a weakening is available
 - equalities contribute signed resolution weights
 - inequalities contribute slack-direction coefficients
+
+The weakened literals are the non-pivot literals discharged by the bound rows
+used to specialize the source reason to the current propagated literal. This
+includes only sibling literals that were propagated by the same source row.
+
+This is intentionally narrower than a general "use every fixed contributor in
+the proof" weakening. Virtual decisions, root implications, and unrelated
+earlier propagations are not discharged here. The goal is a minimal change to
+the current implementation: when one source row propagates several literals,
+resolving on one of them first weakens away the others instead of carrying them
+into the derived direction.
+
+The weakening is performed before any conflict-analysis multiplier `lambda` is
+applied. It is therefore a symbolic preprocessing of the reason row, not a
+second-stage arithmetic update on top of an already-scaled row.
+
+If the weakened reason for pivot `x_j` is written as
+
+`E_j = E + sum_t alpha_t B_t`
+
+where `E` is the original source row and `B_t` are Boolean bound rows, then
+resolving with multiplier `lambda` means:
+
+- the source row `E` receives multiplier contribution `lambda`
+- each bound row `B_t` receives multiplier contribution `lambda alpha_t`
+
+So the weakening contributions are carried through conflict analysis exactly as
+ordinary row multipliers. Bound rows are ordinary inequalities in the working
+model, so their contributions appear in the direction as ordinary slack
+coefficients on those bound constraints.
+
+Conflict analysis may therefore resolve the same source row more than once when
+distinct propagated literals use distinct weakened reasons.
 
 The result is a sparse direction containing:
 
@@ -291,6 +355,13 @@ Given a direction, the solver computes the maximal improving step by combining:
 - variable breakpoints from exhausted reduced costs
 - the current variable bounds induced by reduced-cost fixing
 
+This is the one-dimensional LP along the derived conflict-analysis direction:
+choose the largest improving `k >= 0` such that the updated reduced costs and
+inequality multipliers remain feasible. The computation is therefore a
+breakpoint sweep. Each direction literal contributes linearly until its active
+reduced cost is exhausted, and after that breakpoint its marginal contribution
+disappears.
+
 Before breakpoints are considered, the solver computes an effective RHS
 
 `R_eff = R - sum_fixed c_j v_j`
@@ -305,7 +376,7 @@ Breakpoints use the signed interpretation directly:
 - if `c_j < 0`, the breakpoint is `rc0(j) / |c_j|`
 
 So a direction term like `-5 x_j` is handled directly as pressure on the
-`x_j = 0` side. No complement rewrite is involved.
+`x_j = 0` side.
 
 For variables already fixed by current bounds, there is no breakpoint: their
 effect is already absorbed into `R_eff`.
@@ -329,7 +400,7 @@ In the current algorithm this is treated as a bug, not as a suppressible
 zero-progress case. The intended invariant is that such a direction should not
 be produced by the maintained dual/conflict-analysis pipeline.
 
-### 10.2 Root-Unit Weakening
+### 10.2 Post-Analysis Root-Unit Weakening
 
 After conflict analysis, the solver may weaken the derived direction using
 root-valid unit consequences:
@@ -357,6 +428,10 @@ the current `theta`, the solver abandons that `theta` level and decreases
 
 ## 11. Applying an EPT
 
+Conflict analysis produces a direction as a per-unit dual update. Applying an
+EPT step of size `k` scales that differential update by `k` and adds it to the
+current dual state.
+
 Applying a step updates:
 
 - Boolean-variable reduced costs
@@ -367,6 +442,20 @@ Applying a step updates:
 The lower-bound increment uses the same effective RHS as step sizing, so
 currently fixed literals contribute through their fixed value rather than
 through reduced-cost updates.
+
+Concretely:
+
+- if a direction carries variable coefficient `c_j`, the signed reduced cost of
+  `x_j` changes by `k c_j`
+- if a direction carries inequality-slack coefficient `d_i`, the multiplier of
+  inequality row `i` changes by `-k d_i`
+- if a direction carries equality weight `w_i`, the multiplier of equality row
+  `i` changes by `k w_i`
+
+Boolean bound rows introduced during reason weakening or later root-unit
+weakening are just ordinary inequality rows in the working model. Their
+multiplier updates follow the same `-k d_i` rule as every other inequality
+multiplier.
 
 All arithmetic is checked before state is mutated. If the only problem is that
 some variable reduced-cost updates would become unrepresentable, the whole EPT

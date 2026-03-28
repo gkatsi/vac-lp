@@ -199,6 +199,31 @@ fn mark_reason(
     }
 }
 
+fn find_domain_bound_rows(
+    matrix: &ConstraintMatrix,
+    nv: usize,
+) -> (Vec<Option<ConstraintId>>, Vec<Option<ConstraintId>>) {
+    let mut lower = vec![None; nv];
+    let mut upper = vec![None; nv];
+    for c_idx in 0..matrix.num_constraints() {
+        let c_id = ConstraintId(c_idx as u32);
+        if matrix.is_equality(c_id) {
+            continue;
+        }
+        let row: Vec<_> = matrix.row(c_id).collect();
+        if row.len() != 1 {
+            continue;
+        }
+        let (j, a_j) = row[0];
+        match (a_j, matrix.rhs(c_id)) {
+            (1, 0) => lower[j.0 as usize] = Some(c_id),
+            (-1, -1) => upper[j.0 as usize] = Some(c_id),
+            _ => {}
+        }
+    }
+    (lower, upper)
+}
+
 /// Analyse the conflict at `conflict_c` and fill `dir` with the resulting
 /// direction. Internally resets `dir` before use.
 ///
@@ -390,15 +415,6 @@ pub fn analyze_conflict(
     // are always at earlier trail positions, so a single backwards pass
     // processes them in the correct order — O(trail + total_row_sizes).
     //
-    // Each constraint is used at most once for resolution. Re-using a constraint
-    // would cancel the RHS contribution from the first use (same multipliers,
-    // opposite sign), driving R toward 0. The conflict constraint is pre-marked
-    // used to prevent circular resolution; this also subsumes the earlier
-    // `e_id == conflict_c` guard.
-    let nc = matrix.num_constraints();
-    let mut used_for_resolution = vec![false; nc];
-    used_for_resolution[conflict_c.0 as usize] = true;
-
     // ── Clausal reason marking ──────────────────────────────────────────
     //
     // Only resolve variables that are part of the "removal chain": literals
@@ -408,6 +424,7 @@ pub fn analyze_conflict(
     // conflict, which would introduce zero-breakpoint variables and cause
     // infinite k=0 discard loops.
     let nv = dir.coeff.len();
+    let (lower_bounds, upper_bounds) = find_domain_bound_rows(matrix, nv);
     let mut marked = vec![false; nv];
     mark_reason(
         conflict_c,
@@ -460,19 +477,13 @@ pub fn analyze_conflict(
                     eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
                     continue;
                 }
-                // Each constraint is used at most once. Re-using a constraint
-                // would cancel the RHS gain from the first use (second λ is
-                // the negative of the first). The conflict constraint is
-                // pre-marked, so this also covers the circular-resolution case.
-                if used_for_resolution[e_id.0 as usize] {
-                    eprintln!(
-                        "[CA] {}: skip (C{} already used for resolution)",
-                        vname(j),
-                        e_id.0
-                    );
+                // Never resolve through the conflict row itself: that would be
+                // a circular explanation. Other reason rows may be reused for
+                // distinct sibling propagations after weakening.
+                if e_id == conflict_c {
+                    eprintln!("[CA] {}: skip (C{} is the conflict row)", vname(j), e_id.0);
                     continue;
                 }
-                used_for_resolution[e_id.0 as usize] = true;
                 // Collect E's row once (used for tick charge and iteration).
                 let e_row: Vec<(VarId, i64)> = matrix.row(e_id).collect();
                 eprintln!(
@@ -525,6 +536,47 @@ pub fn analyze_conflict(
                 let prop_overshoot = matrix.is_equality(e_id) && ((a_e_j > 0) != val_j);
                 mark_reason(e_id, prop_overshoot, matrix, trail, &mut marked, Some(j));
 
+                // Sibling weakening: when the same row propagated several
+                // literals, resolve on the pivot using a weakened form of the
+                // row that discharges the sibling propagated literals through
+                // their canonical Boolean bound rows.
+                let sigma = if prop_overshoot { -1i64 } else { 1i64 };
+                let mut weakened_vars = vec![false; nv];
+                let mut weakened_bounds: Vec<(ConstraintId, Rational)> = Vec::new();
+                let mut weakened_rhs_delta = zero;
+                for &(k, a_k) in &e_row {
+                    if k == j || trail.reason(k) != Reason::Propagated(e_id) {
+                        continue;
+                    }
+                    let Some(val_k) = trail.value(k) else {
+                        continue;
+                    };
+                    let oriented = sigma * a_k;
+                    let bound = if !val_k && oriented < 0 {
+                        lower_bounds[k.0 as usize].map(|row| (row, Rational::from(-a_k), zero))
+                    } else if val_k && oriented > 0 {
+                        upper_bounds[k.0 as usize]
+                            .map(|row| (row, Rational::from(a_k), Rational::from(-1i64)))
+                    } else {
+                        None
+                    };
+                    let Some((bound_row, beta, bound_rhs)) = bound else {
+                        continue;
+                    };
+                    weakened_vars[k.0 as usize] = true;
+                    weakened_bounds.push((bound_row, beta));
+                    weakened_rhs_delta = match checked_add(
+                        weakened_rhs_delta,
+                        match checked_mul(beta, bound_rhs) {
+                            Ok(v) => v,
+                            Err(_) => return ConflictAnalysisResult::Abort,
+                        },
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => return ConflictAnalysisResult::Abort,
+                    };
+                }
+
                 // λ = -c_j / a_{E,j}
                 let lambda = match checked_div(-c_j, Rational::from(a_e_j)) {
                     Ok(v) => v,
@@ -533,7 +585,7 @@ pub fn analyze_conflict(
 
                 // Update other variables in E.
                 for &(k, a_k) in &e_row {
-                    if k == j {
+                    if k == j || weakened_vars[k.0 as usize] {
                         continue;
                     }
                     let term = match checked_mul(lambda, Rational::from(a_k)) {
@@ -578,9 +630,29 @@ pub fn analyze_conflict(
                     dir.slack_coeff[e_id.0 as usize] = new_sc;
                 }
 
-                // Update RHS: R += λ × b_E.
+                for (bound_row, beta) in weakened_bounds {
+                    let delta = match checked_mul(-lambda, beta) {
+                        Ok(v) => v,
+                        Err(_) => return ConflictAnalysisResult::Abort,
+                    };
+                    let old_sc = dir.slack_coeff[bound_row.0 as usize];
+                    let new_sc = match checked_add(old_sc, delta) {
+                        Ok(v) => v,
+                        Err(_) => return ConflictAnalysisResult::Abort,
+                    };
+                    if old_sc == zero && new_sc != zero {
+                        dir.dirty_slacks.push(bound_row);
+                    }
+                    dir.slack_coeff[bound_row.0 as usize] = new_sc;
+                }
+
+                // Update RHS: R += λ × (b_E + weakening rhs delta).
                 let b_e = Rational::from(matrix.rhs(e_id));
-                let rhs_delta = match checked_mul(lambda, b_e) {
+                let weakened_rhs = match checked_add(b_e, weakened_rhs_delta) {
+                    Ok(v) => v,
+                    Err(_) => return ConflictAnalysisResult::Abort,
+                };
+                let rhs_delta = match checked_mul(lambda, weakened_rhs) {
                     Ok(v) => v,
                     Err(_) => return ConflictAnalysisResult::Abort,
                 };

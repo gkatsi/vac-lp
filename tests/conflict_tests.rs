@@ -32,7 +32,7 @@ fn worked_example_undershoot_no_resolution() {
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);
 
-    let mut dir = Direction::new(3, 1);
+    let mut dir = Direction::new(3, model.matrix.num_constraints());
     let result = analyze_conflict(
         c0,
         ConflictKind::Undershoot,
@@ -76,7 +76,7 @@ fn overshoot_equality_no_resolution() {
     rc.set_signed(x[1], r(-2)); // rc0=0, rc1=2
     let theta = r(1);
 
-    let mut dir = Direction::new(2, 1);
+    let mut dir = Direction::new(2, model.matrix.num_constraints());
     let result = analyze_conflict(
         c0,
         ConflictKind::Overshoot,
@@ -129,7 +129,7 @@ fn resolution_against_inequality() {
     rc.set_signed(x[2], r(-2)); // rc0=0, rc1=2
     let theta = r(1);
 
-    let mut dir = Direction::new(3, 2);
+    let mut dir = Direction::new(3, model.matrix.num_constraints());
     let result = analyze_conflict(
         c1,
         ConflictKind::Undershoot,
@@ -153,22 +153,21 @@ fn resolution_against_inequality() {
     assert_eq!(dir.eq_weight(c1), r(0));
 }
 
-// ── No double-use of a reason constraint ─────────────────────────────────────
+// ── Same reason row can be reused after sibling weakening ───────────────────
 
 #[test]
-fn no_double_resolution_via_same_reason_constraint() {
+fn sibling_weakening_allows_reusing_reason_constraint() {
     // C0 (reason):   x0 + x1 >= 1  (RHS=1)
     // C1 (conflict): x0 - x1 >= 0  (RHS=0, undershoot when x0=0 and x1=1)
     //
-    // Trail: x0=0 Propagated(C0), x1=1 Propagated(C0)  — same reason.
-    // rc1(x0)=5 (expensive to set 1), rc(x1)=0.
-    // theta=10 > rc1(x0)=5, so without the fix x0 would be "resolved" too.
+    // Trail: x0=0 Propagated(C0), x1=1 Propagated(C0) — same reason.
+    // rc1(x0)=5, rc(x1)=0, theta=10, so both literals qualify for resolution.
     //
     // Direction from C1 (σ=1): c_{x0}=1, c_{x1}=-1, rhs=0.
     // Trail reversed → x1 first, then x0.
-    //   x1 (c=-1): Propagated(C0). λ=1. c_{x0}→2, rhs→1. Mark C0 used.
-    //   x0 (c=2):  Propagated(C0) — already used → skip (leave c_{x0}=2).
-    // Without fix: resolve x0 via C0 too: λ=-2, rhs→-1 → Abort.
+    //   x1 (c=-1): resolve via C0. λ=1. c_{x0}→2, rhs→1.
+    //   x0 (c=2):  resolve via the sibling-weakened form of C0, which
+    //              discharges x1 through its bound row. λ=-2. c_{x0}→0, rhs stays 1.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(5), b.add_variable(0)];
     let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
@@ -182,7 +181,7 @@ fn no_double_resolution_via_same_reason_constraint() {
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(10);
 
-    let mut dir = Direction::new(2, 2);
+    let mut dir = Direction::new(2, model.matrix.num_constraints());
     let result = analyze_conflict(
         c1,
         ConflictKind::Undershoot,
@@ -197,11 +196,11 @@ fn no_double_resolution_via_same_reason_constraint() {
 
     assert!(
         matches!(result, ConflictAnalysisResult::Ok),
-        "expected Ok, got Abort (double-resolution via C0 cancels rhs)"
+        "expected Ok, got Abort"
     );
     assert_eq!(dir.rhs, r(1));
-    assert_eq!(dir.coeff(x[0]), r(2)); // x0 left as boundary variable
-    assert_eq!(dir.coeff(x[1]), r(0)); // x1 resolved away
+    assert_eq!(dir.coeff(x[0]), r(0)); // x0 resolved away on second use of C0
+    assert_eq!(dir.coeff(x[1]), r(0)); // x1 resolved away on first use of C0
 }
 
 // ── R ≤ 0 defensive check → Abort ────────────────────────────────────────────
@@ -233,7 +232,7 @@ fn abort_when_rhs_nonpositive() {
     rc.set_signed(x[0], r(2)); // rc0=2 >= θ=1 → decision to fix x0=1
     let theta = r(1);
 
-    let mut dir = Direction::new(2, 2);
+    let mut dir = Direction::new(2, model.matrix.num_constraints());
     let result = analyze_conflict(
         c_conflict,
         ConflictKind::Undershoot,
@@ -280,7 +279,7 @@ fn abort_on_overflow() {
     rc.set_signed(x[0], r(2));
     let theta = r(1);
 
-    let mut dir = Direction::new(2, 2);
+    let mut dir = Direction::new(2, model.matrix.num_constraints());
     let result = analyze_conflict(
         c_conflict,
         ConflictKind::Undershoot,
@@ -318,7 +317,7 @@ fn ticks_charged_for_resolution() {
     let theta = r(1);
 
     let mut t = TickCounter::new(u64::MAX);
-    let mut dir = Direction::new(3, 2);
+    let mut dir = Direction::new(3, model.matrix.num_constraints());
     analyze_conflict(
         c1,
         ConflictKind::Undershoot,
@@ -351,7 +350,7 @@ fn direction_reset_clears_state() {
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);
 
-    let mut dir = Direction::new(2, 1);
+    let mut dir = Direction::new(2, model.matrix.num_constraints());
 
     // First analysis
     analyze_conflict(
@@ -402,7 +401,7 @@ fn dirty_lists_populated() {
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);
 
-    let mut dir = Direction::new(2, 1);
+    let mut dir = Direction::new(2, model.matrix.num_constraints());
     analyze_conflict(
         c0,
         ConflictKind::Undershoot,
