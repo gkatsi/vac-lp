@@ -394,6 +394,41 @@ fn knapsack_forces_cheap_var_to_one() {
     assert_eq!(trail.value(x[1]), Some(false)); // rc_knapsack > 0 → forced 0
 }
 
+#[test]
+fn knapsack_does_not_force_on_mixed_sign_zero_balance() {
+    // C: -x0 + x1 >= 0. All free. rc_knapsack(x0)=0, rc_knapsack(x1)=0,
+    // rc_slack[C]=1616. The zero-cost feasible solution is x0=x1=s=0, so LP-rc
+    // must not force x1=1 merely because slack is expensive.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], -1), (x[1], 1)], 0, false);
+    let model = b.build();
+
+    let mut trail = Trail::new(model.num_vars);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    rc.set_rc_slack(c, r(1616));
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
+    let mut t = ticks();
+
+    let res = propagate_constraint(
+        c,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+            obj: &model.obj,
+        },
+        &mut trail,
+        &rc,
+        None,
+        &mut queue,
+        &mut t,
+    );
+    assert!(matches!(res, PropResult::Ok));
+    assert_eq!(trail.value(x[0]), None);
+    assert_eq!(trail.value(x[1]), None);
+}
+
 // ── Enqueuing ────────────────────────────────────────────────────────────────
 
 #[test]
