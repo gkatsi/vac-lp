@@ -32,6 +32,7 @@ fn worked_example_delta_zero_is_one() {
         &mut |_| {},
         None,
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     assert!(
@@ -81,6 +82,7 @@ fn infeasible_returns_infeasible() {
         &mut |_| {},
         None,
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     assert!(
@@ -113,6 +115,7 @@ fn budget_exhaustion_stops_early() {
         &mut |_| {},
         None,
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     assert!(
@@ -146,6 +149,7 @@ fn deterministic_output() {
             &mut |_| {},
             None,
             &mut Vec::<(VarId, bool)>::new(),
+            false,
         );
         rc.delta_zero()
     };
@@ -177,6 +181,7 @@ fn two_independent_constraints() {
         &mut |_| {},
         None,
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     assert_eq!(rc.delta_zero(), r(2));
@@ -210,6 +215,7 @@ fn theta_halving_increases_bound() {
         &mut |_| {},
         None,
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     assert_eq!(rc.delta_zero(), r(2));
@@ -255,6 +261,7 @@ fn stops_early_when_no_costs_below_theta() {
         },
         None,
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     // With the optimization and explicit Boolean bounds, this now either stops
@@ -331,6 +338,7 @@ fn consecutive_variable_breakpoint_discards() {
         &mut |_| {},
         None,
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 }
 
@@ -375,6 +383,7 @@ fn step_events_emitted_after_each_ept() {
         },
         None,
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     assert!(step_events >= 1, "expected Step events, got {step_events}");
@@ -423,6 +432,7 @@ fn root_unit_weakening_restores_nonzero_step() {
         &mut |_| {},
         None,
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     assert_eq!(reason, StopReason::VACConsistent);

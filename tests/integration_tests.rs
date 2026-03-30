@@ -2,10 +2,11 @@
 //! determinism, and regression guard on the tiny/small instances.
 
 use std::fs;
+use std::path::Path;
 
 use vac_lp::lp_parser::parse_lp;
 use vac_lp::model::VarId;
-use vac_lp::rational::Rational;
+use vac_lp::rational::{Rational, rat};
 use vac_lp::solver::{SolveResult, Solver};
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -172,13 +173,74 @@ fn regression_worked_example_converges() {
 }
 
 #[test]
-fn regression_zero_updates_fixture_converges() {
-    let input = fs::read_to_string("test_instances/zero-updates-3.lp").unwrap();
-    let (model, _warning) = parse_lp(&input).unwrap();
-    let mut s = Solver::from_model_with_budget(model, u64::MAX);
-    let result = s.solve();
-    assert_eq!(result, SolveResult::VACConsistent);
-    assert_eq!(s.lower_bound(), r(1));
+fn regression_test_instances_match_expected_bounds() {
+    let expected = [
+        (
+            "dual_feasibility_violation-2.lp",
+            SolveResult::VACConsistent,
+            r(0),
+        ),
+        (
+            "dual_feasibility_violation-3.lp",
+            SolveResult::VACConsistent,
+            r(1621),
+        ),
+        (
+            "dual_feasibility_violation-4.lp",
+            SolveResult::VACConsistent,
+            r(1622),
+        ),
+        (
+            "dual_feasibility_violation.lp",
+            SolveResult::Infeasible,
+            r(0),
+        ),
+        ("slack-bottleneck.lp", SolveResult::VACConsistent, rat(1, 2)),
+        ("worked_example.lp", SolveResult::VACConsistent, r(1)),
+        ("zero-updates-2.lp", SolveResult::VACConsistent, r(1616)),
+        ("zero-updates-3.lp", SolveResult::VACConsistent, r(1)),
+        ("zero-updates.lp", SolveResult::VACConsistent, rat(1, 2)),
+    ];
+
+    let mut files: Vec<_> = fs::read_dir("test_instances")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "lp"))
+        .collect();
+    files.sort();
+
+    let expected_names: Vec<_> = expected.iter().map(|(name, _, _)| *name).collect();
+    let found_names: Vec<_> = files
+        .iter()
+        .map(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .expect("invalid fixture filename")
+        })
+        .collect();
+    assert_eq!(
+        found_names, expected_names,
+        "update regression expectations for test_instances/"
+    );
+
+    for ((name, expected_result, expected_bound), path) in expected.iter().zip(&files) {
+        let input = fs::read_to_string(path).unwrap();
+        let (model, _warning) = parse_lp(&input).unwrap();
+        let mut s = Solver::from_model_with_budget(model, u64::MAX);
+        let result = s.solve();
+        assert_eq!(
+            result,
+            *expected_result,
+            "fixture {} changed stop reason",
+            Path::new(name).display()
+        );
+        assert_eq!(
+            s.lower_bound(),
+            *expected_bound,
+            "fixture {} changed lower bound",
+            Path::new(name).display()
+        );
+    }
 }
 
 /// Negative-coefficient constraint: -x1 >= -1 ↔ x1 <= 1 (always satisfied).

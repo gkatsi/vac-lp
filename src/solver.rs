@@ -86,6 +86,9 @@ pub struct Solver {
     rc: ReducedCosts,
     /// Upper bound on the optimum used for reduced-cost fixing (if set).
     upper_bound: Option<Rational>,
+    /// Whether to verify the current dual solution after each improving
+    /// iteration inside `solve()`.
+    verify_dual_each_iteration: bool,
     /// Variables fixed by reduced-cost fixing in the most recent `solve()` call.
     fixed_literals: Vec<(VarId, bool)>,
     /// Budget per `solve()` call (u64::MAX = unlimited).
@@ -116,6 +119,7 @@ impl Solver {
             csc_dirty: false,
             rc: ReducedCosts::new(&[], 0),
             upper_bound: None,
+            verify_dual_each_iteration: false,
             fixed_literals: Vec::new(),
             budget,
             last_ticks: 0,
@@ -164,6 +168,7 @@ impl Solver {
             csc_dirty: false,
             rc: ReducedCosts::new(&obj, num_constraints),
             upper_bound: None,
+            verify_dual_each_iteration: false,
             fixed_literals: Vec::new(),
             budget,
             last_ticks: 0,
@@ -296,6 +301,7 @@ impl Solver {
             },
             self.upper_bound,
             &mut rc_fixed,
+            self.verify_dual_each_iteration,
         );
         self.rc.reset_rounding_zero_flags();
         self.last_ticks = ticks.elapsed();
@@ -320,6 +326,12 @@ impl Solver {
     /// Clear the upper bound set by [`set_upper_bound`](Self::set_upper_bound).
     pub fn clear_upper_bound(&mut self) {
         self.upper_bound = None;
+    }
+
+    /// Enable or disable dual verification after each improving iteration
+    /// inside `solve()`.
+    pub fn set_verify_dual_each_iteration(&mut self, enabled: bool) {
+        self.verify_dual_each_iteration = enabled;
     }
 
     /// Variables fixed by reduced-cost fixing in the most recent `solve()` call.

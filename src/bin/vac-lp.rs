@@ -5,6 +5,8 @@
 //! Options:
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
+//!   --verify-dual          Verify dual multipliers after each iteration (default)
+//!   --no-verify-dual       Disable per-iteration dual verification
 //!   --output-format <fmt>  text (default) or json
 //!   --trace <path>         Write Perfetto trace to <path>
 //!   -q, --quiet            Only output the bound value
@@ -53,6 +55,7 @@ fn main() {
     let mut quiet = false;
     let mut verbose = false;
     let mut trace_path: Option<String> = None;
+    let mut verify_dual_each_iteration = true;
 
     let mut i = 1;
     while i < args.len() {
@@ -101,6 +104,12 @@ fn main() {
                     }
                 };
             }
+            "--verify-dual" => {
+                verify_dual_each_iteration = true;
+            }
+            "--no-verify-dual" => {
+                verify_dual_each_iteration = false;
+            }
             "-q" | "--quiet" => {
                 quiet = true;
             }
@@ -137,6 +146,8 @@ fn main() {
             eprintln!("Options:");
             eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
             eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
+            eprintln!("  --verify-dual         Verify dual multipliers after each iteration");
+            eprintln!("  --no-verify-dual      Disable per-iteration dual verification");
             eprintln!("  --output-format <fmt> text (default) or json");
             eprintln!("  -q, --quiet           Only output the bound value");
             eprintln!("  --verb                Print one line per VAC/F0IC iteration");
@@ -173,6 +184,7 @@ fn main() {
 
     // Build solver from model.
     let mut solver = Solver::from_model_with_budget(model, tick_budget);
+    solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
     if let Some(ub) = upper_bound {
         solver.set_upper_bound(ub);
     }

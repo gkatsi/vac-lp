@@ -248,8 +248,30 @@ pub fn analyze_conflict(
             .cloned()
             .unwrap_or_else(|| format!("x{}", j.0))
     };
+    let format_direction = |dir: &Direction| -> String {
+        let mut parts: Vec<String> = dir
+            .dirty_vars()
+            .iter()
+            .filter(|&&j| dir.coeff(j) != Rational::zero())
+            .map(|&j| format!("{}={}", vname(j), dir.coeff(j)))
+            .collect();
+        parts.extend(
+            dir.dirty_slacks()
+                .iter()
+                .filter(|&&i| dir.slack_coeff(i) != Rational::zero())
+                .map(|&i| format!("slack(C{})={}", i.0, dir.slack_coeff(i))),
+        );
+        parts.join(" ")
+    };
 
     let zero = Rational::zero();
+    let damages_current_direction = |j: VarId, c_j: Rational| -> bool {
+        match trail.value(j) {
+            Some(false) => c_j > zero,
+            Some(true) => c_j < zero,
+            None => false,
+        }
+    };
     let sigma: Rational = if kind.overshoot() {
         Rational::from(-1i64)
     } else {
@@ -479,6 +501,18 @@ pub fn analyze_conflict(
                     eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
                     continue;
                 }
+                // `marked` is only a coarse prefilter. After earlier
+                // resolutions the sign of `c_j` may have flipped, so this
+                // variable may no longer be damaging in the current direction.
+                // In that case the old mark is stale and we must not resolve.
+                if !damages_current_direction(j, c_j) {
+                    eprintln!(
+                        "[CA] {}: skip (stale reason mark; assignment no longer damages c_j={})",
+                        vname(j),
+                        c_j
+                    );
+                    continue;
+                }
                 // Never resolve through the conflict row itself: that would be
                 // a circular explanation. Other reason rows may be reused for
                 // distinct sibling propagations after weakening.
@@ -674,12 +708,7 @@ pub fn analyze_conflict(
                     lambda,
                     old_rhs,
                     dir.rhs,
-                    dir.dirty_vars
-                        .iter()
-                        .filter(|&&k| dir.coeff[k.0 as usize] != zero)
-                        .map(|&k| format!("{}={}", vname(k), dir.coeff[k.0 as usize]))
-                        .collect::<Vec<_>>()
-                        .join(" "),
+                    format_direction(dir),
                 );
             }
         }
@@ -691,15 +720,6 @@ pub fn analyze_conflict(
         return ConflictAnalysisResult::Abort;
     }
 
-    eprintln!(
-        "[CA] done: rhs={} vars: {}",
-        dir.rhs,
-        dir.dirty_vars
-            .iter()
-            .filter(|&&j| dir.coeff[j.0 as usize] != zero)
-            .map(|&j| format!("{}={}", vname(j), dir.coeff[j.0 as usize]))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    eprintln!("[CA] done: rhs={} dir: {}", dir.rhs, format_direction(dir),);
     ConflictAnalysisResult::Ok
 }

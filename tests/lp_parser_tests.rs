@@ -40,6 +40,7 @@ End
         &mut |_| {},
         None,
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
     assert_eq!(rc.delta_zero(), r(1));
 }

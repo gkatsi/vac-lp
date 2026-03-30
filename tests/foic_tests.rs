@@ -33,6 +33,7 @@ fn worked_example_delta_zero_is_one() {
         0,
         &mut Vec::<Option<bool>>::new(),
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     assert_eq!(rc.delta_zero(), r(1));
@@ -66,6 +67,7 @@ fn two_independent_constraints_delta_zero_is_two() {
         0,
         &mut Vec::<Option<bool>>::new(),
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     assert_eq!(rc.delta_zero(), r(2));
@@ -168,6 +170,7 @@ fn multi_pass_converges() {
         0,
         &mut Vec::<Option<bool>>::new(),
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     // delta_zero = 2 (from C0's k=1 * b=2 = 2; C1 adds nothing)
@@ -199,6 +202,7 @@ fn budget_exhaustion_stops_early() {
         0,
         &mut Vec::<Option<bool>>::new(),
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     // With 0 budget, nothing should have been applied
@@ -235,6 +239,7 @@ fn equality_constraint_foic() {
         0,
         &mut Vec::<Option<bool>>::new(),
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     // EPT applies k=1 to all vars: rc[x1][1] -= 1*1=0, rc[x0][1] -= 1*1 → 2-1=1.
@@ -273,6 +278,7 @@ fn fractional_step_size() {
         0,
         &mut Vec::<Option<bool>>::new(),
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     assert_eq!(rc.delta_zero(), rat(1, 2));
@@ -311,6 +317,7 @@ fn equality_rhs_zero_zero_rc_variable_nonnegative_bound() {
         0,
         &mut Vec::<Option<bool>>::new(),
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 
     assert!(
@@ -350,5 +357,6 @@ fn large_cost_overflow_panics() {
         0,
         &mut Vec::<Option<bool>>::new(),
         &mut Vec::<(VarId, bool)>::new(),
+        false,
     );
 }

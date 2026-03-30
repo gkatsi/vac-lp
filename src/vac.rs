@@ -378,6 +378,38 @@ fn weaken_direction_with_root_units(
             CandidateResult::Applied
         };
 
+        let try_apply_bound = |dir: &mut Direction,
+                               bound_row: ConstraintId,
+                               unit_coeff: Rational,
+                               unit_rhs: Rational|
+         -> CandidateResult {
+            let Some(alpha) = checked_div(-c_j, unit_coeff).ok() else {
+                return CandidateResult::Overflow;
+            };
+            if alpha < zero {
+                return CandidateResult::NotApplicable;
+            }
+
+            let Some(rhs_delta) = checked_mul(alpha, unit_rhs).ok() else {
+                return CandidateResult::Overflow;
+            };
+            let Some(new_rhs) = checked_add(dir.rhs, rhs_delta).ok() else {
+                return CandidateResult::Overflow;
+            };
+            let Some(new_sc) = checked_add(dir.slack_coeff(bound_row), -alpha).ok() else {
+                return CandidateResult::Overflow;
+            };
+
+            if new_sc != dir.slack_coeff(bound_row)
+                && dir.add_slack_coeff(bound_row, -alpha).is_err()
+            {
+                return CandidateResult::Overflow;
+            }
+            dir.rhs = new_rhs;
+            dir.set_coeff(j, zero);
+            CandidateResult::Applied
+        };
+
         let Some(upper_sum) = row
             .iter()
             .filter(|(k, _)| *k != j)
@@ -413,6 +445,19 @@ fn weaken_direction_with_root_units(
                 try_apply(dir, Rational::from(-1), cand2_coeff, cand2_rhs, true)
             {
                 return false;
+            }
+        }
+
+        let bound_fallback = if c_j < zero {
+            lower_bounds[j.0 as usize].map(|row| (row, Rational::from(1), zero))
+        } else {
+            upper_bounds[j.0 as usize].map(|row| (row, Rational::from(-1), Rational::from(-1)))
+        };
+        if let Some((bound_row, unit_coeff, unit_rhs)) = bound_fallback {
+            match try_apply_bound(dir, bound_row, unit_coeff, unit_rhs) {
+                CandidateResult::Applied => continue,
+                CandidateResult::Overflow => return false,
+                CandidateResult::NotApplicable => {}
             }
         }
     }
@@ -547,6 +592,7 @@ pub fn vac(
     on_event: &mut dyn FnMut(VacEvent),
     upper_bound: Option<Rational>,
     rc_fixed: &mut Vec<(VarId, bool)>,
+    verify_dual_each_iteration: bool,
 ) -> StopReason {
     let nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
@@ -580,6 +626,7 @@ pub fn vac(
         nv,
         &mut rc_fixed_set,
         rc_fixed,
+        verify_dual_each_iteration,
     );
     if ticks.budget_exceeded() {
         return StopReason::BudgetExhausted;
@@ -766,7 +813,7 @@ pub fn vac(
                         continue;
                     }
                     step_count += 1;
-                    if upper_bound.is_some() {
+                    if verify_dual_each_iteration {
                         verify_dual(
                             problem.matrix,
                             problem.obj,
@@ -854,6 +901,7 @@ pub fn foic(
     nv: usize,
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
+    verify_dual_each_iteration: bool,
 ) {
     loop {
         if ticks.budget_exceeded() {
@@ -872,7 +920,7 @@ pub fn foic(
         if !improved {
             return;
         }
-        if upper_bound.is_some() {
+        if verify_dual_each_iteration {
             verify_dual(matrix, obj, rc, rc_fixed_set, "FOIC pass");
         }
         on_event(VacEvent::Foic {
@@ -1137,4 +1185,48 @@ fn apply_constraint_ept(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_domain_bound_rows, weaken_direction_with_root_units};
+    use crate::conflict::Direction;
+    use crate::model::ModelBuilder;
+    use crate::rational::r;
+    use crate::reduced_costs::ReducedCosts;
+    use crate::trail::Trail;
+
+    #[test]
+    fn root_unit_weakening_uses_lower_bound_for_negative_coeff() {
+        let mut b = ModelBuilder::new();
+        let x = b.add_variable(0);
+        let y = b.add_variable(0);
+        let reason_c = b.add_constraint(&[(x, -1), (y, -1)], 0, false);
+        let model = b.build();
+
+        let mut trail = Trail::new(model.num_vars);
+        trail.push_propagated(x, false, reason_c);
+
+        let mut dir = Direction::new(model.num_vars, model.matrix.num_constraints());
+        dir.set_coeff(x, r(-1));
+        dir.rhs = r(1);
+
+        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+        let (lower_bounds, upper_bounds) = find_domain_bound_rows(&model.matrix, model.num_vars);
+
+        assert!(weaken_direction_with_root_units(
+            &model.matrix,
+            &trail,
+            1,
+            &lower_bounds,
+            &upper_bounds,
+            &mut dir,
+            &rc,
+        ));
+
+        let lower_x = lower_bounds[x.0 as usize].expect("missing x >= 0 row");
+        assert_eq!(dir.coeff(x), r(0));
+        assert_eq!(dir.slack_coeff(lower_x), r(-1));
+        assert_eq!(dir.rhs, r(1));
+    }
 }
