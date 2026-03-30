@@ -326,7 +326,7 @@ pub fn analyze_conflict(
         } else {
             "≥"
         };
-        eprintln!(
+        crate::debug_eprintln!(
             "[CA] init: conflict C{} ({}{}{}) {} rhs={}",
             conflict_c.0,
             lhs,
@@ -413,19 +413,19 @@ pub fn analyze_conflict(
                     )
                 })
                 .collect();
-            eprintln!(
+            crate::debug_eprintln!(
                 "[CA] LP-dual vars (sorted by ratio): rc_slack={}",
                 rc.rc_slack(conflict_c),
             );
             for p in &parts {
-                eprintln!("[CA]   {}", p);
+                crate::debug_eprintln!("[CA]   {}", p);
             }
         } else {
             let parts: Vec<String> = matrix
                 .row(conflict_c)
                 .map(|(k, _)| format!("{}(rc0={} rc1={})", vname(k), rc.rc0(k), rc.rc1(k),))
                 .collect();
-            eprintln!("[CA] rcs: {}", parts.join(" "));
+            crate::debug_eprintln!("[CA] rcs: {}", parts.join(" "));
         }
     }
 
@@ -458,7 +458,7 @@ pub fn analyze_conflict(
         &mut marked,
         None,
     );
-    eprintln!(
+    crate::debug_eprintln!(
         "[CA] reason: {}",
         marked
             .iter()
@@ -475,12 +475,12 @@ pub fn analyze_conflict(
             continue;
         }
         if rc.rounding_zero(j) {
-            eprintln!("[CA] {}: skip (rounding_zero)", vname(j));
+            crate::debug_eprintln!("[CA] {}: skip (rounding_zero)", vname(j));
             continue;
         }
         let active_rc = if c_j > zero { rc.rc1(j) } else { rc.rc0(j) };
         if active_rc >= theta {
-            eprintln!(
+            crate::debug_eprintln!(
                 "[CA] {}: skip (active_rc={} >= theta={})",
                 vname(j),
                 active_rc,
@@ -490,7 +490,7 @@ pub fn analyze_conflict(
         }
         match trail.reason(j) {
             Reason::Decision => {
-                eprintln!("[CA] {}: keep decision literal c_j={}", vname(j), c_j);
+                crate::debug_eprintln!("[CA] {}: keep decision literal c_j={}", vname(j), c_j);
             }
             Reason::Propagated(e_id) => {
                 // Only resolve variables that are in the clausal reason.
@@ -498,7 +498,7 @@ pub fn analyze_conflict(
                 // variables through equality constraints that don't contribute
                 // to the conflict.
                 if !marked[j.0 as usize] {
-                    eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
+                    crate::debug_eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
                     continue;
                 }
                 // `marked` is only a coarse prefilter. After earlier
@@ -506,7 +506,7 @@ pub fn analyze_conflict(
                 // variable may no longer be damaging in the current direction.
                 // In that case the old mark is stale and we must not resolve.
                 if !damages_current_direction(j, c_j) {
-                    eprintln!(
+                    crate::debug_eprintln!(
                         "[CA] {}: skip (stale reason mark; assignment no longer damages c_j={})",
                         vname(j),
                         c_j
@@ -517,12 +517,16 @@ pub fn analyze_conflict(
                 // a circular explanation. Other reason rows may be reused for
                 // distinct sibling propagations after weakening.
                 if e_id == conflict_c {
-                    eprintln!("[CA] {}: skip (C{} is the conflict row)", vname(j), e_id.0);
+                    crate::debug_eprintln!(
+                        "[CA] {}: skip (C{} is the conflict row)",
+                        vname(j),
+                        e_id.0
+                    );
                     continue;
                 }
                 // Collect E's row once (used for tick charge and iteration).
                 let e_row: Vec<(VarId, i64)> = matrix.row(e_id).collect();
-                eprintln!(
+                crate::debug_eprintln!(
                     "[CA] {}: resolve via C{} ({}{}) c_j={} active_rc={}",
                     vname(j),
                     e_id.0,
@@ -703,7 +707,7 @@ pub fn analyze_conflict(
                 if !resolved_by_reason[e_id.0 as usize].contains(&j) {
                     resolved_by_reason[e_id.0 as usize].push(j);
                 }
-                eprintln!(
+                crate::debug_eprintln!(
                     "[CA]   λ={} rhs: {}→{}  dir: {}",
                     lambda,
                     old_rhs,
@@ -716,10 +720,10 @@ pub fn analyze_conflict(
 
     // Defensive check: discard direction if R ≤ 0.
     if dir.rhs <= zero {
-        eprintln!("[CA] abort: R={} <= 0", dir.rhs);
+        crate::debug_eprintln!("[CA] abort: R={} <= 0", dir.rhs);
         return ConflictAnalysisResult::Abort;
     }
 
-    eprintln!("[CA] done: rhs={} dir: {}", dir.rhs, format_direction(dir),);
+    crate::debug_eprintln!("[CA] done: rhs={} dir: {}", dir.rhs, format_direction(dir),);
     ConflictAnalysisResult::Ok
 }

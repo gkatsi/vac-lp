@@ -89,7 +89,7 @@ fn apply_forcings(
         }
 
         let reason = if is_lp { "LP-rc" } else { "bound" };
-        eprintln!(
+        crate::debug_eprintln!(
             "[PROP] C{} ({}) → {}={} [{}]",
             c_id.0,
             constraint_str,

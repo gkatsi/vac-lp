@@ -16,6 +16,7 @@ use std::env;
 use std::fs;
 use std::process;
 
+use vac_lp::debug::set_debug_output_enabled;
 use vac_lp::lp_parser::parse_lp;
 use vac_lp::rational::Rational;
 use vac_lp::solver::{IterPhase, SolveResult, Solver};
@@ -56,6 +57,7 @@ fn main() {
     let mut verbose = false;
     let mut trace_path: Option<String> = None;
     let mut verify_dual_each_iteration = true;
+    let mut debug_output_enabled = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -116,6 +118,12 @@ fn main() {
             "--verb" => {
                 verbose = true;
             }
+            "--debug" => {
+                debug_output_enabled = true;
+            }
+            "--no-debug" => {
+                debug_output_enabled = false;
+            }
             "--trace" => {
                 i += 1;
                 if i >= args.len() {
@@ -151,6 +159,8 @@ fn main() {
             eprintln!("  --output-format <fmt> text (default) or json");
             eprintln!("  -q, --quiet           Only output the bound value");
             eprintln!("  --verb                Print one line per VAC/F0IC iteration");
+            eprintln!("  --debug               Enable solver debug output");
+            eprintln!("  --no-debug            Disable solver debug output (default)");
             process::exit(1);
         }
     };
@@ -192,6 +202,8 @@ fn main() {
     if let Some(ref p) = trace_path {
         vac_lp::trace::set_trace_output(std::path::PathBuf::from(p));
     }
+
+    set_debug_output_enabled(debug_output_enabled);
 
     let mut iter_num = 0u64;
     let result = if verbose {

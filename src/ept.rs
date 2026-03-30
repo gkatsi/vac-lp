@@ -141,16 +141,20 @@ pub fn compute_step_size(
                 .iter()
                 .filter(|&&(k, d)| d < zero && k < big)
                 .count();
-            eprintln!(
+            crate::debug_eprintln!(
                 "[STEP] rhs={} slope_init={} n_pos={} n_neg={} small_pos_breakpoints={}",
-                rhs, slope, n_pos, n_neg, small_pos,
+                rhs,
+                slope,
+                n_pos,
+                n_neg,
+                small_pos,
             );
             // Show first 10 breakpoints
             for (i, (k_t, d)) in breakpoints.iter().enumerate().take(10) {
-                eprintln!("[STEP]   bp[{}] k={} delta={}", i, k_t, d);
+                crate::debug_eprintln!("[STEP]   bp[{}] k={} delta={}", i, k_t, d);
             }
             if breakpoints.len() > 10 {
-                eprintln!("[STEP]   ... {} more", breakpoints.len() - 10);
+                crate::debug_eprintln!("[STEP]   ... {} more", breakpoints.len() - 10);
                 // Show last 3
                 for (i, (k_t, d)) in breakpoints
                     .iter()
@@ -161,7 +165,7 @@ pub fn compute_step_size(
                     .into_iter()
                     .rev()
                 {
-                    eprintln!("[STEP]   bp[{}] k={} delta={}", i, k_t, d);
+                    crate::debug_eprintln!("[STEP]   bp[{}] k={} delta={}", i, k_t, d);
                 }
             }
         }

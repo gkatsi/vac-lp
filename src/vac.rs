@@ -511,13 +511,14 @@ fn verify_dual(
         let j = VarId(j_raw as u32);
         let expected = to_big(rc.rc_signed(j)) + BigRational::from(BigInt::from(obj[j_raw]));
         if lhs[j_raw] != expected {
-            eprintln!("[{label}] dual feasibility violated for var {j_raw}:");
-            eprintln!(
+            crate::debug_eprintln!("[{label}] dual feasibility violated for var {j_raw}:");
+            crate::debug_eprintln!(
                 "  Σ rc_slack*a = {}, rc_signed + obj = {}",
-                lhs[j_raw], expected
+                lhs[j_raw],
+                expected
             );
-            eprintln!("  rc_signed = {}, obj = {}", rc.rc_signed(j), obj[j_raw]);
-            eprintln!("  diff = {}", &lhs[j_raw] - &expected);
+            crate::debug_eprintln!("  rc_signed = {}, obj = {}", rc.rc_signed(j), obj[j_raw]);
+            crate::debug_eprintln!("  diff = {}", &lhs[j_raw] - &expected);
             for ci in 0..nc {
                 let ci_id = ConstraintId(ci as u32);
                 let y = rc.rc_slack(ci_id);
@@ -527,7 +528,7 @@ fn verify_dual(
                 for (vj, a) in matrix.row(ci_id) {
                     if vj.0 as usize == j_raw {
                         let contrib = to_big(y) * BigInt::from(a);
-                        eprintln!("  C{}: rc_slack={} * a={} = {}", ci, y, a, contrib);
+                        crate::debug_eprintln!("  C{}: rc_slack={} * a={} = {}", ci, y, a, contrib);
                     }
                 }
             }
@@ -678,10 +679,20 @@ pub fn vac(
                     continue;
                 }
                 if rc.rc0(j) >= theta {
-                    eprintln!("[VIRT] {}=1 (rc0={} >= theta={})", vn(j), rc.rc0(j), theta);
+                    crate::debug_eprintln!(
+                        "[VIRT] {}=1 (rc0={} >= theta={})",
+                        vn(j),
+                        rc.rc0(j),
+                        theta
+                    );
                     trail.push_decision(j, true);
                 } else if rc.rc1(j) >= theta {
-                    eprintln!("[VIRT] {}=0 (rc1={} >= theta={})", vn(j), rc.rc1(j), theta);
+                    crate::debug_eprintln!(
+                        "[VIRT] {}=0 (rc1={} >= theta={})",
+                        vn(j),
+                        rc.rc1(j),
+                        theta
+                    );
                     trail.push_decision(j, false);
                 }
             }
@@ -745,7 +756,7 @@ pub fn vac(
             // ── Phase 4: Compute step size ─────────────────────────────────
             match compute_step_size(&dir, rc, ticks, &rc_fixed_set) {
                 EptStepResult::Infeasible => {
-                    eprintln!("[EPT] infeasible");
+                    crate::debug_eprintln!("[EPT] infeasible");
                     return StopReason::Infeasible;
                 }
                 EptStepResult::Discard => {
@@ -785,7 +796,7 @@ pub fn vac(
                             )
                         })
                         .collect();
-                    eprintln!(
+                    crate::debug_eprintln!(
                         "[EPT] discard (k=0)  vars={} bottleneck=[{}]  slacks: {}",
                         total_vars,
                         bottleneck_vars.join(", "),
@@ -806,9 +817,11 @@ pub fn vac(
                     continue;
                 }
                 EptStepResult::Step(k) => {
-                    eprintln!("[EPT] step k={}", k);
+                    crate::debug_eprintln!("[EPT] step k={}", k);
                     if !apply_ept(&dir, k, rc, ticks, &rc_fixed_set) {
-                        eprintln!("[EPT] abandoned: marked offending variables rounding_zero");
+                        crate::debug_eprintln!(
+                            "[EPT] abandoned: marked offending variables rounding_zero"
+                        );
                         consecutive_discards = 0;
                         continue;
                     }
@@ -1165,9 +1178,13 @@ fn apply_constraint_ept(
             rc.set_signed(j, new_s);
             // Watchpoint: track large rc changes on low-index variables
             if (new_s - old_s).abs() > Rational::from(100_000i64) {
-                eprintln!(
+                crate::debug_eprintln!(
                     "[FOIC-WATCH] C{} var={} rc_signed: {} -> {} (k={})",
-                    c_id.0, j.0, old_s, new_s, k
+                    c_id.0,
+                    j.0,
+                    old_s,
+                    new_s,
+                    k
                 );
             }
             rc_fix_check_one(j, rc, ub, rc_fixed_set, rc_fixed);
@@ -1177,9 +1194,13 @@ fn apply_constraint_ept(
             let old_s = rc.rc_signed(j);
             rc.set_signed(j, new_s);
             if (new_s - old_s).abs() > Rational::from(100_000i64) {
-                eprintln!(
+                crate::debug_eprintln!(
                     "[FOIC-WATCH] C{} var={} rc_signed: {} -> {} (k={})",
-                    c_id.0, j.0, old_s, new_s, k
+                    c_id.0,
+                    j.0,
+                    old_s,
+                    new_s,
+                    k
                 );
             }
         }

@@ -1,4 +1,5 @@
 pub mod conflict;
+pub mod debug;
 pub mod ept;
 pub mod ffi;
 pub mod knapsack;
