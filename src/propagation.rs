@@ -232,7 +232,7 @@ fn prepare_constraint_propagation(
     let nnz = row.len() as u64;
     let is_eq = matrix.is_equality(c_id);
 
-    let constraint_str = {
+    let constraint_str = if crate::debug::debug_output_enabled() {
         let lhs = row
             .iter()
             .map(|&(k, a)| {
@@ -257,6 +257,8 @@ fn prepare_constraint_propagation(
         } else {
             format!("{}≥{}", lhs, matrix.rhs(c_id))
         }
+    } else {
+        String::new()
     };
 
     charge_span!(ticks, PROP_ALPHA * nnz + PROP_BETA, "constraint_prop");
