@@ -40,17 +40,17 @@ fn empty_trail_no_fixed() {
 }
 
 #[test]
-fn push_decision_fixes_variable() {
+fn push_virtual_fixes_variable() {
     let mut trail = Trail::new(4);
-    trail.push_decision(VarId(2), true);
+    trail.push_virtual(VarId(2), true);
     assert!(trail.is_fixed(VarId(2)));
     assert!(!trail.is_fixed(VarId(0)));
 }
 
 #[test]
-fn push_decision_value() {
+fn push_virtual_value() {
     let mut trail = Trail::new(4);
-    trail.push_decision(VarId(1), false);
+    trail.push_virtual(VarId(1), false);
     assert_eq!(trail.value(VarId(1)), Some(false));
 }
 
@@ -63,10 +63,10 @@ fn push_propagated_fixes_variable() {
 }
 
 #[test]
-fn reason_decision() {
+fn reason_virtual() {
     let mut trail = Trail::new(4);
-    trail.push_decision(VarId(0), true);
-    assert!(matches!(trail.reason(VarId(0)), Reason::Decision));
+    trail.push_virtual(VarId(0), true);
+    assert!(matches!(trail.reason(VarId(0)), Reason::Virtual));
 }
 
 #[test]
@@ -84,16 +84,16 @@ fn reason_propagated() {
 #[test]
 fn latest_in_trail_single() {
     let mut trail = Trail::new(4);
-    trail.push_decision(VarId(2), true);
+    trail.push_virtual(VarId(2), true);
     assert_eq!(trail.latest_in_trail(&[VarId(2)]), Some(VarId(2)));
 }
 
 #[test]
 fn latest_in_trail_picks_last_pushed() {
     let mut trail = Trail::new(4);
-    trail.push_decision(VarId(0), true);
-    trail.push_decision(VarId(1), false);
-    trail.push_decision(VarId(2), true);
+    trail.push_virtual(VarId(0), true);
+    trail.push_virtual(VarId(1), false);
+    trail.push_virtual(VarId(2), true);
     // Latest among {0,2} is VarId(2) (pushed last).
     assert_eq!(trail.latest_in_trail(&[VarId(0), VarId(2)]), Some(VarId(2)));
 }
@@ -107,7 +107,7 @@ fn latest_in_trail_none_fixed() {
 #[test]
 fn latest_in_trail_filters_unfixed() {
     let mut trail = Trail::new(4);
-    trail.push_decision(VarId(1), true);
+    trail.push_virtual(VarId(1), true);
     // VarId(0) not on trail; only VarId(1) qualifies.
     assert_eq!(trail.latest_in_trail(&[VarId(0), VarId(1)]), Some(VarId(1)));
 }
@@ -117,8 +117,8 @@ fn latest_in_trail_filters_unfixed() {
 #[test]
 fn clear_unfixes_all() {
     let mut trail = Trail::new(4);
-    trail.push_decision(VarId(0), true);
-    trail.push_decision(VarId(1), false);
+    trail.push_virtual(VarId(0), true);
+    trail.push_virtual(VarId(1), false);
     trail.clear();
     assert!(!trail.is_fixed(VarId(0)));
     assert!(!trail.is_fixed(VarId(1)));
@@ -127,9 +127,9 @@ fn clear_unfixes_all() {
 #[test]
 fn clear_then_reuse() {
     let mut trail = Trail::new(4);
-    trail.push_decision(VarId(0), true);
+    trail.push_virtual(VarId(0), true);
     trail.clear();
-    trail.push_decision(VarId(0), false);
+    trail.push_virtual(VarId(0), false);
     assert_eq!(trail.value(VarId(0)), Some(false));
 }
 
@@ -190,9 +190,9 @@ fn not_empty_after_enqueue() {
 fn iter_rev_yields_vars_in_reverse_push_order() {
     let mut t = Trail::new(4);
     let c0 = ConstraintId(0);
-    t.push_decision(VarId(0), true);
+    t.push_virtual(VarId(0), true);
     t.push_propagated(VarId(1), false, c0);
-    t.push_decision(VarId(2), true);
+    t.push_virtual(VarId(2), true);
     t.push_propagated(VarId(3), false, c0);
 
     let result: Vec<VarId> = t.iter_rev().collect();

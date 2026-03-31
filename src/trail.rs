@@ -10,7 +10,7 @@ const NOT_ON_TRAIL: u32 = u32::MAX;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reason {
     /// Fixed in the virtual phase (rc ≥ θ).
-    Decision,
+    Virtual,
     /// Forced by propagation on this constraint.
     Propagated(ConstraintId),
 }
@@ -37,7 +37,7 @@ impl Trail {
         Self {
             literals: Vec::new(),
             position: vec![NOT_ON_TRAIL; num_vars],
-            reason: vec![Reason::Decision; num_vars],
+            reason: vec![Reason::Virtual; num_vars],
         }
     }
 
@@ -62,11 +62,11 @@ impl Trail {
 
     // ── Mutation ──────────────────────────────────────────────────────────
 
-    /// Push a decision assignment.
-    pub fn push_decision(&mut self, var: VarId, value: bool) {
+    /// Push a virtual-phase assignment.
+    pub fn push_virtual(&mut self, var: VarId, value: bool) {
         let pos = self.literals.len() as u32;
         self.position[var.0 as usize] = pos;
-        self.reason[var.0 as usize] = Reason::Decision;
+        self.reason[var.0 as usize] = Reason::Virtual;
         self.literals.push(Self::encode(var, value));
     }
 

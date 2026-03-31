@@ -24,11 +24,11 @@ fn worked_example_undershoot_no_resolution() {
     let model = b.build();
 
     let mut trail = Trail::new(3);
-    trail.push_decision(x[0], false);
-    trail.push_decision(x[1], false);
-    trail.push_decision(x[2], false);
+    trail.push_virtual(x[0], false);
+    trail.push_virtual(x[1], false);
+    trail.push_virtual(x[2], false);
 
-    // obj=[1,1,1] → rc_signed=-1 → rc1=1 >= θ=1 → decisions to fix to 0.
+    // obj=[1,1,1] → rc_signed=-1 → rc1=1 >= θ=1 → virtual literals fix to 0.
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);
 
@@ -68,8 +68,8 @@ fn overshoot_equality_no_resolution() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true); // rc_signed=2 → rc0=2 >= θ → fix x0=1
-    trail.push_decision(x[1], false); // rc_signed=-2 → rc1=2 >= θ → fix x1=0
+    trail.push_virtual(x[0], true); // rc_signed=2 → rc0=2 >= θ → fix x0=1
+    trail.push_virtual(x[1], false); // rc_signed=-2 → rc1=2 >= θ → fix x1=0
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(2)); // rc0=2, rc1=0
@@ -103,7 +103,7 @@ fn overshoot_equality_no_resolution() {
 fn resolution_against_inequality() {
     // C0 (inequality): x0 - x1 >= 0 → explaining constraint for x1.
     // C1 (inequality): x1 + x2 >= 1 → conflict constraint.
-    // Trail: x0=0 (decision, rc[x0][1]=2), x2=0 (decision, rc[x2][1]=2),
+    // Trail: x0=0 (virtual literal, rc[x0][1]=2), x2=0 (virtual literal, rc[x2][1]=2),
     //         x1=0 (propagated by C0).
     // rc[x1][1]=0 < θ=1.
     //
@@ -120,8 +120,8 @@ fn resolution_against_inequality() {
     let model = b.build();
 
     let mut trail = Trail::new(3);
-    trail.push_decision(x[0], false); // rc_signed=-2 → rc1=2 >= θ → fix x0=0
-    trail.push_decision(x[2], false);
+    trail.push_virtual(x[0], false); // rc_signed=-2 → rc1=2 >= θ → fix x0=0
+    trail.push_virtual(x[2], false);
     trail.push_propagated(x[1], false, c0);
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -212,7 +212,7 @@ fn sibling_weakening_allows_reusing_reason_constraint() {
 fn abort_when_rhs_nonpositive() {
     // Craft a case where resolution drives R to 0.
     // C_conflict (inequality): x1 >= 1. Trail: x1=0 (propagated by E0).
-    // E0 (equality): x0 + x1 = 0 (rhs=0). x0=1 (decision).
+    // E0 (equality): x0 + x1 = 0 (rhs=0). x0=1 (virtual literal).
     // rc[x1] = 0 everywhere. θ=1.
     //
     // Direction from C_conflict: c_1=1, d_C=-1, R=1.
@@ -220,7 +220,7 @@ fn abort_when_rhs_nonpositive() {
     //   λ = -1/a_{E0,x1} = -1/1 = -1.
     //   c_0 += -1×1=-1. c_1=0. eq_weight[E0] += -1. R += -1×0 = 0. R stays 1.
     // Hmm, R stays 1. Let me use E0 with rhs=1:
-    // E0: x0+x1=1. x0=1 (decision). λ=-1. R += -1×1 = -1 → R=0. Abort!
+    // E0: x0+x1=1. x0=1 (virtual literal). λ=-1. R += -1×1 = -1 → R=0. Abort!
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
     let e0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true); // equality, rhs=1
@@ -228,11 +228,11 @@ fn abort_when_rhs_nonpositive() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true); // decision
+    trail.push_virtual(x[0], true); // virtual literal
     trail.push_propagated(x[1], false, e0); // x1=0 propagated by e0
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
-    rc.set_signed(x[0], r(2)); // rc0=2 >= θ=1 → decision to fix x0=1
+    rc.set_signed(x[0], r(2)); // rc0=2 >= θ=1 → virtual literal fixes x0=1
     let theta = r(1);
 
     let mut dir = Direction::new(2, model.matrix.num_constraints());
@@ -261,7 +261,7 @@ fn abort_on_overflow() {
     const L: i64 = 4_000_000_000_000_000_000;
     // C_conflict (inequality): L*x1 >= L → undershoot when x1=0.
     // E0 (equality): 3*x0 + x1 = 0.
-    // Trail: x0=1 (decision, rc0=2), x1=0 (propagated by E0).
+    // Trail: x0=1 (virtual literal, rc0=2), x1=0 (propagated by E0).
     // rc[x1]=0, θ=1.
     //
     // Direction: c_1=L, d_C=-1, R=L.
@@ -275,7 +275,7 @@ fn abort_on_overflow() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true); // rc0=2>=θ → fix x0=1
+    trail.push_virtual(x[0], true); // rc0=2>=θ → fix x0=1
     trail.push_propagated(x[1], false, e0); // x1=0 propagated by E0
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -310,8 +310,8 @@ fn ticks_charged_for_resolution() {
     let model = b.build();
 
     let mut trail = Trail::new(3);
-    trail.push_decision(x[0], false);
-    trail.push_decision(x[2], false);
+    trail.push_virtual(x[0], false);
+    trail.push_virtual(x[2], false);
     trail.push_propagated(x[1], false, c0);
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -347,8 +347,8 @@ fn direction_reset_clears_state() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], false);
-    trail.push_decision(x[1], false);
+    trail.push_virtual(x[0], false);
+    trail.push_virtual(x[1], false);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);
@@ -398,8 +398,8 @@ fn dirty_lists_populated() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], false);
-    trail.push_decision(x[1], false);
+    trail.push_virtual(x[0], false);
+    trail.push_virtual(x[1], false);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);

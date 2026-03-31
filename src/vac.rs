@@ -124,7 +124,7 @@ fn rebuild_root_bound_closure(
     queue.clear();
 
     for &(j, v) in rc_fixed {
-        trail.push_decision(j, v);
+        trail.push_virtual(j, v);
     }
     for c_idx in 0..problem.matrix.num_constraints() {
         queue.enqueue(ConstraintId(c_idx as u32));
@@ -701,7 +701,7 @@ pub fn vac(
                         rc.rc0(j),
                         theta
                     );
-                    trail.push_decision(j, true);
+                    trail.push_virtual(j, true);
                 } else if rc.rc1(j) >= theta {
                     crate::debug_eprintln!(
                         "[VIRT] {}=0 (rc1={} >= theta={})",
@@ -709,7 +709,7 @@ pub fn vac(
                         rc.rc1(j),
                         theta
                     );
-                    trail.push_decision(j, false);
+                    trail.push_virtual(j, false);
                 }
             }
 

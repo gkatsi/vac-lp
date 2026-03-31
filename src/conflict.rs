@@ -575,8 +575,8 @@ pub(crate) fn analyze_conflict_with_root(
                 continue;
             }
             match trail.reason(j) {
-                Reason::Decision => {
-                    crate::debug_eprintln!("[CA] {}: keep decision literal c_j={}", vname(j), c_j);
+                Reason::Virtual => {
+                    crate::debug_eprintln!("[CA] {}: keep virtual literal c_j={}", vname(j), c_j);
                 }
                 Reason::Propagated(e_id) => {
                     let Some(_pos) = trail.position(j) else {

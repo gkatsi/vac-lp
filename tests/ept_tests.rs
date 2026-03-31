@@ -49,9 +49,9 @@ fn setup_worked_example() -> (ReducedCosts, Direction, vac_lp::model::Constraint
     let model = b.build();
 
     let mut trail = Trail::new(3);
-    trail.push_decision(x[0], false);
-    trail.push_decision(x[1], false);
-    trail.push_decision(x[2], false);
+    trail.push_virtual(x[0], false);
+    trail.push_virtual(x[1], false);
+    trail.push_virtual(x[2], false);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);
@@ -101,9 +101,9 @@ fn setup_bottleneck() -> (ReducedCosts, Direction) {
     let model = b.build();
 
     let mut trail = Trail::new(3);
-    trail.push_decision(x[0], false);
-    trail.push_decision(x[1], false);
-    trail.push_decision(x[2], false);
+    trail.push_virtual(x[0], false);
+    trail.push_virtual(x[1], false);
+    trail.push_virtual(x[2], false);
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     // z has rc0=rc1=0 < θ=1, so this setup marks it rounding_zero directly.
@@ -138,8 +138,8 @@ fn negative_coeff_projection_gain() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true); // rc_signed=2, rc0=2
-    trail.push_decision(x[1], false); // rc_signed=-2, rc1=2
+    trail.push_virtual(x[0], true); // rc_signed=2, rc0=2
+    trail.push_virtual(x[1], false); // rc_signed=-2, rc1=2
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(2));
@@ -178,7 +178,7 @@ fn negative_coeff_projection_gain() {
 
 #[test]
 fn infeasible_when_unbounded() {
-    // C: -x = -3 (equality, a=-1, b=-3). Fix x=0 (decision, rc1=2>=θ).
+    // C: -x = -3 (equality, a=-1, b=-3). Fix x=0 (virtual literal, rc1=2>=θ).
     // Overshoot: σ=-1. c_x=(-1)×(-1)=1. R=(-1)×(-3)=3. eq_weight[C]=-1.
     // Breakpoints: x at rc1/c = 2/1 = 2. slope: 3 → 3-1=2 > 0.
     // No d_i>0 slacks (equality). Infeasible.
@@ -188,7 +188,7 @@ fn infeasible_when_unbounded() {
     let model = b.build();
 
     let mut trail = Trail::new(1);
-    trail.push_decision(x[0], false); // rc1=2>=θ → fix x=0
+    trail.push_virtual(x[0], false); // rc1=2>=θ → fix x=0
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(-2)); // rc0=0, rc1=2
@@ -251,7 +251,7 @@ fn ticks_charged_for_step_size() {
 fn hard_constraint_caps_step_size() {
     // After resolve against an inequality E with λ<0, we get d_E>0 in direction.
     // Use: C_conflict (inequality): x1>=1. x1 propagated by E_ineq (inequality, x0-x1>=0, rhs=0).
-    // With x0=0 (decision), E_ineq: residual=0. lhs_max=0 (x1 with a=-1 contributes 0 to max).
+    // With x0=0 (virtual literal), E_ineq: residual=0. lhs_max=0 (x1 with a=-1 contributes 0 to max).
     // Bound tighten: a_{x1}=-1 < 0: lhs_max + (-1) = -1 < 0=residual → force x1=false.
     // So x1=0 propagated by E_ineq. C_conflict undershoot.
     //
@@ -263,7 +263,7 @@ fn hard_constraint_caps_step_size() {
     //
     // Hmm, d_E=-1<0, still no hard constraint.
     //
-    // Let me use C_conflict: x1+x0>=2. x0=0 (decision), x1=0 (propagated by E).
+    // Let me use C_conflict: x1+x0>=2. x0=0 (virtual literal), x1=0 (propagated by E).
     // With x0=0: residual=2. x1 free. lhs_max(x1)=1 < 2 → undershoot conflict.
     // But we need x1 propagated first. E (inequality): x1>=1 as a separate constraint?
     //   E: x1>=1, with x1=0: residual=1, lhs_max=1=residual... bound tighten: lhs_max-1=0<1 → force x1=1!
@@ -299,7 +299,7 @@ fn hard_constraint_caps_step_size() {
     //   Force to false (with a_j>0) is: equality constraint, lhs_min + a_j > residual.
     //
     // So for E (equality, a_{E,x0}>0, propagating x0=false):
-    //   E (equality): x0 + x_k = something. x_k=1 (decision) → residual = b - x_k = b-1.
+    //   E (equality): x0 + x_k = something. x_k=1 (virtual literal) → residual = b - x_k = b-1.
     //   lhs_min for x0 (free, a=1) = 0. lhs_min + a_{x0} = 1 > residual → 1 > b-1 → b < 2.
     //   With b=1: residual=0. lhs_min+1=1>0. Force x0=false.
     //   E (equality): x0 + x_k = 1, x_k=1 → x0=0.
@@ -340,8 +340,8 @@ fn rc_fixed_literals_shift_effective_rhs_in_step_size_and_ept() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true);
-    trail.push_decision(x[1], false);
+    trail.push_virtual(x[0], true);
+    trail.push_virtual(x[1], false);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let theta = r(1);

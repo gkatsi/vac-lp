@@ -291,7 +291,7 @@ direction by walking backward on the trail.
 
 Important implemented choices:
 
-- virtual decisions are terminal: they are not resolved further, but they also
+- virtual literals are terminal: they are not resolved further, but they also
   remain in the direction as signed literals rather than being substituted as
   constants
 - propagated variables are resolved through a per-literal weakened form of
@@ -501,7 +501,7 @@ After conflict analysis, the solver may weaken the derived direction using
 root-valid unit consequences:
 
 - only literals fixed in the root-closure prefix are considered
-- only propagated root literals are used, not virtual decisions
+- only propagated root literals are used, not virtual literals
 - only zero-active-cost literals are targeted
 - the weakening uses the propagation reason row together with the explicit
   Boolean bound rows

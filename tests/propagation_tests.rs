@@ -23,9 +23,9 @@ fn undershoot_conflict_all_fixed_zero() {
     let model = b.build();
 
     let mut trail = Trail::new(3);
-    trail.push_decision(x[0], false);
-    trail.push_decision(x[1], false);
-    trail.push_decision(x[2], false);
+    trail.push_virtual(x[0], false);
+    trail.push_virtual(x[1], false);
+    trail.push_virtual(x[2], false);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut queue = PropQueue::new(model.matrix.num_constraints());
@@ -66,8 +66,8 @@ fn undershoot_conflict_partially_fixed() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], false);
-    trail.push_decision(x[1], false);
+    trail.push_virtual(x[0], false);
+    trail.push_virtual(x[1], false);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut queue = PropQueue::new(model.matrix.num_constraints());
@@ -108,8 +108,8 @@ fn overshoot_conflict_equality() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true);
-    trail.push_decision(x[1], true);
+    trail.push_virtual(x[0], true);
+    trail.push_virtual(x[1], true);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut queue = PropQueue::new(model.matrix.num_constraints());
@@ -148,8 +148,8 @@ fn inequality_lhs_min_exceeds_residual_is_not_conflict() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true);
-    trail.push_decision(x[1], true);
+    trail.push_virtual(x[0], true);
+    trail.push_virtual(x[1], true);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut queue = PropQueue::new(model.matrix.num_constraints());
@@ -185,7 +185,7 @@ fn force_positive_coeff_to_one() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], false);
+    trail.push_virtual(x[0], false);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut queue = PropQueue::new(model.matrix.num_constraints());
@@ -221,7 +221,7 @@ fn simultaneous_forcings_preserve_discovery_order() {
     let model = b.build();
 
     let mut trail = Trail::new(3);
-    trail.push_decision(x[0], false);
+    trail.push_virtual(x[0], false);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut queue = PropQueue::new(model.matrix.num_constraints());
@@ -258,7 +258,7 @@ fn force_positive_coeff_to_zero_overshoot() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true);
+    trail.push_virtual(x[0], true);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut queue = PropQueue::new(model.matrix.num_constraints());
@@ -293,8 +293,8 @@ fn contradiction_with_trail_is_conflict() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], false);
-    trail.push_decision(x[1], false); // x1 pre-fixed to 0
+    trail.push_virtual(x[0], false);
+    trail.push_virtual(x[1], false); // x1 pre-fixed to 0
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut queue = PropQueue::new(model.matrix.num_constraints());
@@ -443,7 +443,7 @@ fn forced_vars_constraints_enqueued() {
     let model = b.build();
 
     let mut trail = Trail::new(3);
-    trail.push_decision(x[0], false);
+    trail.push_virtual(x[0], false);
 
     // Costs=0 so knapsack y_c=0 = rc_slack=0; LP conflict not triggered.
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -569,7 +569,7 @@ fn satisfied_constraint_no_conflict() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_decision(x[0], true);
+    trail.push_virtual(x[0], true);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     let mut queue = PropQueue::new(model.matrix.num_constraints());
