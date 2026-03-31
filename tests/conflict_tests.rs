@@ -1,5 +1,5 @@
 use vac_lp::conflict::{ConflictAnalysisResult, Direction, analyze_conflict};
-use vac_lp::model::ModelBuilder;
+use vac_lp::model::{ConstraintId, ModelBuilder};
 use vac_lp::propagation::ConflictKind;
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
@@ -161,13 +161,13 @@ fn sibling_weakening_allows_reusing_reason_constraint() {
     // C1 (conflict): x0 - x1 >= 0  (RHS=0, undershoot when x0=0 and x1=1)
     //
     // Trail: x0=0 Propagated(C0), x1=1 Propagated(C0) — same reason.
-    // rc1(x0)=5, rc(x1)=0, theta=10, so both literals qualify for resolution.
+    // rc1(x0)=5, rc0(x1)=0, theta=10.
     //
     // Direction from C1 (σ=1): c_{x0}=1, c_{x1}=-1, rhs=0.
     // Trail reversed → x1 first, then x0.
     //   x1 (c=-1): resolve via C0. λ=1. c_{x0}→2, rhs→1.
-    //   x0 (c=2):  resolve via the sibling-weakened form of C0, which
-    //              discharges x1 through its bound row. λ=-2. c_{x0}→0, rhs stays 1.
+    //   x0 (c=2): remains a non-root propagated literal, so a later pass
+    //              reuses the weakened form of C0 and resolves it away.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(5), b.add_variable(0)];
     let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
@@ -178,7 +178,10 @@ fn sibling_weakening_allows_reusing_reason_constraint() {
     trail.push_propagated(x[0], false, c0);
     trail.push_propagated(x[1], true, c0);
 
-    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    for i in 0..model.matrix.num_constraints() {
+        rc.set_rc_slack(ConstraintId(i as u32), r(100));
+    }
     let theta = r(10);
 
     let mut dir = Direction::new(2, model.matrix.num_constraints());
@@ -199,7 +202,7 @@ fn sibling_weakening_allows_reusing_reason_constraint() {
         "expected Ok, got Abort"
     );
     assert_eq!(dir.rhs, r(1));
-    assert_eq!(dir.coeff(x[0]), r(0)); // x0 resolved away on second use of C0
+    assert_eq!(dir.coeff(x[0]), r(0)); // x0 resolved away on the second pass
     assert_eq!(dir.coeff(x[1]), r(0)); // x1 resolved away on first use of C0
 }
 

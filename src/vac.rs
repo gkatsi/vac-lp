@@ -9,7 +9,7 @@ use num_traits::{Signed, Zero};
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::conflict::{ConflictAnalysisResult, Direction, analyze_conflict};
+use crate::conflict::{ConflictAnalysisResult, Direction, analyze_conflict_with_root};
 use crate::ept::{EptStepResult, apply_ept, compute_step_size};
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Problem, VarId};
@@ -303,17 +303,19 @@ fn weaken_direction_with_root_units(
                 slack_updates.insert(reason_c, -reason_delta);
             }
 
+            let mut bound_rhs_delta = zero;
             for &(k, a_k) in &row {
                 if k == j || a_k == 0 {
                     continue;
                 }
-                let (bound_row, mult) = if use_lower_for_positive {
+                let (bound_row, mult, bound_rhs) = if use_lower_for_positive {
                     if a_k > 0 {
                         (
                             lower_bounds[k.0 as usize].unwrap_or_else(|| {
                                 panic!("missing lower bound row for var {}", k.0)
                             }),
                             a_k,
+                            0i64,
                         )
                     } else {
                         (
@@ -321,6 +323,7 @@ fn weaken_direction_with_root_units(
                                 panic!("missing upper bound row for var {}", k.0)
                             }),
                             -a_k,
+                            -1i64,
                         )
                     }
                 } else if a_k > 0 {
@@ -328,12 +331,14 @@ fn weaken_direction_with_root_units(
                         upper_bounds[k.0 as usize]
                             .unwrap_or_else(|| panic!("missing upper bound row for var {}", k.0)),
                         a_k,
+                        -1i64,
                     )
                 } else {
                     (
                         lower_bounds[k.0 as usize]
                             .unwrap_or_else(|| panic!("missing lower bound row for var {}", k.0)),
                         -a_k,
+                        0i64,
                     )
                 };
                 let Some(bound_delta) = checked_mul(alpha, Rational::from(mult)).ok() else {
@@ -344,12 +349,23 @@ fn weaken_direction_with_root_units(
                     return CandidateResult::Overflow;
                 };
                 slack_updates.insert(bound_row, total);
+                let Some(rhs_term) = checked_mul(bound_delta, Rational::from(bound_rhs)).ok()
+                else {
+                    return CandidateResult::Overflow;
+                };
+                let Some(total_rhs) = checked_add(bound_rhs_delta, rhs_term).ok() else {
+                    return CandidateResult::Overflow;
+                };
+                bound_rhs_delta = total_rhs;
             }
 
             let Some(rhs_delta) = checked_mul(alpha, unit_rhs).ok() else {
                 return CandidateResult::Overflow;
             };
-            let Some(new_rhs) = checked_add(dir.rhs, rhs_delta).ok() else {
+            let Some(rhs_total) = checked_add(rhs_delta, bound_rhs_delta).ok() else {
+                return CandidateResult::Overflow;
+            };
+            let Some(new_rhs) = checked_add(dir.rhs, rhs_total).ok() else {
                 return CandidateResult::Overflow;
             };
             for (&i, &delta) in &eq_updates {
@@ -725,36 +741,61 @@ pub fn vac(
             let (conflict_c, kind) = conflict.unwrap();
 
             // ── Phase 3: Conflict analysis ─────────────────────────────────
-            let ca_result = analyze_conflict(
+            let ca_result = analyze_conflict_with_root(
                 conflict_c,
                 kind,
                 problem.matrix,
                 trail,
                 rc,
                 theta,
+                root_len,
+                &rc_fixed_set,
                 &mut dir,
                 ticks,
                 problem.var_names,
             );
 
             if matches!(ca_result, ConflictAnalysisResult::Abort) {
-                // Arithmetic overflow or R<=0: discard this direction, continue.
-                consecutive_discards = 0; // different path, not the same stuck loop
-                continue;
+                // Arithmetic overflow or R<=0: this theta level cannot make
+                // progress through the current conflict. Treat it as blocked
+                // instead of retrying the same analysis indefinitely.
+                theta_blocked = true;
+                break;
             }
 
+            let original_result = compute_step_size(&dir, rc, ticks, &rc_fixed_set);
+            let mut selected_result = original_result;
+            let mut selected_dir = dir.clone();
+
+            let mut weakened_dir = dir.clone();
             let weakened = weaken_direction_with_root_units(
                 problem.matrix,
                 trail,
                 root_len,
                 &lower_bounds,
                 &upper_bounds,
-                &mut dir,
+                &mut weakened_dir,
                 rc,
             );
+            if weakened {
+                let weakened_result = compute_step_size(&weakened_dir, rc, ticks, &rc_fixed_set);
+                let prefer_weakened = match (&selected_result, &weakened_result) {
+                    (EptStepResult::Infeasible, _) => false,
+                    (_, EptStepResult::Infeasible) => true,
+                    (EptStepResult::Discard, EptStepResult::Step(_)) => true,
+                    (EptStepResult::Step(_), EptStepResult::Discard) => false,
+                    (EptStepResult::Discard, EptStepResult::Discard) => false,
+                    (EptStepResult::Step(k0), EptStepResult::Step(k1)) => k1 > k0,
+                };
+                if prefer_weakened {
+                    selected_result = weakened_result;
+                    selected_dir = weakened_dir;
+                }
+            }
+            dir = selected_dir;
 
             // ── Phase 4: Compute step size ─────────────────────────────────
-            match compute_step_size(&dir, rc, ticks, &rc_fixed_set) {
+            match selected_result {
                 EptStepResult::Infeasible => {
                     crate::debug_eprintln!("[EPT] infeasible");
                     return StopReason::Infeasible;
@@ -810,11 +851,8 @@ pub fn vac(
                          vars={total_vars} slacks=[{}]",
                         slack_info.join(", "),
                     );
-                    if !weakened {
-                        theta_blocked = true;
-                        break;
-                    }
-                    continue;
+                    theta_blocked = true;
+                    break;
                 }
                 EptStepResult::Step(k) => {
                     crate::debug_eprintln!("[EPT] step k={}", k);

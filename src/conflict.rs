@@ -7,6 +7,7 @@ use num_traits::Zero;
 
 #[allow(unused_imports)]
 use crate::charge_span;
+use crate::ept::{EptStepResult, compute_step_size};
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
 use crate::rational::{Rational, checked_add, checked_div, checked_mul};
@@ -22,6 +23,7 @@ use crate::trail::{Reason, Trail};
 ///
 /// Stores `Σ_j c_j × x_j + Σ_i d_i × s_i = R`. Uses dirty lists so the
 /// dense arrays can be reset in O(dirty) rather than O(all) time.
+#[derive(Clone)]
 pub struct Direction {
     /// Dense coefficient array indexed by VarId.
     coeff: Vec<Rational>,
@@ -224,6 +226,69 @@ fn find_domain_bound_rows(
     (lower, upper)
 }
 
+fn damages_current_direction(trail: &Trail, j: VarId, c_j: Rational) -> bool {
+    let zero = Rational::zero();
+    match trail.value(j) {
+        Some(false) => c_j > zero,
+        Some(true) => c_j < zero,
+        None => false,
+    }
+}
+
+fn effective_rhs_fixed(dir: &Direction, fixed_set: &[Option<bool>]) -> Option<Rational> {
+    let mut rhs = dir.rhs;
+    for &j in dir.dirty_vars() {
+        let c_j = dir.coeff(j);
+        if c_j == Rational::zero() {
+            continue;
+        }
+        let Some(v) = fixed_set.get(j.0 as usize).copied().flatten() else {
+            continue;
+        };
+        rhs = checked_add(rhs, -c_j * Rational::from(v as i64)).ok()?;
+    }
+    Some(rhs)
+}
+
+fn has_resolvable_propagated_damaging_literal(
+    dir: &Direction,
+    trail: &Trail,
+    rc: &ReducedCosts,
+) -> bool {
+    dir.dirty_vars().iter().any(|&j| {
+        dir.coeff(j) != Rational::zero()
+            && !rc.rounding_zero(j)
+            && damages_current_direction(trail, j, dir.coeff(j))
+            && matches!(trail.reason(j), Reason::Propagated(_))
+    })
+}
+
+fn consider_candidate(
+    dir: &Direction,
+    rc: &ReducedCosts,
+    rc_fixed_set: &[Option<bool>],
+    best_dir: &mut Option<Direction>,
+    best_score: &mut Option<Rational>,
+) {
+    let Some(rhs) = effective_rhs_fixed(dir, rc_fixed_set) else {
+        return;
+    };
+    let mut tmp_ticks = TickCounter::unlimited();
+    let score = match compute_step_size(dir, rc, &mut tmp_ticks, rc_fixed_set) {
+        EptStepResult::Step(k) if k > Rational::zero() => match checked_mul(rhs, k) {
+            Ok(v) => v,
+            Err(_) => return,
+        },
+        EptStepResult::Infeasible => Rational::from(i64::MAX / 4),
+        EptStepResult::Discard => return,
+        EptStepResult::Step(_) => return,
+    };
+    if best_score.as_ref().is_none_or(|best| score > *best) {
+        *best_score = Some(score);
+        *best_dir = Some(dir.clone());
+    }
+}
+
 /// Analyse the conflict at `conflict_c` and fill `dir` with the resulting
 /// direction. Internally resets `dir` before use.
 ///
@@ -236,6 +301,35 @@ pub fn analyze_conflict(
     trail: &Trail,
     rc: &ReducedCosts,
     theta: Rational,
+    dir: &mut Direction,
+    ticks: &mut TickCounter,
+    var_names: &[String],
+) -> ConflictAnalysisResult {
+    analyze_conflict_with_root(
+        conflict_c,
+        kind,
+        matrix,
+        trail,
+        rc,
+        theta,
+        0,
+        &[],
+        dir,
+        ticks,
+        var_names,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn analyze_conflict_with_root(
+    conflict_c: ConstraintId,
+    kind: ConflictKind,
+    matrix: &ConstraintMatrix,
+    trail: &Trail,
+    rc: &ReducedCosts,
+    theta: Rational,
+    _root_len: usize,
+    rc_fixed_set: &[Option<bool>],
     dir: &mut Direction,
     ticks: &mut TickCounter,
     var_names: &[String],
@@ -265,13 +359,6 @@ pub fn analyze_conflict(
     };
 
     let zero = Rational::zero();
-    let damages_current_direction = |j: VarId, c_j: Rational| -> bool {
-        match trail.value(j) {
-            Some(false) => c_j > zero,
-            Some(true) => c_j < zero,
-            None => false,
-        }
-    };
     let sigma: Rational = if kind.overshoot() {
         Rational::from(-1i64)
     } else {
@@ -429,26 +516,13 @@ pub fn analyze_conflict(
         }
     }
 
-    // ── Resolution loop ────────────────────────────────────────────────────
-    //
-    // Walk the trail backwards (latest → earliest). For each variable j on
-    // the trail, if j is in the current direction with active_rc < θ, process
-    // it immediately. Variables added to the direction by Propagated resolution
-    // are always at earlier trail positions, so a single backwards pass
-    // processes them in the correct order — O(trail + total_row_sizes).
-    //
-    // ── Clausal reason marking ──────────────────────────────────────────
-    //
-    // Only resolve variables that are part of the "removal chain": literals
-    // whose trail assignment *decreases* the slack of the conflicting (or
-    // explaining) constraint. This prevents resolution from pulling in
-    // variables through equality constraints that don't contribute to the
-    // conflict, which would introduce zero-breakpoint variables and cause
-    // infinite k=0 discard loops.
+    // ── Multi-pass resolution loop ────────────────────────────────────────
     let nv = dir.coeff.len();
     let nc = matrix.num_constraints();
     let (lower_bounds, upper_bounds) = find_domain_bound_rows(matrix, nv);
     let mut resolved_by_reason: Vec<Vec<VarId>> = vec![Vec::new(); nc];
+    let mut used_stamp = vec![0u32; nc];
+    let mut current_pass = 0u32;
     let mut marked = vec![false; nv];
     mark_reason(
         conflict_c,
@@ -469,253 +543,276 @@ pub fn analyze_conflict(
             .join(", ")
     );
 
-    for j in trail.iter_rev() {
-        let c_j = dir.coeff[j.0 as usize];
-        if c_j == zero {
-            continue;
+    let mut best_dir: Option<Direction> = None;
+    let mut best_score: Option<Rational> = None;
+    consider_candidate(dir, rc, rc_fixed_set, &mut best_dir, &mut best_score);
+
+    let _ = theta;
+    loop {
+        if current_pass == u32::MAX {
+            used_stamp.fill(0);
+            current_pass = 1;
+        } else {
+            current_pass += 1;
         }
-        if rc.rounding_zero(j) {
-            crate::debug_eprintln!("[CA] {}: skip (rounding_zero)", vname(j));
-            continue;
-        }
-        let active_rc = if c_j > zero { rc.rc1(j) } else { rc.rc0(j) };
-        if active_rc >= theta {
-            crate::debug_eprintln!(
-                "[CA] {}: skip (active_rc={} >= theta={})",
-                vname(j),
-                active_rc,
-                theta
-            );
-            continue;
-        }
-        match trail.reason(j) {
-            Reason::Decision => {
-                crate::debug_eprintln!("[CA] {}: keep decision literal c_j={}", vname(j), c_j);
+        let mut pass_progress = false;
+
+        for j in trail.iter_rev() {
+            let c_j = dir.coeff[j.0 as usize];
+            if c_j == zero {
+                continue;
             }
-            Reason::Propagated(e_id) => {
-                // Only resolve variables that are in the clausal reason.
-                // This prevents resolution from pulling in zero-breakpoint
-                // variables through equality constraints that don't contribute
-                // to the conflict.
-                if !marked[j.0 as usize] {
-                    crate::debug_eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
-                    continue;
-                }
-                // `marked` is only a coarse prefilter. After earlier
-                // resolutions the sign of `c_j` may have flipped, so this
-                // variable may no longer be damaging in the current direction.
-                // In that case the old mark is stale and we must not resolve.
-                if !damages_current_direction(j, c_j) {
-                    crate::debug_eprintln!(
-                        "[CA] {}: skip (stale reason mark; assignment no longer damages c_j={})",
-                        vname(j),
-                        c_j
-                    );
-                    continue;
-                }
-                // Never resolve through the conflict row itself: that would be
-                // a circular explanation. Other reason rows may be reused for
-                // distinct sibling propagations after weakening.
-                if e_id == conflict_c {
-                    crate::debug_eprintln!(
-                        "[CA] {}: skip (C{} is the conflict row)",
-                        vname(j),
-                        e_id.0
-                    );
-                    continue;
-                }
-                // Collect E's row once (used for tick charge and iteration).
-                let e_row: Vec<(VarId, i64)> = matrix.row(e_id).collect();
+            if rc.rounding_zero(j) {
+                crate::debug_eprintln!("[CA] {}: skip (rounding_zero)", vname(j));
+                continue;
+            }
+            if !damages_current_direction(trail, j, c_j) {
                 crate::debug_eprintln!(
-                    "[CA] {}: resolve via C{} ({}{}) c_j={} active_rc={}",
+                    "[CA] {}: skip (assignment no longer damages c_j={})",
                     vname(j),
-                    e_id.0,
-                    e_row
-                        .iter()
-                        .map(|(k, a)| format!(
-                            "{}{}",
-                            if *a == 1 {
-                                "".to_string()
-                            } else if *a == -1 {
-                                "-".to_string()
-                            } else {
-                                a.to_string()
-                            },
-                            vname(*k)
-                        ))
-                        .collect::<Vec<_>>()
-                        .join("+")
-                        .replace("+-", "-"),
-                    if matrix.is_equality(e_id) {
-                        format!("={}", matrix.rhs(e_id))
-                    } else {
-                        format!(">={}", matrix.rhs(e_id))
-                    },
-                    c_j,
-                    active_rc,
+                    c_j
                 );
-                let nnz = e_row.len() as u64;
-                charge_span!(
-                    ticks,
-                    RESOLUTION_ALPHA * nnz + RESOLUTION_BETA,
-                    "conflict_resolution"
-                );
-
-                // Find a_{E,j}.
-                let a_e_j = e_row
-                    .iter()
-                    .find(|(k, _)| *k == j)
-                    .map(|(_, a)| *a)
-                    .expect("explaining constraint must contain resolved variable");
-
-                // Mark the clausal reason for this propagation: which other
-                // fixed variables contributed to forcing j?
-                // Undershoot forcing: (a_e_j > 0 && val=true) or (a_e_j < 0 && val=false)
-                // Overshoot forcing (equality only): the opposite sign case.
-                let val_j = trail.value(j).unwrap_or(false);
-                let prop_overshoot = matrix.is_equality(e_id) && ((a_e_j > 0) != val_j);
-                mark_reason(e_id, prop_overshoot, matrix, trail, &mut marked, Some(j));
-
-                // Reuse weakening: when the same row is used again later in
-                // conflict analysis, weaken away only those sibling literals
-                // that were already resolved through this row earlier.
-                let sigma = if prop_overshoot { -1i64 } else { 1i64 };
-                let mut weakened_vars = vec![false; nv];
-                let mut weakened_bounds: Vec<(ConstraintId, Rational)> = Vec::new();
-                let mut weakened_rhs_delta = zero;
-                let previously_resolved = &resolved_by_reason[e_id.0 as usize];
-                for &(k, a_k) in &e_row {
-                    if k == j
-                        || trail.reason(k) != Reason::Propagated(e_id)
-                        || !previously_resolved.contains(&k)
-                    {
+                continue;
+            }
+            match trail.reason(j) {
+                Reason::Decision => {
+                    crate::debug_eprintln!("[CA] {}: keep decision literal c_j={}", vname(j), c_j);
+                }
+                Reason::Propagated(e_id) => {
+                    let Some(_pos) = trail.position(j) else {
+                        crate::debug_eprintln!("[CA] {}: skip (missing trail position)", vname(j));
+                        continue;
+                    };
+                    // Only resolve variables that are in the clausal reason.
+                    // This prevents resolution from pulling in zero-breakpoint
+                    // variables through equality constraints that don't contribute
+                    // to the conflict.
+                    if !marked[j.0 as usize] {
+                        crate::debug_eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
                         continue;
                     }
-                    let Some(val_k) = trail.value(k) else {
+                    if e_id == conflict_c {
+                        crate::debug_eprintln!(
+                            "[CA] {}: skip (C{} is the conflict row)",
+                            vname(j),
+                            e_id.0
+                        );
                         continue;
-                    };
-                    let oriented = sigma * a_k;
-                    let bound = if !val_k && oriented < 0 {
-                        lower_bounds[k.0 as usize].map(|row| (row, Rational::from(-a_k), zero))
-                    } else if val_k && oriented > 0 {
-                        upper_bounds[k.0 as usize]
-                            .map(|row| (row, Rational::from(a_k), Rational::from(-1i64)))
-                    } else {
-                        None
-                    };
-                    let Some((bound_row, beta, bound_rhs)) = bound else {
+                    }
+                    if used_stamp[e_id.0 as usize] == current_pass {
+                        crate::debug_eprintln!(
+                            "[CA] {}: skip (C{} already used in pass {})",
+                            vname(j),
+                            e_id.0,
+                            current_pass
+                        );
                         continue;
-                    };
-                    weakened_vars[k.0 as usize] = true;
-                    weakened_bounds.push((bound_row, beta));
-                    weakened_rhs_delta = match checked_add(
-                        weakened_rhs_delta,
-                        match checked_mul(beta, bound_rhs) {
+                    }
+                    let active_rc = if c_j > zero { rc.rc1(j) } else { rc.rc0(j) };
+                    // Collect E's row once (used for tick charge and iteration).
+                    let e_row: Vec<(VarId, i64)> = matrix.row(e_id).collect();
+                    crate::debug_eprintln!(
+                        "[CA] {}: resolve via C{} ({}{}) c_j={} active_rc={}",
+                        vname(j),
+                        e_id.0,
+                        e_row
+                            .iter()
+                            .map(|(k, a)| format!(
+                                "{}{}",
+                                if *a == 1 {
+                                    "".to_string()
+                                } else if *a == -1 {
+                                    "-".to_string()
+                                } else {
+                                    a.to_string()
+                                },
+                                vname(*k)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join("+")
+                            .replace("+-", "-"),
+                        if matrix.is_equality(e_id) {
+                            format!("={}", matrix.rhs(e_id))
+                        } else {
+                            format!(">={}", matrix.rhs(e_id))
+                        },
+                        c_j,
+                        active_rc,
+                    );
+                    let nnz = e_row.len() as u64;
+                    charge_span!(
+                        ticks,
+                        RESOLUTION_ALPHA * nnz + RESOLUTION_BETA,
+                        "conflict_resolution"
+                    );
+
+                    // Find a_{E,j}.
+                    let a_e_j = e_row
+                        .iter()
+                        .find(|(k, _)| *k == j)
+                        .map(|(_, a)| *a)
+                        .expect("explaining constraint must contain resolved variable");
+
+                    // Mark the clausal reason for this propagation: which other
+                    // fixed variables contributed to forcing j?
+                    // Undershoot forcing: (a_e_j > 0 && val=true) or (a_e_j < 0 && val=false)
+                    // Overshoot forcing (equality only): the opposite sign case.
+                    let val_j = trail.value(j).unwrap_or(false);
+                    let prop_overshoot = matrix.is_equality(e_id) && ((a_e_j > 0) != val_j);
+                    mark_reason(e_id, prop_overshoot, matrix, trail, &mut marked, Some(j));
+
+                    // Reuse weakening: when the same row is used again later in
+                    // conflict analysis, weaken away only those sibling literals
+                    // that were already resolved through this row earlier.
+                    let sigma = if prop_overshoot { -1i64 } else { 1i64 };
+                    let mut weakened_vars = vec![false; nv];
+                    let mut weakened_bounds: Vec<(ConstraintId, Rational)> = Vec::new();
+                    let mut weakened_rhs_delta = zero;
+                    let previously_resolved = &resolved_by_reason[e_id.0 as usize];
+                    for &(k, a_k) in &e_row {
+                        if k == j
+                            || trail.reason(k) != Reason::Propagated(e_id)
+                            || !previously_resolved.contains(&k)
+                        {
+                            continue;
+                        }
+                        let Some(val_k) = trail.value(k) else {
+                            continue;
+                        };
+                        let oriented = sigma * a_k;
+                        let bound = if !val_k && oriented < 0 {
+                            lower_bounds[k.0 as usize].map(|row| (row, Rational::from(-a_k), zero))
+                        } else if val_k && oriented > 0 {
+                            upper_bounds[k.0 as usize]
+                                .map(|row| (row, Rational::from(a_k), Rational::from(-1i64)))
+                        } else {
+                            None
+                        };
+                        let Some((bound_row, beta, bound_rhs)) = bound else {
+                            continue;
+                        };
+                        weakened_vars[k.0 as usize] = true;
+                        weakened_bounds.push((bound_row, beta));
+                        weakened_rhs_delta = match checked_add(
+                            weakened_rhs_delta,
+                            match checked_mul(beta, bound_rhs) {
+                                Ok(v) => v,
+                                Err(_) => return ConflictAnalysisResult::Abort,
+                            },
+                        ) {
                             Ok(v) => v,
                             Err(_) => return ConflictAnalysisResult::Abort,
-                        },
-                    ) {
-                        Ok(v) => v,
-                        Err(_) => return ConflictAnalysisResult::Abort,
-                    };
-                }
-
-                // λ = -c_j / a_{E,j}
-                let lambda = match checked_div(-c_j, Rational::from(a_e_j)) {
-                    Ok(v) => v,
-                    Err(_) => return ConflictAnalysisResult::Abort,
-                };
-
-                // Update other variables in E.
-                for &(k, a_k) in &e_row {
-                    if k == j || weakened_vars[k.0 as usize] {
-                        continue;
+                        };
                     }
-                    let term = match checked_mul(lambda, Rational::from(a_k)) {
-                        Ok(v) => v,
-                        Err(_) => return ConflictAnalysisResult::Abort,
-                    };
-                    let old = dir.coeff[k.0 as usize];
-                    let new_val = match checked_add(old, term) {
-                        Ok(v) => v,
-                        Err(_) => return ConflictAnalysisResult::Abort,
-                    };
-                    if old == zero && new_val != zero {
-                        dir.dirty_vars.push(k);
-                    }
-                    dir.coeff[k.0 as usize] = new_val;
-                }
 
-                // Zero out resolved variable.
-                dir.coeff[j.0 as usize] = zero;
+                    // λ = -c_j / a_{E,j}
+                    let lambda = match checked_div(-c_j, Rational::from(a_e_j)) {
+                        Ok(v) => v,
+                        Err(_) => return ConflictAnalysisResult::Abort,
+                    };
 
-                // Update slack or eq_weight for E.
-                if matrix.is_equality(e_id) {
-                    let old_ew = dir.eq_weight[e_id.0 as usize];
-                    let new_ew = match checked_add(old_ew, lambda) {
-                        Ok(v) => v,
-                        Err(_) => return ConflictAnalysisResult::Abort,
-                    };
-                    if old_ew == zero && new_ew != zero {
-                        dir.dirty_eq_weights.push(e_id);
+                    // Update other variables in E.
+                    for &(k, a_k) in &e_row {
+                        if k == j || weakened_vars[k.0 as usize] {
+                            continue;
+                        }
+                        let term = match checked_mul(lambda, Rational::from(a_k)) {
+                            Ok(v) => v,
+                            Err(_) => return ConflictAnalysisResult::Abort,
+                        };
+                        let old = dir.coeff[k.0 as usize];
+                        let new_val = match checked_add(old, term) {
+                            Ok(v) => v,
+                            Err(_) => return ConflictAnalysisResult::Abort,
+                        };
+                        if old == zero && new_val != zero {
+                            dir.dirty_vars.push(k);
+                        }
+                        dir.coeff[k.0 as usize] = new_val;
                     }
-                    dir.eq_weight[e_id.0 as usize] = new_ew;
-                } else {
-                    // d_E += λ × (−1)
-                    let old_sc = dir.slack_coeff[e_id.0 as usize];
-                    let new_sc = match checked_add(old_sc, -lambda) {
-                        Ok(v) => v,
-                        Err(_) => return ConflictAnalysisResult::Abort,
-                    };
-                    if old_sc == zero && new_sc != zero {
-                        dir.dirty_slacks.push(e_id);
-                    }
-                    dir.slack_coeff[e_id.0 as usize] = new_sc;
-                }
 
-                for (bound_row, beta) in weakened_bounds {
-                    let delta = match checked_mul(-lambda, beta) {
-                        Ok(v) => v,
-                        Err(_) => return ConflictAnalysisResult::Abort,
-                    };
-                    let old_sc = dir.slack_coeff[bound_row.0 as usize];
-                    let new_sc = match checked_add(old_sc, delta) {
-                        Ok(v) => v,
-                        Err(_) => return ConflictAnalysisResult::Abort,
-                    };
-                    if old_sc == zero && new_sc != zero {
-                        dir.dirty_slacks.push(bound_row);
-                    }
-                    dir.slack_coeff[bound_row.0 as usize] = new_sc;
-                }
+                    // Zero out resolved variable.
+                    dir.coeff[j.0 as usize] = zero;
 
-                // Update RHS: R += λ × (b_E + weakening rhs delta).
-                let b_e = Rational::from(matrix.rhs(e_id));
-                let weakened_rhs = match checked_add(b_e, weakened_rhs_delta) {
-                    Ok(v) => v,
-                    Err(_) => return ConflictAnalysisResult::Abort,
-                };
-                let rhs_delta = match checked_mul(lambda, weakened_rhs) {
-                    Ok(v) => v,
-                    Err(_) => return ConflictAnalysisResult::Abort,
-                };
-                let old_rhs = dir.rhs;
-                dir.rhs = match checked_add(dir.rhs, rhs_delta) {
-                    Ok(v) => v,
-                    Err(_) => return ConflictAnalysisResult::Abort,
-                };
-                if !resolved_by_reason[e_id.0 as usize].contains(&j) {
-                    resolved_by_reason[e_id.0 as usize].push(j);
+                    // Update slack or eq_weight for E.
+                    if matrix.is_equality(e_id) {
+                        let old_ew = dir.eq_weight[e_id.0 as usize];
+                        let new_ew = match checked_add(old_ew, lambda) {
+                            Ok(v) => v,
+                            Err(_) => return ConflictAnalysisResult::Abort,
+                        };
+                        if old_ew == zero && new_ew != zero {
+                            dir.dirty_eq_weights.push(e_id);
+                        }
+                        dir.eq_weight[e_id.0 as usize] = new_ew;
+                    } else {
+                        // d_E += λ × (−1)
+                        let old_sc = dir.slack_coeff[e_id.0 as usize];
+                        let new_sc = match checked_add(old_sc, -lambda) {
+                            Ok(v) => v,
+                            Err(_) => return ConflictAnalysisResult::Abort,
+                        };
+                        if old_sc == zero && new_sc != zero {
+                            dir.dirty_slacks.push(e_id);
+                        }
+                        dir.slack_coeff[e_id.0 as usize] = new_sc;
+                    }
+
+                    for (bound_row, beta) in weakened_bounds {
+                        let delta = match checked_mul(-lambda, beta) {
+                            Ok(v) => v,
+                            Err(_) => return ConflictAnalysisResult::Abort,
+                        };
+                        let old_sc = dir.slack_coeff[bound_row.0 as usize];
+                        let new_sc = match checked_add(old_sc, delta) {
+                            Ok(v) => v,
+                            Err(_) => return ConflictAnalysisResult::Abort,
+                        };
+                        if old_sc == zero && new_sc != zero {
+                            dir.dirty_slacks.push(bound_row);
+                        }
+                        dir.slack_coeff[bound_row.0 as usize] = new_sc;
+                    }
+
+                    // Update RHS: R += λ × (b_E + weakening rhs delta).
+                    let b_e = Rational::from(matrix.rhs(e_id));
+                    let weakened_rhs = match checked_add(b_e, weakened_rhs_delta) {
+                        Ok(v) => v,
+                        Err(_) => return ConflictAnalysisResult::Abort,
+                    };
+                    let rhs_delta = match checked_mul(lambda, weakened_rhs) {
+                        Ok(v) => v,
+                        Err(_) => return ConflictAnalysisResult::Abort,
+                    };
+                    let old_rhs = dir.rhs;
+                    dir.rhs = match checked_add(dir.rhs, rhs_delta) {
+                        Ok(v) => v,
+                        Err(_) => return ConflictAnalysisResult::Abort,
+                    };
+                    if !resolved_by_reason[e_id.0 as usize].contains(&j) {
+                        resolved_by_reason[e_id.0 as usize].push(j);
+                    }
+                    used_stamp[e_id.0 as usize] = current_pass;
+                    pass_progress = true;
+                    consider_candidate(dir, rc, rc_fixed_set, &mut best_dir, &mut best_score);
+                    crate::debug_eprintln!(
+                        "[CA]   λ={} rhs: {}→{}  dir: {}",
+                        lambda,
+                        old_rhs,
+                        dir.rhs,
+                        format_direction(dir),
+                    );
                 }
-                crate::debug_eprintln!(
-                    "[CA]   λ={} rhs: {}→{}  dir: {}",
-                    lambda,
-                    old_rhs,
-                    dir.rhs,
-                    format_direction(dir),
-                );
             }
         }
+
+        if !pass_progress || !has_resolvable_propagated_damaging_literal(dir, trail, rc) {
+            break;
+        }
+    }
+
+    if let Some(best) = best_dir {
+        *dir = best;
     }
 
     // Defensive check: discard direction if R ≤ 0.

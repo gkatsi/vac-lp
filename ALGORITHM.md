@@ -299,16 +299,18 @@ Important implemented choices:
 - equalities contribute signed resolution weights
 - inequalities contribute slack-direction coefficients
 
-The weakened literals are the non-pivot literals discharged by the bound rows
-used to specialize the source reason to the current propagated literal. This
-includes only sibling literals that were propagated by the same source row.
+The weakening state is persistent across passes. For each source row `E`, the
+solver records which propagated literals have already been resolved through
+`E`. On a later use of `E`, the row is weakened by discharging exactly those
+previously resolved sibling literals through the corresponding Boolean bound
+rows.
 
 This is intentionally narrower than a general "use every fixed contributor in
 the proof" weakening. Virtual decisions, root implications, and unrelated
 earlier propagations are not discharged here. The goal is a minimal change to
 the current implementation: when one source row propagates several literals,
-resolving on one of them first weakens away the others instead of carrying them
-into the derived direction.
+later reuses of that row first weaken away the siblings already resolved in
+earlier passes.
 
 The weakening is performed before any conflict-analysis multiplier `lambda` is
 applied. It is therefore a symbolic preprocessing of the reason row, not a
@@ -329,8 +331,75 @@ ordinary row multipliers. Bound rows are ordinary inequalities in the working
 model, so their contributions appear in the direction as ordinary slack
 coefficients on those bound constraints.
 
-Conflict analysis may therefore resolve the same source row more than once when
-distinct propagated literals use distinct weakened reasons.
+Conflict analysis is multi-pass rather than a single reverse-trail scan.
+
+### 9.1 Multi-Pass Trail Traversal
+
+The solver keeps:
+
+- `resolved_by_reason[E]`: the set of propagated literals previously resolved
+  through source row `E`
+- `used_stamp[E]`: the most recent trail pass in which `E` has been used
+- `current_pass`: the current pass stamp
+
+At the beginning of each pass, `current_pass` is incremented. If the stamp
+space is exhausted, the solver resets all `used_stamp[E]` entries to `0` and
+restarts from `1`. This avoids clearing a large `used_in_pass` array on every
+extra pass.
+
+Within one pass, each source row may be used at most once. Across passes, the
+same source row may be used again, but only in its weakened form.
+
+The traversal criterion is not "active reduced cost below `theta`". The solver
+focuses only on damaging zero-cost literals:
+
+- if `c_j > 0`, the current trail value must be `x_j = 0` and `rc1(j) = 0`
+- if `c_j < 0`, the current trail value must be `x_j = 1` and `rc0(j) = 0`
+
+Only such literals can create an immediate zero-step bottleneck in EPT, so
+they are the literals conflict analysis tries to eliminate.
+
+Each pass is:
+
+1. walk the trail backward
+2. skip literals not currently present in the direction
+3. skip literals whose current assignment no longer damages the current sign of
+   the direction coefficient
+4. if the literal lies in the root prefix, try root/bound weakening instead of
+   reason resolution
+5. if it is propagated by a row `E` and `used_stamp[E] != current_pass`,
+   resolve with `Weaken(E, resolved_by_reason[E])`
+6. mark `used_stamp[E] = current_pass` and append the pivot literal to
+   `resolved_by_reason[E]`
+7. after every successful transformation, rerun root/bound weakening eagerly
+   and score the resulting direction as a candidate
+
+The pass stops at the beginning of the trail. Then:
+
+- if the pass made no successful transformation, conflict analysis terminates
+- otherwise, if damaging zero-cost propagated literals still remain, another
+  backward pass starts
+
+So the implemented approximation is not a full worklist/fixpoint analysis. It
+uses repeated backward passes because that tends to cover most propagation
+steps quickly, and those earlier intermediate directions can produce better EPT
+steps than a fully closed derivation.
+
+### 9.2 Candidate Directions
+
+Conflict analysis does not automatically return the most-resolved direction.
+Instead, after each successful resolution or root/bound weakening, the solver
+considers the current post-root-weakened direction as an EPT candidate and
+keeps the best one seen.
+
+The intended reason is algorithmic rather than logical: more resolution is not
+monotone with respect to EPT gain. A later pass may remove literals that were
+helping the current one-dimensional dual improvement, or may replace them with
+low-breakpoint literals or positive slack coefficients that cap the step
+earlier.
+
+The result returned by conflict analysis is therefore the best intermediate
+direction found during the multi-pass process, not necessarily the last one.
 
 The result is a sparse direction containing:
 
@@ -387,7 +456,33 @@ The step-size logic can return:
 - discard, if the best step is effectively zero
 - infeasible, if the direction remains improving without any finite cap
 
-### 10.1 Zero-Step Slack Hard Caps
+### 10.1 Candidate Scoring Proxy
+
+When conflict analysis compares intermediate directions, it uses a conservative
+proxy for eventual EPT gain rather than the amount of performed resolution.
+
+The proxy starts from the effective RHS
+
+`R_eff = R - sum_fixed c_j v_j`
+
+and computes:
+
+- any hard cap from positive inequality-slack coefficients
+- a breakpoint sweep using only positive variable coefficients
+
+So if `c_j > 0`, the proxy uses breakpoint `rc1(j) / c_j`; negative
+coefficients are ignored in the conservative score. The first positive-only
+bottleneck, combined with the slack hard cap, gives a proxy step size
+`k_proxy`. The candidate score is then
+
+`score(dir) = R_eff * k_proxy`
+
+This is deliberately conservative. It favors directions that retain a large
+positive effective RHS and delay their first real positive-literal bottleneck,
+while penalizing directions that accumulate immediate slack caps or other
+obvious zero-step structure.
+
+### 10.2 Zero-Step Slack Hard Caps
 
 If an inequality slack imposes a hard cap `k <= rc_slack / d` with:
 
@@ -400,7 +495,7 @@ In the current algorithm this is treated as a bug, not as a suppressible
 zero-progress case. The intended invariant is that such a direction should not
 be produced by the maintained dual/conflict-analysis pipeline.
 
-### 10.2 Post-Analysis Root-Unit Weakening
+### 10.3 Post-Analysis Root-Unit Weakening
 
 After conflict analysis, the solver may weaken the derived direction using
 root-valid unit consequences:

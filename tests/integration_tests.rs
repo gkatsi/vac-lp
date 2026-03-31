@@ -175,6 +175,7 @@ fn regression_worked_example_converges() {
 #[test]
 fn regression_test_instances_match_expected_bounds() {
     let expected = [
+        ("diminishing-step.lp", SolveResult::VACConsistent, r(1610)),
         (
             "dual_feasibility_violation-2.lp",
             SolveResult::VACConsistent,
