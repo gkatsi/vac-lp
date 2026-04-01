@@ -592,24 +592,6 @@ fn verify_dual(
     }
 }
 
-/// Run the full VAC algorithm: F∅IC preprocessing then the theta-schedule loop.
-///
-/// Expert-level API. Most callers should prefer [`crate::solver::Solver`],
-/// which normalizes missing Boolean domain rows before solving.
-///
-/// Direct callers must provide a normalized Boolean model:
-/// - every Boolean variable must have explicit domain rows `x >= 0` and
-///   `-x >= -1`
-/// - `problem.var_index` must match `problem.matrix`
-/// - `rc` must be sized for the matrix/variable dimensions in `problem`
-///
-/// - `ε` = 1/1_000_000 (minimum theta threshold).
-/// - Automatically selects initial θ = max(rc[j][v]) over all variables/sides.
-/// - Halves θ when a theta level finds no improvement.
-/// - Emits [`VacEvent::Foic`] after each improving F∅IC pass and
-///   [`VacEvent::Theta`] at the end of each outer-loop VAC pass.
-/// - When `upper_bound` is provided, performs reduced-cost fixing after every
-///   EPT step and appends newly fixed `(VarId, value)` pairs to `rc_fixed`.
 pub fn vac(
     problem: &Problem<'_>,
     rc: &mut ReducedCosts,

@@ -556,7 +556,6 @@ pub(crate) fn analyze_conflict_with_root(
             current_pass += 1;
         }
         let mut pass_progress = false;
-
         for j in trail.iter_rev() {
             let c_j = dir.coeff[j.0 as usize];
             if c_j == zero {
@@ -794,7 +793,6 @@ pub(crate) fn analyze_conflict_with_root(
                     }
                     used_stamp[e_id.0 as usize] = current_pass;
                     pass_progress = true;
-                    consider_candidate(dir, rc, rc_fixed_set, &mut best_dir, &mut best_score);
                     crate::debug_eprintln!(
                         "[CA]   λ={} rhs: {}→{}  dir: {}",
                         lambda,
@@ -806,6 +804,9 @@ pub(crate) fn analyze_conflict_with_root(
             }
         }
 
+        if pass_progress {
+            consider_candidate(dir, rc, rc_fixed_set, &mut best_dir, &mut best_score);
+        }
         if !pass_progress || !has_resolvable_propagated_damaging_literal(dir, trail, rc) {
             break;
         }
