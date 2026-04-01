@@ -41,6 +41,8 @@ struct TransformedVar {
     w_j: i64,
     c_j: Rational,
     complemented: bool,
+    ratio: Option<Rational>,
+    chosen: bool,
 }
 
 pub fn solve_knapsack(
@@ -82,6 +84,8 @@ pub fn solve_knapsack(
                 w_j,
                 c_j: -v.c_j,
                 complemented: true,
+                ratio: ratio_parts(-v.c_j, w_j),
+                chosen: false,
             });
         } else {
             transformed.push(TransformedVar {
@@ -89,41 +93,24 @@ pub fn solve_knapsack(
                 w_j: v.a_j,
                 c_j: v.c_j,
                 complemented: false,
+                ratio: ratio_parts(v.c_j, v.a_j),
+                chosen: false,
             });
         }
     }
 
-    let (y_c, transformed_forced) =
-        solve_positive_knapsack(&transformed, rc_slack, transformed_residual);
-
-    let forced = transformed_forced
-        .into_iter()
-        .map(|(idx, forced_val)| {
-            let v = &transformed[idx];
-            let original_val = if v.complemented {
-                !forced_val
-            } else {
-                forced_val
-            };
-            (v.id, original_val)
-        })
-        .collect();
-
-    KnapsackResult { y_c, forced }
+    solve_positive_knapsack(&mut transformed, rc_slack, transformed_residual)
 }
 
 fn solve_positive_knapsack(
-    vars: &[TransformedVar],
+    vars: &mut [TransformedVar],
     rc_slack: Option<Rational>,
     residual: Rational,
-) -> (Rational, Vec<(usize, bool)>) {
+) -> KnapsackResult {
     debug_assert!(vars.iter().all(|v| v.w_j >= 0));
     let has_complements = vars.iter().any(|v| v.complemented);
 
-    let ratios: Vec<Option<Rational>> = vars.iter().map(ratio).collect();
-
-    let mut order: Vec<usize> = (0..vars.len()).collect();
-    order.sort_by(|&i, &j| match (ratios[i], ratios[j]) {
+    vars.sort_by(|a, b| match (a.ratio, b.ratio) {
         (Some(a), Some(b)) => a.cmp(&b),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
@@ -134,7 +121,6 @@ fn solve_positive_knapsack(
     let mut remaining = residual;
     let mut y_c: Option<Rational> = None;
     let mut split_idx: Option<usize> = None;
-    let mut chosen = vec![false; vars.len()];
     let mut phase_b_used = false;
     let mut exact_fill_ratio: Option<Rational> = None;
     let mut exact_fill_complemented = false;
@@ -153,11 +139,11 @@ fn solve_positive_knapsack(
     //
     // After exact fill (remaining = 0) with an inequality, the scan
     // continues into Phase B so that cheap-enough variables are not missed.
-    'scan: for &i in &order {
-        let Some(r_i) = ratios[i] else {
+    'scan: for (i, v) in vars.iter_mut().enumerate() {
+        let Some(r_i) = v.ratio else {
             break 'scan;
         };
-        let contribution = Rational::from(vars[i].w_j);
+        let contribution = Rational::from(v.w_j);
 
         if remaining > zero {
             // Phase A: fill the knapsack.
@@ -166,7 +152,7 @@ fn solve_positive_knapsack(
                     let beneficial_via_slack =
                         checked_add_wide(r_i, sp).is_some_and(|sum| sum <= zero);
                     if beneficial_via_slack {
-                        chosen[i] = true;
+                        v.chosen = true;
                         remaining -= contribution;
                         phase_b_used = true;
                         continue 'scan;
@@ -176,7 +162,7 @@ fn solve_positive_knapsack(
                 split_idx = Some(i);
                 break 'scan;
             }
-            chosen[i] = true;
+            v.chosen = true;
             remaining -= contribution;
             if remaining == zero {
                 match rc_slack {
@@ -191,7 +177,7 @@ fn solve_positive_knapsack(
                         // continue to Phase B — there may be variables
                         // cheap enough to include via slack.
                         exact_fill_ratio = Some(r_i);
-                        exact_fill_complemented = vars[i].complemented;
+                        exact_fill_complemented = v.complemented;
                     }
                 }
             }
@@ -200,13 +186,13 @@ fn solve_positive_knapsack(
             match rc_slack {
                 None => break 'scan,
                 Some(sp) => {
-                    if vars[i].complemented {
+                    if v.complemented {
                         continue;
                     }
                     // Beneficial iff ratio + rc_slack < 0.
                     let beneficial = checked_add_wide(r_i, sp).is_some_and(|sum| sum < zero);
                     if beneficial {
-                        chosen[i] = true;
+                        v.chosen = true;
                         remaining -= contribution;
                         phase_b_used = true;
                     } else {
@@ -265,14 +251,14 @@ fn solve_positive_knapsack(
             lower = Some(efr);
         }
 
-        for &i in &order {
-            let Some(r_i) = ratios[i] else {
+        for v in vars.iter() {
+            let Some(r_i) = v.ratio else {
                 continue;
             };
-            if vars[i].complemented {
+            if v.complemented {
                 continue;
             }
-            if chosen[i] {
+            if v.chosen {
                 lower = Some(match lower {
                     Some(prev) => prev.max(r_i),
                     None => r_i,
@@ -324,7 +310,7 @@ fn solve_positive_knapsack(
     let single_complemented_var = vars.len() == 1 && complemented_count == 1;
     let non_complemented_split_has_slack_alternative = split_idx
         .filter(|&i| !vars[i].complemented)
-        .and_then(|i| ratios[i])
+        .and_then(|i| vars[i].ratio)
         .zip(rc_slack)
         .is_some_and(|(r_i, sp)| checked_add_wide(r_i, sp).is_some_and(|sum| sum <= zero));
     let suppress_complement_forcing = has_complements
@@ -334,12 +320,12 @@ fn solve_positive_knapsack(
                 || split_idx.is_some_and(|i| vars[i].complemented))
                 && !single_complemented_var));
     let mut forced = Vec::new();
-    for (i, v) in vars.iter().enumerate() {
+    for v in vars.iter() {
         if suppress_complement_forcing && v.complemented {
             continue;
         }
         let y_forcing = if let Some(split) = exact_fill_force_split {
-            let Some(r_i) = ratio(v) else {
+            let Some(r_i) = v.ratio else {
                 continue;
             };
             let phase_b_neutral = rc_slack
@@ -350,7 +336,7 @@ fn solve_positive_knapsack(
             }
             split
         } else if single_complemented_var && used_fallback && v.complemented {
-            rc_slack.map_or_else(|| ratio(v).unwrap_or(y_c), |sp| -sp)
+            rc_slack.map_or_else(|| v.ratio.unwrap_or(y_c), |sp| -sp)
         } else {
             y_c
         };
@@ -363,20 +349,20 @@ fn solve_positive_knapsack(
             None => continue,
         };
         if rc_k > zero {
-            forced.push((i, false));
+            forced.push((v.id, v.complemented));
         } else if rc_k < zero {
-            forced.push((i, true));
+            forced.push((v.id, !v.complemented));
         }
     }
 
-    (y_c, forced)
+    KnapsackResult { y_c, forced }
 }
 
 #[inline]
-fn ratio(v: &TransformedVar) -> Option<Rational> {
-    if v.w_j == 0 {
+fn ratio_parts(c_j: Rational, w_j: i64) -> Option<Rational> {
+    if w_j == 0 {
         Some(Rational::from(i64::MAX))
     } else {
-        checked_div_wide(v.c_j, Rational::from(v.w_j))
+        checked_div_wide(c_j, Rational::from(w_j))
     }
 }

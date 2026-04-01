@@ -1,6 +1,6 @@
 use vac_lp::rational::{
-    Overflow, Rational, checked_add, checked_div, checked_mul, checked_sub, floor_toward_zero, r,
-    rat,
+    Overflow, Rational, checked_add, checked_add_int, checked_div, checked_div_int, checked_mul,
+    checked_mul_int, checked_sub, floor_toward_zero, r, rat,
 };
 
 // ── Basic construction and normalization ─────────────────────────────────────
@@ -109,6 +109,28 @@ fn checked_div_ok() {
 #[test]
 fn checked_div_by_zero() {
     assert_eq!(checked_div(r(5), r(0)), Err(Overflow));
+}
+
+#[test]
+fn checked_add_int_preserves_denominator() {
+    assert_eq!(checked_add_int(rat(3, 5), 2), Some(rat(13, 5)));
+}
+
+#[test]
+fn checked_mul_int_cross_cancels() {
+    assert_eq!(checked_mul_int(rat(3, 10), 20), Some(r(6)));
+    assert_eq!(checked_mul_int(rat(-3, 10), -20), Some(r(6)));
+}
+
+#[test]
+fn checked_div_int_cross_cancels() {
+    assert_eq!(checked_div_int(rat(6, 5), 9), Some(rat(2, 15)));
+    assert_eq!(checked_div_int(rat(6, 5), -9), Some(rat(-2, 15)));
+}
+
+#[test]
+fn checked_div_int_by_zero() {
+    assert_eq!(checked_div_int(r(5), 0), None);
 }
 
 // ── floor_toward_zero ────────────────────────────────────────────────────────

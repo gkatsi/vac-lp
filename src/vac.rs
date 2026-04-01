@@ -15,7 +15,9 @@ use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{ConflictKind, PropResult, propagate_bounds_only, propagate_constraint};
 use crate::rational::Rational;
-use crate::rational::{checked_add, checked_add_wide, checked_div, checked_mul, checked_mul_wide};
+use crate::rational::{
+    checked_add, checked_add_wide, checked_div_int, checked_mul_int, checked_mul_wide,
+};
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::ConstraintMatrix;
 use crate::ticks::{TickCounter, costs::F0IC_CONSTRAINT_BETA};
@@ -232,6 +234,22 @@ fn weaken_direction_with_root_units(
     dir: &mut Direction,
     rc: &ReducedCosts,
 ) -> bool {
+    fn accumulate_constraint_update(
+        updates: &mut Vec<(ConstraintId, Rational)>,
+        row: ConstraintId,
+        delta: Rational,
+    ) -> Result<(), crate::rational::Overflow> {
+        if delta == Rational::zero() {
+            return Ok(());
+        }
+        if let Some((_, total)) = updates.iter_mut().find(|(id, _)| *id == row) {
+            *total = checked_add(*total, delta)?;
+        } else {
+            updates.push((row, delta));
+        }
+        Ok(())
+    }
+
     enum CandidateResult {
         Applied,
         NotApplicable,
@@ -269,38 +287,37 @@ fn weaken_direction_with_root_units(
         };
 
         let try_apply = |dir: &mut Direction,
-                         reason_mult: Rational,
-                         unit_coeff: Rational,
-                         unit_rhs: Rational,
+                         reason_mult: i64,
+                         unit_coeff: i64,
+                         unit_rhs: i64,
                          use_lower_for_positive: bool|
          -> CandidateResult {
-            use std::collections::HashMap;
-
             let matches_unit = if !val_j {
-                unit_coeff < zero && unit_rhs == zero
+                unit_coeff < 0 && unit_rhs == 0
             } else {
-                unit_coeff > zero && unit_rhs == unit_coeff
+                unit_coeff > 0 && unit_rhs == unit_coeff
             };
             if !matches_unit {
                 return CandidateResult::NotApplicable;
             }
 
-            let Some(alpha) = checked_div(-c_j, unit_coeff).ok() else {
+            let Some(alpha) = checked_div_int(-c_j, unit_coeff) else {
                 return CandidateResult::Overflow;
             };
             if alpha < zero {
                 return CandidateResult::NotApplicable;
             }
 
-            let Some(reason_delta) = checked_mul(alpha, reason_mult).ok() else {
+            let Some(reason_delta) = checked_mul_int(alpha, reason_mult) else {
                 return CandidateResult::Overflow;
             };
-            let mut slack_updates: HashMap<ConstraintId, Rational> = HashMap::new();
-            let mut eq_updates: HashMap<ConstraintId, Rational> = HashMap::new();
+            let mut slack_updates: Vec<(ConstraintId, Rational)> =
+                Vec::with_capacity(row.len() + 1);
+            let mut eq_updates: Vec<(ConstraintId, Rational)> = Vec::with_capacity(1);
             if matrix.is_equality(reason_c) {
-                eq_updates.insert(reason_c, reason_delta);
+                eq_updates.push((reason_c, reason_delta));
             } else {
-                slack_updates.insert(reason_c, -reason_delta);
+                slack_updates.push((reason_c, -reason_delta));
             }
 
             let mut bound_rhs_delta = zero;
@@ -341,16 +358,15 @@ fn weaken_direction_with_root_units(
                         0i64,
                     )
                 };
-                let Some(bound_delta) = checked_mul(alpha, Rational::from(mult)).ok() else {
+                let Some(bound_delta) = checked_mul_int(alpha, mult) else {
                     return CandidateResult::Overflow;
                 };
-                let prev = slack_updates.remove(&bound_row).unwrap_or(zero);
-                let Some(total) = checked_add(prev, -bound_delta).ok() else {
+                if accumulate_constraint_update(&mut slack_updates, bound_row, -bound_delta)
+                    .is_err()
+                {
                     return CandidateResult::Overflow;
-                };
-                slack_updates.insert(bound_row, total);
-                let Some(rhs_term) = checked_mul(bound_delta, Rational::from(bound_rhs)).ok()
-                else {
+                }
+                let Some(rhs_term) = checked_mul_int(bound_delta, bound_rhs) else {
                     return CandidateResult::Overflow;
                 };
                 let Some(total_rhs) = checked_add(bound_rhs_delta, rhs_term).ok() else {
@@ -359,7 +375,7 @@ fn weaken_direction_with_root_units(
                 bound_rhs_delta = total_rhs;
             }
 
-            let Some(rhs_delta) = checked_mul(alpha, unit_rhs).ok() else {
+            let Some(rhs_delta) = checked_mul_int(alpha, unit_rhs) else {
                 return CandidateResult::Overflow;
             };
             let Some(rhs_total) = checked_add(rhs_delta, bound_rhs_delta).ok() else {
@@ -368,12 +384,12 @@ fn weaken_direction_with_root_units(
             let Some(new_rhs) = checked_add(dir.rhs, rhs_total).ok() else {
                 return CandidateResult::Overflow;
             };
-            for (&i, &delta) in &eq_updates {
+            for &(i, delta) in &eq_updates {
                 if checked_add(dir.eq_weight(i), delta).is_err() {
                     return CandidateResult::Overflow;
                 }
             }
-            for (&i, &delta) in &slack_updates {
+            for &(i, delta) in &slack_updates {
                 if checked_add(dir.slack_coeff(i), delta).is_err() {
                     return CandidateResult::Overflow;
                 }
@@ -396,29 +412,27 @@ fn weaken_direction_with_root_units(
 
         let try_apply_bound = |dir: &mut Direction,
                                bound_row: ConstraintId,
-                               unit_coeff: Rational,
-                               unit_rhs: Rational|
+                               unit_coeff: i64,
+                               unit_rhs: i64|
          -> CandidateResult {
-            let Some(alpha) = checked_div(-c_j, unit_coeff).ok() else {
+            let Some(alpha) = checked_div_int(-c_j, unit_coeff) else {
                 return CandidateResult::Overflow;
             };
             if alpha < zero {
                 return CandidateResult::NotApplicable;
             }
 
-            let Some(rhs_delta) = checked_mul(alpha, unit_rhs).ok() else {
+            let Some(rhs_delta) = checked_mul_int(alpha, unit_rhs) else {
                 return CandidateResult::Overflow;
             };
             let Some(new_rhs) = checked_add(dir.rhs, rhs_delta).ok() else {
                 return CandidateResult::Overflow;
             };
-            let Some(new_sc) = checked_add(dir.slack_coeff(bound_row), -alpha).ok() else {
+            let slack_delta = -alpha;
+            if checked_add(dir.slack_coeff(bound_row), slack_delta).is_err() {
                 return CandidateResult::Overflow;
-            };
-
-            if new_sc != dir.slack_coeff(bound_row)
-                && dir.add_slack_coeff(bound_row, -alpha).is_err()
-            {
+            }
+            if slack_delta != zero && dir.add_slack_coeff(bound_row, slack_delta).is_err() {
                 return CandidateResult::Overflow;
             }
             dir.rhs = new_rhs;
@@ -433,12 +447,10 @@ fn weaken_direction_with_root_units(
         else {
             return false;
         };
-        let cand1_coeff = Rational::from(a_j);
         let Some(cand1_rhs_i64) = matrix.rhs(reason_c).checked_sub(upper_sum) else {
             return false;
         };
-        let cand1_rhs = Rational::from(cand1_rhs_i64);
-        match try_apply(dir, Rational::from(1), cand1_coeff, cand1_rhs, false) {
+        match try_apply(dir, 1, a_j, cand1_rhs_i64, false) {
             CandidateResult::Applied => continue,
             CandidateResult::Overflow => return false,
             CandidateResult::NotApplicable => {}
@@ -452,22 +464,18 @@ fn weaken_direction_with_root_units(
             else {
                 return false;
             };
-            let cand2_coeff = Rational::from(-a_j);
             let Some(cand2_rhs_i64) = lower_sum.checked_sub(matrix.rhs(reason_c)) else {
                 return false;
             };
-            let cand2_rhs = Rational::from(cand2_rhs_i64);
-            if let CandidateResult::Overflow =
-                try_apply(dir, Rational::from(-1), cand2_coeff, cand2_rhs, true)
-            {
+            if let CandidateResult::Overflow = try_apply(dir, -1, -a_j, cand2_rhs_i64, true) {
                 return false;
             }
         }
 
         let bound_fallback = if c_j < zero {
-            lower_bounds[j.0 as usize].map(|row| (row, Rational::from(1), zero))
+            lower_bounds[j.0 as usize].map(|row| (row, 1, 0))
         } else {
-            upper_bounds[j.0 as usize].map(|row| (row, Rational::from(-1), Rational::from(-1)))
+            upper_bounds[j.0 as usize].map(|row| (row, -1, -1))
         };
         if let Some((bound_row, unit_coeff, unit_rhs)) = bound_fallback {
             match try_apply_bound(dir, bound_row, unit_coeff, unit_rhs) {
@@ -996,6 +1004,7 @@ fn foic_pass(
 ) -> bool {
     let zero = Rational::zero();
     let mut improved = false;
+    let mut vars = Vec::new();
 
     for idx in 0..matrix.num_constraints() {
         let c_id = ConstraintId(idx as u32);
@@ -1006,21 +1015,18 @@ fn foic_pass(
         // variables. Fixed variables contribute a_j·v_j to the LHS as a
         // constant, so we subtract that from the residual instead.
         let mut residual = Rational::from(matrix.rhs(c_id));
-        let vars: Vec<KnapsackVar> = matrix
-            .row(c_id)
-            .filter_map(|(j, a_j)| {
-                if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
-                    residual -= Rational::from(a_j) * Rational::from(v as i64);
-                    None
-                } else {
-                    Some(KnapsackVar {
-                        id: j,
-                        a_j,
-                        c_j: rc.knapsack_cost(j),
-                    })
-                }
-            })
-            .collect();
+        vars.clear();
+        for (j, a_j) in matrix.row(c_id) {
+            if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+                residual -= Rational::from(a_j) * Rational::from(v as i64);
+            } else {
+                vars.push(KnapsackVar {
+                    id: j,
+                    a_j,
+                    c_j: rc.knapsack_cost(j),
+                });
+            }
+        }
 
         // rc_slack for inequality (as a ceiling), None for equality.
         let rc_slack_opt = if matrix.is_equality(c_id) {

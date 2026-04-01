@@ -52,6 +52,25 @@ struct PreparedPropagation {
     forcings: Vec<(crate::model::VarId, bool, bool)>,
 }
 
+fn fill_knapsack_vars(
+    out: &mut Vec<KnapsackVar>,
+    row: &[(crate::model::VarId, i64)],
+    rc: &ReducedCosts,
+    trail: &Trail,
+) {
+    out.clear();
+    out.reserve(row.len().saturating_sub(out.capacity()));
+    for &(j, a_j) in row {
+        if !trail.is_fixed(j) {
+            out.push(KnapsackVar {
+                id: j,
+                a_j,
+                c_j: rc.knapsack_cost(j),
+            });
+        }
+    }
+}
+
 fn apply_forcings(
     c_id: ConstraintId,
     constraint_str: &str,
@@ -129,16 +148,8 @@ pub fn propagate_constraint(
         Err(result) => return result,
     };
 
-    let kn_vars: Vec<KnapsackVar> = prepared
-        .row
-        .iter()
-        .filter(|&&(j, _)| !trail.is_fixed(j))
-        .map(|&(j, a_j)| KnapsackVar {
-            id: j,
-            a_j,
-            c_j: rc.knapsack_cost(j),
-        })
-        .collect();
+    let mut kn_vars = Vec::with_capacity(prepared.row.len());
+    fill_knapsack_vars(&mut kn_vars, &prepared.row, rc, trail);
 
     let slack_price = if prepared.is_eq {
         None
