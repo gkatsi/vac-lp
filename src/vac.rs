@@ -9,7 +9,10 @@ use num_traits::{Signed, Zero};
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::conflict::{ConflictAnalysisResult, Direction, analyze_conflict_with_root};
+use crate::conflict::{
+    ConflictAnalysisResult, ConflictBuffers, ConflictContext, Direction,
+    analyze_conflict_with_buffers,
+};
 use crate::ept::{EptStepResult, apply_ept, compute_step_size};
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Problem, VarId};
@@ -662,6 +665,8 @@ pub fn vac(
     // Pre-allocate reusable structures.
     let mut step_count = 0u32; // temporary: counts EPT steps for debugging
     let mut dir = Direction::new(nv, nc);
+    let mut weakened_dir = Direction::new(nv, nc);
+    let mut conflict_buffers = ConflictBuffers::new(nv, nc);
     let mut propagation_buffers = PropagationBuffers::default();
 
     while theta >= epsilon {
@@ -755,18 +760,22 @@ pub fn vac(
             let (conflict_c, kind) = conflict.unwrap();
 
             // ── Phase 3: Conflict analysis ─────────────────────────────────
-            let ca_result = analyze_conflict_with_root(
-                conflict_c,
-                kind,
-                problem.matrix,
+            let mut conflict_ctx = ConflictContext {
+                matrix: problem.matrix,
                 trail,
                 rc,
                 theta,
                 root_len,
-                &rc_fixed_set,
-                &mut dir,
+                rc_fixed_set: &rc_fixed_set,
                 ticks,
-                problem.var_names,
+                var_names: problem.var_names,
+            };
+            let ca_result = analyze_conflict_with_buffers(
+                conflict_c,
+                kind,
+                &mut conflict_ctx,
+                &mut dir,
+                &mut conflict_buffers,
             );
 
             if matches!(ca_result, ConflictAnalysisResult::Abort) {
@@ -779,9 +788,7 @@ pub fn vac(
 
             let original_result = compute_step_size(&dir, rc, ticks, &rc_fixed_set);
             let mut selected_result = original_result;
-            let mut selected_dir = dir.clone();
-
-            let mut weakened_dir = dir.clone();
+            weakened_dir.copy_from_active(&dir);
             let weakened = weaken_direction_with_root_units(
                 problem.matrix,
                 trail,
@@ -803,10 +810,9 @@ pub fn vac(
                 };
                 if prefer_weakened {
                     selected_result = weakened_result;
-                    selected_dir = weakened_dir;
+                    std::mem::swap(&mut dir, &mut weakened_dir);
                 }
             }
-            dir = selected_dir;
 
             // ── Phase 4: Compute step size ─────────────────────────────────
             match selected_result {

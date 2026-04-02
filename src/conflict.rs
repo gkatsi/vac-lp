@@ -23,7 +23,6 @@ use crate::trail::{Reason, Trail};
 ///
 /// Stores `Σ_j c_j × x_j + Σ_i d_i × s_i = R`. Uses dirty lists so the
 /// dense arrays can be reset in O(dirty) rather than O(all) time.
-#[derive(Clone)]
 pub struct Direction {
     /// Dense coefficient array indexed by VarId.
     coeff: Vec<Rational>,
@@ -108,6 +107,45 @@ impl Direction {
         self.dirty_slacks.clear();
         self.dirty_eq_weights.clear();
         self.rhs = zero;
+    }
+
+    /// Copy only the active entries from `other`, reusing the dense buffers.
+    pub fn copy_from_active(&mut self, other: &Direction) {
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        debug_assert_eq!(self.coeff.len(), other.coeff.len());
+        debug_assert_eq!(self.slack_coeff.len(), other.slack_coeff.len());
+        debug_assert_eq!(self.eq_weight.len(), other.eq_weight.len());
+
+        self.reset();
+        self.rhs = other.rhs;
+        let zero = Rational::zero();
+
+        for &j in &other.dirty_vars {
+            let value = other.coeff[j.0 as usize];
+            if value == zero || self.coeff[j.0 as usize] != zero {
+                continue;
+            }
+            self.coeff[j.0 as usize] = value;
+            self.dirty_vars.push(j);
+        }
+        for &i in &other.dirty_slacks {
+            let value = other.slack_coeff[i.0 as usize];
+            if value == zero || self.slack_coeff[i.0 as usize] != zero {
+                continue;
+            }
+            self.slack_coeff[i.0 as usize] = value;
+            self.dirty_slacks.push(i);
+        }
+        for &i in &other.dirty_eq_weights {
+            let value = other.eq_weight[i.0 as usize];
+            if value == zero || self.eq_weight[i.0 as usize] != zero {
+                continue;
+            }
+            self.eq_weight[i.0 as usize] = value;
+            self.dirty_eq_weights.push(i);
+        }
     }
 
     #[cfg(test)]
@@ -267,7 +305,8 @@ fn consider_candidate(
     dir: &Direction,
     rc: &ReducedCosts,
     rc_fixed_set: &[Option<bool>],
-    best_dir: &mut Option<Direction>,
+    best_dir: &mut Direction,
+    has_best_dir: &mut bool,
     best_score: &mut Option<Rational>,
 ) {
     let Some(rhs) = effective_rhs_fixed(dir, rc_fixed_set) else {
@@ -285,8 +324,32 @@ fn consider_candidate(
     };
     if best_score.as_ref().is_none_or(|best| score > *best) {
         *best_score = Some(score);
-        *best_dir = Some(dir.clone());
+        best_dir.copy_from_active(dir);
+        *has_best_dir = true;
     }
+}
+
+pub(crate) struct ConflictBuffers {
+    best_dir: Direction,
+}
+
+impl ConflictBuffers {
+    pub(crate) fn new(num_vars: usize, num_constraints: usize) -> Self {
+        Self {
+            best_dir: Direction::new(num_vars, num_constraints),
+        }
+    }
+}
+
+pub(crate) struct ConflictContext<'a> {
+    pub(crate) matrix: &'a ConstraintMatrix,
+    pub(crate) trail: &'a Trail,
+    pub(crate) rc: &'a ReducedCosts,
+    pub(crate) theta: Rational,
+    pub(crate) root_len: usize,
+    pub(crate) rc_fixed_set: &'a [Option<bool>],
+    pub(crate) ticks: &'a mut TickCounter,
+    pub(crate) var_names: &'a [String],
 }
 
 /// Analyse the conflict at `conflict_c` and fill `dir` with the resulting
@@ -305,35 +368,37 @@ pub fn analyze_conflict(
     ticks: &mut TickCounter,
     var_names: &[String],
 ) -> ConflictAnalysisResult {
-    analyze_conflict_with_root(
-        conflict_c,
-        kind,
+    let mut ctx = ConflictContext {
         matrix,
         trail,
         rc,
         theta,
-        0,
-        &[],
-        dir,
+        root_len: 0,
+        rc_fixed_set: &[],
         ticks,
         var_names,
-    )
+    };
+    let mut buffers = ConflictBuffers::new(dir.coeff.len(), dir.slack_coeff.len());
+    analyze_conflict_with_buffers(conflict_c, kind, &mut ctx, dir, &mut buffers)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn analyze_conflict_with_root(
+pub(crate) fn analyze_conflict_with_buffers(
     conflict_c: ConstraintId,
     kind: ConflictKind,
-    matrix: &ConstraintMatrix,
-    trail: &Trail,
-    rc: &ReducedCosts,
-    theta: Rational,
-    _root_len: usize,
-    rc_fixed_set: &[Option<bool>],
+    ctx: &mut ConflictContext<'_>,
     dir: &mut Direction,
-    ticks: &mut TickCounter,
-    var_names: &[String],
+    buffers: &mut ConflictBuffers,
 ) -> ConflictAnalysisResult {
+    let ConflictContext {
+        matrix,
+        trail,
+        rc,
+        theta,
+        root_len: _root_len,
+        rc_fixed_set,
+        ticks,
+        var_names,
+    } = ctx;
     dir.reset();
 
     let vname = |j: VarId| -> String {
@@ -543,9 +608,16 @@ pub(crate) fn analyze_conflict_with_root(
             .join(", ")
     );
 
-    let mut best_dir: Option<Direction> = None;
+    let mut has_best_dir = false;
     let mut best_score: Option<Rational> = None;
-    consider_candidate(dir, rc, rc_fixed_set, &mut best_dir, &mut best_score);
+    consider_candidate(
+        dir,
+        rc,
+        rc_fixed_set,
+        &mut buffers.best_dir,
+        &mut has_best_dir,
+        &mut best_score,
+    );
 
     let _ = theta;
     loop {
@@ -805,15 +877,22 @@ pub(crate) fn analyze_conflict_with_root(
         }
 
         if pass_progress {
-            consider_candidate(dir, rc, rc_fixed_set, &mut best_dir, &mut best_score);
+            consider_candidate(
+                dir,
+                rc,
+                rc_fixed_set,
+                &mut buffers.best_dir,
+                &mut has_best_dir,
+                &mut best_score,
+            );
         }
         if !pass_progress || !has_resolvable_propagated_damaging_literal(dir, trail, rc) {
             break;
         }
     }
 
-    if let Some(best) = best_dir {
-        *dir = best;
+    if has_best_dir {
+        std::mem::swap(dir, &mut buffers.best_dir);
     }
 
     // Defensive check: discard direction if R ≤ 0.
