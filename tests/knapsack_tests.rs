@@ -4,7 +4,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use vac_lp::knapsack::{KnapsackVar, solve_knapsack, solve_knapsack_with_cached_split_pivot};
+use vac_lp::knapsack::{KnapsackVar, solve_knapsack};
 use vac_lp::model::VarId;
 use vac_lp::rational::{Rational, r, rat};
 use vac_lp::ticks::TickCounter;
@@ -1072,37 +1072,4 @@ fn worked_example_initial_propagation() {
     );
     assert_eq!(res.y_c, r(0));
     assert!(res.forced.is_empty());
-}
-
-#[test]
-fn cached_split_pivot_matches_full_solver() {
-    let vars = [var(0, 2, r(1)), var(1, 3, r(5)), var(2, 5, r(20))];
-    let baseline = solve_knapsack(&vars, None, r(4), &mut ticks());
-    let mut cached = None;
-    let first =
-        solve_knapsack_with_cached_split_pivot(&vars, None, r(4), &mut ticks(), &mut cached);
-    let second =
-        solve_knapsack_with_cached_split_pivot(&vars, None, r(4), &mut ticks(), &mut cached);
-
-    assert_eq!(baseline.y_c, r(5) / r(3));
-    assert_eq!(first.y_c, baseline.y_c);
-    assert_eq!(first.forced, baseline.forced);
-    assert_eq!(second.y_c, baseline.y_c);
-    assert_eq!(second.forced, baseline.forced);
-    assert_eq!(cached, Some(baseline.y_c));
-}
-
-#[test]
-fn invalid_cached_split_pivot_falls_back_to_exact_result() {
-    let vars_a = [var(0, 2, r(1)), var(1, 3, r(5)), var(2, 5, r(20))];
-    let vars_b = [var(0, 2, r(1)), var(1, 3, r(9)), var(2, 5, r(20))];
-
-    let mut cached = None;
-    let _ = solve_knapsack_with_cached_split_pivot(&vars_a, None, r(4), &mut ticks(), &mut cached);
-    let got =
-        solve_knapsack_with_cached_split_pivot(&vars_b, None, r(4), &mut ticks(), &mut cached);
-    let want = solve_knapsack(&vars_b, None, r(4), &mut ticks());
-
-    assert_eq!(got.y_c, want.y_c);
-    assert_eq!(got.forced, want.forced);
 }

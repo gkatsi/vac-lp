@@ -11,15 +11,9 @@ use num_traits::{Signed, Zero};
 use crate::charge_span;
 use crate::conflict::{ConflictAnalysisResult, Direction, analyze_conflict_with_root};
 use crate::ept::{EptStepResult, apply_ept, compute_step_size};
-use crate::knapsack::{
-    KnapsackOptions, KnapsackScratch, KnapsackVar, SplitPivotCacheMetrics,
-    solve_knapsack_with_options,
-};
+use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Problem, VarId};
-use crate::propagation::{
-    ConflictKind, PropResult, PropagationOptions, propagate_bounds_only,
-    propagate_constraint_with_options,
-};
+use crate::propagation::{ConflictKind, PropResult, propagate_bounds_only, propagate_constraint};
 use crate::rational::Rational;
 use crate::rational::{
     checked_add, checked_add_wide, checked_div_int, checked_mul_int, checked_mul_wide,
@@ -607,30 +601,6 @@ pub fn vac(
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
 ) -> StopReason {
-    let mut split_pivot_metrics = SplitPivotCacheMetrics::default();
-    vac_with_metrics(
-        problem,
-        rc,
-        ticks,
-        on_event,
-        upper_bound,
-        rc_fixed,
-        verify_dual_each_iteration,
-        &mut split_pivot_metrics,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn vac_with_metrics(
-    problem: &Problem<'_>,
-    rc: &mut ReducedCosts,
-    ticks: &mut TickCounter,
-    on_event: &mut dyn FnMut(VacEvent),
-    upper_bound: Option<Rational>,
-    rc_fixed: &mut Vec<(VarId, bool)>,
-    verify_dual_each_iteration: bool,
-    split_pivot_metrics: &mut SplitPivotCacheMetrics,
-) -> StopReason {
     let nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
 
@@ -653,7 +623,7 @@ pub fn vac_with_metrics(
     }
 
     // F∅IC preprocessing.
-    foic_with_metrics(
+    foic(
         problem.matrix,
         problem.obj,
         rc,
@@ -664,7 +634,6 @@ pub fn vac_with_metrics(
         &mut rc_fixed_set,
         rc_fixed,
         verify_dual_each_iteration,
-        split_pivot_metrics,
     );
     if ticks.budget_exceeded() {
         return StopReason::BudgetExhausted;
@@ -678,8 +647,6 @@ pub fn vac_with_metrics(
     // Pre-allocate reusable structures.
     let mut step_count = 0u32; // temporary: counts EPT steps for debugging
     let mut dir = Direction::new(nv, nc);
-    let mut propagation_split_pivots = vec![None; nc];
-    let mut propagation_knapsack_scratch = KnapsackScratch::default();
 
     while theta >= epsilon {
         if ticks.budget_exceeded() {
@@ -747,20 +714,7 @@ pub fn vac_with_metrics(
             let mut conflict: Option<(ConstraintId, ConflictKind)> = None;
 
             while let Some(c_id) = queue.dequeue() {
-                match propagate_constraint_with_options(
-                    c_id,
-                    problem,
-                    trail,
-                    rc,
-                    Some(theta),
-                    queue,
-                    ticks,
-                    PropagationOptions {
-                        cached_split_pivot: &mut propagation_split_pivots[c_id.0 as usize],
-                        metrics: split_pivot_metrics,
-                        knapsack_scratch: &mut propagation_knapsack_scratch,
-                    },
-                ) {
+                match propagate_constraint(c_id, problem, trail, rc, Some(theta), queue, ticks) {
                     PropResult::Ok => {}
                     PropResult::Conflict { constraint, kind } => {
                         conflict = Some((constraint, kind));
@@ -990,37 +944,6 @@ pub fn foic(
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
 ) {
-    let mut split_pivot_metrics = SplitPivotCacheMetrics::default();
-    foic_with_metrics(
-        matrix,
-        obj,
-        rc,
-        ticks,
-        on_event,
-        upper_bound,
-        nv,
-        rc_fixed_set,
-        rc_fixed,
-        verify_dual_each_iteration,
-        &mut split_pivot_metrics,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn foic_with_metrics(
-    matrix: &ConstraintMatrix,
-    obj: &[i64],
-    rc: &mut ReducedCosts,
-    ticks: &mut TickCounter,
-    on_event: &mut dyn FnMut(VacEvent),
-    upper_bound: Option<Rational>,
-    nv: usize,
-    rc_fixed_set: &mut [Option<bool>],
-    rc_fixed: &mut Vec<(VarId, bool)>,
-    verify_dual_each_iteration: bool,
-    split_pivot_metrics: &mut SplitPivotCacheMetrics,
-) {
-    let mut cached_split_pivots = vec![None; matrix.num_constraints()];
     loop {
         if ticks.budget_exceeded() {
             return;
@@ -1034,8 +957,6 @@ pub fn foic_with_metrics(
             nv,
             rc_fixed_set,
             rc_fixed,
-            &mut cached_split_pivots,
-            split_pivot_metrics,
         );
         if !improved {
             return;
@@ -1062,19 +983,12 @@ fn foic_pass(
     nv: usize,
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
-    cached_split_pivots: &mut [Option<Rational>],
-    split_pivot_metrics: &mut SplitPivotCacheMetrics,
 ) -> bool {
     let zero = Rational::zero();
     let mut improved = false;
     let mut vars = Vec::new();
-    let mut knapsack_scratch = KnapsackScratch::default();
 
-    for (idx, cached_split_pivot) in cached_split_pivots
-        .iter_mut()
-        .enumerate()
-        .take(matrix.num_constraints())
-    {
+    for idx in 0..matrix.num_constraints() {
         let c_id = ConstraintId(idx as u32);
 
         charge_span!(ticks, F0IC_CONSTRAINT_BETA, "f0ic_constraint");
@@ -1103,17 +1017,7 @@ fn foic_pass(
             Some(rc.rc_slack(c_id))
         };
 
-        let kr = solve_knapsack_with_options(
-            &vars,
-            rc_slack_opt,
-            residual,
-            ticks,
-            KnapsackOptions {
-                cached_split_pivot,
-                metrics: split_pivot_metrics,
-                scratch: &mut knapsack_scratch,
-            },
-        );
+        let kr = solve_knapsack(&vars, rc_slack_opt, residual, ticks);
 
         let k = match checked_add_wide(kr.y_c, -rc.rc_slack(c_id)) {
             Some(v) => v,
