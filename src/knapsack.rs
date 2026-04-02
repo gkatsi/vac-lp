@@ -110,7 +110,7 @@ fn solve_positive_knapsack(
     debug_assert!(vars.iter().all(|v| v.w_j >= 0));
     let has_complements = vars.iter().any(|v| v.complemented);
 
-    vars.sort_by(|a, b| match (a.ratio, b.ratio) {
+    vars.sort_unstable_by(|a, b| match (a.ratio, b.ratio) {
         (Some(a), Some(b)) => a.cmp(&b),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
