@@ -69,6 +69,14 @@ instances/        CPLEX .lp test instances
   where an ID is expected.
 - `ReducedCosts` is the single source of truth for all dual state; do not cache rc values
   outside it.
+- Solver hot paths should not allocate during solving. Buffers may grow when needed, but after
+  use they should be cleared and reused rather than dropped and recreated. In particular,
+  propagation, conflict analysis, EPT, and knapsack code should treat fresh `Vec` / `HashMap`
+  allocation in the steady state as a performance bug.
+- Prefer solver APIs that group state into a small number of structs, ideally along the lines of
+  `Problem`, `State`, `Buffers`, and `Stats`, rather than long argument lists. Keeping function
+  signatures compact helps both readability and `clippy`, even if it takes some care to borrow
+  subfields cleanly.
 - Tests use `r(n)` / `rat(n, d)` helpers from `rational.rs` and `Rational::from`.
 - Tracing is always compiled in. Overhead when no trace output is installed: one TLS
   read + `RefCell` borrow per `charge_span!` call, ~3–5 ns each.

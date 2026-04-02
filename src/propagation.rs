@@ -15,6 +15,8 @@ use crate::ticks::{
     costs::{PROP_ALPHA, PROP_BETA},
 };
 use crate::trail::{PropQueue, Trail};
+use std::collections::HashMap;
+use std::fmt::Write;
 
 /// Outcome of propagating one constraint.
 /// Why a constraint conflict was detected.
@@ -44,12 +46,28 @@ pub enum PropResult {
     },
 }
 
-struct PreparedPropagation {
+#[derive(Default)]
+pub struct PropagationBuffers {
     row: Vec<(crate::model::VarId, i64)>,
+    knapsack_vars: Vec<KnapsackVar>,
+    forcings: Vec<(crate::model::VarId, bool, bool)>,
+    forcing_seen: HashMap<u32, (bool, bool)>,
+    ordered_forcings: Vec<(crate::model::VarId, bool, bool)>,
+    constraint_str: String,
+}
+
+pub struct PropagationContext<'a> {
+    pub problem: &'a Problem<'a>,
+    pub trail: &'a mut Trail,
+    pub rc: &'a ReducedCosts,
+    pub theta: Option<Rational>,
+    pub queue: &'a mut PropQueue,
+    pub ticks: &'a mut TickCounter,
+}
+
+struct PreparedPropagation {
     residual: Rational,
     is_eq: bool,
-    constraint_str: String,
-    forcings: Vec<(crate::model::VarId, bool, bool)>,
 }
 
 fn fill_knapsack_vars(
@@ -59,7 +77,7 @@ fn fill_knapsack_vars(
     trail: &Trail,
 ) {
     out.clear();
-    out.reserve(row.len().saturating_sub(out.capacity()));
+    out.reserve(row.len());
     for &(j, a_j) in row {
         if !trail.is_fixed(j) {
             out.push(KnapsackVar {
@@ -73,17 +91,17 @@ fn fill_knapsack_vars(
 
 fn apply_forcings(
     c_id: ConstraintId,
-    constraint_str: &str,
     problem: &Problem<'_>,
     trail: &mut Trail,
     queue: &mut PropQueue,
-    forcings: Vec<(crate::model::VarId, bool, bool)>,
+    buffers: &mut PropagationBuffers,
     vname: &impl Fn(crate::model::VarId) -> String,
 ) -> PropResult {
-    let mut seen = std::collections::HashMap::new();
-    let mut ordered = Vec::new();
-    for (j, val, is_lp) in forcings {
-        if let Some(&(prev, _)) = seen.get(&j.0) {
+    buffers.forcing_seen.clear();
+    buffers.ordered_forcings.clear();
+
+    for &(j, val, is_lp) in &buffers.forcings {
+        if let Some(&(prev, _)) = buffers.forcing_seen.get(&j.0) {
             if prev != val {
                 return PropResult::Conflict {
                     constraint: c_id,
@@ -91,12 +109,12 @@ fn apply_forcings(
                 };
             }
         } else {
-            seen.insert(j.0, (val, is_lp));
-            ordered.push((j, val, is_lp));
+            buffers.forcing_seen.insert(j.0, (val, is_lp));
+            buffers.ordered_forcings.push((j, val, is_lp));
         }
     }
 
-    for (j, val, is_lp) in ordered {
+    for &(j, val, is_lp) in &buffers.ordered_forcings {
         if trail.is_fixed(j) {
             if trail.value(j) != Some(val) {
                 return PropResult::Conflict {
@@ -111,7 +129,7 @@ fn apply_forcings(
         crate::debug_eprintln!(
             "[PROP] C{} ({}) → {}={} [{}]",
             c_id.0,
-            constraint_str,
+            buffers.constraint_str,
             vname(j),
             val as u8,
             reason,
@@ -125,6 +143,7 @@ fn apply_forcings(
         }
     }
 
+    buffers.forcings.clear();
     PropResult::Ok
 }
 
@@ -143,23 +162,45 @@ pub fn propagate_constraint(
     queue: &mut PropQueue,
     ticks: &mut TickCounter,
 ) -> PropResult {
-    let mut prepared = match prepare_constraint_propagation(c_id, problem, trail, ticks) {
-        Ok(prepared) => prepared,
-        Err(result) => return result,
+    let mut buffers = PropagationBuffers::default();
+    let mut ctx = PropagationContext {
+        problem,
+        trail,
+        rc,
+        theta,
+        queue,
+        ticks,
     };
+    propagate_constraint_with_buffers(c_id, &mut ctx, &mut buffers)
+}
 
-    let mut kn_vars = Vec::with_capacity(prepared.row.len());
-    fill_knapsack_vars(&mut kn_vars, &prepared.row, rc, trail);
+pub fn propagate_constraint_with_buffers(
+    c_id: ConstraintId,
+    ctx: &mut PropagationContext<'_>,
+    buffers: &mut PropagationBuffers,
+) -> PropResult {
+    let prepared =
+        match prepare_constraint_propagation(c_id, ctx.problem, ctx.trail, ctx.ticks, buffers) {
+            Ok(prepared) => prepared,
+            Err(result) => return result,
+        };
+
+    fill_knapsack_vars(&mut buffers.knapsack_vars, &buffers.row, ctx.rc, ctx.trail);
 
     let slack_price = if prepared.is_eq {
         None
     } else {
-        Some(rc.rc_slack(c_id))
+        Some(ctx.rc.rc_slack(c_id))
     };
-    let kr = solve_knapsack(&kn_vars, slack_price, prepared.residual, ticks);
+    let kr = solve_knapsack(
+        &buffers.knapsack_vars,
+        slack_price,
+        prepared.residual,
+        ctx.ticks,
+    );
 
-    let lp_active = theta.is_none_or(|th| kr.y_c > th);
-    if kr.y_c > rc.rc_slack(c_id) && lp_active {
+    let lp_active = ctx.theta.is_none_or(|th| kr.y_c > th);
+    if kr.y_c > ctx.rc.rc_slack(c_id) && lp_active {
         return PropResult::Conflict {
             constraint: c_id,
             kind: ConflictKind::LpDual,
@@ -168,26 +209,18 @@ pub fn propagate_constraint(
 
     if lp_active {
         for (j, val) in kr.forced {
-            prepared.forcings.push((j, val, true));
+            buffers.forcings.push((j, val, true));
         }
     }
 
     let vname = |j: crate::model::VarId| -> String {
-        problem
+        ctx.problem
             .var_names
             .get(j.0 as usize)
             .cloned()
             .unwrap_or_else(|| format!("x{}", j.0))
     };
-    apply_forcings(
-        c_id,
-        &prepared.constraint_str,
-        problem,
-        trail,
-        queue,
-        prepared.forcings,
-        &vname,
-    )
+    apply_forcings(c_id, ctx.problem, ctx.trail, ctx.queue, buffers, &vname)
 }
 
 /// Propagate only the bound-consistency part of a constraint.
@@ -202,27 +235,35 @@ pub fn propagate_bounds_only(
     queue: &mut PropQueue,
     ticks: &mut TickCounter,
 ) -> PropResult {
-    let prepared = match prepare_constraint_propagation(c_id, problem, trail, ticks) {
-        Ok(prepared) => prepared,
+    let mut buffers = PropagationBuffers::default();
+    let mut ctx = PropagationContext {
+        problem,
+        trail,
+        rc,
+        theta: None,
+        queue,
+        ticks,
+    };
+    propagate_bounds_only_with_buffers(c_id, &mut ctx, &mut buffers)
+}
+
+pub fn propagate_bounds_only_with_buffers(
+    c_id: ConstraintId,
+    ctx: &mut PropagationContext<'_>,
+    buffers: &mut PropagationBuffers,
+) -> PropResult {
+    match prepare_constraint_propagation(c_id, ctx.problem, ctx.trail, ctx.ticks, buffers) {
+        Ok(_) => {}
         Err(result) => return result,
     };
     let vname = |j: crate::model::VarId| -> String {
-        problem
+        ctx.problem
             .var_names
             .get(j.0 as usize)
             .cloned()
             .unwrap_or_else(|| format!("x{}", j.0))
     };
-    let _ = rc;
-    apply_forcings(
-        c_id,
-        &prepared.constraint_str,
-        problem,
-        trail,
-        queue,
-        prepared.forcings,
-        &vname,
-    )
+    apply_forcings(c_id, ctx.problem, ctx.trail, ctx.queue, buffers, &vname)
 }
 
 fn prepare_constraint_propagation(
@@ -230,6 +271,7 @@ fn prepare_constraint_propagation(
     problem: &Problem<'_>,
     trail: &mut Trail,
     ticks: &mut TickCounter,
+    buffers: &mut PropagationBuffers,
 ) -> Result<PreparedPropagation, PropResult> {
     let vname = |j: crate::model::VarId| -> String {
         problem
@@ -239,45 +281,42 @@ fn prepare_constraint_propagation(
             .unwrap_or_else(|| format!("x{}", j.0))
     };
     let matrix = problem.matrix;
-    let row: Vec<_> = matrix.row(c_id).collect();
-    let nnz = row.len() as u64;
+    buffers.row.clear();
+    for entry in matrix.row(c_id) {
+        buffers.row.push(entry);
+    }
+    let nnz = buffers.row.len() as u64;
     let is_eq = matrix.is_equality(c_id);
 
-    let constraint_str = if crate::debug::debug_output_enabled() {
-        let lhs = row
-            .iter()
-            .map(|&(k, a)| {
-                let val = match trail.value(k) {
-                    Some(true) => "1",
-                    Some(false) => "0",
-                    None => "U",
-                };
-                if a == 1 {
-                    format!("{}[{}]", vname(k), val)
-                } else if a == -1 {
-                    format!("-{}[{}]", vname(k), val)
-                } else {
-                    format!("{}{}[{}]", a, vname(k), val)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("+")
-            .replace("+-", "-");
-        if is_eq {
-            format!("{}={}", lhs, matrix.rhs(c_id))
-        } else {
-            format!("{}≥{}", lhs, matrix.rhs(c_id))
+    buffers.constraint_str.clear();
+    if crate::debug::debug_output_enabled() {
+        for (idx, &(k, a)) in buffers.row.iter().enumerate() {
+            let val = match trail.value(k) {
+                Some(true) => "1",
+                Some(false) => "0",
+                None => "U",
+            };
+            if idx > 0 && a > 0 {
+                buffers.constraint_str.push('+');
+            }
+            if a == 1 {
+                let _ = write!(buffers.constraint_str, "{}[{}]", vname(k), val);
+            } else if a == -1 {
+                let _ = write!(buffers.constraint_str, "-{}[{}]", vname(k), val);
+            } else {
+                let _ = write!(buffers.constraint_str, "{}{}[{}]", a, vname(k), val);
+            }
         }
-    } else {
-        String::new()
-    };
+        let op = if is_eq { '=' } else { '≥' };
+        let _ = write!(buffers.constraint_str, "{}{}", op, matrix.rhs(c_id));
+    }
 
     charge_span!(ticks, PROP_ALPHA * nnz + PROP_BETA, "constraint_prop");
 
     // ── Step 1: Compute residual ────────────────────────────────────────────
 
     let mut residual = Rational::from(matrix.rhs(c_id));
-    for &(j, a_j) in &row {
+    for &(j, a_j) in &buffers.row {
         if trail.is_fixed(j) {
             let val = if trail.value(j) == Some(true) {
                 1i64
@@ -293,7 +332,7 @@ fn prepare_constraint_propagation(
     let zero = Rational::from(0i64);
     let mut lhs_min = zero;
     let mut lhs_max = zero;
-    for &(j, a_j) in &row {
+    for &(j, a_j) in &buffers.row {
         if trail.is_fixed(j) {
             continue;
         }
@@ -319,31 +358,25 @@ fn prepare_constraint_propagation(
 
     // Collect forcings before applying (avoids borrow split on trail).
     // Tag: false = bound consistency (step 2), true = LP reduced cost (step 3).
-    let mut forcings: Vec<(_, bool, bool)> = Vec::new();
+    buffers.forcings.clear();
 
-    for &(j, a_j) in &row {
+    for &(j, a_j) in &buffers.row {
         if trail.is_fixed(j) {
             continue;
         }
         if a_j > 0 && lhs_max - Rational::from(a_j) < residual {
-            forcings.push((j, true, false));
+            buffers.forcings.push((j, true, false));
         } else if a_j < 0 && lhs_max + Rational::from(a_j) < residual {
-            forcings.push((j, false, false));
+            buffers.forcings.push((j, false, false));
         }
         if is_eq {
             if a_j > 0 && lhs_min + Rational::from(a_j) > residual {
-                forcings.push((j, false, false));
+                buffers.forcings.push((j, false, false));
             } else if a_j < 0 && lhs_min - Rational::from(a_j) > residual {
-                forcings.push((j, true, false));
+                buffers.forcings.push((j, true, false));
             }
         }
     }
 
-    Ok(PreparedPropagation {
-        row,
-        residual,
-        is_eq,
-        constraint_str,
-        forcings,
-    })
+    Ok(PreparedPropagation { residual, is_eq })
 }

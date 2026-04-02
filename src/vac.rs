@@ -13,7 +13,10 @@ use crate::conflict::{ConflictAnalysisResult, Direction, analyze_conflict_with_r
 use crate::ept::{EptStepResult, apply_ept, compute_step_size};
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Problem, VarId};
-use crate::propagation::{ConflictKind, PropResult, propagate_bounds_only, propagate_constraint};
+use crate::propagation::{
+    ConflictKind, PropResult, PropagationBuffers, PropagationContext,
+    propagate_bounds_only_with_buffers, propagate_constraint_with_buffers,
+};
 use crate::rational::Rational;
 use crate::rational::{
     checked_add, checked_add_wide, checked_div_int, checked_mul_int, checked_mul_wide,
@@ -121,6 +124,7 @@ fn rebuild_root_bound_closure(
     rc_fixed: &[(VarId, bool)],
     trail: &mut Trail,
     queue: &mut PropQueue,
+    propagation_buffers: &mut PropagationBuffers,
 ) -> Option<(ConstraintId, ConflictKind)> {
     trail.clear();
     queue.clear();
@@ -133,7 +137,15 @@ fn rebuild_root_bound_closure(
     }
 
     while let Some(c_id) = queue.dequeue() {
-        match propagate_bounds_only(c_id, problem, trail, rc, queue, ticks) {
+        let mut ctx = PropagationContext {
+            problem,
+            trail,
+            rc,
+            theta: None,
+            queue,
+            ticks,
+        };
+        match propagate_bounds_only_with_buffers(c_id, &mut ctx, propagation_buffers) {
             PropResult::Ok => {}
             PropResult::Conflict { constraint, kind } => return Some((constraint, kind)),
         }
@@ -146,6 +158,7 @@ struct RootClosureCache {
     root_trail: Trail,
     trail: Trail,
     queue: PropQueue,
+    propagation_buffers: PropagationBuffers,
     valid: bool,
     rc_fixed_len: usize,
     root_len: usize,
@@ -157,6 +170,7 @@ impl RootClosureCache {
             root_trail: Trail::new(num_vars),
             trail: Trail::new(num_vars),
             queue: PropQueue::new(num_constraints),
+            propagation_buffers: PropagationBuffers::default(),
             valid: false,
             rc_fixed_len: 0,
             root_len: 0,
@@ -178,6 +192,7 @@ impl RootClosureCache {
                 rc_fixed,
                 &mut self.root_trail,
                 &mut self.queue,
+                &mut self.propagation_buffers,
             )
             .is_some()
             {
@@ -647,6 +662,7 @@ pub fn vac(
     // Pre-allocate reusable structures.
     let mut step_count = 0u32; // temporary: counts EPT steps for debugging
     let mut dir = Direction::new(nv, nc);
+    let mut propagation_buffers = PropagationBuffers::default();
 
     while theta >= epsilon {
         if ticks.budget_exceeded() {
@@ -714,7 +730,15 @@ pub fn vac(
             let mut conflict: Option<(ConstraintId, ConflictKind)> = None;
 
             while let Some(c_id) = queue.dequeue() {
-                match propagate_constraint(c_id, problem, trail, rc, Some(theta), queue, ticks) {
+                let mut ctx = PropagationContext {
+                    problem,
+                    trail,
+                    rc,
+                    theta: Some(theta),
+                    queue,
+                    ticks,
+                };
+                match propagate_constraint_with_buffers(c_id, &mut ctx, &mut propagation_buffers) {
                     PropResult::Ok => {}
                     PropResult::Conflict { constraint, kind } => {
                         conflict = Some((constraint, kind));
