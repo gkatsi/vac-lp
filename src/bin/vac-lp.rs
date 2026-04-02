@@ -249,6 +249,7 @@ fn main() {
 
     let bound = solver.lower_bound();
     let ticks = solver.ticks_elapsed();
+    let split_pivot_metrics = solver.split_pivot_cache_metrics();
 
     match output_format {
         OutputFormat::Text => {
@@ -258,6 +259,19 @@ fn main() {
                 println!("Lower bound: {}", bound);
                 println!("Ticks: {}", ticks);
                 println!("Stop reason: {}", stop_str);
+                if split_pivot_metrics.attempts > 0 {
+                    let hit_rate = 100.0 * split_pivot_metrics.hits as f64
+                        / split_pivot_metrics.attempts as f64;
+                    println!(
+                        "Cached split pivots: attempts={} hits={} fallbacks={} hit_rate={:.1}%",
+                        split_pivot_metrics.attempts,
+                        split_pivot_metrics.hits,
+                        split_pivot_metrics.fallbacks,
+                        hit_rate,
+                    );
+                } else {
+                    println!("Cached split pivots: attempts=0 hits=0 fallbacks=0 hit_rate=0.0%");
+                }
 
                 println!();
                 println!("Dual solution:");
@@ -316,11 +330,14 @@ fn main() {
                 .map(|&(v, val)| format!("{{\"var\":{},\"val\":{}}}", v.0, val as u8))
                 .collect();
             println!(
-                "{{\"lower_bound\":{{\"num\":{},\"den\":{}}},\"ticks\":{},\"stop_reason\":\"{}\",\"dual\":[{}],\"reduced_costs\":[{}],\"fixed_literals\":[{}]}}",
+                "{{\"lower_bound\":{{\"num\":{},\"den\":{}}},\"ticks\":{},\"stop_reason\":\"{}\",\"split_pivot_cache\":{{\"attempts\":{},\"hits\":{},\"fallbacks\":{}}},\"dual\":[{}],\"reduced_costs\":[{}],\"fixed_literals\":[{}]}}",
                 bound.numer(),
                 bound.denom(),
                 ticks,
                 stop_str,
+                split_pivot_metrics.attempts,
+                split_pivot_metrics.hits,
+                split_pivot_metrics.fallbacks,
                 dual.join(","),
                 rc_list.join(","),
                 fixed_list.join(",")

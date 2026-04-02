@@ -6,13 +6,13 @@
 
 use num_traits::Zero;
 
-use crate::knapsack::{KnapsackVar, solve_knapsack};
+use crate::knapsack::{KnapsackVar, SplitPivotCacheMetrics, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
 use crate::rational::{Rational, checked_add_wide, checked_mul_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
-use crate::vac::{StopReason, VacEvent, vac};
+use crate::vac::{StopReason, VacEvent, vac_with_metrics};
 
 /// Which phase of the solver produced this progress event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +95,8 @@ pub struct Solver {
     budget: u64,
     /// Ticks elapsed in the most recent `solve()` call.
     last_ticks: u64,
+    /// Cached split-pivot fast-path stats from the most recent `solve()` call.
+    last_split_pivot_cache_metrics: SplitPivotCacheMetrics,
     /// Public constraint -> internal constraint.
     public_to_internal_constraint: Vec<ConstraintId>,
     /// Optional names for public variables (from LP parser).
@@ -123,6 +125,7 @@ impl Solver {
             fixed_literals: Vec::new(),
             budget,
             last_ticks: 0,
+            last_split_pivot_cache_metrics: SplitPivotCacheMetrics::default(),
             public_to_internal_constraint: Vec::new(),
             var_names: Vec::new(),
             warm_start_dirty: false,
@@ -172,6 +175,7 @@ impl Solver {
             fixed_literals: Vec::new(),
             budget,
             last_ticks: 0,
+            last_split_pivot_cache_metrics: SplitPivotCacheMetrics::default(),
             public_to_internal_constraint: (0..num_constraints)
                 .map(|i| ConstraintId(i as u32))
                 .collect(),
@@ -249,6 +253,7 @@ impl Solver {
 
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
         let mut ticks = TickCounter::new(self.budget);
+        let mut split_pivot_metrics = SplitPivotCacheMetrics::default();
         self.ensure_domain_rows_present();
         self.revalidate_warm_start_if_needed();
         let var_index = build_csc(&self.matrix, self.obj.len());
@@ -263,7 +268,7 @@ impl Solver {
             obj: &self.obj,
             var_names: &var_names,
         };
-        let reason = vac(
+        let reason = vac_with_metrics(
             &problem,
             &mut self.rc,
             &mut ticks,
@@ -302,9 +307,11 @@ impl Solver {
             self.upper_bound,
             &mut rc_fixed,
             self.verify_dual_each_iteration,
+            &mut split_pivot_metrics,
         );
         self.rc.reset_rounding_zero_flags();
         self.last_ticks = ticks.elapsed();
+        self.last_split_pivot_cache_metrics = split_pivot_metrics;
         self.fixed_literals = rc_fixed;
         match reason {
             StopReason::VACConsistent => SolveResult::VACConsistent,
@@ -338,6 +345,10 @@ impl Solver {
     /// Each entry is `(VarId, value)` where `value` is the forced assignment.
     pub fn fixed_literals(&self) -> &[(VarId, bool)] {
         &self.fixed_literals
+    }
+
+    pub fn split_pivot_cache_metrics(&self) -> SplitPivotCacheMetrics {
+        self.last_split_pivot_cache_metrics
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────────

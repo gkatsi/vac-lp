@@ -6,7 +6,10 @@
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::knapsack::{KnapsackVar, solve_knapsack};
+use crate::knapsack::{
+    KnapsackOptions, KnapsackScratch, KnapsackVar, SplitPivotCacheMetrics,
+    solve_knapsack_with_options,
+};
 use crate::model::{ConstraintId, Problem};
 use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
@@ -50,6 +53,12 @@ struct PreparedPropagation {
     is_eq: bool,
     constraint_str: String,
     forcings: Vec<(crate::model::VarId, bool, bool)>,
+}
+
+pub struct PropagationOptions<'a> {
+    pub cached_split_pivot: &'a mut Option<Rational>,
+    pub metrics: &'a mut SplitPivotCacheMetrics,
+    pub knapsack_scratch: &'a mut KnapsackScratch,
 }
 
 fn fill_knapsack_vars(
@@ -143,6 +152,41 @@ pub fn propagate_constraint(
     queue: &mut PropQueue,
     ticks: &mut TickCounter,
 ) -> PropResult {
+    let mut no_cached_split_pivot = None;
+    let mut no_metrics = SplitPivotCacheMetrics::default();
+    let mut knapsack_scratch = KnapsackScratch::default();
+    propagate_constraint_with_options(
+        c_id,
+        problem,
+        trail,
+        rc,
+        theta,
+        queue,
+        ticks,
+        PropagationOptions {
+            cached_split_pivot: &mut no_cached_split_pivot,
+            metrics: &mut no_metrics,
+            knapsack_scratch: &mut knapsack_scratch,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn propagate_constraint_with_options(
+    c_id: ConstraintId,
+    problem: &Problem<'_>,
+    trail: &mut Trail,
+    rc: &ReducedCosts,
+    theta: Option<Rational>,
+    queue: &mut PropQueue,
+    ticks: &mut TickCounter,
+    options: PropagationOptions<'_>,
+) -> PropResult {
+    let PropagationOptions {
+        cached_split_pivot,
+        metrics,
+        knapsack_scratch,
+    } = options;
     let mut prepared = match prepare_constraint_propagation(c_id, problem, trail, ticks) {
         Ok(prepared) => prepared,
         Err(result) => return result,
@@ -156,7 +200,17 @@ pub fn propagate_constraint(
     } else {
         Some(rc.rc_slack(c_id))
     };
-    let kr = solve_knapsack(&kn_vars, slack_price, prepared.residual, ticks);
+    let kr = solve_knapsack_with_options(
+        &kn_vars,
+        slack_price,
+        prepared.residual,
+        ticks,
+        KnapsackOptions {
+            cached_split_pivot,
+            metrics,
+            scratch: knapsack_scratch,
+        },
+    );
 
     let lp_active = theta.is_none_or(|th| kr.y_c > th);
     if kr.y_c > rc.rc_slack(c_id) && lp_active {
