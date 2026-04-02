@@ -6,7 +6,6 @@
 
 use num_rational::Ratio;
 use num_traits::{CheckedAdd, CheckedMul, CheckedSub, Zero};
-use std::cmp::Ordering;
 
 /// Exact rational number with i64 numerator and denominator.
 /// Always in lowest terms, denominator always positive.
@@ -227,14 +226,4 @@ pub fn round_down(r: Rational, max_den: i64) -> Rational {
     // Truncate toward zero.
     let q = scaled_num / scaled_den;
     Rational::new(q as i64, max_den)
-}
-
-/// Compare two reduced rationals using direct cross-multiplication in `i128`.
-///
-/// This avoids the division-heavy fallback used by `num_rational::Ratio::cmp`.
-#[inline]
-pub fn compare(a: Rational, b: Rational) -> Ordering {
-    let lhs = i128::from(*a.numer()) * i128::from(*b.denom());
-    let rhs = i128::from(*b.numer()) * i128::from(*a.denom());
-    lhs.cmp(&rhs)
 }

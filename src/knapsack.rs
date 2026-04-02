@@ -20,9 +20,7 @@ use std::ops::Range;
 #[allow(unused_imports)]
 use crate::charge_span;
 use crate::model::VarId;
-use crate::rational::{
-    Rational, checked_add_wide, checked_div_wide, checked_mul_wide, compare as compare_rational,
-};
+use crate::rational::{Rational, checked_add_wide, checked_div_wide, checked_mul_wide};
 use crate::ticks::{
     TickCounter,
     costs::{KNAPSACK_SORT_ALPHA, KNAPSACK_SORT_BETA},
@@ -371,13 +369,7 @@ fn finish_positive_knapsack(
             }
             if v.chosen {
                 lower = Some(match lower {
-                    Some(prev) => {
-                        if compare_rational(prev, r_i) == Ordering::Greater {
-                            prev
-                        } else {
-                            r_i
-                        }
-                    }
+                    Some(prev) => prev.max(r_i),
                     None => r_i,
                 });
             } else if exact_fill_inactive_slack {
@@ -386,25 +378,13 @@ fn finish_positive_knapsack(
                     .is_some_and(|sum| sum <= zero);
                 if phase_b_neutral_or_better {
                     upper = Some(match upper {
-                        Some(prev) => {
-                            if compare_rational(prev, r_i) == Ordering::Less {
-                                prev
-                            } else {
-                                r_i
-                            }
-                        }
+                        Some(prev) => prev.min(r_i),
                         None => r_i,
                     });
                 }
             } else {
                 upper = Some(match upper {
-                    Some(prev) => {
-                        if compare_rational(prev, r_i) == Ordering::Less {
-                            prev
-                        } else {
-                            r_i
-                        }
-                    }
+                    Some(prev) => prev.min(r_i),
                     None => r_i,
                 });
             }
@@ -479,15 +459,13 @@ fn try_solve_positive_knapsack_with_cached_split(
 
     for (idx, v) in vars.iter_mut().enumerate() {
         v.chosen = false;
-        if let Some(r) = v.ratio {
-            match compare_rational(r, pivot) {
-                Ordering::Less => {
-                    v.chosen = true;
-                    remaining -= Rational::from(v.w_j);
-                }
-                Ordering::Equal => equal.push(idx),
-                Ordering::Greater => {}
+        match v.ratio {
+            Some(r) if r < pivot => {
+                v.chosen = true;
+                remaining -= Rational::from(v.w_j);
             }
+            Some(r) if r == pivot => equal.push(idx),
+            _ => {}
         }
     }
 
@@ -558,7 +536,7 @@ fn charge_knapsack_sort(ticks: &mut TickCounter, len: usize) {
 
 fn compare_transformed_by_ratio(a: &TransformedVar, b: &TransformedVar) -> Ordering {
     match (a.ratio, b.ratio) {
-        (Some(a), Some(b)) => compare_rational(a, b),
+        (Some(a), Some(b)) => a.cmp(&b),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,

@@ -1,7 +1,6 @@
-use std::cmp::Ordering;
 use vac_lp::rational::{
     Overflow, Rational, checked_add, checked_add_int, checked_div, checked_div_int, checked_mul,
-    checked_mul_int, checked_sub, compare, floor_toward_zero, r, rat,
+    checked_mul_int, checked_sub, floor_toward_zero, r, rat,
 };
 
 // ── Basic construction and normalization ─────────────────────────────────────
@@ -64,13 +63,6 @@ fn comparison() {
     assert!(rat(1, 3) < rat(1, 2));
     assert!(r(2) > rat(3, 2));
     assert_eq!(rat(2, 4), rat(1, 2));
-}
-
-#[test]
-fn compare_matches_builtin_ordering() {
-    assert_eq!(compare(rat(1, 3), rat(1, 2)), Ordering::Less);
-    assert_eq!(compare(rat(3, 2), r(2)), Ordering::Less);
-    assert_eq!(compare(rat(2, 4), rat(1, 2)), Ordering::Equal);
 }
 
 // ── Overflow detection ───────────────────────────────────────────────────────
@@ -217,15 +209,5 @@ proptest! {
             // toward zero: |f| <= |x|
             prop_assert!(f.abs() <= n.abs() / d + 1);
         }
-    }
-
-    #[test]
-    fn prop_compare_matches_builtin(
-        n1 in -1000i64..=1000, d1 in 1i64..=1000,
-        n2 in -1000i64..=1000, d2 in 1i64..=1000,
-    ) {
-        let a = rat(n1, d1);
-        let b = rat(n2, d2);
-        prop_assert_eq!(compare(a, b), a.cmp(&b));
     }
 }
