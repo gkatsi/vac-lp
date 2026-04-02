@@ -15,6 +15,15 @@ use crate::ticks::{
     costs::{EPT_ALPHA, KNAPSACK_SORT_ALPHA, KNAPSACK_SORT_BETA},
 };
 
+#[derive(Default)]
+pub struct EptBuffers {
+    breakpoints: Vec<(Rational, Rational)>,
+    var_updates: Vec<(crate::model::VarId, Rational)>,
+    rounding_offenders: Vec<crate::model::VarId>,
+    slack_updates: Vec<(crate::model::ConstraintId, Rational)>,
+    eq_updates: Vec<(crate::model::ConstraintId, Rational)>,
+}
+
 /// Outcome of step-size computation.
 #[derive(Debug)]
 pub enum EptStepResult {
@@ -52,6 +61,17 @@ pub fn compute_step_size(
     rc: &ReducedCosts,
     ticks: &mut TickCounter,
     rc_fixed_set: &[Option<bool>],
+) -> EptStepResult {
+    let mut buffers = EptBuffers::default();
+    compute_step_size_with_buffers(dir, rc, ticks, rc_fixed_set, &mut buffers)
+}
+
+pub fn compute_step_size_with_buffers(
+    dir: &Direction,
+    rc: &ReducedCosts,
+    ticks: &mut TickCounter,
+    rc_fixed_set: &[Option<bool>],
+    buffers: &mut EptBuffers,
 ) -> EptStepResult {
     let zero = Rational::zero();
 
@@ -104,7 +124,7 @@ pub fn compute_step_size(
     let Some(rhs) = effective_rhs(dir, rc_fixed_set) else {
         return EptStepResult::Discard;
     };
-    let mut breakpoints: Vec<(Rational, Rational)> = Vec::new();
+    buffers.breakpoints.clear();
     let mut slope = rhs; // initial slope = effective R (starts with zero c_j<0 contribution)
 
     for &j in dir.dirty_vars() {
@@ -119,25 +139,36 @@ pub fn compute_step_size(
         if c_j > zero {
             // Breakpoint where rc1(j) is exhausted.
             let k_val = rc.rc1(j) / c_j;
-            breakpoints.push((k_val, -c_j));
+            buffers.breakpoints.push((k_val, -c_j));
         } else {
             // c_j < 0: gain |c_j| per unit of k until rc0(j) is exhausted.
             let abs_c = -c_j;
             slope += abs_c; // initial slope includes gain from this direction term
             let k_val = rc.rc0(j) / abs_c;
-            breakpoints.push((k_val, -abs_c));
+            buffers.breakpoints.push((k_val, -abs_c));
         }
     }
 
-    breakpoints.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    buffers
+        .breakpoints
+        .sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
     // Debug: show slope profile for large steps
     {
         let big = Rational::from(1_000_000i64);
-        if breakpoints.last().is_some_and(|(k, _)| *k > big) {
-            let n_pos = breakpoints.iter().filter(|(_, d)| *d < zero).count();
-            let n_neg = breakpoints.iter().filter(|(_, d)| *d > zero).count();
-            let small_pos = breakpoints
+        if buffers.breakpoints.last().is_some_and(|(k, _)| *k > big) {
+            let n_pos = buffers
+                .breakpoints
+                .iter()
+                .filter(|(_, d)| *d < zero)
+                .count();
+            let n_neg = buffers
+                .breakpoints
+                .iter()
+                .filter(|(_, d)| *d > zero)
+                .count();
+            let small_pos = buffers
+                .breakpoints
                 .iter()
                 .filter(|&&(k, d)| d < zero && k < big)
                 .count();
@@ -150,13 +181,14 @@ pub fn compute_step_size(
                 small_pos,
             );
             // Show first 10 breakpoints
-            for (i, (k_t, d)) in breakpoints.iter().enumerate().take(10) {
+            for (i, (k_t, d)) in buffers.breakpoints.iter().enumerate().take(10) {
                 crate::debug_eprintln!("[STEP]   bp[{}] k={} delta={}", i, k_t, d);
             }
-            if breakpoints.len() > 10 {
-                crate::debug_eprintln!("[STEP]   ... {} more", breakpoints.len() - 10);
+            if buffers.breakpoints.len() > 10 {
+                crate::debug_eprintln!("[STEP]   ... {} more", buffers.breakpoints.len() - 10);
                 // Show last 3
-                for (i, (k_t, d)) in breakpoints
+                for (i, (k_t, d)) in buffers
+                    .breakpoints
                     .iter()
                     .enumerate()
                     .rev()
@@ -173,7 +205,7 @@ pub fn compute_step_size(
 
     // ── Step 4: Sweep ─────────────────────────────────────────────────────
 
-    for (k_t, delta) in &breakpoints {
+    for (k_t, delta) in &buffers.breakpoints {
         // Hard cap takes priority over the next breakpoint.
         if let Some(cap) = hard_cap
             && cap < *k_t
@@ -215,6 +247,18 @@ pub fn apply_ept(
     ticks: &mut TickCounter,
     rc_fixed_set: &[Option<bool>],
 ) -> bool {
+    let mut buffers = EptBuffers::default();
+    apply_ept_with_buffers(dir, k, rc, ticks, rc_fixed_set, &mut buffers)
+}
+
+pub fn apply_ept_with_buffers(
+    dir: &Direction,
+    k: Rational,
+    rc: &mut ReducedCosts,
+    ticks: &mut TickCounter,
+    rc_fixed_set: &[Option<bool>],
+    buffers: &mut EptBuffers,
+) -> bool {
     let zero = Rational::zero();
     let rc_limit = Rational::from(i64::MAX / 4);
 
@@ -228,7 +272,7 @@ pub fn apply_ept(
         }};
     }
 
-    let mut rounding_offenders: Vec<crate::model::VarId> = Vec::new();
+    buffers.rounding_offenders.clear();
 
     // Charge for updating dirty variables (excluding RC-fixed ones).
     let n_dirty = dir
@@ -243,7 +287,7 @@ pub fn apply_ept(
     // ── Pre-check all operations before mutating state ──────────────────
 
     // Pre-check per-variable updates: k * c_j and the resulting signed rc.
-    let mut var_updates: Vec<(crate::model::VarId, Rational)> = Vec::new();
+    buffers.var_updates.clear();
     let mut dz_increment = zero;
 
     for &j in dir.dirty_vars() {
@@ -255,7 +299,7 @@ pub fn apply_ept(
         let k_cj = match checked_mul_wide(k, c_j) {
             Some(v) => v,
             None => {
-                rounding_offenders.push(j);
+                buffers.rounding_offenders.push(j);
                 continue;
             }
         };
@@ -267,7 +311,7 @@ pub fn apply_ept(
         let rc1_after = match checked_add_wide(rc1, -k_cj) {
             Some(v) => v,
             None => {
-                rounding_offenders.push(j);
+                buffers.rounding_offenders.push(j);
                 continue;
             }
         };
@@ -276,7 +320,7 @@ pub fn apply_ept(
         let new_s = match checked_add_wide(s, k_cj) {
             Some(v) => v,
             None => {
-                rounding_offenders.push(j);
+                buffers.rounding_offenders.push(j);
                 continue;
             }
         };
@@ -284,7 +328,7 @@ pub fn apply_ept(
         // Reject if new rc would leave insufficient headroom for downstream ops.
         // i64::MAX / 4 keeps a 4× safety margin for cross-multiplications.
         if new_s > rc_limit || new_s < -rc_limit {
-            rounding_offenders.push(j);
+            buffers.rounding_offenders.push(j);
             continue;
         }
 
@@ -293,20 +337,20 @@ pub fn apply_ept(
             None => overflow!(),
         };
 
-        var_updates.push((j, new_s));
+        buffers.var_updates.push((j, new_s));
     }
 
-    if !rounding_offenders.is_empty() {
-        rounding_offenders.sort_unstable();
-        rounding_offenders.dedup();
-        for j in rounding_offenders {
+    if !buffers.rounding_offenders.is_empty() {
+        buffers.rounding_offenders.sort_unstable();
+        buffers.rounding_offenders.dedup();
+        for &j in &buffers.rounding_offenders {
             rc.set_rounding_zero(j, true);
         }
         return false;
     }
 
     // Pre-check slack updates: rc_slack[i] -= k * d_i.
-    let mut slack_updates: Vec<(crate::model::ConstraintId, Rational)> = Vec::new();
+    buffers.slack_updates.clear();
 
     for &i in dir.dirty_slacks() {
         let d_i = dir.slack_coeff(i);
@@ -321,11 +365,11 @@ pub fn apply_ept(
             Some(v) => v,
             None => overflow!(),
         };
-        slack_updates.push((i, new_slack));
+        buffers.slack_updates.push((i, new_slack));
     }
 
     // Pre-check equality weight updates: rc_slack[i] += k * w_i.
-    let mut eq_updates: Vec<(crate::model::ConstraintId, Rational)> = Vec::new();
+    buffers.eq_updates.clear();
 
     for &i in dir.dirty_eq_weights() {
         let w_i = dir.eq_weight(i);
@@ -340,7 +384,7 @@ pub fn apply_ept(
             Some(v) => v,
             None => overflow!(),
         };
-        eq_updates.push((i, new_eq));
+        buffers.eq_updates.push((i, new_eq));
     }
 
     let rhs = match effective_rhs(dir, rc_fixed_set) {
@@ -376,15 +420,15 @@ pub fn apply_ept(
     // because Ratio<i64> arithmetic can overflow internally even when the
     // reduced result fits in i64.
 
-    for (j, new_s) in var_updates {
+    for &(j, new_s) in &buffers.var_updates {
         rc.set_signed(j, new_s);
     }
     rc.set_delta_zero(new_delta_zero);
 
-    for (i, new_slack) in slack_updates {
+    for &(i, new_slack) in &buffers.slack_updates {
         rc.set_rc_slack(i, new_slack);
     }
-    for (i, new_eq) in eq_updates {
+    for &(i, new_eq) in &buffers.eq_updates {
         rc.set_rc_slack(i, new_eq);
     }
 

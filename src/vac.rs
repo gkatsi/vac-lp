@@ -13,7 +13,8 @@ use crate::conflict::{
     ConflictAnalysisResult, ConflictBuffers, ConflictContext, Direction,
     analyze_conflict_with_buffers,
 };
-use crate::ept::{EptStepResult, apply_ept, compute_step_size};
+use crate::ept::EptStepResult;
+use crate::ept::{EptBuffers, apply_ept_with_buffers, compute_step_size_with_buffers};
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{
@@ -668,6 +669,7 @@ pub fn vac(
     let mut weakened_dir = Direction::new(nv, nc);
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
     let mut propagation_buffers = PropagationBuffers::default();
+    let mut ept_buffers = EptBuffers::default();
 
     while theta >= epsilon {
         if ticks.budget_exceeded() {
@@ -786,7 +788,8 @@ pub fn vac(
                 break;
             }
 
-            let original_result = compute_step_size(&dir, rc, ticks, &rc_fixed_set);
+            let original_result =
+                compute_step_size_with_buffers(&dir, rc, ticks, &rc_fixed_set, &mut ept_buffers);
             let mut selected_result = original_result;
             weakened_dir.copy_from_active(&dir);
             let weakened = weaken_direction_with_root_units(
@@ -799,7 +802,13 @@ pub fn vac(
                 rc,
             );
             if weakened {
-                let weakened_result = compute_step_size(&weakened_dir, rc, ticks, &rc_fixed_set);
+                let weakened_result = compute_step_size_with_buffers(
+                    &weakened_dir,
+                    rc,
+                    ticks,
+                    &rc_fixed_set,
+                    &mut ept_buffers,
+                );
                 let prefer_weakened = match (&selected_result, &weakened_result) {
                     (EptStepResult::Infeasible, _) => false,
                     (_, EptStepResult::Infeasible) => true,
@@ -876,7 +885,8 @@ pub fn vac(
                 }
                 EptStepResult::Step(k) => {
                     crate::debug_eprintln!("[EPT] step k={}", k);
-                    if !apply_ept(&dir, k, rc, ticks, &rc_fixed_set) {
+                    if !apply_ept_with_buffers(&dir, k, rc, ticks, &rc_fixed_set, &mut ept_buffers)
+                    {
                         crate::debug_eprintln!(
                             "[EPT] abandoned: marked offending variables rounding_zero"
                         );

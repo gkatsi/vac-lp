@@ -7,7 +7,7 @@ use num_traits::Zero;
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::ept::{EptStepResult, compute_step_size};
+use crate::ept::{EptBuffers, EptStepResult, compute_step_size_with_buffers};
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
 use crate::rational::{Rational, checked_add, checked_div, checked_mul};
@@ -216,7 +216,8 @@ fn mark_reason(
     overshoot: bool,
     matrix: &ConstraintMatrix,
     trail: &Trail,
-    marked: &mut [bool],
+    marked: &mut [u32],
+    mark_stamp: u32,
     exclude: Option<VarId>,
 ) {
     for (j, a_j) in matrix.row(c_id) {
@@ -234,34 +235,36 @@ fn mark_reason(
             a_j.max(0) - a_j * val
         };
         if damage > 0 {
-            marked[j.0 as usize] = true;
+            marked[j.0 as usize] = mark_stamp;
         }
     }
 }
 
-fn find_domain_bound_rows(
+fn fill_domain_bound_rows(
     matrix: &ConstraintMatrix,
-    nv: usize,
-) -> (Vec<Option<ConstraintId>>, Vec<Option<ConstraintId>>) {
-    let mut lower = vec![None; nv];
-    let mut upper = vec![None; nv];
+    lower: &mut [Option<ConstraintId>],
+    upper: &mut [Option<ConstraintId>],
+    row_buf: &mut Vec<(VarId, i64)>,
+) {
+    lower.fill(None);
+    upper.fill(None);
     for c_idx in 0..matrix.num_constraints() {
         let c_id = ConstraintId(c_idx as u32);
         if matrix.is_equality(c_id) {
             continue;
         }
-        let row: Vec<_> = matrix.row(c_id).collect();
-        if row.len() != 1 {
+        row_buf.clear();
+        row_buf.extend(matrix.row(c_id));
+        if row_buf.len() != 1 {
             continue;
         }
-        let (j, a_j) = row[0];
+        let (j, a_j) = row_buf[0];
         match (a_j, matrix.rhs(c_id)) {
             (1, 0) => lower[j.0 as usize] = Some(c_id),
             (-1, -1) => upper[j.0 as usize] = Some(c_id),
             _ => {}
         }
     }
-    (lower, upper)
 }
 
 fn damages_current_direction(trail: &Trail, j: VarId, c_j: Rational) -> bool {
@@ -305,6 +308,7 @@ fn consider_candidate(
     dir: &Direction,
     rc: &ReducedCosts,
     rc_fixed_set: &[Option<bool>],
+    ept_buffers: &mut EptBuffers,
     best_dir: &mut Direction,
     has_best_dir: &mut bool,
     best_score: &mut Option<Rational>,
@@ -313,15 +317,16 @@ fn consider_candidate(
         return;
     };
     let mut tmp_ticks = TickCounter::unlimited();
-    let score = match compute_step_size(dir, rc, &mut tmp_ticks, rc_fixed_set) {
-        EptStepResult::Step(k) if k > Rational::zero() => match checked_mul(rhs, k) {
-            Ok(v) => v,
-            Err(_) => return,
-        },
-        EptStepResult::Infeasible => Rational::from(i64::MAX / 4),
-        EptStepResult::Discard => return,
-        EptStepResult::Step(_) => return,
-    };
+    let score =
+        match compute_step_size_with_buffers(dir, rc, &mut tmp_ticks, rc_fixed_set, ept_buffers) {
+            EptStepResult::Step(k) if k > Rational::zero() => match checked_mul(rhs, k) {
+                Ok(v) => v,
+                Err(_) => return,
+            },
+            EptStepResult::Infeasible => Rational::from(i64::MAX / 4),
+            EptStepResult::Discard => return,
+            EptStepResult::Step(_) => return,
+        };
     if best_score.as_ref().is_none_or(|best| score > *best) {
         *best_score = Some(score);
         best_dir.copy_from_active(dir);
@@ -331,13 +336,100 @@ fn consider_candidate(
 
 pub(crate) struct ConflictBuffers {
     best_dir: Direction,
+    candidate_ept: EptBuffers,
+    lower_bounds: Vec<Option<ConstraintId>>,
+    upper_bounds: Vec<Option<ConstraintId>>,
+    resolved_by_reason: Vec<Vec<VarId>>,
+    resolved_rows: Vec<ConstraintId>,
+    used_stamp: Vec<u32>,
+    current_pass: u32,
+    marked: Vec<u32>,
+    mark_generation: u32,
+    weakened_stamp: Vec<u32>,
+    weakened_generation: u32,
+    e_row: Vec<(VarId, i64)>,
+    row_scratch: Vec<(VarId, i64)>,
+    weakened_bounds: Vec<(ConstraintId, Rational)>,
 }
 
 impl ConflictBuffers {
     pub(crate) fn new(num_vars: usize, num_constraints: usize) -> Self {
         Self {
             best_dir: Direction::new(num_vars, num_constraints),
+            candidate_ept: EptBuffers::default(),
+            lower_bounds: Vec::new(),
+            upper_bounds: Vec::new(),
+            resolved_by_reason: Vec::new(),
+            resolved_rows: Vec::new(),
+            used_stamp: Vec::new(),
+            current_pass: 0,
+            marked: vec![0; num_vars],
+            mark_generation: 0,
+            weakened_stamp: vec![0; num_vars],
+            weakened_generation: 0,
+            e_row: Vec::new(),
+            row_scratch: Vec::new(),
+            weakened_bounds: Vec::new(),
         }
+    }
+
+    fn prepare_for_conflict(&mut self, matrix: &ConstraintMatrix, nv: usize) {
+        let nc = matrix.num_constraints();
+        if self.lower_bounds.len() != nv {
+            self.lower_bounds.resize(nv, None);
+            self.upper_bounds.resize(nv, None);
+            fill_domain_bound_rows(
+                matrix,
+                &mut self.lower_bounds,
+                &mut self.upper_bounds,
+                &mut self.row_scratch,
+            );
+        }
+        if self.resolved_by_reason.len() != nc {
+            self.resolved_by_reason.resize_with(nc, Vec::new);
+            self.used_stamp.resize(nc, 0);
+        }
+        for row in self.resolved_rows.drain(..) {
+            self.resolved_by_reason[row.0 as usize].clear();
+        }
+        if self.marked.len() != nv {
+            self.marked.resize(nv, 0);
+            self.mark_generation = 0;
+        }
+        if self.weakened_stamp.len() != nv {
+            self.weakened_stamp.resize(nv, 0);
+            self.weakened_generation = 0;
+        }
+    }
+
+    fn next_pass_stamp(&mut self) -> u32 {
+        if self.current_pass == u32::MAX {
+            self.used_stamp.fill(0);
+            self.current_pass = 1;
+        } else {
+            self.current_pass += 1;
+        }
+        self.current_pass
+    }
+
+    fn next_mark_stamp(&mut self) -> u32 {
+        if self.mark_generation == u32::MAX {
+            self.marked.fill(0);
+            self.mark_generation = 1;
+        } else {
+            self.mark_generation += 1;
+        }
+        self.mark_generation
+    }
+
+    fn next_weakened_stamp(&mut self) -> u32 {
+        if self.weakened_generation == u32::MAX {
+            self.weakened_stamp.fill(0);
+            self.weakened_generation = 1;
+        } else {
+            self.weakened_generation += 1;
+        }
+        self.weakened_generation
     }
 }
 
@@ -583,26 +675,24 @@ pub(crate) fn analyze_conflict_with_buffers(
 
     // ── Multi-pass resolution loop ────────────────────────────────────────
     let nv = dir.coeff.len();
-    let nc = matrix.num_constraints();
-    let (lower_bounds, upper_bounds) = find_domain_bound_rows(matrix, nv);
-    let mut resolved_by_reason: Vec<Vec<VarId>> = vec![Vec::new(); nc];
-    let mut used_stamp = vec![0u32; nc];
-    let mut current_pass = 0u32;
-    let mut marked = vec![false; nv];
+    buffers.prepare_for_conflict(matrix, nv);
+    let mark_stamp = buffers.next_mark_stamp();
     mark_reason(
         conflict_c,
         kind.overshoot(),
         matrix,
         trail,
-        &mut marked,
+        &mut buffers.marked,
+        mark_stamp,
         None,
     );
     crate::debug_eprintln!(
         "[CA] reason: {}",
-        marked
+        buffers
+            .marked
             .iter()
             .enumerate()
-            .filter(|&(_, &m)| m)
+            .filter(|&(_, &m)| m == mark_stamp)
             .map(|(i, _)| vname(VarId(i as u32)))
             .collect::<Vec<_>>()
             .join(", ")
@@ -614,6 +704,7 @@ pub(crate) fn analyze_conflict_with_buffers(
         dir,
         rc,
         rc_fixed_set,
+        &mut buffers.candidate_ept,
         &mut buffers.best_dir,
         &mut has_best_dir,
         &mut best_score,
@@ -621,12 +712,7 @@ pub(crate) fn analyze_conflict_with_buffers(
 
     let _ = theta;
     loop {
-        if current_pass == u32::MAX {
-            used_stamp.fill(0);
-            current_pass = 1;
-        } else {
-            current_pass += 1;
-        }
+        let current_pass = buffers.next_pass_stamp();
         let mut pass_progress = false;
         for j in trail.iter_rev() {
             let c_j = dir.coeff[j.0 as usize];
@@ -658,7 +744,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                     // This prevents resolution from pulling in zero-breakpoint
                     // variables through equality constraints that don't contribute
                     // to the conflict.
-                    if !marked[j.0 as usize] {
+                    if buffers.marked[j.0 as usize] != mark_stamp {
                         crate::debug_eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
                         continue;
                     }
@@ -670,7 +756,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                         );
                         continue;
                     }
-                    if used_stamp[e_id.0 as usize] == current_pass {
+                    if buffers.used_stamp[e_id.0 as usize] == current_pass {
                         crate::debug_eprintln!(
                             "[CA] {}: skip (C{} already used in pass {})",
                             vname(j),
@@ -680,8 +766,10 @@ pub(crate) fn analyze_conflict_with_buffers(
                         continue;
                     }
                     let active_rc = if c_j > zero { rc.rc1(j) } else { rc.rc0(j) };
-                    // Collect E's row once (used for tick charge and iteration).
-                    let e_row: Vec<(VarId, i64)> = matrix.row(e_id).collect();
+                    // Collect E's row into reusable scratch (used for tick charge and iteration).
+                    let mut e_row = std::mem::take(&mut buffers.e_row);
+                    e_row.clear();
+                    e_row.extend(matrix.row(e_id));
                     crate::debug_eprintln!(
                         "[CA] {}: resolve via C{} ({}{}) c_j={} active_rc={}",
                         vname(j),
@@ -730,16 +818,24 @@ pub(crate) fn analyze_conflict_with_buffers(
                     // Overshoot forcing (equality only): the opposite sign case.
                     let val_j = trail.value(j).unwrap_or(false);
                     let prop_overshoot = matrix.is_equality(e_id) && ((a_e_j > 0) != val_j);
-                    mark_reason(e_id, prop_overshoot, matrix, trail, &mut marked, Some(j));
+                    mark_reason(
+                        e_id,
+                        prop_overshoot,
+                        matrix,
+                        trail,
+                        &mut buffers.marked,
+                        mark_stamp,
+                        Some(j),
+                    );
 
                     // Reuse weakening: when the same row is used again later in
                     // conflict analysis, weaken away only those sibling literals
                     // that were already resolved through this row earlier.
                     let sigma = if prop_overshoot { -1i64 } else { 1i64 };
-                    let mut weakened_vars = vec![false; nv];
-                    let mut weakened_bounds: Vec<(ConstraintId, Rational)> = Vec::new();
+                    let weakened_stamp = buffers.next_weakened_stamp();
+                    buffers.weakened_bounds.clear();
                     let mut weakened_rhs_delta = zero;
-                    let previously_resolved = &resolved_by_reason[e_id.0 as usize];
+                    let previously_resolved = &buffers.resolved_by_reason[e_id.0 as usize];
                     for &(k, a_k) in &e_row {
                         if k == j
                             || trail.reason(k) != Reason::Propagated(e_id)
@@ -752,9 +848,10 @@ pub(crate) fn analyze_conflict_with_buffers(
                         };
                         let oriented = sigma * a_k;
                         let bound = if !val_k && oriented < 0 {
-                            lower_bounds[k.0 as usize].map(|row| (row, Rational::from(-a_k), zero))
+                            buffers.lower_bounds[k.0 as usize]
+                                .map(|row| (row, Rational::from(-a_k), zero))
                         } else if val_k && oriented > 0 {
-                            upper_bounds[k.0 as usize]
+                            buffers.upper_bounds[k.0 as usize]
                                 .map(|row| (row, Rational::from(a_k), Rational::from(-1i64)))
                         } else {
                             None
@@ -762,8 +859,8 @@ pub(crate) fn analyze_conflict_with_buffers(
                         let Some((bound_row, beta, bound_rhs)) = bound else {
                             continue;
                         };
-                        weakened_vars[k.0 as usize] = true;
-                        weakened_bounds.push((bound_row, beta));
+                        buffers.weakened_stamp[k.0 as usize] = weakened_stamp;
+                        buffers.weakened_bounds.push((bound_row, beta));
                         weakened_rhs_delta = match checked_add(
                             weakened_rhs_delta,
                             match checked_mul(beta, bound_rhs) {
@@ -784,7 +881,7 @@ pub(crate) fn analyze_conflict_with_buffers(
 
                     // Update other variables in E.
                     for &(k, a_k) in &e_row {
-                        if k == j || weakened_vars[k.0 as usize] {
+                        if k == j || buffers.weakened_stamp[k.0 as usize] == weakened_stamp {
                             continue;
                         }
                         let term = match checked_mul(lambda, Rational::from(a_k)) {
@@ -829,7 +926,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                         dir.slack_coeff[e_id.0 as usize] = new_sc;
                     }
 
-                    for (bound_row, beta) in weakened_bounds {
+                    for &(bound_row, beta) in &buffers.weakened_bounds {
                         let delta = match checked_mul(-lambda, beta) {
                             Ok(v) => v,
                             Err(_) => return ConflictAnalysisResult::Abort,
@@ -860,10 +957,15 @@ pub(crate) fn analyze_conflict_with_buffers(
                         Ok(v) => v,
                         Err(_) => return ConflictAnalysisResult::Abort,
                     };
-                    if !resolved_by_reason[e_id.0 as usize].contains(&j) {
-                        resolved_by_reason[e_id.0 as usize].push(j);
+                    let resolved = &mut buffers.resolved_by_reason[e_id.0 as usize];
+                    if !resolved.contains(&j) {
+                        if resolved.is_empty() {
+                            buffers.resolved_rows.push(e_id);
+                        }
+                        resolved.push(j);
                     }
-                    used_stamp[e_id.0 as usize] = current_pass;
+                    buffers.used_stamp[e_id.0 as usize] = current_pass;
+                    buffers.e_row = e_row;
                     pass_progress = true;
                     crate::debug_eprintln!(
                         "[CA]   λ={} rhs: {}→{}  dir: {}",
@@ -881,6 +983,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                 dir,
                 rc,
                 rc_fixed_set,
+                &mut buffers.candidate_ept,
                 &mut buffers.best_dir,
                 &mut has_best_dir,
                 &mut best_score,
