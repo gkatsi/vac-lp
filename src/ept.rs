@@ -435,6 +435,10 @@ pub fn apply_ept_with_buffers(
     true
 }
 
+pub(crate) fn rounding_offenders(buffers: &EptBuffers) -> &[crate::model::VarId] {
+    &buffers.rounding_offenders
+}
+
 // ── Unit tests (require Direction internals) ──────────────────────────────────
 
 #[cfg(test)]

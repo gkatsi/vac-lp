@@ -26,6 +26,10 @@ pub struct ReducedCosts {
     /// solve/theta phase because an attempted EPT would make its rc
     /// unrepresentable.
     rounding_zero: Vec<bool>,
+    /// Set when a constraint should be ignored for the remainder of the current
+    /// theta phase during conflict analysis because it introduced a
+    /// rounding-zero blocker into the direction.
+    blocked_constraint: Vec<bool>,
 }
 
 impl ReducedCosts {
@@ -39,6 +43,7 @@ impl ReducedCosts {
             rc_slack: vec![Rational::zero(); num_constraints],
             delta_zero: Rational::zero(),
             rounding_zero: vec![false; obj.len()],
+            blocked_constraint: vec![false; num_constraints],
         }
     }
 
@@ -90,6 +95,10 @@ impl ReducedCosts {
         self.rounding_zero[j.0 as usize]
     }
 
+    pub fn blocked_constraint(&self, i: ConstraintId) -> bool {
+        self.blocked_constraint[i.0 as usize]
+    }
+
     // ── Incremental growth ────────────────────────────────────────────────────
 
     /// Append a new variable with objective coefficient `obj_coeff`.
@@ -102,6 +111,7 @@ impl ReducedCosts {
     /// Append a new constraint (slack dual multiplier = 0).
     pub fn push_constraint(&mut self) {
         self.rc_slack.push(Rational::zero());
+        self.blocked_constraint.push(false);
     }
 
     // ── Mutators ──────────────────────────────────────────────────────────────
@@ -126,9 +136,18 @@ impl ReducedCosts {
         self.rounding_zero[j.0 as usize] = flag;
     }
 
+    pub fn set_blocked_constraint(&mut self, i: ConstraintId, flag: bool) {
+        self.blocked_constraint[i.0 as usize] = flag;
+    }
+
     /// Reset all rounding-zero flags (called on θ decrease).
     pub fn reset_rounding_zero_flags(&mut self) {
         self.rounding_zero.iter_mut().for_each(|f| *f = false);
+    }
+
+    /// Reset all blocked-constraint flags (called on theta decrease).
+    pub fn reset_blocked_constraint_flags(&mut self) {
+        self.blocked_constraint.iter_mut().for_each(|f| *f = false);
     }
 
     // ── EPT update with folded node-consistency projection ────────────────────

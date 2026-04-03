@@ -61,7 +61,6 @@ pub struct PropagationContext<'a> {
     pub trail: &'a mut Trail,
     pub rc: &'a ReducedCosts,
     pub theta: Option<Rational>,
-    pub queue: &'a mut PropQueue,
     pub ticks: &'a mut TickCounter,
 }
 
@@ -93,7 +92,7 @@ fn apply_forcings(
     c_id: ConstraintId,
     problem: &Problem<'_>,
     trail: &mut Trail,
-    queue: &mut PropQueue,
+    enqueue_constraint: &mut impl FnMut(ConstraintId),
     buffers: &mut PropagationBuffers,
     vname: &impl Fn(crate::model::VarId) -> String,
 ) -> PropResult {
@@ -138,7 +137,7 @@ fn apply_forcings(
 
         for other_c in problem.var_index.constraints_of(j) {
             if other_c != c_id {
-                queue.enqueue(other_c);
+                enqueue_constraint(other_c);
             }
         }
     }
@@ -168,22 +167,38 @@ pub fn propagate_constraint(
         trail,
         rc,
         theta,
-        queue,
         ticks,
     };
-    propagate_constraint_with_buffers(c_id, &mut ctx, &mut buffers)
+    propagate_constraint_with_buffers(c_id, &mut ctx, &mut buffers, queue)
 }
 
 pub fn propagate_constraint_with_buffers(
     c_id: ConstraintId,
     ctx: &mut PropagationContext<'_>,
     buffers: &mut PropagationBuffers,
+    queue: &mut PropQueue,
 ) -> PropResult {
-    let prepared =
-        match prepare_constraint_propagation(c_id, ctx.problem, ctx.trail, ctx.ticks, buffers) {
-            Ok(prepared) => prepared,
-            Err(result) => return result,
-        };
+    let mut enqueue = |other_c| queue.enqueue(other_c);
+    propagate_constraint_with_enqueuer(c_id, ctx, buffers, &mut enqueue)
+}
+
+fn propagate_constraint_with_enqueuer(
+    c_id: ConstraintId,
+    ctx: &mut PropagationContext<'_>,
+    buffers: &mut PropagationBuffers,
+    enqueue_constraint: &mut impl FnMut(ConstraintId),
+) -> PropResult {
+    let prepared = match prepare_constraint_propagation(
+        c_id,
+        ctx.problem,
+        ctx.trail,
+        ctx.ticks,
+        buffers,
+        true,
+    ) {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
+    };
 
     fill_knapsack_vars(&mut buffers.knapsack_vars, &buffers.row, ctx.rc, ctx.trail);
 
@@ -220,7 +235,14 @@ pub fn propagate_constraint_with_buffers(
             .cloned()
             .unwrap_or_else(|| format!("x{}", j.0))
     };
-    apply_forcings(c_id, ctx.problem, ctx.trail, ctx.queue, buffers, &vname)
+    apply_forcings(
+        c_id,
+        ctx.problem,
+        ctx.trail,
+        enqueue_constraint,
+        buffers,
+        &vname,
+    )
 }
 
 /// Propagate only the bound-consistency part of a constraint.
@@ -241,18 +263,28 @@ pub fn propagate_bounds_only(
         trail,
         rc,
         theta: None,
-        queue,
         ticks,
     };
-    propagate_bounds_only_with_buffers(c_id, &mut ctx, &mut buffers)
+    propagate_bounds_only_with_buffers(c_id, &mut ctx, &mut buffers, queue)
 }
 
 pub fn propagate_bounds_only_with_buffers(
     c_id: ConstraintId,
     ctx: &mut PropagationContext<'_>,
     buffers: &mut PropagationBuffers,
+    queue: &mut PropQueue,
 ) -> PropResult {
-    match prepare_constraint_propagation(c_id, ctx.problem, ctx.trail, ctx.ticks, buffers) {
+    let mut enqueue = |other_c| queue.enqueue(other_c);
+    propagate_bounds_only_with_enqueuer(c_id, ctx, buffers, &mut enqueue)
+}
+
+fn propagate_bounds_only_with_enqueuer(
+    c_id: ConstraintId,
+    ctx: &mut PropagationContext<'_>,
+    buffers: &mut PropagationBuffers,
+    enqueue_constraint: &mut impl FnMut(ConstraintId),
+) -> PropResult {
+    match prepare_constraint_propagation(c_id, ctx.problem, ctx.trail, ctx.ticks, buffers, true) {
         Ok(_) => {}
         Err(result) => return result,
     };
@@ -263,7 +295,90 @@ pub fn propagate_bounds_only_with_buffers(
             .cloned()
             .unwrap_or_else(|| format!("x{}", j.0))
     };
-    apply_forcings(c_id, ctx.problem, ctx.trail, ctx.queue, buffers, &vname)
+    apply_forcings(
+        c_id,
+        ctx.problem,
+        ctx.trail,
+        enqueue_constraint,
+        buffers,
+        &vname,
+    )
+}
+
+pub fn propagate_bounds_split_with_buffers(
+    c_id: ConstraintId,
+    ctx: &mut PropagationContext<'_>,
+    buffers: &mut PropagationBuffers,
+    bound_queue: &mut PropQueue,
+    knapsack_queue: &mut PropQueue,
+) -> PropResult {
+    let mut enqueue = |other_c| bound_queue.enqueue(other_c);
+    let result = propagate_bounds_only_with_enqueuer(c_id, ctx, buffers, &mut enqueue);
+    if matches!(result, PropResult::Ok) {
+        knapsack_queue.enqueue(c_id);
+    }
+    result
+}
+
+pub fn propagate_knapsack_split_with_buffers(
+    c_id: ConstraintId,
+    ctx: &mut PropagationContext<'_>,
+    buffers: &mut PropagationBuffers,
+    bound_queue: &mut PropQueue,
+    _knapsack_queue: &mut PropQueue,
+) -> PropResult {
+    let prepared = match prepare_constraint_propagation(
+        c_id,
+        ctx.problem,
+        ctx.trail,
+        ctx.ticks,
+        buffers,
+        false,
+    ) {
+        Ok(prepared) => prepared,
+        Err(result) => return result,
+    };
+
+    fill_knapsack_vars(&mut buffers.knapsack_vars, &buffers.row, ctx.rc, ctx.trail);
+
+    let slack_price = if prepared.is_eq {
+        None
+    } else {
+        Some(ctx.rc.rc_slack(c_id))
+    };
+    let kr = solve_knapsack(
+        &buffers.knapsack_vars,
+        slack_price,
+        prepared.residual,
+        ctx.ticks,
+    );
+
+    let lp_active = ctx.theta.is_none_or(|th| kr.y_c > th);
+    if kr.y_c > ctx.rc.rc_slack(c_id) && lp_active {
+        return PropResult::Conflict {
+            constraint: c_id,
+            kind: ConflictKind::LpDual,
+        };
+    }
+
+    if lp_active {
+        buffers.forcings.clear();
+        for (j, val) in kr.forced {
+            buffers.forcings.push((j, val, true));
+        }
+    } else {
+        buffers.forcings.clear();
+    }
+
+    let vname = |j: crate::model::VarId| -> String {
+        ctx.problem
+            .var_names
+            .get(j.0 as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("x{}", j.0))
+    };
+    let mut enqueue = |other_c| bound_queue.enqueue(other_c);
+    apply_forcings(c_id, ctx.problem, ctx.trail, &mut enqueue, buffers, &vname)
 }
 
 fn prepare_constraint_propagation(
@@ -272,6 +387,7 @@ fn prepare_constraint_propagation(
     trail: &mut Trail,
     ticks: &mut TickCounter,
     buffers: &mut PropagationBuffers,
+    collect_bound_forcings: bool,
 ) -> Result<PreparedPropagation, PropResult> {
     let vname = |j: crate::model::VarId| -> String {
         problem
@@ -360,20 +476,22 @@ fn prepare_constraint_propagation(
     // Tag: false = bound consistency (step 2), true = LP reduced cost (step 3).
     buffers.forcings.clear();
 
-    for &(j, a_j) in &buffers.row {
-        if trail.is_fixed(j) {
-            continue;
-        }
-        if a_j > 0 && lhs_max - Rational::from(a_j) < residual {
-            buffers.forcings.push((j, true, false));
-        } else if a_j < 0 && lhs_max + Rational::from(a_j) < residual {
-            buffers.forcings.push((j, false, false));
-        }
-        if is_eq {
-            if a_j > 0 && lhs_min + Rational::from(a_j) > residual {
-                buffers.forcings.push((j, false, false));
-            } else if a_j < 0 && lhs_min - Rational::from(a_j) > residual {
+    if collect_bound_forcings {
+        for &(j, a_j) in &buffers.row {
+            if trail.is_fixed(j) {
+                continue;
+            }
+            if a_j > 0 && lhs_max - Rational::from(a_j) < residual {
                 buffers.forcings.push((j, true, false));
+            } else if a_j < 0 && lhs_max + Rational::from(a_j) < residual {
+                buffers.forcings.push((j, false, false));
+            }
+            if is_eq {
+                if a_j > 0 && lhs_min + Rational::from(a_j) > residual {
+                    buffers.forcings.push((j, false, false));
+                } else if a_j < 0 && lhs_min - Rational::from(a_j) > residual {
+                    buffers.forcings.push((j, true, false));
+                }
             }
         }
     }

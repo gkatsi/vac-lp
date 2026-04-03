@@ -196,6 +196,11 @@ fn regression_test_instances_match_expected_bounds() {
             SolveResult::Infeasible,
             r(0),
         ),
+        (
+            "repeated-offenders.lp",
+            SolveResult::VACConsistent,
+            r(1537228672809129216),
+        ),
         ("slack-bottleneck.lp", SolveResult::VACConsistent, rat(1, 2)),
         ("worked_example.lp", SolveResult::VACConsistent, r(1)),
         ("zero-updates-2.lp", SolveResult::VACConsistent, r(1616)),

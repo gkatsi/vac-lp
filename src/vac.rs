@@ -14,12 +14,15 @@ use crate::conflict::{
     analyze_conflict_with_buffers,
 };
 use crate::ept::EptStepResult;
-use crate::ept::{EptBuffers, apply_ept_with_buffers, compute_step_size_with_buffers};
+use crate::ept::{
+    EptBuffers, apply_ept_with_buffers, compute_step_size_with_buffers, rounding_offenders,
+};
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{
     ConflictKind, PropResult, PropagationBuffers, PropagationContext,
-    propagate_bounds_only_with_buffers, propagate_constraint_with_buffers,
+    propagate_bounds_only_with_buffers, propagate_bounds_split_with_buffers,
+    propagate_knapsack_split_with_buffers,
 };
 use crate::rational::Rational;
 use crate::rational::{
@@ -146,10 +149,9 @@ fn rebuild_root_bound_closure(
             trail,
             rc,
             theta: None,
-            queue,
             ticks,
         };
-        match propagate_bounds_only_with_buffers(c_id, &mut ctx, propagation_buffers) {
+        match propagate_bounds_only_with_buffers(c_id, &mut ctx, propagation_buffers, queue) {
             PropResult::Ok => {}
             PropResult::Conflict { constraint, kind } => return Some((constraint, kind)),
         }
@@ -187,7 +189,7 @@ impl RootClosureCache {
         rc: &ReducedCosts,
         ticks: &mut TickCounter,
         rc_fixed: &[(VarId, bool)],
-    ) -> Result<(&'a mut Trail, &'a mut PropQueue, usize), StopReason> {
+    ) -> Result<(&'a mut Trail, usize), StopReason> {
         if !self.valid || rc_fixed.len() != self.rc_fixed_len {
             if rebuild_root_bound_closure(
                 problem,
@@ -215,7 +217,7 @@ impl RootClosureCache {
         }
 
         self.queue.clear();
-        Ok((&mut self.trail, &mut self.queue, self.root_len))
+        Ok((&mut self.trail, self.root_len))
     }
 }
 
@@ -670,6 +672,8 @@ pub fn vac(
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
+    let mut bound_queue = PropQueue::new(nc);
+    let mut knapsack_queue = PropQueue::new(nc);
 
     while theta >= epsilon {
         if ticks.budget_exceeded() {
@@ -685,11 +689,12 @@ pub fn vac(
                 return StopReason::BudgetExhausted;
             }
 
-            let (trail, queue, root_len) =
-                match root_cache.prepare_pass(problem, rc, ticks, rc_fixed) {
-                    Ok(state) => state,
-                    Err(reason) => return reason,
-                };
+            let (trail, root_len) = match root_cache.prepare_pass(problem, rc, ticks, rc_fixed) {
+                Ok(state) => state,
+                Err(reason) => return reason,
+            };
+            bound_queue.clear();
+            knapsack_queue.clear();
 
             // ── Phase 1: Virtual phase ─────────────────────────────────────
             let vn = |j: VarId| -> String {
@@ -729,27 +734,55 @@ pub fn vac(
             for c_idx in 0..nc {
                 let c_id = ConstraintId(c_idx as u32);
                 if problem.matrix.row(c_id).any(|(j, _)| trail.is_fixed(j)) {
-                    queue.enqueue(c_id);
+                    bound_queue.enqueue(c_id);
                 }
             }
 
             // ── Phase 2: Propagation ───────────────────────────────────────
             let mut conflict: Option<(ConstraintId, ConflictKind)> = None;
 
-            while let Some(c_id) = queue.dequeue() {
-                let mut ctx = PropagationContext {
-                    problem,
-                    trail,
-                    rc,
-                    theta: Some(theta),
-                    queue,
-                    ticks,
-                };
-                match propagate_constraint_with_buffers(c_id, &mut ctx, &mut propagation_buffers) {
-                    PropResult::Ok => {}
-                    PropResult::Conflict { constraint, kind } => {
-                        conflict = Some((constraint, kind));
-                        break;
+            while !bound_queue.is_empty() || !knapsack_queue.is_empty() {
+                if let Some(c_id) = bound_queue.dequeue() {
+                    let mut ctx = PropagationContext {
+                        problem,
+                        trail,
+                        rc,
+                        theta: Some(theta),
+                        ticks,
+                    };
+                    match propagate_bounds_split_with_buffers(
+                        c_id,
+                        &mut ctx,
+                        &mut propagation_buffers,
+                        &mut bound_queue,
+                        &mut knapsack_queue,
+                    ) {
+                        PropResult::Ok => {}
+                        PropResult::Conflict { constraint, kind } => {
+                            conflict = Some((constraint, kind));
+                            break;
+                        }
+                    }
+                } else if let Some(c_id) = knapsack_queue.dequeue() {
+                    let mut ctx = PropagationContext {
+                        problem,
+                        trail,
+                        rc,
+                        theta: Some(theta),
+                        ticks,
+                    };
+                    match propagate_knapsack_split_with_buffers(
+                        c_id,
+                        &mut ctx,
+                        &mut propagation_buffers,
+                        &mut bound_queue,
+                        &mut knapsack_queue,
+                    ) {
+                        PropResult::Ok => {}
+                        PropResult::Conflict { constraint, kind } => {
+                            conflict = Some((constraint, kind));
+                            break;
+                        }
                     }
                 }
             }
@@ -890,6 +923,22 @@ pub fn vac(
                         crate::debug_eprintln!(
                             "[EPT] abandoned: marked offending variables rounding_zero"
                         );
+                        let mut newly_blocked = false;
+                        let offenders = rounding_offenders(&ept_buffers).to_vec();
+                        for &j in &offenders {
+                            let Some(source) = dir.introduced_by(j) else {
+                                continue;
+                            };
+                            if !rc.blocked_constraint(source) {
+                                rc.set_blocked_constraint(source, true);
+                                newly_blocked = true;
+                            }
+                        }
+                        assert!(
+                            newly_blocked,
+                            "BUG: EPT abandon at theta={} on C{} ({:?}) for k={} did not newly block any introducing constraint; offenders={:?}",
+                            theta, conflict_c.0, kind, k, offenders
+                        );
                         consecutive_discards = 0;
                         continue;
                     }
@@ -944,6 +993,7 @@ pub fn vac(
             }
             theta = half_theta.min(best_rc);
             rc.reset_rounding_zero_flags();
+            rc.reset_blocked_constraint_flags();
         }
     }
 

@@ -19,6 +19,8 @@ use crate::ticks::{
 };
 use crate::trail::{Reason, Trail};
 
+const NO_INTRODUCER: u32 = u32::MAX;
+
 /// Dense direction representation (§4.6).
 ///
 /// Stores `Σ_j c_j × x_j + Σ_i d_i × s_i = R`. Uses dirty lists so the
@@ -38,6 +40,9 @@ pub struct Direction {
     dirty_slacks: Vec<ConstraintId>,
     /// Equality constraints with non-zero (or recently non-zero) eq_weight.
     dirty_eq_weights: Vec<ConstraintId>,
+    /// Constraint that first introduced each currently-active variable into the
+    /// direction during this conflict analysis.
+    introduced_by: Vec<u32>,
 }
 
 impl Direction {
@@ -53,6 +58,7 @@ impl Direction {
             dirty_vars: Vec::new(),
             dirty_slacks: Vec::new(),
             dirty_eq_weights: Vec::new(),
+            introduced_by: vec![NO_INTRODUCER; num_vars],
         }
     }
 
@@ -90,12 +96,19 @@ impl Direction {
         &self.dirty_eq_weights
     }
 
+    #[inline]
+    pub fn introduced_by(&self, j: VarId) -> Option<ConstraintId> {
+        let source = self.introduced_by[j.0 as usize];
+        (source != NO_INTRODUCER).then_some(ConstraintId(source))
+    }
+
     /// Reset the direction to zero, ready for the next conflict analysis.
     /// O(dirty) cost — does not clear the full dense arrays.
     pub fn reset(&mut self) {
         let zero = Rational::zero();
         for &j in &self.dirty_vars {
             self.coeff[j.0 as usize] = zero;
+            self.introduced_by[j.0 as usize] = NO_INTRODUCER;
         }
         for &i in &self.dirty_slacks {
             self.slack_coeff[i.0 as usize] = zero;
@@ -128,6 +141,7 @@ impl Direction {
                 continue;
             }
             self.coeff[j.0 as usize] = value;
+            self.introduced_by[j.0 as usize] = other.introduced_by[j.0 as usize];
             self.dirty_vars.push(j);
         }
         for &i in &other.dirty_slacks {
@@ -187,6 +201,25 @@ impl Direction {
     pub fn set_coeff(&mut self, j: VarId, value: Rational) {
         if self.coeff[j.0 as usize] == Rational::zero() && value != Rational::zero() {
             self.dirty_vars.push(j);
+        }
+        self.coeff[j.0 as usize] = value;
+        if value == Rational::zero() {
+            self.introduced_by[j.0 as usize] = NO_INTRODUCER;
+        }
+    }
+
+    pub fn set_coeff_with_source(
+        &mut self,
+        j: VarId,
+        value: Rational,
+        source: Option<ConstraintId>,
+    ) {
+        let old = self.coeff[j.0 as usize];
+        if old == Rational::zero() && value != Rational::zero() {
+            self.dirty_vars.push(j);
+            self.introduced_by[j.0 as usize] = source.map_or(NO_INTRODUCER, |c| c.0);
+        } else if value == Rational::zero() {
+            self.introduced_by[j.0 as usize] = NO_INTRODUCER;
         }
         self.coeff[j.0 as usize] = value;
     }
@@ -300,7 +333,7 @@ fn has_resolvable_propagated_damaging_literal(
         dir.coeff(j) != Rational::zero()
             && !rc.rounding_zero(j)
             && damages_current_direction(trail, j, dir.coeff(j))
-            && matches!(trail.reason(j), Reason::Propagated(_))
+            && matches!(trail.reason(j), Reason::Propagated(e_id) if !rc.blocked_constraint(e_id))
     })
 }
 
@@ -531,10 +564,7 @@ pub(crate) fn analyze_conflict_with_buffers(
         if c_j == zero {
             continue;
         }
-        if dir.coeff[j.0 as usize] == zero {
-            dir.dirty_vars.push(j);
-        }
-        dir.coeff[j.0 as usize] = c_j;
+        dir.set_coeff_with_source(j, c_j, Some(conflict_c));
     }
 
     if matrix.is_equality(conflict_c) {
@@ -756,6 +786,10 @@ pub(crate) fn analyze_conflict_with_buffers(
                         );
                         continue;
                     }
+                    if rc.blocked_constraint(e_id) {
+                        crate::debug_eprintln!("[CA] {}: skip (C{} blocked)", vname(j), e_id.0);
+                        continue;
+                    }
                     if buffers.used_stamp[e_id.0 as usize] == current_pass {
                         crate::debug_eprintln!(
                             "[CA] {}: skip (C{} already used in pass {})",
@@ -893,14 +927,11 @@ pub(crate) fn analyze_conflict_with_buffers(
                             Ok(v) => v,
                             Err(_) => return ConflictAnalysisResult::Abort,
                         };
-                        if old == zero && new_val != zero {
-                            dir.dirty_vars.push(k);
-                        }
-                        dir.coeff[k.0 as usize] = new_val;
+                        dir.set_coeff_with_source(k, new_val, Some(e_id));
                     }
 
                     // Zero out resolved variable.
-                    dir.coeff[j.0 as usize] = zero;
+                    dir.set_coeff_with_source(j, zero, None);
 
                     // Update slack or eq_weight for E.
                     if matrix.is_equality(e_id) {
