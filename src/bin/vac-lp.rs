@@ -5,21 +5,24 @@
 //! Options:
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
-//!   --verify-dual          Verify dual multipliers after each iteration (default)
-//!   --no-verify-dual       Disable per-iteration dual verification
+//!   --verify-dual          Verify dual multipliers after each iteration
+//!   --no-verify-dual       Disable per-iteration dual verification (default)
 //!   --output-format <fmt>  text (default) or json
 //!   --trace <path>         Write Perfetto trace to <path>
 //!   -q, --quiet            Only output the bound value
 //!   --verb                 Print progress: one line per VAC theta-level pass
+//!   --print-solution       Print duals / reduced costs / fixed literals
+//!   --print-non01-vars     Print the names of variables with normalized bounds
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::process;
 
 use vac_lp::debug::set_debug_output_enabled;
-use vac_lp::lp_parser::parse_lp;
+use vac_lp::lp_parser::parse_lp_with_warnings;
 use vac_lp::rational::Rational;
-use vac_lp::solver::{IterPhase, SolveResult, Solver};
+use vac_lp::solver::{IterPhase, SolveResult, SolveStats, Solver};
 
 fn format_rational_decimal(r: &Rational) -> String {
     const SCALE: i128 = 1_000_000;
@@ -46,6 +49,54 @@ fn format_rational_decimal(r: &Rational) -> String {
     format!("{}{}.{:06}", if neg { "-" } else { "" }, int_part, frac)
 }
 
+struct ModelStats {
+    non_bound_constraints: usize,
+    objective_distinct: usize,
+    objective_min: i64,
+    objective_max: i64,
+    constraint_min: Option<i64>,
+    constraint_max: Option<i64>,
+}
+
+fn compute_model_stats(model: &vac_lp::model::Model) -> Option<ModelStats> {
+    let objective_min = *model.obj.iter().min()?;
+    let objective_max = *model.obj.iter().max()?;
+    let objective_distinct = model.obj.iter().copied().collect::<BTreeSet<_>>().len();
+
+    let mut non_bound_constraints = 0usize;
+    let mut constraint_min: Option<i64> = None;
+    let mut constraint_max: Option<i64> = None;
+
+    for i in 0..model.num_constraints {
+        let c_id = vac_lp::model::ConstraintId(i as u32);
+        if model.matrix.is_equality(c_id) {
+            non_bound_constraints += 1;
+        } else {
+            let row: Vec<_> = model.matrix.row(c_id).collect();
+            let is_bound_row =
+                row.len() == 1 && matches!((row[0].1, model.matrix.rhs(c_id)), (1, 0) | (-1, -1));
+            if is_bound_row {
+                continue;
+            }
+            non_bound_constraints += 1;
+        }
+
+        for (_, coeff) in model.matrix.row(c_id) {
+            constraint_min = Some(constraint_min.map_or(coeff, |v| v.min(coeff)));
+            constraint_max = Some(constraint_max.map_or(coeff, |v| v.max(coeff)));
+        }
+    }
+
+    Some(ModelStats {
+        non_bound_constraints,
+        objective_distinct,
+        objective_min,
+        objective_max,
+        constraint_min,
+        constraint_max,
+    })
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
 
@@ -56,8 +107,10 @@ fn main() {
     let mut quiet = false;
     let mut verbose = false;
     let mut trace_path: Option<String> = None;
-    let mut verify_dual_each_iteration = true;
+    let mut verify_dual_each_iteration = false;
     let mut debug_output_enabled = false;
+    let mut print_solution = false;
+    let mut print_non01_vars = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -124,6 +177,12 @@ fn main() {
             "--no-debug" => {
                 debug_output_enabled = false;
             }
+            "--print-solution" => {
+                print_solution = true;
+            }
+            "--print-non01-vars" => {
+                print_non01_vars = true;
+            }
             "--trace" => {
                 i += 1;
                 if i >= args.len() {
@@ -155,12 +214,14 @@ fn main() {
             eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
             eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
             eprintln!("  --verify-dual         Verify dual multipliers after each iteration");
-            eprintln!("  --no-verify-dual      Disable per-iteration dual verification");
+            eprintln!("  --no-verify-dual      Disable per-iteration dual verification (default)");
             eprintln!("  --output-format <fmt> text (default) or json");
             eprintln!("  -q, --quiet           Only output the bound value");
             eprintln!("  --verb                Print one line per VAC/F0IC iteration");
             eprintln!("  --debug               Enable solver debug output");
             eprintln!("  --no-debug            Disable solver debug output (default)");
+            eprintln!("  --print-solution      Print duals, reduced costs, and fixed literals");
+            eprintln!("  --print-non01-vars    Print variables whose bounds were normalized");
             process::exit(1);
         }
     };
@@ -177,7 +238,7 @@ fn main() {
         }
     };
 
-    let (model, lp_warning) = match parse_lp(&content) {
+    let (model, lp_warnings) = match parse_lp_with_warnings(&content) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("parse error: {}", e);
@@ -185,12 +246,41 @@ fn main() {
         }
     };
 
+    let lp_warning = lp_warnings.render(print_non01_vars);
     if !lp_warning.is_empty() && !quiet {
         eprintln!("warning: {}", lp_warning);
     }
 
     let num_constraints = model.num_constraints;
     let num_vars = model.num_vars;
+    let model_stats = compute_model_stats(&model);
+
+    if matches!(output_format, OutputFormat::Text) && !quiet {
+        if let Some(stats) = &model_stats {
+            match (stats.constraint_min, stats.constraint_max) {
+                (Some(constraint_min), Some(constraint_max)) => println!(
+                    "Problem: vars={} constraints={} obj_coeffs={} obj_min={} obj_max={} constr_min={} constr_max={}",
+                    num_vars,
+                    stats.non_bound_constraints,
+                    stats.objective_distinct,
+                    stats.objective_min,
+                    stats.objective_max,
+                    constraint_min,
+                    constraint_max,
+                ),
+                _ => println!(
+                    "Problem: vars={} constraints={} obj_coeffs={} obj_min={} obj_max={} constr_min=n/a constr_max=n/a",
+                    num_vars,
+                    stats.non_bound_constraints,
+                    stats.objective_distinct,
+                    stats.objective_min,
+                    stats.objective_max,
+                ),
+            }
+        } else {
+            println!("Problem: vars={} constraints=0 obj_coeffs=0", num_vars);
+        }
+    }
 
     // Build solver from model.
     let mut solver = Solver::from_model_with_budget(model, tick_budget);
@@ -249,84 +339,162 @@ fn main() {
 
     let bound = solver.lower_bound();
     let ticks = solver.ticks_elapsed();
+    let stats = solver.stats();
 
     match output_format {
         OutputFormat::Text => {
             if quiet {
                 println!("{}", bound);
             } else {
-                println!("Lower bound: {}", bound);
+                println!(
+                    "Lower bound: {} ({})",
+                    bound,
+                    format_rational_decimal(&bound)
+                );
                 println!("Ticks: {}", ticks);
                 println!("Stop reason: {}", stop_str);
-
-                println!();
-                println!("Dual solution:");
-                for i in 0..num_constraints {
-                    let c_id = vac_lp::model::ConstraintId(i as u32);
-                    println!("  constraint {}: {}", i, solver.dual_multiplier(c_id));
+                println!("#theta levels: {}", stats.theta_levels);
+                println!(
+                    "VAC iterations: {} ({} successful, {} blocked, {} discarded)",
+                    stats.conflict_analyses,
+                    stats.ept_steps,
+                    stats.blocked_epts,
+                    stats.discarded_directions
+                );
+                println!("Time: {:.3}s", stats.elapsed.as_secs_f64());
+                if matches!(result, SolveResult::VACConsistent) {
+                    if stats.blocked_vars_at_stop == 0 && stats.blocked_constraints_at_stop == 0 {
+                        println!("Blocked at stop: none");
+                    } else {
+                        println!(
+                            "Blocked at stop: vars={} constraints={}",
+                            stats.blocked_vars_at_stop, stats.blocked_constraints_at_stop
+                        );
+                    }
                 }
 
-                println!();
-                println!("Reduced costs:");
-                for j in 0..num_vars {
-                    let v = vac_lp::model::VarId(j as u32);
-                    println!(
-                        "  x{}: rc[0]={} rc[1]={}",
-                        j,
-                        solver.reduced_cost(v, false),
-                        solver.reduced_cost(v, true)
-                    );
-                }
-
-                let fixed = solver.fixed_literals();
-                if !fixed.is_empty() {
+                if print_solution {
                     println!();
-                    println!("Fixed literals ({}):", fixed.len());
-                    for &(v, val) in fixed {
-                        println!("  x{} = {}", v.0, val as u8);
+                    println!("Dual solution:");
+                    for i in 0..num_constraints {
+                        let c_id = vac_lp::model::ConstraintId(i as u32);
+                        println!("  constraint {}: {}", i, solver.dual_multiplier(c_id));
+                    }
+
+                    println!();
+                    println!("Reduced costs:");
+                    for j in 0..num_vars {
+                        let v = vac_lp::model::VarId(j as u32);
+                        println!(
+                            "  x{}: rc[0]={} rc[1]={}",
+                            j,
+                            solver.reduced_cost(v, false),
+                            solver.reduced_cost(v, true)
+                        );
+                    }
+
+                    let fixed = solver.fixed_literals();
+                    if !fixed.is_empty() {
+                        println!();
+                        println!("Fixed literals ({}):", fixed.len());
+                        for &(v, val) in fixed {
+                            println!("  x{} = {}", v.0, val as u8);
+                        }
                     }
                 }
             }
         }
         OutputFormat::Json => {
-            let dual: Vec<String> = (0..num_constraints)
-                .map(|i| {
-                    let c_id = vac_lp::model::ConstraintId(i as u32);
-                    let m = solver.dual_multiplier(c_id);
-                    format!("{{\"num\":{},\"den\":{}}}", m.numer(), m.denom())
-                })
-                .collect();
-            let rc_list: Vec<String> = (0..num_vars)
-                .map(|j| {
-                    let v = vac_lp::model::VarId(j as u32);
-                    let rc0 = solver.reduced_cost(v, false);
-                    let rc1 = solver.reduced_cost(v, true);
-                    format!(
-                        "{{\"rc0\":{{\"num\":{},\"den\":{}}},\"rc1\":{{\"num\":{},\"den\":{}}}}}",
-                        rc0.numer(),
-                        rc0.denom(),
-                        rc1.numer(),
-                        rc1.denom()
-                    )
-                })
-                .collect();
-            let fixed_list: Vec<String> = solver
-                .fixed_literals()
-                .iter()
-                .map(|&(v, val)| format!("{{\"var\":{},\"val\":{}}}", v.0, val as u8))
-                .collect();
-            println!(
-                "{{\"lower_bound\":{{\"num\":{},\"den\":{}}},\"ticks\":{},\"stop_reason\":\"{}\",\"dual\":[{}],\"reduced_costs\":[{}],\"fixed_literals\":[{}]}}",
-                bound.numer(),
-                bound.denom(),
-                ticks,
+            let json = JsonOutputContext {
+                solver: &solver,
                 stop_str,
-                dual.join(","),
-                rc_list.join(","),
-                fixed_list.join(",")
-            );
+                bound,
+                ticks,
+                stats,
+                num_constraints,
+                num_vars,
+                print_solution,
+            };
+            print_json(&json);
         }
     }
+}
+
+struct JsonOutputContext<'a> {
+    solver: &'a Solver,
+    stop_str: &'a str,
+    bound: Rational,
+    ticks: u64,
+    stats: SolveStats,
+    num_constraints: usize,
+    num_vars: usize,
+    print_solution: bool,
+}
+
+fn print_json(ctx: &JsonOutputContext<'_>) {
+    let mut fields = vec![
+        format!(
+            "\"lower_bound\":{{\"num\":{},\"den\":{}}}",
+            ctx.bound.numer(),
+            ctx.bound.denom()
+        ),
+        format!(
+            "\"lower_bound_decimal\":\"{}\"",
+            format_rational_decimal(&ctx.bound)
+        ),
+        format!("\"ticks\":{}", ctx.ticks),
+        format!("\"stop_reason\":\"{}\"", ctx.stop_str),
+        format!("\"theta_levels\":{}", ctx.stats.theta_levels),
+        format!("\"vac_iterations\":{}", ctx.stats.conflict_analyses),
+        format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),
+        format!("\"time_secs\":{:.6}", ctx.stats.elapsed.as_secs_f64()),
+        format!("\"blocked_epts\":{}", ctx.stats.blocked_epts),
+        format!(
+            "\"discarded_directions\":{}",
+            ctx.stats.discarded_directions
+        ),
+        format!(
+            "\"blocked_vars_at_stop\":{}",
+            ctx.stats.blocked_vars_at_stop
+        ),
+        format!(
+            "\"blocked_constraints_at_stop\":{}",
+            ctx.stats.blocked_constraints_at_stop
+        ),
+    ];
+    if ctx.print_solution {
+        let dual: Vec<String> = (0..ctx.num_constraints)
+            .map(|i| {
+                let c_id = vac_lp::model::ConstraintId(i as u32);
+                let m = ctx.solver.dual_multiplier(c_id);
+                format!("{{\"num\":{},\"den\":{}}}", m.numer(), m.denom())
+            })
+            .collect();
+        let rc_list: Vec<String> = (0..ctx.num_vars)
+            .map(|j| {
+                let v = vac_lp::model::VarId(j as u32);
+                let rc0 = ctx.solver.reduced_cost(v, false);
+                let rc1 = ctx.solver.reduced_cost(v, true);
+                format!(
+                    "{{\"rc0\":{{\"num\":{},\"den\":{}}},\"rc1\":{{\"num\":{},\"den\":{}}}}}",
+                    rc0.numer(),
+                    rc0.denom(),
+                    rc1.numer(),
+                    rc1.denom()
+                )
+            })
+            .collect();
+        let fixed_list: Vec<String> = ctx
+            .solver
+            .fixed_literals()
+            .iter()
+            .map(|&(v, val)| format!("{{\"var\":{},\"val\":{}}}", v.0, val as u8))
+            .collect();
+        fields.push(format!("\"dual\":[{}]", dual.join(",")));
+        fields.push(format!("\"reduced_costs\":[{}]", rc_list.join(",")));
+        fields.push(format!("\"fixed_literals\":[{}]", fixed_list.join(",")));
+    }
+    println!("{{{}}}", fields.join(","));
 }
 
 #[derive(Clone, Copy)]

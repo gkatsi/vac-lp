@@ -9,6 +9,87 @@ use std::collections::HashMap;
 
 use crate::model::{Model, ModelBuilder};
 
+/// Structured warnings emitted while normalizing an LP file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ParseWarnings {
+    /// `Binary`/`Generals` were present; solving proceeds on the LP relaxation.
+    pub integrality_relaxed: bool,
+    /// Variables missing explicit Boolean bounds.
+    pub missing_bounds_vars: Vec<String>,
+    /// Variables with explicit bounds outside `[0,1]`.
+    pub non_boolean_bounds_vars: Vec<String>,
+}
+
+impl ParseWarnings {
+    /// True when no warning should be printed.
+    pub fn is_empty(&self) -> bool {
+        !self.integrality_relaxed
+            && self.missing_bounds_vars.is_empty()
+            && self.non_boolean_bounds_vars.is_empty()
+    }
+
+    fn normalized_var_count(&self) -> usize {
+        self.missing_bounds_vars.len() + self.non_boolean_bounds_vars.len()
+    }
+
+    fn bounds_summary(&self, include_hint: bool) -> Option<String> {
+        let count = self.normalized_var_count();
+        if count == 0 {
+            return None;
+        }
+        let mut msg = format!(
+            "Normalizing all user variables to explicit 0 <= x <= 1 bounds for {} variables.",
+            count
+        );
+        if include_hint {
+            msg.push_str(" Use --print-non01-vars to see the affected variable list.");
+        }
+        Some(msg)
+    }
+
+    fn bounds_verbose(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.missing_bounds_vars.is_empty() {
+            parts.push(format!(
+                "Missing explicit [0,1] bounds for: {}.",
+                self.missing_bounds_vars.join(", ")
+            ));
+        }
+        if !self.non_boolean_bounds_vars.is_empty() {
+            parts.push(format!(
+                "Non-[0,1] bounds for: {}.",
+                self.non_boolean_bounds_vars.join(", ")
+            ));
+        }
+        self.bounds_summary(false).map(|summary| {
+            if parts.is_empty() {
+                summary
+            } else {
+                format!("{} {}", summary, parts.join(" "))
+            }
+        })
+    }
+
+    /// Render warnings for CLI output.
+    pub fn render(&self, print_non01_vars: bool) -> String {
+        let mut warnings = Vec::new();
+        if self.integrality_relaxed {
+            warnings.push(
+                "Solving LP relaxation — integrality constraints are relaxed to [0,1] bounds."
+                    .to_string(),
+            );
+        }
+        if let Some(bounds) = if print_non01_vars {
+            self.bounds_verbose()
+        } else {
+            self.bounds_summary(true)
+        } {
+            warnings.push(bounds);
+        }
+        warnings.join(" ")
+    }
+}
+
 /// Error variants from LP parsing.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
@@ -47,6 +128,11 @@ impl std::fmt::Display for ParseError {
 
 /// Parse a CPLEX `.lp` file. Returns `(Model, warning_message)`.
 pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
+    parse_lp_with_warnings(input).map(|(model, warnings)| (model, warnings.render(false)))
+}
+
+/// Parse a CPLEX `.lp` file and return structured warning details.
+pub fn parse_lp_with_warnings(input: &str) -> Result<(Model, ParseWarnings), ParseError> {
     // ── Pass 1: split into labeled lines, detect section boundaries ──────────
     let mut minimize = true;
     let mut obj_terms: Vec<(i64, String)> = Vec::new(); // (coeff, var_name)
@@ -268,41 +354,23 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
 
     let mut model = b.build();
     model.var_names = var_order;
-    let mut warnings: Vec<String> = Vec::new();
-    if integrality_warning {
-        warnings.push(
-            "Solving LP relaxation — integrality constraints are relaxed to [0,1] bounds."
-                .to_string(),
-        );
-    }
-
-    let mut missing_bounds_vars: Vec<&str> = Vec::new();
-    let mut non_boolean_bounds_vars: Vec<&str> = Vec::new();
+    let mut missing_bounds_vars: Vec<String> = Vec::new();
+    let mut non_boolean_bounds_vars: Vec<String> = Vec::new();
     for (idx, name) in model.var_names.iter().enumerate() {
         match normalized_bounds[idx].warning {
             BoundsWarning::None => {}
-            BoundsWarning::Missing => missing_bounds_vars.push(name),
-            BoundsWarning::NonBoolean => non_boolean_bounds_vars.push(name),
+            BoundsWarning::Missing => missing_bounds_vars.push(name.clone()),
+            BoundsWarning::NonBoolean => non_boolean_bounds_vars.push(name.clone()),
         }
     }
-    if !missing_bounds_vars.is_empty() || !non_boolean_bounds_vars.is_empty() {
-        let mut msg = "Normalizing all user variables to explicit 0 <= x <= 1 bounds.".to_string();
-        if !missing_bounds_vars.is_empty() {
-            msg.push_str(&format!(
-                " Missing explicit [0,1] bounds for: {}.",
-                missing_bounds_vars.join(", ")
-            ));
-        }
-        if !non_boolean_bounds_vars.is_empty() {
-            msg.push_str(&format!(
-                " Non-[0,1] bounds for: {}.",
-                non_boolean_bounds_vars.join(", ")
-            ));
-        }
-        warnings.push(msg);
-    }
-
-    Ok((model, warnings.join(" ")))
+    Ok((
+        model,
+        ParseWarnings {
+            integrality_relaxed: integrality_warning,
+            missing_bounds_vars,
+            non_boolean_bounds_vars,
+        },
+    ))
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

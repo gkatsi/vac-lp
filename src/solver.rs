@@ -4,6 +4,9 @@
 //! Supports incremental use: `add_constraint`, `decompose_slack`,
 //! `modify_constraint`, and repeated `solve()` calls.
 
+use std::time::Duration;
+use std::time::Instant;
+
 use num_traits::Zero;
 
 use crate::knapsack::{KnapsackVar, solve_knapsack};
@@ -12,7 +15,7 @@ use crate::rational::{Rational, checked_add_wide, checked_mul_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
-use crate::vac::{StopReason, VacEvent, vac};
+use crate::vac::{StopReason, VacEvent, VacStats, vac_with_stats};
 
 /// Which phase of the solver produced this progress event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +59,29 @@ pub enum SolveResult {
     BudgetExhausted,
 }
 
+/// Aggregate counters from the most recent `solve()` call.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SolveStats {
+    /// Number of improving F∅IC passes.
+    pub foic_passes: u64,
+    /// Number of completed VAC theta-level iterations.
+    pub theta_levels: u64,
+    /// Number of conflict analyses attempted inside VAC.
+    pub conflict_analyses: u64,
+    /// Number of successful EPT steps applied.
+    pub ept_steps: u64,
+    /// Number of EPT attempts abandoned because of rounding offenders.
+    pub blocked_epts: u64,
+    /// Number of directions discarded before applying any EPT.
+    pub discarded_directions: u64,
+    /// Number of rounding-zero variables left set when the solve stopped.
+    pub blocked_vars_at_stop: usize,
+    /// Number of blocked constraints left set when the solve stopped.
+    pub blocked_constraints_at_stop: usize,
+    /// Wall-clock time spent in the `solve()` call.
+    pub elapsed: Duration,
+}
+
 struct ConstraintData {
     terms: Vec<(VarId, i64)>,
     rhs: i64,
@@ -95,6 +121,8 @@ pub struct Solver {
     budget: u64,
     /// Ticks elapsed in the most recent `solve()` call.
     last_ticks: u64,
+    /// Aggregate stats from the most recent `solve()` call.
+    last_stats: SolveStats,
     /// Public constraint -> internal constraint.
     public_to_internal_constraint: Vec<ConstraintId>,
     /// Optional names for public variables (from LP parser).
@@ -123,6 +151,7 @@ impl Solver {
             fixed_literals: Vec::new(),
             budget,
             last_ticks: 0,
+            last_stats: SolveStats::default(),
             public_to_internal_constraint: Vec::new(),
             var_names: Vec::new(),
             warm_start_dirty: false,
@@ -172,6 +201,7 @@ impl Solver {
             fixed_literals: Vec::new(),
             budget,
             last_ticks: 0,
+            last_stats: SolveStats::default(),
             public_to_internal_constraint: (0..num_constraints)
                 .map(|i| ConstraintId(i as u32))
                 .collect(),
@@ -248,6 +278,7 @@ impl Solver {
     }
 
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
+        let start = Instant::now();
         let mut ticks = TickCounter::new(self.budget);
         self.ensure_domain_rows_present();
         self.revalidate_warm_start_if_needed();
@@ -256,6 +287,7 @@ impl Solver {
         let mut prev_bound = self.rc.delta_zero();
         let mut prev_ticks = 0u64;
         let mut rc_fixed: Vec<(VarId, bool)> = Vec::new();
+        let mut vac_stats = VacStats::default();
         let var_names = self.internal_var_names();
         let problem = Problem {
             matrix: &self.matrix,
@@ -263,7 +295,7 @@ impl Solver {
             obj: &self.obj,
             var_names: &var_names,
         };
-        let reason = vac(
+        let reason = vac_with_stats(
             &problem,
             &mut self.rc,
             &mut ticks,
@@ -302,9 +334,24 @@ impl Solver {
             self.upper_bound,
             &mut rc_fixed,
             self.verify_dual_each_iteration,
+            &mut vac_stats,
         );
+        let blocked_vars_at_stop = self.rc.num_rounding_zero_vars();
+        let blocked_constraints_at_stop = self.rc.num_blocked_constraints();
         self.rc.reset_rounding_zero_flags();
+        self.rc.reset_blocked_constraint_flags();
         self.last_ticks = ticks.elapsed();
+        self.last_stats = SolveStats {
+            foic_passes: vac_stats.foic_passes,
+            theta_levels: vac_stats.theta_levels,
+            conflict_analyses: vac_stats.conflict_analyses,
+            ept_steps: vac_stats.ept_steps,
+            blocked_epts: vac_stats.blocked_epts,
+            discarded_directions: vac_stats.discarded_directions,
+            blocked_vars_at_stop,
+            blocked_constraints_at_stop,
+            elapsed: start.elapsed(),
+        };
         self.fixed_literals = rc_fixed;
         match reason {
             StopReason::VACConsistent => SolveResult::VACConsistent,
@@ -365,6 +412,11 @@ impl Solver {
     /// Ticks elapsed in the last `solve()` call.
     pub fn ticks_elapsed(&self) -> u64 {
         self.last_ticks
+    }
+
+    /// Aggregate counters from the last `solve()` call.
+    pub fn stats(&self) -> SolveStats {
+        self.last_stats
     }
 
     /// Directly set the signed rc for a variable. For test setup only.
@@ -579,6 +631,7 @@ impl Solver {
         }
         self.rc.set_delta_zero(delta_zero);
         self.rc.reset_rounding_zero_flags();
+        self.rc.reset_blocked_constraint_flags();
         self.warm_start_dirty = false;
     }
 

@@ -68,6 +68,23 @@ pub enum StopReason {
     BudgetExhausted,
 }
 
+/// Aggregate counters from a single VAC solve.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VacStats {
+    /// Number of improving F∅IC passes.
+    pub foic_passes: u64,
+    /// Number of completed VAC theta-level iterations.
+    pub theta_levels: u64,
+    /// Number of conflict analyses attempted inside VAC.
+    pub conflict_analyses: u64,
+    /// Number of successful EPT steps applied.
+    pub ept_steps: u64,
+    /// Number of EPT attempts abandoned because of rounding offenders.
+    pub blocked_epts: u64,
+    /// Number of directions discarded before applying any EPT.
+    pub discarded_directions: u64,
+}
+
 /// Check a single variable for a reduced-cost fixing opportunity.
 /// If `delta_zero + rc[j][v] >= ub`, appends the fixing to `list` and `set`. O(1).
 #[inline]
@@ -622,6 +639,29 @@ pub fn vac(
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
 ) -> StopReason {
+    vac_with_stats(
+        problem,
+        rc,
+        ticks,
+        on_event,
+        upper_bound,
+        rc_fixed,
+        verify_dual_each_iteration,
+        &mut VacStats::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn vac_with_stats(
+    problem: &Problem<'_>,
+    rc: &mut ReducedCosts,
+    ticks: &mut TickCounter,
+    on_event: &mut dyn FnMut(VacEvent),
+    upper_bound: Option<Rational>,
+    rc_fixed: &mut Vec<(VarId, bool)>,
+    verify_dual_each_iteration: bool,
+    stats: &mut VacStats,
+) -> StopReason {
     let nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
 
@@ -644,7 +684,7 @@ pub fn vac(
     }
 
     // F∅IC preprocessing.
-    foic(
+    foic_with_stats(
         problem.matrix,
         problem.obj,
         rc,
@@ -655,6 +695,7 @@ pub fn vac(
         &mut rc_fixed_set,
         rc_fixed,
         verify_dual_each_iteration,
+        stats,
     );
     if ticks.budget_exceeded() {
         return StopReason::BudgetExhausted;
@@ -666,7 +707,6 @@ pub fn vac(
     let mut theta = initial_theta(nv, rc);
 
     // Pre-allocate reusable structures.
-    let mut step_count = 0u32; // temporary: counts EPT steps for debugging
     let mut dir = Direction::new(nv, nc);
     let mut weakened_dir = Direction::new(nv, nc);
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
@@ -793,6 +833,7 @@ pub fn vac(
             }
 
             let (conflict_c, kind) = conflict.unwrap();
+            stats.conflict_analyses += 1;
 
             // ── Phase 3: Conflict analysis ─────────────────────────────────
             let mut conflict_ctx = ConflictContext {
@@ -905,6 +946,7 @@ pub fn vac(
                         bottleneck_vars.join(", "),
                         slack_info.join(", "),
                     );
+                    stats.discarded_directions += 1;
                     consecutive_discards += 1;
                     assert!(
                         consecutive_discards <= 1,
@@ -923,6 +965,7 @@ pub fn vac(
                         crate::debug_eprintln!(
                             "[EPT] abandoned: marked offending variables rounding_zero"
                         );
+                        stats.blocked_epts += 1;
                         let mut newly_blocked = false;
                         let offenders = rounding_offenders(&ept_buffers).to_vec();
                         for &j in &offenders {
@@ -942,14 +985,14 @@ pub fn vac(
                         consecutive_discards = 0;
                         continue;
                     }
-                    step_count += 1;
+                    stats.ept_steps += 1;
                     if verify_dual_each_iteration {
                         verify_dual(
                             problem.matrix,
                             problem.obj,
                             rc,
                             &rc_fixed_set,
-                            &format!("VAC step {} k={}", step_count, k),
+                            &format!("VAC step {} k={}", stats.ept_steps, k),
                         );
                     }
                     improved = true;
@@ -973,6 +1016,7 @@ pub fn vac(
             ticks: ticks.elapsed(),
             num_fixed: rc_fixed.len(),
         });
+        stats.theta_levels += 1;
 
         if !improved || theta_blocked {
             // Next theta is the smaller of theta/2 and the largest rc strictly
@@ -1034,6 +1078,35 @@ pub fn foic(
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
 ) {
+    foic_with_stats(
+        matrix,
+        obj,
+        rc,
+        ticks,
+        on_event,
+        upper_bound,
+        nv,
+        rc_fixed_set,
+        rc_fixed,
+        verify_dual_each_iteration,
+        &mut VacStats::default(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn foic_with_stats(
+    matrix: &ConstraintMatrix,
+    obj: &[i64],
+    rc: &mut ReducedCosts,
+    ticks: &mut TickCounter,
+    on_event: &mut dyn FnMut(VacEvent),
+    upper_bound: Option<Rational>,
+    nv: usize,
+    rc_fixed_set: &mut [Option<bool>],
+    rc_fixed: &mut Vec<(VarId, bool)>,
+    verify_dual_each_iteration: bool,
+    stats: &mut VacStats,
+) {
     loop {
         if ticks.budget_exceeded() {
             return;
@@ -1059,6 +1132,7 @@ pub fn foic(
             ticks: ticks.elapsed(),
             num_fixed: rc_fixed.len(),
         });
+        stats.foic_passes += 1;
     }
 }
 

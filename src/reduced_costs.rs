@@ -99,6 +99,14 @@ impl ReducedCosts {
         self.blocked_constraint[i.0 as usize]
     }
 
+    pub fn num_rounding_zero_vars(&self) -> usize {
+        self.rounding_zero.iter().filter(|&&flag| flag).count()
+    }
+
+    pub fn num_blocked_constraints(&self) -> usize {
+        self.blocked_constraint.iter().filter(|&&flag| flag).count()
+    }
+
     // ── Incremental growth ────────────────────────────────────────────────────
 
     /// Append a new variable with objective coefficient `obj_coeff`.

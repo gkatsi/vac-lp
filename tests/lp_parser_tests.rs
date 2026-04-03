@@ -1,4 +1,4 @@
-use vac_lp::lp_parser::{ParseError, parse_lp};
+use vac_lp::lp_parser::{ParseError, parse_lp, parse_lp_with_warnings};
 use vac_lp::model::{ConstraintId, Problem, VarId};
 use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
@@ -315,6 +315,27 @@ End
 }
 
 #[test]
+fn print_non01_vars_warning_includes_actual_names() {
+    let input = "
+Minimize
+  obj: x1 + x2
+
+Subject To
+  c1: x1 + x2 >= 1
+
+Bounds
+  x2 <= 2
+
+End
+";
+    let (_model, warnings) = parse_lp_with_warnings(input).unwrap();
+    let warning = warnings.render(true);
+    assert!(warning.contains("Normalizing all user variables"));
+    assert!(warning.contains("x1"));
+    assert!(warning.contains("x2"));
+}
+
+#[test]
 fn explicit_boolean_bounds_do_not_warn_about_normalization() {
     let input = "
 Minimize
@@ -352,8 +373,8 @@ End
 ";
     let (_model, warning) = parse_lp(input).unwrap();
     assert!(
-        warning.contains("Non-[0,1] bounds"),
-        "expected non-boolean bounds warning, got: {:?}",
+        warning.contains("Normalizing all user variables"),
+        "expected normalization warning, got: {:?}",
         warning
     );
 }
@@ -374,7 +395,7 @@ End
 ";
     let (_model, warning) = parse_lp(input).unwrap();
     assert!(
-        warning.contains("Non-[0,1] bounds") || warning.is_empty(),
+        warning.contains("Normalizing all user variables") || warning.is_empty(),
         "expected successful parse, got warning: {:?}",
         warning
     );
@@ -466,8 +487,8 @@ End
 ";
     let (model, warning) = parse_lp(input).unwrap();
     assert!(
-        warning.contains("Non-[0,1] bounds"),
-        "expected non-boolean warning, got: {:?}",
+        warning.contains("Normalizing all user variables"),
+        "expected normalization warning, got: {:?}",
         warning
     );
     assert_eq!(model.matrix.rhs(ConstraintId(1)), 0);
