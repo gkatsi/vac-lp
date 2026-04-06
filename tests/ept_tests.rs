@@ -1,5 +1,9 @@
 use vac_lp::conflict::{Direction, analyze_conflict};
-use vac_lp::ept::{EptStepResult, apply_ept, compute_step_size};
+use vac_lp::ept::{
+    EptBuffers, EptStepResult, apply_ept, apply_ept_with_buffers,
+    apply_prepared_headroom_capped_effects, compute_step_size, compute_step_size_with_buffers,
+    prepare_headroom_capped_effects,
+};
 use vac_lp::model::ModelBuilder;
 use vac_lp::propagation::ConflictKind;
 use vac_lp::rational::{r, rat};
@@ -210,6 +214,56 @@ fn infeasible_when_unbounded() {
 
     let result = compute_step_size(&dir, &rc, &mut ticks(), &[]);
     assert!(matches!(result, EptStepResult::Infeasible));
+}
+
+#[test]
+fn headroom_capped_step_retires_crossed_var_and_cap_constraint() {
+    let x = vac_lp::model::VarId(0);
+    let c0 = vac_lp::model::ConstraintId(0);
+    let mut rc = ReducedCosts::new(&[0], 1);
+    rc.set_signed(x, r(-10)); // rc1(x)=10
+    rc.set_rc_slack(c0, r(i64::MAX / 4 - 3));
+
+    let mut dir = Direction::new(1, 1);
+    dir.set_coeff(x, r(1));
+    dir.add_slack_coeff(c0, r(-1)).unwrap();
+    dir.rhs = r(1);
+
+    let mut buffers = EptBuffers::default();
+    let step = compute_step_size_with_buffers(&dir, &rc, &mut ticks(), &[], &mut buffers);
+    assert!(
+        matches!(
+            step,
+            EptStepResult::HeadroomCappedStep {
+                applied_k,
+                target_k
+            } if applied_k == r(3) && target_k == r(10)
+        ),
+        "expected headroom-capped step, got {:?}",
+        step
+    );
+
+    let (applied_k, target_k) = match step {
+        EptStepResult::HeadroomCappedStep {
+            applied_k,
+            target_k,
+        } => (applied_k, target_k),
+        _ => unreachable!(),
+    };
+    prepare_headroom_capped_effects(&dir, applied_k, target_k, &rc, &[], &mut buffers);
+    assert!(apply_ept_with_buffers(
+        &dir,
+        applied_k,
+        &mut rc,
+        &mut ticks(),
+        &[],
+        &mut buffers
+    ));
+    apply_prepared_headroom_capped_effects(&mut rc, &buffers);
+
+    assert!(rc.rounding_zero(x));
+    assert!(rc.blocked_constraint(c0));
+    assert_eq!(rc.rc_slack(c0), r(i64::MAX / 4));
 }
 
 // ── Ticks charged ─────────────────────────────────────────────────────────────

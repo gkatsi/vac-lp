@@ -319,11 +319,17 @@ impl Solver {
                         num_fixed,
                     } => (IterPhase::Vac, bound, theta, t, num_fixed),
                 };
+                let bound_delta = checked_add_wide(bound, -prev_bound).unwrap_or_else(|| {
+                    panic!(
+                        "IterationInfo bound_delta overflow: bound={} prev_bound={}",
+                        bound, prev_bound
+                    )
+                });
                 on_iter(IterationInfo {
                     phase,
                     bound,
                     theta,
-                    bound_delta: bound - prev_bound,
+                    bound_delta,
                     ticks: total_ticks,
                     ticks_delta: total_ticks - prev_ticks,
                     num_fixed_literals: num_fixed,

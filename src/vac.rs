@@ -15,7 +15,8 @@ use crate::conflict::{
 };
 use crate::ept::EptStepResult;
 use crate::ept::{
-    EptBuffers, apply_ept_with_buffers, compute_step_size_with_buffers, rounding_offenders,
+    EptBuffers, apply_ept_with_buffers, apply_prepared_headroom_capped_effects,
+    compute_step_size_with_buffers, prepare_headroom_capped_effects, rounding_offenders,
 };
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Problem, VarId};
@@ -88,6 +89,46 @@ pub struct VacStats {
 /// Check a single variable for a reduced-cost fixing opportunity.
 /// If `delta_zero + rc[j][v] >= ub`, appends the fixing to `list` and `set`. O(1).
 #[inline]
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a
+}
+
+#[inline]
+fn sum_ge_rational(a: Rational, b: Rational, ub: Rational) -> bool {
+    match checked_add_wide(a, b) {
+        Some(sum) => sum >= ub,
+        None => {
+            let an = i128::from(*a.numer());
+            let ad = i128::from(*a.denom());
+            let bn = i128::from(*b.numer());
+            let bd = i128::from(*b.denom());
+
+            let g = gcd_u128(ad.unsigned_abs(), bd.unsigned_abs()) as i128;
+            let den = (ad / g) * bd;
+            let num = an * (bd / g) + bn * (ad / g);
+            let g2 = gcd_u128(num.unsigned_abs(), den.unsigned_abs()) as i128;
+            let (num, den) = if g2 > 1 {
+                (num / g2, den / g2)
+            } else {
+                (num, den)
+            };
+
+            let sum = num_rational::Ratio::<i128>::new_raw(num, den);
+            let ub128 = num_rational::Ratio::<i128>::new_raw(
+                i128::from(*ub.numer()),
+                i128::from(*ub.denom()),
+            );
+            sum >= ub128
+        }
+    }
+}
+
+#[inline]
 fn rc_fix_check_one(
     j: VarId,
     rc: &ReducedCosts,
@@ -98,9 +139,9 @@ fn rc_fix_check_one(
     if set[j.0 as usize].is_some() {
         return;
     }
-    let fix_val = if rc.delta_zero() + rc.rc0(j) >= ub {
+    let fix_val = if sum_ge_rational(rc.delta_zero(), rc.rc0(j), ub) {
         Some(true)
-    } else if rc.delta_zero() + rc.rc1(j) >= ub {
+    } else if sum_ge_rational(rc.delta_zero(), rc.rc1(j), ub) {
         Some(false)
     } else {
         None
@@ -127,9 +168,9 @@ fn rc_fix_scan(
             continue;
         }
         let j = VarId(j_idx as u32);
-        let fix_val = if rc.delta_zero() + rc.rc0(j) >= ub {
+        let fix_val = if sum_ge_rational(rc.delta_zero(), rc.rc0(j), ub) {
             Some(true) // setting x_j=0 costs >= ub → fix x_j=1
-        } else if rc.delta_zero() + rc.rc1(j) >= ub {
+        } else if sum_ge_rational(rc.delta_zero(), rc.rc1(j), ub) {
             Some(false) // setting x_j=1 costs >= ub → fix x_j=0
         } else {
             None
@@ -887,9 +928,26 @@ pub fn vac_with_stats(
                     (EptStepResult::Infeasible, _) => false,
                     (_, EptStepResult::Infeasible) => true,
                     (EptStepResult::Discard, EptStepResult::Step(_)) => true,
+                    (
+                        EptStepResult::Discard,
+                        EptStepResult::HeadroomCappedStep { applied_k, .. },
+                    ) => *applied_k > Rational::zero(),
                     (EptStepResult::Step(_), EptStepResult::Discard) => false,
+                    (EptStepResult::HeadroomCappedStep { .. }, EptStepResult::Discard) => false,
                     (EptStepResult::Discard, EptStepResult::Discard) => false,
                     (EptStepResult::Step(k0), EptStepResult::Step(k1)) => k1 > k0,
+                    (
+                        EptStepResult::Step(k0),
+                        EptStepResult::HeadroomCappedStep { applied_k: k1, .. },
+                    ) => k1 > k0,
+                    (
+                        EptStepResult::HeadroomCappedStep { applied_k: k0, .. },
+                        EptStepResult::Step(k1),
+                    ) => k1 >= k0,
+                    (
+                        EptStepResult::HeadroomCappedStep { applied_k: k0, .. },
+                        EptStepResult::HeadroomCappedStep { applied_k: k1, .. },
+                    ) => k1 > k0,
                 };
                 if prefer_weakened {
                     selected_result = weakened_result;
@@ -995,6 +1053,81 @@ pub fn vac_with_stats(
                             &format!("VAC step {} k={}", stats.ept_steps, k),
                         );
                     }
+                    improved = true;
+                    consecutive_discards = 0;
+                    if let Some(ub) = upper_bound {
+                        rc_fix_scan(nv, rc, ub, &mut rc_fixed_set, rc_fixed);
+                    }
+                    on_event(VacEvent::Step {
+                        bound: rc.delta_zero(),
+                        theta,
+                        ticks: ticks.elapsed(),
+                        num_fixed: rc_fixed.len(),
+                    });
+                }
+                EptStepResult::HeadroomCappedStep {
+                    applied_k,
+                    target_k,
+                } => {
+                    crate::debug_eprintln!(
+                        "[EPT] headroom-capped step k={} (target {})",
+                        applied_k,
+                        target_k
+                    );
+                    prepare_headroom_capped_effects(
+                        &dir,
+                        applied_k,
+                        target_k,
+                        rc,
+                        &rc_fixed_set,
+                        &mut ept_buffers,
+                    );
+                    if !apply_ept_with_buffers(
+                        &dir,
+                        applied_k,
+                        rc,
+                        ticks,
+                        &rc_fixed_set,
+                        &mut ept_buffers,
+                    ) {
+                        crate::debug_eprintln!(
+                            "[EPT] abandoned after headroom cap: marked offending variables rounding_zero"
+                        );
+                        stats.blocked_epts += 1;
+                        let mut newly_blocked = false;
+                        let offenders = rounding_offenders(&ept_buffers).to_vec();
+                        for &j in &offenders {
+                            let Some(source) = dir.introduced_by(j) else {
+                                continue;
+                            };
+                            if !rc.blocked_constraint(source) {
+                                rc.set_blocked_constraint(source, true);
+                                newly_blocked = true;
+                            }
+                        }
+                        assert!(
+                            newly_blocked,
+                            "BUG: EPT abandon at theta={} on C{} ({:?}) for k={} did not newly block any introducing constraint; offenders={:?}",
+                            theta, conflict_c.0, kind, applied_k, offenders
+                        );
+                        consecutive_discards = 0;
+                        continue;
+                    }
+                    apply_prepared_headroom_capped_effects(rc, &ept_buffers);
+                    if verify_dual_each_iteration {
+                        verify_dual(
+                            problem.matrix,
+                            problem.obj,
+                            rc,
+                            &rc_fixed_set,
+                            &format!(
+                                "VAC headroom-capped step {} k={}",
+                                stats.ept_steps + 1,
+                                applied_k
+                            ),
+                        );
+                    }
+                    stats.ept_steps += 1;
                     improved = true;
                     consecutive_discards = 0;
                     if let Some(ub) = upper_bound {

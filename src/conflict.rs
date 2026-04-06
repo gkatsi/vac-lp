@@ -352,13 +352,17 @@ fn consider_candidate(
     let mut tmp_ticks = TickCounter::unlimited();
     let score =
         match compute_step_size_with_buffers(dir, rc, &mut tmp_ticks, rc_fixed_set, ept_buffers) {
-            EptStepResult::Step(k) if k > Rational::zero() => match checked_mul(rhs, k) {
-                Ok(v) => v,
-                Err(_) => return,
-            },
+            EptStepResult::Step(k) | EptStepResult::HeadroomCappedStep { applied_k: k, .. }
+                if k > Rational::zero() =>
+            {
+                match checked_mul(rhs, k) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
+            }
             EptStepResult::Infeasible => Rational::from(i64::MAX / 4),
             EptStepResult::Discard => return,
-            EptStepResult::Step(_) => return,
+            EptStepResult::Step(_) | EptStepResult::HeadroomCappedStep { .. } => return,
         };
     if best_score.as_ref().is_none_or(|best| score > *best) {
         *best_score = Some(score);

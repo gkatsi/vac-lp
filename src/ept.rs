@@ -3,12 +3,13 @@
 //! Given a direction from conflict analysis, computes the optimal step size k
 //! and applies the EPT update to reduced costs.
 
-use num_traits::Zero;
+use num_traits::{Signed, Zero};
 
 #[allow(unused_imports)]
 use crate::charge_span;
 use crate::conflict::Direction;
-use crate::rational::{Rational, checked_add_wide, checked_mul_wide};
+use crate::model::{ConstraintId, VarId};
+use crate::rational::{Rational, checked_add_wide, checked_div_wide, checked_mul_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::ticks::{
     TickCounter,
@@ -18,10 +19,13 @@ use crate::ticks::{
 #[derive(Default)]
 pub struct EptBuffers {
     breakpoints: Vec<(Rational, Rational)>,
-    var_updates: Vec<(crate::model::VarId, Rational)>,
-    rounding_offenders: Vec<crate::model::VarId>,
-    slack_updates: Vec<(crate::model::ConstraintId, Rational)>,
-    eq_updates: Vec<(crate::model::ConstraintId, Rational)>,
+    var_updates: Vec<(VarId, Rational)>,
+    rounding_offenders: Vec<VarId>,
+    slack_updates: Vec<(ConstraintId, Rational)>,
+    eq_updates: Vec<(ConstraintId, Rational)>,
+    overflow_constraints: Vec<ConstraintId>,
+    capped_vars: Vec<VarId>,
+    capped_constraints: Vec<ConstraintId>,
 }
 
 /// Outcome of step-size computation.
@@ -29,11 +33,25 @@ pub struct EptBuffers {
 pub enum EptStepResult {
     /// Proceed with this positive step size.
     Step(Rational),
+    /// The structural step is larger, but arithmetic headroom only permits a
+    /// smaller step. The caller should apply `applied_k` and retire the
+    /// breakpoints crossed before `target_k`.
+    HeadroomCappedStep {
+        applied_k: Rational,
+        target_k: Rational,
+    },
     /// Optimal k is 0 — direction provides no progress; caller should discard it.
     Discard,
     /// Slope stays positive after all breakpoints and no hard constraint bounds k
     /// — the LP is (primal) infeasible.
     Infeasible,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EptPrecheckResult {
+    Ok { new_delta_zero: Rational },
+    VariableOverflow,
+    NonVariableOverflow,
 }
 
 fn effective_rhs(dir: &Direction, rc_fixed_set: &[Option<bool>]) -> Option<Rational> {
@@ -48,6 +66,301 @@ fn effective_rhs(dir: &Direction, rc_fixed_set: &[Option<bool>]) -> Option<Ratio
         }
     }
     Some(rhs)
+}
+
+fn headroom_cap_for_linear(a: Rational, b: Rational, limit: Rational) -> Option<Rational> {
+    if b == Rational::zero() {
+        return None;
+    }
+    let numer = if b > Rational::zero() {
+        checked_add_wide(limit, -a)?
+    } else {
+        checked_add_wide(limit, a)?
+    };
+    if numer <= Rational::zero() {
+        return Some(Rational::zero());
+    }
+    checked_div_wide(numer, b.abs())
+}
+
+fn slack_eq_headroom_cap(dir: &Direction, rc: &ReducedCosts, limit: Rational) -> Option<Rational> {
+    let mut cap: Option<Rational> = None;
+    for &i in dir.dirty_slacks() {
+        let d_i = dir.slack_coeff(i);
+        if d_i == Rational::zero() {
+            continue;
+        }
+        if let Some(this_cap) = headroom_cap_for_linear(rc.rc_slack(i), -d_i, limit) {
+            cap = Some(match cap {
+                None => this_cap,
+                Some(prev) => prev.min(this_cap),
+            });
+        }
+    }
+    for &i in dir.dirty_eq_weights() {
+        let w_i = dir.eq_weight(i);
+        if w_i == Rational::zero() {
+            continue;
+        }
+        if let Some(this_cap) = headroom_cap_for_linear(rc.rc_slack(i), w_i, limit) {
+            cap = Some(match cap {
+                None => this_cap,
+                Some(prev) => prev.min(this_cap),
+            });
+        }
+    }
+    cap
+}
+
+fn precheck_ept_with_buffers(
+    dir: &Direction,
+    k: Rational,
+    rc: &ReducedCosts,
+    rc_fixed_set: &[Option<bool>],
+    buffers: &mut EptBuffers,
+) -> EptPrecheckResult {
+    let zero = Rational::zero();
+    let rc_limit = Rational::from(i64::MAX / 4);
+
+    buffers.rounding_offenders.clear();
+    buffers.overflow_constraints.clear();
+    buffers.var_updates.clear();
+    buffers.slack_updates.clear();
+    buffers.eq_updates.clear();
+
+    let mut dz_increment = zero;
+
+    for &j in dir.dirty_vars() {
+        let c_j = dir.coeff(j);
+        if c_j == zero || rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
+            continue;
+        }
+
+        let k_cj = match checked_mul_wide(k, c_j) {
+            Some(v) => v,
+            None => {
+                buffers.rounding_offenders.push(j);
+                continue;
+            }
+        };
+
+        let s = rc.rc_signed(j);
+        let rc0 = if s > zero { s } else { zero };
+        let rc1 = if s < zero { -s } else { zero };
+
+        let rc1_after = match checked_add_wide(rc1, -k_cj) {
+            Some(v) => v,
+            None => {
+                buffers.rounding_offenders.push(j);
+                continue;
+            }
+        };
+        let shift = rc0.min(rc1_after);
+
+        let new_s = match checked_add_wide(s, k_cj) {
+            Some(v) => v,
+            None => {
+                buffers.rounding_offenders.push(j);
+                continue;
+            }
+        };
+
+        if new_s > rc_limit || new_s < -rc_limit {
+            buffers.rounding_offenders.push(j);
+            continue;
+        }
+
+        dz_increment = match checked_add_wide(dz_increment, shift) {
+            Some(v) => v,
+            None => return EptPrecheckResult::NonVariableOverflow,
+        };
+
+        buffers.var_updates.push((j, new_s));
+    }
+
+    if !buffers.rounding_offenders.is_empty() {
+        buffers.rounding_offenders.sort_unstable();
+        buffers.rounding_offenders.dedup();
+        return EptPrecheckResult::VariableOverflow;
+    }
+
+    let mut nonvariable_overflow = false;
+
+    for &i in dir.dirty_slacks() {
+        let d_i = dir.slack_coeff(i);
+        if d_i == zero {
+            continue;
+        }
+        let Some(k_di) = checked_mul_wide(k, d_i) else {
+            buffers.overflow_constraints.push(i);
+            nonvariable_overflow = true;
+            continue;
+        };
+        let Some(new_slack) = checked_add_wide(rc.rc_slack(i), -k_di) else {
+            buffers.overflow_constraints.push(i);
+            nonvariable_overflow = true;
+            continue;
+        };
+        buffers.slack_updates.push((i, new_slack));
+    }
+
+    for &i in dir.dirty_eq_weights() {
+        let w_i = dir.eq_weight(i);
+        if w_i == zero {
+            continue;
+        }
+        let Some(k_wi) = checked_mul_wide(k, w_i) else {
+            buffers.overflow_constraints.push(i);
+            nonvariable_overflow = true;
+            continue;
+        };
+        let Some(new_eq) = checked_add_wide(rc.rc_slack(i), k_wi) else {
+            buffers.overflow_constraints.push(i);
+            nonvariable_overflow = true;
+            continue;
+        };
+        buffers.eq_updates.push((i, new_eq));
+    }
+
+    if nonvariable_overflow {
+        buffers.overflow_constraints.sort_unstable();
+        buffers.overflow_constraints.dedup();
+        return EptPrecheckResult::NonVariableOverflow;
+    }
+
+    let rhs = match effective_rhs(dir, rc_fixed_set) {
+        Some(v) => v,
+        None => return EptPrecheckResult::NonVariableOverflow,
+    };
+
+    if rhs != zero {
+        let k_rhs = match checked_mul_wide(k, rhs) {
+            Some(v) => v,
+            None => return EptPrecheckResult::NonVariableOverflow,
+        };
+        dz_increment = match checked_add_wide(dz_increment, k_rhs) {
+            Some(v) => v,
+            None => return EptPrecheckResult::NonVariableOverflow,
+        };
+    }
+
+    let Some(new_delta_zero) = checked_add_wide(rc.delta_zero(), dz_increment) else {
+        return EptPrecheckResult::NonVariableOverflow;
+    };
+    let dz_limit = Rational::from(i64::MAX / 4);
+    if new_delta_zero > dz_limit || new_delta_zero < -dz_limit {
+        return EptPrecheckResult::NonVariableOverflow;
+    }
+
+    EptPrecheckResult::Ok { new_delta_zero }
+}
+
+fn search_representable_step_with_same_denominator(
+    dir: &Direction,
+    upper_k: Rational,
+    rc: &ReducedCosts,
+    rc_fixed_set: &[Option<bool>],
+    buffers: &mut EptBuffers,
+) -> Option<Rational> {
+    let numer = *upper_k.numer();
+    let denom = *upper_k.denom();
+    if numer <= 1 {
+        return None;
+    }
+
+    let mut low = 0_i64;
+    let mut high = numer;
+
+    while low + 1 < high {
+        let mid = low + (high - low + 1) / 2;
+        let probe = Rational::new(mid, denom);
+        match precheck_ept_with_buffers(dir, probe, rc, rc_fixed_set, buffers) {
+            EptPrecheckResult::Ok { .. } => low = mid,
+            EptPrecheckResult::VariableOverflow | EptPrecheckResult::NonVariableOverflow => {
+                high = mid - 1;
+            }
+        }
+    }
+
+    if high > low {
+        let probe = Rational::new(high, denom);
+        if matches!(
+            precheck_ept_with_buffers(dir, probe, rc, rc_fixed_set, buffers),
+            EptPrecheckResult::Ok { .. }
+        ) {
+            low = high;
+        }
+    }
+
+    if low > 0 {
+        Some(Rational::new(low, denom))
+    } else {
+        None
+    }
+}
+
+fn search_representable_step(
+    dir: &Direction,
+    upper_k: Rational,
+    rc: &ReducedCosts,
+    rc_fixed_set: &[Option<bool>],
+    buffers: &mut EptBuffers,
+) -> Option<Rational> {
+    if upper_k <= Rational::zero() {
+        return None;
+    }
+
+    if let Some(k) =
+        search_representable_step_with_same_denominator(dir, upper_k, rc, rc_fixed_set, buffers)
+    {
+        return Some(k);
+    }
+
+    let base_num = i128::from(*upper_k.numer());
+    let base_den = i128::from(*upper_k.denom());
+
+    for shift in 1..=20 {
+        let scale = 1_i128 << shift;
+        let scaled_den = base_den * scale;
+        let Ok(scaled_den_i64) = i64::try_from(scaled_den) else {
+            break;
+        };
+        let scaled_num = base_num * scale;
+        let high = scaled_num.min(i128::from(i64::MAX));
+        if high <= 0 {
+            continue;
+        }
+
+        let mut low = 0_i64;
+        let mut high = i64::try_from(high).unwrap_or(i64::MAX);
+
+        while low + 1 < high {
+            let mid = low + (high - low + 1) / 2;
+            let probe = Rational::new(mid, scaled_den_i64);
+            match precheck_ept_with_buffers(dir, probe, rc, rc_fixed_set, buffers) {
+                EptPrecheckResult::Ok { .. } => low = mid,
+                EptPrecheckResult::VariableOverflow | EptPrecheckResult::NonVariableOverflow => {
+                    high = mid - 1;
+                }
+            }
+        }
+
+        if high > low {
+            let probe = Rational::new(high, scaled_den_i64);
+            if matches!(
+                precheck_ept_with_buffers(dir, probe, rc, rc_fixed_set, buffers),
+                EptPrecheckResult::Ok { .. }
+            ) {
+                low = high;
+            }
+        }
+
+        if low > 0 {
+            return Some(Rational::new(low, scaled_den_i64));
+        }
+    }
+
+    None
 }
 
 /// Compute the optimal EPT step size along `dir`.
@@ -74,6 +387,7 @@ pub fn compute_step_size_with_buffers(
     buffers: &mut EptBuffers,
 ) -> EptStepResult {
     let zero = Rational::zero();
+    let rc_limit = Rational::from(i64::MAX / 4);
 
     // ── Step 1: Compute hard_cap from d_i > 0 slacks ──────────────────────
 
@@ -205,27 +519,68 @@ pub fn compute_step_size_with_buffers(
 
     // ── Step 4: Sweep ─────────────────────────────────────────────────────
 
-    for (k_t, delta) in &buffers.breakpoints {
-        // Hard cap takes priority over the next breakpoint.
-        if let Some(cap) = hard_cap
-            && cap < *k_t
-        {
-            return EptStepResult::Step(cap);
+    let structural_result = 'sweep: {
+        for (k_t, delta) in &buffers.breakpoints {
+            // Hard cap takes priority over the next breakpoint.
+            if let Some(cap) = hard_cap
+                && cap < *k_t
+            {
+                break 'sweep EptStepResult::Step(cap);
+            }
+            slope += delta;
+            if slope <= zero {
+                break 'sweep if *k_t > zero {
+                    EptStepResult::Step(*k_t)
+                } else {
+                    EptStepResult::Discard
+                };
+            }
         }
-        slope += delta;
-        if slope <= zero {
-            return if *k_t > zero {
-                EptStepResult::Step(*k_t)
-            } else {
-                EptStepResult::Discard
-            };
+        // Slope still positive after all breakpoints.
+        match hard_cap {
+            Some(cap) if cap > zero => EptStepResult::Step(cap),
+            _ => EptStepResult::Infeasible,
         }
-    }
+    };
 
-    // Slope still positive after all breakpoints.
-    match hard_cap {
-        Some(cap) if cap > zero => EptStepResult::Step(cap),
-        _ => EptStepResult::Infeasible,
+    match structural_result {
+        EptStepResult::Step(target_k) => {
+            let mut applied_upper = target_k;
+            if let Some(headroom_cap) = slack_eq_headroom_cap(dir, rc, rc_limit) {
+                if headroom_cap == zero {
+                    return EptStepResult::Discard;
+                }
+                if headroom_cap < applied_upper {
+                    applied_upper = headroom_cap;
+                }
+            }
+
+            match precheck_ept_with_buffers(dir, applied_upper, rc, rc_fixed_set, buffers) {
+                EptPrecheckResult::Ok { .. } => {
+                    if applied_upper < target_k {
+                        EptStepResult::HeadroomCappedStep {
+                            applied_k: applied_upper,
+                            target_k,
+                        }
+                    } else {
+                        EptStepResult::Step(target_k)
+                    }
+                }
+                EptPrecheckResult::VariableOverflow => EptStepResult::Step(target_k),
+                EptPrecheckResult::NonVariableOverflow => {
+                    match search_representable_step(dir, applied_upper, rc, rc_fixed_set, buffers) {
+                        Some(applied_k) if applied_k < target_k => {
+                            EptStepResult::HeadroomCappedStep {
+                                applied_k,
+                                target_k,
+                            }
+                        }
+                        _ => EptStepResult::Discard,
+                    }
+                }
+            }
+        }
+        other => other,
     }
 }
 
@@ -260,7 +615,6 @@ pub fn apply_ept_with_buffers(
     buffers: &mut EptBuffers,
 ) -> bool {
     let zero = Rational::zero();
-    let rc_limit = Rational::from(i64::MAX / 4);
 
     // ── Helper: non-variable overflow in apply_ept is a bug ──────────────
     macro_rules! overflow {
@@ -272,8 +626,6 @@ pub fn apply_ept_with_buffers(
         }};
     }
 
-    buffers.rounding_offenders.clear();
-
     // Charge for updating dirty variables (excluding RC-fixed ones).
     let n_dirty = dir
         .dirty_vars()
@@ -284,136 +636,17 @@ pub fn apply_ept_with_buffers(
         .count() as u64;
     charge_span!(ticks, EPT_ALPHA * n_dirty, "ept_apply");
 
-    // ── Pre-check all operations before mutating state ──────────────────
-
-    // Pre-check per-variable updates: k * c_j and the resulting signed rc.
-    buffers.var_updates.clear();
-    let mut dz_increment = zero;
-
-    for &j in dir.dirty_vars() {
-        let c_j = dir.coeff(j);
-        if c_j == zero || rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
-            continue;
-        }
-
-        let k_cj = match checked_mul_wide(k, c_j) {
-            Some(v) => v,
-            None => {
-                buffers.rounding_offenders.push(j);
-                continue;
+    let precheck = precheck_ept_with_buffers(dir, k, rc, rc_fixed_set, buffers);
+    let new_delta_zero = match precheck {
+        EptPrecheckResult::Ok { new_delta_zero } => new_delta_zero,
+        EptPrecheckResult::VariableOverflow => {
+            for &j in &buffers.rounding_offenders {
+                rc.set_rounding_zero(j, true);
             }
-        };
-
-        let s = rc.rc_signed(j);
-        let rc0 = if s > zero { s } else { zero };
-        let rc1 = if s < zero { -s } else { zero };
-
-        let rc1_after = match checked_add_wide(rc1, -k_cj) {
-            Some(v) => v,
-            None => {
-                buffers.rounding_offenders.push(j);
-                continue;
-            }
-        };
-        let shift = rc0.min(rc1_after);
-
-        let new_s = match checked_add_wide(s, k_cj) {
-            Some(v) => v,
-            None => {
-                buffers.rounding_offenders.push(j);
-                continue;
-            }
-        };
-
-        // Reject if new rc would leave insufficient headroom for downstream ops.
-        // i64::MAX / 4 keeps a 4× safety margin for cross-multiplications.
-        if new_s > rc_limit || new_s < -rc_limit {
-            buffers.rounding_offenders.push(j);
-            continue;
+            return false;
         }
-
-        dz_increment = match checked_add_wide(dz_increment, shift) {
-            Some(v) => v,
-            None => overflow!(),
-        };
-
-        buffers.var_updates.push((j, new_s));
-    }
-
-    if !buffers.rounding_offenders.is_empty() {
-        buffers.rounding_offenders.sort_unstable();
-        buffers.rounding_offenders.dedup();
-        for &j in &buffers.rounding_offenders {
-            rc.set_rounding_zero(j, true);
-        }
-        return false;
-    }
-
-    // Pre-check slack updates: rc_slack[i] -= k * d_i.
-    buffers.slack_updates.clear();
-
-    for &i in dir.dirty_slacks() {
-        let d_i = dir.slack_coeff(i);
-        if d_i == zero {
-            continue;
-        }
-        let k_di = match checked_mul_wide(k, d_i) {
-            Some(v) => v,
-            None => overflow!(),
-        };
-        let new_slack = match checked_add_wide(rc.rc_slack(i), -k_di) {
-            Some(v) => v,
-            None => overflow!(),
-        };
-        buffers.slack_updates.push((i, new_slack));
-    }
-
-    // Pre-check equality weight updates: rc_slack[i] += k * w_i.
-    buffers.eq_updates.clear();
-
-    for &i in dir.dirty_eq_weights() {
-        let w_i = dir.eq_weight(i);
-        if w_i == zero {
-            continue;
-        }
-        let k_wi = match checked_mul_wide(k, w_i) {
-            Some(v) => v,
-            None => overflow!(),
-        };
-        let new_eq = match checked_add_wide(rc.rc_slack(i), k_wi) {
-            Some(v) => v,
-            None => overflow!(),
-        };
-        buffers.eq_updates.push((i, new_eq));
-    }
-
-    let rhs = match effective_rhs(dir, rc_fixed_set) {
-        Some(v) => v,
-        None => overflow!(),
+        EptPrecheckResult::NonVariableOverflow => overflow!(),
     };
-
-    // Pre-check global δ_∅ contribution: dz_increment += k * effective R.
-    if rhs != zero {
-        let k_rhs = match checked_mul_wide(k, rhs) {
-            Some(v) => v,
-            None => overflow!(),
-        };
-        dz_increment = match checked_add_wide(dz_increment, k_rhs) {
-            Some(v) => v,
-            None => overflow!(),
-        };
-    }
-
-    let new_delta_zero = match checked_add_wide(rc.delta_zero(), dz_increment) {
-        Some(v) => v,
-        None => overflow!(),
-    };
-
-    // Reject if the new bound would exceed the headroom limit.
-    let dz_limit = Rational::from(i64::MAX / 4);
-    if new_delta_zero > dz_limit || new_delta_zero < -dz_limit {
-        overflow!();
-    }
 
     // ── All checks passed — apply using pre-computed values ────────────
     // We set values directly rather than using `+=` / `add_delta_zero`
@@ -424,7 +657,6 @@ pub fn apply_ept_with_buffers(
         rc.set_signed(j, new_s);
     }
     rc.set_delta_zero(new_delta_zero);
-
     for &(i, new_slack) in &buffers.slack_updates {
         rc.set_rc_slack(i, new_slack);
     }
@@ -435,7 +667,76 @@ pub fn apply_ept_with_buffers(
     true
 }
 
-pub(crate) fn rounding_offenders(buffers: &EptBuffers) -> &[crate::model::VarId] {
+pub fn prepare_headroom_capped_effects(
+    dir: &Direction,
+    applied_k: Rational,
+    target_k: Rational,
+    rc: &ReducedCosts,
+    rc_fixed_set: &[Option<bool>],
+    buffers: &mut EptBuffers,
+) {
+    let zero = Rational::zero();
+    let rc_limit = Rational::from(i64::MAX / 4);
+
+    buffers.capped_vars.clear();
+    for &j in dir.dirty_vars() {
+        let c_j = dir.coeff(j);
+        if c_j == zero || rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
+            continue;
+        }
+        let breakpoint = if c_j > zero {
+            rc.rc1(j) / c_j
+        } else {
+            rc.rc0(j) / (-c_j)
+        };
+        if applied_k < breakpoint && breakpoint <= target_k {
+            buffers.capped_vars.push(j);
+        }
+    }
+    buffers.capped_vars.sort_unstable();
+    buffers.capped_vars.dedup();
+
+    buffers.capped_constraints.clear();
+    for &i in dir.dirty_slacks() {
+        let d_i = dir.slack_coeff(i);
+        if d_i == zero {
+            continue;
+        }
+        if headroom_cap_for_linear(rc.rc_slack(i), -d_i, rc_limit) == Some(applied_k) {
+            buffers.capped_constraints.push(i);
+        }
+    }
+    for &i in dir.dirty_eq_weights() {
+        let w_i = dir.eq_weight(i);
+        if w_i == zero {
+            continue;
+        }
+        if headroom_cap_for_linear(rc.rc_slack(i), w_i, rc_limit) == Some(applied_k) {
+            buffers.capped_constraints.push(i);
+        }
+    }
+    if matches!(
+        precheck_ept_with_buffers(dir, target_k, rc, rc_fixed_set, buffers),
+        EptPrecheckResult::NonVariableOverflow
+    ) {
+        buffers
+            .capped_constraints
+            .extend(buffers.overflow_constraints.iter().copied());
+    }
+    buffers.capped_constraints.sort_unstable();
+    buffers.capped_constraints.dedup();
+}
+
+pub fn apply_prepared_headroom_capped_effects(rc: &mut ReducedCosts, buffers: &EptBuffers) {
+    for &j in &buffers.capped_vars {
+        rc.set_rounding_zero(j, true);
+    }
+    for &i in &buffers.capped_constraints {
+        rc.set_blocked_constraint(i, true);
+    }
+}
+
+pub(crate) fn rounding_offenders(buffers: &EptBuffers) -> &[VarId] {
     &buffers.rounding_offenders
 }
 
