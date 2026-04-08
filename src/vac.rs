@@ -814,6 +814,9 @@ pub fn vac_with_stats(
 
             for c_idx in 0..nc {
                 let c_id = ConstraintId(c_idx as u32);
+                if rc.blocked_constraint(c_id) {
+                    continue;
+                }
                 if problem.matrix.row(c_id).any(|(j, _)| trail.is_fixed(j)) {
                     bound_queue.enqueue(c_id);
                 }

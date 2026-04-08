@@ -188,6 +188,11 @@ fn propagate_constraint_with_enqueuer(
     buffers: &mut PropagationBuffers,
     enqueue_constraint: &mut impl FnMut(ConstraintId),
 ) -> PropResult {
+    if ctx.rc.blocked_constraint(c_id) {
+        buffers.forcings.clear();
+        return PropResult::Ok;
+    }
+
     let prepared = match prepare_constraint_propagation(
         c_id,
         ctx.problem,
@@ -284,6 +289,11 @@ fn propagate_bounds_only_with_enqueuer(
     buffers: &mut PropagationBuffers,
     enqueue_constraint: &mut impl FnMut(ConstraintId),
 ) -> PropResult {
+    if ctx.rc.blocked_constraint(c_id) {
+        buffers.forcings.clear();
+        return PropResult::Ok;
+    }
+
     match prepare_constraint_propagation(c_id, ctx.problem, ctx.trail, ctx.ticks, buffers, true) {
         Ok(_) => {}
         Err(result) => return result,
@@ -327,6 +337,11 @@ pub fn propagate_knapsack_split_with_buffers(
     bound_queue: &mut PropQueue,
     _knapsack_queue: &mut PropQueue,
 ) -> PropResult {
+    if ctx.rc.blocked_constraint(c_id) {
+        buffers.forcings.clear();
+        return PropResult::Ok;
+    }
+
     let prepared = match prepare_constraint_propagation(
         c_id,
         ctx.problem,

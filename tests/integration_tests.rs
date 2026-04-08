@@ -204,7 +204,12 @@ fn regression_test_instances_match_expected_bounds() {
         (
             "ept-overflow.lp",
             SolveResult::VACConsistent,
-            rat(4964094881088054782, 216243896484375),
+            rat(4964094885683811227, 216243896484375),
+        ),
+        (
+            "non-blocked-abandoned-ept.lp",
+            SolveResult::VACConsistent,
+            rat(3048208983503626589, 762939453125000000),
         ),
         (
             "repeated-offenders.lp",
