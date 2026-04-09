@@ -236,8 +236,9 @@ fn headroom_capped_step_retires_crossed_var_and_cap_constraint() {
             step,
             EptStepResult::HeadroomCappedStep {
                 applied_k,
+                headroom_cap,
                 target_k
-            } if applied_k == r(3) && target_k == r(10)
+            } if applied_k == r(3) && headroom_cap == r(3) && target_k == r(10)
         ),
         "expected headroom-capped step, got {:?}",
         step
@@ -246,11 +247,15 @@ fn headroom_capped_step_retires_crossed_var_and_cap_constraint() {
     let (applied_k, target_k) = match step {
         EptStepResult::HeadroomCappedStep {
             applied_k,
+            headroom_cap,
             target_k,
-        } => (applied_k, target_k),
+        } => {
+            assert_eq!(headroom_cap, r(3));
+            (applied_k, target_k)
+        }
         _ => unreachable!(),
     };
-    prepare_headroom_capped_effects(&dir, applied_k, target_k, &rc, &[], &mut buffers);
+    prepare_headroom_capped_effects(&dir, applied_k, r(3), target_k, &rc, &[], &mut buffers);
     assert!(apply_ept_with_buffers(
         &dir,
         applied_k,
@@ -264,6 +269,51 @@ fn headroom_capped_step_retires_crossed_var_and_cap_constraint() {
     assert!(rc.rounding_zero(x));
     assert!(rc.blocked_constraint(c0));
     assert_eq!(rc.rc_slack(c0), r(i64::MAX / 4));
+}
+
+#[test]
+fn headroom_capped_step_blocks_true_headroom_row_not_backed_off_row() {
+    let x = vac_lp::model::VarId(0);
+    let c0 = vac_lp::model::ConstraintId(0);
+    let c1 = vac_lp::model::ConstraintId(1);
+    let mut rc = ReducedCosts::new(&[0], 2);
+    rc.set_signed(x, r(-10)); // rc1(x)=10
+    rc.set_rc_slack(c0, r(i64::MAX / 4 - 5));
+    rc.set_rc_slack(c1, r(i64::MAX / 4 - 3));
+
+    let mut dir = Direction::new(1, 2);
+    dir.set_coeff(x, r(1));
+    dir.add_slack_coeff(c0, r(-1)).unwrap();
+    dir.add_slack_coeff(c1, r(-1)).unwrap();
+    dir.rhs = r(1);
+
+    let mut buffers = EptBuffers::default();
+    let applied_k = r(3);
+    let headroom_cap = r(5);
+    let target_k = r(10);
+
+    prepare_headroom_capped_effects(
+        &dir,
+        applied_k,
+        headroom_cap,
+        target_k,
+        &rc,
+        &[],
+        &mut buffers,
+    );
+    assert!(apply_ept_with_buffers(
+        &dir,
+        applied_k,
+        &mut rc,
+        &mut ticks(),
+        &[],
+        &mut buffers
+    ));
+    apply_prepared_headroom_capped_effects(&mut rc, &buffers);
+
+    assert!(rc.rounding_zero(x));
+    assert!(rc.blocked_constraint(c0));
+    assert!(!rc.blocked_constraint(c1));
 }
 
 // ── Ticks charged ─────────────────────────────────────────────────────────────

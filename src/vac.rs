@@ -1070,16 +1070,19 @@ pub fn vac_with_stats(
                 }
                 EptStepResult::HeadroomCappedStep {
                     applied_k,
+                    headroom_cap,
                     target_k,
                 } => {
                     crate::debug_eprintln!(
-                        "[EPT] headroom-capped step k={} (target {})",
+                        "[EPT] headroom-capped step k={} (headroom cap {}, target {})",
                         applied_k,
+                        headroom_cap,
                         target_k
                     );
                     prepare_headroom_capped_effects(
                         &dir,
                         applied_k,
+                        headroom_cap,
                         target_k,
                         rc,
                         &rc_fixed_set,

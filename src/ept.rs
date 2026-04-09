@@ -34,10 +34,13 @@ pub enum EptStepResult {
     /// Proceed with this positive step size.
     Step(Rational),
     /// The structural step is larger, but arithmetic headroom only permits a
-    /// smaller step. The caller should apply `applied_k` and retire the
-    /// breakpoints crossed before `target_k`.
+    /// smaller step. `headroom_cap` is the arithmetic cap before any
+    /// representability backoff; the caller should apply `applied_k`, retire
+    /// the breakpoints crossed before `target_k`, and block the row(s) that
+    /// imposed `headroom_cap`.
     HeadroomCappedStep {
         applied_k: Rational,
+        headroom_cap: Rational,
         target_k: Rational,
     },
     /// Optimal k is 0 — direction provides no progress; caller should discard it.
@@ -560,6 +563,7 @@ pub fn compute_step_size_with_buffers(
                     if applied_upper < target_k {
                         EptStepResult::HeadroomCappedStep {
                             applied_k: applied_upper,
+                            headroom_cap: applied_upper,
                             target_k,
                         }
                     } else {
@@ -572,6 +576,7 @@ pub fn compute_step_size_with_buffers(
                         Some(applied_k) if applied_k < target_k => {
                             EptStepResult::HeadroomCappedStep {
                                 applied_k,
+                                headroom_cap: applied_upper,
                                 target_k,
                             }
                         }
@@ -670,6 +675,7 @@ pub fn apply_ept_with_buffers(
 pub fn prepare_headroom_capped_effects(
     dir: &Direction,
     applied_k: Rational,
+    headroom_cap: Rational,
     target_k: Rational,
     rc: &ReducedCosts,
     rc_fixed_set: &[Option<bool>],
@@ -702,7 +708,7 @@ pub fn prepare_headroom_capped_effects(
         if d_i == zero {
             continue;
         }
-        if headroom_cap_for_linear(rc.rc_slack(i), -d_i, rc_limit) == Some(applied_k) {
+        if headroom_cap_for_linear(rc.rc_slack(i), -d_i, rc_limit) == Some(headroom_cap) {
             buffers.capped_constraints.push(i);
         }
     }
@@ -711,7 +717,7 @@ pub fn prepare_headroom_capped_effects(
         if w_i == zero {
             continue;
         }
-        if headroom_cap_for_linear(rc.rc_slack(i), w_i, rc_limit) == Some(applied_k) {
+        if headroom_cap_for_linear(rc.rc_slack(i), w_i, rc_limit) == Some(headroom_cap) {
             buffers.capped_constraints.push(i);
         }
     }
