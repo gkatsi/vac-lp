@@ -466,9 +466,7 @@ pub fn compute_step_size_with_buffers(
         }
     }
 
-    buffers
-        .breakpoints
-        .sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    buffers.breakpoints.sort_unstable_by_key(|(a, _)| *a);
 
     // Debug: show slope profile for large steps
     {
