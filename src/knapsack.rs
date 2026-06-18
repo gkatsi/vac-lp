@@ -36,6 +36,25 @@ pub struct KnapsackResult {
     pub forced: Vec<(VarId, bool)>,
 }
 
+/// Reusable scratch buffers for [`solve_knapsack_with_buffers`].
+///
+/// Holds the transformed (complemented) variable working set and the forcing
+/// output, both cleared and reused on each call so the knapsack hot path does
+/// not allocate in the steady state.
+#[derive(Default)]
+pub struct KnapsackBuffers {
+    transformed: Vec<TransformedVar>,
+    /// `true` = force to 1; `false` = force to 0. Populated by the solver.
+    forced: Vec<(VarId, bool)>,
+}
+
+impl KnapsackBuffers {
+    /// Forcings produced by the most recent `solve_knapsack_with_buffers` call.
+    pub fn forced(&self) -> &[(VarId, bool)] {
+        &self.forced
+    }
+}
+
 struct TransformedVar {
     id: VarId,
     w_j: i64,
@@ -51,6 +70,27 @@ pub fn solve_knapsack(
     residual: Rational,
     ticks: &mut TickCounter,
 ) -> KnapsackResult {
+    let mut buffers = KnapsackBuffers::default();
+    let y_c = solve_knapsack_with_buffers(vars, rc_slack, residual, ticks, &mut buffers);
+    KnapsackResult {
+        y_c,
+        forced: buffers.forced,
+    }
+}
+
+/// Allocation-free knapsack solve for the propagation hot path.
+///
+/// Returns the dual multiplier `y_c`; forcings are written into
+/// `buffers.forced` (cleared on entry), readable via [`KnapsackBuffers::forced`].
+pub fn solve_knapsack_with_buffers(
+    vars: &[KnapsackVar],
+    rc_slack: Option<Rational>,
+    residual: Rational,
+    ticks: &mut TickCounter,
+    buffers: &mut KnapsackBuffers,
+) -> Rational {
+    buffers.forced.clear();
+
     let n = vars.len() as u64;
     if n > 0 {
         let log2n = u64::BITS as u64 - n.leading_zeros() as u64;
@@ -61,25 +101,20 @@ pub fn solve_knapsack(
         );
     }
 
-    let mut transformed = Vec::with_capacity(vars.len());
+    buffers.transformed.clear();
+    buffers.transformed.reserve(vars.len());
     let mut transformed_residual = residual;
     for v in vars {
         if v.a_j < 0 {
             let Some(w_j) = v.a_j.checked_neg() else {
-                return KnapsackResult {
-                    y_c: rc_slack.unwrap_or_else(Rational::zero),
-                    forced: Vec::new(),
-                };
+                return rc_slack.unwrap_or_else(Rational::zero);
             };
             let Some(next_residual) = checked_add_wide(transformed_residual, Rational::from(w_j))
             else {
-                return KnapsackResult {
-                    y_c: rc_slack.unwrap_or_else(Rational::zero),
-                    forced: Vec::new(),
-                };
+                return rc_slack.unwrap_or_else(Rational::zero);
             };
             transformed_residual = next_residual;
-            transformed.push(TransformedVar {
+            buffers.transformed.push(TransformedVar {
                 id: v.id,
                 w_j,
                 c_j: -v.c_j,
@@ -88,7 +123,7 @@ pub fn solve_knapsack(
                 chosen: false,
             });
         } else {
-            transformed.push(TransformedVar {
+            buffers.transformed.push(TransformedVar {
                 id: v.id,
                 w_j: v.a_j,
                 c_j: v.c_j,
@@ -99,14 +134,20 @@ pub fn solve_knapsack(
         }
     }
 
-    solve_positive_knapsack(&mut transformed, rc_slack, transformed_residual)
+    solve_positive_knapsack(
+        &mut buffers.transformed,
+        rc_slack,
+        transformed_residual,
+        &mut buffers.forced,
+    )
 }
 
 fn solve_positive_knapsack(
     vars: &mut [TransformedVar],
     rc_slack: Option<Rational>,
     residual: Rational,
-) -> KnapsackResult {
+    forced: &mut Vec<(VarId, bool)>,
+) -> Rational {
     debug_assert!(vars.iter().all(|v| v.w_j >= 0));
     let has_complements = vars.iter().any(|v| v.complemented);
 
@@ -319,7 +360,7 @@ fn solve_positive_knapsack(
                 || phase_b_used
                 || split_idx.is_some_and(|i| vars[i].complemented))
                 && !single_complemented_var));
-    let mut forced = Vec::new();
+    forced.clear();
     for v in vars.iter() {
         if suppress_complement_forcing && v.complemented {
             continue;
@@ -355,7 +396,7 @@ fn solve_positive_knapsack(
         }
     }
 
-    KnapsackResult { y_c, forced }
+    y_c
 }
 
 #[inline]

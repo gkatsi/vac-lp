@@ -18,7 +18,7 @@ use crate::ept::{
     EptBuffers, apply_ept_with_buffers, apply_prepared_headroom_capped_effects,
     compute_step_size_with_buffers, prepare_headroom_capped_effects, rounding_offenders,
 };
-use crate::knapsack::{KnapsackVar, solve_knapsack};
+use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{
     ConflictKind, PropResult, PropagationBuffers, PropagationContext,
@@ -1290,6 +1290,7 @@ fn foic_pass(
     let zero = Rational::zero();
     let mut improved = false;
     let mut vars = Vec::new();
+    let mut knapsack_buffers = KnapsackBuffers::default();
 
     for idx in 0..matrix.num_constraints() {
         let c_id = ConstraintId(idx as u32);
@@ -1320,9 +1321,15 @@ fn foic_pass(
             Some(rc.rc_slack(c_id))
         };
 
-        let kr = solve_knapsack(&vars, rc_slack_opt, residual, ticks);
+        let y_c = solve_knapsack_with_buffers(
+            &vars,
+            rc_slack_opt,
+            residual,
+            ticks,
+            &mut knapsack_buffers,
+        );
 
-        let k = match checked_add_wide(kr.y_c, -rc.rc_slack(c_id)) {
+        let k = match checked_add_wide(y_c, -rc.rc_slack(c_id)) {
             Some(v) => v,
             None => continue, // overflow in y_c - rc_slack; skip this constraint
         };

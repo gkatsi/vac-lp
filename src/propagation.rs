@@ -6,7 +6,7 @@
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::knapsack::{KnapsackVar, solve_knapsack};
+use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers};
 use crate::model::{ConstraintId, Problem};
 use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
@@ -54,6 +54,7 @@ pub struct PropagationBuffers {
     forcing_seen: HashMap<u32, (bool, bool)>,
     ordered_forcings: Vec<(crate::model::VarId, bool, bool)>,
     constraint_str: String,
+    knapsack: KnapsackBuffers,
 }
 
 pub struct PropagationContext<'a> {
@@ -212,15 +213,16 @@ fn propagate_constraint_with_enqueuer(
     } else {
         Some(ctx.rc.rc_slack(c_id))
     };
-    let kr = solve_knapsack(
+    let y_c = solve_knapsack_with_buffers(
         &buffers.knapsack_vars,
         slack_price,
         prepared.residual,
         ctx.ticks,
+        &mut buffers.knapsack,
     );
 
-    let lp_active = ctx.theta.is_none_or(|th| kr.y_c > th);
-    if kr.y_c > ctx.rc.rc_slack(c_id) && lp_active {
+    let lp_active = ctx.theta.is_none_or(|th| y_c > th);
+    if y_c > ctx.rc.rc_slack(c_id) && lp_active {
         return PropResult::Conflict {
             constraint: c_id,
             kind: ConflictKind::LpDual,
@@ -228,7 +230,7 @@ fn propagate_constraint_with_enqueuer(
     }
 
     if lp_active {
-        for (j, val) in kr.forced {
+        for &(j, val) in buffers.knapsack.forced() {
             buffers.forcings.push((j, val, true));
         }
     }
@@ -361,28 +363,27 @@ pub fn propagate_knapsack_split_with_buffers(
     } else {
         Some(ctx.rc.rc_slack(c_id))
     };
-    let kr = solve_knapsack(
+    let y_c = solve_knapsack_with_buffers(
         &buffers.knapsack_vars,
         slack_price,
         prepared.residual,
         ctx.ticks,
+        &mut buffers.knapsack,
     );
 
-    let lp_active = ctx.theta.is_none_or(|th| kr.y_c > th);
-    if kr.y_c > ctx.rc.rc_slack(c_id) && lp_active {
+    let lp_active = ctx.theta.is_none_or(|th| y_c > th);
+    if y_c > ctx.rc.rc_slack(c_id) && lp_active {
         return PropResult::Conflict {
             constraint: c_id,
             kind: ConflictKind::LpDual,
         };
     }
 
+    buffers.forcings.clear();
     if lp_active {
-        buffers.forcings.clear();
-        for (j, val) in kr.forced {
+        for &(j, val) in buffers.knapsack.forced() {
             buffers.forcings.push((j, val, true));
         }
-    } else {
-        buffers.forcings.clear();
     }
 
     let vname = |j: crate::model::VarId| -> String {
