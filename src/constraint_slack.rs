@@ -1,0 +1,228 @@
+//! Incrementally-maintained per-constraint integer slack (§1.1).
+//!
+//! `prepare_constraint_propagation` historically recomputed three O(nnz) row
+//! scans on every propagation: the residual, the `lhs_min`/`lhs_max` bounds, and
+//! the forcing scan. Profiling showed that function dominating solve time. This
+//! module keeps the integer scalars those scans produce up to date incrementally
+//! as variables are fixed and unfixed, so the bound-consistency phase becomes
+//! O(1) per constraint touched.
+//!
+//! For each constraint `i` with rows `a_{ij} x_j {≥,=} rhs_i`:
+//!
+//! ```text
+//! residual[i] = rhs_i − Σ_{j fixed to 1} a_{ij}
+//! lhs_max[i]  = Σ_{j unfixed, a_{ij} > 0} a_{ij}
+//! lhs_min[i]  = Σ_{j unfixed, a_{ij} < 0} a_{ij}
+//! ```
+//!
+//! from which the bound-consistency tests are:
+//!
+//! ```text
+//! undershoot           ⟺ lhs_max[i] < residual[i]
+//! overshoot (equality) ⟺ lhs_min[i] > residual[i]
+//! force a_{ij} > 0 → 1 ⟺ lhs_max[i] − a_{ij} < residual[i]
+//! force a_{ij} < 0 → 0 ⟺ lhs_max[i] + a_{ij} < residual[i]
+//! ```
+//!
+//! `max_pos[i]` (the largest positive coefficient, over every variable in the
+//! row) lets a caller skip the forcing scan entirely: if
+//! `lhs_max[i] − max_pos[i] ≥ residual[i]` then no unfixed positive variable can
+//! be forced, and (for inequalities) no forcing is possible at all.
+//!
+//! Fixing `k` to value `v` changes the scalars of each constraint containing `k`
+//! by a closed-form delta (`on_fix`); unfixing reverses it (`on_unfix`). Both are
+//! O(degree of `k`) via the coefficient-carrying CSC index.
+
+use crate::model::{ConstraintId, VarId};
+use crate::sparse::{ConstraintMatrix, VariableIndex};
+use crate::trail::Trail;
+
+/// Per-constraint integer slack scalars, maintained incrementally.
+pub struct ConstraintSlack {
+    /// `rhs_i − Σ_{fixed to 1} a_{ij}`.
+    residual: Vec<i64>,
+    /// `Σ_{unfixed, a>0} a_{ij}`.
+    lhs_max: Vec<i64>,
+    /// `Σ_{unfixed, a<0} a_{ij}`.
+    lhs_min: Vec<i64>,
+    /// Static: largest positive coefficient in each row (0 if none).
+    max_pos: Vec<i64>,
+    /// The empty-trail base state of `residual`, for O(num_constraints) reset.
+    base_residual: Vec<i64>,
+    /// The empty-trail base state of `lhs_max`.
+    base_lhs_max: Vec<i64>,
+    /// The empty-trail base state of `lhs_min`.
+    base_lhs_min: Vec<i64>,
+}
+
+impl ConstraintSlack {
+    /// Build the slack state for an **empty trail** (no variables fixed).
+    ///
+    /// Computes the static `max_pos` and the base scalars by one pass over the
+    /// matrix. Callers that start from a non-empty trail should follow with
+    /// [`rebuild_from_trail`](Self::rebuild_from_trail) or replay `on_fix`.
+    pub fn new(matrix: &ConstraintMatrix) -> Self {
+        let nc = matrix.num_constraints();
+        let mut residual = vec![0i64; nc];
+        let mut lhs_max = vec![0i64; nc];
+        let mut lhs_min = vec![0i64; nc];
+        let mut max_pos = vec![0i64; nc];
+
+        for i in 0..nc {
+            let c = ConstraintId(i as u32);
+            residual[i] = matrix.rhs(c);
+            let (mut lmax, mut lmin, mut mpos) = (0i64, 0i64, 0i64);
+            for (_, a) in matrix.row(c) {
+                if a > 0 {
+                    lmax += a;
+                    if a > mpos {
+                        mpos = a;
+                    }
+                } else if a < 0 {
+                    lmin += a;
+                }
+            }
+            lhs_max[i] = lmax;
+            lhs_min[i] = lmin;
+            max_pos[i] = mpos;
+        }
+
+        Self {
+            base_residual: residual.clone(),
+            base_lhs_max: lhs_max.clone(),
+            base_lhs_min: lhs_min.clone(),
+            residual,
+            lhs_max,
+            lhs_min,
+            max_pos,
+        }
+    }
+
+    /// Number of constraints tracked.
+    pub fn num_constraints(&self) -> usize {
+        self.residual.len()
+    }
+
+    /// `residual[c]`.
+    #[inline]
+    pub fn residual(&self, c: ConstraintId) -> i64 {
+        self.residual[c.0 as usize]
+    }
+
+    /// `lhs_max[c]`.
+    #[inline]
+    pub fn lhs_max(&self, c: ConstraintId) -> i64 {
+        self.lhs_max[c.0 as usize]
+    }
+
+    /// `lhs_min[c]`.
+    #[inline]
+    pub fn lhs_min(&self, c: ConstraintId) -> i64 {
+        self.lhs_min[c.0 as usize]
+    }
+
+    /// `true` if no unfixed positive variable can be forced and no equality
+    /// min-side forcing is possible — i.e. the forcing scan can be skipped.
+    ///
+    /// For an inequality this means no forcing at all. For an equality the
+    /// caller must also be sure the min side cannot force; pass `is_eq` so the
+    /// gate stays conservative there.
+    #[inline]
+    pub fn forcing_scan_redundant(&self, c: ConstraintId, is_eq: bool) -> bool {
+        if is_eq {
+            // Equality forcings depend on both sides; never skip for now.
+            return false;
+        }
+        let i = c.0 as usize;
+        self.lhs_max[i] - self.max_pos[i] >= self.residual[i]
+    }
+
+    /// Reset every constraint to the empty-trail base state, O(num_constraints).
+    pub fn reset_to_empty(&mut self) {
+        self.residual.copy_from_slice(&self.base_residual);
+        self.lhs_max.copy_from_slice(&self.base_lhs_max);
+        self.lhs_min.copy_from_slice(&self.base_lhs_min);
+    }
+
+    /// Apply the effect of fixing variable `j` to `value`, updating every
+    /// constraint that contains `j`. O(degree of `j`).
+    #[inline]
+    pub fn on_fix(&mut self, csc: &VariableIndex, j: VarId, value: bool) {
+        for (c, a) in csc.constraints_of_with_coeff(j) {
+            let i = c.0 as usize;
+            if value {
+                self.residual[i] -= a;
+            }
+            if a > 0 {
+                self.lhs_max[i] -= a;
+            } else {
+                self.lhs_min[i] -= a;
+            }
+        }
+    }
+
+    /// Reverse the effect of fixing `j` to `value` (i.e. unfix it). O(degree).
+    #[inline]
+    pub fn on_unfix(&mut self, csc: &VariableIndex, j: VarId, value: bool) {
+        for (c, a) in csc.constraints_of_with_coeff(j) {
+            let i = c.0 as usize;
+            if value {
+                self.residual[i] += a;
+            }
+            if a > 0 {
+                self.lhs_max[i] += a;
+            } else {
+                self.lhs_min[i] += a;
+            }
+        }
+    }
+
+    /// Recompute the scalars to match the given trail exactly: reset to base and
+    /// replay every fixed literal. O(fixed-variable degree sum).
+    pub fn rebuild_from_trail(&mut self, csc: &VariableIndex, trail: &Trail) {
+        self.reset_to_empty();
+        for j in trail.iter() {
+            if let Some(v) = trail.value(j) {
+                self.on_fix(csc, j, v);
+            }
+        }
+    }
+
+    /// Recompute `(residual, lhs_max, lhs_min)` for one constraint directly from
+    /// the matrix and trail. Used only by debug assertions and tests to verify
+    /// the incremental state has not drifted.
+    pub fn recompute_one(
+        matrix: &ConstraintMatrix,
+        trail: &Trail,
+        c: ConstraintId,
+    ) -> (i64, i64, i64) {
+        let mut residual = matrix.rhs(c);
+        let mut lhs_max = 0i64;
+        let mut lhs_min = 0i64;
+        for (j, a) in matrix.row(c) {
+            if trail.is_fixed(j) {
+                if trail.value(j) == Some(true) {
+                    residual -= a;
+                }
+            } else if a > 0 {
+                lhs_max += a;
+            } else if a < 0 {
+                lhs_min += a;
+            }
+        }
+        (residual, lhs_max, lhs_min)
+    }
+
+    /// Debug-only consistency check: assert every constraint's incremental
+    /// scalars equal a fresh recomputation from `trail`.
+    #[cfg(debug_assertions)]
+    pub fn assert_consistent(&self, matrix: &ConstraintMatrix, trail: &Trail) {
+        for i in 0..self.num_constraints() {
+            let c = ConstraintId(i as u32);
+            let (r, lmax, lmin) = Self::recompute_one(matrix, trail, c);
+            debug_assert_eq!(self.residual[i], r, "residual drift at {c:?}");
+            debug_assert_eq!(self.lhs_max[i], lmax, "lhs_max drift at {c:?}");
+            debug_assert_eq!(self.lhs_min[i], lmin, "lhs_min drift at {c:?}");
+        }
+    }
+}

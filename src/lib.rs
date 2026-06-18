@@ -1,4 +1,5 @@
 pub mod conflict;
+pub mod constraint_slack;
 pub mod debug;
 pub mod ept;
 pub mod ffi;
