@@ -207,6 +207,7 @@ fn propagate_constraint_with_enqueuer(
         c_id,
         ctx.problem,
         ctx.trail,
+        ctx.slack,
         ctx.ticks,
         buffers,
         true,
@@ -315,7 +316,15 @@ fn propagate_bounds_only_with_enqueuer(
         return PropResult::Ok;
     }
 
-    match prepare_constraint_propagation(c_id, ctx.problem, ctx.trail, ctx.ticks, buffers, true) {
+    match prepare_constraint_propagation(
+        c_id,
+        ctx.problem,
+        ctx.trail,
+        ctx.slack,
+        ctx.ticks,
+        buffers,
+        true,
+    ) {
         Ok(_) => {}
         Err(result) => return result,
     };
@@ -368,6 +377,7 @@ pub fn propagate_knapsack_split_with_buffers(
         c_id,
         ctx.problem,
         ctx.trail,
+        ctx.slack,
         ctx.ticks,
         buffers,
         false,
@@ -434,7 +444,8 @@ pub fn propagate_knapsack_split_with_buffers(
 fn prepare_constraint_propagation(
     c_id: ConstraintId,
     problem: &Problem<'_>,
-    trail: &mut Trail,
+    trail: &Trail,
+    slack: &crate::constraint_slack::ConstraintSlack,
     ticks: &mut TickCounter,
     buffers: &mut PropagationBuffers,
     collect_bound_forcings: bool,
@@ -473,37 +484,19 @@ fn prepare_constraint_propagation(
         let _ = write!(buffers.constraint_str, "{}{}", op, matrix.rhs(c_id));
     }
 
-    charge_span!(ticks, PROP_ALPHA * nnz + PROP_BETA, "constraint_prop");
-
-    // ── Step 1: Compute residual ────────────────────────────────────────────
+    // ── Steps 1-2: residual and bound-consistency, O(1) from incremental slack ─
     //
-    // residual, lhs_min, lhs_max and the forcing tests below are all integer
-    // quantities (rhs and coefficients are i64, fixed values are 0/1). Keep them
-    // in i64 and convert to `Rational` only at the knapsack boundary (the return
-    // value). Overflow semantics match the previous `Ratio<i64>` arithmetic:
-    // both wrap in release and panic under the overflow-checks profile.
+    // residual = rhs − Σ_{fixed to 1} a_ij, lhs_max = Σ_{unfixed,a>0} a_ij and
+    // lhs_min = Σ_{unfixed,a<0} a_ij are maintained incrementally (§1.1), so the
+    // feasibility test is a constant-time read rather than the former 3× O(nnz)
+    // scan. Charge only the fixed overhead here; the forcing scan below charges
+    // its own O(nnz) when it actually runs.
 
-    let mut residual: i64 = matrix.rhs(c_id);
-    for (j, a_j) in matrix.row(c_id) {
-        if trail.is_fixed(j) && trail.value(j) == Some(true) {
-            residual -= a_j;
-        }
-    }
+    charge_span!(ticks, PROP_BETA, "constraint_prop");
 
-    // ── Step 2: Feasibility check and bound-tightening ──────────────────────
-
-    let mut lhs_min: i64 = 0;
-    let mut lhs_max: i64 = 0;
-    for (j, a_j) in matrix.row(c_id) {
-        if trail.is_fixed(j) {
-            continue;
-        }
-        if a_j > 0 {
-            lhs_max += a_j;
-        } else {
-            lhs_min += a_j;
-        }
-    }
+    let residual = slack.residual(c_id);
+    let lhs_max = slack.lhs_max(c_id);
+    let lhs_min = slack.lhs_min(c_id);
 
     if lhs_max < residual {
         return Err(PropResult::Conflict {
@@ -520,9 +513,14 @@ fn prepare_constraint_propagation(
 
     // Collect forcings before applying (avoids borrow split on trail).
     // Tag: false = bound consistency (step 2), true = LP reduced cost (step 3).
+    //
+    // The forcing scan is the one remaining O(nnz) pass. It is skipped entirely
+    // when the slack proves no variable can be forced (`lhs_max − max_pos ≥
+    // residual` for inequalities); only then is it charged.
     buffers.forcings.clear();
 
-    if collect_bound_forcings {
+    if collect_bound_forcings && !slack.forcing_scan_redundant(c_id, is_eq) {
+        charge_span!(ticks, PROP_ALPHA * nnz, "constraint_prop_forcing");
         for (j, a_j) in matrix.row(c_id) {
             if trail.is_fixed(j) {
                 continue;

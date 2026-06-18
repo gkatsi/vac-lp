@@ -144,15 +144,34 @@ fn forcing_scan_gate_for_inequality() {
     let (matrix, csc) = fixture();
     let mut slack = ConstraintSlack::new(&matrix);
 
-    // C0: x0+x1+x2>=2, base lhs_max=3, max_pos=1, residual=2.
-    // lhs_max - max_pos = 2 >= residual(2) → no forcing possible yet.
+    // C0: x0+x1+x2>=2, base lhs_max=3, max_abs=1, residual=2.
+    // lhs_max - max_abs = 2 >= residual(2) → no forcing possible yet.
     assert!(slack.forcing_scan_redundant(ConstraintId(0), false));
 
     // Fix x0=0: lhs_max drops to 2, residual stays 2.
-    // lhs_max - max_pos = 1 < 2 → forcing now possible (x1,x2 both required).
+    // lhs_max - max_abs = 1 < 2 → forcing now possible (x1,x2 both required).
     slack.on_fix(&csc, VarId(0), false);
     assert!(!slack.forcing_scan_redundant(ConstraintId(0), false));
 
     // Equalities are never skipped (conservative).
     assert!(!slack.forcing_scan_redundant(ConstraintId(2), true));
+}
+
+#[test]
+fn forcing_gate_accounts_for_negative_coefficients() {
+    // Regression: the gate must use the largest ABSOLUTE coefficient, not the
+    // largest positive one, because a negative coefficient can force too.
+    // Constraint: x0 - 5 x1 >= -1, nothing fixed.
+    let entries = vec![ConstraintEntry {
+        vars: vec![(VarId(0), 1), (VarId(1), -5)],
+        rhs: -1,
+        is_equality: false,
+    }];
+    let (matrix, _csc) = build(&entries, 2);
+    let slack = ConstraintSlack::new(&matrix);
+
+    // lhs_max = 1, residual = -1, max_abs = 5. x1 is forced to 0
+    // (lhs_max + a = 1 + (-5) = -4 < -1), so the scan must NOT be skipped.
+    // A max_pos-based gate (1 - 1 = 0 >= -1) would wrongly skip it.
+    assert!(!slack.forcing_scan_redundant(ConstraintId(0), false));
 }

@@ -24,10 +24,11 @@
 //! force a_{ij} < 0 → 0 ⟺ lhs_max[i] + a_{ij} < residual[i]
 //! ```
 //!
-//! `max_pos[i]` (the largest positive coefficient, over every variable in the
-//! row) lets a caller skip the forcing scan entirely: if
-//! `lhs_max[i] − max_pos[i] ≥ residual[i]` then no unfixed positive variable can
-//! be forced, and (for inequalities) no forcing is possible at all.
+//! Both the positive forcing test (`lhs_max − a_j < residual`) and the negative
+//! one (`lhs_max + a_j < residual`) reduce to `|a_j| > lhs_max − residual`, so
+//! `max_abs[i]` (the largest **absolute** coefficient in the row) gates the
+//! whole inequality forcing scan: if `lhs_max[i] − max_abs[i] ≥ residual[i]` then
+//! no unfixed variable can be forced and the scan can be skipped.
 //!
 //! Fixing `k` to value `v` changes the scalars of each constraint containing `k`
 //! by a closed-form delta (`on_fix`); unfixing reverses it (`on_unfix`). Both are
@@ -45,8 +46,9 @@ pub struct ConstraintSlack {
     lhs_max: Vec<i64>,
     /// `Σ_{unfixed, a<0} a_{ij}`.
     lhs_min: Vec<i64>,
-    /// Static: largest positive coefficient in each row (0 if none).
-    max_pos: Vec<i64>,
+    /// Static: largest absolute coefficient `max_j |a_{ij}|` in each row (0 if
+    /// the row is empty). Gates the forcing scan.
+    max_abs: Vec<i64>,
     /// The empty-trail base state of `residual`, for O(num_constraints) reset.
     base_residual: Vec<i64>,
     /// The empty-trail base state of `lhs_max`.
@@ -66,25 +68,26 @@ impl ConstraintSlack {
         let mut residual = vec![0i64; nc];
         let mut lhs_max = vec![0i64; nc];
         let mut lhs_min = vec![0i64; nc];
-        let mut max_pos = vec![0i64; nc];
+        let mut max_abs = vec![0i64; nc];
 
         for i in 0..nc {
             let c = ConstraintId(i as u32);
             residual[i] = matrix.rhs(c);
-            let (mut lmax, mut lmin, mut mpos) = (0i64, 0i64, 0i64);
+            let (mut lmax, mut lmin, mut mabs) = (0i64, 0i64, 0i64);
             for (_, a) in matrix.row(c) {
                 if a > 0 {
                     lmax += a;
-                    if a > mpos {
-                        mpos = a;
-                    }
                 } else if a < 0 {
                     lmin += a;
+                }
+                let abs = a.abs();
+                if abs > mabs {
+                    mabs = abs;
                 }
             }
             lhs_max[i] = lmax;
             lhs_min[i] = lmin;
-            max_pos[i] = mpos;
+            max_abs[i] = mabs;
         }
 
         Self {
@@ -94,7 +97,7 @@ impl ConstraintSlack {
             residual,
             lhs_max,
             lhs_min,
-            max_pos,
+            max_abs,
         }
     }
 
@@ -121,12 +124,13 @@ impl ConstraintSlack {
         self.lhs_min[c.0 as usize]
     }
 
-    /// `true` if no unfixed positive variable can be forced and no equality
-    /// min-side forcing is possible — i.e. the forcing scan can be skipped.
+    /// `true` if the forcing scan for `c` is provably redundant (no unfixed
+    /// variable can be forced), so it can be skipped.
     ///
-    /// For an inequality this means no forcing at all. For an equality the
-    /// caller must also be sure the min side cannot force; pass `is_eq` so the
-    /// gate stays conservative there.
+    /// For an inequality, every forcing test reduces to `|a_j| > lhs_max −
+    /// residual`, so no forcing is possible once `lhs_max − max_abs ≥ residual`.
+    /// Equality rows have additional min-side forcings; we stay conservative and
+    /// never skip them.
     #[inline]
     pub fn forcing_scan_redundant(&self, c: ConstraintId, is_eq: bool) -> bool {
         if is_eq {
@@ -134,7 +138,7 @@ impl ConstraintSlack {
             return false;
         }
         let i = c.0 as usize;
-        self.lhs_max[i] - self.max_pos[i] >= self.residual[i]
+        self.lhs_max[i] - self.max_abs[i] >= self.residual[i]
     }
 
     /// Reset every constraint to the empty-trail base state, O(num_constraints).
