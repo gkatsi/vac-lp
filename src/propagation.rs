@@ -48,7 +48,6 @@ pub enum PropResult {
 
 #[derive(Default)]
 pub struct PropagationBuffers {
-    row: Vec<(crate::model::VarId, i64)>,
     knapsack_vars: Vec<KnapsackVar>,
     forcings: Vec<(crate::model::VarId, bool, bool)>,
     forcing_seen: HashMap<u32, (bool, bool)>,
@@ -72,13 +71,14 @@ struct PreparedPropagation {
 
 fn fill_knapsack_vars(
     out: &mut Vec<KnapsackVar>,
-    row: &[(crate::model::VarId, i64)],
+    matrix: &crate::sparse::ConstraintMatrix,
+    c_id: ConstraintId,
     rc: &ReducedCosts,
     trail: &Trail,
 ) {
     out.clear();
-    out.reserve(row.len());
-    for &(j, a_j) in row {
+    out.reserve(matrix.row_len(c_id));
+    for (j, a_j) in matrix.row(c_id) {
         if !trail.is_fixed(j) {
             out.push(KnapsackVar {
                 id: j,
@@ -206,7 +206,13 @@ fn propagate_constraint_with_enqueuer(
         Err(result) => return result,
     };
 
-    fill_knapsack_vars(&mut buffers.knapsack_vars, &buffers.row, ctx.rc, ctx.trail);
+    fill_knapsack_vars(
+        &mut buffers.knapsack_vars,
+        ctx.problem.matrix,
+        c_id,
+        ctx.rc,
+        ctx.trail,
+    );
 
     let slack_price = if prepared.is_eq {
         None
@@ -356,7 +362,13 @@ pub fn propagate_knapsack_split_with_buffers(
         Err(result) => return result,
     };
 
-    fill_knapsack_vars(&mut buffers.knapsack_vars, &buffers.row, ctx.rc, ctx.trail);
+    fill_knapsack_vars(
+        &mut buffers.knapsack_vars,
+        ctx.problem.matrix,
+        c_id,
+        ctx.rc,
+        ctx.trail,
+    );
 
     let slack_price = if prepared.is_eq {
         None
@@ -413,16 +425,12 @@ fn prepare_constraint_propagation(
             .unwrap_or_else(|| format!("x{}", j.0))
     };
     let matrix = problem.matrix;
-    buffers.row.clear();
-    for entry in matrix.row(c_id) {
-        buffers.row.push(entry);
-    }
-    let nnz = buffers.row.len() as u64;
+    let nnz = matrix.row_len(c_id) as u64;
     let is_eq = matrix.is_equality(c_id);
 
     buffers.constraint_str.clear();
     if crate::debug::debug_output_enabled() {
-        for (idx, &(k, a)) in buffers.row.iter().enumerate() {
+        for (idx, (k, a)) in matrix.row(c_id).enumerate() {
             let val = match trail.value(k) {
                 Some(true) => "1",
                 Some(false) => "0",
@@ -448,7 +456,7 @@ fn prepare_constraint_propagation(
     // ── Step 1: Compute residual ────────────────────────────────────────────
 
     let mut residual = Rational::from(matrix.rhs(c_id));
-    for &(j, a_j) in &buffers.row {
+    for (j, a_j) in matrix.row(c_id) {
         if trail.is_fixed(j) {
             let val = if trail.value(j) == Some(true) {
                 1i64
@@ -464,7 +472,7 @@ fn prepare_constraint_propagation(
     let zero = Rational::from(0i64);
     let mut lhs_min = zero;
     let mut lhs_max = zero;
-    for &(j, a_j) in &buffers.row {
+    for (j, a_j) in matrix.row(c_id) {
         if trail.is_fixed(j) {
             continue;
         }
@@ -493,7 +501,7 @@ fn prepare_constraint_propagation(
     buffers.forcings.clear();
 
     if collect_bound_forcings {
-        for &(j, a_j) in &buffers.row {
+        for (j, a_j) in matrix.row(c_id) {
             if trail.is_fixed(j) {
                 continue;
             }

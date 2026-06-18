@@ -145,6 +145,13 @@ impl ConstraintMatrix {
         (start..end).map(|k| (VarId(self.col_idx[k]), self.coeff[k]))
     }
 
+    /// Number of nonzeros (entries) in constraint `i`.
+    pub fn row_len(&self, i: ConstraintId) -> usize {
+        let start = self.row_start[i.0 as usize] as usize;
+        let end = self.row_start[i.0 as usize + 1] as usize;
+        end - start
+    }
+
     pub fn rhs(&self, i: ConstraintId) -> i64 {
         self.rhs[i.0 as usize]
     }
