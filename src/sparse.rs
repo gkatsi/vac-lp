@@ -39,6 +39,11 @@ pub struct VariableIndex {
     col_start: Vec<u32>,
     /// Constraint indices for each entry.
     row_idx: Vec<u32>,
+    /// Coefficient `a_{i,j}` for each entry, parallel to `row_idx`. Lets a
+    /// consumer recover the coefficient of variable `j` in each of its
+    /// constraints without re-scanning the CSR row (needed for incremental
+    /// per-constraint slack maintenance, §1.1).
+    coeff: Vec<i64>,
 }
 
 /// A single constraint entry used as input to `build`.
@@ -85,9 +90,10 @@ pub fn build_csc(matrix: &ConstraintMatrix, num_vars: usize) -> VariableIndex {
         col_start.push(col_start.last().unwrap() + c);
     }
 
-    // Fill row_idx.
+    // Fill row_idx and the parallel coefficient array.
     let nnz = matrix.col_idx.len();
     let mut row_idx_csc = vec![0u32; nnz];
+    let mut coeff_csc = vec![0i64; nnz];
     let mut fill_pos = col_start[..nv].to_vec();
 
     for i in 0..nc {
@@ -95,7 +101,9 @@ pub fn build_csc(matrix: &ConstraintMatrix, num_vars: usize) -> VariableIndex {
         let end = matrix.row_start[i + 1] as usize;
         for k in start..end {
             let j = matrix.col_idx[k] as usize;
-            row_idx_csc[fill_pos[j] as usize] = i as u32;
+            let dst = fill_pos[j] as usize;
+            row_idx_csc[dst] = i as u32;
+            coeff_csc[dst] = matrix.coeff[k];
             fill_pos[j] += 1;
         }
     }
@@ -103,6 +111,7 @@ pub fn build_csc(matrix: &ConstraintMatrix, num_vars: usize) -> VariableIndex {
     VariableIndex {
         col_start,
         row_idx: row_idx_csc,
+        coeff: coeff_csc,
     }
 }
 
@@ -172,5 +181,18 @@ impl VariableIndex {
         let start = self.col_start[j.0 as usize] as usize;
         let end = self.col_start[j.0 as usize + 1] as usize;
         (start..end).map(|k| ConstraintId(self.row_idx[k]))
+    }
+
+    /// Iterate over `(ConstraintId, coeff)` pairs for the constraints that
+    /// contain variable `j`, where `coeff` is `a_{i,j}`. Used to apply the
+    /// incremental slack delta to each affected constraint when `j` is
+    /// fixed or unfixed (§1.1).
+    pub fn constraints_of_with_coeff(
+        &self,
+        j: VarId,
+    ) -> impl Iterator<Item = (ConstraintId, i64)> + '_ {
+        let start = self.col_start[j.0 as usize] as usize;
+        let end = self.col_start[j.0 as usize + 1] as usize;
+        (start..end).map(|k| (ConstraintId(self.row_idx[k]), self.coeff[k]))
     }
 }

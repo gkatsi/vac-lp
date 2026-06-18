@@ -143,6 +143,32 @@ fn csc_variable_appears_in_correct_constraints() {
 }
 
 #[test]
+fn csc_with_coeff_matches_csr_rows() {
+    // C0: x - 2y >= 1 ; C1: 3y + z = 2
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    let y = b.add_variable(1);
+    let z = b.add_variable(1);
+    b.add_constraint(&[(x, 1), (y, -2)], 1, false);
+    b.add_constraint(&[(y, 3), (z, 1)], 2, true);
+    let m = b.build();
+
+    // Every (constraint, coeff) reported by the CSC for a variable must match
+    // that variable's coefficient in the corresponding CSR row, and the set of
+    // constraints must equal `constraints_of`.
+    for j in [x, y, z] {
+        let plain: Vec<_> = m.var_index.constraints_of(j).collect();
+        let with_coeff: Vec<_> = m.var_index.constraints_of_with_coeff(j).collect();
+        assert_eq!(with_coeff.len(), plain.len());
+        for (cid, coeff) in with_coeff {
+            assert!(plain.contains(&cid));
+            let csr_coeff = m.matrix.row(cid).find(|&(v, _)| v == j).map(|(_, a)| a);
+            assert_eq!(csr_coeff, Some(coeff), "mismatch for {j:?} in {cid:?}");
+        }
+    }
+}
+
+#[test]
 fn csc_variable_in_no_constraints() {
     let mut b = ModelBuilder::new();
     let x = b.add_variable(1);
