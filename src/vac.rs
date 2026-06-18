@@ -13,6 +13,7 @@ use crate::conflict::{
     ConflictAnalysisResult, ConflictBuffers, ConflictContext, Direction,
     analyze_conflict_with_buffers,
 };
+use crate::constraint_slack::ConstraintSlack;
 use crate::ept::EptStepResult;
 use crate::ept::{
     EptBuffers, apply_ept_with_buffers, apply_prepared_headroom_capped_effects,
@@ -182,20 +183,24 @@ fn rc_fix_scan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rebuild_root_bound_closure(
     problem: &Problem<'_>,
     rc: &ReducedCosts,
     ticks: &mut TickCounter,
     rc_fixed: &[(VarId, bool)],
     trail: &mut Trail,
+    slack: &mut ConstraintSlack,
     queue: &mut PropQueue,
     propagation_buffers: &mut PropagationBuffers,
 ) -> Option<(ConstraintId, ConflictKind)> {
     trail.clear();
+    slack.reset_to_empty();
     queue.clear();
 
     for &(j, v) in rc_fixed {
         trail.push_virtual(j, v);
+        slack.on_fix(problem.var_index, j, v);
     }
     for c_idx in 0..problem.matrix.num_constraints() {
         queue.enqueue(ConstraintId(c_idx as u32));
@@ -205,6 +210,7 @@ fn rebuild_root_bound_closure(
         let mut ctx = PropagationContext {
             problem,
             trail,
+            slack,
             rc,
             theta: None,
             ticks,
@@ -221,6 +227,11 @@ fn rebuild_root_bound_closure(
 struct RootClosureCache {
     root_trail: Trail,
     trail: Trail,
+    /// Incremental slack snapshot for `root_trail` (rebuilt with the closure).
+    root_slack: ConstraintSlack,
+    /// Working slack, kept in sync with `trail`. Restored from `root_slack`
+    /// whenever `trail` is reset or truncated back to the root.
+    slack: ConstraintSlack,
     queue: PropQueue,
     propagation_buffers: PropagationBuffers,
     valid: bool,
@@ -229,10 +240,13 @@ struct RootClosureCache {
 }
 
 impl RootClosureCache {
-    fn new(num_vars: usize, num_constraints: usize) -> Self {
+    fn new(matrix: &ConstraintMatrix, num_vars: usize) -> Self {
+        let num_constraints = matrix.num_constraints();
         Self {
             root_trail: Trail::new(num_vars),
             trail: Trail::new(num_vars),
+            root_slack: ConstraintSlack::new(matrix),
+            slack: ConstraintSlack::new(matrix),
             queue: PropQueue::new(num_constraints),
             propagation_buffers: PropagationBuffers::default(),
             valid: false,
@@ -247,7 +261,7 @@ impl RootClosureCache {
         rc: &ReducedCosts,
         ticks: &mut TickCounter,
         rc_fixed: &[(VarId, bool)],
-    ) -> Result<(&'a mut Trail, usize), StopReason> {
+    ) -> Result<(&'a mut Trail, &'a mut ConstraintSlack, usize), StopReason> {
         if !self.valid || rc_fixed.len() != self.rc_fixed_len {
             if rebuild_root_bound_closure(
                 problem,
@@ -255,6 +269,7 @@ impl RootClosureCache {
                 ticks,
                 rc_fixed,
                 &mut self.root_trail,
+                &mut self.root_slack,
                 &mut self.queue,
                 &mut self.propagation_buffers,
             )
@@ -269,13 +284,18 @@ impl RootClosureCache {
         } else {
             self.trail.truncate(self.root_len);
         }
+        // After reset/truncate the working trail equals the root closure, so the
+        // working slack equals the root snapshot.
+        self.slack.restore_from(&self.root_slack);
+        #[cfg(debug_assertions)]
+        self.slack.assert_consistent(problem.matrix, &self.trail);
 
         if ticks.budget_exceeded() {
             return Err(StopReason::BudgetExhausted);
         }
 
         self.queue.clear();
-        Ok((&mut self.trail, self.root_len))
+        Ok((&mut self.trail, &mut self.slack, self.root_len))
     }
 }
 
@@ -715,7 +735,7 @@ pub fn vac_with_stats(
         rc_fix_scan(nv, rc, ub, &mut rc_fixed_set, rc_fixed);
     }
 
-    let mut root_cache = RootClosureCache::new(nv, nc);
+    let mut root_cache = RootClosureCache::new(problem.matrix, nv);
     let (lower_bounds, upper_bounds) = find_domain_bound_rows(problem.matrix, nv);
     if let Err(reason) = root_cache
         .prepare_pass(problem, rc, ticks, rc_fixed)
@@ -770,10 +790,11 @@ pub fn vac_with_stats(
                 return StopReason::BudgetExhausted;
             }
 
-            let (trail, root_len) = match root_cache.prepare_pass(problem, rc, ticks, rc_fixed) {
-                Ok(state) => state,
-                Err(reason) => return reason,
-            };
+            let (trail, slack, root_len) =
+                match root_cache.prepare_pass(problem, rc, ticks, rc_fixed) {
+                    Ok(state) => state,
+                    Err(reason) => return reason,
+                };
             bound_queue.clear();
             knapsack_queue.clear();
 
@@ -801,6 +822,7 @@ pub fn vac_with_stats(
                         theta
                     );
                     trail.push_virtual(j, true);
+                    slack.on_fix(problem.var_index, j, true);
                 } else if rc.rc1(j) >= theta {
                     crate::debug_eprintln!(
                         "[VIRT] {}=0 (rc1={} >= theta={})",
@@ -809,6 +831,7 @@ pub fn vac_with_stats(
                         theta
                     );
                     trail.push_virtual(j, false);
+                    slack.on_fix(problem.var_index, j, false);
                 }
             }
 
@@ -830,6 +853,7 @@ pub fn vac_with_stats(
                     let mut ctx = PropagationContext {
                         problem,
                         trail,
+                        slack,
                         rc,
                         theta: Some(theta),
                         ticks,
@@ -851,6 +875,7 @@ pub fn vac_with_stats(
                     let mut ctx = PropagationContext {
                         problem,
                         trail,
+                        slack,
                         rc,
                         theta: Some(theta),
                         ticks,
@@ -870,6 +895,11 @@ pub fn vac_with_stats(
                     }
                 }
             }
+
+            // Shadow validation (§1.1): the incrementally-maintained slack must
+            // still match a fresh recomputation from the trail, conflict or not.
+            #[cfg(debug_assertions)]
+            slack.assert_consistent(problem.matrix, trail);
 
             if conflict.is_none() {
                 // VAC-consistent at this theta level.

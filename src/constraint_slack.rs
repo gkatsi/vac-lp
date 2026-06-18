@@ -144,6 +144,19 @@ impl ConstraintSlack {
         self.lhs_min.copy_from_slice(&self.base_lhs_min);
     }
 
+    /// Overwrite this state with a snapshot of `other`, O(num_constraints) and
+    /// allocation-free. Used to restore the working slack from the root-closure
+    /// snapshot when the trail is reset or truncated back to the root.
+    ///
+    /// `other` must describe the same matrix (same constraint count); the static
+    /// `max_pos` is shared and left untouched.
+    pub fn restore_from(&mut self, other: &ConstraintSlack) {
+        debug_assert_eq!(self.residual.len(), other.residual.len());
+        self.residual.copy_from_slice(&other.residual);
+        self.lhs_max.copy_from_slice(&other.lhs_max);
+        self.lhs_min.copy_from_slice(&other.lhs_min);
+    }
+
     /// Apply the effect of fixing variable `j` to `value`, updating every
     /// constraint that contains `j`. O(degree of `j`).
     #[inline]

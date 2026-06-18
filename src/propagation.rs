@@ -59,6 +59,9 @@ pub struct PropagationBuffers {
 pub struct PropagationContext<'a> {
     pub problem: &'a Problem<'a>,
     pub trail: &'a mut Trail,
+    /// Incremental per-constraint slack, kept in sync with `trail` as
+    /// propagation fixes variables (§1.1).
+    pub slack: &'a mut crate::constraint_slack::ConstraintSlack,
     pub rc: &'a ReducedCosts,
     pub theta: Option<Rational>,
     pub ticks: &'a mut TickCounter,
@@ -89,10 +92,12 @@ fn fill_knapsack_vars(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_forcings(
     c_id: ConstraintId,
     problem: &Problem<'_>,
     trail: &mut Trail,
+    slack: &mut crate::constraint_slack::ConstraintSlack,
     enqueue_constraint: &mut impl FnMut(ConstraintId),
     buffers: &mut PropagationBuffers,
     vname: &impl Fn(crate::model::VarId) -> String,
@@ -135,6 +140,7 @@ fn apply_forcings(
             reason,
         );
         trail.push_propagated(j, val, c_id);
+        slack.on_fix(problem.var_index, j, val);
 
         for other_c in problem.var_index.constraints_of(j) {
             if other_c != c_id {
@@ -163,9 +169,12 @@ pub fn propagate_constraint(
     ticks: &mut TickCounter,
 ) -> PropResult {
     let mut buffers = PropagationBuffers::default();
+    let mut slack = crate::constraint_slack::ConstraintSlack::new(problem.matrix);
+    slack.rebuild_from_trail(problem.var_index, trail);
     let mut ctx = PropagationContext {
         problem,
         trail,
+        slack: &mut slack,
         rc,
         theta,
         ticks,
@@ -252,6 +261,7 @@ fn propagate_constraint_with_enqueuer(
         c_id,
         ctx.problem,
         ctx.trail,
+        ctx.slack,
         enqueue_constraint,
         buffers,
         &vname,
@@ -271,9 +281,12 @@ pub fn propagate_bounds_only(
     ticks: &mut TickCounter,
 ) -> PropResult {
     let mut buffers = PropagationBuffers::default();
+    let mut slack = crate::constraint_slack::ConstraintSlack::new(problem.matrix);
+    slack.rebuild_from_trail(problem.var_index, trail);
     let mut ctx = PropagationContext {
         problem,
         trail,
+        slack: &mut slack,
         rc,
         theta: None,
         ticks,
@@ -317,6 +330,7 @@ fn propagate_bounds_only_with_enqueuer(
         c_id,
         ctx.problem,
         ctx.trail,
+        ctx.slack,
         enqueue_constraint,
         buffers,
         &vname,
@@ -406,7 +420,15 @@ pub fn propagate_knapsack_split_with_buffers(
             .unwrap_or_else(|| format!("x{}", j.0))
     };
     let mut enqueue = |other_c| bound_queue.enqueue(other_c);
-    apply_forcings(c_id, ctx.problem, ctx.trail, &mut enqueue, buffers, &vname)
+    apply_forcings(
+        c_id,
+        ctx.problem,
+        ctx.trail,
+        ctx.slack,
+        &mut enqueue,
+        buffers,
+        &vname,
+    )
 }
 
 fn prepare_constraint_propagation(
