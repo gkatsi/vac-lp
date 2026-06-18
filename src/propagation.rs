@@ -454,32 +454,32 @@ fn prepare_constraint_propagation(
     charge_span!(ticks, PROP_ALPHA * nnz + PROP_BETA, "constraint_prop");
 
     // ── Step 1: Compute residual ────────────────────────────────────────────
+    //
+    // residual, lhs_min, lhs_max and the forcing tests below are all integer
+    // quantities (rhs and coefficients are i64, fixed values are 0/1). Keep them
+    // in i64 and convert to `Rational` only at the knapsack boundary (the return
+    // value). Overflow semantics match the previous `Ratio<i64>` arithmetic:
+    // both wrap in release and panic under the overflow-checks profile.
 
-    let mut residual = Rational::from(matrix.rhs(c_id));
+    let mut residual: i64 = matrix.rhs(c_id);
     for (j, a_j) in matrix.row(c_id) {
-        if trail.is_fixed(j) {
-            let val = if trail.value(j) == Some(true) {
-                1i64
-            } else {
-                0i64
-            };
-            residual -= Rational::from(a_j * val);
+        if trail.is_fixed(j) && trail.value(j) == Some(true) {
+            residual -= a_j;
         }
     }
 
     // ── Step 2: Feasibility check and bound-tightening ──────────────────────
 
-    let zero = Rational::from(0i64);
-    let mut lhs_min = zero;
-    let mut lhs_max = zero;
+    let mut lhs_min: i64 = 0;
+    let mut lhs_max: i64 = 0;
     for (j, a_j) in matrix.row(c_id) {
         if trail.is_fixed(j) {
             continue;
         }
         if a_j > 0 {
-            lhs_max += Rational::from(a_j);
+            lhs_max += a_j;
         } else {
-            lhs_min += Rational::from(a_j);
+            lhs_min += a_j;
         }
     }
 
@@ -505,20 +505,23 @@ fn prepare_constraint_propagation(
             if trail.is_fixed(j) {
                 continue;
             }
-            if a_j > 0 && lhs_max - Rational::from(a_j) < residual {
+            if a_j > 0 && lhs_max - a_j < residual {
                 buffers.forcings.push((j, true, false));
-            } else if a_j < 0 && lhs_max + Rational::from(a_j) < residual {
+            } else if a_j < 0 && lhs_max + a_j < residual {
                 buffers.forcings.push((j, false, false));
             }
             if is_eq {
-                if a_j > 0 && lhs_min + Rational::from(a_j) > residual {
+                if a_j > 0 && lhs_min + a_j > residual {
                     buffers.forcings.push((j, false, false));
-                } else if a_j < 0 && lhs_min - Rational::from(a_j) > residual {
+                } else if a_j < 0 && lhs_min - a_j > residual {
                     buffers.forcings.push((j, true, false));
                 }
             }
         }
     }
 
-    Ok(PreparedPropagation { residual, is_eq })
+    Ok(PreparedPropagation {
+        residual: Rational::from(residual),
+        is_eq,
+    })
 }
