@@ -579,7 +579,7 @@ pub(crate) fn analyze_conflict_with_buffers(
         dir.dirty_slacks.push(conflict_c);
     }
 
-    {
+    if crate::debug::debug_output_enabled() {
         let lhs = matrix
             .row(conflict_c)
             .map(|(k, a)| {
