@@ -98,6 +98,21 @@ fn initial_reduced_cost_fixing_runs_before_first_vac_pass() {
     assert_eq!(s.fixed_literals(), &[(x, false)]);
 }
 
+#[test]
+fn upper_bound_ceiling_includes_negative_objective_mass() {
+    let mut s = Solver::new();
+    let x_neg = s.add_variable(-7);
+    let x_pos = s.add_variable(20);
+    s.set_upper_bound(r(10));
+
+    let result = s.solve();
+
+    assert_eq!(result, SolveResult::VACConsistent);
+    assert_eq!(s.reduced_cost(x_neg, false), r(7));
+    assert_eq!(s.reduced_cost(x_pos, true), r(17));
+    let _ = (x_neg, x_pos);
+}
+
 // ── Incremental: add constraint, solve again, bound non-decreasing ────────────
 
 #[test]

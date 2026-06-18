@@ -11,7 +11,7 @@ use num_traits::Zero;
 
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
-use crate::rational::{Rational, checked_add_wide, checked_mul_wide};
+use crate::rational::{Rational, checked_add_wide, checked_mul_wide, floor_toward_zero};
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
@@ -220,7 +220,9 @@ impl Solver {
     pub fn add_variable(&mut self, obj_coeff: i64) -> VarId {
         let id = VarId(self.obj.len() as u32);
         self.obj.push(obj_coeff);
+        self.rc.set_objective_ceiling(self.objective_ceiling());
         self.rc.push_variable(obj_coeff);
+        self.warm_start_dirty = true;
         for &(coeff, rhs) in &[(1, 0), (-1, -1)] {
             self.constraints.push(ConstraintData {
                 terms: vec![(id, coeff)],
@@ -281,7 +283,8 @@ impl Solver {
         let start = Instant::now();
         let mut ticks = TickCounter::new(self.budget);
         self.ensure_domain_rows_present();
-        self.revalidate_warm_start_if_needed();
+        let effective_obj = self.effective_objective();
+        self.revalidate_warm_start_if_needed(&effective_obj);
         let var_index = build_csc(&self.matrix, self.obj.len());
         self.csc_dirty = false;
         let mut prev_bound = self.rc.delta_zero();
@@ -292,7 +295,7 @@ impl Solver {
         let problem = Problem {
             matrix: &self.matrix,
             var_index: &var_index,
-            obj: &self.obj,
+            obj: &effective_obj,
             var_names: &var_names,
         };
         let reason = vac_with_stats(
@@ -374,11 +377,15 @@ impl Solver {
     /// [`fixed_literals`](Self::fixed_literals) after the call returns.
     pub fn set_upper_bound(&mut self, ub: Rational) {
         self.upper_bound = Some(ub);
+        self.warm_start_dirty = true;
+        self.rc.set_objective_ceiling(self.objective_ceiling());
     }
 
     /// Clear the upper bound set by [`set_upper_bound`](Self::set_upper_bound).
     pub fn clear_upper_bound(&mut self) {
         self.upper_bound = None;
+        self.warm_start_dirty = true;
+        self.rc.set_objective_ceiling(self.objective_ceiling());
     }
 
     /// Enable or disable dual verification after each improving iteration
@@ -545,7 +552,12 @@ impl Solver {
             // Truncate back to the state before decomposition is complex;
             // for now we do a state reset. Structural cleanup of chain
             // constraints is left for future work.
-            self.rc = ReducedCosts::new(&self.obj, self.constraints.len());
+            let effective_obj = self.effective_objective();
+            self.rc = ReducedCosts::new_with_ceiling(
+                &effective_obj,
+                self.constraints.len(),
+                self.objective_ceiling(),
+            );
         }
 
         let cd = &mut self.constraints[internal_c.0 as usize];
@@ -621,13 +633,19 @@ impl Solver {
         }
     }
 
-    fn revalidate_warm_start_if_needed(&mut self) {
+    fn revalidate_warm_start_if_needed(&mut self, effective_obj: &[i64]) {
         if !self.warm_start_dirty {
             return;
         }
 
-        let Some((signed, delta_zero)) = self.try_rebuild_warm_start_state() else {
-            self.rc = ReducedCosts::new(&self.obj, self.constraints.len());
+        self.rc.set_objective_ceiling(self.objective_ceiling());
+
+        let Some((signed, delta_zero)) = self.try_rebuild_warm_start_state(effective_obj) else {
+            self.rc = ReducedCosts::new_with_ceiling(
+                effective_obj,
+                self.constraints.len(),
+                self.objective_ceiling(),
+            );
             self.warm_start_dirty = false;
             return;
         };
@@ -641,7 +659,10 @@ impl Solver {
         self.warm_start_dirty = false;
     }
 
-    fn try_rebuild_warm_start_state(&self) -> Option<(Vec<Rational>, Rational)> {
+    fn try_rebuild_warm_start_state(
+        &self,
+        effective_obj: &[i64],
+    ) -> Option<(Vec<Rational>, Rational)> {
         let zero = Rational::zero();
 
         // Sign-feasibility is necessary but not sufficient.
@@ -652,7 +673,7 @@ impl Solver {
             }
         }
 
-        let mut signed = vec![zero; self.obj.len()];
+        let mut signed = vec![zero; effective_obj.len()];
         let mut delta_zero = zero;
 
         for i_raw in 0..self.matrix.num_constraints() {
@@ -667,7 +688,8 @@ impl Solver {
         }
 
         for (j_idx, slot) in signed.iter_mut().enumerate() {
-            let neg_obj = checked_mul_wide(Rational::from(self.obj[j_idx]), Rational::from(-1))?;
+            let neg_obj =
+                checked_mul_wide(Rational::from(effective_obj[j_idx]), Rational::from(-1))?;
             *slot = checked_add_wide(*slot, neg_obj)?;
         }
 
@@ -707,6 +729,27 @@ impl Solver {
         Some((signed, delta_zero))
     }
 
+    fn objective_sum_negative(&self) -> Rational {
+        self.obj
+            .iter()
+            .filter(|&&c| c < 0)
+            .map(|&c| Rational::from(c))
+            .fold(Rational::zero(), |acc, c| acc + c)
+    }
+
+    fn objective_ceiling(&self) -> Option<Rational> {
+        let ub = self.upper_bound?;
+        Some(ub - self.objective_sum_negative())
+    }
+
+    fn effective_objective(&self) -> Vec<i64> {
+        let Some(ceiling) = self.objective_ceiling() else {
+            return self.obj.clone();
+        };
+        let cap = floor_toward_zero(ceiling.max(Rational::zero()));
+        self.obj.iter().map(|&c| c.clamp(-cap, cap)).collect()
+    }
+
     fn internal_var_names(&self) -> Vec<String> {
         let mut names = vec![String::new(); self.obj.len()];
         for (idx, slot) in names.iter_mut().enumerate() {
@@ -720,7 +763,12 @@ impl Solver {
     }
 
     fn _reset_state(&mut self) {
-        self.rc = ReducedCosts::new(&self.obj, self.constraints.len());
+        let effective_obj = self.effective_objective();
+        self.rc = ReducedCosts::new_with_ceiling(
+            &effective_obj,
+            self.constraints.len(),
+            self.objective_ceiling(),
+        );
     }
 }
 

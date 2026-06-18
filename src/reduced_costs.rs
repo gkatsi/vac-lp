@@ -13,7 +13,7 @@
 use num_traits::Zero;
 
 use crate::model::{ConstraintId, VarId};
-use crate::rational::{Rational, r};
+use crate::rational::{Rational, floor_toward_zero, r};
 
 pub struct ReducedCosts {
     /// Signed reduced cost: rc[j] = rc[j][0] - rc[j][1].
@@ -30,6 +30,9 @@ pub struct ReducedCosts {
     /// theta phase during conflict analysis because it introduced a
     /// rounding-zero blocker into the direction.
     blocked_constraint: Vec<bool>,
+    /// Optional objective ceiling used to clamp objective coefficients before
+    /// they are converted into signed reduced costs.
+    objective_ceiling: Option<Rational>,
 }
 
 impl ReducedCosts {
@@ -38,12 +41,24 @@ impl ReducedCosts {
     /// For variable j with `obj[j] = c`:
     ///   rc[j][0] = 0, rc[j][1] = c → signed = -c
     pub fn new(obj: &[i64], num_constraints: usize) -> Self {
+        Self::new_with_ceiling(obj, num_constraints, None)
+    }
+
+    pub fn new_with_ceiling(
+        obj: &[i64],
+        num_constraints: usize,
+        objective_ceiling: Option<Rational>,
+    ) -> Self {
         Self {
-            rc: obj.iter().map(|&c| r(-c)).collect(),
+            rc: obj
+                .iter()
+                .map(|&c| r(-clamp_objective_coeff(c, objective_ceiling)))
+                .collect(),
             rc_slack: vec![Rational::zero(); num_constraints],
             delta_zero: Rational::zero(),
             rounding_zero: vec![false; obj.len()],
             blocked_constraint: vec![false; num_constraints],
+            objective_ceiling,
         }
     }
 
@@ -107,12 +122,17 @@ impl ReducedCosts {
         self.blocked_constraint.iter().filter(|&&flag| flag).count()
     }
 
+    pub fn objective_ceiling(&self) -> Option<Rational> {
+        self.objective_ceiling
+    }
+
     // ── Incremental growth ────────────────────────────────────────────────────
 
     /// Append a new variable with objective coefficient `obj_coeff`.
     /// Initial state: rc1 = obj_coeff, rc0 = 0 (signed = -obj_coeff).
     pub fn push_variable(&mut self, obj_coeff: i64) {
-        self.rc.push(r(-obj_coeff));
+        self.rc
+            .push(r(-clamp_objective_coeff(obj_coeff, self.objective_ceiling)));
         self.rounding_zero.push(false);
     }
 
@@ -146,6 +166,10 @@ impl ReducedCosts {
 
     pub fn set_blocked_constraint(&mut self, i: ConstraintId, flag: bool) {
         self.blocked_constraint[i.0 as usize] = flag;
+    }
+
+    pub fn set_objective_ceiling(&mut self, objective_ceiling: Option<Rational>) {
+        self.objective_ceiling = objective_ceiling;
     }
 
     /// Reset all rounding-zero flags (called on θ decrease).
@@ -192,4 +216,12 @@ impl ReducedCosts {
         self.rc[j.0 as usize] = s + k_times_c_j;
         self.delta_zero += shift;
     }
+}
+
+fn clamp_objective_coeff(coeff: i64, objective_ceiling: Option<Rational>) -> i64 {
+    let Some(ceiling) = objective_ceiling else {
+        return coeff;
+    };
+    let cap = floor_toward_zero(ceiling.max(Rational::zero()));
+    coeff.clamp(-cap, cap)
 }

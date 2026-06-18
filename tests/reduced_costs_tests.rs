@@ -31,6 +31,13 @@ fn init_multiple_variables() {
 }
 
 #[test]
+fn init_with_objective_ceiling_clamps_coefficients() {
+    let rc = ReducedCosts::new_with_ceiling(&[20, -7], 0, Some(r(17)));
+    assert_eq!(rc.rc1(VarId(0)), r(17));
+    assert_eq!(rc.rc0(VarId(1)), r(7));
+}
+
+#[test]
 fn init_rc_slack_zero() {
     let rc = ReducedCosts::new(&[1, 2], 3);
     for i in 0..3u32 {
