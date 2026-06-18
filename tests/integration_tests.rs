@@ -1,5 +1,5 @@
 //! Integration tests (§11.2): known-optimal bounds, incrementality,
-//! determinism, and regression guard on the tiny/small instances.
+//! determinism, and regression guard on the fixture instances.
 
 use std::fs;
 use std::path::Path;
@@ -223,7 +223,7 @@ fn regression_test_instances_match_expected_bounds() {
         ("zero-updates.lp", SolveResult::VACConsistent, rat(1, 2)),
     ];
 
-    let mut files: Vec<_> = fs::read_dir("test_instances")
+    let mut files: Vec<_> = fs::read_dir("instances/fixtures")
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "lp"))
@@ -241,7 +241,7 @@ fn regression_test_instances_match_expected_bounds() {
         .collect();
     assert_eq!(
         found_names, expected_names,
-        "update regression expectations for test_instances/"
+        "update regression expectations for instances/fixtures/"
     );
 
     for ((name, expected_result, expected_bound), path) in expected.iter().zip(&files) {

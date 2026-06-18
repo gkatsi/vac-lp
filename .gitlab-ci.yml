@@ -19,6 +19,7 @@ stages:
   - lint
   - test
   - bench
+  - regression
 
 # ── Lint ──────────────────────────────────────────────────────────────────────
 
@@ -43,8 +44,8 @@ binary-smoke:
   stage: test
   script:
     - cargo build -p vac-lp --bin vac-lp
-    - cargo run -p vac-lp --bin vac-lp -- instances/tiny/worked_example.lp
-    - cargo run -p vac-lp --bin vac-lp -- --output-format json instances/tiny/worked_example.lp
+    - cargo run -p vac-lp --bin vac-lp -- instances/fixtures/worked_example.lp
+    - cargo run -p vac-lp --bin vac-lp -- --output-format json instances/fixtures/worked_example.lp
     - cargo build -p vac-calibrate
 
 # ── Bench (compile check only) ────────────────────────────────────────────────
@@ -53,3 +54,20 @@ bench-build:
   stage: bench
   script:
     - cargo bench --bench vac_bench -- --test
+
+# ── Regression (longer-running, LFS instances) ────────────────────────────────
+#
+# Solves the larger instances in instances/regression/ to completion and checks
+# the exact lower bound + stop reason against instances/regression/expected.tsv.
+# Instances are xz-compressed and stored via Git LFS, so this job installs and
+# pulls LFS before running. Runtime is ~1–2 min plus the LFS download.
+
+regression:
+  stage: regression
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq g++ git-lfs xz-utils
+    - git lfs install
+    - git lfs pull
+  script:
+    - cargo build --release -p vac-lp --bin vac-lp
+    - ./scripts/regression.sh

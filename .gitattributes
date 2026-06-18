@@ -1,0 +1,4 @@
+# Large regression instances are stored via Git LFS so the main repo stays slim
+# as the corpus grows. After cloning you need `git lfs install` once and
+# `git lfs pull` to materialize the actual files. See scripts/regression.sh.
+instances/regression/*.lp.xz filter=lfs diff=lfs merge=lfs -text

@@ -466,7 +466,7 @@ instance, equality-constraint instance via C++.
 **Dependencies:** All prior steps.
 
 **Work:**
-- Test instances in `instances/tiny/` and `instances/small/`.
+- Test instances in `instances/fixtures/` (fast) and `instances/regression/` (longer-running).
 - Integration tests (§11.2): known-optimal, incrementality, determinism,
   regression, mutation testing with `cargo-mutants`.
 - Criterion benchmarks (§11.4): knapsack, full VAC, rational throughput.
