@@ -203,18 +203,11 @@ fn propagate_constraint_with_enqueuer(
         return PropResult::Ok;
     }
 
-    let prepared = match prepare_constraint_propagation(
-        c_id,
-        ctx.problem,
-        ctx.trail,
-        ctx.slack,
-        ctx.ticks,
-        buffers,
-        true,
-    ) {
-        Ok(prepared) => prepared,
-        Err(result) => return result,
-    };
+    let prepared =
+        match bound_consistency(c_id, ctx.problem, ctx.trail, ctx.slack, ctx.ticks, buffers) {
+            Ok(prepared) => prepared,
+            Err(result) => return result,
+        };
 
     fill_knapsack_vars(
         &mut buffers.knapsack_vars,
@@ -316,15 +309,7 @@ fn propagate_bounds_only_with_enqueuer(
         return PropResult::Ok;
     }
 
-    match prepare_constraint_propagation(
-        c_id,
-        ctx.problem,
-        ctx.trail,
-        ctx.slack,
-        ctx.ticks,
-        buffers,
-        true,
-    ) {
+    match bound_consistency(c_id, ctx.problem, ctx.trail, ctx.slack, ctx.ticks, buffers) {
         Ok(_) => {}
         Err(result) => return result,
     };
@@ -373,18 +358,15 @@ pub fn propagate_knapsack_split_with_buffers(
         return PropResult::Ok;
     }
 
-    let prepared = match prepare_constraint_propagation(
-        c_id,
-        ctx.problem,
-        ctx.trail,
-        ctx.slack,
-        ctx.ticks,
-        buffers,
-        false,
-    ) {
-        Ok(prepared) => prepared,
-        Err(result) => return result,
-    };
+    // The driver (vac.rs) drains `bound_queue` to empty before dequeuing any
+    // knapsack item, so the whole problem is at a bound-consistency fixpoint
+    // whenever this runs: `c_id` is already bound-consistent and its feasibility
+    // test cannot fail here. We therefore skip the bound pass entirely and read
+    // the incrementally-maintained residual directly (O(1)); only the knapsack
+    // LP step (step 3) remains.
+    let is_eq = ctx.problem.matrix.is_equality(c_id);
+    let residual = Rational::from(ctx.slack.residual(c_id));
+    build_constraint_debug_str(c_id, ctx.problem, ctx.trail, buffers);
 
     fill_knapsack_vars(
         &mut buffers.knapsack_vars,
@@ -394,7 +376,7 @@ pub fn propagate_knapsack_split_with_buffers(
         ctx.trail,
     );
 
-    let slack_price = if prepared.is_eq {
+    let slack_price = if is_eq {
         None
     } else {
         Some(ctx.rc.rc_slack(c_id))
@@ -402,7 +384,7 @@ pub fn propagate_knapsack_split_with_buffers(
     let y_c = solve_knapsack_with_buffers(
         &buffers.knapsack_vars,
         slack_price,
-        prepared.residual,
+        residual,
         ctx.ticks,
         &mut buffers.knapsack,
     );
@@ -441,15 +423,22 @@ pub fn propagate_knapsack_split_with_buffers(
     )
 }
 
-fn prepare_constraint_propagation(
+/// Render constraint `c_id` into `buffers.constraint_str` for debug output, e.g.
+/// `2x[1]+y[U]-z[0]≥3` (value tags: 1/0/U for fixed-true/fixed-false/unfixed).
+///
+/// The buffer is always cleared; it is only populated when debug output is on,
+/// so the cost in normal runs is a single `clear()`.
+fn build_constraint_debug_str(
     c_id: ConstraintId,
     problem: &Problem<'_>,
     trail: &Trail,
-    slack: &crate::constraint_slack::ConstraintSlack,
-    ticks: &mut TickCounter,
     buffers: &mut PropagationBuffers,
-    collect_bound_forcings: bool,
-) -> Result<PreparedPropagation, PropResult> {
+) {
+    buffers.constraint_str.clear();
+    if !crate::debug::debug_output_enabled() {
+        return;
+    }
+    let matrix = problem.matrix;
     let vname = |j: crate::model::VarId| -> String {
         problem
             .var_names
@@ -457,69 +446,90 @@ fn prepare_constraint_propagation(
             .cloned()
             .unwrap_or_else(|| format!("x{}", j.0))
     };
-    let matrix = problem.matrix;
-    let nnz = matrix.row_len(c_id) as u64;
-    let is_eq = matrix.is_equality(c_id);
-
-    buffers.constraint_str.clear();
-    if crate::debug::debug_output_enabled() {
-        for (idx, (k, a)) in matrix.row(c_id).enumerate() {
-            let val = match trail.value(k) {
-                Some(true) => "1",
-                Some(false) => "0",
-                None => "U",
-            };
-            if idx > 0 && a > 0 {
-                buffers.constraint_str.push('+');
-            }
-            if a == 1 {
-                let _ = write!(buffers.constraint_str, "{}[{}]", vname(k), val);
-            } else if a == -1 {
-                let _ = write!(buffers.constraint_str, "-{}[{}]", vname(k), val);
-            } else {
-                let _ = write!(buffers.constraint_str, "{}{}[{}]", a, vname(k), val);
-            }
+    for (idx, (k, a)) in matrix.row(c_id).enumerate() {
+        let val = match trail.value(k) {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "U",
+        };
+        if idx > 0 && a > 0 {
+            buffers.constraint_str.push('+');
         }
-        let op = if is_eq { '=' } else { '≥' };
-        let _ = write!(buffers.constraint_str, "{}{}", op, matrix.rhs(c_id));
+        if a == 1 {
+            let _ = write!(buffers.constraint_str, "{}[{}]", vname(k), val);
+        } else if a == -1 {
+            let _ = write!(buffers.constraint_str, "-{}[{}]", vname(k), val);
+        } else {
+            let _ = write!(buffers.constraint_str, "{}{}[{}]", a, vname(k), val);
+        }
     }
+    let op = if matrix.is_equality(c_id) { '=' } else { '≥' };
+    let _ = write!(buffers.constraint_str, "{}{}", op, matrix.rhs(c_id));
+}
 
-    // ── Steps 1-2: residual and bound-consistency, O(1) from incremental slack ─
-    //
-    // residual = rhs − Σ_{fixed to 1} a_ij, lhs_max = Σ_{unfixed,a>0} a_ij and
-    // lhs_min = Σ_{unfixed,a<0} a_ij are maintained incrementally (§1.1), so the
-    // feasibility test is a constant-time read rather than the former 3× O(nnz)
-    // scan. Charge only the fixed overhead here; the forcing scan below charges
-    // its own O(nnz) when it actually runs.
-
+/// Step 1: the constant-time bound-consistency feasibility test.
+///
+/// `residual = rhs − Σ_{fixed to 1} a_ij`, `lhs_max = Σ_{unfixed,a>0} a_ij` and
+/// `lhs_min = Σ_{unfixed,a<0} a_ij` are maintained incrementally (§1.1), so this
+/// is an O(1) read rather than a row scan. Returns a conflict if the row cannot
+/// be satisfied under the current partial assignment.
+fn check_bound_feasibility(
+    c_id: ConstraintId,
+    matrix: &crate::sparse::ConstraintMatrix,
+    slack: &crate::constraint_slack::ConstraintSlack,
+    ticks: &mut TickCounter,
+) -> Result<(), PropResult> {
     charge_span!(ticks, PROP_BETA, "constraint_prop");
 
     let residual = slack.residual(c_id);
-    let lhs_max = slack.lhs_max(c_id);
-    let lhs_min = slack.lhs_min(c_id);
-
-    if lhs_max < residual {
+    if slack.lhs_max(c_id) < residual {
         return Err(PropResult::Conflict {
             constraint: c_id,
             kind: ConflictKind::Undershoot,
         });
     }
-    if is_eq && lhs_min > residual {
+    if matrix.is_equality(c_id) && slack.lhs_min(c_id) > residual {
         return Err(PropResult::Conflict {
             constraint: c_id,
             kind: ConflictKind::Overshoot,
         });
     }
+    Ok(())
+}
+
+/// Steps 1-2: feasibility test followed by the bound-consistency forcing scan.
+///
+/// Checks feasibility (`check_bound_feasibility`), then collects the variables
+/// the row forces into `buffers.forcings` (tagged `false` = bound consistency,
+/// as opposed to `true` = LP reduced cost from the knapsack step). The forcing
+/// scan is the one remaining O(nnz) pass; it is skipped entirely when the slack
+/// proves no variable can be forced (`lhs_max − max_abs ≥ residual` for
+/// inequalities), and only charged when it actually runs. Returns the residual
+/// and `is_eq` for the caller's subsequent knapsack step.
+fn bound_consistency(
+    c_id: ConstraintId,
+    problem: &Problem<'_>,
+    trail: &Trail,
+    slack: &crate::constraint_slack::ConstraintSlack,
+    ticks: &mut TickCounter,
+    buffers: &mut PropagationBuffers,
+) -> Result<PreparedPropagation, PropResult> {
+    let matrix = problem.matrix;
+    let is_eq = matrix.is_equality(c_id);
+
+    build_constraint_debug_str(c_id, problem, trail, buffers);
+
+    check_bound_feasibility(c_id, matrix, slack, ticks)?;
+
+    let residual = slack.residual(c_id);
+    let lhs_max = slack.lhs_max(c_id);
+    let lhs_min = slack.lhs_min(c_id);
 
     // Collect forcings before applying (avoids borrow split on trail).
-    // Tag: false = bound consistency (step 2), true = LP reduced cost (step 3).
-    //
-    // The forcing scan is the one remaining O(nnz) pass. It is skipped entirely
-    // when the slack proves no variable can be forced (`lhs_max − max_pos ≥
-    // residual` for inequalities); only then is it charged.
     buffers.forcings.clear();
 
-    if collect_bound_forcings && !slack.forcing_scan_redundant(c_id, is_eq) {
+    if !slack.forcing_scan_redundant(c_id, is_eq) {
+        let nnz = matrix.row_len(c_id) as u64;
         charge_span!(ticks, PROP_ALPHA * nnz, "constraint_prop_forcing");
         for (j, a_j) in matrix.row(c_id) {
             if trail.is_fixed(j) {
