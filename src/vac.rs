@@ -31,7 +31,7 @@ use crate::rational::{
     checked_add, checked_add_wide, checked_div_int, checked_mul_int, checked_mul_wide,
 };
 use crate::reduced_costs::ReducedCosts;
-use crate::sparse::ConstraintMatrix;
+use crate::sparse::{ConstraintMatrix, VariableIndex};
 use crate::ticks::{TickCounter, costs::F0IC_CONSTRAINT_BETA};
 use crate::trail::{PropQueue, Reason, Trail};
 
@@ -237,6 +237,26 @@ struct RootClosureCache {
     valid: bool,
     rc_fixed_len: usize,
     root_len: usize,
+
+    // ── Incremental virtual-phase base (§2.1) ─────────────────────────────────
+    // The virtual seed set (root closure + variables fixed by the virtual phase)
+    // is stable across inner-loop iterations except for the variables an EPT step
+    // dirties. Rather than rescan all `nv` variables and re-`on_fix` every seed on
+    // each iteration, we maintain the seeded slack snapshot and the per-variable
+    // seed decisions, rebuilding once per theta level and patching only dirty
+    // variables after each step.
+    /// Per-variable virtual seed decision: 0 = none, 1 = fixed to 1, 2 = fixed to 0.
+    seed_value: Vec<i8>,
+    /// `root_slack` with every current virtual seed applied. Working slack is
+    /// restored from this each iteration instead of from `root_slack` + a full
+    /// re-`on_fix` of the seeds.
+    vbase_slack: ConstraintSlack,
+    /// Whether `seed_value` / `vbase_slack` are valid for the current theta/root.
+    vbase_valid: bool,
+    /// Theta the seed base was built for; a change forces a full rebuild.
+    vbase_theta: Option<Rational>,
+    /// Root epoch (`rc_fixed_len`) the seed base was built for.
+    vbase_rc_fixed_len: usize,
 }
 
 impl RootClosureCache {
@@ -252,16 +272,24 @@ impl RootClosureCache {
             valid: false,
             rc_fixed_len: 0,
             root_len: 0,
+            seed_value: vec![0i8; num_vars],
+            vbase_slack: ConstraintSlack::new(matrix),
+            vbase_valid: false,
+            vbase_theta: None,
+            vbase_rc_fixed_len: usize::MAX,
         }
     }
 
-    fn prepare_pass<'a>(
-        &'a mut self,
+    /// Rebuild the root closure if stale, then reset the working trail/slack to
+    /// the root. Returns `root_len`. Virtual seeds are applied separately by
+    /// [`apply_virtual_seeds`](Self::apply_virtual_seeds).
+    fn prepare_pass(
+        &mut self,
         problem: &Problem<'_>,
         rc: &ReducedCosts,
         ticks: &mut TickCounter,
         rc_fixed: &[(VarId, bool)],
-    ) -> Result<(&'a mut Trail, &'a mut ConstraintSlack, usize), StopReason> {
+    ) -> Result<usize, StopReason> {
         if !self.valid || rc_fixed.len() != self.rc_fixed_len {
             if rebuild_root_bound_closure(
                 problem,
@@ -284,18 +312,173 @@ impl RootClosureCache {
         } else {
             self.trail.truncate(self.root_len);
         }
-        // After reset/truncate the working trail equals the root closure, so the
-        // working slack equals the root snapshot.
-        self.slack.restore_from(&self.root_slack);
-        #[cfg(debug_assertions)]
-        self.slack.assert_consistent(problem.matrix, &self.trail);
+        // The working trail now equals the root closure. The working slack is
+        // *not* restored here: in the loop, `apply_virtual_seeds` immediately
+        // restores it from the seeded snapshot (root + virtual seeds) in one
+        // O(nc) copy, so restoring it to the root first would be a redundant
+        // second copy — costly when `nc` is large. The standalone pre-loop call
+        // does not use the working slack.
 
         if ticks.budget_exceeded() {
             return Err(StopReason::BudgetExhausted);
         }
 
         self.queue.clear();
-        Ok((&mut self.trail, &mut self.slack, self.root_len))
+        Ok(self.root_len)
+    }
+
+    /// Apply the virtual phase to the working trail/slack (§2.1). Equivalent to
+    /// the former inline scan that, for every unfixed variable with `rc ≥ θ`,
+    /// pushed a virtual literal and `on_fix`'d the slack — but the seeded slack is
+    /// maintained incrementally (`vbase_slack`), so the per-iteration cost drops
+    /// from "scan all `nv` vars + `on_fix` every seed" to "restore the seeded
+    /// slack snapshot + push the (unchanged) seed literals".
+    ///
+    /// Must be called after [`prepare_pass`](Self::prepare_pass), which leaves the
+    /// working trail at the root closure (the working slack is left untouched by
+    /// `prepare_pass` and fully restored here).
+    fn apply_virtual_seeds(
+        &mut self,
+        matrix: &ConstraintMatrix,
+        csc: &VariableIndex,
+        rc: &ReducedCosts,
+        theta: Rational,
+    ) {
+        let _ = matrix;
+        if !self.vbase_valid
+            || self.vbase_theta.as_ref() != Some(&theta)
+            || self.vbase_rc_fixed_len != self.rc_fixed_len
+        {
+            self.rebuild_virtual_base(csc, rc, theta);
+        }
+
+        #[cfg(debug_assertions)]
+        self.assert_seeds_match_scan(rc, &theta);
+
+        // Working slack ← root closure + all seeds, in one O(nc) restore.
+        self.slack.restore_from(&self.vbase_slack);
+        // Working trail ← root closure (already set) + seeds, pushed in var-index
+        // order to reproduce the former scan's trail order exactly.
+        let nv = self.seed_value.len();
+        for j_idx in 0..nv {
+            match self.seed_value[j_idx] {
+                1 => self.trail.push_virtual(VarId(j_idx as u32), true),
+                2 => self.trail.push_virtual(VarId(j_idx as u32), false),
+                _ => {}
+            }
+        }
+
+        // The working slack (root + seeds) must match the working trail exactly.
+        #[cfg(debug_assertions)]
+        self.slack.assert_consistent(matrix, &self.trail);
+    }
+
+    /// Full rebuild of the seed base from a fresh `nv` scan.
+    fn rebuild_virtual_base(&mut self, csc: &VariableIndex, rc: &ReducedCosts, theta: Rational) {
+        self.vbase_slack.restore_from(&self.root_slack);
+        self.seed_value.iter_mut().for_each(|s| *s = 0);
+        let nv = self.seed_value.len();
+        for j_idx in 0..nv {
+            let j = VarId(j_idx as u32);
+            if let Some(v) = virtual_seed_value(&self.root_trail, rc, theta, j) {
+                self.seed_value[j_idx] = if v { 1 } else { 2 };
+                self.vbase_slack.on_fix(csc, j, v);
+            }
+        }
+        self.vbase_valid = true;
+        self.vbase_theta = Some(theta);
+        self.vbase_rc_fixed_len = self.rc_fixed_len;
+    }
+
+    /// Patch the seed base for the variables an EPT step dirtied. An EPT changes
+    /// `rc` only for `dir.dirty_vars()`, so only those can change virtual status
+    /// (validated by `assert_seeds_match_scan` in debug builds).
+    fn update_virtual_base_dirty(
+        &mut self,
+        csc: &VariableIndex,
+        rc: &ReducedCosts,
+        theta: Rational,
+        dirty: &[VarId],
+    ) {
+        // If the base is stale for any other reason, skip — the next
+        // `apply_virtual_seeds` will rebuild from scratch.
+        if !self.vbase_valid
+            || self.vbase_theta.as_ref() != Some(&theta)
+            || self.vbase_rc_fixed_len != self.rc_fixed_len
+        {
+            return;
+        }
+        for &j in dirty {
+            let new = match virtual_seed_value(&self.root_trail, rc, theta, j) {
+                Some(true) => 1i8,
+                Some(false) => 2,
+                None => 0,
+            };
+            let old = self.seed_value[j.0 as usize];
+            if new == old {
+                continue;
+            }
+            if old != 0 {
+                self.vbase_slack.on_unfix(csc, j, old == 1);
+            }
+            if new != 0 {
+                self.vbase_slack.on_fix(csc, j, new == 1);
+            }
+            self.seed_value[j.0 as usize] = new;
+        }
+    }
+
+    /// Force a full seed-base rebuild on the next pass (used after an EPT abandon,
+    /// which can change `rc`/rounding-zero state outside the step's dirty set).
+    fn invalidate_virtual_base(&mut self) {
+        self.vbase_valid = false;
+    }
+
+    /// Borrow the working trail/slack for propagation.
+    fn working(&mut self) -> (&mut Trail, &mut ConstraintSlack) {
+        (&mut self.trail, &mut self.slack)
+    }
+
+    /// Debug-only: assert the incrementally-maintained seed set equals a fresh
+    /// scan, catching any drift in `update_virtual_base_dirty`.
+    #[cfg(debug_assertions)]
+    fn assert_seeds_match_scan(&self, rc: &ReducedCosts, theta: &Rational) {
+        let nv = self.seed_value.len();
+        for j_idx in 0..nv {
+            let j = VarId(j_idx as u32);
+            let expect = match virtual_seed_value(&self.root_trail, rc, *theta, j) {
+                Some(true) => 1i8,
+                Some(false) => 2,
+                None => 0,
+            };
+            debug_assert_eq!(
+                self.seed_value[j_idx], expect,
+                "virtual seed drift at {j:?} (theta={theta})"
+            );
+        }
+    }
+}
+
+/// The virtual-phase decision for variable `j`: `Some(true)`/`Some(false)` to fix
+/// it to 1/0, or `None` to leave it unfixed. Mirrors the former inline scan:
+/// variables already fixed by the root closure are skipped, rounding-zero
+/// variables are skipped, otherwise `rc0 ≥ θ → 1`, else `rc1 ≥ θ → 0`.
+#[inline]
+fn virtual_seed_value(
+    root_trail: &Trail,
+    rc: &ReducedCosts,
+    theta: Rational,
+    j: VarId,
+) -> Option<bool> {
+    if root_trail.is_fixed(j) || rc.rounding_zero(j) {
+        return None;
+    }
+    if rc.rc0(j) >= theta {
+        Some(true)
+    } else if rc.rc1(j) >= theta {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -790,50 +973,16 @@ pub fn vac_with_stats(
                 return StopReason::BudgetExhausted;
             }
 
-            let (trail, slack, root_len) =
-                match root_cache.prepare_pass(problem, rc, ticks, rc_fixed) {
-                    Ok(state) => state,
-                    Err(reason) => return reason,
-                };
+            let root_len = match root_cache.prepare_pass(problem, rc, ticks, rc_fixed) {
+                Ok(root_len) => root_len,
+                Err(reason) => return reason,
+            };
+
+            // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
+            root_cache.apply_virtual_seeds(problem.matrix, problem.var_index, rc, theta);
+            let (trail, slack) = root_cache.working();
             bound_queue.clear();
             knapsack_queue.clear();
-
-            // ── Phase 1: Virtual phase ─────────────────────────────────────
-            let vn = |j: VarId| -> String {
-                problem
-                    .var_names
-                    .get(j.0 as usize)
-                    .cloned()
-                    .unwrap_or_else(|| format!("x{}", j.0))
-            };
-            for j_idx in 0..nv {
-                let j = crate::model::VarId(j_idx as u32);
-                if trail.is_fixed(j) {
-                    continue; // already fixed by RC fixing
-                }
-                if rc.rounding_zero(j) {
-                    continue;
-                }
-                if rc.rc0(j) >= theta {
-                    crate::debug_eprintln!(
-                        "[VIRT] {}=1 (rc0={} >= theta={})",
-                        vn(j),
-                        rc.rc0(j),
-                        theta
-                    );
-                    trail.push_virtual(j, true);
-                    slack.on_fix(problem.var_index, j, true);
-                } else if rc.rc1(j) >= theta {
-                    crate::debug_eprintln!(
-                        "[VIRT] {}=0 (rc1={} >= theta={})",
-                        vn(j),
-                        rc.rc1(j),
-                        theta
-                    );
-                    trail.push_virtual(j, false);
-                    slack.on_fix(problem.var_index, j, false);
-                }
-            }
 
             for c_idx in 0..nc {
                 let c_id = ConstraintId(c_idx as u32);
@@ -1073,6 +1222,9 @@ pub fn vac_with_stats(
                             "BUG: EPT abandon at theta={} on C{} ({:?}) for k={} did not newly block any introducing constraint; offenders={:?}",
                             theta, conflict_c.0, kind, k, offenders
                         );
+                        // The abandon path can mark rounding-zero outside the
+                        // step's dirty set; force a seed-base rebuild (§2.1).
+                        root_cache.invalidate_virtual_base();
                         consecutive_discards = 0;
                         continue;
                     }
@@ -1146,6 +1298,9 @@ pub fn vac_with_stats(
                             "BUG: EPT abandon at theta={} on C{} ({:?}) for k={} did not newly block any introducing constraint; offenders={:?}",
                             theta, conflict_c.0, kind, applied_k, offenders
                         );
+                        // The abandon path can mark rounding-zero outside the
+                        // step's dirty set; force a seed-base rebuild (§2.1).
+                        root_cache.invalidate_virtual_base();
                         consecutive_discards = 0;
                         continue;
                     }
@@ -1177,6 +1332,12 @@ pub fn vac_with_stats(
                     });
                 }
             }
+
+            // Reaching here means a successful EPT step was applied this iteration
+            // (Discard/Abort/no-conflict break out; EPT-abandon continues). The
+            // step changed `rc` only for `dir.dirty_vars()`, so patch the virtual
+            // seed base for those variables (§2.1).
+            root_cache.update_virtual_base_dirty(problem.var_index, rc, theta, dir.dirty_vars());
         }
 
         on_event(VacEvent::Theta {
