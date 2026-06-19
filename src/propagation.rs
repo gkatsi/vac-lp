@@ -358,6 +358,18 @@ pub fn propagate_knapsack_split_with_buffers(
         return PropResult::Ok;
     }
 
+    // A row with no unfixed variables has a degenerate knapsack LP: there is no
+    // variable left to force, and the bound pass (drained before any knapsack
+    // item) has already settled feasibility. Skip the gather and solve entirely
+    // (§2.1) — 80–99% of knapsack calls on problem/judgment. Every unfixed var
+    // has a nonzero coefficient, so it contributes to lhs_max (a>0) or lhs_min
+    // (a<0); both zero ⟺ the row is fully fixed. Uses existing state, so the
+    // check adds no per-fix maintenance.
+    if ctx.slack.lhs_max(c_id) == 0 && ctx.slack.lhs_min(c_id) == 0 {
+        buffers.forcings.clear();
+        return PropResult::Ok;
+    }
+
     // The driver (vac.rs) drains `bound_queue` to empty before dequeuing any
     // knapsack item, so the whole problem is at a bound-consistency fixpoint
     // whenever this runs: `c_id` is already bound-consistent and its feasibility
