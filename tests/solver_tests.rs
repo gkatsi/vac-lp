@@ -113,6 +113,41 @@ fn upper_bound_ceiling_includes_negative_objective_mass() {
     let _ = (x_neg, x_pos);
 }
 
+// The §3.4 scan-skipping gate must never miss a reduced-cost fixing: after a
+// ub solve, *no unfixed variable* may satisfy the fixing condition at the final
+// δ_∅. (`reduced_cost(j,false)` = rc0(j) → fix-to-1 when δ_∅+rc0 ≥ ub;
+// `reduced_cost(j,true)` = rc1(j) → fix-to-0 when δ_∅+rc1 ≥ ub.)
+#[test]
+fn rc_fix_gate_is_complete_after_ub_solve() {
+    let mut s = Solver::new();
+    let xs: Vec<_> = (0..8).map(|k| s.add_variable(3 + k)).collect();
+    // A few overlapping covering constraints to drive multi-step EPT + fixing.
+    s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false);
+    s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false);
+    s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false);
+    s.set_upper_bound(r(12));
+
+    let result = s.solve();
+    assert_eq!(result, SolveResult::VACConsistent);
+
+    let ub = r(12);
+    let lb = s.lower_bound();
+    let fixed: std::collections::HashSet<_> = s.fixed_literals().iter().map(|&(j, _)| j).collect();
+    for &j in &xs {
+        if fixed.contains(&j) {
+            continue;
+        }
+        assert!(
+            lb + s.reduced_cost(j, false) < ub,
+            "unfixed {j:?} would fix to 1 (δ_∅ {lb} + rc0 ≥ {ub}): gate skipped a fixing",
+        );
+        assert!(
+            lb + s.reduced_cost(j, true) < ub,
+            "unfixed {j:?} would fix to 0 (δ_∅ {lb} + rc1 ≥ {ub}): gate skipped a fixing",
+        );
+    }
+}
+
 // ── Incremental: add constraint, solve again, bound non-decreasing ────────────
 
 #[test]

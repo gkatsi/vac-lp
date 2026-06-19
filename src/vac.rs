@@ -183,6 +183,62 @@ fn rc_fix_scan(
     }
 }
 
+/// Largest reduced-cost magnitude `max(rc0(j), rc1(j))` over all currently
+/// *unfixed* variables. An unfixed `j` is rc-fixable iff
+/// `delta_zero + max(rc0(j), rc1(j)) >= ub`; so while
+/// `delta_zero + max_unfixed_rc < ub`, no variable can be fixed and the O(nv)
+/// [`rc_fix_scan`] can be skipped entirely (§3.4). O(nv).
+#[allow(clippy::needless_range_loop)] // index needed for `set` lookup + VarId
+fn max_unfixed_rc(nv: usize, rc: &ReducedCosts, set: &[Option<bool>]) -> Rational {
+    let mut m = Rational::zero();
+    for j_idx in 0..nv {
+        if set[j_idx].is_some() {
+            continue;
+        }
+        let j = VarId(j_idx as u32);
+        let v = rc.rc0(j).max(rc.rc1(j));
+        if v > m {
+            m = v;
+        }
+    }
+    m
+}
+
+/// Incremental, scan-skipping replacement for the per-EPT-step
+/// [`rc_fix_scan`] (§3.4). `bound` is a maintained *over-estimate* of
+/// [`max_unfixed_rc`]: it starts equal to it and is bumped up by every EPT
+/// step's dirty variables (whose reduced costs just changed), so it stays
+/// `>=` the true max over unfixed vars between full scans.
+///
+/// While `delta_zero + bound < ub`, no unfixed variable can be rc-fixed
+/// (`rc0,rc1 <= max(rc0,rc1) <= bound`), so the full O(nv) scan is provably a
+/// no-op and is skipped. When the gate fires, a full [`rc_fix_scan`] runs
+/// (identical fixings, identical order) and `bound` is re-tightened to the true
+/// max over the *remaining* unfixed vars. The produced `rc_fixed` list is
+/// therefore bit-identical to scanning every step.
+fn rc_fix_after_step(
+    nv: usize,
+    rc: &ReducedCosts,
+    ub: Rational,
+    dirty: &[VarId],
+    bound: &mut Rational,
+    set: &mut [Option<bool>],
+    list: &mut Vec<(VarId, bool)>,
+) {
+    // The step raised rc only for `dirty`; keep `bound` a valid over-estimate.
+    for &j in dirty {
+        let m = rc.rc0(j).max(rc.rc1(j));
+        if m > *bound {
+            *bound = m;
+        }
+    }
+    if !sum_ge_rational(rc.delta_zero(), *bound, ub) {
+        return;
+    }
+    rc_fix_scan(nv, rc, ub, set, list);
+    *bound = max_unfixed_rc(nv, rc, set);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rebuild_root_bound_closure(
     problem: &Problem<'_>,
@@ -945,6 +1001,11 @@ pub fn vac_with_stats(
         return StopReason::BudgetExhausted;
     }
 
+    // Over-estimate of `max_unfixed_rc`, maintained across EPT steps so the
+    // per-step rc-fixing scan can be skipped when no variable can fix (§3.4).
+    // Computed *after* FOIC, which has already mutated `rc`/`rc_fixed_set`.
+    let mut rc_fix_bound = upper_bound.map(|_| max_unfixed_rc(nv, rc, &rc_fixed_set));
+
     let epsilon = Rational::new(1i64, 1_000_000i64);
 
     // Auto-select initial theta: max rc side over all vars.
@@ -1240,8 +1301,16 @@ pub fn vac_with_stats(
                     }
                     improved = true;
                     consecutive_discards = 0;
-                    if let Some(ub) = upper_bound {
-                        rc_fix_scan(nv, rc, ub, &mut rc_fixed_set, rc_fixed);
+                    if let (Some(ub), Some(bound)) = (upper_bound, rc_fix_bound.as_mut()) {
+                        rc_fix_after_step(
+                            nv,
+                            rc,
+                            ub,
+                            dir.dirty_vars(),
+                            bound,
+                            &mut rc_fixed_set,
+                            rc_fixed,
+                        );
                     }
                     on_event(VacEvent::Step {
                         bound: rc.delta_zero(),
@@ -1321,8 +1390,16 @@ pub fn vac_with_stats(
                     stats.ept_steps += 1;
                     improved = true;
                     consecutive_discards = 0;
-                    if let Some(ub) = upper_bound {
-                        rc_fix_scan(nv, rc, ub, &mut rc_fixed_set, rc_fixed);
+                    if let (Some(ub), Some(bound)) = (upper_bound, rc_fix_bound.as_mut()) {
+                        rc_fix_after_step(
+                            nv,
+                            rc,
+                            ub,
+                            dir.dirty_vars(),
+                            bound,
+                            &mut rc_fixed_set,
+                            rc_fixed,
+                        );
                     }
                     on_event(VacEvent::Step {
                         bound: rc.delta_zero(),
