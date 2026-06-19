@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Pre-commit hook — mirrors the GitLab CI pipeline exactly.
+# Install: cp hooks/pre-commit .git/hooks/pre-commit
+#       or: ln -sf ../../hooks/pre-commit .git/hooks/pre-commit
+set -euo pipefail
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+BOLD='\033[1m'
+RESET='\033[0m'
+
+pass() { echo -e "${GREEN}✓${RESET} $1"; }
+fail() { echo -e "${RED}✗ $1${RESET}"; exit 1; }
+step() { echo -e "${BOLD}── $1${RESET}"; }
+
+step "fmt"
+cargo fmt --all -- --check || fail "cargo fmt: run 'cargo fmt --all' to fix"
+pass "fmt"
+
+step "clippy"
+cargo clippy --workspace --all-targets -- -D warnings || fail "clippy"
+pass "clippy"
+
+step "test"
+cargo test --workspace || fail "cargo test --workspace"
+pass "test"
+
+step "binary smoke"
+cargo build -p vac-lp --bin vac-lp || fail "cargo build vac-lp"
+cargo run -p vac-lp --bin vac-lp -- instances/fixtures/worked_example.lp > /dev/null \
+    || fail "binary smoke: text output"
+cargo run -p vac-lp --bin vac-lp -- --output-format json instances/fixtures/worked_example.lp > /dev/null \
+    || fail "binary smoke: json output"
+cargo build -p vac-calibrate || fail "cargo build vac-calibrate"
+pass "binary smoke"
+
+step "bench (compile check)"
+cargo bench --bench vac_bench -- --test || fail "bench compile"
+pass "bench (compile check)"
+
+echo -e "\n${GREEN}${BOLD}All checks passed.${RESET}"
