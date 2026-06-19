@@ -48,7 +48,22 @@ macro_rules! charge_span {
 mod tracing_impl {
     use std::cell::RefCell;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
+
+    // Number of threads that currently hold a live `WRITER`. `record_charge` is
+    // on every tick-charge hot path (per-constraint propagation, EPT, conflict);
+    // in the common no-trace case the TLS `with` + `RefCell::borrow_mut` cost
+    // ~4.7% of wall-clock on problem.lp. Gating on this count turns the
+    // steady-state check into a single relaxed load + always-not-taken
+    // (predicted) branch.
+    //
+    // A count (not a bool) so per-thread isolation survives: each tracing thread
+    // contributes +1 for its whole lifetime, so it always observes count > 0 and
+    // keeps recording even if another thread's `finish_trace` runs concurrently
+    // (the test binary runs both trace tests on parallel threads). The per-thread
+    // `WRITER` Option still owns correctness; the count is only a fast-path gate.
+    static ACTIVE_WRITERS: AtomicUsize = AtomicUsize::new(0);
 
     // ── TraceEvent ────────────────────────────────────────────────────────────
 
@@ -73,17 +88,37 @@ mod tracing_impl {
 
     /// Install a trace writer for the current thread. Overwrites any existing one.
     pub fn set_trace_output(path: PathBuf) {
-        WRITER.with(|w| {
-            *w.borrow_mut() = Some(ThreadWriter {
+        let had_writer = WRITER.with(|w| {
+            let mut b = w.borrow_mut();
+            let had = b.is_some();
+            *b = Some(ThreadWriter {
                 start: Instant::now(),
                 output_path: path,
                 events: Vec::new(),
             });
+            had
         });
+        // Only count the first install on this thread; overwrites don't re-add.
+        if !had_writer {
+            ACTIVE_WRITERS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Record a charge event from the current thread's trace writer.
+    ///
+    /// Fast path (no trace installed): one relaxed atomic load + predicted
+    /// branch, then return. The TLS access only happens once tracing is active.
+    #[inline]
     pub fn record_charge(name: &'static str, amount: u64, total: u64) {
+        if ACTIVE_WRITERS.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        record_charge_slow(name, amount, total);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_charge_slow(name: &'static str, amount: u64, total: u64) {
         WRITER.with(|w| {
             if let Some(ref mut tw) = *w.borrow_mut() {
                 let timestamp_ns = tw.start.elapsed().as_nanos() as u64;
@@ -103,6 +138,8 @@ mod tracing_impl {
         WRITER.with(|w| {
             let mut borrow = w.borrow_mut();
             if let Some(tw) = borrow.take() {
+                // Drop this thread's contribution only when it actually had one.
+                ACTIVE_WRITERS.fetch_sub(1, Ordering::Relaxed);
                 let count = tw.events.len();
                 let bytes = encode_trace(&tw.events);
                 let _ = std::fs::write(&tw.output_path, bytes);
