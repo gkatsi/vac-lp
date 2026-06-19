@@ -58,7 +58,12 @@ instances/        CPLEX .lp test instances
 - **Dual feasibility**: `Σ_i rc_slack[i] * a_{ij} + signed_rc[j] = obj[j]` for all j.
 - **Lower bound**: `delta_zero ≤ LP_opt` always; it increases monotonically.
 - **Determinism**: tick charges are integer constants; given the same instance, the solver
-  always produces the same output regardless of platform clock.
+  always produces the same output regardless of platform clock. Determinism means *run-to-run
+  reproducibility for fixed code*, not stability across code changes. Ticks are a deterministic
+  proxy for true CPU time, so they should stay correlated with it: if a change alters the work
+  performed (adds, removes, or reorders operations), the tick count is *expected* to change to
+  match. Do not preserve a prior tick total by re-inserting work the new code no longer does —
+  update any exact-tick test fixtures to the new values instead.
 - **Rational arithmetic**: all intermediate values use exact `Ratio<i64>`; overflow is
   detected conservatively and triggers a rounding-zero reset rather than incorrect bounds.
 
