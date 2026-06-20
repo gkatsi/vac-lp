@@ -362,6 +362,33 @@ fn main() {
                     stats.discarded_directions
                 );
                 println!("Time: {:.3}s", stats.elapsed.as_secs_f64());
+                {
+                    let pct = |n: usize, d: usize| {
+                        if d == 0 {
+                            0.0
+                        } else {
+                            100.0 * n as f64 / d as f64
+                        }
+                    };
+                    let step_pct = if stats.ept_steps == 0 {
+                        0.0
+                    } else {
+                        100.0 * stats.nondyadic_steps as f64 / stats.ept_steps as f64
+                    };
+                    println!(
+                        "Dyadic study: non-dyadic steps {}/{} ({:.2}%), rc {}/{} ({:.2}%), slacks {}/{} ({:.2}%), bound dyadic: {}",
+                        stats.nondyadic_steps,
+                        stats.ept_steps,
+                        step_pct,
+                        stats.nondyadic_rc,
+                        stats.total_rc,
+                        pct(stats.nondyadic_rc, stats.total_rc),
+                        stats.nondyadic_slacks,
+                        stats.total_slacks,
+                        pct(stats.nondyadic_slacks, stats.total_slacks),
+                        stats.bound_is_dyadic,
+                    );
+                }
                 if matches!(result, SolveResult::VACConsistent) {
                     if stats.blocked_vars_at_stop == 0 && stats.blocked_constraints_at_stop == 0 {
                         println!("Blocked at stop: none");

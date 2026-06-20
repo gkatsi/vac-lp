@@ -189,6 +189,13 @@ impl Dyadic {
     }
 }
 
+/// True iff `r` is exactly representable as a [`Dyadic`] (its reduced
+/// denominator is a power of two and it fits in `{i64, i16}`).
+#[inline]
+pub fn is_dyadic(r: Rational) -> bool {
+    Dyadic::from_rational_exact(r).is_some()
+}
+
 /// Compare magnitudes of two non-zero dyadics. Aligns to the smaller exponent;
 /// exactly one side shifts, so at most one side can overflow `u128`, and an
 /// overflow unambiguously means the larger magnitude.

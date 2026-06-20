@@ -14,6 +14,7 @@ use crate::conflict::{
     analyze_conflict_with_buffers,
 };
 use crate::constraint_slack::ConstraintSlack;
+use crate::dyadic::Dyadic;
 use crate::ept::EptStepResult;
 use crate::ept::{
     EptBuffers, apply_ept_with_buffers, apply_prepared_headroom_capped_effects,
@@ -85,6 +86,11 @@ pub struct VacStats {
     pub blocked_epts: u64,
     /// Number of directions discarded before applying any EPT.
     pub discarded_directions: u64,
+    /// Of the `ept_steps` applied, how many used a step size `k` that is **not**
+    /// dyadic-representable — i.e. how many steps a dyadic `{base,exp}` backend
+    /// would have had to coarsen (round down) rather than take exactly. Pure
+    /// instrumentation for the scalar-backend study; does not affect the solve.
+    pub nondyadic_steps: u64,
 }
 
 /// Check a single variable for a reduced-cost fixing opportunity.
@@ -1290,6 +1296,9 @@ pub fn vac_with_stats(
                         continue;
                     }
                     stats.ept_steps += 1;
+                    if Dyadic::from_rational_exact(k).is_none() {
+                        stats.nondyadic_steps += 1;
+                    }
                     if verify_dual_each_iteration {
                         verify_dual(
                             problem.matrix,
@@ -1374,6 +1383,9 @@ pub fn vac_with_stats(
                         continue;
                     }
                     apply_prepared_headroom_capped_effects(rc, &ept_buffers);
+                    if Dyadic::from_rational_exact(applied_k).is_none() {
+                        stats.nondyadic_steps += 1;
+                    }
                     if verify_dual_each_iteration {
                         verify_dual(
                             problem.matrix,

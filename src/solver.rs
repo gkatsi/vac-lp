@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use num_traits::Zero;
 
+use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
 use crate::rational::{Rational, checked_add_wide, checked_mul_wide, floor_toward_zero};
@@ -80,6 +81,22 @@ pub struct SolveStats {
     pub blocked_constraints_at_stop: usize,
     /// Wall-clock time spent in the `solve()` call.
     pub elapsed: Duration,
+
+    // ── Scalar-backend study: dyadic-representability of the actual run ──────
+    // Pure instrumentation (the solve runs on exact `Ratio<i64>`); these measure
+    // how much a dyadic `{base,exp}` backend would have had to coarsen/block.
+    /// Of `ept_steps`, how many used a non-dyadic step size `k`.
+    pub nondyadic_steps: u64,
+    /// Variables whose final `rc_signed` is not dyadic-representable.
+    pub nondyadic_rc: usize,
+    /// Total variables scanned (denominator for `nondyadic_rc`).
+    pub total_rc: usize,
+    /// Constraints whose final `rc_slack` is not dyadic-representable.
+    pub nondyadic_slacks: usize,
+    /// Total constraints scanned (denominator for `nondyadic_slacks`).
+    pub total_slacks: usize,
+    /// Whether the final lower bound `δ_∅` is dyadic-representable.
+    pub bound_is_dyadic: bool,
 }
 
 struct ConstraintData {
@@ -350,6 +367,19 @@ impl Solver {
         self.rc.reset_rounding_zero_flags();
         self.rc.reset_blocked_constraint_flags();
         self.last_ticks = ticks.elapsed();
+
+        // Scalar-backend study: scan the final dual state for dyadic
+        // representability (pure measurement; the solve ran on `Ratio<i64>`).
+        let total_rc = var_index.num_vars();
+        let total_slacks = self.matrix.num_constraints();
+        let nondyadic_rc = (0..total_rc)
+            .filter(|&j| !is_dyadic(self.rc.rc_signed(VarId(j as u32))))
+            .count();
+        let nondyadic_slacks = (0..total_slacks)
+            .filter(|&i| !is_dyadic(self.rc.rc_slack(ConstraintId(i as u32))))
+            .count();
+        let bound_is_dyadic = is_dyadic(self.rc.delta_zero());
+
         self.last_stats = SolveStats {
             foic_passes: vac_stats.foic_passes,
             theta_levels: vac_stats.theta_levels,
@@ -360,6 +390,12 @@ impl Solver {
             blocked_vars_at_stop,
             blocked_constraints_at_stop,
             elapsed: start.elapsed(),
+            nondyadic_steps: vac_stats.nondyadic_steps,
+            nondyadic_rc,
+            total_rc,
+            nondyadic_slacks,
+            total_slacks,
+            bound_is_dyadic,
         };
         self.fixed_literals = rc_fixed;
         match reason {
