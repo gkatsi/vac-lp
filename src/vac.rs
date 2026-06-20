@@ -365,7 +365,7 @@ struct RootClosureCache {
     /// Whether `seed_value` / `vbase_slack` are valid for the current theta/root.
     vbase_valid: bool,
     /// Theta the seed base was built for; a change forces a full rebuild.
-    vbase_theta: Option<Rational>,
+    vbase_theta: Option<ActiveScalar>,
     /// Root epoch (`rc_fixed_len`) the seed base was built for.
     vbase_rc_fixed_len: usize,
 }
@@ -453,7 +453,7 @@ impl RootClosureCache {
         matrix: &ConstraintMatrix,
         csc: &VariableIndex,
         rc: &ReducedCosts,
-        theta: Rational,
+        theta: ActiveScalar,
     ) {
         let _ = matrix;
         if !self.vbase_valid
@@ -485,7 +485,12 @@ impl RootClosureCache {
     }
 
     /// Full rebuild of the seed base from a fresh `nv` scan.
-    fn rebuild_virtual_base(&mut self, csc: &VariableIndex, rc: &ReducedCosts, theta: Rational) {
+    fn rebuild_virtual_base(
+        &mut self,
+        csc: &VariableIndex,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+    ) {
         self.vbase_slack.restore_from(&self.root_slack);
         self.seed_value.iter_mut().for_each(|s| *s = 0);
         let nv = self.seed_value.len();
@@ -508,7 +513,7 @@ impl RootClosureCache {
         &mut self,
         csc: &VariableIndex,
         rc: &ReducedCosts,
-        theta: Rational,
+        theta: ActiveScalar,
         dirty: &[VarId],
     ) {
         // If the base is stale for any other reason, skip — the next
@@ -553,7 +558,7 @@ impl RootClosureCache {
     /// Debug-only: assert the incrementally-maintained seed set equals a fresh
     /// scan, catching any drift in `update_virtual_base_dirty`.
     #[cfg(debug_assertions)]
-    fn assert_seeds_match_scan(&self, rc: &ReducedCosts, theta: &Rational) {
+    fn assert_seeds_match_scan(&self, rc: &ReducedCosts, theta: &ActiveScalar) {
         let nv = self.seed_value.len();
         for j_idx in 0..nv {
             let j = VarId(j_idx as u32);
@@ -578,15 +583,15 @@ impl RootClosureCache {
 fn virtual_seed_value(
     root_trail: &Trail,
     rc: &ReducedCosts,
-    theta: Rational,
+    theta: ActiveScalar,
     j: VarId,
 ) -> Option<bool> {
     if root_trail.is_fixed(j) || rc.rounding_zero(j) {
         return None;
     }
-    if to_r(rc.rc0(j)) >= theta {
+    if rc.rc0(j) >= theta {
         Some(true)
-    } else if to_r(rc.rc1(j)) >= theta {
+    } else if rc.rc1(j) >= theta {
         Some(false)
     } else {
         None
@@ -1106,7 +1111,7 @@ pub fn vac_with_stats(
     let mut bound_queue = PropQueue::new(nc);
     let mut knapsack_queue = PropQueue::new(nc);
 
-    while theta >= epsilon {
+    while to_r(theta) >= epsilon {
         if ticks.budget_exceeded() {
             return StopReason::BudgetExhausted;
         }
@@ -1407,7 +1412,7 @@ pub fn vac_with_stats(
                     }
                     on_event(VacEvent::Step {
                         bound: to_r(rc.delta_zero()),
-                        theta,
+                        theta: to_r(theta),
                         ticks: ticks.elapsed(),
                         num_fixed: rc_fixed.len(),
                     });
@@ -1503,7 +1508,7 @@ pub fn vac_with_stats(
                     }
                     on_event(VacEvent::Step {
                         bound: to_r(rc.delta_zero()),
-                        theta,
+                        theta: to_r(theta),
                         ticks: ticks.elapsed(),
                         num_fixed: rc_fixed.len(),
                     });
@@ -1519,7 +1524,7 @@ pub fn vac_with_stats(
 
         on_event(VacEvent::Theta {
             bound: to_r(rc.delta_zero()),
-            theta,
+            theta: to_r(theta),
             ticks: ticks.elapsed(),
             num_fixed: rc_fixed.len(),
         });
@@ -1529,12 +1534,12 @@ pub fn vac_with_stats(
             // Next theta is the smaller of theta/2 and the largest rc strictly
             // below theta. The halving ensures geometric convergence; the rc
             // jump skips past regions where no variable would be newly fixed.
-            let zero = rzero();
-            let half_theta = theta / Rational::from(2i64);
+            let zero = azero();
+            let half_theta = theta / ActiveScalar::from(2i64);
             let mut best_rc = zero;
             for j_idx in 0..nv {
                 let j = crate::model::VarId(j_idx as u32);
-                let m = to_r(rc.rc0(j).max(rc.rc1(j)));
+                let m = rc.rc0(j).max(rc.rc1(j));
                 if m > zero && m < theta && m > best_rc {
                     best_rc = m;
                 }
@@ -1552,12 +1557,12 @@ pub fn vac_with_stats(
 }
 
 /// Compute the initial theta: max over all variables of max(rc0(j), rc1(j)).
-fn initial_theta(nv: usize, rc: &ReducedCosts) -> Rational {
-    let zero = rzero();
+fn initial_theta(nv: usize, rc: &ReducedCosts) -> ActiveScalar {
+    let zero = azero();
     let mut theta = zero;
     for j_idx in 0..nv {
         let j = crate::model::VarId(j_idx as u32);
-        let max_rc = to_r(rc.rc0(j).max(rc.rc1(j)));
+        let max_rc = rc.rc0(j).max(rc.rc1(j));
         if max_rc > theta {
             theta = max_rc;
         }

@@ -480,7 +480,7 @@ pub(crate) struct ConflictContext<'a> {
     pub(crate) matrix: &'a ConstraintMatrix,
     pub(crate) trail: &'a Trail,
     pub(crate) rc: &'a ReducedCosts,
-    pub(crate) theta: Rational,
+    pub(crate) theta: ActiveScalar,
     /// Trail position of the wall: the contiguous prefix `[0, wall)` holds the
     /// rc/foic-fixed `Virtual` literals. Conflict analysis never traverses below
     /// this point (§2.4); below-wall fixed variables pulled into the direction by
@@ -503,7 +503,7 @@ pub fn analyze_conflict(
     matrix: &ConstraintMatrix,
     trail: &Trail,
     rc: &ReducedCosts,
-    theta: Rational,
+    theta: ActiveScalar,
     dir: &mut Direction,
     ticks: &mut TickCounter,
     var_names: &[String],

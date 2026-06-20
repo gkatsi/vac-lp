@@ -8,21 +8,12 @@
 use crate::charge_span;
 use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers};
 use crate::model::{ConstraintId, Problem};
-use crate::rational::Rational;
 // `Scalar` supplies the trait methods on the `Rational` backend; on the dyadic
 // backend the same calls resolve to inherent `Dyadic` methods, so the trait
 // import looks unused there.
+use crate::reduced_costs::ReducedCosts;
 #[allow(unused_imports)]
 use crate::scalar::{ActiveScalar, Scalar};
-
-/// Lift a stored `ActiveScalar` dual value into exact `Rational` (identity for
-/// the `Rational` backend; exact dyadic→rational widening for `Dyadic`).
-#[inline]
-fn to_r(x: ActiveScalar) -> Rational {
-    x.to_rational()
-        .expect("active scalar value fits in Ratio<i64>")
-}
-use crate::reduced_costs::ReducedCosts;
 use crate::ticks::{
     TickCounter,
     costs::{PROP_ALPHA, PROP_BETA},
@@ -76,7 +67,7 @@ pub struct PropagationContext<'a> {
     /// propagation fixes variables (§1.1).
     pub slack: &'a mut crate::constraint_slack::ConstraintSlack,
     pub rc: &'a ReducedCosts,
-    pub theta: Option<Rational>,
+    pub theta: Option<ActiveScalar>,
     pub ticks: &'a mut TickCounter,
 }
 
@@ -177,7 +168,7 @@ pub fn propagate_constraint(
     problem: &Problem<'_>,
     trail: &mut Trail,
     rc: &ReducedCosts,
-    theta: Option<Rational>,
+    theta: Option<ActiveScalar>,
     queue: &mut PropQueue,
     ticks: &mut TickCounter,
 ) -> PropResult {
@@ -243,7 +234,7 @@ fn propagate_constraint_with_enqueuer(
         &mut buffers.knapsack,
     );
 
-    let lp_active = ctx.theta.is_none_or(|th| to_r(y_c) > th);
+    let lp_active = ctx.theta.is_none_or(|th| y_c > th);
     if y_c > ctx.rc.rc_slack(c_id) && lp_active {
         return PropResult::Conflict {
             constraint: c_id,
@@ -414,7 +405,7 @@ pub fn propagate_knapsack_split_with_buffers(
         &mut buffers.knapsack,
     );
 
-    let lp_active = ctx.theta.is_none_or(|th| to_r(y_c) > th);
+    let lp_active = ctx.theta.is_none_or(|th| y_c > th);
     if y_c > ctx.rc.rc_slack(c_id) && lp_active {
         return PropResult::Conflict {
             constraint: c_id,
