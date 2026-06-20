@@ -8,6 +8,7 @@ use crate::charge_span;
 use crate::ept::{EptBuffers, EptStepResult, compute_step_size_with_buffers};
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
+use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
@@ -476,7 +477,7 @@ pub(crate) struct ConflictContext<'a> {
     pub(crate) matrix: &'a ConstraintMatrix,
     pub(crate) trail: &'a Trail,
     pub(crate) rc: &'a ReducedCosts,
-    pub(crate) theta: ActiveScalar,
+    pub(crate) theta: Rational,
     /// Trail position of the wall: the contiguous prefix `[0, wall)` holds the
     /// rc/foic-fixed `Virtual` literals. Conflict analysis never traverses below
     /// this point (§2.4); below-wall fixed variables pulled into the direction by
@@ -499,7 +500,7 @@ pub fn analyze_conflict(
     matrix: &ConstraintMatrix,
     trail: &Trail,
     rc: &ReducedCosts,
-    theta: ActiveScalar,
+    theta: Rational,
     dir: &mut Direction,
     ticks: &mut TickCounter,
     var_names: &[String],

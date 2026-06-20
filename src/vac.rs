@@ -32,6 +32,7 @@ use crate::rational::{
     checked_add, checked_add_wide, checked_div_int, checked_mul_int, checked_mul_wide, round_down,
 };
 use crate::reduced_costs::ReducedCosts;
+use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, VariableIndex};
 use crate::ticks::{TickCounter, costs::F0IC_CONSTRAINT_BETA};
 use crate::trail::{PropQueue, Reason, Trail};
@@ -95,6 +96,28 @@ pub struct VacStats {
 
 /// Check a single variable for a reduced-cost fixing opportunity.
 /// If `delta_zero + rc[j][v] >= ub`, appends the fixing to `list` and `set`. O(1).
+/// Lift a stored `ActiveScalar` dual value into exact `Rational` for the VAC
+/// loop's decision arithmetic (identity for the `Rational` backend; exact
+/// dyadic→rational widening for `Dyadic`). See the analogous helper in `ept`.
+#[inline]
+fn to_r(x: ActiveScalar) -> Rational {
+    x.to_rational()
+        .expect("active scalar value fits in Ratio<i64>")
+}
+
+/// `Rational` zero, disambiguated from `Scalar::zero` (both traits are in scope).
+#[inline]
+fn rzero() -> Rational {
+    <Rational as Zero>::zero()
+}
+
+/// `ActiveScalar` zero, disambiguated from `num_traits::Zero` (both traits are
+/// in scope because `Scalar` is also implemented for `Rational`).
+#[inline]
+fn azero() -> ActiveScalar {
+    <ActiveScalar as Scalar>::zero()
+}
+
 #[inline]
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
@@ -150,7 +173,7 @@ fn sum_ge_rational(a: Rational, b: Rational, ub: Rational) -> bool {
 /// holds — you move less far); whether the final bound ends up worse, equal, or
 /// even better is exactly what the experiment measures.
 fn round_step_down_dyadic(k: Rational, extra_bits: u32) -> Option<Rational> {
-    debug_assert!(k > Rational::zero());
+    debug_assert!(k > rzero());
     let bitlen = |x: i128| (128 - x.leading_zeros()) as i32;
     let n = (*k.numer() as i128).abs();
     let d = *k.denom() as i128;
@@ -158,7 +181,7 @@ fn round_step_down_dyadic(k: Rational, extra_bits: u32) -> Option<Rational> {
     let p_min = (bitlen(d) - bitlen(n)).max(0);
     let p = (p_min + extra_bits as i32).clamp(0, 62) as u32;
     let rounded = round_down(k, 1i64 << p);
-    (rounded > Rational::zero()).then_some(rounded)
+    (rounded > rzero()).then_some(rounded)
 }
 
 #[inline]
@@ -172,9 +195,9 @@ fn rc_fix_check_one(
     if set[j.0 as usize].is_some() {
         return;
     }
-    let fix_val = if sum_ge_rational(rc.delta_zero(), rc.rc0(j), ub) {
+    let fix_val = if sum_ge_rational(to_r(rc.delta_zero()), to_r(rc.rc0(j)), ub) {
         Some(true)
-    } else if sum_ge_rational(rc.delta_zero(), rc.rc1(j), ub) {
+    } else if sum_ge_rational(to_r(rc.delta_zero()), to_r(rc.rc1(j)), ub) {
         Some(false)
     } else {
         None
@@ -201,9 +224,9 @@ fn rc_fix_scan(
             continue;
         }
         let j = VarId(j_idx as u32);
-        let fix_val = if sum_ge_rational(rc.delta_zero(), rc.rc0(j), ub) {
+        let fix_val = if sum_ge_rational(to_r(rc.delta_zero()), to_r(rc.rc0(j)), ub) {
             Some(true) // setting x_j=0 costs >= ub → fix x_j=1
-        } else if sum_ge_rational(rc.delta_zero(), rc.rc1(j), ub) {
+        } else if sum_ge_rational(to_r(rc.delta_zero()), to_r(rc.rc1(j)), ub) {
             Some(false) // setting x_j=1 costs >= ub → fix x_j=0
         } else {
             None
@@ -222,13 +245,13 @@ fn rc_fix_scan(
 /// [`rc_fix_scan`] can be skipped entirely (§3.4). O(nv).
 #[allow(clippy::needless_range_loop)] // index needed for `set` lookup + VarId
 fn max_unfixed_rc(nv: usize, rc: &ReducedCosts, set: &[Option<bool>]) -> Rational {
-    let mut m = Rational::zero();
+    let mut m = rzero();
     for j_idx in 0..nv {
         if set[j_idx].is_some() {
             continue;
         }
         let j = VarId(j_idx as u32);
-        let v = rc.rc0(j).max(rc.rc1(j));
+        let v = to_r(rc.rc0(j).max(rc.rc1(j)));
         if v > m {
             m = v;
         }
@@ -259,12 +282,12 @@ fn rc_fix_after_step(
 ) {
     // The step raised rc only for `dirty`; keep `bound` a valid over-estimate.
     for &j in dirty {
-        let m = rc.rc0(j).max(rc.rc1(j));
+        let m = to_r(rc.rc0(j).max(rc.rc1(j)));
         if m > *bound {
             *bound = m;
         }
     }
-    if !sum_ge_rational(rc.delta_zero(), *bound, ub) {
+    if !sum_ge_rational(to_r(rc.delta_zero()), *bound, ub) {
         return;
     }
     rc_fix_scan(nv, rc, ub, set, list);
@@ -561,9 +584,9 @@ fn virtual_seed_value(
     if root_trail.is_fixed(j) || rc.rounding_zero(j) {
         return None;
     }
-    if rc.rc0(j) >= theta {
+    if to_r(rc.rc0(j)) >= theta {
         Some(true)
-    } else if rc.rc1(j) >= theta {
+    } else if to_r(rc.rc1(j)) >= theta {
         Some(false)
     } else {
         None
@@ -609,7 +632,7 @@ fn weaken_direction_with_root_units(
         row: ConstraintId,
         delta: Rational,
     ) -> Result<(), crate::rational::Overflow> {
-        if delta == Rational::zero() {
+        if delta == rzero() {
             return Ok(());
         }
         if let Some((_, total)) = updates.iter_mut().find(|(id, _)| *id == row) {
@@ -626,15 +649,19 @@ fn weaken_direction_with_root_units(
         Overflow,
     }
 
-    let zero = Rational::zero();
+    let zero = rzero();
     let vars = dir.dirty_vars().to_vec();
 
     for j in vars {
-        let c_j = dir.coeff(j);
+        let c_j = to_r(dir.coeff(j));
         if c_j == zero {
             continue;
         }
-        let active_rc = if c_j > zero { rc.rc1(j) } else { rc.rc0(j) };
+        let active_rc = if c_j > zero {
+            to_r(rc.rc1(j))
+        } else {
+            to_r(rc.rc0(j))
+        };
         if active_rc != zero {
             continue;
         }
@@ -751,32 +778,41 @@ fn weaken_direction_with_root_units(
             let Some(rhs_total) = checked_add(rhs_delta, bound_rhs_delta).ok() else {
                 return CandidateResult::Overflow;
             };
-            let Some(new_rhs) = checked_add(dir.rhs, rhs_total).ok() else {
+            let Some(new_rhs) = checked_add(to_r(dir.rhs), rhs_total).ok() else {
                 return CandidateResult::Overflow;
             };
             for &(i, delta) in &eq_updates {
-                if checked_add(dir.eq_weight(i), delta).is_err() {
+                if checked_add(to_r(dir.eq_weight(i)), delta).is_err() {
                     return CandidateResult::Overflow;
                 }
             }
             for &(i, delta) in &slack_updates {
-                if checked_add(dir.slack_coeff(i), delta).is_err() {
+                if checked_add(to_r(dir.slack_coeff(i)), delta).is_err() {
                     return CandidateResult::Overflow;
                 }
             }
 
             for (i, delta) in eq_updates {
+                let Some(delta) = ActiveScalar::from_rational(delta) else {
+                    return CandidateResult::Overflow;
+                };
                 if dir.add_eq_weight(i, delta).is_err() {
                     return CandidateResult::Overflow;
                 }
             }
             for (i, delta) in slack_updates {
+                let Some(delta) = ActiveScalar::from_rational(delta) else {
+                    return CandidateResult::Overflow;
+                };
                 if dir.add_slack_coeff(i, delta).is_err() {
                     return CandidateResult::Overflow;
                 }
             }
+            let Some(new_rhs) = ActiveScalar::from_rational(new_rhs) else {
+                return CandidateResult::Overflow;
+            };
             dir.rhs = new_rhs;
-            dir.set_coeff(j, zero);
+            dir.set_coeff(j, azero());
             CandidateResult::Applied
         };
 
@@ -795,18 +831,26 @@ fn weaken_direction_with_root_units(
             let Some(rhs_delta) = checked_mul_int(alpha, unit_rhs) else {
                 return CandidateResult::Overflow;
             };
-            let Some(new_rhs) = checked_add(dir.rhs, rhs_delta).ok() else {
+            let Some(new_rhs) = checked_add(to_r(dir.rhs), rhs_delta).ok() else {
                 return CandidateResult::Overflow;
             };
             let slack_delta = -alpha;
-            if checked_add(dir.slack_coeff(bound_row), slack_delta).is_err() {
+            if checked_add(to_r(dir.slack_coeff(bound_row)), slack_delta).is_err() {
                 return CandidateResult::Overflow;
             }
-            if slack_delta != zero && dir.add_slack_coeff(bound_row, slack_delta).is_err() {
-                return CandidateResult::Overflow;
+            if slack_delta != zero {
+                let Some(slack_delta) = ActiveScalar::from_rational(slack_delta) else {
+                    return CandidateResult::Overflow;
+                };
+                if dir.add_slack_coeff(bound_row, slack_delta).is_err() {
+                    return CandidateResult::Overflow;
+                }
             }
+            let Some(new_rhs) = ActiveScalar::from_rational(new_rhs) else {
+                return CandidateResult::Overflow;
+            };
             dir.rhs = new_rhs;
-            dir.set_coeff(j, zero);
+            dir.set_coeff(j, azero());
             CandidateResult::Applied
         };
 
@@ -878,12 +922,13 @@ fn verify_dual(
     use num_rational::Ratio as BigRatio;
     type BigRational = BigRatio<BigInt>;
 
-    fn to_big(r: Rational) -> BigRational {
+    fn to_big(r: ActiveScalar) -> BigRational {
+        let r = to_r(r);
         BigRational::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()))
     }
 
     let big_zero = BigRational::new(BigInt::from(0i64), BigInt::from(1i64));
-    let zero = Rational::zero();
+    let zero = rzero();
     let nv = obj.len();
     let nc = matrix.num_constraints();
 
@@ -916,7 +961,7 @@ fn verify_dual(
             for ci in 0..nc {
                 let ci_id = ConstraintId(ci as u32);
                 let y = rc.rc_slack(ci_id);
-                if y == zero {
+                if to_r(y) == zero {
                     continue;
                 }
                 for (vj, a) in matrix.row(ci_id) {
@@ -953,7 +998,7 @@ fn verify_dual(
         let i = ConstraintId(i_raw as u32);
         if !matrix.is_equality(i) {
             assert!(
-                rc.rc_slack(i) >= zero,
+                to_r(rc.rc_slack(i)) >= zero,
                 "[{label}] rc_slack[{}] = {} < 0 for inequality constraint",
                 i_raw,
                 rc.rc_slack(i),
@@ -1215,7 +1260,7 @@ pub fn vac_with_stats(
                     (
                         EptStepResult::Discard,
                         EptStepResult::HeadroomCappedStep { applied_k, .. },
-                    ) => *applied_k > Rational::zero(),
+                    ) => *applied_k > rzero(),
                     (EptStepResult::Step(_), EptStepResult::Discard) => false,
                     (EptStepResult::HeadroomCappedStep { .. }, EptStepResult::Discard) => false,
                     (EptStepResult::Discard, EptStepResult::Discard) => false,
@@ -1247,7 +1292,7 @@ pub fn vac_with_stats(
                 }
                 EptStepResult::Discard => {
                     // Variable zero-breakpoint discard. Nothing changes.
-                    let zero = crate::rational::Rational::zero();
+                    let zero = rzero();
                     let vn = |j: VarId| -> String {
                         problem
                             .var_names
@@ -1259,20 +1304,20 @@ pub fn vac_with_stats(
                         .dirty_vars()
                         .iter()
                         .filter(|&&j| {
-                            (dir.coeff(j) > zero && rc.rc1(j) == zero)
-                                || (dir.coeff(j) < zero && rc.rc0(j) == zero)
+                            (to_r(dir.coeff(j)) > zero && to_r(rc.rc1(j)) == zero)
+                                || (to_r(dir.coeff(j)) < zero && to_r(rc.rc0(j)) == zero)
                         })
                         .map(|&j| format!("{}(c={})", vn(j), dir.coeff(j)))
                         .collect();
                     let total_vars = dir
                         .dirty_vars()
                         .iter()
-                        .filter(|&&j| dir.coeff(j) != zero)
+                        .filter(|&&j| to_r(dir.coeff(j)) != zero)
                         .count();
                     let slack_info: Vec<_> = dir
                         .dirty_slacks()
                         .iter()
-                        .filter(|&&i| dir.slack_coeff(i) > zero)
+                        .filter(|&&i| to_r(dir.slack_coeff(i)) > zero)
                         .map(|&i| {
                             format!(
                                 "C{}:d={} rc_slack={}",
@@ -1361,7 +1406,7 @@ pub fn vac_with_stats(
                         );
                     }
                     on_event(VacEvent::Step {
-                        bound: rc.delta_zero(),
+                        bound: to_r(rc.delta_zero()),
                         theta,
                         ticks: ticks.elapsed(),
                         num_fixed: rc_fixed.len(),
@@ -1457,7 +1502,7 @@ pub fn vac_with_stats(
                         );
                     }
                     on_event(VacEvent::Step {
-                        bound: rc.delta_zero(),
+                        bound: to_r(rc.delta_zero()),
                         theta,
                         ticks: ticks.elapsed(),
                         num_fixed: rc_fixed.len(),
@@ -1473,7 +1518,7 @@ pub fn vac_with_stats(
         }
 
         on_event(VacEvent::Theta {
-            bound: rc.delta_zero(),
+            bound: to_r(rc.delta_zero()),
             theta,
             ticks: ticks.elapsed(),
             num_fixed: rc_fixed.len(),
@@ -1484,12 +1529,12 @@ pub fn vac_with_stats(
             // Next theta is the smaller of theta/2 and the largest rc strictly
             // below theta. The halving ensures geometric convergence; the rc
             // jump skips past regions where no variable would be newly fixed.
-            let zero = Rational::zero();
+            let zero = rzero();
             let half_theta = theta / Rational::from(2i64);
             let mut best_rc = zero;
             for j_idx in 0..nv {
                 let j = crate::model::VarId(j_idx as u32);
-                let m = rc.rc0(j).max(rc.rc1(j));
+                let m = to_r(rc.rc0(j).max(rc.rc1(j)));
                 if m > zero && m < theta && m > best_rc {
                     best_rc = m;
                 }
@@ -1508,11 +1553,11 @@ pub fn vac_with_stats(
 
 /// Compute the initial theta: max over all variables of max(rc0(j), rc1(j)).
 fn initial_theta(nv: usize, rc: &ReducedCosts) -> Rational {
-    let zero = Rational::zero();
+    let zero = rzero();
     let mut theta = zero;
     for j_idx in 0..nv {
         let j = crate::model::VarId(j_idx as u32);
-        let max_rc = rc.rc0(j).max(rc.rc1(j));
+        let max_rc = to_r(rc.rc0(j).max(rc.rc1(j)));
         if max_rc > theta {
             theta = max_rc;
         }
@@ -1590,7 +1635,7 @@ pub fn foic_with_stats(
             verify_dual(matrix, obj, rc, rc_fixed_set, "FOIC pass");
         }
         on_event(VacEvent::Foic {
-            bound: rc.delta_zero(),
+            bound: to_r(rc.delta_zero()),
             ticks: ticks.elapsed(),
             num_fixed: rc_fixed.len(),
         });
@@ -1610,7 +1655,7 @@ fn foic_pass(
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
 ) -> bool {
-    let zero = Rational::zero();
+    let zero = rzero();
     let mut improved = false;
     let mut vars = Vec::new();
     let mut knapsack_buffers = KnapsackBuffers::default();
@@ -1623,11 +1668,11 @@ fn foic_pass(
         // Build knapsack variables from this constraint row, excluding RC-fixed
         // variables. Fixed variables contribute a_j·v_j to the LHS as a
         // constant, so we subtract that from the residual instead.
-        let mut residual = Rational::from(matrix.rhs(c_id));
+        let mut residual = ActiveScalar::from(matrix.rhs(c_id));
         vars.clear();
         for (j, a_j) in matrix.row(c_id) {
             if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
-                residual -= Rational::from(a_j) * Rational::from(v as i64);
+                residual -= ActiveScalar::from(a_j) * ActiveScalar::from(v as i64);
             } else {
                 vars.push(KnapsackVar {
                     id: j,
@@ -1652,10 +1697,13 @@ fn foic_pass(
             &mut knapsack_buffers,
         );
 
-        let k = match checked_add_wide(y_c, -rc.rc_slack(c_id)) {
+        let k = match checked_add_wide(to_r(y_c), -to_r(rc.rc_slack(c_id))) {
             Some(v) => v,
             None => continue, // overflow in y_c - rc_slack; skip this constraint
         };
+        // Coarsen to a backend-representable step (identity for Rational), so the
+        // constraint EPT keeps every updated reduced cost representable.
+        let k = ActiveScalar::coarsen_step_toward_zero(k);
         if k <= zero {
             continue;
         }
@@ -1710,7 +1758,7 @@ fn apply_constraint_ept(
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
 ) -> bool {
-    let zero = Rational::zero();
+    let zero = rzero();
     let rc_safe_max = Rational::from(RC_SAFE_MAX);
 
     // ── Helper: non-variable overflow in FOIC EPT is a bug ──────────────
@@ -1726,9 +1774,14 @@ fn apply_constraint_ept(
     let mut rounding_offenders: Vec<VarId> = Vec::new();
 
     // ── Pre-check rc_slack update ─────────────────────────────────────────
-    let new_slack = match checked_add_wide(rc.rc_slack(c_id), k) {
+    let new_slack = match checked_add_wide(to_r(rc.rc_slack(c_id)), k) {
         Some(v) => v,
         None => overflow!(),
+    };
+    // Representable in the active backend? (identity for Rational; the
+    // power-of-two test for Dyadic). Not representable → skip this constraint.
+    let Some(new_slack) = ActiveScalar::from_rational(new_slack) else {
+        return false;
     };
 
     // ── Pre-check k × rhs (will be reduced by fixed-variable contributions) ─
@@ -1741,7 +1794,7 @@ fn apply_constraint_ept(
     // RC-fixed variables are absent: their constant LHS contribution a_j·v_j
     // is subtracted from the rhs_product instead of updating their rc.
     let mut dz_increment = zero;
-    let mut var_updates: Vec<(crate::model::VarId, Rational)> = Vec::new();
+    let mut var_updates: Vec<(crate::model::VarId, ActiveScalar)> = Vec::new();
 
     for (j, a_j) in matrix.row(c_id) {
         // k × a_j
@@ -1766,7 +1819,7 @@ fn apply_constraint_ept(
             continue;
         }
 
-        let s = rc.rc_signed(j);
+        let s = to_r(rc.rc_signed(j));
         let rc0 = if s > zero { s } else { zero };
         let rc1 = if s < zero { -s } else { zero };
 
@@ -1795,6 +1848,12 @@ fn apply_constraint_ept(
             continue;
         }
 
+        // Representability in the active backend; non-representable → block.
+        let Some(new_s) = ActiveScalar::from_rational(new_s) else {
+            rounding_offenders.push(j);
+            continue;
+        };
+
         // accumulate δ_∅ shift
         dz_increment = match checked_add_wide(dz_increment, shift) {
             Some(v) => v,
@@ -1818,7 +1877,7 @@ fn apply_constraint_ept(
         Some(v) => v,
         None => overflow!(),
     };
-    let new_delta_zero = match checked_add_wide(rc.delta_zero(), total_dz_increment) {
+    let new_delta_zero = match checked_add_wide(to_r(rc.delta_zero()), total_dz_increment) {
         Some(v) => v,
         None => overflow!(),
     };
@@ -1827,6 +1886,9 @@ fn apply_constraint_ept(
     if new_delta_zero > rc_safe_max || new_delta_zero < -rc_safe_max {
         overflow!();
     }
+    let Some(new_delta_zero) = ActiveScalar::from_rational(new_delta_zero) else {
+        return false;
+    };
 
     // ── All checks passed — apply: δ_∅ first, then per-variable ─────────
     rc.set_delta_zero(new_delta_zero);
@@ -1836,7 +1898,7 @@ fn apply_constraint_ept(
             let old_s = rc.rc_signed(j);
             rc.set_signed(j, new_s);
             // Watchpoint: track large rc changes on low-index variables
-            if (new_s - old_s).abs() > Rational::from(100_000i64) {
+            if (to_r(new_s) - to_r(old_s)).abs() > Rational::from(100_000i64) {
                 crate::debug_eprintln!(
                     "[FOIC-WATCH] C{} var={} rc_signed: {} -> {} (k={})",
                     c_id.0,
@@ -1852,7 +1914,7 @@ fn apply_constraint_ept(
         for (j, new_s) in var_updates {
             let old_s = rc.rc_signed(j);
             rc.set_signed(j, new_s);
-            if (new_s - old_s).abs() > Rational::from(100_000i64) {
+            if (to_r(new_s) - to_r(old_s)).abs() > Rational::from(100_000i64) {
                 crate::debug_eprintln!(
                     "[FOIC-WATCH] C{} var={} rc_signed: {} -> {} (k={})",
                     c_id.0,

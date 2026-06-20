@@ -18,7 +18,7 @@ use crate::dyadic::Dyadic;
 use crate::rational::{
     Rational, checked_add, checked_add_int, checked_add_wide, checked_div, checked_div_int,
     checked_div_wide, checked_mul, checked_mul_int, checked_mul_wide, checked_sub_wide,
-    floor_toward_zero,
+    floor_toward_zero, round_down,
 };
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
@@ -63,6 +63,19 @@ pub trait Scalar:
     fn to_rational(self) -> Option<Rational>;
     /// Exact value of `num/den`, or `None` if not representable in this backend.
     fn try_from_ratio(num: i64, den: i64) -> Option<Self>;
+    /// Exact value of `r`, or `None` if `r` is not representable in this backend.
+    /// For `Rational` this is the identity (always `Some`); for `Dyadic` it
+    /// fails when `r`'s reduced denominator is not a power of two. This is the
+    /// single representability test the EPT precheck uses to decide whether a
+    /// computed reduced cost can be stored or the variable must be blocked.
+    fn from_rational(r: Rational) -> Option<Self>;
+    /// Round an exact (rational) target step **down toward zero** to the
+    /// coarsest step this backend can represent. For `Rational` this is the
+    /// identity (every rational is representable); for `Dyadic` it returns the
+    /// largest power-of-two-denominator value `≤ target_k`, i.e. the coarsest
+    /// dyadic step, which keeps the applied reduced-cost updates dyadic.
+    /// `target_k` is assumed positive.
+    fn coarsen_step_toward_zero(target_k: Rational) -> Rational;
 
     fn checked_add(self, rhs: Self) -> Option<Self>;
     fn checked_sub(self, rhs: Self) -> Option<Self>;
@@ -128,6 +141,14 @@ impl Scalar for Rational {
         } else {
             Some(Rational::new(num, den))
         }
+    }
+    #[inline]
+    fn from_rational(r: Rational) -> Option<Self> {
+        Some(r)
+    }
+    #[inline]
+    fn coarsen_step_toward_zero(target_k: Rational) -> Rational {
+        target_k
     }
     #[inline]
     fn checked_add(self, rhs: Self) -> Option<Self> {
@@ -207,6 +228,25 @@ impl Scalar for Dyadic {
     #[inline]
     fn try_from_ratio(num: i64, den: i64) -> Option<Self> {
         Dyadic::try_from_ratio(num, den)
+    }
+    #[inline]
+    fn from_rational(r: Rational) -> Option<Self> {
+        Dyadic::from_rational_exact(r)
+    }
+    fn coarsen_step_toward_zero(target_k: Rational) -> Rational {
+        let zero = <Rational as Zero>::zero();
+        if target_k <= zero {
+            return target_k;
+        }
+        // Coarsest = smallest power-of-two denominator that still yields a
+        // positive floor. Scanning from p = 0 picks the largest such step.
+        for p in 0..=62u32 {
+            let cand = round_down(target_k, 1i64 << p);
+            if cand > zero {
+                return cand;
+            }
+        }
+        target_k
     }
     #[inline]
     fn checked_add(self, rhs: Self) -> Option<Self> {
