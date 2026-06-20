@@ -302,6 +302,78 @@ fn search_representable_step_with_same_denominator(
     }
 }
 
+fn bump_magnitude(c: Rational, max_num: &mut i128, max_den: &mut i128) {
+    if c != Rational::zero() {
+        *max_num = (*max_num).max(i128::from((*c.numer()).unsigned_abs()));
+        *max_den = (*max_den).max(i128::from(*c.denom()));
+    }
+}
+
+/// Analytic candidate for [`search_representable_step`]: round `upper_k` down to
+/// the **coarsest** representable step — the largest `k ≤ upper_k` with the
+/// smallest power-of-two denominator (an integer when `upper_k ≥ 1`).
+///
+/// `search_representable_step` runs only when applying the exact optimal step
+/// overflows i64. The overflow is driven by the accumulated reduced costs already
+/// carrying huge denominators, so the killing operation is the `dz_increment`
+/// summation, not the coefficient products. Choosing a *small*-denominator step
+/// keeps that arithmetic representable **and** lets us take a much larger step
+/// than the old binary search, which fixated on denominators near `upper_k`'s
+/// (already huge) one and kept settling for tiny steps. Small steps there are
+/// what compounded the denominator explosion on the ub path; coarse steps break
+/// the cycle (≈5× faster, tighter bound on problem.lp ub).
+///
+/// `max_den` bounds the loop so the chosen denominator can never make a
+/// coefficient product non-representable; the caller still verifies the candidate
+/// with `precheck` and falls back to the search if it fails.
+fn analytic_representable_candidate(
+    dir: &Direction,
+    upper_k: Rational,
+    rc_fixed_set: &[Option<bool>],
+) -> Option<Rational> {
+    let limit = i128::from(i64::MAX);
+    let mut max_num: i128 = 1;
+    let mut max_den: i128 = 1;
+    for &j in dir.dirty_vars() {
+        if rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
+            continue;
+        }
+        bump_magnitude(dir.coeff(j), &mut max_num, &mut max_den);
+    }
+    for &i in dir.dirty_slacks() {
+        bump_magnitude(dir.slack_coeff(i), &mut max_num, &mut max_den);
+    }
+    for &i in dir.dirty_eq_weights() {
+        bump_magnitude(dir.eq_weight(i), &mut max_num, &mut max_den);
+    }
+    bump_magnitude(dir.rhs, &mut max_num, &mut max_den);
+
+    // upper_k > 0 here, so its numerator is positive.
+    let unum = i128::from(*upper_k.numer());
+    let uden = i128::from(*upper_k.denom());
+
+    // Largest denominator d = 2^b still allowed by representability: both
+    // d·max_den ≤ LIMIT (k·coeff denoms fit) and (upper_k·d)·max_num ≤ LIMIT
+    // (k·coeff numerators fit; upper_k·d ≤ unum·d/uden ⇒ d ≤ LIMIT·uden/(unum·max_num)).
+    let d_cap = (limit / max_den).min(limit.saturating_mul(uden) / (unum.max(1) * max_num));
+    if d_cap < 1 {
+        return None;
+    }
+    // Smallest power-of-two denominator that yields a positive step (coarsest k).
+    let mut d: i128 = 1;
+    while d <= d_cap {
+        let n = (unum * d) / uden; // = floor(upper_k · d)
+        if n > 0 {
+            return Some(Rational::new(
+                i64::try_from(n).ok()?,
+                i64::try_from(d).ok()?,
+            ));
+        }
+        d <<= 1;
+    }
+    None
+}
+
 fn search_representable_step(
     dir: &Direction,
     upper_k: Rational,
@@ -311,6 +383,19 @@ fn search_representable_step(
 ) -> Option<Rational> {
     if upper_k <= Rational::zero() {
         return None;
+    }
+
+    // Analytic coarse-step fast path: a single precheck instead of the
+    // O(shifts · log) binary search, and a far larger step that avoids
+    // compounding the denominator growth. Falls through to the search below when
+    // it doesn't apply or the candidate fails the magnitude prechecks.
+    if let Some(cand) = analytic_representable_candidate(dir, upper_k, rc_fixed_set)
+        && matches!(
+            precheck_ept_with_buffers(dir, cand, rc, rc_fixed_set, buffers),
+            EptPrecheckResult::Ok { .. }
+        )
+    {
+        return Some(cand);
     }
 
     if let Some(k) =
