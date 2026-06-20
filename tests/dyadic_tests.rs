@@ -9,7 +9,10 @@
 
 use proptest::prelude::*;
 use vac_lp::dyadic::Dyadic;
-use vac_lp::rational::{Rational, checked_add_wide, checked_div_wide, checked_mul_wide};
+use vac_lp::rational::{
+    Rational, checked_add_wide, checked_div_wide, checked_mul_wide, floor_toward_zero,
+};
+use vac_lp::scalar::Scalar;
 
 /// Generated values stay in a range where both the operands and the results of
 /// `+`/`-`/`*`/exact `/` convert back to `Ratio<i64>` without overflow, so the
@@ -96,6 +99,61 @@ proptest! {
     fn ordering_matches_oracle(a in dyadic_strategy(), b in dyadic_strategy()) {
         let (ar, br) = (a.to_rational().unwrap(), b.to_rational().unwrap());
         prop_assert_eq!(a.cmp(&b), ar.cmp(&br));
+    }
+
+    // ── Scalar-trait surface differential checks ──────────────────────────────
+
+    #[test]
+    fn scalar_signum_matches_oracle(a in dyadic_strategy()) {
+        let ar = a.to_rational().unwrap();
+        prop_assert_eq!(Scalar::signum(a), Scalar::signum(ar));
+    }
+
+    #[test]
+    fn scalar_floor_matches_oracle(a in dyadic_strategy()) {
+        let ar = a.to_rational().unwrap();
+        prop_assert_eq!(Scalar::floor_toward_zero(a), floor_toward_zero(ar));
+    }
+
+    #[test]
+    fn scalar_checked_int_ops_match_oracle(a in dyadic_strategy(), k in -2000i64..=2000) {
+        let ar = a.to_rational().unwrap();
+        // add_int / mul_int are closed over dyadics; when dyadic says Some it
+        // must equal the rational oracle.
+        if let Some(c) = Scalar::checked_add_int(a, k) {
+            prop_assert_eq!(c.to_rational().unwrap(), ar + Rational::from_integer(k));
+        }
+        if let Some(c) = Scalar::checked_mul_int(a, k) {
+            prop_assert_eq!(c.to_rational().unwrap(), ar * Rational::from_integer(k));
+        }
+        if k != 0 {
+            match Scalar::checked_div_int(a, k) {
+                Some(c) => prop_assert_eq!(
+                    c.to_rational().unwrap(),
+                    ar / Rational::from_integer(k)
+                ),
+                None => prop_assert!(!is_dyadic(Some(ar / Rational::from_integer(k)))),
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_infix_matches_checked(a in dyadic_strategy(), b in dyadic_strategy()) {
+        // The infix operators are the "guaranteed representable" path: whenever
+        // checked_* is Some, the operator must produce the same value.
+        if let Some(c) = a.checked_add(b) {
+            prop_assert_eq!(a + b, c);
+        }
+        if let Some(c) = a.checked_sub(b) {
+            prop_assert_eq!(a - b, c);
+        }
+        if let Some(c) = a.checked_mul(b) {
+            prop_assert_eq!(a * b, c);
+        }
+        if let Some(c) = a.checked_div(b) {
+            prop_assert_eq!(a / b, c);
+        }
+        prop_assert_eq!(-a, a.checked_neg().unwrap());
     }
 }
 

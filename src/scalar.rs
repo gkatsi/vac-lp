@@ -16,25 +16,59 @@
 
 use crate::dyadic::Dyadic;
 use crate::rational::{
-    Rational, checked_add_wide, checked_div_wide, checked_mul_wide, checked_sub_wide,
+    Rational, checked_add_int, checked_add_wide, checked_div_int, checked_div_wide,
+    checked_mul_int, checked_mul_wide, checked_sub_wide, floor_toward_zero,
 };
-use num_traits::{One, Zero};
+use num_traits::{One, Signed, ToPrimitive, Zero};
+use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
 /// The numeric contract required of a solver scalar backend.
 ///
-/// The `checked_*` methods return `None` exactly when the mathematically exact
-/// result is not representable in the backend (overflow, or — for `Dyadic` —
-/// a non-dyadic quotient). They never round.
-pub trait Scalar: Copy + PartialOrd + std::fmt::Debug {
+/// Infix operators (`+ - * /`, unary `-`, `+= -=`) are the "guaranteed
+/// representable" path: like `Ratio<i64>` arithmetic, they panic if the exact
+/// result does not fit. The `checked_*` methods are the disciplined path: they
+/// return `None` exactly when the mathematically exact result is not
+/// representable in the backend (overflow, or — for `Dyadic` — a non-dyadic
+/// quotient), and never round. The algorithm's exactness guarantee lives in
+/// using `checked_*` (and blocking on `None`) everywhere a non-representable
+/// value could otherwise arise.
+pub trait Scalar:
+    Copy
+    + Ord
+    + std::fmt::Debug
+    + std::fmt::Display
+    + Add<Output = Self>
+    + Sub<Output = Self>
+    + Mul<Output = Self>
+    + Div<Output = Self>
+    + Neg<Output = Self>
+    + AddAssign
+    + SubAssign
+{
     fn zero() -> Self;
     fn one() -> Self;
     fn from_int(n: i64) -> Self;
     fn is_zero(self) -> bool;
 
+    /// `-1`, `0`, or `+1` according to sign.
+    fn signum(self) -> i32;
+    /// Truncate toward zero to an integer (may panic if it does not fit `i64`).
+    fn floor_toward_zero(self) -> i64;
+    /// Approximate value as `f64` (display / diagnostics only).
+    fn to_f64(self) -> f64;
+
+    /// Exact value as `Ratio<i64>`, or `None` if it does not fit.
+    fn to_rational(self) -> Option<Rational>;
+    /// Exact value of `num/den`, or `None` if not representable in this backend.
+    fn try_from_ratio(num: i64, den: i64) -> Option<Self>;
+
     fn checked_add(self, rhs: Self) -> Option<Self>;
     fn checked_sub(self, rhs: Self) -> Option<Self>;
     fn checked_mul(self, rhs: Self) -> Option<Self>;
     fn checked_div(self, rhs: Self) -> Option<Self>;
+    fn checked_add_int(self, k: i64) -> Option<Self>;
+    fn checked_mul_int(self, k: i64) -> Option<Self>;
+    fn checked_div_int(self, k: i64) -> Option<Self>;
 }
 
 impl Scalar for Rational {
@@ -55,6 +89,36 @@ impl Scalar for Rational {
         <Rational as Zero>::is_zero(&self)
     }
     #[inline]
+    fn signum(self) -> i32 {
+        if self.is_positive() {
+            1
+        } else if self.is_negative() {
+            -1
+        } else {
+            0
+        }
+    }
+    #[inline]
+    fn floor_toward_zero(self) -> i64 {
+        floor_toward_zero(self)
+    }
+    #[inline]
+    fn to_f64(self) -> f64 {
+        ToPrimitive::to_f64(&self).expect("rational fits in f64")
+    }
+    #[inline]
+    fn to_rational(self) -> Option<Rational> {
+        Some(self)
+    }
+    #[inline]
+    fn try_from_ratio(num: i64, den: i64) -> Option<Self> {
+        if den == 0 {
+            None
+        } else {
+            Some(Rational::new(num, den))
+        }
+    }
+    #[inline]
     fn checked_add(self, rhs: Self) -> Option<Self> {
         checked_add_wide(self, rhs)
     }
@@ -69,6 +133,18 @@ impl Scalar for Rational {
     #[inline]
     fn checked_div(self, rhs: Self) -> Option<Self> {
         checked_div_wide(self, rhs)
+    }
+    #[inline]
+    fn checked_add_int(self, k: i64) -> Option<Self> {
+        checked_add_int(self, k)
+    }
+    #[inline]
+    fn checked_mul_int(self, k: i64) -> Option<Self> {
+        checked_mul_int(self, k)
+    }
+    #[inline]
+    fn checked_div_int(self, k: i64) -> Option<Self> {
+        checked_div_int(self, k)
     }
 }
 
@@ -90,6 +166,26 @@ impl Scalar for Dyadic {
         Dyadic::is_zero(self)
     }
     #[inline]
+    fn signum(self) -> i32 {
+        Dyadic::signum(self) as i32
+    }
+    #[inline]
+    fn floor_toward_zero(self) -> i64 {
+        Dyadic::floor_toward_zero(self)
+    }
+    #[inline]
+    fn to_f64(self) -> f64 {
+        Dyadic::to_f64(self)
+    }
+    #[inline]
+    fn to_rational(self) -> Option<Rational> {
+        Dyadic::to_rational(self)
+    }
+    #[inline]
+    fn try_from_ratio(num: i64, den: i64) -> Option<Self> {
+        Dyadic::try_from_ratio(num, den)
+    }
+    #[inline]
     fn checked_add(self, rhs: Self) -> Option<Self> {
         Dyadic::checked_add(self, rhs)
     }
@@ -104,6 +200,18 @@ impl Scalar for Dyadic {
     #[inline]
     fn checked_div(self, rhs: Self) -> Option<Self> {
         Dyadic::checked_div(self, rhs)
+    }
+    #[inline]
+    fn checked_add_int(self, k: i64) -> Option<Self> {
+        Dyadic::checked_add_int(self, k)
+    }
+    #[inline]
+    fn checked_mul_int(self, k: i64) -> Option<Self> {
+        Dyadic::checked_mul_int(self, k)
+    }
+    #[inline]
+    fn checked_div_int(self, k: i64) -> Option<Self> {
+        Dyadic::checked_div_int(self, k)
     }
 }
 

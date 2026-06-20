@@ -18,6 +18,7 @@
 use crate::rational::Rational;
 use num_traits::Zero;
 use std::cmp::Ordering;
+use std::fmt;
 
 /// An exact dyadic rational `base · 2^exp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -186,6 +187,127 @@ impl Dyadic {
             return None;
         }
         Self::from_parts(*r.numer(), -(den.trailing_zeros() as i32))
+    }
+
+    /// Exact conversion from a numerator/denominator pair, or `None` if the
+    /// fraction is not dyadic (or `den == 0`).
+    pub fn try_from_ratio(num: i64, den: i64) -> Option<Self> {
+        if den == 0 {
+            return None;
+        }
+        Self::from_rational_exact(Rational::new(num, den))
+    }
+
+    /// Truncate toward zero to an integer. Panics if the integer part does not
+    /// fit in `i64` (mirrors `Rational`'s `floor_toward_zero`, which can also
+    /// fail to fit).
+    pub fn floor_toward_zero(self) -> i64 {
+        if self.base == 0 {
+            return 0;
+        }
+        if self.exp >= 0 {
+            let v = (self.base as i128) << (self.exp as u32);
+            i64::try_from(v).expect("dyadic integer part does not fit in i64")
+        } else {
+            // Arithmetic division truncates toward zero for both signs.
+            self.base / (1i64 << ((-self.exp) as u32))
+        }
+    }
+
+    /// Approximate value as `f64` (for display / diagnostics only).
+    #[inline]
+    pub fn to_f64(self) -> f64 {
+        (self.base as f64) * (self.exp as f64).exp2()
+    }
+
+    /// `self + k` for integer `k`, or `None` if not representable.
+    #[inline]
+    pub fn checked_add_int(self, k: i64) -> Option<Self> {
+        self.checked_add(Self::from_int(k))
+    }
+
+    /// `self * k` for integer `k`, or `None` if not representable.
+    #[inline]
+    pub fn checked_mul_int(self, k: i64) -> Option<Self> {
+        self.checked_mul(Self::from_int(k))
+    }
+
+    /// `self / k` for integer `k`, or `None` on division by zero or a
+    /// non-dyadic quotient.
+    #[inline]
+    pub fn checked_div_int(self, k: i64) -> Option<Self> {
+        if k == 0 {
+            return None;
+        }
+        self.checked_div(Self::from_int(k))
+    }
+}
+
+impl fmt::Display for Dyadic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.exp.cmp(&0) {
+            Ordering::Equal => write!(f, "{}", self.base),
+            Ordering::Greater => write!(f, "{}*2^{}", self.base, self.exp),
+            Ordering::Less => write!(f, "{}/2^{}", self.base, -self.exp),
+        }
+    }
+}
+
+impl std::ops::Neg for Dyadic {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self {
+        self.checked_neg().expect("dyadic negation overflow")
+    }
+}
+
+impl std::ops::Add for Dyadic {
+    type Output = Self;
+    #[inline]
+    fn add(self, rhs: Self) -> Self {
+        self.checked_add(rhs)
+            .expect("dyadic addition not representable")
+    }
+}
+
+impl std::ops::Sub for Dyadic {
+    type Output = Self;
+    #[inline]
+    fn sub(self, rhs: Self) -> Self {
+        self.checked_sub(rhs)
+            .expect("dyadic subtraction not representable")
+    }
+}
+
+impl std::ops::Mul for Dyadic {
+    type Output = Self;
+    #[inline]
+    fn mul(self, rhs: Self) -> Self {
+        self.checked_mul(rhs)
+            .expect("dyadic multiplication not representable")
+    }
+}
+
+impl std::ops::Div for Dyadic {
+    type Output = Self;
+    #[inline]
+    fn div(self, rhs: Self) -> Self {
+        self.checked_div(rhs)
+            .expect("dyadic division not representable")
+    }
+}
+
+impl std::ops::AddAssign for Dyadic {
+    #[inline]
+    fn add_assign(&mut self, rhs: Self) {
+        *self = *self + rhs;
+    }
+}
+
+impl std::ops::SubAssign for Dyadic {
+    #[inline]
+    fn sub_assign(&mut self, rhs: Self) {
+        *self = *self - rhs;
     }
 }
 
