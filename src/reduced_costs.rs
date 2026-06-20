@@ -11,6 +11,10 @@
 //! values before committing the new signed value.
 
 use crate::model::{ConstraintId, VarId};
+// `Scalar` supplies the trait methods on the `Rational` backend; on the dyadic
+// backend the same calls resolve to inherent `Dyadic` methods, so the trait
+// import looks unused there.
+#[allow(unused_imports)]
 use crate::scalar::{ActiveScalar, Scalar};
 
 pub struct ReducedCosts {

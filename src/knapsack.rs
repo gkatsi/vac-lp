@@ -16,6 +16,10 @@
 #[allow(unused_imports)]
 use crate::charge_span;
 use crate::model::VarId;
+// `Scalar` supplies the trait methods on the `Rational` backend; on the dyadic
+// backend the same calls resolve to inherent `Dyadic` methods, so the trait
+// import looks unused there.
+#[allow(unused_imports)]
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,

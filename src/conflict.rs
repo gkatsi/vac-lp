@@ -161,7 +161,7 @@ impl Direction {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "dyadic")))]
     pub(crate) fn set_slack_coeff_for_test(&mut self, i: ConstraintId, value: ActiveScalar) {
         if self.slack_coeff[i.0 as usize] == ActiveScalar::zero() && value != ActiveScalar::zero() {
             self.dirty_slacks.push(i);
@@ -347,23 +347,26 @@ fn consider_candidate(
     ept_buffers: &mut EptBuffers,
     best_dir: &mut Direction,
     has_best_dir: &mut bool,
-    best_score: &mut Option<ActiveScalar>,
+    best_score: &mut Option<Rational>,
 ) {
     let Some(rhs) = effective_rhs_fixed(dir, rc_fixed_set) else {
         return;
     };
+    // The step `k` is an exact `Rational` (the structural step before any
+    // backend coarsening), so the comparison score is computed in rationals.
+    let rhs = rhs.to_rational().expect("effective rhs fits in Ratio<i64>");
     let mut tmp_ticks = TickCounter::unlimited();
     let score =
         match compute_step_size_with_buffers(dir, rc, &mut tmp_ticks, rc_fixed_set, ept_buffers) {
             EptStepResult::Step(k) | EptStepResult::HeadroomCappedStep { applied_k: k, .. }
-                if k > ActiveScalar::zero() =>
+                if k > Rational::from(0) =>
             {
-                match rhs.checked_mul_narrow(k) {
+                match Scalar::checked_mul(rhs, k) {
                     Some(v) => v,
                     None => return,
                 }
             }
-            EptStepResult::Infeasible => ActiveScalar::from(i64::MAX / 4),
+            EptStepResult::Infeasible => Rational::from(i64::MAX / 4),
             EptStepResult::Discard => return,
             EptStepResult::Step(_) | EptStepResult::HeadroomCappedStep { .. } => return,
         };
@@ -741,7 +744,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     );
 
     let mut has_best_dir = false;
-    let mut best_score: Option<ActiveScalar> = None;
+    let mut best_score: Option<Rational> = None;
     consider_candidate(
         dir,
         rc,

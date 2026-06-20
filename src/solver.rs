@@ -14,9 +14,33 @@ use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
 use crate::rational::{Rational, checked_add_wide, checked_mul_wide, floor_toward_zero};
 use crate::reduced_costs::ReducedCosts;
+use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
 use crate::vac::{StopReason, VacEvent, VacStats, vac_with_stats};
+
+/// Lift a stored `ActiveScalar` dual value into exact `Rational` at the public
+/// API / FFI boundary (identity for the `Rational` backend; exact dyadic→
+/// rational widening for `Dyadic`). The public solver contract is in rationals.
+#[inline]
+fn to_r(x: ActiveScalar) -> Rational {
+    x.to_rational()
+        .expect("active scalar value fits in Ratio<i64>")
+}
+
+/// Convert an exact `Rational` from the public API into the active backend,
+/// panicking if it is not representable there. Callers of the public setters
+/// supply values that are representable in the configured backend.
+#[inline]
+fn from_r(r: Rational) -> ActiveScalar {
+    ActiveScalar::from_rational(r).expect("value representable in active scalar backend")
+}
+
+/// `Rational` zero, disambiguated from `Scalar::zero` (both traits in scope).
+#[inline]
+fn rzero() -> Rational {
+    <Rational as Zero>::zero()
+}
 
 /// Which phase of the solver produced this progress event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -237,7 +261,8 @@ impl Solver {
     pub fn add_variable(&mut self, obj_coeff: i64) -> VarId {
         let id = VarId(self.obj.len() as u32);
         self.obj.push(obj_coeff);
-        self.rc.set_objective_ceiling(self.objective_ceiling());
+        self.rc
+            .set_objective_ceiling(self.objective_ceiling().map(from_r));
         self.rc.push_variable(obj_coeff);
         self.warm_start_dirty = true;
         for &(coeff, rhs) in &[(1, 0), (-1, -1)] {
@@ -304,7 +329,7 @@ impl Solver {
         self.revalidate_warm_start_if_needed(&effective_obj);
         let var_index = build_csc(&self.matrix, self.obj.len());
         self.csc_dirty = false;
-        let mut prev_bound = self.rc.delta_zero();
+        let mut prev_bound = to_r(self.rc.delta_zero());
         let mut prev_ticks = 0u64;
         let mut rc_fixed: Vec<(VarId, bool)> = Vec::new();
         let mut vac_stats = VacStats::default();
@@ -325,7 +350,7 @@ impl Solver {
                         bound,
                         ticks: t,
                         num_fixed,
-                    } => (IterPhase::Foic, bound, Rational::zero(), t, num_fixed),
+                    } => (IterPhase::Foic, bound, rzero(), t, num_fixed),
                     VacEvent::Step {
                         bound,
                         theta,
@@ -373,12 +398,12 @@ impl Solver {
         let total_rc = var_index.num_vars();
         let total_slacks = self.matrix.num_constraints();
         let nondyadic_rc = (0..total_rc)
-            .filter(|&j| !is_dyadic(self.rc.rc_signed(VarId(j as u32))))
+            .filter(|&j| !is_dyadic(to_r(self.rc.rc_signed(VarId(j as u32)))))
             .count();
         let nondyadic_slacks = (0..total_slacks)
-            .filter(|&i| !is_dyadic(self.rc.rc_slack(ConstraintId(i as u32))))
+            .filter(|&i| !is_dyadic(to_r(self.rc.rc_slack(ConstraintId(i as u32)))))
             .count();
-        let bound_is_dyadic = is_dyadic(self.rc.delta_zero());
+        let bound_is_dyadic = is_dyadic(to_r(self.rc.delta_zero()));
 
         self.last_stats = SolveStats {
             foic_passes: vac_stats.foic_passes,
@@ -414,14 +439,16 @@ impl Solver {
     pub fn set_upper_bound(&mut self, ub: Rational) {
         self.upper_bound = Some(ub);
         self.warm_start_dirty = true;
-        self.rc.set_objective_ceiling(self.objective_ceiling());
+        self.rc
+            .set_objective_ceiling(self.objective_ceiling().map(from_r));
     }
 
     /// Clear the upper bound set by [`set_upper_bound`](Self::set_upper_bound).
     pub fn clear_upper_bound(&mut self) {
         self.upper_bound = None;
         self.warm_start_dirty = true;
-        self.rc.set_objective_ceiling(self.objective_ceiling());
+        self.rc
+            .set_objective_ceiling(self.objective_ceiling().map(from_r));
     }
 
     /// Enable or disable dual verification after each improving iteration
@@ -441,21 +468,23 @@ impl Solver {
     /// Reduced cost for `(var, value)`.
     pub fn reduced_cost(&self, var: VarId, value: bool) -> Rational {
         if value {
-            self.rc.rc1(var)
+            to_r(self.rc.rc1(var))
         } else {
-            self.rc.rc0(var)
+            to_r(self.rc.rc0(var))
         }
     }
 
     /// Dual multiplier (`rc_slack[i]`) for constraint `i`.
     pub fn dual_multiplier(&self, constraint: ConstraintId) -> Rational {
-        self.rc
-            .rc_slack(self.public_to_internal_constraint[constraint.0 as usize])
+        to_r(
+            self.rc
+                .rc_slack(self.public_to_internal_constraint[constraint.0 as usize]),
+        )
     }
 
     /// Current lower bound δ_∅.
     pub fn lower_bound(&self) -> Rational {
-        self.rc.delta_zero()
+        to_r(self.rc.delta_zero())
     }
 
     /// Ticks elapsed in the last `solve()` call.
@@ -470,7 +499,7 @@ impl Solver {
 
     /// Directly set the signed rc for a variable. For test setup only.
     pub fn set_signed_rc(&mut self, var: VarId, value: Rational) {
-        self.rc.set_signed(var, value);
+        self.rc.set_signed(var, from_r(value));
     }
 
     // ── Incrementality ────────────────────────────────────────────────────────
@@ -560,7 +589,7 @@ impl Solver {
         for &ov in &order_vars {
             self.rc.set_signed(ov, -old_rc_slack);
         }
-        self.rc.set_rc_slack(internal_c, Rational::zero());
+        self.rc.set_rc_slack(internal_c, ActiveScalar::from(0));
 
         Ok((order_vars, excess_vars))
     }
@@ -592,7 +621,7 @@ impl Solver {
             self.rc = ReducedCosts::new_with_ceiling(
                 &effective_obj,
                 self.constraints.len(),
-                self.objective_ceiling(),
+                self.objective_ceiling().map(from_r),
             );
         }
 
@@ -674,22 +703,23 @@ impl Solver {
             return;
         }
 
-        self.rc.set_objective_ceiling(self.objective_ceiling());
+        self.rc
+            .set_objective_ceiling(self.objective_ceiling().map(from_r));
 
         let Some((signed, delta_zero)) = self.try_rebuild_warm_start_state(effective_obj) else {
             self.rc = ReducedCosts::new_with_ceiling(
                 effective_obj,
                 self.constraints.len(),
-                self.objective_ceiling(),
+                self.objective_ceiling().map(from_r),
             );
             self.warm_start_dirty = false;
             return;
         };
 
         for (j_idx, slot) in signed.iter().enumerate() {
-            self.rc.set_signed(VarId(j_idx as u32), *slot);
+            self.rc.set_signed(VarId(j_idx as u32), from_r(*slot));
         }
-        self.rc.set_delta_zero(delta_zero);
+        self.rc.set_delta_zero(from_r(delta_zero));
         self.rc.reset_rounding_zero_flags();
         self.rc.reset_blocked_constraint_flags();
         self.warm_start_dirty = false;
@@ -699,12 +729,12 @@ impl Solver {
         &self,
         effective_obj: &[i64],
     ) -> Option<(Vec<Rational>, Rational)> {
-        let zero = Rational::zero();
+        let zero = rzero();
 
         // Sign-feasibility is necessary but not sufficient.
         for i_raw in 0..self.matrix.num_constraints() {
             let i = ConstraintId(i_raw as u32);
-            if !self.matrix.is_equality(i) && self.rc.rc_slack(i) < Rational::zero() {
+            if !self.matrix.is_equality(i) && to_r(self.rc.rc_slack(i)) < rzero() {
                 return None;
             }
         }
@@ -714,7 +744,7 @@ impl Solver {
 
         for i_raw in 0..self.matrix.num_constraints() {
             let i = ConstraintId(i_raw as u32);
-            let y = self.rc.rc_slack(i);
+            let y = to_r(self.rc.rc_slack(i));
             let rhs_term = checked_mul_wide(y, Rational::from(self.matrix.rhs(i)))?;
             delta_zero = checked_add_wide(delta_zero, rhs_term)?;
             for (j, a) in self.matrix.row(i) {
@@ -738,7 +768,11 @@ impl Solver {
             let mut vars = Vec::new();
             for (j, a_j) in self.matrix.row(i) {
                 let c_j = checked_mul_wide(signed[j.0 as usize], Rational::from(-1))?;
-                vars.push(KnapsackVar { id: j, a_j, c_j });
+                vars.push(KnapsackVar {
+                    id: j,
+                    a_j,
+                    c_j: from_r(c_j),
+                });
             }
             let kr = solve_knapsack(
                 &vars,
@@ -747,7 +781,7 @@ impl Solver {
                 } else {
                     Some(self.rc.rc_slack(i))
                 },
-                Rational::from(self.matrix.rhs(i)),
+                ActiveScalar::from(self.matrix.rhs(i)),
                 &mut ticks,
             );
             if self.rc.rc_slack(i) > kr.y_c {
@@ -770,7 +804,7 @@ impl Solver {
             .iter()
             .filter(|&&c| c < 0)
             .map(|&c| Rational::from(c))
-            .fold(Rational::zero(), |acc, c| acc + c)
+            .fold(rzero(), |acc, c| acc + c)
     }
 
     fn objective_ceiling(&self) -> Option<Rational> {
@@ -782,7 +816,7 @@ impl Solver {
         let Some(ceiling) = self.objective_ceiling() else {
             return self.obj.clone();
         };
-        let cap = floor_toward_zero(ceiling.max(Rational::zero()));
+        let cap = floor_toward_zero(ceiling.max(rzero()));
         self.obj.iter().map(|&c| c.clamp(-cap, cap)).collect()
     }
 
@@ -803,7 +837,7 @@ impl Solver {
         self.rc = ReducedCosts::new_with_ceiling(
             &effective_obj,
             self.constraints.len(),
-            self.objective_ceiling(),
+            self.objective_ceiling().map(from_r),
         );
     }
 }
@@ -814,7 +848,7 @@ impl Default for Solver {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "dyadic")))]
 mod tests {
     use super::*;
     use crate::model::ModelBuilder;

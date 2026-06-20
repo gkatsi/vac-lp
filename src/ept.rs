@@ -880,7 +880,7 @@ pub(crate) fn rounding_offenders(buffers: &EptBuffers) -> &[VarId] {
 
 // ── Unit tests (require Direction internals) ──────────────────────────────────
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "dyadic")))]
 mod tests {
     use super::*;
     use crate::rational::r;

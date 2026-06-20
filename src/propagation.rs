@@ -9,6 +9,19 @@ use crate::charge_span;
 use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers};
 use crate::model::{ConstraintId, Problem};
 use crate::rational::Rational;
+// `Scalar` supplies the trait methods on the `Rational` backend; on the dyadic
+// backend the same calls resolve to inherent `Dyadic` methods, so the trait
+// import looks unused there.
+#[allow(unused_imports)]
+use crate::scalar::{ActiveScalar, Scalar};
+
+/// Lift a stored `ActiveScalar` dual value into exact `Rational` (identity for
+/// the `Rational` backend; exact dyadic→rational widening for `Dyadic`).
+#[inline]
+fn to_r(x: ActiveScalar) -> Rational {
+    x.to_rational()
+        .expect("active scalar value fits in Ratio<i64>")
+}
 use crate::reduced_costs::ReducedCosts;
 use crate::ticks::{
     TickCounter,
@@ -68,7 +81,7 @@ pub struct PropagationContext<'a> {
 }
 
 struct PreparedPropagation {
-    residual: Rational,
+    residual: ActiveScalar,
     is_eq: bool,
 }
 
@@ -230,7 +243,7 @@ fn propagate_constraint_with_enqueuer(
         &mut buffers.knapsack,
     );
 
-    let lp_active = ctx.theta.is_none_or(|th| y_c > th);
+    let lp_active = ctx.theta.is_none_or(|th| to_r(y_c) > th);
     if y_c > ctx.rc.rc_slack(c_id) && lp_active {
         return PropResult::Conflict {
             constraint: c_id,
@@ -377,7 +390,7 @@ pub fn propagate_knapsack_split_with_buffers(
     // the incrementally-maintained residual directly (O(1)); only the knapsack
     // LP step (step 3) remains.
     let is_eq = ctx.problem.matrix.is_equality(c_id);
-    let residual = Rational::from(ctx.slack.residual(c_id));
+    let residual = ActiveScalar::from(ctx.slack.residual(c_id));
     build_constraint_debug_str(c_id, ctx.problem, ctx.trail, buffers);
 
     fill_knapsack_vars(
@@ -401,7 +414,7 @@ pub fn propagate_knapsack_split_with_buffers(
         &mut buffers.knapsack,
     );
 
-    let lp_active = ctx.theta.is_none_or(|th| y_c > th);
+    let lp_active = ctx.theta.is_none_or(|th| to_r(y_c) > th);
     if y_c > ctx.rc.rc_slack(c_id) && lp_active {
         return PropResult::Conflict {
             constraint: c_id,
@@ -563,7 +576,7 @@ fn bound_consistency(
     }
 
     Ok(PreparedPropagation {
-        residual: Rational::from(residual),
+        residual: ActiveScalar::from(residual),
         is_eq,
     })
 }

@@ -1929,7 +1929,7 @@ fn apply_constraint_ept(
     true
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "dyadic")))]
 mod tests {
     use super::{find_domain_bound_rows, weaken_direction_with_root_units};
     use crate::conflict::Direction;
