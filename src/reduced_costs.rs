@@ -10,18 +10,16 @@
 //! into the update, computing the delta_zero shift from the raw intermediate
 //! values before committing the new signed value.
 
-use num_traits::Zero;
-
 use crate::model::{ConstraintId, VarId};
-use crate::rational::{Rational, floor_toward_zero, r};
+use crate::scalar::{ActiveScalar, Scalar};
 
 pub struct ReducedCosts {
     /// Signed reduced cost: rc[j] = rc[j][0] - rc[j][1].
-    rc: Vec<Rational>,
+    rc: Vec<ActiveScalar>,
     /// Dual multiplier for each constraint (inequality: ≥ 0; equality: any sign).
-    rc_slack: Vec<Rational>,
+    rc_slack: Vec<ActiveScalar>,
     /// Global lower bound δ_∅.
-    delta_zero: Rational,
+    delta_zero: ActiveScalar,
     /// Set when a variable should be ignored for the remainder of the current
     /// solve/theta phase because an attempted EPT would make its rc
     /// unrepresentable.
@@ -32,7 +30,7 @@ pub struct ReducedCosts {
     blocked_constraint: Vec<bool>,
     /// Optional objective ceiling used to clamp objective coefficients before
     /// they are converted into signed reduced costs.
-    objective_ceiling: Option<Rational>,
+    objective_ceiling: Option<ActiveScalar>,
 }
 
 impl ReducedCosts {
@@ -47,15 +45,15 @@ impl ReducedCosts {
     pub fn new_with_ceiling(
         obj: &[i64],
         num_constraints: usize,
-        objective_ceiling: Option<Rational>,
+        objective_ceiling: Option<ActiveScalar>,
     ) -> Self {
         Self {
             rc: obj
                 .iter()
-                .map(|&c| r(-clamp_objective_coeff(c, objective_ceiling)))
+                .map(|&c| ActiveScalar::from_int(-clamp_objective_coeff(c, objective_ceiling)))
                 .collect(),
-            rc_slack: vec![Rational::zero(); num_constraints],
-            delta_zero: Rational::zero(),
+            rc_slack: vec![ActiveScalar::zero(); num_constraints],
+            delta_zero: ActiveScalar::zero(),
             rounding_zero: vec![false; obj.len()],
             blocked_constraint: vec![false; num_constraints],
             objective_ceiling,
@@ -66,43 +64,43 @@ impl ReducedCosts {
 
     /// Cost of setting x_j = 0:  max(rc_signed, 0).
     #[inline]
-    pub fn rc0(&self, j: VarId) -> Rational {
+    pub fn rc0(&self, j: VarId) -> ActiveScalar {
         let s = self.rc[j.0 as usize];
-        if s > Rational::zero() {
+        if s > ActiveScalar::zero() {
             s
         } else {
-            Rational::zero()
+            ActiveScalar::zero()
         }
     }
 
     /// Cost of setting x_j = 1:  max(-rc_signed, 0).
     #[inline]
-    pub fn rc1(&self, j: VarId) -> Rational {
+    pub fn rc1(&self, j: VarId) -> ActiveScalar {
         let s = self.rc[j.0 as usize];
-        if s < Rational::zero() {
+        if s < ActiveScalar::zero() {
             -s
         } else {
-            Rational::zero()
+            ActiveScalar::zero()
         }
     }
 
     /// Raw signed value `rc[j][0] - rc[j][1]`.
     #[inline]
-    pub fn rc_signed(&self, j: VarId) -> Rational {
+    pub fn rc_signed(&self, j: VarId) -> ActiveScalar {
         self.rc[j.0 as usize]
     }
 
     /// Knapsack cost `c_j = rc[j][1] - rc[j][0] = -rc_signed`.
     #[inline]
-    pub fn knapsack_cost(&self, j: VarId) -> Rational {
+    pub fn knapsack_cost(&self, j: VarId) -> ActiveScalar {
         -self.rc[j.0 as usize]
     }
 
-    pub fn rc_slack(&self, i: ConstraintId) -> Rational {
+    pub fn rc_slack(&self, i: ConstraintId) -> ActiveScalar {
         self.rc_slack[i.0 as usize]
     }
 
-    pub fn delta_zero(&self) -> Rational {
+    pub fn delta_zero(&self) -> ActiveScalar {
         self.delta_zero
     }
 
@@ -122,7 +120,7 @@ impl ReducedCosts {
         self.blocked_constraint.iter().filter(|&&flag| flag).count()
     }
 
-    pub fn objective_ceiling(&self) -> Option<Rational> {
+    pub fn objective_ceiling(&self) -> Option<ActiveScalar> {
         self.objective_ceiling
     }
 
@@ -131,32 +129,34 @@ impl ReducedCosts {
     /// Append a new variable with objective coefficient `obj_coeff`.
     /// Initial state: rc1 = obj_coeff, rc0 = 0 (signed = -obj_coeff).
     pub fn push_variable(&mut self, obj_coeff: i64) {
-        self.rc
-            .push(r(-clamp_objective_coeff(obj_coeff, self.objective_ceiling)));
+        self.rc.push(ActiveScalar::from_int(-clamp_objective_coeff(
+            obj_coeff,
+            self.objective_ceiling,
+        )));
         self.rounding_zero.push(false);
     }
 
     /// Append a new constraint (slack dual multiplier = 0).
     pub fn push_constraint(&mut self) {
-        self.rc_slack.push(Rational::zero());
+        self.rc_slack.push(ActiveScalar::zero());
         self.blocked_constraint.push(false);
     }
 
     // ── Mutators ──────────────────────────────────────────────────────────────
 
-    pub fn set_signed(&mut self, j: VarId, value: Rational) {
+    pub fn set_signed(&mut self, j: VarId, value: ActiveScalar) {
         self.rc[j.0 as usize] = value;
     }
 
-    pub fn set_rc_slack(&mut self, i: ConstraintId, value: Rational) {
+    pub fn set_rc_slack(&mut self, i: ConstraintId, value: ActiveScalar) {
         self.rc_slack[i.0 as usize] = value;
     }
 
-    pub fn add_delta_zero(&mut self, delta: Rational) {
+    pub fn add_delta_zero(&mut self, delta: ActiveScalar) {
         self.delta_zero += delta;
     }
 
-    pub fn set_delta_zero(&mut self, value: Rational) {
+    pub fn set_delta_zero(&mut self, value: ActiveScalar) {
         self.delta_zero = value;
     }
 
@@ -168,7 +168,7 @@ impl ReducedCosts {
         self.blocked_constraint[i.0 as usize] = flag;
     }
 
-    pub fn set_objective_ceiling(&mut self, objective_ceiling: Option<Rational>) {
+    pub fn set_objective_ceiling(&mut self, objective_ceiling: Option<ActiveScalar>) {
         self.objective_ceiling = objective_ceiling;
     }
 
@@ -199,17 +199,17 @@ impl ReducedCosts {
     ///   rc1_after < 0 → shift < 0 → delta_zero decreases (cost).
     /// When c_j < 0 (k_times_c_j < 0) and rc0 > 0:
     ///   rc1_after > 0, both sides positive → shift > 0 → delta_zero increases (gain).
-    pub fn apply_ept_variable(&mut self, j: VarId, k_times_c_j: Rational) {
+    pub fn apply_ept_variable(&mut self, j: VarId, k_times_c_j: ActiveScalar) {
         let s = self.rc[j.0 as usize];
-        let rc0 = if s > Rational::zero() {
+        let rc0 = if s > ActiveScalar::zero() {
             s
         } else {
-            Rational::zero()
+            ActiveScalar::zero()
         };
-        let rc1 = if s < Rational::zero() {
+        let rc1 = if s < ActiveScalar::zero() {
             -s
         } else {
-            Rational::zero()
+            ActiveScalar::zero()
         };
         let rc1_after = rc1 - k_times_c_j;
         let shift = rc0.min(rc1_after);
@@ -218,10 +218,10 @@ impl ReducedCosts {
     }
 }
 
-fn clamp_objective_coeff(coeff: i64, objective_ceiling: Option<Rational>) -> i64 {
+fn clamp_objective_coeff(coeff: i64, objective_ceiling: Option<ActiveScalar>) -> i64 {
     let Some(ceiling) = objective_ceiling else {
         return coeff;
     };
-    let cap = floor_toward_zero(ceiling.max(Rational::zero()));
+    let cap = ceiling.max(ActiveScalar::zero()).floor_toward_zero();
     coeff.clamp(-cap, cap)
 }
