@@ -35,12 +35,30 @@ clippy:
   script:
     - cargo clippy --workspace --all-targets -- -D warnings
 
+# Dyadic backend (`--features dyadic`). Benches are deliberately excluded: they
+# are Rational-backend performance artifacts (e.g. they stress the Ratio<i64>
+# GCD comparator with non-dyadic costs), so they are scoped out via
+# --lib --bins --tests rather than --all-targets.
+clippy-dyadic:
+  stage: lint
+  script:
+    - cargo clippy --workspace --lib --bins --tests --features dyadic -- -D warnings
+
 # ── Test ──────────────────────────────────────────────────────────────────────
 
 test:
   stage: test
   script:
     - cargo test --workspace
+
+# Same suite under the dyadic backend. Tests that assert exact rational LP optima
+# or exercise Ratio<i64>-specific overflow are gated out with
+# #[cfg(not(feature = "dyadic"))]; the dyadic solver's end-to-end soundness is
+# covered by the dyadic-soundness job below.
+test-dyadic:
+  stage: test
+  script:
+    - cargo test --workspace --features dyadic
 
 binary-smoke:
   stage: test
@@ -73,3 +91,11 @@ regression:
   script:
     - cargo build --release -p vac-lp --bin vac-lp
     - ./scripts/regression.sh
+
+# Builds the Rational reference and the dyadic binary, runs both on the fixtures,
+# and asserts every dyadic bound is dual-certified valid (≤ LP_opt) and agrees
+# on feasibility. This is the end-to-end soundness gate for the dyadic backend.
+dyadic-soundness:
+  stage: regression
+  script:
+    - ./scripts/dyadic_regression.sh

@@ -1,6 +1,6 @@
 use vac_lp::model::{ModelBuilder, VarId};
-use vac_lp::rational::{r, rat};
 use vac_lp::reduced_costs::ReducedCosts;
+use vac_lp::scalar::{a as r, ar as rat};
 use vac_lp::ticks::TickCounter;
 use vac_lp::vac::foic;
 
@@ -329,6 +329,10 @@ fn equality_rhs_zero_zero_rc_variable_nonnegative_bound() {
 
 // ── Large-cost: overflow handled with i128 intermediates ─────────────────────
 
+// Triggers a Rational-backend numerator overflow (L*7 > i64::MAX); the dyadic
+// backend reaches this state via a different (blocking) path, so the panic is
+// Rational-specific.
+#[cfg(not(feature = "dyadic"))]
 #[test]
 #[should_panic(expected = "step size too large")]
 fn large_cost_overflow_panics() {

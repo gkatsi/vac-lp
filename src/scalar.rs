@@ -298,3 +298,20 @@ impl Scalar for Dyadic {
 pub type ActiveScalar = Rational;
 #[cfg(feature = "dyadic")]
 pub type ActiveScalar = Dyadic;
+
+/// Construct the active backend's value for integer `n`. The `ActiveScalar`
+/// analogue of [`crate::rational::r`], for backend-agnostic tests: on the
+/// default (`Rational`) backend it is identical to `r(n)`; under `--features
+/// dyadic` it yields the dyadic integer.
+pub fn a(n: i64) -> ActiveScalar {
+    ActiveScalar::from_int(n)
+}
+
+/// Construct the active backend's value for `num/den`. The `ActiveScalar`
+/// analogue of [`crate::rational::rat`]: identical to `rat(num, den)` on the
+/// `Rational` backend; under `--features dyadic` it **panics** if `num/den` is
+/// not dyadic (a non-power-of-two reduced denominator), which flags a test whose
+/// expected value the dyadic backend cannot represent.
+pub fn ar(num: i64, den: i64) -> ActiveScalar {
+    ActiveScalar::try_from_ratio(num, den).expect("ratio representable in active backend")
+}

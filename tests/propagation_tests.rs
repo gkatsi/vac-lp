@@ -1,7 +1,10 @@
 use vac_lp::model::{ModelBuilder, Problem};
 use vac_lp::propagation::{ConflictKind, PropResult, propagate_constraint};
-use vac_lp::rational::{r, rat};
 use vac_lp::reduced_costs::ReducedCosts;
+use vac_lp::scalar::a as r;
+// `rat` is only used by the Rational-only (non-dyadic-valued) tests below.
+#[cfg(not(feature = "dyadic"))]
+use vac_lp::scalar::ar as rat;
 use vac_lp::ticks::TickCounter;
 use vac_lp::trail::{PropQueue, Trail};
 
@@ -595,6 +598,8 @@ fn satisfied_constraint_no_conflict() {
 
 // ── Theta-gated LP-rc: knapsack forcing suppressed when y_c ≤ θ ─────────────
 
+// Uses non-dyadic rc values (1/10), so it only runs on the Rational backend.
+#[cfg(not(feature = "dyadic"))]
 #[test]
 fn lp_rc_forcing_suppressed_when_y_c_within_theta() {
     // x1 + x2 = 1 (equality). rc1(x1) = 1/10, rc1(x2) = 1/2. theta = 1.
@@ -645,6 +650,8 @@ fn lp_rc_forcing_suppressed_when_y_c_within_theta() {
     );
 }
 
+// Uses non-dyadic rc values (1/10), so it only runs on the Rational backend.
+#[cfg(not(feature = "dyadic"))]
 #[test]
 fn lp_rc_forcing_active_when_y_c_exceeds_theta() {
     // Same costs but theta = None (no gate) and inequality with rc_slack >= y_c

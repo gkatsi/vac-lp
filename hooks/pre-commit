@@ -21,9 +21,19 @@ step "clippy"
 cargo clippy --workspace --all-targets -- -D warnings || fail "clippy"
 pass "clippy"
 
+# Dyadic backend: benches are Rational-only perf artifacts, so scope out of
+# --all-targets (see .gitlab-ci.yml clippy-dyadic).
+step "clippy (dyadic)"
+cargo clippy --workspace --lib --bins --tests --features dyadic -- -D warnings || fail "clippy (dyadic)"
+pass "clippy (dyadic)"
+
 step "test"
 cargo test --workspace || fail "cargo test --workspace"
 pass "test"
+
+step "test (dyadic)"
+cargo test --workspace --features dyadic || fail "cargo test --workspace --features dyadic"
+pass "test (dyadic)"
 
 step "binary smoke"
 cargo build -p vac-lp --bin vac-lp || fail "cargo build vac-lp"

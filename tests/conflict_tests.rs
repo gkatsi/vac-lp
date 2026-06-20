@@ -1,8 +1,8 @@
 use vac_lp::conflict::{ConflictAnalysisResult, Direction, analyze_conflict};
 use vac_lp::model::{ConstraintId, ModelBuilder};
 use vac_lp::propagation::ConflictKind;
-use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
+use vac_lp::scalar::a as r;
 use vac_lp::ticks::TickCounter;
 use vac_lp::trail::Trail;
 
@@ -255,6 +255,9 @@ fn abort_when_rhs_nonpositive() {
 
 // ── Overflow → Abort ─────────────────────────────────────────────────────────
 
+// Exercises i64/Ratio<i64> overflow boundaries specific to the Rational
+// backend; Dyadic has different representability limits.
+#[cfg(not(feature = "dyadic"))]
 #[test]
 fn abort_on_overflow() {
     // L is large enough that L × 3 overflows i64.

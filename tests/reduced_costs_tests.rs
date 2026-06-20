@@ -1,6 +1,6 @@
 use vac_lp::model::{ConstraintId, VarId};
-use vac_lp::rational::{r, rat};
 use vac_lp::reduced_costs::ReducedCosts;
+use vac_lp::scalar::{a as r, ar as rat};
 
 // ── Initialization ────────────────────────────────────────────────────────────
 

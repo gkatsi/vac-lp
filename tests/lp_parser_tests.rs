@@ -1,7 +1,7 @@
 use vac_lp::lp_parser::{ParseError, parse_lp, parse_lp_with_warnings};
 use vac_lp::model::{ConstraintId, Problem, VarId};
-use vac_lp::rational::r;
 use vac_lp::reduced_costs::ReducedCosts;
+use vac_lp::scalar::a as r;
 
 // ── Basic round-trip: worked example ─────────────────────────────────────────
 

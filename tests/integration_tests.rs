@@ -1,13 +1,19 @@
 //! Integration tests (§11.2): known-optimal bounds, incrementality,
 //! determinism, and regression guard on the fixture instances.
 
-use std::fs;
-use std::path::Path;
-
-use vac_lp::lp_parser::parse_lp;
 use vac_lp::model::VarId;
-use vac_lp::rational::{Rational, rat};
+use vac_lp::rational::Rational;
 use vac_lp::solver::{SolveResult, Solver};
+
+// Used only by the Rational-only regression-bound test (gated out under dyadic).
+#[cfg(not(feature = "dyadic"))]
+use std::fs;
+#[cfg(not(feature = "dyadic"))]
+use std::path::Path;
+#[cfg(not(feature = "dyadic"))]
+use vac_lp::lp_parser::parse_lp;
+#[cfg(not(feature = "dyadic"))]
+use vac_lp::rational::rat;
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -172,6 +178,9 @@ fn regression_worked_example_converges() {
     assert_eq!(result, SolveResult::VACConsistent);
 }
 
+// Compares against exact rational LP optima in expected.tsv; the dyadic backend
+// coarsens to different (still valid) bounds, covered by dyadic_regression.sh.
+#[cfg(not(feature = "dyadic"))]
 #[test]
 fn regression_test_instances_match_expected_bounds() {
     let expected = [

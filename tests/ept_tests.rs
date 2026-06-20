@@ -8,6 +8,7 @@ use vac_lp::model::ModelBuilder;
 use vac_lp::propagation::ConflictKind;
 use vac_lp::rational::{r, rat};
 use vac_lp::reduced_costs::ReducedCosts;
+use vac_lp::scalar::{a, ar};
 use vac_lp::ticks::TickCounter;
 use vac_lp::trail::Trail;
 
@@ -38,11 +39,11 @@ fn worked_example_ept_applied() {
     let x0 = vac_lp::model::VarId(0);
     let x1 = vac_lp::model::VarId(1);
     let x2 = vac_lp::model::VarId(2);
-    assert_eq!(rc.rc1(x0), r(0));
-    assert_eq!(rc.rc1(x1), r(0));
-    assert_eq!(rc.rc1(x2), r(0));
-    assert_eq!(rc.rc_slack(c0), r(1));
-    assert_eq!(rc.delta_zero(), r(1));
+    assert_eq!(rc.rc1(x0), a(0));
+    assert_eq!(rc.rc1(x1), a(0));
+    assert_eq!(rc.rc1(x2), a(0));
+    assert_eq!(rc.rc_slack(c0), a(1));
+    assert_eq!(rc.delta_zero(), a(1));
     let _ = &mut dir;
 }
 
@@ -58,7 +59,7 @@ fn setup_worked_example() -> (ReducedCosts, Direction, vac_lp::model::Constraint
     trail.push_virtual(x[2], false);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
-    let theta = r(1);
+    let theta = a(1);
     let mut dir = Direction::new(3, 1);
     analyze_conflict(
         c0,
@@ -94,7 +95,7 @@ fn bottleneck_ept_increases_delta_by_nine_halves() {
     let (rc, mut dir) = setup_bottleneck();
     let mut rc = rc;
     apply_ept(&dir, rat(1, 2), &mut rc, &mut ticks(), &[]);
-    assert_eq!(rc.delta_zero(), rat(9, 2));
+    assert_eq!(rc.delta_zero(), ar(9, 2));
     let _ = &mut dir;
 }
 
@@ -112,7 +113,7 @@ fn setup_bottleneck() -> (ReducedCosts, Direction) {
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     // z has rc0=rc1=0 < θ=1, so this setup marks it rounding_zero directly.
     rc.set_rounding_zero(x[2], true);
-    let theta = r(1);
+    let theta = a(1);
     let mut dir = Direction::new(3, 1);
     analyze_conflict(
         c0,
@@ -146,9 +147,9 @@ fn negative_coeff_projection_gain() {
     trail.push_virtual(x[1], false); // rc_signed=-2, rc1=2
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
-    rc.set_signed(x[0], r(2));
-    rc.set_signed(x[1], r(-2));
-    let theta = r(1);
+    rc.set_signed(x[0], a(2));
+    rc.set_signed(x[1], a(-2));
+    let theta = a(1);
 
     let mut dir = Direction::new(2, 1);
     analyze_conflict(
@@ -173,9 +174,9 @@ fn negative_coeff_projection_gain() {
 
     apply_ept(&dir, r(2), &mut rc, &mut ticks(), &[]);
     // δ_∅: k*R=2, plus shift from x0 (c_x<0, gain): shift=min(rc0=2, rc1_after=0+2=2)=2
-    assert_eq!(rc.delta_zero(), r(4));
+    assert_eq!(rc.delta_zero(), a(4));
     // rc_slack[e0] += 2×(-1) = -2
-    assert_eq!(rc.rc_slack(e0), r(-2));
+    assert_eq!(rc.rc_slack(e0), a(-2));
 }
 
 // ── Infeasible: slope stays positive, no hard constraint ──────────────────────
@@ -195,8 +196,8 @@ fn infeasible_when_unbounded() {
     trail.push_virtual(x[0], false); // rc1=2>=θ → fix x=0
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
-    rc.set_signed(x[0], r(-2)); // rc0=0, rc1=2
-    let theta = r(1);
+    rc.set_signed(x[0], a(-2)); // rc0=0, rc1=2
+    let theta = a(1);
 
     let mut dir = Direction::new(1, 1);
     analyze_conflict(
@@ -221,13 +222,13 @@ fn headroom_capped_step_retires_crossed_var_and_cap_constraint() {
     let x = vac_lp::model::VarId(0);
     let c0 = vac_lp::model::ConstraintId(0);
     let mut rc = ReducedCosts::new(&[0], 1);
-    rc.set_signed(x, r(-10)); // rc1(x)=10
-    rc.set_rc_slack(c0, r(i64::MAX / 4 - 3));
+    rc.set_signed(x, a(-10)); // rc1(x)=10
+    rc.set_rc_slack(c0, a(i64::MAX / 4 - 3));
 
     let mut dir = Direction::new(1, 1);
-    dir.set_coeff(x, r(1));
-    dir.add_slack_coeff(c0, r(-1)).unwrap();
-    dir.rhs = r(1);
+    dir.set_coeff(x, a(1));
+    dir.add_slack_coeff(c0, a(-1)).unwrap();
+    dir.rhs = a(1);
 
     let mut buffers = EptBuffers::default();
     let step = compute_step_size_with_buffers(&dir, &rc, &mut ticks(), &[], &mut buffers);
@@ -268,7 +269,7 @@ fn headroom_capped_step_retires_crossed_var_and_cap_constraint() {
 
     assert!(rc.rounding_zero(x));
     assert!(rc.blocked_constraint(c0));
-    assert_eq!(rc.rc_slack(c0), r(i64::MAX / 4));
+    assert_eq!(rc.rc_slack(c0), a(i64::MAX / 4));
 }
 
 #[test]
@@ -277,15 +278,15 @@ fn headroom_capped_step_blocks_true_headroom_row_not_backed_off_row() {
     let c0 = vac_lp::model::ConstraintId(0);
     let c1 = vac_lp::model::ConstraintId(1);
     let mut rc = ReducedCosts::new(&[0], 2);
-    rc.set_signed(x, r(-10)); // rc1(x)=10
-    rc.set_rc_slack(c0, r(i64::MAX / 4 - 5));
-    rc.set_rc_slack(c1, r(i64::MAX / 4 - 3));
+    rc.set_signed(x, a(-10)); // rc1(x)=10
+    rc.set_rc_slack(c0, a(i64::MAX / 4 - 5));
+    rc.set_rc_slack(c1, a(i64::MAX / 4 - 3));
 
     let mut dir = Direction::new(1, 2);
-    dir.set_coeff(x, r(1));
-    dir.add_slack_coeff(c0, r(-1)).unwrap();
-    dir.add_slack_coeff(c1, r(-1)).unwrap();
-    dir.rhs = r(1);
+    dir.set_coeff(x, a(1));
+    dir.add_slack_coeff(c0, a(-1)).unwrap();
+    dir.add_slack_coeff(c1, a(-1)).unwrap();
+    dir.rhs = a(1);
 
     let mut buffers = EptBuffers::default();
     let applied_k = r(3);
@@ -337,7 +338,7 @@ fn unrepresentable_variable_update_marks_rounding_zero_and_abandons_ept() {
     for j in 0..3u32 {
         assert!(rc.rounding_zero(vac_lp::model::VarId(j)));
     }
-    assert_eq!(rc.delta_zero(), r(0), "state should remain unchanged");
+    assert_eq!(rc.delta_zero(), a(0), "state should remain unchanged");
 }
 
 #[test]
@@ -448,7 +449,7 @@ fn rc_fixed_literals_shift_effective_rhs_in_step_size_and_ept() {
     trail.push_virtual(x[1], false);
 
     let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
-    let theta = r(1);
+    let theta = a(1);
     let mut dir = Direction::new(2, 1);
     analyze_conflict(
         c0,
@@ -472,6 +473,6 @@ fn rc_fixed_literals_shift_effective_rhs_in_step_size_and_ept() {
 
     let mut rc = rc;
     assert!(apply_ept(&dir, r(1), &mut rc, &mut ticks(), &rc_fixed_set));
-    assert_eq!(rc.delta_zero(), r(1));
-    assert_eq!(rc.rc1(x[1]), r(0));
+    assert_eq!(rc.delta_zero(), a(1));
+    assert_eq!(rc.rc1(x[1]), a(0));
 }
