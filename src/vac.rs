@@ -29,7 +29,7 @@ use crate::propagation::{
 };
 use crate::rational::Rational;
 use crate::rational::{
-    checked_add, checked_add_wide, checked_div_int, checked_mul_int, checked_mul_wide,
+    checked_add, checked_add_wide, checked_div_int, checked_mul_int, checked_mul_wide, round_down,
 };
 use crate::reduced_costs::ReducedCosts;
 use crate::sparse::{ConstraintMatrix, VariableIndex};
@@ -133,6 +133,32 @@ fn sum_ge_rational(a: Rational, b: Rational, ub: Rational) -> bool {
             sum >= ub128
         }
     }
+}
+
+/// Experiment (scalar-backend study): round a positive step size `k` **down**
+/// to a *dyadic* value (power-of-two denominator), modelling the step a dyadic
+/// `{base,exp}` backend would take when the exact `k` is not dyadic. Mirrors the
+/// task-1 coarse-step rule: take the **coarsest** dyadic ≤ `k` — the smallest
+/// power-of-two denominator `2^p` for which `floor(k·2^p) ≥ 1` — then optionally
+/// refine by `extra_bits` (sweeps from coarsest toward exact). Coarse steps keep
+/// the denominator small, so the rational `apply_ept` does not overflow. Returns
+/// `None` only if it would round to 0 (caller falls back to exact `k`).
+///
+/// Gated behind `VACLP_DYADIC_STEP_ROUND` (see [`vac_with_stats`]); lets us
+/// measure the *actual bound* a dyadic-step trajectory reaches without the full
+/// `Ratio`→dyadic type swap. A coarser step is always valid (`δ_∅ ≤ LP_opt`
+/// holds — you move less far); whether the final bound ends up worse, equal, or
+/// even better is exactly what the experiment measures.
+fn round_step_down_dyadic(k: Rational, extra_bits: u32) -> Option<Rational> {
+    debug_assert!(k > Rational::zero());
+    let bitlen = |x: i128| (128 - x.leading_zeros()) as i32;
+    let n = (*k.numer() as i128).abs();
+    let d = *k.denom() as i128;
+    // Smallest p with floor(k·2^p) ≥ 1 (i.e. 2^p ≳ 1/k); 0 for k ≥ 1.
+    let p_min = (bitlen(d) - bitlen(n)).max(0);
+    let p = (p_min + extra_bits as i32).clamp(0, 62) as u32;
+    let rounded = round_down(k, 1i64 << p);
+    (rounded > Rational::zero()).then_some(rounded)
 }
 
 #[inline]
@@ -971,6 +997,15 @@ pub fn vac_with_stats(
     let nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
 
+    // Experiment (scalar-backend study): if `VACLP_DYADIC_STEP_ROUND` is set,
+    // round every EPT step down to a coarse dyadic value and measure the
+    // resulting bound. The value is `extra_bits` of refinement above the
+    // coarsest step (default 0 = coarsest; raise it to sweep toward exact).
+    // Off by default.
+    let dyadic_step_extra_bits: Option<u32> = std::env::var("VACLP_DYADIC_STEP_ROUND")
+        .ok()
+        .map(|s| s.trim().parse::<u32>().unwrap_or(0).min(62));
+
     // Build rc_fixed_set from the incoming rc_fixed list.
     let mut rc_fixed_set: Vec<Option<bool>> = vec![None; nv];
     for &(j, v) in rc_fixed.iter() {
@@ -1266,6 +1301,10 @@ pub fn vac_with_stats(
                     break;
                 }
                 EptStepResult::Step(k) => {
+                    let k = match dyadic_step_extra_bits {
+                        Some(bits) => round_step_down_dyadic(k, bits).unwrap_or(k),
+                        None => k,
+                    };
                     crate::debug_eprintln!("[EPT] step k={}", k);
                     if !apply_ept_with_buffers(&dir, k, rc, ticks, &rc_fixed_set, &mut ept_buffers)
                     {
@@ -1333,6 +1372,10 @@ pub fn vac_with_stats(
                     headroom_cap,
                     target_k,
                 } => {
+                    let applied_k = match dyadic_step_extra_bits {
+                        Some(bits) => round_step_down_dyadic(applied_k, bits).unwrap_or(applied_k),
+                        None => applied_k,
+                    };
                     crate::debug_eprintln!(
                         "[EPT] headroom-capped step k={} (headroom cap {}, target {})",
                         applied_k,
