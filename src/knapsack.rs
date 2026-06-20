@@ -13,12 +13,10 @@
 //! yields an equivalent all-positive-weight LP; the core greedy solver works
 //! only on that normalized form, and the final forcings are mapped back.
 
-use num_traits::Zero;
-
 #[allow(unused_imports)]
 use crate::charge_span;
 use crate::model::VarId;
-use crate::rational::{Rational, checked_add_wide, checked_div_wide, checked_mul_wide};
+use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
     costs::{KNAPSACK_SORT_ALPHA, KNAPSACK_SORT_BETA},
@@ -27,11 +25,11 @@ use crate::ticks::{
 pub struct KnapsackVar {
     pub id: VarId,
     pub a_j: i64,
-    pub c_j: Rational,
+    pub c_j: ActiveScalar,
 }
 
 pub struct KnapsackResult {
-    pub y_c: Rational,
+    pub y_c: ActiveScalar,
     /// `true` = force to 1 (rc_knapsack < 0); `false` = force to 0 (rc_knapsack > 0).
     pub forced: Vec<(VarId, bool)>,
 }
@@ -58,16 +56,16 @@ impl KnapsackBuffers {
 struct TransformedVar {
     id: VarId,
     w_j: i64,
-    c_j: Rational,
+    c_j: ActiveScalar,
     complemented: bool,
-    ratio: Option<Rational>,
+    ratio: Option<ActiveScalar>,
     chosen: bool,
 }
 
 pub fn solve_knapsack(
     vars: &[KnapsackVar],
-    rc_slack: Option<Rational>,
-    residual: Rational,
+    rc_slack: Option<ActiveScalar>,
+    residual: ActiveScalar,
     ticks: &mut TickCounter,
 ) -> KnapsackResult {
     let mut buffers = KnapsackBuffers::default();
@@ -84,11 +82,11 @@ pub fn solve_knapsack(
 /// `buffers.forced` (cleared on entry), readable via [`KnapsackBuffers::forced`].
 pub fn solve_knapsack_with_buffers(
     vars: &[KnapsackVar],
-    rc_slack: Option<Rational>,
-    residual: Rational,
+    rc_slack: Option<ActiveScalar>,
+    residual: ActiveScalar,
     ticks: &mut TickCounter,
     buffers: &mut KnapsackBuffers,
-) -> Rational {
+) -> ActiveScalar {
     buffers.forced.clear();
 
     let n = vars.len() as u64;
@@ -107,11 +105,11 @@ pub fn solve_knapsack_with_buffers(
     for v in vars {
         if v.a_j < 0 {
             let Some(w_j) = v.a_j.checked_neg() else {
-                return rc_slack.unwrap_or_else(Rational::zero);
+                return rc_slack.unwrap_or_else(ActiveScalar::zero);
             };
-            let Some(next_residual) = checked_add_wide(transformed_residual, Rational::from(w_j))
+            let Some(next_residual) = transformed_residual.checked_add(ActiveScalar::from(w_j))
             else {
-                return rc_slack.unwrap_or_else(Rational::zero);
+                return rc_slack.unwrap_or_else(ActiveScalar::zero);
             };
             transformed_residual = next_residual;
             buffers.transformed.push(TransformedVar {
@@ -144,10 +142,10 @@ pub fn solve_knapsack_with_buffers(
 
 fn solve_positive_knapsack(
     vars: &mut [TransformedVar],
-    rc_slack: Option<Rational>,
-    residual: Rational,
+    rc_slack: Option<ActiveScalar>,
+    residual: ActiveScalar,
     forced: &mut Vec<(VarId, bool)>,
-) -> Rational {
+) -> ActiveScalar {
     debug_assert!(vars.iter().all(|v| v.w_j >= 0));
     let has_complements = vars.iter().any(|v| v.complemented);
 
@@ -158,12 +156,12 @@ fn solve_positive_knapsack(
         (None, None) => std::cmp::Ordering::Equal,
     });
 
-    let zero = Rational::zero();
+    let zero = ActiveScalar::zero();
     let mut remaining = residual;
-    let mut y_c: Option<Rational> = None;
+    let mut y_c: Option<ActiveScalar> = None;
     let mut split_idx: Option<usize> = None;
     let mut phase_b_used = false;
-    let mut exact_fill_ratio: Option<Rational> = None;
+    let mut exact_fill_ratio: Option<ActiveScalar> = None;
     let mut exact_fill_complemented = false;
 
     // ── Greedy scan ────────────────────────────────────────────────────────
@@ -184,14 +182,13 @@ fn solve_positive_knapsack(
         let Some(r_i) = v.ratio else {
             break 'scan;
         };
-        let contribution = Rational::from(v.w_j);
+        let contribution = ActiveScalar::from(v.w_j);
 
         if remaining > zero {
             // Phase A: fill the knapsack.
             if contribution > remaining {
                 if let Some(sp) = rc_slack {
-                    let beneficial_via_slack =
-                        checked_add_wide(r_i, sp).is_some_and(|sum| sum <= zero);
+                    let beneficial_via_slack = r_i.checked_add(sp).is_some_and(|sum| sum <= zero);
                     if beneficial_via_slack {
                         v.chosen = true;
                         remaining -= contribution;
@@ -231,7 +228,7 @@ fn solve_positive_knapsack(
                         continue;
                     }
                     // Beneficial iff ratio + rc_slack < 0.
-                    let beneficial = checked_add_wide(r_i, sp).is_some_and(|sum| sum < zero);
+                    let beneficial = r_i.checked_add(sp).is_some_and(|sum| sum < zero);
                     if beneficial {
                         v.chosen = true;
                         remaining -= contribution;
@@ -257,7 +254,7 @@ fn solve_positive_knapsack(
 
     // ── Determine y_c ──────────────────────────────────────────────────────
     let used_fallback = y_c.is_none();
-    let mut exact_fill_force_split: Option<Rational> = None;
+    let mut exact_fill_force_split: Option<ActiveScalar> = None;
     let y_c = y_c.unwrap_or_else(|| {
         // When Phase B added variables or remaining was negative from the
         // start (without exact fill), the slack is active and the dual is −rc_slack.
@@ -277,8 +274,8 @@ fn solve_positive_knapsack(
         // was artificially restricted by the Phase B skip.
         let exact_fill_inactive_slack =
             exact_fill_ratio.is_some() && remaining == zero && !phase_b_used;
-        let mut lower: Option<Rational> = None;
-        let mut upper: Option<Rational> = if exact_fill_inactive_slack {
+        let mut lower: Option<ActiveScalar> = None;
+        let mut upper: Option<ActiveScalar> = if exact_fill_inactive_slack {
             None
         } else {
             rc_slack
@@ -306,7 +303,7 @@ fn solve_positive_knapsack(
                 });
             } else if exact_fill_inactive_slack {
                 let phase_b_neutral_or_better = rc_slack
-                    .and_then(|sp| checked_add_wide(r_i, sp))
+                    .and_then(|sp| r_i.checked_add(sp))
                     .is_some_and(|sum| sum <= zero);
                 if phase_b_neutral_or_better {
                     upper = Some(match upper {
@@ -353,7 +350,7 @@ fn solve_positive_knapsack(
         .filter(|&i| !vars[i].complemented)
         .and_then(|i| vars[i].ratio)
         .zip(rc_slack)
-        .is_some_and(|(r_i, sp)| checked_add_wide(r_i, sp).is_some_and(|sum| sum <= zero));
+        .is_some_and(|(r_i, sp)| r_i.checked_add(sp).is_some_and(|sum| sum <= zero));
     let suppress_complement_forcing = has_complements
         && (non_complemented_split_has_slack_alternative
             || ((used_fallback
@@ -370,7 +367,7 @@ fn solve_positive_knapsack(
                 continue;
             };
             let phase_b_neutral = rc_slack
-                .and_then(|sp| checked_add_wide(r_i, sp))
+                .and_then(|sp| r_i.checked_add(sp))
                 .is_some_and(|sum| sum == zero);
             if r_i == split || phase_b_neutral {
                 continue;
@@ -381,11 +378,11 @@ fn solve_positive_knapsack(
         } else {
             y_c
         };
-        let y_a = match checked_mul_wide(y_forcing, Rational::from(v.w_j)) {
+        let y_a = match y_forcing.checked_mul(ActiveScalar::from(v.w_j)) {
             Some(v) => v,
             None => continue,
         };
-        let rc_k = match checked_add_wide(v.c_j, -y_a) {
+        let rc_k = match v.c_j.checked_add(-y_a) {
             Some(v) => v,
             None => continue,
         };
@@ -400,10 +397,10 @@ fn solve_positive_knapsack(
 }
 
 #[inline]
-fn ratio_parts(c_j: Rational, w_j: i64) -> Option<Rational> {
+fn ratio_parts(c_j: ActiveScalar, w_j: i64) -> Option<ActiveScalar> {
     if w_j == 0 {
-        Some(Rational::from(i64::MAX))
+        Some(ActiveScalar::from(i64::MAX))
     } else {
-        checked_div_wide(c_j, Rational::from(w_j))
+        c_j.checked_div(ActiveScalar::from(w_j))
     }
 }

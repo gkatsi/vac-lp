@@ -243,6 +243,13 @@ impl Dyadic {
     }
 }
 
+impl From<i64> for Dyadic {
+    #[inline]
+    fn from(n: i64) -> Self {
+        Self::from_int(n)
+    }
+}
+
 impl fmt::Display for Dyadic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.exp.cmp(&0) {

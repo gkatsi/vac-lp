@@ -3,15 +3,13 @@
 //! Extracts an improving direction from a conflicting constraint via
 //! CDCL-style backward trail traversal and reason resolution.
 
-use num_traits::Zero;
-
 #[allow(unused_imports)]
 use crate::charge_span;
 use crate::ept::{EptBuffers, EptStepResult, compute_step_size_with_buffers};
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
-use crate::rational::{Rational, checked_add, checked_div, checked_mul};
 use crate::reduced_costs::ReducedCosts;
+use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
 use crate::ticks::{
     TickCounter,
@@ -27,13 +25,13 @@ const NO_INTRODUCER: u32 = u32::MAX;
 /// dense arrays can be reset in O(dirty) rather than O(all) time.
 pub struct Direction {
     /// Dense coefficient array indexed by VarId.
-    coeff: Vec<Rational>,
+    coeff: Vec<ActiveScalar>,
     /// Dense slack coefficient array indexed by ConstraintId.
-    slack_coeff: Vec<Rational>,
+    slack_coeff: Vec<ActiveScalar>,
     /// Dense equality resolution weight indexed by ConstraintId.
-    eq_weight: Vec<Rational>,
+    eq_weight: Vec<ActiveScalar>,
     /// Right-hand side.
-    pub rhs: Rational,
+    pub rhs: ActiveScalar,
     /// Variables with non-zero (or recently non-zero) coeff.
     dirty_vars: Vec<VarId>,
     /// Constraints with non-zero (or recently non-zero) slack_coeff.
@@ -49,7 +47,7 @@ impl Direction {
     /// Allocate a fresh direction buffer sized for `num_vars` variables and
     /// `num_constraints` constraints. Allocated once and reused via `reset`.
     pub fn new(num_vars: usize, num_constraints: usize) -> Self {
-        let zero = Rational::zero();
+        let zero = ActiveScalar::zero();
         Self {
             coeff: vec![zero; num_vars],
             slack_coeff: vec![zero; num_constraints],
@@ -64,19 +62,19 @@ impl Direction {
 
     /// Coefficient `c_j` of variable `j`.
     #[inline]
-    pub fn coeff(&self, j: VarId) -> Rational {
+    pub fn coeff(&self, j: VarId) -> ActiveScalar {
         self.coeff[j.0 as usize]
     }
 
     /// Slack coefficient `d_i` for inequality constraint `i`.
     #[inline]
-    pub fn slack_coeff(&self, i: ConstraintId) -> Rational {
+    pub fn slack_coeff(&self, i: ConstraintId) -> ActiveScalar {
         self.slack_coeff[i.0 as usize]
     }
 
     /// Equality resolution weight for constraint `i`.
     #[inline]
-    pub fn eq_weight(&self, i: ConstraintId) -> Rational {
+    pub fn eq_weight(&self, i: ConstraintId) -> ActiveScalar {
         self.eq_weight[i.0 as usize]
     }
 
@@ -105,7 +103,7 @@ impl Direction {
     /// Reset the direction to zero, ready for the next conflict analysis.
     /// O(dirty) cost — does not clear the full dense arrays.
     pub fn reset(&mut self) {
-        let zero = Rational::zero();
+        let zero = ActiveScalar::zero();
         for &j in &self.dirty_vars {
             self.coeff[j.0 as usize] = zero;
             self.introduced_by[j.0 as usize] = NO_INTRODUCER;
@@ -133,7 +131,7 @@ impl Direction {
 
         self.reset();
         self.rhs = other.rhs;
-        let zero = Rational::zero();
+        let zero = ActiveScalar::zero();
 
         for &j in &other.dirty_vars {
             let value = other.coeff[j.0 as usize];
@@ -163,8 +161,8 @@ impl Direction {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_slack_coeff_for_test(&mut self, i: ConstraintId, value: Rational) {
-        if self.slack_coeff[i.0 as usize] == Rational::zero() && value != Rational::zero() {
+    pub(crate) fn set_slack_coeff_for_test(&mut self, i: ConstraintId, value: ActiveScalar) {
+        if self.slack_coeff[i.0 as usize] == ActiveScalar::zero() && value != ActiveScalar::zero() {
             self.dirty_slacks.push(i);
         }
         self.slack_coeff[i.0 as usize] = value;
@@ -173,11 +171,13 @@ impl Direction {
     pub fn add_slack_coeff(
         &mut self,
         i: ConstraintId,
-        delta: Rational,
+        delta: ActiveScalar,
     ) -> Result<(), crate::rational::Overflow> {
         let old = self.slack_coeff[i.0 as usize];
-        let new_val = checked_add(old, delta)?;
-        if old == Rational::zero() && new_val != Rational::zero() {
+        let new_val = old
+            .checked_add_narrow(delta)
+            .ok_or(crate::rational::Overflow)?;
+        if old == ActiveScalar::zero() && new_val != ActiveScalar::zero() {
             self.dirty_slacks.push(i);
         }
         self.slack_coeff[i.0 as usize] = new_val;
@@ -187,23 +187,25 @@ impl Direction {
     pub fn add_eq_weight(
         &mut self,
         i: ConstraintId,
-        delta: Rational,
+        delta: ActiveScalar,
     ) -> Result<(), crate::rational::Overflow> {
         let old = self.eq_weight[i.0 as usize];
-        let new_val = checked_add(old, delta)?;
-        if old == Rational::zero() && new_val != Rational::zero() {
+        let new_val = old
+            .checked_add_narrow(delta)
+            .ok_or(crate::rational::Overflow)?;
+        if old == ActiveScalar::zero() && new_val != ActiveScalar::zero() {
             self.dirty_eq_weights.push(i);
         }
         self.eq_weight[i.0 as usize] = new_val;
         Ok(())
     }
 
-    pub fn set_coeff(&mut self, j: VarId, value: Rational) {
-        if self.coeff[j.0 as usize] == Rational::zero() && value != Rational::zero() {
+    pub fn set_coeff(&mut self, j: VarId, value: ActiveScalar) {
+        if self.coeff[j.0 as usize] == ActiveScalar::zero() && value != ActiveScalar::zero() {
             self.dirty_vars.push(j);
         }
         self.coeff[j.0 as usize] = value;
-        if value == Rational::zero() {
+        if value == ActiveScalar::zero() {
             self.introduced_by[j.0 as usize] = NO_INTRODUCER;
         }
     }
@@ -211,14 +213,14 @@ impl Direction {
     pub fn set_coeff_with_source(
         &mut self,
         j: VarId,
-        value: Rational,
+        value: ActiveScalar,
         source: Option<ConstraintId>,
     ) {
         let old = self.coeff[j.0 as usize];
-        if old == Rational::zero() && value != Rational::zero() {
+        if old == ActiveScalar::zero() && value != ActiveScalar::zero() {
             self.dirty_vars.push(j);
             self.introduced_by[j.0 as usize] = source.map_or(NO_INTRODUCER, |c| c.0);
-        } else if value == Rational::zero() {
+        } else if value == ActiveScalar::zero() {
             self.introduced_by[j.0 as usize] = NO_INTRODUCER;
         }
         self.coeff[j.0 as usize] = value;
@@ -300,8 +302,8 @@ fn fill_domain_bound_rows(
     }
 }
 
-fn damages_current_direction(trail: &Trail, j: VarId, c_j: Rational) -> bool {
-    let zero = Rational::zero();
+fn damages_current_direction(trail: &Trail, j: VarId, c_j: ActiveScalar) -> bool {
+    let zero = ActiveScalar::zero();
     match trail.value(j) {
         Some(false) => c_j > zero,
         Some(true) => c_j < zero,
@@ -309,17 +311,17 @@ fn damages_current_direction(trail: &Trail, j: VarId, c_j: Rational) -> bool {
     }
 }
 
-fn effective_rhs_fixed(dir: &Direction, fixed_set: &[Option<bool>]) -> Option<Rational> {
+fn effective_rhs_fixed(dir: &Direction, fixed_set: &[Option<bool>]) -> Option<ActiveScalar> {
     let mut rhs = dir.rhs;
     for &j in dir.dirty_vars() {
         let c_j = dir.coeff(j);
-        if c_j == Rational::zero() {
+        if c_j == ActiveScalar::zero() {
             continue;
         }
         let Some(v) = fixed_set.get(j.0 as usize).copied().flatten() else {
             continue;
         };
-        rhs = checked_add(rhs, -c_j * Rational::from(v as i64)).ok()?;
+        rhs = rhs.checked_add_narrow(-c_j * ActiveScalar::from(v as i64))?;
     }
     Some(rhs)
 }
@@ -330,7 +332,7 @@ fn has_resolvable_propagated_damaging_literal(
     rc: &ReducedCosts,
 ) -> bool {
     dir.dirty_vars().iter().any(|&j| {
-        dir.coeff(j) != Rational::zero()
+        dir.coeff(j) != ActiveScalar::zero()
             && !rc.rounding_zero(j)
             && damages_current_direction(trail, j, dir.coeff(j))
             && matches!(trail.reason(j), Reason::Propagated(e_id) if !rc.blocked_constraint(e_id))
@@ -344,7 +346,7 @@ fn consider_candidate(
     ept_buffers: &mut EptBuffers,
     best_dir: &mut Direction,
     has_best_dir: &mut bool,
-    best_score: &mut Option<Rational>,
+    best_score: &mut Option<ActiveScalar>,
 ) {
     let Some(rhs) = effective_rhs_fixed(dir, rc_fixed_set) else {
         return;
@@ -353,14 +355,14 @@ fn consider_candidate(
     let score =
         match compute_step_size_with_buffers(dir, rc, &mut tmp_ticks, rc_fixed_set, ept_buffers) {
             EptStepResult::Step(k) | EptStepResult::HeadroomCappedStep { applied_k: k, .. }
-                if k > Rational::zero() =>
+                if k > ActiveScalar::zero() =>
             {
-                match checked_mul(rhs, k) {
-                    Ok(v) => v,
-                    Err(_) => return,
+                match rhs.checked_mul_narrow(k) {
+                    Some(v) => v,
+                    None => return,
                 }
             }
-            EptStepResult::Infeasible => Rational::from(i64::MAX / 4),
+            EptStepResult::Infeasible => ActiveScalar::from(i64::MAX / 4),
             EptStepResult::Discard => return,
             EptStepResult::Step(_) | EptStepResult::HeadroomCappedStep { .. } => return,
         };
@@ -386,7 +388,7 @@ pub(crate) struct ConflictBuffers {
     weakened_generation: u32,
     e_row: Vec<(VarId, i64)>,
     row_scratch: Vec<(VarId, i64)>,
-    weakened_bounds: Vec<(ConstraintId, Rational)>,
+    weakened_bounds: Vec<(ConstraintId, ActiveScalar)>,
 }
 
 impl ConflictBuffers {
@@ -474,7 +476,7 @@ pub(crate) struct ConflictContext<'a> {
     pub(crate) matrix: &'a ConstraintMatrix,
     pub(crate) trail: &'a Trail,
     pub(crate) rc: &'a ReducedCosts,
-    pub(crate) theta: Rational,
+    pub(crate) theta: ActiveScalar,
     /// Trail position of the wall: the contiguous prefix `[0, wall)` holds the
     /// rc/foic-fixed `Virtual` literals. Conflict analysis never traverses below
     /// this point (§2.4); below-wall fixed variables pulled into the direction by
@@ -497,7 +499,7 @@ pub fn analyze_conflict(
     matrix: &ConstraintMatrix,
     trail: &Trail,
     rc: &ReducedCosts,
-    theta: Rational,
+    theta: ActiveScalar,
     dir: &mut Direction,
     ticks: &mut TickCounter,
     var_names: &[String],
@@ -545,31 +547,31 @@ pub(crate) fn analyze_conflict_with_buffers(
         let mut parts: Vec<String> = dir
             .dirty_vars()
             .iter()
-            .filter(|&&j| dir.coeff(j) != Rational::zero())
+            .filter(|&&j| dir.coeff(j) != ActiveScalar::zero())
             .map(|&j| format!("{}={}", vname(j), dir.coeff(j)))
             .collect();
         parts.extend(
             dir.dirty_slacks()
                 .iter()
-                .filter(|&&i| dir.slack_coeff(i) != Rational::zero())
+                .filter(|&&i| dir.slack_coeff(i) != ActiveScalar::zero())
                 .map(|&i| format!("slack(C{})={}", i.0, dir.slack_coeff(i))),
         );
         parts.join(" ")
     };
 
-    let zero = Rational::zero();
-    let sigma: Rational = if kind.overshoot() {
-        Rational::from(-1i64)
+    let zero = ActiveScalar::zero();
+    let sigma: ActiveScalar = if kind.overshoot() {
+        ActiveScalar::from(-1i64)
     } else {
-        Rational::from(1i64)
+        ActiveScalar::from(1i64)
     };
 
     // ── Initialise direction from conflicting constraint ───────────────────
 
-    dir.rhs = sigma * Rational::from(matrix.rhs(conflict_c));
+    dir.rhs = sigma * ActiveScalar::from(matrix.rhs(conflict_c));
 
     for (j, a_j) in matrix.row(conflict_c) {
-        let c_j = sigma * Rational::from(a_j);
+        let c_j = sigma * ActiveScalar::from(a_j);
         if c_j == zero {
             continue;
         }
@@ -626,35 +628,35 @@ pub(crate) fn analyze_conflict_with_buffers(
         // Print reduced costs of variables in the conflict constraint.
         if kind == ConflictKind::LpDual {
             // Collect unfixed variables with their knapsack ratio c_j/a_j, sorted.
-            let mut vars: Vec<(VarId, i64, Rational)> = matrix
+            let mut vars: Vec<(VarId, i64, ActiveScalar)> = matrix
                 .row(conflict_c)
                 .filter(|&(k, _)| !trail.is_fixed(k))
                 .map(|(k, a)| (k, a, rc.knapsack_cost(k)))
                 .collect();
             vars.sort_by(|a, b| {
                 let ra = if a.1 != 0 {
-                    a.2 / Rational::from(a.1)
+                    a.2 / ActiveScalar::from(a.1)
                 } else {
-                    Rational::from(i64::MAX)
+                    ActiveScalar::from(i64::MAX)
                 };
                 let rb = if b.1 != 0 {
-                    b.2 / Rational::from(b.1)
+                    b.2 / ActiveScalar::from(b.1)
                 } else {
-                    Rational::from(i64::MAX)
+                    ActiveScalar::from(i64::MAX)
                 };
                 ra.cmp(&rb)
             });
             // Greedy scan to find the split variable (same logic as knapsack solver).
-            let mut residual = Rational::from(matrix.rhs(conflict_c));
+            let mut residual = ActiveScalar::from(matrix.rhs(conflict_c));
             for &(k, a_k, _) in &vars {
                 if trail.is_fixed(k) && trail.value(k) == Some(true) {
-                    residual -= Rational::from(a_k);
+                    residual -= ActiveScalar::from(a_k);
                 }
             }
             let mut remaining = residual;
             let mut split_id: Option<VarId> = None;
             for &(k, a_k, _) in &vars {
-                let contribution = Rational::from(a_k);
+                let contribution = ActiveScalar::from(a_k);
                 if remaining > zero {
                     if a_k > 0 {
                         if contribution >= remaining {
@@ -680,7 +682,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                 .iter()
                 .map(|&(k, a, c)| {
                     let ratio = if a != 0 {
-                        format!("{}", c / Rational::from(a))
+                        format!("{}", c / ActiveScalar::from(a))
                     } else {
                         "∞".to_string()
                     };
@@ -738,7 +740,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     );
 
     let mut has_best_dir = false;
-    let mut best_score: Option<Rational> = None;
+    let mut best_score: Option<ActiveScalar> = None;
     consider_candidate(
         dir,
         rc,
@@ -892,10 +894,11 @@ pub(crate) fn analyze_conflict_with_buffers(
                         let oriented = sigma * a_k;
                         let bound = if !val_k && oriented < 0 {
                             buffers.lower_bounds[k.0 as usize]
-                                .map(|row| (row, Rational::from(-a_k), zero))
+                                .map(|row| (row, ActiveScalar::from(-a_k), zero))
                         } else if val_k && oriented > 0 {
-                            buffers.upper_bounds[k.0 as usize]
-                                .map(|row| (row, Rational::from(a_k), Rational::from(-1i64)))
+                            buffers.upper_bounds[k.0 as usize].map(|row| {
+                                (row, ActiveScalar::from(a_k), ActiveScalar::from(-1i64))
+                            })
                         } else {
                             None
                         };
@@ -904,22 +907,19 @@ pub(crate) fn analyze_conflict_with_buffers(
                         };
                         buffers.weakened_stamp[k.0 as usize] = weakened_stamp;
                         buffers.weakened_bounds.push((bound_row, beta));
-                        weakened_rhs_delta = match checked_add(
-                            weakened_rhs_delta,
-                            match checked_mul(beta, bound_rhs) {
-                                Ok(v) => v,
-                                Err(_) => return ConflictAnalysisResult::Abort,
-                            },
-                        ) {
-                            Ok(v) => v,
-                            Err(_) => return ConflictAnalysisResult::Abort,
+                        weakened_rhs_delta = match beta
+                            .checked_mul_narrow(bound_rhs)
+                            .and_then(|term| weakened_rhs_delta.checked_add_narrow(term))
+                        {
+                            Some(v) => v,
+                            None => return ConflictAnalysisResult::Abort,
                         };
                     }
 
                     // λ = -c_j / a_{E,j}
-                    let lambda = match checked_div(-c_j, Rational::from(a_e_j)) {
-                        Ok(v) => v,
-                        Err(_) => return ConflictAnalysisResult::Abort,
+                    let lambda = match (-c_j).checked_div_narrow(ActiveScalar::from(a_e_j)) {
+                        Some(v) => v,
+                        None => return ConflictAnalysisResult::Abort,
                     };
 
                     // Update other variables in E.
@@ -927,14 +927,14 @@ pub(crate) fn analyze_conflict_with_buffers(
                         if k == j || buffers.weakened_stamp[k.0 as usize] == weakened_stamp {
                             continue;
                         }
-                        let term = match checked_mul(lambda, Rational::from(a_k)) {
-                            Ok(v) => v,
-                            Err(_) => return ConflictAnalysisResult::Abort,
+                        let term = match lambda.checked_mul_narrow(ActiveScalar::from(a_k)) {
+                            Some(v) => v,
+                            None => return ConflictAnalysisResult::Abort,
                         };
                         let old = dir.coeff[k.0 as usize];
-                        let new_val = match checked_add(old, term) {
-                            Ok(v) => v,
-                            Err(_) => return ConflictAnalysisResult::Abort,
+                        let new_val = match old.checked_add_narrow(term) {
+                            Some(v) => v,
+                            None => return ConflictAnalysisResult::Abort,
                         };
                         dir.set_coeff_with_source(k, new_val, Some(e_id));
                     }
@@ -945,9 +945,9 @@ pub(crate) fn analyze_conflict_with_buffers(
                     // Update slack or eq_weight for E.
                     if matrix.is_equality(e_id) {
                         let old_ew = dir.eq_weight[e_id.0 as usize];
-                        let new_ew = match checked_add(old_ew, lambda) {
-                            Ok(v) => v,
-                            Err(_) => return ConflictAnalysisResult::Abort,
+                        let new_ew = match old_ew.checked_add_narrow(lambda) {
+                            Some(v) => v,
+                            None => return ConflictAnalysisResult::Abort,
                         };
                         if old_ew == zero && new_ew != zero {
                             dir.dirty_eq_weights.push(e_id);
@@ -956,9 +956,9 @@ pub(crate) fn analyze_conflict_with_buffers(
                     } else {
                         // d_E += λ × (−1)
                         let old_sc = dir.slack_coeff[e_id.0 as usize];
-                        let new_sc = match checked_add(old_sc, -lambda) {
-                            Ok(v) => v,
-                            Err(_) => return ConflictAnalysisResult::Abort,
+                        let new_sc = match old_sc.checked_add_narrow(-lambda) {
+                            Some(v) => v,
+                            None => return ConflictAnalysisResult::Abort,
                         };
                         if old_sc == zero && new_sc != zero {
                             dir.dirty_slacks.push(e_id);
@@ -967,14 +967,14 @@ pub(crate) fn analyze_conflict_with_buffers(
                     }
 
                     for &(bound_row, beta) in &buffers.weakened_bounds {
-                        let delta = match checked_mul(-lambda, beta) {
-                            Ok(v) => v,
-                            Err(_) => return ConflictAnalysisResult::Abort,
+                        let delta = match (-lambda).checked_mul_narrow(beta) {
+                            Some(v) => v,
+                            None => return ConflictAnalysisResult::Abort,
                         };
                         let old_sc = dir.slack_coeff[bound_row.0 as usize];
-                        let new_sc = match checked_add(old_sc, delta) {
-                            Ok(v) => v,
-                            Err(_) => return ConflictAnalysisResult::Abort,
+                        let new_sc = match old_sc.checked_add_narrow(delta) {
+                            Some(v) => v,
+                            None => return ConflictAnalysisResult::Abort,
                         };
                         if old_sc == zero && new_sc != zero {
                             dir.dirty_slacks.push(bound_row);
@@ -983,19 +983,19 @@ pub(crate) fn analyze_conflict_with_buffers(
                     }
 
                     // Update RHS: R += λ × (b_E + weakening rhs delta).
-                    let b_e = Rational::from(matrix.rhs(e_id));
-                    let weakened_rhs = match checked_add(b_e, weakened_rhs_delta) {
-                        Ok(v) => v,
-                        Err(_) => return ConflictAnalysisResult::Abort,
+                    let b_e = ActiveScalar::from(matrix.rhs(e_id));
+                    let weakened_rhs = match b_e.checked_add_narrow(weakened_rhs_delta) {
+                        Some(v) => v,
+                        None => return ConflictAnalysisResult::Abort,
                     };
-                    let rhs_delta = match checked_mul(lambda, weakened_rhs) {
-                        Ok(v) => v,
-                        Err(_) => return ConflictAnalysisResult::Abort,
+                    let rhs_delta = match lambda.checked_mul_narrow(weakened_rhs) {
+                        Some(v) => v,
+                        None => return ConflictAnalysisResult::Abort,
                     };
                     let old_rhs = dir.rhs;
-                    dir.rhs = match checked_add(dir.rhs, rhs_delta) {
-                        Ok(v) => v,
-                        Err(_) => return ConflictAnalysisResult::Abort,
+                    dir.rhs = match dir.rhs.checked_add_narrow(rhs_delta) {
+                        Some(v) => v,
+                        None => return ConflictAnalysisResult::Abort,
                     };
                     let resolved = &mut buffers.resolved_by_reason[e_id.0 as usize];
                     if !resolved.contains(&j) {

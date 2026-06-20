@@ -16,8 +16,9 @@
 
 use crate::dyadic::Dyadic;
 use crate::rational::{
-    Rational, checked_add_int, checked_add_wide, checked_div_int, checked_div_wide,
-    checked_mul_int, checked_mul_wide, checked_sub_wide, floor_toward_zero,
+    Rational, checked_add, checked_add_int, checked_add_wide, checked_div, checked_div_int,
+    checked_div_wide, checked_mul, checked_mul_int, checked_mul_wide, checked_sub_wide,
+    floor_toward_zero,
 };
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
@@ -37,6 +38,7 @@ pub trait Scalar:
     + Ord
     + std::fmt::Debug
     + std::fmt::Display
+    + From<i64>
     + Add<Output = Self>
     + Sub<Output = Self>
     + Mul<Output = Self>
@@ -69,6 +71,15 @@ pub trait Scalar:
     fn checked_add_int(self, k: i64) -> Option<Self>;
     fn checked_mul_int(self, k: i64) -> Option<Self>;
     fn checked_div_int(self, k: i64) -> Option<Self>;
+
+    /// Narrow checked arithmetic: for `Rational` these use the component-wise
+    /// `Ratio` checked ops, which may report overflow on a large-but-reducible
+    /// result (the historical behaviour of conflict analysis). For `Dyadic`,
+    /// which has only one representability notion, they are identical to the
+    /// `checked_*` methods above. Returns `None` on overflow / non-representable.
+    fn checked_add_narrow(self, rhs: Self) -> Option<Self>;
+    fn checked_mul_narrow(self, rhs: Self) -> Option<Self>;
+    fn checked_div_narrow(self, rhs: Self) -> Option<Self>;
 }
 
 impl Scalar for Rational {
@@ -146,6 +157,18 @@ impl Scalar for Rational {
     fn checked_div_int(self, k: i64) -> Option<Self> {
         checked_div_int(self, k)
     }
+    #[inline]
+    fn checked_add_narrow(self, rhs: Self) -> Option<Self> {
+        checked_add(self, rhs).ok()
+    }
+    #[inline]
+    fn checked_mul_narrow(self, rhs: Self) -> Option<Self> {
+        checked_mul(self, rhs).ok()
+    }
+    #[inline]
+    fn checked_div_narrow(self, rhs: Self) -> Option<Self> {
+        checked_div(self, rhs).ok()
+    }
 }
 
 impl Scalar for Dyadic {
@@ -212,6 +235,18 @@ impl Scalar for Dyadic {
     #[inline]
     fn checked_div_int(self, k: i64) -> Option<Self> {
         Dyadic::checked_div_int(self, k)
+    }
+    #[inline]
+    fn checked_add_narrow(self, rhs: Self) -> Option<Self> {
+        Dyadic::checked_add(self, rhs)
+    }
+    #[inline]
+    fn checked_mul_narrow(self, rhs: Self) -> Option<Self> {
+        Dyadic::checked_mul(self, rhs)
+    }
+    #[inline]
+    fn checked_div_narrow(self, rhs: Self) -> Option<Self> {
+        Dyadic::checked_div(self, rhs)
     }
 }
 
