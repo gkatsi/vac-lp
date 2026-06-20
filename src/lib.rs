@@ -1,6 +1,7 @@
 pub mod conflict;
 pub mod constraint_slack;
 pub mod debug;
+pub mod dyadic;
 pub mod ept;
 pub mod ffi;
 pub mod knapsack;
@@ -9,6 +10,7 @@ pub mod model;
 pub mod propagation;
 pub mod rational;
 pub mod reduced_costs;
+pub mod scalar;
 pub mod solver;
 pub mod sparse;
 pub mod ticks;

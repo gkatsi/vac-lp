@@ -144,6 +144,14 @@ pub fn checked_add_wide(a: Rational, b: Rational) -> Option<Rational> {
     ))
 }
 
+/// `a - b` using i128 intermediates (via [`checked_add_wide`] of the negation).
+///
+/// Returns `None` when the fully-reduced result does not fit in `Ratio<i64>`.
+pub fn checked_sub_wide(a: Rational, b: Rational) -> Option<Rational> {
+    let neg_b = Rational::new_raw(b.numer().checked_neg()?, *b.denom());
+    checked_add_wide(a, neg_b)
+}
+
 /// `a * b` using i128 intermediates for cross-cancellation and multiplication.
 ///
 /// Unlike [`checked_mul`], which relies on `num_traits::CheckedMul` and can

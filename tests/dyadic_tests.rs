@@ -1,0 +1,230 @@
+//! Differential tests for the dyadic scalar backend against the exact
+//! `Ratio<i64>` oracle, plus a synthetic "blocking rate" measurement.
+//!
+//! The contract under test: whenever a dyadic op returns `Some`, the result is
+//! *exactly* the rational result. `None` means "not representable in this
+//! backend" — for `+`, `-`, `*` that is overflow (rare in range); for `/` it is
+//! also the non-dyadic-quotient case, which is the cost the backend study cares
+//! about. None of this rounds.
+
+use proptest::prelude::*;
+use vac_lp::dyadic::Dyadic;
+use vac_lp::rational::{Rational, checked_add_wide, checked_div_wide, checked_mul_wide};
+
+/// Generated values stay in a range where both the operands and the results of
+/// `+`/`-`/`*`/exact `/` convert back to `Ratio<i64>` without overflow, so the
+/// oracle comparison is always well-defined.
+fn dyadic_strategy() -> impl Strategy<Value = Dyadic> {
+    (-2000i64..=2000, -12i16..=12).prop_map(|(base, exp)| Dyadic::new(base, exp).unwrap())
+}
+
+fn is_canonical(d: Dyadic) -> bool {
+    if d.base() == 0 {
+        d.exp() == 0
+    } else {
+        d.base() % 2 != 0
+    }
+}
+
+proptest! {
+    #[test]
+    fn new_is_canonical(base in -100_000i64..=100_000, exp in -50i16..=50) {
+        if let Some(d) = Dyadic::new(base, exp) {
+            prop_assert!(is_canonical(d));
+        }
+    }
+
+    #[test]
+    fn from_int_roundtrips(n in -1_000_000i64..=1_000_000) {
+        let d = Dyadic::from_int(n);
+        prop_assert!(is_canonical(d));
+        prop_assert_eq!(d.to_rational().unwrap(), Rational::from_integer(n));
+    }
+
+    #[test]
+    fn to_from_rational_roundtrips(d in dyadic_strategy()) {
+        let r = d.to_rational().unwrap();
+        prop_assert_eq!(Dyadic::from_rational_exact(r).unwrap(), d);
+    }
+
+    #[test]
+    fn add_matches_oracle(a in dyadic_strategy(), b in dyadic_strategy()) {
+        let (ar, br) = (a.to_rational().unwrap(), b.to_rational().unwrap());
+        if let Some(c) = a.checked_add(b) {
+            prop_assert!(is_canonical(c));
+            prop_assert_eq!(c.to_rational().unwrap(), checked_add_wide(ar, br).unwrap());
+        }
+    }
+
+    #[test]
+    fn sub_matches_oracle(a in dyadic_strategy(), b in dyadic_strategy()) {
+        let (ar, br) = (a.to_rational().unwrap(), b.to_rational().unwrap());
+        if let Some(c) = a.checked_sub(b) {
+            prop_assert!(is_canonical(c));
+            // a - b == a + (-b)
+            let neg_br = Rational::new(-*br.numer(), *br.denom());
+            prop_assert_eq!(c.to_rational().unwrap(), checked_add_wide(ar, neg_br).unwrap());
+        }
+    }
+
+    #[test]
+    fn mul_matches_oracle(a in dyadic_strategy(), b in dyadic_strategy()) {
+        let (ar, br) = (a.to_rational().unwrap(), b.to_rational().unwrap());
+        if let Some(c) = a.checked_mul(b) {
+            prop_assert!(is_canonical(c));
+            prop_assert_eq!(c.to_rational().unwrap(), checked_mul_wide(ar, br).unwrap());
+        }
+    }
+
+    #[test]
+    fn div_matches_oracle_when_representable(a in dyadic_strategy(), b in dyadic_strategy()) {
+        let (ar, br) = (a.to_rational().unwrap(), b.to_rational().unwrap());
+        match a.checked_div(b) {
+            Some(c) => {
+                prop_assert!(is_canonical(c));
+                prop_assert_eq!(c.to_rational().unwrap(), checked_div_wide(ar, br).unwrap());
+            }
+            None => {
+                // None is allowed only for div-by-zero or a genuinely non-dyadic
+                // quotient — never a silently-wrong answer.
+                prop_assert!(b.is_zero() || !is_dyadic(checked_div_wide(ar, br)));
+            }
+        }
+    }
+
+    #[test]
+    fn ordering_matches_oracle(a in dyadic_strategy(), b in dyadic_strategy()) {
+        let (ar, br) = (a.to_rational().unwrap(), b.to_rational().unwrap());
+        prop_assert_eq!(a.cmp(&b), ar.cmp(&br));
+    }
+}
+
+/// True iff `r` is `Some` and dyadic-representable.
+fn is_dyadic(r: Option<Rational>) -> bool {
+    r.and_then(Dyadic::from_rational_exact).is_some()
+}
+
+#[test]
+fn div_by_power_of_two_never_blocks() {
+    // Dividing by ±2^k is always exact (a pure exponent shift).
+    for base in [-9i64, -3, -1, 1, 3, 5, 7, 21] {
+        let a = Dyadic::from_int(base);
+        for k in 0..=10i16 {
+            let two_k = Dyadic::new(1, k).unwrap();
+            let q = a.checked_div(two_k).expect("divide by 2^k is exact");
+            assert_eq!(q.to_rational().unwrap(), Rational::new(base, 1i64 << k));
+        }
+    }
+}
+
+#[test]
+fn div_by_odd_nondivisor_blocks() {
+    // 1 / 3 is not dyadic -> must block (None), not round.
+    assert_eq!(Dyadic::from_int(1).checked_div(Dyadic::from_int(3)), None);
+    // 9 / 3 = 3 is exact.
+    assert_eq!(
+        Dyadic::from_int(9).checked_div(Dyadic::from_int(3)),
+        Some(Dyadic::from_int(3))
+    );
+}
+
+/// Synthetic blocking-rate measurement: over many random operand pairs, how
+/// often does the dyadic backend return `None` while the rational oracle
+/// returns a representable (i64-fitting) value? This is the op-level proxy for
+/// the convergence risk flagged in PERF_FINDINGS; the *solver-realistic* rate
+/// requires the full type-swap port and is not measured here.
+#[test]
+fn report_synthetic_blocking_rates() {
+    let mut rng: u64 = 0x9E3779B97F4A7C15;
+    let mut next = || {
+        // SplitMix64
+        rng = rng.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    };
+    let mut sample = || {
+        let base = (next() % 4001) as i64 - 2000;
+        let exp = (next() % 25) as i16 - 12;
+        Dyadic::new(base, exp).unwrap()
+    };
+
+    const N: usize = 200_000;
+    let (mut add_block, mut mul_block, mut div_block) = (0usize, 0usize, 0usize);
+    let (mut add_n, mut mul_n, mut div_n) = (0usize, 0usize, 0usize);
+
+    for _ in 0..N {
+        let a = sample();
+        let b = sample();
+        let (ar, br) = (a.to_rational().unwrap(), b.to_rational().unwrap());
+
+        if is_dyadic(checked_add_wide(ar, br)) {
+            add_n += 1;
+            if a.checked_add(b).is_none() {
+                add_block += 1;
+            }
+        }
+        if is_dyadic(checked_mul_wide(ar, br)) {
+            mul_n += 1;
+            if a.checked_mul(b).is_none() {
+                mul_block += 1;
+            }
+        }
+        if !b.is_zero() && is_dyadic(checked_div_wide(ar, br)) {
+            div_n += 1;
+            if a.checked_div(b).is_none() {
+                div_block += 1;
+            }
+        }
+    }
+
+    let pct = |b: usize, n: usize| {
+        if n == 0 {
+            0.0
+        } else {
+            100.0 * b as f64 / n as f64
+        }
+    };
+    eprintln!(
+        "synthetic dyadic blocking rates (N={N}): add {:.4}% ({}/{}), mul {:.4}% ({}/{}), div {:.4}% ({}/{})",
+        pct(add_block, add_n),
+        add_block,
+        add_n,
+        pct(mul_block, mul_n),
+        mul_block,
+        mul_n,
+        pct(div_block, div_n),
+        div_block,
+        div_n,
+    );
+
+    // Structural facts (not solver-realistic magnitudes):
+    // +/* are closed over dyadics, so in-range they never block.
+    assert_eq!(
+        add_block, 0,
+        "addition must never block when the result is dyadic"
+    );
+    assert_eq!(
+        mul_block, 0,
+        "multiplication must never block when the result is dyadic"
+    );
+    // Division is the lossy op: it must sometimes block (non-dyadic quotients
+    // were excluded from div_n, so div_block here is pure overflow — assert the
+    // *raw* non-dyadic rate is high instead).
+    let mut nondyadic_quotients = 0usize;
+    for _ in 0..N {
+        let a = sample();
+        let b = sample();
+        if b.is_zero() {
+            continue;
+        }
+        if a.checked_div(b).is_none() {
+            nondyadic_quotients += 1;
+        }
+    }
+    assert!(
+        nondyadic_quotients > N / 10,
+        "division should frequently produce non-dyadic (blocked) results; got {nondyadic_quotients}/{N}"
+    );
+}
