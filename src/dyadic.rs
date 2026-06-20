@@ -175,7 +175,11 @@ impl Dyadic {
             )?))
         } else {
             let den = shl_checked(1, (-(self.exp as i32)) as u32)?;
-            Some(Rational::new(self.base, den))
+            // Canonical form guarantees `base` is odd and `den` is a power of
+            // two, so they are coprime and `den > 0`: the `Ratio` is already in
+            // lowest terms with a positive denominator. Skip the gcd `Ratio::new`
+            // would otherwise run on every dual-state read.
+            Some(Rational::new_raw(self.base, den))
         }
     }
 

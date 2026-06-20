@@ -9,7 +9,7 @@ use num_traits::{Signed, Zero};
 use crate::charge_span;
 use crate::conflict::Direction;
 use crate::model::{ConstraintId, VarId};
-use crate::rational::{Rational, checked_add_wide, checked_div_wide, checked_mul_wide};
+use crate::rational::{Rational, checked_add_wide, checked_div_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
@@ -34,6 +34,13 @@ fn to_r(x: ActiveScalar) -> Rational {
 #[inline]
 fn rzero() -> Rational {
     <Rational as Zero>::zero()
+}
+
+/// `ActiveScalar` zero, disambiguated from `num_traits::Zero::zero` (the
+/// `Rational` backend implements both traits).
+#[inline]
+fn azero() -> ActiveScalar {
+    <ActiveScalar as Scalar>::zero()
 }
 
 #[derive(Default)]
@@ -77,15 +84,21 @@ enum EptPrecheckResult {
     NonVariableOverflow,
 }
 
-fn effective_rhs(dir: &Direction, rc_fixed_set: &[Option<bool>]) -> Option<Rational> {
-    let mut rhs = to_r(dir.rhs);
+/// Effective right-hand side `R = dir.rhs − Σ_{j rc-fixed} c_j·v_j`, computed
+/// natively in the active backend (pure `+,−,×` — no division — so it is closed
+/// in `Dyadic`). For the `Rational` backend the trait `checked_*` ops are the
+/// `_wide` i128 ops, so this is bit-identical to the previous lifted form.
+fn effective_rhs(dir: &Direction, rc_fixed_set: &[Option<bool>]) -> Option<ActiveScalar> {
+    let zero = azero();
+    let mut rhs = dir.rhs;
     for &j in dir.dirty_vars() {
-        let c_j = to_r(dir.coeff(j));
-        if c_j == rzero() {
+        let c_j = dir.coeff(j);
+        if c_j == zero {
             continue;
         }
         if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
-            rhs = checked_add_wide(rhs, -c_j * Rational::from(v as i64))?;
+            let term = c_j.checked_mul_int(v as i64)?;
+            rhs = rhs.checked_sub(term)?;
         }
     }
     Some(rhs)
@@ -142,8 +155,9 @@ fn precheck_ept_with_buffers(
     rc_fixed_set: &[Option<bool>],
     buffers: &mut EptBuffers,
 ) -> EptPrecheckResult {
-    let zero = rzero();
-    let rc_limit = Rational::from(i64::MAX / 4);
+    let zero = azero();
+    let rc_limit = ActiveScalar::from(i64::MAX / 4);
+    let neg_rc_limit = -rc_limit;
 
     buffers.rounding_offenders.clear();
     buffers.overflow_constraints.clear();
@@ -151,62 +165,59 @@ fn precheck_ept_with_buffers(
     buffers.slack_updates.clear();
     buffers.eq_updates.clear();
 
+    // The step is computed in exact `Rational` by the sweep, then coarsened to a
+    // value the backend can represent. Lift it into the backend once; from here
+    // the whole precheck is native `ActiveScalar` arithmetic (no per-element
+    // `Ratio` gcd, no `from_rational` round-trips). For the `Rational` backend
+    // `from_rational` is the identity and `checked_*` are the `_wide` i128 ops,
+    // so this is bit-identical to the previous lifted form. For `Dyadic` a
+    // non-representable `k` (only a non-dyadic search probe could be one, and the
+    // coarsened step and all search probes have power-of-two denominators, so it
+    // does not arise in practice) is reported as a non-variable overflow,
+    // prompting the caller to reduce the step.
+    let Some(k) = ActiveScalar::from_rational(k) else {
+        return EptPrecheckResult::NonVariableOverflow;
+    };
+
     let mut dz_increment = zero;
 
     for &j in dir.dirty_vars() {
-        let c_j = to_r(dir.coeff(j));
+        let c_j = dir.coeff(j);
         if c_j == zero || rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
             continue;
         }
 
-        let k_cj = match checked_mul_wide(k, c_j) {
-            Some(v) => v,
-            None => {
-                buffers.rounding_offenders.push(j);
-                continue;
-            }
+        let Some(k_cj) = k.checked_mul(c_j) else {
+            buffers.rounding_offenders.push(j);
+            continue;
         };
 
-        let s = to_r(rc.rc_signed(j));
+        let s = rc.rc_signed(j);
         let rc0 = if s > zero { s } else { zero };
         let rc1 = if s < zero { -s } else { zero };
 
-        let rc1_after = match checked_add_wide(rc1, -k_cj) {
-            Some(v) => v,
-            None => {
-                buffers.rounding_offenders.push(j);
-                continue;
-            }
+        let Some(rc1_after) = rc1.checked_sub(k_cj) else {
+            buffers.rounding_offenders.push(j);
+            continue;
         };
         let shift = rc0.min(rc1_after);
 
-        let new_s = match checked_add_wide(s, k_cj) {
-            Some(v) => v,
-            None => {
-                buffers.rounding_offenders.push(j);
-                continue;
-            }
+        let Some(new_s) = s.checked_add(k_cj) else {
+            buffers.rounding_offenders.push(j);
+            continue;
         };
 
-        if new_s > rc_limit || new_s < -rc_limit {
+        if new_s > rc_limit || new_s < neg_rc_limit {
             buffers.rounding_offenders.push(j);
             continue;
         }
 
-        // Representability in the active backend (identity for Rational; the
-        // power-of-two-denominator test for Dyadic). A non-representable result
-        // blocks the variable exactly like an i64 overflow does.
-        let Some(new_s_active) = ActiveScalar::from_rational(new_s) else {
-            buffers.rounding_offenders.push(j);
-            continue;
+        let Some(new_dz) = dz_increment.checked_add(shift) else {
+            return EptPrecheckResult::NonVariableOverflow;
         };
+        dz_increment = new_dz;
 
-        dz_increment = match checked_add_wide(dz_increment, shift) {
-            Some(v) => v,
-            None => return EptPrecheckResult::NonVariableOverflow,
-        };
-
-        buffers.var_updates.push((j, new_s_active));
+        buffers.var_updates.push((j, new_s));
     }
 
     if !buffers.rounding_offenders.is_empty() {
@@ -218,18 +229,16 @@ fn precheck_ept_with_buffers(
     let mut nonvariable_overflow = false;
 
     for &i in dir.dirty_slacks() {
-        let d_i = to_r(dir.slack_coeff(i));
+        let d_i = dir.slack_coeff(i);
         if d_i == zero {
             continue;
         }
-        let Some(k_di) = checked_mul_wide(k, d_i) else {
+        let Some(k_di) = k.checked_mul(d_i) else {
             buffers.overflow_constraints.push(i);
             nonvariable_overflow = true;
             continue;
         };
-        let new_slack =
-            checked_add_wide(to_r(rc.rc_slack(i)), -k_di).and_then(ActiveScalar::from_rational);
-        let Some(new_slack) = new_slack else {
+        let Some(new_slack) = rc.rc_slack(i).checked_sub(k_di) else {
             buffers.overflow_constraints.push(i);
             nonvariable_overflow = true;
             continue;
@@ -238,18 +247,16 @@ fn precheck_ept_with_buffers(
     }
 
     for &i in dir.dirty_eq_weights() {
-        let w_i = to_r(dir.eq_weight(i));
+        let w_i = dir.eq_weight(i);
         if w_i == zero {
             continue;
         }
-        let Some(k_wi) = checked_mul_wide(k, w_i) else {
+        let Some(k_wi) = k.checked_mul(w_i) else {
             buffers.overflow_constraints.push(i);
             nonvariable_overflow = true;
             continue;
         };
-        let new_eq =
-            checked_add_wide(to_r(rc.rc_slack(i)), k_wi).and_then(ActiveScalar::from_rational);
-        let Some(new_eq) = new_eq else {
+        let Some(new_eq) = rc.rc_slack(i).checked_add(k_wi) else {
             buffers.overflow_constraints.push(i);
             nonvariable_overflow = true;
             continue;
@@ -269,26 +276,21 @@ fn precheck_ept_with_buffers(
     };
 
     if rhs != zero {
-        let k_rhs = match checked_mul_wide(k, rhs) {
-            Some(v) => v,
-            None => return EptPrecheckResult::NonVariableOverflow,
+        let Some(k_rhs) = k.checked_mul(rhs) else {
+            return EptPrecheckResult::NonVariableOverflow;
         };
-        dz_increment = match checked_add_wide(dz_increment, k_rhs) {
-            Some(v) => v,
-            None => return EptPrecheckResult::NonVariableOverflow,
+        let Some(new_dz) = dz_increment.checked_add(k_rhs) else {
+            return EptPrecheckResult::NonVariableOverflow;
         };
+        dz_increment = new_dz;
     }
 
-    let Some(new_delta_zero) = checked_add_wide(to_r(rc.delta_zero()), dz_increment) else {
+    let Some(new_delta_zero) = rc.delta_zero().checked_add(dz_increment) else {
         return EptPrecheckResult::NonVariableOverflow;
     };
-    let dz_limit = Rational::from(i64::MAX / 4);
-    if new_delta_zero > dz_limit || new_delta_zero < -dz_limit {
+    if new_delta_zero > rc_limit || new_delta_zero < neg_rc_limit {
         return EptPrecheckResult::NonVariableOverflow;
     }
-    let Some(new_delta_zero) = ActiveScalar::from_rational(new_delta_zero) else {
-        return EptPrecheckResult::NonVariableOverflow;
-    };
 
     EptPrecheckResult::Ok { new_delta_zero }
 }
@@ -561,6 +563,10 @@ pub fn compute_step_size_with_buffers(
     let Some(rhs) = effective_rhs(dir, rc_fixed_set) else {
         return EptStepResult::Discard;
     };
+    // The breakpoint sweep is intrinsically rational (breakpoints are step
+    // ratios `rc/c_j` — division is not closed in `Dyadic`), so it runs in exact
+    // `Rational`. `effective_rhs` is now native; lift it once for the slope.
+    let rhs = to_r(rhs);
     buffers.breakpoints.clear();
     let mut slope = rhs; // initial slope = effective R (starts with zero c_j<0 contribution)
 
