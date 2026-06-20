@@ -475,7 +475,12 @@ pub(crate) struct ConflictContext<'a> {
     pub(crate) trail: &'a Trail,
     pub(crate) rc: &'a ReducedCosts,
     pub(crate) theta: Rational,
-    pub(crate) root_len: usize,
+    /// Trail position of the wall: the contiguous prefix `[0, wall)` holds the
+    /// rc/foic-fixed `Virtual` literals. Conflict analysis never traverses below
+    /// this point (§2.4); below-wall fixed variables pulled into the direction by
+    /// resolution stay as constants, folded into the effective RHS exactly as
+    /// before.
+    pub(crate) wall: usize,
     pub(crate) rc_fixed_set: &'a [Option<bool>],
     pub(crate) ticks: &'a mut TickCounter,
     pub(crate) var_names: &'a [String],
@@ -502,7 +507,7 @@ pub fn analyze_conflict(
         trail,
         rc,
         theta,
-        root_len: 0,
+        wall: 0,
         rc_fixed_set: &[],
         ticks,
         var_names,
@@ -523,7 +528,7 @@ pub(crate) fn analyze_conflict_with_buffers(
         trail,
         rc,
         theta,
-        root_len: _root_len,
+        wall,
         rc_fixed_set,
         ticks,
         var_names,
@@ -748,7 +753,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     loop {
         let current_pass = buffers.next_pass_stamp();
         let mut pass_progress = false;
-        for j in trail.iter_rev() {
+        for j in trail.iter_rev_above(*wall) {
             let c_j = dir.coeff[j.0 as usize];
             if c_j == zero {
                 continue;

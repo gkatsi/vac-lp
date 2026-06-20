@@ -1125,7 +1125,7 @@ pub fn vac_with_stats(
                 trail,
                 rc,
                 theta,
-                root_len,
+                wall: rc_fixed.len(),
                 rc_fixed_set: &rc_fixed_set,
                 ticks,
                 var_names: problem.var_names,

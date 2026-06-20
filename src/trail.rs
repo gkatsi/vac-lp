@@ -154,6 +154,19 @@ impl Trail {
         self.literals.iter().rev().map(|&lit| Self::decode(lit).0)
     }
 
+    /// Iterate over trail variables above position `wall` (i.e. positions
+    /// `[wall, len)`) from most-recently-pushed down to `wall`, stopping *at*
+    /// the wall. Used by conflict analysis to avoid traversing the contiguous
+    /// prefix of rc/foic-fixed literals, which it must never cross (§2.4).
+    /// `wall` is clamped to `len()`.
+    pub fn iter_rev_above(&self, wall: usize) -> impl Iterator<Item = VarId> + '_ {
+        let wall = wall.min(self.literals.len());
+        self.literals[wall..]
+            .iter()
+            .rev()
+            .map(|&lit| Self::decode(lit).0)
+    }
+
     /// Iterate over trail variables in push order.
     pub fn iter(&self) -> impl Iterator<Item = VarId> + '_ {
         self.literals.iter().map(|&lit| Self::decode(lit).0)
