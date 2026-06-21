@@ -1,4 +1,4 @@
-use vac_lp::lp_parser::{ParseError, parse_lp, parse_lp_with_warnings};
+use vac_lp::lp_parser::{ParseError, parse_lp, parse_lp_with_warnings, read_lp_file};
 use vac_lp::model::{ConstraintId, Problem, VarId};
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::scalar::a as r;
@@ -756,4 +756,69 @@ End
     assert_eq!(model.num_vars, 2);
     assert_eq!(model.obj[0], 1); // x2's obj coeff = 1
     assert_eq!(model.obj[1], 1); // x1's obj coeff = 1
+}
+
+// ── Compressed input: read_lp_file transparently decompresses .gz / .xz ──────
+
+#[test]
+fn read_lp_file_handles_gz_and_xz() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let lp = "\
+Minimize
+  obj: x1 + x2
+
+Subject To
+  c1: x1 + x2 >= 1
+
+Binary
+  x1 x2
+
+End
+";
+
+    // Helper: pipe `lp` through a compressor and write the result to `path`.
+    let compress_to = |program: &str, path: &std::path::Path| {
+        let mut child = Command::new(program)
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::from(std::fs::File::create(path).unwrap()))
+            .spawn()
+            .unwrap_or_else(|_| panic!("{program} not available"));
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(lp.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+
+    let dir = std::env::temp_dir();
+    let plain = dir.join("vac_lp_read_test.lp");
+    let gz = dir.join("vac_lp_read_test.lp.gz");
+    let xz = dir.join("vac_lp_read_test.lp.xz");
+
+    std::fs::write(&plain, lp).unwrap();
+    compress_to("gzip", &gz);
+    compress_to("xz", &xz);
+
+    let from_plain = read_lp_file(&plain).unwrap();
+    assert_eq!(from_plain, lp);
+    assert_eq!(read_lp_file(&gz).unwrap(), lp);
+    assert_eq!(read_lp_file(&xz).unwrap(), lp);
+
+    // All three parse to identical models.
+    let (m_plain, _) = parse_lp(&from_plain).unwrap();
+    let (m_gz, _) = parse_lp(&read_lp_file(&gz).unwrap()).unwrap();
+    let (m_xz, _) = parse_lp(&read_lp_file(&xz).unwrap()).unwrap();
+    assert_eq!(m_plain.num_vars, m_gz.num_vars);
+    assert_eq!(m_plain.num_vars, m_xz.num_vars);
+    assert_eq!(m_plain.num_constraints, m_gz.num_constraints);
+    assert_eq!(m_plain.num_constraints, m_xz.num_constraints);
+
+    let _ = std::fs::remove_file(&plain);
+    let _ = std::fs::remove_file(&gz);
+    let _ = std::fs::remove_file(&xz);
 }

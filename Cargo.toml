@@ -17,6 +17,8 @@ default = []
 dyadic = []
 
 [dependencies]
+flate2 = "1"
+lzma-rs = "0.3"
 num-rational = "0.4"
 num-bigint = "0.4"
 num-traits = "0.2"

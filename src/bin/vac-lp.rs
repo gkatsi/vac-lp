@@ -1,6 +1,9 @@
 //! Standalone VAC-LP solver binary (§9).
 //!
-//! Usage: vac-lp [OPTIONS] <input.lp>
+//! Usage: vac-lp [OPTIONS] <input.lp[.gz|.xz]>
+//!
+//! The input file is decompressed transparently when its extension is `.gz`
+//! (gzip) or `.xz` (LZMA2); any other extension is read verbatim.
 //!
 //! Options:
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
@@ -16,11 +19,10 @@
 
 use std::collections::BTreeSet;
 use std::env;
-use std::fs;
 use std::process;
 
 use vac_lp::debug::set_debug_output_enabled;
-use vac_lp::lp_parser::parse_lp_with_warnings;
+use vac_lp::lp_parser::{parse_lp_with_warnings, read_lp_file};
 use vac_lp::rational::Rational;
 use vac_lp::solver::{IterPhase, SolveResult, SolveStats, Solver};
 
@@ -209,7 +211,7 @@ fn main() {
     let input_path = match input_file {
         Some(p) => p,
         None => {
-            eprintln!("Usage: vac-lp [OPTIONS] <input.lp>");
+            eprintln!("Usage: vac-lp [OPTIONS] <input.lp[.gz|.xz]>");
             eprintln!("Options:");
             eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
             eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
@@ -230,7 +232,7 @@ fn main() {
     if verbose {
         eprintln!("reading {input_path} ...");
     }
-    let content = match fs::read_to_string(&input_path) {
+    let content = match read_lp_file(&input_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: cannot read {}: {}", input_path, e);

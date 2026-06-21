@@ -6,8 +6,53 @@
 //! `Maximize` negates the objective.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufReader, Read};
+use std::path::Path;
 
 use crate::model::{Model, ModelBuilder};
+
+/// Read an LP instance from `path`, transparently decompressing based on the
+/// file extension:
+///
+/// - `.gz`  — gzip (DEFLATE)
+/// - `.xz`  — xz / LZMA2
+/// - anything else — read as-is
+///
+/// The decompressed contents are returned as a UTF-8 `String`.
+pub fn read_lp_file(path: impl AsRef<Path>) -> io::Result<String> {
+    let path = path.as_ref();
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+
+    let bytes = match ext.as_deref() {
+        Some("gz") => {
+            let mut buf = Vec::new();
+            flate2::read::GzDecoder::new(reader).read_to_end(&mut buf)?;
+            buf
+        }
+        Some("xz") => {
+            let mut reader = reader;
+            let mut buf = Vec::new();
+            lzma_rs::xz_decompress(&mut reader, &mut buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            buf
+        }
+        _ => {
+            let mut reader = reader;
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf)?;
+            buf
+        }
+    };
+
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
 
 /// Structured warnings emitted while normalizing an LP file.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
