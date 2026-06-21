@@ -977,6 +977,165 @@ ENDATA
     assert!(warnings.non_boolean_bounds_vars.is_empty());
 }
 
+// ── MPS indicator constraints (big-M linearization) ─────────────────────────
+
+/// `y = 1 -> x1 + x2 <= 1`. With `maxL = 2`, the smallest big-M is `2 - 1 = 1`,
+/// giving `x1 + x2 + y <= 2` (stored negated as a `>=` row).
+#[test]
+fn mps_indicator_le_trigger_one() {
+    let mps = "\
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x1        obj            1   c1             1
+    x2        c1             1
+RHS
+    rhs       c1             1
+INDICATORS
+ IF c1 y 1
+ENDATA
+";
+    let (model, w) = parse_mps_with_warnings(mps).unwrap();
+    assert!(w.indicators_linearized);
+    // Variable order: x1, x2, then y (registered in INDICATORS).
+    assert_eq!(model.var_names, vec!["x1", "x2", "y"]);
+    // The indicator constraint is row 0; `<=` is stored negated as `>=`.
+    assert_eq!(model.matrix.rhs(ConstraintId(0)), -2);
+    assert_eq!(
+        model.matrix.row(ConstraintId(0)).collect::<Vec<_>>(),
+        vec![(VarId(0), -1), (VarId(1), -1), (VarId(2), -1)]
+    );
+}
+
+/// `y = 1 -> x1 + x2 >= 1`. With `minL = 0`, the smallest big-M is `1 - 0 = 1`,
+/// giving `x1 + x2 - y >= 0`.
+#[test]
+fn mps_indicator_ge_trigger_one() {
+    let mps = "\
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    x1        obj            1   c1             1
+    x2        c1             1
+RHS
+    rhs       c1             1
+INDICATORS
+ IF c1 y 1
+ENDATA
+";
+    let (model, _) = parse_mps(mps).unwrap();
+    assert_eq!(model.matrix.rhs(ConstraintId(0)), 0);
+    assert_eq!(
+        model.matrix.row(ConstraintId(0)).collect::<Vec<_>>(),
+        vec![(VarId(0), 1), (VarId(1), 1), (VarId(2), -1)]
+    );
+}
+
+/// `y = 0 -> x1 + x2 <= 1`. Trigger value 0 flips the sign of the `M` term:
+/// `x1 + x2 - y <= 1` (stored negated).
+#[test]
+fn mps_indicator_le_trigger_zero() {
+    let mps = "\
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x1        obj            1   c1             1
+    x2        c1             1
+RHS
+    rhs       c1             1
+INDICATORS
+ IF c1 y 0
+ENDATA
+";
+    let (model, _) = parse_mps(mps).unwrap();
+    assert_eq!(model.matrix.rhs(ConstraintId(0)), -1);
+    assert_eq!(
+        model.matrix.row(ConstraintId(0)).collect::<Vec<_>>(),
+        vec![(VarId(0), -1), (VarId(1), -1), (VarId(2), 1)]
+    );
+}
+
+/// When the controlled row already holds over the whole `[0,1]` box (`M <= 0`),
+/// the indicator is trivially satisfiable and emits no constraint.
+#[test]
+fn mps_indicator_redundant_row_is_skipped() {
+    // x1 + x2 <= 5 is always true for binaries, so nothing is emitted.
+    let mps = "\
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x1        obj            1   c1             1
+    x2        c1             1
+RHS
+    rhs       c1             5
+INDICATORS
+ IF c1 y 1
+ENDATA
+";
+    let (model, _) = parse_mps(mps).unwrap();
+    // Only the per-variable [0,1] bound rows remain: 3 vars * 2 = 6.
+    assert_eq!(model.num_constraints, 6);
+}
+
+/// An equality indicator linearizes into both a `<=` and a `>=` big-M row.
+#[test]
+fn mps_indicator_equality_emits_two_rows() {
+    let mps = "\
+ROWS
+ N  obj
+ E  c1
+COLUMNS
+    x1        obj            1   c1             1
+    x2        c1             1
+RHS
+    rhs       c1             1
+INDICATORS
+ IF c1 y 1
+ENDATA
+";
+    let (model, _) = parse_mps(mps).unwrap();
+    // Two indicator rows + 3 vars * 2 bound rows.
+    assert_eq!(model.num_constraints, 2 + 6);
+}
+
+#[test]
+fn mps_indicator_rejects_bad_trigger_value() {
+    let mps = "\
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x1        obj            1   c1             1
+RHS
+    rhs       c1             1
+INDICATORS
+ IF c1 y 2
+ENDATA
+";
+    assert!(matches!(parse_mps(mps), Err(ParseError::Syntax(_))));
+}
+
+#[test]
+fn mps_indicator_unknown_row_errors() {
+    let mps = "\
+ROWS
+ N  obj
+ L  c1
+COLUMNS
+    x1        obj            1   c1             1
+RHS
+    rhs       c1             1
+INDICATORS
+ IF nosuchrow y 1
+ENDATA
+";
+    assert!(matches!(parse_mps(mps), Err(ParseError::Syntax(_))));
+}
+
 #[test]
 fn mps_missing_objective_row_errors() {
     let mps = "\

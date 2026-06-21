@@ -113,12 +113,15 @@ pub struct ParseWarnings {
     pub missing_bounds_vars: Vec<String>,
     /// Variables with explicit bounds outside `[0,1]`.
     pub non_boolean_bounds_vars: Vec<String>,
+    /// One or more indicator constraints were linearized via a big-M encoding.
+    pub indicators_linearized: bool,
 }
 
 impl ParseWarnings {
     /// True when no warning should be printed.
     pub fn is_empty(&self) -> bool {
         !self.integrality_relaxed
+            && !self.indicators_linearized
             && self.missing_bounds_vars.is_empty()
             && self.non_boolean_bounds_vars.is_empty()
     }
@@ -171,6 +174,13 @@ impl ParseWarnings {
         if self.integrality_relaxed {
             warnings.push(
                 "Solving LP relaxation — integrality constraints are relaxed to [0,1] bounds."
+                    .to_string(),
+            );
+        }
+        if self.indicators_linearized {
+            warnings.push(
+                "Indicator constraints linearized with a big-M encoding — the LP relaxation may \
+                 be weaker than the original problem."
                     .to_string(),
             );
         }
@@ -406,6 +416,8 @@ pub fn parse_lp_with_warnings(input: &str) -> Result<(Model, ParseWarnings), Par
         var_map,
         bounds,
         integrality_warning,
+        // The LP format has no indicator constraints.
+        indicators_linearized: false,
     })
 }
 
@@ -420,6 +432,7 @@ struct AssembledProblem {
     var_map: HashMap<String, usize>,
     bounds: HashMap<String, ExplicitBounds>,
     integrality_warning: bool,
+    indicators_linearized: bool,
 }
 
 /// Turn an [`AssembledProblem`] into a [`Model`], normalizing every variable to
@@ -433,6 +446,7 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
         var_map,
         bounds,
         integrality_warning,
+        indicators_linearized,
     } = p;
 
     let mut b = ModelBuilder::new();
@@ -500,6 +514,7 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
             integrality_relaxed: integrality_warning,
             missing_bounds_vars,
             non_boolean_bounds_vars,
+            indicators_linearized,
         },
     ))
 }
@@ -561,6 +576,7 @@ pub fn parse_mps_with_warnings(input: &str) -> Result<(Model, ParseWarnings), Pa
                 "RHS" => MpsSection::Rhs,
                 "RANGES" => MpsSection::Ranges,
                 "BOUNDS" => MpsSection::Bounds,
+                "INDICATORS" => MpsSection::Indicators,
                 "ENDATA" => break,
                 other => {
                     return Err(ParseError::Syntax(format!(
@@ -610,6 +626,7 @@ pub fn parse_mps_with_warnings(input: &str) -> Result<(Model, ParseWarnings), Pa
                             terms: Vec::new(),
                             rhs: 0,
                             range: None,
+                            indicator: None,
                         });
                     }
                     other => {
@@ -721,6 +738,42 @@ pub fn parse_mps_with_warnings(input: &str) -> Result<(Model, ParseWarnings), Pa
                 apply_mps_bound(&btype, col, value, &mut bounds)
                     .map_err(|e| e.with_line(line_num))?;
             }
+            MpsSection::Indicators => {
+                // `IF  <row>  <binary_var>  <0|1>`.
+                if fields.len() < 4 || !fields[0].eq_ignore_ascii_case("IF") {
+                    return Err(ParseError::Syntax(format!(
+                        "line {}: malformed INDICATORS entry (expected `IF row var value`)",
+                        line_num
+                    )));
+                }
+                let row_name = fields[1];
+                let trigger_var = fields[2];
+                let trigger_val = parse_mps_int(fields[3]).map_err(|e| e.with_line(line_num))?;
+                if trigger_val != 0 && trigger_val != 1 {
+                    return Err(ParseError::Syntax(format!(
+                        "line {}: indicator trigger value must be 0 or 1, got {}",
+                        line_num, trigger_val
+                    )));
+                }
+                ensure_var_registered(trigger_var, &mut var_order, &mut var_map);
+                match row_index.get(row_name) {
+                    Some(&idx) => {
+                        if rows[idx].indicator.is_some() {
+                            return Err(ParseError::Syntax(format!(
+                                "line {}: row {} already has an indicator",
+                                line_num, row_name
+                            )));
+                        }
+                        rows[idx].indicator = Some((trigger_var.to_string(), trigger_val));
+                    }
+                    None => {
+                        return Err(ParseError::Syntax(format!(
+                            "line {}: INDICATORS references unknown row: {}",
+                            line_num, row_name
+                        )));
+                    }
+                }
+            }
         }
     }
 
@@ -728,10 +781,15 @@ pub fn parse_mps_with_warnings(input: &str) -> Result<(Model, ParseWarnings), Pa
         return Err(ParseError::MissingSection("objective (N) row".to_string()));
     }
 
-    // Expand rows (applying RANGES) into single-sided RawConstraints.
+    // Expand rows (applying RANGES and INDICATORS) into single-sided
+    // RawConstraints.
+    let mut indicators_linearized = false;
     let mut raw_constraints: Vec<RawConstraint> = Vec::with_capacity(rows.len());
     for row in rows {
-        expand_mps_row(row, &mut raw_constraints);
+        if row.indicator.is_some() {
+            indicators_linearized = true;
+        }
+        expand_mps_row(row, &mut raw_constraints)?;
     }
 
     assemble_model(AssembledProblem {
@@ -742,6 +800,7 @@ pub fn parse_mps_with_warnings(input: &str) -> Result<(Model, ParseWarnings), Pa
         var_map,
         bounds,
         integrality_warning,
+        indicators_linearized,
     })
 }
 
@@ -755,6 +814,7 @@ enum MpsSection {
     Rhs,
     Ranges,
     Bounds,
+    Indicators,
 }
 
 /// A constraint row accumulated while scanning an MPS file.
@@ -763,6 +823,10 @@ struct MpsRow {
     terms: Vec<(i64, String)>,
     rhs: i64,
     range: Option<i64>,
+    /// `Some((trigger_var, trigger_value))` when an `INDICATORS` entry makes
+    /// this row conditional; the row is enforced only when `trigger_var ==
+    /// trigger_value`.
+    indicator: Option<(String, i64)>,
 }
 
 fn parse_objsense(sense: &str, line_num: usize) -> Result<bool, ParseError> {
@@ -862,15 +926,28 @@ fn apply_mps_bound(
     Ok(())
 }
 
-/// Expand one (possibly ranged) MPS row into one or two single-sided
-/// constraints, appending them to `out`.
-fn expand_mps_row(row: MpsRow, out: &mut Vec<RawConstraint>) {
+/// Expand one MPS row into the single-sided constraints it contributes,
+/// appending them to `out`. A row may carry at most one of a RANGES range or an
+/// INDICATORS trigger.
+fn expand_mps_row(row: MpsRow, out: &mut Vec<RawConstraint>) -> Result<(), ParseError> {
     let MpsRow {
         op,
         terms,
         rhs,
         range,
+        indicator,
     } = row;
+
+    if let Some((trigger_var, trigger_val)) = indicator {
+        if range.is_some() {
+            return Err(ParseError::Syntax(
+                "a row cannot have both a RANGES range and an INDICATORS trigger".to_string(),
+            ));
+        }
+        expand_indicator_row(op, terms, rhs, &trigger_var, trigger_val, out);
+        return Ok(());
+    }
+
     match range {
         None => out.push(RawConstraint { terms, op, rhs }),
         Some(r) => {
@@ -897,6 +974,109 @@ fn expand_mps_row(row: MpsRow, out: &mut Vec<RawConstraint>) {
                 rhs: upper,
             });
         }
+    }
+    Ok(())
+}
+
+/// Add `coeff * var` to a term list, merging into an existing entry for `var`.
+fn add_term(terms: &mut Vec<(i64, String)>, coeff: i64, var: &str) {
+    if let Some(entry) = terms.iter_mut().find(|(_, name)| name == var) {
+        entry.0 += coeff;
+    } else {
+        terms.push((coeff, var.to_string()));
+    }
+}
+
+/// Linearize an indicator row `trigger_var == trigger_val -> (terms op rhs)`
+/// using the smallest big-M derived from the `[0,1]` variable box.
+///
+/// For `L(x) = Σ a_j x_j` over `x_j ∈ {0,1}`, the activity bounds are
+/// `maxL = Σ max(a_j, 0)` and `minL = Σ min(a_j, 0)`. With `M` chosen so the
+/// relaxed row is exactly vacuous in the off-state:
+/// `L ≤ rhs` uses `M = maxL - rhs`, and `L ≥ rhs` uses `M = rhs - minL`.
+///
+/// When `M ≤ 0` the row already holds for every point in the box, so the
+/// indicator is trivially satisfiable and contributes no constraint.
+fn expand_indicator_row(
+    op: Op,
+    terms: Vec<(i64, String)>,
+    rhs: i64,
+    trigger_var: &str,
+    trigger_val: i64,
+    out: &mut Vec<RawConstraint>,
+) {
+    match op {
+        Op::Le => push_indicator_le(terms, rhs, trigger_var, trigger_val, out),
+        Op::Ge => push_indicator_ge(terms, rhs, trigger_var, trigger_val, out),
+        Op::Eq => {
+            // An equality is the conjunction of `≤ rhs` and `≥ rhs`.
+            push_indicator_le(terms.clone(), rhs, trigger_var, trigger_val, out);
+            push_indicator_ge(terms, rhs, trigger_var, trigger_val, out);
+        }
+    }
+}
+
+fn push_indicator_le(
+    mut terms: Vec<(i64, String)>,
+    rhs: i64,
+    trigger_var: &str,
+    trigger_val: i64,
+    out: &mut Vec<RawConstraint>,
+) {
+    let max_l: i64 = terms.iter().map(|(c, _)| (*c).max(0)).sum();
+    let m = max_l - rhs;
+    if m <= 0 {
+        return; // `L ≤ rhs` already holds for every point in [0,1]^n.
+    }
+    // Active iff trigger_var == trigger_val:
+    //   val 1:  L + M y ≤ rhs + M
+    //   val 0:  L − M y ≤ rhs
+    if trigger_val == 1 {
+        add_term(&mut terms, m, trigger_var);
+        out.push(RawConstraint {
+            terms,
+            op: Op::Le,
+            rhs: rhs + m,
+        });
+    } else {
+        add_term(&mut terms, -m, trigger_var);
+        out.push(RawConstraint {
+            terms,
+            op: Op::Le,
+            rhs,
+        });
+    }
+}
+
+fn push_indicator_ge(
+    mut terms: Vec<(i64, String)>,
+    rhs: i64,
+    trigger_var: &str,
+    trigger_val: i64,
+    out: &mut Vec<RawConstraint>,
+) {
+    let min_l: i64 = terms.iter().map(|(c, _)| (*c).min(0)).sum();
+    let m = rhs - min_l;
+    if m <= 0 {
+        return; // `L ≥ rhs` already holds for every point in [0,1]^n.
+    }
+    // Active iff trigger_var == trigger_val:
+    //   val 1:  L − M y ≥ rhs − M
+    //   val 0:  L + M y ≥ rhs
+    if trigger_val == 1 {
+        add_term(&mut terms, -m, trigger_var);
+        out.push(RawConstraint {
+            terms,
+            op: Op::Ge,
+            rhs: rhs - m,
+        });
+    } else {
+        add_term(&mut terms, m, trigger_var);
+        out.push(RawConstraint {
+            terms,
+            op: Op::Ge,
+            rhs,
+        });
     }
 }
 
