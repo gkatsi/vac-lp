@@ -62,6 +62,12 @@ struct TransformedVar {
     w_j: i64,
     c_j: ActiveScalar,
     complemented: bool,
+    /// The dual ratio `c_j / w_j`, or `None` when it is not representable in the
+    /// active backend (always `Some` on `Rational`; `None` on the dyadic backend
+    /// for a non-dyadic quotient). It is the materialized dual value: ordering
+    /// and slack comparisons of *blocked* ratios fall back to the division-free
+    /// cross-multiplication helpers, so a `None` here no longer mis-sorts the
+    /// variable as it did before.
     ratio: Option<ActiveScalar>,
     chosen: bool,
 }
@@ -153,11 +159,15 @@ fn solve_positive_knapsack(
     debug_assert!(vars.iter().all(|v| v.w_j >= 0));
     let has_complements = vars.iter().any(|v| v.complemented);
 
+    // Order by ratio. When both ratios are representable (always on `Rational`,
+    // and the dyadic-friendly case otherwise) compare the precomputed values
+    // directly — gcd-free, identical to the pre-refactor sort. Only when a ratio
+    // blocked (dyadic, non-dyadic quotient) fall back to the division-free
+    // cross-multiplication, which orders the blocked variable correctly instead
+    // of dumping it last.
     vars.sort_unstable_by(|a, b| match (a.ratio, b.ratio) {
-        (Some(a), Some(b)) => a.cmp(&b),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
+        (Some(ra), Some(rb)) => ra.cmp(&rb),
+        _ => cmp_ratio(a.c_j, a.w_j, b.c_j, b.w_j),
     });
 
     let zero = ActiveScalar::zero();
@@ -183,16 +193,16 @@ fn solve_positive_knapsack(
     // After exact fill (remaining = 0) with an inequality, the scan
     // continues into Phase B so that cheap-enough variables are not missed.
     'scan: for (i, v) in vars.iter_mut().enumerate() {
-        let Some(r_i) = v.ratio else {
-            break 'scan;
-        };
         let contribution = ActiveScalar::from(v.w_j);
 
         if remaining > zero {
             // Phase A: fill the knapsack.
             if contribution > remaining {
                 if let Some(sp) = rc_slack {
-                    let beneficial_via_slack = r_i.checked_add(sp).is_some_and(|sum| sum <= zero);
+                    // Beneficial iff ratio + rc_slack ≤ 0, tested without
+                    // materializing the division.
+                    let beneficial_via_slack =
+                        ratio_plus_slack_cmp_zero(v.c_j, v.w_j, sp).is_some_and(|ord| ord.is_le());
                     if beneficial_via_slack {
                         v.chosen = true;
                         remaining -= contribution;
@@ -200,7 +210,8 @@ fn solve_positive_knapsack(
                         continue 'scan;
                     }
                 }
-                y_c = Some(r_i);
+                // Split variable: the dual equals its ratio — materialize here.
+                y_c = v.ratio;
                 split_idx = Some(i);
                 break 'scan;
             }
@@ -210,7 +221,7 @@ fn solve_positive_knapsack(
                 match rc_slack {
                     None => {
                         // Equality: exact fill is the split.
-                        y_c = Some(r_i);
+                        y_c = v.ratio;
                         split_idx = Some(i);
                         break 'scan;
                     }
@@ -218,7 +229,7 @@ fn solve_positive_knapsack(
                         // Inequality: remember the exact-fill ratio and
                         // continue to Phase B — there may be variables
                         // cheap enough to include via slack.
-                        exact_fill_ratio = Some(r_i);
+                        exact_fill_ratio = v.ratio;
                         exact_fill_complemented = v.complemented;
                     }
                 }
@@ -231,8 +242,10 @@ fn solve_positive_knapsack(
                     if v.complemented {
                         continue;
                     }
-                    // Beneficial iff ratio + rc_slack < 0.
-                    let beneficial = r_i.checked_add(sp).is_some_and(|sum| sum < zero);
+                    // Beneficial iff ratio + rc_slack < 0, tested without
+                    // materializing the division.
+                    let beneficial =
+                        ratio_plus_slack_cmp_zero(v.c_j, v.w_j, sp).is_some_and(|ord| ord.is_lt());
                     if beneficial {
                         v.chosen = true;
                         remaining -= contribution;
@@ -352,9 +365,9 @@ fn solve_positive_knapsack(
     let single_complemented_var = vars.len() == 1 && complemented_count == 1;
     let non_complemented_split_has_slack_alternative = split_idx
         .filter(|&i| !vars[i].complemented)
-        .and_then(|i| vars[i].ratio)
         .zip(rc_slack)
-        .is_some_and(|(r_i, sp)| r_i.checked_add(sp).is_some_and(|sum| sum <= zero));
+        .and_then(|(i, sp)| ratio_plus_slack_cmp_zero(vars[i].c_j, vars[i].w_j, sp))
+        .is_some_and(|ord| ord.is_le());
     let suppress_complement_forcing = has_complements
         && (non_complemented_split_has_slack_alternative
             || ((used_fallback
@@ -406,5 +419,126 @@ fn ratio_parts(c_j: ActiveScalar, w_j: i64) -> Option<ActiveScalar> {
         Some(ActiveScalar::from(i64::MAX))
     } else {
         c_j.checked_div(ActiveScalar::from(w_j))
+    }
+}
+
+/// Order two ratios `c_a/w_a` and `c_b/w_b` (weights `≥ 0`) **without dividing**.
+///
+/// Since the weights are non-negative, `c_a/w_a ⋚ c_b/w_b ⟺ c_a·w_b ⋚ c_b·w_a`,
+/// and cross-multiplication is multiply-only — closed on the dyadic backend,
+/// whereas the division `c/w` blocks there for non-dyadic quotients. A zero
+/// weight denotes `+∞` (a zero-coefficient variable), ordered last. The i64
+/// cross-product can overflow the backend; that case (never reached on the
+/// `Rational` instances, which widen through i128) falls back to comparing the
+/// materialized ratios with non-representable values ordered last — exactly the
+/// pre-refactor `ratio == None` behaviour.
+fn cmp_ratio(c_a: ActiveScalar, w_a: i64, c_b: ActiveScalar, w_b: i64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (w_a == 0, w_b == 0) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => match (c_a.checked_mul_int(w_b), c_b.checked_mul_int(w_a)) {
+            (Some(l), Some(r)) => l.cmp(&r),
+            _ => match (ratio_parts(c_a, w_a), ratio_parts(c_b, w_b)) {
+                (Some(a), Some(b)) => a.cmp(&b),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            },
+        },
+    }
+}
+
+/// Sign of `c/w + sp` (the "ratio plus slack" test) **without dividing**.
+///
+/// For `w > 0`, `c/w + sp ⋚ 0 ⟺ c + sp·w ⋚ 0`. A zero weight denotes `+∞`, so
+/// the sum is positive (`Greater`). Returns `None` on overflow, which the
+/// callers treat as "not beneficial" — matching the old
+/// `ratio.checked_add(sp).is_some_and(..)`.
+fn ratio_plus_slack_cmp_zero(
+    c: ActiveScalar,
+    w: i64,
+    sp: ActiveScalar,
+) -> Option<std::cmp::Ordering> {
+    if w == 0 {
+        return Some(std::cmp::Ordering::Greater);
+    }
+    let sum = c.checked_add(sp.checked_mul_int(w)?)?;
+    Some(sum.cmp(&ActiveScalar::zero()))
+}
+
+#[cfg(all(test, not(feature = "dyadic")))]
+mod tests {
+    //! Equivalence of the division-free helpers with the materialized ratio.
+    //!
+    //! On the `Rational` backend `ratio_parts` never blocks, so it is an exact
+    //! oracle for the cross-multiplication used by `cmp_ratio` /
+    //! `ratio_plus_slack_cmp_zero`. These assert the two agree, locking in the
+    //! property the dyadic backend relies on (where the oracle would block).
+    use super::*;
+    use crate::rational::rat;
+    use std::cmp::Ordering;
+
+    fn oracle_cmp(c_a: ActiveScalar, w_a: i64, c_b: ActiveScalar, w_b: i64) -> Ordering {
+        ratio_parts(c_a, w_a)
+            .unwrap()
+            .cmp(&ratio_parts(c_b, w_b).unwrap())
+    }
+
+    #[test]
+    fn cmp_ratio_matches_materialized_ratio() {
+        // Mix of signs, magnitudes, and non-unit weights (the case unit-coeff
+        // instances never exercise) — including pairs with equal ratios.
+        let cs = [rat(2, 1), rat(-3, 1), rat(5, 2), rat(0, 1), rat(7, 3)];
+        let ws = [1_i64, 2, 3, 5, 7];
+        for &c_a in &cs {
+            for &w_a in &ws {
+                for &c_b in &cs {
+                    for &w_b in &ws {
+                        assert_eq!(
+                            cmp_ratio(c_a, w_a, c_b, w_b),
+                            oracle_cmp(c_a, w_a, c_b, w_b),
+                            "cmp_ratio({c_a}/{w_a}, {c_b}/{w_b})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cmp_ratio_orders_zero_weight_last() {
+        // Zero weight denotes +∞: greater than any finite ratio, equal to itself.
+        assert_eq!(cmp_ratio(rat(1, 1), 0, rat(999, 1), 1), Ordering::Greater);
+        assert_eq!(cmp_ratio(rat(999, 1), 1, rat(1, 1), 0), Ordering::Less);
+        assert_eq!(cmp_ratio(rat(1, 1), 0, rat(5, 1), 0), Ordering::Equal);
+    }
+
+    #[test]
+    fn ratio_plus_slack_sign_matches_materialized() {
+        let cs = [rat(2, 1), rat(-3, 1), rat(5, 2), rat(-1, 4)];
+        let ws = [1_i64, 2, 3];
+        let sps = [rat(0, 1), rat(1, 2), rat(-1, 1), rat(2, 3)];
+        for &c in &cs {
+            for &w in &ws {
+                for &sp in &sps {
+                    let got = ratio_plus_slack_cmp_zero(c, w, sp).unwrap();
+                    // Oracle: (c/w + sp) compared to 0.
+                    let materialized = ratio_parts(c, w).unwrap() + sp;
+                    let want = materialized.cmp(&ActiveScalar::zero());
+                    assert_eq!(got, want, "ratio_plus_slack({c}/{w} + {sp})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ratio_plus_slack_zero_weight_is_positive() {
+        // +∞ + sp > 0 for any finite sp.
+        assert_eq!(
+            ratio_plus_slack_cmp_zero(rat(-5, 1), 0, rat(-100, 1)),
+            Some(Ordering::Greater)
+        );
     }
 }
