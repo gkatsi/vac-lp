@@ -215,6 +215,7 @@ fn regression_test_instances_match_expected_bounds() {
             SolveResult::VACConsistent,
             rat(4964094885683811227, 216243896484375),
         ),
+        ("negative-objective.lp", SolveResult::VACConsistent, r(-3)),
         (
             "non-blocked-abandoned-ept.lp",
             SolveResult::VACConsistent,

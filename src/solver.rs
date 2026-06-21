@@ -329,7 +329,11 @@ impl Solver {
         self.revalidate_warm_start_if_needed(&effective_obj);
         let var_index = build_csc(&self.matrix, self.obj.len());
         self.csc_dirty = false;
-        let mut prev_bound = to_r(self.rc.delta_zero());
+        // Reported bounds are on the original objective; `δ_∅` bounds the
+        // shifted (all-non-negative) objective, so shift every reported value
+        // back by `Σ min(obj[j], 0)`. See `lower_bound`.
+        let bound_offset = self.objective_sum_negative();
+        let mut prev_bound = to_r(self.rc.delta_zero()) + bound_offset;
         let mut prev_ticks = 0u64;
         let mut rc_fixed: Vec<(VarId, bool)> = Vec::new();
         let mut vac_stats = VacStats::default();
@@ -364,6 +368,7 @@ impl Solver {
                         num_fixed,
                     } => (IterPhase::Vac, bound, theta, t, num_fixed),
                 };
+                let bound = bound + bound_offset;
                 let bound_delta = checked_add_wide(bound, -prev_bound).unwrap_or_else(|| {
                     panic!(
                         "IterationInfo bound_delta overflow: bound={} prev_bound={}",
@@ -482,9 +487,18 @@ impl Solver {
         )
     }
 
-    /// Current lower bound δ_∅.
+    /// Current lower bound on the original objective.
+    ///
+    /// Internally the solver minimises a *shifted* objective in which each
+    /// negative coefficient `obj[j] = −a` is encoded as a non-negative unary
+    /// cost `a` on the complement literal `x̄_j` (`−a·x_j = −a + a·x̄_j`). That
+    /// shift adds `Σ_{obj[j]<0} |obj[j]|` to every objective value, so `δ_∅`
+    /// bounds the *shifted* objective from below. We subtract the shift back
+    /// out here (`objective_sum_negative()` is `Σ min(obj[j], 0) ≤ 0`) to
+    /// report a valid lower bound on the original objective, which may be
+    /// negative.
     pub fn lower_bound(&self) -> Rational {
-        to_r(self.rc.delta_zero())
+        to_r(self.rc.delta_zero()) + self.objective_sum_negative()
     }
 
     /// Ticks elapsed in the last `solve()` call.

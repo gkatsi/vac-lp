@@ -113,6 +113,23 @@ fn upper_bound_ceiling_includes_negative_objective_mass() {
     let _ = (x_neg, x_pos);
 }
 
+// A negative objective coefficient is encoded as a non-negative unary cost on
+// the complement literal (`−a·x = −a + a·x̄`); the constant `−a` must be folded
+// back into the reported bound, which may then be negative. Here the LP minimum
+// of `−3x + 2y` s.t. `x + y ≥ 1` (x,y ∈ [0,1]) is `−3` at x=1, y=0.
+#[test]
+fn negative_objective_coefficient_yields_negative_bound() {
+    let mut s = Solver::new();
+    let x = s.add_variable(-3);
+    let y = s.add_variable(2);
+    s.add_constraint(&[(x, 1), (y, 1)], 1, false);
+
+    let result = s.solve();
+
+    assert_eq!(result, SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), r(-3));
+}
+
 // The §3.4 scan-skipping gate must never miss a reduced-cost fixing: after a
 // ub solve, *no unfixed variable* may satisfy the fixing condition at the final
 // δ_∅. (`reduced_cost(j,false)` = rc0(j) → fix-to-1 when δ_∅+rc0 ≥ ub;
