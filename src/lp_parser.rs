@@ -97,10 +97,11 @@ pub fn detect_input_format(path: impl AsRef<Path>) -> InputFormat {
 pub fn parse_with_warnings(
     content: &str,
     format: InputFormat,
+    clamp: bool,
 ) -> Result<(Model, ParseWarnings), ParseError> {
     match format {
-        InputFormat::Lp => parse_lp_with_warnings(content),
-        InputFormat::Mps => parse_mps_with_warnings(content),
+        InputFormat::Lp => parse_lp_with_warnings(content, clamp),
+        InputFormat::Mps => parse_mps_with_warnings(content, clamp),
     }
 }
 
@@ -231,13 +232,20 @@ impl std::fmt::Display for ParseError {
     }
 }
 
-/// Parse a CPLEX `.lp` file. Returns `(Model, warning_message)`.
+/// Parse a CPLEX `.lp` file in strict mode. Returns `(Model, warning_message)`.
 pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
-    parse_lp_with_warnings(input).map(|(model, warnings)| (model, warnings.render(false)))
+    parse_lp_with_warnings(input, false).map(|(model, warnings)| (model, warnings.render(false)))
 }
 
 /// Parse a CPLEX `.lp` file and return structured warning details.
-pub fn parse_lp_with_warnings(input: &str) -> Result<(Model, ParseWarnings), ParseError> {
+///
+/// When `clamp` is false (the default), a variable whose declared domain
+/// extends outside `[0,1]` is rejected; when true, it is restricted to `[0,1]`
+/// with a warning.
+pub fn parse_lp_with_warnings(
+    input: &str,
+    clamp: bool,
+) -> Result<(Model, ParseWarnings), ParseError> {
     // ── Pass 1: split into labeled lines, detect section boundaries ──────────
     let mut minimize = true;
     let mut obj_terms: Vec<(i64, String)> = Vec::new(); // (coeff, var_name)
@@ -418,6 +426,7 @@ pub fn parse_lp_with_warnings(input: &str) -> Result<(Model, ParseWarnings), Par
         integrality_warning,
         // The LP format has no indicator constraints.
         indicators_linearized: false,
+        clamp,
     })
 }
 
@@ -433,6 +442,9 @@ struct AssembledProblem {
     bounds: HashMap<String, ExplicitBounds>,
     integrality_warning: bool,
     indicators_linearized: bool,
+    /// When true, restrict out-of-`[0,1]` variable bounds to `[0,1]` (and warn)
+    /// instead of rejecting the instance.
+    clamp: bool,
 }
 
 /// Turn an [`AssembledProblem`] into a [`Model`], normalizing every variable to
@@ -447,6 +459,7 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
         bounds,
         integrality_warning,
         indicators_linearized,
+        clamp,
     } = p;
 
     let mut b = ModelBuilder::new();
@@ -487,7 +500,7 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
 
     let mut normalized_bounds: Vec<NormalizedBounds> = Vec::with_capacity(nv);
     for name in &var_order {
-        let normalized = normalize_bounds(bounds.get(name))
+        let normalized = normalize_bounds(bounds.get(name), clamp)
             .map_err(|e| ParseError::Syntax(format!("bounds for {}: {}", name, e)))?;
         normalized_bounds.push(normalized);
     }
@@ -521,9 +534,9 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
 
 // ── MPS parser ──────────────────────────────────────────────────────────────
 
-/// Parse a fixed/free MPS file. Returns `(Model, warning_message)`.
+/// Parse a fixed/free MPS file in strict mode. Returns `(Model, warning)`.
 pub fn parse_mps(input: &str) -> Result<(Model, String), ParseError> {
-    parse_mps_with_warnings(input).map(|(model, warnings)| (model, warnings.render(false)))
+    parse_mps_with_warnings(input, false).map(|(model, warnings)| (model, warnings.render(false)))
 }
 
 /// Parse a fixed/free MPS file and return structured warning details.
@@ -533,7 +546,14 @@ pub fn parse_mps(input: &str) -> Result<(Model, String), ParseError> {
 /// objective; further `N` rows are treated as free (ignored). As with the LP
 /// parser, all numeric values must denote integers and every variable is
 /// normalized to `0 <= x <= 1` bounds.
-pub fn parse_mps_with_warnings(input: &str) -> Result<(Model, ParseWarnings), ParseError> {
+///
+/// When `clamp` is false (the default), a variable whose declared domain
+/// extends outside `[0,1]` — including an integer variable left unbounded above
+/// — is rejected; when true, it is restricted to `[0,1]` with a warning.
+pub fn parse_mps_with_warnings(
+    input: &str,
+    clamp: bool,
+) -> Result<(Model, ParseWarnings), ParseError> {
     let mut minimize = true;
     let mut integrality_warning = false;
 
@@ -781,6 +801,15 @@ pub fn parse_mps_with_warnings(input: &str) -> Result<(Model, ParseWarnings), Pa
         return Err(ParseError::MissingSection("objective (N) row".to_string()));
     }
 
+    // In MPS a variable with an explicit lower but no finite `UP` (and any
+    // `PL`/`FR` variable) has a +∞ upper bound. Flag those so strict mode can
+    // reject them rather than silently clamping to 1.
+    for entry in bounds.values_mut() {
+        if !entry.has_upper {
+            entry.upper_unbounded = true;
+        }
+    }
+
     // Expand rows (applying RANGES and INDICATORS) into single-sided
     // RawConstraints.
     let mut indicators_linearized = false;
@@ -801,6 +830,7 @@ pub fn parse_mps_with_warnings(input: &str) -> Result<(Model, ParseWarnings), Pa
         bounds,
         integrality_warning,
         indicators_linearized,
+        clamp,
     })
 }
 
@@ -916,9 +946,12 @@ fn apply_mps_bound(
             entry.has_lower = true;
             entry.has_upper = true;
         }
-        // Infinite bounds: leave the corresponding side unconstrained so the
-        // [0,1] normalization default applies.
-        "MI" | "PL" | "FR" => {}
+        // Infinite bounds. `MI`/`FR` make the lower side −∞; the +∞ upper of
+        // `PL`/`FR` (and of any variable left without a finite `UP`) is detected
+        // after parsing by `mark_unbounded_uppers`.
+        "MI" => entry.lower_unbounded = true,
+        "FR" => entry.lower_unbounded = true,
+        "PL" => {}
         other => {
             return Err(ParseError::Syntax(format!("unknown bound type: {}", other)));
         }
@@ -1110,6 +1143,11 @@ struct ExplicitBounds {
     upper: Option<i64>,
     has_lower: bool,
     has_upper: bool,
+    /// The variable's true upper bound is +∞ (MPS: an explicit lower with no
+    /// `UP`, or `PL`/`FR`). Such a variable is not 0/1-representable.
+    upper_unbounded: bool,
+    /// The variable's true lower bound is −∞ (MPS: `MI`/`FR`).
+    lower_unbounded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1259,7 +1297,10 @@ fn parse_bound(
     }
 }
 
-fn normalize_bounds(explicit: Option<&ExplicitBounds>) -> Result<NormalizedBounds, ParseError> {
+fn normalize_bounds(
+    explicit: Option<&ExplicitBounds>,
+    clamp: bool,
+) -> Result<NormalizedBounds, ParseError> {
     let lower_decl = explicit.and_then(|b| b.lower).unwrap_or(0);
     let upper_decl = explicit.and_then(|b| b.upper).unwrap_or(1);
 
@@ -1280,6 +1321,38 @@ fn normalize_bounds(explicit: Option<&ExplicitBounds>) -> Result<NormalizedBound
             "lower bound {} exceeds upper bound {}",
             lower_decl, upper_decl
         )));
+    }
+
+    // Unless clamping is explicitly requested, refuse a variable whose declared
+    // domain extends outside [0,1]: silently clamping it would drop feasible
+    // values and can yield a bound that is invalid for the original problem.
+    if !clamp && let Some(b) = explicit {
+        if b.upper_unbounded {
+            return Err(ParseError::Syntax(
+                "unbounded above (not 0/1-representable); pass --clamp to restrict it to [0,1]"
+                    .to_string(),
+            ));
+        }
+        if b.lower_unbounded {
+            return Err(ParseError::Syntax(
+                "unbounded below (not 0/1-representable); pass --clamp to restrict it to [0,1]"
+                    .to_string(),
+            ));
+        }
+        if upper_decl > 1 {
+            return Err(ParseError::Syntax(format!(
+                "upper bound {} exceeds 1 (not 0/1-representable); pass --clamp to restrict it to \
+                 [0,1]",
+                upper_decl
+            )));
+        }
+        if lower_decl < 0 {
+            return Err(ParseError::Syntax(format!(
+                "lower bound {} is below 0 (not 0/1-representable); pass --clamp to restrict it to \
+                 [0,1]",
+                lower_decl
+            )));
+        }
     }
 
     let lower = lower_decl.max(0);

@@ -331,7 +331,7 @@ Bounds
 
 End
 ";
-    let (_model, warnings) = parse_lp_with_warnings(input).unwrap();
+    let (_model, warnings) = parse_lp_with_warnings(input, true).unwrap();
     let warning = warnings.render(true);
     assert!(warning.contains("Normalizing all user variables"));
     assert!(warning.contains("x1"));
@@ -374,11 +374,14 @@ Bounds
 
 End
 ";
-    let (_model, warning) = parse_lp(input).unwrap();
+    // Out-of-[0,1] bounds are rejected by default and only clamped under `clamp`.
+    assert!(matches!(parse_lp(input), Err(ParseError::Syntax(_))));
+    let (_model, warnings) = parse_lp_with_warnings(input, true).unwrap();
     assert!(
-        warning.contains("Normalizing all user variables"),
-        "expected normalization warning, got: {:?}",
-        warning
+        warnings
+            .render(false)
+            .contains("Normalizing all user variables"),
+        "expected normalization warning under --clamp"
     );
 }
 
@@ -488,11 +491,14 @@ Bounds
 
 End
 ";
-    let (model, warning) = parse_lp(input).unwrap();
+    // Rejected by default; clamped to [0,1] under `clamp`.
+    assert!(matches!(parse_lp(input), Err(ParseError::Syntax(_))));
+    let (model, warnings) = parse_lp_with_warnings(input, true).unwrap();
     assert!(
-        warning.contains("Normalizing all user variables"),
-        "expected normalization warning, got: {:?}",
-        warning
+        warnings
+            .render(false)
+            .contains("Normalizing all user variables"),
+        "expected normalization warning under --clamp"
     );
     assert_eq!(model.matrix.rhs(ConstraintId(1)), 0);
     assert_eq!(model.matrix.rhs(ConstraintId(2)), -1);
@@ -878,7 +884,7 @@ RHS
 ENDATA
 ";
     let (m_lp, _) = parse_lp(lp).unwrap();
-    let (m_mps, w_mps) = parse_mps_with_warnings(mps).unwrap();
+    let (m_mps, w_mps) = parse_mps_with_warnings(mps, false).unwrap();
 
     assert_eq!(m_mps.var_names, m_lp.var_names);
     assert_eq!(m_mps.obj, m_lp.obj);
@@ -972,9 +978,100 @@ BOUNDS
  BV BND       x2
 ENDATA
 ";
-    let (_model, warnings) = parse_mps_with_warnings(mps).unwrap();
+    let (_model, warnings) = parse_mps_with_warnings(mps, false).unwrap();
     // FX x1 = 1 is a valid Boolean fixing; BV is binary. Neither is flagged.
     assert!(warnings.non_boolean_bounds_vars.is_empty());
+}
+
+// ── Strict vs --clamp handling of non-0/1 bounds ─────────────────────────────
+
+/// An MPS integer variable with an explicit lower and no `UP` is unbounded
+/// above; strict mode (the default) rejects it, `clamp` restricts it to [0,1].
+/// This is the `8div-n59k10` `s27` pattern.
+#[test]
+fn mps_unbounded_above_rejected_unless_clamped() {
+    let mps = "\
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    s        obj           -1   c1             1
+BOUNDS
+ LI bnd       s              0
+ENDATA
+";
+    // Strict: rejected because `s` has domain [0, +inf).
+    assert!(matches!(parse_mps(mps), Err(ParseError::Syntax(_))));
+    // --clamp: accepted, restricted to [0,1].
+    let (model, _) = parse_mps_with_warnings(mps, true).unwrap();
+    assert_eq!(model.num_vars, 1);
+}
+
+/// `MI` (lower = -inf) is likewise rejected in strict mode.
+#[test]
+fn mps_unbounded_below_rejected_unless_clamped() {
+    let mps = "\
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    x        obj            1   c1             1
+BOUNDS
+ MI bnd       x
+ UP bnd       x              1
+ENDATA
+";
+    assert!(matches!(parse_mps(mps), Err(ParseError::Syntax(_))));
+    assert!(parse_mps_with_warnings(mps, true).is_ok());
+}
+
+/// A finite upper bound above 1 is rejected by default, clamped under `clamp`.
+#[test]
+fn mps_finite_upper_above_one_rejected_unless_clamped() {
+    let mps = "\
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    x        obj            1   c1             1
+BOUNDS
+ UP bnd       x              5
+ENDATA
+";
+    assert!(matches!(parse_mps(mps), Err(ParseError::Syntax(_))));
+    assert!(parse_mps_with_warnings(mps, true).is_ok());
+}
+
+/// Binary variables declared with only `UP 1` are fine in strict mode.
+#[test]
+fn mps_binary_upper_one_accepted_in_strict_mode() {
+    let mps = "\
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    x        obj            1   c1             1
+BOUNDS
+ UP bnd       x              1
+ENDATA
+";
+    assert!(parse_mps(mps).is_ok());
+}
+
+/// An LP variable with an explicit upper bound above 1 is rejected by default.
+#[test]
+fn lp_upper_above_one_rejected_unless_clamped() {
+    let input = "
+Minimize
+  obj: x1
+Subject To
+  c1: x1 >= 1
+Bounds
+  x1 <= 2
+End
+";
+    assert!(matches!(parse_lp(input), Err(ParseError::Syntax(_))));
+    assert!(parse_lp_with_warnings(input, true).is_ok());
 }
 
 // ── MPS indicator constraints (big-M linearization) ─────────────────────────
@@ -996,7 +1093,7 @@ INDICATORS
  IF c1 y 1
 ENDATA
 ";
-    let (model, w) = parse_mps_with_warnings(mps).unwrap();
+    let (model, w) = parse_mps_with_warnings(mps, false).unwrap();
     assert!(w.indicators_linearized);
     // Variable order: x1, x2, then y (registered in INDICATORS).
     assert_eq!(model.var_names, vec!["x1", "x2", "y"]);

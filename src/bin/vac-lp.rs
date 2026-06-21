@@ -18,6 +18,7 @@
 //!   --verb                 Print progress: one line per VAC theta-level pass
 //!   --print-solution       Print duals / reduced costs / fixed literals
 //!   --print-non01-vars     Print the names of variables with normalized bounds
+//!   --clamp                Restrict out-of-[0,1] variable bounds to [0,1] (default: reject)
 
 use std::collections::BTreeSet;
 use std::env;
@@ -115,6 +116,7 @@ fn main() {
     let mut debug_output_enabled = false;
     let mut print_solution = false;
     let mut print_non01_vars = false;
+    let mut clamp = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -187,6 +189,9 @@ fn main() {
             "--print-non01-vars" => {
                 print_non01_vars = true;
             }
+            "--clamp" => {
+                clamp = true;
+            }
             "--trace" => {
                 i += 1;
                 if i >= args.len() {
@@ -226,6 +231,10 @@ fn main() {
             eprintln!("  --no-debug            Disable solver debug output (default)");
             eprintln!("  --print-solution      Print duals, reduced costs, and fixed literals");
             eprintln!("  --print-non01-vars    Print variables whose bounds were normalized");
+            eprintln!(
+                "  --clamp               Restrict out-of-[0,1] variable bounds to [0,1] instead"
+            );
+            eprintln!("                        of rejecting the instance");
             process::exit(1);
         }
     };
@@ -243,7 +252,7 @@ fn main() {
     };
 
     let format = detect_input_format(&input_path);
-    let (model, lp_warnings) = match parse_with_warnings(&content, format) {
+    let (model, lp_warnings) = match parse_with_warnings(&content, format, clamp) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("parse error: {}", e);
