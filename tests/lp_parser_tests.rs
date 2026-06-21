@@ -1,4 +1,7 @@
-use vac_lp::lp_parser::{ParseError, parse_lp, parse_lp_with_warnings, read_lp_file};
+use vac_lp::lp_parser::{
+    InputFormat, ParseError, detect_input_format, parse_lp, parse_lp_with_warnings, parse_mps,
+    parse_mps_with_warnings, read_lp_file,
+};
 use vac_lp::model::{ConstraintId, Problem, VarId};
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::scalar::a as r;
@@ -821,4 +824,169 @@ End
     let _ = std::fs::remove_file(&plain);
     let _ = std::fs::remove_file(&gz);
     let _ = std::fs::remove_file(&xz);
+}
+
+// ── MPS parser ────────────────────────────────────────────────────────────────
+
+#[test]
+fn detect_input_format_strips_compression_suffix() {
+    assert_eq!(detect_input_format("foo.lp"), InputFormat::Lp);
+    assert_eq!(detect_input_format("foo.mps"), InputFormat::Mps);
+    assert_eq!(detect_input_format("foo.lp.gz"), InputFormat::Lp);
+    assert_eq!(detect_input_format("foo.mps.gz"), InputFormat::Mps);
+    assert_eq!(detect_input_format("foo.mps.xz"), InputFormat::Mps);
+    assert_eq!(detect_input_format("path/to/foo.MPS"), InputFormat::Mps);
+    // Unknown / missing extensions fall back to the LP reader.
+    assert_eq!(detect_input_format("foo"), InputFormat::Lp);
+    assert_eq!(detect_input_format("foo.txt.gz"), InputFormat::Lp);
+}
+
+/// An MPS instance and an LP instance describing the same 0/1 problem must
+/// produce identical models.
+#[test]
+fn mps_matches_equivalent_lp() {
+    let lp = "\
+Minimize
+  obj: x1 + 2 x2 + x3
+Subject To
+  c1: x1 + x2 + x3 >= 1
+  c2: x1 + x2 <= 1
+  c3: x2 + x3 = 1
+Binary
+  x1 x2 x3
+End
+";
+    let mps = "\
+NAME          example
+ROWS
+ N  obj
+ G  c1
+ L  c2
+ E  c3
+COLUMNS
+    MARKER                 'MARKER'                 'INTORG'
+    x1        obj            1.0   c1             1.0
+    x1        c2             1.0
+    x2        obj            2.0   c1             1.0
+    x2        c2             1.0   c3             1.0
+    x3        obj            1.0   c1             1.0
+    x3        c3             1.0
+    MARKER                 'MARKER'                 'INTEND'
+RHS
+    rhs       c1             1.0   c2             1.0
+    rhs       c3             1.0
+ENDATA
+";
+    let (m_lp, _) = parse_lp(lp).unwrap();
+    let (m_mps, w_mps) = parse_mps_with_warnings(mps).unwrap();
+
+    assert_eq!(m_mps.var_names, m_lp.var_names);
+    assert_eq!(m_mps.obj, m_lp.obj);
+    assert_eq!(m_mps.num_vars, m_lp.num_vars);
+    assert_eq!(m_mps.num_constraints, m_lp.num_constraints);
+    // The INTORG/INTEND markers flag relaxed integrality, like LP `Binary`.
+    assert!(w_mps.integrality_relaxed);
+}
+
+#[test]
+fn mps_objsense_max_negates_objective() {
+    let mps = "\
+OBJSENSE
+    MAX
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    x1        obj            3   c1             1
+RHS
+    rhs       c1             1
+ENDATA
+";
+    let (model, _) = parse_mps(mps).unwrap();
+    // Maximize negates the stored (minimization) objective.
+    assert_eq!(model.obj, vec![-3]);
+}
+
+#[test]
+fn mps_ranges_expand_to_two_constraints() {
+    // A ranged G row `c1 >= 1` with range 2 becomes 1 <= c1 <= 3.
+    let with_range = "\
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    x1        obj            1   c1             1
+    x2        c1             1
+RHS
+    rhs       c1             1
+RANGES
+    rng       c1             2
+ENDATA
+";
+    let no_range = "\
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    x1        obj            1   c1             1
+    x2        c1             1
+RHS
+    rhs       c1             1
+ENDATA
+";
+    let (m_range, _) = parse_mps(with_range).unwrap();
+    let (m_plain, _) = parse_mps(no_range).unwrap();
+    // The ranged row contributes one extra (upper-bound) constraint.
+    assert_eq!(m_range.num_constraints, m_plain.num_constraints + 1);
+}
+
+#[test]
+fn mps_rejects_fractional_value() {
+    let mps = "\
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    x1        obj            1   c1             1.5
+RHS
+    rhs       c1             1
+ENDATA
+";
+    assert!(matches!(
+        parse_mps(mps),
+        Err(ParseError::FloatCoefficient(_))
+    ));
+}
+
+#[test]
+fn mps_bounds_fx_and_bv() {
+    let mps = "\
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    x1        obj            1   c1             1
+    x2        obj            1   c1             1
+BOUNDS
+ FX BND       x1             1
+ BV BND       x2
+ENDATA
+";
+    let (_model, warnings) = parse_mps_with_warnings(mps).unwrap();
+    // FX x1 = 1 is a valid Boolean fixing; BV is binary. Neither is flagged.
+    assert!(warnings.non_boolean_bounds_vars.is_empty());
+}
+
+#[test]
+fn mps_missing_objective_row_errors() {
+    let mps = "\
+ROWS
+ G  c1
+COLUMNS
+    x1        c1             1
+RHS
+    rhs       c1             1
+ENDATA
+";
+    assert!(matches!(parse_mps(mps), Err(ParseError::MissingSection(_))));
 }

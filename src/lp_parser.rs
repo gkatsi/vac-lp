@@ -1,9 +1,11 @@
-//! CPLEX `.lp` format parser (§10).
+//! CPLEX `.lp` and `.mps` format parsers (§10).
 //!
 //! Parses a subset of the CPLEX LP format: `Minimize`/`Maximize`,
-//! `Subject To`, `Bounds`, `Binary`/`Generals`, `End`.
-//! All coefficients and RHS values must be integers — floats are rejected.
-//! `Maximize` negates the objective.
+//! `Subject To`, `Bounds`, `Binary`/`Generals`, `End`, and the corresponding
+//! subset of fixed/free MPS (`ROWS`, `COLUMNS`, `RHS`, `RANGES`, `BOUNDS`).
+//! All coefficients and RHS values must be integers — floats are rejected
+//! (an integral value written as `1.0`/`-3.00`/`1e2` is accepted).
+//! `Maximize` (and MPS `OBJSENSE MAX`) negates the objective.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -52,6 +54,54 @@ pub fn read_lp_file(path: impl AsRef<Path>) -> io::Result<String> {
     };
 
     String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Input file format, distinguishing the two textual problem formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputFormat {
+    /// CPLEX `.lp` format.
+    Lp,
+    /// Fixed/free MPS format.
+    Mps,
+}
+
+/// Determine the input format from the file name, ignoring any `.gz`/`.xz`
+/// compression suffix. A `.mps` (`.mps.gz`, `.mps.xz`) extension selects the
+/// MPS reader; everything else falls back to the LP reader.
+pub fn detect_input_format(path: impl AsRef<Path>) -> InputFormat {
+    let path = path.as_ref();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+
+    // For a compressed file, the format is given by the extension *inside* the
+    // compression suffix, e.g. `foo.mps.gz` -> `mps`.
+    let format_ext = match ext.as_deref() {
+        Some("gz") | Some("xz") => Path::new(path.file_stem().unwrap_or_default())
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase),
+        other => other.map(str::to_string),
+    };
+
+    match format_ext.as_deref() {
+        Some("mps") => InputFormat::Mps,
+        _ => InputFormat::Lp,
+    }
+}
+
+/// Parse problem `content` according to `format`, returning the model and
+/// structured warnings. This is the format-dispatching entry point used by the
+/// CLI in tandem with [`detect_input_format`].
+pub fn parse_with_warnings(
+    content: &str,
+    format: InputFormat,
+) -> Result<(Model, ParseWarnings), ParseError> {
+    match format {
+        InputFormat::Lp => parse_lp_with_warnings(content),
+        InputFormat::Mps => parse_mps_with_warnings(content),
+    }
 }
 
 /// Structured warnings emitted while normalizing an LP file.
@@ -348,7 +398,43 @@ pub fn parse_lp_with_warnings(input: &str) -> Result<(Model, ParseWarnings), Par
         }
     }
 
-    // ── Build model ───────────────────────────────────────────────────────────
+    assemble_model(AssembledProblem {
+        minimize,
+        obj_terms,
+        raw_constraints,
+        var_order,
+        var_map,
+        bounds,
+        integrality_warning,
+    })
+}
+
+/// The format-independent contents of a parsed problem, ready to be turned
+/// into a [`Model`]. Both the `.lp` and `.mps` front-ends populate this and
+/// hand it to [`assemble_model`] so the two formats produce identical models.
+struct AssembledProblem {
+    minimize: bool,
+    obj_terms: Vec<(i64, String)>,
+    raw_constraints: Vec<RawConstraint>,
+    var_order: Vec<String>,
+    var_map: HashMap<String, usize>,
+    bounds: HashMap<String, ExplicitBounds>,
+    integrality_warning: bool,
+}
+
+/// Turn an [`AssembledProblem`] into a [`Model`], normalizing every variable to
+/// explicit `0 <= x <= 1` bounds and emitting the corresponding warnings.
+fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseError> {
+    let AssembledProblem {
+        minimize,
+        obj_terms,
+        raw_constraints,
+        var_order,
+        var_map,
+        bounds,
+        integrality_warning,
+    } = p;
+
     let mut b = ModelBuilder::new();
 
     let nv = var_order.len();
@@ -416,6 +502,402 @@ pub fn parse_lp_with_warnings(input: &str) -> Result<(Model, ParseWarnings), Par
             non_boolean_bounds_vars,
         },
     ))
+}
+
+// ── MPS parser ──────────────────────────────────────────────────────────────
+
+/// Parse a fixed/free MPS file. Returns `(Model, warning_message)`.
+pub fn parse_mps(input: &str) -> Result<(Model, String), ParseError> {
+    parse_mps_with_warnings(input).map(|(model, warnings)| (model, warnings.render(false)))
+}
+
+/// Parse a fixed/free MPS file and return structured warning details.
+///
+/// Supports the `OBJSENSE`, `ROWS`, `COLUMNS` (with `INTORG`/`INTEND` integer
+/// markers), `RHS`, `RANGES`, and `BOUNDS` sections. The first `N` row is the
+/// objective; further `N` rows are treated as free (ignored). As with the LP
+/// parser, all numeric values must denote integers and every variable is
+/// normalized to `0 <= x <= 1` bounds.
+pub fn parse_mps_with_warnings(input: &str) -> Result<(Model, ParseWarnings), ParseError> {
+    let mut minimize = true;
+    let mut integrality_warning = false;
+
+    let mut var_order: Vec<String> = Vec::new();
+    let mut var_map: HashMap<String, usize> = HashMap::new();
+    let mut bounds: HashMap<String, ExplicitBounds> = HashMap::new();
+
+    // Rows in declaration order, plus name -> index for the constraint rows.
+    let mut rows: Vec<MpsRow> = Vec::new();
+    let mut row_index: HashMap<String, usize> = HashMap::new();
+    let mut obj_row: Option<String> = None;
+    let mut obj_terms: Vec<(i64, String)> = Vec::new();
+
+    let mut section = MpsSection::None;
+    let mut in_integer_marker = false;
+
+    for (line_idx, raw_line) in input.lines().enumerate() {
+        let line_num = line_idx + 1;
+        // Comments and blank lines.
+        if raw_line.trim_start().starts_with('*') || raw_line.trim().is_empty() {
+            continue;
+        }
+
+        // A section header starts in column 1 (no leading whitespace).
+        let is_header = !raw_line.starts_with([' ', '\t']);
+        if is_header {
+            let mut words = raw_line.split_whitespace();
+            let keyword = words.next().unwrap_or("").to_ascii_uppercase();
+            section = match keyword.as_str() {
+                "NAME" => MpsSection::Name,
+                "OBJSENSE" => {
+                    // The sense may be on the same line or the next data line.
+                    if let Some(sense) = words.next() {
+                        minimize = parse_objsense(sense, line_num)?;
+                    }
+                    MpsSection::ObjSense
+                }
+                "ROWS" => MpsSection::Rows,
+                "COLUMNS" => MpsSection::Columns,
+                "RHS" => MpsSection::Rhs,
+                "RANGES" => MpsSection::Ranges,
+                "BOUNDS" => MpsSection::Bounds,
+                "ENDATA" => break,
+                other => {
+                    return Err(ParseError::Syntax(format!(
+                        "line {}: unknown MPS section: {}",
+                        line_num, other
+                    )));
+                }
+            };
+            continue;
+        }
+
+        let fields: Vec<&str> = raw_line.split_whitespace().collect();
+        if fields.is_empty() {
+            continue;
+        }
+
+        match section {
+            MpsSection::None | MpsSection::Name => {}
+            MpsSection::ObjSense => {
+                minimize = parse_objsense(fields[0], line_num)?;
+            }
+            MpsSection::Rows => {
+                if fields.len() < 2 {
+                    return Err(ParseError::Syntax(format!(
+                        "line {}: malformed ROWS entry",
+                        line_num
+                    )));
+                }
+                let rtype = fields[0].to_ascii_uppercase();
+                let name = fields[1].to_string();
+                match rtype.as_str() {
+                    "N" => {
+                        // First N row is the objective; later N rows are free.
+                        if obj_row.is_none() {
+                            obj_row = Some(name);
+                        }
+                    }
+                    "L" | "G" | "E" => {
+                        let op = match rtype.as_str() {
+                            "L" => Op::Le,
+                            "G" => Op::Ge,
+                            _ => Op::Eq,
+                        };
+                        row_index.insert(name.clone(), rows.len());
+                        rows.push(MpsRow {
+                            op,
+                            terms: Vec::new(),
+                            rhs: 0,
+                            range: None,
+                        });
+                    }
+                    other => {
+                        return Err(ParseError::Syntax(format!(
+                            "line {}: unknown row type: {}",
+                            line_num, other
+                        )));
+                    }
+                }
+            }
+            MpsSection::Columns => {
+                // Integer-section markers: `<name> 'MARKER' 'INTORG'|'INTEND'`.
+                if raw_line.contains("'MARKER'") {
+                    if raw_line.contains("'INTORG'") {
+                        in_integer_marker = true;
+                        integrality_warning = true;
+                    } else if raw_line.contains("'INTEND'") {
+                        in_integer_marker = false;
+                    }
+                    continue;
+                }
+                if fields.len() < 3 {
+                    return Err(ParseError::Syntax(format!(
+                        "line {}: malformed COLUMNS entry",
+                        line_num
+                    )));
+                }
+                let col = fields[0].to_string();
+                ensure_var_registered(&col, &mut var_order, &mut var_map);
+                if in_integer_marker {
+                    integrality_warning = true;
+                }
+                // Remaining fields come in (row, value) pairs.
+                let mut rest = &fields[1..];
+                while rest.len() >= 2 {
+                    let row_name = rest[0];
+                    let value = parse_mps_int(rest[1]).map_err(|e| e.with_line(line_num))?;
+                    if Some(row_name) == obj_row.as_deref() {
+                        obj_terms.push((value, col.clone()));
+                    } else if let Some(&idx) = row_index.get(row_name) {
+                        rows[idx].terms.push((value, col.clone()));
+                    } else {
+                        return Err(ParseError::Syntax(format!(
+                            "line {}: COLUMNS references unknown row: {}",
+                            line_num, row_name
+                        )));
+                    }
+                    rest = &rest[2..];
+                }
+                if rest.len() == 1 {
+                    return Err(ParseError::Syntax(format!(
+                        "line {}: dangling row name without value",
+                        line_num
+                    )));
+                }
+            }
+            MpsSection::Rhs => {
+                // `<rhsname> <row> <val> [<row> <val>]`; the leading set name is
+                // optional in free MPS, so detect it by whether field 0 is a row.
+                let entries = mps_named_entries(&fields, &row_index, obj_row.as_deref());
+                for (row_name, val_str) in entries {
+                    let val = parse_mps_int(val_str).map_err(|e| e.with_line(line_num))?;
+                    if Some(row_name) == obj_row.as_deref() {
+                        // RHS on the objective is a constant offset; ignored,
+                        // matching the LP parser which drops constant terms.
+                        continue;
+                    }
+                    match row_index.get(row_name) {
+                        Some(&idx) => rows[idx].rhs = val,
+                        None => {
+                            return Err(ParseError::Syntax(format!(
+                                "line {}: RHS references unknown row: {}",
+                                line_num, row_name
+                            )));
+                        }
+                    }
+                }
+            }
+            MpsSection::Ranges => {
+                let entries = mps_named_entries(&fields, &row_index, obj_row.as_deref());
+                for (row_name, val_str) in entries {
+                    let val = parse_mps_int(val_str).map_err(|e| e.with_line(line_num))?;
+                    match row_index.get(row_name) {
+                        Some(&idx) => rows[idx].range = Some(val),
+                        None => {
+                            return Err(ParseError::Syntax(format!(
+                                "line {}: RANGES references unknown row: {}",
+                                line_num, row_name
+                            )));
+                        }
+                    }
+                }
+            }
+            MpsSection::Bounds => {
+                // `<type> <bndname> <col> [<value>]`.
+                if fields.len() < 3 {
+                    return Err(ParseError::Syntax(format!(
+                        "line {}: malformed BOUNDS entry",
+                        line_num
+                    )));
+                }
+                let btype = fields[0].to_ascii_uppercase();
+                let col = fields[2];
+                ensure_var_registered(col, &mut var_order, &mut var_map);
+                let value = fields
+                    .get(3)
+                    .map(|s| parse_mps_int(s).map_err(|e| e.with_line(line_num)))
+                    .transpose()?;
+                apply_mps_bound(&btype, col, value, &mut bounds)
+                    .map_err(|e| e.with_line(line_num))?;
+            }
+        }
+    }
+
+    if obj_row.is_none() {
+        return Err(ParseError::MissingSection("objective (N) row".to_string()));
+    }
+
+    // Expand rows (applying RANGES) into single-sided RawConstraints.
+    let mut raw_constraints: Vec<RawConstraint> = Vec::with_capacity(rows.len());
+    for row in rows {
+        expand_mps_row(row, &mut raw_constraints);
+    }
+
+    assemble_model(AssembledProblem {
+        minimize,
+        obj_terms,
+        raw_constraints,
+        var_order,
+        var_map,
+        bounds,
+        integrality_warning,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MpsSection {
+    None,
+    Name,
+    ObjSense,
+    Rows,
+    Columns,
+    Rhs,
+    Ranges,
+    Bounds,
+}
+
+/// A constraint row accumulated while scanning an MPS file.
+struct MpsRow {
+    op: Op,
+    terms: Vec<(i64, String)>,
+    rhs: i64,
+    range: Option<i64>,
+}
+
+fn parse_objsense(sense: &str, line_num: usize) -> Result<bool, ParseError> {
+    match sense.to_ascii_uppercase().as_str() {
+        "MIN" | "MINIMIZE" => Ok(true),
+        "MAX" | "MAXIMIZE" => Ok(false),
+        other => Err(ParseError::Syntax(format!(
+            "line {}: unknown OBJSENSE: {}",
+            line_num, other
+        ))),
+    }
+}
+
+/// Parse an MPS numeric field that must denote an integer. Plain integers,
+/// integral decimals (`1.0`, `-3.00`), and integral scientific notation (`1e2`)
+/// are accepted; genuinely fractional values are rejected as floats.
+fn parse_mps_int(s: &str) -> Result<i64, ParseError> {
+    if let Ok(v) = s.parse::<i64>() {
+        return Ok(v);
+    }
+    match s.parse::<f64>() {
+        // 2^53 is the largest f64 with exact unit spacing; stay strictly inside.
+        Ok(v) if v.is_finite() && v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 => {
+            Ok(v as i64)
+        }
+        _ => Err(ParseError::FloatCoefficient(s.to_string())),
+    }
+}
+
+/// Split RHS/RANGES data fields into `(row_name, value)` pairs, skipping the
+/// optional leading set-name column. The set name is present when an odd number
+/// of fields remain after treating field 0 as a name, or when field 0 is not a
+/// known row.
+fn mps_named_entries<'a>(
+    fields: &'a [&'a str],
+    row_index: &HashMap<String, usize>,
+    obj_row: Option<&str>,
+) -> Vec<(&'a str, &'a str)> {
+    let is_row = |name: &str| row_index.contains_key(name) || Some(name) == obj_row;
+    // If field 0 names a row and the remaining count is even, there is no set
+    // name; otherwise field 0 is the (ignored) set name.
+    let start = if !fields.is_empty() && is_row(fields[0]) && fields.len().is_multiple_of(2) {
+        0
+    } else {
+        1
+    };
+    let mut out = Vec::new();
+    let mut i = start;
+    while i + 1 < fields.len() {
+        out.push((fields[i], fields[i + 1]));
+        i += 2;
+    }
+    out
+}
+
+/// Apply a single MPS BOUNDS entry to the explicit-bounds map.
+fn apply_mps_bound(
+    btype: &str,
+    col: &str,
+    value: Option<i64>,
+    bounds: &mut HashMap<String, ExplicitBounds>,
+) -> Result<(), ParseError> {
+    let need_value =
+        || value.ok_or_else(|| ParseError::Syntax(format!("bound {} requires a value", btype)));
+    let entry = bounds.entry(col.to_string()).or_default();
+    match btype {
+        "UP" | "UI" => {
+            let v = need_value()?;
+            entry.upper = Some(v);
+            entry.has_upper = true;
+        }
+        "LO" | "LI" => {
+            let v = need_value()?;
+            entry.lower = Some(v);
+            entry.has_lower = true;
+        }
+        "FX" => {
+            let v = need_value()?;
+            entry.lower = Some(v);
+            entry.upper = Some(v);
+            entry.has_lower = true;
+            entry.has_upper = true;
+        }
+        "BV" => {
+            entry.lower = Some(0);
+            entry.upper = Some(1);
+            entry.has_lower = true;
+            entry.has_upper = true;
+        }
+        // Infinite bounds: leave the corresponding side unconstrained so the
+        // [0,1] normalization default applies.
+        "MI" | "PL" | "FR" => {}
+        other => {
+            return Err(ParseError::Syntax(format!("unknown bound type: {}", other)));
+        }
+    }
+    Ok(())
+}
+
+/// Expand one (possibly ranged) MPS row into one or two single-sided
+/// constraints, appending them to `out`.
+fn expand_mps_row(row: MpsRow, out: &mut Vec<RawConstraint>) {
+    let MpsRow {
+        op,
+        terms,
+        rhs,
+        range,
+    } = row;
+    match range {
+        None => out.push(RawConstraint { terms, op, rhs }),
+        Some(r) => {
+            // Two-sided bounds per the MPS RANGES convention.
+            let (lower, upper) = match op {
+                Op::Le => (rhs - r.abs(), rhs),
+                Op::Ge => (rhs, rhs + r.abs()),
+                Op::Eq => {
+                    if r >= 0 {
+                        (rhs, rhs + r)
+                    } else {
+                        (rhs + r, rhs)
+                    }
+                }
+            };
+            out.push(RawConstraint {
+                terms: terms.clone(),
+                op: Op::Ge,
+                rhs: lower,
+            });
+            out.push(RawConstraint {
+                terms,
+                op: Op::Le,
+                rhs: upper,
+            });
+        }
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

@@ -1,9 +1,11 @@
 //! Standalone VAC-LP solver binary (§9).
 //!
-//! Usage: vac-lp [OPTIONS] <input.lp[.gz|.xz]>
+//! Usage: vac-lp [OPTIONS] <input.{lp,mps}[.gz|.xz]>
 //!
 //! The input file is decompressed transparently when its extension is `.gz`
-//! (gzip) or `.xz` (LZMA2); any other extension is read verbatim.
+//! (gzip) or `.xz` (LZMA2); any other extension is read verbatim. The problem
+//! format is chosen from the (de-compressed) extension: `.mps` selects the MPS
+//! reader, everything else the LP reader.
 //!
 //! Options:
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
@@ -22,7 +24,7 @@ use std::env;
 use std::process;
 
 use vac_lp::debug::set_debug_output_enabled;
-use vac_lp::lp_parser::{parse_lp_with_warnings, read_lp_file};
+use vac_lp::lp_parser::{detect_input_format, parse_with_warnings, read_lp_file};
 use vac_lp::rational::Rational;
 use vac_lp::solver::{IterPhase, SolveResult, SolveStats, Solver};
 
@@ -211,7 +213,7 @@ fn main() {
     let input_path = match input_file {
         Some(p) => p,
         None => {
-            eprintln!("Usage: vac-lp [OPTIONS] <input.lp[.gz|.xz]>");
+            eprintln!("Usage: vac-lp [OPTIONS] <input.{{lp,mps}}[.gz|.xz]>");
             eprintln!("Options:");
             eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
             eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
@@ -240,7 +242,8 @@ fn main() {
         }
     };
 
-    let (model, lp_warnings) = match parse_lp_with_warnings(&content) {
+    let format = detect_input_format(&input_path);
+    let (model, lp_warnings) = match parse_with_warnings(&content, format) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("parse error: {}", e);
