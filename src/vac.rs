@@ -1085,18 +1085,37 @@ fn weaken_direction_with_root_units(
     true
 }
 
-/// Verify dual-solution invariants; panics on any violation.
+/// Verify dual-solution invariants on the *folded* instance; panics on any
+/// violation.
 ///
-/// Checks:
-/// 1. **Dual feasibility**: `Σ_i rc_slack[i] * a_{ij} = rc_signed[j] + obj[j]`  for all j.
-/// 2. **Bound correctness**: `delta_zero = Σ_i rc_slack[i] * b_i − Σ_j rc0(j)`.
+/// The single-wall model treats every crisp closure literal (rc-fixed *and*
+/// BC-forced) as a fixed fact folded into the effective RHS rather than resolved
+/// into the dual. So the running dual certifies the bound on the *folded*
+/// instance — the original LP with each crisp variable substituted by its forced
+/// value — not the original one. The forcing constraints' multipliers are never
+/// materialized; a proper certificate for the original instance requires a
+/// reconstruction sweep, done separately at termination.
+///
+/// Checks (on the folded instance):
+/// 1. **Dual feasibility**: `Σ_i rc_slack[i] * a_{ij} = rc_signed[j] + obj[j]`
+///    for every *free* (non-crisp) variable j; crisp vars have stale rc_signed.
+/// 2. **Bound correctness**: `delta_zero = Σ_i rc_slack[i] * b'_i − Σ_j rc0(j)`,
+///    where `b'_i = b_i − Σ_{j BC-forced} a_{ij}·v_j` folds the BC-forced facts
+///    into the RHS. rc-fixed facts stay in the `rc0` sum (they are fixed by
+///    `obj<ub`, not a constraint, so they carry their own bound contribution and
+///    owe no constraint multiplier); BC-forced facts are folded instead (their
+///    forcing constraint's multiplier is unmaterialized).
 /// 3. **Dual sign**: `rc_slack[i] ≥ 0` for every inequality constraint.
+///
+/// `crisp_set` is the full closure assignment; `rc_fixed_set` is the rc-fixed
+/// subset, so `BC-forced(j) = crisp_set[j].is_some() && rc_fixed_set[j].is_none()`.
 ///
 /// Uses `BigRational` for accumulation to avoid i64 overflow in the sums.
 fn verify_dual(
     matrix: &ConstraintMatrix,
     obj: &[i64],
     rc: &ReducedCosts,
+    crisp_set: &[Option<bool>],
     rc_fixed_set: &[Option<bool>],
     label: &str,
 ) {
@@ -1114,8 +1133,16 @@ fn verify_dual(
     let nv = obj.len();
     let nc = matrix.num_constraints();
 
+    // BC-forced = in the crisp closure but not rc-fixed: forced by a constraint,
+    // so its forcing multiplier is unmaterialized and it is folded into `b'`.
+    let is_bc_forced = |j: usize| -> bool {
+        crisp_set.get(j).copied().flatten().is_some()
+            && rc_fixed_set.get(j).copied().flatten().is_none()
+    };
+
     // 1. Dual feasibility: accumulate Σ_i rc_slack[i] * a_{ij} per variable.
-    //    Only checked for unfixed variables (RC-fixed vars have stale rc_signed).
+    //    Only checked for free (non-crisp) variables (crisp vars have stale
+    //    rc_signed).
     let mut lhs = vec![big_zero.clone(); nv];
     for i_raw in 0..nc {
         let i = ConstraintId(i_raw as u32);
@@ -1125,8 +1152,8 @@ fn verify_dual(
         }
     }
     for j_raw in 0..nv {
-        // Skip RC-fixed variables: their rc_signed is intentionally stale.
-        if rc_fixed_set.get(j_raw).copied().flatten().is_some() {
+        // Skip crisp variables (rc-fixed and BC-forced): rc_signed is stale.
+        if crisp_set.get(j_raw).copied().flatten().is_some() {
             continue;
         }
         let j = VarId(j_raw as u32);
@@ -1157,8 +1184,12 @@ fn verify_dual(
         }
     }
 
-    // 2. Bound correctness:
-    //      delta_zero = Σ_i rc_slack[i] * b_i − Σ_j rc0(j) − Σ_j min(obj[j], 0).
+    // 2. Bound correctness (folded instance):
+    //      delta_zero = Σ_i rc_slack[i] * b'_i − Σ_j rc0(j) − Σ_j min(obj[j], 0),
+    //    where b'_i = b_i − Σ_{j BC-forced} a_{ij}·v_j folds the BC-forced facts
+    //    into the RHS, and the rc0 / min(obj,0) sums run over the *non-BC-forced*
+    //    variables. rc-fixed facts are left in those sums (they carry their bound
+    //    contribution in their own rc0; folding them would double-count).
     //
     //    The solver minimises a *shifted* objective: a negative coefficient
     //    obj[j] = −a is encoded as a non-negative unary cost a on the complement
@@ -1169,13 +1200,25 @@ fn verify_dual(
     let mut bound = big_zero.clone();
     for i_raw in 0..nc {
         let i = ConstraintId(i_raw as u32);
-        bound += to_big(rc.rc_slack(i)) * BigInt::from(matrix.rhs(i));
+        let mut b_prime = BigRational::from(BigInt::from(matrix.rhs(i)));
+        for (j, a_j) in matrix.row(i) {
+            if let Some(v) = crisp_set.get(j.0 as usize).copied().flatten()
+                && is_bc_forced(j.0 as usize)
+            {
+                b_prime -= BigInt::from(a_j) * BigInt::from(v as i64);
+            }
+        }
+        bound += to_big(rc.rc_slack(i)) * b_prime;
     }
-    for j_raw in 0..nv {
+    for (j_raw, &obj_j) in obj.iter().enumerate() {
+        if is_bc_forced(j_raw) {
+            continue;
+        }
         bound -= to_big(rc.rc0(VarId(j_raw as u32)));
+        if obj_j < 0 {
+            bound -= BigRational::from(BigInt::from(obj_j));
+        }
     }
-    let sum_neg: i128 = obj.iter().filter(|&&c| c < 0).map(|&c| c as i128).sum();
-    bound -= BigRational::from(BigInt::from(sum_neg));
     let dz = to_big(rc.delta_zero());
     assert!(
         dz == bound,
@@ -1580,6 +1623,7 @@ pub fn vac_with_stats(
                             problem.obj,
                             rc,
                             &crisp_set,
+                            &rc_fixed_set,
                             &format!("VAC step {} k={}", stats.ept_steps, k),
                         );
                     }
@@ -1667,6 +1711,7 @@ pub fn vac_with_stats(
                             problem.obj,
                             rc,
                             &crisp_set,
+                            &rc_fixed_set,
                             &format!(
                                 "VAC headroom-capped step {} k={}",
                                 stats.ept_steps + 1,
@@ -1819,7 +1864,9 @@ pub fn foic_with_stats(
             return;
         }
         if verify_dual_each_iteration {
-            verify_dual(matrix, obj, rc, rc_fixed_set, "FOIC pass");
+            // FOIC has no BC-forced facts (it folds only rc-fixed vars into the
+            // knapsack residual), so its crisp set *is* `rc_fixed_set`.
+            verify_dual(matrix, obj, rc, rc_fixed_set, rc_fixed_set, "FOIC pass");
         }
         on_event(VacEvent::Foic {
             bound: to_r(rc.delta_zero()),
