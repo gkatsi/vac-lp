@@ -11,10 +11,10 @@
 # script fails (non-zero exit) if any dyadic run fails verification or disagrees
 # with the reference on feasibility.
 #
-# NOTE: the dyadic bound is NOT required to be ≤ the rational bound. Coarsening
-# the step makes the trajectory non-monotonic, so the dyadic bound can be looser
-# OR tighter than the reference while staying valid (see PERF_FINDINGS / the
-# gated VACLP_DYADIC_STEP_ROUND experiment). The script reports both for
+# NOTE: the dyadic bound is NOT required to be ≤ the rational bound. The dyadic
+# step granularity makes the trajectory non-monotonic, so the dyadic bound can be
+# looser OR tighter than the reference while staying valid (see PERF_FINDINGS /
+# the finest-step exponent cap, --refine-max-exp). The script reports both for
 # comparison but only asserts validity + feasibility agreement.
 #
 # Usage:
