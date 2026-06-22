@@ -104,6 +104,15 @@ pub mod bridge {
 
         /// Ticks elapsed in the last `solve()` call.
         fn ticks_elapsed(self: &Solver) -> u64;
+
+        /// Set the absolute exponent ceiling E for the dyadic finest-step rule
+        /// (clamped to `[0, 62]`). Process-global; affects subsequent solves on
+        /// every solver. No effect on the exact rational backend. The default is
+        /// 30 and need not be set for normal use.
+        fn set_refine_max_exp(max_exp: u32);
+
+        /// Current absolute exponent ceiling E for the dyadic finest-step rule.
+        fn refine_max_exp() -> u32;
     }
 }
 
@@ -231,4 +240,16 @@ pub fn new_solver(config: &Config) -> Box<Solver> {
         inner: crate::solver::Solver::with_budget(config.tick_budget),
         trace_path: config.trace_path.clone(),
     })
+}
+
+/// Set the absolute exponent ceiling E for the dyadic finest-step rule.
+/// Thin FFI wrapper over [`crate::ept::set_refine_max_exp`].
+pub fn set_refine_max_exp(max_exp: u32) {
+    crate::ept::set_refine_max_exp(max_exp);
+}
+
+/// Current absolute exponent ceiling E for the dyadic finest-step rule.
+/// Thin FFI wrapper over [`crate::ept::refine_max_exp`].
+pub fn refine_max_exp() -> u32 {
+    crate::ept::refine_max_exp()
 }

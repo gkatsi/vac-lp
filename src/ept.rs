@@ -488,10 +488,41 @@ fn search_representable_step(
     None
 }
 
-/// Absolute exponent ceiling for the dyadic finest-step rule, from
-/// `VACLP_REFINE_MAXEXP` (default 30). Cached: `refine_step_toward` is a
-/// per-EPT-step hot path, so the env read must not repeat.
-static REFINE_MAX_EXP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+/// Default absolute exponent ceiling for the dyadic finest-step rule.
+///
+/// Aligned with the `rc_limit = i64::MAX/4` headroom convention: for a bound
+/// value up to ~2^31, `value · 2^30 ≤ i64::MAX/4`, so dyadic accumulation can
+/// never exhaust the i64 mantissa. af reaches the exact `Rational` bound and
+/// trajectory at any E ≥ 25; problem.lp is naturally dyadic and E-insensitive.
+pub const DEFAULT_REFINE_MAX_EXP: u32 = 30;
+
+/// Hard upper limit on the exponent cap (a step denominator is `2^p` with
+/// `p ≤ 62` to stay inside `i64`/`i128` shifts). Values above this are clamped.
+pub const MAX_REFINE_MAX_EXP: u32 = 62;
+
+/// Absolute exponent ceiling E for the dyadic finest-step rule. Process-global
+/// tuning constant — `refine_step_toward` is a per-EPT-step hot path, so this is
+/// a single relaxed atomic load with no per-call indirection. Change it through
+/// [`set_refine_max_exp`] (native) or the `set_refine_max_exp` FFI free function.
+static REFINE_MAX_EXP: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(DEFAULT_REFINE_MAX_EXP);
+
+/// Set the absolute exponent ceiling E for the dyadic finest-step rule, clamped
+/// to `[0, MAX_REFINE_MAX_EXP]`. Process-global; affects subsequent EPT steps on
+/// every solver. No effect on the exact (`Rational`) backend, which always takes
+/// the structural step. See [`DEFAULT_REFINE_MAX_EXP`] for the rationale behind
+/// the default.
+pub fn set_refine_max_exp(max_exp: u32) {
+    REFINE_MAX_EXP.store(
+        max_exp.min(MAX_REFINE_MAX_EXP),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Current absolute exponent ceiling E for the dyadic finest-step rule.
+pub fn refine_max_exp() -> u32 {
+    REFINE_MAX_EXP.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Grow a known-good coarse step `lo` toward the exact structural optimum
 /// `exact_upper`, returning the *finest* backend-representable step that still
@@ -565,19 +596,10 @@ fn refine_step_toward(
     // bounds *all* dyadic state (delta_zero, rc, rc_slack) at base ≤ value·2^E,
     // keeping it inside the i64 mantissa. Without the cap, fine steps run the
     // exponent up to ~60 and exhaust the mantissa (af → 8.0). The cap is the
-    // back-off; the value E trades step fineness against headroom.
-    //
-    // Default 30: aligned with the `rc_limit = i64::MAX/4` headroom convention —
-    // for a bound value up to ~2^31, `value · 2^30 ≤ i64::MAX/4`, so accumulation
-    // can never exhaust the mantissa. af reaches the exact `Rational` bound and
-    // trajectory at any E ≥ 25; problem.lp is naturally dyadic and E-insensitive.
-    // Read once (this is a per-EPT-step hot path) and cached.
-    let max_exp: u32 = *REFINE_MAX_EXP.get_or_init(|| {
-        std::env::var("VACLP_REFINE_MAXEXP")
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(30)
-    });
+    // back-off; the value E trades step fineness against headroom. The ceiling
+    // is `set_refine_max_exp` (default `DEFAULT_REFINE_MAX_EXP`); see there for
+    // why 30. One relaxed atomic load per call (this is a per-EPT-step hot path).
+    let max_exp: u32 = refine_max_exp();
 
     // Largest precision in `[p_lo, ceiling]` whose candidate still prechecks
     // `Ok`. The ceiling is the absolute cap, but never below `p_lo` (a tiny

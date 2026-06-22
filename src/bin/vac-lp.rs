@@ -19,6 +19,7 @@
 //!   --print-solution       Print duals / reduced costs / fixed literals
 //!   --print-non01-vars     Print the names of variables with normalized bounds
 //!   --clamp                Restrict out-of-[0,1] variable bounds to [0,1] (default: reject)
+//!   --refine-max-exp <N>   Dyadic finest-step exponent cap E (default: 30)
 
 use std::collections::BTreeSet;
 use std::env;
@@ -117,6 +118,7 @@ fn main() {
     let mut print_solution = false;
     let mut print_non01_vars = false;
     let mut clamp = false;
+    let mut refine_max_exp: Option<u32> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -192,6 +194,20 @@ fn main() {
             "--clamp" => {
                 clamp = true;
             }
+            "--refine-max-exp" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --refine-max-exp requires a value");
+                    process::exit(1);
+                }
+                match args[i].parse::<u32>() {
+                    Ok(n) => refine_max_exp = Some(n),
+                    Err(_) => {
+                        eprintln!("error: invalid refine-max-exp: {}", args[i]);
+                        process::exit(1);
+                    }
+                }
+            }
             "--trace" => {
                 i += 1;
                 if i >= args.len() {
@@ -235,6 +251,10 @@ fn main() {
                 "  --clamp               Restrict out-of-[0,1] variable bounds to [0,1] instead"
             );
             eprintln!("                        of rejecting the instance");
+            eprintln!(
+                "  --refine-max-exp <N>  Dyadic finest-step exponent cap E (default 30; no effect"
+            );
+            eprintln!("                        on the exact rational backend)");
             process::exit(1);
         }
     };
@@ -308,6 +328,10 @@ fn main() {
     }
 
     set_debug_output_enabled(debug_output_enabled);
+
+    if let Some(e) = refine_max_exp {
+        vac_lp::ept::set_refine_max_exp(e);
+    }
 
     let mut iter_num = 0u64;
     let result = if verbose {

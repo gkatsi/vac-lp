@@ -8,7 +8,7 @@
 #   - vac-lp, `--features dyadic` backend: the dyadic VAC lower bound.
 #
 # Purpose: measure how the dyadic backend (finest-step-with-exponent-cap, see
-# PERF_FINDINGS / VACLP_REFINE_MAXEXP) compares to the exact `Ratio` backend and
+# PERF_FINDINGS / --refine-max-exp) compares to the exact `Ratio` backend and
 # to the true LP optimum on real, non-unit-coefficient instances — the regime
 # the MaxSAT corpus does not exercise.
 #
@@ -35,7 +35,7 @@
 #   VAC_TIMEOUT     wall-clock timeout per vac-lp run, seconds      (def: 120)
 #   SOPLEX_TIMEOUT  wall-clock timeout per SoPlex run, seconds      (def: 120)
 #   TICK_BUDGET     vac-lp --tick-budget (0 = unlimited)            (def: 0)
-#   REFINE_MAXEXP   dyadic VACLP_REFINE_MAXEXP exponent cap         (def: unset → binary default 50)
+#   REFINE_MAXEXP   dyadic --refine-max-exp exponent cap            (def: unset → binary default 30)
 #
 # Output: one TSV row per instance to stdout (plus a header and a final summary
 # to stderr), so `scripts/miplib_compare.sh > results.tsv` keeps a clean table.
@@ -100,8 +100,8 @@ soplex_opt() {
 # vac-lp JSON field extractor.
 jget() { grep -oE "\"$2\":(\"[^\"]*\"|[0-9.eE+-]+)" <<<"$1" | head -1 | sed -E 's/.*:"?([^"]*)"?/\1/'; }
 
-VENV=()
-[ -n "${REFINE_MAXEXP:-}" ] && VENV=(env "VACLP_REFINE_MAXEXP=$REFINE_MAXEXP")
+DFLAGS=()
+[ -n "${REFINE_MAXEXP:-}" ] && DFLAGS=(--refine-max-exp "$REFINE_MAXEXP")
 
 # OBJSENSE from the MPS (default MINIMIZE); MAX instances are flagged — vac-lp
 # minimizes, so its bound is not directly comparable to a maximized optimum.
@@ -135,7 +135,7 @@ for f in "${INSTANCES[@]}"; do
     sense="$(objsense "$mps")"; sense="${sense:-MIN}"
     opt="$(soplex_opt "$mps")"
 
-    d_out="$(timeout "$VAC_TIMEOUT" "${VENV[@]}" "$DYADIC_BIN" --verify-dual --output-format json --tick-budget "$TICK_BUDGET" "$f" 2>/dev/null)"
+    d_out="$(timeout "$VAC_TIMEOUT" "$DYADIC_BIN" "${DFLAGS[@]}" --verify-dual --output-format json --tick-budget "$TICK_BUDGET" "$f" 2>/dev/null)"
     d_rc=$?
 
     r_bound="$(jget "$r_out" lower_bound_decimal)"
