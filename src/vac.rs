@@ -307,8 +307,14 @@ fn rc_fix_after_step(
     *bound = max_unfixed_rc(nv, rc, set);
 }
 
+/// Recompute the bound-consistency (BC) closure of the `rc_fixed` set from an
+/// empty state: seed every fixed variable, enqueue all constraints, and
+/// propagate bound consistency to a fixpoint. Returns the conflict (→ prune) if
+/// the fixed set is bound-inconsistent. See [`extend_BC_closure`] for the
+/// incremental counterpart used when `rc_fixed` only grows.
+#[allow(non_snake_case)] // BC = bound consistency
 #[allow(clippy::too_many_arguments)]
-fn rebuild_root_bound_closure(
+fn rebuild_BC_closure(
     problem: &Problem<'_>,
     rc: &ReducedCosts,
     ticks: &mut TickCounter,
@@ -330,6 +336,84 @@ fn rebuild_root_bound_closure(
         queue.enqueue(ConstraintId(c_idx as u32));
     }
 
+    propagate_BC_to_fixpoint(problem, rc, ticks, trail, slack, queue, propagation_buffers)
+}
+
+/// Incrementally extend an existing BC closure (computed by
+/// [`rebuild_BC_closure`]) with `new_fixings`, the variables appended to
+/// `rc_fixed` since the closure was last (re)built. Because `rc_fixed` only ever
+/// grows and BC propagation is monotone, the existing closure remains valid: we
+/// seed only the new fixings, enqueue only the constraints that contain them,
+/// and propagate the resulting cascade. The slack fixpoint is order-independent,
+/// so the slack state is identical to a full rebuild; the new fixings land at
+/// the top of the trail (above the previously-propagated literals — see
+/// `bc_wall`).
+///
+/// A new fixing may already be on the trail if BC propagation forced it as part
+/// of the existing closure: if it agrees, we skip it (slack already reflects it);
+/// if it disagrees, the fixed set is infeasible (no solution with cost < ub) and
+/// we report a conflict to prune.
+#[allow(non_snake_case)] // BC = bound consistency
+#[allow(clippy::too_many_arguments)]
+fn extend_BC_closure(
+    problem: &Problem<'_>,
+    rc: &ReducedCosts,
+    ticks: &mut TickCounter,
+    new_fixings: &[(VarId, bool)],
+    trail: &mut Trail,
+    slack: &mut ConstraintSlack,
+    queue: &mut PropQueue,
+    propagation_buffers: &mut PropagationBuffers,
+) -> Option<(ConstraintId, ConflictKind)> {
+    queue.clear();
+
+    for &(j, v) in new_fixings {
+        match trail.value(j) {
+            None => {
+                trail.push_virtual(j, v);
+                slack.on_fix(problem.var_index, j, v);
+                for c_id in problem.var_index.constraints_of(j) {
+                    queue.enqueue(c_id);
+                }
+            }
+            Some(existing) if existing == v => {
+                // Already forced to the same value by the existing closure; the
+                // slack already accounts for it. Nothing to do.
+            }
+            Some(_) => {
+                // The closure forced the opposite value: the fixed set is
+                // bound-inconsistent → prune. Report the reason constraint
+                // (the row that forced the opposite assignment).
+                let c = match trail.reason(j) {
+                    Reason::Propagated(e) => e,
+                    // A new fixing cannot already be Virtual: only rc-fixed vars
+                    // are Virtual in the closure, and `rc_fixed_set` prevents a
+                    // variable from being rc-fixed twice.
+                    Reason::Virtual => {
+                        debug_assert!(false, "new fixing already Virtual on trail");
+                        ConstraintId(0)
+                    }
+                };
+                return Some((c, ConflictKind::Undershoot));
+            }
+        }
+    }
+
+    propagate_BC_to_fixpoint(problem, rc, ticks, trail, slack, queue, propagation_buffers)
+}
+
+/// Drain `queue`, propagating bound consistency over `trail`/`slack` to a
+/// fixpoint. Returns the first conflict encountered, if any.
+#[allow(non_snake_case)] // BC = bound consistency
+fn propagate_BC_to_fixpoint(
+    problem: &Problem<'_>,
+    rc: &ReducedCosts,
+    ticks: &mut TickCounter,
+    trail: &mut Trail,
+    slack: &mut ConstraintSlack,
+    queue: &mut PropQueue,
+    propagation_buffers: &mut PropagationBuffers,
+) -> Option<(ConstraintId, ConflictKind)> {
     while let Some(c_id) = queue.dequeue() {
         let mut ctx = PropagationContext {
             problem,
@@ -361,6 +445,15 @@ struct RootClosureCache {
     valid: bool,
     rc_fixed_len: usize,
     root_len: usize,
+    /// Length of the contiguous `Virtual` (rc-fixed) prefix of `root_trail` —
+    /// the value passed to conflict analysis as the `wall`. A full rebuild sets
+    /// it to `rc_fixed.len()` (all fixings contiguous at the front); an
+    /// incremental [`extend_BC_closure`] leaves it unchanged, since the new
+    /// fixings land above the already-propagated literals. Must never exceed the
+    /// true contiguous Virtual prefix (skipping a `Propagated` literal in CA is
+    /// unsound); a smaller value is always safe, only costing CA some no-op
+    /// iteration of above-wall Virtual literals.
+    bc_wall: usize,
 
     // ── Incremental virtual-phase base (§2.1) ─────────────────────────────────
     // The virtual seed set (root closure + variables fixed by the virtual phase)
@@ -396,12 +489,32 @@ impl RootClosureCache {
             valid: false,
             rc_fixed_len: 0,
             root_len: 0,
+            bc_wall: 0,
             seed_value: vec![0i8; num_vars],
             vbase_slack: ConstraintSlack::new(matrix),
             vbase_valid: false,
             vbase_theta: None,
             vbase_rc_fixed_len: usize::MAX,
         }
+    }
+
+    /// Whether a grown `rc_fixed` (to `new_len`) warrants a full rebuild rather
+    /// than an incremental extend. Extending appends new fixings above the wall,
+    /// so the above-wall Virtual set (`new_len − bc_wall`) grows and conflict
+    /// analysis iterates it as no-ops *every pass* — and trail iteration is not
+    /// tick-charged, so an over-large above-wall set re-incurs the f412ad19 cost
+    /// in wall-clock without showing up in ticks. We therefore rebuild once that
+    /// set exceeds an absolute cap (keeps CA over-iteration small and bounded),
+    /// with a relative term so very large walls still rebuild in O(log) steps
+    /// (`above > bc_wall/8`) rather than every `CAP` fixings (avoids O(F²/CAP)
+    /// re-seeding). Only fires on actual growth, so steady passes never rebuild.
+    fn full_rebuild_due(&self, new_len: usize) -> bool {
+        const CAP: usize = 2048;
+        if new_len <= self.rc_fixed_len {
+            return false;
+        }
+        let above_wall = new_len - self.bc_wall;
+        above_wall > CAP.max(self.bc_wall / 8)
     }
 
     /// Rebuild the root closure if stale, then reset the working trail/slack to
@@ -414,8 +527,11 @@ impl RootClosureCache {
         ticks: &mut TickCounter,
         rc_fixed: &[(VarId, bool)],
     ) -> Result<usize, StopReason> {
-        if !self.valid || rc_fixed.len() != self.rc_fixed_len {
-            if rebuild_root_bound_closure(
+        if !self.valid || self.full_rebuild_due(rc_fixed.len()) {
+            // Full (re)build from empty: re-seeds every fixing and re-propagates
+            // all constraints. Done on the first build and periodically to keep
+            // the Virtual prefix (`bc_wall`) contiguous and tight — see below.
+            if rebuild_BC_closure(
                 problem,
                 rc,
                 ticks,
@@ -430,6 +546,33 @@ impl RootClosureCache {
                 return Err(StopReason::Infeasible);
             }
             self.valid = true;
+            self.rc_fixed_len = rc_fixed.len();
+            // A full rebuild pushes all rc-fixed literals contiguously at the
+            // front, so the whole rc-fixed set is the Virtual prefix.
+            self.bc_wall = rc_fixed.len();
+            self.trail.reset_from(&self.root_trail);
+            self.root_len = self.trail.len();
+        } else if rc_fixed.len() != self.rc_fixed_len {
+            // `rc_fixed` grew (it only ever grows). Extend the existing closure
+            // incrementally instead of rebuilding from scratch: seed only the
+            // new fixings, propagate only their cascade. The new fixings land
+            // above the previously-propagated literals, so `bc_wall` (the
+            // contiguous Virtual prefix) is left unchanged — the new fixings sit
+            // above it and are iterated (but not resolved) by conflict analysis.
+            if extend_BC_closure(
+                problem,
+                rc,
+                ticks,
+                &rc_fixed[self.rc_fixed_len..],
+                &mut self.root_trail,
+                &mut self.root_slack,
+                &mut self.queue,
+                &mut self.propagation_buffers,
+            )
+            .is_some()
+            {
+                return Err(StopReason::Infeasible);
+            }
             self.rc_fixed_len = rc_fixed.len();
             self.trail.reset_from(&self.root_trail);
             self.root_len = self.trail.len();
@@ -1182,6 +1325,10 @@ pub fn vac_with_stats(
                 Ok(root_len) => root_len,
                 Err(reason) => return reason,
             };
+            // The CA wall is the contiguous Virtual prefix of the root closure,
+            // which an incremental extend leaves below the appended fixings (so
+            // it is *not* `rc_fixed.len()`). Captured before borrowing `working()`.
+            let bc_wall = root_cache.bc_wall;
 
             // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
             root_cache.apply_virtual_seeds(problem.matrix, problem.var_index, rc, theta);
@@ -1269,7 +1416,7 @@ pub fn vac_with_stats(
                 trail,
                 rc,
                 theta,
-                wall: rc_fixed.len(),
+                wall: bc_wall,
                 rc_fixed_set: &rc_fixed_set,
                 ticks,
                 var_names: problem.var_names,
