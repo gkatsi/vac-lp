@@ -346,8 +346,7 @@ fn rebuild_BC_closure(
 /// seed only the new fixings, enqueue only the constraints that contain them,
 /// and propagate the resulting cascade. The slack fixpoint is order-independent,
 /// so the slack state is identical to a full rebuild; the new fixings land at
-/// the top of the trail (above the previously-propagated literals — see
-/// `bc_wall`).
+/// the top of the trail, above the previously-propagated literals.
 ///
 /// A new fixing may already be on the trail if BC propagation forced it as part
 /// of the existing closure: if it agrees, we skip it (slack already reflects it);
@@ -445,15 +444,6 @@ struct RootClosureCache {
     valid: bool,
     rc_fixed_len: usize,
     root_len: usize,
-    /// Length of the contiguous `Virtual` (rc-fixed) prefix of `root_trail` —
-    /// the value passed to conflict analysis as the `wall`. A full rebuild sets
-    /// it to `rc_fixed.len()` (all fixings contiguous at the front); an
-    /// incremental [`extend_BC_closure`] leaves it unchanged, since the new
-    /// fixings land above the already-propagated literals. Must never exceed the
-    /// true contiguous Virtual prefix (skipping a `Propagated` literal in CA is
-    /// unsound); a smaller value is always safe, only costing CA some no-op
-    /// iteration of above-wall Virtual literals.
-    bc_wall: usize,
 
     // ── Incremental virtual-phase base (§2.1) ─────────────────────────────────
     // The virtual seed set (root closure + variables fixed by the virtual phase)
@@ -489,7 +479,6 @@ impl RootClosureCache {
             valid: false,
             rc_fixed_len: 0,
             root_len: 0,
-            bc_wall: 0,
             seed_value: vec![0i8; num_vars],
             vbase_slack: ConstraintSlack::new(matrix),
             vbase_valid: false,
@@ -498,39 +487,29 @@ impl RootClosureCache {
         }
     }
 
-    /// Whether a grown `rc_fixed` (to `new_len`) warrants a full rebuild rather
-    /// than an incremental extend. Extending appends new fixings above the wall,
-    /// so the above-wall Virtual set (`new_len − bc_wall`) grows and conflict
-    /// analysis iterates it as no-ops *every pass* — and trail iteration is not
-    /// tick-charged, so an over-large above-wall set re-incurs the f412ad19 cost
-    /// in wall-clock without showing up in ticks. We therefore rebuild once that
-    /// set exceeds an absolute cap (keeps CA over-iteration small and bounded),
-    /// with a relative term so very large walls still rebuild in O(log) steps
-    /// (`above > bc_wall/8`) rather than every `CAP` fixings (avoids O(F²/CAP)
-    /// re-seeding). Only fires on actual growth, so steady passes never rebuild.
-    fn full_rebuild_due(&self, new_len: usize) -> bool {
-        const CAP: usize = 2048;
-        if new_len <= self.rc_fixed_len {
-            return false;
-        }
-        let above_wall = new_len - self.bc_wall;
-        above_wall > CAP.max(self.bc_wall / 8)
-    }
-
     /// Rebuild the root closure if stale, then reset the working trail/slack to
     /// the root. Returns `root_len`. Virtual seeds are applied separately by
     /// [`apply_virtual_seeds`](Self::apply_virtual_seeds).
+    ///
+    /// `crisp_set` (indexed by `VarId`) is maintained in lock-step with the
+    /// closure: every literal in the closure — rc-fixed (`Virtual`) *and*
+    /// BC-forced (`Propagated`) — is recorded with its value. It is the full set
+    /// of crisp facts conflict analysis treats as a fixed context (folded into
+    /// the effective RHS rather than resolved), so the CA `wall` sits at
+    /// `root_len` (the top of the closure). Since the closure only grows
+    /// monotonically, `crisp_set` is only ever extended: a full rebuild
+    /// repopulates it from scratch, an incremental extend appends just the new
+    /// literals.
     fn prepare_pass(
         &mut self,
         problem: &Problem<'_>,
         rc: &ReducedCosts,
         ticks: &mut TickCounter,
         rc_fixed: &[(VarId, bool)],
+        crisp_set: &mut [Option<bool>],
     ) -> Result<usize, StopReason> {
-        if !self.valid || self.full_rebuild_due(rc_fixed.len()) {
-            // Full (re)build from empty: re-seeds every fixing and re-propagates
-            // all constraints. Done on the first build and periodically to keep
-            // the Virtual prefix (`bc_wall`) contiguous and tight — see below.
+        if !self.valid {
+            // First build: seed every fixing and propagate all constraints.
             if rebuild_BC_closure(
                 problem,
                 rc,
@@ -547,18 +526,19 @@ impl RootClosureCache {
             }
             self.valid = true;
             self.rc_fixed_len = rc_fixed.len();
-            // A full rebuild pushes all rc-fixed literals contiguously at the
-            // front, so the whole rc-fixed set is the Virtual prefix.
-            self.bc_wall = rc_fixed.len();
             self.trail.reset_from(&self.root_trail);
             self.root_len = self.trail.len();
+            crisp_set.fill(None);
+            for (j, v) in self.root_trail.entries_from(0) {
+                crisp_set[j.0 as usize] = Some(v);
+            }
         } else if rc_fixed.len() != self.rc_fixed_len {
             // `rc_fixed` grew (it only ever grows). Extend the existing closure
             // incrementally instead of rebuilding from scratch: seed only the
-            // new fixings, propagate only their cascade. The new fixings land
-            // above the previously-propagated literals, so `bc_wall` (the
-            // contiguous Virtual prefix) is left unchanged — the new fixings sit
-            // above it and are iterated (but not resolved) by conflict analysis.
+            // new fixings, propagate only their cascade. The new literals land at
+            // the top of the trail (above `root_len`); record them in `crisp_set`
+            // and advance `root_len` so the CA wall covers them too.
+            let prev_root_len = self.root_len;
             if extend_BC_closure(
                 problem,
                 rc,
@@ -574,6 +554,9 @@ impl RootClosureCache {
                 return Err(StopReason::Infeasible);
             }
             self.rc_fixed_len = rc_fixed.len();
+            for (j, v) in self.root_trail.entries_from(prev_root_len) {
+                crisp_set[j.0 as usize] = Some(v);
+            }
             self.trail.reset_from(&self.root_trail);
             self.root_len = self.trail.len();
         } else {
@@ -1260,10 +1243,16 @@ pub fn vac_with_stats(
         rc_fix_scan(nv, rc, ub, &mut rc_fixed_set, rc_fixed);
     }
 
+    // Crisp closure assignment (rc-fixed *and* BC-forced literals), maintained
+    // by `prepare_pass`. This is the fixed context conflict analysis folds into
+    // the effective RHS; `rc_fixed_set` above stays pristine (rc-fixed only) for
+    // FOIC and the rc-fixing scans.
+    let mut crisp_set: Vec<Option<bool>> = vec![None; nv];
+
     let mut root_cache = RootClosureCache::new(problem.matrix, nv);
     let (lower_bounds, upper_bounds) = find_domain_bound_rows(problem.matrix, nv);
     if let Err(reason) = root_cache
-        .prepare_pass(problem, rc, ticks, rc_fixed)
+        .prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set)
         .map(|_| ())
     {
         return reason;
@@ -1321,14 +1310,15 @@ pub fn vac_with_stats(
                 return StopReason::BudgetExhausted;
             }
 
-            let root_len = match root_cache.prepare_pass(problem, rc, ticks, rc_fixed) {
-                Ok(root_len) => root_len,
-                Err(reason) => return reason,
-            };
-            // The CA wall is the contiguous Virtual prefix of the root closure,
-            // which an incremental extend leaves below the appended fixings (so
-            // it is *not* `rc_fixed.len()`). Captured before borrowing `working()`.
-            let bc_wall = root_cache.bc_wall;
+            let root_len =
+                match root_cache.prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set) {
+                    Ok(root_len) => root_len,
+                    Err(reason) => return reason,
+                };
+            // The whole crisp closure sits in `[0, root_len)`, so `root_len` is
+            // the CA wall: conflict analysis treats every closure literal as a
+            // fixed fact (folded into the effective RHS via `crisp_set`) rather
+            // than resolving it.
 
             // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
             root_cache.apply_virtual_seeds(problem.matrix, problem.var_index, rc, theta);
@@ -1416,8 +1406,8 @@ pub fn vac_with_stats(
                 trail,
                 rc,
                 theta,
-                wall: bc_wall,
-                rc_fixed_set: &rc_fixed_set,
+                wall: root_len,
+                rc_fixed_set: &crisp_set,
                 ticks,
                 var_names: problem.var_names,
             };
@@ -1438,7 +1428,7 @@ pub fn vac_with_stats(
             }
 
             let original_result =
-                compute_step_size_with_buffers(&dir, rc, ticks, &rc_fixed_set, &mut ept_buffers);
+                compute_step_size_with_buffers(&dir, rc, ticks, &crisp_set, &mut ept_buffers);
             let mut selected_result = original_result;
             weakened_dir.copy_from_active(&dir);
             let weakened = weaken_direction_with_root_units(
@@ -1456,7 +1446,7 @@ pub fn vac_with_stats(
                     &weakened_dir,
                     rc,
                     ticks,
-                    &rc_fixed_set,
+                    &crisp_set,
                     &mut ept_buffers,
                 );
                 let prefer_weakened = match (&selected_result, &weakened_result) {
@@ -1553,8 +1543,7 @@ pub fn vac_with_stats(
                 }
                 EptStepResult::Step(k) => {
                     crate::debug_eprintln!("[EPT] step k={}", k);
-                    if !apply_ept_with_buffers(&dir, k, rc, ticks, &rc_fixed_set, &mut ept_buffers)
-                    {
+                    if !apply_ept_with_buffers(&dir, k, rc, ticks, &crisp_set, &mut ept_buffers) {
                         crate::debug_eprintln!(
                             "[EPT] abandoned: marked offending variables rounding_zero"
                         );
@@ -1590,7 +1579,7 @@ pub fn vac_with_stats(
                             problem.matrix,
                             problem.obj,
                             rc,
-                            &rc_fixed_set,
+                            &crisp_set,
                             &format!("VAC step {} k={}", stats.ept_steps, k),
                         );
                     }
@@ -1631,7 +1620,7 @@ pub fn vac_with_stats(
                         headroom_cap,
                         target_k,
                         rc,
-                        &rc_fixed_set,
+                        &crisp_set,
                         &mut ept_buffers,
                     );
                     if !apply_ept_with_buffers(
@@ -1639,7 +1628,7 @@ pub fn vac_with_stats(
                         applied_k,
                         rc,
                         ticks,
-                        &rc_fixed_set,
+                        &crisp_set,
                         &mut ept_buffers,
                     ) {
                         crate::debug_eprintln!(
@@ -1677,7 +1666,7 @@ pub fn vac_with_stats(
                             problem.matrix,
                             problem.obj,
                             rc,
-                            &rc_fixed_set,
+                            &crisp_set,
                             &format!(
                                 "VAC headroom-capped step {} k={}",
                                 stats.ept_steps + 1,

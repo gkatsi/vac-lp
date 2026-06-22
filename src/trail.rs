@@ -172,6 +172,14 @@ impl Trail {
         self.literals.iter().map(|&lit| Self::decode(lit).0)
     }
 
+    /// Iterate `(var, value)` for the trail entries at positions `[start, len)`,
+    /// in push order. Used to harvest the literals an incremental closure
+    /// extension appended (`start` = the previous trail length).
+    pub fn entries_from(&self, start: usize) -> impl Iterator<Item = (VarId, bool)> + '_ {
+        let start = start.min(self.literals.len());
+        self.literals[start..].iter().map(|&lit| Self::decode(lit))
+    }
+
     /// Number of assignments currently on the trail.
     pub fn len(&self) -> usize {
         self.literals.len()

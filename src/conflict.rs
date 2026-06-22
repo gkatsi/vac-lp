@@ -1042,9 +1042,16 @@ pub(crate) fn analyze_conflict_with_buffers(
         std::mem::swap(dir, &mut buffers.best_dir);
     }
 
-    // Defensive check: discard direction if R ≤ 0.
-    if dir.rhs <= zero {
-        crate::debug_eprintln!("[CA] abort: R={} <= 0", dir.rhs);
+    // Defensive check: discard direction if R ≤ 0. Use the *effective* RHS —
+    // the raw `dir.rhs` with every crisp closure fact (rc-fixed and BC-forced)
+    // folded in. Those facts are not resolved into `dir.rhs` (the wall sits
+    // above them, so CA folds rather than resolves them), so the raw `dir.rhs`
+    // understates the true RHS; comparing it to zero would wrongly abort an
+    // otherwise valid direction. `consider_candidate` scores with the same
+    // effective RHS.
+    let effective_rhs = effective_rhs_fixed(dir, rc_fixed_set);
+    if effective_rhs.is_none_or(|r| r <= zero) {
+        crate::debug_eprintln!("[CA] abort: effective R <= 0 (raw rhs={})", dir.rhs);
         return ConflictAnalysisResult::Abort;
     }
 
