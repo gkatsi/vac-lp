@@ -30,6 +30,7 @@ use crate::propagation::{
 use crate::rational::Rational;
 use crate::rational::{
     checked_add, checked_add_wide, checked_div_int, checked_mul_int, checked_mul_wide,
+    checked_sub_wide,
 };
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
@@ -158,6 +159,39 @@ fn sum_ge_rational(a: Rational, b: Rational, ub: Rational) -> bool {
     }
 }
 
+/// Reduced-cost-fixing threshold `ub − delta_zero`, used to test the fixing
+/// condition `delta_zero + rc(j) ≥ ub` as the algebraically-equivalent
+/// `rc(j) ≥ ub − delta_zero` (§ ub-path 4-variant profile, 2026-06-22).
+///
+/// Computing the threshold *once* and comparing each `rc(j)` against it replaces
+/// the per-variable wide **addition** `delta_zero + rc(j)` — whose `Ratio`
+/// reduction (`gcd`) is the dominant ub-path cost (~36% `__umodti3`) — with a
+/// per-variable **comparison**, which num_rational evaluates overflow-safely on
+/// `Ratio<i64>` without any reduction. `None` means `ub − delta_zero` does not
+/// fit `Ratio<i64>` (only at extreme denominators); callers then fall back to the
+/// exact wide sum, so the fixing decision is identical either way.
+#[inline]
+fn fix_threshold(delta_zero: Rational, ub: Rational) -> Option<Rational> {
+    checked_sub_wide(ub, delta_zero)
+}
+
+/// True iff `delta_zero + rc_val ≥ ub`. Uses the precomputed `threshold`
+/// (`ub − delta_zero`) when representable — a single gcd-free `Ratio` compare —
+/// and falls back to the exact wide sum otherwise. Exactly equivalent to
+/// `sum_ge_rational(delta_zero, rc_val, ub)`.
+#[inline]
+fn fixable_ge(
+    rc_val: Rational,
+    threshold: &Option<Rational>,
+    delta_zero: Rational,
+    ub: Rational,
+) -> bool {
+    match threshold {
+        Some(t) => rc_val >= *t,
+        None => sum_ge_rational(delta_zero, rc_val, ub),
+    }
+}
+
 #[inline]
 fn rc_fix_check_one(
     j: VarId,
@@ -169,9 +203,11 @@ fn rc_fix_check_one(
     if set[j.0 as usize].is_some() {
         return;
     }
-    let fix_val = if sum_ge_rational(to_r(rc.delta_zero()), to_r(rc.rc0(j)), ub) {
+    let dz = to_r(rc.delta_zero());
+    let threshold = fix_threshold(dz, ub);
+    let fix_val = if fixable_ge(to_r(rc.rc0(j)), &threshold, dz, ub) {
         Some(true)
-    } else if sum_ge_rational(to_r(rc.delta_zero()), to_r(rc.rc1(j)), ub) {
+    } else if fixable_ge(to_r(rc.rc1(j)), &threshold, dz, ub) {
         Some(false)
     } else {
         None
@@ -193,14 +229,16 @@ fn rc_fix_scan(
     set: &mut [Option<bool>],
     list: &mut Vec<(VarId, bool)>,
 ) {
+    let dz = to_r(rc.delta_zero());
+    let threshold = fix_threshold(dz, ub);
     for j_idx in 0..nv {
         if set[j_idx].is_some() {
             continue;
         }
         let j = VarId(j_idx as u32);
-        let fix_val = if sum_ge_rational(to_r(rc.delta_zero()), to_r(rc.rc0(j)), ub) {
+        let fix_val = if fixable_ge(to_r(rc.rc0(j)), &threshold, dz, ub) {
             Some(true) // setting x_j=0 costs >= ub → fix x_j=1
-        } else if sum_ge_rational(to_r(rc.delta_zero()), to_r(rc.rc1(j)), ub) {
+        } else if fixable_ge(to_r(rc.rc1(j)), &threshold, dz, ub) {
             Some(false) // setting x_j=1 costs >= ub → fix x_j=0
         } else {
             None
@@ -261,7 +299,8 @@ fn rc_fix_after_step(
             *bound = m;
         }
     }
-    if !sum_ge_rational(to_r(rc.delta_zero()), *bound, ub) {
+    let dz = to_r(rc.delta_zero());
+    if !fixable_ge(*bound, &fix_threshold(dz, ub), dz, ub) {
         return;
     }
     rc_fix_scan(nv, rc, ub, set, list);
@@ -583,11 +622,13 @@ fn find_domain_bound_rows(
         if matrix.is_equality(c_id) {
             continue;
         }
-        let row: Vec<_> = matrix.row(c_id).collect();
-        if row.len() != 1 {
+        if matrix.row_len(c_id) != 1 {
             continue;
         }
-        let (j, a_j) = row[0];
+        let (j, a_j) = matrix
+            .row(c_id)
+            .next()
+            .expect("row_len == 1 guarantees exactly one entry");
         match (a_j, matrix.rhs(c_id)) {
             (1, 0) => lower[j.0 as usize] = Some(c_id),
             (-1, -1) => upper[j.0 as usize] = Some(c_id),
@@ -597,6 +638,23 @@ fn find_domain_bound_rows(
     (lower, upper)
 }
 
+/// Reusable scratch for [`weaken_direction_with_root_units`], threaded from the
+/// VAC inner loop so the per-iteration / per-dirty-var weakening does not
+/// allocate in the steady state (§3.3). All four buffers are cleared and
+/// reused on each call; capacity is retained across calls.
+#[derive(Default)]
+struct WeakenBuffers {
+    /// Snapshot of `dir.dirty_vars()` taken before the loop mutates `dir`.
+    vars: Vec<VarId>,
+    /// The reason row currently being weakened against.
+    row: Vec<(VarId, i64)>,
+    /// Per-candidate slack-coefficient updates accumulated by `try_apply`.
+    slack_updates: Vec<(ConstraintId, Rational)>,
+    /// Per-candidate equality-weight updates accumulated by `try_apply`.
+    eq_updates: Vec<(ConstraintId, Rational)>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn weaken_direction_with_root_units(
     matrix: &ConstraintMatrix,
     trail: &Trail,
@@ -605,6 +663,7 @@ fn weaken_direction_with_root_units(
     upper_bounds: &[Option<ConstraintId>],
     dir: &mut Direction,
     rc: &ReducedCosts,
+    buffers: &mut WeakenBuffers,
 ) -> bool {
     fn accumulate_constraint_update(
         updates: &mut Vec<(ConstraintId, Rational)>,
@@ -629,9 +688,18 @@ fn weaken_direction_with_root_units(
     }
 
     let zero = rzero();
-    let vars = dir.dirty_vars().to_vec();
+    // Disjoint borrows of the four scratch fields so the `row` slice and the
+    // `slack_updates`/`eq_updates` buffers can be held simultaneously.
+    let WeakenBuffers {
+        vars,
+        row: row_buf,
+        slack_updates,
+        eq_updates,
+    } = buffers;
+    vars.clear();
+    vars.extend_from_slice(dir.dirty_vars());
 
-    for j in vars {
+    for &j in vars.iter() {
         let c_j = to_r(dir.coeff(j));
         if c_j == zero {
             continue;
@@ -657,12 +725,16 @@ fn weaken_direction_with_root_units(
             continue;
         };
 
-        let row: Vec<_> = matrix.row(reason_c).collect();
+        row_buf.clear();
+        row_buf.extend(matrix.row(reason_c));
+        let row: &[(VarId, i64)] = row_buf;
         let Some(a_j) = row.iter().find(|(k, _)| *k == j).map(|(_, a)| *a) else {
             continue;
         };
 
         let try_apply = |dir: &mut Direction,
+                         slack_updates: &mut Vec<(ConstraintId, Rational)>,
+                         eq_updates: &mut Vec<(ConstraintId, Rational)>,
                          reason_mult: i64,
                          unit_coeff: i64,
                          unit_rhs: i64,
@@ -687,9 +759,8 @@ fn weaken_direction_with_root_units(
             let Some(reason_delta) = checked_mul_int(alpha, reason_mult) else {
                 return CandidateResult::Overflow;
             };
-            let mut slack_updates: Vec<(ConstraintId, Rational)> =
-                Vec::with_capacity(row.len() + 1);
-            let mut eq_updates: Vec<(ConstraintId, Rational)> = Vec::with_capacity(1);
+            slack_updates.clear();
+            eq_updates.clear();
             if matrix.is_equality(reason_c) {
                 eq_updates.push((reason_c, reason_delta));
             } else {
@@ -697,7 +768,7 @@ fn weaken_direction_with_root_units(
             }
 
             let mut bound_rhs_delta = zero;
-            for &(k, a_k) in &row {
+            for &(k, a_k) in row {
                 if k == j || a_k == 0 {
                     continue;
                 }
@@ -737,9 +808,7 @@ fn weaken_direction_with_root_units(
                 let Some(bound_delta) = checked_mul_int(alpha, mult) else {
                     return CandidateResult::Overflow;
                 };
-                if accumulate_constraint_update(&mut slack_updates, bound_row, -bound_delta)
-                    .is_err()
-                {
+                if accumulate_constraint_update(slack_updates, bound_row, -bound_delta).is_err() {
                     return CandidateResult::Overflow;
                 }
                 let Some(rhs_term) = checked_mul_int(bound_delta, bound_rhs) else {
@@ -760,18 +829,18 @@ fn weaken_direction_with_root_units(
             let Some(new_rhs) = checked_add(to_r(dir.rhs), rhs_total).ok() else {
                 return CandidateResult::Overflow;
             };
-            for &(i, delta) in &eq_updates {
+            for &(i, delta) in eq_updates.iter() {
                 if checked_add(to_r(dir.eq_weight(i)), delta).is_err() {
                     return CandidateResult::Overflow;
                 }
             }
-            for &(i, delta) in &slack_updates {
+            for &(i, delta) in slack_updates.iter() {
                 if checked_add(to_r(dir.slack_coeff(i)), delta).is_err() {
                     return CandidateResult::Overflow;
                 }
             }
 
-            for (i, delta) in eq_updates {
+            for &(i, delta) in eq_updates.iter() {
                 let Some(delta) = ActiveScalar::from_rational(delta) else {
                     return CandidateResult::Overflow;
                 };
@@ -779,7 +848,7 @@ fn weaken_direction_with_root_units(
                     return CandidateResult::Overflow;
                 }
             }
-            for (i, delta) in slack_updates {
+            for &(i, delta) in slack_updates.iter() {
                 let Some(delta) = ActiveScalar::from_rational(delta) else {
                     return CandidateResult::Overflow;
                 };
@@ -843,7 +912,7 @@ fn weaken_direction_with_root_units(
         let Some(cand1_rhs_i64) = matrix.rhs(reason_c).checked_sub(upper_sum) else {
             return false;
         };
-        match try_apply(dir, 1, a_j, cand1_rhs_i64, false) {
+        match try_apply(dir, slack_updates, eq_updates, 1, a_j, cand1_rhs_i64, false) {
             CandidateResult::Applied => continue,
             CandidateResult::Overflow => return false,
             CandidateResult::NotApplicable => {}
@@ -860,7 +929,15 @@ fn weaken_direction_with_root_units(
             let Some(cand2_rhs_i64) = lower_sum.checked_sub(matrix.rhs(reason_c)) else {
                 return false;
             };
-            if let CandidateResult::Overflow = try_apply(dir, -1, -a_j, cand2_rhs_i64, true) {
+            if let CandidateResult::Overflow = try_apply(
+                dir,
+                slack_updates,
+                eq_updates,
+                -1,
+                -a_j,
+                cand2_rhs_i64,
+                true,
+            ) {
                 return false;
             }
         }
@@ -1083,6 +1160,7 @@ pub fn vac_with_stats(
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
+    let mut weaken_buffers = WeakenBuffers::default();
     let mut bound_queue = PropQueue::new(nc);
     let mut knapsack_queue = PropQueue::new(nc);
 
@@ -1224,6 +1302,7 @@ pub fn vac_with_stats(
                 &upper_bounds,
                 &mut weakened_dir,
                 rc,
+                &mut weaken_buffers,
             );
             if weakened {
                 let weakened_result = compute_step_size_with_buffers(
@@ -1903,7 +1982,7 @@ fn apply_constraint_ept(
 
 #[cfg(all(test, not(feature = "dyadic")))]
 mod tests {
-    use super::{find_domain_bound_rows, weaken_direction_with_root_units};
+    use super::{WeakenBuffers, find_domain_bound_rows, weaken_direction_with_root_units};
     use crate::conflict::Direction;
     use crate::model::ModelBuilder;
     use crate::rational::r;
@@ -1936,6 +2015,7 @@ mod tests {
             &upper_bounds,
             &mut dir,
             &rc,
+            &mut WeakenBuffers::default(),
         ));
 
         let lower_x = lower_bounds[x.0 as usize].expect("missing x >= 0 row");
