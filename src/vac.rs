@@ -980,7 +980,15 @@ fn verify_dual(
         }
     }
 
-    // 2. Bound correctness: delta_zero = Σ_i rc_slack[i] * b_i − Σ_j rc0(j).
+    // 2. Bound correctness:
+    //      delta_zero = Σ_i rc_slack[i] * b_i − Σ_j rc0(j) − Σ_j min(obj[j], 0).
+    //
+    //    The solver minimises a *shifted* objective: a negative coefficient
+    //    obj[j] = −a is encoded as a non-negative unary cost a on the complement
+    //    (−a·x_j = −a + a·x̄_j). rc0(j) carries that |a| shift but delta_zero does
+    //    not (the constant Σ min(obj,0) is added back only when the bound is
+    //    reported, see Solver::lower_bound). Subtract it here so the identity holds
+    //    for instances with negative objective coefficients; it is 0 otherwise.
     let mut bound = big_zero.clone();
     for i_raw in 0..nc {
         let i = ConstraintId(i_raw as u32);
@@ -989,6 +997,8 @@ fn verify_dual(
     for j_raw in 0..nv {
         bound -= to_big(rc.rc0(VarId(j_raw as u32)));
     }
+    let sum_neg: i128 = obj.iter().filter(|&&c| c < 0).map(|&c| c as i128).sum();
+    bound -= BigRational::from(BigInt::from(sum_neg));
     let dz = to_big(rc.delta_zero());
     assert!(
         dz == bound,
