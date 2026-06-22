@@ -897,6 +897,7 @@ ENDATA
 #[test]
 fn mps_objsense_max_negates_objective() {
     let mps = "\
+NAME          test
 OBJSENSE
     MAX
 ROWS
@@ -917,6 +918,7 @@ ENDATA
 fn mps_ranges_expand_to_two_constraints() {
     // A ranged G row `c1 >= 1` with range 2 becomes 1 <= c1 <= 3.
     let with_range = "\
+NAME          test
 ROWS
  N  obj
  G  c1
@@ -930,6 +932,7 @@ RANGES
 ENDATA
 ";
     let no_range = "\
+NAME          test
 ROWS
  N  obj
  G  c1
@@ -967,6 +970,7 @@ ENDATA
 #[test]
 fn mps_bounds_fx_and_bv() {
     let mps = "\
+NAME          test
 ROWS
  N  obj
  G  c1
@@ -991,6 +995,7 @@ ENDATA
 #[test]
 fn mps_unbounded_above_rejected_unless_clamped() {
     let mps = "\
+NAME          test
 ROWS
  N  obj
  G  c1
@@ -1011,6 +1016,7 @@ ENDATA
 #[test]
 fn mps_unbounded_below_rejected_unless_clamped() {
     let mps = "\
+NAME          test
 ROWS
  N  obj
  G  c1
@@ -1029,6 +1035,7 @@ ENDATA
 #[test]
 fn mps_finite_upper_above_one_rejected_unless_clamped() {
     let mps = "\
+NAME          test
 ROWS
  N  obj
  G  c1
@@ -1046,6 +1053,7 @@ ENDATA
 #[test]
 fn mps_binary_upper_one_accepted_in_strict_mode() {
     let mps = "\
+NAME          test
 ROWS
  N  obj
  G  c1
@@ -1081,6 +1089,7 @@ End
 #[test]
 fn mps_indicator_le_trigger_one() {
     let mps = "\
+NAME          test
 ROWS
  N  obj
  L  c1
@@ -1110,6 +1119,7 @@ ENDATA
 #[test]
 fn mps_indicator_ge_trigger_one() {
     let mps = "\
+NAME          test
 ROWS
  N  obj
  G  c1
@@ -1135,6 +1145,7 @@ ENDATA
 #[test]
 fn mps_indicator_le_trigger_zero() {
     let mps = "\
+NAME          test
 ROWS
  N  obj
  L  c1
@@ -1161,6 +1172,7 @@ ENDATA
 fn mps_indicator_redundant_row_is_skipped() {
     // x1 + x2 <= 5 is always true for binaries, so nothing is emitted.
     let mps = "\
+NAME          test
 ROWS
  N  obj
  L  c1
@@ -1182,6 +1194,7 @@ ENDATA
 #[test]
 fn mps_indicator_equality_emits_two_rows() {
     let mps = "\
+NAME          test
 ROWS
  N  obj
  E  c1
@@ -1236,6 +1249,7 @@ ENDATA
 #[test]
 fn mps_missing_objective_row_errors() {
     let mps = "\
+NAME          test
 ROWS
  G  c1
 COLUMNS
@@ -1245,4 +1259,48 @@ RHS
 ENDATA
 ";
     assert!(matches!(parse_mps(mps), Err(ParseError::MissingSection(_))));
+}
+
+#[test]
+fn mps_missing_name_errors() {
+    let mps = "\
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    x1        obj            1   c1             1
+RHS
+    rhs       c1             1
+ENDATA
+";
+    assert!(matches!(parse_mps(mps), Err(ParseError::MissingSection(_))));
+}
+
+#[test]
+fn mps_missing_endata_errors() {
+    let mps = "\
+NAME          test
+ROWS
+ N  obj
+ G  c1
+COLUMNS
+    x1        obj            1   c1             1
+RHS
+    rhs       c1             1
+";
+    assert!(matches!(parse_mps(mps), Err(ParseError::MissingSection(_))));
+}
+
+#[test]
+fn mps_columns_before_rows_errors() {
+    let mps = "\
+NAME          test
+COLUMNS
+    x1        obj            1   c1             1
+ROWS
+ N  obj
+ G  c1
+ENDATA
+";
+    assert!(matches!(parse_mps(mps), Err(ParseError::Syntax(_))));
 }

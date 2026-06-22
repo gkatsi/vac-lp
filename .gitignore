@@ -1,6 +1,7 @@
 *~
 
-
 # Added by cargo
-
 /target
+
+# Shrinkray test-reducer working directory
+.shrinkray/

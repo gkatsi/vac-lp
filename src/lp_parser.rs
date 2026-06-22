@@ -569,6 +569,10 @@ pub fn parse_mps_with_warnings(
 
     let mut section = MpsSection::None;
     let mut in_integer_marker = false;
+    let mut seen_name = false;
+    let mut seen_rows = false;
+    let mut seen_columns = false;
+    let mut ended_with_endata = false;
 
     for (line_idx, raw_line) in input.lines().enumerate() {
         let line_num = line_idx + 1;
@@ -583,7 +587,10 @@ pub fn parse_mps_with_warnings(
             let mut words = raw_line.split_whitespace();
             let keyword = words.next().unwrap_or("").to_ascii_uppercase();
             section = match keyword.as_str() {
-                "NAME" => MpsSection::Name,
+                "NAME" => {
+                    seen_name = true;
+                    MpsSection::Name
+                }
                 "OBJSENSE" => {
                     // The sense may be on the same line or the next data line.
                     if let Some(sense) = words.next() {
@@ -591,13 +598,28 @@ pub fn parse_mps_with_warnings(
                     }
                     MpsSection::ObjSense
                 }
-                "ROWS" => MpsSection::Rows,
-                "COLUMNS" => MpsSection::Columns,
+                "ROWS" => {
+                    seen_rows = true;
+                    MpsSection::Rows
+                }
+                "COLUMNS" => {
+                    if !seen_rows {
+                        return Err(ParseError::Syntax(format!(
+                            "line {}: COLUMNS section before ROWS",
+                            line_num
+                        )));
+                    }
+                    seen_columns = true;
+                    MpsSection::Columns
+                }
                 "RHS" => MpsSection::Rhs,
                 "RANGES" => MpsSection::Ranges,
                 "BOUNDS" => MpsSection::Bounds,
                 "INDICATORS" => MpsSection::Indicators,
-                "ENDATA" => break,
+                "ENDATA" => {
+                    ended_with_endata = true;
+                    break;
+                }
                 other => {
                     return Err(ParseError::Syntax(format!(
                         "line {}: unknown MPS section: {}",
@@ -797,6 +819,18 @@ pub fn parse_mps_with_warnings(
         }
     }
 
+    if !seen_name {
+        return Err(ParseError::MissingSection("NAME".to_string()));
+    }
+    if !seen_rows {
+        return Err(ParseError::MissingSection("ROWS".to_string()));
+    }
+    if !seen_columns {
+        return Err(ParseError::MissingSection("COLUMNS".to_string()));
+    }
+    if !ended_with_endata {
+        return Err(ParseError::MissingSection("ENDATA".to_string()));
+    }
     if obj_row.is_none() {
         return Err(ParseError::MissingSection("objective (N) row".to_string()));
     }
