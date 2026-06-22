@@ -488,6 +488,121 @@ fn search_representable_step(
     None
 }
 
+/// Absolute exponent ceiling for the dyadic finest-step rule, from
+/// `VACLP_REFINE_MAXEXP` (default 30). Cached: `refine_step_toward` is a
+/// per-EPT-step hot path, so the env read must not repeat.
+static REFINE_MAX_EXP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+/// Grow a known-good coarse step `lo` toward the exact structural optimum
+/// `exact_upper`, returning the *finest* backend-representable step that still
+/// prechecks `Ok` (the dyadic finest-step rule).
+///
+/// `lo` must precheck `Ok` and satisfy `0 < lo ≤ exact_upper`. On the exact
+/// (`Rational`) backend `exact_upper` is itself representable and, in the
+/// non-headroom case this is called from, equals `lo`, so this returns it with
+/// no extra precheck — bit-identical to the previous coarsest-only rule (which
+/// on `Rational` already took the exact step).
+///
+/// On the dyadic backend, where `exact_upper` may have an odd-factor
+/// denominator, the previous rule applied the *coarsest* dyadic step
+/// (`coarsen_step_toward_zero`), discarding most of the step size and forcing
+/// many extra EPT iterations on non-dyadic instances. Here we instead take the
+/// exact step when it happens to be representable, otherwise binary-search
+/// power-of-two-denominator candidates `floor(exact_upper·2^p)/2^p` for the
+/// largest precision `p` whose precheck still succeeds. Representation cost grows
+/// monotonically with `p` (the candidate's odd base widens by ~1 bit per `p`),
+/// so the precheck flips `Ok → overflow` at a single threshold and the binary
+/// search is sound. Any step `≤ exact_upper` is valid (`δ_∅ ≤ LP_opt` holds — we
+/// move no further than the structural optimum), so a finer step only tightens
+/// the per-iteration progress.
+fn refine_step_toward(
+    dir: &Direction,
+    lo: Rational,
+    exact_upper: Rational,
+    rc: &ReducedCosts,
+    rc_fixed_set: &[Option<bool>],
+    buffers: &mut EptBuffers,
+) -> Rational {
+    let zero = rzero();
+
+    // Exact step already representable in the active backend.
+    if ActiveScalar::from_rational(exact_upper).is_some() {
+        if exact_upper == lo {
+            // `Rational` backend (and the dyadic case where the coarsest step
+            // already equals the exact one): nothing finer exists. Returning
+            // here keeps `Rational` bit-identical and adds no extra precheck.
+            return exact_upper;
+        }
+        // Dyadic-representable optimum coarser than `exact_upper`: take it
+        // outright if it still prechecks, else fall back to the search below.
+        if matches!(
+            precheck_ept_with_buffers(dir, exact_upper, rc, rc_fixed_set, buffers),
+            EptPrecheckResult::Ok { .. }
+        ) {
+            return exact_upper;
+        }
+    }
+
+    // `floor(exact_upper · 2^p) / 2^p`, or `None` if the numerator escapes i64.
+    let round_pow2 = |p: u32| -> Option<Rational> {
+        let d = 1i128 << p;
+        let q = (i128::from(*exact_upper.numer()) * d) / i128::from(*exact_upper.denom());
+        Some(Rational::new(
+            i64::try_from(q).ok()?,
+            i64::try_from(d).ok()?,
+        ))
+    };
+
+    // Coarsest precision yielding a positive step (the precision of `lo`).
+    let mut p_lo = 0u32;
+    while p_lo < 62 && round_pow2(p_lo).is_none_or(|c| c <= zero) {
+        p_lo += 1;
+    }
+
+    // Finest-then-back-off: take the finest step, but never below an *absolute*
+    // exponent ceiling. Because dyadic denominators don't compound (sum has
+    // denominator 2^max, not 2^sum), capping every step's denominator at 2^E
+    // bounds *all* dyadic state (delta_zero, rc, rc_slack) at base ≤ value·2^E,
+    // keeping it inside the i64 mantissa. Without the cap, fine steps run the
+    // exponent up to ~60 and exhaust the mantissa (af → 8.0). The cap is the
+    // back-off; the value E trades step fineness against headroom.
+    //
+    // Default 30: aligned with the `rc_limit = i64::MAX/4` headroom convention —
+    // for a bound value up to ~2^31, `value · 2^30 ≤ i64::MAX/4`, so accumulation
+    // can never exhaust the mantissa. af reaches the exact `Rational` bound and
+    // trajectory at any E ≥ 25; problem.lp is naturally dyadic and E-insensitive.
+    // Read once (this is a per-EPT-step hot path) and cached.
+    let max_exp: u32 = *REFINE_MAX_EXP.get_or_init(|| {
+        std::env::var("VACLP_REFINE_MAXEXP")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(30)
+    });
+
+    // Largest precision in `[p_lo, ceiling]` whose candidate still prechecks
+    // `Ok`. The ceiling is the absolute cap, but never below `p_lo` (a tiny
+    // target may need denominator > 2^E just to be positive — then the coarsest
+    // step is the only option and the cap cannot be honoured).
+    let mut low_p = p_lo; // known good (≈ `lo`)
+    let mut high_p = p_lo.max(max_exp.min(62));
+    while low_p < high_p {
+        let mid = low_p + (high_p - low_p).div_ceil(2);
+        let ok = round_pow2(mid).is_some_and(|cand| {
+            cand > zero
+                && matches!(
+                    precheck_ept_with_buffers(dir, cand, rc, rc_fixed_set, buffers),
+                    EptPrecheckResult::Ok { .. }
+                )
+        });
+        if ok {
+            low_p = mid;
+        } else {
+            high_p = mid - 1;
+        }
+    }
+    round_pow2(low_p).filter(|c| *c > zero).unwrap_or(lo)
+}
+
 /// Compute the optimal EPT step size along `dir`.
 ///
 /// Performs the piecewise-linear sweep:
@@ -672,17 +787,21 @@ pub fn compute_step_size_with_buffers(
 
     match structural_result {
         EptStepResult::Step(target_k) => {
+            // The exact structural optimum (kept so the finest-step refinement
+            // below can grow back toward it on the dyadic backend).
+            let exact_target_k = target_k;
             // Coarsen the exact structural step to one the active backend can
             // represent (identity for `Rational`; coarsest dyadic for `Dyadic`).
             // Because the backend is closed under +,−,× and the stored state is
             // already representable, applying a representable step keeps every
             // updated reduced cost representable — the precheck's `from_rational`
-            // conversions then never block on the dyadic backend.
-            let target_k = ActiveScalar::coarsen_step_toward_zero(target_k);
-            if target_k <= zero {
+            // conversions then never block on the dyadic backend. The coarsest
+            // step is the safe lower bound; `refine_step_toward` grows it back up.
+            let coarse_target_k = ActiveScalar::coarsen_step_toward_zero(target_k);
+            if coarse_target_k <= zero {
                 return EptStepResult::Discard;
             }
-            let mut applied_upper = target_k;
+            let mut applied_upper = coarse_target_k;
             if let Some(headroom_cap) = slack_eq_headroom_cap(dir, rc, rc_limit) {
                 if headroom_cap == zero {
                     return EptStepResult::Discard;
@@ -697,24 +816,36 @@ pub fn compute_step_size_with_buffers(
 
             match precheck_ept_with_buffers(dir, applied_upper, rc, rc_fixed_set, buffers) {
                 EptPrecheckResult::Ok { .. } => {
-                    if applied_upper < target_k {
+                    if applied_upper < coarse_target_k {
+                        // Headroom-bound: keep the coarse step (unchanged).
                         EptStepResult::HeadroomCappedStep {
                             applied_k: applied_upper,
                             headroom_cap: applied_upper,
-                            target_k,
+                            target_k: coarse_target_k,
                         }
                     } else {
-                        EptStepResult::Step(target_k)
+                        // Not headroom-bound: take the finest representable step
+                        // up to the exact optimum that still prechecks. Identity
+                        // (== `coarse_target_k`) on the `Rational` backend.
+                        let applied_k = refine_step_toward(
+                            dir,
+                            applied_upper,
+                            exact_target_k,
+                            rc,
+                            rc_fixed_set,
+                            buffers,
+                        );
+                        EptStepResult::Step(applied_k)
                     }
                 }
-                EptPrecheckResult::VariableOverflow => EptStepResult::Step(target_k),
+                EptPrecheckResult::VariableOverflow => EptStepResult::Step(coarse_target_k),
                 EptPrecheckResult::NonVariableOverflow => {
                     match search_representable_step(dir, applied_upper, rc, rc_fixed_set, buffers) {
-                        Some(applied_k) if applied_k < target_k => {
+                        Some(applied_k) if applied_k < coarse_target_k => {
                             EptStepResult::HeadroomCappedStep {
                                 applied_k,
                                 headroom_cap: applied_upper,
-                                target_k,
+                                target_k: coarse_target_k,
                             }
                         }
                         _ => EptStepResult::Discard,
