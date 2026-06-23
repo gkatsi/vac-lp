@@ -17,7 +17,7 @@ use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
-use crate::vac::{StopReason, VacEvent, VacStats, vac_with_stats};
+use crate::vac::{CertLog, RcFixGroup, StopReason, VacEvent, VacStats, vac_with_stats};
 
 /// Lift a stored `ActiveScalar` dual value into exact `Rational` at the public
 /// API / FFI boundary (identity for the `Rational` backend; exact dyadic→
@@ -156,6 +156,13 @@ pub struct Solver {
     /// Whether to verify the current dual solution after each improving
     /// iteration inside `solve()`.
     verify_dual_each_iteration: bool,
+    /// Whether to collect per-fixing dual certificates during `solve()` for
+    /// export. Independent of `verify_dual_each_iteration`: collection is cheap
+    /// (a multiplier snapshot per fixing event), the per-iteration verify is not.
+    collect_certificate: bool,
+    /// Reduced-cost-fixing certificate groups from the most recent `solve()`,
+    /// populated when `collect_certificate` (or verification) is enabled.
+    certificate: Vec<RcFixGroup>,
     /// Variables fixed by reduced-cost fixing in the most recent `solve()` call.
     fixed_literals: Vec<(VarId, bool)>,
     /// Budget per `solve()` call (u64::MAX = unlimited).
@@ -189,6 +196,8 @@ impl Solver {
             rc: ReducedCosts::new(&[], 0),
             upper_bound: None,
             verify_dual_each_iteration: false,
+            collect_certificate: false,
+            certificate: Vec::new(),
             fixed_literals: Vec::new(),
             budget,
             last_ticks: 0,
@@ -239,6 +248,8 @@ impl Solver {
             rc: ReducedCosts::new(&obj, num_constraints),
             upper_bound: None,
             verify_dual_each_iteration: false,
+            collect_certificate: false,
+            certificate: Vec::new(),
             fixed_literals: Vec::new(),
             budget,
             last_ticks: 0,
@@ -337,6 +348,9 @@ impl Solver {
         let mut prev_ticks = 0u64;
         let mut rc_fixed: Vec<(VarId, bool)> = Vec::new();
         let mut vac_stats = VacStats::default();
+        // Collect per-fixing certificates when requested (or implied by the
+        // per-iteration dual verification, which re-checks them at termination).
+        let mut cert = CertLog::new(self.verify_dual_each_iteration || self.collect_certificate);
         let var_names = self.internal_var_names();
         let problem = Problem {
             matrix: &self.matrix,
@@ -391,6 +405,7 @@ impl Solver {
             &mut rc_fixed,
             self.verify_dual_each_iteration,
             &mut vac_stats,
+            &mut cert,
         );
         let blocked_vars_at_stop = self.rc.num_rounding_zero_vars();
         let blocked_constraints_at_stop = self.rc.num_blocked_constraints();
@@ -428,6 +443,7 @@ impl Solver {
             bound_is_dyadic,
         };
         self.fixed_literals = rc_fixed;
+        self.certificate = cert.into_groups();
         match reason {
             StopReason::VACConsistent => SolveResult::VACConsistent,
             StopReason::Infeasible => SolveResult::Infeasible,
@@ -462,10 +478,30 @@ impl Solver {
         self.verify_dual_each_iteration = enabled;
     }
 
+    /// Enable or disable collection of per-fixing dual certificates during
+    /// `solve()`, for export via [`certificate_groups`](Self::certificate_groups).
+    /// Collection is cheap (one multiplier snapshot per fixing event) and
+    /// independent of [`set_verify_dual_each_iteration`](Self::set_verify_dual_each_iteration),
+    /// which collects anyway in order to re-check at termination.
+    pub fn set_collect_certificate(&mut self, enabled: bool) {
+        self.collect_certificate = enabled;
+    }
+
     /// Variables fixed by reduced-cost fixing in the most recent `solve()` call.
     /// Each entry is `(VarId, value)` where `value` is the forced assignment.
     pub fn fixed_literals(&self) -> &[(VarId, bool)] {
         &self.fixed_literals
+    }
+
+    /// The reduced-cost-fixing certificate groups from the most recent `solve()`,
+    /// in solve order (empty unless certificate collection or verification was
+    /// enabled). Each [`RcFixGroup`] holds the consistent dual multipliers that
+    /// justify a batch of rc-fixings — the linear-combination coefficients a
+    /// downstream proof (`veripb` `pol` line) consumes. The certificate for the
+    /// final folded LP is the live dual: [`dual_multiplier`](Self::dual_multiplier)
+    /// per constraint with [`lower_bound`](Self::lower_bound).
+    pub fn certificate_groups(&self) -> &[RcFixGroup] {
+        &self.certificate
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────────

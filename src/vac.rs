@@ -327,6 +327,32 @@ pub struct RcFixGroup {
     fixed: Vec<(VarId, bool)>,
 }
 
+impl RcFixGroup {
+    /// Length of the multiplier vector (one entry per constraint).
+    pub fn num_multipliers(&self) -> usize {
+        self.slack.len()
+    }
+
+    /// The dual multiplier `rc_slack[constraint]` of the dual that justified this
+    /// group's fixings, as an exact rational. This is the linear-combination
+    /// coefficient a downstream `veripb` `pol` line multiplies constraint
+    /// `constraint` by.
+    pub fn multiplier(&self, constraint: usize) -> Rational {
+        to_r(self.slack[constraint])
+    }
+
+    /// The rc-fixings this group certifies, `(VarId, forced value)`.
+    pub fn fixings(&self) -> &[(VarId, bool)] {
+        &self.fixed
+    }
+
+    /// `rc_fixed.len()` before this group's fixings: the rc-fixed prefix whose BC
+    /// closure is the folded LP this group's bound is stated over.
+    pub fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+}
+
 /// Accumulates [`RcFixGroup`]s during a solve, one per fixing event.
 ///
 /// Disabled by default: when `enabled` is false `record` is a no-op with no
@@ -340,12 +366,22 @@ pub struct CertLog {
 }
 
 impl CertLog {
-    fn new(enabled: bool) -> Self {
+    pub fn new(enabled: bool) -> Self {
         Self {
             enabled,
             groups: Vec::new(),
             recorded_len: 0,
         }
+    }
+
+    /// The collected certificate groups, in solve order.
+    pub fn groups(&self) -> &[RcFixGroup] {
+        &self.groups
+    }
+
+    /// Consume the log, yielding its certificate groups.
+    pub fn into_groups(self) -> Vec<RcFixGroup> {
+        self.groups
     }
 
     /// Snapshot the live dual `rc` as the certificate for the fixings appended to
@@ -1502,6 +1538,7 @@ pub fn vac(
         rc_fixed,
         verify_dual_each_iteration,
         &mut VacStats::default(),
+        &mut CertLog::new(verify_dual_each_iteration),
     )
 }
 
@@ -1515,13 +1552,10 @@ pub fn vac_with_stats(
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
     stats: &mut VacStats,
+    cert: &mut CertLog,
 ) -> StopReason {
     let nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
-
-    // Reduced-cost-fixing certificate log: one dual snapshot per fixing event.
-    // Collected only when dual verification is requested; otherwise inert.
-    let mut cert = CertLog::new(verify_dual_each_iteration);
 
     // Build rc_fixed_set from the incoming rc_fixed list.
     let mut rc_fixed_set: Vec<Option<bool>> = vec![None; nv];
@@ -1561,7 +1595,7 @@ pub fn vac_with_stats(
         rc_fixed,
         verify_dual_each_iteration,
         stats,
-        &mut cert,
+        cert,
     );
     if ticks.budget_exceeded() {
         return StopReason::BudgetExhausted;
@@ -2030,12 +2064,12 @@ pub fn vac_with_stats(
         }
     }
 
-    // Termination: validate the full reduced-cost-fixing certificate against the
-    // original instance — every fixing re-proven from its own stored multipliers.
-    if cert.enabled
-        && let Some(ub) = upper_bound
-    {
-        verify_rc_fix_certificate(problem, problem.obj, ub, rc, ticks, &cert);
+    // Termination: when verification is requested, validate the full
+    // reduced-cost-fixing certificate against the original instance — every fixing
+    // re-proven from its own stored multipliers. Collection-only callers (FFI
+    // export) skip this self-check and just keep the collected groups.
+    if verify_dual_each_iteration && let Some(ub) = upper_bound {
+        verify_rc_fix_certificate(problem, problem.obj, ub, rc, ticks, cert);
     }
 
     StopReason::VACConsistent

@@ -190,6 +190,45 @@ fn rc_fix_certificate_validates_under_verification() {
     );
 }
 
+// Certificate collection is exposed independently of verification: enabling it
+// (without per-iteration verify) populates `certificate_groups()`. The groups
+// partition `fixed_literals` in order, each carries one multiplier per
+// constraint, and the per-group prefix markers are a running prefix sum.
+#[test]
+fn certificate_collection_exposes_groups() {
+    let mut s = Solver::new();
+    let xs: Vec<_> = (0..8).map(|k| s.add_variable(3 + k)).collect();
+    s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false);
+    s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false);
+    s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false);
+    s.set_upper_bound(r(21));
+    s.set_collect_certificate(true); // collection only — no per-iteration verify
+
+    let result = s.solve();
+    assert_eq!(result, SolveResult::VACConsistent);
+
+    let groups = s.certificate_groups();
+    assert!(!groups.is_empty(), "expected collected certificate groups");
+
+    // Groups partition fixed_literals in solve order.
+    let cert_fixings: Vec<_> = groups
+        .iter()
+        .flat_map(|g| g.fixings().iter().copied())
+        .collect();
+    assert_eq!(cert_fixings.as_slice(), s.fixed_literals());
+
+    // Each group: one multiplier per constraint (uniform), and prefix_len is the
+    // running prefix sum of fixings.
+    let width = groups[0].num_multipliers();
+    assert!(width > 0);
+    let mut running = 0usize;
+    for g in groups {
+        assert_eq!(g.num_multipliers(), width);
+        assert_eq!(g.prefix_len(), running);
+        running += g.fixings().len();
+    }
+}
+
 // ── Incremental: add constraint, solve again, bound non-decreasing ────────────
 
 #[test]

@@ -52,6 +52,12 @@ pub mod bridge {
         den: i64,
     }
 
+    /// A reduced-cost fixing: variable `var` forced to `value`.
+    struct Fixing {
+        var: u32,
+        value: bool,
+    }
+
     extern "Rust" {
         /// Opaque solver handle.
         type Solver;
@@ -105,6 +111,40 @@ pub mod bridge {
         /// Ticks elapsed in the last `solve()` call.
         fn ticks_elapsed(self: &Solver) -> u64;
 
+        /// Enable/disable collection of per-fixing dual certificates during
+        /// `solve()`. Off by default; enable before `solve()` to read them back
+        /// via the `certificate_*` accessors.
+        fn set_collect_certificate(self: &mut Solver, enabled: bool);
+
+        /// Number of reduced-cost-fixing certificate groups from the last
+        /// `solve()` (0 unless certificate collection was enabled).
+        fn certificate_num_groups(self: &Solver) -> usize;
+
+        /// Number of dual multipliers in `group` (= number of constraints), or 0
+        /// if `group` is out of range.
+        fn certificate_group_num_multipliers(self: &Solver, group: usize) -> usize;
+
+        /// Dual multiplier of `group` for constraint `constraint` — a `pol`-line
+        /// coefficient that justifies this group's fixings. Returns 0/1 if `group`
+        /// or `constraint` is out of range.
+        fn certificate_group_multiplier(
+            self: &Solver,
+            group: usize,
+            constraint: usize,
+        ) -> RationalFfi;
+
+        /// Number of fixings certified by `group`, or 0 if out of range.
+        fn certificate_group_num_fixings(self: &Solver, group: usize) -> usize;
+
+        /// The `index`-th fixing certified by `group`. Returns `{var: 0, value:
+        /// false}` if `group` or `index` is out of range (guard with
+        /// `certificate_group_num_fixings`).
+        fn certificate_group_fixing(self: &Solver, group: usize, index: usize) -> Fixing;
+
+        /// The rc-fixed prefix length whose BC closure is the folded LP `group`'s
+        /// bound is stated over. 0 if `group` is out of range.
+        fn certificate_group_prefix_len(self: &Solver, group: usize) -> usize;
+
         /// Set the absolute exponent ceiling E for the dyadic finest-step rule
         /// (clamped to `[0, 62]`). Process-global; affects subsequent solves on
         /// every solver. No effect on the exact rational backend. The default is
@@ -117,7 +157,7 @@ pub mod bridge {
 }
 
 // Re-export bridge types at the `ffi` module level for Rust callers.
-pub use bridge::{Config, RationalFfi, SolveResult};
+pub use bridge::{Config, Fixing, RationalFfi, SolveResult};
 
 // ── FFI solver wrapper ────────────────────────────────────────────────────────
 
@@ -229,6 +269,63 @@ impl Solver {
 
     pub fn ticks_elapsed(&self) -> u64 {
         self.inner.ticks_elapsed()
+    }
+
+    pub fn set_collect_certificate(&mut self, enabled: bool) {
+        self.inner.set_collect_certificate(enabled);
+    }
+
+    pub fn certificate_num_groups(&self) -> usize {
+        self.inner.certificate_groups().len()
+    }
+
+    pub fn certificate_group_num_multipliers(&self, group: usize) -> usize {
+        self.inner
+            .certificate_groups()
+            .get(group)
+            .map_or(0, |g| g.num_multipliers())
+    }
+
+    pub fn certificate_group_multiplier(&self, group: usize, constraint: usize) -> RationalFfi {
+        let r = self
+            .inner
+            .certificate_groups()
+            .get(group)
+            .filter(|g| constraint < g.num_multipliers())
+            .map(|g| g.multiplier(constraint))
+            .unwrap_or_else(|| crate::rational::Rational::from(0));
+        RationalFfi {
+            num: *r.numer(),
+            den: *r.denom(),
+        }
+    }
+
+    pub fn certificate_group_num_fixings(&self, group: usize) -> usize {
+        self.inner
+            .certificate_groups()
+            .get(group)
+            .map_or(0, |g| g.fixings().len())
+    }
+
+    pub fn certificate_group_fixing(&self, group: usize, index: usize) -> Fixing {
+        self.inner
+            .certificate_groups()
+            .get(group)
+            .and_then(|g| g.fixings().get(index))
+            .map_or(
+                Fixing {
+                    var: 0,
+                    value: false,
+                },
+                |&(var, value)| Fixing { var: var.0, value },
+            )
+    }
+
+    pub fn certificate_group_prefix_len(&self, group: usize) -> usize {
+        self.inner
+            .certificate_groups()
+            .get(group)
+            .map_or(0, |g| g.prefix_len())
     }
 }
 
