@@ -180,12 +180,14 @@ fn prooflog_equality_constraint_negative_dual_verifies() {
 }
 
 #[test]
-fn prooflog_bound_not_certifiable_after_reset() {
-    // A rounding-zero overflow during the solve leaves `delta_zero` ahead of
-    // what the converged dual reconstructs, so the accumulated bound (3, also
-    // the true optimum) cannot be re-derived from the final dual (which
-    // certifies only 2). Rather than emit a too-low bound, `write_prooflog`
-    // reports it cleanly.
+fn prooflog_bc_forcing_multiplier_materialized() {
+    // `min 2x0+x2+3x3  s.t.  x0+x1+x3>=2, -x0+x1+x2+x3=1, x0>=1`; optimum 3.
+    // Bound consistency forces x0=1 from `x0>=1`. The converged dual leaves that
+    // forcing constraint's multiplier at 0 (the unit of bound it contributes is
+    // banked into δ_∅ by folding x0), so reconstructing from the raw dual yields
+    // only 2. The termination sweep materializes the forcing multiplier
+    // (rc_slack[x0>=1] = rc1(x0) = 1), so the converged dual reconstructs the
+    // full bound 3 and the `pol` certifies it.
     let mut s = Solver::new();
     let x0 = s.add_variable(2);
     let x1 = s.add_variable(0);
@@ -196,17 +198,16 @@ fn prooflog_bound_not_certifiable_after_reset() {
     s.add_constraint(&[(x0, 1)], 1, false);
     s.set_collect_certificate(true);
     s.solve();
-    let mut opb = Vec::new();
-    let mut pbp = Vec::new();
-    match s.write_prooflog(&mut opb, &mut pbp) {
-        Err(ProofLogError::BoundNotCertifiable {
-            reported,
-            certifiable,
-        }) => {
-            assert_eq!(reported.to_string(), "3");
-            assert!(certifiable < reported);
-        }
-        other => panic!("expected BoundNotCertifiable, got {other:?}"),
+    let (opb, pbp, _used) = write_proof(&s);
+    assert!(
+        pbp.contains("conclusion BOUNDS 3 INF"),
+        "full bound 3 must be certified:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the materialized-forcing-multiplier proof:\n{opb}\n---\n{pbp}"
+        );
     }
 }
 

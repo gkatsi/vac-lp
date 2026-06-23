@@ -32,11 +32,14 @@ pub enum ProofLogError {
     /// The objective was clamped by the upper-bound ceiling (`effective obj !=
     /// obj`); the proof does not yet bridge clamped coefficients.
     ObjectiveClamped,
-    /// The converged dual no longer reconstructs the accumulated lower bound:
-    /// rounding-zero overflow handling discarded part of the dual while keeping
-    /// `delta_zero`, so the final bound cannot be certified from the final dual
-    /// state. The reported bound is still sound; it just isn't recoverable as a
-    /// self-contained cutting-planes certificate.
+    /// The converged dual does not reconstruct the accumulated lower bound. The
+    /// usual cause is a BC-forced variable whose forcing constraint has
+    /// multi-variable support: the termination sweep
+    /// ([`materialize_forcing_multipliers`](crate::vac)) only materializes the
+    /// multipliers of single-variable forcing constraints, so bound banked via a
+    /// multi-variable forcing is left folded and cannot be re-derived as a `pol`
+    /// over the original constraints. The reported bound is still sound; it just
+    /// isn't recoverable as a self-contained cutting-planes certificate.
     BoundNotCertifiable {
         /// The accumulated lower bound the solver reports (`ceil`-ed).
         reported: num_bigint::BigInt,
@@ -62,9 +65,9 @@ impl std::fmt::Display for ProofLogError {
             } => write!(
                 f,
                 "proof log unsupported: the converged dual certifies only \
-                 {certifiable}, but the solver accumulated {reported} (rounding-zero \
-                 overflow handling discarded part of the dual); the bound is sound \
-                 but not recoverable as a self-contained certificate"
+                 {certifiable}, but the solver accumulated {reported} (bound banked \
+                 via a multi-variable BC-forcing constraint is left folded); the \
+                 bound is sound but not recoverable as a self-contained certificate"
             ),
             ProofLogError::Io(e) => write!(f, "proof log I/O error: {e}"),
         }
@@ -602,13 +605,28 @@ impl Solver {
             use num_rational::Ratio as BigRatio;
             let to_big =
                 |r: Rational| BigRatio::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()));
-            let mut recon = BigRatio::from(BigInt::from(0));
+            let zero = BigRatio::from(BigInt::from(0));
+            // Reconstruct the bound exactly as the emitter's final-bound `pol`
+            // does: `Σ_i rc_slack[i]·b_i − Σ_j max(−signed(j), 0)`, where
+            // `signed(j) = obj[j] − Σ_i rc_slack[i]·a_{i,j}` is the *live* reduced
+            // cost. Reading the stored `rc0(j)` instead would use the stale value
+            // crisp variables freeze at fixing time, diverging from the emitter
+            // and slipping a mismatch past this guard into its self-check panic.
+            let mut lhs = vec![zero.clone(); self.obj.len()];
+            let mut recon = zero.clone();
             for i in 0..self.matrix.num_constraints() {
                 let cid = ConstraintId(i as u32);
-                recon += to_big(to_r(self.rc.rc_slack(cid))) * BigInt::from(self.matrix.rhs(cid));
+                let y = to_big(to_r(self.rc.rc_slack(cid)));
+                recon += &y * BigInt::from(self.matrix.rhs(cid));
+                for (j, a) in self.matrix.row(cid) {
+                    lhs[j.0 as usize] += &y * BigInt::from(a);
+                }
             }
-            for j in 0..self.obj.len() {
-                recon -= to_big(to_r(self.rc.rc0(VarId(j as u32))));
+            for (j, &obj_j) in self.obj.iter().enumerate() {
+                let signed = BigRatio::from(BigInt::from(obj_j)) - &lhs[j];
+                if signed < zero {
+                    recon += &signed; // − max(−signed, 0)
+                }
             }
             let reported = to_big(self.lower_bound()).ceil().to_integer();
             let certifiable = recon.ceil().to_integer();

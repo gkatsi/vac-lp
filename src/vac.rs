@@ -1344,6 +1344,111 @@ fn verify_dual(
     }
 }
 
+/// Termination sweep: materialize forcing multipliers for BC-forced variables
+/// with single-variable forcing constraints.
+///
+/// A BC-forced literal `x_j = v` whose forcing constraint `C` has single-variable
+/// support (e.g. `x_j ≥ 1`) contributes lower bound that the converged dual
+/// leaves *unmaterialized*: `rc_slack[C]` stays 0 and the bound is only
+/// recoverable by folding `x_j` into the RHS (see [`verify_dual`]). The proof's
+/// `pol` is a multiplier combination over the original constraints, so it cannot
+/// fold — it needs `rc_slack[C]` set explicitly.
+///
+/// For each such variable we set `rc_slack[C]` to the multiplier that drives the
+/// *live* reduced cost of `x_j` (recomputed from the converged dual — the stored
+/// `rc_signed` is stale for crisp variables) to zero: `δ = signed(x_j)/a_{C,j}`.
+/// That is exactly the reduced cost of the forced literal (`rc1` when `v=1`,
+/// `rc0` when `v=0`). A single-support constraint touches no other variable, so
+/// the bumps are mutually independent and each preserves dual feasibility
+/// (`Σ_i rc_slack[i]·a_{i,j}` lands back on `obj[j]`). Variables forced by
+/// multi-variable constraints are left folded; the caller's reconstruction check
+/// (`Solver::write_prooflog`) detects any residual gap.
+fn materialize_forcing_multipliers(
+    matrix: &ConstraintMatrix,
+    var_index: &VariableIndex,
+    obj: &[i64],
+    rc: &mut ReducedCosts,
+    root_trail: &Trail,
+    rc_fixed_set: &[Option<bool>],
+) {
+    let nv = obj.len();
+
+    // Undo log so a sweep that fails to *exactly* reconstruct δ_∅ leaves the
+    // converged dual untouched (the proof path then reports it as
+    // `BoundNotCertifiable`, exactly as before this sweep existed).
+    let mut undo_slack: Vec<(ConstraintId, ActiveScalar)> = Vec::new();
+    let mut undo_signed: Vec<(VarId, ActiveScalar)> = Vec::new();
+
+    for (j, _v) in root_trail.entries_from(0) {
+        let jraw = j.0 as usize;
+        if jraw >= nv {
+            continue;
+        }
+        // BC-forced = on the closure trail via propagation, *not* rc-fixed.
+        if rc_fixed_set.get(jraw).copied().flatten().is_some() {
+            continue;
+        }
+        let Reason::Propagated(c) = root_trail.reason(j) else {
+            continue;
+        };
+        // Only single-variable forcing constraints materialize locally.
+        if matrix.row_len(c) != 1 {
+            continue;
+        }
+        let Some((_, a)) = matrix.row(c).next() else {
+            continue;
+        };
+        if a == 0 {
+            continue;
+        }
+        // Live reduced cost of j from the converged dual: obj[j] − Σ_i y_i·a_{i,j}.
+        let mut signed = Rational::from_integer(obj[jraw]);
+        for (i, coeff) in var_index.constraints_of_with_coeff(j) {
+            signed -= to_r(rc.rc_slack(i)) * Rational::from_integer(coeff);
+        }
+        // δ drives signed(j) to 0; new multiplier = rc_slack[C] + δ.
+        let delta = signed / Rational::from_integer(a);
+        let new_y = to_r(rc.rc_slack(c)) + delta;
+        // Inequality multipliers must stay non-negative for a valid dual.
+        if !matrix.is_equality(c) && new_y < rzero() {
+            continue;
+        }
+        let Some(new_y_s) = ActiveScalar::from_rational(new_y) else {
+            continue;
+        };
+        undo_slack.push((c, rc.rc_slack(c)));
+        undo_signed.push((j, rc.rc_signed(j)));
+        rc.set_rc_slack(c, new_y_s);
+        rc.set_signed(j, azero());
+    }
+
+    if undo_slack.is_empty() {
+        return;
+    }
+
+    // Commit only if the materialized dual now reconstructs δ_∅ *exactly* — i.e.
+    // `Σ_i rc_slack[i]·b_i − Σ_j rc0(j) = δ_∅`, the identity the final-bound `pol`
+    // verifies. Single-variable bumps keep the dual feasible, so an exact match
+    // is a valid certificate; a mismatch (over-credit, or a residual multi-
+    // variable forcing gap) means this sweep cannot certify the bound, so revert.
+    let mut recon = rzero();
+    for i_raw in 0..matrix.num_constraints() {
+        let i = ConstraintId(i_raw as u32);
+        recon += to_r(rc.rc_slack(i)) * Rational::from_integer(matrix.rhs(i));
+    }
+    for j_raw in 0..nv {
+        recon -= to_r(rc.rc0(VarId(j_raw as u32)));
+    }
+    if recon != to_r(rc.delta_zero()) {
+        for (j, old) in undo_signed.into_iter().rev() {
+            rc.set_signed(j, old);
+        }
+        for (c, old) in undo_slack.into_iter().rev() {
+            rc.set_rc_slack(c, old);
+        }
+    }
+}
+
 /// Verify the reduced-cost-fixing certificate at termination (panics on any
 /// violation).
 ///
@@ -2498,6 +2603,18 @@ pub fn vac_with_stats(
     if verify_dual_each_iteration && let Some(ub) = upper_bound {
         verify_rc_fix_certificate(problem, problem.obj, ub, rc, ticks, cert);
     }
+
+    // Materialize forcing multipliers for BC-forced variables so the converged
+    // dual reconstructs δ_∅ directly (without folding), which the proof's `pol`
+    // requires. Runs after certificate verification so it does not perturb it.
+    materialize_forcing_multipliers(
+        problem.matrix,
+        problem.var_index,
+        problem.obj,
+        rc,
+        &root_cache.root_trail,
+        &rc_fixed_set,
+    );
 
     StopReason::VACConsistent
 }
