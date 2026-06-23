@@ -1614,8 +1614,10 @@ fn prooflog_fold_var(
 
 /// Emit an OPB 0/1 ILP and a VeriPB (`.pbp`) cutting-planes proof of the lower
 /// bound that certifies every reduced-cost fixing. See [`crate::prooflog`] for
-/// the proof shape and the v1 scope (non-negative objective, no objective
-/// clamping, all-`>=` constraints); callers must validate the scope first.
+/// the proof shape and scope (non-negative objective; inequalities and
+/// equalities, the latter split into `>=`/`<=` rows); callers must validate the
+/// scope first, and must ensure the converged dual reconstructs the bound (no
+/// rounding-zero loss).
 ///
 /// `obj` is the original objective (for the OPB and the conclusion); `eff_obj`
 /// is the solver's internal objective the dual is consistent with — they differ
@@ -1635,7 +1637,9 @@ pub fn emit_prooflog(
     opb: &mut dyn Write,
     pbp: &mut dyn Write,
 ) -> io::Result<ProofSummary> {
-    use crate::prooflog::{BigRational, PolBuilder, Term, denom_lcm, rat_to_big, write_opb};
+    use crate::prooflog::{
+        BigRational, PolBuilder, Term, denom_lcm, opb_rows, rat_to_big, write_opb,
+    };
     use num_bigint::BigInt;
     use num_traits::One;
 
@@ -1650,31 +1654,74 @@ pub fn emit_prooflog(
     // ---- OPB: the LP as a 0/1 ILP ----
     write_opb(opb, obj, matrix)?;
 
-    // A `>=`-normalized constraint as (reverse-polish token, coeffs, rhs).
-    type CTerm = (String, Vec<(usize, BigInt)>, BigInt);
+    // Row layout: each inequality is one `>=` row; each equality is a `>=` row
+    // plus a `<=` row (`Σ −a x >= −b`). A `pol` selects the row whose
+    // non-negative multiplier matches the sign of the (signed) dual.
+    let rows = opb_rows(matrix);
 
-    // Each constraint's `>=` form as a reusable pol term (token = pbp id i+1).
-    let cterms: Vec<CTerm> = (0..nc)
+    // One constraint's pol forms: the `>=` row (token `ge_token`, `coeffs`/`rhs`)
+    // and, for equalities, the `<=` row (token `le_token`, `neg_coeffs`/`neg_rhs`
+    // = the `>=` form negated).
+    struct CConstr {
+        ge_token: String,
+        le_token: Option<String>,
+        coeffs: Vec<(usize, BigInt)>,
+        neg_coeffs: Vec<(usize, BigInt)>,
+        rhs: BigInt,
+        neg_rhs: BigInt,
+    }
+    let cterms: Vec<CConstr> = (0..nc)
         .map(|i| {
             let cid = ConstraintId(i as u32);
             let coeffs: Vec<(usize, BigInt)> = matrix
                 .row(cid)
                 .map(|(j, a)| (j.0 as usize, BigInt::from(a)))
                 .collect();
-            (format!("{}", i + 1), coeffs, BigInt::from(matrix.rhs(cid)))
+            let rhs = BigInt::from(matrix.rhs(cid));
+            let (le_token, neg_coeffs, neg_rhs) = match rows.le_id[i] {
+                Some(le) => {
+                    let neg: Vec<(usize, BigInt)> = coeffs.iter().map(|(j, a)| (*j, -a)).collect();
+                    (Some(format!("{le}")), neg, -&rhs)
+                }
+                None => (None, Vec::new(), BigInt::zero()),
+            };
+            CConstr {
+                ge_token: format!("{}", rows.ge_id[i]),
+                le_token,
+                coeffs,
+                neg_coeffs,
+                rhs,
+                neg_rhs,
+            }
         })
         .collect();
+    // Add `Σ_i m[i]·constraint_i` to `b`. A positive multiplier uses the `>=`
+    // row; a negative one (only possible on an equality) uses the `<=` row with
+    // multiplier `−m[i] >= 0`, contributing the identical `m[i]·a`, `m[i]·b`.
     let add_constraints = |b: &mut PolBuilder, m: &[BigInt]| {
-        for (i, (token, coeffs, rhs)) in cterms.iter().enumerate() {
+        for (i, c) in cterms.iter().enumerate() {
             if m[i].is_zero() {
                 continue;
             }
-            let t = Term {
-                token: token.clone(),
-                coeffs,
-                rhs: rhs.clone(),
-            };
-            b.add(&t, &m[i]);
+            if m[i].is_positive() {
+                let t = Term {
+                    token: c.ge_token.clone(),
+                    coeffs: &c.coeffs,
+                    rhs: c.rhs.clone(),
+                };
+                b.add(&t, &m[i]);
+            } else {
+                let le = c
+                    .le_token
+                    .as_ref()
+                    .expect("negative dual multiplier on an inequality constraint");
+                let t = Term {
+                    token: le.clone(),
+                    coeffs: &c.neg_coeffs,
+                    rhs: c.neg_rhs.clone(),
+                };
+                b.add(&t, &(-&m[i]));
+            }
         }
     };
     // Bridge effective-objective coefficients up to the real objective with
@@ -1696,8 +1743,8 @@ pub fn emit_prooflog(
 
     // ---- PBP header ----
     writeln!(pbp, "pseudo-Boolean proof version 2.0")?;
-    writeln!(pbp, "f {nc}")?;
-    let mut next_id = nc; // ids 1..=nc are the formula constraints
+    writeln!(pbp, "f {}", rows.total)?;
+    let mut next_id = rows.total; // ids 1..=total are the formula rows
 
     // ---- unchecked axiom: obj <= ub-1  <=>  Σ -obj_j x_j >= 1-ub ----
     let mut used_axiom = false;

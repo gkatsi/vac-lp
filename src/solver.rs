@@ -32,6 +32,17 @@ pub enum ProofLogError {
     /// The objective was clamped by the upper-bound ceiling (`effective obj !=
     /// obj`); the proof does not yet bridge clamped coefficients.
     ObjectiveClamped,
+    /// The converged dual no longer reconstructs the accumulated lower bound:
+    /// rounding-zero overflow handling discarded part of the dual while keeping
+    /// `delta_zero`, so the final bound cannot be certified from the final dual
+    /// state. The reported bound is still sound; it just isn't recoverable as a
+    /// self-contained cutting-planes certificate.
+    BoundNotCertifiable {
+        /// The accumulated lower bound the solver reports (`ceil`-ed).
+        reported: num_bigint::BigInt,
+        /// The bound the converged dual actually reconstructs (`ceil`-ed).
+        certifiable: num_bigint::BigInt,
+    },
     /// Writing the `.opb` or `.pbp` failed.
     Io(io::Error),
 }
@@ -44,6 +55,16 @@ impl std::fmt::Display for ProofLogError {
                 f,
                 "proof log unsupported: the upper bound clamped an objective \
                  coefficient (effective objective differs from the objective)"
+            ),
+            ProofLogError::BoundNotCertifiable {
+                reported,
+                certifiable,
+            } => write!(
+                f,
+                "proof log unsupported: the converged dual certifies only \
+                 {certifiable}, but the solver accumulated {reported} (rounding-zero \
+                 overflow handling discarded part of the dual); the bound is sound \
+                 but not recoverable as a self-contained certificate"
             ),
             ProofLogError::Io(e) => write!(f, "proof log I/O error: {e}"),
         }
@@ -557,14 +578,48 @@ impl Solver {
     /// solving so the per-fixing certificates are available; otherwise only the
     /// final dual bound is emitted (still sound, but the fixings are not
     /// certified). When an upper bound is set it is injected as an *unchecked*
-    /// axiom — the proof certifies only the lower bound. Restricted to the v1
-    /// scope (non-negative, unclamped objective; all-`>=` constraints).
+    /// axiom — the proof certifies only the lower bound. Requires a non-negative
+    /// objective; inequalities and equalities are both handled (an equality is
+    /// split into a `>=` and a `<=` row). Returns
+    /// [`ProofLogError::BoundNotCertifiable`] when a rounding-zero overflow left
+    /// the accumulated bound unrecoverable from the converged dual.
     pub fn write_prooflog(
         &self,
         opb: &mut dyn Write,
         pbp: &mut dyn Write,
     ) -> Result<ProofSummary, ProofLogError> {
         check_supported(&self.obj, &self.matrix)?;
+
+        // Precheck: the final-bound `pol` reconstructs δ_∅ as
+        // `Σ_i rc_slack[i]·b_i − Σ_j rc0(j)` from the converged dual. Rounding-zero
+        // overflow handling can leave `delta_zero` ahead of what that dual
+        // reconstructs (the certifying intermediate dual was discarded). Detect it
+        // here and bail cleanly rather than emitting a too-low bound — caught
+        // otherwise by the emitter's self-check as a panic. The reported bound is
+        // still sound; it just isn't a self-contained certificate.
+        {
+            use num_bigint::BigInt;
+            use num_rational::Ratio as BigRatio;
+            let to_big =
+                |r: Rational| BigRatio::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()));
+            let mut recon = BigRatio::from(BigInt::from(0));
+            for i in 0..self.matrix.num_constraints() {
+                let cid = ConstraintId(i as u32);
+                recon += to_big(to_r(self.rc.rc_slack(cid))) * BigInt::from(self.matrix.rhs(cid));
+            }
+            for j in 0..self.obj.len() {
+                recon -= to_big(to_r(self.rc.rc0(VarId(j as u32))));
+            }
+            let reported = to_big(self.lower_bound()).ceil().to_integer();
+            let certifiable = recon.ceil().to_integer();
+            if certifiable != reported {
+                return Err(ProofLogError::BoundNotCertifiable {
+                    reported,
+                    certifiable,
+                });
+            }
+        }
+
         let effective_obj = self.effective_objective();
         let var_index = build_csc(&self.matrix, self.obj.len());
         let var_names = self.internal_var_names();

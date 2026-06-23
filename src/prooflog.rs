@@ -21,11 +21,21 @@
 //! 4. The conclusion asserts `ceil(δ_∅)` as a lower bound for the 0/1 ILP
 //!    (`conclusion BOUNDS <lb> INF`) — no upper-bound claim.
 //!
+//! ## Equalities
+//!
+//! An equality `Σ a_ij x_j = b_i` is emitted in the OPB as **two** `>=` rows:
+//! the `>=` side `Σ a_ij x_j >= b_i` and the `<=` side `Σ −a_ij x_j >= −b_i`.
+//! Its dual multiplier `slack[i]` is free in sign; a `pol` selects the `>=` row
+//! (multiplier `slack[i]`) when `slack[i] >= 0` and the `<=` row (multiplier
+//! `−slack[i] >= 0`) otherwise, so the cutting-plane multiplier is always
+//! non-negative while the contributed `slack[i]·a_ij` / `slack[i]·b_i` is the
+//! same either way.
+//!
 //! ## v1 scope
 //!
-//! Non-negative objective and all-`>=` constraints (no equalities), i.e. the
-//! MaxSAT shape, so every dual multiplier `slack[i] >= 0`. Other instances are
-//! rejected with [`ProofUnsupported`] rather than emitting an unsound proof.
+//! Non-negative objective (inequalities and equalities are both handled). A
+//! negative objective coefficient is rejected with [`ProofUnsupported`] rather
+//! than emitting an unsound proof.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -47,8 +57,6 @@ pub enum ProofUnsupported {
     /// Variable `j` has a negative objective coefficient (complement encoding
     /// not yet handled in the proof).
     NegativeObjective(usize),
-    /// Constraint `i` is an equality (only `>=` rows are handled in v1).
-    EqualityConstraint(usize),
 }
 
 impl fmt::Display for ProofUnsupported {
@@ -60,26 +68,18 @@ impl fmt::Display for ProofUnsupported {
                  coefficient (only non-negative objectives are supported)",
                 j + 1
             ),
-            ProofUnsupported::EqualityConstraint(i) => write!(
-                f,
-                "proof log unsupported: constraint {i} is an equality (only \
-                 inequality `>=` constraints are supported)"
-            ),
         }
     }
 }
 
 impl std::error::Error for ProofUnsupported {}
 
-/// Reject instances outside the v1 scope before any file is written.
-pub fn check_supported(obj: &[i64], matrix: &ConstraintMatrix) -> Result<(), ProofUnsupported> {
+/// Reject instances outside the v1 scope before any file is written. Equalities
+/// are supported (split into two `>=` rows); only a negative objective
+/// coefficient is rejected.
+pub fn check_supported(obj: &[i64], _matrix: &ConstraintMatrix) -> Result<(), ProofUnsupported> {
     if let Some(j) = obj.iter().position(|&c| c < 0) {
         return Err(ProofUnsupported::NegativeObjective(j));
-    }
-    for i in 0..matrix.num_constraints() {
-        if matrix.is_equality(ConstraintId(i as u32)) {
-            return Err(ProofUnsupported::EqualityConstraint(i));
-        }
     }
     Ok(())
 }
@@ -88,13 +88,49 @@ fn to_big(r: Rational) -> BigRational {
     BigRational::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()))
 }
 
+/// OPB row layout for the constraint set. For constraint `i`, `ge_id[i]` is the
+/// 1-based id of its `>=` row; `le_id[i]` is `Some(id)` of its `<=` row iff `i`
+/// is an equality. `total` is the row count (= `#constraint=` in the OPB and the
+/// `f` count in the `.pbp`). The order matches [`write_opb`]: each constraint's
+/// `>=` row, then (for equalities) its `<=` row, so the loader numbers them
+/// identically.
+pub(crate) struct OpbRows {
+    pub ge_id: Vec<usize>,
+    pub le_id: Vec<Option<usize>>,
+    pub total: usize,
+}
+
+pub(crate) fn opb_rows(matrix: &ConstraintMatrix) -> OpbRows {
+    let nc = matrix.num_constraints();
+    let mut ge_id = Vec::with_capacity(nc);
+    let mut le_id = Vec::with_capacity(nc);
+    let mut rid = 0usize;
+    for i in 0..nc {
+        rid += 1;
+        ge_id.push(rid);
+        if matrix.is_equality(ConstraintId(i as u32)) {
+            rid += 1;
+            le_id.push(Some(rid));
+        } else {
+            le_id.push(None);
+        }
+    }
+    OpbRows {
+        ge_id,
+        le_id,
+        total: rid,
+    }
+}
+
 /// Write the LP as an OPB 0/1 ILP. Variables `VarId(j)` map to `x{j+1}`;
-/// constraints are emitted in `ConstraintId` order so a `.pbp` `pol` line that
-/// references constraint id `i+1` selects `ConstraintId(i)`.
+/// constraints are emitted in `ConstraintId` order. An inequality emits its
+/// single `>=` row; an equality emits its `>=` row immediately followed by the
+/// `<=` row written as `Σ −a_ij x_j >= −b_i`, matching [`opb_rows`].
 pub fn write_opb(w: &mut dyn Write, obj: &[i64], matrix: &ConstraintMatrix) -> io::Result<()> {
     let nv = obj.len();
     let nc = matrix.num_constraints();
-    writeln!(w, "* #variable= {nv} #constraint= {nc}")?;
+    let total = opb_rows(matrix).total;
+    writeln!(w, "* #variable= {nv} #constraint= {total}")?;
     write!(w, "min:")?;
     for (j, &c) in obj.iter().enumerate() {
         if c != 0 {
@@ -108,6 +144,12 @@ pub fn write_opb(w: &mut dyn Write, obj: &[i64], matrix: &ConstraintMatrix) -> i
             write!(w, "{:+} x{} ", a, j.0 + 1)?;
         }
         writeln!(w, ">= {} ;", matrix.rhs(cid))?;
+        if matrix.is_equality(cid) {
+            for (j, a) in matrix.row(cid) {
+                write!(w, "{:+} x{} ", -a, j.0 + 1)?;
+            }
+            writeln!(w, ">= {} ;", -matrix.rhs(cid))?;
+        }
     }
     Ok(())
 }
