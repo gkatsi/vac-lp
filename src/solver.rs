@@ -4,6 +4,7 @@
 //! Supports incremental use: `add_constraint`, `decompose_slack`,
 //! `modify_constraint`, and repeated `solve()` calls.
 
+use std::io::{self, Write};
 use std::time::Duration;
 use std::time::Instant;
 
@@ -12,12 +13,56 @@ use num_traits::Zero;
 use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
+use crate::prooflog::{ProofUnsupported, check_supported};
 use crate::rational::{Rational, checked_add_wide, checked_mul_wide, floor_toward_zero};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
-use crate::vac::{CertLog, RcFixGroup, StopReason, VacEvent, VacStats, vac_with_stats};
+use crate::vac::{
+    CertLog, ProofSummary, RcFixGroup, StopReason, VacEvent, VacStats, emit_prooflog,
+    vac_with_stats,
+};
+
+/// Why [`Solver::write_prooflog`] could not produce a proof log.
+#[derive(Debug)]
+pub enum ProofLogError {
+    /// The instance is outside the proof-log v1 scope.
+    Unsupported(ProofUnsupported),
+    /// The objective was clamped by the upper-bound ceiling (`effective obj !=
+    /// obj`); the proof does not yet bridge clamped coefficients.
+    ObjectiveClamped,
+    /// Writing the `.opb` or `.pbp` failed.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for ProofLogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProofLogError::Unsupported(e) => write!(f, "{e}"),
+            ProofLogError::ObjectiveClamped => write!(
+                f,
+                "proof log unsupported: the upper bound clamped an objective \
+                 coefficient (effective objective differs from the objective)"
+            ),
+            ProofLogError::Io(e) => write!(f, "proof log I/O error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ProofLogError {}
+
+impl From<ProofUnsupported> for ProofLogError {
+    fn from(e: ProofUnsupported) -> Self {
+        ProofLogError::Unsupported(e)
+    }
+}
+
+impl From<io::Error> for ProofLogError {
+    fn from(e: io::Error) -> Self {
+        ProofLogError::Io(e)
+    }
+}
 
 /// Lift a stored `ActiveScalar` dual value into exact `Rational` at the public
 /// API / FFI boundary (identity for the `Rational` backend; exact dyadic→
@@ -502,6 +547,47 @@ impl Solver {
     /// per constraint with [`lower_bound`](Self::lower_bound).
     pub fn certificate_groups(&self) -> &[RcFixGroup] {
         &self.certificate
+    }
+
+    /// Write an OPB 0/1 ILP (`opb`) and a VeriPB proof (`pbp`) of the lower
+    /// bound that certifies every reduced-cost fixing from the most recent
+    /// `solve()`.
+    ///
+    /// Enable [`set_collect_certificate`](Self::set_collect_certificate) before
+    /// solving so the per-fixing certificates are available; otherwise only the
+    /// final dual bound is emitted (still sound, but the fixings are not
+    /// certified). When an upper bound is set it is injected as an *unchecked*
+    /// axiom — the proof certifies only the lower bound. Restricted to the v1
+    /// scope (non-negative, unclamped objective; all-`>=` constraints).
+    pub fn write_prooflog(
+        &self,
+        opb: &mut dyn Write,
+        pbp: &mut dyn Write,
+    ) -> Result<ProofSummary, ProofLogError> {
+        check_supported(&self.obj, &self.matrix)?;
+        let effective_obj = self.effective_objective();
+        let var_index = build_csc(&self.matrix, self.obj.len());
+        let var_names = self.internal_var_names();
+        let problem = Problem {
+            matrix: &self.matrix,
+            var_index: &var_index,
+            obj: &self.obj,
+            var_names: &var_names,
+        };
+        let mut ticks = TickCounter::unlimited();
+        let summary = emit_prooflog(
+            &problem,
+            &self.obj,
+            &effective_obj,
+            self.upper_bound,
+            &self.rc,
+            &mut ticks,
+            &self.certificate,
+            self.lower_bound(),
+            opb,
+            pbp,
+        )?;
+        Ok(summary)
     }
 
     // ── Accessors ─────────────────────────────────────────────────────────────

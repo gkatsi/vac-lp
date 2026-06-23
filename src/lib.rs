@@ -7,6 +7,7 @@ pub mod ffi;
 pub mod knapsack;
 pub mod lp_parser;
 pub mod model;
+pub mod prooflog;
 pub mod propagation;
 pub mod rational;
 pub mod reduced_costs;

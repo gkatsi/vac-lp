@@ -55,6 +55,21 @@ fn format_rational_decimal(r: &Rational) -> String {
     format!("{}{}.{:06}", if neg { "-" } else { "" }, int_part, frac)
 }
 
+fn emit_proof_files(
+    solver: &Solver,
+    opb_path: &str,
+    pbp_path: &str,
+) -> Result<vac_lp::vac::ProofSummary, Box<dyn std::error::Error>> {
+    use std::io::Write;
+
+    let mut opb = std::io::BufWriter::new(std::fs::File::create(opb_path)?);
+    let mut pbp = std::io::BufWriter::new(std::fs::File::create(pbp_path)?);
+    let summary = solver.write_prooflog(&mut opb, &mut pbp)?;
+    opb.flush()?;
+    pbp.flush()?;
+    Ok(summary)
+}
+
 struct ModelStats {
     non_bound_constraints: usize,
     objective_distinct: usize,
@@ -119,6 +134,9 @@ fn main() {
     let mut print_non01_vars = false;
     let mut clamp = false;
     let mut refine_max_exp: Option<u32> = None;
+    let mut prooflog = false;
+    let mut proof_opb: Option<String> = None;
+    let mut proof_pbp: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -216,6 +234,27 @@ fn main() {
                 }
                 trace_path = Some(args[i].clone());
             }
+            "--prooflog" => {
+                prooflog = true;
+            }
+            "--proof-opb" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --proof-opb requires a path");
+                    process::exit(1);
+                }
+                prooflog = true;
+                proof_opb = Some(args[i].clone());
+            }
+            "--proof-pbp" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --proof-pbp requires a path");
+                    process::exit(1);
+                }
+                prooflog = true;
+                proof_pbp = Some(args[i].clone());
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option: {}", arg);
                 process::exit(1);
@@ -255,6 +294,12 @@ fn main() {
                 "  --refine-max-exp <N>  Dyadic finest-step exponent cap E (default 30; no effect"
             );
             eprintln!("                        on the exact rational backend)");
+            eprintln!(
+                "  --prooflog            Write ./<stem>.opb and ./<stem>.pbp (VeriPB proof of"
+            );
+            eprintln!("                        the lower bound, certifying rc-fixings)");
+            eprintln!("  --proof-opb <path>    Override the .opb output path (implies --prooflog)");
+            eprintln!("  --proof-pbp <path>    Override the .pbp output path (implies --prooflog)");
             process::exit(1);
         }
     };
@@ -322,6 +367,9 @@ fn main() {
     if let Some(ub) = upper_bound {
         solver.set_upper_bound(ub);
     }
+    if prooflog {
+        solver.set_collect_certificate(true);
+    }
 
     if let Some(ref p) = trace_path {
         vac_lp::trace::set_trace_output(std::path::PathBuf::from(p));
@@ -366,6 +414,33 @@ fn main() {
         let n = vac_lp::trace::finish_trace();
         if !quiet {
             eprintln!("trace: {} events written to {}", n, p);
+        }
+    }
+
+    if prooflog {
+        let stem = std::path::Path::new(&input_path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "proof".to_string());
+        let opb_path = proof_opb.unwrap_or_else(|| format!("{stem}.opb"));
+        let pbp_path = proof_pbp.unwrap_or_else(|| format!("{stem}.pbp"));
+        match emit_proof_files(&solver, &opb_path, &pbp_path) {
+            Ok(summary) => {
+                if !quiet {
+                    eprintln!("prooflog: wrote {opb_path} and {pbp_path}");
+                    if summary.used_unchecked_axiom {
+                        eprintln!(
+                            "prooflog: warning: the upper bound is taken as an UNCHECKED \
+                             assumption; the .pbp certifies only the lower bound (VeriPB will \
+                             report unchecked assumptions)"
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("prooflog: error: {e}");
+                process::exit(1);
+            }
         }
     }
 

@@ -5,6 +5,8 @@
 //! supplying a normalized Boolean LP model, including the canonical domain
 //! rows `x >= 0` and `-x >= -1` for every Boolean variable.
 
+use std::io::{self, Write};
+
 use num_traits::{Signed, Zero};
 
 #[allow(unused_imports)]
@@ -1518,6 +1520,384 @@ fn verify_rc_fix_certificate(
         closed_len = trail.len();
         rc_fixed_count += group.fixed.len();
     }
+}
+
+/// Summary of an emitted proof log.
+#[derive(Debug)]
+pub struct ProofSummary {
+    /// Whether an unchecked upper-bound axiom (`obj <= ub-1`) was written; when
+    /// true, the `.pbp` certifies only the lower bound and VeriPB reports an
+    /// unchecked assumption.
+    pub used_unchecked_axiom: bool,
+    /// The lower bound asserted in the conclusion, `ceil(δ_∅)`.
+    pub lower_bound: num_bigint::BigInt,
+}
+
+/// Floor variable `k`'s reduced-cost term out of a `pol` accumulator, leaving
+/// its objective coefficient: add the literal axiom that cancels `d_s_k = D·s_k`
+/// (`~x_k >= 0` when positive, `x_k >= 0` when negative).
+fn prooflog_floor_var(b: &mut crate::prooflog::PolBuilder, k: usize, d_s_k: &num_bigint::BigInt) {
+    use crate::prooflog::Term;
+    use num_bigint::BigInt;
+    if d_s_k.is_zero() {
+        return;
+    }
+    if d_s_k.is_positive() {
+        let co = [(k, BigInt::from(-1))];
+        let t = Term {
+            token: format!("~x{}", k + 1),
+            coeffs: &co,
+            rhs: BigInt::from(-1),
+        };
+        b.add(&t, d_s_k);
+    } else {
+        let co = [(k, BigInt::from(1))];
+        let t = Term {
+            token: format!("x{}", k + 1),
+            coeffs: &co,
+            rhs: BigInt::zero(),
+        };
+        b.add(&t, &(-d_s_k));
+    }
+}
+
+/// Fold a BC-forced variable `k` (value `vk`, derived unit constraint id `uid`)
+/// out of a `pol` accumulator, substituting `x_k = vk` exactly. Like
+/// [`prooflog_floor_var`] but uses the derived unit (rather than the trivial
+/// axiom) when that yields the tighter `b'`-folded bound.
+fn prooflog_fold_var(
+    b: &mut crate::prooflog::PolBuilder,
+    k: usize,
+    vk: bool,
+    uid: usize,
+    d_s_k: &num_bigint::BigInt,
+) {
+    use crate::prooflog::Term;
+    use num_bigint::BigInt;
+    use num_traits::One;
+    if d_s_k.is_zero() {
+        return;
+    }
+    let (token, coeff, rhs, mult) = match (vk, d_s_k.is_negative()) {
+        // x_k = 1, d_s_k >= 0: `~x_k >= 0` × d_s_k.
+        (true, false) => (
+            format!("~x{}", k + 1),
+            BigInt::from(-1),
+            BigInt::from(-1),
+            d_s_k.clone(),
+        ),
+        // x_k = 1, d_s_k < 0: derived unit `x_k >= 1` × (-d_s_k).
+        (true, true) => (format!("{uid}"), BigInt::from(1), BigInt::one(), -d_s_k),
+        // x_k = 0, d_s_k >= 0: derived unit `~x_k >= 1` × d_s_k.
+        (false, false) => (
+            format!("{uid}"),
+            BigInt::from(-1),
+            BigInt::zero(),
+            d_s_k.clone(),
+        ),
+        // x_k = 0, d_s_k < 0: `x_k >= 0` × (-d_s_k).
+        (false, true) => (
+            format!("x{}", k + 1),
+            BigInt::from(1),
+            BigInt::zero(),
+            -d_s_k,
+        ),
+    };
+    let co = [(k, coeff)];
+    let t = Term {
+        token,
+        coeffs: &co,
+        rhs,
+    };
+    b.add(&t, &mult);
+}
+
+/// Emit an OPB 0/1 ILP and a VeriPB (`.pbp`) cutting-planes proof of the lower
+/// bound that certifies every reduced-cost fixing. See [`crate::prooflog`] for
+/// the proof shape and the v1 scope (non-negative objective, no objective
+/// clamping, all-`>=` constraints); callers must validate the scope first.
+///
+/// `obj` is the original objective (for the OPB and the conclusion); `eff_obj`
+/// is the solver's internal objective the dual is consistent with — they differ
+/// when the upper-bound ceiling clamps a coefficient (`eff_obj_k <= obj_k`). The
+/// gap is bridged with `(obj_k - eff_obj_k)·(x_k >= 0)` axioms so the bound,
+/// derived in `eff_obj` space, lifts to the real objective.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_prooflog(
+    problem: &Problem<'_>,
+    obj: &[i64],
+    eff_obj: &[i64],
+    ub: Option<Rational>,
+    rc: &ReducedCosts,
+    ticks: &mut TickCounter,
+    groups: &[RcFixGroup],
+    final_bound: Rational,
+    opb: &mut dyn Write,
+    pbp: &mut dyn Write,
+) -> io::Result<ProofSummary> {
+    use crate::prooflog::{BigRational, PolBuilder, Term, denom_lcm, rat_to_big, write_opb};
+    use num_bigint::BigInt;
+    use num_traits::One;
+
+    let matrix = problem.matrix;
+    let nv = obj.len();
+    let nc = matrix.num_constraints();
+    debug_assert!(
+        obj.iter().zip(eff_obj).all(|(&o, &e)| o >= e),
+        "bridge requires eff_obj <= obj componentwise"
+    );
+
+    // ---- OPB: the LP as a 0/1 ILP ----
+    write_opb(opb, obj, matrix)?;
+
+    // A `>=`-normalized constraint as (reverse-polish token, coeffs, rhs).
+    type CTerm = (String, Vec<(usize, BigInt)>, BigInt);
+
+    // Each constraint's `>=` form as a reusable pol term (token = pbp id i+1).
+    let cterms: Vec<CTerm> = (0..nc)
+        .map(|i| {
+            let cid = ConstraintId(i as u32);
+            let coeffs: Vec<(usize, BigInt)> = matrix
+                .row(cid)
+                .map(|(j, a)| (j.0 as usize, BigInt::from(a)))
+                .collect();
+            (format!("{}", i + 1), coeffs, BigInt::from(matrix.rhs(cid)))
+        })
+        .collect();
+    let add_constraints = |b: &mut PolBuilder, m: &[BigInt]| {
+        for (i, (token, coeffs, rhs)) in cterms.iter().enumerate() {
+            if m[i].is_zero() {
+                continue;
+            }
+            let t = Term {
+                token: token.clone(),
+                coeffs,
+                rhs: rhs.clone(),
+            };
+            b.add(&t, &m[i]);
+        }
+    };
+    // Bridge effective-objective coefficients up to the real objective with
+    // `(obj_k - eff_obj_k)·(x_k >= 0)` (valid: obj_k >= eff_obj_k, x_k >= 0).
+    let add_bridge = |b: &mut PolBuilder, d: &BigInt| {
+        for k in 0..nv {
+            let gap = obj[k] - eff_obj[k];
+            if gap != 0 {
+                let co = [(k, BigInt::from(1))];
+                let t = Term {
+                    token: format!("x{}", k + 1),
+                    coeffs: &co,
+                    rhs: BigInt::zero(),
+                };
+                b.add(&t, &(d * BigInt::from(gap)));
+            }
+        }
+    };
+
+    // ---- PBP header ----
+    writeln!(pbp, "pseudo-Boolean proof version 2.0")?;
+    writeln!(pbp, "f {nc}")?;
+    let mut next_id = nc; // ids 1..=nc are the formula constraints
+
+    // ---- unchecked axiom: obj <= ub-1  <=>  Σ -obj_j x_j >= 1-ub ----
+    let mut used_axiom = false;
+    // The upper-bound axiom as (its pbp id, coeffs, rhs).
+    type AxiomTerm = (usize, Vec<(usize, BigInt)>, BigInt);
+    let mut ub_axiom: Option<AxiomTerm> = None;
+    if let Some(ubv) = ub {
+        assert!(
+            *ubv.denom() == 1,
+            "prooflog requires an integer upper bound, got {ubv}"
+        );
+        let rhs = BigInt::one() - BigInt::from(*ubv.numer());
+        let coeffs: Vec<(usize, BigInt)> = obj
+            .iter()
+            .enumerate()
+            .filter(|&(_, &o)| o != 0)
+            .map(|(j, &o)| (j, BigInt::from(-o)))
+            .collect();
+        write!(pbp, "a")?;
+        for (j, c) in &coeffs {
+            write!(pbp, " {} x{}", c, j + 1)?;
+        }
+        writeln!(pbp, " >= {rhs} ;")?;
+        next_id += 1;
+        used_axiom = true;
+        ub_axiom = Some((next_id, coeffs, rhs));
+    }
+
+    // ---- per-group rc-fixing certificates ----
+    // Closure replay mirrors `verify_rc_fix_certificate`: BC-forced facts are
+    // propagations (`rup`), rc-fixings are reduced-cost derivations (`pol`).
+    let mut trail = Trail::new(nv);
+    let mut slack_state = ConstraintSlack::new(matrix);
+    let mut queue = PropQueue::new(nc);
+    let mut bufs = PropagationBuffers::default();
+    let mut closure_val: Vec<Option<bool>> = vec![None; nv];
+    let mut bc_unit_id: Vec<Option<usize>> = vec![None; nv];
+    let mut is_rc_fixed: Vec<bool> = vec![false; nv];
+    let mut closed_len = 0usize;
+
+    'groups: for group in groups.iter() {
+        let (ub_id, ub_coeffs, ub_rhs) = ub_axiom
+            .as_ref()
+            .expect("rc-fixing groups require an upper-bound axiom");
+        for &(j, _) in group.fixings() {
+            is_rc_fixed[j.0 as usize] = true;
+        }
+        // Group dual: clear denominators and form D·slack.
+        let slacks: Vec<Rational> = (0..nc).map(|i| group.multiplier(i)).collect();
+        let d = denom_lcm(slacks.iter().copied());
+        let m: Vec<BigInt> = slacks
+            .iter()
+            .map(|&s| (rat_to_big(s) * BigRational::from(d.clone())).to_integer())
+            .collect();
+        // D·s_k = (Σ_i D·slack_i·a_ik) − D·obj_k.
+        let mut base = PolBuilder::new(nv);
+        add_constraints(&mut base, &m);
+        let d_s: Vec<BigInt> = (0..nv)
+            .map(|k| base.coeff(k) - &d * BigInt::from(eff_obj[k]))
+            .collect();
+
+        for &(j, v) in group.fixings() {
+            let ji = j.0 as usize;
+            let mut b = PolBuilder::new(nv);
+            add_constraints(&mut b, &m);
+            add_bridge(&mut b, &d);
+            // ub axiom × D: now every coeff_k = D·s_k.
+            let t = Term {
+                token: format!("{ub_id}"),
+                coeffs: ub_coeffs,
+                rhs: ub_rhs.clone(),
+            };
+            b.add(&t, &d);
+            // Zero every other variable: fold BC-forced, floor the rest.
+            for k in 0..nv {
+                if k == ji {
+                    continue;
+                }
+                match (closure_val[k], is_rc_fixed[k]) {
+                    (Some(vk), false) => {
+                        let uid = bc_unit_id[k].expect("BC-forced var lacks a derived unit");
+                        prooflog_fold_var(&mut b, k, vk, uid, &d_s[k]);
+                    }
+                    _ => prooflog_floor_var(&mut b, k, &d_s[k]),
+                }
+            }
+            // Self-check: single-variable constraint that unit-propagates the literal.
+            for k in 0..nv {
+                if k != ji {
+                    assert!(
+                        b.coeff(k).is_zero(),
+                        "fixing pol for x{} not single-variable (x{} residual)",
+                        ji + 1,
+                        k + 1
+                    );
+                }
+            }
+            let cj = b.coeff(ji).clone();
+            let rhs = b.rhs().clone();
+            if v {
+                assert!(rhs.is_positive(), "fix x{}=1 does not propagate", ji + 1);
+            } else {
+                assert!(cj < rhs, "fix x{}=0 does not propagate", ji + 1);
+            }
+            let prog = b.finish(None);
+            writeln!(pbp, "pol {prog}")?;
+            let lit = if v {
+                format!("+1 x{}", ji + 1)
+            } else {
+                format!("+1 ~x{}", ji + 1)
+            };
+            writeln!(pbp, "rup {lit} >= 1 ;")?;
+            next_id += 1;
+        }
+
+        // Fold this group's fixings into the closure; `rup` any BC-forced facts.
+        let fixed: Vec<(VarId, bool)> = group.fixings().to_vec();
+        let inconsistent = extend_BC_closure(
+            problem,
+            rc,
+            ticks,
+            &fixed,
+            &mut trail,
+            &mut slack_state,
+            &mut queue,
+            &mut bufs,
+        )
+        .is_some();
+        for (j, vv) in trail.entries_from(closed_len) {
+            let ji = j.0 as usize;
+            closure_val[ji] = Some(vv);
+            if !is_rc_fixed[ji] && bc_unit_id[ji].is_none() {
+                let lit = if vv {
+                    format!("+1 x{}", ji + 1)
+                } else {
+                    format!("+1 ~x{}", ji + 1)
+                };
+                writeln!(pbp, "rup {lit} >= 1 ;")?;
+                next_id += 1;
+                bc_unit_id[ji] = Some(next_id);
+            }
+        }
+        closed_len = trail.len();
+        if inconsistent {
+            break 'groups;
+        }
+    }
+
+    // ---- final dual: obj >= ceil(δ_∅) (no folding; the converged dual stands
+    // alone, exactly as the warm-start reconstruction recomputes it). ----
+    let slacks: Vec<Rational> = (0..nc)
+        .map(|i| to_r(rc.rc_slack(ConstraintId(i as u32))))
+        .collect();
+    let d = denom_lcm(slacks.iter().copied());
+    let m: Vec<BigInt> = slacks
+        .iter()
+        .map(|&s| (rat_to_big(s) * BigRational::from(d.clone())).to_integer())
+        .collect();
+    let mut b = PolBuilder::new(nv);
+    add_constraints(&mut b, &m);
+    add_bridge(&mut b, &d);
+    for (k, &ok) in obj.iter().enumerate() {
+        let d_s_k = b.coeff(k) - &d * BigInt::from(ok);
+        prooflog_floor_var(&mut b, k, &d_s_k);
+    }
+    let lb = rat_to_big(final_bound).ceil().to_integer();
+    if b.tokens_is_empty() {
+        // δ_∅ collapses to 0 (all multipliers zero); the trivial bound needs no
+        // derivation.
+    } else {
+        for (k, o) in obj.iter().enumerate() {
+            assert_eq!(
+                b.coeff(k),
+                &(&d * BigInt::from(*o)),
+                "final bound pol: x{} coeff mismatch",
+                k + 1
+            );
+        }
+        let prog = b.finish(Some(&d));
+        for (k, o) in obj.iter().enumerate() {
+            assert_eq!(
+                b.coeff(k),
+                &BigInt::from(*o),
+                "final bound: x{} coeff",
+                k + 1
+            );
+        }
+        assert_eq!(b.rhs(), &lb, "final bound rhs != ceil(delta_zero)");
+        writeln!(pbp, "pol {prog}")?;
+    }
+    let _ = next_id;
+
+    writeln!(pbp, "output NONE")?;
+    writeln!(pbp, "conclusion BOUNDS {lb} INF")?;
+    writeln!(pbp, "end pseudo-Boolean proof")?;
+
+    Ok(ProofSummary {
+        used_unchecked_axiom: used_axiom,
+        lower_bound: lb,
+    })
 }
 
 pub fn vac(
