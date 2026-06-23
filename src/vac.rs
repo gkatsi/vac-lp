@@ -307,6 +307,70 @@ fn rc_fix_after_step(
     *bound = max_unfixed_rc(nv, rc, set);
 }
 
+/// Reduced-cost-fixing certificate group: the consistent dual that justified one
+/// batch of rc-fixings.
+///
+/// The dual multipliers `slack` are the certificate's primary data — `δ_∅` and
+/// every reduced cost are projections of *this one* dual (over the folded LP),
+/// so a stored `rc`/`δ_∅` pair would be vacuous (it cannot prove either value is
+/// correct), whereas the multipliers re-derive both consistently and are exactly
+/// what a downstream proof (`veripb` `pol` line) consumes. Each `(j, v)` in
+/// `fixed` is certified by `δ_∅(slack) + rc_{¬v}(j; slack) ≥ ub`.
+pub struct RcFixGroup {
+    /// `rc_slack[i]` for every constraint, snapshotted live at fixing time, while
+    /// `rc` was the consistent dual that produced these fixings.
+    slack: Vec<ActiveScalar>,
+    /// `rc_fixed.len()` *before* this group's fixings: the rc-fixed prefix whose
+    /// BC closure is the folded LP the group's bound is proven against.
+    prefix_len: usize,
+    /// The rc-fixings this group's dual justifies.
+    fixed: Vec<(VarId, bool)>,
+}
+
+/// Accumulates [`RcFixGroup`]s during a solve, one per fixing event.
+///
+/// Disabled by default: when `enabled` is false `record` is a no-op with no
+/// allocation, so the perf-measured solve path is untouched. Enabled only when
+/// certificate collection / dual verification is requested.
+pub struct CertLog {
+    enabled: bool,
+    groups: Vec<RcFixGroup>,
+    /// Highwater mark of `rc_fixed.len()` already attributed to a group.
+    recorded_len: usize,
+}
+
+impl CertLog {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            groups: Vec::new(),
+            recorded_len: 0,
+        }
+    }
+
+    /// Snapshot the live dual `rc` as the certificate for the fixings appended to
+    /// `rc_fixed` since the last call. No-op when disabled or when no new fixings
+    /// were made.
+    ///
+    /// **Must be called while `rc` is a consistent dual** — `δ_∅`, the slacks, and
+    /// the just-fixed variables' reduced costs all in sync — i.e. immediately at
+    /// the fixing site, before any further EPT mutates the dual.
+    fn record(&mut self, rc: &ReducedCosts, nc: usize, rc_fixed: &[(VarId, bool)]) {
+        if !self.enabled || rc_fixed.len() <= self.recorded_len {
+            return;
+        }
+        let slack = (0..nc)
+            .map(|i| rc.rc_slack(ConstraintId(i as u32)))
+            .collect();
+        self.groups.push(RcFixGroup {
+            slack,
+            prefix_len: self.recorded_len,
+            fixed: rc_fixed[self.recorded_len..].to_vec(),
+        });
+        self.recorded_len = rc_fixed.len();
+    }
+}
+
 /// Recompute the bound-consistency (BC) closure of the `rc_fixed` set from an
 /// empty state: seed every fixed variable, enqueue all constraints, and
 /// propagate bound consistency to a fixpoint. Returns the conflict (→ prune) if
@@ -1242,6 +1306,184 @@ fn verify_dual(
     }
 }
 
+/// Verify the reduced-cost-fixing certificate at termination (panics on any
+/// violation).
+///
+/// Each [`RcFixGroup`] stores the consistent dual multipliers `slack` that
+/// justified one batch of rc-fixings. Replaying the rc-fixed prefix's BC closure
+/// forward with [`extend_BC_closure`], for each group we, **using only the stored
+/// multipliers** (never a stored `rc`/`δ_∅`, which would be vacuous):
+///   1. re-derive every signed reduced cost `s[j] = Σ_i slack[i]·a_{ij} − obj[j]`
+///      and the folded-LP bound `δ_∅ = Σ_i slack[i]·b'_i − Σ rc0(j) − Σ min(obj,0)`
+///      (`b'_i` folds the prefix's BC-forced facts into the RHS, exactly as the
+///      live [`verify_dual`] does);
+///   2. check dual sign (`slack[i] ≥ 0` for inequalities);
+///   3. certify each fixing `(j, v)` by `δ_∅ + rc_{¬v}(j) ≥ ub`, where the
+///      forbidden-value cost is `rc0(j) = max(s[j], 0)` if `v=1` else
+///      `rc1(j) = max(−s[j], 0)`.
+///
+/// `rc`/`ticks` are passed only to drive the structural BC-closure replay; no
+/// reduced-cost value from `rc` enters a certificate check.
+fn verify_rc_fix_certificate(
+    problem: &Problem<'_>,
+    obj: &[i64],
+    ub: Rational,
+    rc: &ReducedCosts,
+    ticks: &mut TickCounter,
+    cert: &CertLog,
+) {
+    use num_bigint::BigInt;
+    use num_rational::Ratio as BigRatio;
+    type BigRational = BigRatio<BigInt>;
+
+    let to_big = |r: ActiveScalar| -> BigRational {
+        let r = to_r(r);
+        BigRational::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()))
+    };
+    let int = |n: i64| BigRational::from(BigInt::from(n));
+
+    let matrix = problem.matrix;
+    let nv = obj.len();
+    let nc = matrix.num_constraints();
+    let zero = rzero();
+    let big_zero = int(0);
+    let ub_big = BigRational::new(BigInt::from(*ub.numer()), BigInt::from(*ub.denom()));
+
+    // Incremental BC closure over the growing rc-fixed prefix. `crisp_set` is the
+    // full closure assignment (rc-fixed + BC-forced); `rc_fixed_set` is the
+    // rc-fixed subset, matching the live `verify_dual` folding semantics.
+    let mut trail = Trail::new(nv);
+    let mut slack_state = ConstraintSlack::new(matrix);
+    let mut queue = PropQueue::new(nc);
+    let mut bufs = PropagationBuffers::default();
+    let mut crisp_set: Vec<Option<bool>> = vec![None; nv];
+    let mut rc_fixed_set: Vec<Option<bool>> = vec![None; nv];
+    let mut closed_len = 0usize;
+    let mut rc_fixed_count = 0usize;
+
+    for (g_idx, group) in cert.groups.iter().enumerate() {
+        let label = format!("rc-fix cert group {g_idx}");
+        let slack = &group.slack;
+
+        // The groups partition `rc_fixed` in order, so each group's stored prefix
+        // marker must equal the rc-fixed count folded by earlier groups.
+        assert_eq!(
+            group.prefix_len, rc_fixed_count,
+            "[{label}] prefix_len {} != folded rc-fixed count {rc_fixed_count}",
+            group.prefix_len,
+        );
+
+        // The group's rc-fixed set = prefix rc-fixed + this group's fixings. The
+        // new fixings are rc-fixed (not BC-forced) at fix time, so they belong in
+        // the `rc0` sum, not the folded RHS. They are NOT yet in `crisp_set`.
+        for &(j, v) in &group.fixed {
+            rc_fixed_set[j.0 as usize] = Some(v);
+        }
+        let is_bc_forced =
+            |j: usize| -> bool { crisp_set[j].is_some() && rc_fixed_set[j].is_none() };
+
+        // 2. Dual sign.
+        for (i_raw, &y) in slack.iter().enumerate() {
+            let i = ConstraintId(i_raw as u32);
+            if !matrix.is_equality(i) {
+                assert!(
+                    to_r(y) >= zero,
+                    "[{label}] slack[{i_raw}] = {y} < 0 for inequality constraint",
+                );
+            }
+        }
+
+        // 1a. Derived signed reduced costs s[j] = Σ_i slack[i]·a_{ij} − obj[j].
+        let mut s = vec![big_zero.clone(); nv];
+        for (i_raw, &y_s) in slack.iter().enumerate() {
+            let y = to_big(y_s);
+            for (j, a_j) in matrix.row(ConstraintId(i_raw as u32)) {
+                s[j.0 as usize] += &y * BigInt::from(a_j);
+            }
+        }
+        for (sj, &o) in s.iter_mut().zip(obj.iter()) {
+            *sj -= int(o);
+        }
+
+        // 1b. Folded-LP bound δ_∅ = Σ slack·b' − Σ rc0(j) − Σ min(obj,0), sums over
+        //     non-BC-forced variables.
+        let mut dz = big_zero.clone();
+        for (i_raw, &y_s) in slack.iter().enumerate() {
+            let i = ConstraintId(i_raw as u32);
+            let mut b_prime = int(matrix.rhs(i));
+            for (j, a_j) in matrix.row(i) {
+                if is_bc_forced(j.0 as usize) {
+                    let v = crisp_set[j.0 as usize].unwrap();
+                    b_prime -= BigInt::from(a_j) * BigInt::from(v as i64);
+                }
+            }
+            dz += to_big(y_s) * b_prime;
+        }
+        for (j, &o) in obj.iter().enumerate() {
+            if is_bc_forced(j) {
+                continue;
+            }
+            if s[j] > big_zero {
+                dz -= &s[j]; // rc0(j) = max(s[j], 0)
+            }
+            if o < 0 {
+                dz -= int(o);
+            }
+        }
+
+        // 3. Certify each fixing: δ_∅ + cost-of-forbidden-value ≥ ub.
+        for &(j, v) in &group.fixed {
+            let sj = &s[j.0 as usize];
+            // v=1 ⇒ forbidden value 0 costs rc0 = max(s,0);
+            // v=0 ⇒ forbidden value 1 costs rc1 = max(−s,0).
+            let cost = if v {
+                if *sj > big_zero {
+                    sj.clone()
+                } else {
+                    big_zero.clone()
+                }
+            } else if *sj < big_zero {
+                -sj.clone()
+            } else {
+                big_zero.clone()
+            };
+            assert!(
+                &dz + &cost >= ub_big,
+                "[{label}] fixing x{}={} uncertified: δ_∅={} + rc={} = {} < ub={}",
+                j.0,
+                v as i32,
+                dz,
+                cost,
+                &dz + &cost,
+                ub_big,
+            );
+        }
+
+        // Fold this group's fixings into the closure for subsequent groups.
+        if extend_BC_closure(
+            problem,
+            rc,
+            ticks,
+            &group.fixed,
+            &mut trail,
+            &mut slack_state,
+            &mut queue,
+            &mut bufs,
+        )
+        .is_some()
+        {
+            // The rc-fixed prefix became bound-inconsistent: that is itself a valid
+            // (infeasibility/prune) certificate, so later groups need no check.
+            return;
+        }
+        for (j, v) in trail.entries_from(closed_len) {
+            crisp_set[j.0 as usize] = Some(v);
+        }
+        closed_len = trail.len();
+        rc_fixed_count += group.fixed.len();
+    }
+}
+
 pub fn vac(
     problem: &Problem<'_>,
     rc: &mut ReducedCosts,
@@ -1277,6 +1519,10 @@ pub fn vac_with_stats(
     let nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
 
+    // Reduced-cost-fixing certificate log: one dual snapshot per fixing event.
+    // Collected only when dual verification is requested; otherwise inert.
+    let mut cert = CertLog::new(verify_dual_each_iteration);
+
     // Build rc_fixed_set from the incoming rc_fixed list.
     let mut rc_fixed_set: Vec<Option<bool>> = vec![None; nv];
     for &(j, v) in rc_fixed.iter() {
@@ -1284,6 +1530,7 @@ pub fn vac_with_stats(
     }
     if let Some(ub) = upper_bound {
         rc_fix_scan(nv, rc, ub, &mut rc_fixed_set, rc_fixed);
+        cert.record(rc, nc, rc_fixed);
     }
 
     // Crisp closure assignment (rc-fixed *and* BC-forced literals), maintained
@@ -1314,6 +1561,7 @@ pub fn vac_with_stats(
         rc_fixed,
         verify_dual_each_iteration,
         stats,
+        &mut cert,
     );
     if ticks.budget_exceeded() {
         return StopReason::BudgetExhausted;
@@ -1639,6 +1887,7 @@ pub fn vac_with_stats(
                             &mut rc_fixed_set,
                             rc_fixed,
                         );
+                        cert.record(rc, nc, rc_fixed);
                     }
                     on_event(VacEvent::Step {
                         bound: to_r(rc.delta_zero()),
@@ -1732,6 +1981,7 @@ pub fn vac_with_stats(
                             &mut rc_fixed_set,
                             rc_fixed,
                         );
+                        cert.record(rc, nc, rc_fixed);
                     }
                     on_event(VacEvent::Step {
                         bound: to_r(rc.delta_zero()),
@@ -1778,6 +2028,14 @@ pub fn vac_with_stats(
             rc.reset_rounding_zero_flags();
             rc.reset_blocked_constraint_flags();
         }
+    }
+
+    // Termination: validate the full reduced-cost-fixing certificate against the
+    // original instance — every fixing re-proven from its own stored multipliers.
+    if cert.enabled
+        && let Some(ub) = upper_bound
+    {
+        verify_rc_fix_certificate(problem, problem.obj, ub, rc, ticks, &cert);
     }
 
     StopReason::VACConsistent
@@ -1829,6 +2087,7 @@ pub fn foic(
         rc_fixed,
         verify_dual_each_iteration,
         &mut VacStats::default(),
+        &mut CertLog::new(false),
     );
 }
 
@@ -1845,6 +2104,7 @@ pub fn foic_with_stats(
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
     stats: &mut VacStats,
+    cert: &mut CertLog,
 ) {
     loop {
         if ticks.budget_exceeded() {
@@ -1859,6 +2119,7 @@ pub fn foic_with_stats(
             nv,
             rc_fixed_set,
             rc_fixed,
+            cert,
         );
         if !improved {
             return;
@@ -1888,6 +2149,7 @@ fn foic_pass(
     nv: usize,
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
+    cert: &mut CertLog,
 ) -> bool {
     let zero = rzero();
     let mut improved = false;
@@ -1947,6 +2209,9 @@ fn foic_pass(
         // checks are valid immediately after each variable is committed.
         if apply_constraint_ept(c_id, matrix, k, rc, upper_bound, rc_fixed_set, rc_fixed) {
             improved = true;
+            // `rc` is a consistent dual here: this constraint's δ_∅/slacks are
+            // committed and any fixings made inside used exactly these values.
+            cert.record(rc, matrix.num_constraints(), rc_fixed);
         }
     }
 
@@ -1954,6 +2219,7 @@ fn foic_pass(
     // involve their own reduced cost changing.
     if improved && let Some(ub) = upper_bound {
         rc_fix_scan(nv, rc, ub, rc_fixed_set, rc_fixed);
+        cert.record(rc, matrix.num_constraints(), rc_fixed);
     }
 
     improved

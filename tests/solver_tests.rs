@@ -165,6 +165,31 @@ fn rc_fix_gate_is_complete_after_ub_solve() {
     }
 }
 
+// With dual verification enabled, a ub solve that rc-fixes variables drives the
+// termination certificate verifier (`verify_rc_fix_certificate`), which panics
+// on any fixing it cannot re-prove from that fixing's own stored dual
+// multipliers. A clean solve therefore certifies every rc-fixing.
+#[test]
+fn rc_fix_certificate_validates_under_verification() {
+    let mut s = Solver::new();
+    let xs: Vec<_> = (0..8).map(|k| s.add_variable(3 + k)).collect();
+    s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false);
+    s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false);
+    s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false);
+    // ub above the LP optimum: fixings are then carried by the reduced costs
+    // (δ_∅ < ub), not by the bound alone — the non-degenerate certificate regime.
+    s.set_upper_bound(r(21));
+    s.set_verify_dual_each_iteration(true);
+
+    let result = s.solve();
+
+    assert_eq!(result, SolveResult::VACConsistent);
+    assert!(
+        !s.fixed_literals().is_empty(),
+        "expected rc-fixings so the certificate path is exercised",
+    );
+}
+
 // ── Incremental: add constraint, solve again, bound non-decreasing ────────────
 
 #[test]
