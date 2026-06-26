@@ -197,10 +197,10 @@ fn prooflog_multivariable_bc_forcing_materialized() {
     // sweep materializes them (rc_slack[x1>=1]=rc1(x1)=1), and the `pol`
     // certifies the full bound 1.
     //
-    // NB: a variable forced *through* the `-2x0+x1=-1` equality rounds UP
-    // (vk=1), which the fold emitter cannot yet certify; here both forced vars
-    // are pinned by their own `>=1` rows, keeping the case in the certifiable
-    // (materializable) regime.
+    // NB: here both forced vars are pinned by their own `>=1` rows, so the bound
+    // reconstructs from the materialized forcing multipliers (the floored path).
+    // The companion `prooflog_integer_bound_folds_var_forced_to_one` covers a var
+    // forced to 1 *through* the equality, which needs the forced-to-1 fold.
     let mut s = Solver::new();
     let x0 = s.add_variable(0);
     let x1 = s.add_variable(1);
@@ -307,6 +307,38 @@ fn prooflog_integer_bound_folds_multiple_bc_forced_vars() {
         assert!(
             ok,
             "veripb must verify the multi-fold proof:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
+#[test]
+fn prooflog_integer_bound_folds_var_forced_to_one() {
+    // `min x0+x1  s.t.  x0-2x1=-1`; the only feasible point is x0=x1=1, so bound
+    // consistency forces x1=1 (from `x1>=1`, since x1=0 would force x0=-1) and the
+    // banked bound 1 exceeds the LP optimum 0. Certifying it folds the var *forced
+    // to 1*: the derived unit `x1>=1` is substituted via the `b'_i = b_i - a_{i,x1}`
+    // rule, which also banks x1's objective coefficient (the `x1>=0 × obj` term in
+    // the pol). This forced-to-1 case earlier stayed BoundNotCertifiable.
+    let mut s = Solver::new();
+    let x0 = s.add_variable(1);
+    let x1 = s.add_variable(1);
+    s.add_constraint(&[(x0, 1), (x1, -2)], -1, true);
+    s.set_collect_certificate(true);
+    s.solve();
+    assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "1");
+    let (opb, pbp, _used) = write_proof(&s);
+    assert!(
+        pbp.contains("rup +1 x2 >= 1 ;"),
+        "x1 (internal x2) must be derived as forced to 1:\n{pbp}"
+    );
+    assert!(
+        pbp.contains("conclusion BOUNDS 1 INF"),
+        "forced-to-1 integer bound 1 must be certified:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the forced-to-1 fold proof:\n{opb}\n---\n{pbp}"
         );
     }
 }

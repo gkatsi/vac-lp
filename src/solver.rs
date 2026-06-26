@@ -631,14 +631,16 @@ impl Solver {
             for &(j, _) in &self.fixed_literals {
                 rc_fixed_set[j.0 as usize] = true;
             }
-            // Prototype scope: fold only round-*down* forcings (`x_j = 0`). A
-            // `vk = 0` fold leaves `b'_i = b_i` unchanged and merely drops `j` from
-            // the floor sum, which the emitter's unit-based `prooflog_fold_var`
-            // reproduces exactly. Round-up forcings (`vk = 1`) are not folded here
-            // (treated as floored), so an integer bound resting on one stays
-            // `BoundNotCertifiable`.
-            let is_folded = |j: usize| -> bool {
-                matches!(self.bc_closure.get(j).copied().flatten(), Some(false)) && !rc_fixed_set[j]
+            // A BC-forced variable is folded: a var forced to 0 leaves `b'_i = b_i`
+            // and is just dropped from the floor sum; a var forced to 1 also
+            // substitutes `b'_i = b_i − a_{ij}`, i.e. drops `Σ_i y_i·a_{ij}` from
+            // the bound. (rc-fixed variables are handled by their groups, not here.)
+            let forced_to = |j: usize| -> Option<bool> {
+                self.bc_closure
+                    .get(j)
+                    .copied()
+                    .flatten()
+                    .filter(|_| !rc_fixed_set[j])
             };
             let mut lhs = vec![zero.clone(); self.obj.len()];
             let mut recon = zero.clone();
@@ -650,17 +652,21 @@ impl Solver {
                     lhs[j.0 as usize] += &y * BigInt::from(a);
                 }
             }
-            // `recon` is now `Σ y·b` (the `vk=0` fold leaves `b'` = `b`). The floored
-            // and folded forms differ only in whether folded vars are subtracted.
+            // `recon` is now `Σ y·b`. The floored and folded forms differ in whether
+            // folded vars keep their floor charge, and (for vars forced to 1) in the
+            // `b'` substitution `Σ y·b' = Σ y·b − Σ_{forced-to-1} Σ_i y_i·a_{ij}`.
             let mut recon_floor = recon.clone();
             let mut recon_fold = recon;
             for (j, &obj_j) in self.obj.iter().enumerate() {
                 let signed = BigRatio::from(BigInt::from(obj_j)) - &lhs[j];
                 if signed < zero {
                     recon_floor += &signed; // every var floored
-                    if !is_folded(j) {
+                    if forced_to(j).is_none() {
                         recon_fold += &signed; // folded vars dropped from the floor sum
                     }
+                }
+                if forced_to(j) == Some(true) {
+                    recon_fold -= &lhs[j]; // b' substitution for a var pinned to 1
                 }
             }
             let reported = to_big(self.lower_bound()).ceil().to_integer();

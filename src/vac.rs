@@ -1748,14 +1748,20 @@ fn prooflog_floor_var(b: &mut crate::prooflog::PolBuilder, k: usize, d_s_k: &num
     }
 }
 
-/// Fold a BC-forced variable `k` (value `vk`, derived unit constraint id `uid`)
-/// out of a `pol` accumulator, substituting `x_k = vk` exactly. Like
+/// Fold a BC-forced variable `k` (`forced_to_one`: `true` = forced to 1,
+/// `false` = forced to 0; derived unit constraint id `uid`) out of a `pol`
+/// accumulator, substituting `x_k` by its forced value exactly. Like
 /// [`prooflog_floor_var`] but uses the derived unit (rather than the trivial
 /// axiom) when that yields the tighter `b'`-folded bound.
+///
+/// This drives a coefficient to whatever the caller's accumulator needs (e.g.
+/// the per-group propagation certificate zeroes it); for the *final objective
+/// bound*, where `coeff(k)` must land on `d·obj_k`, a variable forced to 1 also
+/// needs the `b'_i = b_i − a_{ik}` substitution — use [`prooflog_fold_to_one`].
 fn prooflog_fold_var(
     b: &mut crate::prooflog::PolBuilder,
     k: usize,
-    vk: bool,
+    forced_to_one: bool,
     uid: usize,
     d_s_k: &num_bigint::BigInt,
 ) {
@@ -1765,7 +1771,7 @@ fn prooflog_fold_var(
     if d_s_k.is_zero() {
         return;
     }
-    let (token, coeff, rhs, mult) = match (vk, d_s_k.is_negative()) {
+    let (token, coeff, rhs, mult) = match (forced_to_one, d_s_k.is_negative()) {
         // x_k = 1, d_s_k >= 0: `~x_k >= 0` × d_s_k.
         (true, false) => (
             format!("~x{}", k + 1),
@@ -1789,6 +1795,63 @@ fn prooflog_fold_var(
             BigInt::zero(),
             -d_s_k,
         ),
+    };
+    let co = [(k, coeff)];
+    let t = Term {
+        token,
+        coeffs: &co,
+        rhs,
+    };
+    b.add(&t, &mult);
+}
+
+/// Fold a variable forced to 1 out of the *final objective-bound* `pol`,
+/// substituting `x_k = 1`. Unlike [`prooflog_fold_var`], the final bound keeps
+/// `coeff(k) = d·obj_k`, so a variable pinned to 1 must also drop `Σ_i y_i·a_{ik}
+/// = obj_k − signed_k` from the right-hand side — the `b'_i = b_i − a_{ik}`
+/// substitution. Realized as `x_k >= 0 × d·obj_k` (lifts the coefficient with no
+/// rhs change) plus a term carrying the remainder `T_r = −d_s_k − d·obj_k`: the
+/// derived unit `x_k >= 1` when `T_r >= 0` (the integer lift above the LP dual),
+/// else the trivial upper bound `~x_k >= 0`.
+fn prooflog_fold_to_one(
+    b: &mut crate::prooflog::PolBuilder,
+    k: usize,
+    uid: usize,
+    d_s_k: &num_bigint::BigInt,
+    d_obj_k: &num_bigint::BigInt,
+) {
+    use crate::prooflog::Term;
+    use num_bigint::BigInt;
+    use num_traits::{One, Zero};
+    if !d_obj_k.is_zero() {
+        let co = [(k, BigInt::from(1))];
+        let t = Term {
+            token: format!("x{}", k + 1),
+            coeffs: &co,
+            rhs: BigInt::zero(),
+        };
+        b.add(&t, d_obj_k);
+    }
+    let t_r = -d_s_k - d_obj_k;
+    if t_r.is_zero() {
+        return;
+    }
+    let (token, coeff, rhs, mult) = if !t_r.is_negative() {
+        // derived unit `x_k >= 1` × T_r: coeff +T_r, rhs +T_r.
+        (
+            format!("{uid}"),
+            BigInt::from(1),
+            BigInt::one(),
+            t_r.clone(),
+        )
+    } else {
+        // trivial `~x_k >= 0` (= `−x_k >= −1`) × (−T_r): coeff +T_r, rhs +T_r.
+        (
+            format!("~x{}", k + 1),
+            BigInt::from(-1),
+            BigInt::from(-1),
+            -&t_r,
+        )
     };
     let co = [(k, coeff)];
     let t = Term {
@@ -2012,9 +2075,9 @@ pub fn emit_prooflog(
                     continue;
                 }
                 match (closure_val[k], is_rc_fixed[k]) {
-                    (Some(vk), false) => {
+                    (Some(forced_to_one), false) => {
                         let uid = bc_unit_id[k].expect("BC-forced var lacks a derived unit");
-                        prooflog_fold_var(&mut b, k, vk, uid, &d_s[k]);
+                        prooflog_fold_var(&mut b, k, forced_to_one, uid, &d_s[k]);
                     }
                     _ => prooflog_floor_var(&mut b, k, &d_s[k]),
                 }
@@ -2093,19 +2156,21 @@ pub fn emit_prooflog(
     // RUP-derivable from the original rows plus earlier-emitted units; a closure
     // whose forcings chain in a different order would need the solver's trail
     // order threaded through (prototype limitation).
-    // Prototype scope: fold only round-*down* forcings (`x_k = 0`, the integer
-    // round of `x_k ≤ 0.5`). Round-up forcings (`x_k = 1`) fold with a different
-    // RHS contribution that the precheck does not yet mirror; the caller leaves
-    // `bc_closure` empty (floored path) unless every banked BC fact is `vk = 0`.
+    // A variable forced to 0 emits `~x_k >= 1` (i.e. `x_k <= 0`); one forced to 1
+    // emits `x_k >= 1`. Both fold into the final pol below — the forced-to-1 fold
+    // additionally substitutes `b'_i = b_i − a_{ik}` (see `prooflog_fold_to_one`).
     for k in 0..nv {
-        if let Some(false) = bc_closure.get(k).copied().flatten()
-            && !is_rc_fixed[k]
-            && bc_unit_id[k].is_none()
-        {
-            writeln!(pbp, "rup +1 ~x{} >= 1 ;", k + 1)?;
-            next_id += 1;
-            bc_unit_id[k] = Some(next_id);
+        if is_rc_fixed[k] || bc_unit_id[k].is_some() {
+            continue;
         }
+        let lit = match bc_closure.get(k).copied().flatten() {
+            Some(false) => format!("~x{}", k + 1),
+            Some(true) => format!("x{}", k + 1),
+            None => continue,
+        };
+        writeln!(pbp, "rup +1 {lit} >= 1 ;")?;
+        next_id += 1;
+        bc_unit_id[k] = Some(next_id);
     }
 
     // ---- final dual: obj >= ceil(δ_∅) ----
@@ -2134,6 +2199,11 @@ pub fn emit_prooflog(
             Some(false) if !is_rc_fixed[k] => {
                 let uid = bc_unit_id[k].expect("converged BC-forced var lacks a derived unit");
                 prooflog_fold_var(&mut b, k, false, uid, &d_s_k);
+            }
+            Some(true) if !is_rc_fixed[k] => {
+                let uid = bc_unit_id[k].expect("converged BC-forced var lacks a derived unit");
+                let d_obj_k = &d * BigInt::from(ok);
+                prooflog_fold_to_one(&mut b, k, uid, &d_s_k, &d_obj_k);
             }
             _ => prooflog_floor_var(&mut b, k, &d_s_k),
         }
