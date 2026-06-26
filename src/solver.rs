@@ -33,13 +33,16 @@ pub enum ProofLogError {
     /// obj`); the proof does not yet bridge clamped coefficients.
     ObjectiveClamped,
     /// The converged dual does not reconstruct the accumulated lower bound. The
-    /// usual cause is a BC-forced variable whose forcing constraint has
-    /// multi-variable support: the termination sweep
-    /// ([`materialize_forcing_multipliers`](crate::vac)) only materializes the
-    /// multipliers of single-variable forcing constraints, so bound banked via a
-    /// multi-variable forcing is left folded and cannot be re-derived as a `pol`
-    /// over the original constraints. The reported bound is still sound; it just
-    /// isn't recoverable as a self-contained cutting-planes certificate.
+    /// termination sweep ([`materialize_forcing_multipliers`](crate::vac))
+    /// materializes BC-forcing multipliers (single- and multi-variable, via
+    /// triangular back-substitution) whenever the bound is an LP dual. The
+    /// remaining gap is **integer bounds** `δ_∅ > LP_opt`: BC-forcing can round a
+    /// fractional variable to an integer and bank bound above the LP optimum (the
+    /// MaxSAT-valid `δ_∅ ≤ IP_opt`), which *no* non-negative LP-dual `pol` can
+    /// certify — the sweep reverts and the bound is left folded. The reported
+    /// bound is still sound; it just isn't recoverable as a self-contained LP-dual
+    /// certificate (certifying it needs the BC-forced derived units folded with
+    /// the solver's exact bound-banking crisp_set).
     BoundNotCertifiable {
         /// The accumulated lower bound the solver reports (`ceil`-ed).
         reported: num_bigint::BigInt,
@@ -64,10 +67,10 @@ impl std::fmt::Display for ProofLogError {
                 certifiable,
             } => write!(
                 f,
-                "proof log unsupported: the converged dual certifies only \
-                 {certifiable}, but the solver accumulated {reported} (bound banked \
-                 via a multi-variable BC-forcing constraint is left folded); the \
-                 bound is sound but not recoverable as a self-contained certificate"
+                "proof log unsupported: the LP dual certifies only {certifiable}, \
+                 but the solver accumulated {reported} (an integer bound banked by \
+                 BC-forcing above the LP optimum, left folded); the bound is sound \
+                 but not recoverable as a self-contained LP-dual certificate"
             ),
             ProofLogError::Io(e) => write!(f, "proof log I/O error: {e}"),
         }
@@ -234,6 +237,10 @@ pub struct Solver {
     certificate: Vec<RcFixGroup>,
     /// Variables fixed by reduced-cost fixing in the most recent `solve()` call.
     fixed_literals: Vec<(VarId, bool)>,
+    /// Converged crisp closure (rc-fixed ∪ BC-forced) from the most recent
+    /// `solve()`, indexed by internal `VarId`. Captured for the prooflog
+    /// emitter, which folds exactly the BC-forced entries into the bound `pol`.
+    bc_closure: Vec<Option<bool>>,
     /// Budget per `solve()` call (u64::MAX = unlimited).
     budget: u64,
     /// Ticks elapsed in the most recent `solve()` call.
@@ -268,6 +275,7 @@ impl Solver {
             collect_certificate: false,
             certificate: Vec::new(),
             fixed_literals: Vec::new(),
+            bc_closure: Vec::new(),
             budget,
             last_ticks: 0,
             last_stats: SolveStats::default(),
@@ -320,6 +328,7 @@ impl Solver {
             collect_certificate: false,
             certificate: Vec::new(),
             fixed_literals: Vec::new(),
+            bc_closure: Vec::new(),
             budget,
             last_ticks: 0,
             last_stats: SolveStats::default(),
@@ -475,6 +484,7 @@ impl Solver {
             self.verify_dual_each_iteration,
             &mut vac_stats,
             &mut cert,
+            Some(&mut self.bc_closure),
         );
         let blocked_vars_at_stop = self.rc.num_rounding_zero_vars();
         let blocked_constraints_at_stop = self.rc.num_blocked_constraints();
@@ -593,25 +603,43 @@ impl Solver {
     ) -> Result<ProofSummary, ProofLogError> {
         check_supported(&self.obj, &self.matrix)?;
 
-        // Precheck: the final-bound `pol` reconstructs δ_∅ as
-        // `Σ_i rc_slack[i]·b_i − Σ_j rc0(j)` from the converged dual. Rounding-zero
-        // overflow handling can leave `delta_zero` ahead of what that dual
-        // reconstructs (the certifying intermediate dual was discarded). Detect it
-        // here and bail cleanly rather than emitting a too-low bound — caught
-        // otherwise by the emitter's self-check as a panic. The reported bound is
-        // still sound; it just isn't a self-contained certificate.
+        // Precheck + fold decision. The final-bound `pol` reconstructs δ_∅ from
+        // the converged dual two ways:
+        //   floored: `recon = Σ_i y_i·b_i − Σ_j max(−signed(j), 0)` (every var
+        //            floored by its reduced cost),
+        //   folded:  `recon = Σ_i y_i·b'_i − Σ_{j free} max(−signed(j), 0)`, where
+        //            `b'_i = b_i − Σ_{j BC-forced} a_{ij}·v_j` substitutes the
+        //            BC-forced facts via their derived units.
+        // The termination sweep (`materialize_forcing_multipliers`) materializes
+        // LP-sound forcing multipliers so the *floored* form reconstructs the bound;
+        // prefer it when it works (it matches the established behavior and never
+        // over-folds the maximal closure). When the sweep reverts — an integer bound
+        // `δ_∅ > LP_opt` banked by BC-forcing, which no non-negative LP dual covers —
+        // the floored form falls short and the *folded* form recovers it via the
+        // derived units. `fold_bc` records which form the emitter must use; neither
+        // matching (e.g. a rounding-zero overflow discarded the certifying dual)
+        // bails cleanly. The bound is sound regardless.
+        let fold_bc;
         {
             use num_bigint::BigInt;
             use num_rational::Ratio as BigRatio;
             let to_big =
                 |r: Rational| BigRatio::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()));
             let zero = BigRatio::from(BigInt::from(0));
-            // Reconstruct the bound exactly as the emitter's final-bound `pol`
-            // does: `Σ_i rc_slack[i]·b_i − Σ_j max(−signed(j), 0)`, where
-            // `signed(j) = obj[j] − Σ_i rc_slack[i]·a_{i,j}` is the *live* reduced
-            // cost. Reading the stored `rc0(j)` instead would use the stale value
-            // crisp variables freeze at fixing time, diverging from the emitter
-            // and slipping a mismatch past this guard into its self-check panic.
+            // BC-forced = in the converged crisp closure but not rc-fixed.
+            let mut rc_fixed_set = vec![false; self.obj.len()];
+            for &(j, _) in &self.fixed_literals {
+                rc_fixed_set[j.0 as usize] = true;
+            }
+            // Prototype scope: fold only round-*down* forcings (`x_j = 0`). A
+            // `vk = 0` fold leaves `b'_i = b_i` unchanged and merely drops `j` from
+            // the floor sum, which the emitter's unit-based `prooflog_fold_var`
+            // reproduces exactly. Round-up forcings (`vk = 1`) are not folded here
+            // (treated as floored), so an integer bound resting on one stays
+            // `BoundNotCertifiable`.
+            let is_folded = |j: usize| -> bool {
+                matches!(self.bc_closure.get(j).copied().flatten(), Some(false)) && !rc_fixed_set[j]
+            };
             let mut lhs = vec![zero.clone(); self.obj.len()];
             let mut recon = zero.clone();
             for i in 0..self.matrix.num_constraints() {
@@ -622,18 +650,28 @@ impl Solver {
                     lhs[j.0 as usize] += &y * BigInt::from(a);
                 }
             }
+            // `recon` is now `Σ y·b` (the `vk=0` fold leaves `b'` = `b`). The floored
+            // and folded forms differ only in whether folded vars are subtracted.
+            let mut recon_floor = recon.clone();
+            let mut recon_fold = recon;
             for (j, &obj_j) in self.obj.iter().enumerate() {
                 let signed = BigRatio::from(BigInt::from(obj_j)) - &lhs[j];
                 if signed < zero {
-                    recon += &signed; // − max(−signed, 0)
+                    recon_floor += &signed; // every var floored
+                    if !is_folded(j) {
+                        recon_fold += &signed; // folded vars dropped from the floor sum
+                    }
                 }
             }
             let reported = to_big(self.lower_bound()).ceil().to_integer();
-            let certifiable = recon.ceil().to_integer();
-            if certifiable != reported {
+            if recon_floor.ceil().to_integer() == reported {
+                fold_bc = false;
+            } else if recon_fold.ceil().to_integer() == reported {
+                fold_bc = true;
+            } else {
                 return Err(ProofLogError::BoundNotCertifiable {
                     reported,
-                    certifiable,
+                    certifiable: recon_floor.ceil().to_integer(),
                 });
             }
         }
@@ -657,6 +695,11 @@ impl Solver {
             &mut ticks,
             &self.certificate,
             self.lower_bound(),
+            // Fold the converged BC-forced closure into the final pol only when the
+            // floored reconstruction falls short (an integer bound); otherwise pass
+            // an empty closure so the emitter floors every variable (the established
+            // path that never over-folds the maximal closure).
+            if fold_bc { &self.bc_closure } else { &[] },
             opb,
             pbp,
         )?;

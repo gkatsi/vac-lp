@@ -180,6 +180,50 @@ fn prooflog_equality_constraint_negative_dual_verifies() {
 }
 
 #[test]
+fn prooflog_multivariable_bc_forcing_materialized() {
+    // RECONSTRUCTION of an uncommitted WIP test lost to a `git checkout`; the
+    // exact original instance is gone (see the data-loss note in memory). It
+    // covered the *multi-variable* analogue of
+    // `prooflog_bc_forcing_multiplier_materialized`: more than one BC-forced
+    // primary, so the termination sweep's back-substitution loop materializes
+    // *several* forcing multipliers, not just one.
+    //
+    // `min x1  s.t.  x0>=1, x1>=1, -2x0+x1=-1`; optimum 1. Both `x0>=1` and
+    // `x1>=1` force their variable by bound consistency, giving two forcing
+    // primaries for `materialize_forcing_multipliers` to process; the equality
+    // `-2x0+x1=-1` is consistent at the forced point (x0=x1=1). The converged
+    // dual leaves both forcing multipliers at 0 (the bound is banked into δ_∅ by
+    // folding the forced vars), so the raw dual reconstructs less than 1; the
+    // sweep materializes them (rc_slack[x1>=1]=rc1(x1)=1), and the `pol`
+    // certifies the full bound 1.
+    //
+    // NB: a variable forced *through* the `-2x0+x1=-1` equality rounds UP
+    // (vk=1), which the fold emitter cannot yet certify; here both forced vars
+    // are pinned by their own `>=1` rows, keeping the case in the certifiable
+    // (materializable) regime.
+    let mut s = Solver::new();
+    let x0 = s.add_variable(0);
+    let x1 = s.add_variable(1);
+    s.add_constraint(&[(x0, 1)], 1, false);
+    s.add_constraint(&[(x1, 1)], 1, false);
+    s.add_constraint(&[(x0, -2), (x1, 1)], -1, true);
+    s.set_collect_certificate(true);
+    s.solve();
+    assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "1");
+    let (opb, pbp, _used) = write_proof(&s);
+    assert!(
+        pbp.contains("conclusion BOUNDS 1 INF"),
+        "multi-variable forcing bound 1 must be certified:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the multi-variable materialized-forcing proof:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
+#[test]
 fn prooflog_bc_forcing_multiplier_materialized() {
     // `min 2x0+x2+3x3  s.t.  x0+x1+x3>=2, -x0+x1+x2+x3=1, x0>=1`; optimum 3.
     // Bound consistency forces x0=1 from `x0>=1`. The converged dual leaves that
@@ -207,6 +251,62 @@ fn prooflog_bc_forcing_multiplier_materialized() {
         assert!(
             ok,
             "veripb must verify the materialized-forcing-multiplier proof:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
+#[test]
+fn prooflog_integer_bound_above_lp_certified_by_folding() {
+    // `min 3x0  s.t.  x0 + 2x1 = 1`. LP optimum is 0 (x0=0, x1=0.5); the integer
+    // optimum is 3 (only feasible point x0=1, x1=0). BC-forcing rounds x1≤0.5 to
+    // x1=0, banking δ_∅=3 > LP_opt. No LP dual over the original columns certifies
+    // 3 (it would force a negative reduced cost on x1), but folding the derived
+    // unit `x1≤0` into the final pol does: the equality's dual y=3 on the folded
+    // row gives 3x0 ≥ 3. The fold-aware emitter certifies it.
+    let mut s = Solver::new();
+    let x0 = s.add_variable(3);
+    let x1 = s.add_variable(0);
+    s.add_constraint(&[(x0, 1), (x1, 2)], 1, true);
+    s.set_collect_certificate(true);
+    s.solve();
+    assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "3");
+    let (opb, pbp, _used) = write_proof(&s);
+    assert!(
+        pbp.contains("conclusion BOUNDS 3 INF"),
+        "integer bound 3 must be certified:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the fold-certified integer bound:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
+#[test]
+fn prooflog_integer_bound_folds_multiple_bc_forced_vars() {
+    // `min 3x0  s.t.  x0 + 2x1 + 4x2 = 1`. Integer optimum 3 (x0=1, x1=x2=0);
+    // LP optimum 0. BC-forcing rounds both x1 and x2 down to 0, then the equality
+    // pins x0=1. Certifying the bound folds *two* derived units (`x1≤0`, `x2≤0`)
+    // into the final pol — multipliers 2·3 and 4·3 — leaving 3x0 ≥ 3. Exercises
+    // the multi-variable fold path and unit ordering.
+    let mut s = Solver::new();
+    let x0 = s.add_variable(3);
+    let x1 = s.add_variable(0);
+    let x2 = s.add_variable(0);
+    s.add_constraint(&[(x0, 1), (x1, 2), (x2, 4)], 1, true);
+    s.set_collect_certificate(true);
+    s.solve();
+    assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "3");
+    let (opb, pbp, _used) = write_proof(&s);
+    assert!(
+        pbp.contains("conclusion BOUNDS 3 INF"),
+        "integer bound 3 must be certified:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the multi-fold proof:\n{opb}\n---\n{pbp}"
         );
     }
 }

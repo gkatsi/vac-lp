@@ -110,49 +110,138 @@ fn render(obj: &[i64], constraints: &[Constraint]) -> String {
     out
 }
 
+/// Directory failing instances are copied to. Override with `VACLP_FUZZ_DUMP_DIR`;
+/// defaults to a per-seed dir under the system temp dir. `None` if it can't be
+/// created (dumping is then skipped, the sweep still runs).
+fn dump_dir(seed: u64) -> Option<std::path::PathBuf> {
+    let dir = std::env::var("VACLP_FUZZ_DUMP_DIR").map_or_else(
+        |_| std::env::temp_dir().join(format!("vaclp_fuzz_fails_seed{seed}")),
+        std::path::PathBuf::from,
+    );
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Write one failing instance as a ready-to-replay repro (the `build`/`render`
+/// form plus a tag and any error/proof detail) to `dir/<tag>_<idx>.txt`.
+fn dump_failure(
+    dir: &std::path::Path,
+    tag: &str,
+    idx: u64,
+    obj: &[i64],
+    constraints: &[Constraint],
+    detail: &str,
+) {
+    let path = dir.join(format!("{tag}_{idx:06}.txt"));
+    let body = format!(
+        "// fuzz failure: {tag} (instance #{idx})\n// {detail}\n{}",
+        render(obj, constraints)
+    );
+    let _ = std::fs::write(path, body);
+}
+
 #[test]
 #[ignore = "long-running randomized sweep; run explicitly to hunt proof-log gaps"]
 fn prooflog_fuzz_sweep() {
     let seed = env_u64("VACLP_FUZZ_SEED", 1).max(1);
     let count = env_u64("VACLP_FUZZ_COUNT", 20_000);
     let fail_fast = env_u64("VACLP_FUZZ_FAIL", 0) != 0;
+    // Per-instance wall-clock budget. A few instances (e.g. the denominator
+    // explosion on the rc-fixing path) can spin effectively forever; without a
+    // cap one bad draw wedges the whole sweep. Override with `VACLP_FUZZ_TIMEOUT_MS`.
+    let timeout = std::time::Duration::from_millis(env_u64("VACLP_FUZZ_TIMEOUT_MS", 2_000));
     let mut rng = Rng(seed);
+    let dir = dump_dir(seed);
 
-    let (mut ok, mut not_certifiable, mut unsupported, mut other) = (0u64, 0u64, 0u64, 0u64);
+    let (mut ok, mut not_certifiable, mut unsupported, mut other, mut panics, mut timeouts) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut first_repro: Option<String> = None;
 
-    for _ in 0..count {
+    // Catch emitter panics (e.g. the `pol` self-check) so a single bad instance
+    // is recorded and the sweep continues rather than aborting. Silence the
+    // default panic hook's per-panic backtrace spam — each failure is captured
+    // and written out instead.
+    std::panic::set_hook(Box::new(|_| {}));
+
+    for idx in 0..count {
         let (obj, constraints) = gen_instance(&mut rng);
-        let mut s = build(&obj, &constraints);
-        s.solve();
-        let mut opb = Vec::new();
-        let mut pbp = Vec::new();
-        match s.write_prooflog(&mut opb, &mut pbp) {
-            Ok(_) => ok += 1,
-            Err(ProofLogError::BoundNotCertifiable {
-                reported,
-                certifiable,
-            }) => {
-                not_certifiable += 1;
-                let repro = format!(
-                    "BoundNotCertifiable: reported={reported}, certifiable={certifiable}\n{}",
-                    render(&obj, &constraints)
-                );
+        // Run the classify work in a worker thread and wait on it with a
+        // timeout: solve()/write_prooflog() are not cancellable, so a wedged
+        // instance can only be abandoned. On timeout we detach (leak) the still-
+        // running thread, record `timeout`, and move on — these are rare, so the
+        // leaked worker is an acceptable cost for keeping the sweep alive.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (obj_t, cons_t) = (obj.clone(), constraints.clone());
+        std::thread::spawn(move || {
+            // Classify inside `catch_unwind`; return an owned `(tag, detail)` so
+            // a panic surfaces as `Err` rather than tearing down the worker.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut s = build(&obj_t, &cons_t);
+                s.solve();
+                let mut opb = Vec::new();
+                let mut pbp = Vec::new();
+                match s.write_prooflog(&mut opb, &mut pbp) {
+                    Ok(_) => ("ok", String::new()),
+                    Err(ProofLogError::BoundNotCertifiable {
+                        reported,
+                        certifiable,
+                    }) => (
+                        "not_certifiable",
+                        format!("reported={reported}, certifiable={certifiable}"),
+                    ),
+                    Err(ProofLogError::Unsupported(_)) => ("unsupported", String::new()),
+                    Err(e) => ("other", format!("{e:?}")),
+                }
+            }));
+            let classified = match outcome {
+                Ok((tag, detail)) => (tag.to_string(), detail),
+                Err(_) => ("panic".to_string(), "emitter panicked".to_string()),
+            };
+            // Receiver may be gone (we timed out and moved on); ignore the error.
+            let _ = tx.send(classified);
+        });
+
+        let (tag, detail) = match rx.recv_timeout(timeout) {
+            Ok(classified) => classified,
+            Err(_) => (
+                "timeout".to_string(),
+                format!("exceeded {} ms", timeout.as_millis()),
+            ),
+        };
+
+        match tag.as_str() {
+            "ok" => ok += 1,
+            "unsupported" => unsupported += 1,
+            tag => {
+                match tag {
+                    "not_certifiable" => not_certifiable += 1,
+                    "panic" => panics += 1,
+                    "timeout" => timeouts += 1,
+                    _ => other += 1,
+                }
+                if let Some(dir) = &dir {
+                    dump_failure(dir, tag, idx, &obj, &constraints, &detail);
+                }
+                let repro = format!("{tag}: {detail}\n{}", render(&obj, &constraints));
                 eprintln!("{repro}");
                 if first_repro.is_none() {
                     first_repro = Some(repro);
                 }
             }
-            Err(ProofLogError::Unsupported(_)) => unsupported += 1,
-            Err(_) => other += 1,
         }
     }
 
+    let _ = std::panic::take_hook();
     eprintln!(
         "fuzz seed={seed} count={count}: ok={ok} not_certifiable={not_certifiable} \
-         unsupported={unsupported} other={other}"
+         unsupported={unsupported} other={other} panics={panics} timeouts={timeouts}"
     );
+    if let Some(dir) = &dir
+        && first_repro.is_some()
+    {
+        eprintln!("failing instances written under {}", dir.display());
+    }
     if fail_fast && let Some(repro) = first_repro {
-        panic!("found a non-certifiable instance:\n{repro}");
+        panic!("found a failing instance:\n{repro}");
     }
 }
