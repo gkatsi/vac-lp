@@ -221,6 +221,11 @@ fn regression_test_instances_match_expected_bounds() {
             rat(4964094885683811227, 216243896484375),
         ),
         (
+            "foic-nonimproving-equality-step.lp",
+            SolveResult::VACConsistent,
+            r(1),
+        ),
+        (
             "negative-objective-foic.lp",
             SolveResult::VACConsistent,
             rat(-13, 2),

@@ -3234,6 +3234,17 @@ fn apply_constraint_ept(
         Some(v) => v,
         None => overflow!(),
     };
+    // δ_∅ is monotone: a projection must never *lower* the bound. A positive
+    // knapsack step `k` gives a node-consistent projection, but the net
+    // increment `k·rhs + Σ shift` can still be negative — e.g. an equality with
+    // negative rhs whose only priced variable has zero objective (nothing to
+    // bank via `shift`), so the increment collapses to `k·rhs < 0`. Committing
+    // such a step both violates monotonicity and parks the dual at a strictly
+    // worse fixpoint that can block reaching the true optimum. Skip it (leaving
+    // this constraint unchanged is equivalent to choosing step 0).
+    if total_dz_increment < zero {
+        return false;
+    }
     let new_delta_zero = match checked_add_wide(to_r(rc.delta_zero()), total_dz_increment) {
         Some(v) => v,
         None => overflow!(),
