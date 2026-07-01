@@ -677,16 +677,18 @@ impl Solver {
             } else {
                 // Integer bound `δ_∅ > LP_opt`: the LP-fold reconstructs `recon_fold`;
                 // the residual `δ_∅ − recon_fold` is banked from the integrality of the
-                // forced-to-1 literals. Each such literal on the *unit branch* (`T_r ≥ 0`,
-                // i.e. `Σ_i y_i·a_{ij} = lhs[j] ≤ 0`) can shift up to `obj_j` of its
-                // objective weight onto its derived unit `x_j ≥ 1`. Certifiable iff the
-                // residual is non-negative and covered by that capacity; the emitter
-                // ([`emit_prooflog`](crate::vac)) distributes it identically.
+                // forced-to-1 literals. Each such literal can shift up to `obj_j` of its
+                // objective weight onto its derived unit `x_j ≥ 1` — regardless of the
+                // sign of `T_r` / `lhs[j]` (an off-branch var, `lhs[j] > 0`, banked by
+                // the LP dual through its column, still absorbs up to `obj_j` more; see
+                // `emit_prooflog`/`prooflog_fold_to_one`). Certifiable iff the residual
+                // is non-negative and covered by that capacity; the emitter distributes
+                // it identically.
                 let dz = to_big(self.lower_bound());
                 let shortfall = &dz - &recon_fold;
                 let mut capacity = zero.clone();
                 for (j, &obj_j) in self.obj.iter().enumerate() {
-                    if forced_to(j) == Some(true) && lhs[j] <= zero {
+                    if forced_to(j) == Some(true) {
                         capacity += BigRatio::from(BigInt::from(obj_j));
                     }
                 }

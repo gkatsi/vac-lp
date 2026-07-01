@@ -377,6 +377,47 @@ fn prooflog_integer_bound_zero_dual_banks_from_unit() {
     }
 }
 
+// The dyadic backend coarsens this instance to a different (still valid) bound
+// (8, not 9), so the exact-bound proof assertions below are reference-backend
+// only; dyadic bound coverage is in dyadic_regression.sh.
+#[cfg(not(feature = "dyadic"))]
+#[test]
+fn prooflog_chained_forcing_integer_bound_banks_off_branch() {
+    // Off-branch integer-lift banking (fixture
+    // `instances/fixtures/prooflog-integer-bound-chained-forcing.lp`):
+    // `min 3·x0 + 3·x1 + 3·x2  s.t.  -x0 + 2·x2 = 1, x1 = 1`. The single equality
+    // chains two forcings (x2 = 1, then x0 = 1) and the direct equality forces x1;
+    // all three pin to 1, banking δ_∅ = 9 above LP_opt = 4.5.
+    //
+    // The converged dual y(C0)=-3, y(x1=1)=+3 reconstructs net 0; folding the two
+    // recorded forced-to-1 vars gives recon_fold=3, so the integer lift banks a
+    // shortfall of 9-3=6 = obj(x1)+obj(x2). x2 is on the unit branch (lhs=-6<=0)
+    // and x1 is OFF it (lhs=+3>0) — but both absorb up to obj (3 each), so the
+    // shortfall distributes (extra x1=3, x2=3) and the bound certifies. This guards
+    // that off-branch forced-to-1 vars bank correctly; earlier the emitter only
+    // topped up the unit branch and left this `BoundNotCertifiable`. (x0 is a free
+    // column handled by the LP dual, not part of the shortfall.)
+    let input =
+        std::fs::read_to_string("instances/fixtures/prooflog-integer-bound-chained-forcing.lp")
+            .unwrap();
+    let (model, _warning) = vac_lp::lp_parser::parse_lp(&input).unwrap();
+    let mut s = Solver::from_model_with_budget(model, u64::MAX);
+    s.set_collect_certificate(true);
+    s.solve();
+    assert_eq!(s.lower_bound(), r(9));
+    let (opb, pbp, _used) = write_proof(&s);
+    assert!(
+        pbp.contains("conclusion BOUNDS 9 INF"),
+        "off-branch integer bound 9 must be certified:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the off-branch chained-forcing proof:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
 #[test]
 fn prooflog_rejects_negative_objective_with_equality() {
     // Negative objective coefficients are still out of scope, equality or not.

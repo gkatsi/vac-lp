@@ -1819,10 +1819,12 @@ fn prooflog_fold_var(
 /// `extra_bank` *more* into the bound without changing `coeff(k)`. This is how an
 /// **integer bound** `δ_∅ > LP_opt` is certified: the LP dual banks `T_r`, and the
 /// integrality of the forced literal banks the residual `extra_bank` that no
-/// non-negative LP dual can supply. `extra_bank` is nonzero only when `T_r >= 0`
-/// (the unit branch); the caller
-/// ([`emit_prooflog`](crate::vac::emit_prooflog)) distributes exactly the bound's
-/// shortfall over the eligible units.
+/// non-negative LP dual can supply. It applies for *either* sign of `T_r`: on the
+/// unit branch (`T_r >= 0`) `extra_bank` grows the positive unit term; off it
+/// (`T_r < 0`) `extra_bank` first cancels the trivial `~x_k >= 0` term (still a
+/// valid non-negative combination) and, once past `−T_r`, flips it to the unit.
+/// The caller ([`emit_prooflog`](crate::vac::emit_prooflog)) distributes exactly
+/// the bound's shortfall over the forced-to-1 units to land `rhs = d·δ_∅`.
 fn prooflog_fold_to_one(
     b: &mut crate::prooflog::PolBuilder,
     k: usize,
@@ -1864,7 +1866,8 @@ fn prooflog_fold_to_one(
         )
     } else {
         // trivial `~x_k >= 0` (= `−x_k >= −1`) × (−banked): coeff +banked, rhs +banked.
-        // (Only reached when extra_bank == 0, since T_r < 0 there.)
+        // Reached when `T_r + extra_bank < 0` (off the unit branch, `extra_bank` not
+        // yet enough to flip the term to the derived unit).
         (
             format!("~x{}", k + 1),
             BigInt::from(-1),
@@ -2224,10 +2227,16 @@ pub fn emit_prooflog(
         |k: usize| matches!(bc_closure.get(k).copied().flatten(), Some(false)) && !is_rc_fixed[k];
     // The LP-fold / floor reconstruction banks `base_rhs`. An *integer* bound
     // `δ_∅ > LP_opt` banks more than any non-negative LP dual can supply; the residual
-    // is furnished by the integrality of the forced-to-1 literals. Compute the base,
-    // then the shortfall to `d·δ_∅`, and distribute it over the eligible units (those
-    // on the unit branch, `T_r = −d_s_k − d·obj_k ≥ 0`, each able to shift up to
-    // `d·obj_k` of coefficient weight onto its derived unit — see `prooflog_fold_to_one`).
+    // is furnished by the integrality of the forced-to-1 literals. Compute the base
+    // (each forced-to-1 var banked at its LP minimum `T_r = −d_s_k − d·obj_k`), then
+    // the shortfall to `d·δ_∅`, and distribute it over the forced-to-1 units. Each such
+    // var can bank anywhere in `[T_r, −d_s_k]` — a range of width exactly `d·obj_k` —
+    // by shifting up to `d·obj_k` of coefficient weight onto its derived unit `x_k ≥ 1`
+    // (see `prooflog_fold_to_one`). This holds *regardless of the sign of `T_r`*: an
+    // off-branch var (`T_r < 0`, i.e. `lhs > 0`, banked by the LP dual through its
+    // constraint column) still absorbs `extra ∈ [0, d·obj_k]`, raising its bank from
+    // `T_r` toward `−d_s_k`. So the distribution is over *all* forced-to-1 vars, not a
+    // "unit branch" subset.
     let mut base_rhs = b.rhs().clone();
     for k in 0..nv {
         if is_forced_one(k) {
@@ -2253,10 +2262,6 @@ pub fn emit_prooflog(
         }
         if !is_forced_one(k) {
             continue;
-        }
-        let t_r = -&d_s[k] - &d * BigInt::from(obj[k]);
-        if t_r.is_negative() {
-            continue; // off the unit branch, cannot bank the integer lift
         }
         let cap = &d * BigInt::from(obj[k]);
         let take = shortfall.clone().min(cap);

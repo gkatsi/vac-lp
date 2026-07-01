@@ -232,6 +232,11 @@ fn regression_test_instances_match_expected_bounds() {
             rat(3048208983503626589, 762939453125000000),
         ),
         (
+            "prooflog-integer-bound-chained-forcing.lp",
+            SolveResult::VACConsistent,
+            r(9),
+        ),
+        (
             "prooflog-integer-bound-zero-dual.lp",
             SolveResult::VACConsistent,
             r(2),
