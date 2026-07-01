@@ -20,8 +20,8 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
 use crate::vac::{
-    CertLog, ProofSummary, RcFixGroup, StopReason, VacEvent, VacStats, emit_prooflog,
-    vac_with_stats,
+    CertLog, InfeasibilitySource, ProofGoal, ProofSummary, RcFixGroup, StopReason, VacEvent,
+    VacStats, emit_prooflog, vac_with_stats,
 };
 
 /// Why [`Solver::write_prooflog`] could not produce a proof log.
@@ -267,6 +267,11 @@ pub struct Solver {
     /// Result of the most recent `solve()` call. `write_prooflog` consults it to
     /// emit an infeasibility refutation rather than a lower-bound certificate.
     last_result: SolveResult,
+    /// How the most recent `solve()` established infeasibility (if it did).
+    /// `write_prooflog` emits a `rup` refutation only for a `BoundConsistency`
+    /// conflict — a proof we actually derived; an `ElementaryProjection` conflict
+    /// is an LP/Farkas argument RUP cannot replay, so it is declined.
+    last_infeasibility_source: Option<InfeasibilitySource>,
 }
 
 impl Solver {
@@ -296,6 +301,7 @@ impl Solver {
             var_names: Vec::new(),
             warm_start_dirty: false,
             last_result: SolveResult::VACConsistent,
+            last_infeasibility_source: None,
         }
     }
 
@@ -352,6 +358,7 @@ impl Solver {
             var_names,
             warm_start_dirty: false,
             last_result: SolveResult::VACConsistent,
+            last_infeasibility_source: None,
         }
     }
 
@@ -538,9 +545,13 @@ impl Solver {
         };
         self.fixed_literals = rc_fixed;
         self.certificate = cert.into_groups();
+        self.last_infeasibility_source = None;
         let result = match reason {
             StopReason::VACConsistent => SolveResult::VACConsistent,
-            StopReason::Infeasible => SolveResult::Infeasible,
+            StopReason::Infeasible(src) => {
+                self.last_infeasibility_source = Some(src);
+                SolveResult::Infeasible
+            }
             StopReason::BudgetExhausted => SolveResult::BudgetExhausted,
         };
         self.last_result = result;
@@ -620,12 +631,37 @@ impl Solver {
     ) -> Result<ProofSummary, ProofLogError> {
         check_supported(&self.obj, &self.matrix)?;
 
-        // The proof log certifies accumulated lower bounds. An infeasible instance
-        // has no bound to certify (any `δ_∅` is a stale partial), so there is
-        // nothing to emit — report it honestly rather than manufacture a
-        // refutation the solver did not itself derive.
+        // Infeasible instances have no lower bound to certify. Emit a refutation
+        // only when the solver *itself* derived the infeasibility by bound
+        // consistency — a unit-propagation proof VeriPB's RUP faithfully replays
+        // (RUP ⊇ our BC). An elementary-projection (LP/Farkas) conflict is not
+        // `rup`-replayable, so it is declined rather than delegated to VeriPB.
         if self.last_result == SolveResult::Infeasible {
-            return Err(ProofLogError::Infeasible);
+            if self.last_infeasibility_source != Some(InfeasibilitySource::BoundConsistency) {
+                return Err(ProofLogError::Infeasible);
+            }
+            let effective_obj = self.effective_objective();
+            let var_index = build_csc(&self.matrix, self.obj.len());
+            let var_names = self.internal_var_names();
+            let problem = Problem {
+                matrix: &self.matrix,
+                var_index: &var_index,
+                obj: &self.obj,
+                var_names: &var_names,
+            };
+            let mut ticks = TickCounter::unlimited();
+            return Ok(emit_prooflog(
+                &problem,
+                &self.obj,
+                &effective_obj,
+                self.upper_bound,
+                &self.rc,
+                &mut ticks,
+                &self.certificate,
+                ProofGoal::Infeasible,
+                opb,
+                pbp,
+            )?);
         }
 
         // Precheck + fold decision. The final-bound `pol` reconstructs δ_∅ from
@@ -746,12 +782,15 @@ impl Solver {
             &self.rc,
             &mut ticks,
             &self.certificate,
-            self.lower_bound(),
-            // Fold the converged BC-forced closure into the final pol only when the
-            // floored reconstruction falls short (an integer bound); otherwise pass
-            // an empty closure so the emitter floors every variable (the established
-            // path that never over-folds the maximal closure).
-            if fold_bc { &self.bc_closure } else { &[] },
+            ProofGoal::Bound {
+                final_bound: self.lower_bound(),
+                // Fold the converged BC-forced closure into the final pol only when
+                // the floored reconstruction falls short (an integer bound);
+                // otherwise pass an empty closure so the emitter floors every
+                // variable (the established path that never over-folds the maximal
+                // closure).
+                bc_closure: if fold_bc { &self.bc_closure } else { &[] },
+            },
             opb,
             pbp,
         )?;

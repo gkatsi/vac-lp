@@ -428,6 +428,12 @@ fn main() {
             Ok(summary) => {
                 if !quiet {
                     eprintln!("prooflog: wrote {opb_path} and {pbp_path}");
+                    if summary.infeasible {
+                        eprintln!(
+                            "prooflog: instance is infeasible; wrote a refutation \
+                             (a bound-consistency conflict replayed by rup)"
+                        );
+                    }
                     if summary.used_unchecked_axiom {
                         eprintln!(
                             "prooflog: warning: the upper bound is taken as an UNCHECKED \

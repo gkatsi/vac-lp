@@ -113,13 +113,13 @@ fn prooflog_with_upper_bound_certifies_fixings() {
 }
 
 #[test]
-fn prooflog_reports_infeasible_instance() {
+fn prooflog_declines_ept_detected_infeasibility() {
     // Fuzzer #15509: `2 x0 + x2 = 1` (as `-2 x0 - x2 = -1`) and `2 x1 + x2 = 2`
     // have no 0/1 solution (x0=0,x2=1 forces x1=1/2) but are LP-feasible
-    // (LP_opt = 3/2). The solver banks a stale δ_∅=3 then detects the conflict
-    // and returns Infeasible. The proof log certifies lower bounds, not
-    // infeasibility, so write_prooflog reports it honestly rather than trying to
-    // certify the stale 3 as an optimum bound.
+    // (LP_opt = 3/2). The within-equality cascade is missed by our BC, so the
+    // solver detects infeasibility via an elementary-projection step, not bound
+    // consistency. That conflict is a Farkas/LP argument RUP cannot replay, so
+    // write_prooflog declines rather than delegate the proof to VeriPB.
     let mut s = Solver::new();
     let x0 = s.add_variable(3);
     let x1 = s.add_variable(0);
@@ -132,11 +132,75 @@ fn prooflog_reports_infeasible_instance() {
     let mut pbp = Vec::new();
     let err = s
         .write_prooflog(&mut opb, &mut pbp)
-        .expect_err("infeasible instances are not certifiable by the proof log");
+        .expect_err("an LP/Farkas conflict is not rup-certifiable");
     assert!(
         matches!(err, ProofLogError::Infeasible),
         "expected ProofLogError::Infeasible, got {err:?}"
     );
+}
+
+#[test]
+fn prooflog_bc_infeasible_emits_refutation() {
+    // A cross-constraint bound-consistency conflict: `x0 + x1 >= 2` forces both to
+    // 1, then `x0 + x1 <= 1` conflicts. Our BC reaches this contradiction (it is a
+    // genuine unit-propagation proof), so write_prooflog emits a `rup` refutation.
+    // No upper bound ⇒ unconditional infeasibility, optimum +∞ (`BOUNDS INF INF`).
+    let mut s = Solver::new();
+    let x0 = s.add_variable(0);
+    let x1 = s.add_variable(0);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 2, false);
+    s.add_constraint(&[(x0, -1), (x1, -1)], -1, false);
+    assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    let summary = s.write_prooflog(&mut opb, &mut pbp).expect("refutation");
+    assert!(summary.infeasible, "summary must flag the refutation");
+    let opb = String::from_utf8(opb).unwrap();
+    let pbp = String::from_utf8(pbp).unwrap();
+    assert!(
+        pbp.contains("rup >= 1 ;"),
+        "closes with a rup contradiction:\n{pbp}"
+    );
+    assert!(
+        pbp.contains("conclusion BOUNDS INF INF"),
+        "unconditional infeasibility concludes optimum +inf:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the refutation:\n{opb}\n---\n{pbp}");
+    }
+}
+
+#[test]
+fn prooflog_bc_infeasible_under_ub_certifies_bound() {
+    // A ub-dependent conflict: `min x0 s.t. x0 >= 1` is feasible (opt 1), but the
+    // unchecked axiom `obj <= ub-1 = 0` forces x0 = 0, which conflicts with
+    // `x0 >= 1`. That is not "infeasible" — it proves no solution has `obj <= 0`,
+    // i.e. the lower bound `obj >= 1`. The conclusion is `BOUNDS 1 INF`, not
+    // `INF INF`, because the refutation rests on the ub axiom.
+    let mut s = Solver::new();
+    let x0 = s.add_variable(1);
+    s.add_constraint(&[(x0, 1)], 1, false);
+    s.set_upper_bound(r(1));
+    assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    let summary = s.write_prooflog(&mut opb, &mut pbp).expect("refutation");
+    assert!(summary.infeasible, "summary must flag the refutation");
+    assert_eq!(summary.lower_bound.to_string(), "1");
+    let opb = String::from_utf8(opb).unwrap();
+    let pbp = String::from_utf8(pbp).unwrap();
+    assert!(
+        pbp.contains("conclusion BOUNDS 1 INF"),
+        "a ub-dependent conflict certifies obj >= ub, not INF INF:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the bound refutation:\n{opb}\n---\n{pbp}"
+        );
+    }
 }
 
 #[test]

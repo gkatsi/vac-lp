@@ -64,15 +64,29 @@ pub enum VacEvent {
     },
 }
 
+/// How the solver established infeasibility. This distinguishes a proof we
+/// actually derived from one we merely suspect exists — it decides whether
+/// `write_prooflog` can emit a faithful refutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfeasibilitySource {
+    /// A bound-consistency (closure) conflict: a chain of unit propagations from
+    /// the fixings to a contradiction. This is a genuine unit-propagation proof,
+    /// faithfully replayable by VeriPB's reverse unit propagation (RUP ⊇ our BC).
+    BoundConsistency,
+    /// An elementary-projection (LP) conflict: the step-size computation returned
+    /// infeasible. The refutation is a Farkas dual-ray living in the transient
+    /// conflict direction, which RUP cannot replay — not emittable as `rup`.
+    ElementaryProjection,
+}
+
 /// Why `vac` stopped.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StopReason {
     /// The problem is VAC-consistent (no further improvement found at ε level).
     VACConsistent,
-    /// The problem is infeasible (a propagation conflict during closure
-    /// construction, or an elementary-projection step proving the LP relaxation
-    /// infeasible).
-    Infeasible,
+    /// The problem is infeasible; the source records which reasoning found it (a
+    /// closure propagation conflict, or an elementary-projection LP conflict).
+    Infeasible(InfeasibilitySource),
     /// Tick budget was exhausted.
     BudgetExhausted,
 }
@@ -626,7 +640,9 @@ impl RootClosureCache {
             )
             .is_some()
             {
-                return Err(StopReason::Infeasible);
+                return Err(StopReason::Infeasible(
+                    InfeasibilitySource::BoundConsistency,
+                ));
             }
             self.valid = true;
             self.rc_fixed_len = rc_fixed.len();
@@ -655,7 +671,9 @@ impl RootClosureCache {
             )
             .is_some()
             {
-                return Err(StopReason::Infeasible);
+                return Err(StopReason::Infeasible(
+                    InfeasibilitySource::BoundConsistency,
+                ));
             }
             self.rc_fixed_len = rc_fixed.len();
             for (j, v) in self.root_trail.entries_from(prev_root_len) {
@@ -1718,8 +1736,31 @@ pub struct ProofSummary {
     /// true, the `.pbp` certifies only the lower bound and VeriPB reports an
     /// unchecked assumption.
     pub used_unchecked_axiom: bool,
-    /// The lower bound asserted in the conclusion, `ceil(δ_∅)`.
+    /// The lower bound asserted in the conclusion, `ceil(δ_∅)`. For an
+    /// infeasibility refutation this is the ub the closure conflict rests on (the
+    /// conclusion is `BOUNDS ub INF`), or `0` when the conclusion is `INF INF`
+    /// (unconditional infeasibility, no ub axiom).
     pub lower_bound: num_bigint::BigInt,
+    /// True when the proof is an infeasibility refutation (a `rup` contradiction)
+    /// rather than a lower-bound certificate. A ub-dependent conflict concludes a
+    /// lower bound `obj >= ub`; a ub-independent one concludes `INF INF`.
+    pub infeasible: bool,
+}
+
+/// What [`emit_prooflog`] should certify.
+pub enum ProofGoal<'a> {
+    /// Certify `obj >= ceil(final_bound)` from the converged dual, folding the
+    /// BC-forced closure into the final `pol` when `bc_closure` is non-empty.
+    Bound {
+        /// The accumulated lower bound `δ_∅` to certify.
+        final_bound: Rational,
+        /// The converged BC-forced closure to fold (empty ⇒ floor every var).
+        bc_closure: &'a [Option<bool>],
+    },
+    /// Certify infeasibility: the BC closure conflicts, so terminate the proof
+    /// with a `rup` contradiction instead of a final-bound `pol`. VeriPB replays
+    /// the same integer unit propagation over the derived fixings and rows.
+    Infeasible,
 }
 
 /// Floor variable `k`'s reduced-cost term out of a `pol` accumulator, leaving
@@ -1907,8 +1948,7 @@ pub fn emit_prooflog(
     rc: &ReducedCosts,
     ticks: &mut TickCounter,
     groups: &[RcFixGroup],
-    final_bound: Rational,
-    bc_closure: &[Option<bool>],
+    goal: ProofGoal<'_>,
     opb: &mut dyn Write,
     pbp: &mut dyn Write,
 ) -> io::Result<ProofSummary> {
@@ -2168,6 +2208,42 @@ pub fn emit_prooflog(
         }
     }
 
+    // The shared prefix above derived every rc-fixing literal into VeriPB's
+    // constraint database. The Bound goal now reconstructs `obj >= ceil(δ_∅)`
+    // from the converged dual; the Infeasible goal instead closes with a `rup`
+    // contradiction — VeriPB replays the same integer unit propagation (RUP ⊇ our
+    // BC) over those fixings and the rows to reach the empty clause.
+    let (final_bound, bc_closure): (Rational, &[Option<bool>]) = match goal {
+        ProofGoal::Bound {
+            final_bound,
+            bc_closure,
+        } => (final_bound, bc_closure),
+        ProofGoal::Infeasible => {
+            writeln!(pbp, "rup >= 1 ;")?;
+            writeln!(pbp, "output NONE")?;
+            // A ub-dependent conflict (rc-fixings rest on the unchecked `obj <=
+            // ub-1` axiom) refutes `obj <= ub-1`, i.e. certifies the lower bound
+            // `obj >= ub`. A ub-independent conflict (no axiom) is unconditional
+            // infeasibility, optimum +∞. `used_axiom ⇔ ub.is_some()`.
+            let lb = match ub {
+                Some(u) => {
+                    writeln!(pbp, "conclusion BOUNDS {} INF", u.numer())?;
+                    BigInt::from(*u.numer())
+                }
+                None => {
+                    writeln!(pbp, "conclusion BOUNDS INF INF")?;
+                    BigInt::zero()
+                }
+            };
+            writeln!(pbp, "end pseudo-Boolean proof")?;
+            return Ok(ProofSummary {
+                used_unchecked_axiom: used_axiom,
+                lower_bound: lb,
+                infeasible: true,
+            });
+        }
+    };
+
     // ---- converged BC-forced units not reached by group replay ----
     // The bound may be banked (partly or wholly) by BC-forcing that no rc-fixing
     // group triggers — e.g. an integer bound `δ_∅ > LP_opt` with no upper bound,
@@ -2320,6 +2396,7 @@ pub fn emit_prooflog(
     Ok(ProofSummary {
         used_unchecked_axiom: used_axiom,
         lower_bound: lb,
+        infeasible: false,
     })
 }
 
@@ -2614,7 +2691,7 @@ pub fn vac_with_stats(
             match selected_result {
                 EptStepResult::Infeasible => {
                     crate::debug_eprintln!("[EPT] infeasible");
-                    return StopReason::Infeasible;
+                    return StopReason::Infeasible(InfeasibilitySource::ElementaryProjection);
                 }
                 EptStepResult::Discard => {
                     // Variable zero-breakpoint discard. Nothing changes.

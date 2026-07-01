@@ -14,10 +14,14 @@
 //! constraints, the proof-log's supported scope):
 //!
 //! * `Ok` — the converged dual reconstructs δ_∅; a lower-bound proof is emitted.
-//! * `infeasible` — the solver proved the instance infeasible. The proof log
-//!   certifies lower bounds, not infeasibility, so `write_prooflog` reports it
-//!   (`ProofLogError::Infeasible`) rather than emit anything. Not a gap — the
-//!   whole `BoundNotCertifiable` residue turned out to be these.
+//! * `refuted` — the solver proved infeasibility by bound consistency; a `rup`
+//!   refutation is emitted and (with `VACLP_FUZZ_VERIPB=1`) veripb-checked like
+//!   any other emitted proof.
+//! * `infeasible` — the solver proved infeasibility by an elementary-projection
+//!   (LP/Farkas) step, which RUP cannot replay, so `write_prooflog` declines
+//!   (`ProofLogError::Infeasible`). Not a gap — the whole `BoundNotCertifiable`
+//!   residue turned out to be these. (The fuzzer never sets an upper bound, so
+//!   emitted refutations here are all the unconditional `BOUNDS INF INF` kind.)
 //! * `BoundNotCertifiable` — δ_∅ banked bound the converged dual cannot
 //!   reconstruct. Each one is printed as a ready-to-paste repro.
 //! * `Unsupported` / other — outside scope; skipped.
@@ -192,13 +196,14 @@ fn prooflog_fuzz_sweep() {
 
     let (
         mut ok,
+        mut refuted,
         mut infeasible,
         mut not_certifiable,
         mut unsupported,
         mut other,
         mut panics,
         mut timeouts,
-    ) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    ) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut first_repro: Option<String> = None;
 
     // Catch emitter panics (e.g. the `pol` self-check) so a single bad instance
@@ -225,6 +230,7 @@ fn prooflog_fuzz_sweep() {
                 let mut opb = Vec::new();
                 let mut pbp = Vec::new();
                 let (tag, detail): (&str, String) = match s.write_prooflog(&mut opb, &mut pbp) {
+                    Ok(summary) if summary.infeasible => ("refuted", String::new()),
                     Ok(_) => ("ok", String::new()),
                     Err(ProofLogError::BoundNotCertifiable {
                         reported,
@@ -237,9 +243,10 @@ fn prooflog_fuzz_sweep() {
                     Err(ProofLogError::Infeasible) => ("infeasible", String::new()),
                     Err(e) => ("other", format!("{e:?}")),
                 };
-                // Optional end-to-end check: an emitted lower-bound proof that
-                // veripb *rejects* is a real failure — surface it as such.
-                if verify && tag == "ok" && veripb_ok(&opb, &pbp) == Some(false) {
+                // Optional end-to-end check: any emitted proof (lower bound or
+                // refutation) that veripb *rejects* is a real failure.
+                if verify && matches!(tag, "ok" | "refuted") && veripb_ok(&opb, &pbp) == Some(false)
+                {
                     return ("veripb_fail", format!("{tag}: veripb rejected"));
                 }
                 (tag, detail)
@@ -262,6 +269,7 @@ fn prooflog_fuzz_sweep() {
 
         match tag.as_str() {
             "ok" => ok += 1,
+            "refuted" => refuted += 1,
             "infeasible" => infeasible += 1,
             "unsupported" => unsupported += 1,
             tag => {
@@ -285,9 +293,9 @@ fn prooflog_fuzz_sweep() {
 
     let _ = std::panic::take_hook();
     eprintln!(
-        "fuzz seed={seed} count={count}: ok={ok} infeasible={infeasible} \
-         not_certifiable={not_certifiable} unsupported={unsupported} \
-         other={other} panics={panics} timeouts={timeouts}"
+        "fuzz seed={seed} count={count}: ok={ok} refuted={refuted} \
+         infeasible={infeasible} not_certifiable={not_certifiable} \
+         unsupported={unsupported} other={other} panics={panics} timeouts={timeouts}"
     );
     if let Some(dir) = &dir
         && first_repro.is_some()

@@ -6,17 +6,20 @@
 \ The solver detects this via an elementary-projection step, banking a stale
 \ delta_zero = 3 first, then returning Infeasible.
 \
-\ The proof log certifies accumulated lower bounds, not infeasibility. There is
-\ no bound to certify here (the 3 is a stale partial), so write_prooflog reports
-\ ProofLogError::Infeasible rather than manufacture a refutation the solver did
-\ not itself derive.
+\ write_prooflog emits a rup refutation only for a bound-consistency conflict --
+\ a unit-propagation proof our BC actually derived. Here the within-equality
+\ cascade (2 x0 + x2 = 1 => x0=0 => x2=1) is missed by our BC, so the conflict
+\ surfaces via elementary projection (an LP/Farkas argument RUP cannot replay).
+\ So write_prooflog DECLINES with ProofLogError::Infeasible rather than delegate
+\ the proof to VeriPB. (A cross-constraint conflict our BC does reach is emitted
+\ and veripb-verified instead -- see the prooflog_bc_infeasible_* unit tests.)
 \
 \ Stop reason (Infeasible) and the stale bound (3) checked by
 \ tests/integration_tests.rs (regression_test_instances_match_expected_bounds);
-\ the honest error by tests/prooflog_tests.rs
-\ (prooflog_reports_infeasible_instance). x1 (objective 0) appears only in the
-\ second equality; x3, x4 are free filler columns carrying the rest of #15509's
-\ objective.
+\ the declined error by tests/prooflog_tests.rs
+\ (prooflog_declines_ept_detected_infeasibility). x1 (objective 0) appears only
+\ in the second equality; x3, x4 are free filler columns carrying the rest of
+\ #15509's objective.
 Minimize
  3 x0 + 3 x2 + 2 x3 + x4
 Subject To

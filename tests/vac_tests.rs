@@ -86,7 +86,7 @@ fn infeasible_returns_infeasible() {
     );
 
     assert!(
-        matches!(reason, StopReason::Infeasible),
+        matches!(reason, StopReason::Infeasible(_)),
         "expected Infeasible, got {:?}",
         reason
     );
