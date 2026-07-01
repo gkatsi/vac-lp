@@ -675,10 +675,29 @@ impl Solver {
             } else if recon_fold.ceil().to_integer() == reported {
                 fold_bc = true;
             } else {
-                return Err(ProofLogError::BoundNotCertifiable {
-                    reported,
-                    certifiable: recon_floor.ceil().to_integer(),
-                });
+                // Integer bound `δ_∅ > LP_opt`: the LP-fold reconstructs `recon_fold`;
+                // the residual `δ_∅ − recon_fold` is banked from the integrality of the
+                // forced-to-1 literals. Each such literal on the *unit branch* (`T_r ≥ 0`,
+                // i.e. `Σ_i y_i·a_{ij} = lhs[j] ≤ 0`) can shift up to `obj_j` of its
+                // objective weight onto its derived unit `x_j ≥ 1`. Certifiable iff the
+                // residual is non-negative and covered by that capacity; the emitter
+                // ([`emit_prooflog`](crate::vac)) distributes it identically.
+                let dz = to_big(self.lower_bound());
+                let shortfall = &dz - &recon_fold;
+                let mut capacity = zero.clone();
+                for (j, &obj_j) in self.obj.iter().enumerate() {
+                    if forced_to(j) == Some(true) && lhs[j] <= zero {
+                        capacity += BigRatio::from(BigInt::from(obj_j));
+                    }
+                }
+                if shortfall >= zero && shortfall <= capacity {
+                    fold_bc = true;
+                } else {
+                    return Err(ProofLogError::BoundNotCertifiable {
+                        reported,
+                        certifiable: recon_floor.ceil().to_integer(),
+                    });
+                }
             }
         }
 

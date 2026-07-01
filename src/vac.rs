@@ -1813,44 +1813,63 @@ fn prooflog_fold_var(
 /// rhs change) plus a term carrying the remainder `T_r = −d_s_k − d·obj_k`: the
 /// derived unit `x_k >= 1` when `T_r >= 0` (the integer lift above the LP dual),
 /// else the trivial upper bound `~x_k >= 0`.
+///
+/// `extra_bank ∈ [0, d·obj_k]` shifts that much coefficient weight off the
+/// zero-rhs `x_k >= 0` lift and onto the derived unit `x_k >= 1`, banking
+/// `extra_bank` *more* into the bound without changing `coeff(k)`. This is how an
+/// **integer bound** `δ_∅ > LP_opt` is certified: the LP dual banks `T_r`, and the
+/// integrality of the forced literal banks the residual `extra_bank` that no
+/// non-negative LP dual can supply. `extra_bank` is nonzero only when `T_r >= 0`
+/// (the unit branch); the caller
+/// ([`emit_prooflog`](crate::vac::emit_prooflog)) distributes exactly the bound's
+/// shortfall over the eligible units.
 fn prooflog_fold_to_one(
     b: &mut crate::prooflog::PolBuilder,
     k: usize,
     uid: usize,
     d_s_k: &num_bigint::BigInt,
     d_obj_k: &num_bigint::BigInt,
+    extra_bank: &num_bigint::BigInt,
 ) {
     use crate::prooflog::Term;
     use num_bigint::BigInt;
     use num_traits::{One, Zero};
-    if !d_obj_k.is_zero() {
+    debug_assert!(
+        !extra_bank.is_negative() && extra_bank <= d_obj_k,
+        "extra_bank out of [0, d·obj_k]"
+    );
+    // Lift the coefficient with `x_k >= 0`, minus the weight redirected to the unit.
+    let lift = d_obj_k - extra_bank;
+    if !lift.is_zero() {
         let co = [(k, BigInt::from(1))];
         let t = Term {
             token: format!("x{}", k + 1),
             coeffs: &co,
             rhs: BigInt::zero(),
         };
-        b.add(&t, d_obj_k);
+        b.add(&t, &lift);
     }
-    let t_r = -d_s_k - d_obj_k;
-    if t_r.is_zero() {
+    // Residual carried by the unit (T_r) plus the integer lift shifted onto it.
+    let banked = -d_s_k - d_obj_k + extra_bank;
+    if banked.is_zero() {
         return;
     }
-    let (token, coeff, rhs, mult) = if !t_r.is_negative() {
-        // derived unit `x_k >= 1` × T_r: coeff +T_r, rhs +T_r.
+    let (token, coeff, rhs, mult) = if !banked.is_negative() {
+        // derived unit `x_k >= 1` × banked: coeff +banked, rhs +banked.
         (
             format!("{uid}"),
             BigInt::from(1),
             BigInt::one(),
-            t_r.clone(),
+            banked.clone(),
         )
     } else {
-        // trivial `~x_k >= 0` (= `−x_k >= −1`) × (−T_r): coeff +T_r, rhs +T_r.
+        // trivial `~x_k >= 0` (= `−x_k >= −1`) × (−banked): coeff +banked, rhs +banked.
+        // (Only reached when extra_bank == 0, since T_r < 0 there.)
         (
             format!("~x{}", k + 1),
             BigInt::from(-1),
             BigInt::from(-1),
-            -&t_r,
+            -&banked,
         )
     };
     let co = [(k, coeff)];
@@ -1892,7 +1911,7 @@ pub fn emit_prooflog(
         BigRational, PolBuilder, Term, denom_lcm, opb_rows, rat_to_big, write_opb,
     };
     use num_bigint::BigInt;
-    use num_traits::One;
+    use num_traits::{One, Signed, Zero};
 
     let matrix = problem.matrix;
     let nv = obj.len();
@@ -2193,19 +2212,71 @@ pub fn emit_prooflog(
     // unless the caller selected the folded reconstruction. `closure_val` from the
     // group replay above is deliberately *not* consulted here: it holds the maximal
     // closure, which over-folds (e.g. the cover instance floors its closure).
+    //
+    // Per-variable residual `d_s_k = coeff_k − d·obj_k`, off the constraint/bridge
+    // coefficients (each var's fold touches only its own coeff, so this is stable).
+    let d_s: Vec<BigInt> = (0..nv)
+        .map(|k| b.coeff(k) - &d * BigInt::from(obj[k]))
+        .collect();
+    let is_forced_one =
+        |k: usize| matches!(bc_closure.get(k).copied().flatten(), Some(true)) && !is_rc_fixed[k];
+    let is_forced_zero =
+        |k: usize| matches!(bc_closure.get(k).copied().flatten(), Some(false)) && !is_rc_fixed[k];
+    // The LP-fold / floor reconstruction banks `base_rhs`. An *integer* bound
+    // `δ_∅ > LP_opt` banks more than any non-negative LP dual can supply; the residual
+    // is furnished by the integrality of the forced-to-1 literals. Compute the base,
+    // then the shortfall to `d·δ_∅`, and distribute it over the eligible units (those
+    // on the unit branch, `T_r = −d_s_k − d·obj_k ≥ 0`, each able to shift up to
+    // `d·obj_k` of coefficient weight onto its derived unit — see `prooflog_fold_to_one`).
+    let mut base_rhs = b.rhs().clone();
+    for k in 0..nv {
+        if is_forced_one(k) {
+            base_rhs += -&d_s[k] - &d * BigInt::from(obj[k]); // T_r
+        } else if !is_forced_zero(k) {
+            base_rhs -= d_s[k].clone().max(BigInt::zero()); // floor: −max(d_s, 0)
+        }
+        // forced-to-0 banks nothing.
+    }
+    let target = rat_to_big(final_bound) * BigRational::from(d.clone());
+    let shortfall_r = &target - &BigRational::from(base_rhs);
+    let mut shortfall = if shortfall_r.is_integer() && !shortfall_r.numer().is_negative() {
+        shortfall_r.numer().clone()
+    } else {
+        // A negative or non-integer residual means the base already reconstructs the
+        // bound (the emitter's rhs assert is the backstop); bank nothing extra.
+        BigInt::zero()
+    };
+    let mut extra: Vec<BigInt> = vec![BigInt::zero(); nv];
+    for k in 0..nv {
+        if shortfall.is_zero() {
+            break;
+        }
+        if !is_forced_one(k) {
+            continue;
+        }
+        let t_r = -&d_s[k] - &d * BigInt::from(obj[k]);
+        if t_r.is_negative() {
+            continue; // off the unit branch, cannot bank the integer lift
+        }
+        let cap = &d * BigInt::from(obj[k]);
+        let take = shortfall.clone().min(cap);
+        extra[k] = take.clone();
+        shortfall -= take;
+    }
+
     for (k, &ok) in obj.iter().enumerate() {
-        let d_s_k = b.coeff(k) - &d * BigInt::from(ok);
+        let d_s_k = &d_s[k];
         match bc_closure.get(k).copied().flatten() {
             Some(false) if !is_rc_fixed[k] => {
                 let uid = bc_unit_id[k].expect("converged BC-forced var lacks a derived unit");
-                prooflog_fold_var(&mut b, k, false, uid, &d_s_k);
+                prooflog_fold_var(&mut b, k, false, uid, d_s_k);
             }
             Some(true) if !is_rc_fixed[k] => {
                 let uid = bc_unit_id[k].expect("converged BC-forced var lacks a derived unit");
                 let d_obj_k = &d * BigInt::from(ok);
-                prooflog_fold_to_one(&mut b, k, uid, &d_s_k, &d_obj_k);
+                prooflog_fold_to_one(&mut b, k, uid, d_s_k, &d_obj_k, &extra[k]);
             }
-            _ => prooflog_floor_var(&mut b, k, &d_s_k),
+            _ => prooflog_floor_var(&mut b, k, d_s_k),
         }
     }
     let lb = rat_to_big(final_bound).ceil().to_integer();

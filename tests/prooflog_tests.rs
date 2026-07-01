@@ -344,6 +344,40 @@ fn prooflog_integer_bound_folds_var_forced_to_one() {
 }
 
 #[test]
+fn prooflog_integer_bound_zero_dual_banks_from_unit() {
+    // `min 2·x1  s.t.  -x0 + 2·x1 = 1` (fixture
+    // `instances/fixtures/prooflog-integer-bound-zero-dual.lp`). The LP optimum is 1
+    // (x1 = 0.5); integrality rounds x1 up to 1, banking δ_∅ = 2 *above* the LP
+    // optimum. The converged dual is all-zero (the bound was banked by BC-forcing,
+    // not by any constraint multiplier), so neither the floored nor the LP-fold
+    // reconstruction recovers it — this stayed `BoundNotCertifiable`. It is certified
+    // by shifting x1's full objective weight (2) off the zero-rhs lift onto its
+    // derived unit `x1 >= 1`, i.e. `pol <unit> 2 *` ⇒ `2·x1 >= 2`.
+    let input =
+        std::fs::read_to_string("instances/fixtures/prooflog-integer-bound-zero-dual.lp").unwrap();
+    let (model, _warning) = vac_lp::lp_parser::parse_lp(&input).unwrap();
+    let mut s = Solver::from_model_with_budget(model, u64::MAX);
+    s.set_collect_certificate(true);
+    s.solve();
+    assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "2");
+    let (opb, pbp, _used) = write_proof(&s);
+    assert!(
+        pbp.contains("rup +1 x2 >= 1 ;"),
+        "x1 (internal x2) must be derived as forced to 1:\n{pbp}"
+    );
+    assert!(
+        pbp.contains("conclusion BOUNDS 2 INF"),
+        "zero-dual integer bound 2 must be certified:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the zero-dual integer-bound proof:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
+#[test]
 fn prooflog_rejects_negative_objective_with_equality() {
     // Negative objective coefficients are still out of scope, equality or not.
     let mut s = Solver::new();
