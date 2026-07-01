@@ -113,6 +113,33 @@ fn prooflog_with_upper_bound_certifies_fixings() {
 }
 
 #[test]
+fn prooflog_reports_infeasible_instance() {
+    // Fuzzer #15509: `2 x0 + x2 = 1` (as `-2 x0 - x2 = -1`) and `2 x1 + x2 = 2`
+    // have no 0/1 solution (x0=0,x2=1 forces x1=1/2) but are LP-feasible
+    // (LP_opt = 3/2). The solver banks a stale δ_∅=3 then detects the conflict
+    // and returns Infeasible. The proof log certifies lower bounds, not
+    // infeasibility, so write_prooflog reports it honestly rather than trying to
+    // certify the stale 3 as an optimum bound.
+    let mut s = Solver::new();
+    let x0 = s.add_variable(3);
+    let x1 = s.add_variable(0);
+    let x2 = s.add_variable(3);
+    s.add_constraint(&[(x0, -2), (x2, -1)], -1, true);
+    s.add_constraint(&[(x1, 2), (x2, 1)], 2, true);
+    assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    let err = s
+        .write_prooflog(&mut opb, &mut pbp)
+        .expect_err("infeasible instances are not certifiable by the proof log");
+    assert!(
+        matches!(err, ProofLogError::Infeasible),
+        "expected ProofLogError::Infeasible, got {err:?}"
+    );
+}
+
+#[test]
 fn prooflog_rejects_negative_objective() {
     let mut s = Solver::new();
     let x = s.add_variable(-1);

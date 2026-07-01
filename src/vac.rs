@@ -69,7 +69,9 @@ pub enum VacEvent {
 pub enum StopReason {
     /// The problem is VAC-consistent (no further improvement found at ε level).
     VACConsistent,
-    /// The primal LP is infeasible (step size computation returned Infeasible).
+    /// The problem is infeasible (a propagation conflict during closure
+    /// construction, or an elementary-projection step proving the LP relaxation
+    /// infeasible).
     Infeasible,
     /// Tick budget was exhausted.
     BudgetExhausted,

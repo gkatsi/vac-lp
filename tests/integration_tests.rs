@@ -237,6 +237,11 @@ fn regression_test_instances_match_expected_bounds() {
             rat(3048208983503626589, 762939453125000000),
         ),
         (
+            "prooflog-infeasible-parity.lp",
+            SolveResult::Infeasible,
+            r(3),
+        ),
+        (
             "prooflog-integer-bound-chained-forcing.lp",
             SolveResult::VACConsistent,
             r(9),

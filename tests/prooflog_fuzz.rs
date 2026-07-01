@@ -13,11 +13,13 @@
 //! Classification per instance (non-negative objective + arbitrary `>=` / `=`
 //! constraints, the proof-log's supported scope):
 //!
-//! * `Ok` — the converged dual reconstructs δ_∅; proof emitted.
+//! * `Ok` — the converged dual reconstructs δ_∅; a lower-bound proof is emitted.
+//! * `infeasible` — the solver proved the instance infeasible. The proof log
+//!   certifies lower bounds, not infeasibility, so `write_prooflog` reports it
+//!   (`ProofLogError::Infeasible`) rather than emit anything. Not a gap — the
+//!   whole `BoundNotCertifiable` residue turned out to be these.
 //! * `BoundNotCertifiable` — δ_∅ banked bound the converged dual cannot
-//!   reconstruct. After the single-variable fix this should only fire for
-//!   *multi-variable* BC-forcing — the case we are hunting. Each one is printed
-//!   as a ready-to-paste repro.
+//!   reconstruct. Each one is printed as a ready-to-paste repro.
 //! * `Unsupported` / other — outside scope; skipped.
 //!
 //! Set `VACLP_FUZZ_FAIL=1` to panic on the first `BoundNotCertifiable` (so it
@@ -52,6 +54,38 @@ fn env_u64(key: &str, default: u64) -> u64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// Run `veripb` on an emitted proof; `Some(true)` = VERIFIED, `Some(false)` =
+/// rejected, `None` = veripb unavailable or errored. Gated behind
+/// `VACLP_FUZZ_VERIPB=1` in the sweep (spawning a checker per instance is slow).
+fn veripb_ok(opb: &[u8], pbp: &[u8]) -> Option<bool> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let uniq = format!(
+        "{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let dir = std::env::temp_dir();
+    let op = dir.join(format!("vaclp_fuzz_{uniq}.opb"));
+    let pp = dir.join(format!("vaclp_fuzz_{uniq}.pbp"));
+    std::fs::File::create(&op).ok()?.write_all(opb).ok()?;
+    std::fs::File::create(&pp).ok()?.write_all(pbp).ok()?;
+    let out = std::process::Command::new("veripb")
+        .arg(&op)
+        .arg(&pp)
+        .output();
+    let _ = std::fs::remove_file(&op);
+    let _ = std::fs::remove_file(&pp);
+    let out = out.ok()?;
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(out.status.success() && combined.contains("VERIFIED"))
 }
 
 /// A single constraint: `(terms, rhs, is_equality)` with `terms` a list of
@@ -146,6 +180,9 @@ fn prooflog_fuzz_sweep() {
     let seed = env_u64("VACLP_FUZZ_SEED", 1).max(1);
     let count = env_u64("VACLP_FUZZ_COUNT", 20_000);
     let fail_fast = env_u64("VACLP_FUZZ_FAIL", 0) != 0;
+    // Optional: verify each emitted proof with `veripb` (slow — one checker
+    // process per instance). A rejected proof is reclassified `veripb_fail`.
+    let verify = env_u64("VACLP_FUZZ_VERIPB", 0) != 0;
     // Per-instance wall-clock budget. A few instances (e.g. the denominator
     // explosion on the rc-fixing path) can spin effectively forever; without a
     // cap one bad draw wedges the whole sweep. Override with `VACLP_FUZZ_TIMEOUT_MS`.
@@ -153,8 +190,15 @@ fn prooflog_fuzz_sweep() {
     let mut rng = Rng(seed);
     let dir = dump_dir(seed);
 
-    let (mut ok, mut not_certifiable, mut unsupported, mut other, mut panics, mut timeouts) =
-        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (
+        mut ok,
+        mut infeasible,
+        mut not_certifiable,
+        mut unsupported,
+        mut other,
+        mut panics,
+        mut timeouts,
+    ) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut first_repro: Option<String> = None;
 
     // Catch emitter panics (e.g. the `pol` self-check) so a single bad instance
@@ -180,7 +224,7 @@ fn prooflog_fuzz_sweep() {
                 s.solve();
                 let mut opb = Vec::new();
                 let mut pbp = Vec::new();
-                match s.write_prooflog(&mut opb, &mut pbp) {
+                let (tag, detail): (&str, String) = match s.write_prooflog(&mut opb, &mut pbp) {
                     Ok(_) => ("ok", String::new()),
                     Err(ProofLogError::BoundNotCertifiable {
                         reported,
@@ -190,8 +234,15 @@ fn prooflog_fuzz_sweep() {
                         format!("reported={reported}, certifiable={certifiable}"),
                     ),
                     Err(ProofLogError::Unsupported(_)) => ("unsupported", String::new()),
+                    Err(ProofLogError::Infeasible) => ("infeasible", String::new()),
                     Err(e) => ("other", format!("{e:?}")),
+                };
+                // Optional end-to-end check: an emitted lower-bound proof that
+                // veripb *rejects* is a real failure — surface it as such.
+                if verify && tag == "ok" && veripb_ok(&opb, &pbp) == Some(false) {
+                    return ("veripb_fail", format!("{tag}: veripb rejected"));
                 }
+                (tag, detail)
             }));
             let classified = match outcome {
                 Ok((tag, detail)) => (tag.to_string(), detail),
@@ -211,6 +262,7 @@ fn prooflog_fuzz_sweep() {
 
         match tag.as_str() {
             "ok" => ok += 1,
+            "infeasible" => infeasible += 1,
             "unsupported" => unsupported += 1,
             tag => {
                 match tag {
@@ -233,8 +285,9 @@ fn prooflog_fuzz_sweep() {
 
     let _ = std::panic::take_hook();
     eprintln!(
-        "fuzz seed={seed} count={count}: ok={ok} not_certifiable={not_certifiable} \
-         unsupported={unsupported} other={other} panics={panics} timeouts={timeouts}"
+        "fuzz seed={seed} count={count}: ok={ok} infeasible={infeasible} \
+         not_certifiable={not_certifiable} unsupported={unsupported} \
+         other={other} panics={panics} timeouts={timeouts}"
     );
     if let Some(dir) = &dir
         && first_repro.is_some()

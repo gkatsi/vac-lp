@@ -32,6 +32,11 @@ pub enum ProofLogError {
     /// The objective was clamped by the upper-bound ceiling (`effective obj !=
     /// obj`); the proof does not yet bridge clamped coefficients.
     ObjectiveClamped,
+    /// The instance is infeasible. The proof log certifies accumulated *lower
+    /// bounds*, not infeasibility; there is no bound to reconstruct (any `δ_∅` is
+    /// a stale partial). We emit nothing rather than claim a refutation the solver
+    /// did not actually derive.
+    Infeasible,
     /// The converged dual does not reconstruct the accumulated lower bound. The
     /// termination sweep ([`materialize_forcing_multipliers`](crate::vac))
     /// materializes BC-forcing multipliers (single- and multi-variable, via
@@ -61,6 +66,11 @@ impl std::fmt::Display for ProofLogError {
                 f,
                 "proof log unsupported: the upper bound clamped an objective \
                  coefficient (effective objective differs from the objective)"
+            ),
+            ProofLogError::Infeasible => write!(
+                f,
+                "proof log unsupported: the instance is infeasible; the proof log \
+                 certifies lower bounds, not infeasibility"
             ),
             ProofLogError::BoundNotCertifiable {
                 reported,
@@ -146,7 +156,7 @@ pub struct IterationInfo {
 }
 
 /// Why the solver stopped.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum SolveResult {
     /// VAC-consistent: no further improvement found.
     VACConsistent,
@@ -254,6 +264,9 @@ pub struct Solver {
     /// True when a structural constraint edit requires warm-start revalidation
     /// before the next `solve()`.
     warm_start_dirty: bool,
+    /// Result of the most recent `solve()` call. `write_prooflog` consults it to
+    /// emit an infeasibility refutation rather than a lower-bound certificate.
+    last_result: SolveResult,
 }
 
 impl Solver {
@@ -282,6 +295,7 @@ impl Solver {
             public_to_internal_constraint: Vec::new(),
             var_names: Vec::new(),
             warm_start_dirty: false,
+            last_result: SolveResult::VACConsistent,
         }
     }
 
@@ -337,6 +351,7 @@ impl Solver {
                 .collect(),
             var_names,
             warm_start_dirty: false,
+            last_result: SolveResult::VACConsistent,
         }
     }
 
@@ -523,11 +538,13 @@ impl Solver {
         };
         self.fixed_literals = rc_fixed;
         self.certificate = cert.into_groups();
-        match reason {
+        let result = match reason {
             StopReason::VACConsistent => SolveResult::VACConsistent,
             StopReason::Infeasible => SolveResult::Infeasible,
             StopReason::BudgetExhausted => SolveResult::BudgetExhausted,
-        }
+        };
+        self.last_result = result;
+        result
     }
 
     // ── Upper bound / RC fixing ────────────────────────────────────────────────
@@ -602,6 +619,14 @@ impl Solver {
         pbp: &mut dyn Write,
     ) -> Result<ProofSummary, ProofLogError> {
         check_supported(&self.obj, &self.matrix)?;
+
+        // The proof log certifies accumulated lower bounds. An infeasible instance
+        // has no bound to certify (any `δ_∅` is a stale partial), so there is
+        // nothing to emit — report it honestly rather than manufacture a
+        // refutation the solver did not itself derive.
+        if self.last_result == SolveResult::Infeasible {
+            return Err(ProofLogError::Infeasible);
+        }
 
         // Precheck + fold decision. The final-bound `pol` reconstructs δ_∅ from
         // the converged dual two ways:
