@@ -694,3 +694,89 @@ fn lp_rc_forcing_active_when_y_c_exceeds_theta() {
     );
     assert_eq!(trail.value(x[1]), Some(false));
 }
+
+// ── Within-row forcing fixpoint ───────────────────────────────────────────────
+
+#[test]
+fn equality_within_row_cascade_reaches_fixpoint() {
+    // -2·x0 - x2 = -1 (i.e. 2·x0 + x2 = 1): the max side forces x0 = 0 (taking
+    // x0 = 1 overshoots to -2 < -1), and *after folding that in* the min side
+    // forces x2 = 1. The second forcing only appears once the row state is
+    // updated, so it needs the within-row fixpoint: with the old entry-state
+    // scan, x2 was missed until the constraint was re-propagated (which
+    // `apply_forcings` never queues — it excludes the forcing row itself).
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], -2), (x[1], -1)], -1, true);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
+    let mut t = ticks();
+
+    let res = vac_lp::propagation::propagate_bounds_only(
+        c,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+            obj: &model.obj,
+        },
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
+    assert!(matches!(res, PropResult::Ok));
+    assert_eq!(trail.value(x[0]), Some(false), "x0 forced to 0 (max side)");
+    assert_eq!(
+        trail.value(x[1]),
+        Some(true),
+        "x2 forced to 1 by the cascade within the same propagation"
+    );
+}
+
+#[test]
+fn equality_cascade_exposes_conflict() {
+    // 2·x0 - 3·x1 = -2 is infeasible over 0/1 (LHS ∈ {-3, -1, 0, 2}), but the
+    // entry-state margins alone don't show it: the min side forces x0 = 0
+    // (x0 = 1 leaves lhs_min + 2 = -1 > -2), and only *after* folding that in
+    // is x1 forced by both sides at once (x1 = 0 undershoots, x1 = 1
+    // overshoots). The old entry-state scan forced x0 = 0 and x1 = 1, returned
+    // Ok, and left the row violated on the trail — the conflict had to be
+    // rediscovered elsewhere. The fixpoint scan must detect it here.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], 2), (x[1], -3)], -2, true);
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
+    let mut t = ticks();
+
+    let res = vac_lp::propagation::propagate_bounds_only(
+        c,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+            obj: &model.obj,
+        },
+        &mut trail,
+        &rc,
+        &mut queue,
+        &mut t,
+    );
+    assert!(
+        matches!(
+            res,
+            PropResult::Conflict {
+                constraint: _,
+                kind: ConflictKind::Undershoot
+            }
+        ),
+        "cascade x0=0 leaves -3·x1 = -2: must conflict, got {res:?}"
+    );
+}

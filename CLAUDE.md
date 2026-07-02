@@ -92,6 +92,7 @@ instances/        CPLEX .lp test instances
   read + `RefCell` borrow per `charge_span!` call, ~3–5 ns each.
 - C++ interop: rationals cross the FFI as `(i64, i64)` num/den pairs (`RationalFfi`);
   Rust panics must not cross the bridge.
+- VeriPB proof logging conventions and principles are detailed in VERIPB.md
 
 ## Adding a new charge point
 

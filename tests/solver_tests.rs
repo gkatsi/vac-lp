@@ -190,6 +190,28 @@ fn rc_fix_certificate_validates_under_verification() {
     );
 }
 
+// Closure banking must not run before F∅IC (fixture
+// `instances/fixtures/closure-bank-order-foic.lp`): `4·x0 >= 1` BC-forces
+// x0 = 1 in the root closure, and banking its reduced cost pre-F∅IC mutates
+// `rc` with no constraint multiplier to attribute it to — F∅IC's per-pass
+// verification then panics with "dual feasibility violated for var 0". With
+// banking deferred to after F∅IC, verification passes and the bound is 7/2
+// (F∅IC LP-prices the forced x0 first, so the deferred bank adds 0).
+#[cfg(not(feature = "dyadic"))]
+#[test]
+fn closure_banking_defers_to_after_foic_under_verification() {
+    let mut s = Solver::new();
+    let x0 = s.add_variable(10);
+    let x1 = s.add_variable(1);
+    let x2 = s.add_variable(1);
+    s.add_constraint(&[(x0, 4)], 1, false);
+    s.add_constraint(&[(x1, 1), (x2, 1)], 1, false);
+    s.set_verify_dual_each_iteration(true);
+
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), rat(7, 2));
+}
+
 // Certificate collection is exposed independently of verification: enabling it
 // (without per-iteration verify) populates `certificate_groups()`. The groups
 // partition `fixed_literals` in order, each carries one multiplier per

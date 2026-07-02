@@ -160,6 +160,25 @@ impl ReducedCosts {
         self.delta_zero += delta;
     }
 
+    /// Bank the reduced cost of a *forced* assignment `x_j = v` into
+    /// `delta_zero`, returning the banked amount.
+    ///
+    /// When bound consistency proves every remaining solution has `x_j = v`,
+    /// every such solution pays the cost of that value — `rc1(j)` if `v`, else
+    /// `rc0(j)` — so it moves from the variable's reduced cost into the bound
+    /// (the elementary projection on the variable's own bound row). Idempotent:
+    /// the forced value's reduced cost is zero afterwards, so re-banking the
+    /// same fact (e.g. on a closure rebuild) banks nothing.
+    pub fn bank_forced_value(&mut self, j: VarId, v: bool) -> ActiveScalar {
+        let banked = if v { self.rc1(j) } else { self.rc0(j) };
+        if banked > ActiveScalar::zero() {
+            let s = self.rc[j.0 as usize];
+            self.rc[j.0 as usize] = if v { s + banked } else { s - banked };
+            self.delta_zero += banked;
+        }
+        banked
+    }
+
     pub fn set_delta_zero(&mut self, value: ActiveScalar) {
         self.delta_zero = value;
     }

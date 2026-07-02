@@ -113,13 +113,15 @@ fn prooflog_with_upper_bound_certifies_fixings() {
 }
 
 #[test]
-fn prooflog_declines_ept_detected_infeasibility() {
+fn prooflog_within_equality_cascade_infeasibility_emits_refutation() {
     // Fuzzer #15509: `2 x0 + x2 = 1` (as `-2 x0 - x2 = -1`) and `2 x1 + x2 = 2`
     // have no 0/1 solution (x0=0,x2=1 forces x1=1/2) but are LP-feasible
-    // (LP_opt = 3/2). The within-equality cascade is missed by our BC, so the
-    // solver detects infeasibility via an elementary-projection step, not bound
-    // consistency. That conflict is a Farkas/LP argument RUP cannot replay, so
-    // write_prooflog declines rather than delegate the proof to VeriPB.
+    // (LP_opt = 3/2). The within-equality cascade (x0=0 ⇒ x2=1) used to be
+    // missed by BC — the forcing scan read only the row's entry state — so the
+    // conflict surfaced via an elementary-projection step and write_prooflog
+    // DECLINED (a Farkas/LP argument RUP cannot replay). The within-row forcing
+    // fixpoint now reaches the cascade, the conflict is detected by bound
+    // consistency, and a `rup` refutation is emitted.
     let mut s = Solver::new();
     let x0 = s.add_variable(3);
     let x1 = s.add_variable(0);
@@ -130,13 +132,21 @@ fn prooflog_declines_ept_detected_infeasibility() {
 
     let mut opb = Vec::new();
     let mut pbp = Vec::new();
-    let err = s
+    let summary = s
         .write_prooflog(&mut opb, &mut pbp)
-        .expect_err("an LP/Farkas conflict is not rup-certifiable");
-    assert!(
-        matches!(err, ProofLogError::Infeasible),
-        "expected ProofLogError::Infeasible, got {err:?}"
+        .expect("a BC-detected conflict must emit a rup refutation");
+    assert!(summary.infeasible);
+    let (opb, pbp) = (
+        String::from_utf8(opb).unwrap(),
+        String::from_utf8(pbp).unwrap(),
     );
+    assert!(
+        pbp.contains("conclusion BOUNDS INF INF"),
+        "no ub ⇒ unconditional infeasibility:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the refutation:\n{opb}\n---\n{pbp}");
+    }
 }
 
 #[test]
@@ -404,27 +414,29 @@ fn prooflog_integer_bound_folds_multiple_bc_forced_vars() {
 
 #[test]
 fn prooflog_integer_bound_folds_var_forced_to_one() {
-    // `min x0+x1  s.t.  x0-2x1=-1`; the only feasible point is x0=x1=1, so bound
-    // consistency forces x1=1 (from `x1>=1`, since x1=0 would force x0=-1) and the
-    // banked bound 1 exceeds the LP optimum 0. Certifying it folds the var *forced
-    // to 1*: the derived unit `x1>=1` is substituted via the `b'_i = b_i - a_{i,x1}`
-    // rule, which also banks x1's objective coefficient (the `x1>=0 × obj` term in
-    // the pol). This forced-to-1 case earlier stayed BoundNotCertifiable.
+    // `min x0+x1  s.t.  x0-2x1=-1`; the only feasible point is x0=x1=1. Bound
+    // consistency forces x1=1 (x1=0 would force x0=-1), and the within-row
+    // forcing fixpoint then forces x0=1 from the updated row state, so the
+    // closure banks both objective coefficients: bound 2 = IP_opt (LP_opt = 0;
+    // before the fixpoint only x1 was reached and the bound was 1). Certifying
+    // it folds vars *forced to 1*: each derived unit `x>=1` is substituted via
+    // the `b'_i = b_i - a_{ik}` rule, which also banks the var's objective
+    // coefficient. This forced-to-1 case earlier stayed BoundNotCertifiable.
     let mut s = Solver::new();
     let x0 = s.add_variable(1);
     let x1 = s.add_variable(1);
     s.add_constraint(&[(x0, 1), (x1, -2)], -1, true);
     s.set_collect_certificate(true);
     s.solve();
-    assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "1");
+    assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "2");
     let (opb, pbp, _used) = write_proof(&s);
     assert!(
         pbp.contains("rup +1 x2 >= 1 ;"),
         "x1 (internal x2) must be derived as forced to 1:\n{pbp}"
     );
     assert!(
-        pbp.contains("conclusion BOUNDS 1 INF"),
-        "forced-to-1 integer bound 1 must be certified:\n{pbp}"
+        pbp.contains("conclusion BOUNDS 2 INF"),
+        "forced-to-1 integer bound 2 must be certified:\n{pbp}"
     );
     if let Some(ok) = run_veripb(&opb, &pbp) {
         assert!(

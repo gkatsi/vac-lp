@@ -549,6 +549,36 @@ fn propagate_BC_to_fixpoint(
     None
 }
 
+/// Bank the reduced cost of the BC-forced literals in `trail[from..]` into
+/// `delta_zero` (see [`ReducedCosts::bank_forced_value`]).
+///
+/// A literal the closure *propagated* (reason `Propagated`, as opposed to an
+/// rc-fixed `Virtual` seed) holds in every remaining solution, so the cost of
+/// its forced value is paid unconditionally — the same integer-lift bank the
+/// priced path applies when a forcing is discovered through a virtual-phase
+/// conflict. Without this, a variable the closure captures directly (now that
+/// bound consistency reaches its within-row fixpoint) would never have its
+/// cost banked, and the bound would stall at the LP relaxation. rc-fixed seeds
+/// are skipped: they are fixed by `obj < ub`, not a constraint, and keep their
+/// bound contribution in their own rc.
+fn bank_closure_forcings(trail: &Trail, from: usize, rc: &mut ReducedCosts) {
+    for (j, v) in trail.entries_from(from) {
+        if !matches!(trail.reason(j), Reason::Propagated(_)) {
+            continue;
+        }
+        let banked = rc.bank_forced_value(j, v);
+        if banked > azero() {
+            crate::debug_eprintln!(
+                "[BC-BANK] x{}={} banks {} (delta_zero -> {})",
+                j.0,
+                v as u8,
+                banked,
+                rc.delta_zero()
+            );
+        }
+    }
+}
+
 struct RootClosureCache {
     root_trail: Trail,
     trail: Trail,
@@ -621,7 +651,7 @@ impl RootClosureCache {
     fn prepare_pass(
         &mut self,
         problem: &Problem<'_>,
-        rc: &ReducedCosts,
+        rc: &mut ReducedCosts,
         ticks: &mut TickCounter,
         rc_fixed: &[(VarId, bool)],
         crisp_set: &mut [Option<bool>],
@@ -652,6 +682,10 @@ impl RootClosureCache {
             for (j, v) in self.root_trail.entries_from(0) {
                 crisp_set[j.0 as usize] = Some(v);
             }
+            // The initial closure is deliberately NOT banked here: this branch
+            // runs pre-F∅IC, and banking mutates `rc`, which would break the
+            // unfolded dual identity F∅IC's accounting (and verification)
+            // relies on. `vac_with_stats` banks it right after F∅IC instead.
         } else if rc_fixed.len() != self.rc_fixed_len {
             // `rc_fixed` grew (it only ever grows). Extend the existing closure
             // incrementally instead of rebuilding from scratch: seed only the
@@ -679,6 +713,7 @@ impl RootClosureCache {
             for (j, v) in self.root_trail.entries_from(prev_root_len) {
                 crisp_set[j.0 as usize] = Some(v);
             }
+            bank_closure_forcings(&self.root_trail, prev_root_len, rc);
             self.trail.reset_from(&self.root_trail);
             self.root_len = self.trail.len();
         } else {
@@ -2482,6 +2517,14 @@ pub fn vac_with_stats(
     if ticks.budget_exceeded() {
         return StopReason::BudgetExhausted;
     }
+
+    // Bank the initial closure's BC-forced literals now that F∅IC has run: the
+    // forced value's post-F∅IC reduced cost is paid by every remaining solution
+    // (see `bank_closure_forcings`). Deferred to here — rather than banked when
+    // the closure was built above — because banking mutates `rc`, which would
+    // break the unfolded dual identity F∅IC's accounting verifies against.
+    // Later closure extensions bank inside `prepare_pass` (all post-F∅IC).
+    bank_closure_forcings(&root_cache.root_trail, 0, rc);
 
     // Over-estimate of `max_unfixed_rc`, maintained across EPT steps so the
     // per-step rc-fixing scan can be skipped when no variable can fix (§3.4).

@@ -189,11 +189,27 @@ fn regression_test_instances_match_expected_bounds() {
             SolveResult::VACConsistent,
             r(3),
         ),
+        (
+            // Must converge in bounded time: a hang here means a fixpoint-style
+            // forcing scan leaked into a conflict-analysis-reason path (see the
+            // fixture header).
+            "ca-alternating-reason-loop.lp",
+            SolveResult::VACConsistent,
+            rat(5, 3),
+        ),
+        (
+            "closure-bank-order-foic.lp",
+            SolveResult::VACConsistent,
+            rat(7, 2),
+        ),
         ("diminishing-step.lp", SolveResult::VACConsistent, r(1610)),
         (
             "dual_feasibility_violation-2.lp",
             SolveResult::VACConsistent,
-            r(0),
+            // The complete within-row BC fixpoint chains C1→C2→C0→C4 and the
+            // closure banks the forced t6_39_11_16=1 (obj 1619), which is the
+            // exact optimum (LP = IP = 1619); the bound was 0 before.
+            r(1619),
         ),
         (
             "dual_feasibility_violation-3.lp",
@@ -239,7 +255,11 @@ fn regression_test_instances_match_expected_bounds() {
         (
             "prooflog-infeasible-parity.lp",
             SolveResult::Infeasible,
-            r(3),
+            // The within-row BC fixpoint now finds the conflict at the very
+            // first closure build, before F∅IC banks anything, so the stale
+            // δ_∅ reported alongside Infeasible is 0 (it was 3 when the
+            // conflict was only reached later via elementary projection).
+            r(0),
         ),
         (
             "prooflog-integer-bound-chained-forcing.lp",
