@@ -1,104 +1,127 @@
 # VeriPB Proof Logging Notes
 
-## Proof Logging Principles
+## Purpose
 
-The proof mirrors the algorithm. Do not add proof-mode shortcuts that
-turn off a supported solver path just to make the proof easier to emit.
-No code path may emit an unchecked `a`, and no proof path may fall back
-from a certified claim to an unchecked assertion or weaker proof mode.
-If required provenance is missing, abort with a diagnostic and fix the
-transform that lost it.
+`--prooflog` writes two files for the last solver run:
 
-Emit faithful claims and let VeriPB reject incorrect ones. The emitter
-should not inspect proof-database contents to decide whether to emit a
-claim, suppress it, or choose a fallback. A VeriPB rejection means either
-the solver fact is wrong or proof mirroring is incomplete; both are bugs
-to fix at the source.
+- an OPB 0/1 ILP (`.opb`) containing the original objective and constraints;
+- a VeriPB proof (`.pbp`) certifying the reported lower bound, or certifying
+  infeasibility when the solver's contradiction is replayable by `rup`.
 
-Proof reasoning belongs in `ProofLog`. Solver-side code may expose solver
-facts and provenance, such as literals, soft-clause numbers, `SRef`s,
-CaDiCaL `(role,id)` pairs, LP row handles, and optimizer variables. It
-should not reconstruct proof-state facts, search the proof database, or
-choose proof fallbacks.
+The public entry point is `Solver::write_prooflog`; the CLI exposes it through
+`--prooflog`, `--proof-opb`, and `--proof-pbp`. The proof emitter is implemented
+in `src/prooflog.rs` and `vac::emit_prooflog`.
 
-Keep non-proof runs cheap. Proof-only vectors, maps, rendered strings,
-and canonicalization helpers should be allocated or populated only when
-proof logging is active, unless the data is also needed for normal solver
-behavior.
+## Supported Scope
 
-Keep solver algorithms readable. Put proof plumbing in focused helper
-functions so preprocessing and solving routines still read as solver
-algorithms. The helper boundary should pass solver facts, not proof
-internals.
+The current proof format supports non-negative objective coefficients. A
+negative objective coefficient is rejected with `ProofLogError::Unsupported`
+rather than encoded by complements.
 
-`ProofLit` is private proof identity owned by `ProofLog`. Public
-solver-facing APIs should pass typed solver or input facts. Private
-`ProofLog` workers convert those facts to `ProofLit` and render names
-only at print sites.
+Both inequalities and equalities are supported. Inequalities are emitted as one
+`>=` OPB row. Equalities are emitted as two rows: the original `>=` row and the
+negated `<=` row, also written in `>=` form. A VeriPB `pol` step chooses the row
+matching the sign of the equality's dual multiplier, so every cutting-plane
+multiplier remains non-negative.
 
-Strings are output only. Literal and proof-variable names must not be
-stored, compared, keyed on, or passed around as proof identity. Opaque
-labels are acceptable only when generated from stable object identity and
-declared at emission time.
+When an integer upper bound is set, the proof may use the unchecked VeriPB
+axiom `obj <= ub - 1` to derive reduced-cost fixings. This axiom is deliberately
+unchecked: the `.pbp` certifies only the lower bound, not the incumbent upper
+bound, and VeriPB will report unchecked assumptions. Do not add other unchecked
+`a` lines.
 
-Do not recover proof ids by content lookup. Clause literals, linear-row
-terms, and rendered literal names are not stable proof identity. If a
-past constraint must be cited, thread or hold its id through a real
-solver-owned handle such as an `SRef`, LP row handle, CaDiCaL
-`(role,id)`, soft clause number, input clause number, or another stable
-owner.
+## Proof Shape
 
-Preserve proof-sensitive order explicitly. Re-keying from strings to
-registry ids, maps, or unordered containers can change emitted `pol` and
-`rup` order. If a proof step depends on order, store that order
-deliberately.
+The emitted `.opb` is the original LP treated as a 0/1 ILP: `min: obj`, with
+constraints in OPB `>=` form and variables named `x1`, `x2`, ...
 
-Honor subsolver deletions. When CaDiCaL, MaxPRE, or another subsolver
-deletes a clause, mirror that deletion into the proof by default. A proof
-database that keeps everything alive hides stale citations and grows
-without bound. Exceptions must be justified at the call site:
+The `.pbp` mirrors the data the VAC solver actually produced:
 
-- Convert the proof id to reference-counted ownership when another live
-  owner still needs it. Emit `del` only when the last reference drops.
-- Keep a constraint alive only when a documented downstream step
-  provably needs that specific id and there is no cheaper re-derivation.
+1. If an upper bound is present, emit `obj <= ub - 1` as the single allowed
+   unchecked axiom.
+2. For each reduced-cost-fixing group, emit a `pol` derivation from that
+   group's stored `rc_slack` multipliers and the upper-bound axiom, then emit
+   the fixing literal as `rup`.
+3. Replay bound-consistency consequences as `rup` units when they are needed by
+   later groups or by the final folded bound.
+4. Emit a final `pol` deriving `obj >= ceil(delta_zero)` from the converged dual
+   state, using row multipliers, literal axioms, and any derived BC units that
+   must be folded.
+5. Finish with `conclusion BOUNDS <lb> INF`. For unconditional BC infeasibility,
+   the conclusion is `BOUNDS INF INF`.
 
-A blanket "never delete" policy is not acceptable. If a deletion strands
-a later citation, find the missing live reference or restoration path.
+`ReducedCosts` remains the source of truth for dual state. The proof code should
+consume solver facts already produced by solving: `rc_slack`, reduced-cost
+fixing groups, the converged BC closure, the lower bound, and the infeasibility
+source.
 
-## Emit Claims, Not Pre-Checks
+## Integer Bounds and Folding
 
-A proof line is the solver's *claim* about an operation it just performed,
-written in VeriPB's language. Emit the certification the operation logically
-warrants, on the assumption that the rest of the solver is correct, and let
-VeriPB check it. The emitter's job is to state the claim faithfully; deciding
-whether the claim holds is VeriPB's job.
+Pure LP-dual reconstruction proves bounds with non-negative combinations of the
+OPB rows plus literal axioms. VAC can also bank integer bounds from
+bound-consistency forcing: a BC-forced variable may round a fractional LP value
+to 0 or 1 and raise `delta_zero` above the LP optimum while still preserving the
+integer guarantee `delta_zero <= IP_opt`.
 
-When preprocessing fixes a pure literal, the certification is one line:
+The proof path handles these bounds by folding derived BC units into the final
+`pol`:
 
-    red 1 ~x4 >= 1 : x4 -> 0 ;
+- a variable forced to 0 is folded by the derived `~x >= 1` unit;
+- a variable forced to 1 is folded by the derived `x >= 1` unit and by the
+  corresponding `b'_i = b_i - a_ik` substitution.
 
-That line *is* the meaning of "x4 is pure, so fix it false." If x4 really is
-pure, VeriPB autoproves the redundancy proofgoals — under the witness, every
-constraint holding the opposite literal `x4` reduces to something it can RUP.
-We do not re-derive that fact in the emitter before writing the line.
+If neither the floored dual reconstruction nor the folded reconstruction can
+recover the reported lower bound, `write_prooflog` returns
+`ProofLogError::BoundNotCertifiable`. Do not paper over this with an unchecked
+assertion; either the proof emitter is missing provenance, or the solver state
+cannot currently be represented by this certificate.
 
-If a faithfully-emitted certification is **rejected**, that is the proof
-system doing its job — it has surfaced a bug, of one of two kinds:
+## Infeasibility
 
-- the solver is wrong (the "pure" literal was not actually pure): a real bug,
-  fix it at its source; or
-- proof emission is incomplete — usually the proof database has **drifted**
-  from the solver's formula because a reduction the solver made was not
-  mirrored into the proof (e.g. a clause the solver deleted still sits in
-  VeriPB's database). Fix the mirroring so the database reflects solver state.
+The proof logger emits an infeasibility refutation only when the solver records
+`InfeasibilitySource::BoundConsistency`. That proof is a `rup` contradiction:
+VeriPB replays the same integer propagation over the OPB rows and already
+derived units.
 
-What you must **not** do is have the emitter inspect the proof database,
-predict whether VeriPB will accept the step, and fall back to an unchecked
-`a` assertion when it would not. That suppresses the exact signal the proof
-exists to provide, and conflates "the solver might be buggy" (VeriPB's job to
-catch) with "our emission is incomplete" (our job to fix). Such predictive
-guards are at best transitional scaffolding around incomplete database
-mirroring; the target state is faithful mirroring plus unconditional
-emission, where a rejection always means a bug.
+Elementary-projection / LP-Farkas conflicts are not replayable by the current
+`rup` refutation path. For those, `write_prooflog` returns
+`ProofLogError::Infeasible` instead of emitting a proof.
 
+## Engineering Principles
+
+Emit faithful claims and let VeriPB check them. A VeriPB rejection means either
+the solver fact is wrong or the proof emission failed to mirror enough solver
+state. Both are bugs to fix at their source.
+
+Keep proof-only work off normal runs. Proof-only vectors, maps, rendered
+strings, and denominator-clearing helpers should be populated only when proof
+logging or certificate collection is active, unless the data is also needed by
+normal solving.
+
+Keep solver algorithms readable. Put proof-specific arithmetic and rendering in
+focused helpers (`src/prooflog.rs`, `vac::emit_prooflog`, and nearby helper
+functions). Solver code should expose typed solver facts; proof code should
+translate those facts into OPB/PBP rows.
+
+Strings are output only. Variable names such as `x1` and row ids are rendering
+details, not durable solver identity. Solver-facing APIs should pass `VarId`,
+`ConstraintId`, `RcFixGroup`, and structured multipliers rather than rendered
+tokens.
+
+Preserve proof-sensitive order explicitly. OPB row ids are assigned in
+`ConstraintId` order, with an equality's `<=` row immediately after its `>=`
+row. Reduced-cost-fixing groups are emitted in solve order. If a proof step
+depends on unit-propagation order, thread the solver's order through explicitly
+rather than relying on maps or string sorting.
+
+Do not add proof-mode shortcuts that change solver behavior just to make a
+certificate easier to emit. If required provenance is missing, return a precise
+`ProofLogError`, add a focused regression, and fix the transform that lost the
+provenance.
+
+## Tests
+
+`tests/prooflog_tests.rs` contains deterministic examples and runs `veripb`
+when it is available on `PATH`. `tests/prooflog_fuzz.rs` is an ignored
+randomized sweep for small instances; enable `VACLP_FUZZ_VERIPB=1` to check
+emitted proofs with VeriPB during the sweep.
