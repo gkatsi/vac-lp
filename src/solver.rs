@@ -235,9 +235,17 @@ pub struct Solver {
     rc: ReducedCosts,
     /// Upper bound on the optimum used for reduced-cost fixing (if set).
     upper_bound: Option<Rational>,
-    /// Whether to verify the current dual solution after each improving
-    /// iteration inside `solve()`.
+    /// Whether to verify the dual solution at termination inside `solve()`.
+    /// Requires [`pure_lp`](Self::pure_lp); the check is an exact LP-dual oracle
+    /// (see `vac::verify_dual`).
     verify_dual_each_iteration: bool,
+    /// Pure-LP mode: solve the raw LP relaxation. Disables both reduced-cost fixing
+    /// and bound-consistency forcing (no crisp closure, CA wall 0), so δ_∅ moves
+    /// only by EPT/FOIC dual ascent and is an exact LP-dual bound (`≤ LP_opt`). The
+    /// full solver's tighter BC integer bounds (δ_∅ > LP_opt) are given up here;
+    /// they are certified by `--prooflog` + VeriPB instead. Enables the exact
+    /// terminal [`verify_dual`](vac::verify_dual) check.
+    pure_lp: bool,
     /// Whether to collect per-fixing dual certificates during `solve()` for
     /// export. Independent of `verify_dual_each_iteration`: collection is cheap
     /// (a multiplier snapshot per fixing event), the per-iteration verify is not.
@@ -290,6 +298,7 @@ impl Solver {
             rc: ReducedCosts::new(&[], 0),
             upper_bound: None,
             verify_dual_each_iteration: false,
+            pure_lp: false,
             collect_certificate: false,
             certificate: Vec::new(),
             fixed_literals: Vec::new(),
@@ -345,6 +354,7 @@ impl Solver {
             rc: ReducedCosts::new(&obj, num_constraints),
             upper_bound: None,
             verify_dual_each_iteration: false,
+            pure_lp: false,
             collect_certificate: false,
             certificate: Vec::new(),
             fixed_literals: Vec::new(),
@@ -504,6 +514,7 @@ impl Solver {
             self.upper_bound,
             &mut rc_fixed,
             self.verify_dual_each_iteration,
+            self.pure_lp,
             &mut vac_stats,
             &mut cert,
             Some(&mut self.bc_closure),
@@ -579,10 +590,19 @@ impl Solver {
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
     }
 
-    /// Enable or disable dual verification after each improving iteration
-    /// inside `solve()`.
+    /// Enable or disable terminal dual verification inside `solve()`. Requires
+    /// [`set_pure_lp(true)`](Self::set_pure_lp): the check is an exact LP-dual
+    /// oracle, sound only when reduced-cost fixing and BC-forcing are both off.
     pub fn set_verify_dual_each_iteration(&mut self, enabled: bool) {
         self.verify_dual_each_iteration = enabled;
+    }
+
+    /// Enable or disable pure-LP mode: solve the raw LP relaxation with no
+    /// reduced-cost fixing and no bound-consistency forcing, so δ_∅ is an exact
+    /// LP-dual bound (`≤ LP_opt`). Required for
+    /// [`set_verify_dual_each_iteration`](Self::set_verify_dual_each_iteration).
+    pub fn set_pure_lp(&mut self, enabled: bool) {
+        self.pure_lp = enabled;
     }
 
     /// Enable or disable collection of per-fixing dual certificates during

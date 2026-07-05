@@ -326,21 +326,40 @@ fn regression_test_instances_match_expected_bounds() {
 
 /// Regression: `verify_dual`'s bound identity
 /// `delta_zero == Σ rc_slack·b − Σ rc0` omitted the negative-objective offset
-/// `Σ min(obj,0)`, so an *improving* F0IC pass on an instance with negative
-/// objective coefficients panicked under `--verify-dual` (on both backends).
-/// Solving with verification enabled must not panic; the certified bound is
-/// `-13/2`. (The dyadic backend coarsens to a looser but still valid bound and
-/// is covered for this fixture by `scripts/dyadic_regression.sh --verify-dual`.)
+/// `Σ min(obj,0)`, so an instance with negative objective coefficients panicked
+/// under `--verify-dual`. The terminal `--pure-lp` check must not panic; the
+/// certified LP bound is `-13/2`. (The dyadic backend coarsens to a looser but
+/// still valid bound and is covered by `scripts/dyadic_regression.sh`.)
 #[cfg(not(feature = "dyadic"))]
 #[test]
 fn verify_dual_handles_negative_objective_offset() {
     let input = fs::read_to_string("instances/fixtures/negative-objective-foic.lp").unwrap();
     let (model, _warning) = parse_lp(&input).unwrap();
     let mut s = Solver::from_model_with_budget(model, u64::MAX);
+    s.set_pure_lp(true);
     s.set_verify_dual_each_iteration(true);
     let result = s.solve(); // panics here pre-fix
     assert_eq!(result, SolveResult::VACConsistent);
     assert_eq!(s.lower_bound(), rat(-13, 2));
+}
+
+/// Regression for the `bound-exceeds-residual-dual` fixture, the lone case that
+/// used to red the dyadic-soundness gate. The full solver BC-forces `c3: x1 >= 1`
+/// and banks δ_∅ = 3 (the integer optimum), whose forcing multiplier is only
+/// materialized at termination — so `--verify-dual` used to panic mid-solve.
+/// `--pure-lp` builds no closure at all, so the solve runs on the raw LP
+/// relaxation: δ_∅ = 5/2 ≤ LP_opt (both backends), and the terminal `verify_dual`
+/// certifies it with an exact dual identity, no panic.
+#[test]
+fn pure_lp_verify_dual_certifies_lp_bound() {
+    let input =
+        std::fs::read_to_string("instances/fixtures/bound-exceeds-residual-dual.lp").unwrap();
+    let (model, _warning) = vac_lp::lp_parser::parse_lp(&input).unwrap();
+    let mut s = Solver::from_model_with_budget(model, u64::MAX);
+    s.set_pure_lp(true);
+    s.set_verify_dual_each_iteration(true);
+    assert_eq!(s.solve(), SolveResult::VACConsistent); // panicked pre-fix
+    assert_eq!(s.lower_bound(), vac_lp::rational::rat(5, 2));
 }
 
 /// Negative-coefficient constraint: -x1 >= -1 ↔ x1 <= 1 (always satisfied).

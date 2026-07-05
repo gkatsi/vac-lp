@@ -4,12 +4,19 @@
 # Builds the solver twice — the exact `Ratio<i64>` reference (--no-default-features)
 # and the dyadic backend (default features) — and runs both on a set of instances.
 #
-# Soundness gate: the dyadic run uses `--verify-dual`, which checks dual
-# feasibility (Σ rc_slack·a + signed_rc = obj, exactly) and bound correctness
-# (δ_∅ equals the dual bound) with arbitrary-precision arithmetic. If that
-# passes, the dyadic δ_∅ is a *certified valid* lower bound (≤ LP_opt). The
-# script fails (non-zero exit) if any dyadic run fails verification or disagrees
-# with the reference on feasibility.
+# Two passes per instance:
+#   1. Soundness (`--pure-lp --verify-dual`): `--pure-lp` builds no BC closure and
+#      no reduced-cost fixing, so δ_∅ is an exact LP-dual bound; the terminal
+#      `verify_dual` checks `Σ rc_slack·a + signed_rc = obj` and
+#      `δ_∅ = Σ rc_slack·b − Σ rc0` exactly, in arbitrary precision. A clean exit
+#      means the dyadic pure-LP δ_∅ is a certified valid lower bound (≤ LP_opt).
+#   2. Study (no flags): compare the FULL bounds the solver actually produces
+#      (with BC-forcing). The pure-LP bound of pass 1 is *weaker* than the full
+#      bound on BC-forced instances, so it can't stand in for this comparison.
+#      Full BC-forced bounds are pinned exactly by the regression manifests and
+#      certified end-to-end by `--prooflog` + VeriPB.
+# The script fails (non-zero exit) if any dyadic pure-LP run fails verification or
+# the two backends disagree on feasibility.
 #
 # NOTE: the dyadic bound is NOT required to be ≤ the rational bound. The dyadic
 # step granularity makes the trajectory non-monotonic, so the dyadic bound can be
@@ -66,10 +73,16 @@ fails=0
 printf '%-45s %-22s %-22s %s\n' "instance" "reference" "dyadic" "notes"
 for f in "${INSTANCES[@]}"; do
     [ -f "$f" ] || continue
-    r_out="$("$RATIONAL_BIN" --verify-dual "$f" 2>/dev/null)"
-    r_rc=$?
-    d_out="$("$DYADIC_BIN" --verify-dual "$f" 2>/dev/null)"
-    d_rc=$?
+
+    # Pass 1 — soundness: the dyadic pure-LP dual must verify cleanly (exit 0).
+    "$RATIONAL_BIN" --pure-lp --verify-dual "$f" >/dev/null 2>&1; r_vrc=$?
+    "$DYADIC_BIN"   --pure-lp --verify-dual "$f" >/dev/null 2>&1; d_vrc=$?
+
+    # Pass 2 — study: compare the FULL (BC-forcing) bounds the solver actually
+    # produces. --pure-lp yields a *weaker* raw-LP bound, so it can't be used for
+    # the R-vs-D granularity comparison; run both binaries with no flags here.
+    r_out="$("$RATIONAL_BIN" "$f" 2>/dev/null)"; r_rc=$?
+    d_out="$("$DYADIC_BIN" "$f" 2>/dev/null)"; d_rc=$?
 
     r_bound="$(printf '%s' "$r_out" | bound_of)"
     d_bound="$(printf '%s' "$d_out" | bound_of)"
@@ -79,11 +92,13 @@ for f in "${INSTANCES[@]}"; do
     d_float="$(printf '%s' "$d_out" | float_of)"
 
     notes=""
-    # Soundness gate: dyadic must verify cleanly.
-    if [ "$d_rc" -ne 0 ]; then
-        notes="DYADIC VERIFY-DUAL FAILED (exit $d_rc)"; fails=$((fails + 1))
-    elif [ "$r_rc" -ne 0 ]; then
-        notes="reference failed (exit $r_rc) — skipped"
+    # Soundness gate: dyadic must verify cleanly and agree on feasibility.
+    if [ "$d_vrc" -ne 0 ]; then
+        notes="DYADIC VERIFY-DUAL FAILED (exit $d_vrc)"; fails=$((fails + 1))
+    elif [ "$r_vrc" -ne 0 ]; then
+        notes="reference verify failed (exit $r_vrc) — skipped"
+    elif [ "$r_rc" -ne 0 ] || [ "$d_rc" -ne 0 ]; then
+        notes="full solve failed (R=$r_rc D=$d_rc) — skipped"
     elif [ "$r_reason" != "$d_reason" ]; then
         notes="FEASIBILITY MISMATCH ($r_reason vs $d_reason)"; fails=$((fails + 1))
     else

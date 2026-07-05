@@ -10,8 +10,9 @@
 //! Options:
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
-//!   --verify-dual          Verify dual multipliers after each iteration
-//!   --no-verify-dual       Disable per-iteration dual verification (default)
+//!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
+//!   --verify-dual          Verify the dual at termination (needs --pure-lp)
+//!   --no-verify-dual       Disable dual verification (default)
 //!   --output-format <fmt>  text (default) or json
 //!   --trace <path>         Write Perfetto trace to <path>
 //!   -q, --quiet            Only output the bound value
@@ -129,6 +130,7 @@ fn main() {
     let mut verbose = false;
     let mut trace_path: Option<String> = None;
     let mut verify_dual_each_iteration = false;
+    let mut pure_lp = false;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
     let mut print_non01_vars = false;
@@ -190,6 +192,9 @@ fn main() {
             }
             "--no-verify-dual" => {
                 verify_dual_each_iteration = false;
+            }
+            "--pure-lp" => {
+                pure_lp = true;
             }
             "-q" | "--quiet" => {
                 quiet = true;
@@ -277,8 +282,11 @@ fn main() {
             eprintln!("Options:");
             eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
             eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
-            eprintln!("  --verify-dual         Verify dual multipliers after each iteration");
-            eprintln!("  --no-verify-dual      Disable per-iteration dual verification (default)");
+            eprintln!(
+                "  --pure-lp             Solve the raw LP relaxation: no rc-fixing, no BC-forcing"
+            );
+            eprintln!("  --verify-dual         Verify the dual at termination (needs --pure-lp)");
+            eprintln!("  --no-verify-dual      Disable dual verification (default)");
             eprintln!("  --output-format <fmt> text (default) or json");
             eprintln!("  -q, --quiet           Only output the bound value");
             eprintln!("  --verb                Print one line per VAC/F0IC iteration");
@@ -361,9 +369,23 @@ fn main() {
         }
     }
 
+    // `--verify-dual` is an exact LP-dual oracle: it only holds on the raw LP
+    // relaxation, where δ_∅ ≤ LP_opt. Reduced-cost fixing and BC-forcing both bank
+    // tighter integer bounds (δ_∅ > LP_opt) with no LP-dual certificate, so require
+    // `--pure-lp` rather than let the check panic on a bound mismatch.
+    if verify_dual_each_iteration && !pure_lp {
+        eprintln!(
+            "error: --verify-dual requires --pure-lp (the dual check is an exact LP-dual\n\
+             oracle; reduced-cost fixing and BC-forcing bank integer bounds above LP_opt\n\
+             that have no LP-dual certificate — use --prooflog to certify those)"
+        );
+        process::exit(1);
+    }
+
     // Build solver from model.
     let mut solver = Solver::from_model_with_budget(model, tick_budget);
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
+    solver.set_pure_lp(pure_lp);
     if let Some(ub) = upper_bound {
         solver.set_upper_bound(ub);
     }
