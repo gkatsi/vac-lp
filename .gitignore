@@ -5,3 +5,14 @@
 
 # Shrinkray test-reducer working directory
 .shrinkray/
+
+# Local `perf record` profiles (see PERF_FINDINGS.md / PERF_REVIEW_*.md)
+*lp.data
+
+# Local performance-review scratch notes (carry a "DO NOT COMMIT" banner)
+/PERF_FINDINGS.md
+/PERF_REVIEW_*.md
+
+# Local build / benchmark artifacts
+/vac-lp-dyadic
+/miplib-2017
