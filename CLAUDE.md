@@ -2,22 +2,31 @@
 
 ## Build and test
 
+The **default features select the dyadic `{base, exp}` scalar backend**; the
+exact `Ratio<i64>` reference (oracle) backend is `--no-default-features`. CI
+runs both backends for lint/test; benches are Rational-backend artifacts and
+build only with `--no-default-features`.
+
 ```bash
-cargo fmt --all                                          # format
-cargo clippy --workspace --all-targets -- -D warnings   # lint (zero warnings)
-cargo test --workspace                                   # all tests
-cargo build -p vac-lp --bin vac-lp                      # standalone binary
-cargo bench --bench vac_bench -- --test                 # compile-check benchmarks
+cargo fmt --all                                                 # format
+cargo clippy --workspace --lib --bins --tests -- -D warnings   # lint, dyadic (zero warnings)
+cargo clippy --workspace --all-targets --no-default-features -- -D warnings  # lint, rational
+cargo test --workspace                                          # all tests (dyadic)
+cargo test --workspace --no-default-features                    # all tests (rational)
+cargo build -p vac-lp --bin vac-lp                              # standalone binary (dyadic)
+cargo bench --no-default-features --bench vac_bench -- --test  # compile-check benchmarks
 ```
 
-CI (`.gitlab-ci.yml`) runs exactly these checks in order: lint → test → bench.
-All must pass before merging.
+CI (`.gitlab-ci.yml`) runs exactly these checks in order: lint → test → bench →
+regression. All must pass before merging.
 
 ## Project structure
 
 ```
 src/           Core library (rlib + staticlib for C++ linking)
   rational.rs     Exact arithmetic: Rational = Ratio<i64>
+  dyadic.rs       Dyadic {base, exp} scalar (base · 2^exp)
+  scalar.rs       ActiveScalar alias: Dyadic (default) or Rational (--no-default-features)
   model.rs        VarId, ConstraintId, ModelBuilder
   sparse.rs       CSR (ConstraintMatrix) and CSC (VariableIndex)
   reduced_costs.rs  rc[j], rc_slack[i], delta_zero

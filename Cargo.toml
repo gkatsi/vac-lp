@@ -10,10 +10,11 @@ edition = "2024"
 crate-type = ["rlib", "staticlib"]
 
 [features]
-default = []
-# Selects the experimental dyadic `{base, exp}` scalar backend in `scalar.rs`
-# (`ActiveScalar`) instead of the exact `Ratio<i64>` reference. Not yet wired
-# through the solver — switch point for the upcoming port.
+# The dyadic backend is the default; build with `--no-default-features` for the
+# exact `Ratio<i64>` reference (oracle) backend.
+default = ["dyadic"]
+# Selects the dyadic `{base, exp}` scalar backend in `scalar.rs` (`ActiveScalar`)
+# instead of the exact `Ratio<i64>` reference.
 dyadic = []
 
 [dependencies]

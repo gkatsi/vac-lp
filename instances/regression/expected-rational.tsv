@@ -1,0 +1,24 @@
+# Longer-running regression instances driven by scripts/regression.sh — exact
+# `Ratio<i64>` reference (oracle) backend (`--no-default-features`).
+#
+# Each instance is xz-compressed and stored via Git LFS (see ../../.gitattributes).
+# The solver is deterministic, so a run-to-completion solve must reproduce the
+# exact lower bound and stop reason recorded here. A mismatch is a regression.
+#
+# Columns (tab-separated):
+#   file              compressed instance under instances/regression/
+#   stop_reason       expected SolveResult: VAC-consistent | infeasible | budget-exhausted
+#   num               expected lower-bound numerator   (exact Rational)
+#   den               expected lower-bound denominator
+#
+# No tick budget is imposed: every instance below converges in reasonable time
+# (longest ~22s). Add new instances by dropping the .lp.xz file here, tracking it
+# in .gitattributes, and appending a row. Re-derive expected values with:
+#   cargo build --release --no-default-features -p vac-lp --bin vac-lp
+#   target/release/vac-lp --output-format json <instance.lp>
+#
+# file	stop_reason	num	den
+very-long-running.lp.xz	VAC-consistent	30560	1
+af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	2244293	216000
+judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	5047	12
+problem.lp.xz	VAC-consistent	590945	4

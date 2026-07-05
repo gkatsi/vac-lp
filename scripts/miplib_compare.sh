@@ -5,7 +5,7 @@
 # the results:
 #   - SoPlex, exact rational LP optimum (`--solvemode=2`): the ground truth.
 #   - vac-lp, `Ratio<i64>` backend: the VAC lower bound (≤ LP_opt).
-#   - vac-lp, `--features dyadic` backend: the dyadic VAC lower bound.
+#   - vac-lp, dyadic backend (default features): the dyadic VAC lower bound.
 #
 # Purpose: measure how the dyadic backend (finest-step-with-exponent-cap, see
 # PERF_FINDINGS / --refine-max-exp) compares to the exact `Ratio` backend and
@@ -61,10 +61,10 @@ cleanup() { rm -rf "$RATIONAL_BIN" "$DYADIC_BIN" "$WORK"; }
 trap cleanup EXIT
 
 echo "Building reference (Ratio<i64>) binary..." >&2
-cargo build --quiet --release --bin vac-lp || exit 1
+cargo build --quiet --release --no-default-features --bin vac-lp || exit 1
 cp target/release/vac-lp "$RATIONAL_BIN"; chmod +x "$RATIONAL_BIN"
 echo "Building dyadic binary..." >&2
-cargo build --quiet --release --features dyadic --bin vac-lp || exit 1
+cargo build --quiet --release --bin vac-lp || exit 1
 cp target/release/vac-lp "$DYADIC_BIN"; chmod +x "$DYADIC_BIN"
 
 # Instance list.

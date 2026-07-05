@@ -30,35 +30,38 @@ fmt:
   script:
     - cargo fmt --all -- --check
 
+# Default features = dyadic backend. Benches are deliberately excluded: they
+# are Rational-backend performance artifacts (e.g. they stress the Ratio<i64>
+# GCD comparator with non-dyadic costs), so they are scoped out via
+# --lib --bins --tests rather than --all-targets. They are covered by the
+# clippy-rational leg below.
 clippy:
   stage: lint
   script:
-    - cargo clippy --workspace --all-targets -- -D warnings
+    - cargo clippy --workspace --lib --bins --tests -- -D warnings
 
-# Dyadic backend (`--features dyadic`). Benches are deliberately excluded: they
-# are Rational-backend performance artifacts (e.g. they stress the Ratio<i64>
-# GCD comparator with non-dyadic costs), so they are scoped out via
-# --lib --bins --tests rather than --all-targets.
-clippy-dyadic:
+# Exact `Ratio<i64>` reference (oracle) backend, including benches.
+clippy-rational:
   stage: lint
   script:
-    - cargo clippy --workspace --lib --bins --tests --features dyadic -- -D warnings
+    - cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 
 # ── Test ──────────────────────────────────────────────────────────────────────
 
+# Default features = dyadic backend. Tests that assert exact rational LP optima
+# or exercise Ratio<i64>-specific overflow are gated out with
+# #[cfg(not(feature = "dyadic"))]; the dyadic solver's end-to-end soundness is
+# covered by the dyadic-soundness job below.
 test:
   stage: test
   script:
     - cargo test --workspace
 
-# Same suite under the dyadic backend. Tests that assert exact rational LP optima
-# or exercise Ratio<i64>-specific overflow are gated out with
-# #[cfg(not(feature = "dyadic"))]; the dyadic solver's end-to-end soundness is
-# covered by the dyadic-soundness job below.
-test-dyadic:
+# Same suite under the exact `Ratio<i64>` reference (oracle) backend.
+test-rational:
   stage: test
   script:
-    - cargo test --workspace --features dyadic
+    - cargo test --workspace --no-default-features
 
 binary-smoke:
   stage: test
@@ -70,10 +73,12 @@ binary-smoke:
 
 # ── Bench (compile check only) ────────────────────────────────────────────────
 
+# Benches are Rational-backend performance artifacts (see the clippy note), so
+# they build against the reference backend.
 bench-build:
   stage: bench
   script:
-    - cargo bench --bench vac_bench -- --test
+    - cargo bench --no-default-features --bench vac_bench -- --test
 
 # ── Regression (longer-running, LFS instances) ────────────────────────────────
 #
@@ -91,6 +96,18 @@ regression:
   script:
     - cargo build --release -p vac-lp --bin vac-lp
     - ./scripts/regression.sh
+
+# Same instances under the exact `Ratio<i64>` reference (oracle) backend, pinned
+# by its own manifest (the backends converge to different exact bounds).
+regression-rational:
+  stage: regression
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq g++ git-lfs xz-utils
+    - git lfs install
+    - git lfs pull
+  script:
+    - cargo build --release -p vac-lp --bin vac-lp --no-default-features --target-dir target/rational
+    - VAC_LP_BIN=target/rational/release/vac-lp MANIFEST=instances/regression/expected-rational.tsv ./scripts/regression.sh
 
 # Builds the Rational reference and the dyadic binary, runs both on the fixtures,
 # and asserts every dyadic bound is dual-certified valid (≤ LP_opt) and agrees

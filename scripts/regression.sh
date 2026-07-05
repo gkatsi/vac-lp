@@ -11,6 +11,9 @@
 # Usage:
 #   scripts/regression.sh                 # build release binary if needed, run all
 #   VAC_LP_BIN=/path/to/vac-lp scripts/regression.sh
+#   MANIFEST=instances/regression/expected-rational.tsv scripts/regression.sh
+#                                         # pin against a different manifest (the
+#                                         # backends converge to different bounds)
 #   REGRESSION_TIMEOUT=900 scripts/regression.sh   # per-instance wall-clock guard (s)
 #
 # Exit status: 0 if every instance matches, 1 otherwise.
@@ -19,7 +22,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTANCE_DIR="$ROOT/instances/regression"
-MANIFEST="$INSTANCE_DIR/expected.tsv"
+MANIFEST="${MANIFEST:-$INSTANCE_DIR/expected.tsv}"
 TIMEOUT="${REGRESSION_TIMEOUT:-900}"
 
 # Locate (or build) the release binary.

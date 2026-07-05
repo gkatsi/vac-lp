@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Dyadic-backend regression harness (§3.1, scalar-backend study).
 #
-# Builds the solver twice — the exact `Ratio<i64>` reference and the experimental
-# `--features dyadic` backend — and runs both on a set of instances.
+# Builds the solver twice — the exact `Ratio<i64>` reference (--no-default-features)
+# and the dyadic backend (default features) — and runs both on a set of instances.
 #
 # Soundness gate: the dyadic run uses `--verify-dual`, which checks dual
 # feasibility (Σ rc_slack·a + signed_rc = obj, exactly) and bound correctness
@@ -31,12 +31,12 @@ cleanup() { rm -f "$RATIONAL_BIN" "$DYADIC_BIN"; }
 trap cleanup EXIT
 
 echo "Building reference (Ratio<i64>) binary..."
-cargo build --quiet --release --bin vac-lp || exit 1
+cargo build --quiet --release --no-default-features --bin vac-lp || exit 1
 cp target/release/vac-lp "$RATIONAL_BIN"
 chmod +x "$RATIONAL_BIN"
 
 echo "Building dyadic binary..."
-cargo build --quiet --release --features dyadic --bin vac-lp || exit 1
+cargo build --quiet --release --bin vac-lp || exit 1
 cp target/release/vac-lp "$DYADIC_BIN"
 chmod +x "$DYADIC_BIN"
 

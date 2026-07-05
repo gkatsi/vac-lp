@@ -17,23 +17,24 @@ step "fmt"
 cargo fmt --all -- --check || fail "cargo fmt: run 'cargo fmt --all' to fix"
 pass "fmt"
 
+# Default features = dyadic backend. Benches are Rational-only perf artifacts,
+# so scope them out of --all-targets (see .gitlab-ci.yml clippy).
 step "clippy"
-cargo clippy --workspace --all-targets -- -D warnings || fail "clippy"
+cargo clippy --workspace --lib --bins --tests -- -D warnings || fail "clippy"
 pass "clippy"
 
-# Dyadic backend: benches are Rational-only perf artifacts, so scope out of
-# --all-targets (see .gitlab-ci.yml clippy-dyadic).
-step "clippy (dyadic)"
-cargo clippy --workspace --lib --bins --tests --features dyadic -- -D warnings || fail "clippy (dyadic)"
-pass "clippy (dyadic)"
+# Exact Ratio<i64> reference (oracle) backend, including benches.
+step "clippy (rational)"
+cargo clippy --workspace --all-targets --no-default-features -- -D warnings || fail "clippy (rational)"
+pass "clippy (rational)"
 
 step "test"
 cargo test --workspace || fail "cargo test --workspace"
 pass "test"
 
-step "test (dyadic)"
-cargo test --workspace --features dyadic || fail "cargo test --workspace --features dyadic"
-pass "test (dyadic)"
+step "test (rational)"
+cargo test --workspace --no-default-features || fail "cargo test --workspace --no-default-features"
+pass "test (rational)"
 
 step "binary smoke"
 cargo build -p vac-lp --bin vac-lp || fail "cargo build vac-lp"
@@ -44,8 +45,10 @@ cargo run -p vac-lp --bin vac-lp -- --output-format json instances/fixtures/work
 cargo build -p vac-calibrate || fail "cargo build vac-calibrate"
 pass "binary smoke"
 
+# Benches are Rational-backend perf artifacts, so build them against the
+# reference backend (see .gitlab-ci.yml bench-build).
 step "bench (compile check)"
-cargo bench --bench vac_bench -- --test || fail "bench compile"
+cargo bench --no-default-features --bench vac_bench -- --test || fail "bench compile"
 pass "bench (compile check)"
 
 echo -e "\n${GREEN}${BOLD}All checks passed.${RESET}"
