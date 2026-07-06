@@ -1257,8 +1257,10 @@ fn weaken_direction_with_root_units(
     true
 }
 
-/// Verify the LP-dual invariants of the converged reduced-cost state; panics on
-/// any violation.
+/// Verify the LP-dual invariants of the current reduced-cost state; panics on
+/// any violation. In pure-LP mode the identity is a per-step invariant, so this
+/// is called after every EPT step and FOIC pass (and once more at convergence),
+/// not just at termination.
 ///
 /// Sound **only in pure-LP mode** (`--pure-lp`), where reduced-cost fixing and
 /// bound-consistency forcing are both disabled (no crisp closure, CA wall 0), so
@@ -2497,6 +2499,8 @@ pub fn vac_with_stats(
         nv,
         &mut rc_fixed_set,
         rc_fixed,
+        verify_dual_each_iteration,
+        pure_lp,
         stats,
         cert,
     );
@@ -2810,6 +2814,14 @@ pub fn vac_with_stats(
                     if Dyadic::from_rational_exact(k).is_none() {
                         stats.nondyadic_steps += 1;
                     }
+                    if verify_dual_each_iteration && pure_lp {
+                        verify_dual(
+                            problem.matrix,
+                            problem.obj,
+                            rc,
+                            &format!("VAC step {} k={}", stats.ept_steps, k),
+                        );
+                    }
                     improved = true;
                     consecutive_discards = 0;
                     if let (Some(ub), Some(bound)) = (upper_bound, rc_fix_bound.as_mut()) {
@@ -2890,6 +2902,17 @@ pub fn vac_with_stats(
                         stats.nondyadic_steps += 1;
                     }
                     stats.ept_steps += 1;
+                    if verify_dual_each_iteration && pure_lp {
+                        verify_dual(
+                            problem.matrix,
+                            problem.obj,
+                            rc,
+                            &format!(
+                                "VAC headroom-capped step {} k={}",
+                                stats.ept_steps, applied_k
+                            ),
+                        );
+                    }
                     improved = true;
                     consecutive_discards = 0;
                     if let (Some(ub), Some(bound)) = (upper_bound, rc_fix_bound.as_mut()) {
@@ -2971,13 +2994,16 @@ pub fn vac_with_stats(
         &rc_fixed_set,
     );
 
-    // Terminal dual verification (pure-LP only). In pure-LP mode there is no crisp
-    // closure and no rc-fixing, so δ_∅ is an exact LP-dual bound and `verify_dual`'s
-    // identity holds over every variable (the materialize sweep above is a no-op —
-    // the trail is empty). Gated on `pure_lp`: with rc-fixing or BC-forcing the
-    // converged dual doesn't reconstruct δ_∅ this way. (The `verify_dual_each_iteration`
-    // flag independently drives `verify_rc_fix_certificate` above, which validates
-    // the rc-fixing regime the CLI's `--verify-dual` never enters.)
+    // Final dual verification (pure-LP only). The identity is checked after every
+    // EPT step and FOIC pass above; this closing check also covers the case where
+    // the solve converged with no improving step (so no per-iteration check fired).
+    // In pure-LP mode there is no crisp closure and no rc-fixing, so δ_∅ is an exact
+    // LP-dual bound and `verify_dual`'s identity holds over every variable (the
+    // materialize sweep above is a no-op — the trail is empty). Gated on `pure_lp`:
+    // with rc-fixing or BC-forcing the converged dual doesn't reconstruct δ_∅ this
+    // way. (The `verify_dual_each_iteration` flag independently drives
+    // `verify_rc_fix_certificate` above, which validates the rc-fixing regime the
+    // CLI's `--verify-dual` never enters.)
     if verify_dual_each_iteration && pure_lp {
         verify_dual(problem.matrix, problem.obj, rc, "converged (pure-LP)");
     }
@@ -3025,9 +3051,7 @@ pub fn foic(
     nv: usize,
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
-    // Retained for API/test compatibility; per-iteration FOIC verification was
-    // replaced by the single terminal `verify_dual` in `vac_with_stats`.
-    _verify_dual_each_iteration: bool,
+    verify_dual_each_iteration: bool,
 ) {
     foic_with_stats(
         matrix,
@@ -3039,6 +3063,10 @@ pub fn foic(
         nv,
         rc_fixed_set,
         rc_fixed,
+        verify_dual_each_iteration,
+        // Public `foic` has no pure-LP plumbing; per-pass verification is a no-op
+        // here (it requires pure-LP). `vac_with_stats` drives the real check.
+        false,
         &mut VacStats::default(),
         &mut CertLog::new(false),
     );
@@ -3055,6 +3083,8 @@ pub fn foic_with_stats(
     nv: usize,
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
+    verify_dual_each_iteration: bool,
+    pure_lp: bool,
     stats: &mut VacStats,
     cert: &mut CertLog,
 ) {
@@ -3075,6 +3105,13 @@ pub fn foic_with_stats(
         );
         if !improved {
             return;
+        }
+        // Per-pass dual verification (pure-LP only). In pure-LP mode FOIC does no
+        // rc-fixing (the upper bound is nulled) and there is no crisp closure, so
+        // δ_∅ is an exact LP-dual bound after every pass and `verify_dual`'s
+        // identity holds over every variable.
+        if verify_dual_each_iteration && pure_lp {
+            verify_dual(matrix, obj, rc, "FOIC pass");
         }
         on_event(VacEvent::Foic {
             bound: to_r(rc.delta_zero()),

@@ -11,7 +11,7 @@
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
-//!   --verify-dual          Verify the dual at termination (needs --pure-lp)
+//!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
 //!   --no-verify-dual       Disable dual verification (default)
 //!   --output-format <fmt>  text (default) or json
 //!   --trace <path>         Write Perfetto trace to <path>
@@ -285,7 +285,9 @@ fn main() {
             eprintln!(
                 "  --pure-lp             Solve the raw LP relaxation: no rc-fixing, no BC-forcing"
             );
-            eprintln!("  --verify-dual         Verify the dual at termination (needs --pure-lp)");
+            eprintln!(
+                "  --verify-dual         Verify the dual after every iteration (needs --pure-lp)"
+            );
             eprintln!("  --no-verify-dual      Disable dual verification (default)");
             eprintln!("  --output-format <fmt> text (default) or json");
             eprintln!("  -q, --quiet           Only output the bound value");
