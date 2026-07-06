@@ -259,6 +259,11 @@ pub struct Solver {
     /// Reduced-cost-fixing certificate groups from the most recent `solve()`,
     /// populated when `collect_certificate` (or verification) is enabled.
     certificate: Vec<RcFixGroup>,
+    /// BC-forced closure literals interleaved with `certificate`, each tagged with
+    /// the rc-fixed prefix length at which it became forced. The prooflog emitter
+    /// consumes this to emit a `rup` unit for every BC-forced literal in group
+    /// order without re-running propagation.
+    bc_forced_log: Vec<(VarId, bool, usize)>,
     /// Variables fixed by reduced-cost fixing in the most recent `solve()` call.
     fixed_literals: Vec<(VarId, bool)>,
     /// Converged crisp closure (rc-fixed ∪ BC-forced) from the most recent
@@ -308,6 +313,7 @@ impl Solver {
             fold_min: DEFAULT_FOLD_MIN,
             collect_certificate: false,
             certificate: Vec::new(),
+            bc_forced_log: Vec::new(),
             fixed_literals: Vec::new(),
             bc_closure: Vec::new(),
             budget,
@@ -365,6 +371,7 @@ impl Solver {
             fold_min: DEFAULT_FOLD_MIN,
             collect_certificate: false,
             certificate: Vec::new(),
+            bc_forced_log: Vec::new(),
             fixed_literals: Vec::new(),
             bc_closure: Vec::new(),
             budget,
@@ -564,7 +571,9 @@ impl Solver {
             bound_is_dyadic,
         };
         self.fixed_literals = rc_fixed;
-        self.certificate = cert.into_groups();
+        let (groups, bc_forced) = cert.into_parts();
+        self.certificate = groups;
+        self.bc_forced_log = bc_forced;
         self.last_infeasibility_source = None;
         let result = match reason {
             StopReason::VACConsistent => SolveResult::VACConsistent,
@@ -689,15 +698,14 @@ impl Solver {
                 obj: &self.obj,
                 var_names: &var_names,
             };
-            let mut ticks = TickCounter::unlimited();
             return Ok(emit_prooflog(
                 &problem,
                 &self.obj,
                 &effective_obj,
                 self.upper_bound,
                 &self.rc,
-                &mut ticks,
                 &self.certificate,
+                &self.bc_forced_log,
                 ProofGoal::Infeasible,
                 opb,
                 pbp,
@@ -813,15 +821,14 @@ impl Solver {
             obj: &self.obj,
             var_names: &var_names,
         };
-        let mut ticks = TickCounter::unlimited();
         let summary = emit_prooflog(
             &problem,
             &self.obj,
             &effective_obj,
             self.upper_bound,
             &self.rc,
-            &mut ticks,
             &self.certificate,
+            &self.bc_forced_log,
             ProofGoal::Bound {
                 final_bound: self.lower_bound(),
                 // Fold the converged BC-forced closure into the final pol only when

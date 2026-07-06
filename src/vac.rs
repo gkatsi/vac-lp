@@ -437,6 +437,13 @@ pub struct CertLog {
     groups: Vec<RcFixGroup>,
     /// Highwater mark of `rc_fixed.len()` already attributed to a group.
     recorded_len: usize,
+    /// BC-forced closure literals in discovery order, each tagged with the
+    /// rc-fixed prefix length at which it became forced (0 = forced by the rows
+    /// alone). Transferred from [`RootClosureCache`] at the end of the solve.
+    /// The prooflog emitter and [`verify_rc_fix_certificate`] consume this to
+    /// interleave `rup` BC units between the rc-fixing groups without re-running
+    /// bound-consistency propagation.
+    bc_forced: Vec<(VarId, bool, usize)>,
 }
 
 impl CertLog {
@@ -445,6 +452,7 @@ impl CertLog {
             enabled,
             groups: Vec::new(),
             recorded_len: 0,
+            bc_forced: Vec::new(),
         }
     }
 
@@ -453,9 +461,17 @@ impl CertLog {
         &self.groups
     }
 
-    /// Consume the log, yielding its certificate groups.
-    pub fn into_groups(self) -> Vec<RcFixGroup> {
-        self.groups
+    /// The BC-forced closure literals interleaved with the groups (see the field
+    /// doc). Each `(var, value, prefix)` is emitted as a `rup` unit before the
+    /// first group whose `prefix_len() >= prefix`.
+    pub fn bc_forced(&self) -> &[(VarId, bool, usize)] {
+        &self.bc_forced
+    }
+
+    /// Consume the log, yielding its certificate groups and interleaved BC-forced
+    /// literals.
+    pub fn into_parts(self) -> (Vec<RcFixGroup>, Vec<(VarId, bool, usize)>) {
+        (self.groups, self.bc_forced)
     }
 
     /// Snapshot the live dual `rc` as the certificate for the fixings appended to
@@ -715,13 +731,54 @@ struct RootClosureCache {
     /// identity copy of the original) — used by the fold-on/fold-off differential
     /// test and available as a tuning knob.
     fold_min: usize,
+
+    // ── Proof-log BC-forced literal log (proof/verify only) ───────────────────
+    /// When set, every BC-forced (`Propagated`) closure literal is logged in
+    /// discovery order, tagged with the rc-fixed *prefix length* at which it
+    /// became forced (0 = forced by the rows alone). The prooflog emitter and the
+    /// certificate verifier consume this to interleave `rup` BC units between
+    /// rc-fixing groups **without re-running propagation** — the closure is a
+    /// consumed solver fact, per VERIPB.md. Off (empty, zero cost) on normal
+    /// solves.
+    collect_bc: bool,
+    bc_log: Vec<(VarId, bool, usize)>,
+    /// Dedup marker (indexed by `VarId`): whether a variable is already in
+    /// `bc_log`, so the same forced literal is logged once at its earliest prefix.
+    bc_logged: Vec<bool>,
 }
 
 /// Default geometric-fold floor (see [`RootClosureCache::fold_min`]).
 pub const DEFAULT_FOLD_MIN: usize = 64;
 
+/// Log the BC-forced (`Propagated`) literals in `root_trail[from..]` into
+/// `bc_log` at `prefix` (their forcing rc-fixed prefix length), skipping rc-fixed
+/// (`Virtual`) entries and any variable already marked in `bc_logged`. A free
+/// function (not a method) so it borrows only these three fields, leaving the
+/// caller's `folded_matrix`/`folded_csc` borrow (`folded_problem`) intact.
+/// Proof/verify only — call sites gate on `collect_bc`.
+fn log_bc_forced(
+    root_trail: &Trail,
+    bc_log: &mut Vec<(VarId, bool, usize)>,
+    bc_logged: &mut [bool],
+    from: usize,
+    prefix: usize,
+) {
+    for (j, v) in root_trail.entries_from(from) {
+        if matches!(root_trail.reason(j), Reason::Propagated(_)) && !bc_logged[j.0 as usize] {
+            bc_logged[j.0 as usize] = true;
+            bc_log.push((j, v, prefix));
+        }
+    }
+}
+
 impl RootClosureCache {
-    fn new(matrix: &ConstraintMatrix, num_vars: usize, pure_lp: bool, fold_min: usize) -> Self {
+    fn new(
+        matrix: &ConstraintMatrix,
+        num_vars: usize,
+        pure_lp: bool,
+        fold_min: usize,
+        collect_bc: bool,
+    ) -> Self {
         let num_constraints = matrix.num_constraints();
         // Start with an identity fold (no crisp members): the folded matrix is a
         // structural copy of the original, so every slack built from it equals a
@@ -751,6 +808,9 @@ impl RootClosureCache {
             folded_len: 0,
             is_partial_crisp: vec![false; num_constraints],
             fold_min,
+            collect_bc,
+            bc_log: Vec::new(),
+            bc_logged: vec![false; num_vars],
         }
     }
 
@@ -788,8 +848,36 @@ impl RootClosureCache {
             var_names: problem.var_names,
         };
         if !self.valid {
+            // Proof-log: capture the root closure C(0) — literals forced by the
+            // rows alone, independent of any rc-fixing — so the emitter can fold
+            // them into the *first* rc-fixing group's `pol`s. The seeded build
+            // below would attribute them to the seed's prefix, one group too late.
+            // A throwaway tick counter keeps the deterministic solve trajectory
+            // untouched; a conflict here (rows infeasible) is ignored — the seeded
+            // build reports it as `Infeasible` and the Bound proof path never runs.
+            if self.collect_bc && !rc_fixed.is_empty() {
+                let mut scratch_ticks = TickCounter::unlimited();
+                let _ = rebuild_BC_closure(
+                    &folded_problem,
+                    rc,
+                    &mut scratch_ticks,
+                    &[],
+                    &mut self.root_trail,
+                    &mut self.root_slack,
+                    &mut self.queue,
+                    &mut self.propagation_buffers,
+                    self.pure_lp,
+                );
+                log_bc_forced(
+                    &self.root_trail,
+                    &mut self.bc_log,
+                    &mut self.bc_logged,
+                    0,
+                    0,
+                );
+            }
             // First build: seed every fixing and propagate all constraints.
-            if rebuild_BC_closure(
+            let conflict = rebuild_BC_closure(
                 &folded_problem,
                 rc,
                 ticks,
@@ -800,8 +888,21 @@ impl RootClosureCache {
                 &mut self.propagation_buffers,
                 self.pure_lp,
             )
-            .is_some()
-            {
+            .is_some();
+            // Log BC facts forced by the seed prefix (dedup skips C(0), logged
+            // above at prefix 0); attributed to the current rc-fixed prefix. Logged
+            // even on conflict: the pre-conflict forced literals are valid units the
+            // Infeasible proof's group `pol`s still fold.
+            if self.collect_bc {
+                log_bc_forced(
+                    &self.root_trail,
+                    &mut self.bc_log,
+                    &mut self.bc_logged,
+                    0,
+                    rc_fixed.len(),
+                );
+            }
+            if conflict {
                 return Err(StopReason::Infeasible(
                     InfeasibilitySource::BoundConsistency,
                 ));
@@ -825,7 +926,7 @@ impl RootClosureCache {
             // the top of the trail (above `root_len`); record them in `crisp_set`
             // and advance `root_len` so the CA wall covers them too.
             let prev_root_len = self.root_len;
-            if extend_BC_closure(
+            let conflict = extend_BC_closure(
                 &folded_problem,
                 rc,
                 ticks,
@@ -835,15 +936,28 @@ impl RootClosureCache {
                 &mut self.queue,
                 &mut self.propagation_buffers,
             )
-            .is_some()
-            {
-                return Err(StopReason::Infeasible(
-                    InfeasibilitySource::BoundConsistency,
-                ));
-            }
+            .is_some();
             self.rc_fixed_len = rc_fixed.len();
             for (j, v) in self.root_trail.entries_from(prev_root_len) {
                 crisp_set[j.0 as usize] = Some(v);
+            }
+            // Log BC facts newly forced by this batch of rc-fixings, attributed to
+            // the grown rc-fixed prefix so the emitter emits them after the group.
+            // Logged even on conflict: the pre-conflict forced literals are valid
+            // units the Infeasible proof's group `pol`s still fold.
+            if self.collect_bc {
+                log_bc_forced(
+                    &self.root_trail,
+                    &mut self.bc_log,
+                    &mut self.bc_logged,
+                    prev_root_len,
+                    self.rc_fixed_len,
+                );
+            }
+            if conflict {
+                return Err(StopReason::Infeasible(
+                    InfeasibilitySource::BoundConsistency,
+                ));
             }
             bank_closure_forcings(&self.root_trail, prev_root_len, rc);
             self.trail.reset_from(&self.root_trail);
@@ -1734,9 +1848,10 @@ fn materialize_forcing_multipliers(
 /// violation).
 ///
 /// Each [`RcFixGroup`] stores the consistent dual multipliers `slack` that
-/// justified one batch of rc-fixings. Replaying the rc-fixed prefix's BC closure
-/// forward with [`extend_BC_closure`], for each group we, **using only the stored
-/// multipliers** (never a stored `rc`/`δ_∅`, which would be vacuous):
+/// justified one batch of rc-fixings. Consuming the prefix's BC closure from
+/// `cert.bc_forced` (a solver fact — no re-propagation, matching the emitter),
+/// for each group we, **using only the stored multipliers** (never a stored
+/// `rc`/`δ_∅`, which would be vacuous):
 ///   1. re-derive every signed reduced cost `s[j] = Σ_i slack[i]·a_{ij} − obj[j]`
 ///      and the folded-LP bound `δ_∅ = Σ_i slack[i]·b'_i − Σ rc0(j) − Σ min(obj,0)`
 ///      (`b'_i` folds the prefix's BC-forced facts into the RHS, exactly as the
@@ -1746,16 +1861,10 @@ fn materialize_forcing_multipliers(
 ///      forbidden-value cost is `rc0(j) = max(s[j], 0)` if `v=1` else
 ///      `rc1(j) = max(−s[j], 0)`.
 ///
-/// `rc`/`ticks` are passed only to drive the structural BC-closure replay; no
-/// reduced-cost value from `rc` enters a certificate check.
-fn verify_rc_fix_certificate(
-    problem: &Problem<'_>,
-    obj: &[i64],
-    ub: Rational,
-    rc: &ReducedCosts,
-    ticks: &mut TickCounter,
-    cert: &CertLog,
-) {
+/// Like the emitter, this reconstructs only the LP-certifiable part of `δ_∅` from
+/// the stored slack; a fixing justified by an integer-banked `δ_∅ > LP_opt` (the
+/// Gap-2 residual) is not reconstructible here and still trips the step-3 assert.
+fn verify_rc_fix_certificate(problem: &Problem<'_>, obj: &[i64], ub: Rational, cert: &CertLog) {
     use num_bigint::BigInt;
     use num_rational::Ratio as BigRatio;
     type BigRational = BigRatio<BigInt>;
@@ -1768,22 +1877,19 @@ fn verify_rc_fix_certificate(
 
     let matrix = problem.matrix;
     let nv = obj.len();
-    let nc = matrix.num_constraints();
     let zero = rzero();
     let big_zero = int(0);
     let ub_big = BigRational::new(BigInt::from(*ub.numer()), BigInt::from(*ub.denom()));
 
-    // Incremental BC closure over the growing rc-fixed prefix. `crisp_set` is the
-    // full closure assignment (rc-fixed + BC-forced); `rc_fixed_set` is the
-    // rc-fixed subset, matching the live `verify_dual` folding semantics.
-    let mut trail = Trail::new(nv);
-    let mut slack_state = ConstraintSlack::new(matrix);
-    let mut queue = PropQueue::new(nc);
-    let mut bufs = PropagationBuffers::default();
+    // BC closure over the growing rc-fixed prefix, consumed as a solver fact from
+    // `cert.bc_forced` (each literal tagged with the prefix length at which it was
+    // forced) — no re-propagation, matching the emitter. `crisp_set` is the full
+    // closure assignment (rc-fixed + BC-forced); `rc_fixed_set` is the rc-fixed
+    // subset, matching the live `verify_dual` folding semantics.
     let mut crisp_set: Vec<Option<bool>> = vec![None; nv];
     let mut rc_fixed_set: Vec<Option<bool>> = vec![None; nv];
-    let mut closed_len = 0usize;
     let mut rc_fixed_count = 0usize;
+    let mut bc_cursor = 0usize;
 
     for (g_idx, group) in cert.groups.iter().enumerate() {
         let label = format!("rc-fix cert group {g_idx}");
@@ -1796,6 +1902,15 @@ fn verify_rc_fix_certificate(
             "[{label}] prefix_len {} != folded rc-fixed count {rc_fixed_count}",
             group.prefix_len,
         );
+
+        // Fold in every BC fact forced before this group (tag <= prefix_len), so
+        // the folded-LP bound `δ_∅` below charges those co-variables as fixed
+        // (b'-substituted), not as free — exactly what the emitter's `pol`s do.
+        while bc_cursor < cert.bc_forced.len() && cert.bc_forced[bc_cursor].2 <= group.prefix_len {
+            let (j, v, _) = cert.bc_forced[bc_cursor];
+            bc_cursor += 1;
+            crisp_set[j.0 as usize] = Some(v);
+        }
 
         // The group's rc-fixed set = prefix rc-fixed + this group's fixings. The
         // new fixings are rc-fixed (not BC-forced) at fix time, so they belong in
@@ -1883,27 +1998,6 @@ fn verify_rc_fix_certificate(
             );
         }
 
-        // Fold this group's fixings into the closure for subsequent groups.
-        if extend_BC_closure(
-            problem,
-            rc,
-            ticks,
-            &group.fixed,
-            &mut trail,
-            &mut slack_state,
-            &mut queue,
-            &mut bufs,
-        )
-        .is_some()
-        {
-            // The rc-fixed prefix became bound-inconsistent: that is itself a valid
-            // (infeasibility/prune) certificate, so later groups need no check.
-            return;
-        }
-        for (j, v) in trail.entries_from(closed_len) {
-            crisp_set[j.0 as usize] = Some(v);
-        }
-        closed_len = trail.len();
         rc_fixed_count += group.fixed.len();
     }
 }
@@ -2125,8 +2219,8 @@ pub fn emit_prooflog(
     eff_obj: &[i64],
     ub: Option<Rational>,
     rc: &ReducedCosts,
-    ticks: &mut TickCounter,
     groups: &[RcFixGroup],
+    bc_forced: &[(VarId, bool, usize)],
     goal: ProofGoal<'_>,
     opb: &mut dyn Write,
     pbp: &mut dyn Write,
@@ -2268,24 +2362,62 @@ pub fn emit_prooflog(
     }
 
     // ---- per-group rc-fixing certificates ----
-    // Closure replay mirrors `verify_rc_fix_certificate`: BC-forced facts are
-    // propagations (`rup`), rc-fixings are reduced-cost derivations (`pol`).
-    let mut trail = Trail::new(nv);
-    let mut slack_state = ConstraintSlack::new(matrix);
-    let mut queue = PropQueue::new(nc);
-    let mut bufs = PropagationBuffers::default();
+    // BC-forced facts are `rup` units, rc-fixings are reduced-cost `pol`
+    // derivations. The BC-forced closure is a *consumed solver fact*
+    // (`bc_forced`: each literal tagged with the rc-fixed prefix length at which
+    // it became forced) — no propagation is re-run here. Each BC literal is
+    // emitted just before the first group whose `prefix_len() ≥` its tag, so it
+    // sits in VeriPB's database (and folds into that group's `pol`s) exactly when
+    // it is RUP-derivable from the rows plus the earlier groups' fixings. VeriPB
+    // re-derives the propagation itself; the tag only fixes the interleave.
     let mut closure_val: Vec<Option<bool>> = vec![None; nv];
     let mut bc_unit_id: Vec<Option<usize>> = vec![None; nv];
+    // Mark every rc-fixed variable (across *all* groups) up front: an rc-fixed
+    // variable is certified by its group's `pol`, never emitted as a BC `rup`
+    // unit, and is floored (not folded) as a co-variable of earlier groups.
     let mut is_rc_fixed: Vec<bool> = vec![false; nv];
-    let mut closed_len = 0usize;
-
-    'groups: for group in groups.iter() {
-        let (ub_id, ub_coeffs, ub_rhs) = ub_axiom
-            .as_ref()
-            .expect("rc-fixing groups require an upper-bound axiom");
+    for group in groups.iter() {
         for &(j, _) in group.fixings() {
             is_rc_fixed[j.0 as usize] = true;
         }
+    }
+    // Cursor into `bc_forced`; `emit_bc_up_to(prefix)` emits every not-yet-emitted
+    // literal with `tag <= prefix` as a `rup` unit and seeds `closure_val` /
+    // `bc_unit_id` so the group and final `pol`s fold it.
+    let mut bc_cursor = 0usize;
+    macro_rules! emit_bc_up_to {
+        ($prefix:expr) => {{
+            let prefix: usize = $prefix;
+            while bc_cursor < bc_forced.len() && bc_forced[bc_cursor].2 <= prefix {
+                let (j, vv, _) = bc_forced[bc_cursor];
+                bc_cursor += 1;
+                let ji = j.0 as usize;
+                // Emit every BC-forced literal (dedup only). A variable that is
+                // *also* rc-fixed is still derived here via its BC `rup` unit; the
+                // group loop then skips its redundant reduced-cost `pol`.
+                if bc_unit_id[ji].is_some() {
+                    continue;
+                }
+                let lit = if vv {
+                    format!("+1 x{}", ji + 1)
+                } else {
+                    format!("+1 ~x{}", ji + 1)
+                };
+                writeln!(pbp, "rup {lit} >= 1 ;")?;
+                next_id += 1;
+                closure_val[ji] = Some(vv);
+                bc_unit_id[ji] = Some(next_id);
+            }
+        }};
+    }
+
+    for group in groups.iter() {
+        let (ub_id, ub_coeffs, ub_rhs) = ub_axiom
+            .as_ref()
+            .expect("rc-fixing groups require an upper-bound axiom");
+        // Seed every BC fact forced before this group so its `pol`s fold (not
+        // floor) those co-variables. (`is_rc_fixed` is set up front for all groups.)
+        emit_bc_up_to!(group.prefix_len());
         // Group dual: clear denominators and form D·slack.
         let slacks: Vec<Rational> = (0..nc).map(|i| group.multiplier(i)).collect();
         let d = denom_lcm(slacks.iter().copied());
@@ -2302,6 +2434,12 @@ pub fn emit_prooflog(
 
         for &(j, v) in group.fixings() {
             let ji = j.0 as usize;
+            // Already derived as a BC `rup` unit (the variable is both BC-forced
+            // and rc-fixed): the literal is in the database, so skip the redundant
+            // reduced-cost `pol` — its dual need not (and may not) propagate it.
+            if bc_unit_id[ji].is_some() {
+                continue;
+            }
             let mut b = PolBuilder::new(nv);
             add_constraints(&mut b, &m);
             add_bridge(&mut b, &d);
@@ -2312,14 +2450,14 @@ pub fn emit_prooflog(
                 rhs: ub_rhs.clone(),
             };
             b.add(&t, &d);
-            // Zero every other variable: fold BC-forced, floor the rest.
+            // Zero every other variable: fold each BC-established co-variable via
+            // its derived unit, floor the rest (free / rc-fixed-only).
             for k in 0..nv {
                 if k == ji {
                     continue;
                 }
-                match (closure_val[k], is_rc_fixed[k]) {
-                    (Some(forced_to_one), false) => {
-                        let uid = bc_unit_id[k].expect("BC-forced var lacks a derived unit");
+                match (bc_unit_id[k], closure_val[k]) {
+                    (Some(uid), Some(forced_to_one)) => {
                         prooflog_fold_var(&mut b, k, forced_to_one, uid, &d_s[k]);
                     }
                     _ => prooflog_floor_var(&mut b, k, &d_s[k]),
@@ -2353,39 +2491,10 @@ pub fn emit_prooflog(
             writeln!(pbp, "rup {lit} >= 1 ;")?;
             next_id += 1;
         }
-
-        // Fold this group's fixings into the closure; `rup` any BC-forced facts.
-        let fixed: Vec<(VarId, bool)> = group.fixings().to_vec();
-        let inconsistent = extend_BC_closure(
-            problem,
-            rc,
-            ticks,
-            &fixed,
-            &mut trail,
-            &mut slack_state,
-            &mut queue,
-            &mut bufs,
-        )
-        .is_some();
-        for (j, vv) in trail.entries_from(closed_len) {
-            let ji = j.0 as usize;
-            closure_val[ji] = Some(vv);
-            if !is_rc_fixed[ji] && bc_unit_id[ji].is_none() {
-                let lit = if vv {
-                    format!("+1 x{}", ji + 1)
-                } else {
-                    format!("+1 ~x{}", ji + 1)
-                };
-                writeln!(pbp, "rup {lit} >= 1 ;")?;
-                next_id += 1;
-                bc_unit_id[ji] = Some(next_id);
-            }
-        }
-        closed_len = trail.len();
-        if inconsistent {
-            break 'groups;
-        }
     }
+    // Flush any BC facts forced only by the last group's fixings (tag beyond every
+    // group's prefix), so the final bound `pol` can fold the full closure.
+    emit_bc_up_to!(usize::MAX);
 
     // The shared prefix above derived every rc-fixing literal into VeriPB's
     // constraint database. The Bound goal now reconstructs `obj >= ceil(δ_∅)`
@@ -2645,7 +2754,7 @@ pub fn vac_with_stats(
     // FOIC and the rc-fixing scans.
     let mut crisp_set: Vec<Option<bool>> = vec![None; nv];
 
-    let mut root_cache = RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min);
+    let mut root_cache = RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled);
     let (lower_bounds, upper_bounds) = find_domain_bound_rows(problem.matrix, nv);
     if let Err(reason) = root_cache
         .prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set)
@@ -3165,12 +3274,22 @@ pub fn vac_with_stats(
         }
     }
 
+    // Hand the interleaved BC-forced literal log to the certificate so both the
+    // terminal verifier below and the downstream prooflog emitter consume it as a
+    // solver fact (no re-propagation on the proof path). A variable may be *both*
+    // BC-forced (rows force it) and rc-fixed (the scan also fixed it); it stays in
+    // `bc_forced`, and the emitter derives it via the simpler BC `rup` unit and
+    // skips its redundant reduced-cost `pol`.
+    if cert.enabled {
+        cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
+    }
+
     // Termination: when verification is requested, validate the full
     // reduced-cost-fixing certificate against the original instance — every fixing
     // re-proven from its own stored multipliers. Collection-only callers (FFI
     // export) skip this self-check and just keep the collected groups.
     if verify_dual_each_iteration && let Some(ub) = upper_bound {
-        verify_rc_fix_certificate(problem, problem.obj, ub, rc, ticks, cert);
+        verify_rc_fix_certificate(problem, problem.obj, ub, cert);
     }
 
     // Materialize forcing multipliers for BC-forced variables so the converged

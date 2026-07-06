@@ -536,3 +536,55 @@ fn prooflog_rejects_negative_objective_with_equality() {
         other => panic!("expected Unsupported for negative objective, got {other:?}"),
     }
 }
+
+/// Load a `.lp` fixture, set an incumbent upper bound, solve with certificate
+/// collection, and return the solver ready for proof emission.
+fn solve_fixture_with_ub(name: &str, ub: i64) -> Solver {
+    let input = std::fs::read_to_string(format!("instances/fixtures/{name}")).unwrap();
+    let (model, _warning) = vac_lp::lp_parser::parse_lp(&input).unwrap();
+    let mut s = Solver::from_model_with_budget(model, u64::MAX);
+    s.set_upper_bound(r(ub));
+    s.set_collect_certificate(true);
+    s.solve();
+    s
+}
+
+/// Gap 1 (root-closure BC co-variable): a variable forced by the rows alone must
+/// be derived as a `rup` unit *before* the rc-fixing group's `pol`s so they fold
+/// (not floor) it. Regression for the `fix x=0 does not propagate` emitter panic.
+#[test]
+fn prooflog_root_forced_bc_covariable_folds() {
+    let s = solve_fixture_with_ub("prooflog-root-forced-bc-covariable.lp", 5);
+    assert_eq!(s.lower_bound(), r(3));
+    let (opb, pbp, _used) = write_proof(&s);
+    assert!(
+        pbp.contains("conclusion BOUNDS 3 INF"),
+        "root-forced BC co-variable bound 3 must be certified:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the root-forced BC co-variable proof:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
+/// A variable that is both BC-forced (rows force it) and rc-fixed is derived via
+/// its BC `rup` unit, and its redundant reduced-cost `pol` is skipped. Regression
+/// for the same emitter panic on the overlap case.
+#[test]
+fn prooflog_bc_forced_and_rc_fixed_variable() {
+    let s = solve_fixture_with_ub("prooflog-bc-forced-and-rc-fixed.lp", 8);
+    assert_eq!(s.lower_bound(), r(3));
+    let (opb, pbp, _used) = write_proof(&s);
+    assert!(
+        pbp.contains("conclusion BOUNDS 3 INF"),
+        "BC-forced-and-rc-fixed bound 3 must be certified:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the BC-forced-and-rc-fixed proof:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
