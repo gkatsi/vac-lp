@@ -101,6 +101,56 @@ impl ConstraintSlack {
         }
     }
 
+    /// Recompute the static base (`base_residual`/`base_lhs_max`/`base_lhs_min`
+    /// and `max_abs`) from `matrix` in place, and reset the live
+    /// `residual`/`lhs_max`/`lhs_min` to that fresh base. O(nnz), reusing all
+    /// buffers.
+    ///
+    /// Used after a "fold behind the wall" rewrites the working matrix: the
+    /// folded matrix's per-row RHS already absorbs the below-wall fixings, so
+    /// `ConstraintSlack::new(folded)` — equivalently, this in-place variant —
+    /// equals the closure slack. Note `restore_from` does **not** carry
+    /// `max_abs`, so this must be called on every slack whose forcing-scan gate
+    /// must reflect the folded rows (root and working alike).
+    pub fn recompute_static_from(&mut self, matrix: &ConstraintMatrix) {
+        let nc = matrix.num_constraints();
+        self.residual.clear();
+        self.residual.resize(nc, 0);
+        self.lhs_max.clear();
+        self.lhs_max.resize(nc, 0);
+        self.lhs_min.clear();
+        self.lhs_min.resize(nc, 0);
+        self.max_abs.clear();
+        self.max_abs.resize(nc, 0);
+
+        for i in 0..nc {
+            let c = ConstraintId(i as u32);
+            self.residual[i] = matrix.rhs(c);
+            let (mut lmax, mut lmin, mut mabs) = (0i64, 0i64, 0i64);
+            for (_, a) in matrix.row(c) {
+                if a > 0 {
+                    lmax += a;
+                } else if a < 0 {
+                    lmin += a;
+                }
+                let abs = a.abs();
+                if abs > mabs {
+                    mabs = abs;
+                }
+            }
+            self.lhs_max[i] = lmax;
+            self.lhs_min[i] = lmin;
+            self.max_abs[i] = mabs;
+        }
+
+        self.base_residual.clear();
+        self.base_residual.extend_from_slice(&self.residual);
+        self.base_lhs_max.clear();
+        self.base_lhs_max.extend_from_slice(&self.lhs_max);
+        self.base_lhs_min.clear();
+        self.base_lhs_min.extend_from_slice(&self.lhs_min);
+    }
+
     /// Number of constraints tracked.
     pub fn num_constraints(&self) -> usize {
         self.residual.len()

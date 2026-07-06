@@ -36,8 +36,11 @@ use crate::rational::{
 };
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
-use crate::sparse::{ConstraintMatrix, VariableIndex};
-use crate::ticks::{TickCounter, costs::F0IC_CONSTRAINT_BETA};
+use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
+use crate::ticks::{
+    TickCounter,
+    costs::{F0IC_CONSTRAINT_BETA, FOLD_ALPHA, FOLD_BETA},
+};
 use crate::trail::{PropQueue, Reason, Trail};
 
 /// Progress event emitted by [`vac`] and [`foic`].
@@ -678,27 +681,76 @@ struct RootClosureCache {
     /// Pure-LP mode: build no BC closure (see `rebuild_BC_closure`), so the solve
     /// runs on the raw LP relaxation with an empty crisp set and wall 0.
     pure_lp: bool,
+
+    // ── Permanent constraint fold behind the wall (§2.2) ──────────────────────
+    // The below-wall crisp closure (rc-fixed ∪ BC-forced) is permanent, so we
+    // fold its variables out of a *working* copy of the matrix once per geometric
+    // epoch. The propagation gather (`fill_knapsack_vars`, the bound-consistency
+    // forcing scans, the incremental slack) reads this folded matrix/CSC instead
+    // of the original; conflict analysis / EPT / F∅IC / verify_dual keep reading
+    // the original (they reconstruct directions/duals against the original rows).
+    /// Working matrix with all below-wall-fixed vars folded out. ConstraintId
+    /// indexing is **stable**: fully-fixed rows become empty, never renumbered
+    /// (trail reasons store the original `ConstraintId`).
+    folded_matrix: ConstraintMatrix,
+    /// CSC of `folded_matrix`. Folded-out (crisp) vars have empty columns; the
+    /// still-unfixed vars keep the identical column they have in the original.
+    folded_csc: VariableIndex,
+    /// Number of crisp members baked into `folded_matrix` (the fold epoch).
+    /// Equal to `root_len` at the last refold; the geometric trigger refolds
+    /// once `root_len` reaches `2×` this.
+    folded_len: usize,
+    /// Per-constraint marker (indexed by `ConstraintId`): `true` iff the row lost
+    /// ≥1 entry to the fold **and** still has ≥1 surviving (unfixed) entry — i.e.
+    /// a *partially*-crisp row. Such a row is enqueued every iteration regardless
+    /// of whether it currently holds a virtual seed: its knapsack LP-rc forcing
+    /// can newly fire from rc drift, and the folded matrix no longer shows its
+    /// crisp entries. Fully-crisp rows (folded row empty) are *not* marked — they
+    /// can never force and the closure already proved them feasible, so skipping
+    /// them is a bit-identical no-op. Recomputed at each refold.
+    is_partial_crisp: Vec<bool>,
+    /// Geometric-fold floor: refold once the closure reaches `2×` the last-folded
+    /// size, but never below this many members (avoids churning tiny early
+    /// folds). `usize::MAX` disables folding entirely (the working matrix stays an
+    /// identity copy of the original) — used by the fold-on/fold-off differential
+    /// test and available as a tuning knob.
+    fold_min: usize,
 }
 
+/// Default geometric-fold floor (see [`RootClosureCache::fold_min`]).
+pub const DEFAULT_FOLD_MIN: usize = 64;
+
 impl RootClosureCache {
-    fn new(matrix: &ConstraintMatrix, num_vars: usize, pure_lp: bool) -> Self {
+    fn new(matrix: &ConstraintMatrix, num_vars: usize, pure_lp: bool, fold_min: usize) -> Self {
         let num_constraints = matrix.num_constraints();
+        // Start with an identity fold (no crisp members): the folded matrix is a
+        // structural copy of the original, so every slack built from it equals a
+        // slack built from the original. The first refold happens once the
+        // closure lands (see `prepare_pass`).
+        let mut folded_matrix = ConstraintMatrix::empty();
+        folded_matrix.fold_below_wall_into(matrix, &[]);
+        let folded_csc = build_csc(&folded_matrix, num_vars);
         Self {
             root_trail: Trail::new(num_vars),
             trail: Trail::new(num_vars),
-            root_slack: ConstraintSlack::new(matrix),
-            slack: ConstraintSlack::new(matrix),
+            root_slack: ConstraintSlack::new(&folded_matrix),
+            slack: ConstraintSlack::new(&folded_matrix),
             queue: PropQueue::new(num_constraints),
             propagation_buffers: PropagationBuffers::default(),
             valid: false,
             rc_fixed_len: 0,
             root_len: 0,
             seed_value: vec![0i8; num_vars],
-            vbase_slack: ConstraintSlack::new(matrix),
+            vbase_slack: ConstraintSlack::new(&folded_matrix),
             vbase_valid: false,
             vbase_theta: None,
             vbase_rc_fixed_len: usize::MAX,
             pure_lp,
+            folded_matrix,
+            folded_csc,
+            folded_len: 0,
+            is_partial_crisp: vec![false; num_constraints],
+            fold_min,
         }
     }
 
@@ -723,10 +775,22 @@ impl RootClosureCache {
         rc_fixed: &[(VarId, bool)],
         crisp_set: &mut [Option<bool>],
     ) -> Result<usize, StopReason> {
+        // BC-closure propagation runs on the *folded* working matrix (of the
+        // current epoch): the crisp members discovered here are not yet folded
+        // (they still have live rows/columns), and the folded rows carry the
+        // identical closure residual/lhs bounds and survivor order, so the
+        // closure produced is bit-identical to one built on the original matrix.
+        // CA/EPT/F∅IC/verify_dual keep `problem` (the original matrix).
+        let folded_problem = Problem {
+            matrix: &self.folded_matrix,
+            var_index: &self.folded_csc,
+            obj: problem.obj,
+            var_names: problem.var_names,
+        };
         if !self.valid {
             // First build: seed every fixing and propagate all constraints.
             if rebuild_BC_closure(
-                problem,
+                &folded_problem,
                 rc,
                 ticks,
                 rc_fixed,
@@ -762,7 +826,7 @@ impl RootClosureCache {
             // and advance `root_len` so the CA wall covers them too.
             let prev_root_len = self.root_len;
             if extend_BC_closure(
-                problem,
+                &folded_problem,
                 rc,
                 ticks,
                 &rc_fixed[self.rc_fixed_len..],
@@ -794,6 +858,46 @@ impl RootClosureCache {
         // second copy — costly when `nc` is large. The standalone pre-loop call
         // does not use the working slack.
 
+        // Permanent constraint fold (§2.2). `root_len` counts the crisp closure
+        // literals exactly (one trail entry per member). Refold geometrically:
+        // once the closure has grown to ≥2× the last-folded size (with a small
+        // floor to avoid churning tiny early folds), rewrite the working matrix
+        // against the full current `crisp_set`, fold its variables out of every
+        // row (RHS absorbing the fixed-to-1 contribution), rebuild the CSC, and
+        // re-derive the folded static slack base. In pure-LP mode `root_len`
+        // stays 0, so the fold never fires.
+        if self.fold_min != usize::MAX
+            && ((self.folded_len == 0 && self.root_len > 0)
+                || self.root_len >= 2 * self.folded_len.max(self.fold_min))
+        {
+            let nv = crisp_set.len();
+            let nnz = problem.matrix.nnz() as u64;
+            ticks.charge(nnz * FOLD_ALPHA + FOLD_BETA);
+            self.folded_matrix
+                .fold_below_wall_into(problem.matrix, crisp_set);
+            build_csc_into(&mut self.folded_csc, &self.folded_matrix, nv);
+            // Mark partially-crisp rows (lost ≥1 entry, still non-empty) so the
+            // per-iteration enqueue scan can run on the *folded* matrix yet still
+            // enqueue rows whose only fixed vars are crisp (no live seed).
+            let nc = problem.matrix.num_constraints();
+            self.is_partial_crisp.clear();
+            self.is_partial_crisp.resize(nc, false);
+            for c_idx in 0..nc {
+                let c = ConstraintId(c_idx as u32);
+                let fl = self.folded_matrix.row_len(c);
+                self.is_partial_crisp[c_idx] = fl > 0 && fl < problem.matrix.row_len(c);
+            }
+            // `restore_from` does not carry `max_abs`, so refresh the static base
+            // (incl. `max_abs`) on every slack whose forcing-scan gate reads the
+            // folded rows. The residual/lhs are reset to the folded base = full
+            // closure state; the working slack is re-seeded next iteration.
+            self.root_slack.recompute_static_from(&self.folded_matrix);
+            self.slack.recompute_static_from(&self.folded_matrix);
+            self.vbase_slack.recompute_static_from(&self.folded_matrix);
+            self.folded_len = self.root_len;
+            self.invalidate_virtual_base();
+        }
+
         if ticks.budget_exceeded() {
             return Err(StopReason::BudgetExhausted);
         }
@@ -812,19 +916,12 @@ impl RootClosureCache {
     /// Must be called after [`prepare_pass`](Self::prepare_pass), which leaves the
     /// working trail at the root closure (the working slack is left untouched by
     /// `prepare_pass` and fully restored here).
-    fn apply_virtual_seeds(
-        &mut self,
-        matrix: &ConstraintMatrix,
-        csc: &VariableIndex,
-        rc: &ReducedCosts,
-        theta: ActiveScalar,
-    ) {
-        let _ = matrix;
+    fn apply_virtual_seeds(&mut self, rc: &ReducedCosts, theta: ActiveScalar) {
         if !self.vbase_valid
             || self.vbase_theta.as_ref() != Some(&theta)
             || self.vbase_rc_fixed_len != self.rc_fixed_len
         {
-            self.rebuild_virtual_base(csc, rc, theta);
+            self.rebuild_virtual_base(rc, theta);
         }
 
         #[cfg(debug_assertions)]
@@ -844,17 +941,16 @@ impl RootClosureCache {
         }
 
         // The working slack (root + seeds) must match the working trail exactly.
+        // Checked against the *folded* matrix: the crisp members remain on the
+        // working trail but are absent from the folded rows / folded RHS, so a
+        // fresh recompute from the folded matrix matches the folded slack.
         #[cfg(debug_assertions)]
-        self.slack.assert_consistent(matrix, &self.trail);
+        self.slack
+            .assert_consistent(&self.folded_matrix, &self.trail);
     }
 
     /// Full rebuild of the seed base from a fresh `nv` scan.
-    fn rebuild_virtual_base(
-        &mut self,
-        csc: &VariableIndex,
-        rc: &ReducedCosts,
-        theta: ActiveScalar,
-    ) {
+    fn rebuild_virtual_base(&mut self, rc: &ReducedCosts, theta: ActiveScalar) {
         self.vbase_slack.restore_from(&self.root_slack);
         self.seed_value.iter_mut().for_each(|s| *s = 0);
         let nv = self.seed_value.len();
@@ -862,7 +958,7 @@ impl RootClosureCache {
             let j = VarId(j_idx as u32);
             if let Some(v) = virtual_seed_value(&self.root_trail, rc, theta, j) {
                 self.seed_value[j_idx] = if v { 1 } else { 2 };
-                self.vbase_slack.on_fix(csc, j, v);
+                self.vbase_slack.on_fix(&self.folded_csc, j, v);
             }
         }
         self.vbase_valid = true;
@@ -875,7 +971,6 @@ impl RootClosureCache {
     /// (validated by `assert_seeds_match_scan` in debug builds).
     fn update_virtual_base_dirty(
         &mut self,
-        csc: &VariableIndex,
         rc: &ReducedCosts,
         theta: ActiveScalar,
         dirty: &[VarId],
@@ -899,10 +994,10 @@ impl RootClosureCache {
                 continue;
             }
             if old != 0 {
-                self.vbase_slack.on_unfix(csc, j, old == 1);
+                self.vbase_slack.on_unfix(&self.folded_csc, j, old == 1);
             }
             if new != 0 {
-                self.vbase_slack.on_fix(csc, j, new == 1);
+                self.vbase_slack.on_fix(&self.folded_csc, j, new == 1);
             }
             self.seed_value[j.0 as usize] = new;
         }
@@ -914,9 +1009,25 @@ impl RootClosureCache {
         self.vbase_valid = false;
     }
 
-    /// Borrow the working trail/slack for propagation.
-    fn working(&mut self) -> (&mut Trail, &mut ConstraintSlack) {
-        (&mut self.trail, &mut self.slack)
+    /// Borrow the working trail/slack and the folded matrix/CSC for propagation.
+    /// The propagation gather reads the folded matrix; conflict analysis / EPT
+    /// keep the original (`problem.matrix`) — see the VAC loop body.
+    fn working(
+        &mut self,
+    ) -> (
+        &mut Trail,
+        &mut ConstraintSlack,
+        &ConstraintMatrix,
+        &VariableIndex,
+        &[bool],
+    ) {
+        (
+            &mut self.trail,
+            &mut self.slack,
+            &self.folded_matrix,
+            &self.folded_csc,
+            &self.is_partial_crisp,
+        )
     }
 
     /// Debug-only: assert the incrementally-maintained seed set equals a fresh
@@ -2486,6 +2597,7 @@ pub fn vac(
         rc_fixed,
         verify_dual_each_iteration,
         false,
+        DEFAULT_FOLD_MIN,
         &mut VacStats::default(),
         &mut CertLog::new(verify_dual_each_iteration),
         None,
@@ -2502,6 +2614,7 @@ pub fn vac_with_stats(
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
     pure_lp: bool,
+    fold_min: usize,
     stats: &mut VacStats,
     cert: &mut CertLog,
     out_crisp: Option<&mut Vec<Option<bool>>>,
@@ -2532,7 +2645,7 @@ pub fn vac_with_stats(
     // FOIC and the rc-fixing scans.
     let mut crisp_set: Vec<Option<bool>> = vec![None; nv];
 
-    let mut root_cache = RootClosureCache::new(problem.matrix, nv, pure_lp);
+    let mut root_cache = RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min);
     let (lower_bounds, upper_bounds) = find_domain_bound_rows(problem.matrix, nv);
     if let Err(reason) = root_cache
         .prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set)
@@ -2614,17 +2727,40 @@ pub fn vac_with_stats(
             // than resolving it.
 
             // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
-            root_cache.apply_virtual_seeds(problem.matrix, problem.var_index, rc, theta);
-            let (trail, slack) = root_cache.working();
+            root_cache.apply_virtual_seeds(rc, theta);
+            let (trail, slack, fmatrix, fcsc, is_partial_crisp) = root_cache.working();
+            // Propagation reads the folded matrix (crisp vars folded out); CA /
+            // EPT / weaken / verify_dual below keep `problem` (the original).
+            let folded_problem = Problem {
+                matrix: fmatrix,
+                var_index: fcsc,
+                obj: problem.obj,
+                var_names: problem.var_names,
+            };
             bound_queue.clear();
             knapsack_queue.clear();
 
-            for c_idx in 0..nc {
+            // Enqueue seed scan on the FOLDED matrix. A constraint needs
+            // propagation this iteration iff it has an unfixed var that a forcing
+            // could touch. Two cases, in ascending `ConstraintId` order to match
+            // the pre-fold trajectory exactly:
+            //   • `is_partial_crisp[c]` — the row has permanent crisp fixings plus
+            //     surviving unfixed vars; its LP-rc forcing can fire from rc drift
+            //     even with no live seed, and the folded rows hide the crisp
+            //     entries, so mark it unconditionally.
+            //   • a folded entry is currently fixed (a virtual seed) — the
+            //     remaining rows-with-a-fixed-var the original scan would catch.
+            // Fully-crisp rows (empty folded row) are skipped: they can force
+            // nothing and the closure already proved them feasible — a
+            // bit-identical no-op the original scan wasted work on.
+            // `is_partial_crisp` has one entry per constraint, so iterating it
+            // visits every `ConstraintId` in ascending order (== `0..nc`).
+            for (c_idx, &partial) in is_partial_crisp.iter().enumerate() {
                 let c_id = ConstraintId(c_idx as u32);
                 if rc.blocked_constraint(c_id) {
                     continue;
                 }
-                if problem.matrix.row(c_id).any(|(j, _)| trail.is_fixed(j)) {
+                if partial || fmatrix.row(c_id).any(|(j, _)| trail.is_fixed(j)) {
                     bound_queue.enqueue(c_id);
                 }
             }
@@ -2635,7 +2771,7 @@ pub fn vac_with_stats(
             while !bound_queue.is_empty() || !knapsack_queue.is_empty() {
                 if let Some(c_id) = bound_queue.dequeue() {
                     let mut ctx = PropagationContext {
-                        problem,
+                        problem: &folded_problem,
                         trail,
                         slack,
                         rc,
@@ -2657,7 +2793,7 @@ pub fn vac_with_stats(
                     }
                 } else if let Some(c_id) = knapsack_queue.dequeue() {
                     let mut ctx = PropagationContext {
-                        problem,
+                        problem: &folded_problem,
                         trail,
                         slack,
                         rc,
@@ -2681,9 +2817,11 @@ pub fn vac_with_stats(
             }
 
             // Shadow validation (§1.1): the incrementally-maintained slack must
-            // still match a fresh recomputation from the trail, conflict or not.
+            // still match a fresh recomputation from the (folded) trail, conflict
+            // or not. Checked against the folded matrix, which the working slack
+            // is derived from.
             #[cfg(debug_assertions)]
-            slack.assert_consistent(problem.matrix, trail);
+            slack.assert_consistent(fmatrix, trail);
 
             if conflict.is_none() {
                 // VAC-consistent at this theta level.
@@ -2993,7 +3131,7 @@ pub fn vac_with_stats(
             // (Discard/Abort/no-conflict break out; EPT-abandon continues). The
             // step changed `rc` only for `dir.dirty_vars()`, so patch the virtual
             // seed base for those variables (§2.1).
-            root_cache.update_virtual_base_dirty(problem.var_index, rc, theta, dir.dirty_vars());
+            root_cache.update_virtual_base_dirty(rc, theta, dir.dirty_vars());
         }
 
         on_event(VacEvent::Theta {

@@ -20,8 +20,17 @@
 //! * `infeasible` — the solver proved infeasibility by an elementary-projection
 //!   (LP/Farkas) step, which RUP cannot replay, so `write_prooflog` declines
 //!   (`ProofLogError::Infeasible`). Not a gap — the whole `BoundNotCertifiable`
-//!   residue turned out to be these. (The fuzzer never sets an upper bound, so
-//!   emitted refutations here are all the unconditional `BOUNDS INF INF` kind.)
+//!   residue turned out to be these.
+//!
+//! Instances now get a random upper bound about half the time (see
+//! `gen_instance`), which drives the reduced-cost-fixing path and — with an
+//! aggressive `set_fold_min(1)` in `build` — the permanent constraint fold behind
+//! the wall (§2.2). In debug builds the per-pass `assert_consistent` shadow check
+//! then stress-tests the folded slack across every random ub instance. Note the
+//! ub path can legitimately hit the known prooflog gaps (`BoundNotCertifiable`
+//! from banked BC-forcing bounds, or an emitter panic on the not-yet-materialized
+//! multi-variable forcing case) — those are prooflog-emitter limitations
+//! independent of the fold (they reproduce identically with folding disabled).
 //! * `BoundNotCertifiable` — δ_∅ banked bound the converged dual cannot
 //!   reconstruct. Each one is printed as a ready-to-paste repro.
 //! * `Unsupported` / other — outside scope; skipped.
@@ -29,6 +38,7 @@
 //! Set `VACLP_FUZZ_FAIL=1` to panic on the first `BoundNotCertifiable` (so it
 //! can be wired into a bisect / CI gate once the general case is handled).
 
+use vac_lp::rational::r;
 use vac_lp::solver::{ProofLogError, Solver};
 
 /// Deterministic xorshift64* RNG — no external dependency, fully reproducible
@@ -95,9 +105,11 @@ fn veripb_ok(opb: &[u8], pbp: &[u8]) -> Option<bool> {
 /// A single constraint: `(terms, rhs, is_equality)` with `terms` a list of
 /// `(var index, coeff)` pairs.
 type Constraint = (Vec<(usize, i64)>, i64, bool);
-/// One random instance: `(objective, constraints)` so a flagged case can be
-/// printed and replayed verbatim.
-type Instance = (Vec<i64>, Vec<Constraint>);
+/// One random instance: `(objective, constraints, upper_bound)` so a flagged case
+/// can be printed and replayed verbatim. The optional upper bound drives the
+/// reduced-cost-fixing path (and hence the permanent constraint fold behind the
+/// wall); when set, emitted lower-bound proofs certify the rc-fixings.
+type Instance = (Vec<i64>, Vec<Constraint>, Option<i64>);
 
 fn gen_instance(rng: &mut Rng) -> Instance {
     let nv = rng.range(2, 5) as usize;
@@ -122,23 +134,43 @@ fn gen_instance(rng: &mut Rng) -> Instance {
         let is_eq = rng.chance(2, 5);
         constraints.push((terms, rhs, is_eq));
     }
-    (obj, constraints)
+    // Roughly half the instances get an upper bound, drawn around the objective
+    // sum so it lands near enough to the optimum to trigger rc-fixing (and
+    // sometimes prune). This exercises the folded rc-fixing path; a loose or
+    // over-tight bound is fine (it just lands in a different classification).
+    let ub = if rng.chance(1, 2) {
+        let obj_sum: i64 = obj.iter().filter(|&&c| c > 0).sum();
+        Some(rng.range(1, (obj_sum + 1).max(2)))
+    } else {
+        None
+    };
+    (obj, constraints, ub)
 }
 
-fn build(obj: &[i64], constraints: &[Constraint]) -> Solver {
+fn build(obj: &[i64], constraints: &[Constraint], ub: Option<i64>) -> Solver {
     let mut s = Solver::new();
     let vars: Vec<_> = obj.iter().map(|&c| s.add_variable(c)).collect();
     for (terms, rhs, is_eq) in constraints {
         let mapped: Vec<_> = terms.iter().map(|&(j, a)| (vars[j], a)).collect();
         s.add_constraint(&mapped, *rhs, *is_eq);
     }
+    if let Some(ub) = ub {
+        s.set_upper_bound(r(ub));
+    }
+    // Fold maximally aggressively (refold on every closure growth) so these small
+    // instances actually exercise the permanent constraint fold behind the wall:
+    // with the default floor (64) a 2–5 variable closure would never fold. In
+    // debug builds the per-pass `assert_consistent` shadow check then stress-tests
+    // the folded slack across every random ub instance. The bound is unaffected.
+    s.set_fold_min(1);
     s.set_collect_certificate(true);
     s
 }
 
-fn render(obj: &[i64], constraints: &[Constraint]) -> String {
+fn render(obj: &[i64], constraints: &[Constraint], ub: Option<i64>) -> String {
     let mut out = String::new();
     out.push_str(&format!("    let obj = {obj:?};\n"));
+    out.push_str(&format!("    let ub = {ub:?};\n"));
     for (terms, rhs, is_eq) in constraints {
         out.push_str(&format!(
             "    // {terms:?} {} {rhs}\n",
@@ -168,12 +200,13 @@ fn dump_failure(
     idx: u64,
     obj: &[i64],
     constraints: &[Constraint],
+    ub: Option<i64>,
     detail: &str,
 ) {
     let path = dir.join(format!("{tag}_{idx:06}.txt"));
     let body = format!(
         "// fuzz failure: {tag} (instance #{idx})\n// {detail}\n{}",
-        render(obj, constraints)
+        render(obj, constraints, ub)
     );
     let _ = std::fs::write(path, body);
 }
@@ -213,7 +246,7 @@ fn prooflog_fuzz_sweep() {
     std::panic::set_hook(Box::new(|_| {}));
 
     for idx in 0..count {
-        let (obj, constraints) = gen_instance(&mut rng);
+        let (obj, constraints, ub) = gen_instance(&mut rng);
         // Run the classify work in a worker thread and wait on it with a
         // timeout: solve()/write_prooflog() are not cancellable, so a wedged
         // instance can only be abandoned. On timeout we detach (leak) the still-
@@ -225,7 +258,7 @@ fn prooflog_fuzz_sweep() {
             // Classify inside `catch_unwind`; return an owned `(tag, detail)` so
             // a panic surfaces as `Err` rather than tearing down the worker.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut s = build(&obj_t, &cons_t);
+                let mut s = build(&obj_t, &cons_t, ub);
                 s.solve();
                 let mut opb = Vec::new();
                 let mut pbp = Vec::new();
@@ -280,9 +313,9 @@ fn prooflog_fuzz_sweep() {
                     _ => other += 1,
                 }
                 if let Some(dir) = &dir {
-                    dump_failure(dir, tag, idx, &obj, &constraints, &detail);
+                    dump_failure(dir, tag, idx, &obj, &constraints, ub, &detail);
                 }
-                let repro = format!("{tag}: {detail}\n{}", render(&obj, &constraints));
+                let repro = format!("{tag}: {detail}\n{}", render(&obj, &constraints, ub));
                 eprintln!("{repro}");
                 if first_repro.is_none() {
                     first_repro = Some(repro);

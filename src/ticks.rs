@@ -17,6 +17,11 @@ pub mod costs {
     pub const F0IC_CONSTRAINT_BETA: u64 = 5;
     /// VAC iteration fixed overhead
     pub const VAC_ITERATION: u64 = 100;
+    /// Constraint fold behind the wall: α·nnz + β. Charged once per (geometric)
+    /// refold, which rewrites the working matrix + CSC over all `nnz` original
+    /// entries.
+    pub const FOLD_ALPHA: u64 = 2;
+    pub const FOLD_BETA: u64 = 5;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

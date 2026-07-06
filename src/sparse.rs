@@ -74,6 +74,21 @@ pub fn build(
 ///
 /// `num_vars` must cover every variable index stored in `matrix`.
 pub fn build_csc(matrix: &ConstraintMatrix, num_vars: usize) -> VariableIndex {
+    let mut csc = VariableIndex {
+        col_start: Vec::new(),
+        row_idx: Vec::new(),
+        coeff: Vec::new(),
+    };
+    build_csc_into(&mut csc, matrix, num_vars);
+    csc
+}
+
+/// Rebuild `dst` as the CSC index of `matrix`, reusing `dst`'s allocations.
+///
+/// Same algorithm as [`build_csc`]; used after a fold rewrites the working
+/// matrix (the fold is geometric, so the per-refold `col_count`/`fill_pos`
+/// scratch allocation is amortized over `O(log)` rebuilds per solve).
+pub fn build_csc_into(dst: &mut VariableIndex, matrix: &ConstraintMatrix, num_vars: usize) {
     let nv = num_vars;
     let nc = matrix.num_constraints();
 
@@ -83,35 +98,32 @@ pub fn build_csc(matrix: &ConstraintMatrix, num_vars: usize) -> VariableIndex {
         col_count[j as usize] += 1;
     }
 
-    // Prefix sum to get col_start.
-    let mut col_start = Vec::with_capacity(nv + 1);
-    col_start.push(0u32);
+    // Prefix sum to get col_start (reusing dst's buffer).
+    dst.col_start.clear();
+    dst.col_start.reserve(nv + 1);
+    dst.col_start.push(0u32);
     for &c in &col_count {
-        col_start.push(col_start.last().unwrap() + c);
+        dst.col_start.push(dst.col_start.last().unwrap() + c);
     }
 
-    // Fill row_idx and the parallel coefficient array.
+    // Fill row_idx and the parallel coefficient array (reusing dst's buffers).
     let nnz = matrix.col_idx.len();
-    let mut row_idx_csc = vec![0u32; nnz];
-    let mut coeff_csc = vec![0i64; nnz];
-    let mut fill_pos = col_start[..nv].to_vec();
+    dst.row_idx.clear();
+    dst.row_idx.resize(nnz, 0u32);
+    dst.coeff.clear();
+    dst.coeff.resize(nnz, 0i64);
+    let mut fill_pos = dst.col_start[..nv].to_vec();
 
     for i in 0..nc {
         let start = matrix.row_start[i] as usize;
         let end = matrix.row_start[i + 1] as usize;
         for k in start..end {
             let j = matrix.col_idx[k] as usize;
-            let dst = fill_pos[j] as usize;
-            row_idx_csc[dst] = i as u32;
-            coeff_csc[dst] = matrix.coeff[k];
+            let pos = fill_pos[j] as usize;
+            dst.row_idx[pos] = i as u32;
+            dst.coeff[pos] = matrix.coeff[k];
             fill_pos[j] += 1;
         }
-    }
-
-    VariableIndex {
-        col_start,
-        row_idx: row_idx_csc,
-        coeff: coeff_csc,
     }
 }
 
@@ -142,9 +154,59 @@ impl ConstraintMatrix {
         self.is_equality.push(is_equality);
     }
 
+    /// Rebuild `self` as `original` with every variable `j` for which
+    /// `crisp[j].is_some()` removed from each row — the "permanent constraint
+    /// fold behind the wall". A `Some(true)` (fixed-to-1) variable folds its
+    /// coefficient into the row's RHS (`rhs -= a_{ij}`); a `Some(false)`
+    /// (fixed-to-0) variable simply vanishes (`a·0 = 0`). Unfixed variables
+    /// (`None`, or index past `crisp`'s end) are kept.
+    ///
+    /// **ConstraintId indexing is stable:** every original row keeps its index;
+    /// a row all of whose variables are folded becomes empty. Rows are scanned
+    /// in storage order and survivors kept in order, so the folded row iterates
+    /// its remaining entries in exactly their original relative order (this is
+    /// what lets the propagation forcing scans stay bit-identical). Reuses
+    /// `self`'s allocations.
+    ///
+    /// The folded RHS equals `rhs_i − Σ_{j∈crisp, v=1} a_{ij}`, i.e. the
+    /// per-constraint residual after the below-wall fixings — so a
+    /// `ConstraintSlack` built from the folded matrix is numerically identical
+    /// to the closure slack.
+    pub fn fold_below_wall_into(&mut self, original: &ConstraintMatrix, crisp: &[Option<bool>]) {
+        self.row_start.clear();
+        self.col_idx.clear();
+        self.coeff.clear();
+        self.rhs.clear();
+        self.is_equality.clear();
+        self.row_start.push(0);
+        let nc = original.num_constraints();
+        for i in 0..nc {
+            let c = ConstraintId(i as u32);
+            let mut rhs = original.rhs(c);
+            for (j, a) in original.row(c) {
+                match crisp.get(j.0 as usize).copied().flatten() {
+                    Some(true) => rhs -= a, // fold a·1 into the RHS
+                    Some(false) => {}       // a·0 = 0: drop the entry
+                    None => {
+                        self.col_idx.push(j.0);
+                        self.coeff.push(a);
+                    }
+                }
+            }
+            self.row_start.push(self.col_idx.len() as u32);
+            self.rhs.push(rhs);
+            self.is_equality.push(original.is_equality(c));
+        }
+    }
+
     /// Number of constraints.
     pub fn num_constraints(&self) -> usize {
         self.is_equality.len()
+    }
+
+    /// Total number of stored non-zero entries across all rows.
+    pub fn nnz(&self) -> usize {
+        self.col_idx.len()
     }
 
     /// Iterate over `(VarId, coeff)` pairs for constraint `i`.

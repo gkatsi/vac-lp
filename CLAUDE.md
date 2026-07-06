@@ -73,11 +73,24 @@ instances/        CPLEX .lp test instances
   LP-dual certificate for such bounds — see `ProofLogError::BoundNotCertifiable`.)
 - **Determinism**: tick charges are integer constants; given the same instance, the solver
   always produces the same output regardless of platform clock. Determinism means *run-to-run
-  reproducibility for fixed code*, not stability across code changes. Ticks are a deterministic
-  proxy for true CPU time, so they should stay correlated with it: if a change alters the work
-  performed (adds, removes, or reorders operations), the tick count is *expected* to change to
-  match. Do not preserve a prior tick total by re-inserting work the new code no longer does —
-  update any exact-tick test fixtures to the new values instead.
+  reproducibility for a fixed binary*, not stability across code changes. The load-bearing
+  guarantee is: **the same binary, run twice with the same tick budget, stops at exactly the
+  same bound** — something a *CPU-time* budget could never promise, which is the whole reason
+  ticks exist. It is emphatically **not** a guarantee that a source change reproduces the prior
+  trajectory bit-for-bit.
+  - Ticks are a deterministic proxy for true CPU time, so they should stay correlated with it:
+    if a change alters the work performed (adds, removes, or reorders operations), the tick
+    count is *expected* to change to match. Do not preserve a prior tick total by re-inserting
+    work the new code no longer does — update any exact-tick test fixtures to the new values
+    instead.
+  - **Bit-identity across source changes is a convenience, not a requirement.** Aim to preserve
+    it when it's cheap (it keeps the regression corpus a clean diff), but it is fine to make a
+    change that alters the trajectory — different propagation order, a different improving
+    direction, a coarser step, fixings discovered in a different order — *as long as the change
+    is made consciously* and the new bounds are still validated (dual-certified / regression
+    manifest re-derived). Never bend an algorithm to chase a prior bound. When a change is
+    deliberately non-bit-identical, say so and re-pin the affected `expected*.tsv` /
+    exact-tick fixtures to the new values.
 - **Rational arithmetic**: all intermediate values use exact `Ratio<i64>`; overflow is
   detected conservatively and triggers a rounding-zero reset rather than incorrect bounds.
 

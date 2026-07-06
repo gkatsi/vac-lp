@@ -11,6 +11,7 @@
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
+//!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
 //!   --no-verify-dual       Disable dual verification (default)
 //!   --output-format <fmt>  text (default) or json
@@ -131,6 +132,7 @@ fn main() {
     let mut trace_path: Option<String> = None;
     let mut verify_dual_each_iteration = false;
     let mut pure_lp = false;
+    let mut fold_min: Option<usize> = None;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
     let mut print_non01_vars = false;
@@ -195,6 +197,23 @@ fn main() {
             }
             "--pure-lp" => {
                 pure_lp = true;
+            }
+            "--fold-min" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --fold-min requires a value");
+                    process::exit(1);
+                }
+                // 0 disables the constraint fold behind the wall (maps to
+                // usize::MAX = never fold); N sets the geometric refold floor.
+                match args[i].parse::<usize>() {
+                    Ok(0) => fold_min = Some(usize::MAX),
+                    Ok(n) => fold_min = Some(n),
+                    Err(_) => {
+                        eprintln!("error: invalid fold-min: {}", args[i]);
+                        process::exit(1);
+                    }
+                }
             }
             "-q" | "--quiet" => {
                 quiet = true;
@@ -388,6 +407,9 @@ fn main() {
     let mut solver = Solver::from_model_with_budget(model, tick_budget);
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
     solver.set_pure_lp(pure_lp);
+    if let Some(fm) = fold_min {
+        solver.set_fold_min(fm);
+    }
     if let Some(ub) = upper_bound {
         solver.set_upper_bound(ub);
     }

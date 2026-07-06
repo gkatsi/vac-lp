@@ -251,6 +251,64 @@ fn certificate_collection_exposes_groups() {
     }
 }
 
+// ── Permanent constraint fold behind the wall (§2.2) ──────────────────────────
+
+// The fold rewrites a *working* copy of the matrix (below-wall-fixed vars folded
+// out) that the propagation gather reads, while CA/EPT keep the original. It must
+// be bit-identical: solving with aggressive folding (`fold_min = 1`, so every
+// closure growth refolds) must produce the exact same lower bound *and* the exact
+// same reduced-cost fixings as solving with folding disabled (`fold_min = MAX`).
+// This is the only automated coverage of the ub / rc-fixing path the fold targets
+// (the regression suite runs with no upper bound). Debug builds additionally run
+// the per-pass `assert_consistent` shadow check against the folded matrix.
+#[test]
+fn fold_behind_wall_is_bit_identical_to_no_fold() {
+    // A chain of overlapping cover constraints with a tight upper bound, so
+    // reduced-cost fixing + BC-forcing build a non-empty crisp closure that the
+    // fold actually rewrites (verified: `fold_min = 1` exercises the refold path).
+    fn build() -> Solver {
+        let mut s = Solver::new();
+        let xs: Vec<_> = (0..8).map(|k| s.add_variable(3 + k)).collect();
+        s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false);
+        s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false);
+        s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false);
+        s.set_upper_bound(r(21));
+        s.set_collect_certificate(true);
+        s
+    }
+
+    let solve_with = |fold_min: usize| {
+        let mut s = build();
+        s.set_fold_min(fold_min);
+        let result = s.solve();
+        let fixings: Vec<_> = s
+            .certificate_groups()
+            .iter()
+            .flat_map(|g| g.fixings().iter().copied())
+            .collect();
+        (result, s.lower_bound(), fixings)
+    };
+
+    let (folded_result, folded_bound, folded_fixings) = solve_with(1);
+    let (plain_result, plain_bound, plain_fixings) = solve_with(usize::MAX);
+
+    assert_eq!(folded_result, plain_result, "stop reason must match");
+    assert_eq!(
+        folded_bound, plain_bound,
+        "fold must not change the lower bound",
+    );
+    assert_eq!(
+        folded_fixings, plain_fixings,
+        "fold must not change the rc-fixings (set or order)",
+    );
+    // Sanity: the upper bound really did drive fixings, so the fold path was
+    // genuinely exercised rather than trivially degenerate.
+    assert!(
+        !plain_fixings.is_empty(),
+        "test instance did not force any rc-fixing; fold path not exercised",
+    );
+}
+
 // ── Incremental: add constraint, solve again, bound non-decreasing ────────────
 
 #[test]

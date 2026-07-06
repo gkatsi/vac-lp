@@ -20,8 +20,8 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
 use crate::vac::{
-    CertLog, InfeasibilitySource, ProofGoal, ProofSummary, RcFixGroup, StopReason, VacEvent,
-    VacStats, emit_prooflog, vac_with_stats,
+    CertLog, DEFAULT_FOLD_MIN, InfeasibilitySource, ProofGoal, ProofSummary, RcFixGroup,
+    StopReason, VacEvent, VacStats, emit_prooflog, vac_with_stats,
 };
 
 /// Why [`Solver::write_prooflog`] could not produce a proof log.
@@ -247,6 +247,11 @@ pub struct Solver {
     /// they are certified by `--prooflog` + VeriPB instead. Enables the exact
     /// per-iteration [`verify_dual`](vac::verify_dual) check.
     pure_lp: bool,
+    /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
+    /// `usize::MAX` disables folding (identity working matrix). Defaults to
+    /// [`vac::DEFAULT_FOLD_MIN`]; exposed for tuning and the fold differential
+    /// test via [`set_fold_min`](Self::set_fold_min).
+    fold_min: usize,
     /// Whether to collect per-fixing dual certificates during `solve()` for
     /// export. Independent of `verify_dual_each_iteration`: collection is cheap
     /// (a multiplier snapshot per fixing event), the per-iteration verify is not.
@@ -300,6 +305,7 @@ impl Solver {
             upper_bound: None,
             verify_dual_each_iteration: false,
             pure_lp: false,
+            fold_min: DEFAULT_FOLD_MIN,
             collect_certificate: false,
             certificate: Vec::new(),
             fixed_literals: Vec::new(),
@@ -356,6 +362,7 @@ impl Solver {
             upper_bound: None,
             verify_dual_each_iteration: false,
             pure_lp: false,
+            fold_min: DEFAULT_FOLD_MIN,
             collect_certificate: false,
             certificate: Vec::new(),
             fixed_literals: Vec::new(),
@@ -516,6 +523,7 @@ impl Solver {
             &mut rc_fixed,
             self.verify_dual_each_iteration,
             self.pure_lp,
+            self.fold_min,
             &mut vac_stats,
             &mut cert,
             Some(&mut self.bc_closure),
@@ -605,6 +613,16 @@ impl Solver {
     /// [`set_verify_dual_each_iteration`](Self::set_verify_dual_each_iteration).
     pub fn set_pure_lp(&mut self, enabled: bool) {
         self.pure_lp = enabled;
+    }
+
+    /// Set the geometric floor for the permanent constraint fold behind the wall
+    /// (§2.2): the working matrix is refolded once the crisp closure reaches `2×`
+    /// the last-folded size but never below `fold_min` members. `usize::MAX`
+    /// disables folding entirely (the propagation gather runs on the full,
+    /// unfolded matrix) — used by the fold differential test and as a tuning knob.
+    /// Defaults to [`DEFAULT_FOLD_MIN`].
+    pub fn set_fold_min(&mut self, fold_min: usize) {
+        self.fold_min = fold_min;
     }
 
     /// Enable or disable collection of per-fixing dual certificates during

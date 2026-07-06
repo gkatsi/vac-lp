@@ -68,4 +68,6 @@ fn cost_constants_nonzero() {
     assert!(costs::EPT_ALPHA > 0);
     assert!(costs::F0IC_CONSTRAINT_BETA > 0);
     assert!(costs::VAC_ITERATION > 0);
+    assert!(costs::FOLD_ALPHA > 0);
+    assert!(costs::FOLD_BETA > 0);
 }
