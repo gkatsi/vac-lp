@@ -2072,8 +2072,8 @@ pub fn emit_prooflog(
     };
 
     // ---- PBP header ----
-    writeln!(pbp, "pseudo-Boolean proof version 2.0")?;
-    writeln!(pbp, "f {}", rows.total)?;
+    writeln!(pbp, "pseudo-Boolean proof version 3.0")?;
+    writeln!(pbp, "f {};", rows.total)?;
     let mut next_id = rows.total; // ids 1..=total are the formula rows
 
     // ---- unchecked axiom: obj <= ub-1  <=>  Σ -obj_j x_j >= 1-ub ----
@@ -2180,7 +2180,7 @@ pub fn emit_prooflog(
                 assert!(cj < rhs, "fix x{}=0 does not propagate", ji + 1);
             }
             let prog = b.finish(None);
-            writeln!(pbp, "pol {prog}")?;
+            writeln!(pbp, "pol {prog};")?;
             let lit = if v {
                 format!("+1 x{}", ji + 1)
             } else {
@@ -2235,22 +2235,22 @@ pub fn emit_prooflog(
         } => (final_bound, bc_closure),
         ProofGoal::Infeasible => {
             writeln!(pbp, "rup >= 1 ;")?;
-            writeln!(pbp, "output NONE")?;
+            writeln!(pbp, "output NONE;")?;
             // A ub-dependent conflict (rc-fixings rest on the unchecked `obj <=
             // ub-1` axiom) refutes `obj <= ub-1`, i.e. certifies the lower bound
             // `obj >= ub`. A ub-independent conflict (no axiom) is unconditional
             // infeasibility, optimum +∞. `used_axiom ⇔ ub.is_some()`.
             let lb = match ub {
                 Some(u) => {
-                    writeln!(pbp, "conclusion BOUNDS {} INF", u.numer())?;
+                    writeln!(pbp, "conclusion BOUNDS {} INF;", u.numer())?;
                     BigInt::from(*u.numer())
                 }
                 None => {
-                    writeln!(pbp, "conclusion BOUNDS INF INF")?;
+                    writeln!(pbp, "conclusion BOUNDS INF INF;")?;
                     BigInt::zero()
                 }
             };
-            writeln!(pbp, "end pseudo-Boolean proof")?;
+            writeln!(pbp, "end pseudo-Boolean proof;")?;
             return Ok(ProofSummary {
                 used_unchecked_axiom: used_axiom,
                 lower_bound: lb,
@@ -2400,13 +2400,13 @@ pub fn emit_prooflog(
             );
         }
         assert_eq!(b.rhs(), &lb, "final bound rhs != ceil(delta_zero)");
-        writeln!(pbp, "pol {prog}")?;
+        writeln!(pbp, "pol {prog};")?;
     }
     let _ = next_id;
 
-    writeln!(pbp, "output NONE")?;
-    writeln!(pbp, "conclusion BOUNDS {lb} INF")?;
-    writeln!(pbp, "end pseudo-Boolean proof")?;
+    writeln!(pbp, "output NONE;")?;
+    writeln!(pbp, "conclusion BOUNDS {lb} INF;")?;
+    writeln!(pbp, "end pseudo-Boolean proof;")?;
 
     Ok(ProofSummary {
         used_unchecked_axiom: used_axiom,
