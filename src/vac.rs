@@ -210,6 +210,59 @@ fn fixable_ge(
     }
 }
 
+/// Precomputed reduced-cost-fixing test for one dual state (`δ_∅`, `ub`).
+///
+/// The condition `δ_∅ + rc(j) ≥ ub` is tested for every unfixed variable each
+/// scan. Rewriting it as `rc(j) ≥ ub − δ_∅` lets the threshold `ub − δ_∅` be
+/// computed **once** in the active backend, turning the per-variable test into a
+/// single native `ActiveScalar` compare — no `Dyadic → Ratio<i64>` widening,
+/// which the 2026-07-05 dyadic profile put at ~18% of the ub path (`Ratio::cmp`
+/// plus `to_r` under `rc_fix_scan`/`max_unfixed_rc`). Whenever `ub` and `δ_∅`
+/// are both backend-representable (always, for the common integer `ub`),
+/// `native` is `Some` and no variable's reduced cost is ever lifted to
+/// `Rational`. The exact rational context is retained for the fallback
+/// (non-dyadic `ub`, or backend overflow); the decision is identical either way,
+/// so fixings stay bit-identical.
+struct FixTest {
+    /// Native threshold `ub − δ_∅`, when representable in the active backend.
+    native: Option<ActiveScalar>,
+    /// Exact `δ_∅`, for the rational fallback.
+    dz: Rational,
+    /// Exact `ub`, for the rational fallback.
+    ub: Rational,
+    /// Rational threshold `ub − δ_∅` (`None` at extreme denominators), for the
+    /// fallback's gcd-free compare.
+    rational: Option<Rational>,
+}
+
+impl FixTest {
+    #[inline]
+    fn new(dz_scalar: ActiveScalar, ub: Rational) -> Self {
+        // `native` is `Some` when `ub − δ_∅` is exact in the backend: for
+        // `Dyadic` that holds for any integer `ub` (integer − dyadic is closed),
+        // barring base overflow; `checked_sub` reports the rest as `None`.
+        let native = ActiveScalar::from_rational(ub).and_then(|u| u.checked_sub(dz_scalar));
+        let dz = to_r(dz_scalar);
+        Self {
+            native,
+            dz,
+            ub,
+            rational: fix_threshold(dz, ub),
+        }
+    }
+
+    /// True iff `δ_∅ + rc_val ≥ ub`. A single native compare on the fast path;
+    /// the exact rational test (identical result) when the threshold is not
+    /// backend-representable.
+    #[inline]
+    fn fixable(&self, rc_val: ActiveScalar) -> bool {
+        match self.native {
+            Some(t) => rc_val >= t,
+            None => fixable_ge(to_r(rc_val), &self.rational, self.dz, self.ub),
+        }
+    }
+}
+
 #[inline]
 fn rc_fix_check_one(
     j: VarId,
@@ -221,11 +274,10 @@ fn rc_fix_check_one(
     if set[j.0 as usize].is_some() {
         return;
     }
-    let dz = to_r(rc.delta_zero());
-    let threshold = fix_threshold(dz, ub);
-    let fix_val = if fixable_ge(to_r(rc.rc0(j)), &threshold, dz, ub) {
+    let test = FixTest::new(rc.delta_zero(), ub);
+    let fix_val = if test.fixable(rc.rc0(j)) {
         Some(true)
-    } else if fixable_ge(to_r(rc.rc1(j)), &threshold, dz, ub) {
+    } else if test.fixable(rc.rc1(j)) {
         Some(false)
     } else {
         None
@@ -247,16 +299,15 @@ fn rc_fix_scan(
     set: &mut [Option<bool>],
     list: &mut Vec<(VarId, bool)>,
 ) {
-    let dz = to_r(rc.delta_zero());
-    let threshold = fix_threshold(dz, ub);
+    let test = FixTest::new(rc.delta_zero(), ub);
     for j_idx in 0..nv {
         if set[j_idx].is_some() {
             continue;
         }
         let j = VarId(j_idx as u32);
-        let fix_val = if fixable_ge(to_r(rc.rc0(j)), &threshold, dz, ub) {
+        let fix_val = if test.fixable(rc.rc0(j)) {
             Some(true) // setting x_j=0 costs >= ub → fix x_j=1
-        } else if fixable_ge(to_r(rc.rc1(j)), &threshold, dz, ub) {
+        } else if test.fixable(rc.rc1(j)) {
             Some(false) // setting x_j=1 costs >= ub → fix x_j=0
         } else {
             None
@@ -272,16 +323,19 @@ fn rc_fix_scan(
 /// *unfixed* variables. An unfixed `j` is rc-fixable iff
 /// `delta_zero + max(rc0(j), rc1(j)) >= ub`; so while
 /// `delta_zero + max_unfixed_rc < ub`, no variable can be fixed and the O(nv)
-/// [`rc_fix_scan`] can be skipped entirely (§3.4). O(nv).
+/// [`rc_fix_scan`] can be skipped entirely (§3.4). O(nv). The max is taken with
+/// native `ActiveScalar` comparisons (`to_r` is order-preserving, so the winner
+/// is identical to the old rational scan), and returned in the active backend so
+/// the gate in [`rc_fix_after_step`] stays native too.
 #[allow(clippy::needless_range_loop)] // index needed for `set` lookup + VarId
-fn max_unfixed_rc(nv: usize, rc: &ReducedCosts, set: &[Option<bool>]) -> Rational {
-    let mut m = rzero();
+fn max_unfixed_rc(nv: usize, rc: &ReducedCosts, set: &[Option<bool>]) -> ActiveScalar {
+    let mut m = azero();
     for j_idx in 0..nv {
         if set[j_idx].is_some() {
             continue;
         }
         let j = VarId(j_idx as u32);
-        let v = to_r(rc.rc0(j).max(rc.rc1(j)));
+        let v = rc.rc0(j).max(rc.rc1(j));
         if v > m {
             m = v;
         }
@@ -306,19 +360,18 @@ fn rc_fix_after_step(
     rc: &ReducedCosts,
     ub: Rational,
     dirty: &[VarId],
-    bound: &mut Rational,
+    bound: &mut ActiveScalar,
     set: &mut [Option<bool>],
     list: &mut Vec<(VarId, bool)>,
 ) {
     // The step raised rc only for `dirty`; keep `bound` a valid over-estimate.
     for &j in dirty {
-        let m = to_r(rc.rc0(j).max(rc.rc1(j)));
+        let m = rc.rc0(j).max(rc.rc1(j));
         if m > *bound {
             *bound = m;
         }
     }
-    let dz = to_r(rc.delta_zero());
-    if !fixable_ge(*bound, &fix_threshold(dz, ub), dz, ub) {
+    if !FixTest::new(rc.delta_zero(), ub).fixable(*bound) {
         return;
     }
     rc_fix_scan(nv, rc, ub, set, list);
