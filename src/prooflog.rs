@@ -239,12 +239,75 @@ impl PolBuilder {
 }
 
 /// Ceiling division matching VeriPB's `d` rule: `ceil(n / d)` for `d > 0`.
-fn ceil_div(n: &BigInt, d: &BigInt) -> BigInt {
+pub(crate) fn ceil_div(n: &BigInt, d: &BigInt) -> BigInt {
     let (q, r) = n.div_rem(d);
     if r.is_zero() || n.is_negative() {
         q
     } else {
         q + BigInt::one()
+    }
+}
+
+/// Owns the `.pbp` output stream and the sequential VeriPB constraint-id
+/// counter. Every pol/rup/a line in a VeriPB proof extends the constraint
+/// database with the next sequential id; comment and structural lines
+/// (`output`, `conclusion`, `end`, the header) do not. Hand-maintained id
+/// bookkeeping around emitted lines is exactly the class of bug fixed by Gap 3
+/// (commit 72bb5205): a `pol` line silently not counted. Routing every
+/// id-consuming write through [`pol`](Self::pol), [`rup`](Self::rup), and
+/// [`axiom`](Self::axiom) makes the id correct by construction — a future new
+/// line type simply cannot forget to bump the counter, because there is no
+/// other way to write an id-consuming line.
+pub(crate) struct PbpWriter<'a> {
+    w: &'a mut dyn Write,
+    next_id: usize,
+}
+
+impl<'a> PbpWriter<'a> {
+    pub(crate) fn new(w: &'a mut dyn Write) -> Self {
+        PbpWriter { w, next_id: 0 }
+    }
+
+    /// Write the `.pbp` header (`pseudo-Boolean proof version 3.0` and `f
+    /// {num_formula_rows};`) and seed the id counter at the formula row count
+    /// (ids `1..=num_formula_rows` are the OPB rows themselves).
+    pub(crate) fn header(&mut self, num_formula_rows: usize) -> io::Result<()> {
+        writeln!(self.w, "pseudo-Boolean proof version 3.0")?;
+        writeln!(self.w, "f {num_formula_rows};")?;
+        self.next_id = num_formula_rows;
+        Ok(())
+    }
+
+    /// Write an unchecked axiom line `a{body} ;` (VeriPB rule `a`), returning
+    /// its assigned constraint id. `body` is everything between `a` and the
+    /// trailing ` ;`, e.g. `" -3 x1 -5 x2 >= -7"`.
+    pub(crate) fn axiom(&mut self, body: &str) -> io::Result<usize> {
+        writeln!(self.w, "a{body} ;")?;
+        self.next_id += 1;
+        Ok(self.next_id)
+    }
+
+    /// Write a `pol {prog};` line (a reverse-polish cutting-planes
+    /// derivation), returning its assigned constraint id.
+    pub(crate) fn pol(&mut self, prog: &str) -> io::Result<usize> {
+        writeln!(self.w, "pol {prog};")?;
+        self.next_id += 1;
+        Ok(self.next_id)
+    }
+
+    /// Write a `rup {constraint} ;` line, returning its assigned constraint
+    /// id. `constraint` is everything between `rup` and the trailing ` ;`,
+    /// e.g. `"+1 x3 >= 1"` or `">= 1"` for the empty-clause contradiction.
+    pub(crate) fn rup(&mut self, constraint: &str) -> io::Result<usize> {
+        writeln!(self.w, "rup {constraint} ;")?;
+        self.next_id += 1;
+        Ok(self.next_id)
+    }
+
+    /// Write a line that does not consume an id (`output`, `conclusion`,
+    /// `end`, ...) verbatim, followed by a newline.
+    pub(crate) fn raw(&mut self, line: &str) -> io::Result<()> {
+        writeln!(self.w, "{line}")
     }
 }
 

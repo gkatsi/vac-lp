@@ -2324,7 +2324,7 @@ pub fn emit_prooflog(
     pbp: &mut dyn Write,
 ) -> Result<ProofSummary, ProofEmitError> {
     use crate::prooflog::{
-        BigRational, PolBuilder, Term, denom_lcm, opb_rows, rat_to_big, write_opb,
+        BigRational, PbpWriter, PolBuilder, Term, denom_lcm, opb_rows, rat_to_big, write_opb,
     };
     use num_bigint::BigInt;
     use num_traits::{One, Signed, Zero};
@@ -2428,9 +2428,8 @@ pub fn emit_prooflog(
     };
 
     // ---- PBP header ----
-    writeln!(pbp, "pseudo-Boolean proof version 3.0")?;
-    writeln!(pbp, "f {};", rows.total)?;
-    let mut next_id = rows.total; // ids 1..=total are the formula rows
+    let mut w = PbpWriter::new(pbp);
+    w.header(rows.total)?;
 
     // ---- unchecked axiom: obj <= ub-1  <=>  Σ -obj_j x_j >= 1-ub ----
     let mut used_axiom = false;
@@ -2448,14 +2447,14 @@ pub fn emit_prooflog(
             .filter(|&(_, &o)| o != 0)
             .map(|(j, &o)| (j, BigInt::from(-o)))
             .collect();
-        write!(pbp, "a")?;
+        let mut body = String::new();
         for (j, c) in &coeffs {
-            write!(pbp, " {} x{}", c, j + 1)?;
+            body.push_str(&format!(" {} x{}", c, j + 1));
         }
-        writeln!(pbp, " >= {rhs} ;")?;
-        next_id += 1;
+        body.push_str(&format!(" >= {rhs}"));
+        let id = w.axiom(&body)?;
         used_axiom = true;
-        ub_axiom = Some((next_id, coeffs, rhs));
+        ub_axiom = Some((id, coeffs, rhs));
     }
 
     // ---- per-group rc-fixing certificates ----
@@ -2505,10 +2504,9 @@ pub fn emit_prooflog(
                 } else {
                     format!("+1 ~x{}", ji + 1)
                 };
-                writeln!(pbp, "rup {lit} >= 1 ;")?;
-                next_id += 1;
+                let id = w.rup(&format!("{lit} >= 1"))?;
                 closure_val[ji] = Some(vv);
-                bc_unit_id[ji] = Some(next_id);
+                bc_unit_id[ji] = Some(id);
             }
         }};
     }
@@ -2591,15 +2589,14 @@ pub fn emit_prooflog(
                 )));
             }
             let prog = b.finish(None);
-            writeln!(pbp, "pol {prog};")?;
+            w.pol(&prog)?;
             let lit = if v {
                 format!("+1 x{}", ji + 1)
             } else {
                 format!("+1 ~x{}", ji + 1)
             };
-            writeln!(pbp, "rup {lit} >= 1 ;")?;
-            next_id += 2; // the `pol` and the `rup` each extend the database
-            rc_unit_id[ji] = Some(next_id); // the `rup` unit, for the final fold
+            let id = w.rup(&format!("{lit} >= 1"))?;
+            rc_unit_id[ji] = Some(id); // the `rup` unit, for the final fold
         }
     }
     // Flush any BC facts forced only by the last group's fixings (tag beyond every
@@ -2617,23 +2614,23 @@ pub fn emit_prooflog(
             bc_closure,
         } => (final_bound, bc_closure),
         ProofGoal::Infeasible => {
-            writeln!(pbp, "rup >= 1 ;")?;
-            writeln!(pbp, "output NONE;")?;
+            w.rup(">= 1")?;
+            w.raw("output NONE;")?;
             // A ub-dependent conflict (rc-fixings rest on the unchecked `obj <=
             // ub-1` axiom) refutes `obj <= ub-1`, i.e. certifies the lower bound
             // `obj >= ub`. A ub-independent conflict (no axiom) is unconditional
             // infeasibility, optimum +∞. `used_axiom ⇔ ub.is_some()`.
             let lb = match ub {
                 Some(u) => {
-                    writeln!(pbp, "conclusion BOUNDS {} INF;", u.numer())?;
+                    w.raw(&format!("conclusion BOUNDS {} INF;", u.numer()))?;
                     BigInt::from(*u.numer())
                 }
                 None => {
-                    writeln!(pbp, "conclusion BOUNDS INF INF;")?;
+                    w.raw("conclusion BOUNDS INF INF;")?;
                     BigInt::zero()
                 }
             };
-            writeln!(pbp, "end pseudo-Boolean proof;")?;
+            w.raw("end pseudo-Boolean proof;")?;
             return Ok(ProofSummary {
                 used_unchecked_axiom: used_axiom,
                 lower_bound: lb,
@@ -2666,9 +2663,8 @@ pub fn emit_prooflog(
             Some(true) => format!("x{}", k + 1),
             None => continue,
         };
-        writeln!(pbp, "rup +1 {lit} >= 1 ;")?;
-        next_id += 1;
-        bc_unit_id[k] = Some(next_id);
+        let id = w.rup(&format!("+1 {lit} >= 1"))?;
+        bc_unit_id[k] = Some(id);
     }
 
     // ---- final dual: obj >= ceil(δ_∅) ----
@@ -2798,13 +2794,12 @@ pub fn emit_prooflog(
                 "final bound rhs != ceil(delta_zero)",
             ));
         }
-        writeln!(pbp, "pol {prog};")?;
+        w.pol(&prog)?;
     }
-    let _ = next_id;
 
-    writeln!(pbp, "output NONE;")?;
-    writeln!(pbp, "conclusion BOUNDS {lb} INF;")?;
-    writeln!(pbp, "end pseudo-Boolean proof;")?;
+    w.raw("output NONE;")?;
+    w.raw(&format!("conclusion BOUNDS {lb} INF;"))?;
+    w.raw("end pseudo-Boolean proof;")?;
 
     Ok(ProofSummary {
         used_unchecked_axiom: used_axiom,
