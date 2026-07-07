@@ -1,9 +1,10 @@
 //! Randomized sweep over small 0/1 instances, looking for proof-log gaps.
 //!
-//! This is the harness that turned up the single-variable BC-forcing bug fixed
-//! by `materialize_forcing_multipliers`. It is `#[ignore]`d (not run in CI); run
-//! it explicitly to hunt for the *multi-variable* forcing case the sweep does
-//! not yet materialize:
+//! It is `#[ignore]`d (not run in CI); run it explicitly to hunt for proof-log
+//! certification gaps on the reduced-cost-fixing / BC-forcing path. The open one
+//! it still turns up: an rc-fixing group whose stored dual is a dual of the LP
+//! *reduced* by the already-fixed variables, so the emitter cannot reconstruct a
+//! valid full-problem certificate for the fixing from it.
 //!
 //! ```text
 //! VACLP_FUZZ_COUNT=200000 VACLP_FUZZ_SEED=1 \
@@ -28,9 +29,10 @@
 //! the wall (§2.2). In debug builds the per-pass `assert_consistent` shadow check
 //! then stress-tests the folded slack across every random ub instance. Note the
 //! ub path can legitimately hit the known prooflog gaps (`BoundNotCertifiable`
-//! from banked BC-forcing bounds, or an emitter panic on the not-yet-materialized
-//! multi-variable forcing case) — those are prooflog-emitter limitations
-//! independent of the fold (they reproduce identically with folding disabled).
+//! from banked BC-forcing bounds, or a `SelfCheckFailed`/panic when an rc-fixing
+//! group's reduced-LP dual cannot certify the fixing over the full problem) —
+//! those are prooflog-emitter limitations independent of the fold (they
+//! reproduce identically with folding disabled).
 //! * `BoundNotCertifiable` — δ_∅ banked bound the converged dual cannot
 //!   reconstruct. Each one is printed as a ready-to-paste repro.
 //! * `Unsupported` / other — outside scope; skipped.

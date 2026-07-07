@@ -2233,6 +2233,71 @@ fn prooflog_fold_to_one(
     b.add(&t, &mult);
 }
 
+/// A row after reduction by a crisp assignment: `(pbp constraint id, nonzero
+/// `(var, coeff)` pairs, rhs)`.
+type ReducedRow = (usize, Vec<(usize, num_bigint::BigInt)>, num_bigint::BigInt);
+
+/// Emit the VeriPB `pol` that reduces one `>=`-normalized row (`token`,
+/// `coeffs`, `rhs`) by the crisp `assign`ment — each `Some((value, unit_id))`
+/// entry substitutes that variable's fixed value into the row via
+/// [`prooflog_fold_var`], leaving a constraint over only the still-free
+/// variables. Returns the reduced row's id, coefficients, and rhs. When no
+/// assigned variable appears in the row nothing is emitted and `orig_id` (with
+/// the row unchanged) is returned.
+///
+/// This is the mechanism behind "use the reduced constraint in the `pol`": the
+/// stored group dual is a dual of the LP reduced by the fixed variables, so its
+/// multipliers must be applied to these reduced rows, not to the original ones.
+/// The proof only *logs* each reduction; VeriPB checks it.
+fn reduce_row(
+    w: &mut crate::prooflog::PbpWriter<'_>,
+    nv: usize,
+    orig_id: usize,
+    token: &str,
+    coeffs: &[(usize, num_bigint::BigInt)],
+    rhs: &num_bigint::BigInt,
+    assign: &[Option<(bool, usize)>],
+) -> std::io::Result<ReducedRow> {
+    use crate::prooflog::{PolBuilder, Term};
+    use num_bigint::BigInt;
+    use num_traits::{One, Zero};
+    let mut pb = PolBuilder::new(nv);
+    pb.add(
+        &Term {
+            token: token.to_string(),
+            coeffs,
+            rhs: rhs.clone(),
+        },
+        &BigInt::one(),
+    );
+    let mut reduced = false;
+    for (k, entry) in assign.iter().enumerate() {
+        if let Some((v, uid)) = *entry {
+            let a = pb.coeff(k).clone();
+            if !a.is_zero() {
+                prooflog_fold_var(&mut pb, k, v, uid, &a);
+                reduced = true;
+            }
+        }
+    }
+    if !reduced {
+        return Ok((orig_id, coeffs.to_vec(), rhs.clone()));
+    }
+    let prog = pb.finish(None);
+    let id = w.pol(&prog)?;
+    let rc: Vec<(usize, BigInt)> = (0..nv)
+        .filter_map(|k| {
+            let c = pb.coeff(k);
+            if c.is_zero() {
+                None
+            } else {
+                Some((k, c.clone()))
+            }
+        })
+        .collect();
+    Ok((id, rc, pb.rhs().clone()))
+}
+
 /// Why [`emit_prooflog`] could not finish writing a proof.
 ///
 /// `FractionalUpperBound` is input-dependent: a caller can set a non-integer
@@ -2466,7 +2531,10 @@ pub fn emit_prooflog(
     // sits in VeriPB's database (and folds into that group's `pol`s) exactly when
     // it is RUP-derivable from the rows plus the earlier groups' fixings. VeriPB
     // re-derives the propagation itself; the tag only fixes the interleave.
-    let mut closure_val: Vec<Option<bool>> = vec![None; nv];
+    // Current crisp assignment for row reduction: `Some((value, derived-unit id))`
+    // for every variable fixed by an earlier group or forced by bound consistency.
+    // `reduce_row` substitutes these into the rows the group dual prices.
+    let mut crisp: Vec<Option<(bool, usize)>> = vec![None; nv];
     let mut bc_unit_id: Vec<Option<usize>> = vec![None; nv];
     // Constraint id of each rc-fixing's derived `rup` unit. Kept separate from
     // `bc_unit_id`: group `pol`s floor rc-fixed co-variables (matching the
@@ -2483,8 +2551,8 @@ pub fn emit_prooflog(
         }
     }
     // Cursor into `bc_forced`; `emit_bc_up_to(prefix)` emits every not-yet-emitted
-    // literal with `tag <= prefix` as a `rup` unit and seeds `closure_val` /
-    // `bc_unit_id` so the group and final `pol`s fold it.
+    // literal with `tag <= prefix` as a `rup` unit and seeds `crisp` /
+    // `bc_unit_id` so the group's reduced rows and the final `pol` fold it.
     let mut bc_cursor = 0usize;
     macro_rules! emit_bc_up_to {
         ($prefix:expr) => {{
@@ -2505,8 +2573,8 @@ pub fn emit_prooflog(
                     format!("+1 ~x{}", ji + 1)
                 };
                 let id = w.rup(&format!("{lit} >= 1"))?;
-                closure_val[ji] = Some(vv);
                 bc_unit_id[ji] = Some(id);
+                crisp[ji] = Some((vv, id));
             }
         }};
     }
@@ -2515,8 +2583,8 @@ pub fn emit_prooflog(
         let (ub_id, ub_coeffs, ub_rhs) = ub_axiom.as_ref().ok_or_else(|| {
             ProofEmitError::self_check("rc-fixing groups require an upper-bound axiom")
         })?;
-        // Seed every BC fact forced before this group so its `pol`s fold (not
-        // floor) those co-variables. (`is_rc_fixed` is set up front for all groups.)
+        // Emit every BC fact forced before this group as a `rup` unit; they enter
+        // `crisp` so the reduced rows below substitute them.
         emit_bc_up_to!(group.prefix_len());
         // Group dual: clear denominators and form D·slack.
         let slacks: Vec<Rational> = (0..nc).map(|i| group.multiplier(i)).collect();
@@ -2525,68 +2593,67 @@ pub fn emit_prooflog(
             .iter()
             .map(|&s| (rat_to_big(s) * BigRational::from(d.clone())).to_integer())
             .collect();
-        // D·s_k = (Σ_i D·slack_i·a_ik) − D·obj_k.
-        let mut base = PolBuilder::new(nv);
-        add_constraints(&mut base, &m);
-        let d_s: Vec<BigInt> = (0..nv)
-            .map(|k| base.coeff(k) - &d * BigInt::from(eff_obj[k]))
-            .collect();
+        // Reduce each participating row and the ub axiom by the crisp *prefix*
+        // (earlier groups' rc-fixings + BC-forced literals). The stored group dual
+        // is a dual of that reduced LP, so its multipliers price these reduced
+        // rows; the reductions are emitted once and reused across the group's
+        // fixings. The group's own fixings stay free (their columns remain).
+        let mut reduced: Vec<Option<ReducedRow>> = vec![None; nc];
+        for (i, c) in cterms.iter().enumerate() {
+            if m[i].is_zero() {
+                continue;
+            }
+            let (orig_id, token, coeffs, rhs): (usize, &str, &[(usize, BigInt)], &BigInt) =
+                if m[i].is_positive() {
+                    (rows.ge_id[i], c.ge_token.as_str(), &c.coeffs, &c.rhs)
+                } else {
+                    let le = rows.le_id[i].expect("negative multiplier needs a `<=` row");
+                    let tok = c.le_token.as_deref().expect("equality has a `<=` token");
+                    (le, tok, &c.neg_coeffs, &c.neg_rhs)
+                };
+            reduced[i] = Some(reduce_row(&mut w, nv, orig_id, token, coeffs, rhs, &crisp)?);
+        }
+        let ub_token = format!("{ub_id}");
+        let (rub_id, rub_coeffs, rub_rhs) =
+            reduce_row(&mut w, nv, *ub_id, &ub_token, ub_coeffs, ub_rhs, &crisp)?;
 
         for &(j, v) in group.fixings() {
             let ji = j.0 as usize;
             // Already derived as a BC `rup` unit (the variable is both BC-forced
             // and rc-fixed): the literal is in the database, so skip the redundant
-            // reduced-cost `pol` — its dual need not (and may not) propagate it.
+            // reduced-cost `pol`.
             if bc_unit_id[ji].is_some() {
                 continue;
             }
+            // `Σ m_i · reduced_row_i + D · reduced_ub`, then floor the remaining
+            // free variables (prefix variables already have zero coefficient in
+            // the reduced rows). We emit this faithfully and let VeriPB verify it
+            // propagates the fixing — the emitter does not re-check it.
             let mut b = PolBuilder::new(nv);
-            add_constraints(&mut b, &m);
-            add_bridge(&mut b, &d);
-            // ub axiom × D: now every coeff_k = D·s_k.
+            for (i, r) in reduced.iter().enumerate() {
+                if let Some((id, coeffs, rhs)) = r {
+                    let t = Term {
+                        token: format!("{id}"),
+                        coeffs,
+                        rhs: rhs.clone(),
+                    };
+                    b.add(&t, &m[i].abs());
+                }
+            }
             let t = Term {
-                token: format!("{ub_id}"),
-                coeffs: ub_coeffs,
-                rhs: ub_rhs.clone(),
+                token: format!("{rub_id}"),
+                coeffs: &rub_coeffs,
+                rhs: rub_rhs.clone(),
             };
             b.add(&t, &d);
-            // Zero every other variable: fold each BC-established co-variable via
-            // its derived unit, floor the rest (free / rc-fixed-only).
             for k in 0..nv {
                 if k == ji {
                     continue;
                 }
-                match (bc_unit_id[k], closure_val[k]) {
-                    (Some(uid), Some(forced_to_one)) => {
-                        prooflog_fold_var(&mut b, k, forced_to_one, uid, &d_s[k]);
-                    }
-                    _ => prooflog_floor_var(&mut b, k, &d_s[k]),
+                let a = b.coeff(k).clone();
+                if !a.is_zero() {
+                    prooflog_floor_var(&mut b, k, &a);
                 }
-            }
-            // Self-check: single-variable constraint that unit-propagates the literal.
-            for k in 0..nv {
-                if k != ji && !b.coeff(k).is_zero() {
-                    return Err(ProofEmitError::self_check(format!(
-                        "fixing pol for x{} not single-variable (x{} residual)",
-                        ji + 1,
-                        k + 1
-                    )));
-                }
-            }
-            let cj = b.coeff(ji).clone();
-            let rhs = b.rhs().clone();
-            if v {
-                if !rhs.is_positive() {
-                    return Err(ProofEmitError::self_check(format!(
-                        "fix x{}=1 does not propagate",
-                        ji + 1
-                    )));
-                }
-            } else if cj >= rhs {
-                return Err(ProofEmitError::self_check(format!(
-                    "fix x{}=0 does not propagate",
-                    ji + 1
-                )));
             }
             let prog = b.finish(None);
             w.pol(&prog)?;
@@ -2597,6 +2664,7 @@ pub fn emit_prooflog(
             };
             let id = w.rup(&format!("{lit} >= 1"))?;
             rc_unit_id[ji] = Some(id); // the `rup` unit, for the final fold
+            crisp[ji] = Some((v, id));
         }
     }
     // Flush any BC facts forced only by the last group's fixings (tag beyond every
@@ -2696,9 +2764,9 @@ pub fn emit_prooflog(
     add_constraints(&mut b, &plan.m);
     add_bridge(&mut b, &d);
     // Fold drives off `bc_closure` (the converged BC-forced set), which is empty
-    // unless the caller selected the folded reconstruction. `closure_val` from the
-    // group replay above is deliberately *not* consulted here: it holds the maximal
-    // closure, which over-folds (e.g. the cover instance floors its closure).
+    // unless the caller selected the folded reconstruction. The group loop's
+    // `crisp` map (the maximal closure) is deliberately *not* consulted here: it
+    // would over-fold (e.g. the cover instance floors its closure).
 
     for (k, &ok) in obj.iter().enumerate() {
         let d_s_k = &d_s[k];

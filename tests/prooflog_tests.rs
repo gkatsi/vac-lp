@@ -722,6 +722,47 @@ fn prooflog_infeasible_reduced_cost_fixing_pol() {
     }
 }
 
+/// An rc-fixing whose group dual is a dual of the LP *reduced* by the
+/// already-fixed variables: the fixing (`x1 = 0`) is certified by combining the
+/// dual with the *reduced* rows (each original row substituted by the prefix
+/// assignment, emitted as its own `pol`), not the original rows. Regression for
+/// the `fix x1=0 does not propagate` self-check the reduced-row rewrite removed.
+#[test]
+fn prooflog_reduced_cost_fixing_to_zero_reduced_row_verifies() {
+    let s = solve_fixture_with_ub("reduced-cost-fixing-not-propagating.lp", 3);
+    assert_eq!(s.lower_bound(), r(2));
+    let (opb, pbp, _used) = write_proof(&s);
+    assert!(pbp.contains("conclusion BOUNDS 2 INF"));
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the reduced-row proof:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
+/// The fix-to-one sibling: the non-propagating fixing sets a variable to 1, and
+/// the solve prunes to infeasibility under the incumbent. Regression for the
+/// `fix x2=1 does not propagate` self-check.
+#[test]
+fn prooflog_reduced_cost_fixing_to_one_reduced_row_verifies() {
+    let s = solve_fixture_with_ub("reduced-cost-fixing-to-one-not-propagating.lp", 3);
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    let summary = s.write_prooflog(&mut opb, &mut pbp).expect("refutation");
+    assert!(summary.infeasible);
+    assert_eq!(summary.lower_bound.to_string(), "3");
+    let opb = String::from_utf8(opb).unwrap();
+    let pbp = String::from_utf8(pbp).unwrap();
+    assert!(pbp.contains("conclusion BOUNDS 3 INF"));
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the reduced-row refutation:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
 #[test]
 fn prooflog_without_collection_is_rejected() {
     // Solving without set_collect_certificate(true) leaves `certificate` and
