@@ -282,6 +282,11 @@ fn regression_test_instances_match_expected_bounds() {
             r(3),
         ),
         (
+            "reduced-cost-fixing-not-propagating.lp",
+            SolveResult::VACConsistent,
+            rat(3, 2),
+        ),
+        (
             "repeated-offenders.lp",
             SolveResult::VACConsistent,
             r(1537228672809129216),
