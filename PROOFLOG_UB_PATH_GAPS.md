@@ -256,7 +256,22 @@ re-propagation on the proof path. See VERIPB.md and memories `[[prooflog-veripb]
 
 ---
 
-## Gap 3 (NEW, distinct) — Bound-goal proof *emitted but veripb-rejected*
+## Gap 3 (NEW, distinct) — Bound-goal proof *emitted but veripb-rejected* — FIXED
+
+> **Status (FIXED).** Root cause was a VeriPB constraint-id accounting drift in
+> `emit_prooflog`: each rc-fixing emits **two** database-extending lines (the
+> reduced-cost `pol` and the `rup` unit) but `next_id` was incremented only
+> once per fixing. Every id assigned *after* the first rc-fixing group —
+> i.e. the interleaved/converged BC `rup` units — was therefore short by the
+> number of `pol` lines emitted so far, and the later group/final `pol`s folded
+> the *wrong* database constraints (in the smallest repro, the final `pol`
+> referenced `~x4 >= 1` where it meant `x2 >= 1`), which veripb rejects at the
+> conclusion. The emitter's in-memory self-checks passed because `PolBuilder`
+> tracks the *intended* terms, not the file ids. Fix: `next_id += 2` per emitted
+> fixing (`src/vac.rs`). The smallest repro below now veripb-verifies
+> (`s VERIFIED BOUNDS 2 <= obj <= INF`), and `VACLP_FUZZ_VERIPB=1` sweeps
+> (seeds 1 and 42, 4000 instances each) show `veripb_fail=0` where the prior
+> yield was ≈1 per 4k.
 
 Surfaced by the `VACLP_FUZZ_VERIPB=1` sweep while validating the Infeasible-goal
 fix. On some feasible instances the **Bound** path emits a full `.pbp` (tag `ok`,

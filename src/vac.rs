@@ -2489,7 +2489,7 @@ pub fn emit_prooflog(
                 format!("+1 ~x{}", ji + 1)
             };
             writeln!(pbp, "rup {lit} >= 1 ;")?;
-            next_id += 1;
+            next_id += 2; // the `pol` and the `rup` each extend the database
         }
     }
     // Flush any BC facts forced only by the last group's fixings (tag beyond every
