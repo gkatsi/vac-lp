@@ -266,11 +266,44 @@ impl FixTest {
     }
 }
 
+/// The rc-fixing candidate for a not-yet-rc-fixed variable `j`, honoring the
+/// crisp closure: a literal already BC-forced to `v` is never re-fixed to `v`
+/// (the closure already accounts for it; re-fixing would give it a second
+/// provenance — an rc-fixing group *and* the BC log — which downstream
+/// consumers like the proof-fold classification then can't untangle). The
+/// *disagreeing* fixing is still produced: `δ_∅ + rc_v(j) ≥ ub` on a
+/// BC-forced `x_j = v` means no solution below `ub` exists, and recording
+/// `(j, ¬v)` lets the next closure extension surface that as a conflict.
+///
+/// `crisp` is the rc-fixed ∪ BC-forced closure assignment; callers exclude
+/// rc-fixed variables first (via `set`), so only BC-forced literals reach the
+/// crisp branch here.
+#[inline]
+fn rc_fix_candidate(
+    j: VarId,
+    rc: &ReducedCosts,
+    test: &FixTest,
+    crisp: &[Option<bool>],
+) -> Option<bool> {
+    if let Some(v_bc) = crisp[j.0 as usize] {
+        let rc_bc = if v_bc { rc.rc1(j) } else { rc.rc0(j) };
+        return test.fixable(rc_bc).then_some(!v_bc);
+    }
+    if test.fixable(rc.rc0(j)) {
+        Some(true) // setting x_j=0 costs >= ub → fix x_j=1
+    } else if test.fixable(rc.rc1(j)) {
+        Some(false) // setting x_j=1 costs >= ub → fix x_j=0
+    } else {
+        None
+    }
+}
+
 #[inline]
 fn rc_fix_check_one(
     j: VarId,
     rc: &ReducedCosts,
     ub: Rational,
+    crisp: &[Option<bool>],
     set: &mut [Option<bool>],
     list: &mut Vec<(VarId, bool)>,
 ) {
@@ -278,27 +311,22 @@ fn rc_fix_check_one(
         return;
     }
     let test = FixTest::new(rc.delta_zero(), ub);
-    let fix_val = if test.fixable(rc.rc0(j)) {
-        Some(true)
-    } else if test.fixable(rc.rc1(j)) {
-        Some(false)
-    } else {
-        None
-    };
-    if let Some(v) = fix_val {
+    if let Some(v) = rc_fix_candidate(j, rc, &test, crisp) {
         set[j.0 as usize] = Some(v);
         list.push((j, v));
     }
 }
 
 /// Scan all variables for reduced-cost fixing opportunities.
-/// If `delta_zero + rc[j][v] >= ub`, variable `j` is fixed to `1-v`.
-/// New fixings are appended to `list` and recorded in `set`. O(nv).
+/// If `delta_zero + rc[j][v] >= ub`, variable `j` is fixed to `1-v`
+/// (BC-forced literals per [`rc_fix_candidate`]). New fixings are appended to
+/// `list` and recorded in `set`. O(nv).
 #[allow(clippy::needless_range_loop)] // index needed for write-back
 fn rc_fix_scan(
     nv: usize,
     rc: &ReducedCosts,
     ub: Rational,
+    crisp: &[Option<bool>],
     set: &mut [Option<bool>],
     list: &mut Vec<(VarId, bool)>,
 ) {
@@ -308,37 +336,40 @@ fn rc_fix_scan(
             continue;
         }
         let j = VarId(j_idx as u32);
-        let fix_val = if test.fixable(rc.rc0(j)) {
-            Some(true) // setting x_j=0 costs >= ub → fix x_j=1
-        } else if test.fixable(rc.rc1(j)) {
-            Some(false) // setting x_j=1 costs >= ub → fix x_j=0
-        } else {
-            None
-        };
-        if let Some(v) = fix_val {
+        if let Some(v) = rc_fix_candidate(j, rc, &test, crisp) {
             set[j_idx] = Some(v);
             list.push((j, v));
         }
     }
 }
 
-/// Largest reduced-cost magnitude `max(rc0(j), rc1(j))` over all currently
-/// *unfixed* variables. An unfixed `j` is rc-fixable iff
-/// `delta_zero + max(rc0(j), rc1(j)) >= ub`; so while
+/// Largest reduced cost that could still produce an rc-fixing, over all
+/// currently *unfixed* variables. A free `j` is rc-fixable iff
+/// `delta_zero + max(rc0(j), rc1(j)) >= ub`; a BC-forced `x_j = v` only via its
+/// disagreeing side `rc_v(j)` (see [`rc_fix_candidate`]). So while
 /// `delta_zero + max_unfixed_rc < ub`, no variable can be fixed and the O(nv)
 /// [`rc_fix_scan`] can be skipped entirely (§3.4). O(nv). The max is taken with
 /// native `ActiveScalar` comparisons (`to_r` is order-preserving, so the winner
 /// is identical to the old rational scan), and returned in the active backend so
 /// the gate in [`rc_fix_after_step`] stays native too.
 #[allow(clippy::needless_range_loop)] // index needed for `set` lookup + VarId
-fn max_unfixed_rc(nv: usize, rc: &ReducedCosts, set: &[Option<bool>]) -> ActiveScalar {
+fn max_unfixed_rc(
+    nv: usize,
+    rc: &ReducedCosts,
+    crisp: &[Option<bool>],
+    set: &[Option<bool>],
+) -> ActiveScalar {
     let mut m = azero();
     for j_idx in 0..nv {
         if set[j_idx].is_some() {
             continue;
         }
         let j = VarId(j_idx as u32);
-        let v = rc.rc0(j).max(rc.rc1(j));
+        let v = match crisp[j_idx] {
+            Some(true) => rc.rc1(j),
+            Some(false) => rc.rc0(j),
+            None => rc.rc0(j).max(rc.rc1(j)),
+        };
         if v > m {
             m = v;
         }
@@ -358,12 +389,14 @@ fn max_unfixed_rc(nv: usize, rc: &ReducedCosts, set: &[Option<bool>]) -> ActiveS
 /// (identical fixings, identical order) and `bound` is re-tightened to the true
 /// max over the *remaining* unfixed vars. The produced `rc_fixed` list is
 /// therefore bit-identical to scanning every step.
+#[allow(clippy::too_many_arguments)]
 fn rc_fix_after_step(
     nv: usize,
     rc: &ReducedCosts,
     ub: Rational,
     dirty: &[VarId],
     bound: &mut ActiveScalar,
+    crisp: &[Option<bool>],
     set: &mut [Option<bool>],
     list: &mut Vec<(VarId, bool)>,
 ) {
@@ -377,8 +410,8 @@ fn rc_fix_after_step(
     if !FixTest::new(rc.delta_zero(), ub).fixable(*bound) {
         return;
     }
-    rc_fix_scan(nv, rc, ub, set, list);
-    *bound = max_unfixed_rc(nv, rc, set);
+    rc_fix_scan(nv, rc, ub, crisp, set, list);
+    *bound = max_unfixed_rc(nv, rc, crisp, set);
 }
 
 /// Reduced-cost-fixing certificate group: the consistent dual that justified one
@@ -2436,6 +2469,11 @@ pub fn emit_prooflog(
     // re-derives the propagation itself; the tag only fixes the interleave.
     let mut closure_val: Vec<Option<bool>> = vec![None; nv];
     let mut bc_unit_id: Vec<Option<usize>> = vec![None; nv];
+    // Constraint id of each rc-fixing's derived `rup` unit. Kept separate from
+    // `bc_unit_id`: group `pol`s floor rc-fixed co-variables (matching the
+    // group-dual identity `verify_rc_fix_certificate` checks), while the *final*
+    // bound `pol` folds the whole crisp closure — rc-fixed units included.
+    let mut rc_unit_id: Vec<Option<usize>> = vec![None; nv];
     // Mark every rc-fixed variable (across *all* groups) up front: an rc-fixed
     // variable is certified by its group's `pol`, never emitted as a BC `rup`
     // unit, and is floored (not folded) as a co-variable of earlier groups.
@@ -2561,6 +2599,7 @@ pub fn emit_prooflog(
             };
             writeln!(pbp, "rup {lit} >= 1 ;")?;
             next_id += 2; // the `pol` and the `rup` each extend the database
+            rc_unit_id[ji] = Some(next_id); // the `rup` unit, for the final fold
         }
     }
     // Flush any BC facts forced only by the last group's fixings (tag beyond every
@@ -2633,10 +2672,13 @@ pub fn emit_prooflog(
     }
 
     // ---- final dual: obj >= ceil(δ_∅) ----
-    // The converged dual certifies the bound on the *folded* instance: BC-forced
-    // variables are folded via their derived units (their forcing constraint's
-    // multiplier is unmaterialized), free variables are floored. This matches the
-    // `verify_dual` identity `δ_∅ = Σ y·b'_i − Σ_{j free} rc0(j)`.
+    // The converged dual certifies the bound on the *folded* instance: every
+    // crisp literal — BC-forced *and* rc-fixed — is folded via its derived unit
+    // (`bc_unit_id` / `rc_unit_id`), free variables are floored. This matches
+    // the `verify_dual` identity `δ_∅ = Σ y·b'_i − Σ_{j free} rc0(j)` over the
+    // fully-folded LP the converged dual lives in: flooring an rc-fixed
+    // variable whose column the dual over-charges (`lhs > obj`) would subtract
+    // bound the solver never paid.
     let slacks: Vec<Rational> = (0..nc)
         .map(|i| to_r(rc.rc_slack(ConstraintId(i as u32))))
         .collect();
@@ -2658,10 +2700,8 @@ pub fn emit_prooflog(
     let d_s: Vec<BigInt> = (0..nv)
         .map(|k| b.coeff(k) - &d * BigInt::from(obj[k]))
         .collect();
-    let is_forced_one =
-        |k: usize| matches!(bc_closure.get(k).copied().flatten(), Some(true)) && !is_rc_fixed[k];
-    let is_forced_zero =
-        |k: usize| matches!(bc_closure.get(k).copied().flatten(), Some(false)) && !is_rc_fixed[k];
+    let is_forced_one = |k: usize| matches!(bc_closure.get(k).copied().flatten(), Some(true));
+    let is_forced_zero = |k: usize| matches!(bc_closure.get(k).copied().flatten(), Some(false));
     // The LP-fold / floor reconstruction banks `base_rhs`. An *integer* bound
     // `δ_∅ > LP_opt` banks more than any non-negative LP dual can supply; the residual
     // is furnished by the integrality of the forced-to-1 literals. Compute the base
@@ -2709,26 +2749,26 @@ pub fn emit_prooflog(
     for (k, &ok) in obj.iter().enumerate() {
         let d_s_k = &d_s[k];
         match bc_closure.get(k).copied().flatten() {
-            Some(false) if !is_rc_fixed[k] => {
-                let uid = bc_unit_id[k].ok_or_else(|| {
+            Some(false) => {
+                let uid = bc_unit_id[k].or(rc_unit_id[k]).ok_or_else(|| {
                     ProofEmitError::self_check(format!(
-                        "converged BC-forced var x{} lacks a derived unit",
+                        "converged crisp var x{} lacks a derived unit",
                         k + 1
                     ))
                 })?;
                 prooflog_fold_var(&mut b, k, false, uid, d_s_k);
             }
-            Some(true) if !is_rc_fixed[k] => {
-                let uid = bc_unit_id[k].ok_or_else(|| {
+            Some(true) => {
+                let uid = bc_unit_id[k].or(rc_unit_id[k]).ok_or_else(|| {
                     ProofEmitError::self_check(format!(
-                        "converged BC-forced var x{} lacks a derived unit",
+                        "converged crisp var x{} lacks a derived unit",
                         k + 1
                     ))
                 })?;
                 let d_obj_k = &d * BigInt::from(ok);
                 prooflog_fold_to_one(&mut b, k, uid, d_s_k, &d_obj_k, &extra[k]);
             }
-            _ => prooflog_floor_var(&mut b, k, d_s_k),
+            None => prooflog_floor_var(&mut b, k, d_s_k),
         }
     }
     let lb = rat_to_big(final_bound).ceil().to_integer();
@@ -2828,16 +2868,20 @@ pub fn vac_with_stats(
     for &(j, v) in rc_fixed.iter() {
         rc_fixed_set[j.0 as usize] = Some(v);
     }
-    if let Some(ub) = upper_bound {
-        rc_fix_scan(nv, rc, ub, &mut rc_fixed_set, rc_fixed);
-        cert.record(rc, nc, rc_fixed);
-    }
 
     // Crisp closure assignment (rc-fixed *and* BC-forced literals), maintained
     // by `prepare_pass`. This is the fixed context conflict analysis folds into
     // the effective RHS; `rc_fixed_set` above stays pristine (rc-fixed only) for
-    // FOIC and the rc-fixing scans.
+    // FOIC and the rc-fixing scans, which consult `crisp_set` only to refuse
+    // re-fixing an already-BC-forced literal (see `rc_fix_candidate`). Declared
+    // before the entry scan (where it is still all-`None`: no closure exists
+    // until `prepare_pass` below) so every scan takes the same context.
     let mut crisp_set: Vec<Option<bool>> = vec![None; nv];
+
+    if let Some(ub) = upper_bound {
+        rc_fix_scan(nv, rc, ub, &crisp_set, &mut rc_fixed_set, rc_fixed);
+        cert.record(rc, nc, rc_fixed);
+    }
 
     let mut root_cache = RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled);
     let (lower_bounds, upper_bounds) = find_domain_bound_rows(problem.matrix, nv);
@@ -2864,6 +2908,7 @@ pub fn vac_with_stats(
         on_event,
         upper_bound,
         nv,
+        &crisp_set,
         &mut rc_fixed_set,
         rc_fixed,
         verify_dual_each_iteration,
@@ -2886,7 +2931,7 @@ pub fn vac_with_stats(
     // Over-estimate of `max_unfixed_rc`, maintained across EPT steps so the
     // per-step rc-fixing scan can be skipped when no variable can fix (§3.4).
     // Computed *after* FOIC, which has already mutated `rc`/`rc_fixed_set`.
-    let mut rc_fix_bound = upper_bound.map(|_| max_unfixed_rc(nv, rc, &rc_fixed_set));
+    let mut rc_fix_bound = upper_bound.map(|_| max_unfixed_rc(nv, rc, &crisp_set, &rc_fixed_set));
 
     let epsilon = Rational::new(1i64, 1_000_000i64);
 
@@ -3231,6 +3276,7 @@ pub fn vac_with_stats(
                             ub,
                             dir.dirty_vars(),
                             bound,
+                            &crisp_set,
                             &mut rc_fixed_set,
                             rc_fixed,
                         );
@@ -3322,6 +3368,7 @@ pub fn vac_with_stats(
                             ub,
                             dir.dirty_vars(),
                             bound,
+                            &crisp_set,
                             &mut rc_fixed_set,
                             rc_fixed,
                         );
@@ -3463,6 +3510,9 @@ pub fn foic(
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
 ) {
+    // Standalone FOIC has no BC closure; an all-`None` crisp context means the
+    // rc-fixing scans behave exactly as before (one allocation, not a hot path).
+    let crisp_set: Vec<Option<bool>> = vec![None; nv];
     foic_with_stats(
         matrix,
         obj,
@@ -3471,6 +3521,7 @@ pub fn foic(
         on_event,
         upper_bound,
         nv,
+        &crisp_set,
         rc_fixed_set,
         rc_fixed,
         verify_dual_each_iteration,
@@ -3491,6 +3542,7 @@ pub fn foic_with_stats(
     on_event: &mut dyn FnMut(VacEvent),
     upper_bound: Option<Rational>,
     nv: usize,
+    crisp_set: &[Option<bool>],
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
@@ -3509,6 +3561,7 @@ pub fn foic_with_stats(
             ticks,
             upper_bound,
             nv,
+            crisp_set,
             rc_fixed_set,
             rc_fixed,
             cert,
@@ -3541,6 +3594,7 @@ fn foic_pass(
     ticks: &mut TickCounter,
     upper_bound: Option<Rational>,
     nv: usize,
+    crisp_set: &[Option<bool>],
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
     cert: &mut CertLog,
@@ -3601,7 +3655,16 @@ fn foic_pass(
         // Apply EPT for this constraint (returns false and flags vars on overflow).
         // δ_∅ is updated before variables inside, so targeted per-variable
         // checks are valid immediately after each variable is committed.
-        if apply_constraint_ept(c_id, matrix, k, rc, upper_bound, rc_fixed_set, rc_fixed) {
+        if apply_constraint_ept(
+            c_id,
+            matrix,
+            k,
+            rc,
+            upper_bound,
+            crisp_set,
+            rc_fixed_set,
+            rc_fixed,
+        ) {
             improved = true;
             // `rc` is a consistent dual here: this constraint's δ_∅/slacks are
             // committed and any fixings made inside used exactly these values.
@@ -3612,7 +3675,7 @@ fn foic_pass(
     // Full scan catches variables made fixable by δ_∅ increases that did not
     // involve their own reduced cost changing.
     if improved && let Some(ub) = upper_bound {
-        rc_fix_scan(nv, rc, ub, rc_fixed_set, rc_fixed);
+        rc_fix_scan(nv, rc, ub, crisp_set, rc_fixed_set, rc_fixed);
         cert.record(rc, matrix.num_constraints(), rc_fixed);
     }
 
@@ -3643,12 +3706,14 @@ fn foic_pass(
 /// entire constraint EPT is rejected, same as an arithmetic overflow.
 const RC_SAFE_MAX: i64 = i64::MAX / 4;
 
+#[allow(clippy::too_many_arguments)]
 fn apply_constraint_ept(
     c_id: ConstraintId,
     matrix: &ConstraintMatrix,
     k: Rational,
     rc: &mut ReducedCosts,
     upper_bound: Option<Rational>,
+    crisp_set: &[Option<bool>],
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
 ) -> bool {
@@ -3813,7 +3878,7 @@ fn apply_constraint_ept(
                     k
                 );
             }
-            rc_fix_check_one(j, rc, ub, rc_fixed_set, rc_fixed);
+            rc_fix_check_one(j, rc, ub, crisp_set, rc_fixed_set, rc_fixed);
         }
     } else {
         for (j, new_s) in var_updates {

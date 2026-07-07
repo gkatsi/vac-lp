@@ -31,7 +31,8 @@
 > remains open: (b) a **dyadic `to_r` overflow** on the ub/rc-fixing path (a
 > scalar-backend representability limit at `vac.rs:127`, not an emitter assert —
 > reproduces only on the dyadic backend; the same instance emits fine on
-> `--no-default-features`). **Gap 2** (below) is also still open.
+> `--no-default-features`). **Gap 2** (below) is FIXED as of 2026-07-07 — see its
+> status note.
 
 Originally: two pre-existing `write_prooflog` limitations on the
 **reduced-cost-fixing (upper bound) path**. Surfaced by the ub-path fuzz coverage
@@ -184,6 +185,34 @@ both veripb-verified by `tests/prooflog_tests.rs`.
 
 ## Gap 2 — `BoundNotCertifiable`: fold-capacity accounting shortfall
 
+> **STATUS: FIXED (2026-07-07).** Two changes, both trajectory-affecting by design:
+>
+> 1. **Single provenance for crisp literals (solver).** The rc-fixing scans
+>    (`rc_fix_candidate`) now refuse to re-fix a literal the BC closure already
+>    forced to the same value — previously such a variable carried *two*
+>    provenances (an rc-fixing group *and* the BC log), and the precheck/emitter
+>    bucketed it as rc-fixed, dropping its fold capacity. The *disagreeing*
+>    fixing is still produced (it is the `δ_∅ ≥ ub` infeasibility signal,
+>    surfaced as a closure conflict by `extend_BC_closure`).
+> 2. **The final `pol` folds the whole crisp closure (emitter + precheck).**
+>    Every rc-fixing's derived `rup` unit id is now recorded (`rc_unit_id`), and
+>    the final bound folds rc-fixed literals exactly like BC-forced ones —
+>    matching the `verify_dual` identity over the *fully folded* LP the
+>    converged dual lives in. Flooring an rc-fixed variable whose column the
+>    dual over-charges (`lhs > obj`, e.g. `y=2` on a `+2` column of an `obj=3`
+>    variable) subtracted bound the solver never paid; that was the shortfall.
+>    Group `pol`s still floor rc-fixed co-variables (the group-dual identity
+>    `verify_rc_fix_certificate` checks is unchanged). The precheck's fold
+>    classification (`forced_to`) mirrors this: the whole converged closure,
+>    no rc-fixed exclusion.
+>
+> Both repro classes below now emit veripb-VERIFIED proofs, including the
+> "degenerate incumbent" equality (`ub=4 < IP_opt=5`): it certifies `obj ≥ 5` as
+> a Bound proof, which subsumes fix direction (a) — no Infeasible-goal routing
+> was needed. Regression: `prooflog_folds_rc_fixed_unit_into_final_bound` in
+> `tests/prooflog_tests.rs`. Sweeps: `VACLP_FUZZ_VERIPB=1` seeds 1+42 × 4000 →
+> `not_certifiable=0` (was ≈1/4k), `other=0`, `panics=0`.
+
 **Where:** `write_prooflog` returns
 `Err(ProofLogError::BoundNotCertifiable { reported, certifiable })` (clean error,
 no panic), decided in the precheck (`src/solver.rs:707–804`).
@@ -246,7 +275,7 @@ LP-dual materialization.
 | Precheck verdict | **accepts** (`fold_bc`) | n/a (Infeasible goal) | declines |
 | Real cause | rounding unit **floored not folded** in the rc-fix group `pol` (emitted before the unit existed) | root-closure BC literals **dropped on the conflict path**: `bc_log → cert.bc_forced` transfer sits at the tail of `vac_with_stats`, past every conflict return, so the group `pol` had no closure to fold | fold-capacity undercounts coupled rounding; below-optimum `ub` mis-routed to Bound goal |
 | Bound sound? | yes | yes | yes |
-| Status | **FIXED** — record BC-forced literals as an ordered fact, interleave `rup` units by prefix, fold; no re-propagation | **FIXED** — hand `bc_log` to the certificate on the conflict path too (both `prepare_pass` conflict returns); existing `pol`-fold + `prefix_len` interleave unchanged | open |
+| Status | **FIXED** — record BC-forced literals as an ordered fact, interleave `rup` units by prefix, fold; no re-propagation | **FIXED** — hand `bc_log` to the certificate on the conflict path too (both `prepare_pass` conflict returns); existing `pol`-fold + `prefix_len` interleave unchanged | **FIXED** — rc-fixing refuses BC-fixed literals (single provenance) + final `pol` folds the whole crisp closure incl. rc-fixed units |
 
 The fixed gap needed no stronger LP dual: the bound is above `LP_opt`, so the
 instrument is the rounding-cut / RUP-unit fold — now driven by a *consumed* solver

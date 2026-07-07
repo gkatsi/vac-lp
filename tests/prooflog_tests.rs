@@ -451,6 +451,41 @@ fn prooflog_integer_bound_folds_var_forced_to_one() {
 }
 
 #[test]
+fn prooflog_folds_rc_fixed_unit_into_final_bound() {
+    // Gap-2 regression (PROOFLOG_UB_PATH_GAPS.md): `min x0 + 3x1 + 2x2  s.t.
+    // −2x0 + 2x1 + x2 + x3 >= 2`, ub = 3. At δ_∅ = 0 rc-fixing derives x1 = 0
+    // (rc1 = 3 ≥ ub); the closure then forces x0 = 0, x2 = 1, x3 = 1 and banks
+    // obj[x2] = 2, so δ_∅ = 2 = IP_opt above LP_opt = 3/2. The converged dual
+    // y = 2 over-charges the *rc-fixed* column x1 (lhs = 4 > obj = 3): flooring
+    // x1 loses that 1 and reconstructs only 1. The final pol must fold the
+    // rc-fixed derived unit `~x1 >= 1` (already in the database from its
+    // group's `rup`) like any other crisp literal; the shortfall 2 is then
+    // banked on the forced-to-1 unit x2, certifying the bound 2.
+    let mut s = Solver::new();
+    let x0 = s.add_variable(1);
+    let x1 = s.add_variable(3);
+    let x2 = s.add_variable(2);
+    let x3 = s.add_variable(0);
+    s.add_constraint(&[(x0, -2), (x1, 2), (x2, 1), (x3, 1)], 2, false);
+    s.set_upper_bound(r(3));
+    s.set_collect_certificate(true);
+    s.solve();
+    assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "2");
+    let (opb, pbp, used) = write_proof(&s);
+    assert!(used, "the rc-fixing rests on the ub axiom");
+    assert!(
+        pbp.contains("conclusion BOUNDS 2 INF"),
+        "integer bound 2 must be certified:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the rc-fixed-unit fold proof:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
+#[test]
 fn prooflog_integer_bound_zero_dual_banks_from_unit() {
     // `min 2·x1  s.t.  -x0 + 2·x1 = 1` (fixture
     // `instances/fixtures/prooflog-integer-bound-zero-dual.lp`). The LP optimum is 1

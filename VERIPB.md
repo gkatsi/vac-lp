@@ -69,12 +69,25 @@ bound-consistency forcing: a BC-forced variable may round a fractional LP value
 to 0 or 1 and raise `delta_zero` above the LP optimum while still preserving the
 integer guarantee `delta_zero <= IP_opt`.
 
-The proof path handles these bounds by folding derived BC units into the final
-`pol`:
+The proof path handles these bounds by folding derived units into the final
+`pol`. The fold covers the **whole converged crisp closure** — BC-forced
+literals via their interleaved `rup` units, and rc-fixed literals via their
+group's derived `rup` unit — because the converged dual lives on the fully
+folded LP; flooring an rc-fixed variable whose column the dual over-charges
+(`lhs > obj`) would subtract bound the solver never paid. Group `pol`s, by
+contrast, floor rc-fixed co-variables: that is the group-dual identity the
+stored multipliers certify.
 
 - a variable forced to 0 is folded by the derived `~x >= 1` unit;
 - a variable forced to 1 is folded by the derived `x >= 1` unit and by the
   corresponding `b'_i = b_i - a_ik` substitution.
+
+Crisp literals have a single provenance: the rc-fixing scans refuse to re-fix a
+literal the BC closure already forced to the same value (a disagreeing fixing
+is still recorded — it is the `delta_zero >= ub` infeasibility signal, and the
+next closure extension surfaces it as a conflict). Solver-side bookkeeping and
+the proof fold rely on this exclusivity; do not reintroduce double-recorded
+literals to make some other invariant easier.
 
 If neither the floored dual reconstruction nor the folded reconstruction can
 recover the reported lower bound, `write_prooflog` returns

@@ -757,22 +757,18 @@ impl Solver {
             let to_big =
                 |r: Rational| BigRatio::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()));
             let zero = BigRatio::from(BigInt::from(0));
-            // BC-forced = in the converged crisp closure but not rc-fixed.
-            let mut rc_fixed_set = vec![false; self.obj.len()];
-            for &(j, _) in &self.fixed_literals {
-                rc_fixed_set[j.0 as usize] = true;
-            }
-            // A BC-forced variable is folded: a var forced to 0 leaves `b'_i = b_i`
-            // and is just dropped from the floor sum; a var forced to 1 also
-            // substitutes `b'_i = b_i − a_{ij}`, i.e. drops `Σ_i y_i·a_{ij}` from
-            // the bound. (rc-fixed variables are handled by their groups, not here.)
-            let forced_to = |j: usize| -> Option<bool> {
-                self.bc_closure
-                    .get(j)
-                    .copied()
-                    .flatten()
-                    .filter(|_| !rc_fixed_set[j])
-            };
+            // Folded = the whole converged crisp closure, BC-forced *and*
+            // rc-fixed: every member has a derived unit in the proof database
+            // (BC literals as interleaved `rup` units, rc-fixings as their
+            // group's `rup`), so the final `pol` substitutes all of them. A var
+            // forced to 0 leaves `b'_i = b_i` and is just dropped from the floor
+            // sum; a var forced to 1 also substitutes `b'_i = b_i − a_{ij}`, i.e.
+            // drops `Σ_i y_i·a_{ij}` from the bound. Flooring an rc-fixed var
+            // whose column the converged dual over-charges (`lhs > obj`) would
+            // subtract bound the solver never paid — the dual lives on the
+            // fully-folded LP.
+            let forced_to =
+                |j: usize| -> Option<bool> { self.bc_closure.get(j).copied().flatten() };
             let mut lhs = vec![zero.clone(); self.obj.len()];
             let mut recon = zero.clone();
             for i in 0..self.matrix.num_constraints() {
