@@ -220,6 +220,36 @@ impl PolBuilder {
     /// followed by a final division (`d`) by `divide_by > 0` (VeriPB ceiling
     /// division). Mutates the in-memory constraint to match the emitted program
     /// so [`coeff`](Self::coeff)/[`rhs`](Self::rhs) stay in sync afterward.
+    ///
+    /// # Division precondition
+    ///
+    /// VeriPB's `d` (division) rule is defined on the *literal-normalized* form
+    /// of a constraint: every coefficient is first made non-negative by
+    /// rewriting `-c*x` as `c*~x` (with the rhs adjusted accordingly), the
+    /// resulting non-negative coefficients and the rhs are divided with
+    /// ceiling, and the result is de-normalized back to the original
+    /// variables. Dividing a *variable*-indexed coefficient vector that still
+    /// contains a negative entry with plain integer `ceil` — as this method
+    /// does below — is not the same operation and can diverge from that
+    /// semantics, even though [`ceil_div`] itself computes a true mathematical
+    /// ceiling for either sign of numerator.
+    ///
+    /// Counterexample: the row `-3*x >= -2` divided by `d = 2`.
+    /// Literal-normalizing first (`-3*x = 3*~x - 3`) gives `3*~x >= 1`;
+    /// dividing that with ceiling gives `2*~x >= 1`; de-normalizing back to
+    /// `x` gives `-2*x >= -1` (i.e. `x <= 0.5`, which forces `x = 0` for a
+    /// 0/1 variable). Naively `ceil_div`-ing the raw coefficient and rhs
+    /// instead gives `ceil(-3/2) = -1` and `ceil(-2/2) = -1`, i.e.
+    /// `-1*x >= -1` (`x <= 1`) — vacuously true for a 0/1 variable, and a
+    /// strictly weaker (different) constraint than the correct `-2*x >= -1`.
+    ///
+    /// So: **division is only valid here when every accumulated coefficient
+    /// is already non-negative** (as is guaranteed today because every
+    /// dividing caller accumulates non-negative multiples of `>=`-normalized
+    /// rows against a non-negative objective — see `vac::emit_prooflog`). The
+    /// `debug_assert!` below enforces that precondition; if it fires, the
+    /// combination must be literal-normalized before this method is extended
+    /// to divide it.
     pub(crate) fn finish(&mut self, divide_by: Option<&BigInt>) -> String {
         assert!(!self.tokens.is_empty(), "empty pol derivation");
         let mut prog = self.tokens.join(" ");
@@ -228,6 +258,12 @@ impl PolBuilder {
         }
         if let Some(d) = divide_by {
             assert!(d.is_positive(), "pol division by non-positive value");
+            debug_assert!(
+                self.coeffs.iter().all(|c| !c.is_negative()),
+                "pol division requires all accumulated coefficients to be \
+                 non-negative (VeriPB's `d` rule is defined on the \
+                 literal-normalized form; see the `finish` doc comment)"
+            );
             prog.push_str(&format!(" {d} d"));
             for c in &mut self.coeffs {
                 *c = ceil_div(c, d);
@@ -497,5 +533,42 @@ mod tests {
         use crate::rational::rat;
         let d = denom_lcm([rat(1, 2), rat(1, 3), rat(5, 6)]);
         assert_eq!(d, BigInt::from(6));
+    }
+
+    /// The counterexample from the `finish` doc comment: `-3*x >= -2` has a
+    /// negative accumulated coefficient, so dividing it by `d = 2` would
+    /// diverge from VeriPB's literal-normalize/divide/de-normalize semantics.
+    /// The `debug_assert!` in `finish` must catch this before it can silently
+    /// render a wrong (weaker) `pol` line.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "pol division requires all accumulated coefficients")]
+    fn finish_division_rejects_negative_coefficient() {
+        let mut b = PolBuilder::new(1);
+        let term = Term {
+            token: "1".to_string(),
+            coeffs: &[(0, BigInt::from(-3))],
+            rhs: BigInt::from(-2),
+        };
+        b.add(&term, &BigInt::one());
+        b.finish(Some(&BigInt::from(2)));
+    }
+
+    /// A division whose accumulated coefficients are all non-negative must
+    /// still render exactly as before this hardening: `6*x >= 7` divided by
+    /// `d = 2` yields `3*x >= 4` (`ceil(7/2) = 4`) and the `pol` token `1 2 d`.
+    #[test]
+    fn finish_division_preserves_valid_result() {
+        let mut b = PolBuilder::new(1);
+        let term = Term {
+            token: "1".to_string(),
+            coeffs: &[(0, BigInt::from(6))],
+            rhs: BigInt::from(7),
+        };
+        b.add(&term, &BigInt::one());
+        let prog = b.finish(Some(&BigInt::from(2)));
+        assert_eq!(prog, "1 2 d");
+        assert_eq!(b.coeff(0), &BigInt::from(3));
+        assert_eq!(b.rhs(), &BigInt::from(4));
     }
 }
