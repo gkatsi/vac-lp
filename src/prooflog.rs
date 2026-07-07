@@ -325,6 +325,153 @@ pub(crate) fn rat_to_big(r: Rational) -> BigRational {
     to_big(r)
 }
 
+/// D-scaled dual column sums: `d` clears every `slack[i]` denominator, `m[i] =
+/// d·slack[i]`, `lhs[k] = Σ_i m[i]·a_{ik}`, `rhs = Σ_i m[i]·b_i`. Shared
+/// scaffolding for the final-bound reconstruction (see [`compute_fold_plan`]).
+pub(crate) struct ScaledDual {
+    pub d: BigInt,
+    pub m: Vec<BigInt>,
+    pub lhs: Vec<BigInt>,
+    pub rhs: BigInt,
+}
+
+pub(crate) fn scaled_dual(nv: usize, matrix: &ConstraintMatrix, slacks: &[Rational]) -> ScaledDual {
+    let nc = matrix.num_constraints();
+    let d = denom_lcm(slacks.iter().copied());
+    let m: Vec<BigInt> = slacks
+        .iter()
+        .map(|&s| (rat_to_big(s) * BigRational::from(d.clone())).to_integer())
+        .collect();
+    let mut lhs = vec![BigInt::zero(); nv];
+    let mut rhs = BigInt::zero();
+    for (i, m_i) in m.iter().enumerate().take(nc) {
+        let cid = ConstraintId(i as u32);
+        rhs += m_i * BigInt::from(matrix.rhs(cid));
+        for (j, a) in matrix.row(cid) {
+            lhs[j.0 as usize] += m_i * BigInt::from(a);
+        }
+    }
+    ScaledDual { d, m, lhs, rhs }
+}
+
+/// The final-bound fold/floor reconstruction, shared by `Solver::write_prooflog`'s
+/// certifiability precheck and `emit_prooflog`'s final `pol`. Both derive `D ·
+/// δ_∅` from the converged dual (`slacks = rc_slack[i]`) two ways — every free
+/// variable floored by its reduced cost, or the BC-forced closure (`bc_closure`)
+/// folded via the `b'_i = b_i − a_{ik}` substitution — and, when an *integer*
+/// bound `δ_∅ > LP_opt` (banked by BC-forcing) exceeds what either
+/// non-negative LP-dual reconstruction alone supplies, distributes the residual
+/// shortfall over the forced-to-1 units' spare integer capacity. See
+/// `VERIPB.md`'s "Integer Bounds and Folding".
+///
+/// `signed_obj` is the objective the per-variable residual `d_s_k = D·lhs_k −
+/// D·signed_obj_k` is measured against: the real objective for the precheck
+/// (no bridging), or the solver's internal `eff_obj` for the emitter (which
+/// bridges `eff_obj -> obj` separately when rendering the `pol`). `bank_obj`
+/// is always the real objective — it is what a forced-to-1 variable's spare
+/// integer capacity (`d·bank_obj_k`) and the `T_r = −d_s_k − d·bank_obj_k`
+/// term are measured against, matching what the emitter's
+/// [`prooflog_fold_to_one`](crate::vac::emit_prooflog) actually renders.
+pub(crate) struct FoldPlan {
+    /// The scale `D` that clears every slack's denominator.
+    pub d: BigInt,
+    /// `D · slack[i]` for each constraint, ready for a `PolBuilder`.
+    pub m: Vec<BigInt>,
+    /// Per-variable D-scaled residual `d_s_k = D·lhs_k − D·signed_obj_k`.
+    pub d_s: Vec<BigInt>,
+    /// Extra D-scaled bank amount per forced-to-1 variable (zero elsewhere).
+    pub extra: Vec<BigInt>,
+    /// The fully reconstructed rhs (floored/folded plus distributed `extra`),
+    /// before the final ceiling division by `d`.
+    pub rhs: BigInt,
+}
+
+impl FoldPlan {
+    /// Whether this reconstruction reaches the reported bound, i.e. whether
+    /// `ceil(rhs / d) == reported`.
+    pub(crate) fn reaches(&self, reported: &BigInt) -> bool {
+        ceil_div(&self.rhs, &self.d) == *reported
+    }
+
+    /// `ceil(rhs / d)`: the bound this reconstruction alone certifies.
+    pub(crate) fn ceil_bound(&self) -> BigInt {
+        ceil_div(&self.rhs, &self.d)
+    }
+}
+
+pub(crate) fn compute_fold_plan(
+    signed_obj: &[i64],
+    bank_obj: &[i64],
+    matrix: &ConstraintMatrix,
+    slacks: &[Rational],
+    bc_closure: &[Option<bool>],
+    final_bound: Rational,
+) -> FoldPlan {
+    let nv = signed_obj.len();
+    let sd = scaled_dual(nv, matrix, slacks);
+    let d_s: Vec<BigInt> = (0..nv)
+        .map(|k| &sd.lhs[k] - &sd.d * BigInt::from(signed_obj[k]))
+        .collect();
+    let is_forced_one = |k: usize| matches!(bc_closure.get(k).copied().flatten(), Some(true));
+    let is_forced_zero = |k: usize| matches!(bc_closure.get(k).copied().flatten(), Some(false));
+
+    // The LP-fold / floor reconstruction banks `base_rhs`. An *integer* bound
+    // `δ_∅ > LP_opt` banks more than any non-negative LP dual can supply; the
+    // residual is furnished by the integrality of the forced-to-1 literals.
+    // Compute the base (each forced-to-1 var banked at its LP minimum `T_r =
+    // −d_s_k − d·bank_obj_k`), then the shortfall to `d·δ_∅`, and distribute it
+    // over the forced-to-1 units. Each such var can bank anywhere in `[T_r,
+    // −d_s_k]` — a range of width exactly `d·bank_obj_k` — by shifting up to
+    // `d·bank_obj_k` of coefficient weight onto its derived unit `x_k ≥ 1` (see
+    // `prooflog_fold_to_one`). This holds regardless of the sign of `T_r`: an
+    // off-branch var (`T_r < 0`) still absorbs `extra ∈ [0, d·bank_obj_k]`,
+    // raising its bank from `T_r` toward `−d_s_k`. So the distribution is over
+    // *all* forced-to-1 vars, not a "unit branch" subset.
+    let mut base_rhs = sd.rhs.clone();
+    for k in 0..nv {
+        if is_forced_one(k) {
+            base_rhs += -&d_s[k] - &sd.d * BigInt::from(bank_obj[k]); // T_r
+        } else if !is_forced_zero(k) {
+            base_rhs -= d_s[k].clone().max(BigInt::zero()); // floor: −max(d_s, 0)
+        }
+        // forced-to-0 banks nothing.
+    }
+    let target = rat_to_big(final_bound) * BigRational::from(sd.d.clone());
+    let shortfall_r = &target - &BigRational::from(base_rhs.clone());
+    let mut shortfall = if shortfall_r.is_integer() && !shortfall_r.numer().is_negative() {
+        shortfall_r.numer().clone()
+    } else {
+        // A negative or non-integer residual means the base already
+        // reconstructs the bound (the caller's own checks are the backstop);
+        // bank nothing extra.
+        BigInt::zero()
+    };
+    let mut extra: Vec<BigInt> = vec![BigInt::zero(); nv];
+    for k in 0..nv {
+        if shortfall.is_zero() {
+            break;
+        }
+        if !is_forced_one(k) {
+            continue;
+        }
+        let cap = &sd.d * BigInt::from(bank_obj[k]);
+        let take = shortfall.clone().min(cap);
+        extra[k] = take.clone();
+        shortfall -= take;
+    }
+    let mut rhs = base_rhs;
+    for e in &extra {
+        rhs += e;
+    }
+    FoldPlan {
+        d: sd.d,
+        m: sd.m,
+        d_s,
+        extra,
+        rhs,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

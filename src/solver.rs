@@ -736,95 +736,55 @@ impl Solver {
 
         // Precheck + fold decision. The final-bound `pol` reconstructs δ_∅ from
         // the converged dual two ways:
-        //   floored: `recon = Σ_i y_i·b_i − Σ_j max(−signed(j), 0)` (every var
-        //            floored by its reduced cost),
-        //   folded:  `recon = Σ_i y_i·b'_i − Σ_{j free} max(−signed(j), 0)`, where
-        //            `b'_i = b_i − Σ_{j BC-forced} a_{ij}·v_j` substitutes the
-        //            BC-forced facts via their derived units.
-        // The termination sweep (`materialize_forcing_multipliers`) materializes
-        // LP-sound forcing multipliers so the *floored* form reconstructs the bound;
-        // prefer it when it works (it matches the established behavior and never
-        // over-folds the maximal closure). When the sweep reverts — an integer bound
-        // `δ_∅ > LP_opt` banked by BC-forcing, which no non-negative LP dual covers —
-        // the floored form falls short and the *folded* form recovers it via the
-        // derived units. `fold_bc` records which form the emitter must use; neither
-        // matching (e.g. a rounding-zero overflow discarded the certifying dual)
-        // bails cleanly. The bound is sound regardless.
+        //   floored: every free var floored by its reduced cost,
+        //   folded:  the BC-forced closure substitutes `b'_i = b_i − a_{ij}`
+        //            for a var pinned to 1, and drops the floor charge for
+        //            every BC-forced var (matching the emitter's final `pol`).
+        // Both forms — and, for an integer bound `δ_∅ > LP_opt` banked by
+        // BC-forcing, the shortfall distributed over the forced-to-1 units'
+        // spare integer capacity — are computed by the exact routine
+        // `emit_prooflog`'s final `pol` uses
+        // (`crate::prooflog::compute_fold_plan`), so this precheck and the
+        // emitter's accounting cannot drift apart. The termination sweep
+        // (`materialize_forcing_multipliers`) materializes LP-sound forcing
+        // multipliers so the *floored* form reconstructs the bound in the
+        // common case; prefer it when it works (it never over-folds the
+        // maximal closure). `fold_bc` records which form the emitter must use;
+        // neither matching (e.g. a rounding-zero overflow discarded the
+        // certifying dual) bails cleanly. The bound is sound regardless.
         let fold_bc;
         {
-            use num_bigint::BigInt;
-            use num_rational::Ratio as BigRatio;
-            let to_big =
-                |r: Rational| BigRatio::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()));
-            let zero = BigRatio::from(BigInt::from(0));
-            // Folded = the whole converged crisp closure, BC-forced *and*
-            // rc-fixed: every member has a derived unit in the proof database
-            // (BC literals as interleaved `rup` units, rc-fixings as their
-            // group's `rup`), so the final `pol` substitutes all of them. A var
-            // forced to 0 leaves `b'_i = b_i` and is just dropped from the floor
-            // sum; a var forced to 1 also substitutes `b'_i = b_i − a_{ij}`, i.e.
-            // drops `Σ_i y_i·a_{ij}` from the bound. Flooring an rc-fixed var
-            // whose column the converged dual over-charges (`lhs > obj`) would
-            // subtract bound the solver never paid — the dual lives on the
-            // fully-folded LP.
-            let forced_to =
-                |j: usize| -> Option<bool> { self.bc_closure.get(j).copied().flatten() };
-            let mut lhs = vec![zero.clone(); self.obj.len()];
-            let mut recon = zero.clone();
-            for i in 0..self.matrix.num_constraints() {
-                let cid = ConstraintId(i as u32);
-                let y = to_big(to_r(self.rc.rc_slack(cid)));
-                recon += &y * BigInt::from(self.matrix.rhs(cid));
-                for (j, a) in self.matrix.row(cid) {
-                    lhs[j.0 as usize] += &y * BigInt::from(a);
-                }
-            }
-            // `recon` is now `Σ y·b`. The floored and folded forms differ in whether
-            // folded vars keep their floor charge, and (for vars forced to 1) in the
-            // `b'` substitution `Σ y·b' = Σ y·b − Σ_{forced-to-1} Σ_i y_i·a_{ij}`.
-            let mut recon_floor = recon.clone();
-            let mut recon_fold = recon;
-            for (j, &obj_j) in self.obj.iter().enumerate() {
-                let signed = BigRatio::from(BigInt::from(obj_j)) - &lhs[j];
-                if signed < zero {
-                    recon_floor += &signed; // every var floored
-                    if forced_to(j).is_none() {
-                        recon_fold += &signed; // folded vars dropped from the floor sum
-                    }
-                }
-                if forced_to(j) == Some(true) {
-                    recon_fold -= &lhs[j]; // b' substitution for a var pinned to 1
-                }
-            }
-            let reported = to_big(self.lower_bound()).ceil().to_integer();
-            if recon_floor.ceil().to_integer() == reported {
+            use crate::prooflog::{compute_fold_plan, rat_to_big};
+            let final_bound = self.lower_bound();
+            let reported = rat_to_big(final_bound).ceil().to_integer();
+            let slacks: Vec<Rational> = (0..self.matrix.num_constraints())
+                .map(|i| to_r(self.rc.rc_slack(ConstraintId(i as u32))))
+                .collect();
+            let floor_plan = compute_fold_plan(
+                &self.obj,
+                &self.obj,
+                &self.matrix,
+                &slacks,
+                &[],
+                final_bound,
+            );
+            if floor_plan.reaches(&reported) {
                 fold_bc = false;
-            } else if recon_fold.ceil().to_integer() == reported {
-                fold_bc = true;
             } else {
-                // Integer bound `δ_∅ > LP_opt`: the LP-fold reconstructs `recon_fold`;
-                // the residual `δ_∅ − recon_fold` is banked from the integrality of the
-                // forced-to-1 literals. Each such literal can shift up to `obj_j` of its
-                // objective weight onto its derived unit `x_j ≥ 1` — regardless of the
-                // sign of `T_r` / `lhs[j]` (an off-branch var, `lhs[j] > 0`, banked by
-                // the LP dual through its column, still absorbs up to `obj_j` more; see
-                // `emit_prooflog`/`prooflog_fold_to_one`). Certifiable iff the residual
-                // is non-negative and covered by that capacity; the emitter distributes
-                // it identically.
-                let dz = to_big(self.lower_bound());
-                let shortfall = &dz - &recon_fold;
-                let mut capacity = zero.clone();
-                for (j, &obj_j) in self.obj.iter().enumerate() {
-                    if forced_to(j) == Some(true) {
-                        capacity += BigRatio::from(BigInt::from(obj_j));
-                    }
-                }
-                if shortfall >= zero && shortfall <= capacity {
+                let fold_plan = compute_fold_plan(
+                    &self.obj,
+                    &self.obj,
+                    &self.matrix,
+                    &slacks,
+                    &self.bc_closure,
+                    final_bound,
+                );
+                if fold_plan.reaches(&reported) {
                     fold_bc = true;
                 } else {
                     return Err(ProofLogError::BoundNotCertifiable {
                         reported,
-                        certifiable: recon_floor.ceil().to_integer(),
+                        certifiable: floor_plan.ceil_bound(),
                     });
                 }
             }

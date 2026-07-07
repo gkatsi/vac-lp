@@ -2678,69 +2678,26 @@ pub fn emit_prooflog(
     let slacks: Vec<Rational> = (0..nc)
         .map(|i| to_r(rc.rc_slack(ConstraintId(i as u32))))
         .collect();
-    let d = denom_lcm(slacks.iter().copied());
-    let m: Vec<BigInt> = slacks
-        .iter()
-        .map(|&s| (rat_to_big(s) * BigRational::from(d.clone())).to_integer())
-        .collect();
+    // Shared fold/floor reconstruction (`crate::prooflog::compute_fold_plan`):
+    // the same routine the certifiability precheck (`Solver::write_prooflog`)
+    // runs to decide whether to fold at all, so the two accountings cannot
+    // drift apart. `signed_obj = eff_obj`: the per-variable residual `d_s` is
+    // measured against the solver's internal (dual-consistent) objective;
+    // `add_bridge` below lifts the rendered `pol`'s coefficients from
+    // `eff_obj` to the real `obj` separately. `bank_obj = obj` always: a
+    // forced-to-1 variable's spare integer capacity is real objective weight.
+    let plan =
+        crate::prooflog::compute_fold_plan(eff_obj, obj, matrix, &slacks, bc_closure, final_bound);
+    let d = plan.d;
+    let d_s = plan.d_s;
+    let extra = plan.extra;
     let mut b = PolBuilder::new(nv);
-    add_constraints(&mut b, &m);
+    add_constraints(&mut b, &plan.m);
     add_bridge(&mut b, &d);
     // Fold drives off `bc_closure` (the converged BC-forced set), which is empty
     // unless the caller selected the folded reconstruction. `closure_val` from the
     // group replay above is deliberately *not* consulted here: it holds the maximal
     // closure, which over-folds (e.g. the cover instance floors its closure).
-    //
-    // Per-variable residual `d_s_k = coeff_k − d·obj_k`, off the constraint/bridge
-    // coefficients (each var's fold touches only its own coeff, so this is stable).
-    let d_s: Vec<BigInt> = (0..nv)
-        .map(|k| b.coeff(k) - &d * BigInt::from(obj[k]))
-        .collect();
-    let is_forced_one = |k: usize| matches!(bc_closure.get(k).copied().flatten(), Some(true));
-    let is_forced_zero = |k: usize| matches!(bc_closure.get(k).copied().flatten(), Some(false));
-    // The LP-fold / floor reconstruction banks `base_rhs`. An *integer* bound
-    // `δ_∅ > LP_opt` banks more than any non-negative LP dual can supply; the residual
-    // is furnished by the integrality of the forced-to-1 literals. Compute the base
-    // (each forced-to-1 var banked at its LP minimum `T_r = −d_s_k − d·obj_k`), then
-    // the shortfall to `d·δ_∅`, and distribute it over the forced-to-1 units. Each such
-    // var can bank anywhere in `[T_r, −d_s_k]` — a range of width exactly `d·obj_k` —
-    // by shifting up to `d·obj_k` of coefficient weight onto its derived unit `x_k ≥ 1`
-    // (see `prooflog_fold_to_one`). This holds *regardless of the sign of `T_r`*: an
-    // off-branch var (`T_r < 0`, i.e. `lhs > 0`, banked by the LP dual through its
-    // constraint column) still absorbs `extra ∈ [0, d·obj_k]`, raising its bank from
-    // `T_r` toward `−d_s_k`. So the distribution is over *all* forced-to-1 vars, not a
-    // "unit branch" subset.
-    let mut base_rhs = b.rhs().clone();
-    for k in 0..nv {
-        if is_forced_one(k) {
-            base_rhs += -&d_s[k] - &d * BigInt::from(obj[k]); // T_r
-        } else if !is_forced_zero(k) {
-            base_rhs -= d_s[k].clone().max(BigInt::zero()); // floor: −max(d_s, 0)
-        }
-        // forced-to-0 banks nothing.
-    }
-    let target = rat_to_big(final_bound) * BigRational::from(d.clone());
-    let shortfall_r = &target - &BigRational::from(base_rhs);
-    let mut shortfall = if shortfall_r.is_integer() && !shortfall_r.numer().is_negative() {
-        shortfall_r.numer().clone()
-    } else {
-        // A negative or non-integer residual means the base already reconstructs the
-        // bound (the emitter's rhs assert is the backstop); bank nothing extra.
-        BigInt::zero()
-    };
-    let mut extra: Vec<BigInt> = vec![BigInt::zero(); nv];
-    for k in 0..nv {
-        if shortfall.is_zero() {
-            break;
-        }
-        if !is_forced_one(k) {
-            continue;
-        }
-        let cap = &d * BigInt::from(obj[k]);
-        let take = shortfall.clone().min(cap);
-        extra[k] = take.clone();
-        shortfall -= take;
-    }
 
     for (k, &ok) in obj.iter().enumerate() {
         let d_s_k = &d_s[k];
