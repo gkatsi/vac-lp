@@ -56,6 +56,12 @@ pub enum ProofLogError {
     },
     /// Writing the `.opb` or `.pbp` failed.
     Io(io::Error),
+    /// The most recent `solve()` ran without certificate collection, so the
+    /// per-fixing dual certificates and BC-forced log needed to certify the
+    /// bound are unavailable (or `solve()` was never called). Call
+    /// [`set_collect_certificate(true)`](Solver::set_collect_certificate)
+    /// before `solve()`.
+    CertificateNotCollected,
 }
 
 impl std::fmt::Display for ProofLogError {
@@ -83,6 +89,12 @@ impl std::fmt::Display for ProofLogError {
                  but not recoverable as a self-contained LP-dual certificate"
             ),
             ProofLogError::Io(e) => write!(f, "proof log I/O error: {e}"),
+            ProofLogError::CertificateNotCollected => write!(
+                f,
+                "proof log unsupported: the most recent solve() ran without \
+                 certificate collection; call set_collect_certificate(true) \
+                 before solve()"
+            ),
         }
     }
 }
@@ -256,6 +268,13 @@ pub struct Solver {
     /// export. Independent of `verify_dual_each_iteration`: collection is cheap
     /// (a multiplier snapshot per fixing event), the per-iteration verify is not.
     collect_certificate: bool,
+    /// Whether the most recent `solve()` call collected certificates (i.e.
+    /// `collect_certificate || verify_dual_each_iteration` at that time).
+    /// `write_prooflog` requires this — collection off means `certificate` and
+    /// `bc_forced_log` below are empty, so rc-fixed literals in `bc_closure`
+    /// would be emitted as unverifiable plain `rup` units. Starts `false`, which
+    /// also rejects a `write_prooflog` call before any `solve()`.
+    last_solve_collected_certificate: bool,
     /// Reduced-cost-fixing certificate groups from the most recent `solve()`,
     /// populated when `collect_certificate` (or verification) is enabled.
     certificate: Vec<RcFixGroup>,
@@ -312,6 +331,7 @@ impl Solver {
             pure_lp: false,
             fold_min: DEFAULT_FOLD_MIN,
             collect_certificate: false,
+            last_solve_collected_certificate: false,
             certificate: Vec::new(),
             bc_forced_log: Vec::new(),
             fixed_literals: Vec::new(),
@@ -370,6 +390,7 @@ impl Solver {
             pure_lp: false,
             fold_min: DEFAULT_FOLD_MIN,
             collect_certificate: false,
+            last_solve_collected_certificate: false,
             certificate: Vec::new(),
             bc_forced_log: Vec::new(),
             fixed_literals: Vec::new(),
@@ -475,7 +496,8 @@ impl Solver {
         let mut vac_stats = VacStats::default();
         // Collect per-fixing certificates when requested (or implied by the
         // per-iteration dual verification, which re-checks them at termination).
-        let mut cert = CertLog::new(self.verify_dual_each_iteration || self.collect_certificate);
+        let collecting = self.verify_dual_each_iteration || self.collect_certificate;
+        let mut cert = CertLog::new(collecting);
         let var_names = self.internal_var_names();
         let problem = Problem {
             matrix: &self.matrix,
@@ -574,6 +596,7 @@ impl Solver {
         let (groups, bc_forced) = cert.into_parts();
         self.certificate = groups;
         self.bc_forced_log = bc_forced;
+        self.last_solve_collected_certificate = collecting;
         self.last_infeasibility_source = None;
         let result = match reason {
             StopReason::VACConsistent => SolveResult::VACConsistent,
@@ -664,13 +687,15 @@ impl Solver {
     /// bound that certifies every reduced-cost fixing from the most recent
     /// `solve()`.
     ///
-    /// Enable [`set_collect_certificate`](Self::set_collect_certificate) before
-    /// solving so the per-fixing certificates are available; otherwise only the
-    /// final dual bound is emitted (still sound, but the fixings are not
-    /// certified). When an upper bound is set it is injected as an *unchecked*
-    /// axiom — the proof certifies only the lower bound. Requires a non-negative
-    /// objective; inequalities and equalities are both handled (an equality is
-    /// split into a `>=` and a `<=` row). Returns
+    /// Requires [`set_collect_certificate(true)`](Self::set_collect_certificate)
+    /// before that `solve()`: without it, `certificate` and `bc_forced_log` are
+    /// empty and rc-fixed literals sitting in the converged closure would be
+    /// emitted as plain `rup` units that VeriPB cannot actually replay. Returns
+    /// [`ProofLogError::CertificateNotCollected`] otherwise (including when
+    /// `solve()` was never called). When an upper bound is set it is injected as
+    /// an *unchecked* axiom — the proof certifies only the lower bound. Requires
+    /// a non-negative objective; inequalities and equalities are both handled
+    /// (an equality is split into a `>=` and a `<=` row). Returns
     /// [`ProofLogError::BoundNotCertifiable`] when a rounding-zero overflow left
     /// the accumulated bound unrecoverable from the converged dual.
     pub fn write_prooflog(
@@ -679,6 +704,9 @@ impl Solver {
         pbp: &mut dyn Write,
     ) -> Result<ProofSummary, ProofLogError> {
         check_supported(&self.obj, &self.matrix)?;
+        if !self.last_solve_collected_certificate {
+            return Err(ProofLogError::CertificateNotCollected);
+        }
 
         // Infeasible instances have no lower bound to certify. Emit a refutation
         // only when the solver *itself* derived the infeasibility by bound

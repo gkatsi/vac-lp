@@ -128,6 +128,7 @@ fn prooflog_within_equality_cascade_infeasibility_emits_refutation() {
     let x2 = s.add_variable(3);
     s.add_constraint(&[(x0, -2), (x2, -1)], -1, true);
     s.add_constraint(&[(x1, 2), (x2, 1)], 2, true);
+    s.set_collect_certificate(true);
     assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
 
     let mut opb = Vec::new();
@@ -160,6 +161,7 @@ fn prooflog_bc_infeasible_emits_refutation() {
     let x1 = s.add_variable(0);
     s.add_constraint(&[(x0, 1), (x1, 1)], 2, false);
     s.add_constraint(&[(x0, -1), (x1, -1)], -1, false);
+    s.set_collect_certificate(true);
     assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
 
     let mut opb = Vec::new();
@@ -192,6 +194,7 @@ fn prooflog_bc_infeasible_under_ub_certifies_bound() {
     let x0 = s.add_variable(1);
     s.add_constraint(&[(x0, 1)], 1, false);
     s.set_upper_bound(r(1));
+    s.set_collect_certificate(true);
     assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
 
     let mut opb = Vec::new();
@@ -680,5 +683,24 @@ fn prooflog_infeasible_reduced_cost_fixing_pol() {
     assert!(pbp.contains("conclusion BOUNDS 7 INF"));
     if let Some(ok) = run_veripb(&opb, &pbp) {
         assert!(ok, "veripb must verify:\n{opb}\n---\n{pbp}");
+    }
+}
+
+#[test]
+fn prooflog_without_collection_is_rejected() {
+    // Solving without set_collect_certificate(true) leaves `certificate` and
+    // `bc_forced_log` empty; emitting a proof from that state would fold
+    // rc-fixed literals as plain `rup` units VeriPB cannot replay. Declined
+    // rather than silently emitting an unverifiable proof.
+    let mut s = Solver::new();
+    let x0 = s.add_variable(1);
+    s.add_constraint(&[(x0, 1)], 1, false);
+    s.solve();
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    match s.write_prooflog(&mut opb, &mut pbp) {
+        Err(ProofLogError::CertificateNotCollected) => {}
+        other => panic!("expected CertificateNotCollected, got {other:?}"),
     }
 }

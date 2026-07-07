@@ -12,6 +12,12 @@ The public entry point is `Solver::write_prooflog`; the CLI exposes it through
 `--prooflog`, `--proof-opb`, and `--proof-pbp`. The proof emitter is implemented
 in `src/prooflog.rs` and `vac::emit_prooflog`.
 
+`write_prooflog` requires `set_collect_certificate(true)` before the `solve()`
+it certifies; without collection the per-fixing certificates and BC-forced log
+are empty, so rc-fixed literals would be emitted as plain `rup` units VeriPB
+cannot replay. `write_prooflog` rejects that case with
+`ProofLogError::CertificateNotCollected` rather than emit an unverifiable proof.
+
 ## Supported Scope
 
 The current proof format supports non-negative objective coefficients. A
