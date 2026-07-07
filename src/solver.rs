@@ -103,7 +103,18 @@ impl From<ProofUnsupported> for ProofLogError {
 
 impl From<ProofEmitError> for ProofLogError {
     fn from(e: ProofEmitError) -> Self {
-        ProofLogError::Emit(e)
+        match e {
+            // The emitter owns the floor-vs-fold reconstruction now, so a bound it
+            // cannot reconstruct surfaces here (not from a separate precheck).
+            ProofEmitError::BoundNotCertifiable {
+                reported,
+                certifiable,
+            } => ProofLogError::BoundNotCertifiable {
+                reported,
+                certifiable,
+            },
+            other => ProofLogError::Emit(other),
+        }
     }
 }
 
@@ -734,62 +745,11 @@ impl Solver {
             )?);
         }
 
-        // Precheck + fold decision. The final-bound `pol` reconstructs δ_∅ from
-        // the converged dual two ways:
-        //   floored: every free var floored by its reduced cost,
-        //   folded:  the BC-forced closure substitutes `b'_i = b_i − a_{ij}`
-        //            for a var pinned to 1, and drops the floor charge for
-        //            every BC-forced var (matching the emitter's final `pol`).
-        // Both forms — and, for an integer bound `δ_∅ > LP_opt` banked by
-        // BC-forcing, the shortfall distributed over the forced-to-1 units'
-        // spare integer capacity — are computed by the exact routine
-        // `emit_prooflog`'s final `pol` uses
-        // (`crate::prooflog::compute_fold_plan`), so this precheck and the
-        // emitter's accounting cannot drift apart. The termination sweep
-        // (`materialize_forcing_multipliers`) materializes LP-sound forcing
-        // multipliers so the *floored* form reconstructs the bound in the
-        // common case; prefer it when it works (it never over-folds the
-        // maximal closure). `fold_bc` records which form the emitter must use;
-        // neither matching (e.g. a rounding-zero overflow discarded the
-        // certifying dual) bails cleanly. The bound is sound regardless.
-        let fold_bc;
-        {
-            use crate::prooflog::{compute_fold_plan, rat_to_big};
-            let final_bound = self.lower_bound();
-            let reported = rat_to_big(final_bound).ceil().to_integer();
-            let slacks: Vec<Rational> = (0..self.matrix.num_constraints())
-                .map(|i| to_r(self.rc.rc_slack(ConstraintId(i as u32))))
-                .collect();
-            let floor_plan = compute_fold_plan(
-                &self.obj,
-                &self.obj,
-                &self.matrix,
-                &slacks,
-                &[],
-                final_bound,
-            );
-            if floor_plan.reaches(&reported) {
-                fold_bc = false;
-            } else {
-                let fold_plan = compute_fold_plan(
-                    &self.obj,
-                    &self.obj,
-                    &self.matrix,
-                    &slacks,
-                    &self.bc_closure,
-                    final_bound,
-                );
-                if fold_plan.reaches(&reported) {
-                    fold_bc = true;
-                } else {
-                    return Err(ProofLogError::BoundNotCertifiable {
-                        reported,
-                        certifiable: floor_plan.ceil_bound(),
-                    });
-                }
-            }
-        }
-
+        // The emitter owns the whole final-bound reconstruction now: it picks the
+        // floored form (never over-folds) or, for an integer bound δ_∅ > LP_opt,
+        // the form that folds the converged BC-forced closure, emits it, and lets
+        // VeriPB verify. We pass the full converged closure and the reported bound;
+        // there is no separate certifiability precheck here.
         let effective_obj = self.effective_objective();
         let var_index = build_csc(&self.matrix, self.obj.len());
         let var_names = self.internal_var_names();
@@ -809,12 +769,7 @@ impl Solver {
             &self.bc_forced_log,
             ProofGoal::Bound {
                 final_bound: self.lower_bound(),
-                // Fold the converged BC-forced closure into the final pol only when
-                // the floored reconstruction falls short (an integer bound);
-                // otherwise pass an empty closure so the emitter floors every
-                // variable (the established path that never over-folds the maximal
-                // closure).
-                bc_closure: if fold_bc { &self.bc_closure } else { &[] },
+                bc_closure: &self.bc_closure,
             },
             opb,
             pbp,

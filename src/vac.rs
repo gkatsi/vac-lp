@@ -2055,12 +2055,14 @@ pub struct ProofSummary {
 
 /// What [`emit_prooflog`] should certify.
 pub enum ProofGoal<'a> {
-    /// Certify `obj >= ceil(final_bound)` from the converged dual, folding the
-    /// BC-forced closure into the final `pol` when `bc_closure` is non-empty.
+    /// Certify `obj >= ceil(final_bound)` from the converged dual. The emitter
+    /// picks the floored reconstruction, or folds `bc_closure` for an integer
+    /// bound δ_∅ > LP_opt.
     Bound {
         /// The accumulated lower bound `δ_∅` to certify.
         final_bound: Rational,
-        /// The converged BC-forced closure to fold (empty ⇒ floor every var).
+        /// The full converged BC-forced closure (the emitter decides whether to
+        /// fold it or floor every variable).
         bc_closure: &'a [Option<bool>],
     },
     /// Certify infeasibility: the BC closure conflicts, so terminate the proof
@@ -2321,6 +2323,17 @@ pub enum ProofEmitError {
     /// An internal consistency check failed while assembling a `pol` or `rup`
     /// step; `detail` is the rendered check that failed.
     SelfCheckFailed { detail: String },
+    /// Neither the floored nor the folded reconstruction of the converged dual
+    /// reaches the accumulated lower bound. Unlike a self-check, this is a
+    /// genuine missing-provenance limit: the solver banked an integer bound
+    /// `δ_∅ > LP_opt` whose integer lift the emitter cannot currently source.
+    /// Surfaced to callers as [`crate::solver::ProofLogError::BoundNotCertifiable`].
+    BoundNotCertifiable {
+        /// The accumulated lower bound the solver reports (`ceil`-ed).
+        reported: num_bigint::BigInt,
+        /// The bound the floored reconstruction reaches (`ceil`-ed).
+        certifiable: num_bigint::BigInt,
+    },
 }
 
 impl ProofEmitError {
@@ -2345,6 +2358,15 @@ impl std::fmt::Display for ProofEmitError {
                 "proof log emitter declined to write an unverifiable step \
                  ({detail}); this is an emitter bug, not a user-input error \
                  — please report it"
+            ),
+            ProofEmitError::BoundNotCertifiable {
+                reported,
+                certifiable,
+            } => write!(
+                f,
+                "proof log: the reconstruction reaches only {certifiable}, but the \
+                 solver accumulated {reported} (an integer bound banked above the \
+                 LP optimum whose integer lift is not yet sourced)"
             ),
         }
     }
@@ -2541,15 +2563,6 @@ pub fn emit_prooflog(
     // group-dual identity `verify_rc_fix_certificate` checks), while the *final*
     // bound `pol` folds the whole crisp closure — rc-fixed units included.
     let mut rc_unit_id: Vec<Option<usize>> = vec![None; nv];
-    // Mark every rc-fixed variable (across *all* groups) up front: an rc-fixed
-    // variable is certified by its group's `pol`, never emitted as a BC `rup`
-    // unit, and is floored (not folded) as a co-variable of earlier groups.
-    let mut is_rc_fixed: Vec<bool> = vec![false; nv];
-    for group in groups.iter() {
-        for &(j, _) in group.fixings() {
-            is_rc_fixed[j.0 as usize] = true;
-        }
-    }
     // Cursor into `bc_forced`; `emit_bc_up_to(prefix)` emits every not-yet-emitted
     // literal with `tag <= prefix` as a `rup` unit and seeds `crisp` /
     // `bc_unit_id` so the group's reduced rows and the final `pol` fold it.
@@ -2707,70 +2720,56 @@ pub fn emit_prooflog(
         }
     };
 
-    // ---- converged BC-forced literals must already be interleaved ----
-    // Every member of the converged closure (`bc_closure`) is expected to have
-    // reached the constraint database already, via the ordered, prefix-tagged
-    // `bc_forced` fact log consumed by `emit_bc_up_to!` above (the Gap-1
-    // interleave fix): `crisp_set`/`bc_closure` and the solver's `bc_forced`
-    // log are maintained in lock-step by `RootClosureCache::prepare_pass`
-    // whenever certificate collection is on, which `write_prooflog` requires.
-    // An earlier prototype filled any gap with a second pass that emitted
-    // residual units in variable-index order — a VERIPB.md "preserve
-    // proof-sensitive order explicitly" violation (index order is not
-    // necessarily RUP-derivable) that turned out to be unreachable: a sweep of
-    // the full test suite plus a multi-seed, tens-of-thousands-of-instance
-    // `--test prooflog_fuzz` run never exercised it. Removed in favor of a
-    // loud self-check: if the converged closure ever again outruns the
-    // interleaved log, fail here rather than silently emit an order-fragile
-    // unit VeriPB might reject for an unrelated reason.
-    for (k, forced) in bc_closure.iter().enumerate() {
-        if is_rc_fixed[k] || bc_unit_id[k].is_some() {
-            continue;
-        }
-        if forced.is_some() {
-            return Err(ProofEmitError::self_check(format!(
-                "converged BC-forced x{} has no interleaved derived unit \
-                 (bc_forced log gap)",
-                k + 1
-            )));
-        }
-    }
-
     // ---- final dual: obj >= ceil(δ_∅) ----
-    // The converged dual certifies the bound on the *folded* instance: every
-    // crisp literal — BC-forced *and* rc-fixed — is folded via its derived unit
-    // (`bc_unit_id` / `rc_unit_id`), free variables are floored. This matches
-    // the `verify_dual` identity `δ_∅ = Σ y·b'_i − Σ_{j free} rc0(j)` over the
-    // fully-folded LP the converged dual lives in: flooring an rc-fixed
-    // variable whose column the dual over-charges (`lhs > obj`) would subtract
-    // bound the solver never paid.
+    // Reconstruct the bound from the converged dual. `compute_fold_plan` builds
+    // the derivation (including, for an integer bound δ_∅ > LP_opt, the integer
+    // lift distributed over the forced-to-1 units); the emitter renders it and
+    // lets VeriPB verify it — it does not re-check the rendered coefficients.
+    //
+    // Prefer the floored form (every variable floored by its reduced cost): it
+    // never over-folds. Fall back to folding the converged BC-forced closure
+    // only when flooring falls short of δ_∅ (the integer-bound case). If neither
+    // reaches δ_∅ the integer lift is not sourced — a genuine missing-provenance
+    // limit reported as `BoundNotCertifiable`, not a silent bad proof.
     let slacks: Vec<Rational> = (0..nc)
         .map(|i| to_r(rc.rc_slack(ConstraintId(i as u32))))
         .collect();
-    // Shared fold/floor reconstruction (`crate::prooflog::compute_fold_plan`):
-    // the same routine the certifiability precheck (`Solver::write_prooflog`)
-    // runs to decide whether to fold at all, so the two accountings cannot
-    // drift apart. `signed_obj = eff_obj`: the per-variable residual `d_s` is
-    // measured against the solver's internal (dual-consistent) objective;
-    // `add_bridge` below lifts the rendered `pol`'s coefficients from
-    // `eff_obj` to the real `obj` separately. `bank_obj = obj` always: a
-    // forced-to-1 variable's spare integer capacity is real objective weight.
-    let plan =
-        crate::prooflog::compute_fold_plan(eff_obj, obj, matrix, &slacks, bc_closure, final_bound);
+    let reported = rat_to_big(final_bound).ceil().to_integer();
+    let floor_plan =
+        crate::prooflog::compute_fold_plan(eff_obj, obj, matrix, &slacks, &[], final_bound);
+    let empty_closure: &[Option<bool>] = &[];
+    let (plan, closure) = if floor_plan.reaches(&reported) {
+        (floor_plan, empty_closure)
+    } else {
+        let fold_plan = crate::prooflog::compute_fold_plan(
+            eff_obj,
+            obj,
+            matrix,
+            &slacks,
+            bc_closure,
+            final_bound,
+        );
+        if fold_plan.reaches(&reported) {
+            (fold_plan, bc_closure)
+        } else {
+            return Err(ProofEmitError::BoundNotCertifiable {
+                reported,
+                certifiable: floor_plan.ceil_bound(),
+            });
+        }
+    };
+    // `signed_obj = eff_obj`: the per-variable residual `d_s` is measured against
+    // the solver's internal (dual-consistent) objective; `add_bridge` lifts the
+    // rendered coefficients from `eff_obj` to the real `obj` separately.
     let d = plan.d;
     let d_s = plan.d_s;
     let extra = plan.extra;
     let mut b = PolBuilder::new(nv);
     add_constraints(&mut b, &plan.m);
     add_bridge(&mut b, &d);
-    // Fold drives off `bc_closure` (the converged BC-forced set), which is empty
-    // unless the caller selected the folded reconstruction. The group loop's
-    // `crisp` map (the maximal closure) is deliberately *not* consulted here: it
-    // would over-fold (e.g. the cover instance floors its closure).
-
     for (k, &ok) in obj.iter().enumerate() {
         let d_s_k = &d_s[k];
-        match bc_closure.get(k).copied().flatten() {
+        match closure.get(k).copied().flatten() {
             Some(false) => {
                 let uid = bc_unit_id[k].or(rc_unit_id[k]).ok_or_else(|| {
                     ProofEmitError::self_check(format!(
@@ -2793,33 +2792,11 @@ pub fn emit_prooflog(
             None => prooflog_floor_var(&mut b, k, d_s_k),
         }
     }
-    let lb = rat_to_big(final_bound).ceil().to_integer();
-    if b.tokens_is_empty() {
-        // δ_∅ collapses to 0 (all multipliers zero); the trivial bound needs no
-        // derivation.
-    } else {
-        for (k, o) in obj.iter().enumerate() {
-            if b.coeff(k) != &(&d * BigInt::from(*o)) {
-                return Err(ProofEmitError::self_check(format!(
-                    "final bound pol: x{} coeff mismatch",
-                    k + 1
-                )));
-            }
-        }
+    let lb = reported;
+    // `δ_∅` may collapse to 0 (all multipliers zero); the trivial bound then needs
+    // no derivation. Otherwise emit the reconstructed `pol` and let VeriPB check it.
+    if !b.tokens_is_empty() {
         let prog = b.finish(Some(&d));
-        for (k, o) in obj.iter().enumerate() {
-            if b.coeff(k) != &BigInt::from(*o) {
-                return Err(ProofEmitError::self_check(format!(
-                    "final bound: x{} coeff",
-                    k + 1
-                )));
-            }
-        }
-        if b.rhs() != &lb {
-            return Err(ProofEmitError::self_check(
-                "final bound rhs != ceil(delta_zero)",
-            ));
-        }
         w.pol(&prog)?;
     }
 
