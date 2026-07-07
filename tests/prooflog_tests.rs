@@ -452,7 +452,7 @@ fn prooflog_integer_bound_folds_var_forced_to_one() {
 
 #[test]
 fn prooflog_folds_rc_fixed_unit_into_final_bound() {
-    // Gap-2 regression (PROOFLOG_UB_PATH_GAPS.md): `min x0 + 3x1 + 2x2  s.t.
+    // Integer-bound fold regression: `min x0 + 3x1 + 2x2  s.t.
     // −2x0 + 2x1 + x2 + x3 >= 2`, ub = 3. At δ_∅ = 0 rc-fixing derives x1 = 0
     // (rc1 = 3 ≥ ub); the closure then forces x0 = 0, x2 = 1, x3 = 1 and banks
     // obj[x2] = 2, so δ_∅ = 2 = IP_opt above LP_opt = 3/2. The converged dual
