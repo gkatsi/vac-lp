@@ -5,8 +5,9 @@
 use std::io::Write;
 use std::process::Command;
 
-use vac_lp::rational::r;
+use vac_lp::rational::{r, rat};
 use vac_lp::solver::{ProofLogError, Solver};
+use vac_lp::vac::ProofEmitError;
 
 /// Build the weighted set-cover instance
 /// `min 10·x0 + x1 + x2 + x3  s.t.  x0+x1>=1, x0+x2>=1, x0+x3>=1`.
@@ -702,5 +703,29 @@ fn prooflog_without_collection_is_rejected() {
     match s.write_prooflog(&mut opb, &mut pbp) {
         Err(ProofLogError::CertificateNotCollected) => {}
         other => panic!("expected CertificateNotCollected, got {other:?}"),
+    }
+}
+
+#[test]
+fn prooflog_rejects_fractional_upper_bound() {
+    // `set_upper_bound` accepts any Rational; the `.pbp` upper-bound axiom
+    // `obj <= ub - 1` only makes sense for an integer `ub`. This must be
+    // reported as an error, not reached as a reachable `assert!` inside the
+    // emitter (fuzzing found a fractional ub is real user input, not just an
+    // internal invariant).
+    let mut s = Solver::new();
+    let x0 = s.add_variable(1);
+    s.add_constraint(&[(x0, 1)], 1, false);
+    s.set_upper_bound(rat(5, 2));
+    s.set_collect_certificate(true);
+    s.solve();
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    match s.write_prooflog(&mut opb, &mut pbp) {
+        Err(ProofLogError::Emit(ProofEmitError::FractionalUpperBound(ubv))) => {
+            assert_eq!(ubv, rat(5, 2));
+        }
+        other => panic!("expected FractionalUpperBound, got {other:?}"),
     }
 }

@@ -4,7 +4,7 @@
 //! Supports incremental use: `add_constraint`, `decompose_slack`,
 //! `modify_constraint`, and repeated `solve()` calls.
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -20,8 +20,8 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
 use crate::vac::{
-    CertLog, DEFAULT_FOLD_MIN, InfeasibilitySource, ProofGoal, ProofSummary, RcFixGroup,
-    StopReason, VacEvent, VacStats, emit_prooflog, vac_with_stats,
+    CertLog, DEFAULT_FOLD_MIN, InfeasibilitySource, ProofEmitError, ProofGoal, ProofSummary,
+    RcFixGroup, StopReason, VacEvent, VacStats, emit_prooflog, vac_with_stats,
 };
 
 /// Why [`Solver::write_prooflog`] could not produce a proof log.
@@ -29,9 +29,6 @@ use crate::vac::{
 pub enum ProofLogError {
     /// The instance is outside the proof-log v1 scope.
     Unsupported(ProofUnsupported),
-    /// The objective was clamped by the upper-bound ceiling (`effective obj !=
-    /// obj`); the proof does not yet bridge clamped coefficients.
-    ObjectiveClamped,
     /// The instance is infeasible. The proof log certifies accumulated *lower
     /// bounds*, not infeasibility; there is no bound to reconstruct (any `δ_∅` is
     /// a stale partial). We emit nothing rather than claim a refutation the solver
@@ -54,8 +51,10 @@ pub enum ProofLogError {
         /// The bound the converged dual actually reconstructs (`ceil`-ed).
         certifiable: num_bigint::BigInt,
     },
-    /// Writing the `.opb` or `.pbp` failed.
-    Io(io::Error),
+    /// The proof emitter failed: an I/O error writing the `.opb`/`.pbp`, an
+    /// unsupported non-integer upper bound, or an internal self-check (an
+    /// emitter bug, not a user-input error — see [`ProofEmitError`]).
+    Emit(ProofEmitError),
     /// The most recent `solve()` ran without certificate collection, so the
     /// per-fixing dual certificates and BC-forced log needed to certify the
     /// bound are unavailable (or `solve()` was never called). Call
@@ -68,11 +67,6 @@ impl std::fmt::Display for ProofLogError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ProofLogError::Unsupported(e) => write!(f, "{e}"),
-            ProofLogError::ObjectiveClamped => write!(
-                f,
-                "proof log unsupported: the upper bound clamped an objective \
-                 coefficient (effective objective differs from the objective)"
-            ),
             ProofLogError::Infeasible => write!(
                 f,
                 "proof log unsupported: the instance is infeasible; the proof log \
@@ -88,7 +82,7 @@ impl std::fmt::Display for ProofLogError {
                  BC-forcing above the LP optimum, left folded); the bound is sound \
                  but not recoverable as a self-contained LP-dual certificate"
             ),
-            ProofLogError::Io(e) => write!(f, "proof log I/O error: {e}"),
+            ProofLogError::Emit(e) => write!(f, "{e}"),
             ProofLogError::CertificateNotCollected => write!(
                 f,
                 "proof log unsupported: the most recent solve() ran without \
@@ -107,9 +101,9 @@ impl From<ProofUnsupported> for ProofLogError {
     }
 }
 
-impl From<io::Error> for ProofLogError {
-    fn from(e: io::Error) -> Self {
-        ProofLogError::Io(e)
+impl From<ProofEmitError> for ProofLogError {
+    fn from(e: ProofEmitError) -> Self {
+        ProofLogError::Emit(e)
     }
 }
 

@@ -66,10 +66,23 @@ fn emit_proof_files(
 
     let mut opb = std::io::BufWriter::new(std::fs::File::create(opb_path)?);
     let mut pbp = std::io::BufWriter::new(std::fs::File::create(pbp_path)?);
-    let summary = solver.write_prooflog(&mut opb, &mut pbp)?;
-    opb.flush()?;
-    pbp.flush()?;
-    Ok(summary)
+    match solver.write_prooflog(&mut opb, &mut pbp) {
+        Ok(summary) => {
+            opb.flush()?;
+            pbp.flush()?;
+            Ok(summary)
+        }
+        Err(e) => {
+            // The emitter may have written a partial `.pbp` before failing
+            // (or a `.opb` with no matching proof); don't leave a half-written
+            // proof on disk.
+            drop(opb);
+            drop(pbp);
+            let _ = std::fs::remove_file(opb_path);
+            let _ = std::fs::remove_file(pbp_path);
+            Err(e.into())
+        }
+    }
 }
 
 struct ModelStats {

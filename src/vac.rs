@@ -2200,6 +2200,66 @@ fn prooflog_fold_to_one(
     b.add(&t, &mult);
 }
 
+/// Why [`emit_prooflog`] could not finish writing a proof.
+///
+/// `FractionalUpperBound` is input-dependent: a caller can set a non-integer
+/// upper bound via [`crate::solver::Solver::set_upper_bound`], and the `.pbp`
+/// upper-bound axiom `obj <= ub - 1` only makes sense for an integer `ub`.
+///
+/// `SelfCheckFailed` covers the emitter's own consistency checks (a `pol`
+/// derivation that doesn't single out the literal it claims to fix, a final
+/// bound that doesn't reconstruct `ceil(δ_∅)`, missing provenance for a
+/// BC-forced unit, ...). Per `VERIPB.md`'s "emit faithful claims and let
+/// VeriPB check them": a failed self-check means the emitter declined to write
+/// a step it could not itself verify — either the solver fact translated
+/// wrong or the emitter is missing provenance. This is an emitter bug to
+/// report and fix, never a user-input error.
+#[derive(Debug)]
+pub enum ProofEmitError {
+    /// Writing the `.opb` or `.pbp` failed.
+    Io(io::Error),
+    /// The upper bound is set but not an integer.
+    FractionalUpperBound(Rational),
+    /// An internal consistency check failed while assembling a `pol` or `rup`
+    /// step; `detail` is the rendered check that failed.
+    SelfCheckFailed { detail: String },
+}
+
+impl ProofEmitError {
+    fn self_check(detail: impl Into<String>) -> Self {
+        ProofEmitError::SelfCheckFailed {
+            detail: detail.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ProofEmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProofEmitError::Io(e) => write!(f, "proof log I/O error: {e}"),
+            ProofEmitError::FractionalUpperBound(ubv) => write!(
+                f,
+                "proof log unsupported: the upper bound axiom requires an \
+                 integer upper bound, got {ubv}"
+            ),
+            ProofEmitError::SelfCheckFailed { detail } => write!(
+                f,
+                "proof log emitter declined to write an unverifiable step \
+                 ({detail}); this is an emitter bug, not a user-input error \
+                 — please report it"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProofEmitError {}
+
+impl From<io::Error> for ProofEmitError {
+    fn from(e: io::Error) -> Self {
+        ProofEmitError::Io(e)
+    }
+}
+
 /// Emit an OPB 0/1 ILP and a VeriPB (`.pbp`) cutting-planes proof of the lower
 /// bound that certifies every reduced-cost fixing. See [`crate::prooflog`] for
 /// the proof shape and scope (non-negative objective; inequalities and
@@ -2212,6 +2272,11 @@ fn prooflog_fold_to_one(
 /// when the upper-bound ceiling clamps a coefficient (`eff_obj_k <= obj_k`). The
 /// gap is bridged with `(obj_k - eff_obj_k)·(x_k >= 0)` axioms so the bound,
 /// derived in `eff_obj` space, lifts to the real objective.
+///
+/// On error, `opb` and `pbp` may already hold a partially written stream (the
+/// `.opb` is written in full up front, but the `.pbp` can fail midway through
+/// a group's `pol` or the final bound); callers must discard both outputs
+/// rather than treat them as a usable partial proof.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_prooflog(
     problem: &Problem<'_>,
@@ -2224,7 +2289,7 @@ pub fn emit_prooflog(
     goal: ProofGoal<'_>,
     opb: &mut dyn Write,
     pbp: &mut dyn Write,
-) -> io::Result<ProofSummary> {
+) -> Result<ProofSummary, ProofEmitError> {
     use crate::prooflog::{
         BigRational, PolBuilder, Term, denom_lcm, opb_rows, rat_to_big, write_opb,
     };
@@ -2340,10 +2405,9 @@ pub fn emit_prooflog(
     type AxiomTerm = (usize, Vec<(usize, BigInt)>, BigInt);
     let mut ub_axiom: Option<AxiomTerm> = None;
     if let Some(ubv) = ub {
-        assert!(
-            *ubv.denom() == 1,
-            "prooflog requires an integer upper bound, got {ubv}"
-        );
+        if *ubv.denom() != 1 {
+            return Err(ProofEmitError::FractionalUpperBound(ubv));
+        }
         let rhs = BigInt::one() - BigInt::from(*ubv.numer());
         let coeffs: Vec<(usize, BigInt)> = obj
             .iter()
@@ -2412,9 +2476,9 @@ pub fn emit_prooflog(
     }
 
     for group in groups.iter() {
-        let (ub_id, ub_coeffs, ub_rhs) = ub_axiom
-            .as_ref()
-            .expect("rc-fixing groups require an upper-bound axiom");
+        let (ub_id, ub_coeffs, ub_rhs) = ub_axiom.as_ref().ok_or_else(|| {
+            ProofEmitError::self_check("rc-fixing groups require an upper-bound axiom")
+        })?;
         // Seed every BC fact forced before this group so its `pol`s fold (not
         // floor) those co-variables. (`is_rc_fixed` is set up front for all groups.)
         emit_bc_up_to!(group.prefix_len());
@@ -2465,21 +2529,28 @@ pub fn emit_prooflog(
             }
             // Self-check: single-variable constraint that unit-propagates the literal.
             for k in 0..nv {
-                if k != ji {
-                    assert!(
-                        b.coeff(k).is_zero(),
+                if k != ji && !b.coeff(k).is_zero() {
+                    return Err(ProofEmitError::self_check(format!(
                         "fixing pol for x{} not single-variable (x{} residual)",
                         ji + 1,
                         k + 1
-                    );
+                    )));
                 }
             }
             let cj = b.coeff(ji).clone();
             let rhs = b.rhs().clone();
             if v {
-                assert!(rhs.is_positive(), "fix x{}=1 does not propagate", ji + 1);
-            } else {
-                assert!(cj < rhs, "fix x{}=0 does not propagate", ji + 1);
+                if !rhs.is_positive() {
+                    return Err(ProofEmitError::self_check(format!(
+                        "fix x{}=1 does not propagate",
+                        ji + 1
+                    )));
+                }
+            } else if cj >= rhs {
+                return Err(ProofEmitError::self_check(format!(
+                    "fix x{}=0 does not propagate",
+                    ji + 1
+                )));
             }
             let prog = b.finish(None);
             writeln!(pbp, "pol {prog};")?;
@@ -2639,11 +2710,21 @@ pub fn emit_prooflog(
         let d_s_k = &d_s[k];
         match bc_closure.get(k).copied().flatten() {
             Some(false) if !is_rc_fixed[k] => {
-                let uid = bc_unit_id[k].expect("converged BC-forced var lacks a derived unit");
+                let uid = bc_unit_id[k].ok_or_else(|| {
+                    ProofEmitError::self_check(format!(
+                        "converged BC-forced var x{} lacks a derived unit",
+                        k + 1
+                    ))
+                })?;
                 prooflog_fold_var(&mut b, k, false, uid, d_s_k);
             }
             Some(true) if !is_rc_fixed[k] => {
-                let uid = bc_unit_id[k].expect("converged BC-forced var lacks a derived unit");
+                let uid = bc_unit_id[k].ok_or_else(|| {
+                    ProofEmitError::self_check(format!(
+                        "converged BC-forced var x{} lacks a derived unit",
+                        k + 1
+                    ))
+                })?;
                 let d_obj_k = &d * BigInt::from(ok);
                 prooflog_fold_to_one(&mut b, k, uid, d_s_k, &d_obj_k, &extra[k]);
             }
@@ -2656,23 +2737,27 @@ pub fn emit_prooflog(
         // derivation.
     } else {
         for (k, o) in obj.iter().enumerate() {
-            assert_eq!(
-                b.coeff(k),
-                &(&d * BigInt::from(*o)),
-                "final bound pol: x{} coeff mismatch",
-                k + 1
-            );
+            if b.coeff(k) != &(&d * BigInt::from(*o)) {
+                return Err(ProofEmitError::self_check(format!(
+                    "final bound pol: x{} coeff mismatch",
+                    k + 1
+                )));
+            }
         }
         let prog = b.finish(Some(&d));
         for (k, o) in obj.iter().enumerate() {
-            assert_eq!(
-                b.coeff(k),
-                &BigInt::from(*o),
-                "final bound: x{} coeff",
-                k + 1
-            );
+            if b.coeff(k) != &BigInt::from(*o) {
+                return Err(ProofEmitError::self_check(format!(
+                    "final bound: x{} coeff",
+                    k + 1
+                )));
+            }
         }
-        assert_eq!(b.rhs(), &lb, "final bound rhs != ceil(delta_zero)");
+        if b.rhs() != &lb {
+            return Err(ProofEmitError::self_check(
+                "final bound rhs != ceil(delta_zero)",
+            ));
+        }
         writeln!(pbp, "pol {prog};")?;
     }
     let _ = next_id;
