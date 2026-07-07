@@ -10,14 +10,28 @@
 > Regressions: `instances/fixtures/prooflog-root-forced-bc-covariable.lp` and
 > `prooflog-bc-forced-and-rc-fixed.lp`, checked by `tests/prooflog_tests.rs`.
 >
-> Two *distinct* panic classes the fuzz still surfaces are **not** this gap and
-> remain open: (a) an **Infeasible-goal rc-fixing `pol`** that fails to propagate
-> its own literal (all-rc-fixed group, empty BC closure — a within-group dual
-> extraction problem, not BC folding; e.g. `obj=[3,3,2,2,3] ub=4`, see below); and
-> (b) a **dyadic `to_r` overflow** on the ub/rc-fixing path (a scalar-backend
-> representability limit, not an emitter assert — reproduces only on the dyadic
-> backend; the same instance emits fine on `--no-default-features`). **Gap 2**
-> (below) is also still open.
+> **Status (Infeasible-goal rc-fix panic also fixed).** The panic class (a) below
+> — an **Infeasible-goal rc-fixing `pol`** that failed to propagate its own literal
+> — is **fixed** and veripb-verified. The root cause was **lost provenance, not a
+> missing dual**: the BC-forced closure log (`root_cache.bc_log`) is handed to the
+> certificate (`cert.bc_forced`) only at the *tail* of `vac_with_stats`, which
+> every `prepare_pass` conflict return skips (`return reason` before the transfer).
+> So for **every** `BoundConsistency`-infeasible solve — exactly the set the
+> Infeasible proof path serves — `bc_forced` reached the emitter **empty**, and the
+> group `pol` had no root-closure literals to fold, leaving a vacuous constraint
+> that failed the pol self-check ("fix x1=1 does not propagate"). The fix hands the
+> BC log to the certificate **on the conflict path too** (both conflict returns in
+> `vac_with_stats`); the existing `pol`-fold machinery and `prefix_len` interleave
+> then emit a checkable proof unchanged. No emitter change, no `rup`-only shortcut.
+> Regressions: `prooflog_infeasible_bc_forced_reaches_emitter` (bound-alone
+> refutation, δ_∅≥ub) and `prooflog_infeasible_reduced_cost_fixing_pol` (genuine
+> reduced-cost-magnitude fixing, δ_∅<ub-1) in `tests/prooflog_tests.rs`.
+>
+> One *distinct* panic class the fuzz still surfaces is **not** this gap and
+> remains open: (b) a **dyadic `to_r` overflow** on the ub/rc-fixing path (a
+> scalar-backend representability limit at `vac.rs:127`, not an emitter assert —
+> reproduces only on the dyadic backend; the same instance emits fine on
+> `--no-default-features`). **Gap 2** (below) is also still open.
 
 Originally: two pre-existing `write_prooflog` limitations on the
 **reduced-cost-fixing (upper bound) path**. Surfaced by the ub-path fuzz coverage
@@ -155,13 +169,16 @@ both veripb-verified by `tests/prooflog_tests.rs`.
 **Related repros — some fixed, some a different bug:**
 - `[1,0,1,1,1]` ub 2 — `2·x1 − x2 − x3 = 1`: **fixed** (root-forced BC co-variable,
   same as the smallest repro).
-- `[3,3,2,2,3]` ub 4 — `x0 + 2·x1 + x2 − 2·x3 + 2·x4 = -1`: **still panics**, but it
-  is *not* this gap. It solves `Infeasible` (ub below `IP_opt`); all five variables
-  are rc-fixed to 1 with an **empty BC closure**, and one rc-fixing `pol` fails to
-  propagate its own literal. That is an **Infeasible-goal within-group rc-fixing
-  dual-extraction** problem (the batch's shared dual doesn't yield a propagating
-  single-variable `pol` for every fixing), orthogonal to BC folding — a separate
-  follow-up.
+- `[3,3,2,2,3]` ub 4 — `x0 + 2·x1 + x2 − 2·x3 + 2·x4 = -1`: **fixed** (was the
+  Infeasible-goal rc-fix panic, now the regression
+  `prooflog_infeasible_bc_forced_reaches_emitter`). It solves `Infeasible` (ub below
+  `IP_opt`). The rows alone BC-force `x0=0, x2=1, x3=0`; F∅IC then banks δ_∅ to 4
+  and the per-step scan rc-fixes every variable (a degenerate batch at δ_∅=ub), whose
+  seeded closure is bound-inconsistent → conflict. The old `pol` looked vacuous only
+  because the BC-forced literals never reached the emitter (`bc_forced` dropped on the
+  conflict path — see the status note at the top). With them present, the group
+  `pol`s fold the closure and the proof veripb-verifies. This was **lost provenance,
+  not a missing dual**.
 
 ---
 
@@ -227,12 +244,39 @@ LP-dual materialization.
 |---|---|---|---|
 | Surface | emitter panic (was `vac.rs:2344`) | emitter panic (same guard) | clean `BoundNotCertifiable` |
 | Precheck verdict | **accepts** (`fold_bc`) | n/a (Infeasible goal) | declines |
-| Real cause | rounding unit **floored not folded** in the rc-fix group `pol` (emitted before the unit existed) | a group's shared dual doesn't yield a propagating single-var `pol` for every fixing | fold-capacity undercounts coupled rounding; below-optimum `ub` mis-routed to Bound goal |
+| Real cause | rounding unit **floored not folded** in the rc-fix group `pol` (emitted before the unit existed) | root-closure BC literals **dropped on the conflict path**: `bc_log → cert.bc_forced` transfer sits at the tail of `vac_with_stats`, past every conflict return, so the group `pol` had no closure to fold | fold-capacity undercounts coupled rounding; below-optimum `ub` mis-routed to Bound goal |
 | Bound sound? | yes | yes | yes |
-| Status | **FIXED** — record BC-forced literals as an ordered fact, interleave `rup` units by prefix, fold; no re-propagation | open (distinct) | open |
+| Status | **FIXED** — record BC-forced literals as an ordered fact, interleave `rup` units by prefix, fold; no re-propagation | **FIXED** — hand `bc_log` to the certificate on the conflict path too (both `prepare_pass` conflict returns); existing `pol`-fold + `prefix_len` interleave unchanged | open |
 
 The fixed gap needed no stronger LP dual: the bound is above `LP_opt`, so the
 instrument is the rounding-cut / RUP-unit fold — now driven by a *consumed* solver
 fact (`CertLog::bc_forced`), not by `materialize_forcing_multipliers` and not by
 re-propagation on the proof path. See VERIPB.md and memories `[[prooflog-veripb]]`,
 `[[prooflog-integer-bound-crisp-set]]`.
+
+---
+
+## Gap 3 (NEW, distinct) — Bound-goal proof *emitted but veripb-rejected*
+
+Surfaced by the `VACLP_FUZZ_VERIPB=1` sweep while validating the Infeasible-goal
+fix. On some feasible instances the **Bound** path emits a full `.pbp` (tag `ok`,
+`conclusion BOUNDS <lb> INF`) that **veripb rejects** — an *invalid emitted proof*,
+strictly worse than Gap 2's clean `BoundNotCertifiable` decline. **Pre-existing**
+(reproduces identically with the Infeasible fix stashed) and on the **dyadic**
+default backend.
+
+Smallest repro (`veripb_fail_000174`, `δ_∅ = 2`, `VACConsistent`):
+```rust
+let obj = [1, 2, 2, 2];
+let ub  = Some(3);
+s.add_constraint(&[(v0, -2), (v1, 1), (v2, 2), (v3, -1)], 0, false);
+s.add_constraint(&[(v1, 1)], 0, false);
+s.add_constraint(&[(v0, 2), (v1, 2)], 2, false);
+```
+The precheck **accepts** (it reconstructs the bound arithmetically), but the
+emitted final `pol` (with rc-fixings + a `2 d` division) does not check. More
+repros: `[0,2,1,1] ub 2`, `[2,1,2,3,2] ub 5`. Yield ≈ 1 per 4k-instance sweep.
+Rate on `--no-default-features` (rational) not yet measured. This is a real
+emitter-faithfulness bug (VERIPB.md: "a veripb rejection … is a bug to fix at its
+source"), separate from every gap above — the emitter should either produce a
+checking `pol` or decline, never emit an unverifiable one.

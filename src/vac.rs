@@ -2760,6 +2760,13 @@ pub fn vac_with_stats(
         .prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set)
         .map(|_| ())
     {
+        // Conflict returns skip the tail that hands `bc_log` to the certificate
+        // (below), so an Infeasible (BoundConsistency) proof would see an empty
+        // `bc_forced` and lose the root-closure literals its group `pol`s must
+        // fold. Transfer here too before bailing out.
+        if cert.enabled {
+            cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
+        }
         return reason;
     }
 
@@ -2828,7 +2835,15 @@ pub fn vac_with_stats(
             let root_len =
                 match root_cache.prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set) {
                     Ok(root_len) => root_len,
-                    Err(reason) => return reason,
+                    Err(reason) => {
+                        // See the pre-F∅IC conflict return above: hand the BC log to
+                        // the certificate before bailing so the Infeasible proof's
+                        // group `pol`s can fold the closure.
+                        if cert.enabled {
+                            cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
+                        }
+                        return reason;
+                    }
                 };
             // The whole crisp closure sits in `[0, root_len)`, so `root_len` is
             // the CA wall: conflict analysis treats every closure literal as a

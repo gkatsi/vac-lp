@@ -588,3 +588,97 @@ fn prooflog_bc_forced_and_rc_fixed_variable() {
         );
     }
 }
+
+#[test]
+fn prooflog_infeasible_bc_forced_reaches_emitter() {
+    // Fuzzer `panic_009891`: `min 3x0+3x1+2x2+2x3+3x4` with the single equality
+    // `x0 + 2x1 + x2 − 2x3 + 2x4 = −1` and `ub = 4`. `IP_opt = 4` (x2=x3=1), so
+    // `ub` is below the optimum: the instance is infeasible under `obj <= ub-1 = 3`.
+    //
+    // The rows alone bound-consistency-force `x0=0, x2=1, x3=0` (OPB `~x1, x4, ~x5`);
+    // F∅IC then banks δ_∅ to 4 and the per-step scan rc-fixes every variable, whose
+    // seeded closure is bound-inconsistent → `InfeasibilitySource::BoundConsistency`.
+    // The refutation folds those root-closure literals into each group `pol` and
+    // closes with `rup >= 1`.
+    //
+    // Regression: the BC-forced log is handed to the certificate at the *tail* of
+    // `vac_with_stats`, which every conflict return skips — so `bc_forced` reached
+    // the emitter empty and the group `pol` had no closure to fold, tripping the
+    // pol self-check ("fix x1=1 does not propagate"). The fix hands the log over on
+    // the conflict path too.
+    let mut s = Solver::new();
+    let objs = [3, 3, 2, 2, 3];
+    let v: Vec<_> = objs.iter().map(|&o| s.add_variable(o)).collect();
+    s.add_constraint(
+        &[(v[0], 1), (v[1], 2), (v[2], 1), (v[3], -2), (v[4], 2)],
+        -1,
+        true,
+    );
+    s.set_upper_bound(r(4));
+    s.set_collect_certificate(true);
+    assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    let summary = s.write_prooflog(&mut opb, &mut pbp).expect("refutation");
+    assert!(summary.infeasible);
+    assert_eq!(summary.lower_bound.to_string(), "4");
+    let opb = String::from_utf8(opb).unwrap();
+    let pbp = String::from_utf8(pbp).unwrap();
+    // The root-closure BC literals are emitted as `rup` units (they'd be absent
+    // if the conflict path dropped `bc_forced`), the groups fold them via `pol`,
+    // and the refutation closes with `rup >= 1`.
+    assert!(
+        pbp.contains("rup +1 ~x2 >= 1 ;")
+            && pbp.contains("rup +1 x4 >= 1 ;")
+            && pbp.contains("rup +1 ~x5 >= 1 ;"),
+        "root-closure BC literals must reach the emitter as rup units:\n{pbp}"
+    );
+    assert!(
+        pbp.contains("pol") && pbp.contains("rup >= 1 ;"),
+        "groups fold the closure via pol, then close:\n{pbp}"
+    );
+    assert!(
+        pbp.contains("conclusion BOUNDS 4 INF"),
+        "a ub-dependent conflict certifies obj >= ub:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify:\n{opb}\n---\n{pbp}");
+    }
+}
+
+#[test]
+fn prooflog_infeasible_reduced_cost_fixing_pol() {
+    // A genuine reduced-cost-magnitude refutation (δ_∅=3 < ub-1=6, so *not* closed
+    // by the bound alone): `min x0+x1+2x2+3x3+x4`, `ub=7`, infeasible under
+    // `obj <= 6`. The solver rc-fixes `x1=0` (δ_∅+rc1 = 3+4 ≥ 7) and `x2=0`
+    // (3+5 ≥ 7); neither is a unit-propagation consequence, so each needs its
+    // reduced-cost `pol` in the database before the closing `rup >= 1`. (A `rup`
+    // for the fixing literal alone would not verify.)
+    let mut s = Solver::new();
+    let objs = [1, 1, 2, 3, 1];
+    let v: Vec<_> = objs.iter().map(|&o| s.add_variable(o)).collect();
+    s.add_constraint(&[(v[0], -1), (v[3], 2)], -1, false);
+    s.add_constraint(&[(v[1], 2), (v[3], -1), (v[4], -2)], -1, false);
+    s.add_constraint(&[(v[0], -2), (v[1], 1), (v[3], -2), (v[4], 2)], -1, true);
+    s.add_constraint(&[(v[0], -2), (v[2], -1), (v[3], -1), (v[4], 2)], 0, false);
+    s.set_upper_bound(r(7));
+    s.set_collect_certificate(true);
+    assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    let summary = s.write_prooflog(&mut opb, &mut pbp).expect("refutation");
+    assert!(summary.infeasible);
+    assert_eq!(summary.lower_bound.to_string(), "7");
+    let opb = String::from_utf8(opb).unwrap();
+    let pbp = String::from_utf8(pbp).unwrap();
+    assert!(
+        pbp.contains("pol") && pbp.contains("rup >= 1 ;"),
+        "each rc-fixing is a pol, then the refutation closes:\n{pbp}"
+    );
+    assert!(pbp.contains("conclusion BOUNDS 7 INF"));
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify:\n{opb}\n---\n{pbp}");
+    }
+}
