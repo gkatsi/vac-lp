@@ -2639,32 +2639,33 @@ pub fn emit_prooflog(
         }
     };
 
-    // ---- converged BC-forced units not reached by group replay ----
-    // The bound may be banked (partly or wholly) by BC-forcing that no rc-fixing
-    // group triggers — e.g. an integer bound `δ_∅ > LP_opt` with no upper bound,
-    // where the closure forces a fractional variable to an integer. The final pol
-    // must *fold* those forced facts (substitute their value via the derived
-    // unit) rather than *floor* them (subtract their reduced cost as if free),
-    // which would charge bound the solver never paid. Emit each converged
-    // BC-forced literal as a `rup` unit, in variable-index order, so the final
-    // pol can fold it. NOTE: this order is valid only when each unit is
-    // RUP-derivable from the original rows plus earlier-emitted units; a closure
-    // whose forcings chain in a different order would need the solver's trail
-    // order threaded through (prototype limitation).
-    // A variable forced to 0 emits `~x_k >= 1` (i.e. `x_k <= 0`); one forced to 1
-    // emits `x_k >= 1`. Both fold into the final pol below — the forced-to-1 fold
-    // additionally substitutes `b'_i = b_i − a_{ik}` (see `prooflog_fold_to_one`).
-    for k in 0..nv {
+    // ---- converged BC-forced literals must already be interleaved ----
+    // Every member of the converged closure (`bc_closure`) is expected to have
+    // reached the constraint database already, via the ordered, prefix-tagged
+    // `bc_forced` fact log consumed by `emit_bc_up_to!` above (the Gap-1
+    // interleave fix): `crisp_set`/`bc_closure` and the solver's `bc_forced`
+    // log are maintained in lock-step by `RootClosureCache::prepare_pass`
+    // whenever certificate collection is on, which `write_prooflog` requires.
+    // An earlier prototype filled any gap with a second pass that emitted
+    // residual units in variable-index order — a VERIPB.md "preserve
+    // proof-sensitive order explicitly" violation (index order is not
+    // necessarily RUP-derivable) that turned out to be unreachable: a sweep of
+    // the full test suite plus a multi-seed, tens-of-thousands-of-instance
+    // `--test prooflog_fuzz` run never exercised it. Removed in favor of a
+    // loud self-check: if the converged closure ever again outruns the
+    // interleaved log, fail here rather than silently emit an order-fragile
+    // unit VeriPB might reject for an unrelated reason.
+    for (k, forced) in bc_closure.iter().enumerate() {
         if is_rc_fixed[k] || bc_unit_id[k].is_some() {
             continue;
         }
-        let lit = match bc_closure.get(k).copied().flatten() {
-            Some(false) => format!("~x{}", k + 1),
-            Some(true) => format!("x{}", k + 1),
-            None => continue,
-        };
-        let id = w.rup(&format!("+1 {lit} >= 1"))?;
-        bc_unit_id[k] = Some(id);
+        if forced.is_some() {
+            return Err(ProofEmitError::self_check(format!(
+                "converged BC-forced x{} has no interleaved derived unit \
+                 (bc_forced log gap)",
+                k + 1
+            )));
+        }
     }
 
     // ---- final dual: obj >= ceil(δ_∅) ----
