@@ -61,6 +61,10 @@ instances/        CPLEX .lp test instances
 - **Direction** — a set of per-constraint coefficients d_E computed by conflict analysis.
 - **F∅IC** — preprocessing pass that tightens the bound constraint-by-constraint before the VAC loop.
 
+When writing comments, documentation, commit messages, and explanations, use only
+established linear programming / constraint programming terminology. Avoid
+terminology specific to this codebase, unless necessary to express yourself.
+
 ## Key invariants
 
 - **Node consistency**: after every EPT, `rc0(j) ≥ 0` and `rc1(j) ≥ 0` for all j.
