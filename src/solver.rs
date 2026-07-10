@@ -237,6 +237,11 @@ struct Decomposition {
 }
 
 /// High-level VAC solver.
+struct EmbeddedGroup {
+    closure: Vec<Option<bool>>,
+    unit_multipliers: Vec<Option<Rational>>,
+}
+
 pub struct Solver {
     /// Objective coefficients for each Boolean variable.
     obj: Vec<i64>,
@@ -294,6 +299,10 @@ pub struct Solver {
     /// `solve()`, indexed by internal `VarId`. Captured for the prooflog
     /// emitter, which folds exactly the BC-forced entries into the bound `pol`.
     bc_closure: Vec<Option<bool>>,
+    /// Explicit-unit multipliers that unfold `bc_closure` into the final
+    /// objective-bound certificate.
+    fold_unit_multipliers: Vec<Option<Rational>>,
+    embedded_groups: Vec<EmbeddedGroup>,
     /// Budget per `solve()` call (u64::MAX = unlimited).
     budget: u64,
     /// Ticks elapsed in the most recent `solve()` call.
@@ -341,6 +350,8 @@ impl Solver {
             bc_forced_log: Vec::new(),
             fixed_literals: Vec::new(),
             bc_closure: Vec::new(),
+            fold_unit_multipliers: Vec::new(),
+            embedded_groups: Vec::new(),
             budget,
             last_ticks: 0,
             last_stats: SolveStats::default(),
@@ -400,6 +411,8 @@ impl Solver {
             bc_forced_log: Vec::new(),
             fixed_literals: Vec::new(),
             bc_closure: Vec::new(),
+            fold_unit_multipliers: Vec::new(),
+            embedded_groups: Vec::new(),
             budget,
             last_ticks: 0,
             last_stats: SolveStats::default(),
@@ -612,6 +625,46 @@ impl Solver {
             StopReason::BudgetExhausted => SolveResult::BudgetExhausted,
         };
         self.last_result = result;
+        self.embedded_groups.clear();
+        let mut prefix_closure = vec![None; self.obj.len()];
+        let mut bc_index = 0;
+        for group in &self.certificate {
+            while bc_index < self.bc_forced_log.len()
+                && self.bc_forced_log[bc_index].2 <= group.prefix_len()
+            {
+                let (var, value, _) = self.bc_forced_log[bc_index];
+                prefix_closure[var.0 as usize] = Some(value);
+                bc_index += 1;
+            }
+            let slacks = (0..group.num_multipliers())
+                .map(|i| group.multiplier(i))
+                .collect::<Vec<_>>();
+            let unit_multipliers = crate::prooflog::base_fold_unit_multipliers(
+                &effective_obj,
+                &self.obj,
+                &self.matrix,
+                &slacks,
+                &prefix_closure,
+            );
+            self.embedded_groups.push(EmbeddedGroup {
+                closure: prefix_closure.clone(),
+                unit_multipliers,
+            });
+            for &(var, value) in group.fixings() {
+                prefix_closure[var.0 as usize] = Some(value);
+            }
+        }
+        let slacks = (0..self.matrix.num_constraints())
+            .map(|i| to_r(self.rc.rc_slack(ConstraintId(i as u32))))
+            .collect::<Vec<_>>();
+        self.fold_unit_multipliers = crate::prooflog::fold_unit_multipliers(
+            &effective_obj,
+            &self.obj,
+            &self.matrix,
+            &slacks,
+            &self.bc_closure,
+            self.lower_bound(),
+        );
         result
     }
 
@@ -675,6 +728,59 @@ impl Solver {
     /// Each entry is `(VarId, value)` where `value` is the forced assignment.
     pub fn fixed_literals(&self) -> &[(VarId, bool)] {
         &self.fixed_literals
+    }
+
+    /// BC-derived literals from the most recent solve, in proof order.
+    /// The prefix is the number of reduced-cost fixings that were active
+    /// when bound consistency derived the literal.
+    pub fn bc_forced_literals(&self) -> &[(VarId, bool, usize)] {
+        &self.bc_forced_log
+    }
+
+    /// Complete crisp closure from the most recent solve.
+    pub fn crisp_closure(&self) -> &[Option<bool>] {
+        &self.bc_closure
+    }
+
+    /// Multiplier for the explicit unit row corresponding to `var` in the
+    /// unfolded final certificate.
+    pub fn fold_unit_multiplier(&self, var: VarId) -> Option<Rational> {
+        self.fold_unit_multipliers
+            .get(var.0 as usize)
+            .copied()
+            .flatten()
+    }
+
+    pub fn certificate_group_multiplier(
+        &self,
+        group: usize,
+        constraint: ConstraintId,
+    ) -> Option<Rational> {
+        let internal = *self
+            .public_to_internal_constraint
+            .get(constraint.0 as usize)?;
+        self.certificate
+            .get(group)
+            .filter(|g| (internal.0 as usize) < g.num_multipliers())
+            .map(|g| g.multiplier(internal.0 as usize))
+    }
+
+    pub fn certificate_group_crisp_value(&self, group: usize, var: VarId) -> Option<bool> {
+        self.embedded_groups
+            .get(group)?
+            .closure
+            .get(var.0 as usize)
+            .copied()
+            .flatten()
+    }
+
+    pub fn certificate_group_unit_multiplier(&self, group: usize, var: VarId) -> Option<Rational> {
+        self.embedded_groups
+            .get(group)?
+            .unit_multipliers
+            .get(var.0 as usize)
+            .copied()
+            .flatten()
     }
 
     /// The reduced-cost-fixing certificate groups from the most recent `solve()`,

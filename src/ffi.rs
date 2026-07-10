@@ -111,6 +111,23 @@ pub mod bridge {
         /// Ticks elapsed in the last `solve()` call.
         fn ticks_elapsed(self: &Solver) -> u64;
 
+        /// Set/clear the incumbent cutoff used by reduced-cost fixing.
+        fn set_upper_bound(self: &mut Solver, num: i64, den: i64) -> Result<()>;
+        fn clear_upper_bound(self: &mut Solver);
+
+        /// Reduced-cost fixings from the last solve, in discovery order.
+        fn num_fixed_literals(self: &Solver) -> usize;
+        fn fixed_literal(self: &Solver, index: usize) -> Fixing;
+
+        /// BC fixings from the last solve, in discovery order.
+        fn num_bc_forced_literals(self: &Solver) -> usize;
+        fn bc_forced_literal(self: &Solver, index: usize) -> Fixing;
+        fn bc_forced_prefix_len(self: &Solver, index: usize) -> usize;
+
+        /// Value in the final crisp closure: 0 = free, 1 = false, 2 = true.
+        fn crisp_value(self: &Solver, var: u32) -> u8;
+        fn fold_unit_multiplier(self: &Solver, var: u32) -> RationalFfi;
+
         /// Enable/disable collection of per-fixing dual certificates during
         /// `solve()`. Off by default; enable before `solve()` to read them back
         /// via the `certificate_*` accessors.
@@ -144,6 +161,8 @@ pub mod bridge {
         /// The rc-fixed prefix length whose BC closure is the folded LP `group`'s
         /// bound is stated over. 0 if `group` is out of range.
         fn certificate_group_prefix_len(self: &Solver, group: usize) -> usize;
+        fn certificate_group_crisp_value(self: &Solver, group: usize, var: u32) -> u8;
+        fn certificate_group_unit_multiplier(self: &Solver, group: usize, var: u32) -> RationalFfi;
 
         /// Set the absolute exponent ceiling E for the dyadic finest-step rule
         /// (clamped to `[0, 62]`). Process-global; affects subsequent solves on
@@ -271,6 +290,79 @@ impl Solver {
         self.inner.ticks_elapsed()
     }
 
+    pub fn set_upper_bound(&mut self, num: i64, den: i64) -> Result<(), FfiError> {
+        if den <= 0 {
+            return Err(FfiError("upper-bound denominator must be positive".into()));
+        }
+        self.inner
+            .set_upper_bound(crate::rational::Rational::new(num, den));
+        Ok(())
+    }
+
+    pub fn clear_upper_bound(&mut self) {
+        self.inner.clear_upper_bound();
+    }
+
+    pub fn num_fixed_literals(&self) -> usize {
+        self.inner.fixed_literals().len()
+    }
+
+    pub fn fixed_literal(&self, index: usize) -> Fixing {
+        self.inner.fixed_literals().get(index).map_or(
+            Fixing {
+                var: 0,
+                value: false,
+            },
+            |&(var, value)| Fixing { var: var.0, value },
+        )
+    }
+
+    pub fn num_bc_forced_literals(&self) -> usize {
+        self.inner.bc_forced_literals().len()
+    }
+
+    pub fn bc_forced_literal(&self, index: usize) -> Fixing {
+        self.inner.bc_forced_literals().get(index).map_or(
+            Fixing {
+                var: 0,
+                value: false,
+            },
+            |&(var, value, _)| Fixing { var: var.0, value },
+        )
+    }
+
+    pub fn bc_forced_prefix_len(&self, index: usize) -> usize {
+        self.inner
+            .bc_forced_literals()
+            .get(index)
+            .map_or(0, |&(_, _, prefix)| prefix)
+    }
+
+    pub fn crisp_value(&self, var: u32) -> u8 {
+        match self
+            .inner
+            .crisp_closure()
+            .get(var as usize)
+            .copied()
+            .flatten()
+        {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        }
+    }
+
+    pub fn fold_unit_multiplier(&self, var: u32) -> RationalFfi {
+        let value = self
+            .inner
+            .fold_unit_multiplier(VarId(var))
+            .unwrap_or_else(|| crate::rational::Rational::from(0));
+        RationalFfi {
+            num: *value.numer(),
+            den: *value.denom(),
+        }
+    }
+
     pub fn set_collect_certificate(&mut self, enabled: bool) {
         self.inner.set_collect_certificate(enabled);
     }
@@ -289,10 +381,7 @@ impl Solver {
     pub fn certificate_group_multiplier(&self, group: usize, constraint: usize) -> RationalFfi {
         let r = self
             .inner
-            .certificate_groups()
-            .get(group)
-            .filter(|g| constraint < g.num_multipliers())
-            .map(|g| g.multiplier(constraint))
+            .certificate_group_multiplier(group, ConstraintId(constraint as u32))
             .unwrap_or_else(|| crate::rational::Rational::from(0));
         RationalFfi {
             num: *r.numer(),
@@ -326,6 +415,25 @@ impl Solver {
             .certificate_groups()
             .get(group)
             .map_or(0, |g| g.prefix_len())
+    }
+
+    pub fn certificate_group_crisp_value(&self, group: usize, var: u32) -> u8 {
+        match self.inner.certificate_group_crisp_value(group, VarId(var)) {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        }
+    }
+
+    pub fn certificate_group_unit_multiplier(&self, group: usize, var: u32) -> RationalFfi {
+        let value = self
+            .inner
+            .certificate_group_unit_multiplier(group, VarId(var))
+            .unwrap_or_else(|| crate::rational::Rational::from(0));
+        RationalFfi {
+            num: *value.numer(),
+            den: *value.denom(),
+        }
     }
 }
 

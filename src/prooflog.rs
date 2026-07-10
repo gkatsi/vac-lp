@@ -508,6 +508,91 @@ pub(crate) fn compute_fold_plan(
     }
 }
 
+/// Multipliers for explicit unit rows that unfold the final crisp closure.
+/// A `false` fixing uses `-x >= 0`; a `true` fixing uses `x >= 1`.
+pub(crate) fn fold_unit_multipliers(
+    signed_obj: &[i64],
+    bank_obj: &[i64],
+    matrix: &ConstraintMatrix,
+    slacks: &[Rational],
+    closure: &[Option<bool>],
+    final_bound: Rational,
+) -> Vec<Option<Rational>> {
+    use num_traits::ToPrimitive;
+
+    let plan = compute_fold_plan(signed_obj, bank_obj, matrix, slacks, closure, final_bound);
+    closure
+        .iter()
+        .enumerate()
+        .map(|(k, value)| {
+            let numerator = match value {
+                Some(false) => plan.d_s[k].clone().max(BigInt::zero()),
+                Some(true) => (-&plan.d_s[k] - &plan.d * BigInt::from(bank_obj[k])
+                    + &plan.extra[k])
+                    .max(BigInt::zero()),
+                None => return None,
+            };
+            if numerator.is_zero() {
+                return Some(Rational::from_integer(0));
+            }
+            let value = BigRational::new(numerator, plan.d.clone());
+            Some(Rational::new(
+                value
+                    .numer()
+                    .to_i64()
+                    .expect("fold multiplier numerator fits i64"),
+                value
+                    .denom()
+                    .to_i64()
+                    .expect("fold multiplier denominator fits i64"),
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn base_fold_unit_multipliers(
+    signed_obj: &[i64],
+    _bank_obj: &[i64],
+    matrix: &ConstraintMatrix,
+    slacks: &[Rational],
+    closure: &[Option<bool>],
+) -> Vec<Option<Rational>> {
+    use num_traits::ToPrimitive;
+
+    let scaled = scaled_dual(signed_obj.len(), matrix, slacks);
+    let residuals = (0..signed_obj.len())
+        .map(|k| &scaled.lhs[k] - &scaled.d * BigInt::from(signed_obj[k]))
+        .collect::<Vec<_>>();
+    closure
+        .iter()
+        .enumerate()
+        .map(|(k, value)| {
+            let numerator = match value {
+                Some(false) => residuals[k].clone().max(BigInt::zero()),
+                // The embedding exports a conditional dual certificate with an
+                // explicit `x_k >= 1` row. Absorb the full negative residual in
+                // that row so the fixed variable has zero reduced cost and its
+                // objective contribution is included in the certificate bound.
+                // The standalone proof emitter can leave that contribution as a
+                // column term because it folds the derived unit separately.
+                Some(true) => (-&residuals[k]).max(BigInt::zero()),
+                None => return None,
+            };
+            let value = BigRational::new(numerator, scaled.d.clone());
+            Some(Rational::new(
+                value
+                    .numer()
+                    .to_i64()
+                    .expect("group unit numerator fits i64"),
+                value
+                    .denom()
+                    .to_i64()
+                    .expect("group unit denominator fits i64"),
+            ))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
