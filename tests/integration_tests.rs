@@ -227,6 +227,11 @@ fn regression_test_instances_match_expected_bounds() {
             r(0),
         ),
         (
+            "dyadic-to-r-overflow.lp",
+            SolveResult::VACConsistent,
+            rat(1, 6),
+        ),
+        (
             "ept-overflow-2.lp",
             SolveResult::VACConsistent,
             rat(1313611302398400461, 1313681671142578125),
@@ -303,14 +308,11 @@ fn regression_test_instances_match_expected_bounds() {
         ("zero-updates.lp", SolveResult::VACConsistent, rat(1, 2)),
     ];
 
-    // Repros for known solve-path defects: kept in `instances/fixtures/` as
-    // tracked cases but deliberately not run through the solve-to-completion loop
-    // below. `dyadic-to-r-overflow.lp` panics during `solve()` on the dyadic
-    // backend (a scalar-backend representability limit — see
-    // `dyadic_to_r_overflow_panics` / `dyadic_to_r_overflow_solves_on_rational`);
-    // `denominator-explosion.lp` drives an unbounded denominator blowup and does
-    // not terminate on either backend. See PROOFLOG_UB_PATH_GAPS.md.
-    const KNOWN_BUG_REPROS: &[&str] = &["denominator-explosion.lp", "dyadic-to-r-overflow.lp"];
+    // Repro for the remaining known solve-path defect: kept in
+    // `instances/fixtures/` but deliberately not run through the
+    // solve-to-completion loop below because its denominator blowup does not
+    // terminate on either backend. See PROOFLOG_UB_PATH_GAPS.md.
+    const KNOWN_BUG_REPROS: &[&str] = &["denominator-explosion.lp"];
 
     let mut files: Vec<_> = fs::read_dir("instances/fixtures")
         .unwrap()
@@ -360,10 +362,7 @@ fn regression_test_instances_match_expected_bounds() {
 }
 
 /// `dyadic-to-r-overflow.lp` (proof-log fuzz, seed 2 #7035) solves cleanly on the
-/// exact-rational backend: an EPT step drives a slack to a large-denominator value
-/// and the LP relaxation bound converges to 1/6. On the dyadic backend the same
-/// value overflows `Ratio<i64>` and `to_r` panics (`dyadic_to_r_overflow_panics`),
-/// so the file is excluded from the solve corpus.
+/// exact-rational backend and converges to the LP relaxation bound 1/6.
 #[cfg(not(feature = "dyadic"))]
 #[test]
 fn dyadic_to_r_overflow_solves_on_rational() {
@@ -374,19 +373,19 @@ fn dyadic_to_r_overflow_solves_on_rational() {
     assert_eq!(s.lower_bound(), rat(1, 6));
 }
 
-/// Companion to `dyadic_to_r_overflow_solves_on_rational`: on the dyadic backend
-/// the same instance overflows the `{base, exp}` → `Ratio<i64>` widening and
-/// `to_r` panics mid-solve (`src/vac.rs`). Known scalar-backend representability
-/// limit tracked in PROOFLOG_UB_PATH_GAPS.md; `#[should_panic]` pins the current
-/// behaviour so a future fix trips this test.
+/// Companion to `dyadic_to_r_overflow_solves_on_rational`: EPT must not commit a
+/// dyadic lower bound whose denominator cannot cross the `Ratio<i64>` API.
 #[cfg(feature = "dyadic")]
 #[test]
-#[should_panic(expected = "fits in Ratio<i64>")]
-fn dyadic_to_r_overflow_panics() {
+fn dyadic_to_r_overflow_stops_at_representable_bound() {
     let input = std::fs::read_to_string("instances/fixtures/dyadic-to-r-overflow.lp").unwrap();
     let (model, _warning) = vac_lp::lp_parser::parse_lp(&input).unwrap();
     let mut s = Solver::from_model_with_budget(model, u64::MAX);
-    let _ = s.solve();
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(
+        s.lower_bound(),
+        Rational::new(384307168202282325, 1i64 << 61)
+    );
 }
 
 /// Regression: `verify_dual`'s bound identity

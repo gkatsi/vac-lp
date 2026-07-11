@@ -1,16 +1,13 @@
-\ Known-defect repro (2026-07-07): the dyadic {base, exp} backend panics while
-\ solving this instance, converting a converged slack whose value does not fit
-\ Ratio<i64> back to rational at `src/vac.rs` `to_r`
-\ (.expect("active scalar value fits in Ratio<i64>")). This is a scalar-backend
-\ representability limit, reproducible in a plain `solve()` with no `--prooflog`.
+\ Regression repro (2026-07-07): EPT used to commit the lower bound
+\ 1537228672809129301 / 2^63 on the dyadic backend. The value fit {base, exp}
+\ but not Ratio<i64>, so the following progress event panicked while widening
+\ delta_zero in `src/vac.rs` `to_r`.
 \
 \ The exact-rational backend (--no-default-features) solves it cleanly: the LP
-\ relaxation optimum is 1/6, VAC-consistent.
+\ relaxation optimum is 1/6. The dyadic backend now stops at the last lower
+\ bound representable by both scalar layers.
 \
-\ Excluded from the fixture solve corpus (it panics on the default backend) and
-\ covered instead by tests/integration_tests.rs
-\ (dyadic_to_r_overflow_panics / dyadic_to_r_overflow_solves_on_rational).
-\ See PROOFLOG_UB_PATH_GAPS.md.
+\ Covered by tests/integration_tests.rs and tests/dyadic_tests.rs.
 \
 \ From the proof-logging fuzz sweep, seed 2, instance #7035 (ub = None). The
 \ objective lists all five variables (two with coefficient 0) only to pin the

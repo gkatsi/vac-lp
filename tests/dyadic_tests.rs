@@ -186,6 +186,35 @@ fn div_by_odd_nondivisor_blocks() {
     );
 }
 
+#[test]
+fn construction_rejects_values_outside_rational_interface() {
+    // 2^62 is the largest power-of-two denominator accepted by Ratio<i64>.
+    let smallest_fraction = Dyadic::new(1, -62).unwrap();
+    assert_eq!(
+        smallest_fraction.to_rational().unwrap(),
+        Rational::new(1, 1i64 << 62)
+    );
+    assert_eq!(Dyadic::new(1, -63), None);
+
+    // Compact positive-exponent pairs are rejected when their expanded integer
+    // numerator would not fit in Ratio<i64>.
+    assert_eq!(Dyadic::new(i64::MAX, 1), None);
+    assert_eq!(
+        Dyadic::new(-1, 63).unwrap().to_rational().unwrap(),
+        Rational::from(i64::MIN)
+    );
+}
+
+#[test]
+fn arithmetic_preserves_rational_interface_representability() {
+    let half = Dyadic::new(1, -1).unwrap();
+    let smallest_fraction = Dyadic::new(1, -62).unwrap();
+    assert_eq!(smallest_fraction.checked_mul(half), None);
+
+    let largest_positive = Dyadic::from_int(i64::MAX);
+    assert_eq!(largest_positive.checked_add(Dyadic::one()), None);
+}
+
 /// Synthetic blocking-rate measurement: over many random operand pairs, how
 /// often does the dyadic backend return `None` while the rational oracle
 /// returns a representable (i64-fitting) value? This is the op-level proxy for

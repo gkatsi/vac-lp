@@ -7,10 +7,11 @@
 //! shift, no Euclid, no i128 modulo.
 //!
 //! Exactness is preserved the same way the rest of the solver preserves it: an
-//! operation that would leave a non-representable value (base overflow, exponent
-//! out of `i16` range, or a *non-dyadic* quotient) returns `None` instead of
-//! rounding, so the caller can block/reduce the step exactly as it already does
-//! on `Ratio<i64>` overflow. There is **no silent rounding**.
+//! operation that would leave a non-representable value (base overflow, a value
+//! outside the solver's `Ratio<i64>` interface, or a *non-dyadic* quotient)
+//! returns `None` instead of rounding, so the caller can block/reduce the step
+//! exactly as it already does on `Ratio<i64>` overflow. There is **no silent
+//! rounding**.
 //!
 //! Canonical form: either `base == 0 && exp == 0`, or `base` is odd. This makes
 //! structural equality coincide with value equality and keeps `base` minimal.
@@ -44,8 +45,9 @@ fn shl_checked(base: i64, s: u32) -> Option<i64> {
 }
 
 impl Dyadic {
-    /// Normalize `base · 2^exp` to canonical form, or `None` if the exponent
-    /// escapes `i16`. Factors all powers of two out of `base` into `exp`.
+    /// Normalize `base · 2^exp` to canonical form, or `None` if the exact value
+    /// cannot cross the solver's `Ratio<i64>` interface. Factors all powers of
+    /// two out of `base` into `exp`.
     #[inline]
     fn from_parts(base: i64, exp: i32) -> Option<Self> {
         if base == 0 {
@@ -54,11 +56,23 @@ impl Dyadic {
         let tz = base.trailing_zeros() as i32;
         // Arithmetic shift right by tz is exact division by 2^tz (tz <= 63).
         let base = base >> tz;
-        let exp = i16::try_from(exp.checked_add(tz)?).ok()?;
+        let exp = exp.checked_add(tz)?;
+        if exp < 0 {
+            // A positive Ratio<i64> denominator cannot represent 2^63.
+            if exp < -62 {
+                return None;
+            }
+        } else if shl_checked(base, exp as u32).is_none() {
+            // Ratio<i64> stores an integer as numerator/1, so the expanded
+            // numerator must fit even when the compact dyadic pair would.
+            return None;
+        }
+        let exp = i16::try_from(exp).ok()?;
         Some(Self { base, exp })
     }
 
-    /// Construct `base · 2^exp`, normalizing. `None` if the exponent overflows.
+    /// Construct `base · 2^exp`, normalizing. `None` if the exact value does not
+    /// fit in `Ratio<i64>`.
     #[inline]
     pub fn new(base: i64, exp: i16) -> Option<Self> {
         Self::from_parts(base, exp as i32)
@@ -162,8 +176,8 @@ impl Dyadic {
         Self::from_parts(base, self.exp as i32 - rhs.exp as i32)
     }
 
-    /// Exact conversion to `Ratio<i64>`, or `None` if it does not fit (the
-    /// integer numerator or the power-of-two denominator exceeds `i64`).
+    /// Exact conversion to `Ratio<i64>`. Values constructed through the public
+    /// API always fit; the `Option` is retained for the scalar-backend contract.
     pub fn to_rational(self) -> Option<Rational> {
         if self.base == 0 {
             return Some(Rational::zero());

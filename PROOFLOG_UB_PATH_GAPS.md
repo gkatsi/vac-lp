@@ -1,8 +1,8 @@
-# Prooflog known bugs
+# Prooflog known bug
 
-Current open issues in `--prooflog` emission (`Solver::write_prooflog`,
-`vac::emit_prooflog`, `src/prooflog.rs`). Both are pre-existing and orthogonal to
-the reduced-row / reduced-LP-dual work; neither is a proof-logic soundness bug.
+Current open issue found through `--prooflog` fuzzing. It is pre-existing and
+orthogonal to the reduced-row / reduced-LP-dual work; it is not a proof-logic
+soundness bug.
 
 Reproduce with the fuzz sweep:
 
@@ -18,24 +18,7 @@ Failing instances dump to `/tmp/vaclp_fuzz_fails_seed<N>/` (override with
 with veripb (needed to catch a genuinely unsound proof — the plain sweep only
 catches emitter errors, panics, and timeouts).
 
-## 1. Dyadic `to_r` overflow panic (dyadic backend only)
-
-Solving certain instances drives a slack to a value that does not fit
-`Ratio<i64>`; widening it back to rational panics at `vac.rs` `to_r`
-(`.expect("active scalar value fits in Ratio<i64>")`). This is a scalar-backend
-representability limit — it reproduces in a plain `solve()` with **no**
-`--prooflog`, and the exact `Ratio<i64>` backend (`--no-default-features`) solves
-the same instances fine.
-
-- Frequency: ~1 in 20k random instances.
-- Repros: seed 2 `#7035`, seed 7 `#7674` (both `ub = None`). Rational backend: 0
-  panics on the same seeds.
-- Fixture: `instances/fixtures/dyadic-to-r-overflow.lp` (seed 2 `#7035`; rational
-  bound 1/6). Tests: `dyadic_to_r_overflow_panics` (dyadic),
-  `dyadic_to_r_overflow_solves_on_rational` (rational) in
-  `tests/integration_tests.rs`.
-
-## 2. Denominator-explosion non-termination (both backends)
+## Denominator-explosion non-termination (both backends)
 
 A rare instance drives the elementary-projection / knapsack arithmetic into an
 i128-modulo denominator blowup and spins effectively forever (in the fuzz sweep it
@@ -63,8 +46,14 @@ core EPT arithmetic.
 
 ## History (all fixed)
 
-The gaps this file originally tracked are resolved and covered by regressions in
-`tests/prooflog_tests.rs`:
+The gaps this file originally tracked are resolved and covered by regressions:
+
+- Dyadic `to_r` overflow: EPT could commit a valid `{base, exp}` value whose
+  reduced denominator exceeded `i64`, then panic when the VAC decision/reporting
+  layer widened it to `Ratio<i64>`. `Dyadic` checked construction and arithmetic
+  now preserve exact `Ratio<i64>` convertibility. Covered by
+  `dyadic_to_r_overflow_stops_at_representable_bound` and the scalar boundary
+  tests in `tests/dyadic_tests.rs`.
 
 - Root-closure BC co-variable floored instead of folded in a group `pol`
   (`prooflog_root_forced_bc_covariable_folds`,
