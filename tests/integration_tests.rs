@@ -68,6 +68,22 @@ fn equality_lb_is_two() {
     assert!(s.lower_bound() >= r(2), "lb={}", s.lower_bound());
 }
 
+/// Regression for a conflict-analysis cycle in which resolving x2 through the
+/// first equality reintroduced x5, then resolving x5 through the second
+/// equality reintroduced x2. Each variable may be resolved only once during a
+/// conflict analysis; the relaxation has optimum 2.
+#[test]
+fn reintroduced_propagated_literal_is_not_resolved_twice() {
+    let mut s = Solver::new();
+    let xs = add_vars(&mut s, &[1, 2, 1, 0, 0]);
+    add_eq(&mut s, &[(xs[0], 2), (xs[1], 1), (xs[2], 1), (xs[4], 2)], 2);
+    add_eq(&mut s, &[(xs[0], 1), (xs[1], 1), (xs[4], 2)], 2);
+    add_ineq(&mut s, &[(xs[1], 1), (xs[2], 2)], 1);
+
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), r(2));
+}
+
 /// chain4.lp: 4-cycle. LP bound = 2.
 #[test]
 fn chain4_lb_is_two() {
@@ -202,6 +218,7 @@ fn regression_test_instances_match_expected_bounds() {
             SolveResult::VACConsistent,
             rat(7, 2),
         ),
+        ("denominator-explosion.lp", SolveResult::VACConsistent, r(2)),
         ("diminishing-step.lp", SolveResult::VACConsistent, r(1610)),
         (
             "dual_feasibility_violation-2.lp",
@@ -308,22 +325,10 @@ fn regression_test_instances_match_expected_bounds() {
         ("zero-updates.lp", SolveResult::VACConsistent, rat(1, 2)),
     ];
 
-    // Repro for the remaining known solve-path defect: kept in
-    // `instances/fixtures/` but deliberately not run through the
-    // solve-to-completion loop below because its denominator blowup does not
-    // terminate on either backend. See PROOFLOG_UB_PATH_GAPS.md.
-    const KNOWN_BUG_REPROS: &[&str] = &["denominator-explosion.lp"];
-
     let mut files: Vec<_> = fs::read_dir("instances/fixtures")
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "lp"))
-        .filter(|path| {
-            !path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| KNOWN_BUG_REPROS.contains(&name))
-        })
         .collect();
     files.sort();
 

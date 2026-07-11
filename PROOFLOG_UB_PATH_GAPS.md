@@ -1,8 +1,6 @@
-# Prooflog known bug
+# Prooflog fuzzing status
 
-Current open issue found through `--prooflog` fuzzing. It is pre-existing and
-orthogonal to the reduced-row / reduced-LP-dual work; it is not a proof-logic
-soundness bug.
+Known issues and resolved defects found through `--prooflog` fuzzing.
 
 Reproduce with the fuzz sweep:
 
@@ -17,19 +15,6 @@ Failing instances dump to `/tmp/vaclp_fuzz_fails_seed<N>/` (override with
 `VACLP_FUZZ_DUMP_DIR`). Add `VACLP_FUZZ_VERIPB=1` to check every emitted proof
 with veripb (needed to catch a genuinely unsound proof — the plain sweep only
 catches emitter errors, panics, and timeouts).
-
-## Denominator-explosion non-termination (both backends)
-
-A rare instance drives the elementary-projection / knapsack arithmetic into an
-i128-modulo denominator blowup and spins effectively forever (in the fuzz sweep it
-is bounded only by the per-instance `VACLP_FUZZ_TIMEOUT_MS`). `ub = None` here, so
-this is *not* the reduced-cost-fixing / upper-bound path — the blowup is in the
-core EPT arithmetic.
-
-- Frequency: ~1 in 20k random instances.
-- Repro: seed 3 `#10487` (`ub = None`).
-- Fixture: `instances/fixtures/denominator-explosion.lp` (excluded from the solve
-  corpus — it does not terminate on either backend).
 
 ## Scope limitations (by design — not bugs)
 
@@ -47,6 +32,14 @@ core EPT arithmetic.
 ## History (all fixed)
 
 The gaps this file originally tracked are resolved and covered by regressions:
+
+- Conflict-analysis non-termination: resolving `x2` through one equality
+  reintroduced `x5`, and resolving `x5` through another equality reintroduced
+  `x2`; later passes resolved the same variable again indefinitely. Conflict
+  analysis now records resolved variables with a per-analysis generation stamp
+  and retains a propagated literal if its variable was already resolved. Covered
+  by `reintroduced_propagated_literal_is_not_resolved_twice` and
+  `denominator-explosion.lp` (fuzzer seed 3, instance #10487, `ub = None`).
 
 - Dyadic `to_r` overflow: EPT could commit a valid `{base, exp}` value whose
   reduced denominator exceeded `i64`, then panic when the VAC decision/reporting

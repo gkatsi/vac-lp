@@ -1,12 +1,10 @@
-\ Known-defect repro (2026-07-07): solving this instance does not terminate on
-\ either backend. An elementary-projection / knapsack step drives the exact
-\ arithmetic into an unbounded i128-modulo denominator blowup, so each step gets
-\ slower without ever converging (the proof-logging fuzz sweep only escapes it via
-\ its per-instance wall-clock timeout). ub = None, so no reduced-cost fixing is
-\ involved — the blowup is in the core EPT arithmetic, not the upper-bound path.
+\ Regression repro (2026-07-07): conflict analysis used to alternate forever
+\ between x2 and x5. Resolving x2 through c1 reintroduced x5; resolving x5
+\ through c2 reintroduced x2, and the next analysis pass resolved x2 again.
+\ The direction coefficients grew without bound and solve() never returned.
 \
-\ Excluded from the fixture solve corpus (it hangs on both backends); kept here as
-\ a tracked repro. See PROOFLOG_UB_PATH_GAPS.md.
+\ Conflict analysis now resolves each variable at most once. This instance must
+\ converge to the LP bound 2 on both backends.
 \
 \ From the proof-logging fuzz sweep, seed 3, instance #10487 (ub = None). The
 \ objective lists all five variables (two with coefficient 0) only to pin the

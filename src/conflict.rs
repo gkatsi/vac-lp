@@ -382,8 +382,8 @@ pub(crate) struct ConflictBuffers {
     candidate_ept: EptBuffers,
     lower_bounds: Vec<Option<ConstraintId>>,
     upper_bounds: Vec<Option<ConstraintId>>,
-    resolved_by_reason: Vec<Vec<VarId>>,
-    resolved_rows: Vec<ConstraintId>,
+    resolved_stamp: Vec<u32>,
+    resolved_generation: u32,
     used_stamp: Vec<u32>,
     current_pass: u32,
     marked: Vec<u32>,
@@ -402,8 +402,8 @@ impl ConflictBuffers {
             candidate_ept: EptBuffers::default(),
             lower_bounds: Vec::new(),
             upper_bounds: Vec::new(),
-            resolved_by_reason: Vec::new(),
-            resolved_rows: Vec::new(),
+            resolved_stamp: vec![0; num_vars],
+            resolved_generation: 0,
             used_stamp: Vec::new(),
             current_pass: 0,
             marked: vec![0; num_vars],
@@ -428,16 +428,16 @@ impl ConflictBuffers {
                 &mut self.row_scratch,
             );
         }
-        if self.resolved_by_reason.len() != nc {
-            self.resolved_by_reason.resize_with(nc, Vec::new);
+        if self.used_stamp.len() != nc {
             self.used_stamp.resize(nc, 0);
-        }
-        for row in self.resolved_rows.drain(..) {
-            self.resolved_by_reason[row.0 as usize].clear();
         }
         if self.marked.len() != nv {
             self.marked.resize(nv, 0);
             self.mark_generation = 0;
+        }
+        if self.resolved_stamp.len() != nv {
+            self.resolved_stamp.resize(nv, 0);
+            self.resolved_generation = 0;
         }
         if self.weakened_stamp.len() != nv {
             self.weakened_stamp.resize(nv, 0);
@@ -463,6 +463,16 @@ impl ConflictBuffers {
             self.mark_generation += 1;
         }
         self.mark_generation
+    }
+
+    fn next_resolved_stamp(&mut self) -> u32 {
+        if self.resolved_generation == u32::MAX {
+            self.resolved_stamp.fill(0);
+            self.resolved_generation = 1;
+        } else {
+            self.resolved_generation += 1;
+        }
+        self.resolved_generation
     }
 
     fn next_weakened_stamp(&mut self) -> u32 {
@@ -722,6 +732,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     let nv = dir.coeff.len();
     buffers.prepare_for_conflict(matrix, nv);
     let mark_stamp = buffers.next_mark_stamp();
+    let resolved_stamp = buffers.next_resolved_stamp();
     mark_reason(
         conflict_c,
         kind.overshoot(),
@@ -805,6 +816,10 @@ pub(crate) fn analyze_conflict_with_buffers(
                         crate::debug_eprintln!("[CA] {}: skip (C{} blocked)", vname(j), e_id.0);
                         continue;
                     }
+                    if buffers.resolved_stamp[j.0 as usize] == resolved_stamp {
+                        crate::debug_eprintln!("[CA] {}: keep reintroduced literal", vname(j));
+                        continue;
+                    }
                     if buffers.used_stamp[e_id.0 as usize] == current_pass {
                         crate::debug_eprintln!(
                             "[CA] {}: skip (C{} already used in pass {})",
@@ -884,11 +899,10 @@ pub(crate) fn analyze_conflict_with_buffers(
                     let weakened_stamp = buffers.next_weakened_stamp();
                     buffers.weakened_bounds.clear();
                     let mut weakened_rhs_delta = zero;
-                    let previously_resolved = &buffers.resolved_by_reason[e_id.0 as usize];
                     for &(k, a_k) in &e_row {
                         if k == j
                             || trail.reason(k) != Reason::Propagated(e_id)
-                            || !previously_resolved.contains(&k)
+                            || buffers.resolved_stamp[k.0 as usize] != resolved_stamp
                         {
                             continue;
                         }
@@ -1001,13 +1015,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                         Some(v) => v,
                         None => return ConflictAnalysisResult::Abort,
                     };
-                    let resolved = &mut buffers.resolved_by_reason[e_id.0 as usize];
-                    if !resolved.contains(&j) {
-                        if resolved.is_empty() {
-                            buffers.resolved_rows.push(e_id);
-                        }
-                        resolved.push(j);
-                    }
+                    buffers.resolved_stamp[j.0 as usize] = resolved_stamp;
                     buffers.used_stamp[e_id.0 as usize] = current_pass;
                     buffers.e_row = e_row;
                     pass_progress = true;
