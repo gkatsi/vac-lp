@@ -142,5 +142,18 @@ provenance.
 
 `tests/prooflog_tests.rs` contains deterministic examples and runs `veripb`
 when it is available on `PATH`. `tests/prooflog_fuzz.rs` is an ignored
-randomized sweep for small instances; enable `VACLP_FUZZ_VERIPB=1` to check
-emitted proofs with VeriPB during the sweep.
+randomized sweep for small instances. A representative multi-seed run is:
+
+```bash
+for seed in 2 3 7 42; do
+  VACLP_FUZZ_SEED=$seed VACLP_FUZZ_COUNT=20000 \
+    cargo test --release --test prooflog_fuzz -- --ignored --nocapture
+done
+```
+
+Set `VACLP_FUZZ_VERIPB=1` to check every emitted proof with VeriPB. Without it,
+the sweep catches emitter errors, panics, and timeouts, but not a proof rejected
+by VeriPB. Failing instances are written under
+`/tmp/vaclp_fuzz_fails_seed<N>/`; override the location with
+`VACLP_FUZZ_DUMP_DIR`. See the test module documentation for the remaining
+controls and result classifications.
