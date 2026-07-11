@@ -34,26 +34,9 @@ pub enum ProofLogError {
     /// a stale partial). We emit nothing rather than claim a refutation the solver
     /// did not actually derive.
     Infeasible,
-    /// The converged dual does not reconstruct the accumulated lower bound. The
-    /// termination sweep ([`materialize_forcing_multipliers`](crate::vac))
-    /// materializes BC-forcing multipliers (single- and multi-variable, via
-    /// triangular back-substitution) whenever the bound is an LP dual. The
-    /// remaining gap is **integer bounds** `δ_∅ > LP_opt`: BC-forcing can round a
-    /// fractional variable to an integer and bank bound above the LP optimum (the
-    /// MaxSAT-valid `δ_∅ ≤ IP_opt`), which *no* non-negative LP-dual `pol` can
-    /// certify — the sweep reverts and the bound is left folded. The reported
-    /// bound is still sound; it just isn't recoverable as a self-contained LP-dual
-    /// certificate (certifying it needs the BC-forced derived units folded with
-    /// the solver's exact bound-banking crisp_set).
-    BoundNotCertifiable {
-        /// The accumulated lower bound the solver reports (`ceil`-ed).
-        reported: num_bigint::BigInt,
-        /// The bound the converged dual actually reconstructs (`ceil`-ed).
-        certifiable: num_bigint::BigInt,
-    },
     /// The proof emitter failed: an I/O error writing the `.opb`/`.pbp`, an
-    /// unsupported non-integer upper bound, or an internal self-check (an
-    /// emitter bug, not a user-input error — see [`ProofEmitError`]).
+    /// unsupported non-integer upper bound, or a missing provenance invariant (an
+    /// emitter/solver bug, not a user-input error — see [`ProofEmitError`]).
     Emit(ProofEmitError),
     /// The most recent `solve()` ran without certificate collection, so the
     /// per-fixing dual certificates and BC-forced log needed to certify the
@@ -71,16 +54,6 @@ impl std::fmt::Display for ProofLogError {
                 f,
                 "proof log unsupported: the instance is infeasible; the proof log \
                  certifies lower bounds, not infeasibility"
-            ),
-            ProofLogError::BoundNotCertifiable {
-                reported,
-                certifiable,
-            } => write!(
-                f,
-                "proof log unsupported: the LP dual certifies only {certifiable}, \
-                 but the solver accumulated {reported} (an integer bound banked by \
-                 BC-forcing above the LP optimum, left folded); the bound is sound \
-                 but not recoverable as a self-contained LP-dual certificate"
             ),
             ProofLogError::Emit(e) => write!(f, "{e}"),
             ProofLogError::CertificateNotCollected => write!(
@@ -103,18 +76,7 @@ impl From<ProofUnsupported> for ProofLogError {
 
 impl From<ProofEmitError> for ProofLogError {
     fn from(e: ProofEmitError) -> Self {
-        match e {
-            // The emitter owns the floor-vs-fold reconstruction now, so a bound it
-            // cannot reconstruct surfaces here (not from a separate precheck).
-            ProofEmitError::BoundNotCertifiable {
-                reported,
-                certifiable,
-            } => ProofLogError::BoundNotCertifiable {
-                reported,
-                certifiable,
-            },
-            other => ProofLogError::Emit(other),
-        }
+        ProofLogError::Emit(e)
     }
 }
 
@@ -806,9 +768,10 @@ impl Solver {
     /// `solve()` was never called). When an upper bound is set it is injected as
     /// an *unchecked* axiom — the proof certifies only the lower bound. Requires
     /// a non-negative objective; inequalities and equalities are both handled
-    /// (an equality is split into a `>=` and a `<=` row). Returns
-    /// [`ProofLogError::BoundNotCertifiable`] when a rounding-zero overflow left
-    /// the accumulated bound unrecoverable from the converged dual.
+    /// (an equality is split into a `>=` and a `<=` row). The final bound `pol`
+    /// prices the converged dual over the rows reduced by the crisp closure (the
+    /// reduced-constraint map), so it reconstructs `δ_∅` directly — including an
+    /// integer bound `δ_∅ > LP_opt` banked by bound-consistency forcing.
     pub fn write_prooflog(
         &self,
         opb: &mut dyn Write,

@@ -422,10 +422,10 @@ fn prooflog_integer_bound_folds_var_forced_to_one() {
     // consistency forces x1=1 (x1=0 would force x0=-1), and the within-row
     // forcing fixpoint then forces x0=1 from the updated row state, so the
     // closure banks both objective coefficients: bound 2 = IP_opt (LP_opt = 0;
-    // before the fixpoint only x1 was reached and the bound was 1). Certifying
-    // it folds vars *forced to 1*: each derived unit `x>=1` is substituted via
-    // the `b'_i = b_i - a_{ik}` rule, which also banks the var's objective
-    // coefficient. This forced-to-1 case earlier stayed BoundNotCertifiable.
+    // before the fixpoint only x1 was reached and the bound was 1). The final
+    // bound `pol` prices the converged dual over the rows reduced by the closure
+    // (each derived unit `x>=1` substituted via the `b'_i = b_i - a_{ik}` rule)
+    // and banks each forced-to-1 variable's objective directly on its unit.
     let mut s = Solver::new();
     let x0 = s.add_variable(1);
     let x1 = s.add_variable(1);
@@ -490,11 +490,10 @@ fn prooflog_integer_bound_zero_dual_banks_from_unit() {
     // `min 2·x1  s.t.  -x0 + 2·x1 = 1` (fixture
     // `instances/fixtures/prooflog-integer-bound-zero-dual.lp`). The LP optimum is 1
     // (x1 = 0.5); integrality rounds x1 up to 1, banking δ_∅ = 2 *above* the LP
-    // optimum. The converged dual is all-zero (the bound was banked by BC-forcing,
-    // not by any constraint multiplier), so neither the floored nor the LP-fold
-    // reconstruction recovers it — this stayed `BoundNotCertifiable`. It is certified
-    // by shifting x1's full objective weight (2) off the zero-rhs lift onto its
-    // derived unit `x1 >= 1`, i.e. `pol <unit> 2 *` ⇒ `2·x1 >= 2`.
+    // optimum. The converged dual is all-zero (the bound was banked by
+    // bound-consistency forcing, not by any constraint multiplier), so the
+    // reduced-row dual sum is 0; x1's full objective weight (2) is banked directly
+    // on its derived unit `x1 >= 1`, i.e. `pol <unit> 2 *` ⇒ `2·x1 >= 2`.
     let input =
         std::fs::read_to_string("instances/fixtures/prooflog-integer-bound-zero-dual.lp").unwrap();
     let (model, _warning) = vac_lp::lp_parser::parse_lp(&input).unwrap();
@@ -531,14 +530,11 @@ fn prooflog_chained_forcing_integer_bound_banks_off_branch() {
     // chains two forcings (x2 = 1, then x0 = 1) and the direct equality forces x1;
     // all three pin to 1, banking δ_∅ = 9 above LP_opt = 4.5.
     //
-    // The converged dual y(C0)=-3, y(x1=1)=+3 reconstructs net 0; folding the two
-    // recorded forced-to-1 vars gives recon_fold=3, so the integer lift banks a
-    // shortfall of 9-3=6 = obj(x1)+obj(x2). x2 is on the unit branch (lhs=-6<=0)
-    // and x1 is OFF it (lhs=+3>0) — but both absorb up to obj (3 each), so the
-    // shortfall distributes (extra x1=3, x2=3) and the bound certifies. This guards
-    // that off-branch forced-to-1 vars bank correctly; earlier the emitter only
-    // topped up the unit branch and left this `BoundNotCertifiable`. (x0 is a free
-    // column handled by the LP dual, not part of the shortfall.)
+    // The final bound `pol` prices the converged dual over the rows reduced by the
+    // closure (all three variables substituted out via their derived units) and
+    // banks each forced-to-1 variable's objective (3) directly on its unit,
+    // reconstructing δ_∅ = 9. This guards that forced-to-1 variables bank
+    // correctly regardless of their sign in the reduced rows.
     let input =
         std::fs::read_to_string("instances/fixtures/prooflog-integer-bound-chained-forcing.lp")
             .unwrap();

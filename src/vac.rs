@@ -1718,13 +1718,14 @@ fn verify_dual(matrix: &ConstraintMatrix, obj: &[i64], rc: &ReducedCosts, label:
 /// bound dual (a `rc0`/`rc1` term in the `pol`) automatically.
 ///
 /// The whole sweep is **all-or-nothing**: it commits only if the materialized
-/// dual reconstructs δ_∅ *exactly* (the `rc_slack`-only identity the final-bound
-/// `pol` and [`Solver::write_prooflog`] precheck use), with every touched
-/// inequality keeping a non-negative multiplier. A residual gap (a non-triangular
-/// tangle the back-substitution can't close, a sign violation, a non-
-/// representable multiplier, or an integer bound `δ_∅ > LP_opt` that no LP dual
-/// can certify) reverts every change, and the proof path reports
-/// `BoundNotCertifiable` — exactly as before this sweep existed.
+/// dual reconstructs δ_∅ *exactly* (the `rc_slack`-only identity `verify_dual`
+/// and the final-bound `pol` use), with every touched inequality keeping a
+/// non-negative multiplier. A residual gap (a non-triangular tangle the
+/// back-substitution can't close, a sign violation, or a non-representable
+/// multiplier) reverts every change. The bound is still banked in the crisp
+/// closure; the final-bound `pol` reconstructs it by pricing the converged dual
+/// over the rows reduced by that closure and banking each forced-to-1 unit's
+/// objective, so no separate certifiability outcome is needed.
 fn materialize_forcing_multipliers(
     matrix: &ConstraintMatrix,
     var_index: &VariableIndex,
@@ -2156,85 +2157,6 @@ fn prooflog_fold_var(
     b.add(&t, &mult);
 }
 
-/// Fold a variable forced to 1 out of the *final objective-bound* `pol`,
-/// substituting `x_k = 1`. Unlike [`prooflog_fold_var`], the final bound keeps
-/// `coeff(k) = d·obj_k`, so a variable pinned to 1 must also drop `Σ_i y_i·a_{ik}
-/// = obj_k − signed_k` from the right-hand side — the `b'_i = b_i − a_{ik}`
-/// substitution. Realized as `x_k >= 0 × d·obj_k` (lifts the coefficient with no
-/// rhs change) plus a term carrying the remainder `T_r = −d_s_k − d·obj_k`: the
-/// derived unit `x_k >= 1` when `T_r >= 0` (the integer lift above the LP dual),
-/// else the trivial upper bound `~x_k >= 0`.
-///
-/// `extra_bank ∈ [0, d·obj_k]` shifts that much coefficient weight off the
-/// zero-rhs `x_k >= 0` lift and onto the derived unit `x_k >= 1`, banking
-/// `extra_bank` *more* into the bound without changing `coeff(k)`. This is how an
-/// **integer bound** `δ_∅ > LP_opt` is certified: the LP dual banks `T_r`, and the
-/// integrality of the forced literal banks the residual `extra_bank` that no
-/// non-negative LP dual can supply. It applies for *either* sign of `T_r`: on the
-/// unit branch (`T_r >= 0`) `extra_bank` grows the positive unit term; off it
-/// (`T_r < 0`) `extra_bank` first cancels the trivial `~x_k >= 0` term (still a
-/// valid non-negative combination) and, once past `−T_r`, flips it to the unit.
-/// The caller ([`emit_prooflog`](crate::vac::emit_prooflog)) distributes exactly
-/// the bound's shortfall over the forced-to-1 units to land `rhs = d·δ_∅`.
-fn prooflog_fold_to_one(
-    b: &mut crate::prooflog::PolBuilder,
-    k: usize,
-    uid: usize,
-    d_s_k: &num_bigint::BigInt,
-    d_obj_k: &num_bigint::BigInt,
-    extra_bank: &num_bigint::BigInt,
-) {
-    use crate::prooflog::Term;
-    use num_bigint::BigInt;
-    use num_traits::{One, Zero};
-    debug_assert!(
-        !extra_bank.is_negative() && extra_bank <= d_obj_k,
-        "extra_bank out of [0, d·obj_k]"
-    );
-    // Lift the coefficient with `x_k >= 0`, minus the weight redirected to the unit.
-    let lift = d_obj_k - extra_bank;
-    if !lift.is_zero() {
-        let co = [(k, BigInt::from(1))];
-        let t = Term {
-            token: format!("x{}", k + 1),
-            coeffs: &co,
-            rhs: BigInt::zero(),
-        };
-        b.add(&t, &lift);
-    }
-    // Residual carried by the unit (T_r) plus the integer lift shifted onto it.
-    let banked = -d_s_k - d_obj_k + extra_bank;
-    if banked.is_zero() {
-        return;
-    }
-    let (token, coeff, rhs, mult) = if !banked.is_negative() {
-        // derived unit `x_k >= 1` × banked: coeff +banked, rhs +banked.
-        (
-            format!("{uid}"),
-            BigInt::from(1),
-            BigInt::one(),
-            banked.clone(),
-        )
-    } else {
-        // trivial `~x_k >= 0` (= `−x_k >= −1`) × (−banked): coeff +banked, rhs +banked.
-        // Reached when `T_r + extra_bank < 0` (off the unit branch, `extra_bank` not
-        // yet enough to flip the term to the derived unit).
-        (
-            format!("~x{}", k + 1),
-            BigInt::from(-1),
-            BigInt::from(-1),
-            -&banked,
-        )
-    };
-    let co = [(k, coeff)];
-    let t = Term {
-        token,
-        coeffs: &co,
-        rhs,
-    };
-    b.add(&t, &mult);
-}
-
 /// A row after reduction by a crisp assignment: `(pbp constraint id, nonzero
 /// `(var, coeff)` pairs, rhs)`.
 type ReducedRow = (usize, Vec<(usize, num_bigint::BigInt)>, num_bigint::BigInt);
@@ -2300,40 +2222,48 @@ fn reduce_row(
     Ok((id, rc, pb.rhs().clone()))
 }
 
+/// Reduce a cached row *further* by any newly-fixed literal, in place. The row
+/// `rr` is the latest reduced form `(id, coeffs, rhs)` (initially the original
+/// row); [`reduce_row`] folds only the crisp variables still present (earlier
+/// substitutions already zeroed their coefficients), so this substitutes exactly
+/// the literals fixed since the last call and updates `rr` to the new id/row.
+/// When nothing new is present the row (and its id) are unchanged and nothing is
+/// emitted. This is the reduced-constraint map: each row carries the proof id of
+/// its most-reduced form, so a `pol` — a group's or the final bound's — references
+/// the row already reduced by the crisp closure, with no reconstruction.
+fn reduce_cached(
+    w: &mut crate::prooflog::PbpWriter<'_>,
+    nv: usize,
+    rr: &mut ReducedRow,
+    assign: &[Option<(bool, usize)>],
+) -> std::io::Result<()> {
+    let token = format!("{}", rr.0);
+    *rr = reduce_row(w, nv, rr.0, &token, &rr.1, &rr.2, assign)?;
+    Ok(())
+}
+
 /// Why [`emit_prooflog`] could not finish writing a proof.
 ///
 /// `FractionalUpperBound` is input-dependent: a caller can set a non-integer
 /// upper bound via [`crate::solver::Solver::set_upper_bound`], and the `.pbp`
 /// upper-bound axiom `obj <= ub - 1` only makes sense for an integer `ub`.
 ///
-/// `SelfCheckFailed` covers the emitter's own consistency checks (a `pol`
-/// derivation that doesn't single out the literal it claims to fix, a final
-/// bound that doesn't reconstruct `ceil(δ_∅)`, missing provenance for a
-/// BC-forced unit, ...). Per `VERIPB.md`'s "emit faithful claims and let
-/// VeriPB check them": a failed self-check means the emitter declined to write
-/// a step it could not itself verify — either the solver fact translated
-/// wrong or the emitter is missing provenance. This is an emitter bug to
-/// report and fix, never a user-input error.
+/// `SelfCheckFailed` covers the emitter's provenance invariants — facts a
+/// complete certificate log must supply but is missing: an rc-fixing group
+/// without the upper-bound axiom its dual prices, or a converged crisp variable
+/// with no derived unit to fold into the final bound. Per `VERIPB.md`'s "emit
+/// faithful claims and let VeriPB check them": these are should-never-fire
+/// invariants — if one does, the log is incomplete, an emitter/solver bug to
+/// fix (never floored over), never a user-input error.
 #[derive(Debug)]
 pub enum ProofEmitError {
     /// Writing the `.opb` or `.pbp` failed.
     Io(io::Error),
     /// The upper bound is set but not an integer.
     FractionalUpperBound(Rational),
-    /// An internal consistency check failed while assembling a `pol` or `rup`
-    /// step; `detail` is the rendered check that failed.
+    /// A provenance invariant failed while assembling a `pol` or `rup` step;
+    /// `detail` is the missing fact.
     SelfCheckFailed { detail: String },
-    /// Neither the floored nor the folded reconstruction of the converged dual
-    /// reaches the accumulated lower bound. Unlike a self-check, this is a
-    /// genuine missing-provenance limit: the solver banked an integer bound
-    /// `δ_∅ > LP_opt` whose integer lift the emitter cannot currently source.
-    /// Surfaced to callers as [`crate::solver::ProofLogError::BoundNotCertifiable`].
-    BoundNotCertifiable {
-        /// The accumulated lower bound the solver reports (`ceil`-ed).
-        reported: num_bigint::BigInt,
-        /// The bound the floored reconstruction reaches (`ceil`-ed).
-        certifiable: num_bigint::BigInt,
-    },
 }
 
 impl ProofEmitError {
@@ -2355,18 +2285,9 @@ impl std::fmt::Display for ProofEmitError {
             ),
             ProofEmitError::SelfCheckFailed { detail } => write!(
                 f,
-                "proof log emitter declined to write an unverifiable step \
-                 ({detail}); this is an emitter bug, not a user-input error \
-                 — please report it"
-            ),
-            ProofEmitError::BoundNotCertifiable {
-                reported,
-                certifiable,
-            } => write!(
-                f,
-                "proof log: the reconstruction reaches only {certifiable}, but the \
-                 solver accumulated {reported} (an integer bound banked above the \
-                 LP optimum whose integer lift is not yet sourced)"
+                "proof log emitter is missing a required fact ({detail}); the \
+                 certificate log is incomplete — an emitter/solver bug, not a \
+                 user-input error — please report it"
             ),
         }
     }
@@ -2432,12 +2353,11 @@ pub fn emit_prooflog(
     // non-negative multiplier matches the sign of the (signed) dual.
     let rows = opb_rows(matrix);
 
-    // One constraint's pol forms: the `>=` row (token `ge_token`, `coeffs`/`rhs`)
-    // and, for equalities, the `<=` row (token `le_token`, `neg_coeffs`/`neg_rhs`
-    // = the `>=` form negated).
+    // One constraint's pol forms: the `>=` row (`coeffs`/`rhs`) and, for an
+    // equality, the `<=` row (`neg_coeffs`/`neg_rhs` = the `>=` form negated).
+    // Row proof ids live in `rows` (`ge_id`/`le_id`); the reduced-constraint map
+    // below seeds its entries from these.
     struct CConstr {
-        ge_token: String,
-        le_token: Option<String>,
         coeffs: Vec<(usize, BigInt)>,
         neg_coeffs: Vec<(usize, BigInt)>,
         rhs: BigInt,
@@ -2451,16 +2371,14 @@ pub fn emit_prooflog(
                 .map(|(j, a)| (j.0 as usize, BigInt::from(a)))
                 .collect();
             let rhs = BigInt::from(matrix.rhs(cid));
-            let (le_token, neg_coeffs, neg_rhs) = match rows.le_id[i] {
-                Some(le) => {
+            let (neg_coeffs, neg_rhs) = match rows.le_id[i] {
+                Some(_) => {
                     let neg: Vec<(usize, BigInt)> = coeffs.iter().map(|(j, a)| (*j, -a)).collect();
-                    (Some(format!("{le}")), neg, -&rhs)
+                    (neg, -&rhs)
                 }
-                None => (None, Vec::new(), BigInt::zero()),
+                None => (Vec::new(), BigInt::zero()),
             };
             CConstr {
-                ge_token: format!("{}", rows.ge_id[i]),
-                le_token,
                 coeffs,
                 neg_coeffs,
                 rhs,
@@ -2468,35 +2386,26 @@ pub fn emit_prooflog(
             }
         })
         .collect();
-    // Add `Σ_i m[i]·constraint_i` to `b`. A positive multiplier uses the `>=`
-    // row; a negative one (only possible on an equality) uses the `<=` row with
-    // multiplier `−m[i] >= 0`, contributing the identical `m[i]·a`, `m[i]·b`.
-    let add_constraints = |b: &mut PolBuilder, m: &[BigInt]| {
-        for (i, c) in cterms.iter().enumerate() {
-            if m[i].is_zero() {
-                continue;
-            }
-            if m[i].is_positive() {
-                let t = Term {
-                    token: c.ge_token.clone(),
-                    coeffs: &c.coeffs,
-                    rhs: c.rhs.clone(),
-                };
-                b.add(&t, &m[i]);
-            } else {
-                let le = c
-                    .le_token
-                    .as_ref()
-                    .expect("negative dual multiplier on an inequality constraint");
-                let t = Term {
-                    token: le.clone(),
-                    coeffs: &c.neg_coeffs,
-                    rhs: c.neg_rhs.clone(),
-                };
-                b.add(&t, &(-&m[i]));
-            }
-        }
-    };
+    // Reduced-constraint map: the latest reduced form of each row's `>=`
+    // orientation and (for an equality) its `<=` orientation, seeded to the
+    // original rows. Every reduction (a group's or the final bound's) folds the
+    // crisp literals fixed since the row was last reduced and rewrites the entry
+    // to the new proof id, so a later `pol` references the row already reduced by
+    // the crisp closure — no reconstruction, no fold accounting.
+    let mut red_ge: Vec<ReducedRow> = (0..nc)
+        .map(|i| {
+            (
+                rows.ge_id[i],
+                cterms[i].coeffs.clone(),
+                cterms[i].rhs.clone(),
+            )
+        })
+        .collect();
+    let mut red_le: Vec<Option<ReducedRow>> = (0..nc)
+        .map(|i| {
+            rows.le_id[i].map(|le| (le, cterms[i].neg_coeffs.clone(), cterms[i].neg_rhs.clone()))
+        })
+        .collect();
     // Bridge effective-objective coefficients up to the real objective with
     // `(obj_k - eff_obj_k)·(x_k >= 0)` (valid: obj_k >= eff_obj_k, x_k >= 0).
     let add_bridge = |b: &mut PolBuilder, d: &BigInt| {
@@ -2520,9 +2429,9 @@ pub fn emit_prooflog(
 
     // ---- unchecked axiom: obj <= ub-1  <=>  Σ -obj_j x_j >= 1-ub ----
     let mut used_axiom = false;
-    // The upper-bound axiom as (its pbp id, coeffs, rhs).
-    type AxiomTerm = (usize, Vec<(usize, BigInt)>, BigInt);
-    let mut ub_axiom: Option<AxiomTerm> = None;
+    // The upper-bound axiom's reduced form (map entry): its pbp id, coeffs, rhs,
+    // reduced by the crisp prefix as the group `pol`s consume it.
+    let mut red_ub: Option<ReducedRow> = None;
     if let Some(ubv) = ub {
         if *ubv.denom() != 1 {
             return Err(ProofEmitError::FractionalUpperBound(ubv));
@@ -2541,7 +2450,7 @@ pub fn emit_prooflog(
         body.push_str(&format!(" >= {rhs}"));
         let id = w.axiom(&body)?;
         used_axiom = true;
-        ub_axiom = Some((id, coeffs, rhs));
+        red_ub = Some((id, coeffs, rhs));
     }
 
     // ---- per-group rc-fixing certificates ----
@@ -2593,9 +2502,14 @@ pub fn emit_prooflog(
     }
 
     for group in groups.iter() {
-        let (ub_id, ub_coeffs, ub_rhs) = ub_axiom.as_ref().ok_or_else(|| {
-            ProofEmitError::self_check("rc-fixing groups require an upper-bound axiom")
-        })?;
+        // rc-fixing groups rest on the upper-bound axiom (the group dual prices
+        // the ub row). Without it the group `pol`s would reference a row that was
+        // never emitted.
+        if red_ub.is_none() {
+            return Err(ProofEmitError::self_check(
+                "rc-fixing groups require an upper-bound axiom",
+            ));
+        }
         // Emit every BC fact forced before this group as a `rup` unit; they enter
         // `crisp` so the reduced rows below substitute them.
         emit_bc_up_to!(group.prefix_len());
@@ -2606,29 +2520,26 @@ pub fn emit_prooflog(
             .iter()
             .map(|&s| (rat_to_big(s) * BigRational::from(d.clone())).to_integer())
             .collect();
-        // Reduce each participating row and the ub axiom by the crisp *prefix*
-        // (earlier groups' rc-fixings + BC-forced literals). The stored group dual
-        // is a dual of that reduced LP, so its multipliers price these reduced
-        // rows; the reductions are emitted once and reused across the group's
-        // fixings. The group's own fixings stay free (their columns remain).
-        let mut reduced: Vec<Option<ReducedRow>> = vec![None; nc];
-        for (i, c) in cterms.iter().enumerate() {
+        // Reduce each participating row and the ub axiom by the literals fixed
+        // since they were last reduced, updating the reduced-constraint map
+        // (reduce-from-previous: earlier groups' substitutions already zeroed
+        // their columns, so only this prefix's new fixings are folded now). The
+        // stored group dual is a dual of that reduced LP, so its multipliers price
+        // these reduced rows; the group's own fixings stay free.
+        for i in 0..nc {
             if m[i].is_zero() {
                 continue;
             }
-            let (orig_id, token, coeffs, rhs): (usize, &str, &[(usize, BigInt)], &BigInt) =
-                if m[i].is_positive() {
-                    (rows.ge_id[i], c.ge_token.as_str(), &c.coeffs, &c.rhs)
-                } else {
-                    let le = rows.le_id[i].expect("negative multiplier needs a `<=` row");
-                    let tok = c.le_token.as_deref().expect("equality has a `<=` token");
-                    (le, tok, &c.neg_coeffs, &c.neg_rhs)
-                };
-            reduced[i] = Some(reduce_row(&mut w, nv, orig_id, token, coeffs, rhs, &crisp)?);
+            if m[i].is_positive() {
+                reduce_cached(&mut w, nv, &mut red_ge[i], &crisp)?;
+            } else {
+                let le = red_le[i]
+                    .as_mut()
+                    .expect("negative multiplier needs a `<=` row");
+                reduce_cached(&mut w, nv, le, &crisp)?;
+            }
         }
-        let ub_token = format!("{ub_id}");
-        let (rub_id, rub_coeffs, rub_rhs) =
-            reduce_row(&mut w, nv, *ub_id, &ub_token, ub_coeffs, ub_rhs, &crisp)?;
+        reduce_cached(&mut w, nv, red_ub.as_mut().unwrap(), &crisp)?;
 
         for &(j, v) in group.fixings() {
             let ji = j.0 as usize;
@@ -2643,20 +2554,29 @@ pub fn emit_prooflog(
             // the reduced rows). We emit this faithfully and let VeriPB verify it
             // propagates the fixing — the emitter does not re-check it.
             let mut b = PolBuilder::new(nv);
-            for (i, r) in reduced.iter().enumerate() {
-                if let Some((id, coeffs, rhs)) = r {
-                    let t = Term {
-                        token: format!("{id}"),
-                        coeffs,
-                        rhs: rhs.clone(),
-                    };
-                    b.add(&t, &m[i].abs());
+            for i in 0..nc {
+                if m[i].is_zero() {
+                    continue;
                 }
+                let (id, coeffs, rhs) = if m[i].is_positive() {
+                    &red_ge[i]
+                } else {
+                    red_le[i]
+                        .as_ref()
+                        .expect("negative multiplier needs a `<=` row")
+                };
+                let t = Term {
+                    token: format!("{id}"),
+                    coeffs,
+                    rhs: rhs.clone(),
+                };
+                b.add(&t, &m[i].abs());
             }
+            let (uid, ucoeffs, urhs) = red_ub.as_ref().unwrap();
             let t = Term {
-                token: format!("{rub_id}"),
-                coeffs: &rub_coeffs,
-                rhs: rub_rhs.clone(),
+                token: format!("{uid}"),
+                coeffs: ucoeffs,
+                rhs: urhs.clone(),
             };
             b.add(&t, &d);
             for k in 0..nv {
@@ -2721,75 +2641,112 @@ pub fn emit_prooflog(
     };
 
     // ---- final dual: obj >= ceil(δ_∅) ----
-    // Reconstruct the bound from the converged dual. `compute_fold_plan` builds
-    // the derivation (including, for an integer bound δ_∅ > LP_opt, the integer
-    // lift distributed over the forced-to-1 units); the emitter renders it and
-    // lets VeriPB verify it — it does not re-check the rendered coefficients.
-    //
-    // Prefer the floored form (every variable floored by its reduced cost): it
-    // never over-folds. Fall back to folding the converged BC-forced closure
-    // only when flooring falls short of δ_∅ (the integer-bound case). If neither
-    // reaches δ_∅ the integer lift is not sourced — a genuine missing-provenance
-    // limit reported as `BoundNotCertifiable`, not a silent bad proof.
+    // Price the converged dual over the rows reduced by the full crisp closure
+    // (the reduced-constraint map, filled by the groups and completed here).
+    // Because the reduced rows already substitute every fixed variable, the bound
+    // is the plain dual sum, plus each forced-to-1 variable's objective banked on
+    // its derived unit `x_k >= 1`, plus a trivial `x_k >= 0` lift for forced-to-0
+    // and each free variable floored by its reduced cost — the `verify_dual`
+    // identity over the reduced LP. No reconstruction and no fold accounting: with
+    // the fixed columns gone, a forced-to-1 variable banks the *full* `d·obj_k`
+    // directly, so `δ_∅` lands exactly. The emitter only logs; VeriPB verifies.
     let slacks: Vec<Rational> = (0..nc)
         .map(|i| to_r(rc.rc_slack(ConstraintId(i as u32))))
         .collect();
     let reported = rat_to_big(final_bound).ceil().to_integer();
-    let floor_plan =
-        crate::prooflog::compute_fold_plan(eff_obj, obj, matrix, &slacks, &[], final_bound);
-    let empty_closure: &[Option<bool>] = &[];
-    let (plan, closure) = if floor_plan.reaches(&reported) {
-        (floor_plan, empty_closure)
-    } else {
-        let fold_plan = crate::prooflog::compute_fold_plan(
-            eff_obj,
-            obj,
-            matrix,
-            &slacks,
-            bc_closure,
-            final_bound,
-        );
-        if fold_plan.reaches(&reported) {
-            (fold_plan, bc_closure)
-        } else {
-            return Err(ProofEmitError::BoundNotCertifiable {
-                reported,
-                certifiable: floor_plan.ceil_bound(),
-            });
+    let d = denom_lcm(slacks.iter().copied());
+    let m: Vec<BigInt> = slacks
+        .iter()
+        .map(|&s| (rat_to_big(s) * BigRational::from(d.clone())).to_integer())
+        .collect();
+    // Complete the map: reduce every priced row by whatever crisp literal it has
+    // not yet folded (a row no group touched is reduced here for the first time).
+    for i in 0..nc {
+        if m[i].is_zero() {
+            continue;
         }
-    };
-    // `signed_obj = eff_obj`: the per-variable residual `d_s` is measured against
-    // the solver's internal (dual-consistent) objective; `add_bridge` lifts the
-    // rendered coefficients from `eff_obj` to the real `obj` separately.
-    let d = plan.d;
-    let d_s = plan.d_s;
-    let extra = plan.extra;
+        if m[i].is_positive() {
+            reduce_cached(&mut w, nv, &mut red_ge[i], &crisp)?;
+        } else {
+            let le = red_le[i]
+                .as_mut()
+                .expect("negative multiplier needs a `<=` row");
+            reduce_cached(&mut w, nv, le, &crisp)?;
+        }
+    }
     let mut b = PolBuilder::new(nv);
-    add_constraints(&mut b, &plan.m);
+    for i in 0..nc {
+        if m[i].is_zero() {
+            continue;
+        }
+        let (id, coeffs, rhs) = if m[i].is_positive() {
+            &red_ge[i]
+        } else {
+            red_le[i]
+                .as_ref()
+                .expect("negative multiplier needs a `<=` row")
+        };
+        b.add(
+            &Term {
+                token: format!("{id}"),
+                coeffs,
+                rhs: rhs.clone(),
+            },
+            &m[i].abs(),
+        );
+    }
     add_bridge(&mut b, &d);
+    // Lift each variable's coefficient to `d·obj_k`. A forced-to-1 variable banks
+    // `d·obj_k` on its derived unit `x_k >= 1`; a forced-to-0 one lifts off the
+    // trivial `x_k >= 0` (banking nothing, since its column is already reduced
+    // out); a free one is floored by its reduced cost. A variable the solver
+    // reports as forced but for which no derived unit was logged is missing
+    // provenance — a hard error, never floored over.
     for (k, &ok) in obj.iter().enumerate() {
-        let d_s_k = &d_s[k];
-        match closure.get(k).copied().flatten() {
-            Some(false) => {
-                let uid = bc_unit_id[k].or(rc_unit_id[k]).ok_or_else(|| {
-                    ProofEmitError::self_check(format!(
-                        "converged crisp var x{} lacks a derived unit",
-                        k + 1
-                    ))
-                })?;
-                prooflog_fold_var(&mut b, k, false, uid, d_s_k);
-            }
+        let d_obj_k = &d * BigInt::from(ok);
+        match bc_closure.get(k).copied().flatten() {
             Some(true) => {
-                let uid = bc_unit_id[k].or(rc_unit_id[k]).ok_or_else(|| {
+                let uid = crisp[k].map(|(_, id)| id).ok_or_else(|| {
                     ProofEmitError::self_check(format!(
                         "converged crisp var x{} lacks a derived unit",
                         k + 1
                     ))
                 })?;
-                let d_obj_k = &d * BigInt::from(ok);
-                prooflog_fold_to_one(&mut b, k, uid, d_s_k, &d_obj_k, &extra[k]);
+                if !d_obj_k.is_zero() {
+                    let co = [(k, BigInt::from(1))];
+                    b.add(
+                        &Term {
+                            token: format!("{uid}"),
+                            coeffs: &co,
+                            rhs: BigInt::one(),
+                        },
+                        &d_obj_k,
+                    );
+                }
             }
-            None => prooflog_floor_var(&mut b, k, d_s_k),
+            Some(false) => {
+                if crisp[k].is_none() {
+                    return Err(ProofEmitError::self_check(format!(
+                        "converged crisp var x{} lacks a derived unit",
+                        k + 1
+                    )));
+                }
+                if !d_obj_k.is_zero() {
+                    let co = [(k, BigInt::from(1))];
+                    b.add(
+                        &Term {
+                            token: format!("x{}", k + 1),
+                            coeffs: &co,
+                            rhs: BigInt::zero(),
+                        },
+                        &d_obj_k,
+                    );
+                }
+            }
+            None => {
+                let residual = b.coeff(k) - &d_obj_k;
+                prooflog_floor_var(&mut b, k, &residual);
+            }
         }
     }
     let lb = reported;

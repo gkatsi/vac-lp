@@ -363,10 +363,10 @@ pub(crate) fn rat_to_big(r: Rational) -> BigRational {
 
 /// D-scaled dual column sums: `d` clears every `slack[i]` denominator, `m[i] =
 /// d·slack[i]`, `lhs[k] = Σ_i m[i]·a_{ik}`, `rhs = Σ_i m[i]·b_i`. Shared
-/// scaffolding for the final-bound reconstruction (see [`compute_fold_plan`]).
+/// scaffolding for the fold-unit multipliers the MaxSAT embedding exports (see
+/// [`compute_fold_plan`], [`base_fold_unit_multipliers`]).
 pub(crate) struct ScaledDual {
     pub d: BigInt,
-    pub m: Vec<BigInt>,
     pub lhs: Vec<BigInt>,
     pub rhs: BigInt,
 }
@@ -387,52 +387,35 @@ pub(crate) fn scaled_dual(nv: usize, matrix: &ConstraintMatrix, slacks: &[Ration
             lhs[j.0 as usize] += m_i * BigInt::from(a);
         }
     }
-    ScaledDual { d, m, lhs, rhs }
+    ScaledDual { d, lhs, rhs }
 }
 
-/// The final-bound fold/floor reconstruction, shared by `Solver::write_prooflog`'s
-/// certifiability precheck and `emit_prooflog`'s final `pol`. Both derive `D ·
-/// δ_∅` from the converged dual (`slacks = rc_slack[i]`) two ways — every free
-/// variable floored by its reduced cost, or the BC-forced closure (`bc_closure`)
-/// folded via the `b'_i = b_i − a_{ik}` substitution — and, when an *integer*
-/// bound `δ_∅ > LP_opt` (banked by BC-forcing) exceeds what either
-/// non-negative LP-dual reconstruction alone supplies, distributes the residual
-/// shortfall over the forced-to-1 units' spare integer capacity. See
-/// `VERIPB.md`'s "Integer Bounds and Folding".
+/// Per-variable fold accounting for the dual certificate the MaxSAT embedding
+/// exports (see [`fold_unit_multipliers`]). Derives `D · δ_∅` from the converged
+/// dual (`slacks = rc_slack[i]`): every free variable floored by its reduced
+/// cost, the BC-forced closure (`bc_closure`) folded via the `b'_i = b_i − a_{ik}`
+/// substitution, and — when an *integer* bound `δ_∅ > LP_opt` (banked by
+/// bound-consistency forcing) exceeds what either non-negative LP-dual
+/// reconstruction alone supplies — the residual shortfall distributed over the
+/// forced-to-1 units' spare integer capacity. See `VERIPB.md`'s "Integer Bounds
+/// and Folding".
+///
+/// The standalone proof emitter no longer uses this: it prices the converged
+/// dual over the *reduced* rows (the reduced-constraint map), where each fixed
+/// column is already substituted out and a forced-to-1 variable banks the full
+/// `d·obj_k` directly — no shortfall to distribute.
 ///
 /// `signed_obj` is the objective the per-variable residual `d_s_k = D·lhs_k −
-/// D·signed_obj_k` is measured against: the real objective for the precheck
-/// (no bridging), or the solver's internal `eff_obj` for the emitter (which
-/// bridges `eff_obj -> obj` separately when rendering the `pol`). `bank_obj`
-/// is always the real objective — it is what a forced-to-1 variable's spare
-/// integer capacity (`d·bank_obj_k`) and the `T_r = −d_s_k − d·bank_obj_k`
-/// term are measured against, matching what the emitter's
-/// [`prooflog_fold_to_one`](crate::vac::emit_prooflog) actually renders.
+/// D·signed_obj_k` is measured against; `bank_obj` is the real objective, what a
+/// forced-to-1 variable's spare integer capacity (`d·bank_obj_k`) and the `T_r =
+/// −d_s_k − d·bank_obj_k` term are measured against.
 pub(crate) struct FoldPlan {
     /// The scale `D` that clears every slack's denominator.
     pub d: BigInt,
-    /// `D · slack[i]` for each constraint, ready for a `PolBuilder`.
-    pub m: Vec<BigInt>,
     /// Per-variable D-scaled residual `d_s_k = D·lhs_k − D·signed_obj_k`.
     pub d_s: Vec<BigInt>,
     /// Extra D-scaled bank amount per forced-to-1 variable (zero elsewhere).
     pub extra: Vec<BigInt>,
-    /// The fully reconstructed rhs (floored/folded plus distributed `extra`),
-    /// before the final ceiling division by `d`.
-    pub rhs: BigInt,
-}
-
-impl FoldPlan {
-    /// Whether this reconstruction reaches the reported bound, i.e. whether
-    /// `ceil(rhs / d) == reported`.
-    pub(crate) fn reaches(&self, reported: &BigInt) -> bool {
-        ceil_div(&self.rhs, &self.d) == *reported
-    }
-
-    /// `ceil(rhs / d)`: the bound this reconstruction alone certifies.
-    pub(crate) fn ceil_bound(&self) -> BigInt {
-        ceil_div(&self.rhs, &self.d)
-    }
 }
 
 pub(crate) fn compute_fold_plan(
@@ -458,11 +441,11 @@ pub(crate) fn compute_fold_plan(
     // −d_s_k − d·bank_obj_k`), then the shortfall to `d·δ_∅`, and distribute it
     // over the forced-to-1 units. Each such var can bank anywhere in `[T_r,
     // −d_s_k]` — a range of width exactly `d·bank_obj_k` — by shifting up to
-    // `d·bank_obj_k` of coefficient weight onto its derived unit `x_k ≥ 1` (see
-    // `prooflog_fold_to_one`). This holds regardless of the sign of `T_r`: an
-    // off-branch var (`T_r < 0`) still absorbs `extra ∈ [0, d·bank_obj_k]`,
-    // raising its bank from `T_r` toward `−d_s_k`. So the distribution is over
-    // *all* forced-to-1 vars, not a "unit branch" subset.
+    // `d·bank_obj_k` of coefficient weight onto its derived unit `x_k ≥ 1`. This
+    // holds regardless of the sign of `T_r`: an off-branch var (`T_r < 0`) still
+    // absorbs `extra ∈ [0, d·bank_obj_k]`, raising its bank from `T_r` toward
+    // `−d_s_k`. So the distribution is over *all* forced-to-1 vars, not a "unit
+    // branch" subset.
     let mut base_rhs = sd.rhs.clone();
     for k in 0..nv {
         if is_forced_one(k) {
@@ -495,16 +478,10 @@ pub(crate) fn compute_fold_plan(
         extra[k] = take.clone();
         shortfall -= take;
     }
-    let mut rhs = base_rhs;
-    for e in &extra {
-        rhs += e;
-    }
     FoldPlan {
         d: sd.d,
-        m: sd.m,
         d_s,
         extra,
-        rhs,
     }
 }
 

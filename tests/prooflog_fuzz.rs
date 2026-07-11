@@ -1,10 +1,8 @@
 //! Randomized sweep over small 0/1 instances, looking for proof-log gaps.
 //!
 //! It is `#[ignore]`d (not run in CI); run it explicitly to hunt for proof-log
-//! certification gaps on the reduced-cost-fixing / BC-forcing path. The open one
-//! it still turns up: an rc-fixing group whose stored dual is a dual of the LP
-//! *reduced* by the already-fixed variables, so the emitter cannot reconstruct a
-//! valid full-problem certificate for the fixing from it.
+//! defects on the reduced-cost-fixing / BC-forcing path — a proof veripb rejects
+//! (`veripb_fail`), a missing-provenance self-check, or a solve/emit panic.
 //!
 //! ```text
 //! VACLP_FUZZ_COUNT=200000 VACLP_FUZZ_SEED=1 \
@@ -14,31 +12,27 @@
 //! Classification per instance (non-negative objective + arbitrary `>=` / `=`
 //! constraints, the proof-log's supported scope):
 //!
-//! * `Ok` — the converged dual reconstructs δ_∅; a lower-bound proof is emitted.
+//! * `ok` — a lower-bound proof was emitted; with `VACLP_FUZZ_VERIPB=1` it is
+//!   veripb-checked, and a rejected proof is reclassified `veripb_fail`.
 //! * `refuted` — the solver proved infeasibility by bound consistency; a `rup`
-//!   refutation is emitted and (with `VACLP_FUZZ_VERIPB=1`) veripb-checked like
-//!   any other emitted proof.
+//!   refutation is emitted and veripb-checked like any other emitted proof.
 //! * `infeasible` — the solver proved infeasibility by an elementary-projection
 //!   (LP/Farkas) step, which RUP cannot replay, so `write_prooflog` declines
-//!   (`ProofLogError::Infeasible`). Not a gap — the whole `BoundNotCertifiable`
-//!   residue turned out to be these.
+//!   (`ProofLogError::Infeasible`) — not a gap.
+//! * `unsupported` — outside the proof-log scope; skipped.
+//! * `other` — any other `write_prooflog` error, e.g. a `SelfCheckFailed`
+//!   provenance invariant (a missing derived unit or ub axiom).
+//! * `panic` / `timeout` — a solve-or-emit panic, or an instance that exceeds the
+//!   per-instance wall-clock budget.
 //!
-//! Instances now get a random upper bound about half the time (see
-//! `gen_instance`), which drives the reduced-cost-fixing path and — with an
-//! aggressive `set_fold_min(1)` in `build` — the permanent constraint fold behind
-//! the wall (§2.2). In debug builds the per-pass `assert_consistent` shadow check
-//! then stress-tests the folded slack across every random ub instance. Note the
-//! ub path can legitimately hit the known prooflog gaps (`BoundNotCertifiable`
-//! from banked BC-forcing bounds, or a `SelfCheckFailed`/panic when an rc-fixing
-//! group's reduced-LP dual cannot certify the fixing over the full problem) —
-//! those are prooflog-emitter limitations independent of the fold (they
-//! reproduce identically with folding disabled).
-//! * `BoundNotCertifiable` — δ_∅ banked bound the converged dual cannot
-//!   reconstruct. Each one is printed as a ready-to-paste repro.
-//! * `Unsupported` / other — outside scope; skipped.
+//! Instances get a random upper bound about half the time (see `gen_instance`),
+//! which drives the reduced-cost-fixing path and — with an aggressive
+//! `set_fold_min(1)` in `build` — the permanent constraint fold behind the wall
+//! (§2.2). In debug builds the per-pass `assert_consistent` shadow check then
+//! stress-tests the folded slack across every random ub instance.
 //!
-//! Set `VACLP_FUZZ_FAIL=1` to panic on the first `BoundNotCertifiable` (so it
-//! can be wired into a bisect / CI gate once the general case is handled).
+//! Set `VACLP_FUZZ_FAIL=1` to panic on the first flagged instance (so it can be
+//! wired into a bisect / CI gate).
 
 use vac_lp::rational::r;
 use vac_lp::solver::{ProofLogError, Solver};
@@ -229,16 +223,8 @@ fn prooflog_fuzz_sweep() {
     let mut rng = Rng(seed);
     let dir = dump_dir(seed);
 
-    let (
-        mut ok,
-        mut refuted,
-        mut infeasible,
-        mut not_certifiable,
-        mut unsupported,
-        mut other,
-        mut panics,
-        mut timeouts,
-    ) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut ok, mut refuted, mut infeasible, mut unsupported, mut other, mut panics, mut timeouts) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut first_repro: Option<String> = None;
 
     // Catch emitter panics (e.g. the `pol` self-check) so a single bad instance
@@ -267,13 +253,6 @@ fn prooflog_fuzz_sweep() {
                 let (tag, detail): (&str, String) = match s.write_prooflog(&mut opb, &mut pbp) {
                     Ok(summary) if summary.infeasible => ("refuted", String::new()),
                     Ok(_) => ("ok", String::new()),
-                    Err(ProofLogError::BoundNotCertifiable {
-                        reported,
-                        certifiable,
-                    }) => (
-                        "not_certifiable",
-                        format!("reported={reported}, certifiable={certifiable}"),
-                    ),
                     Err(ProofLogError::Unsupported(_)) => ("unsupported", String::new()),
                     Err(ProofLogError::Infeasible) => ("infeasible", String::new()),
                     Err(e) => ("other", format!("{e:?}")),
@@ -309,7 +288,6 @@ fn prooflog_fuzz_sweep() {
             "unsupported" => unsupported += 1,
             tag => {
                 match tag {
-                    "not_certifiable" => not_certifiable += 1,
                     "panic" => panics += 1,
                     "timeout" => timeouts += 1,
                     _ => other += 1,
@@ -329,8 +307,8 @@ fn prooflog_fuzz_sweep() {
     let _ = std::panic::take_hook();
     eprintln!(
         "fuzz seed={seed} count={count}: ok={ok} refuted={refuted} \
-         infeasible={infeasible} not_certifiable={not_certifiable} \
-         unsupported={unsupported} other={other} panics={panics} timeouts={timeouts}"
+         infeasible={infeasible} unsupported={unsupported} other={other} \
+         panics={panics} timeouts={timeouts}"
     );
     if let Some(dir) = &dir
         && first_repro.is_some()
