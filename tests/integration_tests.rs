@@ -194,6 +194,18 @@ fn regression_worked_example_converges() {
     assert_eq!(result, SolveResult::VACConsistent);
 }
 
+#[test]
+fn complete_root_closure_skips_optimization() {
+    let input = std::fs::read_to_string("instances/fixtures/ept-overflow-3.mps").unwrap();
+    let (model, _warnings) = vac_lp::lp_parser::parse_mps(&input).unwrap();
+    let mut solver = Solver::from_model_with_budget(model, u64::MAX);
+
+    assert_eq!(solver.solve(), SolveResult::VACConsistent);
+    assert_eq!(solver.lower_bound(), r(1));
+    assert_eq!(solver.stats().foic_passes, 0);
+    assert_eq!(solver.stats().theta_levels, 0);
+}
+
 // Compares against exact rational LP optima in expected.tsv; the dyadic backend
 // coarsens to different (still valid) bounds, covered by dyadic_regression.sh.
 #[cfg(not(feature = "dyadic"))]

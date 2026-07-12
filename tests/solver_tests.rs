@@ -459,11 +459,12 @@ fn modify_constraint_revalidates_warm_start_before_initial_rc_fixing() {
     assert_eq!(s.fixed_literals(), &[(x, false)]);
 }
 
-// Asserts an exact rational bound (5/2) reached via a non-dyadic step path; the
-// dyadic backend coarsens to a different (still valid) bound.
+// The modified row forces the Boolean variable to one. A complete root closure
+// now terminates at the integer optimum instead of retaining the fractional LP
+// bound reached by a fresh F∅IC run.
 #[cfg(not(feature = "dyadic"))]
 #[test]
-fn modify_constraint_drops_unrepairable_warm_start() {
+fn modify_constraint_complete_closure_reaches_integer_optimum() {
     let mut s = Solver::new();
     let x = s.add_variable(10);
     let c0 = s.add_constraint(&[(x, 1)], 1, false);
@@ -477,7 +478,7 @@ fn modify_constraint_drops_unrepairable_warm_start() {
     fresh.add_constraint(&[(x_fresh, 4)], 1, false);
     assert_eq!(fresh.solve(), SolveResult::VACConsistent);
 
-    assert_eq!(s.lower_bound(), rat(5, 2));
+    assert_eq!(s.lower_bound(), r(10));
     assert_eq!(s.lower_bound(), fresh.lower_bound());
 }
 

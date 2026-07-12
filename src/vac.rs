@@ -2854,6 +2854,32 @@ pub fn vac_with_stats(
         return reason;
     }
 
+    // If the unconditional root closure fixes the complete assignment, its
+    // reduced costs can be banked immediately and there is no residual search
+    // problem for F∅IC or VAC to process.
+    if root_cache.root_trail.len() == nv {
+        bank_closure_forcings(&root_cache.root_trail, 0, rc);
+        if cert.enabled {
+            cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
+        }
+        if verify_dual_each_iteration && let Some(ub) = upper_bound {
+            verify_rc_fix_certificate(problem, problem.obj, ub, cert);
+        }
+        materialize_forcing_multipliers(
+            problem.matrix,
+            problem.var_index,
+            problem.obj,
+            rc,
+            &root_cache.root_trail,
+            &rc_fixed_set,
+        );
+        if let Some(out) = out_crisp {
+            out.clear();
+            out.extend_from_slice(&crisp_set);
+        }
+        return StopReason::VACConsistent;
+    }
+
     // F∅IC preprocessing.
     foic_with_stats(
         problem.matrix,

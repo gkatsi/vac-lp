@@ -1,0 +1,11 @@
+NAME
+ROWS
+ L 1
+ L 2
+ N 0
+COLUMNS
+ 0 0 1 2 -3
+ 1 0 -1 1 2 1 -1
+rhs
+ 2 -1
+ENDATA
