@@ -193,11 +193,9 @@ fn rc_fix_certificate_validates_under_verification() {
 // Closure banking must not run before F∅IC: `4·x0 >= 1` BC-forces x0 = 1 in the
 // root closure, and banking its reduced cost pre-F∅IC would mutate `rc` with no
 // constraint multiplier to attribute it to, corrupting the dual. With banking
-// deferred to after F∅IC the (full-solver) bound is 7/2 — F∅IC LP-prices the
-// forced x0 first, so the deferred bank adds 0. Pre-fix the bound came out wrong;
-// this guards the ordering by value. (This used to rely on F∅IC per-pass dual
-// verification, now replaced by the single terminal `--pure-lp` check, so it is
-// a plain full-mode bound regression.)
+// deferred to after F∅IC, while folding the closure variable out of F∅IC,
+// the forced x0 retains its cost for banking. The independent covering row adds
+// one more, reaching the integer optimum 11.
 #[cfg(not(feature = "dyadic"))]
 #[test]
 fn closure_banking_defers_to_after_foic() {
@@ -209,7 +207,7 @@ fn closure_banking_defers_to_after_foic() {
     s.add_constraint(&[(x1, 1), (x2, 1)], 1, false);
 
     assert_eq!(s.solve(), SolveResult::VACConsistent);
-    assert_eq!(s.lower_bound(), rat(7, 2));
+    assert_eq!(s.lower_bound(), r(11));
 }
 
 // Certificate collection is exposed independently of verification: enabling it

@@ -737,16 +737,17 @@ fn prooflog_reduced_cost_fixing_to_zero_reduced_row_verifies() {
     }
 }
 
-/// The fix-to-one sibling: the non-propagating fixing sets a variable to 1, and
-/// the solve prunes to infeasibility under the incumbent. Regression for the
-/// `fix x2=1 does not propagate` self-check.
+/// The fix-to-one sibling: the non-propagating fixing sets a variable to 1.
+/// Folding the resulting closure out of F∅IC reaches the incumbent as a bound
+/// without a terminal conflict. Regression for the `fix x2=1 does not
+/// propagate` self-check.
 #[test]
 fn prooflog_reduced_cost_fixing_to_one_reduced_row_verifies() {
     let s = solve_fixture_with_ub("reduced-cost-fixing-to-one-not-propagating.lp", 3);
     let mut opb = Vec::new();
     let mut pbp = Vec::new();
-    let summary = s.write_prooflog(&mut opb, &mut pbp).expect("refutation");
-    assert!(summary.infeasible);
+    let summary = s.write_prooflog(&mut opb, &mut pbp).expect("bound proof");
+    assert!(!summary.infeasible);
     assert_eq!(summary.lower_bound.to_string(), "3");
     let opb = String::from_utf8(opb).unwrap();
     let pbp = String::from_utf8(pbp).unwrap();
@@ -754,7 +755,7 @@ fn prooflog_reduced_cost_fixing_to_one_reduced_row_verifies() {
     if let Some(ok) = run_veripb(&opb, &pbp) {
         assert!(
             ok,
-            "veripb must verify the reduced-row refutation:\n{opb}\n---\n{pbp}"
+            "veripb must verify the reduced-row bound:\n{opb}\n---\n{pbp}"
         );
     }
 }

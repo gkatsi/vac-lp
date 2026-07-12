@@ -228,7 +228,9 @@ fn regression_test_instances_match_expected_bounds() {
         (
             "closure-bank-order-foic.lp",
             SolveResult::VACConsistent,
-            rat(7, 2),
+            // Folding the partial root closure out of F∅IC preserves its
+            // reduced costs for banking and reaches the integer optimum.
+            r(11),
         ),
         ("denominator-explosion.lp", SolveResult::VACConsistent, r(2)),
         ("diminishing-step.lp", SolveResult::VACConsistent, r(1610)),

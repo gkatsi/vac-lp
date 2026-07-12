@@ -3596,7 +3596,7 @@ fn foic_pass(
         let mut residual = ActiveScalar::from(matrix.rhs(c_id));
         vars.clear();
         for (j, a_j) in matrix.row(c_id) {
-            if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+            if let Some(v) = crisp_set.get(j.0 as usize).copied().flatten() {
                 residual -= ActiveScalar::from(a_j) * ActiveScalar::from(v as i64);
             } else {
                 vars.push(KnapsackVar {
@@ -3746,8 +3746,9 @@ fn apply_constraint_ept(
             }
         };
 
-        // RC-fixed: fold k·a_j·v_j into the rhs adjustment; skip rc update.
-        if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+        // Fixed by the root closure: fold k·a_j·v_j into the rhs
+        // adjustment and leave its reduced cost unchanged.
+        if let Some(v) = crisp_set.get(j.0 as usize).copied().flatten() {
             let fixed_contribution = match checked_mul_wide(k_aj, Rational::from(v as i64)) {
                 Some(fv) => fv,
                 None => overflow!(),
@@ -3882,11 +3883,14 @@ fn apply_constraint_ept(
 
 #[cfg(all(test, not(feature = "dyadic")))]
 mod tests {
-    use super::{WeakenBuffers, find_domain_bound_rows, weaken_direction_with_root_units};
+    use super::{
+        CertLog, WeakenBuffers, find_domain_bound_rows, foic_pass, weaken_direction_with_root_units,
+    };
     use crate::conflict::Direction;
     use crate::model::ModelBuilder;
     use crate::rational::r;
     use crate::reduced_costs::ReducedCosts;
+    use crate::ticks::TickCounter;
     use crate::trail::Trail;
 
     #[test]
@@ -3922,5 +3926,35 @@ mod tests {
         assert_eq!(dir.coeff(x), r(0));
         assert_eq!(dir.slack_coeff(lower_x), r(-1));
         assert_eq!(dir.rhs, r(1));
+    }
+
+    #[test]
+    fn foic_folds_root_closure_variables_out_of_knapsack_rows() {
+        let mut b = ModelBuilder::new();
+        let fixed = b.add_variable(5);
+        let live = b.add_variable(1);
+        let c = b.add_constraint(&[(fixed, 1), (live, 1)], 1, false);
+        let model = b.build();
+        let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+        let mut rc_fixed_set = vec![None; model.num_vars];
+        let crisp_set = vec![Some(true), None];
+
+        let improved = foic_pass(
+            &model.matrix,
+            &model.obj,
+            &mut rc,
+            &mut TickCounter::unlimited(),
+            None,
+            model.num_vars,
+            &crisp_set,
+            &mut rc_fixed_set,
+            &mut Vec::new(),
+            &mut CertLog::new(false),
+        );
+
+        assert!(!improved);
+        assert_eq!(rc.rc1(fixed), r(5));
+        assert_eq!(rc.rc1(live), r(1));
+        assert_eq!(rc.rc_slack(c), r(0));
     }
 }
