@@ -29,6 +29,17 @@ fn is_canonical(d: Dyadic) -> bool {
     }
 }
 
+#[test]
+fn add_normalizes_before_narrowing_intermediate_sum() {
+    let a = Dyadic::new(4_611_686_018_427_387_903, -62).unwrap();
+    let b = Dyadic::new(9_223_372_036_854_775_807, -62).unwrap();
+
+    assert_eq!(
+        a.checked_add(b),
+        Dyadic::new(6_917_529_027_641_081_855, -61)
+    );
+}
+
 proptest! {
     #[test]
     fn new_is_canonical(base in -100_000i64..=100_000, exp in -50i16..=50) {

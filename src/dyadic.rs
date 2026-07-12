@@ -136,11 +136,25 @@ impl Dyadic {
         if rhs.base == 0 {
             return Some(self);
         }
-        // Align both to the smaller exponent; exactly one side actually shifts.
+        // Align to the smaller exponent. If the i64 sum overflows, normalization
+        // can rescue it only when the exponents match: canonical bases are odd,
+        // so their sum is even. With unequal exponents, alignment makes one
+        // summand even and the other odd, leaving an unnormalizable odd sum.
         let e = self.exp.min(rhs.exp);
         let a = shl_checked(self.base, (self.exp - e) as u32)?;
         let b = shl_checked(rhs.base, (rhs.exp - e) as u32)?;
-        Self::from_parts(a.checked_add(b)?, e as i32)
+        if let Some(sum) = a.checked_add(b) {
+            return Self::from_parts(sum, e as i32);
+        }
+        if self.exp != rhs.exp {
+            return None;
+        }
+
+        // For odd two's-complement integers, a = 2*(a >> 1) + 1, including
+        // negative a. Add the already-halved values without overflowing, then
+        // let from_parts remove any further common powers of two.
+        let half_sum = (a >> 1).checked_add(b >> 1)?.checked_add(1)?;
+        Self::from_parts(half_sum, e as i32 + 1)
     }
 
     /// `self - rhs`, or `None` if the exact result is not representable.
