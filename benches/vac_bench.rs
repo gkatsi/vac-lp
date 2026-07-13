@@ -185,7 +185,7 @@ fn build_resolution_chain(n: usize) -> ConflictFixture {
     let mut trail = Trail::new(num_vars);
     trail.push_virtual(xs[0], false);
     for i in 1..=n {
-        trail.push_propagated(xs[i], false, reasons[i - 1]);
+        trail.push_propagated(xs[i], false, reasons[i - 1], i as u32);
     }
 
     let mut rc = ReducedCosts::new(&model.obj, num_constraints);

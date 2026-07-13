@@ -267,11 +267,7 @@ fn regression_test_instances_match_expected_bounds() {
             SolveResult::VACConsistent,
             rat(1313611302398400461, 1313681671142578125),
         ),
-        (
-            "ept-overflow.lp",
-            SolveResult::VACConsistent,
-            rat(4964094885683811227, 216243896484375),
-        ),
+        ("ept-overflow.lp", SolveResult::VACConsistent, r(21884)),
         (
             "foic-nonimproving-equality-step.lp",
             SolveResult::VACConsistent,
@@ -286,7 +282,7 @@ fn regression_test_instances_match_expected_bounds() {
         (
             "non-blocked-abandoned-ept.lp",
             SolveResult::VACConsistent,
-            rat(3048208983503626589, 762939453125000000),
+            rat(3417968, 1953125),
         ),
         (
             "prooflog-bc-forced-and-rc-fixed.lp",

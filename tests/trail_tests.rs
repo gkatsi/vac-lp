@@ -57,7 +57,7 @@ fn push_virtual_value() {
 #[test]
 fn push_propagated_fixes_variable() {
     let mut trail = Trail::new(4);
-    trail.push_propagated(VarId(0), true, ConstraintId(1));
+    trail.push_propagated(VarId(0), true, ConstraintId(1), 0);
     assert!(trail.is_fixed(VarId(0)));
     assert_eq!(trail.value(VarId(0)), Some(true));
 }
@@ -72,10 +72,13 @@ fn reason_virtual() {
 #[test]
 fn reason_propagated() {
     let mut trail = Trail::new(4);
-    trail.push_propagated(VarId(0), true, ConstraintId(5));
+    trail.push_propagated(VarId(0), true, ConstraintId(5), 0);
     assert!(matches!(
         trail.reason(VarId(0)),
-        Reason::Propagated(ConstraintId(5))
+        Reason::Propagated {
+            constraint: ConstraintId(5),
+            antecedent_end: 0
+        }
     ));
 }
 
@@ -191,9 +194,9 @@ fn iter_rev_yields_vars_in_reverse_push_order() {
     let mut t = Trail::new(4);
     let c0 = ConstraintId(0);
     t.push_virtual(VarId(0), true);
-    t.push_propagated(VarId(1), false, c0);
+    t.push_propagated(VarId(1), false, c0, 1);
     t.push_virtual(VarId(2), true);
-    t.push_propagated(VarId(3), false, c0);
+    t.push_propagated(VarId(3), false, c0, 3);
 
     let result: Vec<VarId> = t.iter_rev().collect();
     assert_eq!(result, vec![VarId(3), VarId(2), VarId(1), VarId(0)]);

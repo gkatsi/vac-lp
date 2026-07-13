@@ -21,7 +21,7 @@
 #   target/release/vac-lp --output-format json <instance.lp>
 #
 # file	stop_reason	num	den
-very-long-running.lp.xz	VAC-consistent	29534	1
+very-long-running.lp.xz	VAC-consistent	121099	4
 af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	714012224849	68719476736
-judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	451597915477	1073741824
-problem.lp.xz	VAC-consistent	591521	4
+judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	222756689237	536870912
+problem.lp.xz	VAC-consistent	563549	4

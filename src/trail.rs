@@ -12,7 +12,11 @@ pub enum Reason {
     /// Fixed in the virtual phase (rc ≥ θ).
     Virtual,
     /// Forced by propagation on this constraint.
-    Propagated(ConstraintId),
+    Propagated {
+        constraint: ConstraintId,
+        /// Trail length at the entry state used to compute the propagation.
+        antecedent_end: u32,
+    },
 }
 
 /// Chronological assignment stack.
@@ -71,10 +75,19 @@ impl Trail {
     }
 
     /// Push a propagated assignment.
-    pub fn push_propagated(&mut self, var: VarId, value: bool, constraint: ConstraintId) {
+    pub fn push_propagated(
+        &mut self,
+        var: VarId,
+        value: bool,
+        constraint: ConstraintId,
+        antecedent_end: u32,
+    ) {
         let pos = self.literals.len() as u32;
         self.position[var.0 as usize] = pos;
-        self.reason[var.0 as usize] = Reason::Propagated(constraint);
+        self.reason[var.0 as usize] = Reason::Propagated {
+            constraint,
+            antecedent_end,
+        };
         self.literals.push(Self::encode(var, value));
     }
 

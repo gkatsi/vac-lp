@@ -539,6 +539,16 @@ fn main() {
                     stats.blocked_epts,
                     stats.discarded_directions
                 );
+                println!(
+                    "Conflict diagnostics: resolutions={} cutoff_literals={} cancellations={} bound_rows={} selected_directions={} direction_vars={} direction_rows={}",
+                    stats.conflict_resolutions,
+                    stats.conflict_cutoff_literals,
+                    stats.conflict_cutoff_cancellations,
+                    stats.conflict_cutoff_bound_rows,
+                    stats.conflict_selected_directions,
+                    stats.conflict_direction_vars,
+                    stats.conflict_direction_rows,
+                );
                 println!("Time: {:.3}s", stats.elapsed.as_secs_f64());
                 {
                     let pct = |n: usize, d: usize| {
@@ -657,6 +667,34 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!(
             "\"discarded_directions\":{}",
             ctx.stats.discarded_directions
+        ),
+        format!(
+            "\"conflict_resolutions\":{}",
+            ctx.stats.conflict_resolutions
+        ),
+        format!(
+            "\"conflict_cutoff_literals\":{}",
+            ctx.stats.conflict_cutoff_literals
+        ),
+        format!(
+            "\"conflict_cutoff_cancellations\":{}",
+            ctx.stats.conflict_cutoff_cancellations
+        ),
+        format!(
+            "\"conflict_cutoff_bound_rows\":{}",
+            ctx.stats.conflict_cutoff_bound_rows
+        ),
+        format!(
+            "\"conflict_selected_directions\":{}",
+            ctx.stats.conflict_selected_directions
+        ),
+        format!(
+            "\"conflict_direction_vars\":{}",
+            ctx.stats.conflict_direction_vars
+        ),
+        format!(
+            "\"conflict_direction_rows\":{}",
+            ctx.stats.conflict_direction_rows
         ),
         format!(
             "\"blocked_vars_at_stop\":{}",

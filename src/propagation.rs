@@ -106,6 +106,10 @@ fn apply_forcings(
     buffers: &mut PropagationBuffers,
     vname: &impl Fn(crate::model::VarId) -> String,
 ) -> PropResult {
+    let antecedent_end = trail
+        .len()
+        .try_into()
+        .expect("trail length must fit in the reason representation");
     buffers.forcing_seen.clear();
     buffers.ordered_forcings.clear();
 
@@ -143,7 +147,7 @@ fn apply_forcings(
             val as u8,
             reason,
         );
-        trail.push_propagated(j, val, c_id);
+        trail.push_propagated(j, val, c_id, antecedent_end);
         slack.on_fix(problem.var_index, j, val);
 
         for other_c in problem.var_index.constraints_of(j) {

@@ -114,6 +114,20 @@ pub struct VacStats {
     /// would have had to coarsen (round down) rather than take exactly. Pure
     /// instrumentation for the scalar-backend study; does not affect the solve.
     pub nondyadic_steps: u64,
+    /// Propagated literals eliminated during conflict analysis.
+    pub conflict_resolutions: u64,
+    /// Later assignments encountered while making elimination rows chronological.
+    pub conflict_cutoff_literals: u64,
+    /// Later assignments eliminated by exact algebraic cancellation.
+    pub conflict_cutoff_cancellations: u64,
+    /// Domain-bound rows added to eliminate those later assignments.
+    pub conflict_cutoff_bound_rows: u64,
+    /// Conflict analyses that returned a valid direction.
+    pub conflict_selected_directions: u64,
+    /// Total nonzero variable coefficients in selected conflict directions.
+    pub conflict_direction_vars: u64,
+    /// Total nonzero constraint-row coefficients in selected conflict directions.
+    pub conflict_direction_rows: u64,
 }
 
 /// Check a single variable for a reduced-cost fixing opportunity.
@@ -617,7 +631,7 @@ fn extend_BC_closure(
                 // bound-inconsistent → prune. Report the reason constraint
                 // (the row that forced the opposite assignment).
                 let c = match trail.reason(j) {
-                    Reason::Propagated(e) => e,
+                    Reason::Propagated { constraint, .. } => constraint,
                     // A new fixing cannot already be Virtual: only rc-fixed vars
                     // are Virtual in the closure, and `rc_fixed_set` prevents a
                     // variable from being rc-fixed twice.
@@ -678,7 +692,7 @@ fn propagate_BC_to_fixpoint(
 /// bound contribution in their own rc.
 fn bank_closure_forcings(trail: &Trail, from: usize, rc: &mut ReducedCosts) {
     for (j, v) in trail.entries_from(from) {
-        if !matches!(trail.reason(j), Reason::Propagated(_)) {
+        if !matches!(trail.reason(j), Reason::Propagated { .. }) {
             continue;
         }
         let banked = rc.bank_forced_value(j, v);
@@ -797,7 +811,7 @@ fn log_bc_forced(
     prefix: usize,
 ) {
     for (j, v) in root_trail.entries_from(from) {
-        if matches!(root_trail.reason(j), Reason::Propagated(_)) && !bc_logged[j.0 as usize] {
+        if matches!(root_trail.reason(j), Reason::Propagated { .. }) && !bc_logged[j.0 as usize] {
             bc_logged[j.0 as usize] = true;
             bc_log.push((j, v, prefix));
         }
@@ -1327,7 +1341,11 @@ fn weaken_direction_with_root_units(
         if pos >= root_len {
             continue;
         }
-        let Reason::Propagated(reason_c) = trail.reason(j) else {
+        let Reason::Propagated {
+            constraint: reason_c,
+            ..
+        } = trail.reason(j)
+        else {
             continue;
         };
         let Some(val_j) = trail.value(j) else {
@@ -1763,7 +1781,7 @@ fn materialize_forcing_multipliers(
         if rc_fixed_set.get(jr).copied().flatten().is_some() {
             continue;
         }
-        let Reason::Propagated(c) = root_trail.reason(j) else {
+        let Reason::Propagated { constraint: c, .. } = root_trail.reason(j) else {
             continue;
         };
         let cr = c.0 as usize;
@@ -3084,6 +3102,14 @@ pub fn vac_with_stats(
                 &mut dir,
                 &mut conflict_buffers,
             );
+            let diagnostics = conflict_buffers.diagnostics();
+            stats.conflict_resolutions = diagnostics.resolutions;
+            stats.conflict_cutoff_literals = diagnostics.cutoff_literals;
+            stats.conflict_cutoff_cancellations = diagnostics.cutoff_cancellations;
+            stats.conflict_cutoff_bound_rows = diagnostics.cutoff_bound_rows;
+            stats.conflict_selected_directions = diagnostics.selected_directions;
+            stats.conflict_direction_vars = diagnostics.selected_direction_vars;
+            stats.conflict_direction_rows = diagnostics.selected_direction_rows;
 
             if matches!(ca_result, ConflictAnalysisResult::Abort) {
                 // Arithmetic overflow or R<=0: this theta level cannot make
@@ -3902,7 +3928,7 @@ mod tests {
         let model = b.build();
 
         let mut trail = Trail::new(model.num_vars);
-        trail.push_propagated(x, false, reason_c);
+        trail.push_propagated(x, false, reason_c, 0);
 
         let mut dir = Direction::new(model.num_vars, model.matrix.num_constraints());
         dir.set_coeff(x, r(-1));

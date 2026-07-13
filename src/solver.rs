@@ -160,6 +160,20 @@ pub struct SolveStats {
     pub blocked_epts: u64,
     /// Number of directions discarded before applying any EPT.
     pub discarded_directions: u64,
+    /// Propagated literals eliminated during conflict analysis.
+    pub conflict_resolutions: u64,
+    /// Later assignments encountered while making elimination rows chronological.
+    pub conflict_cutoff_literals: u64,
+    /// Later assignments eliminated by exact algebraic cancellation.
+    pub conflict_cutoff_cancellations: u64,
+    /// Domain-bound rows added to eliminate those later assignments.
+    pub conflict_cutoff_bound_rows: u64,
+    /// Conflict analyses that returned a valid direction.
+    pub conflict_selected_directions: u64,
+    /// Total nonzero variable coefficients in selected conflict directions.
+    pub conflict_direction_vars: u64,
+    /// Total nonzero constraint-row coefficients in selected conflict directions.
+    pub conflict_direction_rows: u64,
     /// Number of rounding-zero variables left set when the solve stopped.
     pub blocked_vars_at_stop: usize,
     /// Number of blocked constraints left set when the solve stopped.
@@ -562,6 +576,13 @@ impl Solver {
             ept_steps: vac_stats.ept_steps,
             blocked_epts: vac_stats.blocked_epts,
             discarded_directions: vac_stats.discarded_directions,
+            conflict_resolutions: vac_stats.conflict_resolutions,
+            conflict_cutoff_literals: vac_stats.conflict_cutoff_literals,
+            conflict_cutoff_cancellations: vac_stats.conflict_cutoff_cancellations,
+            conflict_cutoff_bound_rows: vac_stats.conflict_cutoff_bound_rows,
+            conflict_selected_directions: vac_stats.conflict_selected_directions,
+            conflict_direction_vars: vac_stats.conflict_direction_vars,
+            conflict_direction_rows: vac_stats.conflict_direction_rows,
             blocked_vars_at_stop,
             blocked_constraints_at_stop,
             elapsed: start.elapsed(),
