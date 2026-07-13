@@ -1,26 +1,28 @@
 # VAC-LP
 
-A Rust library that computes feasible dual lower bounds for 0/1 linear programs
-with integer coefficients. It implements a variant of Virtual Arc Consistency (VAC)
-specialized for linear constraints, using CDCL-style conflict analysis to extract
-improving dual directions.
+A Rust library that computes valid lower bounds for 0/1 linear programs with
+integer coefficients. It implements a variant of Virtual Arc Consistency (VAC)
+specialized for linear constraints, combining dual improvements with Boolean
+bound propagation and chronological conflict analysis.
 
-The solver is not a general-purpose LP solver. It targets LP relaxations of integer
-programs arising in MaxSAT, WCSP, and similar combinatorial optimization contexts,
-and is designed to be called repeatedly as a preprocessing or bounding component
+The solver is not a general-purpose LP solver. It targets Boolean linear models
+arising in MaxSAT, WCSP, and similar combinatorial optimization contexts, and is
+designed to be called repeatedly as a preprocessing or bounding component
 inside a larger solver.
 
 ## Key properties
 
-- **Feasibility guarantee**: the returned dual solution is always valid; the lower
-  bound never exceeds the true LP optimum.
+- **Lower-bound guarantee**: the bound never exceeds the 0/1 optimum. Pure EPT
+  updates are LP-dual valid; Boolean bound-consistency forcing can additionally
+  bank integer-valid improvements above the LP relaxation optimum.
 - **Incrementality**: `add_variable`, `add_constraint`, and `decompose_slack` all
   warm-start from the current dual state; repeated `solve()` calls are idempotent
   once VAC-consistent.
-- **Determinism**: time is measured in abstract ticks rather than wall-clock time,
-  so results are reproducible across machines and runs.
-- **Exact arithmetic**: all dual values are `Ratio<i64>`; no floating-point rounding
-  errors can produce an invalid bound.
+- **Determinism**: budgets use abstract ticks rather than wall-clock time, so a
+  fixed binary follows the same budgeted trajectory across runs.
+- **Exact arithmetic**: the default backend stores exact dyadic values; the
+  `--no-default-features` reference backend uses `Ratio<i64>`. Neither silently
+  rounds scalar operations.
 - **C++ interop**: the library exposes a `cxx`-based FFI and builds as both an `rlib`
   and a static library (`libvac_lp.a`).
 
@@ -45,16 +47,22 @@ At a high level:
    the resulting Equivalence Preserving Transformation (EPT) to tighten the dual.
 2. **VAC loop**: pick a threshold θ and virtually fix all variables
    whose reduced cost exceeds θ. Propagate, detect conflicts, use
-   linear combinations of existing constraints to analyze each
-   conflict and get an improving direction, solve another knapsack LP
+   a single chronological reverse-trail analysis to combine existing
+   constraints into an improving direction, solve another knapsack LP
    to find the maximum feasible step, then apply the EPT for that
    direction with the computed step. Repeat until no conflicts remain
    at the current θ (or we exhaust precision), then halve θ.
 3. **Termination**: stop when θ is negligibly small (VAC-consistent), when the problem
    is found infeasible, or when the tick budget is exhausted.
 
-All computations are made with exact bounded rationals. Exceeding the
-precision of the rational type cuts off progress in that direction.
+See [`ALGORITHM.md`](ALGORITHM.md) for the implemented reason representation,
+the previous cyclic conflict analysis, chronological weakening, and EPT
+details. Completed design and performance investigations are recorded in
+[`NOTEBOOK.md`](NOTEBOOK.md); [`PERF_FINDINGS.md`](PERF_FINDINGS.md) contains
+only performance ideas that have not yet been explored.
+
+All computations use exact bounded scalar values. A non-representable
+operation blocks or abandons that candidate rather than silently rounding it.
 
 ## Rust API
 
@@ -103,7 +111,7 @@ let mut solver = Solver::with_budget(1_000_000);
 ```
 
 Ticks are deterministic integer counters calibrated to approximate wall-clock time on
-a target machine. 
+a target machine.
 
 ### Incremental use
 
@@ -166,8 +174,9 @@ Options:
   -q, --quiet               Print only the lower bound value
 ```
 
-The input format is a subset of CPLEX `.lp` with integer coefficients. The binary
-solves the LP relaxation (integrality is relaxed to [0, 1] bounds).
+The binary accepts the supported CPLEX `.lp` and MPS subsets, including gzip and
+xz-compressed input. User variables are normalized to the Boolean domain; the
+solver computes a bound for the resulting 0/1 problem.
 
 ```
 $ ./target/debug/vac-lp instances/tiny/worked_example.lp
@@ -232,8 +241,11 @@ machine, not to adjust to each individual user's hardware.
 ```bash
 cargo build                           # debug build
 cargo build --release                 # optimised build
-cargo test --workspace                # full test suite
-cargo clippy --workspace -- -D warnings  # lints (must be clean)
+cargo test --workspace                # dyadic test suite
+cargo test --workspace --no-default-features  # rational test suite
+cargo clippy --workspace --lib --bins --tests -- -D warnings
+cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 ```
 
-CI is configured in `.gitlab-ci.yml` and runs fmt, clippy, tests, and bench on every push.
+CI is configured in `.gitlab-ci.yml` and runs lint, tests, benchmark
+compile-checks, and regression checks on every push.

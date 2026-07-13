@@ -10,7 +10,6 @@
 *lp.data
 
 # Local performance-review scratch notes (carry a "DO NOT COMMIT" banner)
-/PERF_FINDINGS.md
 /PERF_REVIEW_*.md
 
 # Local build / benchmark artifacts

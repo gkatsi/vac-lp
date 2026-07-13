@@ -53,8 +53,8 @@ instances/        CPLEX .lp test instances
 
 - **δ_∅** (`delta_zero`) — the global lower bound accumulated so far.
 - **rc[j]** — signed reduced cost for variable j: `rc[j] = rc[j][0] − rc[j][1]`.
-  - `rc0(j) = max(−rc[j], 0)` — cost of setting x_j = 0.
-  - `rc1(j) = max( rc[j], 0)` — cost of setting x_j = 1.
+  - `rc0(j) = max( rc[j], 0)` — cost of setting x_j = 0.
+  - `rc1(j) = max(−rc[j], 0)` — cost of setting x_j = 1.
 - **rc_slack[i]** — dual multiplier for constraint i (also called the slack reduced cost).
 - **θ (theta)** — variable-fixing threshold; halved each pass when no progress.
 - **EPT** — Elementary Projection Transform: updates rc, rc_slack, delta_zero by applying a direction.
@@ -95,12 +95,14 @@ terminology specific to this codebase, unless necessary to express yourself.
     manifest re-derived). Never bend an algorithm to chase a prior bound. When a change is
     deliberately non-bit-identical, say so and re-pin the affected `expected*.tsv` /
     exact-tick fixtures to the new values.
-- **Rational arithmetic**: all intermediate values use exact `Ratio<i64>`; overflow is
-  detected conservatively and triggers a rounding-zero reset rather than incorrect bounds.
+- **Scalar arithmetic**: the default backend stores exact dyadic values and the
+  `--no-default-features` oracle stores exact `Ratio<i64>` values. Checked operations never
+  round silently. Non-representable candidates are blocked or abandoned; a positive EPT step
+  may be rounded downward to a representable dyadic step without violating feasibility.
 
 ## Coding conventions
 
-- Section references like `§4.2` point to `PLAN.md` or `IMPLEMENTATION.md`.
+- `ALGORITHM.md` describes the current solver and is the authoritative algorithm reference.
 - Newtypes `VarId(u32)` and `ConstraintId(u32)` are used everywhere; never pass bare integers
   where an ID is expected.
 - `ReducedCosts` is the single source of truth for all dual state; do not cache rc values

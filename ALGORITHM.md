@@ -1,13 +1,12 @@
 # VAC-LP: Implemented Algorithm
 
 This document describes the algorithm that is actually implemented in the
-current solver. It is intentionally higher-level than `PLAN.md`: it focuses on
-the mathematical objects the solver maintains, the solving loop, and the
-algorithmic choices that materially affect behavior.
+current solver. It focuses on the mathematical objects the solver maintains,
+the solving loop, and the choices that materially affect behavior.
 
 ## 1. Scope
 
-The solver computes a dual lower bound for a 0/1 linear program by combining:
+The solver computes a lower bound for a 0/1 linear program by combining:
 
 - F∅IC-style single-constraint dual improvements
 - VAC-style virtual fixing
@@ -16,8 +15,11 @@ The solver computes a dual lower bound for a 0/1 linear program by combining:
 - CDCL-style conflict analysis
 - EPT updates along derived directions
 
-It is a bounder, not a general LP optimizer. The maintained dual is intended
-to remain feasible, but the resulting lower bound need not be optimal.
+It is a bounder, not a general LP optimizer. Pure EPT updates maintain an LP
+dual bound. Bound-consistency forcing additionally uses the Boolean domain and
+can bank an integer-valid improvement above the LP relaxation optimum. The
+general guarantee is therefore `delta_zero <= IP_opt`, not necessarily
+`delta_zero <= LP_opt`.
 
 ## 2. Normalized Boolean Problem
 
@@ -112,28 +114,31 @@ inconsistencies fail immediately instead of silently propagating.
 
 ## 5.1 Arithmetic Model
 
-The solver uses exact rational arithmetic throughout the algorithm.
+The scalar backend is selected at compile time:
 
-This has two algorithmic consequences:
+- the default backend is an exact dyadic value `base * 2^exp`
+- `--no-default-features` selects the exact `Ratio<i64>` reference backend
 
-- step sizes and lower-bound increments are exact rational quantities
-- breakpoint comparisons are exact, not floating-point approximations
-
-The implementation still uses bounded integer storage for rational numerators
-and denominators, so arithmetic is exact only within that representable range.
+Neither backend uses floating-point arithmetic or silently rounds scalar
+operations. A dyadic operation fails when its exact result is not dyadic; a
+rational operation fails when the bounded numerator or denominator cannot
+represent the result. Breakpoint and candidate step calculations use exact
+`Ratio<i64>` values. Before applying a step, the dyadic backend may round the
+positive step downward to a representable dyadic value, preserving feasibility.
 
 The implemented policy is:
 
 - candidate deductions and candidate resolution steps use checked arithmetic
 - if a candidate derivation cannot be represented safely, it is abandoned
 - if a positive EPT step has been chosen but applying it would make some
-  variable reduced costs unrepresentable, the EPT is abandoned and those
-  variables are marked `rounding_zero`
+  variable reduced costs unrepresentable, the EPT is abandoned and the
+  introducing constraints are blocked for the current `theta` level; the
+  offending variables are also recorded as `rounding_zero`
 - if the accepted step fails in a non-variable update, or if a slack hard cap
   forces `k = 0`, that is treated as an internal algorithm bug
 
-There is no floating-point-style underflow notion. The relevant failure mode is
-exact-rational overflow or unrepresentability.
+There is no floating-point-style underflow notion. The relevant failure modes
+are integer overflow and backend representability.
 
 ## 5.2 `rounding_zero`
 
@@ -186,9 +191,10 @@ solver before the `solve()` call.
 Before the VAC loop, the solver applies single-constraint dual improvements in
 the style of F∅IC:
 
-- each constraint is examined independently
+- constraints are examined independently in `ConstraintId` order
 - the corresponding continuous knapsack relaxation is solved
 - when an improving EPT exists, the dual is updated and the lower bound rises
+- full passes repeat until a pass produces no improvement
 
 This is the zero-context strengthening phase before multi-constraint VAC
 starts.
@@ -238,183 +244,147 @@ This can produce:
 - an LP-dual conflict, meaning the row multiplier should increase beyond the
   current slack price
 
-## 8. Reasons Are Clausal
+## 8. Propagation Reasons and Chronology
 
-Propagation reasons are not treated as full residual rows blindly.
+Each propagated assignment stores a lazy reason:
 
-For a propagated literal, the solver marks only the fixed literals that were
-actually necessary to cause the propagation or the conflict. This clausal
-reason discipline matters because:
+```rust
+Reason::Propagated {
+    constraint: ConstraintId,
+    antecedent_end: u32,
+}
+```
 
-- conflict analysis resolves only through literals that genuinely caused the
-  propagation
-- fixed literals that were irrelevant to the propagation are not supposed to
-  pollute the derived direction
+`antecedent_end` is the trail length at the entry state used to calculate that
+batch of deductions. Assignments produced by the same propagation batch share
+the cutoff. Bound propagation and the later knapsack propagation stage capture
+separate cutoffs because the latter can observe assignments produced by the
+former.
 
-Before resolving through a propagation reason, the solver specializes that
-reason to the propagated literal currently being eliminated.
+The reason does not store a materialized explanation. Conflict analysis
+reconstructs one from the model row only if it resolves that assignment. When
+identifying the clausal part of a reason, it marks only fixed assignments that:
 
-Start from the source reason row `E` and a propagated pivot literal `x_j`.
-If the same row `E` also propagated sibling literals `x_k`, those sibling
-literals are discharged through the canonical Boolean bound rows that fix them
-at their propagated values. The weakened reason is the inequality implied by:
+- occur before `antecedent_end`, and
+- damage the relevant oriented row, so they could contribute to the forcing.
 
-- the original source row `E`
-- the bound rows for the sibling literals propagated by `E`
+For ordinary bound propagation, this cutoff has the usual implication meaning:
+the earlier assignments were the state in which the row forced the propagated
+value. A knapsack reduced-cost fixing is different. Its full justification also
+depends on the local reduced costs and knapsack price, which are not retained in
+`Reason`. In that case the stored constraint is used as a valid algebraic
+elimination row, not claimed to be a complete CDCL implication certificate.
 
-So the weakening is not an arbitrary deletion of literals. It is a valid
-derived inequality obtained by combining the source row with bound rows. If the
-source row is an equality, only the one-sided inequality that actually forced
-`x_j` is kept.
+The missing price does not change the source-row multiplier needed for that
+elimination. If a knapsack certificate scales row `E` by a price `y`, eliminating
+pivot `x_j` uses multiplier `-c_j / (y a_Ej)` on the scaled row, for a net
+contribution of `-c_j / a_Ej` times `E`. Retaining the price would be necessary
+to validate the fixing itself or to reconstruct a different derived reason, but
+not for the current algebraic pivot.
 
-This weakening is per propagated literal, not per original row. Different
-propagated literals explained by the same source constraint can therefore have
-different weakened reasons.
+## 9. Single-Pass Chronological Conflict Analysis
 
-Example:
+Conflict analysis starts with the conflicting row, oriented by `sigma = +1`
+for undershoot and LP-dual conflicts and `sigma = -1` for equality overshoot.
+It records signed variable coefficients, inequality-slack coefficients,
+equality weights, and the row RHS.
 
-- source row: `-x - y + d >= 0`
-- bound used in the propagation proof: `d = 0`
-- weakened reason for propagating `x = 0`: `-x >= 0`
-- weakened reason for propagating `y = 0`: `-y >= 0`
+The root closure is a trail prefix below a conflict-analysis wall. Its
+assignments are treated as fixed facts and folded into the effective RHS;
+conflict analysis traverses only the trail suffix above the wall.
 
-The two weakened reasons come from the same source row, but they are distinct
-derived inequalities tailored to different propagated literals.
+The implemented traversal is:
 
-This is one of the main differences between the implemented algorithm and a
-naive linear-resolution scheme.
+1. Mark the fixed assignments that can contribute to the conflicting row.
+2. Score the unmodified conflict row as an EPT candidate.
+3. Walk the trail suffix exactly once in reverse order.
+4. Skip a variable if it is absent from the direction, its assignment does not
+   damage the current coefficient sign, it is not marked as part of the clausal
+   reason, or its reason constraint is blocked.
+5. Leave virtual assignments terminal. For a propagated assignment `x_j`,
+   reconstruct its reason row at the stored cutoff.
+6. Add the unique multiple `lambda = -c_j / a_Ej` that eliminates `x_j`.
+7. Score the final resolved direction and return the better of the initial and
+   final candidates according to their exact prospective EPT gain.
 
-## 9. Conflict Analysis
+The `theta` threshold does not decide which marked propagated assignments are
+resolved. Resolution is driven by the current direction sign and the clausal
+reason. Variables flagged `rounding_zero` are skipped for the current theta
+level.
 
-Conflict analysis starts from a conflicting row and derives an improving
-direction by walking backward on the trail.
+### 9.1 Making an Elimination Row Chronological
 
-Important implemented choices:
+A source row can contain assignments made at or after `antecedent_end`. They
+cannot be used as antecedents of the propagation. Simply deleting their terms
+would not preserve a valid linear combination, so conflict analysis normally
+eliminates them with the canonical domain rows `x_k >= 0` or `-x_k >= -1`.
 
-- virtual literals are terminal: they are not resolved further, but they also
-  remain in the direction as signed literals rather than being substituted as
-  constants
-- propagated variables are resolved through a per-literal weakened form of
-  their reason row when such a weakening is available
-- equalities contribute signed resolution weights
-- inequalities contribute slack-direction coefficients
+If the oriented reason row after this preprocessing is
 
-The weakening state is persistent across passes. For each source row `E`, the
-solver records which propagated literals have already been resolved through
-`E`. On a later use of `E`, the row is weakened by discharging exactly those
-previously resolved sibling literals through the corresponding Boolean bound
-rows.
+`E_j = E + sum_t alpha_t B_t`,
 
-This is intentionally narrower than a general "use every fixed contributor in
-the proof" weakening. Virtual decisions, root implications, and unrelated
-earlier propagations are not discharged here. The goal is a minimal change to
-the current implementation: when one source row propagates several literals,
-later reuses of that row first weaken away the siblings already resolved in
-earlier passes.
+then resolution with `lambda` contributes `lambda` to the source row and
+`lambda alpha_t` to each domain-bound row. Those rows are ordinary inequalities
+in the working model, so their contributions appear as ordinary slack
+coefficients in the direction.
 
-The weakening is performed before any conflict-analysis multiplier `lambda` is
-applied. It is therefore a symbolic preprocessing of the reason row, not a
-second-stage arithmetic update on top of an already-scaled row.
+There is one deliberately stronger case. Before adding a domain-bound row, the
+solver checks the coefficient that would result from retaining the source-row
+term:
 
-If the weakened reason for pivot `x_j` is written as
+`c_k' = c_k + lambda a_Ek`.
 
-`E_j = E + sum_t alpha_t B_t`
+If `c_k' = 0` exactly, the term is retained and cancels algebraically. No later
+assignment then remains in the resulting direction, so the chronological
+invariant holds without weakening. If the cancellation check is not
+representable, the solver safely falls back to domain-bound weakening.
 
-where `E` is the original source row and `B_t` are Boolean bound rows, then
-resolving with multiplier `lambda` means:
+After each resolution, every fixed variable introduced with a nonzero
+coefficient is earlier than the pivot. Consequently a single reverse traversal
+is sufficient: conflict analysis never needs to revisit an already passed
+assignment.
 
-- the source row `E` receives multiplier contribution `lambda`
-- each bound row `B_t` receives multiplier contribution `lambda alpha_t`
+### 9.2 Why the Previous Analysis Was Cyclic
 
-So the weakening contributions are carried through conflict analysis exactly as
-ordinary row multipliers. Bound rows are ordinary inequalities in the working
-model, so their contributions appear in the direction as ordinary slack
-coefficients on those bound constraints.
+The previous reason representation stored only a constraint ID. Conflict
+analysis reconstructed the complete row from the current trail, not the state
+in which the propagation had occurred. A row that propagated several siblings
+could therefore introduce a sibling assigned later, including one already
+passed by the reverse iterator. Equality rows could also reintroduce one
+another's pivots.
 
-Conflict analysis is multi-pass rather than a single reverse-trail scan.
+That implementation terminated by making repeated reverse-trail passes,
+allowing a source row at most once per pass, remembering siblings previously
+resolved through each row, and weakening those siblings on later reuse. The
+result was algebraically valid, but its explanation interpretation was hard to
+justify: a propagation could effectively be resolved using an assignment that
+did not exist when the propagation was made. Its stronger bounds on some
+instances depended on whichever direction this cyclic process happened to
+construct, rather than on a chronological implication argument.
 
-### 9.1 Multi-Pass Trail Traversal
+The cutoff design removes that ambiguity. A later assignment may participate
+only through a valid domain-bound weakening or through exact algebraic
+cancellation that removes it from the combined direction. The change is not
+trajectory preserving: VAC has no unique fixpoint, and chronological weakening
+can produce either better or worse bounds. Corpus measurements favored keeping
+exact cancellation because it avoids many unnecessary domain-bound rows while
+retaining the acyclic justification.
 
-The solver keeps:
+### 9.3 Candidate Directions
 
-- `resolved_by_reason[E]`: the set of propagated literals previously resolved
-  through source row `E`
-- `used_stamp[E]`: the most recent trail pass in which `E` has been used
-- `current_pass`: the current pass stamp
+Resolution is not monotone with respect to EPT gain. The fully resolved
+direction can acquire earlier breakpoints or tighter slack caps than the raw
+conflict row. The solver therefore evaluates both:
 
-At the beginning of each pass, `current_pass` is incremented. If the stamp
-space is exhausted, the solver resets all `used_stamp[E]` entries to `0` and
-restarts from `1`. This avoids clearing a large `used_in_pass` array on every
-extra pass.
+- the initial conflict direction
+- the direction after the single reverse traversal
 
-Within one pass, each source row may be used at most once. Across passes, the
-same source row may be used again, but only in its weakened form.
-
-The traversal criterion is not "active reduced cost below `theta`". The solver
-focuses only on damaging zero-cost literals:
-
-- if `c_j > 0`, the current trail value must be `x_j = 0` and `rc1(j) = 0`
-- if `c_j < 0`, the current trail value must be `x_j = 1` and `rc0(j) = 0`
-
-Only such literals can create an immediate zero-step bottleneck in EPT, so
-they are the literals conflict analysis tries to eliminate.
-
-Each pass is:
-
-1. walk the trail backward
-2. skip literals not currently present in the direction
-3. skip literals whose current assignment no longer damages the current sign of
-   the direction coefficient
-4. if the literal lies in the root prefix, try root/bound weakening instead of
-   reason resolution
-5. if it is propagated by a row `E` and `used_stamp[E] != current_pass`,
-   resolve with `Weaken(E, resolved_by_reason[E])`
-6. mark `used_stamp[E] = current_pass` and append the pivot literal to
-   `resolved_by_reason[E]`
-7. after every successful transformation, rerun root/bound weakening eagerly
-   and score the resulting direction as a candidate
-
-The pass stops at the beginning of the trail. Then:
-
-- if the pass made no successful transformation, conflict analysis terminates
-- otherwise, if damaging zero-cost propagated literals still remain, another
-  backward pass starts
-
-So the implemented approximation is not a full worklist/fixpoint analysis. It
-uses repeated backward passes because that tends to cover most propagation
-steps quickly, and those earlier intermediate directions can produce better EPT
-steps than a fully closed derivation.
-
-### 9.2 Candidate Directions
-
-Conflict analysis does not automatically return the most-resolved direction.
-Instead, after each successful resolution or root/bound weakening, the solver
-considers the current post-root-weakened direction as an EPT candidate and
-keeps the best one seen.
-
-The intended reason is algorithmic rather than logical: more resolution is not
-monotone with respect to EPT gain. A later pass may remove literals that were
-helping the current one-dimensional dual improvement, or may replace them with
-low-breakpoint literals or positive slack coefficients that cap the step
-earlier.
-
-The result returned by conflict analysis is therefore the best intermediate
-direction found during the multi-pass process, not necessarily the last one.
-
-The result is a sparse direction containing:
-
-- signed variable coefficients
-- inequality-slack coefficients
-- equality weights
-- a positive RHS
-
-Negative variable coefficients are allowed and preserved. The solver does not
-try to rewrite the direction so that every variable coefficient becomes
-positive.
-
-Reduced-cost-fixed literals are also allowed to remain in the direction. They
-are handled later through the current variable bounds rather than being folded
-out during conflict analysis.
+For each candidate it computes the actual step-size result using the same
+breakpoint and hard-cap logic as EPT. A finite candidate is scored by
+`effective_rhs * step`; an unbounded improving direction is preferred. The
+selected sparse direction may contain signed variable coefficients,
+inequality-slack coefficients, equality weights, and reduced-cost-fixed
+literals. Fixed literals are interpreted later through the effective RHS.
 
 ## 10. EPT Step Size
 
@@ -456,31 +426,19 @@ The step-size logic can return:
 - discard, if the best step is effectively zero
 - infeasible, if the direction remains improving without any finite cap
 
-### 10.1 Candidate Scoring Proxy
+### 10.1 Candidate Scoring
 
-When conflict analysis compares intermediate directions, it uses a conservative
-proxy for eventual EPT gain rather than the amount of performed resolution.
+Conflict analysis compares candidates with the actual step-size computation,
+including both signs of variable coefficients, current fixed-variable bounds,
+and inequality-slack hard caps. For a finite positive step `k`, the score is
 
-The proxy starts from the effective RHS
+`score(dir) = R_eff * k`.
 
-`R_eff = R - sum_fixed c_j v_j`
-
-and computes:
-
-- any hard cap from positive inequality-slack coefficients
-- a breakpoint sweep using only positive variable coefficients
-
-So if `c_j > 0`, the proxy uses breakpoint `rc1(j) / c_j`; negative
-coefficients are ignored in the conservative score. The first positive-only
-bottleneck, combined with the slack hard cap, gives a proxy step size
-`k_proxy`. The candidate score is then
-
-`score(dir) = R_eff * k_proxy`
-
-This is deliberately conservative. It favors directions that retain a large
-positive effective RHS and delay their first real positive-literal bottleneck,
-while penalizing directions that accumulate immediate slack caps or other
-obvious zero-step structure.
+A direction reported as improving without a finite cap is treated as the best
+candidate. A discarded or nonpositive step is not a candidate. This score is
+used only to choose a direction; the selected direction's step is recomputed in
+the main VAC loop, where backend coarsening and root-unit weakening are also
+considered.
 
 ### 10.2 Zero-Step Slack Hard Caps
 
@@ -582,7 +540,9 @@ is characterized by four algorithmic choices:
    variable machinery.
 2. Root bound propagation is part of the solving loop and is rerun when the
    reduced-cost-fixed set grows.
-3. Conflict analysis uses clausal reasons rather than full residual rows.
+3. Propagated reasons record a chronological cutoff, and conflict analysis uses
+   a single reverse traversal with valid domain-bound weakening and selective
+   exact cancellation.
 4. Arithmetic representability failures on variable updates are handled by
    abandoning the EPT and suppressing the offending variables via
    `rounding_zero`.
