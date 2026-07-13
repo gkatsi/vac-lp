@@ -5,10 +5,8 @@
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::ept::{EptBuffers, EptStepResult, compute_step_size_with_buffers};
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
-use crate::rational::Rational;
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
@@ -345,46 +343,70 @@ fn effective_rhs_fixed(dir: &Direction, fixed_set: &[Option<bool>]) -> Option<Ac
     Some(rhs)
 }
 
-fn consider_candidate(
+/// Approximate the exact candidate gain `effective_rhs * step` with a native
+/// floating-point breakpoint sweep. This is used only to choose which candidate
+/// conflict direction receives the exact step-size computation in the caller;
+/// it never changes or certifies dual state.
+fn candidate_proxy_score(
     dir: &Direction,
     rc: &ReducedCosts,
     rc_fixed_set: &[Option<bool>],
-    ept_buffers: &mut EptBuffers,
-    best_dir: &mut Direction,
-    has_best_dir: &mut bool,
-    best_score: &mut Option<Rational>,
-) {
-    let Some(rhs) = effective_rhs_fixed(dir, rc_fixed_set) else {
-        return;
-    };
-    // The step `k` is an exact `Rational` (the structural step before any
-    // backend coarsening), so the comparison score is computed in rationals.
-    let rhs = rhs.to_rational().expect("effective rhs fits in Ratio<i64>");
-    let mut tmp_ticks = TickCounter::unlimited();
-    let score =
-        match compute_step_size_with_buffers(dir, rc, &mut tmp_ticks, rc_fixed_set, ept_buffers) {
-            EptStepResult::Step(k) | EptStepResult::HeadroomCappedStep { applied_k: k, .. }
-                if k > Rational::from(0) =>
-            {
-                match Scalar::checked_mul(rhs, k) {
-                    Some(v) => v,
-                    None => return,
-                }
-            }
-            EptStepResult::Infeasible => Rational::from(i64::MAX / 4),
-            EptStepResult::Discard => return,
-            EptStepResult::Step(_) | EptStepResult::HeadroomCappedStep { .. } => return,
-        };
-    if best_score.as_ref().is_none_or(|best| score > *best) {
-        *best_score = Some(score);
-        best_dir.copy_from_active(dir);
-        *has_best_dir = true;
+    breakpoints: &mut Vec<(f64, f64)>,
+) -> Option<f64> {
+    let rhs = effective_rhs_fixed(dir, rc_fixed_set)?.to_f64();
+
+    let mut hard_cap: Option<f64> = None;
+    for &i in dir.dirty_slacks() {
+        let d_i = dir.slack_coeff(i).to_f64();
+        if d_i > 0.0 {
+            let cap = rc.rc_slack(i).to_f64() / d_i;
+            hard_cap = Some(hard_cap.map_or(cap, |previous| previous.min(cap)));
+        }
+    }
+    if hard_cap == Some(0.0) {
+        return None;
+    }
+
+    breakpoints.clear();
+    let mut slope = rhs;
+    for &j in dir.dirty_vars() {
+        let c_j = dir.coeff(j).to_f64();
+        if c_j == 0.0 || rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
+            continue;
+        }
+        if c_j > 0.0 {
+            breakpoints.push((rc.rc1(j).to_f64() / c_j, -c_j));
+        } else {
+            let abs_c = -c_j;
+            slope += abs_c;
+            breakpoints.push((rc.rc0(j).to_f64() / abs_c, -abs_c));
+        }
+    }
+    breakpoints.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+
+    for &(step, slope_delta) in breakpoints.iter() {
+        if let Some(cap) = hard_cap
+            && cap < step
+        {
+            return (cap > 0.0).then_some(rhs * cap);
+        }
+        slope += slope_delta;
+        if slope <= 0.0 {
+            return (step > 0.0).then_some(rhs * step);
+        }
+    }
+
+    match hard_cap {
+        Some(cap) if cap > 0.0 => Some(rhs * cap),
+        _ => Some(f64::INFINITY),
     }
 }
 
 pub(crate) struct ConflictBuffers {
     best_dir: Direction,
-    candidate_ept: EptBuffers,
+    fallback_dir: Direction,
+    fallback_available: bool,
+    candidate_breakpoints: Vec<(f64, f64)>,
     lower_bounds: Vec<Option<ConstraintId>>,
     upper_bounds: Vec<Option<ConstraintId>>,
     marked: Vec<u32>,
@@ -412,7 +434,9 @@ impl ConflictBuffers {
     pub(crate) fn new(num_vars: usize, num_constraints: usize) -> Self {
         Self {
             best_dir: Direction::new(num_vars, num_constraints),
-            candidate_ept: EptBuffers::default(),
+            fallback_dir: Direction::new(num_vars, num_constraints),
+            fallback_available: false,
+            candidate_breakpoints: Vec::new(),
             lower_bounds: Vec::new(),
             upper_bounds: Vec::new(),
             marked: vec![0; num_vars],
@@ -428,6 +452,46 @@ impl ConflictBuffers {
 
     pub(crate) fn diagnostics(&self) -> ConflictDiagnostics {
         self.diagnostics
+    }
+
+    fn consider_candidate(
+        &mut self,
+        dir: &Direction,
+        rc: &ReducedCosts,
+        rc_fixed_set: &[Option<bool>],
+        best_score: &mut Option<f64>,
+        fallback_score: &mut Option<f64>,
+    ) {
+        let Some(score) =
+            candidate_proxy_score(dir, rc, rc_fixed_set, &mut self.candidate_breakpoints)
+        else {
+            return;
+        };
+        if best_score.as_ref().is_none_or(|best| score > *best) {
+            if best_score.is_some() {
+                self.fallback_dir.copy_from_active(&self.best_dir);
+                *fallback_score = *best_score;
+            }
+            *best_score = Some(score);
+            self.best_dir.copy_from_active(dir);
+        } else if fallback_score
+            .as_ref()
+            .is_none_or(|fallback| score > *fallback)
+        {
+            *fallback_score = Some(score);
+            self.fallback_dir.copy_from_active(dir);
+        }
+    }
+
+    /// Replace the proxy winner with the runner-up after exact validation has
+    /// discarded the winner. Conflict analysis currently produces at most two
+    /// candidates, so one reusable fallback direction is sufficient.
+    pub(crate) fn select_fallback(&mut self, dir: &mut Direction) -> bool {
+        if !std::mem::take(&mut self.fallback_available) {
+            return false;
+        }
+        std::mem::swap(dir, &mut self.fallback_dir);
+        true
     }
 
     fn prepare_for_conflict(&mut self, matrix: &ConstraintMatrix, nv: usize) {
@@ -739,17 +803,10 @@ pub(crate) fn analyze_conflict_with_buffers(
             .join(", ")
     );
 
-    let mut has_best_dir = false;
-    let mut best_score: Option<Rational> = None;
-    consider_candidate(
-        dir,
-        rc,
-        rc_fixed_set,
-        &mut buffers.candidate_ept,
-        &mut buffers.best_dir,
-        &mut has_best_dir,
-        &mut best_score,
-    );
+    let mut best_score: Option<f64> = None;
+    let mut fallback_score: Option<f64> = None;
+    buffers.fallback_available = false;
+    buffers.consider_candidate(dir, rc, rc_fixed_set, &mut best_score, &mut fallback_score);
 
     let _ = theta;
     let mut resolution_progress = false;
@@ -1013,18 +1070,11 @@ pub(crate) fn analyze_conflict_with_buffers(
     }
 
     if resolution_progress {
-        consider_candidate(
-            dir,
-            rc,
-            rc_fixed_set,
-            &mut buffers.candidate_ept,
-            &mut buffers.best_dir,
-            &mut has_best_dir,
-            &mut best_score,
-        );
+        buffers.consider_candidate(dir, rc, rc_fixed_set, &mut best_score, &mut fallback_score);
     }
 
-    if has_best_dir {
+    buffers.fallback_available = fallback_score.is_some();
+    if best_score.is_some() {
         std::mem::swap(dir, &mut buffers.best_dir);
     }
 
@@ -1074,7 +1124,9 @@ pub(crate) fn analyze_conflict_with_buffers(
 
 #[cfg(test)]
 mod tests {
-    use super::row_term_exactly_cancels;
+    use super::{Direction, candidate_proxy_score, row_term_exactly_cancels};
+    use crate::model::VarId;
+    use crate::reduced_costs::ReducedCosts;
     use crate::scalar::a as r;
 
     #[test]
@@ -1087,5 +1139,57 @@ mod tests {
     #[test]
     fn cancellation_probe_overflow_falls_back_to_weakening() {
         assert!(!row_term_exactly_cancels(r(i64::MAX), r(2), 2));
+    }
+
+    #[test]
+    fn candidate_proxy_scores_structural_gain() {
+        let rc = ReducedCosts::new(&[2], 0);
+        let mut breakpoints = Vec::new();
+
+        let mut dir = Direction::new(1, 0);
+        dir.rhs = r(1);
+        dir.set_coeff_with_source(VarId(0), r(1), None);
+        assert_eq!(
+            candidate_proxy_score(&dir, &rc, &[None], &mut breakpoints),
+            Some(2.0)
+        );
+
+        dir.set_coeff_with_source(VarId(0), r(2), None);
+        assert_eq!(
+            candidate_proxy_score(&dir, &rc, &[None], &mut breakpoints),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn candidate_proxy_retains_runner_up() {
+        let rc = ReducedCosts::new(&[2], 0);
+        let mut buffers = super::ConflictBuffers::new(1, 0);
+        let mut best_score = None;
+        let mut fallback_score = None;
+
+        let mut winner = Direction::new(1, 0);
+        winner.rhs = r(1);
+        winner.set_coeff_with_source(VarId(0), r(1), None);
+        buffers.consider_candidate(&winner, &rc, &[None], &mut best_score, &mut fallback_score);
+
+        let mut runner_up = Direction::new(1, 0);
+        runner_up.rhs = r(1);
+        runner_up.set_coeff_with_source(VarId(0), r(2), None);
+        buffers.consider_candidate(
+            &runner_up,
+            &rc,
+            &[None],
+            &mut best_score,
+            &mut fallback_score,
+        );
+
+        buffers.fallback_available = fallback_score.is_some();
+        let mut selected = Direction::new(1, 0);
+        std::mem::swap(&mut selected, &mut buffers.best_dir);
+        assert_eq!(selected.coeff(VarId(0)), r(1));
+        assert!(buffers.select_fallback(&mut selected));
+        assert_eq!(selected.coeff(VarId(0)), r(2));
+        assert!(!buffers.select_fallback(&mut selected));
     }
 }

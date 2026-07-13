@@ -3169,7 +3169,6 @@ pub fn vac_with_stats(
             stats.conflict_selected_directions = diagnostics.selected_directions;
             stats.conflict_direction_vars = diagnostics.selected_direction_vars;
             stats.conflict_direction_rows = diagnostics.selected_direction_rows;
-
             if matches!(ca_result, ConflictAnalysisResult::Abort) {
                 // Arithmetic overflow or R<=0: this theta level cannot make
                 // progress through the current conflict. Treat it as blocked
@@ -3178,58 +3177,66 @@ pub fn vac_with_stats(
                 break;
             }
 
-            let original_result =
-                compute_step_size_with_buffers(&dir, rc, ticks, &crisp_set, &mut ept_buffers);
-            let mut selected_result = original_result;
-            weakened_dir.copy_from_active(&dir);
-            let weakened = weaken_direction_with_root_units(
-                problem.matrix,
-                trail,
-                root_len,
-                &lower_bounds,
-                &upper_bounds,
-                &mut weakened_dir,
-                rc,
-                &mut weaken_buffers,
-            );
-            if weakened {
-                let weakened_result = compute_step_size_with_buffers(
-                    &weakened_dir,
+            let selected_result = loop {
+                let original_result =
+                    compute_step_size_with_buffers(&dir, rc, ticks, &crisp_set, &mut ept_buffers);
+                let mut selected_result = original_result;
+                weakened_dir.copy_from_active(&dir);
+                let weakened = weaken_direction_with_root_units(
+                    problem.matrix,
+                    trail,
+                    root_len,
+                    &lower_bounds,
+                    &upper_bounds,
+                    &mut weakened_dir,
                     rc,
-                    ticks,
-                    &crisp_set,
-                    &mut ept_buffers,
+                    &mut weaken_buffers,
                 );
-                let prefer_weakened = match (&selected_result, &weakened_result) {
-                    (EptStepResult::Infeasible, _) => false,
-                    (_, EptStepResult::Infeasible) => true,
-                    (EptStepResult::Discard, EptStepResult::Step(_)) => true,
-                    (
-                        EptStepResult::Discard,
-                        EptStepResult::HeadroomCappedStep { applied_k, .. },
-                    ) => *applied_k > rzero(),
-                    (EptStepResult::Step(_), EptStepResult::Discard) => false,
-                    (EptStepResult::HeadroomCappedStep { .. }, EptStepResult::Discard) => false,
-                    (EptStepResult::Discard, EptStepResult::Discard) => false,
-                    (EptStepResult::Step(k0), EptStepResult::Step(k1)) => k1 > k0,
-                    (
-                        EptStepResult::Step(k0),
-                        EptStepResult::HeadroomCappedStep { applied_k: k1, .. },
-                    ) => k1 > k0,
-                    (
-                        EptStepResult::HeadroomCappedStep { applied_k: k0, .. },
-                        EptStepResult::Step(k1),
-                    ) => k1 >= k0,
-                    (
-                        EptStepResult::HeadroomCappedStep { applied_k: k0, .. },
-                        EptStepResult::HeadroomCappedStep { applied_k: k1, .. },
-                    ) => k1 > k0,
-                };
-                if prefer_weakened {
-                    selected_result = weakened_result;
-                    std::mem::swap(&mut dir, &mut weakened_dir);
+                if weakened {
+                    let weakened_result = compute_step_size_with_buffers(
+                        &weakened_dir,
+                        rc,
+                        ticks,
+                        &crisp_set,
+                        &mut ept_buffers,
+                    );
+                    let prefer_weakened = match (&selected_result, &weakened_result) {
+                        (EptStepResult::Infeasible, _) => false,
+                        (_, EptStepResult::Infeasible) => true,
+                        (EptStepResult::Discard, EptStepResult::Step(_)) => true,
+                        (
+                            EptStepResult::Discard,
+                            EptStepResult::HeadroomCappedStep { applied_k, .. },
+                        ) => *applied_k > rzero(),
+                        (EptStepResult::Step(_), EptStepResult::Discard) => false,
+                        (EptStepResult::HeadroomCappedStep { .. }, EptStepResult::Discard) => false,
+                        (EptStepResult::Discard, EptStepResult::Discard) => false,
+                        (EptStepResult::Step(k0), EptStepResult::Step(k1)) => k1 > k0,
+                        (
+                            EptStepResult::Step(k0),
+                            EptStepResult::HeadroomCappedStep { applied_k: k1, .. },
+                        ) => k1 > k0,
+                        (
+                            EptStepResult::HeadroomCappedStep { applied_k: k0, .. },
+                            EptStepResult::Step(k1),
+                        ) => k1 >= k0,
+                        (
+                            EptStepResult::HeadroomCappedStep { applied_k: k0, .. },
+                            EptStepResult::HeadroomCappedStep { applied_k: k1, .. },
+                        ) => k1 > k0,
+                    };
+                    if prefer_weakened {
+                        selected_result = weakened_result;
+                        std::mem::swap(&mut dir, &mut weakened_dir);
+                    }
                 }
-            }
+                if matches!(selected_result, EptStepResult::Discard)
+                    && conflict_buffers.select_fallback(&mut dir)
+                {
+                    continue;
+                }
+                break selected_result;
+            };
 
             // ── Phase 4: Compute step size ─────────────────────────────────
             match selected_result {

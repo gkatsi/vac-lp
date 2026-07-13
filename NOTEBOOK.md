@@ -197,6 +197,85 @@ trail; the geometric mean of paired speedups was 1.034x, and the new version won
 directional, but the result is consistent with removing the previously
 attributed virtual-trail rebuild work. The implementation was retained.
 
+#### Conflict-analysis scan and candidate measurement (2026-07-13)
+
+Maintaining the variables with nonzero direction coefficients in trail order
+was rejected without a prototype. The existing reverse scan is a contiguous
+read plus a coefficient-zero test. A priority queue or another ordered index
+would add updates whenever resolution changes the direction, introduce
+indirection, and lose the cache behavior of the trail scan. This is the same
+tradeoff that favors linear trail scans in CDCL conflict analysis.
+
+Temporary aggregate instrumentation measured a duplicate contiguous scan,
+exact candidate scoring, and copying explaining rows into reusable scratch.
+The instrumentation was removed after measurement. Default-backend results
+were:
+
+| instance | trail entries | scan time | candidates | candidate time | copied row entries | copy time |
+|---|---:|---:|---:|---:|---:|---:|
+| `problem` | 91,161,428 | 148.2 ms | 1,192 | 311.7 ms | 2,234,111 | 10.8 ms |
+| `very-long-running` | 485,939 | 0.35 ms | 192 | 6.75 ms | 73,278 | 0.11 ms |
+| `af-synthesis` | 238,221 | 0.73 ms | 66 | 0.52 ms | 1,346 | 0.18 ms |
+| `judgment-aggregation` | 36,531,941 | 149.6 ms | 118 | 0.88 ms | 1,895 | 0.20 ms |
+
+The two long scans process entries at only a few nanoseconds each and have a
+roughly 2% whole-run ceiling. An ordered auxiliary structure would need to
+recover that entire ceiling merely to pay no maintenance cost, which is not
+credible. Copying explaining rows has at most about a 0.2% ceiling on the
+projection-heavy case; splitting borrows to iterate CSR directly is also not
+worth the complexity.
+
+Candidate scoring is the material result. It calls the complete step-size
+computation for both the initial conflict direction and the direction after
+chronological resolution. On `problem` this consumed 312 ms on the default
+backend. The Rational backend performed 1,296 candidate evaluations in 454 ms;
+its corresponding sampling profile put projection prechecks at 4.35% self time
+and step-size computation at 1.64%. The default-backend profile put those at
+2.02% and 0.96%, with conflict analysis itself at 4.10%.
+
+This gave a plausible 4--6% ceiling for replacing exact candidate scoring with
+a cheap proxy and computing the exact step only for the selected candidate. The
+following experiment tested that design.
+
+#### Floating-point conflict-candidate proxy (2026-07-13)
+
+Candidate selection now approximates the structural breakpoint sweep in
+floating point. It computes the effective right-hand side, inequality hard cap,
+initial slope, and ordered breakpoints in a reusable `Vec<(f64, f64)>`, then
+scores the candidate by approximate bound gain. It constructs no exact ratios
+and performs no projection precheck. The selected direction still goes through
+the ordinary exact step-size computation before any dual state changes, so the
+proxy cannot make an infeasible projection applicable.
+
+The proxy is allowed to choose a different improving direction. On the four
+regression workloads it happened to select exactly the same directions on both
+scalar backends: bounds, ticks, iteration counts, and conflict diagnostics were
+unchanged. Both backend test and lint configurations pass. A focused unit test
+covers the proxy's structural-gain ordering.
+
+Twelve default-backend `problem` pairs used one binary with a temporary runtime
+switch between exact and proxy scoring, pinned to the same performance core and
+alternating execution order. Exact scoring averaged 6.953 s and proxy scoring
+averaged 6.720 s. The geometric mean paired speedup was 1.035x, and the proxy won
+11 of 12 pairs. This recovers most of the measured candidate-scoring ceiling;
+the proxy implementation was retained and the temporary comparison path was
+removed.
+
+Review identified one applicability edge case: the highest proxy-scored
+direction can fail the exact precheck even when the runner-up remains
+applicable. Conflict analysis produces at most two candidates, so it now keeps
+the runner-up in a second reusable `Direction`. The selected direction and its
+root-unit-weakened form are validated first; if both are discarded, the caller
+retries exact validation with the runner-up before blocking the threshold
+level. This preserves the proxy's common-case cost and restores the previous
+guarantee that an applicable candidate is not hidden by an inapplicable winner.
+
+Pre-fix and post-fix release binaries were compared on both scalar backends over
+30 fixtures, all four compressed regression instances, and all 95 MIPLIB files
+listed in `instances/miplib-2017-interesting.csv`. All 129 inputs per backend
+matched in every deterministic JSON field: bound, stop reason, ticks, iteration
+counts, and diagnostics. Only wall-clock time was excluded from comparison.
+
 #### Remove propagation bookkeeping overhead
 
 `PropagationBuffers::forcing_seen` was replaced by generation-stamped arrays
