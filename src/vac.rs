@@ -721,6 +721,8 @@ struct RootClosureCache {
     valid: bool,
     rc_fixed_len: usize,
     root_len: usize,
+    /// End of the persistent `[root | virtual assignments]` trail prefix.
+    virtual_end: usize,
 
     // ── Incremental virtual-phase base (§2.1) ─────────────────────────────────
     // The virtual seed set (root closure + variables fixed by the virtual phase)
@@ -731,6 +733,9 @@ struct RootClosureCache {
     // variables after each step.
     /// Per-variable virtual seed decision: 0 = none, 1 = fixed to 1, 2 = fixed to 0.
     seed_value: Vec<i8>,
+    /// Virtual decisions changed by the previous projection and awaiting a
+    /// sparse update of the persistent working-trail segment.
+    virtual_changes: Vec<VarId>,
     /// `root_slack` with every current virtual seed applied. Working slack is
     /// restored from this each iteration instead of from `root_slack` + a full
     /// re-`on_fix` of the seeds.
@@ -844,7 +849,9 @@ impl RootClosureCache {
             valid: false,
             rc_fixed_len: 0,
             root_len: 0,
+            virtual_end: 0,
             seed_value: vec![0i8; num_vars],
+            virtual_changes: Vec::new(),
             vbase_slack: ConstraintSlack::new(&folded_matrix),
             vbase_valid: false,
             vbase_theta: None,
@@ -958,6 +965,7 @@ impl RootClosureCache {
             self.rc_fixed_len = rc_fixed.len();
             self.trail.reset_from(&self.root_trail);
             self.root_len = self.trail.len();
+            self.virtual_end = self.root_len;
             crisp_set.fill(None);
             for (j, v) in self.root_trail.entries_from(0) {
                 crisp_set[j.0 as usize] = Some(v);
@@ -1009,11 +1017,14 @@ impl RootClosureCache {
             bank_closure_forcings(&self.root_trail, prev_root_len, rc);
             self.trail.reset_from(&self.root_trail);
             self.root_len = self.trail.len();
+            self.virtual_end = self.root_len;
         } else {
-            self.trail.truncate(self.root_len);
+            self.trail.truncate(self.virtual_end);
         }
-        // The working trail now equals the root closure. The working slack is
-        // *not* restored here: in the loop, `apply_virtual_seeds` immediately
+        // The working trail now contains the root closure and, when the root did
+        // not change, the persistent virtual segment. The propagated suffix has
+        // been removed. Working slack is *not* restored here:
+        // `apply_virtual_seeds` immediately
         // restores it from the seeded snapshot (root + virtual seeds) in one
         // O(nc) copy, so restoring it to the root first would be a redundant
         // second copy — costly when `nc` is large. The standalone pre-loop call
@@ -1070,18 +1081,18 @@ impl RootClosureCache {
     /// Apply the virtual phase to the working trail/slack (§2.1). Equivalent to
     /// the former inline scan that, for every unfixed variable with `rc ≥ θ`,
     /// pushed a virtual literal and `on_fix`'d the slack — but the seeded slack is
-    /// maintained incrementally (`vbase_slack`), so the per-iteration cost drops
-    /// from "scan all `nv` vars + `on_fix` every seed" to "restore the seeded
-    /// slack snapshot + push the (unchanged) seed literals".
+    /// maintained incrementally (`vbase_slack`) and the working trail retains its
+    /// virtual segment. Ordinary projection iterations therefore restore the
+    /// seeded slack snapshot and patch only changed virtual assignments.
     ///
-    /// Must be called after [`prepare_pass`](Self::prepare_pass), which leaves the
-    /// working trail at the root closure (the working slack is left untouched by
-    /// `prepare_pass` and fully restored here).
+    /// Must be called after [`prepare_pass`](Self::prepare_pass), which removes
+    /// the propagated suffix but retains a valid virtual segment when the root
+    /// and theta epoch are unchanged. Working slack is fully restored here.
     fn apply_virtual_seeds(&mut self, rc: &ReducedCosts, theta: ActiveScalar) {
-        if !self.vbase_valid
+        let rebuild = !self.vbase_valid
             || self.vbase_theta.as_ref() != Some(&theta)
-            || self.vbase_rc_fixed_len != self.rc_fixed_len
-        {
+            || self.vbase_rc_fixed_len != self.rc_fixed_len;
+        if rebuild {
             self.rebuild_virtual_base(rc, theta);
         }
 
@@ -1090,16 +1101,37 @@ impl RootClosureCache {
 
         // Working slack ← root closure + all seeds, in one O(nc) restore.
         self.slack.restore_from(&self.vbase_slack);
-        // Working trail ← root closure (already set) + seeds, pushed in var-index
-        // order to reproduce the former scan's trail order exactly.
-        let nv = self.seed_value.len();
-        for j_idx in 0..nv {
-            match self.seed_value[j_idx] {
-                1 => self.trail.push_virtual(VarId(j_idx as u32), true),
-                2 => self.trail.push_virtual(VarId(j_idx as u32), false),
-                _ => {}
+        if rebuild {
+            // Theta/root changes rebuild the complete segment. Sparse projection
+            // updates below retain it across ordinary inner iterations.
+            self.trail.truncate(self.root_len);
+            for (j_idx, &seed) in self.seed_value.iter().enumerate() {
+                match seed {
+                    1 => self.trail.push_virtual(VarId(j_idx as u32), true),
+                    2 => self.trail.push_virtual(VarId(j_idx as u32), false),
+                    _ => {}
+                }
             }
+            self.virtual_end = self.trail.len();
+        } else {
+            for &j in &self.virtual_changes {
+                let seed = self.seed_value[j.0 as usize];
+                if seed == 0 {
+                    self.trail
+                        .swap_remove_virtual(j, self.root_len, self.virtual_end);
+                    self.virtual_end -= 1;
+                } else if self.trail.is_fixed(j) {
+                    self.trail.update_virtual(j, seed == 1);
+                } else {
+                    self.trail.push_virtual(j, seed == 1);
+                    self.virtual_end += 1;
+                }
+            }
+            self.virtual_changes.clear();
         }
+
+        #[cfg(debug_assertions)]
+        self.assert_virtual_trail_matches_seeds();
 
         // The working slack (root + seeds) must match the working trail exactly.
         // Checked against the *folded* matrix: the crisp members remain on the
@@ -1112,6 +1144,7 @@ impl RootClosureCache {
 
     /// Full rebuild of the seed base from a fresh `nv` scan.
     fn rebuild_virtual_base(&mut self, rc: &ReducedCosts, theta: ActiveScalar) {
+        self.virtual_changes.clear();
         self.vbase_slack.restore_from(&self.root_slack);
         self.seed_value.iter_mut().for_each(|s| *s = 0);
         let nv = self.seed_value.len();
@@ -1161,6 +1194,7 @@ impl RootClosureCache {
                 self.vbase_slack.on_fix(&self.folded_csc, j, new == 1);
             }
             self.seed_value[j.0 as usize] = new;
+            self.virtual_changes.push(j);
         }
     }
 
@@ -1207,6 +1241,31 @@ impl RootClosureCache {
                 self.seed_value[j_idx], expect,
                 "virtual seed drift at {j:?} (theta={theta})"
             );
+        }
+    }
+
+    /// Validate the sparse trail patch against the dense seed representation.
+    #[cfg(debug_assertions)]
+    fn assert_virtual_trail_matches_seeds(&self) {
+        assert_eq!(self.trail.len(), self.virtual_end);
+        for (j_idx, &seed) in self.seed_value.iter().enumerate() {
+            let j = VarId(j_idx as u32);
+            if self.root_trail.is_fixed(j) {
+                continue;
+            }
+            match seed {
+                0 => assert!(!self.trail.is_fixed(j), "stale virtual assignment at {j:?}"),
+                1 | 2 => {
+                    let pos = self
+                        .trail
+                        .position(j)
+                        .unwrap_or_else(|| panic!("missing virtual assignment at {j:?}"));
+                    assert!((self.root_len..self.virtual_end).contains(&pos));
+                    assert_eq!(self.trail.value(j), Some(seed == 1));
+                    assert!(matches!(self.trail.reason(j), Reason::Virtual));
+                }
+                _ => unreachable!("invalid virtual seed encoding"),
+            }
         }
     }
 }

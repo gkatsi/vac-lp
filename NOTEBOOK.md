@@ -60,8 +60,8 @@ The working trail is not yet persistent: every inner iteration still truncates
 the trail to the root closure, scans the dense `seed_value` array, and pushes
 all virtual assignments again. One measurement found about 137,000 virtual
 assignments on a 158,000-variable instance, while only about 447 assignments
-changed virtual status after an average projection. This result motivates the
-persistent-trail idea in `PERF_FINDINGS.md`.
+changed virtual status after an average projection. This result motivated the
+order-exact persistent-trail experiment recorded below.
 
 #### Current virtual-trail rebuild measurement (2026-07-13)
 
@@ -140,6 +140,62 @@ by sorting, MPS parsing, CSC construction, allocation, and knapsack work;
 `a2864-99blp` was dominated by allocation/freeing, parsing, and matrix
 construction. For end-to-end MIPLIB performance, parser/model-construction work
 has a higher corpus ceiling than persistent virtual assignments.
+
+#### Order-exact persistent virtual trail (2026-07-13)
+
+An order-exact prototype kept the contiguous `[root | virtual assignments]`
+trail prefix across projection iterations and truncated only the propagated
+suffix. It maintained the virtual literals in variable order, merged changes
+from the direction's dirty variables through reusable buffers, preserved equal
+prefixes and suffixes, and refreshed trail positions only from the first
+changed entry onward. Consequently, conflict-analysis order and propagation
+reason cutoffs retained exactly the existing semantics.
+
+The prototype passed the dyadic workspace tests and produced the identical
+bound and deterministic tick count on `problem`. A pinned-core Hyperfine run
+with eight executions per binary measured 7.104 s for the baseline and 7.147 s
+for the prototype. Because that block-ordered run is vulnerable to thermal
+drift, six additional pairs alternated binary order: their arithmetic means
+were 7.362 s and 7.327 s respectively. The opposite signs and roughly 0.5%
+magnitudes make the result neutral, not evidence of a useful improvement.
+
+The sparse set changes do not imply sparse maintenance for an order-exact
+contiguous trail. Merging the ordered seed list reads much of the virtual
+segment, and any insertion or removal shifts the positions of later literals;
+the dense position index must then be refreshed over that suffix. This replaces
+the old truncate/scan/push passes with different linear passes instead of
+removing them. Given the earlier 2.85% attribution ceiling, the extra state and
+complexity are not justified, so the prototype was reverted.
+
+That conclusion applies to a contiguous representation that preserves the
+relative order of all virtual literals. Dropping that unnecessary constraint
+admits the sparse representation investigated next.
+
+#### Sparse unordered persistent virtual trail (2026-07-13)
+
+A second prototype retained the contiguous `[root | virtual assignments]`
+segment but did not preserve the relative order of virtual assignments across
+updates. Removal swaps the last virtual literal into the removed literal's
+position and repairs that one position entry; insertion appends; a value change
+edits one encoded literal in place. Propagated assignments are still always
+above the virtual segment. Complete variable scans and ordered rebuilds now
+occur only when theta or the root closure changes, while ordinary projection
+updates cost O(number of changed virtual assignments).
+
+Changing virtual order can change conflict-analysis selection and therefore the
+solver trajectory. That is permitted: correctness depends on the root wall and
+on propagated assignments following all their antecedents, not on virtual
+literals being in variable order. Both scalar-backend test suites passed. On
+all four regression workloads, the prototype happened to retain identical
+bounds, ticks, iteration counts, and conflict diagnostics, but this identity is
+not an invariant of the representation.
+
+Twelve pinned-core pairs on `problem` alternated binary order. Arithmetic mean
+wall times were 7.194 s for the baseline and 6.958 s for the sparse persistent
+trail; the geometric mean of paired speedups was 1.034x, and the new version won
+9 of 12 pairs. Thermal drift remained visible, so the exact magnitude is
+directional, but the result is consistent with removing the previously
+attributed virtual-trail rebuild work. The implementation was retained.
 
 #### Remove propagation bookkeeping overhead
 

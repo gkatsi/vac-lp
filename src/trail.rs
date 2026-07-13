@@ -121,6 +121,38 @@ impl Trail {
         self.literals.truncate(len);
     }
 
+    /// Change the value of an existing virtual assignment in place.
+    pub(crate) fn update_virtual(&mut self, var: VarId, value: bool) {
+        let pos = self.position(var).expect("virtual assignment is on trail");
+        debug_assert!(matches!(self.reason(var), Reason::Virtual));
+        self.literals[pos] = Self::encode(var, value);
+    }
+
+    /// Remove a virtual assignment by moving the last virtual entry into its
+    /// slot. The trail must contain exactly `virtual_end` root/virtual entries.
+    ///
+    /// This deliberately does not preserve virtual-assignment order. It keeps
+    /// every virtual assignment below subsequently propagated assignments while
+    /// making removal O(1).
+    pub(crate) fn swap_remove_virtual(
+        &mut self,
+        var: VarId,
+        virtual_start: usize,
+        virtual_end: usize,
+    ) {
+        debug_assert_eq!(self.literals.len(), virtual_end);
+        let pos = self.position(var).expect("virtual assignment is on trail");
+        debug_assert!((virtual_start..virtual_end).contains(&pos));
+        debug_assert!(matches!(self.reason(var), Reason::Virtual));
+
+        self.literals.swap_remove(pos);
+        self.position[var.0 as usize] = NOT_ON_TRAIL;
+        if pos < self.literals.len() {
+            let (moved, _) = Self::decode(self.literals[pos]);
+            self.position[moved.0 as usize] = pos as u32;
+        }
+    }
+
     // ── Query ─────────────────────────────────────────────────────────────
 
     pub fn is_fixed(&self, var: VarId) -> bool {
@@ -244,5 +276,37 @@ impl PropQueue {
         while let Some(id) = self.queue.pop_front() {
             self.in_queue[id.0 as usize] = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swap_remove_virtual_repairs_the_moved_position() {
+        let mut trail = Trail::new(4);
+        trail.push_virtual(VarId(0), true);
+        trail.push_virtual(VarId(1), false);
+        trail.push_virtual(VarId(2), true);
+
+        trail.swap_remove_virtual(VarId(1), 0, 3);
+
+        assert_eq!(trail.len(), 2);
+        assert!(!trail.is_fixed(VarId(1)));
+        assert_eq!(trail.position(VarId(2)), Some(1));
+        assert_eq!(trail.value(VarId(2)), Some(true));
+    }
+
+    #[test]
+    fn update_virtual_changes_value_without_moving_it() {
+        let mut trail = Trail::new(2);
+        trail.push_virtual(VarId(1), false);
+
+        trail.update_virtual(VarId(1), true);
+
+        assert_eq!(trail.position(VarId(1)), Some(0));
+        assert_eq!(trail.value(VarId(1)), Some(true));
+        assert!(matches!(trail.reason(VarId(1)), Reason::Virtual));
     }
 }
