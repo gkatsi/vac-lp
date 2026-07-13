@@ -63,6 +63,148 @@ assignments on a 158,000-variable instance, while only about 447 assignments
 changed virtual status after an average projection. This result motivates the
 persistent-trail idea in `PERF_FINDINGS.md`.
 
+#### Current virtual-trail rebuild measurement (2026-07-13)
+
+The measurement was repeated on the folded default-backend binary after the
+chronological conflict-analysis changes. Temporary aggregate counters measured
+`VacStats` / `SolveStats` for dense seed scans, virtual pushes, root truncation,
+propagated suffix entries, dirty variables, and virtual-set additions/removals/
+flips. The four regression workloads produced:
+
+| instance | seed entries scanned | virtual pushes | propagated suffix | dirty vars | virtual changes |
+|---|---:|---:|---:|---:|---:|
+| `very-long-running` | 805,448 | 525,565 | 104,320 | 56,640 | 6,873 |
+| `af-synthesis` | 1,378,630 | 10,681 | 378,722 | 252 | 98 |
+| `judgment-aggregation` | 138,800,508 | 371,340 | 39,895,768 | 815 | 501 |
+| `problem` | 100,194,120 | 87,077,471 | 8,705,726 | 1,782,994 | 217,656 |
+
+The projection-heavy `problem` run therefore still rebuilds about 400 virtual
+trail entries per actual status change. There were no value flips: all changes
+were insertions or removals, so an order-exact contiguous representation must
+also account for position movement after a change. An upper-bound run of the
+same instance (`--upper-bound 140888`) pushed 7,329,148 virtual entries for
+121,797 changes, while frequent root-closure growth also rebuilt the working
+trail through `reset_from`.
+
+The large work ratio does not translate into an equally large time ceiling.
+With `apply_virtual_seeds` temporarily kept out of line for attribution, it was
+about 2.85% self time on `problem` and 0.54% on the parse-heavy
+`judgment-aggregation` run. `prepare_pass` was about 0.6--0.75%, only part of
+which is trail truncation. Slack snapshot restoration remains necessary with a
+persistent trail and appeared separately as `memmove`, so it is not part of the
+available saving.
+
+The same frame-pointer profile put the propagation debug-string gate and
+forcing-set hashing at a comparable or larger combined share on `problem`.
+Consequently, the low-risk propagation-overhead experiment now precedes the
+persistent-trail prototype. Persistent virtual assignments remain plausible,
+but their measured ceiling is only a few percent on the workload where they
+look best and much smaller on the parse-heavy workload.
+
+#### MIPLIB virtual-trail follow-up (2026-07-13)
+
+The same temporary counters were run on every entry in the 95-instance MIPLIB
+probe whose recorded solve time was at least 0.2 seconds. This selected 31
+instances; current aggregate solve time was 41.35 seconds. Only 13 instances
+performed a successful projection-to-seed update, and those accounted for 8.50
+seconds of the total. The other 18 spent 32.85 seconds without ever patching the
+virtual base after a projection, so a persistent virtual segment cannot help
+their dominant work.
+
+Every one of the 13 projection-active instances changed the virtual set after
+every valid update. As in the regression workloads, all changes were additions
+or removals and none were value flips. The set changes were sparse relative to
+the rebuilt segment, but there were no unchanged iterations that could reuse a
+contiguous segment without handling position movement.
+
+Representative results:
+
+| instance | solve time | virtual applications | virtual pushes | propagated suffix | updates | changes |
+|---|---:|---:|---:|---:|---:|---:|
+| `a2864-99blp` | 13.60 s | 1 | 13,824 | 0 | 0 | 0 |
+| `scpn2` | 5.88 s | 8 | 6,042,087 | 83 | 0 | 0 |
+| `netdiversion` | 3.28 s | 276 | 9,018,262 | 9,300,595 | 260 | 13,971 |
+| `scpm1` | 3.22 s | 8 | 3,014,057 | 111 | 0 | 0 |
+| `pb-fit2d` | 1.75 s | 22 | 1,224,136 | 83 | 0 | 0 |
+| `nw04` | 0.77 s | 47 | 3,860,395 | 588 | 26 | 191 |
+
+An out-of-line attribution profile put `apply_virtual_seeds` at about 0.9% on
+the performance-core samples for `netdiversion` (1.7% on the small
+efficiency-core section), with `prepare_pass` at 0.3%. The debug-string gate was
+about 1.9%, while propagation-path hashing contributed roughly another 3%.
+On `nw04`, the virtual phase was about 0.8%. These samples again favor removing
+the small propagation overheads before redesigning the trail.
+
+The slow non-projection cases expose a different regime. `scpn2` was dominated
+by sorting, MPS parsing, CSC construction, allocation, and knapsack work;
+`a2864-99blp` was dominated by allocation/freeing, parsing, and matrix
+construction. For end-to-end MIPLIB performance, parser/model-construction work
+has a higher corpus ceiling than persistent virtual assignments.
+
+#### Remove propagation bookkeeping overhead
+
+`PropagationBuffers::forcing_seen` was replaced by generation-stamped arrays
+indexed by `VarId`. The arrays retain both the inferred value and whether the
+inference came from reduced-cost reasoning, so deduplication, conflict
+detection, and discovery order are unchanged. Storage grows only when an
+inference is first recorded; no-forcing MIPLIB instances therefore do not pay
+for a dense table. Clearing the logical set is a generation increment, with a
+full stamp reset only on counter wraparound.
+
+The propagation debug-output state is now captured when the reusable buffers
+are constructed. With debugging disabled, propagation skips the constraint
+renderer entirely instead of clearing its string and loading the global flag
+for every row. Actual propagation messages use the same cached state.
+
+Both scalar-backend test suites and clippy configurations pass, with unchanged
+bounds and deterministic ticks on the sampled MIPLIB cases. A post-change
+`netdiversion` profile contains neither the propagation forcing-map hash work
+nor the debug-string gate; remaining hash samples are in parsing and unrelated
+tables.
+
+A subsequent controlled comparison built the unmodified `HEAD` and the changed
+worktree as separate release binaries. Hyperfine 1.20 ran both on CPU 2, one
+hardware thread of a 4.8 GHz P-core (CPU 3 is its sibling); all solver children
+inherited that affinity. After one cache-warming execution, each instance used
+ten one-run pairs, reversing `before, after` to `after, before` on alternate
+pairs to counter laptop thermal drift. Bounds and ticks were identical. Times
+below are arithmetic means of the ten wall-time observations; speedup is the
+geometric mean of the ten paired before/after ratios, with an approximate 95%
+paired interval:
+
+| MIPLIB instance | before | after | paired speedup | after wins |
+|---|---:|---:|---:|---:|
+| `netdiversion` | 3.824 s | 3.660 s | 1.0447x [1.0287, 1.0609] | 9/10 |
+| `nw04` | 1.114 s | 1.112 s | 1.0027x [0.9870, 1.0186] | 7/10 |
+| `t1717` | 0.694 s | 0.688 s | 1.0093x [0.9934, 1.0254] | 9/10 |
+
+Thermal drift was substantial (`netdiversion` observations moved from roughly
+3.4 s toward 3.9 s), validating the paired alternating protocol. The change
+delivers a clear roughly 4.5% win on `netdiversion`; the shorter `nw04` and
+`t1717` results are consistent with anything from a small regression to a
+small improvement and should be treated as neutral.
+
+The same pinned, alternating protocol was then applied to every compressed LP
+in `instances/regression`. Ten pairs were used for `af-synthesis`, six for each
+long case (`judgment-aggregation` and `problem`), and twenty for the short
+`very-long-running` case. Sustained throttling was especially visible on
+`judgment-aggregation`: its initial warm execution took 6.9 s, while paired
+observations averaged roughly 17 s. Alternation again prevents that drift from
+systematically favoring one binary.
+
+| regression instance | pairs | before | after | paired speedup | after wins |
+|---|---:|---:|---:|---:|---:|
+| `af-synthesis-stb-50-200-5` | 10 | 3.194 s | 3.122 s | 1.0230x [1.0032, 1.0432] | 8/10 |
+| `judgment-aggregation-kemeny-00043` | 6 | 17.739 s | 17.154 s | 1.0342x [1.0054, 1.0638] | 5/6 |
+| `problem` | 6 | 7.155 s | 6.938 s | 1.0313x [1.0192, 1.0436] | 6/6 |
+| `very-long-running` | 20 | 86.56 ms | 84.66 ms | 1.0226x [1.0082, 1.0373] | 19/20 |
+
+The mean wall-time reductions are 2.3%, 3.3%, 3.0%, and 2.2%, respectively;
+mean user CPU time moves in the same direction on all four. The intervals are
+approximate paired t-intervals and do not model thermal autocorrelation, but
+the consistent pair outcomes support a real small corpus-wide improvement
+rather than a clock-placement artifact.
+
 #### Skip degenerate knapsack rows
 
 A row has no unfixed variables exactly when its maintained `lhs_min` and

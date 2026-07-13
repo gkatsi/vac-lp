@@ -19,7 +19,6 @@ use crate::ticks::{
     costs::{PROP_ALPHA, PROP_BETA},
 };
 use crate::trail::{PropQueue, Trail};
-use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Outcome of propagating one constraint.
@@ -50,14 +49,60 @@ pub enum PropResult {
     },
 }
 
-#[derive(Default)]
 pub struct PropagationBuffers {
     knapsack_vars: Vec<KnapsackVar>,
     forcings: Vec<(crate::model::VarId, bool, bool)>,
-    forcing_seen: HashMap<u32, (bool, bool)>,
+    forcing_stamp: Vec<u32>,
+    forcing_data: Vec<(bool, bool)>,
+    forcing_generation: u32,
     ordered_forcings: Vec<(crate::model::VarId, bool, bool)>,
     constraint_str: String,
+    debug_output: bool,
     knapsack: KnapsackBuffers,
+}
+
+impl Default for PropagationBuffers {
+    fn default() -> Self {
+        Self {
+            knapsack_vars: Vec::new(),
+            forcings: Vec::new(),
+            forcing_stamp: Vec::new(),
+            forcing_data: Vec::new(),
+            forcing_generation: 0,
+            ordered_forcings: Vec::new(),
+            constraint_str: String::new(),
+            debug_output: crate::debug::debug_output_enabled(),
+            knapsack: KnapsackBuffers::default(),
+        }
+    }
+}
+
+impl PropagationBuffers {
+    fn begin_forcing_generation(&mut self) {
+        self.forcing_generation = self.forcing_generation.wrapping_add(1);
+        if self.forcing_generation == 0 {
+            self.forcing_stamp.fill(0);
+            self.forcing_generation = 1;
+        }
+    }
+
+    #[inline]
+    fn forcing(&self, j: crate::model::VarId) -> Option<(bool, bool)> {
+        let index = j.0 as usize;
+        (self.forcing_stamp.get(index) == Some(&self.forcing_generation))
+            .then(|| self.forcing_data[index])
+    }
+
+    #[inline]
+    fn record_forcing(&mut self, j: crate::model::VarId, val: bool, is_lp: bool) {
+        let index = j.0 as usize;
+        if self.forcing_stamp.len() <= index {
+            self.forcing_stamp.resize(index + 1, 0);
+            self.forcing_data.resize(index + 1, (false, false));
+        }
+        self.forcing_stamp[index] = self.forcing_generation;
+        self.forcing_data[index] = (val, is_lp);
+    }
 }
 
 pub struct PropagationContext<'a> {
@@ -110,11 +155,12 @@ fn apply_forcings(
         .len()
         .try_into()
         .expect("trail length must fit in the reason representation");
-    buffers.forcing_seen.clear();
+    buffers.begin_forcing_generation();
     buffers.ordered_forcings.clear();
 
-    for &(j, val, is_lp) in &buffers.forcings {
-        if let Some(&(prev, _)) = buffers.forcing_seen.get(&j.0) {
+    for index in 0..buffers.forcings.len() {
+        let (j, val, is_lp) = buffers.forcings[index];
+        if let Some((prev, _)) = buffers.forcing(j) {
             if prev != val {
                 return PropResult::Conflict {
                     constraint: c_id,
@@ -122,7 +168,7 @@ fn apply_forcings(
                 };
             }
         } else {
-            buffers.forcing_seen.insert(j.0, (val, is_lp));
+            buffers.record_forcing(j, val, is_lp);
             buffers.ordered_forcings.push((j, val, is_lp));
         }
     }
@@ -139,14 +185,16 @@ fn apply_forcings(
         }
 
         let reason = if is_lp { "LP-rc" } else { "bound" };
-        crate::debug_eprintln!(
-            "[PROP] C{} ({}) → {}={} [{}]",
-            c_id.0,
-            buffers.constraint_str,
-            vname(j),
-            val as u8,
-            reason,
-        );
+        if buffers.debug_output {
+            eprintln!(
+                "[PROP] C{} ({}) → {}={} [{}]",
+                c_id.0,
+                buffers.constraint_str,
+                vname(j),
+                val as u8,
+                reason,
+            );
+        }
         trail.push_propagated(j, val, c_id, antecedent_end);
         slack.on_fix(problem.var_index, j, val);
 
@@ -404,7 +452,9 @@ pub fn propagate_knapsack_split_with_buffers(
     // LP step (step 3) remains.
     let is_eq = ctx.problem.matrix.is_equality(c_id);
     let residual = ActiveScalar::from(ctx.slack.residual(c_id));
-    build_constraint_debug_str(c_id, ctx.problem, ctx.trail, buffers);
+    if buffers.debug_output {
+        build_constraint_debug_str(c_id, ctx.problem, ctx.trail, buffers);
+    }
 
     fill_knapsack_vars(
         &mut buffers.knapsack_vars,
@@ -464,8 +514,7 @@ pub fn propagate_knapsack_split_with_buffers(
 /// Render constraint `c_id` into `buffers.constraint_str` for debug output, e.g.
 /// `2x[1]+y[U]-z[0]≥3` (value tags: 1/0/U for fixed-true/fixed-false/unfixed).
 ///
-/// The buffer is always cleared; it is only populated when debug output is on,
-/// so the cost in normal runs is a single `clear()`.
+/// Called only when propagation debug output is enabled.
 fn build_constraint_debug_str(
     c_id: ConstraintId,
     problem: &Problem<'_>,
@@ -473,9 +522,6 @@ fn build_constraint_debug_str(
     buffers: &mut PropagationBuffers,
 ) {
     buffers.constraint_str.clear();
-    if !crate::debug::debug_output_enabled() {
-        return;
-    }
     let matrix = problem.matrix;
     let vname = |j: crate::model::VarId| -> String {
         problem
@@ -569,7 +615,9 @@ fn bound_consistency<const WITHIN_ROW_FIXPOINT: bool>(
     let matrix = problem.matrix;
     let is_eq = matrix.is_equality(c_id);
 
-    build_constraint_debug_str(c_id, problem, trail, buffers);
+    if buffers.debug_output {
+        build_constraint_debug_str(c_id, problem, trail, buffers);
+    }
 
     check_bound_feasibility(c_id, matrix, slack, ticks)?;
 
@@ -657,7 +705,7 @@ fn forcing_scan_fixpoint(
     is_eq: bool,
     (mut residual, mut lhs_max, mut lhs_min): (i64, i64, i64),
 ) -> Result<(), PropResult> {
-    buffers.forcing_seen.clear();
+    buffers.begin_forcing_generation();
     let nnz = matrix.row_len(c_id) as u64;
     loop {
         charge_span!(ticks, PROP_ALPHA * nnz, "constraint_prop_forcing");
@@ -665,9 +713,7 @@ fn forcing_scan_fixpoint(
         for (j, a_j) in matrix.row(c_id) {
             // The seen-set is consulted only once something was collected, so
             // the (dominant) no-forcing scan does not pay for hashing.
-            if trail.is_fixed(j)
-                || (!buffers.forcings.is_empty() && buffers.forcing_seen.contains_key(&j.0))
-            {
+            if trail.is_fixed(j) || (!buffers.forcings.is_empty() && buffers.forcing(j).is_some()) {
                 continue;
             }
             let force_max = if a_j > 0 {
@@ -694,7 +740,7 @@ fn forcing_scan_fixpoint(
                 (false, true) => a_j < 0,
             };
             buffers.forcings.push((j, val, false));
-            buffers.forcing_seen.insert(j.0, (val, false));
+            buffers.record_forcing(j, val, false);
             if a_j > 0 {
                 lhs_max -= a_j;
             } else {
