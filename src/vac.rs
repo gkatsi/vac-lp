@@ -27,7 +27,7 @@ use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{
     ConflictKind, PropResult, PropagationBuffers, PropagationContext,
     propagate_bounds_only_with_buffers, propagate_bounds_split_with_buffers,
-    propagate_knapsack_split_with_buffers,
+    propagate_constraint_with_buffers, propagate_knapsack_split_with_buffers,
 };
 use crate::rational::Rational;
 use crate::rational::{
@@ -39,9 +39,9 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
 use crate::ticks::{
     TickCounter,
-    costs::{F0IC_CONSTRAINT_BETA, FOLD_ALPHA, FOLD_BETA},
+    costs::{F0IC_CONSTRAINT_BETA, FOLD_ALPHA, FOLD_BETA, REPLAY_ALPHA, REPLAY_BETA},
 };
-use crate::trail::{PropQueue, Reason, Trail};
+use crate::trail::{PropQueue, PropagationKind, Reason, Trail};
 
 /// Progress event emitted by [`vac`] and [`foic`].
 pub enum VacEvent {
@@ -128,6 +128,22 @@ pub struct VacStats {
     pub conflict_direction_vars: u64,
     /// Total nonzero constraint-row coefficients in selected conflict directions.
     pub conflict_direction_rows: u64,
+    /// Projection iterations that attempted guided propagation replay.
+    pub replay_attempts: u64,
+    /// Productive propagator batches invoked during guided replay.
+    pub replay_calls: u64,
+    /// Old batches reproduced completely under the new state.
+    pub replay_reproduced_batches: u64,
+    /// Old literals covered by completely reproduced batches.
+    pub replay_reproduced_literals: u64,
+    /// Additional literals produced by successfully replayed calls.
+    pub replay_extra_literals: u64,
+    /// Replay attempts stopped because the next old batch was not reproduced.
+    pub replay_failures: u64,
+    /// Conflicts found directly by a replayed propagator.
+    pub replay_conflicts: u64,
+    /// Propagator calls made by ordinary FIFO queue draining.
+    pub ordinary_propagator_calls: u64,
 }
 
 /// Check a single variable for a reduced-cost fixing opportunity.
@@ -706,6 +722,136 @@ fn bank_closure_forcings(trail: &Trail, from: usize, rc: &mut ReducedCosts) {
             );
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct ReplayEntry {
+    var: VarId,
+    value: bool,
+    constraint: ConstraintId,
+    kind: PropagationKind,
+    antecedent_end: u32,
+}
+
+/// Re-run the productive propagator calls from the previous projection
+/// iteration. The saved trail is only a scheduling hint: every retained or new
+/// assignment is produced again by a sound propagator under the current state.
+/// If an old batch is not reproduced, replay stops and ordinary FIFO
+/// propagation continues from the queues updated so far.
+#[allow(clippy::too_many_arguments)]
+fn replay_productive_propagators(
+    replay: &[ReplayEntry],
+    problem: &Problem<'_>,
+    trail: &mut Trail,
+    slack: &mut ConstraintSlack,
+    rc: &ReducedCosts,
+    theta: ActiveScalar,
+    ticks: &mut TickCounter,
+    buffers: &mut PropagationBuffers,
+    bound_queue: &mut PropQueue,
+    knapsack_queue: &mut PropQueue,
+    stats: &mut VacStats,
+) -> Option<(ConstraintId, ConflictKind)> {
+    stats.replay_attempts += 1;
+    let mut cursor = 0;
+    while cursor < replay.len() {
+        let first = replay[cursor];
+        let mut batch_end = cursor + 1;
+        while batch_end < replay.len() {
+            let entry = replay[batch_end];
+            if entry.constraint != first.constraint
+                || entry.kind != first.kind
+                || entry.antecedent_end != first.antecedent_end
+            {
+                break;
+            }
+            batch_end += 1;
+        }
+        ticks.charge((batch_end - cursor) as u64 * REPLAY_ALPHA + REPLAY_BETA);
+
+        let mut complete = true;
+        let mut missing = 0usize;
+        for entry in &replay[cursor..batch_end] {
+            match trail.value(entry.var) {
+                Some(value) if value == entry.value => {}
+                Some(_) => {
+                    stats.replay_failures += 1;
+                    return None;
+                }
+                None => {
+                    complete = false;
+                    missing += 1;
+                }
+            }
+        }
+        if complete {
+            stats.replay_reproduced_batches += 1;
+            stats.replay_reproduced_literals += (batch_end - cursor) as u64;
+            cursor = batch_end;
+            continue;
+        }
+
+        let c_id = first.constraint;
+        let trail_len_before = trail.len();
+        stats.replay_calls += 1;
+        let result = match first.kind {
+            PropagationKind::Bound => {
+                bound_queue.cancel(c_id);
+                let mut ctx = PropagationContext {
+                    problem,
+                    trail,
+                    slack,
+                    rc,
+                    theta: Some(theta),
+                    ticks,
+                };
+                propagate_bounds_split_with_buffers(
+                    c_id,
+                    &mut ctx,
+                    buffers,
+                    bound_queue,
+                    knapsack_queue,
+                )
+            }
+            PropagationKind::Knapsack => {
+                // The optimized split knapsack propagator assumes the complete
+                // bound queue is empty. Guided replay deliberately runs useful
+                // calls early, so use the combined propagator, which establishes
+                // this row's bound consistency before solving its knapsack LP.
+                bound_queue.cancel(c_id);
+                knapsack_queue.cancel(c_id);
+                let mut ctx = PropagationContext {
+                    problem,
+                    trail,
+                    slack,
+                    rc,
+                    theta: Some(theta),
+                    ticks,
+                };
+                propagate_constraint_with_buffers(c_id, &mut ctx, buffers, bound_queue)
+            }
+        };
+        if let PropResult::Conflict { constraint, kind } = result {
+            stats.replay_conflicts += 1;
+            return Some((constraint, kind));
+        }
+
+        if replay[cursor..batch_end]
+            .iter()
+            .any(|entry| trail.value(entry.var) != Some(entry.value))
+        {
+            stats.replay_failures += 1;
+            return None;
+        }
+        stats.replay_reproduced_batches += 1;
+        stats.replay_reproduced_literals += (batch_end - cursor) as u64;
+        stats.replay_extra_literals += trail
+            .len()
+            .saturating_sub(trail_len_before)
+            .saturating_sub(missing) as u64;
+        cursor = batch_end;
+    }
+    None
 }
 
 struct RootClosureCache {
@@ -3005,6 +3151,8 @@ pub fn vac_with_stats(
     let mut weaken_buffers = WeakenBuffers::default();
     let mut bound_queue = PropQueue::new(nc);
     let mut knapsack_queue = PropQueue::new(nc);
+    let mut replay = Vec::<ReplayEntry>::new();
+    let mut replay_pending = false;
 
     while to_r(theta) >= epsilon {
         if ticks.budget_exceeded() {
@@ -3040,6 +3188,7 @@ pub fn vac_with_stats(
 
             // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
             root_cache.apply_virtual_seeds(rc, theta);
+            let replay_start = root_cache.virtual_end;
             let (trail, slack, fmatrix, fcsc, is_partial_crisp) = root_cache.working();
             // Propagation reads the folded matrix (crisp vars folded out); CA /
             // EPT / weaken / verify_dual below keep `problem` (the original).
@@ -3078,10 +3227,28 @@ pub fn vac_with_stats(
             }
 
             // ── Phase 2: Propagation ───────────────────────────────────────
-            let mut conflict: Option<(ConstraintId, ConflictKind)> = None;
+            let mut conflict = if replay_pending {
+                replay_pending = false;
+                replay_productive_propagators(
+                    &replay,
+                    &folded_problem,
+                    trail,
+                    slack,
+                    rc,
+                    theta,
+                    ticks,
+                    &mut propagation_buffers,
+                    &mut bound_queue,
+                    &mut knapsack_queue,
+                    stats,
+                )
+            } else {
+                None
+            };
 
-            while !bound_queue.is_empty() || !knapsack_queue.is_empty() {
+            while conflict.is_none() && (!bound_queue.is_empty() || !knapsack_queue.is_empty()) {
                 if let Some(c_id) = bound_queue.dequeue() {
+                    stats.ordinary_propagator_calls += 1;
                     let mut ctx = PropagationContext {
                         problem: &folded_problem,
                         trail,
@@ -3104,6 +3271,7 @@ pub fn vac_with_stats(
                         }
                     }
                 } else if let Some(c_id) = knapsack_queue.dequeue() {
+                    stats.ordinary_propagator_calls += 1;
                     let mut ctx = PropagationContext {
                         problem: &folded_problem,
                         trail,
@@ -3460,6 +3628,27 @@ pub fn vac_with_stats(
             // (Discard/Abort/no-conflict break out; EPT-abandon continues). The
             // step changed `rc` only for `dir.dirty_vars()`, so patch the virtual
             // seed base for those variables (§2.1).
+            replay.clear();
+            for (j, value) in trail.entries_from(replay_start) {
+                let Reason::Propagated {
+                    constraint,
+                    kind,
+                    antecedent_end,
+                } = trail.reason(j)
+                else {
+                    debug_assert!(false, "only propagated entries occur above virtual_end");
+                    continue;
+                };
+                replay.push(ReplayEntry {
+                    var: j,
+                    value,
+                    constraint,
+                    kind,
+                    antecedent_end,
+                });
+            }
+            replay_pending = !replay.is_empty();
+            ticks.charge(replay.len() as u64 * REPLAY_ALPHA);
             root_cache.update_virtual_base_dirty(rc, theta, dir.dirty_vars());
         }
 
@@ -3973,6 +4162,102 @@ fn apply_constraint_ept(
     true
 }
 
+#[cfg(test)]
+mod replay_tests {
+    use super::{ReplayEntry, VacStats, replay_productive_propagators};
+    use crate::constraint_slack::ConstraintSlack;
+    use crate::model::{ModelBuilder, Problem};
+    use crate::propagation::{
+        PropagationBuffers, PropagationContext, propagate_bounds_split_with_buffers,
+    };
+    use crate::reduced_costs::ReducedCosts;
+    use crate::scalar::a as r;
+    use crate::ticks::TickCounter;
+    use crate::ticks::costs::{REPLAY_ALPHA, REPLAY_BETA};
+    use crate::trail::{PropQueue, PropagationKind, Trail};
+
+    #[test]
+    fn replay_calls_a_multi_pruning_propagator_once_and_keeps_extra_work() {
+        let mut builder = ModelBuilder::new();
+        let x = builder.add_variable(0);
+        let y = builder.add_variable(0);
+        let c = builder.add_constraint(&[(x, 1), (y, 1)], 2, false);
+        let model = builder.build();
+        let problem = Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            obj: &model.obj,
+            var_names: &[],
+        };
+        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+        let replay = [ReplayEntry {
+            var: x,
+            value: true,
+            constraint: c,
+            kind: PropagationKind::Bound,
+            antecedent_end: 0,
+        }];
+
+        let mut trail = Trail::new(model.num_vars);
+        let mut slack = ConstraintSlack::new(&model.matrix);
+        let mut bound_queue = PropQueue::new(model.matrix.num_constraints());
+        let mut knapsack_queue = PropQueue::new(model.matrix.num_constraints());
+        let mut buffers = PropagationBuffers::default();
+        let mut ticks = TickCounter::unlimited();
+        let mut stats = VacStats::default();
+        bound_queue.enqueue(c);
+        assert_eq!(
+            replay_productive_propagators(
+                &replay,
+                &problem,
+                &mut trail,
+                &mut slack,
+                &rc,
+                r(1),
+                &mut ticks,
+                &mut buffers,
+                &mut bound_queue,
+                &mut knapsack_queue,
+                &mut stats,
+            ),
+            None
+        );
+        assert_eq!(trail.value(x), Some(true));
+        assert_eq!(trail.value(y), Some(true));
+        assert_eq!(stats.replay_calls, 1);
+        assert_eq!(stats.replay_extra_literals, 1);
+
+        let mut direct_trail = Trail::new(model.num_vars);
+        let mut direct_slack = ConstraintSlack::new(&model.matrix);
+        let mut direct_bound_queue = PropQueue::new(model.matrix.num_constraints());
+        let mut direct_knapsack_queue = PropQueue::new(model.matrix.num_constraints());
+        let mut direct_buffers = PropagationBuffers::default();
+        let mut direct_ticks = TickCounter::unlimited();
+        let mut ctx = PropagationContext {
+            problem: &problem,
+            trail: &mut direct_trail,
+            slack: &mut direct_slack,
+            rc: &rc,
+            theta: Some(r(1)),
+            ticks: &mut direct_ticks,
+        };
+        assert!(matches!(
+            propagate_bounds_split_with_buffers(
+                c,
+                &mut ctx,
+                &mut direct_buffers,
+                &mut direct_bound_queue,
+                &mut direct_knapsack_queue,
+            ),
+            crate::propagation::PropResult::Ok
+        ));
+        assert_eq!(
+            ticks.elapsed(),
+            direct_ticks.elapsed() + REPLAY_ALPHA + REPLAY_BETA
+        );
+    }
+}
+
 #[cfg(all(test, not(feature = "dyadic")))]
 mod tests {
     use super::{
@@ -3983,7 +4268,7 @@ mod tests {
     use crate::rational::r;
     use crate::reduced_costs::ReducedCosts;
     use crate::ticks::TickCounter;
-    use crate::trail::Trail;
+    use crate::trail::{PropagationKind, Trail};
 
     #[test]
     fn root_unit_weakening_uses_lower_bound_for_negative_coeff() {
@@ -3994,7 +4279,7 @@ mod tests {
         let model = b.build();
 
         let mut trail = Trail::new(model.num_vars);
-        trail.push_propagated(x, false, reason_c, 0);
+        trail.push_propagated(x, false, reason_c, PropagationKind::Bound, 0);
 
         let mut dir = Direction::new(model.num_vars, model.matrix.num_constraints());
         dir.set_coeff(x, r(-1));

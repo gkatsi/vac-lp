@@ -14,9 +14,17 @@ pub enum Reason {
     /// Forced by propagation on this constraint.
     Propagated {
         constraint: ConstraintId,
+        kind: PropagationKind,
         /// Trail length at the entry state used to compute the propagation.
         antecedent_end: u32,
     },
+}
+
+/// Propagator that produced a trail assignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropagationKind {
+    Bound,
+    Knapsack,
 }
 
 /// Chronological assignment stack.
@@ -80,12 +88,14 @@ impl Trail {
         var: VarId,
         value: bool,
         constraint: ConstraintId,
+        kind: PropagationKind,
         antecedent_end: u32,
     ) {
         let pos = self.literals.len() as u32;
         self.position[var.0 as usize] = pos;
         self.reason[var.0 as usize] = Reason::Propagated {
             constraint,
+            kind,
             antecedent_end,
         };
         self.literals.push(Self::encode(var, value));
@@ -241,6 +251,8 @@ impl Trail {
 pub struct PropQueue {
     queue: VecDeque<ConstraintId>,
     in_queue: Vec<bool>,
+    stale: Vec<u32>,
+    queued: usize,
 }
 
 impl PropQueue {
@@ -248,34 +260,66 @@ impl PropQueue {
         Self {
             queue: VecDeque::new(),
             in_queue: vec![false; num_constraints],
+            stale: vec![0; num_constraints],
+            queued: 0,
         }
     }
 
     /// Enqueue a constraint. No-op if already in the queue.
     pub fn enqueue(&mut self, id: ConstraintId) {
         if !self.in_queue[id.0 as usize] {
-            self.in_queue[id.0 as usize] = true;
+            let index = id.0 as usize;
+            self.in_queue[index] = true;
+            self.queued += 1;
             self.queue.push_back(id);
+        }
+    }
+
+    /// Remove a scheduled constraint in O(1). Its occurrence is left in the
+    /// FIFO and counted as stale. Re-enqueues append after every stale
+    /// occurrence, so dequeue can skip the stale count before accepting the
+    /// newest occurrence without storing a generation in every queue entry.
+    pub fn cancel(&mut self, id: ConstraintId) {
+        let index = id.0 as usize;
+        if self.in_queue[index] {
+            self.in_queue[index] = false;
+            self.stale[index] = self.stale[index]
+                .checked_add(1)
+                .expect("propagation queue stale count overflow");
+            self.queued -= 1;
         }
     }
 
     /// Dequeue the next constraint, or `None` if empty.
     /// Clears the `in_queue` flag so the constraint can be re-enqueued.
     pub fn dequeue(&mut self) -> Option<ConstraintId> {
-        self.queue.pop_front().inspect(|id| {
-            self.in_queue[id.0 as usize] = false;
-        })
+        while let Some(id) = self.queue.pop_front() {
+            let index = id.0 as usize;
+            if self.stale[index] > 0 {
+                self.stale[index] -= 1;
+                continue;
+            }
+            debug_assert!(self.in_queue[index]);
+            self.in_queue[index] = false;
+            self.queued -= 1;
+            return Some(id);
+        }
+        debug_assert_eq!(self.queued, 0);
+        None
     }
 
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.queued == 0
     }
 
     /// Drain the queue and reset all flags.
     pub fn clear(&mut self) {
         while let Some(id) = self.queue.pop_front() {
-            self.in_queue[id.0 as usize] = false;
+            let index = id.0 as usize;
+            self.in_queue[index] = false;
+            self.stale[index] = 0;
         }
+        self.queued = 0;
     }
 }
 

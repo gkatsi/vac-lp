@@ -18,7 +18,7 @@ use crate::ticks::{
     TickCounter,
     costs::{PROP_ALPHA, PROP_BETA},
 };
-use crate::trail::{PropQueue, Trail};
+use crate::trail::{PropQueue, PropagationKind, Trail};
 use std::fmt::Write;
 
 /// Outcome of propagating one constraint.
@@ -195,7 +195,12 @@ fn apply_forcings(
                 reason,
             );
         }
-        trail.push_propagated(j, val, c_id, antecedent_end);
+        let kind = if is_lp {
+            PropagationKind::Knapsack
+        } else {
+            PropagationKind::Bound
+        };
+        trail.push_propagated(j, val, c_id, kind, antecedent_end);
         slack.on_fix(problem.var_index, j, val);
 
         for other_c in problem.var_index.constraints_of(j) {

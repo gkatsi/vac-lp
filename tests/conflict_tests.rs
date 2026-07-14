@@ -4,7 +4,7 @@ use vac_lp::propagation::ConflictKind;
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::scalar::a as r;
 use vac_lp::ticks::TickCounter;
-use vac_lp::trail::Trail;
+use vac_lp::trail::{PropagationKind, Trail};
 
 fn ticks() -> TickCounter {
     TickCounter::unlimited()
@@ -122,7 +122,7 @@ fn resolution_against_inequality() {
     let mut trail = Trail::new(3);
     trail.push_virtual(x[0], false); // rc_signed=-2 → rc1=2 >= θ → fix x0=0
     trail.push_virtual(x[2], false);
-    trail.push_propagated(x[1], false, c0, 2);
+    trail.push_propagated(x[1], false, c0, PropagationKind::Bound, 2);
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(-2)); // rc0=0, rc1=2
@@ -176,8 +176,8 @@ fn chronological_weakening_eliminates_same_batch_siblings() {
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_propagated(x[0], false, c0, 0);
-    trail.push_propagated(x[1], true, c0, 0);
+    trail.push_propagated(x[0], false, c0, PropagationKind::Bound, 0);
+    trail.push_propagated(x[1], true, c0, PropagationKind::Bound, 0);
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     for i in 0..model.matrix.num_constraints() {
@@ -226,7 +226,7 @@ fn abort_when_rhs_nonpositive() {
 
     let mut trail = Trail::new(2);
     trail.push_virtual(x[0], true); // virtual literal
-    trail.push_propagated(x[1], false, e0, 1); // x1=0 propagated by e0
+    trail.push_propagated(x[1], false, e0, PropagationKind::Bound, 1); // x1=0 propagated by e0
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(2)); // rc0=2 >= θ=1 → virtual literal fixes x0=1
@@ -276,7 +276,7 @@ fn abort_on_overflow() {
 
     let mut trail = Trail::new(2);
     trail.push_virtual(x[0], true); // rc0=2>=θ → fix x0=1
-    trail.push_propagated(x[1], false, e0, 1); // x1=0 propagated by E0
+    trail.push_propagated(x[1], false, e0, PropagationKind::Bound, 1); // x1=0 propagated by E0
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(2));
@@ -312,7 +312,7 @@ fn ticks_charged_for_resolution() {
     let mut trail = Trail::new(3);
     trail.push_virtual(x[0], false);
     trail.push_virtual(x[2], false);
-    trail.push_propagated(x[1], false, c0, 2);
+    trail.push_propagated(x[1], false, c0, PropagationKind::Bound, 2);
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
     rc.set_signed(x[0], r(-2));

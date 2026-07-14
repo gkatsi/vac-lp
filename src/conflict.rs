@@ -834,6 +834,7 @@ pub(crate) fn analyze_conflict_with_buffers(
             Reason::Propagated {
                 constraint: e_id,
                 antecedent_end,
+                ..
             } => {
                 let Some(_pos) = trail.position(j) else {
                     crate::debug_eprintln!("[CA] {}: skip (missing trail position)", vname(j));

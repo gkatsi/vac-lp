@@ -8,18 +8,18 @@ Profile the current binary before choosing an item. The ideas are ordered by
 the present estimate of value and tractability, but profiles and solver changes
 can invalidate that ordering.
 
-## 1. Resume a valid propagation prefix
+## 1. Skip replay calls with unchanged inputs
 
-Retain the propagated prefix that remains valid after a projection.
-Bound-consistency reasons remain valid until an earlier assignment changes;
-reduced-cost-dependent reasons also become stale when their row intersects the
-direction's dirty variables. Truncate at the earliest stale position and
-enqueue only affected rows.
+Guided propagation replay now re-runs the productive propagator batches from
+the preceding projection iteration. Some calls can be skipped entirely when
+their inputs are unchanged. A bound-consistency batch needs the same row
+assignment state; a knapsack batch additionally needs unchanged row reduced
+costs, slack multiplier, and threshold. Reapply the recorded batch directly
+only when these conditions are established conservatively.
 
-This has high potential and high correctness risk. It will probably change the
-trajectory, so validate invariants and convergence quality rather than relying
-only on bit-identity tests. The sparse unordered persistent virtual segment in
-`NOTEBOOK.md` supplies the stable base below the propagated suffix.
+Measure how many replay calls this removes before adding row fingerprints or
+version counters. The first replay implementation and its mixed bound-quality
+and timing results are recorded in `NOTEBOOK.md`.
 
 ## 2. Avoid rational work in the breakpoint sweep
 
@@ -57,7 +57,7 @@ Choose the follow-up by workload goal. For end-to-end performance on the slow
 MIPLIB subset, profile parser and model construction in item 4: most of the
 corpus time is in instances with no projection-driven virtual-set updates, and
 the slowest such cases expose parsing, allocation, sorting, and sparse-matrix
-construction costs. For projection-heavy MaxSAT workloads, investigate the
-valid propagated-prefix reuse in item 1. The rejected ordered conflict index,
-direct-row iteration measurement, and completed candidate proxy are recorded in
-`NOTEBOOK.md`.
+construction costs. For projection-heavy MaxSAT workloads, measure the
+unchanged-input replay shortcut in item 1. The rejected ordered conflict index,
+direct-row iteration measurement, completed candidate proxy, and guided
+propagation replay are recorded in `NOTEBOOK.md`.

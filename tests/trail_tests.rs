@@ -1,5 +1,5 @@
 use vac_lp::model::{ConstraintId, VarId};
-use vac_lp::trail::{PropQueue, Reason, Trail};
+use vac_lp::trail::{PropQueue, PropagationKind, Reason, Trail};
 
 // ── Trail: literal encoding ───────────────────────────────────────────────────
 
@@ -57,7 +57,7 @@ fn push_virtual_value() {
 #[test]
 fn push_propagated_fixes_variable() {
     let mut trail = Trail::new(4);
-    trail.push_propagated(VarId(0), true, ConstraintId(1), 0);
+    trail.push_propagated(VarId(0), true, ConstraintId(1), PropagationKind::Bound, 0);
     assert!(trail.is_fixed(VarId(0)));
     assert_eq!(trail.value(VarId(0)), Some(true));
 }
@@ -72,11 +72,12 @@ fn reason_virtual() {
 #[test]
 fn reason_propagated() {
     let mut trail = Trail::new(4);
-    trail.push_propagated(VarId(0), true, ConstraintId(5), 0);
+    trail.push_propagated(VarId(0), true, ConstraintId(5), PropagationKind::Bound, 0);
     assert!(matches!(
         trail.reason(VarId(0)),
         Reason::Propagated {
             constraint: ConstraintId(5),
+            kind: PropagationKind::Bound,
             antecedent_end: 0
         }
     ));
@@ -175,6 +176,41 @@ fn enqueue_after_dequeue_allows_reenqueue() {
 }
 
 #[test]
+fn cancel_skips_scheduled_constraint() {
+    let mut q = PropQueue::new(3);
+    q.enqueue(ConstraintId(0));
+    q.enqueue(ConstraintId(1));
+    q.cancel(ConstraintId(0));
+
+    assert_eq!(q.dequeue(), Some(ConstraintId(1)));
+    assert_eq!(q.dequeue(), None);
+}
+
+#[test]
+fn reenqueue_after_cancel_survives_stale_entry() {
+    let mut q = PropQueue::new(2);
+    q.enqueue(ConstraintId(0));
+    q.cancel(ConstraintId(0));
+    q.enqueue(ConstraintId(0));
+
+    assert_eq!(q.dequeue(), Some(ConstraintId(0)));
+    assert_eq!(q.dequeue(), None);
+}
+
+#[test]
+fn repeated_cancel_and_reenqueue_skips_every_stale_occurrence() {
+    let mut q = PropQueue::new(1);
+    q.enqueue(ConstraintId(0));
+    q.cancel(ConstraintId(0));
+    q.enqueue(ConstraintId(0));
+    q.cancel(ConstraintId(0));
+    q.enqueue(ConstraintId(0));
+
+    assert_eq!(q.dequeue(), Some(ConstraintId(0)));
+    assert_eq!(q.dequeue(), None);
+}
+
+#[test]
 fn is_empty_initially() {
     let q = PropQueue::new(4);
     assert!(q.is_empty());
@@ -194,9 +230,9 @@ fn iter_rev_yields_vars_in_reverse_push_order() {
     let mut t = Trail::new(4);
     let c0 = ConstraintId(0);
     t.push_virtual(VarId(0), true);
-    t.push_propagated(VarId(1), false, c0, 1);
+    t.push_propagated(VarId(1), false, c0, PropagationKind::Bound, 1);
     t.push_virtual(VarId(2), true);
-    t.push_propagated(VarId(3), false, c0, 3);
+    t.push_propagated(VarId(3), false, c0, PropagationKind::Bound, 3);
 
     let result: Vec<VarId> = t.iter_rev().collect();
     assert_eq!(result, vec![VarId(3), VarId(2), VarId(1), VarId(0)]);

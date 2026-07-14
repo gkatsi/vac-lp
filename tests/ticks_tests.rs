@@ -70,4 +70,6 @@ fn cost_constants_nonzero() {
     assert!(costs::VAC_ITERATION > 0);
     assert!(costs::FOLD_ALPHA > 0);
     assert!(costs::FOLD_BETA > 0);
+    assert!(costs::REPLAY_ALPHA > 0);
+    assert!(costs::REPLAY_BETA > 0);
 }

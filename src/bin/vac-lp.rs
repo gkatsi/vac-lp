@@ -696,6 +696,26 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             "\"conflict_direction_rows\":{}",
             ctx.stats.conflict_direction_rows
         ),
+        format!("\"replay_attempts\":{}", ctx.stats.replay_attempts),
+        format!("\"replay_calls\":{}", ctx.stats.replay_calls),
+        format!(
+            "\"replay_reproduced_batches\":{}",
+            ctx.stats.replay_reproduced_batches
+        ),
+        format!(
+            "\"replay_reproduced_literals\":{}",
+            ctx.stats.replay_reproduced_literals
+        ),
+        format!(
+            "\"replay_extra_literals\":{}",
+            ctx.stats.replay_extra_literals
+        ),
+        format!("\"replay_failures\":{}", ctx.stats.replay_failures),
+        format!("\"replay_conflicts\":{}", ctx.stats.replay_conflicts),
+        format!(
+            "\"ordinary_propagator_calls\":{}",
+            ctx.stats.ordinary_propagator_calls
+        ),
         format!(
             "\"blocked_vars_at_stop\":{}",
             ctx.stats.blocked_vars_at_stop

@@ -620,11 +620,11 @@ uses multiplier `-c_j / (y a_Ej)`, whose net contribution of `E` remains
 `-c_j / a_Ej`. A retained knapsack certificate would matter only for validating
 the propagation or selecting a different derived elimination row.
 
-The current reason does not retain the propagation kind or forcing price. That
-is deliberate scope control, not an assertion that the two kinds of
-justification are identical. If later proof logging or validation needs the
-full knapsack justification, the reason representation must be extended with
-the actual price used for that fixing.
+The reason now retains the propagation kind for guided propagation replay, but
+not the forcing price. This is scope control, not an assertion that the two
+kinds of justification are identical. If later proof logging or validation
+needs the full knapsack justification, the reason representation must be
+extended with the actual price used for that fixing.
 
 ### Empirical outcome
 
@@ -648,10 +648,88 @@ weakening on every instance.
 
 ### Remaining questions
 
-- Whether retaining the propagation kind improves diagnostics enough to justify
-  the extra reason state.
 - Whether a full knapsack forcing certificate is needed for future proof
   logging.
 - Whether other nonzero but harmless post-cutoff coefficients can safely be
   retained. The current implementation intentionally accepts only exact zero,
   which keeps the single-pass invariant straightforward.
+
+## Guided propagation replay (2026-07-13)
+
+The working trail still discards its propagated suffix after every elementary
+projection, but the solver now saves a compact copy as a schedule for the next
+iteration. Each saved entry records the variable, value, forcing constraint,
+entry-state trail length, and whether bound consistency or the knapsack
+reduced-cost propagator produced it. Consecutive entries with the same call
+metadata form one replay batch, so a propagator that previously produced many
+literals is invoked once rather than once per literal.
+
+The new iteration builds its virtual assignment base and initial queues
+normally, then walks the saved batches. It removes the saved propagator from
+its queue, invokes it under the current state, and accepts every deduction it
+now makes. An old batch may therefore be reproduced with additional literals
+interleaved. Replay continues only when every old literal in the batch is fixed
+to the same value; otherwise ordinary FIFO propagation resumes with all valid
+new deductions and queue updates retained. A saved literal already fixed to
+the same value by the root, virtual phase, or an earlier new deduction counts
+as reproduced.
+
+Knapsack replay uses the combined bound-plus-knapsack propagator. The ordinary
+split knapsack path assumes the global bound queue is empty and skips its own
+bound pass, an invariant guided out-of-order replay does not provide. Queue
+cancellation uses per-constraint stale-occurrence counts: queue entries remain
+the original single `ConstraintId`, cancellation is O(1), and re-enqueued
+occurrences follow all stale occurrences in FIFO order.
+
+Every sampled replay attempt eventually reached a changed batch and returned
+to FIFO propagation, but first reproduced substantial useful work. For example,
+the default regression runs reproduced 38,609 batches on `af-synthesis`, 12,176
+on `judgment-aggregation`, 27,828 on `problem`, and 637 on
+`very-long-running`. Additional deductions during replay were rare; the gain
+comes from scheduling previously productive calls before millions of empty
+queue calls.
+
+Three alternating, performance-core-pinned pairs per default regression gave:
+
+| instance | baseline mean | replay mean | effect | bound effect |
+|---|---:|---:|---:|---|
+| `af-synthesis` | 3.076 s | 3.172 s | 3% slower | unchanged |
+| `judgment-aggregation` | 17.886 s | 16.000 s | 11% faster | 414.917 → 410 |
+| `problem` | 6.947 s | 7.208 s | 4% slower | 140887.25 → 142338 |
+| `very-long-running` | 0.091 s | 0.069 s | 24% faster | 30274.75 → 29031 |
+
+The total time of these four means decreased about 5.5%; the unweighted
+geometric-mean speedup was about 1.08x. The result is deliberately not
+trajectory-identical: two final bounds weakened, one strengthened, and one was
+unchanged. On the 95 CSV-selected MIPLIB instances, 87 bounds were unchanged,
+six strengthened, two weakened, and aggregate deterministic ticks increased by
+0.35%.
+
+Upper-bound variants were measured separately with the CLI's
+`--upper-bound` option. The integer ceilings were 29,031, 11, 410, and 142,477
+for `very-long-running`, `af-synthesis`, `judgment-aggregation`, and `problem`,
+respectively. These values define reduced-cost-fixing workloads; they are not
+assertions that each ceiling is a known incumbent. GNU `time` measured total
+user-plus-system CPU time, including parsing and model construction. Runs were
+pinned to CPU 2 and baseline/replay order alternated by pair. The short case
+used 20 pairs of 20 solves per observation; the other pair counts were 10, 6,
+and 10 respectively.
+
+| upper-bound instance | baseline CPU | replay CPU | effect | replay wins |
+|---|---:|---:|---:|---:|
+| `very-long-running` | 30.83 ms | 31.10 ms | 0.9% slower | 9/20 |
+| `af-synthesis` | 1.405 s | 1.420 s | 1.1% slower | 3/10 |
+| `judgment-aggregation` | 16.898 s | 16.703 s | 1.2% faster | 4/6 |
+| `problem` | 3.438 s | 3.146 s | 9.3% faster | 10/10 |
+
+The sum of the four means decreased by 2.2%, and the unweighted geometric-mean
+speedup was about 1.02x. Parsing dilutes the solver-side gain on the
+two-million-variable judgment-aggregation input. The runs are not
+trajectory-identical: baseline/replay terminal lower bounds were 29,000/29,006,
+8.95/8.95, 409/409, and approximately 142,440.139/142,432.715 in table order.
+
+Both scalar-backend test suites pass. VeriPB certified all four new default
+regression bounds and the distinct Rational `problem` bound. The regression
+manifests were re-derived for both backends. A possible next layer is to bypass
+a replay call when the relevant assignment and reduced-cost inputs are known to
+be unchanged, directly restoring the already validated batch.

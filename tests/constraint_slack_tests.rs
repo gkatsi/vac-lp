@@ -128,7 +128,13 @@ fn rebuild_from_trail_matches_recompute() {
     let (matrix, csc) = fixture();
     let mut trail = Trail::new(3);
     trail.push_virtual(VarId(0), true);
-    trail.push_propagated(VarId(2), false, ConstraintId(1), 1);
+    trail.push_propagated(
+        VarId(2),
+        false,
+        ConstraintId(1),
+        vac_lp::trail::PropagationKind::Bound,
+        1,
+    );
     trail.push_virtual(VarId(1), true);
 
     let mut slack = ConstraintSlack::new(&matrix);

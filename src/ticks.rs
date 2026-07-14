@@ -22,6 +22,9 @@ pub mod costs {
     /// entries.
     pub const FOLD_ALPHA: u64 = 2;
     pub const FOLD_BETA: u64 = 5;
+    /// Guided propagation replay: per saved/checked literal and per batch.
+    pub const REPLAY_ALPHA: u64 = 1;
+    pub const REPLAY_BETA: u64 = 1;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

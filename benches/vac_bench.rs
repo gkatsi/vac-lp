@@ -37,7 +37,7 @@ use vac_lp::rational::{
 };
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::ticks::TickCounter;
-use vac_lp::trail::Trail;
+use vac_lp::trail::{PropagationKind, Trail};
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -185,7 +185,13 @@ fn build_resolution_chain(n: usize) -> ConflictFixture {
     let mut trail = Trail::new(num_vars);
     trail.push_virtual(xs[0], false);
     for i in 1..=n {
-        trail.push_propagated(xs[i], false, reasons[i - 1], i as u32);
+        trail.push_propagated(
+            xs[i],
+            false,
+            reasons[i - 1],
+            PropagationKind::Bound,
+            i as u32,
+        );
     }
 
     let mut rc = ReducedCosts::new(&model.obj, num_constraints);
