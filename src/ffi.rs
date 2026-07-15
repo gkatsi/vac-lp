@@ -31,17 +31,31 @@ pub mod bridge {
         trace_path: String,
     }
 
+    /// Why the solver stopped.
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum SolveStatus {
+        VACConsistent = 0,
+        BudgetExhausted = 1,
+        Infeasible = 4,
+    }
+
+    /// Reason a variable was fixed.
+    #[derive(Debug)]
+    #[repr(u8)]
+    enum FixingKind {
+        BoundConsistency = 0,
+        ReducedCost = 1,
+    }
+
     /// Result returned by `solve()`.
     struct SolveResult {
         /// Numerator of the lower bound rational.
         lower_bound_num: i64,
         /// Denominator of the lower bound rational (always > 0).
         lower_bound_den: i64,
-        /// Stop reason:
-        ///   0 = VACConsistent (converged)
-        ///   1 = BudgetExhausted
-        ///   4 = Infeasible
-        stop_reason: u8,
+        /// Why the solver stopped.
+        stop_reason: SolveStatus,
         /// Ticks used in this solve call.
         ticks_used: u64,
     }
@@ -62,8 +76,7 @@ pub mod bridge {
     struct FixingEvent {
         var: u32,
         value: bool,
-        /// 0 = bound consistency, 1 = reduced cost.
-        kind: u8,
+        kind: FixingKind,
         /// Certificate group id, or `u32::MAX` for bound-consistency events.
         group: u32,
         /// Stable opaque id of the derived unit row.
@@ -191,7 +204,7 @@ pub mod bridge {
 }
 
 // Re-export bridge types at the `ffi` module level for Rust callers.
-pub use bridge::{Config, Fixing, FixingEvent, RationalFfi, SolveResult};
+pub use bridge::{Config, Fixing, FixingEvent, FixingKind, RationalFfi, SolveResult, SolveStatus};
 
 // ── FFI solver wrapper ────────────────────────────────────────────────────────
 
@@ -264,10 +277,10 @@ impl Solver {
         }
 
         let lb = self.inner.lower_bound();
-        let stop_reason: u8 = match r {
-            SR::VACConsistent => 0,
-            SR::BudgetExhausted => 1,
-            SR::Infeasible => 4,
+        let stop_reason = match r {
+            SR::VACConsistent => SolveStatus::VACConsistent,
+            SR::BudgetExhausted => SolveStatus::BudgetExhausted,
+            SR::Infeasible => SolveStatus::Infeasible,
         };
         SolveResult {
             lower_bound_num: *lb.numer(),
@@ -383,7 +396,7 @@ impl Solver {
             FixingEvent {
                 var: 0,
                 value: false,
-                kind: 0,
+                kind: FixingKind::BoundConsistency,
                 group: u32::MAX,
                 unit_row: u32::MAX,
             },
@@ -391,8 +404,8 @@ impl Solver {
                 var: event.var.0,
                 value: event.value,
                 kind: match event.kind {
-                    crate::solver::FixingKind::BoundConsistency => 0,
-                    crate::solver::FixingKind::ReducedCost => 1,
+                    crate::solver::FixingKind::BoundConsistency => FixingKind::BoundConsistency,
+                    crate::solver::FixingKind::ReducedCost => FixingKind::ReducedCost,
                 },
                 group: event.group.unwrap_or(u32::MAX),
                 unit_row: event.unit_row.0,

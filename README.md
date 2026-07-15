@@ -155,7 +155,9 @@ rust::Slice<const int64_t>  cfs { (int64_t[]){1, 1}, 2 };
 solver->add_constraint(vars, cfs, 1, false);
 
 auto result = solver->solve();
-// result.stop_reason: 0=VACConsistent, 1=BudgetExhausted, 4=Infeasible
+if (result.stop_reason == vac_lp::SolveStatus::VACConsistent) {
+    // The solver converged.
+}
 // result.lower_bound_num / result.lower_bound_den: the dual bound
 ```
 

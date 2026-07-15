@@ -57,7 +57,7 @@ static void test_worked_example() {
         1, false);
 
     SolveResult res = solver->solve();
-    assert(res.stop_reason == 0 && "expected VACConsistent");
+    assert(res.stop_reason == SolveStatus::VACConsistent && "expected VACConsistent");
     RationalFfi lb{res.lower_bound_num, res.lower_bound_den};
     assert_rational(lb, 1, 1, "worked_example lb");
 
@@ -95,7 +95,7 @@ static void test_two_constraints() {
     }
 
     SolveResult res = solver->solve();
-    assert(res.stop_reason == 0);
+    assert(res.stop_reason == SolveStatus::VACConsistent);
     // lower bound >= 1 (each constraint contributes at least 1).
     assert(res.lower_bound_num * 1 >= res.lower_bound_den);
 
@@ -122,7 +122,7 @@ static void test_equality_constraint() {
         1, true);
 
     SolveResult res = solver->solve();
-    assert(res.stop_reason == 0);
+    assert(res.stop_reason == SolveStatus::VACConsistent);
     // lower bound should be >= 2 (at least one of x0,x1 must be 1).
     long long lb_times_1 = res.lower_bound_num * 1;
     long long two_times_den = 2 * res.lower_bound_den;
@@ -167,6 +167,11 @@ static void test_accessors() {
 
     // ticks_elapsed should be positive
     assert(solver->ticks_elapsed() > 0);
+
+    // Fixing provenance is exposed as a typed enum.
+    assert(solver->num_events() == 1);
+    FixingEvent event = solver->event(0);
+    assert(event.kind == FixingKind::BoundConsistency);
 
     std::printf("PASS test_accessors\n");
 }

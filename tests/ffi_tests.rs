@@ -3,7 +3,7 @@
 //! These tests exercise the Rust-side adapter functions that wrap `Solver`
 //! for the cxx bridge. They do not compile or invoke C++ code.
 
-use vac_lp::ffi::{Config, new_solver};
+use vac_lp::ffi::{Config, FixingKind, SolveStatus, new_solver};
 
 fn default_config() -> Config {
     Config {
@@ -23,7 +23,7 @@ fn worked_example_lower_bound_is_one() {
     let x2 = solver.add_variable(1);
     solver.add_constraint(&[x0, x1, x2], &[1, 1, 1], 1, false);
     let result = solver.solve();
-    assert_eq!(result.stop_reason, 0, "expected VACConsistent");
+    assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
     assert_eq!(result.lower_bound_num, 1);
     assert_eq!(result.lower_bound_den, 1);
 }
@@ -54,7 +54,7 @@ fn two_constraint_lower_bound_is_two() {
     solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
     solver.add_constraint(&[x1, x2], &[1, 1], 1, false);
     let result = solver.solve();
-    assert_eq!(result.stop_reason, 0);
+    assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
     // Both constraints require at least 1 active variable each; lb >= 1 per constraint.
     assert!(
         result.lower_bound_num >= result.lower_bound_den,
@@ -73,7 +73,7 @@ fn equality_constraint_lower_bound_positive() {
     solver.add_constraint(&[x0, x1], &[1, 1], 1, true);
     let result = solver.solve();
     // With equality x0+x1=1, objective 2x0+3x1 >= 2, so lb >= 2.
-    assert_eq!(result.stop_reason, 0);
+    assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
     assert!(result.lower_bound_num * result.lower_bound_den > 0);
 }
 
@@ -127,7 +127,7 @@ fn lower_bound_accessor_matches_solve_result() {
 // ── budget exhaustion ────────────────────────────────────────────────────────
 
 #[test]
-fn budget_exhausted_stop_reason_is_one() {
+fn budget_exhausted_has_typed_status() {
     let cfg = Config {
         tick_budget: 0,
         trace_path: String::new(),
@@ -136,7 +136,7 @@ fn budget_exhausted_stop_reason_is_one() {
     solver.add_variable(1);
     solver.add_constraint(&[0], &[1], 1, false);
     let result = solver.solve();
-    assert_eq!(result.stop_reason, 1, "expected BudgetExhausted");
+    assert_eq!(result.stop_reason, SolveStatus::BudgetExhausted);
 }
 
 // ── decompose_slack ──────────────────────────────────────────────────────────
@@ -184,7 +184,7 @@ fn modify_constraint_changes_rhs() {
     solver.modify_constraint(c0, &[x0, x1], &[1, 1], 3, false);
     let result = solver.solve();
     // With x0,x1 in {0,1}: max lhs = 2 < 3, so infeasible.
-    assert_eq!(result.stop_reason, 4, "expected Infeasible");
+    assert_eq!(result.stop_reason, SolveStatus::Infeasible);
 }
 
 #[test]
@@ -200,7 +200,7 @@ fn event_stream_exposes_live_unit_row_once() {
     let event = solver.event(0);
     assert_eq!(event.var, x);
     assert!(event.value);
-    assert_eq!(event.kind, 0);
+    assert_eq!(event.kind, FixingKind::BoundConsistency);
     assert_eq!(event.group, u32::MAX);
     let multiplier = solver.dual_multiplier(event.unit_row);
     assert_eq!((multiplier.num, multiplier.den), (10, 1));
@@ -228,13 +228,13 @@ fn tightening_exports_only_new_reduced_cost_events() {
     solver.solve();
     assert_eq!(solver.num_events(), 1);
     assert_eq!(solver.event(0).var, expensive);
-    assert_eq!(solver.event(0).kind, 1);
+    assert_eq!(solver.event(0).kind, FixingKind::ReducedCost);
 
     solver.set_upper_bound(1, 1).unwrap();
     solver.solve();
     assert_eq!(solver.num_events(), 1);
     assert_eq!(solver.event(0).var, cheap);
-    assert_eq!(solver.event(0).kind, 1);
+    assert_eq!(solver.event(0).kind, FixingKind::ReducedCost);
 }
 
 // ── tracing via Config.trace_path ────────────────────────────────────────────
