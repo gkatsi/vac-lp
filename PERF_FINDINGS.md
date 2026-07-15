@@ -8,20 +8,7 @@ Profile the current binary before choosing an item. The ideas are ordered by
 the present estimate of value and tractability, but profiles and solver changes
 can invalidate that ordering.
 
-## 1. Skip replay calls with unchanged inputs
-
-Guided propagation replay now re-runs the productive propagator batches from
-the preceding projection iteration. Some calls can be skipped entirely when
-their inputs are unchanged. A bound-consistency batch needs the same row
-assignment state; a knapsack batch additionally needs unchanged row reduced
-costs, slack multiplier, and threshold. Reapply the recorded batch directly
-only when these conditions are established conservatively.
-
-Measure how many replay calls this removes before adding row fingerprints or
-version counters. The first replay implementation and its mixed bound-quality
-and timing results are recorded in `NOTEBOOK.md`.
-
-## 2. Avoid rational work in the breakpoint sweep
+## 1. Avoid rational work in the breakpoint sweep
 
 The projection breakpoint sweep is the main deliberate rational residue on the
 dyadic path. Breakpoint ordering and feasibility sign tests can often use exact
@@ -29,7 +16,7 @@ cross-products without materializing reduced ratios, with a fallback when an
 intermediate does not fit. This is most attractive for rational-oracle
 upper-bound runs; its ceiling on the dyadic default is smaller.
 
-## 3. Algorithmic experiments
+## 2. Algorithmic experiments
 
 The following may reduce the number or cost of full propagation passes, but all
 can change the solver trajectory:
@@ -37,14 +24,21 @@ can change the solver trajectory:
 - score a direction by bound gain relative to its support or affected-row cost;
 - collect several independent conflicts from one closure and apply directions
   with disjoint support;
+- replace guided replay's fixed 256-call unproductive drought limit with a
+  yield rule such as `replay_unproductive / replay_productive < alpha *
+  ordinary_unproductive / ordinary_productive`, with an empirically tuned
+  `alpha < 1`;
 - tune the dyadic exponent cap adaptively, recognizing that bound quality is
   not monotone in step granularity.
 
-Measure support distributions and candidate counts before implementing any of
-these. Compare certified bound progress per wall-clock time, not just gain per
-projection.
+Measure support distributions and candidate counts before implementing the
+direction experiments. For adaptive replay, first decide how to estimate the
+ordinary ratio without adding measurable work to the hot FIFO loop. A
+tick-weighted version is preferable in principle but should wait until tick
+calibration and profile coverage are sufficient. Compare certified bound
+progress per wall-clock time, not just gain per projection.
 
-## 4. Parser work
+## 3. Parser work
 
 For parse-heavy inputs, variable registration with a faster deterministic hash
 and fewer allocations may improve end-to-end time more than solver changes.
@@ -54,10 +48,11 @@ propagation wins.
 ## Recommended next experiment
 
 Choose the follow-up by workload goal. For end-to-end performance on the slow
-MIPLIB subset, profile parser and model construction in item 4: most of the
+MIPLIB subset, profile parser and model construction in item 3: most of the
 corpus time is in instances with no projection-driven virtual-set updates, and
 the slowest such cases expose parsing, allocation, sorting, and sparse-matrix
 construction costs. For projection-heavy MaxSAT workloads, measure the
-unchanged-input replay shortcut in item 1. The rejected ordered conflict index,
-direct-row iteration measurement, completed candidate proxy, and guided
-propagation replay are recorded in `NOTEBOOK.md`.
+breakpoint representation work in item 1 before trying a trajectory-changing
+algorithmic experiment. The rejected ordered conflict index, direct-row
+iteration measurement, completed candidate proxy, guided propagation replay,
+and conservative replay-call skipping are recorded in `NOTEBOOK.md`.

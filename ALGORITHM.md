@@ -244,6 +244,21 @@ This can produce:
 - an LP-dual conflict, meaning the row multiplier should increase beyond the
   current slack price
 
+### 7.3 Guided Replay
+
+After a successful elementary projection, the propagated suffix is saved as a
+trace of productive propagator calls. The next projection iteration executes
+those propagators in the same order before returning to the ordinary FIFO
+queues. Saved literals are predictions only: every assignment and conflict is
+derived again by the current bound or knapsack propagator.
+
+Replay does not stop merely because a call produces different deductions than
+before. Any call that adds a literal is useful scheduling progress. It stops
+after 256 consecutive calls add no literal, or after the saved trace is
+exhausted; ordinary propagation then runs to its normal fixpoint. A conflict
+terminates replay immediately. Batches whose saved literals are already present
+require no propagator call and do not affect the unproductive-call count.
+
 ## 8. Propagation Reasons and Chronology
 
 Each propagated assignment stores a lazy reason:

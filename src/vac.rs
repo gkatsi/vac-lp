@@ -130,15 +130,21 @@ pub struct VacStats {
     pub conflict_direction_rows: u64,
     /// Projection iterations that attempted guided propagation replay.
     pub replay_attempts: u64,
-    /// Productive propagator batches invoked during guided replay.
+    /// Propagator batches invoked during guided replay.
     pub replay_calls: u64,
+    /// Replayed propagator calls that produced at least one new literal.
+    pub replay_productive_calls: u64,
+    /// Replayed propagator calls that produced no literal and no conflict.
+    pub replay_unproductive_calls: u64,
+    /// Longest consecutive run of unproductive replay calls.
+    pub replay_longest_unproductive_streak: u64,
     /// Old batches reproduced completely under the new state.
     pub replay_reproduced_batches: u64,
     /// Old literals covered by completely reproduced batches.
     pub replay_reproduced_literals: u64,
-    /// Additional literals produced by successfully replayed calls.
+    /// Additional literals produced beyond the saved batch.
     pub replay_extra_literals: u64,
-    /// Replay attempts stopped because the next old batch was not reproduced.
+    /// Old batches that were not reproduced by their saved propagator call.
     pub replay_failures: u64,
     /// Conflicts found directly by a replayed propagator.
     pub replay_conflicts: u64,
@@ -733,11 +739,14 @@ struct ReplayEntry {
     antecedent_end: u32,
 }
 
+const REPLAY_UNPRODUCTIVE_LIMIT: u64 = 256;
+
 /// Re-run the productive propagator calls from the previous projection
 /// iteration. The saved trail is only a scheduling hint: every retained or new
 /// assignment is produced again by a sound propagator under the current state.
-/// If an old batch is not reproduced, replay stops and ordinary FIFO
-/// propagation continues from the queues updated so far.
+/// A changed batch does not invalidate later calls in the trace. Replay stops
+/// only after 256 consecutive calls produce no assignment, or after exhausting
+/// the saved trace; ordinary FIFO propagation then continues from the queues.
 #[allow(clippy::too_many_arguments)]
 fn replay_productive_propagators(
     replay: &[ReplayEntry],
@@ -754,6 +763,7 @@ fn replay_productive_propagators(
 ) -> Option<(ConstraintId, ConflictKind)> {
     stats.replay_attempts += 1;
     let mut cursor = 0;
+    let mut unproductive_streak = 0u64;
     while cursor < replay.len() {
         let first = replay[cursor];
         let mut batch_end = cursor + 1;
@@ -770,18 +780,12 @@ fn replay_productive_propagators(
         ticks.charge((batch_end - cursor) as u64 * REPLAY_ALPHA + REPLAY_BETA);
 
         let mut complete = true;
-        let mut missing = 0usize;
+        let mut matched_before = 0usize;
         for entry in &replay[cursor..batch_end] {
             match trail.value(entry.var) {
-                Some(value) if value == entry.value => {}
-                Some(_) => {
-                    stats.replay_failures += 1;
-                    return None;
-                }
-                None => {
-                    complete = false;
-                    missing += 1;
-                }
+                Some(value) if value == entry.value => matched_before += 1,
+                Some(_) => complete = false,
+                None => complete = false,
             }
         }
         if complete {
@@ -836,19 +840,36 @@ fn replay_productive_propagators(
             return Some((constraint, kind));
         }
 
-        if replay[cursor..batch_end]
+        let added = trail.len().saturating_sub(trail_len_before);
+        let reproduced = !replay[cursor..batch_end]
             .iter()
-            .any(|entry| trail.value(entry.var) != Some(entry.value))
-        {
+            .any(|entry| trail.value(entry.var) != Some(entry.value));
+        if reproduced {
+            stats.replay_reproduced_batches += 1;
+            stats.replay_reproduced_literals += (batch_end - cursor) as u64;
+        } else {
             stats.replay_failures += 1;
+        }
+        let matched_after = replay[cursor..batch_end]
+            .iter()
+            .filter(|entry| trail.value(entry.var) == Some(entry.value))
+            .count();
+        stats.replay_extra_literals +=
+            added.saturating_sub(matched_after.saturating_sub(matched_before)) as u64;
+
+        if added > 0 {
+            stats.replay_productive_calls += 1;
+            unproductive_streak = 0;
+        } else {
+            stats.replay_unproductive_calls += 1;
+            unproductive_streak += 1;
+            stats.replay_longest_unproductive_streak = stats
+                .replay_longest_unproductive_streak
+                .max(unproductive_streak);
+        }
+        if unproductive_streak >= REPLAY_UNPRODUCTIVE_LIMIT {
             return None;
         }
-        stats.replay_reproduced_batches += 1;
-        stats.replay_reproduced_literals += (batch_end - cursor) as u64;
-        stats.replay_extra_literals += trail
-            .len()
-            .saturating_sub(trail_len_before)
-            .saturating_sub(missing) as u64;
         cursor = batch_end;
     }
     None
@@ -4164,7 +4185,7 @@ fn apply_constraint_ept(
 
 #[cfg(test)]
 mod replay_tests {
-    use super::{ReplayEntry, VacStats, replay_productive_propagators};
+    use super::{REPLAY_UNPRODUCTIVE_LIMIT, ReplayEntry, VacStats, replay_productive_propagators};
     use crate::constraint_slack::ConstraintSlack;
     use crate::model::{ModelBuilder, Problem};
     use crate::propagation::{
@@ -4254,6 +4275,135 @@ mod replay_tests {
         assert_eq!(
             ticks.elapsed(),
             direct_ticks.elapsed() + REPLAY_ALPHA + REPLAY_BETA
+        );
+    }
+
+    #[test]
+    fn replay_continues_after_an_unproductive_mismatch() {
+        let mut builder = ModelBuilder::new();
+        let x = builder.add_variable(0);
+        let y = builder.add_variable(0);
+        let changed = builder.add_constraint(&[(x, 1)], 0, false);
+        let still_productive = builder.add_constraint(&[(y, 1)], 1, false);
+        let model = builder.build();
+        let problem = Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            obj: &model.obj,
+            var_names: &[],
+        };
+        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+        let replay = [
+            ReplayEntry {
+                var: x,
+                value: true,
+                constraint: changed,
+                kind: PropagationKind::Bound,
+                antecedent_end: 0,
+            },
+            ReplayEntry {
+                var: y,
+                value: true,
+                constraint: still_productive,
+                kind: PropagationKind::Bound,
+                antecedent_end: 1,
+            },
+        ];
+
+        let mut trail = Trail::new(model.num_vars);
+        let mut slack = ConstraintSlack::new(&model.matrix);
+        let mut bound_queue = PropQueue::new(model.matrix.num_constraints());
+        let mut knapsack_queue = PropQueue::new(model.matrix.num_constraints());
+        let mut buffers = PropagationBuffers::default();
+        let mut ticks = TickCounter::unlimited();
+        let mut stats = VacStats::default();
+        bound_queue.enqueue(changed);
+        bound_queue.enqueue(still_productive);
+
+        assert_eq!(
+            replay_productive_propagators(
+                &replay,
+                &problem,
+                &mut trail,
+                &mut slack,
+                &rc,
+                r(1),
+                &mut ticks,
+                &mut buffers,
+                &mut bound_queue,
+                &mut knapsack_queue,
+                &mut stats,
+            ),
+            None
+        );
+        assert_eq!(trail.value(x), None);
+        assert_eq!(trail.value(y), Some(true));
+        assert_eq!(stats.replay_calls, 2);
+        assert_eq!(stats.replay_productive_calls, 1);
+        assert_eq!(stats.replay_unproductive_calls, 1);
+        assert_eq!(stats.replay_failures, 1);
+        assert_eq!(stats.replay_longest_unproductive_streak, 1);
+    }
+
+    #[test]
+    fn replay_stops_after_the_unproductive_call_limit() {
+        let mut builder = ModelBuilder::new();
+        let mut replay = Vec::new();
+        for antecedent_end in 0..=REPLAY_UNPRODUCTIVE_LIMIT {
+            let var = builder.add_variable(0);
+            let constraint = builder.add_constraint(&[(var, 1)], 0, false);
+            replay.push(ReplayEntry {
+                var,
+                value: true,
+                constraint,
+                kind: PropagationKind::Bound,
+                antecedent_end: antecedent_end as u32,
+            });
+        }
+        let model = builder.build();
+        let problem = Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            obj: &model.obj,
+            var_names: &[],
+        };
+        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+        let mut trail = Trail::new(model.num_vars);
+        let mut slack = ConstraintSlack::new(&model.matrix);
+        let mut bound_queue = PropQueue::new(model.matrix.num_constraints());
+        let mut knapsack_queue = PropQueue::new(model.matrix.num_constraints());
+        for entry in &replay {
+            bound_queue.enqueue(entry.constraint);
+        }
+        let mut buffers = PropagationBuffers::default();
+        let mut ticks = TickCounter::unlimited();
+        let mut stats = VacStats::default();
+
+        assert_eq!(
+            replay_productive_propagators(
+                &replay,
+                &problem,
+                &mut trail,
+                &mut slack,
+                &rc,
+                r(1),
+                &mut ticks,
+                &mut buffers,
+                &mut bound_queue,
+                &mut knapsack_queue,
+                &mut stats,
+            ),
+            None
+        );
+        assert_eq!(stats.replay_calls, REPLAY_UNPRODUCTIVE_LIMIT);
+        assert_eq!(stats.replay_unproductive_calls, REPLAY_UNPRODUCTIVE_LIMIT);
+        assert_eq!(
+            stats.replay_longest_unproductive_streak,
+            REPLAY_UNPRODUCTIVE_LIMIT
+        );
+        assert_eq!(
+            bound_queue.dequeue(),
+            Some(replay[REPLAY_UNPRODUCTIVE_LIMIT as usize].constraint)
         );
     }
 }

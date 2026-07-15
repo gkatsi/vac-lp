@@ -267,7 +267,7 @@ fn regression_test_instances_match_expected_bounds() {
             SolveResult::VACConsistent,
             rat(1313611302398400461, 1313681671142578125),
         ),
-        ("ept-overflow.lp", SolveResult::VACConsistent, r(21884)),
+        ("ept-overflow.lp", SolveResult::VACConsistent, r(22897)),
         (
             "foic-nonimproving-equality-step.lp",
             SolveResult::VACConsistent,

@@ -699,6 +699,18 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"replay_attempts\":{}", ctx.stats.replay_attempts),
         format!("\"replay_calls\":{}", ctx.stats.replay_calls),
         format!(
+            "\"replay_productive_calls\":{}",
+            ctx.stats.replay_productive_calls
+        ),
+        format!(
+            "\"replay_unproductive_calls\":{}",
+            ctx.stats.replay_unproductive_calls
+        ),
+        format!(
+            "\"replay_longest_unproductive_streak\":{}",
+            ctx.stats.replay_longest_unproductive_streak
+        ),
+        format!(
             "\"replay_reproduced_batches\":{}",
             ctx.stats.replay_reproduced_batches
         ),

@@ -654,7 +654,12 @@ weakening on every instance.
   retained. The current implementation intentionally accepts only exact zero,
   which keeps the single-pass invariant straightforward.
 
-## Guided propagation replay (2026-07-13)
+## Guided propagation replay (2026-07-14)
+
+Status: implemented and retained. The experiment changes propagation order, so
+trajectory identity is not expected; correctness is established by the
+backend tests, re-derived regression manifests, and VeriPB certification noted
+below.
 
 The working trail still discards its propagated suffix after every elementary
 projection, but the solver now saves a compact copy as a schedule for the next
@@ -668,11 +673,12 @@ The new iteration builds its virtual assignment base and initial queues
 normally, then walks the saved batches. It removes the saved propagator from
 its queue, invokes it under the current state, and accepts every deduction it
 now makes. An old batch may therefore be reproduced with additional literals
-interleaved. Replay continues only when every old literal in the batch is fixed
-to the same value; otherwise ordinary FIFO propagation resumes with all valid
-new deductions and queue updates retained. A saved literal already fixed to
-the same value by the root, virtual phase, or an earlier new deduction counts
-as reproduced.
+interleaved. The initial implementation returned to FIFO propagation when one
+batch was not completely reproduced. The retained implementation was later
+relaxed to continue after changed batches while calls remain productive; see
+"Replay beyond the first changed batch" below. A saved literal already fixed
+to the same value by the root, virtual phase, or an earlier new deduction
+requires no call.
 
 Knapsack replay uses the combined bound-plus-knapsack propagator. The ordinary
 split knapsack path assumes the global bound queue is empty and skips its own
@@ -733,3 +739,136 @@ regression bounds and the distinct Rational `problem` bound. The regression
 manifests were re-derived for both backends. A possible next layer is to bypass
 a replay call when the relevant assignment and reduced-cost inputs are known to
 be unchanged, directly restoring the already validated batch.
+
+### Conservative replay-call skipping (2026-07-14)
+
+Status: implemented, measured, and rejected. The original guided replay above
+remains in place.
+
+The experiment used one generation-stamped array indexed by `ConstraintId`.
+After each successful elementary projection, every constraint incident to a
+dirty variable was marked unskippable, as were constraints whose inequality
+slack multiplier or equality weight changed. Replay restored saved batches
+directly until it encountered the first marked or blocked constraint; from
+that frontier onward it invoked the saved propagators normally. Directly
+restored literals received fresh chronological cutoffs and performed the same
+trail, incremental-slack, and incidence-queue updates as ordinary propagation.
+
+The first conservative version left every skipped row in the bound queue, so a
+real bound-first propagator call eventually checked the stronger state for
+additional deductions or a conflict. Across the four regression and 95
+CSV-selected MIPLIB workloads, it deferred 199,114 of 623,989 productive replay
+calls (31.9%), but ordinary calls increased by 198,488. Only 626 propagator
+calls disappeared in total. The projection-active subset was about 0.8% slower
+in aggregate, the regression sum was about 1.0% slower, and the full MIPLIB sum
+was neutral.
+
+A cumulative second version elided the deferred queue call when the root
+closure length was unchanged. In that case an unmarked row has the same root
+assignment and unchanged propagation prices; any later new assignment in the
+row re-enqueues it through the normal incidence update. All 199,114 deferred
+batches qualified. Relative to the original replay implementation, productive
+replay calls fell from 623,989 to 424,875 and ordinary calls fell from
+487,937,441 to 487,908,624. Total propagator calls therefore decreased by
+227,931 (0.047%), and deterministic ticks decreased by 3,389,388 of
+6,071,257,326 (0.056%). The small fraction reflects that productive replay
+calls are rare beside the hundreds of millions of ordinary empty calls.
+
+Both experiments used separate release binaries. Every instance was warmed
+once with each binary and then measured in three adjacent before/after pairs,
+reversing order on alternate pairs. Solver processes were pinned to CPU 2, one
+hardware thread of a 4.8 GHz P-core; adjacency and alternation were necessary
+because sustained laptop thermal throttling was substantial. Regression inputs
+ran to convergence. MIPLIB inputs used the tick budgets recorded in
+`instances/miplib-2017-interesting.csv`, or unlimited convergence where the CSV
+records zero.
+
+The cumulative queue-elision results were neutral within the noise:
+
+| corpus | baseline pair-sum | cumulative pair-sum | paired aggregate effect |
+|---|---:|---:|---:|
+| four regression instances | 25.04 s | 25.07 s | 0.1% slower |
+| 95 MIPLIB instances | 97.37 s | 97.47 s | 0.1% slower |
+| 27 shortcut-active instances | 37.59 s | 37.67 s | 0.2% slower |
+
+The regression means were `af-synthesis` 3.143/3.107 s (1.2% faster),
+`judgment-aggregation` 15.013/15.070 s (0.4% slower), `problem` 6.833/6.837 s
+(neutral), and `very-long-running` 53/53 ms (timer-limited). No input changed
+its lower bound or stop reason, and repeated observations of each binary were
+deterministic. The cumulative shortcut changed exact ticks on the 27 active
+workloads, as expected from the removed work.
+
+The generation marking, direct literal restoration, and queue cancellations
+cost at least as much wall time as the very small amount of propagation they
+removed. Row fingerprints or finer version counters would add more hot-path
+maintenance without addressing that ceiling, so the entire shortcut was
+removed rather than retained as complexity with no measured benefit.
+
+### Replay beyond the first changed batch (2026-07-15)
+
+Status: implemented and retained with a fixed drought limit of 256 executed
+propagator calls. The change is cumulative with guided replay above and, like
+the original scheduling change, deliberately permits a different solver
+trajectory.
+
+The safety condition is only that replay invokes the real propagators under
+the current state and eventually returns to ordinary propagation. Therefore a
+saved batch need not be reproduced to make its call useful. Replay now counts
+an executed call as productive whenever it adds at least one literal,
+regardless of whether that literal occurred in the old batch. A conflict is
+handled immediately. Calls are unproductive only when they add no literal and
+find no conflict; already-satisfied saved batches require no call and do not
+enter the ratio. Any productive call resets the consecutive-unproductive
+counter, and 256 consecutive unproductive calls return control to FIFO.
+
+An unlimited-replay diagnostic established the opportunity and the need for a
+limit. Across one run of each of the four regression and 95 CSV-selected MIPLIB
+instances, it made 8,286,308 productive and 1,741,154 unproductive replay
+calls. After the first changed batch alone it still found 7,952,174 productive
+calls, so the old frontier discarded most of the useful trace. Temporary
+ordinary-call instrumentation measured an unproductive/productive ratio of
+44.19 for FIFO versus 0.210 for replay, an empirical ratio of about 0.00475.
+This suggests a future adaptive rule of the form
+`replay_ratio < alpha * ordinary_ratio` with `alpha < 1`, but does not select a
+stable alpha. Unlimited replay also produced droughts as long as 166,500 calls
+and changed `qap10` from converged to budget-exhausted, so it was not retained.
+
+A one-observation screening sweep over the four regressions plus `qap10`
+compared drought limits 1, 4, 16, 64, 256, and unlimited. The regression sums
+were respectively 24.12, 25.01, 25.28, 25.85, 23.57, and 23.89 seconds.
+Different limits deliberately followed different trajectories. `K=256` was
+the fastest screened finite limit and kept `qap10` convergent; it was selected
+for the full comparison.
+
+The full measurement used the same laptop protocol as the conservative-skip
+experiment: separate release binaries, one warmup per binary and input, three
+adjacent before/after pairs with order reversed on alternate pairs, and CPU 2
+on a P-core. Regression inputs ran to convergence; MIPLIB used the CSV tick
+budgets, or unlimited convergence where the recorded budget is zero.
+
+| corpus | old replay pair-sum | `K=256` pair-sum | effect |
+|---|---:|---:|---:|
+| four regression instances | 25.117 s | 24.690 s | 1.7% faster |
+| 95 MIPLIB instances | 106.453 s | 104.280 s | 2.0% faster |
+
+The regression means were:
+
+| instance | old replay | `K=256` | effect | bound change |
+|---|---:|---:|---:|---|
+| `af-synthesis` | 2.780 s | 2.800 s | 0.7% slower | unchanged |
+| `judgment-aggregation` | 15.323 s | 15.063 s | 1.7% faster | 410 → 1657/4 |
+| `problem` | 6.957 s | 6.767 s | 2.7% faster | 142338 → 569235/4 |
+| `very-long-running` | 0.057 s | 0.060 s | timer noise | 29031 → 29741 |
+
+In one run per instance, `K=256` made 7,383,520 productive and 909,274
+unproductive replay calls, a ratio of 0.123. The total propagator-call count
+fell from 256,938,413 to 198,772,975 on the regressions and from 231,623,017 to
+166,579,991 on MIPLIB. These reductions include trajectory effects; they are
+not a claim that replay alone removed each call.
+
+All 99 inputs retained their stop reason. Bounds strengthened on ten, weakened
+on seven, and were unchanged on 82; exact ticks changed on 39. The default and
+Rational regression manifests were re-derived, and the Rational
+`ept-overflow.lp` fixture was re-pinned from 21,884 to 22,897. Both backend
+test/lint suites pass, and VeriPB certified all four default regression bounds
+plus the distinct Rational `problem` bound.
