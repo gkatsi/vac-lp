@@ -20,8 +20,13 @@
 
 #include "vac-lp/src/ffi.rs.h"
 #include <cassert>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <numeric>
 #include <string>
+#include <vector>
 
 using namespace vac_lp;
 
@@ -176,11 +181,162 @@ static void test_accessors() {
     std::printf("PASS test_accessors\n");
 }
 
-int main() {
+// ── Test 5: negative objective regression ──────────────────────────────────
+// The incremental warm-start rebuild must not apply the complement-objective
+// offset twice. The reported bound and exported dual both equal -1.
+static void test_negative_objective_dual() {
+    Config cfg;
+    cfg.tick_budget = UINT64_MAX;
+    cfg.trace_path = std::string{};
+
+    auto solver = new_solver(cfg);
+    uint32_t x = solver->add_variable(-1);
+    SolveResult res = solver->solve();
+    assert(res.stop_reason == SolveStatus::VACConsistent);
+    assert(res.lower_bound_num == -1 && res.lower_bound_den == 1);
+
+    // add_variable() creates x >= 0 and -x >= -1 as public rows 0 and 1.
+    RationalFfi upper = solver->dual_multiplier(1);
+    RationalFfi rc0 = solver->reduced_cost(x, false);
+    assert(upper.den == rc0.den);
+    assert(-upper.num - rc0.num == -upper.den);
+
+    std::printf("PASS test_negative_objective_dual\n");
+}
+
+struct TestRational {
+    __int128 num = 0;
+    __int128 den = 1;
+};
+
+static unsigned __int128 abs128(__int128 value) {
+    return value < 0 ? -static_cast<unsigned __int128>(value)
+                     : static_cast<unsigned __int128>(value);
+}
+
+static unsigned __int128 gcd128(unsigned __int128 a, unsigned __int128 b) {
+    while (b != 0) {
+        unsigned __int128 next = a % b;
+        a = b;
+        b = next;
+    }
+    return a;
+}
+
+static TestRational normalized(TestRational value) {
+    assert(value.den != 0);
+    if (value.den < 0) {
+        value.num = -value.num;
+        value.den = -value.den;
+    }
+    unsigned __int128 divisor = gcd128(abs128(value.num), abs128(value.den));
+    if (divisor != 0) {
+        value.num /= static_cast<__int128>(divisor);
+        value.den /= static_cast<__int128>(divisor);
+    }
+    return value;
+}
+
+static TestRational as_test_rational(RationalFfi value) {
+    assert(value.den > 0);
+    return {value.num, value.den};
+}
+
+static TestRational add(TestRational lhs, TestRational rhs) {
+    return normalized({lhs.num * rhs.den + rhs.num * lhs.den,
+                       lhs.den * rhs.den});
+}
+
+static TestRational multiply(TestRational value, int64_t factor) {
+    return normalized({value.num * factor, value.den});
+}
+
+static bool equals(TestRational lhs, RationalFfi rhs) {
+    return lhs.num * rhs.den == static_cast<__int128>(rhs.num) * lhs.den;
+}
+
+// The Rust harness parses every repository fixture and writes this deliberately
+// tiny interchange format. This function builds each model through the C++ FFI
+// and reconstructs the final bound from the multipliers returned across it.
+static void test_fixture_duals(const char* fixture_manifest) {
+    std::ifstream input(fixture_manifest);
+    assert(input && "failed to open generated fixture manifest");
+
+    size_t num_instances = 0;
+    input >> num_instances;
+    for (size_t instance = 0; instance < num_instances; ++instance) {
+        std::string name;
+        size_t num_vars = 0;
+        size_t num_rows = 0;
+        input >> name >> num_vars >> num_rows;
+
+        Config cfg;
+        cfg.tick_budget = UINT64_MAX;
+        cfg.trace_path = std::string{};
+        auto solver = new_solver(cfg);
+        std::vector<std::pair<uint32_t, int64_t>> public_rows;
+
+        for (size_t var = 0; var < num_vars; ++var) {
+            int64_t objective = 0;
+            input >> objective;
+            assert(solver->add_variable(objective) == var);
+            public_rows.emplace_back(static_cast<uint32_t>(2 * var), 0);
+            public_rows.emplace_back(static_cast<uint32_t>(2 * var + 1), -1);
+        }
+
+        for (size_t row = 0; row < num_rows; ++row) {
+            int equality = 0;
+            int64_t rhs = 0;
+            size_t num_terms = 0;
+            input >> equality >> rhs >> num_terms;
+            std::vector<uint32_t> vars(num_terms);
+            std::vector<int64_t> coeffs(num_terms);
+            for (size_t term = 0; term < num_terms; ++term)
+                input >> vars[term] >> coeffs[term];
+            uint32_t public_id = solver->add_constraint(
+                rust::Slice<const uint32_t>(vars.data(), vars.size()),
+                rust::Slice<const int64_t>(coeffs.data(), coeffs.size()), rhs,
+                equality != 0);
+            public_rows.emplace_back(public_id, rhs);
+        }
+        assert(input && "malformed generated fixture manifest");
+
+        SolveResult result = solver->solve();
+        if (result.stop_reason == SolveStatus::Infeasible)
+            continue;
+
+        TestRational reconstructed;
+        for (auto [row, rhs] : public_rows)
+            reconstructed = add(
+                reconstructed,
+                multiply(as_test_rational(solver->dual_multiplier(row)), rhs));
+        for (uint32_t var = 0; var < num_vars; ++var) {
+            if (solver->crisp_value(var) == 2)
+                reconstructed = add(
+                    reconstructed,
+                    as_test_rational(solver->fold_unit_multiplier(var)));
+            TestRational rc0 = as_test_rational(solver->reduced_cost(var, false));
+            reconstructed = add(reconstructed, {-rc0.num, rc0.den});
+        }
+
+        RationalFfi reported{result.lower_bound_num, result.lower_bound_den};
+        if (!equals(reconstructed, reported)) {
+            std::fprintf(stderr, "FAIL fixture dual mismatch: %s\n", name.c_str());
+            std::abort();
+        }
+    }
+
+    std::printf("PASS test_fixture_duals (%zu fixtures)\n", num_instances);
+}
+
+int main(int argc, char** argv) {
     test_worked_example();
     test_two_constraints();
     test_equality_constraint();
     test_accessors();
+    test_negative_objective_dual();
+    if (argc == 2)
+        test_fixture_duals(argv[1]);
     std::printf("All C++ tests passed.\n");
     return 0;
 }

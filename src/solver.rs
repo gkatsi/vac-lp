@@ -1377,6 +1377,20 @@ impl Solver {
             }
         }
 
+        // The reconstruction above evaluates the dual against the signed
+        // objective coefficients, so `delta_zero` currently bounds the
+        // original (unshifted) effective objective.  Internally δ_∅ bounds the
+        // non-negative complement encoding instead: each negative coefficient
+        // `-a*x` is represented as `a*(1-x)`, whose objective differs by `a`.
+        // Restore that constant here; `lower_bound()` removes the original
+        // objective offset when reporting the public bound.
+        let effective_negative_sum = effective_obj
+            .iter()
+            .filter(|&&c| c < 0)
+            .try_fold(rzero(), |sum, &c| checked_add_wide(sum, Rational::from(c)))?;
+        let complement_offset = checked_mul_wide(effective_negative_sum, Rational::from(-1))?;
+        delta_zero = checked_add_wide(delta_zero, complement_offset)?;
+
         for (j, multiplier) in unit_updates {
             self.rc.set_unit_multiplier(j, multiplier);
         }

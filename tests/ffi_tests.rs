@@ -1,15 +1,63 @@
-//! Tests for the C++ FFI adapter layer (§8.1).
+//! Rust API tests for the wrapper exposed by the C++ bridge (§8.1).
 //!
-//! These tests exercise the Rust-side adapter functions that wrap `Solver`
-//! for the cxx bridge. They do not compile or invoke C++ code.
+//! These do not cross the FFI boundary. The actual C++ integration coverage is
+//! in `cxx/src/test.cc`, driven by `tests/cxx_bridge_tests.rs`.
 
 use vac_lp::ffi::{Config, FixingKind, SolveStatus, new_solver};
+use vac_lp::lp_parser::{detect_input_format, parse_with_warnings};
+use vac_lp::model::Model;
+use vac_lp::rational::Rational;
 
 fn default_config() -> Config {
     Config {
         tick_budget: u64::MAX,
         trace_path: String::new(),
     }
+}
+
+fn ffi_rational(value: vac_lp::ffi::RationalFfi) -> Rational {
+    Rational::new(value.num, value.den)
+}
+
+fn solve_model_through_rust_api(model: &Model) -> (SolveStatus, Rational, Rational) {
+    let cfg = default_config();
+    let mut solver = new_solver(&cfg);
+    let mut public_rows = Vec::new();
+
+    for (j, &objective) in model.obj.iter().enumerate() {
+        assert_eq!(solver.add_variable(objective), j as u32);
+        // add_variable() creates the canonical domain rows in this order.
+        public_rows.push(((2 * j) as u32, 0));
+        public_rows.push(((2 * j + 1) as u32, -1));
+    }
+    for row in 0..model.matrix.num_constraints() {
+        let row_id = vac_lp::model::ConstraintId(row as u32);
+        let terms: Vec<_> = model.matrix.row(row_id).collect();
+        let vars: Vec<_> = terms.iter().map(|(var, _)| var.0).collect();
+        let coeffs: Vec<_> = terms.iter().map(|(_, coeff)| *coeff).collect();
+        let public_id = solver.add_constraint(
+            &vars,
+            &coeffs,
+            model.matrix.rhs(row_id),
+            model.matrix.is_equality(row_id),
+        );
+        public_rows.push((public_id, model.matrix.rhs(row_id)));
+    }
+
+    let result = solver.solve();
+    let reported = Rational::new(result.lower_bound_num, result.lower_bound_den);
+    let mut reconstructed = Rational::from(0);
+    for (row, rhs) in public_rows {
+        reconstructed += ffi_rational(solver.dual_multiplier(row)) * Rational::from(rhs);
+    }
+    for var in 0..model.num_vars as u32 {
+        if solver.crisp_value(var) == 2 {
+            reconstructed += ffi_rational(solver.fold_unit_multiplier(var));
+        }
+        reconstructed -= ffi_rational(solver.reduced_cost(var, false));
+    }
+
+    (result.stop_reason, reported, reconstructed)
 }
 
 // ── worked example ──────────────────────────────────────────────────────────
@@ -122,6 +170,61 @@ fn lower_bound_accessor_matches_solve_result() {
     let lb = solver.lower_bound();
     assert_eq!(lb.num, result.lower_bound_num);
     assert_eq!(lb.den, result.lower_bound_den);
+}
+
+#[test]
+fn negative_objective_api_bound_matches_exported_dual() {
+    let cfg = default_config();
+    let mut solver = new_solver(&cfg);
+    let x = solver.add_variable(-1);
+
+    let result = solver.solve();
+
+    assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
+    assert_eq!((result.lower_bound_num, result.lower_bound_den), (-1, 1));
+
+    // add_variable() creates x >= 0 and -x >= -1 as public rows 0 and 1.
+    // Reconstruct Σ y_i b_i - rc0(x), the dual lower bound exported over FFI.
+    let upper = solver.dual_multiplier(1);
+    let rc0 = solver.reduced_cost(x, false);
+    let reconstructed = Rational::new(-upper.num, upper.den) - Rational::new(rc0.num, rc0.den);
+    assert_eq!(reconstructed, Rational::from(-1));
+    assert_eq!(
+        reconstructed,
+        Rational::new(result.lower_bound_num, result.lower_bound_den)
+    );
+}
+
+#[test]
+fn fixture_bounds_match_duals_exported_through_rust_api() {
+    let fixture_dir = std::path::Path::new("instances/fixtures");
+    let mut paths: Vec<_> = std::fs::read_dir(fixture_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("lp" | "mps")
+            )
+        })
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let input = std::fs::read_to_string(&path).unwrap();
+        let (model, _) = parse_with_warnings(&input, detect_input_format(&path), false)
+            .unwrap_or_else(|error| panic!("failed to parse {}: {error}", path.display()));
+        let (status, reported, reconstructed) = solve_model_through_rust_api(&model);
+        if status == SolveStatus::Infeasible {
+            continue;
+        }
+        assert_eq!(
+            reported,
+            reconstructed,
+            "Rust API dual mismatch for {}",
+            path.display()
+        );
+    }
 }
 
 // ── budget exhaustion ────────────────────────────────────────────────────────
