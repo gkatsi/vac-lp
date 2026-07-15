@@ -38,6 +38,7 @@ pub mod bridge {
         VACConsistent = 0,
         BudgetExhausted = 1,
         Infeasible = 4,
+        InvalidModel = 5,
     }
 
     /// Reason a variable was fixed.
@@ -90,8 +91,9 @@ pub mod bridge {
         /// Construct a new solver with the given configuration.
         fn new_solver(config: &Config) -> Box<Solver>;
 
-        /// Add a 0/1 variable with objective coefficient `obj_coeff`.
-        /// Returns the variable ID (usable in `add_constraint`).
+        /// Add a 0/1 variable with objective coefficient `obj_coeff` without
+        /// adding constraints. Add explicit `x >= 0` and `-x >= -1` rows before
+        /// solving. Returns the variable ID (usable in `add_constraint`).
         fn add_variable(self: &mut Solver, obj_coeff: i64) -> u32;
 
         /// Add a linear constraint: `Σ coeffs[i]*vars[i] >= rhs`
@@ -281,6 +283,7 @@ impl Solver {
             SR::VACConsistent => SolveStatus::VACConsistent,
             SR::BudgetExhausted => SolveStatus::BudgetExhausted,
             SR::Infeasible => SolveStatus::Infeasible,
+            SR::InvalidModel => SolveStatus::InvalidModel,
         };
         SolveResult {
             lower_bound_num: *lb.numer(),

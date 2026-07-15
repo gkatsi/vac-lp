@@ -4,9 +4,18 @@
 //! in `cxx/src/test.cc`, driven by `tests/cxx_bridge_tests.rs`.
 
 use vac_lp::ffi::{Config, FixingKind, SolveStatus, new_solver};
-use vac_lp::lp_parser::{detect_input_format, parse_with_warnings};
+use vac_lp::lp_parser::{detect_input_format, parse_cli_input};
 use vac_lp::model::Model;
 use vac_lp::rational::Rational;
+
+macro_rules! add_var {
+    ($solver:expr, $objective:expr) => {{
+        let var = $solver.add_variable($objective);
+        $solver.add_constraint(&[var], &[1], 0, false);
+        $solver.add_constraint(&[var], &[-1], -1, false);
+        var
+    }};
+}
 
 fn default_config() -> Config {
     Config {
@@ -25,8 +34,8 @@ fn solve_model_through_rust_api(model: &Model) -> (SolveStatus, Rational, Ration
     let mut public_rows = Vec::new();
 
     for (j, &objective) in model.obj.iter().enumerate() {
-        assert_eq!(solver.add_variable(objective), j as u32);
-        // add_variable() creates the canonical domain rows in this order.
+        assert_eq!(add_var!(solver, objective), j as u32);
+        // `add_var!` creates the canonical domain rows in this order.
         public_rows.push(((2 * j) as u32, 0));
         public_rows.push(((2 * j + 1) as u32, -1));
     }
@@ -66,9 +75,9 @@ fn solve_model_through_rust_api(model: &Model) -> (SolveStatus, Rational, Ration
 fn worked_example_lower_bound_is_one() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x0 = solver.add_variable(1);
-    let x1 = solver.add_variable(1);
-    let x2 = solver.add_variable(1);
+    let x0 = add_var!(solver, 1);
+    let x1 = add_var!(solver, 1);
+    let x2 = add_var!(solver, 1);
     solver.add_constraint(&[x0, x1, x2], &[1, 1, 1], 1, false);
     let result = solver.solve();
     assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
@@ -77,11 +86,20 @@ fn worked_example_lower_bound_is_one() {
 }
 
 #[test]
-fn ticks_used_is_reported() {
+fn missing_domain_rows_have_typed_status() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
     solver.add_variable(1);
-    solver.add_variable(1);
+
+    assert_eq!(solver.solve().stop_reason, SolveStatus::InvalidModel);
+}
+
+#[test]
+fn ticks_used_is_reported() {
+    let cfg = default_config();
+    let mut solver = new_solver(&cfg);
+    add_var!(solver, 1);
+    add_var!(solver, 1);
     solver.add_constraint(&[0, 1], &[1, 1], 1, false);
     let result = solver.solve();
     assert!(
@@ -96,9 +114,9 @@ fn ticks_used_is_reported() {
 fn two_constraint_lower_bound_is_two() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x0 = solver.add_variable(1);
-    let x1 = solver.add_variable(1);
-    let x2 = solver.add_variable(1);
+    let x0 = add_var!(solver, 1);
+    let x1 = add_var!(solver, 1);
+    let x2 = add_var!(solver, 1);
     solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
     solver.add_constraint(&[x1, x2], &[1, 1], 1, false);
     let result = solver.solve();
@@ -116,8 +134,8 @@ fn two_constraint_lower_bound_is_two() {
 fn equality_constraint_lower_bound_positive() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x0 = solver.add_variable(2);
-    let x1 = solver.add_variable(3);
+    let x0 = add_var!(solver, 2);
+    let x1 = add_var!(solver, 3);
     solver.add_constraint(&[x0, x1], &[1, 1], 1, true);
     let result = solver.solve();
     // With equality x0+x1=1, objective 2x0+3x1 >= 2, so lb >= 2.
@@ -131,8 +149,8 @@ fn equality_constraint_lower_bound_positive() {
 fn reduced_cost_returns_rational() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x0 = solver.add_variable(1);
-    let x1 = solver.add_variable(1);
+    let x0 = add_var!(solver, 1);
+    let x1 = add_var!(solver, 1);
     solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
     solver.solve();
 
@@ -152,7 +170,7 @@ fn reduced_cost_returns_rational() {
 fn dual_multiplier_returns_rational() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x0 = solver.add_variable(1);
+    let x0 = add_var!(solver, 1);
     solver.add_constraint(&[x0], &[1], 1, false);
     solver.solve();
     let dm = solver.dual_multiplier(0);
@@ -164,7 +182,7 @@ fn dual_multiplier_returns_rational() {
 fn lower_bound_accessor_matches_solve_result() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x0 = solver.add_variable(1);
+    let x0 = add_var!(solver, 1);
     solver.add_constraint(&[x0], &[1], 1, false);
     let result = solver.solve();
     let lb = solver.lower_bound();
@@ -176,14 +194,14 @@ fn lower_bound_accessor_matches_solve_result() {
 fn negative_objective_api_bound_matches_exported_dual() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x = solver.add_variable(-1);
+    let x = add_var!(solver, -1);
 
     let result = solver.solve();
 
     assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
     assert_eq!((result.lower_bound_num, result.lower_bound_den), (-1, 1));
 
-    // add_variable() creates x >= 0 and -x >= -1 as public rows 0 and 1.
+    // `add_var!` creates x >= 0 and -x >= -1 as public rows 0 and 1.
     // Reconstruct Σ y_i b_i - rc0(x), the dual lower bound exported over FFI.
     let upper = solver.dual_multiplier(1);
     let rc0 = solver.reduced_cost(x, false);
@@ -212,7 +230,7 @@ fn fixture_bounds_match_duals_exported_through_rust_api() {
 
     for path in paths {
         let input = std::fs::read_to_string(&path).unwrap();
-        let (model, _) = parse_with_warnings(&input, detect_input_format(&path), false)
+        let (model, _) = parse_cli_input(&input, detect_input_format(&path), true)
             .unwrap_or_else(|error| panic!("failed to parse {}: {error}", path.display()));
         let (status, reported, reconstructed) = solve_model_through_rust_api(&model);
         if status == SolveStatus::Infeasible {
@@ -236,7 +254,7 @@ fn budget_exhausted_has_typed_status() {
         trace_path: String::new(),
     };
     let mut solver = new_solver(&cfg);
-    solver.add_variable(1);
+    add_var!(solver, 1);
     solver.add_constraint(&[0], &[1], 1, false);
     let result = solver.solve();
     assert_eq!(result.stop_reason, SolveStatus::BudgetExhausted);
@@ -248,8 +266,8 @@ fn budget_exhausted_has_typed_status() {
 fn decompose_slack_returns_first_order_var_id() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x0 = solver.add_variable(1);
-    let x1 = solver.add_variable(1);
+    let x0 = add_var!(solver, 1);
+    let x1 = add_var!(solver, 1);
     // x0 + x1 >= 1, max_slack = 2 - 1 = 1, so n=2 >= 1 is valid.
     let c0 = solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
     let first_var = solver.decompose_slack(c0, 2);
@@ -262,8 +280,8 @@ fn decompose_slack_returns_first_order_var_id() {
 fn decompose_slack_fails_when_n_too_small() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x0 = solver.add_variable(1);
-    let x1 = solver.add_variable(1);
+    let x0 = add_var!(solver, 1);
+    let x1 = add_var!(solver, 1);
     let c0 = solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
     // max_slack = 2 - 1 = 1, n=0 < 1 is invalid.
     let result = solver.decompose_slack(c0, 0);
@@ -279,8 +297,8 @@ fn decompose_slack_fails_when_n_too_small() {
 fn modify_constraint_changes_rhs() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x0 = solver.add_variable(1);
-    let x1 = solver.add_variable(1);
+    let x0 = add_var!(solver, 1);
+    let x1 = add_var!(solver, 1);
     let c0 = solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
     // Modify to make it infeasible: both vars contribute at most 1 each,
     // but require sum >= 3.
@@ -294,7 +312,7 @@ fn modify_constraint_changes_rhs() {
 fn event_stream_exposes_live_unit_row_once() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x = solver.add_variable(10);
+    let x = add_var!(solver, 10);
     solver.add_constraint(&[x], &[1], 1, false);
 
     let result = solver.solve();
@@ -325,8 +343,8 @@ fn upper_bound_may_only_be_tightened() {
 fn tightening_exports_only_new_reduced_cost_events() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let expensive = solver.add_variable(5);
-    let cheap = solver.add_variable(1);
+    let expensive = add_var!(solver, 5);
+    let cheap = add_var!(solver, 1);
     solver.set_upper_bound(2, 1).unwrap();
     solver.solve();
     assert_eq!(solver.num_events(), 1);
@@ -353,8 +371,8 @@ fn trace_path_in_config_produces_pftrace_file() {
         trace_path: tmp.to_str().unwrap().to_string(),
     };
     let mut solver = new_solver(&cfg);
-    let x0 = solver.add_variable(1);
-    let x1 = solver.add_variable(1);
+    let x0 = add_var!(solver, 1);
+    let x1 = add_var!(solver, 1);
     solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
     solver.solve();
 

@@ -44,6 +44,8 @@ pub enum ProofLogError {
     /// [`set_collect_certificate(true)`](Solver::set_collect_certificate)
     /// before `solve()`.
     CertificateNotCollected,
+    /// The model lacks explicit canonical bounds for one or more variables.
+    InvalidModel,
 }
 
 impl std::fmt::Display for ProofLogError {
@@ -61,6 +63,10 @@ impl std::fmt::Display for ProofLogError {
                 "proof log unsupported: the most recent solve() ran without \
                  certificate collection; call set_collect_certificate(true) \
                  before solve()"
+            ),
+            ProofLogError::InvalidModel => write!(
+                f,
+                "proof log unsupported: the model lacks explicit canonical variable bounds"
             ),
         }
     }
@@ -143,6 +149,47 @@ pub enum SolveResult {
     Infeasible,
     /// Tick budget was exhausted.
     BudgetExhausted,
+    /// One or more variables lack an explicit canonical `0 <= x <= 1` bound row.
+    InvalidModel,
+}
+
+fn canonical_domain_row(
+    terms: &[(VarId, i64)],
+    rhs: i64,
+    is_equality: bool,
+) -> Option<(VarId, usize)> {
+    if is_equality {
+        return None;
+    }
+    let mut nonzero = terms.iter().copied().filter(|(_, coeff)| *coeff != 0);
+    let (var, coeff) = nonzero.next()?;
+    if nonzero.next().is_some() {
+        return None;
+    }
+    match (coeff, rhs) {
+        (1, 0) => Some((var, 0)),
+        (-1, -1) => Some((var, 1)),
+        _ => None,
+    }
+}
+
+fn collect_domain_rows(
+    matrix: &ConstraintMatrix,
+    num_vars: usize,
+) -> Vec<[Option<ConstraintId>; 2]> {
+    let mut rows = vec![[None; 2]; num_vars];
+    for index in 0..matrix.num_constraints() {
+        let constraint = ConstraintId(index as u32);
+        let terms: Vec<_> = matrix.row(constraint).collect();
+        if let Some((var, side)) = canonical_domain_row(
+            &terms,
+            matrix.rhs(constraint),
+            matrix.is_equality(constraint),
+        ) {
+            rows[var.0 as usize][side] = Some(constraint);
+        }
+    }
+    rows
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,6 +358,8 @@ pub struct Solver {
     public_unit_constraint: Vec<Option<(VarId, bool)>>,
     /// Stable unit-row ID for each variable once it becomes fixed.
     unit_row_for_var: Vec<[Option<ConstraintId>; 2]>,
+    /// Internal canonical box-bound rows for each variable: lower, then upper.
+    domain_row_for_var: Vec<[Option<ConstraintId>; 2]>,
     /// New fixing events produced by the most recent solve, in derivation order.
     /// Events returned by an earlier solve are not repeated.
     fixing_events: Vec<FixingEvent>,
@@ -360,6 +409,7 @@ impl Solver {
             public_to_internal_constraint: Vec::new(),
             public_unit_constraint: Vec::new(),
             unit_row_for_var: Vec::new(),
+            domain_row_for_var: Vec::new(),
             fixing_events: Vec::new(),
             var_names: Vec::new(),
             warm_start_dirty: false,
@@ -370,8 +420,9 @@ impl Solver {
 
     /// Build a solver directly from an existing normalized model.
     ///
-    /// Unlike incremental construction via [`add_variable`](Self::add_variable),
-    /// this path reuses the model rows as-is and does not append domain rows.
+    /// This path reuses the model rows as-is and does not append domain rows.
+    /// [`solve`](Self::solve) returns [`SolveResult::InvalidModel`] if the model
+    /// lacks either canonical box-bound row for any variable.
     ///
     /// The public constraint mapping follows the imported model row order.
     /// When the model already contains canonical domain constraints (for
@@ -400,6 +451,7 @@ impl Solver {
                 }
             })
             .collect();
+        let domain_row_for_var = collect_domain_rows(&matrix, obj.len());
         Self {
             obj: obj.clone(),
             constraints,
@@ -425,6 +477,7 @@ impl Solver {
                 .collect(),
             public_unit_constraint: vec![None; num_constraints],
             unit_row_for_var: vec![[None; 2]; obj.len()],
+            domain_row_for_var,
             fixing_events: Vec::new(),
             var_names,
             warm_start_dirty: false,
@@ -439,7 +492,9 @@ impl Solver {
         self.var_names = names;
     }
 
-    /// Add a variable. Returns its `VarId`.
+    /// Add a variable without adding any constraints. The caller must provide
+    /// canonical `x >= 0` and `-x >= -1` rows before calling [`solve`](Self::solve).
+    /// Returns its `VarId`.
     pub fn add_variable(&mut self, obj_coeff: i64) -> VarId {
         debug_assert!(
             self.fixed_literals.is_empty(),
@@ -451,30 +506,23 @@ impl Solver {
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
         self.rc.push_variable(obj_coeff);
         self.unit_row_for_var.push([None; 2]);
+        self.domain_row_for_var.push([None; 2]);
         self.warm_start_dirty = true;
-        for &(coeff, rhs) in &[(1, 0), (-1, -1)] {
-            let internal_id = ConstraintId(self.constraints.len() as u32);
-            self.constraints.push(ConstraintData {
-                terms: vec![(id, coeff)],
-                rhs,
-                is_equality: false,
-                decomposition: None,
-            });
-            self.matrix.push_row(&[(id, coeff)], rhs, false);
-            self.rc.push_constraint();
-            self.public_to_internal_constraint.push(Some(internal_id));
-            self.public_unit_constraint.push(None);
-        }
         self.csc_dirty = true;
         id
     }
 
+    fn add_internal_variable(&mut self, obj_coeff: i64) -> VarId {
+        let var = self.add_variable(obj_coeff);
+        self.add_constraint(&[(var, 1)], 0, false);
+        self.add_constraint(&[(var, -1)], -1, false);
+        var
+    }
+
     /// Add a constraint. Returns its `ConstraintId`.
     ///
-    /// Constraint IDs are allocated from the solver's current public row set.
-    /// Calls to [`solve`](Self::solve) may append missing canonical Boolean
-    /// domain rows, so later IDs are not guaranteed to be consecutive with
-    /// only the user-authored constraints.
+    /// A canonical single-variable row `x >= 0` or `-x >= -1` is registered as
+    /// that variable's lower or upper box bound, respectively.
     pub fn add_constraint(
         &mut self,
         terms: &[(VarId, i64)],
@@ -493,16 +541,17 @@ impl Solver {
         self.rc.push_constraint();
         self.public_to_internal_constraint.push(Some(internal_id));
         self.public_unit_constraint.push(None);
+        if let Some((var, side)) = canonical_domain_row(terms, rhs, is_equality) {
+            self.domain_row_for_var[var.0 as usize][side] = Some(internal_id);
+        }
         self.csc_dirty = true;
         id
     }
 
     /// Run VAC from the current state. Resets the tick counter.
     ///
-    /// Before solving, the solver adds any missing canonical Boolean domain
-    /// rows `x >= 0` and `-x >= -1`. These rows become part of the public
-    /// constraint set, so solving can cause later [`add_constraint`](Self::add_constraint)
-    /// calls to return IDs after newly inserted synthetic rows.
+    /// Returns [`SolveResult::InvalidModel`] without running VAC when any
+    /// variable lacks an explicit canonical `x >= 0` or `-x >= -1` row.
     pub fn solve(&mut self) -> SolveResult {
         self.solve_impl(&mut |_| {})
     }
@@ -515,7 +564,21 @@ impl Solver {
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
         let start = Instant::now();
         let mut ticks = TickCounter::new(self.budget);
-        self.ensure_domain_rows_present();
+        if self
+            .domain_row_for_var
+            .iter()
+            .any(|bounds| bounds.iter().any(Option::is_none))
+        {
+            self.last_ticks = 0;
+            self.last_stats = SolveStats {
+                elapsed: start.elapsed(),
+                ..SolveStats::default()
+            };
+            self.last_result = SolveResult::InvalidModel;
+            self.last_infeasibility_source = None;
+            self.fixing_events.clear();
+            return SolveResult::InvalidModel;
+        }
         let effective_obj = self.effective_objective();
         self.revalidate_warm_start_if_needed(&effective_obj);
         let var_index = build_csc(&self.matrix, self.obj.len());
@@ -877,6 +940,9 @@ impl Solver {
         opb: &mut dyn Write,
         pbp: &mut dyn Write,
     ) -> Result<ProofSummary, ProofLogError> {
+        if self.last_result == SolveResult::InvalidModel {
+            return Err(ProofLogError::InvalidModel);
+        }
         check_supported(&self.obj, &self.matrix)?;
         if !self.last_solve_collected_certificate {
             return Err(ProofLogError::CertificateNotCollected);
@@ -1043,12 +1109,12 @@ impl Solver {
         // Allocate order + excess variables.
         let mut order_vars = Vec::with_capacity(n as usize);
         for _ in 0..n {
-            let v = self.add_variable(0);
+            let v = self.add_internal_variable(0);
             order_vars.push(v);
         }
         let mut excess_vars = Vec::with_capacity((n as usize).saturating_sub(1));
         for _ in 0..n.saturating_sub(1) {
-            let v = self.add_variable(0);
+            let v = self.add_internal_variable(0);
             excess_vars.push(v);
         }
 
@@ -1151,30 +1217,8 @@ impl Solver {
         for cd in &self.constraints {
             self.matrix.push_row(&cd.terms, cd.rhs, cd.is_equality);
         }
+        self.domain_row_for_var = collect_domain_rows(&self.matrix, self.obj.len());
         self.csc_dirty = true;
-    }
-
-    fn append_public_constraint(
-        &mut self,
-        terms: Vec<(VarId, i64)>,
-        rhs: i64,
-        is_equality: bool,
-    ) -> ConstraintId {
-        let public_id = ConstraintId(self.public_to_internal_constraint.len() as u32);
-        let internal_id = ConstraintId(self.constraints.len() as u32);
-        self.constraints.push(ConstraintData {
-            terms: terms.clone(),
-            rhs,
-            is_equality,
-            decomposition: None,
-        });
-        self.matrix.push_row(&terms, rhs, is_equality);
-        self.rc.push_constraint();
-        self.public_to_internal_constraint.push(Some(internal_id));
-        self.public_unit_constraint.push(None);
-        self.csc_dirty = true;
-        self.warm_start_dirty = true;
-        public_id
     }
 
     fn ensure_unit_constraint(&mut self, var: VarId, value: bool) -> (ConstraintId, bool) {
@@ -1198,38 +1242,6 @@ impl Solver {
         self.embedded_groups.clear();
         self.fixing_events.clear();
         self.unit_row_for_var.fill([None; 2]);
-    }
-
-    fn ensure_domain_rows_present(&mut self) {
-        let nv = self.obj.len();
-        let mut has_lower = vec![false; nv];
-        let mut has_upper = vec![false; nv];
-        for cd in &self.constraints {
-            if cd.is_equality {
-                continue;
-            }
-            let mut nonzero = cd.terms.iter().filter(|(_, c)| *c != 0);
-            let Some(&(var, coeff)) = nonzero.next() else {
-                continue;
-            };
-            if nonzero.next().is_some() {
-                continue;
-            }
-            match (coeff, cd.rhs) {
-                (1, 0) => has_lower[var.0 as usize] = true,
-                (-1, -1) => has_upper[var.0 as usize] = true,
-                _ => {}
-            }
-        }
-        for idx in 0..nv {
-            let var = VarId(idx as u32);
-            if !has_lower[idx] {
-                self.append_public_constraint(vec![(var, 1)], 0, false);
-            }
-            if !has_upper[idx] {
-                self.append_public_constraint(vec![(var, -1)], -1, false);
-            }
-        }
     }
 
     fn revalidate_warm_start_if_needed(&mut self, effective_obj: &[i64]) {
@@ -1504,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn solve_adds_missing_domain_rows_for_imported_models() {
+    fn solve_rejects_imported_models_with_missing_domain_rows() {
         use crate::sparse;
 
         let constraints = vec![crate::sparse::ConstraintEntry {
@@ -1525,8 +1537,8 @@ mod tests {
         let mut s = Solver::from_model_with_budget(model, u64::MAX);
         let result = s.solve();
 
-        assert_eq!(result, SolveResult::VACConsistent);
-        assert_eq!(s.matrix.num_constraints(), 3);
-        assert_eq!(s.public_to_internal_constraint.len(), 3);
+        assert_eq!(result, SolveResult::InvalidModel);
+        assert_eq!(s.matrix.num_constraints(), 1);
+        assert_eq!(s.public_to_internal_constraint.len(), 1);
     }
 }

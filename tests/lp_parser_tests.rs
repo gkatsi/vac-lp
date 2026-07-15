@@ -1,10 +1,23 @@
 use vac_lp::lp_parser::{
-    InputFormat, ParseError, detect_input_format, parse_lp, parse_lp_with_warnings, parse_mps,
-    parse_mps_with_warnings, read_lp_file,
+    InputFormat, ParseError, detect_input_format, parse_cli_input, parse_lp as parse_lp_strict,
+    parse_mps as parse_mps_strict, parse_with_warnings, read_lp_file,
 };
-use vac_lp::model::{ConstraintId, Problem, VarId};
+use vac_lp::model::{ConstraintId, Model, Problem, VarId};
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::scalar::a as r;
+
+// Most tests below exercise syntax or model assembly and intentionally use the
+// command-line normalization mode. Tests of the public parsing contract call
+// `parse_lp_strict` / `parse_mps_strict` explicitly.
+fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
+    parse_cli_input(input, InputFormat::Lp, true)
+        .map(|(model, warnings)| (model, warnings.render(false)))
+}
+
+fn parse_mps(input: &str) -> Result<(Model, String), ParseError> {
+    parse_cli_input(input, InputFormat::Mps, true)
+        .map(|(model, warnings)| (model, warnings.render(false)))
+}
 
 // ── Basic round-trip: worked example ─────────────────────────────────────────
 
@@ -288,7 +301,7 @@ End
 }
 
 #[test]
-fn missing_bounds_warning_and_canonical_bounds_added() {
+fn strict_api_rejects_missing_bounds_and_clamp_adds_them() {
     let input = "
 Minimize
   obj: x1 + x2
@@ -298,6 +311,9 @@ Subject To
 
 End
 ";
+    let error = parse_lp_strict(input).err().unwrap().to_string();
+    assert!(error.contains("missing explicit lower and upper bounds"));
+
     let (model, warning) = parse_lp(input).unwrap();
     assert!(
         warning.contains("Normalizing all user variables"),
@@ -331,7 +347,7 @@ Bounds
 
 End
 ";
-    let (_model, warnings) = parse_lp_with_warnings(input, true).unwrap();
+    let (_model, warnings) = parse_cli_input(input, InputFormat::Lp, true).unwrap();
     let warning = warnings.render(true);
     assert!(warning.contains("Normalizing all user variables"));
     assert!(warning.contains("x1"));
@@ -375,8 +391,8 @@ Bounds
 End
 ";
     // Out-of-[0,1] bounds are rejected by default and only clamped under `clamp`.
-    assert!(matches!(parse_lp(input), Err(ParseError::Syntax(_))));
-    let (_model, warnings) = parse_lp_with_warnings(input, true).unwrap();
+    assert!(matches!(parse_lp_strict(input), Err(ParseError::Syntax(_))));
+    let (_model, warnings) = parse_cli_input(input, InputFormat::Lp, true).unwrap();
     assert!(
         warnings
             .render(false)
@@ -386,7 +402,7 @@ End
 }
 
 #[test]
-fn compact_upper_bound_syntax_is_accepted() {
+fn one_sided_bound_requires_clamp() {
     let input = "
 Minimize
   obj: x1
@@ -399,6 +415,9 @@ Bounds
 
 End
 ";
+    let error = parse_lp_strict(input).err().unwrap().to_string();
+    assert!(error.contains("missing explicit lower bound"));
+
     let (_model, warning) = parse_lp(input).unwrap();
     assert!(
         warning.contains("Normalizing all user variables") || warning.is_empty(),
@@ -492,8 +511,8 @@ Bounds
 End
 ";
     // Rejected by default; clamped to [0,1] under `clamp`.
-    assert!(matches!(parse_lp(input), Err(ParseError::Syntax(_))));
-    let (model, warnings) = parse_lp_with_warnings(input, true).unwrap();
+    assert!(matches!(parse_lp_strict(input), Err(ParseError::Syntax(_))));
+    let (model, warnings) = parse_cli_input(input, InputFormat::Lp, true).unwrap();
     assert!(
         warnings
             .render(false)
@@ -884,7 +903,7 @@ RHS
 ENDATA
 ";
     let (m_lp, _) = parse_lp(lp).unwrap();
-    let (m_mps, w_mps) = parse_mps_with_warnings(mps, false).unwrap();
+    let (m_mps, w_mps) = parse_cli_input(mps, InputFormat::Mps, true).unwrap();
 
     assert_eq!(m_mps.var_names, m_lp.var_names);
     assert_eq!(m_mps.obj, m_lp.obj);
@@ -982,7 +1001,7 @@ BOUNDS
  BV BND       x2
 ENDATA
 ";
-    let (_model, warnings) = parse_mps_with_warnings(mps, false).unwrap();
+    let (_model, warnings) = parse_with_warnings(mps, InputFormat::Mps).unwrap();
     // FX x1 = 1 is a valid Boolean fixing; BV is binary. Neither is flagged.
     assert!(warnings.non_boolean_bounds_vars.is_empty());
 }
@@ -1006,9 +1025,9 @@ BOUNDS
 ENDATA
 ";
     // Strict: rejected because `s` has domain [0, +inf).
-    assert!(matches!(parse_mps(mps), Err(ParseError::Syntax(_))));
+    assert!(matches!(parse_mps_strict(mps), Err(ParseError::Syntax(_))));
     // --clamp: accepted, restricted to [0,1].
-    let (model, _) = parse_mps_with_warnings(mps, true).unwrap();
+    let (model, _) = parse_cli_input(mps, InputFormat::Mps, true).unwrap();
     assert_eq!(model.num_vars, 1);
 }
 
@@ -1027,8 +1046,8 @@ BOUNDS
  UP bnd       x              1
 ENDATA
 ";
-    assert!(matches!(parse_mps(mps), Err(ParseError::Syntax(_))));
-    assert!(parse_mps_with_warnings(mps, true).is_ok());
+    assert!(matches!(parse_mps_strict(mps), Err(ParseError::Syntax(_))));
+    assert!(parse_cli_input(mps, InputFormat::Mps, true).is_ok());
 }
 
 /// A finite upper bound above 1 is rejected by default, clamped under `clamp`.
@@ -1045,13 +1064,13 @@ BOUNDS
  UP bnd       x              5
 ENDATA
 ";
-    assert!(matches!(parse_mps(mps), Err(ParseError::Syntax(_))));
-    assert!(parse_mps_with_warnings(mps, true).is_ok());
+    assert!(matches!(parse_mps_strict(mps), Err(ParseError::Syntax(_))));
+    assert!(parse_cli_input(mps, InputFormat::Mps, true).is_ok());
 }
 
-/// Binary variables declared with only `UP 1` are fine in strict mode.
+/// The MPS default lower bound does not count as an explicit declaration.
 #[test]
-fn mps_binary_upper_one_accepted_in_strict_mode() {
+fn mps_one_sided_binary_bound_requires_clamp() {
     let mps = "\
 NAME          test
 ROWS
@@ -1063,7 +1082,8 @@ BOUNDS
  UP bnd       x              1
 ENDATA
 ";
-    assert!(parse_mps(mps).is_ok());
+    assert!(matches!(parse_mps_strict(mps), Err(ParseError::Syntax(_))));
+    assert!(parse_cli_input(mps, InputFormat::Mps, true).is_ok());
 }
 
 /// An LP variable with an explicit upper bound above 1 is rejected by default.
@@ -1078,8 +1098,8 @@ Bounds
   x1 <= 2
 End
 ";
-    assert!(matches!(parse_lp(input), Err(ParseError::Syntax(_))));
-    assert!(parse_lp_with_warnings(input, true).is_ok());
+    assert!(matches!(parse_lp_strict(input), Err(ParseError::Syntax(_))));
+    assert!(parse_cli_input(input, InputFormat::Lp, true).is_ok());
 }
 
 // ── MPS indicator constraints (big-M linearization) ─────────────────────────
@@ -1102,7 +1122,7 @@ INDICATORS
  IF c1 y 1
 ENDATA
 ";
-    let (model, w) = parse_mps_with_warnings(mps, false).unwrap();
+    let (model, w) = parse_cli_input(mps, InputFormat::Mps, true).unwrap();
     assert!(w.indicators_linearized);
     // Variable order: x1, x2, then y (registered in INDICATORS).
     assert_eq!(model.var_names, vec!["x1", "x2", "y"]);

@@ -17,6 +17,13 @@ fn charge_span_charges_ticks() {
 mod tracing {
     use std::path::PathBuf;
     use vac_lp::solver::Solver;
+
+    fn add_var(solver: &mut Solver, objective: i64) -> vac_lp::model::VarId {
+        let var = solver.add_variable(objective);
+        solver.add_constraint(&[(var, 1)], 0, false);
+        solver.add_constraint(&[(var, -1)], -1, false);
+        var
+    }
     use vac_lp::trace::{finish_trace, set_trace_output};
 
     #[test]
@@ -27,7 +34,7 @@ mod tracing {
         set_trace_output(path.clone());
 
         let mut s = Solver::new();
-        let x = s.add_variable(1);
+        let x = add_var(&mut s, 1);
         s.add_constraint(&[(x, 1)], 1, false);
         s.solve();
 
@@ -48,7 +55,7 @@ mod tracing {
         set_trace_output(path.clone());
 
         let mut s = Solver::new();
-        let x = [s.add_variable(1), s.add_variable(1)];
+        let x = [add_var(&mut s, 1), add_var(&mut s, 1)];
         s.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
         s.solve();
 

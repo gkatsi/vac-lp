@@ -66,7 +66,7 @@ while IFS=$'\t' read -r file stop num den; do
     xz -dc "$src" >"$lp"
 
     start=$(date +%s.%N)
-    out="$(timeout "$TIMEOUT" "$BIN" --output-format json "$lp" 2>/dev/null)"
+    out="$(timeout "$TIMEOUT" "$BIN" --clamp --output-format json "$lp" 2>/dev/null)"
     rc=$?
     elapsed=$(awk -v s="$start" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}')
     rm -f "$lp"

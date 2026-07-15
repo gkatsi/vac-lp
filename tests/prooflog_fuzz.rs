@@ -145,7 +145,15 @@ fn gen_instance(rng: &mut Rng) -> Instance {
 
 fn build(obj: &[i64], constraints: &[Constraint], ub: Option<i64>) -> Solver {
     let mut s = Solver::new();
-    let vars: Vec<_> = obj.iter().map(|&c| s.add_variable(c)).collect();
+    let vars: Vec<_> = obj
+        .iter()
+        .map(|&objective| {
+            let var = s.add_variable(objective);
+            s.add_constraint(&[(var, 1)], 0, false);
+            s.add_constraint(&[(var, -1)], -1, false);
+            var
+        })
+        .collect();
     for (terms, rhs, is_eq) in constraints {
         let mapped: Vec<_> = terms.iter().map(|&(j, a)| (vars[j], a)).collect();
         s.add_constraint(&mapped, *rhs, *is_eq);

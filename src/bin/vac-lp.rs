@@ -20,7 +20,7 @@
 //!   --verb                 Print progress: one line per VAC theta-level pass
 //!   --print-solution       Print duals / reduced costs / fixed literals
 //!   --print-non01-vars     Print the names of variables with normalized bounds
-//!   --clamp                Restrict out-of-[0,1] variable bounds to [0,1] (default: reject)
+//!   --clamp                Add missing bounds and restrict wider bounds to [0,1]
 //!   --refine-max-exp <N>   Dyadic finest-step exponent cap E (default: 30)
 
 use std::collections::BTreeSet;
@@ -28,7 +28,7 @@ use std::env;
 use std::process;
 
 use vac_lp::debug::set_debug_output_enabled;
-use vac_lp::lp_parser::{detect_input_format, parse_with_warnings, read_lp_file};
+use vac_lp::lp_parser::{detect_input_format, parse_cli_input, read_lp_file};
 use vac_lp::rational::Rational;
 use vac_lp::solver::{IterPhase, SolveResult, SolveStats, Solver};
 
@@ -329,9 +329,8 @@ fn main() {
             eprintln!("  --print-solution      Print duals, reduced costs, and fixed literals");
             eprintln!("  --print-non01-vars    Print variables whose bounds were normalized");
             eprintln!(
-                "  --clamp               Restrict out-of-[0,1] variable bounds to [0,1] instead"
+                "  --clamp               Add missing bounds and restrict wider bounds to [0,1]"
             );
-            eprintln!("                        of rejecting the instance");
             eprintln!(
                 "  --refine-max-exp <N>  Dyadic finest-step exponent cap E (default 30; no effect"
             );
@@ -359,7 +358,7 @@ fn main() {
     };
 
     let format = detect_input_format(&input_path);
-    let (model, lp_warnings) = match parse_with_warnings(&content, format, clamp) {
+    let (model, lp_warnings) = match parse_cli_input(&content, format, clamp) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("parse error: {}", e);
@@ -500,6 +499,7 @@ fn main() {
         SolveResult::VACConsistent => "VAC-consistent",
         SolveResult::Infeasible => "infeasible",
         SolveResult::BudgetExhausted => "budget-exhausted",
+        SolveResult::InvalidModel => "invalid-model",
     };
 
     let bound = solver.lower_bound();

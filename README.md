@@ -84,8 +84,14 @@ let x0 = solver.add_variable(1);
 let x1 = solver.add_variable(2);
 let x2 = solver.add_variable(3);
 
+// Every variable needs explicit canonical box-bound rows.
+for x in [x0, x1, x2] {
+    solver.add_constraint(&[(x, 1)], 0, false);   // x >= 0
+    solver.add_constraint(&[(x, -1)], -1, false); // x <= 1
+}
+
 // Add constraints: Σ terms >= rhs  (is_equality = false for >=, true for =).
-solver.add_constraint(&[(x0, 1), (x1, 1), (x2, 1)], 1, false);
+let c0 = solver.add_constraint(&[(x0, 1), (x1, 1), (x2, 1)], 1, false);
 
 match solver.solve() {
     SolveResult::VACConsistent => {
@@ -93,10 +99,10 @@ match solver.solve() {
     }
     SolveResult::Infeasible     => println!("Infeasible"),
     SolveResult::BudgetExhausted => println!("Partial: {}", solver.lower_bound()),
+    SolveResult::InvalidModel => println!("Missing explicit variable bounds"),
 }
 
 // Access the dual solution.
-let c0 = vac_lp::model::ConstraintId(0);
 println!("dual[0] = {}", solver.dual_multiplier(c0));
 println!("rc(x0=0) = {}", solver.reduced_cost(x0, false));
 println!("rc(x0=1) = {}", solver.reduced_cost(x0, true));
@@ -150,6 +156,12 @@ auto solver = vac_lp::new_solver(cfg);
 
 uint32_t x0 = solver->add_variable(1);
 uint32_t x1 = solver->add_variable(1);
+for (uint32_t x : {x0, x1}) {
+    uint32_t bound_var[] = {x};
+    int64_t lower[] = {1}, upper[] = {-1};
+    solver->add_constraint(bound_var, lower, 0, false);   // x >= 0
+    solver->add_constraint(bound_var, upper, -1, false); // x <= 1
+}
 rust::Slice<const uint32_t> vars{ &x0, 2 };
 rust::Slice<const int64_t>  cfs { (int64_t[]){1, 1}, 2 };
 solver->add_constraint(vars, cfs, 1, false);
@@ -173,15 +185,18 @@ cargo build --bin vac-lp
 Options:
   --tick-budget <N>         Tick budget per solve (0 = unlimited)
   --output-format <fmt>     text (default) or json
+  --clamp                   Add missing bounds and restrict wider bounds to [0,1]
   -q, --quiet               Print only the lower bound value
 ```
 
 The binary accepts the supported CPLEX `.lp` and MPS subsets, including gzip and
-xz-compressed input. User variables are normalized to the Boolean domain; the
-solver computes a bound for the resulting 0/1 problem.
+xz-compressed input. By default every variable must have explicit lower and
+upper bounds within `[0,1]`. `--clamp` explicitly opts into adding missing
+bounds or restricting wider domains to `[0,1]`; the solver then computes a bound
+for the resulting 0/1 problem.
 
 ```
-$ ./target/debug/vac-lp instances/tiny/worked_example.lp
+$ ./target/debug/vac-lp --clamp instances/fixtures/worked_example.lp
 Lower bound: 1
 Ticks: 28
 Stop reason: VAC-consistent

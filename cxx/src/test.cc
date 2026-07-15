@@ -30,6 +30,18 @@
 
 using namespace vac_lp;
 
+static uint32_t add_var(vac_lp::Solver& solver, int64_t objective) {
+    uint32_t var = solver.add_variable(objective);
+    uint32_t vars[] = {var};
+    int64_t lower[] = {1};
+    int64_t upper[] = {-1};
+    solver.add_constraint(rust::Slice<const uint32_t>(vars, 1),
+                          rust::Slice<const int64_t>(lower, 1), 0, false);
+    solver.add_constraint(rust::Slice<const uint32_t>(vars, 1),
+                          rust::Slice<const int64_t>(upper, 1), -1, false);
+    return var;
+}
+
 // Helper: assert a rational equals n/d.
 static void assert_rational(::RationalFfi r, long long n, long long d,
                             const char* label) {
@@ -50,9 +62,9 @@ static void test_worked_example() {
 
     auto solver = new_solver(cfg);
 
-    uint32_t x0 = solver->add_variable(1);
-    uint32_t x1 = solver->add_variable(1);
-    uint32_t x2 = solver->add_variable(1);
+    uint32_t x0 = add_var(*solver, 1);
+    uint32_t x1 = add_var(*solver, 1);
+    uint32_t x2 = add_var(*solver, 1);
 
     uint32_t vars[]   = {x0, x1, x2};
     int64_t  coeffs[] = {1, 1, 1};
@@ -78,9 +90,9 @@ static void test_two_constraints() {
 
     auto solver = new_solver(cfg);
 
-    uint32_t x0 = solver->add_variable(1);
-    uint32_t x1 = solver->add_variable(1);
-    uint32_t x2 = solver->add_variable(1);
+    uint32_t x0 = add_var(*solver, 1);
+    uint32_t x1 = add_var(*solver, 1);
+    uint32_t x2 = add_var(*solver, 1);
 
     {
         uint32_t vars[]   = {x0, x1};
@@ -116,8 +128,8 @@ static void test_equality_constraint() {
 
     auto solver = new_solver(cfg);
 
-    uint32_t x0 = solver->add_variable(2);
-    uint32_t x1 = solver->add_variable(3);
+    uint32_t x0 = add_var(*solver, 2);
+    uint32_t x1 = add_var(*solver, 3);
 
     uint32_t vars[]   = {x0, x1};
     int64_t  coeffs[] = {1, 1};
@@ -143,7 +155,7 @@ static void test_accessors() {
     cfg.trace_path  = std::string{};
 
     auto solver = new_solver(cfg);
-    uint32_t x0 = solver->add_variable(1);
+    uint32_t x0 = add_var(*solver, 1);
     uint32_t vars[] = {x0};
     int64_t  coeffs[] = {1};
     solver->add_constraint(
@@ -190,12 +202,12 @@ static void test_negative_objective_dual() {
     cfg.trace_path = std::string{};
 
     auto solver = new_solver(cfg);
-    uint32_t x = solver->add_variable(-1);
+    uint32_t x = add_var(*solver, -1);
     SolveResult res = solver->solve();
     assert(res.stop_reason == SolveStatus::VACConsistent);
     assert(res.lower_bound_num == -1 && res.lower_bound_den == 1);
 
-    // add_variable() creates x >= 0 and -x >= -1 as public rows 0 and 1.
+    // add_var() creates x >= 0 and -x >= -1 as public rows 0 and 1.
     RationalFfi upper = solver->dual_multiplier(1);
     RationalFfi rc0 = solver->reduced_cost(x, false);
     assert(upper.den == rc0.den);
@@ -279,7 +291,7 @@ static void test_fixture_duals(const char* fixture_manifest) {
         for (size_t var = 0; var < num_vars; ++var) {
             int64_t objective = 0;
             input >> objective;
-            assert(solver->add_variable(objective) == var);
+            assert(add_var(*solver, objective) == var);
             public_rows.emplace_back(static_cast<uint32_t>(2 * var), 0);
             public_rows.emplace_back(static_cast<uint32_t>(2 * var + 1), -1);
         }

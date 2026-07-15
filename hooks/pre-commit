@@ -38,9 +38,9 @@ pass "test (rational)"
 
 step "binary smoke"
 cargo build -p vac-lp --bin vac-lp || fail "cargo build vac-lp"
-cargo run -p vac-lp --bin vac-lp -- instances/fixtures/worked_example.lp > /dev/null \
+cargo run -p vac-lp --bin vac-lp -- --clamp instances/fixtures/worked_example.lp > /dev/null \
     || fail "binary smoke: text output"
-cargo run -p vac-lp --bin vac-lp -- --output-format json instances/fixtures/worked_example.lp > /dev/null \
+cargo run -p vac-lp --bin vac-lp -- --clamp --output-format json instances/fixtures/worked_example.lp > /dev/null \
     || fail "binary smoke: json output"
 cargo build -p vac-calibrate || fail "cargo build vac-calibrate"
 pass "binary smoke"

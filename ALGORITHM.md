@@ -23,26 +23,24 @@ general guarantee is therefore `delta_zero <= IP_opt`, not necessarily
 
 ## 2. Normalized Boolean Problem
 
-The parser accepts LP-style input but normalizes it to the solver’s intended
-domain:
+The library parser accepts LP-style input only when every variable has explicit
+lower and upper bounds within the solver’s intended domain. The command-line
+interface can normalize missing or wider bounds when `--clamp` is passed:
 
 - user variables are treated as Boolean
 - the `Bounds` section is interpreted as a restriction of the Boolean domain
 - repeated bounds are intersected
 - incompatible bounds are rejected
-- every user variable ends up with explicit Boolean bound rows
+- every accepted user variable ends up with explicit Boolean bound rows
 
 So the solver works on a Boolean model with explicit bound constraints, not on
 an unrestricted LP.
 
-For models built programmatically, the same invariant is enforced at solve
-time:
-
-- if canonical Boolean bound rows are missing, the solver inserts them before
-  solving
-- these inserted rows become ordinary constraints in the working model
-- therefore solving can make later public constraint IDs non-consecutive with
-  only the user-authored rows
+For models built through the incremental `Solver` API, the same invariant is
+checked at solve time. `add_variable` does not create constraints: callers must
+add canonical `x >= 0` and `-x >= -1` rows explicitly. The solver registers
+those ordinary unit rows as box bounds and returns `InvalidModel` without
+running VAC if either side is missing for any variable.
 
 The low-level `vac()` entry point is therefore an expert interface: direct
 callers are expected to provide an already normalized Boolean model with those

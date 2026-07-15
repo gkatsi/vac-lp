@@ -11,8 +11,6 @@ use std::fs;
 #[cfg(not(feature = "dyadic"))]
 use std::path::Path;
 #[cfg(not(feature = "dyadic"))]
-use vac_lp::lp_parser::parse_lp;
-#[cfg(not(feature = "dyadic"))]
 use vac_lp::rational::rat;
 
 // ── helpers ───────────────────────────────────────────────────────────────────
@@ -21,8 +19,27 @@ fn r(n: i64) -> Rational {
     Rational::from(n)
 }
 
+fn parse_fixture_lp(input: &str) -> vac_lp::model::Model {
+    vac_lp::lp_parser::parse_cli_input(input, vac_lp::lp_parser::InputFormat::Lp, true)
+        .unwrap()
+        .0
+}
+
+fn parse_fixture_mps(input: &str) -> vac_lp::model::Model {
+    vac_lp::lp_parser::parse_cli_input(input, vac_lp::lp_parser::InputFormat::Mps, true)
+        .unwrap()
+        .0
+}
+
 fn add_vars(s: &mut Solver, objs: &[i64]) -> Vec<u32> {
-    objs.iter().map(|&c| s.add_variable(c).0).collect()
+    objs.iter()
+        .map(|&objective| {
+            let var = s.add_variable(objective);
+            s.add_constraint(&[(var, 1)], 0, false);
+            s.add_constraint(&[(var, -1)], -1, false);
+            var.0
+        })
+        .collect()
 }
 
 fn add_ineq(s: &mut Solver, pairs: &[(u32, i64)], rhs: i64) {
@@ -197,7 +214,7 @@ fn regression_worked_example_converges() {
 #[test]
 fn complete_root_closure_skips_optimization() {
     let input = std::fs::read_to_string("instances/fixtures/ept-overflow-3.mps").unwrap();
-    let (model, _warnings) = vac_lp::lp_parser::parse_mps(&input).unwrap();
+    let model = parse_fixture_mps(&input);
     let mut solver = Solver::from_model_with_budget(model, u64::MAX);
 
     assert_eq!(solver.solve(), SolveResult::VACConsistent);
@@ -358,7 +375,7 @@ fn regression_test_instances_match_expected_bounds() {
 
     for ((name, expected_result, expected_bound), path) in expected.iter().zip(&files) {
         let input = fs::read_to_string(path).unwrap();
-        let (model, _warning) = parse_lp(&input).unwrap();
+        let model = parse_fixture_lp(&input);
         let mut s = Solver::from_model_with_budget(model, u64::MAX);
         let result = s.solve();
         assert_eq!(
@@ -382,7 +399,7 @@ fn regression_test_instances_match_expected_bounds() {
 #[test]
 fn dyadic_to_r_overflow_solves_on_rational() {
     let input = fs::read_to_string("instances/fixtures/dyadic-to-r-overflow.lp").unwrap();
-    let (model, _warning) = parse_lp(&input).unwrap();
+    let model = parse_fixture_lp(&input);
     let mut s = Solver::from_model_with_budget(model, u64::MAX);
     assert_eq!(s.solve(), SolveResult::VACConsistent);
     assert_eq!(s.lower_bound(), rat(1, 6));
@@ -394,7 +411,7 @@ fn dyadic_to_r_overflow_solves_on_rational() {
 #[test]
 fn dyadic_to_r_overflow_stops_at_representable_bound() {
     let input = std::fs::read_to_string("instances/fixtures/dyadic-to-r-overflow.lp").unwrap();
-    let (model, _warning) = vac_lp::lp_parser::parse_lp(&input).unwrap();
+    let model = parse_fixture_lp(&input);
     let mut s = Solver::from_model_with_budget(model, u64::MAX);
     assert_eq!(s.solve(), SolveResult::VACConsistent);
     assert_eq!(
@@ -413,7 +430,7 @@ fn dyadic_to_r_overflow_stops_at_representable_bound() {
 #[test]
 fn verify_dual_handles_negative_objective_offset() {
     let input = fs::read_to_string("instances/fixtures/negative-objective-foic.lp").unwrap();
-    let (model, _warning) = parse_lp(&input).unwrap();
+    let model = parse_fixture_lp(&input);
     let mut s = Solver::from_model_with_budget(model, u64::MAX);
     s.set_pure_lp(true);
     s.set_verify_dual_each_iteration(true);
@@ -433,7 +450,7 @@ fn verify_dual_handles_negative_objective_offset() {
 fn pure_lp_verify_dual_certifies_lp_bound() {
     let input =
         std::fs::read_to_string("instances/fixtures/bound-exceeds-residual-dual.lp").unwrap();
-    let (model, _warning) = vac_lp::lp_parser::parse_lp(&input).unwrap();
+    let model = parse_fixture_lp(&input);
     let mut s = Solver::from_model_with_budget(model, u64::MAX);
     s.set_pure_lp(true);
     s.set_verify_dual_each_iteration(true);
@@ -444,7 +461,7 @@ fn pure_lp_verify_dual_certifies_lp_bound() {
 #[test]
 fn verify_dual_includes_bound_consistency_unit_rows() {
     let mut s = Solver::new();
-    let x = s.add_variable(10);
+    let x = VarId(add_vars(&mut s, &[10])[0]);
     s.add_constraint(&[(x, 1)], 1, false);
     s.set_verify_dual_each_iteration(true);
 
@@ -457,7 +474,7 @@ fn verify_dual_includes_bound_consistency_unit_rows() {
 #[test]
 fn negative_coeff_trivial_lb() {
     let mut s = Solver::new();
-    let x = s.add_variable(1).0;
+    let x = add_vars(&mut s, &[1])[0];
     let terms = vec![(VarId(x), -1i64)];
     s.add_constraint(&terms, -1, false); // -x1 >= -1, always true
     s.solve();

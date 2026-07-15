@@ -9,16 +9,29 @@ use vac_lp::rational::{r, rat};
 use vac_lp::solver::{ProofLogError, Solver};
 use vac_lp::vac::ProofEmitError;
 
+fn add_var(solver: &mut Solver, objective: i64) -> vac_lp::model::VarId {
+    let var = solver.add_variable(objective);
+    solver.add_constraint(&[(var, 1)], 0, false);
+    solver.add_constraint(&[(var, -1)], -1, false);
+    var
+}
+
+fn parse_fixture(input: &str) -> vac_lp::model::Model {
+    vac_lp::lp_parser::parse_cli_input(input, vac_lp::lp_parser::InputFormat::Lp, true)
+        .unwrap()
+        .0
+}
+
 /// Build the weighted set-cover instance
 /// `min 10·x0 + x1 + x2 + x3  s.t.  x0+x1>=1, x0+x2>=1, x0+x3>=1`.
 /// The integer optimum is 3 (x0=0); with `ub=4`, rc-fixing forces `x0=0` and
 /// the objective ceiling clamps `x0`'s coefficient, exercising the bridge.
 fn build_cover(ub: Option<i64>) -> Solver {
     let mut s = Solver::new();
-    let x0 = s.add_variable(10);
-    let x1 = s.add_variable(1);
-    let x2 = s.add_variable(1);
-    let x3 = s.add_variable(1);
+    let x0 = add_var(&mut s, 10);
+    let x1 = add_var(&mut s, 1);
+    let x2 = add_var(&mut s, 1);
+    let x3 = add_var(&mut s, 1);
     s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
     s.add_constraint(&[(x0, 1), (x2, 1)], 1, false);
     s.add_constraint(&[(x0, 1), (x3, 1)], 1, false);
@@ -124,9 +137,9 @@ fn prooflog_within_equality_cascade_infeasibility_emits_refutation() {
     // fixpoint now reaches the cascade, the conflict is detected by bound
     // consistency, and a `rup` refutation is emitted.
     let mut s = Solver::new();
-    let x0 = s.add_variable(3);
-    let x1 = s.add_variable(0);
-    let x2 = s.add_variable(3);
+    let x0 = add_var(&mut s, 3);
+    let x1 = add_var(&mut s, 0);
+    let x2 = add_var(&mut s, 3);
     s.add_constraint(&[(x0, -2), (x2, -1)], -1, true);
     s.add_constraint(&[(x1, 2), (x2, 1)], 2, true);
     s.set_collect_certificate(true);
@@ -158,8 +171,8 @@ fn prooflog_bc_infeasible_emits_refutation() {
     // genuine unit-propagation proof), so write_prooflog emits a `rup` refutation.
     // No upper bound ⇒ unconditional infeasibility, optimum +∞ (`BOUNDS INF INF`).
     let mut s = Solver::new();
-    let x0 = s.add_variable(0);
-    let x1 = s.add_variable(0);
+    let x0 = add_var(&mut s, 0);
+    let x1 = add_var(&mut s, 0);
     s.add_constraint(&[(x0, 1), (x1, 1)], 2, false);
     s.add_constraint(&[(x0, -1), (x1, -1)], -1, false);
     s.set_collect_certificate(true);
@@ -192,7 +205,7 @@ fn prooflog_bc_infeasible_under_ub_certifies_bound() {
     // i.e. the lower bound `obj >= 1`. The conclusion is `BOUNDS 1 INF`, not
     // `INF INF`, because the refutation rests on the ub axiom.
     let mut s = Solver::new();
-    let x0 = s.add_variable(1);
+    let x0 = add_var(&mut s, 1);
     s.add_constraint(&[(x0, 1)], 1, false);
     s.set_upper_bound(r(1));
     s.set_collect_certificate(true);
@@ -220,8 +233,8 @@ fn prooflog_bc_infeasible_under_ub_certifies_bound() {
 #[test]
 fn prooflog_rejects_negative_objective() {
     let mut s = Solver::new();
-    let x = s.add_variable(-1);
-    let y = s.add_variable(1);
+    let x = add_var(&mut s, -1);
+    let y = add_var(&mut s, 1);
     s.add_constraint(&[(x, 1), (y, 1)], 1, false);
     s.solve();
     let mut opb = Vec::new();
@@ -238,9 +251,9 @@ fn prooflog_equality_constraint_positive_dual_verifies() {
     // splits into a `>=` and a `<=` row in the OPB and is used with a
     // non-negative dual (the `>=` row).
     let mut s = Solver::new();
-    let x0 = s.add_variable(1);
-    let x1 = s.add_variable(1);
-    let x2 = s.add_variable(1);
+    let x0 = add_var(&mut s, 1);
+    let x1 = add_var(&mut s, 1);
+    let x2 = add_var(&mut s, 1);
     s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
     s.add_constraint(&[(x1, 1), (x2, 1)], 1, true); // equality
     s.set_collect_certificate(true);
@@ -267,9 +280,9 @@ fn prooflog_equality_constraint_negative_dual_verifies() {
     // selects the equality's `<=` row (`−a·x >= −b`) with the non-negative
     // multiplier `|dual|`, exercising the sign-dependent row choice.
     let mut s = Solver::new();
-    let x0 = s.add_variable(3);
-    let x1 = s.add_variable(0);
-    let x2 = s.add_variable(2);
+    let x0 = add_var(&mut s, 3);
+    let x1 = add_var(&mut s, 0);
+    let x2 = add_var(&mut s, 2);
     s.add_constraint(&[(x1, 1), (x2, -1)], 0, true); // x1 = x2
     s.add_constraint(&[(x0, -1), (x1, 1), (x2, 1)], 1, false);
     s.set_collect_certificate(true);
@@ -307,8 +320,8 @@ fn prooflog_multivariable_bc_forcing_materialized() {
     // The companion `prooflog_integer_bound_folds_var_forced_to_one` covers a var
     // forced to 1 *through* the equality, which needs the forced-to-1 fold.
     let mut s = Solver::new();
-    let x0 = s.add_variable(0);
-    let x1 = s.add_variable(1);
+    let x0 = add_var(&mut s, 0);
+    let x1 = add_var(&mut s, 1);
     s.add_constraint(&[(x0, 1)], 1, false);
     s.add_constraint(&[(x1, 1)], 1, false);
     s.add_constraint(&[(x0, -2), (x1, 1)], -1, true);
@@ -338,10 +351,10 @@ fn prooflog_bc_forcing_multiplier_materialized() {
     // (rc_slack[x0>=1] = rc1(x0) = 1), so the converged dual reconstructs the
     // full bound 3 and the `pol` certifies it.
     let mut s = Solver::new();
-    let x0 = s.add_variable(2);
-    let x1 = s.add_variable(0);
-    let x2 = s.add_variable(1);
-    let x3 = s.add_variable(3);
+    let x0 = add_var(&mut s, 2);
+    let x1 = add_var(&mut s, 0);
+    let x2 = add_var(&mut s, 1);
+    let x3 = add_var(&mut s, 3);
     s.add_constraint(&[(x0, 1), (x1, 1), (x3, 1)], 2, false);
     s.add_constraint(&[(x0, -1), (x1, 1), (x2, 1), (x3, 1)], 1, true);
     s.add_constraint(&[(x0, 1)], 1, false);
@@ -369,8 +382,8 @@ fn prooflog_integer_bound_above_lp_certified_by_folding() {
     // unit `x1≤0` into the final pol does: the equality's dual y=3 on the folded
     // row gives 3x0 ≥ 3. The fold-aware emitter certifies it.
     let mut s = Solver::new();
-    let x0 = s.add_variable(3);
-    let x1 = s.add_variable(0);
+    let x0 = add_var(&mut s, 3);
+    let x1 = add_var(&mut s, 0);
     s.add_constraint(&[(x0, 1), (x1, 2)], 1, true);
     s.set_collect_certificate(true);
     s.solve();
@@ -396,9 +409,9 @@ fn prooflog_integer_bound_folds_multiple_bc_forced_vars() {
     // into the final pol — multipliers 2·3 and 4·3 — leaving 3x0 ≥ 3. Exercises
     // the multi-variable fold path and unit ordering.
     let mut s = Solver::new();
-    let x0 = s.add_variable(3);
-    let x1 = s.add_variable(0);
-    let x2 = s.add_variable(0);
+    let x0 = add_var(&mut s, 3);
+    let x1 = add_var(&mut s, 0);
+    let x2 = add_var(&mut s, 0);
     s.add_constraint(&[(x0, 1), (x1, 2), (x2, 4)], 1, true);
     s.set_collect_certificate(true);
     s.solve();
@@ -427,8 +440,8 @@ fn prooflog_integer_bound_folds_var_forced_to_one() {
     // (each derived unit `x>=1` substituted via the `b'_i = b_i - a_{ik}` rule)
     // and banks each forced-to-1 variable's objective directly on its unit.
     let mut s = Solver::new();
-    let x0 = s.add_variable(1);
-    let x1 = s.add_variable(1);
+    let x0 = add_var(&mut s, 1);
+    let x1 = add_var(&mut s, 1);
     s.add_constraint(&[(x0, 1), (x1, -2)], -1, true);
     s.set_collect_certificate(true);
     s.solve();
@@ -462,10 +475,10 @@ fn prooflog_folds_rc_fixed_unit_into_final_bound() {
     // group's `rup`) like any other crisp literal; the shortfall 2 is then
     // banked on the forced-to-1 unit x2, certifying the bound 2.
     let mut s = Solver::new();
-    let x0 = s.add_variable(1);
-    let x1 = s.add_variable(3);
-    let x2 = s.add_variable(2);
-    let x3 = s.add_variable(0);
+    let x0 = add_var(&mut s, 1);
+    let x1 = add_var(&mut s, 3);
+    let x2 = add_var(&mut s, 2);
+    let x3 = add_var(&mut s, 0);
     s.add_constraint(&[(x0, -2), (x1, 2), (x2, 1), (x3, 1)], 2, false);
     s.set_upper_bound(r(3));
     s.set_collect_certificate(true);
@@ -496,7 +509,7 @@ fn prooflog_integer_bound_zero_dual_banks_from_unit() {
     // on its derived unit `x1 >= 1`, i.e. `pol <unit> 2 *` ⇒ `2·x1 >= 2`.
     let input =
         std::fs::read_to_string("instances/fixtures/prooflog-integer-bound-zero-dual.lp").unwrap();
-    let (model, _warning) = vac_lp::lp_parser::parse_lp(&input).unwrap();
+    let model = parse_fixture(&input);
     let mut s = Solver::from_model_with_budget(model, u64::MAX);
     s.set_collect_certificate(true);
     s.solve();
@@ -538,7 +551,7 @@ fn prooflog_chained_forcing_integer_bound_banks_off_branch() {
     let input =
         std::fs::read_to_string("instances/fixtures/prooflog-integer-bound-chained-forcing.lp")
             .unwrap();
-    let (model, _warning) = vac_lp::lp_parser::parse_lp(&input).unwrap();
+    let model = parse_fixture(&input);
     let mut s = Solver::from_model_with_budget(model, u64::MAX);
     s.set_collect_certificate(true);
     s.solve();
@@ -560,8 +573,8 @@ fn prooflog_chained_forcing_integer_bound_banks_off_branch() {
 fn prooflog_rejects_negative_objective_with_equality() {
     // Negative objective coefficients are still out of scope, equality or not.
     let mut s = Solver::new();
-    let x = s.add_variable(-1);
-    let y = s.add_variable(1);
+    let x = add_var(&mut s, -1);
+    let y = add_var(&mut s, 1);
     s.add_constraint(&[(x, 1), (y, 1)], 1, true);
     s.solve();
     let mut opb = Vec::new();
@@ -576,7 +589,7 @@ fn prooflog_rejects_negative_objective_with_equality() {
 /// collection, and return the solver ready for proof emission.
 fn solve_fixture_with_ub(name: &str, ub: i64) -> Solver {
     let input = std::fs::read_to_string(format!("instances/fixtures/{name}")).unwrap();
-    let (model, _warning) = vac_lp::lp_parser::parse_lp(&input).unwrap();
+    let model = parse_fixture(&input);
     let mut s = Solver::from_model_with_budget(model, u64::MAX);
     s.set_upper_bound(r(ub));
     s.set_collect_certificate(true);
@@ -643,7 +656,7 @@ fn prooflog_infeasible_bc_forced_reaches_emitter() {
     // the conflict path too.
     let mut s = Solver::new();
     let objs = [3, 3, 2, 2, 3];
-    let v: Vec<_> = objs.iter().map(|&o| s.add_variable(o)).collect();
+    let v: Vec<_> = objs.iter().map(|&o| add_var(&mut s, o)).collect();
     s.add_constraint(
         &[(v[0], 1), (v[1], 2), (v[2], 1), (v[3], -2), (v[4], 2)],
         -1,
@@ -692,7 +705,7 @@ fn prooflog_infeasible_reduced_cost_fixing_pol() {
     // for the fixing literal alone would not verify.)
     let mut s = Solver::new();
     let objs = [1, 1, 2, 3, 1];
-    let v: Vec<_> = objs.iter().map(|&o| s.add_variable(o)).collect();
+    let v: Vec<_> = objs.iter().map(|&o| add_var(&mut s, o)).collect();
     s.add_constraint(&[(v[0], -1), (v[3], 2)], -1, false);
     s.add_constraint(&[(v[1], 2), (v[3], -1), (v[4], -2)], -1, false);
     s.add_constraint(&[(v[0], -2), (v[1], 1), (v[3], -2), (v[4], 2)], -1, true);
@@ -767,7 +780,7 @@ fn prooflog_without_collection_is_rejected() {
     // rc-fixed literals as plain `rup` units VeriPB cannot replay. Declined
     // rather than silently emitting an unverifiable proof.
     let mut s = Solver::new();
-    let x0 = s.add_variable(1);
+    let x0 = add_var(&mut s, 1);
     s.add_constraint(&[(x0, 1)], 1, false);
     s.solve();
 
@@ -787,7 +800,7 @@ fn prooflog_rejects_fractional_upper_bound() {
     // emitter (fuzzing found a fractional ub is real user input, not just an
     // internal invariant).
     let mut s = Solver::new();
-    let x0 = s.add_variable(1);
+    let x0 = add_var(&mut s, 1);
     s.add_constraint(&[(x0, 1)], 1, false);
     s.set_upper_bound(rat(5, 2));
     s.set_collect_certificate(true);

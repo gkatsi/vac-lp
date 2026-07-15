@@ -91,17 +91,26 @@ pub fn detect_input_format(path: impl AsRef<Path>) -> InputFormat {
     }
 }
 
-/// Parse problem `content` according to `format`, returning the model and
-/// structured warnings. This is the format-dispatching entry point used by the
-/// CLI in tandem with [`detect_input_format`].
+/// Parse problem `content` strictly according to `format`, returning the model
+/// and structured warnings.
 pub fn parse_with_warnings(
+    content: &str,
+    format: InputFormat,
+) -> Result<(Model, ParseWarnings), ParseError> {
+    parse_cli_input(content, format, false)
+}
+
+/// Command-line parser entry point. Unlike the public parsing API, this can
+/// opt into normalizing missing or wider bounds.
+#[doc(hidden)]
+pub fn parse_cli_input(
     content: &str,
     format: InputFormat,
     clamp: bool,
 ) -> Result<(Model, ParseWarnings), ParseError> {
     match format {
-        InputFormat::Lp => parse_lp_with_warnings(content, clamp),
-        InputFormat::Mps => parse_mps_with_warnings(content, clamp),
+        InputFormat::Lp => parse_lp_impl(content, clamp),
+        InputFormat::Mps => parse_mps_impl(content, clamp),
     }
 }
 
@@ -234,18 +243,10 @@ impl std::fmt::Display for ParseError {
 
 /// Parse a CPLEX `.lp` file in strict mode. Returns `(Model, warning_message)`.
 pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
-    parse_lp_with_warnings(input, false).map(|(model, warnings)| (model, warnings.render(false)))
+    parse_lp_impl(input, false).map(|(model, warnings)| (model, warnings.render(false)))
 }
 
-/// Parse a CPLEX `.lp` file and return structured warning details.
-///
-/// When `clamp` is false (the default), a variable whose declared domain
-/// extends outside `[0,1]` is rejected; when true, it is restricted to `[0,1]`
-/// with a warning.
-pub fn parse_lp_with_warnings(
-    input: &str,
-    clamp: bool,
-) -> Result<(Model, ParseWarnings), ParseError> {
+fn parse_lp_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), ParseError> {
     // ── Pass 1: split into labeled lines, detect section boundaries ──────────
     let mut minimize = true;
     let mut obj_terms: Vec<(i64, String)> = Vec::new(); // (coeff, var_name)
@@ -536,10 +537,10 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
 
 /// Parse a fixed/free MPS file in strict mode. Returns `(Model, warning)`.
 pub fn parse_mps(input: &str) -> Result<(Model, String), ParseError> {
-    parse_mps_with_warnings(input, false).map(|(model, warnings)| (model, warnings.render(false)))
+    parse_mps_impl(input, false).map(|(model, warnings)| (model, warnings.render(false)))
 }
 
-/// Parse a fixed/free MPS file and return structured warning details.
+/// Parse a fixed/free MPS file.
 ///
 /// Supports the `OBJSENSE`, `ROWS`, `COLUMNS` (with `INTORG`/`INTEND` integer
 /// markers), `RHS`, `RANGES`, and `BOUNDS` sections. The first `N` row is the
@@ -547,13 +548,7 @@ pub fn parse_mps(input: &str) -> Result<(Model, String), ParseError> {
 /// parser, all numeric values must denote integers and every variable is
 /// normalized to `0 <= x <= 1` bounds.
 ///
-/// When `clamp` is false (the default), a variable whose declared domain
-/// extends outside `[0,1]` — including an integer variable left unbounded above
-/// — is rejected; when true, it is restricted to `[0,1]` with a warning.
-pub fn parse_mps_with_warnings(
-    input: &str,
-    clamp: bool,
-) -> Result<(Model, ParseWarnings), ParseError> {
+fn parse_mps_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), ParseError> {
     let mut minimize = true;
     let mut integrality_warning = false;
 
@@ -1335,6 +1330,26 @@ fn normalize_bounds(
     explicit: Option<&ExplicitBounds>,
     clamp: bool,
 ) -> Result<NormalizedBounds, ParseError> {
+    if !clamp {
+        let Some(bounds) = explicit else {
+            return Err(ParseError::Syntax(
+                "missing explicit lower and upper bounds within [0,1]; pass --clamp to add them"
+                    .to_string(),
+            ));
+        };
+        if !bounds.has_lower || !bounds.has_upper {
+            let missing = match (bounds.has_lower, bounds.has_upper) {
+                (false, false) => "lower and upper",
+                (false, true) => "lower",
+                (true, false) => "upper",
+                (true, true) => unreachable!(),
+            };
+            return Err(ParseError::Syntax(format!(
+                "missing explicit {missing} bound within [0,1]; pass --clamp to add it"
+            )));
+        }
+    }
+
     let lower_decl = explicit.and_then(|b| b.lower).unwrap_or(0);
     let upper_decl = explicit.and_then(|b| b.upper).unwrap_or(1);
 

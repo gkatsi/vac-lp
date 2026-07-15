@@ -10,7 +10,8 @@
 #      `verify_dual` checks `Σ rc_slack·a + signed_rc = obj` and
 #      `δ_∅ = Σ rc_slack·b − Σ rc0` exactly, in arbitrary precision. A clean exit
 #      means the dyadic pure-LP δ_∅ is a certified valid lower bound (≤ LP_opt).
-#   2. Study (no flags): compare the FULL bounds the solver actually produces
+#   2. Study (with only the fixture-normalizing `--clamp` flag): compare the
+#      FULL bounds the solver actually produces
 #      (with BC-forcing). The pure-LP bound of pass 1 is *weaker* than the full
 #      bound on BC-forced instances, so it can't stand in for this comparison.
 #      Full BC-forced bounds are pinned exactly by the regression manifests and
@@ -75,14 +76,15 @@ for f in "${INSTANCES[@]}"; do
     [ -f "$f" ] || continue
 
     # Pass 1 — soundness: the dyadic pure-LP dual must verify cleanly (exit 0).
-    "$RATIONAL_BIN" --pure-lp --verify-dual "$f" >/dev/null 2>&1; r_vrc=$?
-    "$DYADIC_BIN"   --pure-lp --verify-dual "$f" >/dev/null 2>&1; d_vrc=$?
+    "$RATIONAL_BIN" --clamp --pure-lp --verify-dual "$f" >/dev/null 2>&1; r_vrc=$?
+    "$DYADIC_BIN"   --clamp --pure-lp --verify-dual "$f" >/dev/null 2>&1; d_vrc=$?
 
     # Pass 2 — study: compare the FULL (BC-forcing) bounds the solver actually
     # produces. --pure-lp yields a *weaker* raw-LP bound, so it can't be used for
-    # the R-vs-D granularity comparison; run both binaries with no flags here.
-    r_out="$("$RATIONAL_BIN" "$f" 2>/dev/null)"; r_rc=$?
-    d_out="$("$DYADIC_BIN" "$f" 2>/dev/null)"; d_rc=$?
+    # the R-vs-D granularity comparison; run both binaries with only the fixture
+    # normalization flag here.
+    r_out="$("$RATIONAL_BIN" --clamp "$f" 2>/dev/null)"; r_rc=$?
+    d_out="$("$DYADIC_BIN" --clamp "$f" 2>/dev/null)"; d_rc=$?
 
     r_bound="$(printf '%s' "$r_out" | bound_of)"
     d_bound="$(printf '%s' "$d_out" | bound_of)"

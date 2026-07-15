@@ -67,8 +67,8 @@ binary-smoke:
   stage: test
   script:
     - cargo build -p vac-lp --bin vac-lp
-    - cargo run -p vac-lp --bin vac-lp -- instances/fixtures/worked_example.lp
-    - cargo run -p vac-lp --bin vac-lp -- --output-format json instances/fixtures/worked_example.lp
+    - cargo run -p vac-lp --bin vac-lp -- --clamp instances/fixtures/worked_example.lp
+    - cargo run -p vac-lp --bin vac-lp -- --clamp --output-format json instances/fixtures/worked_example.lp
     - cargo build -p vac-calibrate
 
 # ── Bench (compile check only) ────────────────────────────────────────────────

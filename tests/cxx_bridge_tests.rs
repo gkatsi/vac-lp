@@ -6,7 +6,7 @@
 use std::fmt::Write;
 use std::path::PathBuf;
 use std::process::Command;
-use vac_lp::lp_parser::{detect_input_format, parse_with_warnings};
+use vac_lp::lp_parser::{detect_input_format, parse_cli_input};
 use vac_lp::model::ConstraintId;
 
 fn write_fixture_manifest(path: &std::path::Path) {
@@ -27,7 +27,7 @@ fn write_fixture_manifest(path: &std::path::Path) {
     writeln!(manifest, "{}", fixtures.len()).unwrap();
     for fixture in fixtures {
         let input = std::fs::read_to_string(&fixture).unwrap();
-        let (model, _) = parse_with_warnings(&input, detect_input_format(&fixture), false)
+        let (model, _) = parse_cli_input(&input, detect_input_format(&fixture), true)
             .unwrap_or_else(|error| panic!("failed to parse {}: {error}", fixture.display()));
         writeln!(
             manifest,
