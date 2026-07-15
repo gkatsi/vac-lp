@@ -441,6 +441,17 @@ fn pure_lp_verify_dual_certifies_lp_bound() {
     assert_eq!(s.lower_bound(), vac_lp::rational::rat(5, 2));
 }
 
+#[test]
+fn verify_dual_includes_bound_consistency_unit_rows() {
+    let mut s = Solver::new();
+    let x = s.add_variable(10);
+    s.add_constraint(&[(x, 1)], 1, false);
+    s.set_verify_dual_each_iteration(true);
+
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), r(10));
+}
+
 /// Negative-coefficient constraint: -x1 >= -1 ↔ x1 <= 1 (always satisfied).
 /// Lower bound should be 0 (trivially feasible).
 #[test]

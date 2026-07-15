@@ -145,6 +145,21 @@ pub enum SolveResult {
     BudgetExhausted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixingKind {
+    BoundConsistency,
+    ReducedCost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixingEvent {
+    pub var: VarId,
+    pub value: bool,
+    pub kind: FixingKind,
+    pub group: Option<u32>,
+    pub unit_row: ConstraintId,
+}
+
 /// Aggregate counters from the most recent `solve()` call.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SolveStats {
@@ -245,16 +260,13 @@ pub struct Solver {
     /// Upper bound on the optimum used for reduced-cost fixing (if set).
     upper_bound: Option<Rational>,
     /// Whether to verify the dual solution after every iteration inside `solve()`
-    /// (each EPT step and FOIC pass, plus a final check). Requires
-    /// [`pure_lp`](Self::pure_lp); the check is an exact LP-dual oracle
-    /// (see `vac::verify_dual`).
+    /// (each EPT step and FOIC pass, plus a final check) over original and
+    /// derived fixing rows.
     verify_dual_each_iteration: bool,
     /// Pure-LP mode: solve the raw LP relaxation. Disables both reduced-cost fixing
     /// and bound-consistency forcing (no crisp closure, CA wall 0), so δ_∅ moves
     /// only by EPT/FOIC dual ascent and is an exact LP-dual bound (`≤ LP_opt`). The
-    /// full solver's tighter BC integer bounds (δ_∅ > LP_opt) are given up here;
-    /// they are certified by `--prooflog` + VeriPB instead. Enables the exact
-    /// per-iteration [`verify_dual`](vac::verify_dual) check.
+    /// full solver's tighter BC integer bounds (δ_∅ > LP_opt) are given up here.
     pure_lp: bool,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
@@ -286,9 +298,6 @@ pub struct Solver {
     /// `solve()`, indexed by internal `VarId`. Captured for the prooflog
     /// emitter, which folds exactly the BC-forced entries into the bound `pol`.
     bc_closure: Vec<Option<bool>>,
-    /// Explicit-unit multipliers that unfold `bc_closure` into the final
-    /// objective-bound certificate.
-    fold_unit_multipliers: Vec<Option<Rational>>,
     embedded_groups: Vec<EmbeddedGroup>,
     /// Budget per `solve()` call (u64::MAX = unlimited).
     budget: u64,
@@ -297,7 +306,14 @@ pub struct Solver {
     /// Aggregate stats from the most recent `solve()` call.
     last_stats: SolveStats,
     /// Public constraint -> internal constraint.
-    public_to_internal_constraint: Vec<ConstraintId>,
+    public_to_internal_constraint: Vec<Option<ConstraintId>>,
+    /// Certificate-only unit row represented by each public constraint ID.
+    public_unit_constraint: Vec<Option<(VarId, bool)>>,
+    /// Stable unit-row ID for each variable once it becomes fixed.
+    unit_row_for_var: Vec<[Option<ConstraintId>; 2]>,
+    /// New fixing events produced by the most recent solve, in derivation order.
+    /// Events returned by an earlier solve are not repeated.
+    fixing_events: Vec<FixingEvent>,
     /// Optional names for public variables (from LP parser).
     var_names: Vec<String>,
     /// True when a structural constraint edit requires warm-start revalidation
@@ -337,12 +353,14 @@ impl Solver {
             bc_forced_log: Vec::new(),
             fixed_literals: Vec::new(),
             bc_closure: Vec::new(),
-            fold_unit_multipliers: Vec::new(),
             embedded_groups: Vec::new(),
             budget,
             last_ticks: 0,
             last_stats: SolveStats::default(),
             public_to_internal_constraint: Vec::new(),
+            public_unit_constraint: Vec::new(),
+            unit_row_for_var: Vec::new(),
+            fixing_events: Vec::new(),
             var_names: Vec::new(),
             warm_start_dirty: false,
             last_result: SolveResult::VACConsistent,
@@ -398,14 +416,16 @@ impl Solver {
             bc_forced_log: Vec::new(),
             fixed_literals: Vec::new(),
             bc_closure: Vec::new(),
-            fold_unit_multipliers: Vec::new(),
             embedded_groups: Vec::new(),
             budget,
             last_ticks: 0,
             last_stats: SolveStats::default(),
             public_to_internal_constraint: (0..num_constraints)
-                .map(|i| ConstraintId(i as u32))
+                .map(|i| Some(ConstraintId(i as u32)))
                 .collect(),
+            public_unit_constraint: vec![None; num_constraints],
+            unit_row_for_var: vec![[None; 2]; obj.len()],
+            fixing_events: Vec::new(),
             var_names,
             warm_start_dirty: false,
             last_result: SolveResult::VACConsistent,
@@ -421,13 +441,19 @@ impl Solver {
 
     /// Add a variable. Returns its `VarId`.
     pub fn add_variable(&mut self, obj_coeff: i64) -> VarId {
+        debug_assert!(
+            self.fixed_literals.is_empty(),
+            "adding variables after reduced-cost fixing is unsupported: the retained fixing certificate may no longer be valid"
+        );
         let id = VarId(self.obj.len() as u32);
         self.obj.push(obj_coeff);
         self.rc
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
         self.rc.push_variable(obj_coeff);
+        self.unit_row_for_var.push([None; 2]);
         self.warm_start_dirty = true;
         for &(coeff, rhs) in &[(1, 0), (-1, -1)] {
+            let internal_id = ConstraintId(self.constraints.len() as u32);
             self.constraints.push(ConstraintData {
                 terms: vec![(id, coeff)],
                 rhs,
@@ -436,6 +462,8 @@ impl Solver {
             });
             self.matrix.push_row(&[(id, coeff)], rhs, false);
             self.rc.push_constraint();
+            self.public_to_internal_constraint.push(Some(internal_id));
+            self.public_unit_constraint.push(None);
         }
         self.csc_dirty = true;
         id
@@ -463,7 +491,8 @@ impl Solver {
         });
         self.matrix.push_row(terms, rhs, is_equality);
         self.rc.push_constraint();
-        self.public_to_internal_constraint.push(internal_id);
+        self.public_to_internal_constraint.push(Some(internal_id));
+        self.public_unit_constraint.push(None);
         self.csc_dirty = true;
         id
     }
@@ -497,12 +526,13 @@ impl Solver {
         let bound_offset = self.objective_sum_negative();
         let mut prev_bound = to_r(self.rc.delta_zero()) + bound_offset;
         let mut prev_ticks = 0u64;
-        let mut rc_fixed: Vec<(VarId, bool)> = Vec::new();
+        let mut rc_fixed = self.fixed_literals.clone();
+        let existing_rc_fixings = rc_fixed.len();
         let mut vac_stats = VacStats::default();
         // Collect per-fixing certificates when requested (or implied by the
         // per-iteration dual verification, which re-checks them at termination).
         let collecting = self.verify_dual_each_iteration || self.collect_certificate;
-        let mut cert = CertLog::new(collecting);
+        let mut cert = CertLog::with_recorded_prefix(collecting, existing_rc_fixings);
         let var_names = self.internal_var_names();
         let problem = Problem {
             matrix: &self.matrix,
@@ -619,6 +649,43 @@ impl Solver {
         let (groups, bc_forced) = cert.into_parts();
         self.certificate = groups;
         self.bc_forced_log = bc_forced;
+        let mut event_data = Vec::new();
+        let mut bc_event_index = 0;
+        for (group_index, group) in self.certificate.iter().enumerate() {
+            while bc_event_index < self.bc_forced_log.len()
+                && self.bc_forced_log[bc_event_index].2 <= group.prefix_len()
+            {
+                let (var, value, _) = self.bc_forced_log[bc_event_index];
+                event_data.push((var, value, FixingKind::BoundConsistency, None));
+                bc_event_index += 1;
+            }
+            for &(var, value) in group.fixings() {
+                event_data.push((
+                    var,
+                    value,
+                    FixingKind::ReducedCost,
+                    Some(group_index as u32),
+                ));
+            }
+        }
+        while bc_event_index < self.bc_forced_log.len() {
+            let (var, value, _) = self.bc_forced_log[bc_event_index];
+            event_data.push((var, value, FixingKind::BoundConsistency, None));
+            bc_event_index += 1;
+        }
+        self.fixing_events.clear();
+        for (var, value, kind, group) in event_data {
+            let (unit_row, is_new) = self.ensure_unit_constraint(var, value);
+            if is_new {
+                self.fixing_events.push(FixingEvent {
+                    var,
+                    value,
+                    kind,
+                    group,
+                    unit_row,
+                });
+            }
+        }
         self.last_solve_collected_certificate = collecting;
         self.last_infeasibility_source = None;
         let result = match reason {
@@ -641,16 +708,9 @@ impl Solver {
                 prefix_closure[var.0 as usize] = Some(value);
                 bc_index += 1;
             }
-            let slacks = (0..group.num_multipliers())
-                .map(|i| group.multiplier(i))
-                .collect::<Vec<_>>();
-            let unit_multipliers = crate::prooflog::base_fold_unit_multipliers(
-                &effective_obj,
-                &self.obj,
-                &self.matrix,
-                &slacks,
-                &prefix_closure,
-            );
+            let unit_multipliers = (0..self.obj.len())
+                .map(|j| group.unit_multiplier(VarId(j as u32)))
+                .collect();
             self.embedded_groups.push(EmbeddedGroup {
                 closure: prefix_closure.clone(),
                 unit_multipliers,
@@ -659,17 +719,6 @@ impl Solver {
                 prefix_closure[var.0 as usize] = Some(value);
             }
         }
-        let slacks = (0..self.matrix.num_constraints())
-            .map(|i| to_r(self.rc.rc_slack(ConstraintId(i as u32))))
-            .collect::<Vec<_>>();
-        self.fold_unit_multipliers = crate::prooflog::fold_unit_multipliers(
-            &effective_obj,
-            &self.obj,
-            &self.matrix,
-            &slacks,
-            &self.bc_closure,
-            self.lower_bound(),
-        );
         result
     }
 
@@ -680,32 +729,35 @@ impl Solver {
     /// is permanently fixed to `1-v`. The fixed literals are accessible via
     /// [`fixed_literals`](Self::fixed_literals) after the call returns.
     pub fn set_upper_bound(&mut self, ub: Rational) {
+        self.try_set_upper_bound(ub)
+            .expect("upper bound may only be tightened");
+    }
+
+    pub fn try_set_upper_bound(&mut self, ub: Rational) -> Result<(), String> {
+        if let Some(old) = self.upper_bound
+            && ub > old
+        {
+            return Err(format!(
+                "upper bound may only be tightened (current {old}, requested {ub})"
+            ));
+        }
         self.upper_bound = Some(ub);
         self.warm_start_dirty = true;
         self.rc
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
-    }
-
-    /// Clear the upper bound set by [`set_upper_bound`](Self::set_upper_bound).
-    pub fn clear_upper_bound(&mut self) {
-        self.upper_bound = None;
-        self.warm_start_dirty = true;
-        self.rc
-            .set_objective_ceiling(self.objective_ceiling().map(from_r));
+        Ok(())
     }
 
     /// Enable or disable per-iteration dual verification inside `solve()` (after
-    /// each EPT step and FOIC pass, plus a final check). Requires
-    /// [`set_pure_lp(true)`](Self::set_pure_lp): the check is an exact LP-dual
-    /// oracle, sound only when reduced-cost fixing and BC-forcing are both off.
+    /// each EPT step and FOIC pass, plus a final check). The check evaluates the
+    /// complete certificate, including derived fixing rows.
     pub fn set_verify_dual_each_iteration(&mut self, enabled: bool) {
         self.verify_dual_each_iteration = enabled;
     }
 
     /// Enable or disable pure-LP mode: solve the raw LP relaxation with no
     /// reduced-cost fixing and no bound-consistency forcing, so δ_∅ is an exact
-    /// LP-dual bound (`≤ LP_opt`). Required for
-    /// [`set_verify_dual_each_iteration`](Self::set_verify_dual_each_iteration).
+    /// LP-dual bound (`≤ LP_opt`).
     pub fn set_pure_lp(&mut self, enabled: bool) {
         self.pure_lp = enabled;
     }
@@ -729,8 +781,8 @@ impl Solver {
         self.collect_certificate = enabled;
     }
 
-    /// Variables fixed by reduced-cost fixing in the most recent `solve()` call.
-    /// Each entry is `(VarId, value)` where `value` is the forced assignment.
+    /// Variables fixed by reduced-cost fixing in this optimization session.
+    /// The list grows monotonically as the incumbent upper bound is tightened.
     pub fn fixed_literals(&self) -> &[(VarId, bool)] {
         &self.fixed_literals
     }
@@ -750,10 +802,11 @@ impl Solver {
     /// Multiplier for the explicit unit row corresponding to `var` in the
     /// unfolded final certificate.
     pub fn fold_unit_multiplier(&self, var: VarId) -> Option<Rational> {
-        self.fold_unit_multipliers
-            .get(var.0 as usize)
-            .copied()
-            .flatten()
+        self.rc.unit_multiplier(var).map(to_r)
+    }
+
+    pub fn fixing_events(&self) -> &[FixingEvent] {
+        &self.fixing_events
     }
 
     pub fn certificate_group_multiplier(
@@ -761,13 +814,17 @@ impl Solver {
         group: usize,
         constraint: ConstraintId,
     ) -> Option<Rational> {
-        let internal = *self
-            .public_to_internal_constraint
-            .get(constraint.0 as usize)?;
-        self.certificate
-            .get(group)
-            .filter(|g| (internal.0 as usize) < g.num_multipliers())
-            .map(|g| g.multiplier(internal.0 as usize))
+        let index = constraint.0 as usize;
+        let group = self.certificate.get(group)?;
+        match *self.public_to_internal_constraint.get(index)? {
+            Some(internal) => ((internal.0 as usize) < group.num_multipliers())
+                .then(|| group.multiplier(internal.0 as usize)),
+            None => self
+                .public_unit_constraint
+                .get(index)?
+                .map(|(var, value)| group.unit_multiplier_for(var, value))
+                .flatten(),
+        }
     }
 
     pub fn certificate_group_crisp_value(&self, group: usize, var: VarId) -> Option<bool> {
@@ -902,10 +959,23 @@ impl Solver {
 
     /// Dual multiplier (`rc_slack[i]`) for constraint `i`.
     pub fn dual_multiplier(&self, constraint: ConstraintId) -> Rational {
-        to_r(
-            self.rc
-                .rc_slack(self.public_to_internal_constraint[constraint.0 as usize]),
-        )
+        let index = constraint.0 as usize;
+        match self.public_to_internal_constraint[index] {
+            Some(internal) => to_r(self.rc.rc_slack(internal)),
+            None => {
+                let (var, value) = self.public_unit_constraint[index]
+                    .expect("certificate-only row has unit metadata");
+                if self.rc.fixed_value(var) == Some(value) {
+                    to_r(
+                        self.rc
+                            .unit_multiplier(var)
+                            .expect("unit row has a live multiplier"),
+                    )
+                } else {
+                    Rational::from(0)
+                }
+            }
+        }
     }
 
     /// Current lower bound on the original objective.
@@ -950,7 +1020,8 @@ impl Solver {
         n: u32,
     ) -> Result<(Vec<VarId>, Vec<VarId>), String> {
         {
-            let internal_c = self.public_to_internal_constraint[c_id.0 as usize];
+            let internal_c = self.public_to_internal_constraint[c_id.0 as usize]
+                .expect("cannot decompose a derived unit row");
             let cd = &self.constraints[internal_c.0 as usize];
             if cd.is_equality {
                 return Err("cannot decompose equality constraint".to_string());
@@ -965,7 +1036,8 @@ impl Solver {
             }
         }
 
-        let internal_c = self.public_to_internal_constraint[c_id.0 as usize];
+        let internal_c = self.public_to_internal_constraint[c_id.0 as usize]
+            .expect("cannot decompose a derived unit row");
         let old_rc_slack = self.rc.rc_slack(internal_c);
 
         // Allocate order + excess variables.
@@ -1038,7 +1110,9 @@ impl Solver {
         rhs: i64,
         is_equality: bool,
     ) {
-        let internal_c = self.public_to_internal_constraint[c_id.0 as usize];
+        self.invalidate_fixing_ledger();
+        let internal_c = self.public_to_internal_constraint[c_id.0 as usize]
+            .expect("cannot modify a derived unit row");
         // If decomposed, revert: the order/excess vars are removed.
         // Full reset is conservative but safe.
         if self.constraints[internal_c.0 as usize]
@@ -1086,6 +1160,7 @@ impl Solver {
         rhs: i64,
         is_equality: bool,
     ) -> ConstraintId {
+        let public_id = ConstraintId(self.public_to_internal_constraint.len() as u32);
         let internal_id = ConstraintId(self.constraints.len() as u32);
         self.constraints.push(ConstraintData {
             terms: terms.clone(),
@@ -1095,10 +1170,34 @@ impl Solver {
         });
         self.matrix.push_row(&terms, rhs, is_equality);
         self.rc.push_constraint();
-        self.public_to_internal_constraint.push(internal_id);
+        self.public_to_internal_constraint.push(Some(internal_id));
+        self.public_unit_constraint.push(None);
         self.csc_dirty = true;
         self.warm_start_dirty = true;
-        internal_id
+        public_id
+    }
+
+    fn ensure_unit_constraint(&mut self, var: VarId, value: bool) -> (ConstraintId, bool) {
+        let value_index = value as usize;
+        if let Some(id) = self.unit_row_for_var[var.0 as usize][value_index] {
+            return (id, false);
+        }
+        let id = ConstraintId(self.public_to_internal_constraint.len() as u32);
+        self.public_to_internal_constraint.push(None);
+        self.public_unit_constraint.push(Some((var, value)));
+        self.unit_row_for_var[var.0 as usize][value_index] = Some(id);
+        (id, true)
+    }
+
+    fn invalidate_fixing_ledger(&mut self) {
+        self.rc.clear_fixing_rows();
+        self.fixed_literals.clear();
+        self.bc_closure.clear();
+        self.certificate.clear();
+        self.bc_forced_log.clear();
+        self.embedded_groups.clear();
+        self.fixing_events.clear();
+        self.unit_row_for_var.fill([None; 2]);
     }
 
     fn ensure_domain_rows_present(&mut self) {
@@ -1161,7 +1260,7 @@ impl Solver {
     }
 
     fn try_rebuild_warm_start_state(
-        &self,
+        &mut self,
         effective_obj: &[i64],
     ) -> Option<(Vec<Rational>, Rational)> {
         let zero = rzero();
@@ -1188,12 +1287,59 @@ impl Solver {
             }
         }
 
+        // Certificate-only unit rows participate in the same dual. They stay
+        // outside `matrix`, so include their column and RHS contributions
+        // explicitly when rebuilding after an incumbent tightening.
+        for (j_idx, slot) in signed.iter_mut().enumerate() {
+            let j = VarId(j_idx as u32);
+            let Some(value) = self.rc.fixed_value(j) else {
+                continue;
+            };
+            let unit = to_r(
+                self.rc
+                    .unit_multiplier(j)
+                    .expect("fixed variable has a unit multiplier"),
+            );
+            let coeff = Rational::from(if value { 1 } else { -1 });
+            *slot = checked_add_wide(*slot, checked_mul_wide(unit, coeff)?)?;
+            if value {
+                delta_zero = checked_add_wide(delta_zero, unit)?;
+            }
+        }
+
         for (j_idx, slot) in signed.iter_mut().enumerate() {
             let neg_obj =
                 checked_mul_wide(Rational::from(effective_obj[j_idx]), Rational::from(-1))?;
             *slot = checked_add_wide(*slot, neg_obj)?;
         }
 
+        // Tightening the objective ceiling can expose additional reduced cost
+        // on a fixed value. Absorb it immediately on the already-derived unit
+        // row so the retained assignment remains node-consistent.
+        let mut unit_updates = Vec::new();
+        for (j_idx, slot) in signed.iter_mut().enumerate() {
+            let j = VarId(j_idx as u32);
+            let Some(value) = self.rc.fixed_value(j) else {
+                continue;
+            };
+            let transfer = if value {
+                if *slot < zero { -*slot } else { zero }
+            } else if *slot > zero {
+                *slot
+            } else {
+                zero
+            };
+            if transfer == zero {
+                continue;
+            }
+            let old = to_r(self.rc.unit_multiplier(j)?);
+            let new = checked_add_wide(old, transfer)?;
+            unit_updates.push((j, from_r(new)));
+            if value {
+                delta_zero = checked_add_wide(delta_zero, transfer)?;
+            }
+            *slot = zero;
+        }
         // Keep a warm start only if every current multiplier is still within
         // the row price that F∅IC would accept. F∅IC can raise multipliers,
         // never lower them.
@@ -1229,6 +1375,10 @@ impl Solver {
                 let neg_rc0 = checked_mul_wide(*s, Rational::from(-1))?;
                 delta_zero = checked_add_wide(delta_zero, neg_rc0)?;
             }
+        }
+
+        for (j, multiplier) in unit_updates {
+            self.rc.set_unit_multiplier(j, multiplier);
         }
 
         Some((signed, delta_zero))
@@ -1297,7 +1447,7 @@ mod tests {
         let c0 = s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
 
         let (order_vars, excess_vars) = s.decompose_slack(c0, 2).unwrap();
-        let internal_c = s.public_to_internal_constraint[c0.0 as usize];
+        let internal_c = s.public_to_internal_constraint[c0.0 as usize].unwrap();
         let decomp = s.constraints[internal_c.0 as usize]
             .decomposition
             .as_ref()

@@ -22,6 +22,12 @@ pub struct ReducedCosts {
     rc: Vec<ActiveScalar>,
     /// Dual multiplier for each constraint (inequality: ≥ 0; equality: any sign).
     rc_slack: Vec<ActiveScalar>,
+    /// Value fixed for each variable, when a derived unit row has been
+    /// materialized in the certificate ledger.
+    fixed_value: Vec<Option<bool>>,
+    /// Multiplier of the derived unit row for each fixed variable.  The row is
+    /// `-x_j >= 0` for `false` and `x_j >= 1` for `true`.
+    unit_multiplier: Vec<ActiveScalar>,
     /// Global lower bound δ_∅.
     delta_zero: ActiveScalar,
     /// Set when a variable should be ignored for the remainder of the current
@@ -57,6 +63,8 @@ impl ReducedCosts {
                 .map(|&c| ActiveScalar::from_int(-clamp_objective_coeff(c, objective_ceiling)))
                 .collect(),
             rc_slack: vec![ActiveScalar::zero(); num_constraints],
+            fixed_value: vec![None; obj.len()],
+            unit_multiplier: vec![ActiveScalar::zero(); obj.len()],
             delta_zero: ActiveScalar::zero(),
             rounding_zero: vec![false; obj.len()],
             blocked_constraint: vec![false; num_constraints],
@@ -120,12 +128,25 @@ impl ReducedCosts {
         self.rounding_zero.iter().filter(|&&flag| flag).count()
     }
 
+    pub fn num_vars(&self) -> usize {
+        self.rc.len()
+    }
+
     pub fn num_blocked_constraints(&self) -> usize {
         self.blocked_constraint.iter().filter(|&&flag| flag).count()
     }
 
     pub fn objective_ceiling(&self) -> Option<ActiveScalar> {
         self.objective_ceiling
+    }
+
+    pub fn fixed_value(&self, j: VarId) -> Option<bool> {
+        self.fixed_value[j.0 as usize]
+    }
+
+    pub fn unit_multiplier(&self, j: VarId) -> Option<ActiveScalar> {
+        self.fixed_value(j)
+            .map(|_| self.unit_multiplier[j.0 as usize])
     }
 
     // ── Incremental growth ────────────────────────────────────────────────────
@@ -138,6 +159,8 @@ impl ReducedCosts {
             self.objective_ceiling,
         )));
         self.rounding_zero.push(false);
+        self.fixed_value.push(None);
+        self.unit_multiplier.push(ActiveScalar::zero());
     }
 
     /// Append a new constraint (slack dual multiplier = 0).
@@ -156,6 +179,23 @@ impl ReducedCosts {
         self.rc_slack[i.0 as usize] = value;
     }
 
+    pub fn set_unit_multiplier(&mut self, j: VarId, value: ActiveScalar) {
+        debug_assert!(self.fixed_value(j).is_some());
+        self.unit_multiplier[j.0 as usize] = value;
+    }
+
+    /// Materialize the derived unit row for `x_j = value` without changing the
+    /// current dual value. Reduced-cost fixings use this path: node consistency
+    /// already makes the retained value free.
+    pub fn materialize_fixing(&mut self, j: VarId, value: bool) {
+        // A disagreeing reduced-cost fixing is the explicit signal that the
+        // incumbent-improving region is infeasible. Its opposite unit row is an
+        // event/proof conclusion, not part of the live bound dual.
+        if self.fixed_value(j).is_none() {
+            self.fixed_value[j.0 as usize] = Some(value);
+        }
+    }
+
     pub fn add_delta_zero(&mut self, delta: ActiveScalar) {
         self.delta_zero += delta;
     }
@@ -170,10 +210,15 @@ impl ReducedCosts {
     /// the forced value's reduced cost is zero afterwards, so re-banking the
     /// same fact (e.g. on a closure rebuild) banks nothing.
     pub fn bank_forced_value(&mut self, j: VarId, v: bool) -> ActiveScalar {
+        if self.fixed_value(j).is_some_and(|old| old != v) {
+            return ActiveScalar::zero();
+        }
+        self.materialize_fixing(j, v);
         let banked = if v { self.rc1(j) } else { self.rc0(j) };
         if banked > ActiveScalar::zero() {
             let s = self.rc[j.0 as usize];
             self.rc[j.0 as usize] = if v { s + banked } else { s - banked };
+            self.unit_multiplier[j.0 as usize] += banked;
             self.delta_zero += banked;
         }
         banked
@@ -193,6 +238,11 @@ impl ReducedCosts {
 
     pub fn set_objective_ceiling(&mut self, objective_ceiling: Option<ActiveScalar>) {
         self.objective_ceiling = objective_ceiling;
+    }
+
+    pub fn clear_fixing_rows(&mut self) {
+        self.fixed_value.fill(None);
+        self.unit_multiplier.fill(ActiveScalar::zero());
     }
 
     /// Reset all rounding-zero flags (called on θ decrease).

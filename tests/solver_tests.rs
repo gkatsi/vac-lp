@@ -1,5 +1,5 @@
 use vac_lp::rational::{r, rat};
-use vac_lp::solver::{IterPhase, IterationInfo, SolveResult, Solver};
+use vac_lp::solver::{FixingKind, IterPhase, IterationInfo, SolveResult, Solver};
 
 // ── Basic API: worked example §2.9 ───────────────────────────────────────────
 
@@ -190,15 +190,13 @@ fn rc_fix_certificate_validates_under_verification() {
     );
 }
 
-// Closure banking must not run before F∅IC: `4·x0 >= 1` BC-forces x0 = 1 in the
-// root closure, and banking its reduced cost pre-F∅IC would mutate `rc` with no
-// constraint multiplier to attribute it to, corrupting the dual. With banking
-// deferred to after F∅IC, while folding the closure variable out of F∅IC,
-// the forced x0 retains its cost for banking. The independent covering row adds
-// one more, reaching the integer optimum 11.
+// `4·x0 >= 1` BC-forces x0 = 1 in the root closure. Its reduced cost is banked
+// on the materialized `x0 >= 1` row before F∅IC; the complete dual identity
+// therefore remains exact while F∅IC folds x0 out of its working rows. The
+// independent covering row adds one more, reaching the integer optimum 11.
 #[cfg(not(feature = "dyadic"))]
 #[test]
-fn closure_banking_defers_to_after_foic() {
+fn closure_banking_uses_materialized_unit_before_foic() {
     let mut s = Solver::new();
     let x0 = s.add_variable(10);
     let x1 = s.add_variable(1);
@@ -356,6 +354,34 @@ fn budget_exhausted_with_zero_budget() {
         "expected BudgetExhausted, got {:?}",
         result
     );
+}
+
+#[test]
+fn budget_exit_preserves_bound_consistency_events() {
+    let mut s = Solver::with_budget(0);
+    let x = s.add_variable(10);
+    let _y = s.add_variable(1);
+    s.add_constraint(&[(x, 1)], 1, false);
+    s.set_collect_certificate(true);
+
+    assert_eq!(s.solve(), SolveResult::BudgetExhausted);
+    assert_eq!(s.bc_forced_literals(), &[(x, true, 0)]);
+    assert!(s.fixing_events().iter().any(|event| {
+        event.var == x && event.value && event.kind == FixingKind::BoundConsistency
+    }));
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "adding variables after reduced-cost fixing is unsupported")]
+fn adding_variable_after_reduced_cost_fixing_is_rejected_in_debug_builds() {
+    let mut s = Solver::new();
+    let _x = s.add_variable(5);
+    s.set_upper_bound(r(3));
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert!(!s.fixed_literals().is_empty());
+
+    let _y = s.add_variable(-10);
 }
 
 // ── Two constraints, two variables ────────────────────────────────────────────

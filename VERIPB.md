@@ -56,10 +56,11 @@ The `.pbp` mirrors the data the VAC solver actually produced:
 5. Finish with `conclusion BOUNDS <lb> INF`. For unconditional BC infeasibility,
    the conclusion is `BOUNDS INF INF`.
 
-`ReducedCosts` remains the source of truth for dual state. The proof code should
-consume solver facts already produced by solving: `rc_slack`, reduced-cost
-fixing groups, the converged BC closure, the lower bound, and the infeasibility
-source.
+`ReducedCosts` remains the source of truth for dual state. In addition to the
+original-row multipliers it maintains the derived unit-row multiplier for every
+fixed variable. The reported bound is the exact value of this complete
+certificate; proof rendering may still reduce rows algebraically when producing
+compact VeriPB steps.
 
 ## Integer Bounds and Folding
 
@@ -89,11 +90,10 @@ next closure extension surfaces it as a conflict). Solver-side bookkeeping and
 the proof fold rely on this exclusivity; do not reintroduce double-recorded
 literals to make some other invariant easier.
 
-If neither the floored dual reconstruction nor the folded reconstruction can
-recover the reported lower bound, `write_prooflog` returns
-`ProofLogError::BoundNotCertifiable`. Do not paper over this with an unchecked
-assertion; either the proof emitter is missing provenance, or the solver state
-cannot currently be represented by this certificate.
+The maintained unit-row ledger eliminates post-hoc bound reconstruction: the
+numeric certificate value must equal the reported bound exactly. A mismatch is
+an internal invariant violation; it must not be repaired by an unchecked
+assertion or by redistributing a residual after solving.
 
 ## Infeasibility
 

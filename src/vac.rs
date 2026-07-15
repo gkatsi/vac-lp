@@ -463,6 +463,9 @@ pub struct RcFixGroup {
     /// `rc_slack[i]` for every constraint, snapshotted live at fixing time, while
     /// `rc` was the consistent dual that produced these fixings.
     slack: Vec<ActiveScalar>,
+    /// Multipliers of unit rows derived before this group. Entries for variables
+    /// that were not fixed yet are `None`.
+    unit: Vec<Option<(bool, ActiveScalar)>>,
     /// `rc_fixed.len()` *before* this group's fixings: the rc-fixed prefix whose
     /// BC closure is the folded LP the group's bound is proven against.
     prefix_len: usize,
@@ -482,6 +485,23 @@ impl RcFixGroup {
     /// `constraint` by.
     pub fn multiplier(&self, constraint: usize) -> Rational {
         to_r(self.slack[constraint])
+    }
+
+    pub fn unit_multiplier(&self, var: VarId) -> Option<Rational> {
+        self.unit
+            .get(var.0 as usize)
+            .copied()
+            .flatten()
+            .map(|(_, multiplier)| to_r(multiplier))
+    }
+
+    pub fn unit_multiplier_for(&self, var: VarId, value: bool) -> Option<Rational> {
+        self.unit
+            .get(var.0 as usize)
+            .copied()
+            .flatten()
+            .filter(|&(fixed, _)| fixed == value)
+            .map(|(_, multiplier)| to_r(multiplier))
     }
 
     /// The rc-fixings this group certifies, `(VarId, forced value)`.
@@ -506,6 +526,7 @@ pub struct CertLog {
     groups: Vec<RcFixGroup>,
     /// Highwater mark of `rc_fixed.len()` already attributed to a group.
     recorded_len: usize,
+    initial_prefix: usize,
     /// BC-forced closure literals in discovery order, each tagged with the
     /// rc-fixed prefix length at which it became forced (0 = forced by the rows
     /// alone). Transferred from [`RootClosureCache`] at the end of the solve.
@@ -517,10 +538,15 @@ pub struct CertLog {
 
 impl CertLog {
     pub fn new(enabled: bool) -> Self {
+        Self::with_recorded_prefix(enabled, 0)
+    }
+
+    pub fn with_recorded_prefix(enabled: bool, recorded_len: usize) -> Self {
         Self {
             enabled,
             groups: Vec::new(),
-            recorded_len: 0,
+            recorded_len,
+            initial_prefix: recorded_len,
             bc_forced: Vec::new(),
         }
     }
@@ -550,15 +576,29 @@ impl CertLog {
     /// **Must be called while `rc` is a consistent dual** — `δ_∅`, the slacks, and
     /// the just-fixed variables' reduced costs all in sync — i.e. immediately at
     /// the fixing site, before any further EPT mutates the dual.
-    fn record(&mut self, rc: &ReducedCosts, nc: usize, rc_fixed: &[(VarId, bool)]) {
-        if !self.enabled || rc_fixed.len() <= self.recorded_len {
+    fn record(&mut self, rc: &mut ReducedCosts, nc: usize, rc_fixed: &[(VarId, bool)]) {
+        if rc_fixed.len() <= self.recorded_len {
+            return;
+        }
+        for &(j, value) in &rc_fixed[self.recorded_len..] {
+            rc.materialize_fixing(j, value);
+        }
+        if !self.enabled {
+            self.recorded_len = rc_fixed.len();
             return;
         }
         let slack = (0..nc)
             .map(|i| rc.rc_slack(ConstraintId(i as u32)))
             .collect();
+        let unit = (0..rc.num_vars())
+            .map(|j| {
+                let var = VarId(j as u32);
+                rc.fixed_value(var).zip(rc.unit_multiplier(var))
+            })
+            .collect();
         self.groups.push(RcFixGroup {
             slack,
+            unit,
             prefix_len: self.recorded_len,
             fixed: rc_fixed[self.recorded_len..].to_vec(),
         });
@@ -1812,19 +1852,13 @@ fn weaken_direction_with_root_units(
     true
 }
 
-/// Verify the LP-dual invariants of the current reduced-cost state; panics on
-/// any violation. In pure-LP mode the identity is a per-step invariant, so this
-/// is called after every EPT step and FOIC pass (and once more at convergence),
-/// not just at termination.
+/// Verify the dual invariants of the current reduced-cost state; panics on any
+/// violation. The identity is checked after every EPT step and F∅IC pass (and
+/// once more at convergence), not just at termination.
 ///
-/// Sound **only in pure-LP mode** (`--pure-lp`), where reduced-cost fixing and
-/// bound-consistency forcing are both disabled (no crisp closure, CA wall 0), so
-/// δ_∅ moves only by EPT/FOIC dual ascent and is an exact LP-dual bound
-/// (`≤ LP_opt`). Every constraint — including a unit forcing row like `x1 ≥ 1` —
-/// is then priced by a materialized `rc_slack`, so the identity below holds
-/// exactly over *every* variable, with no folding or skipping. (The BC integer
-/// bounds the full solver banks by forcing have δ_∅ > LP_opt and no such LP-dual
-/// certificate; `--prooflog` + VeriPB certifies those instead.)
+/// Derived fixing rows are included explicitly, so the identity holds with
+/// reduced-cost fixing and bound-consistency forcing enabled as well as in the
+/// raw LP mode.
 ///
 /// Checks:
 /// 1. **Dual feasibility**: `Σ_i rc_slack[i] * a_{ij} = rc_signed[j] + obj[j]`
@@ -1856,6 +1890,13 @@ fn verify_dual(matrix: &ConstraintMatrix, obj: &[i64], rc: &ReducedCosts, label:
         let y_i = to_big(rc.rc_slack(i));
         for (j, a_j) in matrix.row(i) {
             lhs[j.0 as usize] += &y_i * BigInt::from(a_j);
+        }
+    }
+    for (j_raw, lhs_j) in lhs.iter_mut().enumerate() {
+        let j = VarId(j_raw as u32);
+        if let (Some(value), Some(multiplier)) = (rc.fixed_value(j), rc.unit_multiplier(j)) {
+            let coeff = if value { 1 } else { -1 };
+            *lhs_j += to_big(multiplier) * BigInt::from(coeff);
         }
     }
     for j_raw in 0..nv {
@@ -1907,6 +1948,15 @@ fn verify_dual(matrix: &ConstraintMatrix, obj: &[i64], rc: &ReducedCosts, label:
         bound += to_big(rc.rc_slack(i)) * BigRational::from(BigInt::from(matrix.rhs(i)));
     }
     for j_raw in 0..nv {
+        let j = VarId(j_raw as u32);
+        if rc.fixed_value(j) == Some(true) {
+            bound += to_big(
+                rc.unit_multiplier(j)
+                    .expect("materialized fixing has a unit multiplier"),
+            );
+        }
+    }
+    for j_raw in 0..nv {
         bound -= to_big(rc.rc0(VarId(j_raw as u32)));
     }
     bound -= neg_obj_offset;
@@ -1932,193 +1982,16 @@ fn verify_dual(matrix: &ConstraintMatrix, obj: &[i64], rc: &ReducedCosts, label:
             );
         }
     }
-}
-
-/// Termination sweep: materialize the dual multipliers of BC-forcing
-/// constraints so the converged dual reconstructs δ_∅ directly.
-///
-/// A BC-forced literal `x_j = v` contributes lower bound that the converged dual
-/// leaves *unmaterialized*: its forcing constraint `C`'s multiplier `rc_slack[C]`
-/// stays 0 and the bound is recoverable only by folding `x_j` into the RHS (see
-/// [`verify_dual`]). The proof's `pol` is a non-negative multiplier combination
-/// over the original constraints, so it cannot fold — it needs `rc_slack[C]` set
-/// explicitly.
-///
-/// **Single-variable forcing** (`C = {(j, a)}`, e.g. `x_j ≥ 1`): set
-/// `rc_slack[C] += signed(x_j)/a` to drive `x_j`'s *live* reduced cost
-/// (`obj[j] − Σ_i y_i·a_{i,j}`; the stored `rc_signed` is stale for crisp vars)
-/// to zero. `C` touches no other variable, so the bumps are independent.
-///
-/// **Multi-variable forcing** (`C` has co-variables): a bump on `rc_slack[C]`
-/// also shifts the reduced cost of `C`'s co-variables, so the multipliers are
-/// coupled. They form a triangular system: each forcing constraint has a
-/// *primary* — the **first** variable on the trail it forced — and a primary
-/// appears only in its own forcing constraint and in *later* forcing constraints
-/// (as an already-fixed co-variable used to force their primary). Ordering
-/// constraints by their primary's trail position and zeroing primaries' live
-/// reduced costs **last-primary-first** is exact back-substitution: when a
-/// primary is processed, every constraint that contains it downstream already has
-/// its multiplier fixed. Co-variables that are genuinely free settle to a valid
-/// bound dual (a `rc0`/`rc1` term in the `pol`) automatically.
-///
-/// The whole sweep is **all-or-nothing**: it commits only if the materialized
-/// dual reconstructs δ_∅ *exactly* (the `rc_slack`-only identity `verify_dual`
-/// and the final-bound `pol` use), with every touched inequality keeping a
-/// non-negative multiplier. A residual gap (a non-triangular tangle the
-/// back-substitution can't close, a sign violation, or a non-representable
-/// multiplier) reverts every change. The bound is still banked in the crisp
-/// closure; the final-bound `pol` reconstructs it by pricing the converged dual
-/// over the rows reduced by that closure and banking each forced-to-1 unit's
-/// objective, so no separate certifiability outcome is needed.
-fn materialize_forcing_multipliers(
-    matrix: &ConstraintMatrix,
-    var_index: &VariableIndex,
-    obj: &[i64],
-    rc: &mut ReducedCosts,
-    root_trail: &Trail,
-    rc_fixed_set: &[Option<bool>],
-) {
-    use num_bigint::BigInt;
-    use num_rational::Ratio as BigRatio;
-    type BigRational = BigRatio<BigInt>;
-
-    let nv = obj.len();
-    let nc = matrix.num_constraints();
-
-    // `on_trail` marks crisp variables (rc-fixed ∪ BC-forced) — the root closure.
-    let mut on_trail = vec![false; nv];
-    for (j, _v) in root_trail.entries_from(0) {
-        let jr = j.0 as usize;
-        if jr < nv {
-            on_trail[jr] = true;
+    for j_raw in 0..nv {
+        let j = VarId(j_raw as u32);
+        if let Some(multiplier) = rc.unit_multiplier(j) {
+            assert!(
+                to_r(multiplier) >= zero,
+                "[{label}] unit multiplier for x{} is {} < 0",
+                j_raw,
+                multiplier,
+            );
         }
-    }
-
-    // Primary forced variable per forcing constraint = the first BC-forced
-    // variable on the trail whose reason is that constraint, in trail order.
-    let mut seen = vec![false; nc];
-    let mut primaries: Vec<(ConstraintId, VarId)> = Vec::new();
-    for (j, _v) in root_trail.entries_from(0) {
-        let jr = j.0 as usize;
-        if jr >= nv {
-            continue;
-        }
-        // BC-forced = on the closure trail via propagation, *not* rc-fixed.
-        if rc_fixed_set.get(jr).copied().flatten().is_some() {
-            continue;
-        }
-        let Reason::Propagated { constraint: c, .. } = root_trail.reason(j) else {
-            continue;
-        };
-        let cr = c.0 as usize;
-        if cr >= nc || seen[cr] {
-            continue;
-        }
-        seen[cr] = true;
-        primaries.push((c, j));
-    }
-    if primaries.is_empty() {
-        return;
-    }
-
-    let mut undo_slack: Vec<(ConstraintId, ActiveScalar)> = Vec::new();
-    let mut touched: Vec<ConstraintId> = Vec::new();
-
-    // Back-substitution: zero each primary's live reduced cost via its forcing
-    // constraint's multiplier, last primary first.
-    for &(c, j) in primaries.iter().rev() {
-        let Some((_, a)) = matrix.row(c).find(|&(v, _)| v == j) else {
-            continue;
-        };
-        if a == 0 {
-            continue;
-        }
-        // Live reduced cost of j from the current dual: obj[j] − Σ_i y_i·a_{i,j}.
-        let mut signed = Rational::from_integer(obj[j.0 as usize]);
-        for (i, coeff) in var_index.constraints_of_with_coeff(j) {
-            signed -= to_r(rc.rc_slack(i)) * Rational::from_integer(coeff);
-        }
-        // δ drives signed(j) to 0; new multiplier = rc_slack[C] + δ.
-        let delta = signed / Rational::from_integer(a);
-        let new_y = to_r(rc.rc_slack(c)) + delta;
-        // Inequality multipliers must stay non-negative for a valid dual; skip
-        // (don't bump) so independent forcings can still materialize.
-        if !matrix.is_equality(c) && new_y < rzero() {
-            continue;
-        }
-        let Some(new_y_s) = ActiveScalar::from_rational(new_y) else {
-            continue;
-        };
-        undo_slack.push((c, rc.rc_slack(c)));
-        touched.push(c);
-        rc.set_rc_slack(c, new_y_s);
-    }
-
-    if touched.is_empty() {
-        return;
-    }
-
-    // Commit only if the materialized dual reconstructs δ_∅ *exactly*, computed
-    // the way the emitter's final-bound `pol` does — from `rc_slack` alone:
-    // `REC = Σ_i y_i·b_i + Σ_k min(signed_k, 0)`, `signed_k = obj_k − Σ_i y_i·a_{i,k}`.
-    // BigRational keeps the check exact regardless of denominator size.
-    let to_big = |r: ActiveScalar| -> BigRational {
-        let r = to_r(r);
-        BigRational::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()))
-    };
-    let mut signed_k: Vec<BigRational> = obj
-        .iter()
-        .map(|&o| BigRational::from(BigInt::from(o)))
-        .collect();
-    let mut recon = BigRational::from(BigInt::from(0));
-    for i_raw in 0..nc {
-        let i = ConstraintId(i_raw as u32);
-        let y = to_big(rc.rc_slack(i));
-        recon += &y * BigInt::from(matrix.rhs(i));
-        for (k, a) in matrix.row(i) {
-            signed_k[k.0 as usize] -= &y * BigInt::from(a);
-        }
-    }
-    let big_zero = BigRational::from(BigInt::from(0));
-    for s in &signed_k {
-        if *s < big_zero {
-            recon += s;
-        }
-    }
-    if recon != to_big(rc.delta_zero()) {
-        for (c, old) in undo_slack.into_iter().rev() {
-            rc.set_rc_slack(c, old);
-        }
-        return;
-    }
-
-    // Committed: keep the dual feasible for any subsequent warm start. The bumps
-    // changed the live reduced cost of every variable in a touched constraint;
-    // refresh the stored `signed` of the *free* (non-crisp) co-variables (crisp
-    // variables keep their frozen value — primaries land at their post-absorption
-    // value 0).
-    let mut refreshed = vec![false; nv];
-    for &c in &touched {
-        for (k, _a) in matrix.row(c) {
-            let kr = k.0 as usize;
-            if refreshed[kr] {
-                continue;
-            }
-            refreshed[kr] = true;
-            if on_trail[kr] {
-                continue;
-            }
-            let mut signed = Rational::from_integer(obj[kr]);
-            for (i, coeff) in var_index.constraints_of_with_coeff(k) {
-                signed -= to_r(rc.rc_slack(i)) * Rational::from_integer(coeff);
-            }
-            if let Some(s) = ActiveScalar::from_rational(signed) {
-                rc.set_signed(k, s);
-            }
-        }
-    }
-    for &(_, j) in &primaries {
-        rc.set_signed(j, azero());
     }
 }
 
@@ -2159,15 +2032,7 @@ fn verify_rc_fix_certificate(problem: &Problem<'_>, obj: &[i64], ub: Rational, c
     let big_zero = int(0);
     let ub_big = BigRational::new(BigInt::from(*ub.numer()), BigInt::from(*ub.denom()));
 
-    // BC closure over the growing rc-fixed prefix, consumed as a solver fact from
-    // `cert.bc_forced` (each literal tagged with the prefix length at which it was
-    // forced) — no re-propagation, matching the emitter. `crisp_set` is the full
-    // closure assignment (rc-fixed + BC-forced); `rc_fixed_set` is the rc-fixed
-    // subset, matching the live `verify_dual` folding semantics.
-    let mut crisp_set: Vec<Option<bool>> = vec![None; nv];
-    let mut rc_fixed_set: Vec<Option<bool>> = vec![None; nv];
-    let mut rc_fixed_count = 0usize;
-    let mut bc_cursor = 0usize;
+    let mut rc_fixed_count = cert.initial_prefix;
 
     for (g_idx, group) in cert.groups.iter().enumerate() {
         let label = format!("rc-fix cert group {g_idx}");
@@ -2180,24 +2045,6 @@ fn verify_rc_fix_certificate(problem: &Problem<'_>, obj: &[i64], ub: Rational, c
             "[{label}] prefix_len {} != folded rc-fixed count {rc_fixed_count}",
             group.prefix_len,
         );
-
-        // Fold in every BC fact forced before this group (tag <= prefix_len), so
-        // the folded-LP bound `δ_∅` below charges those co-variables as fixed
-        // (b'-substituted), not as free — exactly what the emitter's `pol`s do.
-        while bc_cursor < cert.bc_forced.len() && cert.bc_forced[bc_cursor].2 <= group.prefix_len {
-            let (j, v, _) = cert.bc_forced[bc_cursor];
-            bc_cursor += 1;
-            crisp_set[j.0 as usize] = Some(v);
-        }
-
-        // The group's rc-fixed set = prefix rc-fixed + this group's fixings. The
-        // new fixings are rc-fixed (not BC-forced) at fix time, so they belong in
-        // the `rc0` sum, not the folded RHS. They are NOT yet in `crisp_set`.
-        for &(j, v) in &group.fixed {
-            rc_fixed_set[j.0 as usize] = Some(v);
-        }
-        let is_bc_forced =
-            |j: usize| -> bool { crisp_set[j].is_some() && rc_fixed_set[j].is_none() };
 
         // 2. Dual sign.
         for (i_raw, &y) in slack.iter().enumerate() {
@@ -2218,28 +2065,33 @@ fn verify_rc_fix_certificate(problem: &Problem<'_>, obj: &[i64], ub: Rational, c
                 s[j.0 as usize] += &y * BigInt::from(a_j);
             }
         }
+        for (j_raw, unit) in group.unit.iter().enumerate() {
+            let Some((value, multiplier)) = *unit else {
+                continue;
+            };
+            assert!(
+                to_r(multiplier) >= zero,
+                "[{label}] unit multiplier for x{j_raw} is negative",
+            );
+            let coeff = if value { 1 } else { -1 };
+            s[j_raw] += to_big(multiplier) * BigInt::from(coeff);
+        }
         for (sj, &o) in s.iter_mut().zip(obj.iter()) {
             *sj -= int(o);
         }
 
-        // 1b. Folded-LP bound δ_∅ = Σ slack·b' − Σ rc0(j) − Σ min(obj,0), sums over
-        //     non-BC-forced variables.
+        // 1b. Complete certificate value over original and derived unit rows.
         let mut dz = big_zero.clone();
         for (i_raw, &y_s) in slack.iter().enumerate() {
             let i = ConstraintId(i_raw as u32);
-            let mut b_prime = int(matrix.rhs(i));
-            for (j, a_j) in matrix.row(i) {
-                if is_bc_forced(j.0 as usize) {
-                    let v = crisp_set[j.0 as usize].unwrap();
-                    b_prime -= BigInt::from(a_j) * BigInt::from(v as i64);
-                }
+            dz += to_big(y_s) * int(matrix.rhs(i));
+        }
+        for unit in &group.unit {
+            if let Some((true, multiplier)) = *unit {
+                dz += to_big(multiplier);
             }
-            dz += to_big(y_s) * b_prime;
         }
         for (j, &o) in obj.iter().enumerate() {
-            if is_bc_forced(j) {
-                continue;
-            }
             if s[j] > big_zero {
                 dz -= &s[j]; // rc0(j) = max(s[j], 0)
             }
@@ -3083,6 +2935,14 @@ pub fn vac_with_stats(
     }
 
     let mut root_cache = RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled);
+    macro_rules! finish {
+        ($reason:expr) => {{
+            if cert.enabled {
+                cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
+            }
+            return $reason;
+        }};
+    }
     let (lower_bounds, upper_bounds) = find_domain_bound_rows(problem.matrix, nv);
     if let Err(reason) = root_cache
         .prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set)
@@ -3092,10 +2952,7 @@ pub fn vac_with_stats(
         // (below), so an Infeasible (BoundConsistency) proof would see an empty
         // `bc_forced` and lose the root-closure literals its group `pol`s must
         // fold. Transfer here too before bailing out.
-        if cert.enabled {
-            cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
-        }
-        return reason;
+        finish!(reason);
     }
 
     // If the unconditional root closure fixes the complete assignment, its
@@ -3103,26 +2960,23 @@ pub fn vac_with_stats(
     // problem for F∅IC or VAC to process.
     if root_cache.root_trail.len() == nv {
         bank_closure_forcings(&root_cache.root_trail, 0, rc);
-        if cert.enabled {
-            cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
-        }
         if verify_dual_each_iteration && let Some(ub) = upper_bound {
             verify_rc_fix_certificate(problem, problem.obj, ub, cert);
         }
-        materialize_forcing_multipliers(
-            problem.matrix,
-            problem.var_index,
-            problem.obj,
-            rc,
-            &root_cache.root_trail,
-            &rc_fixed_set,
-        );
+        if verify_dual_each_iteration {
+            verify_dual(problem.matrix, problem.obj, rc, "complete root closure");
+        }
         if let Some(out) = out_crisp {
             out.clear();
             out.extend_from_slice(&crisp_set);
         }
-        return StopReason::VACConsistent;
+        finish!(StopReason::VACConsistent);
     }
+
+    // Materialize and price the initial closure before preprocessing. The unit
+    // rows keep the full dual identity exact while F∅IC folds these columns out
+    // of its working rows.
+    bank_closure_forcings(&root_cache.root_trail, 0, rc);
 
     // F∅IC preprocessing.
     foic_with_stats(
@@ -3142,16 +2996,8 @@ pub fn vac_with_stats(
         cert,
     );
     if ticks.budget_exceeded() {
-        return StopReason::BudgetExhausted;
+        finish!(StopReason::BudgetExhausted);
     }
-
-    // Bank the initial closure's BC-forced literals now that F∅IC has run: the
-    // forced value's post-F∅IC reduced cost is paid by every remaining solution
-    // (see `bank_closure_forcings`). Deferred to here — rather than banked when
-    // the closure was built above — because banking mutates `rc`, which would
-    // break the unfolded dual identity F∅IC's accounting verifies against.
-    // Later closure extensions bank inside `prepare_pass` (all post-F∅IC).
-    bank_closure_forcings(&root_cache.root_trail, 0, rc);
 
     // Over-estimate of `max_unfixed_rc`, maintained across EPT steps so the
     // per-step rc-fixing scan can be skipped when no variable can fix (§3.4).
@@ -3177,7 +3023,7 @@ pub fn vac_with_stats(
 
     while to_r(theta) >= epsilon {
         if ticks.budget_exceeded() {
-            return StopReason::BudgetExhausted;
+            finish!(StopReason::BudgetExhausted);
         }
 
         let mut improved = false;
@@ -3186,7 +3032,7 @@ pub fn vac_with_stats(
 
         loop {
             if ticks.budget_exceeded() {
-                return StopReason::BudgetExhausted;
+                finish!(StopReason::BudgetExhausted);
             }
 
             let root_len =
@@ -3196,10 +3042,7 @@ pub fn vac_with_stats(
                         // See the pre-F∅IC conflict return above: hand the BC log to
                         // the certificate before bailing so the Infeasible proof's
                         // group `pol`s can fold the closure.
-                        if cert.enabled {
-                            cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
-                        }
-                        return reason;
+                        finish!(reason);
                     }
                 };
             // The whole crisp closure sits in `[0, root_len)`, so `root_len` is
@@ -3431,7 +3274,9 @@ pub fn vac_with_stats(
             match selected_result {
                 EptStepResult::Infeasible => {
                     crate::debug_eprintln!("[EPT] infeasible");
-                    return StopReason::Infeasible(InfeasibilitySource::ElementaryProjection);
+                    finish!(StopReason::Infeasible(
+                        InfeasibilitySource::ElementaryProjection
+                    ));
                 }
                 EptStepResult::Discard => {
                     // Variable zero-breakpoint discard. Nothing changes.
@@ -3521,7 +3366,7 @@ pub fn vac_with_stats(
                     if Dyadic::from_rational_exact(k).is_none() {
                         stats.nondyadic_steps += 1;
                     }
-                    if verify_dual_each_iteration && pure_lp {
+                    if verify_dual_each_iteration {
                         verify_dual(
                             problem.matrix,
                             problem.obj,
@@ -3610,7 +3455,7 @@ pub fn vac_with_stats(
                         stats.nondyadic_steps += 1;
                     }
                     stats.ept_steps += 1;
-                    if verify_dual_each_iteration && pure_lp {
+                    if verify_dual_each_iteration {
                         verify_dual(
                             problem.matrix,
                             problem.obj,
@@ -3722,30 +3567,12 @@ pub fn vac_with_stats(
         verify_rc_fix_certificate(problem, problem.obj, ub, cert);
     }
 
-    // Materialize forcing multipliers for BC-forced variables so the converged
-    // dual reconstructs δ_∅ directly (without folding), which the proof's `pol`
-    // requires. Runs after certificate verification so it does not perturb it.
-    materialize_forcing_multipliers(
-        problem.matrix,
-        problem.var_index,
-        problem.obj,
-        rc,
-        &root_cache.root_trail,
-        &rc_fixed_set,
-    );
-
-    // Final dual verification (pure-LP only). The identity is checked after every
+    // Final dual verification. The identity is checked after every
     // EPT step and FOIC pass above; this closing check also covers the case where
     // the solve converged with no improving step (so no per-iteration check fired).
-    // In pure-LP mode there is no crisp closure and no rc-fixing, so δ_∅ is an exact
-    // LP-dual bound and `verify_dual`'s identity holds over every variable (the
-    // materialize sweep above is a no-op — the trail is empty). Gated on `pure_lp`:
-    // with rc-fixing or BC-forcing the converged dual doesn't reconstruct δ_∅ this
-    // way. (The `verify_dual_each_iteration` flag independently drives
-    // `verify_rc_fix_certificate` above, which validates the rc-fixing regime the
-    // CLI's `--verify-dual` never enters.)
-    if verify_dual_each_iteration && pure_lp {
-        verify_dual(problem.matrix, problem.obj, rc, "converged (pure-LP)");
+    // Unit-row multipliers make the identity exact with either fixing mechanism.
+    if verify_dual_each_iteration {
+        verify_dual(problem.matrix, problem.obj, rc, "converged");
     }
 
     // Export the converged crisp closure (rc-fixed ∪ BC-forced) so the prooflog
@@ -3829,7 +3656,7 @@ pub fn foic_with_stats(
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
-    pure_lp: bool,
+    _pure_lp: bool,
     stats: &mut VacStats,
     cert: &mut CertLog,
 ) {
@@ -3852,11 +3679,8 @@ pub fn foic_with_stats(
         if !improved {
             return;
         }
-        // Per-pass dual verification (pure-LP only). In pure-LP mode FOIC does no
-        // rc-fixing (the upper bound is nulled) and there is no crisp closure, so
-        // δ_∅ is an exact LP-dual bound after every pass and `verify_dual`'s
-        // identity holds over every variable.
-        if verify_dual_each_iteration && pure_lp {
+        // Per-pass verification over the complete certificate ledger.
+        if verify_dual_each_iteration {
             verify_dual(matrix, obj, rc, "FOIC pass");
         }
         on_event(VacEvent::Foic {
@@ -4037,6 +3861,7 @@ fn apply_constraint_ept(
     // is subtracted from the rhs_product instead of updating their rc.
     let mut dz_increment = zero;
     let mut var_updates: Vec<(crate::model::VarId, ActiveScalar)> = Vec::new();
+    let mut fixed_updates: Vec<(crate::model::VarId, ActiveScalar, ActiveScalar)> = Vec::new();
 
     for (j, a_j) in matrix.row(c_id) {
         // k × a_j
@@ -4059,6 +3884,36 @@ fn apply_constraint_ept(
                 Some(v) => v,
                 None => overflow!(),
             };
+            let raw_s = match checked_add_wide(to_r(rc.rc_signed(j)), k_aj) {
+                Some(value) => value,
+                None => {
+                    rounding_offenders.push(j);
+                    continue;
+                }
+            };
+            let transfer = if v {
+                if raw_s < zero { -raw_s } else { zero }
+            } else if raw_s > zero {
+                raw_s
+            } else {
+                zero
+            };
+            let new_s = if transfer == zero { raw_s } else { zero };
+            let Some(new_s) = ActiveScalar::from_rational(new_s) else {
+                rounding_offenders.push(j);
+                continue;
+            };
+            let old_unit = to_r(
+                rc.unit_multiplier(j)
+                    .expect("crisp variable has a materialized unit row"),
+            );
+            let Some(new_unit) =
+                checked_add_wide(old_unit, transfer).and_then(ActiveScalar::from_rational)
+            else {
+                rounding_offenders.push(j);
+                continue;
+            };
+            fixed_updates.push((j, new_s, new_unit));
             continue;
         }
 
@@ -4147,6 +4002,10 @@ fn apply_constraint_ept(
     // ── All checks passed — apply: δ_∅ first, then per-variable ─────────
     rc.set_delta_zero(new_delta_zero);
     rc.set_rc_slack(c_id, new_slack);
+    for (j, new_s, new_unit) in fixed_updates {
+        rc.set_signed(j, new_s);
+        rc.set_unit_multiplier(j, new_unit);
+    }
     if let Some(ub) = upper_bound {
         for (j, new_s) in var_updates {
             let old_s = rc.rc_signed(j);

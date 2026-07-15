@@ -100,6 +100,13 @@ The solver maintains:
 - a lower bound `delta_zero`
 - signed reduced costs for Boolean variables
 - one multiplier per constraint
+- one derived unit row and multiplier per fixed variable
+
+The derived row is `-x_j >= 0` for a variable fixed to 0 and `x_j >= 1` for a
+variable fixed to 1. These rows are kept out of the propagation matrix but are
+first-class rows in the maintained and exported dual certificate. Consequently,
+`delta_zero` is exactly the value of the complete certificate after every
+accepted projection, including when bound consistency banks an integer gain.
 
 Signed reduced costs use the standard compressed form:
 

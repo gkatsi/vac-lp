@@ -187,6 +187,56 @@ fn modify_constraint_changes_rhs() {
     assert_eq!(result.stop_reason, 4, "expected Infeasible");
 }
 
+#[test]
+fn event_stream_exposes_live_unit_row_once() {
+    let cfg = default_config();
+    let mut solver = new_solver(&cfg);
+    let x = solver.add_variable(10);
+    solver.add_constraint(&[x], &[1], 1, false);
+
+    let result = solver.solve();
+    assert_eq!(result.lower_bound_num, 10);
+    assert_eq!(solver.num_events(), 1);
+    let event = solver.event(0);
+    assert_eq!(event.var, x);
+    assert!(event.value);
+    assert_eq!(event.kind, 0);
+    assert_eq!(event.group, u32::MAX);
+    let multiplier = solver.dual_multiplier(event.unit_row);
+    assert_eq!((multiplier.num, multiplier.den), (10, 1));
+
+    solver.solve();
+    assert_eq!(solver.num_events(), 0, "events must not be re-exported");
+}
+
+#[test]
+fn upper_bound_may_only_be_tightened() {
+    let cfg = default_config();
+    let mut solver = new_solver(&cfg);
+    solver.set_upper_bound(10, 1).unwrap();
+    solver.set_upper_bound(9, 1).unwrap();
+    assert!(solver.set_upper_bound(11, 1).is_err());
+}
+
+#[test]
+fn tightening_exports_only_new_reduced_cost_events() {
+    let cfg = default_config();
+    let mut solver = new_solver(&cfg);
+    let expensive = solver.add_variable(5);
+    let cheap = solver.add_variable(1);
+    solver.set_upper_bound(2, 1).unwrap();
+    solver.solve();
+    assert_eq!(solver.num_events(), 1);
+    assert_eq!(solver.event(0).var, expensive);
+    assert_eq!(solver.event(0).kind, 1);
+
+    solver.set_upper_bound(1, 1).unwrap();
+    solver.solve();
+    assert_eq!(solver.num_events(), 1);
+    assert_eq!(solver.event(0).var, cheap);
+    assert_eq!(solver.event(0).kind, 1);
+}
+
 // ── tracing via Config.trace_path ────────────────────────────────────────────
 
 /// When Config.trace_path is non-empty, solve() writes a non-empty .pftrace file.

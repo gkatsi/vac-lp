@@ -58,6 +58,18 @@ pub mod bridge {
         value: bool,
     }
 
+    /// A fixing and its proof provenance, in derivation order.
+    struct FixingEvent {
+        var: u32,
+        value: bool,
+        /// 0 = bound consistency, 1 = reduced cost.
+        kind: u8,
+        /// Certificate group id, or `u32::MAX` for bound-consistency events.
+        group: u32,
+        /// Stable opaque id of the derived unit row.
+        unit_row: u32,
+    }
+
     extern "Rust" {
         /// Opaque solver handle.
         type Solver;
@@ -111,11 +123,10 @@ pub mod bridge {
         /// Ticks elapsed in the last `solve()` call.
         fn ticks_elapsed(self: &Solver) -> u64;
 
-        /// Set/clear the incumbent cutoff used by reduced-cost fixing.
+        /// Set or tighten the incumbent cutoff used by reduced-cost fixing.
         fn set_upper_bound(self: &mut Solver, num: i64, den: i64) -> Result<()>;
-        fn clear_upper_bound(self: &mut Solver);
 
-        /// Reduced-cost fixings from the last solve, in discovery order.
+        /// Reduced-cost fixings accumulated by this optimization session.
         fn num_fixed_literals(self: &Solver) -> usize;
         fn fixed_literal(self: &Solver, index: usize) -> Fixing;
 
@@ -128,9 +139,13 @@ pub mod bridge {
         fn crisp_value(self: &Solver, var: u32) -> u8;
         fn fold_unit_multiplier(self: &Solver, var: u32) -> RationalFfi;
 
+        /// New fixing events from the most recent solve, in derivation order.
+        fn num_events(self: &Solver) -> usize;
+        fn event(self: &Solver, index: usize) -> FixingEvent;
+
         /// Enable/disable collection of per-fixing dual certificates during
-        /// `solve()`. Off by default; enable before `solve()` to read them back
-        /// via the `certificate_*` accessors.
+        /// `solve()`. Enabled by default for FFI solvers because the ordered
+        /// event stream requires the same snapshots.
         fn set_collect_certificate(self: &mut Solver, enabled: bool);
 
         /// Number of reduced-cost-fixing certificate groups from the last
@@ -176,7 +191,7 @@ pub mod bridge {
 }
 
 // Re-export bridge types at the `ffi` module level for Rust callers.
-pub use bridge::{Config, Fixing, RationalFfi, SolveResult};
+pub use bridge::{Config, Fixing, FixingEvent, RationalFfi, SolveResult};
 
 // ── FFI solver wrapper ────────────────────────────────────────────────────────
 
@@ -295,12 +310,8 @@ impl Solver {
             return Err(FfiError("upper-bound denominator must be positive".into()));
         }
         self.inner
-            .set_upper_bound(crate::rational::Rational::new(num, den));
-        Ok(())
-    }
-
-    pub fn clear_upper_bound(&mut self) {
-        self.inner.clear_upper_bound();
+            .try_set_upper_bound(crate::rational::Rational::new(num, den))
+            .map_err(FfiError)
     }
 
     pub fn num_fixed_literals(&self) -> usize {
@@ -361,6 +372,32 @@ impl Solver {
             num: *value.numer(),
             den: *value.denom(),
         }
+    }
+
+    pub fn num_events(&self) -> usize {
+        self.inner.fixing_events().len()
+    }
+
+    pub fn event(&self, index: usize) -> FixingEvent {
+        self.inner.fixing_events().get(index).map_or(
+            FixingEvent {
+                var: 0,
+                value: false,
+                kind: 0,
+                group: u32::MAX,
+                unit_row: u32::MAX,
+            },
+            |event| FixingEvent {
+                var: event.var.0,
+                value: event.value,
+                kind: match event.kind {
+                    crate::solver::FixingKind::BoundConsistency => 0,
+                    crate::solver::FixingKind::ReducedCost => 1,
+                },
+                group: event.group.unwrap_or(u32::MAX),
+                unit_row: event.unit_row.0,
+            },
+        )
     }
 
     pub fn set_collect_certificate(&mut self, enabled: bool) {
@@ -441,8 +478,10 @@ impl Solver {
 
 /// Construct a new solver with the given configuration.
 pub fn new_solver(config: &Config) -> Box<Solver> {
+    let mut inner = crate::solver::Solver::with_budget(config.tick_budget);
+    inner.set_collect_certificate(true);
     Box::new(Solver {
-        inner: crate::solver::Solver::with_budget(config.tick_budget),
+        inner,
         trace_path: config.trace_path.clone(),
     })
 }

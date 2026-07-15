@@ -403,19 +403,6 @@ fn main() {
         }
     }
 
-    // `--verify-dual` is an exact LP-dual oracle: it only holds on the raw LP
-    // relaxation, where δ_∅ ≤ LP_opt. Reduced-cost fixing and BC-forcing both bank
-    // tighter integer bounds (δ_∅ > LP_opt) with no LP-dual certificate, so require
-    // `--pure-lp` rather than let the check panic on a bound mismatch.
-    if verify_dual_each_iteration && !pure_lp {
-        eprintln!(
-            "error: --verify-dual requires --pure-lp (the dual check is an exact LP-dual\n\
-             oracle; reduced-cost fixing and BC-forcing bank integer bounds above LP_opt\n\
-             that have no LP-dual certificate — use --prooflog to certify those)"
-        );
-        process::exit(1);
-    }
-
     // Build solver from model.
     let mut solver = Solver::from_model_with_budget(model, tick_budget);
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);

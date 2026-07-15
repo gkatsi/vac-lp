@@ -47,6 +47,7 @@ fn azero() -> ActiveScalar {
 pub struct EptBuffers {
     breakpoints: Vec<(Rational, Rational)>,
     var_updates: Vec<(VarId, ActiveScalar)>,
+    unit_updates: Vec<(VarId, ActiveScalar)>,
     rounding_offenders: Vec<VarId>,
     slack_updates: Vec<(ConstraintId, ActiveScalar)>,
     eq_updates: Vec<(ConstraintId, ActiveScalar)>,
@@ -162,6 +163,7 @@ fn precheck_ept_with_buffers(
     buffers.rounding_offenders.clear();
     buffers.overflow_constraints.clear();
     buffers.var_updates.clear();
+    buffers.unit_updates.clear();
     buffers.slack_updates.clear();
     buffers.eq_updates.clear();
 
@@ -183,7 +185,7 @@ fn precheck_ept_with_buffers(
 
     for &j in dir.dirty_vars() {
         let c_j = dir.coeff(j);
-        if c_j == zero || rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
+        if c_j == zero {
             continue;
         }
 
@@ -193,6 +195,36 @@ fn precheck_ept_with_buffers(
         };
 
         let s = rc.rc_signed(j);
+        if let Some(value) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+            let Some(raw_s) = s.checked_add(k_cj) else {
+                buffers.rounding_offenders.push(j);
+                continue;
+            };
+            let transfer = if value {
+                if raw_s < zero { -raw_s } else { zero }
+            } else if raw_s > zero {
+                raw_s
+            } else {
+                zero
+            };
+            let new_s = if transfer == zero { raw_s } else { zero };
+            // Public EPT tests and low-level callers may supply the crisp set
+            // before explicitly materializing its rows. Such a row starts at
+            // multiplier zero; `apply_ept_with_buffers` materializes it before
+            // committing the prechecked update.
+            let old_unit = rc.unit_multiplier(j).unwrap_or(zero);
+            let Some(new_unit) = old_unit.checked_add(transfer) else {
+                return EptPrecheckResult::NonVariableOverflow;
+            };
+            if new_s > rc_limit || new_s < neg_rc_limit || new_unit > rc_limit || new_unit < zero {
+                buffers.rounding_offenders.push(j);
+                continue;
+            }
+            buffers.var_updates.push((j, new_s));
+            buffers.unit_updates.push((j, new_unit));
+            continue;
+        }
+
         let rc0 = if s > zero { s } else { zero };
         let rc1 = if s < zero { -s } else { zero };
 
@@ -911,6 +943,12 @@ pub fn apply_ept_with_buffers(
 ) -> bool {
     let zero = rzero();
 
+    for &j in dir.dirty_vars() {
+        if let Some(value) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+            rc.materialize_fixing(j, value);
+        }
+    }
+
     // ── Helper: non-variable overflow in apply_ept is a bug ──────────────
     macro_rules! overflow {
         () => {{
@@ -921,14 +959,12 @@ pub fn apply_ept_with_buffers(
         }};
     }
 
-    // Charge for updating dirty variables (excluding RC-fixed ones).
+    // Charge for every dirty variable; fixed variables update their unit-row
+    // ledger instead of being skipped.
     let n_dirty = dir
         .dirty_vars()
         .iter()
-        .filter(|&&j| {
-            to_r(dir.coeff(j)) != zero
-                && rc_fixed_set.get(j.0 as usize).copied().flatten().is_none()
-        })
+        .filter(|&&j| to_r(dir.coeff(j)) != zero)
         .count() as u64;
     charge_span!(ticks, EPT_ALPHA * n_dirty, "ept_apply");
 
@@ -951,6 +987,9 @@ pub fn apply_ept_with_buffers(
 
     for &(j, new_s) in &buffers.var_updates {
         rc.set_signed(j, new_s);
+    }
+    for &(j, new_unit) in &buffers.unit_updates {
+        rc.set_unit_multiplier(j, new_unit);
     }
     rc.set_delta_zero(new_delta_zero);
     for &(i, new_slack) in &buffers.slack_updates {
