@@ -74,7 +74,16 @@ fn cpp_bridge_tests_pass() {
     } else {
         "release"
     };
-    let target_dir = manifest_dir.join("target");
+    let target_dir = std::env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                manifest_dir.join(path)
+            }
+        })
+        .unwrap_or_else(|_| manifest_dir.join("target"));
     let target_profile = target_dir.join(profile);
     let lib_path = target_profile.join("libvac_lp.a");
 
@@ -167,4 +176,88 @@ fn cpp_bridge_tests_pass() {
 
     // Echo the C++ test output so it's visible in `cargo test -- --nocapture`.
     print!("{}", String::from_utf8_lossy(&run.stdout));
+
+    // Keep the standalone FFI driver buildable and exercise its independent
+    // dual/reduced-cost validator on a representative fixture.
+    let driver_src = manifest_dir.join("cxx").join("src").join("driver.cc");
+    let driver_bin = tmp_dir.join("vac_lp_ffi_driver");
+    let compile_driver = Command::new("g++")
+        .args([
+            "-O2",
+            "-std=c++17",
+            &format!("-I{}", cxxbridge_include.display()),
+            &format!("-I{}", cxxbridge_dir.display()),
+            driver_src.to_str().expect("driver_src path"),
+            lib_path.to_str().expect("lib path"),
+            "-lpthread",
+            "-ldl",
+            "-o",
+            driver_bin.to_str().expect("driver_bin path"),
+        ])
+        .output()
+        .expect("failed to compile C++ FFI driver");
+    if !compile_driver.status.success() {
+        panic!(
+            "C++ FFI driver compilation failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&compile_driver.stdout),
+            String::from_utf8_lossy(&compile_driver.stderr),
+        );
+    }
+    let fixture = manifest_dir
+        .join("instances")
+        .join("fixtures")
+        .join("worked_example.lp");
+    let driver_run = Command::new(&driver_bin)
+        .arg("--clamp")
+        .arg(&fixture)
+        .output()
+        .expect("failed to run C++ FFI driver");
+    assert!(
+        driver_run.status.success(),
+        "C++ FFI driver failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&driver_run.stdout),
+        String::from_utf8_lossy(&driver_run.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&driver_run.stdout).contains("\"validation_status\":\"passed\""),
+        "C++ FFI driver did not validate its exported solution"
+    );
+
+    let infeasible_fixture = manifest_dir
+        .join("instances")
+        .join("fixtures")
+        .join("prooflog-infeasible-parity.lp");
+    let infeasible_run = Command::new(&driver_bin)
+        .arg("--clamp")
+        .arg(infeasible_fixture)
+        .output()
+        .expect("failed to run C++ FFI driver on infeasible fixture");
+    assert!(
+        infeasible_run.status.success(),
+        "C++ FFI driver failed on infeasible fixture:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&infeasible_run.stdout),
+        String::from_utf8_lossy(&infeasible_run.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&infeasible_run.stdout)
+            .contains("\"validation_status\":\"requires-veripb\""),
+        "C++ FFI driver mislabeled skipped infeasibility validation"
+    );
+
+    for invalid_budget in ["typo", "-1", "18446744073709551616"] {
+        let invalid_run = Command::new(&driver_bin)
+            .args(["--tick-budget", invalid_budget, "--clamp"])
+            .arg(&fixture)
+            .output()
+            .expect("failed to run C++ FFI driver with invalid tick budget");
+        assert_eq!(
+            invalid_run.status.code(),
+            Some(2),
+            "invalid tick budget {invalid_budget:?} was accepted"
+        );
+        assert!(
+            String::from_utf8_lossy(&invalid_run.stderr).contains("invalid --tick-budget value"),
+            "invalid tick budget {invalid_budget:?} produced no diagnostic"
+        );
+    }
 }

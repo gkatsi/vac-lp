@@ -202,16 +202,14 @@ static void test_negative_objective_dual() {
     cfg.trace_path = std::string{};
 
     auto solver = new_solver(cfg);
-    uint32_t x = add_var(*solver, -1);
+    add_var(*solver, -1);
     SolveResult res = solver->solve();
     assert(res.stop_reason == SolveStatus::VACConsistent);
     assert(res.lower_bound_num == -1 && res.lower_bound_den == 1);
 
-    // add_var() creates x >= 0 and -x >= -1 as public rows 0 and 1.
+    // The explicit upper-bound row absorbs the implicit bound reduced cost.
     RationalFfi upper = solver->dual_multiplier(1);
-    RationalFfi rc0 = solver->reduced_cost(x, false);
-    assert(upper.den == rc0.den);
-    assert(-upper.num - rc0.num == -upper.den);
+    assert(upper.num == 1 && upper.den == 1);
 
     std::printf("PASS test_negative_objective_dual\n");
 }
@@ -327,8 +325,6 @@ static void test_fixture_duals(const char* fixture_manifest) {
                 reconstructed = add(
                     reconstructed,
                     as_test_rational(solver->fold_unit_multiplier(var)));
-            TestRational rc0 = as_test_rational(solver->reduced_cost(var, false));
-            reconstructed = add(reconstructed, {-rc0.num, rc0.den});
         }
 
         RationalFfi reported{result.lower_bound_num, result.lower_bound_den};

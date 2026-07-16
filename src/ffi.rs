@@ -67,6 +67,12 @@ pub mod bridge {
         den: i64,
     }
 
+    /// One sparse matrix entry.
+    struct LinearTermFfi {
+        var: u32,
+        coefficient: i64,
+    }
+
     /// A reduced-cost fixing: variable `var` forced to `value`.
     struct Fixing {
         var: u32,
@@ -90,6 +96,9 @@ pub mod bridge {
 
         /// Construct a new solver with the given configuration.
         fn new_solver(config: &Config) -> Box<Solver>;
+
+        /// Parse an LP/MPS file with the Rust parser and construct a solver.
+        fn load_solver(config: &Config, path: &str, clamp: bool) -> Result<Box<Solver>>;
 
         /// Add a 0/1 variable with objective coefficient `obj_coeff` without
         /// adding constraints. Add explicit `x >= 0` and `-x >= -1` rows before
@@ -129,11 +138,24 @@ pub mod bridge {
         /// Reduced cost of `var` taking `value`.
         fn reduced_cost(self: &Solver, var: u32, value: bool) -> RationalFfi;
 
-        /// Dual multiplier (`rc_slack`) for `constraint`.
+        /// Dual multiplier for `constraint`; explicit box-bound rows absorb
+        /// their corresponding bound reduced cost.
         fn dual_multiplier(self: &Solver, constraint: u32) -> RationalFfi;
 
         /// Current lower bound δ_∅.
         fn lower_bound(self: &Solver) -> RationalFfi;
+
+        /// Read-only access to ordinary model rows. `constraint_id(index)` maps
+        /// the dense enumeration index to the stable public ID consumed by all
+        /// row accessors and `dual_multiplier`.
+        fn num_variables(self: &Solver) -> usize;
+        fn num_constraints(self: &Solver) -> usize;
+        fn constraint_id(self: &Solver, index: usize) -> u32;
+        fn objective_coefficient(self: &Solver, var: u32) -> i64;
+        fn constraint_rhs(self: &Solver, constraint: u32) -> i64;
+        fn constraint_is_equality(self: &Solver, constraint: u32) -> bool;
+        fn constraint_num_terms(self: &Solver, constraint: u32) -> usize;
+        fn constraint_term(self: &Solver, constraint: u32, index: usize) -> LinearTermFfi;
 
         /// Ticks elapsed in the last `solve()` call.
         fn ticks_elapsed(self: &Solver) -> u64;
@@ -206,7 +228,9 @@ pub mod bridge {
 }
 
 // Re-export bridge types at the `ffi` module level for Rust callers.
-pub use bridge::{Config, Fixing, FixingEvent, FixingKind, RationalFfi, SolveResult, SolveStatus};
+pub use bridge::{
+    Config, Fixing, FixingEvent, FixingKind, LinearTermFfi, RationalFfi, SolveResult, SolveStatus,
+};
 
 // ── FFI solver wrapper ────────────────────────────────────────────────────────
 
@@ -314,6 +338,42 @@ impl Solver {
         RationalFfi {
             num: *r.numer(),
             den: *r.denom(),
+        }
+    }
+
+    pub fn num_variables(&self) -> usize {
+        self.inner.num_variables()
+    }
+
+    pub fn num_constraints(&self) -> usize {
+        self.inner.num_constraints()
+    }
+
+    pub fn constraint_id(&self, index: usize) -> u32 {
+        self.inner.constraint_id(index).0
+    }
+
+    pub fn objective_coefficient(&self, var: u32) -> i64 {
+        self.inner.objective_coefficient(VarId(var))
+    }
+
+    pub fn constraint_rhs(&self, constraint: u32) -> i64 {
+        self.inner.constraint_metadata(ConstraintId(constraint)).0
+    }
+
+    pub fn constraint_is_equality(&self, constraint: u32) -> bool {
+        self.inner.constraint_metadata(ConstraintId(constraint)).1
+    }
+
+    pub fn constraint_num_terms(&self, constraint: u32) -> usize {
+        self.inner.constraint_num_terms(ConstraintId(constraint))
+    }
+
+    pub fn constraint_term(&self, constraint: u32, index: usize) -> LinearTermFfi {
+        let (var, coefficient) = self.inner.constraint_term(ConstraintId(constraint), index);
+        LinearTermFfi {
+            var: var.0,
+            coefficient,
         }
     }
 
@@ -500,6 +560,21 @@ pub fn new_solver(config: &Config) -> Box<Solver> {
         inner,
         trace_path: config.trace_path.clone(),
     })
+}
+
+/// Parse a model through the same Rust parser as the main command-line driver.
+pub fn load_solver(config: &Config, path: &str, clamp: bool) -> Result<Box<Solver>, FfiError> {
+    let content =
+        crate::lp_parser::read_lp_file(path).map_err(|error| FfiError(error.to_string()))?;
+    let format = crate::lp_parser::detect_input_format(std::path::Path::new(path));
+    let (model, _) = crate::lp_parser::parse_cli_input(&content, format, clamp)
+        .map_err(|error| FfiError(error.to_string()))?;
+    let mut inner = crate::solver::Solver::from_model_with_budget(model, config.tick_budget);
+    inner.set_collect_certificate(true);
+    Ok(Box::new(Solver {
+        inner,
+        trace_path: config.trace_path.clone(),
+    }))
 }
 
 /// Set the absolute exponent ceiling E for the dyadic finest-step rule.

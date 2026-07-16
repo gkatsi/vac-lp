@@ -4,11 +4,14 @@
 //! Supports incremental use: `add_constraint`, `decompose_slack`,
 //! `modify_constraint`, and repeated `solve()` calls.
 
+use std::cell::OnceCell;
 use std::io::Write;
 use std::time::Duration;
 use std::time::Instant;
 
-use num_traits::Zero;
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use num_traits::{Signed, ToPrimitive, Zero};
 
 use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
@@ -192,6 +195,67 @@ fn collect_domain_rows(
     rows
 }
 
+fn reverse_domain_rows(
+    rows: &[[Option<ConstraintId>; 2]],
+    num_constraints: usize,
+) -> Vec<Option<(VarId, u8)>> {
+    let mut reverse = vec![None; num_constraints];
+    for (var_index, bounds) in rows.iter().enumerate() {
+        for (side, row) in bounds.iter().enumerate() {
+            if let Some(row) = row {
+                reverse[row.0 as usize] = Some((VarId(var_index as u32), side as u8));
+            }
+        }
+    }
+    reverse
+}
+
+fn to_big_rational(value: Rational) -> BigRational {
+    BigRational::new(BigInt::from(*value.numer()), BigInt::from(*value.denom()))
+}
+
+fn narrow_big_rational(value: BigRational) -> Option<Rational> {
+    Some(Rational::new(
+        value.numer().to_i64()?,
+        value.denom().to_i64()?,
+    ))
+}
+
+fn compute_box_adjustments(
+    matrix: &ConstraintMatrix,
+    objective: &[i64],
+    row_multipliers: &[Rational],
+    closure: &[Option<bool>],
+    unit_multipliers: &[Option<Rational>],
+) -> Vec<Option<Rational>> {
+    let mut priced = vec![BigRational::zero(); objective.len()];
+    for (row, &multiplier) in row_multipliers.iter().enumerate() {
+        let multiplier = to_big_rational(multiplier);
+        for (column, coefficient) in matrix.row(ConstraintId(row as u32)) {
+            priced[column.0 as usize] += &multiplier * BigInt::from(coefficient);
+        }
+    }
+    for (var_index, value) in closure.iter().copied().enumerate() {
+        let Some(value) = value else { continue };
+        let Some(unit) = unit_multipliers[var_index] else {
+            continue;
+        };
+        let unit = to_big_rational(unit);
+        if value {
+            priced[var_index] += unit;
+        } else {
+            priced[var_index] -= unit;
+        }
+    }
+    priced
+        .into_iter()
+        .zip(objective)
+        .map(|(price, &coefficient)| {
+            narrow_big_rational(BigRational::from_integer(BigInt::from(coefficient)) - price)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixingKind {
     BoundConsistency,
@@ -289,6 +353,7 @@ struct Decomposition {
 struct EmbeddedGroup {
     closure: Vec<Option<bool>>,
     unit_multipliers: Vec<Option<Rational>>,
+    box_adjustments: OnceCell<Vec<Option<Rational>>>,
 }
 
 pub struct Solver {
@@ -354,12 +419,22 @@ pub struct Solver {
     last_stats: SolveStats,
     /// Public constraint -> internal constraint.
     public_to_internal_constraint: Vec<Option<ConstraintId>>,
+    /// Public IDs of ordinary model rows, in insertion order. Derived unit
+    /// rows share the public ID namespace but are exported separately.
+    public_model_constraints: Vec<ConstraintId>,
     /// Certificate-only unit row represented by each public constraint ID.
     public_unit_constraint: Vec<Option<(VarId, bool)>>,
     /// Stable unit-row ID for each variable once it becomes fixed.
     unit_row_for_var: Vec<[Option<ConstraintId>; 2]>,
     /// Internal canonical box-bound rows for each variable: lower, then upper.
     domain_row_for_var: Vec<[Option<ConstraintId>; 2]>,
+    /// Reverse lookup for canonical box-bound rows. Non-selected and non-bound
+    /// internal rows contain `None`.
+    domain_side_for_internal: Vec<Option<(VarId, u8)>>,
+    /// Residual column price assigned to each variable's selected box row in
+    /// the final exported dual. Positive values price the lower row; negative
+    /// values price the upper row.
+    final_box_adjustment: Vec<Rational>,
     /// New fixing events produced by the most recent solve, in derivation order.
     /// Events returned by an earlier solve are not repeated.
     fixing_events: Vec<FixingEvent>,
@@ -407,9 +482,12 @@ impl Solver {
             last_ticks: 0,
             last_stats: SolveStats::default(),
             public_to_internal_constraint: Vec::new(),
+            public_model_constraints: Vec::new(),
             public_unit_constraint: Vec::new(),
             unit_row_for_var: Vec::new(),
             domain_row_for_var: Vec::new(),
+            domain_side_for_internal: Vec::new(),
+            final_box_adjustment: Vec::new(),
             fixing_events: Vec::new(),
             var_names: Vec::new(),
             warm_start_dirty: false,
@@ -452,6 +530,7 @@ impl Solver {
             })
             .collect();
         let domain_row_for_var = collect_domain_rows(&matrix, obj.len());
+        let domain_side_for_internal = reverse_domain_rows(&domain_row_for_var, num_constraints);
         Self {
             obj: obj.clone(),
             constraints,
@@ -475,9 +554,17 @@ impl Solver {
             public_to_internal_constraint: (0..num_constraints)
                 .map(|i| Some(ConstraintId(i as u32)))
                 .collect(),
+            public_model_constraints: (0..num_constraints)
+                .map(|i| ConstraintId(i as u32))
+                .collect(),
             public_unit_constraint: vec![None; num_constraints],
             unit_row_for_var: vec![[None; 2]; obj.len()],
             domain_row_for_var,
+            domain_side_for_internal,
+            final_box_adjustment: obj
+                .iter()
+                .map(|&coefficient| Rational::from(coefficient))
+                .collect(),
             fixing_events: Vec::new(),
             var_names,
             warm_start_dirty: false,
@@ -507,6 +594,7 @@ impl Solver {
         self.rc.push_variable(obj_coeff);
         self.unit_row_for_var.push([None; 2]);
         self.domain_row_for_var.push([None; 2]);
+        self.final_box_adjustment.push(Rational::from(obj_coeff));
         self.warm_start_dirty = true;
         self.csc_dirty = true;
         id
@@ -540,9 +628,15 @@ impl Solver {
         self.matrix.push_row(terms, rhs, is_equality);
         self.rc.push_constraint();
         self.public_to_internal_constraint.push(Some(internal_id));
+        self.public_model_constraints.push(id);
         self.public_unit_constraint.push(None);
+        self.domain_side_for_internal.push(None);
         if let Some((var, side)) = canonical_domain_row(terms, rhs, is_equality) {
+            if let Some(previous) = self.domain_row_for_var[var.0 as usize][side] {
+                self.domain_side_for_internal[previous.0 as usize] = None;
+            }
             self.domain_row_for_var[var.0 as usize][side] = Some(internal_id);
+            self.domain_side_for_internal[internal_id.0 as usize] = Some((var, side as u8));
         }
         self.csc_dirty = true;
         id
@@ -777,11 +871,13 @@ impl Solver {
             self.embedded_groups.push(EmbeddedGroup {
                 closure: prefix_closure.clone(),
                 unit_multipliers,
+                box_adjustments: OnceCell::new(),
             });
             for &(var, value) in group.fixings() {
                 prefix_closure[var.0 as usize] = Some(value);
             }
         }
+        self.refresh_final_box_adjustments(&effective_obj);
         result
     }
 
@@ -874,14 +970,26 @@ impl Solver {
 
     pub fn certificate_group_multiplier(
         &self,
-        group: usize,
+        group_index: usize,
         constraint: ConstraintId,
     ) -> Option<Rational> {
         let index = constraint.0 as usize;
-        let group = self.certificate.get(group)?;
+        let group = self.certificate.get(group_index)?;
         match *self.public_to_internal_constraint.get(index)? {
-            Some(internal) => ((internal.0 as usize) < group.num_multipliers())
-                .then(|| group.multiplier(internal.0 as usize)),
+            Some(internal) => {
+                if internal.0 as usize >= group.num_multipliers() {
+                    return None;
+                }
+                let mut multiplier = group.multiplier(internal.0 as usize);
+                if let Some((var, side)) = self.domain_side_for_internal[internal.0 as usize] {
+                    let adjustments = self.certificate_group_box_adjustments(group_index)?;
+                    let adjustment = adjustments[var.0 as usize]?;
+                    if (side == 0 && adjustment > rzero()) || (side == 1 && adjustment < rzero()) {
+                        multiplier = checked_add_wide(multiplier, adjustment.abs())?;
+                    }
+                }
+                Some(multiplier)
+            }
             None => self
                 .public_unit_constraint
                 .get(index)?
@@ -1023,11 +1131,26 @@ impl Solver {
         }
     }
 
-    /// Dual multiplier (`rc_slack[i]`) for constraint `i`.
+    /// Dual multiplier for constraint `i`.
+    ///
+    /// Canonical box-bound rows absorb the corresponding bound reduced cost:
+    /// `x >= 0` receives `rc1(x)` and `-x >= -1` receives `rc0(x)`. This lifts
+    /// the solver's implicit-bound dual representation to the explicit rows
+    /// supplied through the public API.
     pub fn dual_multiplier(&self, constraint: ConstraintId) -> Rational {
         let index = constraint.0 as usize;
         match self.public_to_internal_constraint[index] {
-            Some(internal) => to_r(self.rc.rc_slack(internal)),
+            Some(internal) => {
+                let mut multiplier = to_r(self.rc.rc_slack(internal));
+                if let Some((var, side)) = self.domain_side_for_internal[internal.0 as usize] {
+                    let adjustment = self.final_box_adjustment[var.0 as usize];
+                    if (side == 0 && adjustment > rzero()) || (side == 1 && adjustment < rzero()) {
+                        multiplier = checked_add_wide(multiplier, adjustment.abs())
+                            .expect("exported box-row multiplier fits the Rational interface");
+                    }
+                }
+                multiplier
+            }
             None => {
                 let (var, value) = self.public_unit_constraint[index]
                     .expect("certificate-only row has unit metadata");
@@ -1058,6 +1181,72 @@ impl Solver {
         to_r(self.rc.delta_zero()) + self.objective_sum_negative()
     }
 
+    /// Number of variables in the current internal model.
+    pub fn num_variables(&self) -> usize {
+        self.obj.len()
+    }
+
+    /// Number of ordinary model rows available for export.
+    ///
+    /// Use [`constraint_id`](Self::constraint_id) to map each dense enumeration
+    /// index to its stable public constraint ID. Derived unit rows share that
+    /// public ID namespace but are exported through the fixing APIs instead.
+    pub fn num_constraints(&self) -> usize {
+        self.public_model_constraints.len()
+    }
+
+    /// Stable public ID of the `index`-th ordinary model row.
+    pub fn constraint_id(&self, index: usize) -> ConstraintId {
+        self.public_model_constraints[index]
+    }
+
+    /// Original objective coefficient for `var`.
+    pub fn objective_coefficient(&self, var: VarId) -> i64 {
+        self.obj[var.0 as usize]
+    }
+
+    /// Right-hand side and equality flag for a public row.
+    pub fn constraint_metadata(&self, constraint: ConstraintId) -> (i64, bool) {
+        let index = constraint.0 as usize;
+        match self.public_to_internal_constraint[index] {
+            Some(internal) => {
+                let row = &self.constraints[internal.0 as usize];
+                (row.rhs, row.is_equality)
+            }
+            None => {
+                let (_, value) = self.public_unit_constraint[index]
+                    .expect("certificate-only row has unit metadata");
+                (i64::from(value), false)
+            }
+        }
+    }
+
+    /// Number of stored terms in a public row.
+    pub fn constraint_num_terms(&self, constraint: ConstraintId) -> usize {
+        let index = constraint.0 as usize;
+        match self.public_to_internal_constraint[index] {
+            Some(internal) => self.constraints[internal.0 as usize].terms.len(),
+            None => {
+                self.public_unit_constraint[index].expect("certificate-only row has unit metadata");
+                1
+            }
+        }
+    }
+
+    /// A stored term in a public row.
+    pub fn constraint_term(&self, constraint: ConstraintId, index: usize) -> (VarId, i64) {
+        let constraint_index = constraint.0 as usize;
+        match self.public_to_internal_constraint[constraint_index] {
+            Some(internal) => self.constraints[internal.0 as usize].terms[index],
+            None => {
+                assert_eq!(index, 0, "unit rows contain exactly one term");
+                let (var, value) = self.public_unit_constraint[constraint_index]
+                    .expect("certificate-only row has unit metadata");
+                (var, if value { 1 } else { -1 })
+            }
+        }
+    }
+
     /// Ticks elapsed in the last `solve()` call.
     pub fn ticks_elapsed(&self) -> u64 {
         self.last_ticks
@@ -1071,6 +1260,7 @@ impl Solver {
     /// Directly set the signed rc for a variable. For test setup only.
     pub fn set_signed_rc(&mut self, var: VarId, value: Rational) {
         self.rc.set_signed(var, from_r(value));
+        self.refresh_final_box_adjustment(var);
     }
 
     // ── Incrementality ────────────────────────────────────────────────────────
@@ -1163,6 +1353,8 @@ impl Solver {
             self.rc.set_signed(ov, -old_rc_slack);
         }
         self.rc.set_rc_slack(internal_c, ActiveScalar::from(0));
+        let effective_obj = self.effective_objective();
+        self.refresh_final_box_adjustments(&effective_obj);
 
         Ok((order_vars, excess_vars))
     }
@@ -1206,10 +1398,72 @@ impl Solver {
         cd.is_equality = is_equality;
 
         self.rebuild_matrix();
+        let effective_obj = self.effective_objective();
+        self.refresh_final_box_adjustments(&effective_obj);
         self.warm_start_dirty = true;
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
+
+    fn certificate_group_box_adjustments(&self, group_index: usize) -> Option<&[Option<Rational>]> {
+        let group = self.certificate.get(group_index)?;
+        let embedded = self.embedded_groups.get(group_index)?;
+        Some(
+            embedded
+                .box_adjustments
+                .get_or_init(|| {
+                    let row_multipliers = (0..group.num_multipliers())
+                        .map(|row| group.multiplier(row))
+                        .collect::<Vec<_>>();
+                    compute_box_adjustments(
+                        &self.matrix,
+                        &self.obj,
+                        &row_multipliers,
+                        &embedded.closure,
+                        &embedded.unit_multipliers,
+                    )
+                })
+                .as_slice(),
+        )
+    }
+
+    fn refresh_final_box_adjustments(&mut self, effective_obj: &[i64]) {
+        self.final_box_adjustment.clear();
+        self.final_box_adjustment.reserve(self.obj.len());
+        for (var_index, (&objective, &effective)) in self.obj.iter().zip(effective_obj).enumerate()
+        {
+            let objective_residual = Rational::from(objective - effective);
+            let adjustment = checked_add_wide(
+                objective_residual,
+                -to_r(self.rc.rc_signed(VarId(var_index as u32))),
+            )
+            .expect("exported box-row adjustment fits the Rational interface");
+            self.final_box_adjustment.push(adjustment);
+        }
+    }
+
+    fn refresh_final_box_adjustment(&mut self, var: VarId) {
+        let index = var.0 as usize;
+        let objective = self.obj[index];
+        let effective = self.effective_objective_coefficient(objective);
+        self.final_box_adjustment[index] = checked_add_wide(
+            Rational::from(objective - effective),
+            -to_r(self.rc.rc_signed(var)),
+        )
+        .expect("exported box-row adjustment fits the Rational interface");
+    }
+
+    fn rebuild_domain_row_indexes(&mut self) {
+        self.domain_row_for_var = collect_domain_rows(&self.matrix, self.obj.len());
+        self.domain_side_for_internal =
+            reverse_domain_rows(&self.domain_row_for_var, self.matrix.num_constraints());
+    }
+
+    fn invalidate_export_caches(&mut self) {
+        for group in &mut self.embedded_groups {
+            group.box_adjustments.take();
+        }
+    }
 
     /// Rebuild the CSR from `self.constraints` (used after modify/decompose).
     fn rebuild_matrix(&mut self) {
@@ -1217,7 +1471,8 @@ impl Solver {
         for cd in &self.constraints {
             self.matrix.push_row(&cd.terms, cd.rhs, cd.is_equality);
         }
-        self.domain_row_for_var = collect_domain_rows(&self.matrix, self.obj.len());
+        self.rebuild_domain_row_indexes();
+        self.invalidate_export_caches();
         self.csc_dirty = true;
     }
 
@@ -1424,11 +1679,18 @@ impl Solver {
     }
 
     fn effective_objective(&self) -> Vec<i64> {
+        self.obj
+            .iter()
+            .map(|&coefficient| self.effective_objective_coefficient(coefficient))
+            .collect()
+    }
+
+    fn effective_objective_coefficient(&self, coefficient: i64) -> i64 {
         let Some(ceiling) = self.objective_ceiling() else {
-            return self.obj.clone();
+            return coefficient;
         };
         let cap = floor_toward_zero(ceiling.max(rzero()));
-        self.obj.iter().map(|&c| c.clamp(-cap, cap)).collect()
+        coefficient.clamp(-cap, cap)
     }
 
     fn internal_var_names(&self) -> Vec<String> {
@@ -1540,5 +1802,38 @@ mod tests {
         assert_eq!(result, SolveResult::InvalidModel);
         assert_eq!(s.matrix.num_constraints(), 1);
         assert_eq!(s.public_to_internal_constraint.len(), 1);
+    }
+
+    #[test]
+    fn box_adjustment_accumulation_survives_large_cancelling_products() {
+        let mut matrix = ConstraintMatrix::empty();
+        matrix.push_row(&[(VarId(0), i64::MAX)], 0, true);
+        matrix.push_row(&[(VarId(0), -i64::MAX)], 0, true);
+
+        let adjustments = compute_box_adjustments(&matrix, &[0], &[r(2), r(2)], &[None], &[None]);
+
+        assert_eq!(adjustments, vec![Some(r(0))]);
+    }
+
+    #[test]
+    fn canonical_domain_rows_have_constant_time_reverse_lookup() {
+        let mut solver = Solver::new();
+        let variable = solver.add_variable(1);
+        let first_lower = solver.add_constraint(&[(variable, 1)], 0, false);
+        let upper = solver.add_constraint(&[(variable, -1)], -1, false);
+        let selected_lower = solver.add_constraint(&[(variable, 1)], 0, false);
+
+        assert_eq!(
+            solver.domain_side_for_internal[first_lower.0 as usize],
+            None
+        );
+        assert_eq!(
+            solver.domain_side_for_internal[upper.0 as usize],
+            Some((variable, 1))
+        );
+        assert_eq!(
+            solver.domain_side_for_internal[selected_lower.0 as usize],
+            Some((variable, 0))
+        );
     }
 }

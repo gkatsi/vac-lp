@@ -3,7 +3,7 @@ default:
   # bump deliberately and re-run `cargo clippy --workspace --all-targets`.
   image: rust:1.96.0
   before_script:
-    - apt-get update -qq && apt-get install -y -qq g++
+    - apt-get update -qq && apt-get install -y -qq g++ libboost-dev
     - rustup component add rustfmt clippy
 
 variables:
@@ -69,6 +69,8 @@ binary-smoke:
     - cargo build -p vac-lp --bin vac-lp
     - cargo run -p vac-lp --bin vac-lp -- --clamp instances/fixtures/worked_example.lp
     - cargo run -p vac-lp --bin vac-lp -- --clamp --output-format json instances/fixtures/worked_example.lp
+    - ./scripts/build_ffi_driver.sh
+    - ./target/release/vac-lp-ffi --clamp instances/fixtures/worked_example.lp
     - cargo build -p vac-calibrate
 
 # ── Bench (compile check only) ────────────────────────────────────────────────

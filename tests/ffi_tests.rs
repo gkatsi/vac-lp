@@ -63,7 +63,6 @@ fn solve_model_through_rust_api(model: &Model) -> (SolveStatus, Rational, Ration
         if solver.crisp_value(var) == 2 {
             reconstructed += ffi_rational(solver.fold_unit_multiplier(var));
         }
-        reconstructed -= ffi_rational(solver.reduced_cost(var, false));
     }
 
     (result.stop_reason, reported, reconstructed)
@@ -194,18 +193,18 @@ fn lower_bound_accessor_matches_solve_result() {
 fn negative_objective_api_bound_matches_exported_dual() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    let x = add_var!(solver, -1);
+    let _x = add_var!(solver, -1);
 
     let result = solver.solve();
 
     assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
     assert_eq!((result.lower_bound_num, result.lower_bound_den), (-1, 1));
 
-    // `add_var!` creates x >= 0 and -x >= -1 as public rows 0 and 1.
-    // Reconstruct Σ y_i b_i - rc0(x), the dual lower bound exported over FFI.
+    // The explicit upper-bound row absorbs the implicit bound reduced cost, so
+    // the reported row duals alone reconstruct the lower bound.
     let upper = solver.dual_multiplier(1);
-    let rc0 = solver.reduced_cost(x, false);
-    let reconstructed = Rational::new(-upper.num, upper.den) - Rational::new(rc0.num, rc0.den);
+    assert_eq!((upper.num, upper.den), (1, 1));
+    let reconstructed = Rational::new(-upper.num, upper.den);
     assert_eq!(reconstructed, Rational::from(-1));
     assert_eq!(
         reconstructed,
@@ -274,6 +273,19 @@ fn decompose_slack_returns_first_order_var_id() {
     assert!(first_var.is_ok(), "decompose_slack should succeed");
     // The first order var ID should be 2 (after x0=0, x1=1).
     assert_eq!(first_var.unwrap(), 2);
+
+    // Slack decomposition appended a hidden chain row. A later public row's
+    // ID therefore differs from its internal matrix index, but dense model-row
+    // enumeration must still return the public ID used by every accessor.
+    let later = solver.add_constraint(&[x0], &[2], 1, true);
+    let last_index = solver.num_constraints() - 1;
+    assert_eq!(solver.constraint_id(last_index), later);
+    assert_eq!(solver.constraint_rhs(later), 1);
+    assert!(solver.constraint_is_equality(later));
+    assert_eq!(solver.constraint_num_terms(later), 1);
+    let term = solver.constraint_term(later, 0);
+    assert_eq!((term.var, term.coefficient), (x0, 2));
+    let _ = solver.dual_multiplier(later);
 }
 
 #[test]

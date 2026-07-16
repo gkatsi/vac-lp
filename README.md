@@ -176,6 +176,34 @@ if (result.stop_reason == vac_lp::SolveStatus::VACConsistent) {
 The static library is built automatically by Cargo: `target/debug/libvac_lp.a` (or
 `target/release/libvac_lp.a`). Link it with `-lpthread -ldl`.
 
+### Standalone FFI driver and validation
+
+`cxx/src/driver.cc` is a retained C++ command-line driver that loads and solves
+through the public FFI. It exports the complete dual and both reduced costs for
+every variable, then independently verifies inequality-multiplier signs, zero
+dual slack in every column, lower-bound reconstruction, reduced-cost
+non-negativity, and node consistency using arbitrary-precision arithmetic.
+Its JSON `validation_status` is `passed` for a checked dual, `requires-veripb`
+for an infeasible result, `not-applicable` for an invalid model, or `disabled`
+when invoked with `--no-validate`.
+
+```bash
+scripts/build_ffi_driver.sh
+target/release/vac-lp-ffi --clamp instances/fixtures/worked_example.lp
+```
+
+To compare it with the Rust command-line driver over every regression instance
+and every path selected by `instances/miplib-2017-interesting.csv`:
+
+```bash
+scripts/compare_ffi_driver.py --require-all > comparison.tsv
+```
+
+The comparison alternates driver order, reports median solve/load/validation
+and process-wall times, and requires exact agreement on the bound, stop reason,
+and deterministic tick count. Use `--repetitions N` to change the default of
+three repetitions.
+
 ## Standalone binary
 
 ```
@@ -253,7 +281,9 @@ machine, not to adjust to each individual user's hardware.
 
 ## Building
 
-**Requirements**: Rust stable (edition 2024), `g++` for the C++ bridge tests (optional).
+**Requirements**: Rust stable (edition 2024), `g++` for the C++ bridge tests
+(optional), and Boost headers for the standalone FFI driver's arbitrary-precision
+validator.
 
 ```bash
 cargo build                           # debug build

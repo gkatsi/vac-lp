@@ -25,6 +25,29 @@ fn solve_rejects_a_variable_missing_explicit_domain_rows() {
     assert_eq!(solver.solve(), SolveResult::InvalidModel);
 }
 
+#[test]
+fn explicit_domain_rows_report_bound_dual_multipliers() {
+    let mut solver = Solver::new();
+    let positive = solver.add_variable(2);
+    let positive_lower = solver.add_constraint(&[(positive, 1)], 0, false);
+    let positive_upper = solver.add_constraint(&[(positive, -1)], -1, false);
+    let negative = solver.add_variable(-3);
+    let negative_lower = solver.add_constraint(&[(negative, 1)], 0, false);
+    let negative_upper = solver.add_constraint(&[(negative, -1)], -1, false);
+
+    assert_eq!(solver.solve(), SolveResult::VACConsistent);
+    assert_eq!(solver.dual_multiplier(positive_lower), r(2));
+    assert_eq!(solver.dual_multiplier(positive_upper), r(0));
+    assert_eq!(solver.dual_multiplier(negative_lower), r(0));
+    assert_eq!(solver.dual_multiplier(negative_upper), r(3));
+
+    let reconstructed = solver.dual_multiplier(positive_lower) * r(0)
+        + solver.dual_multiplier(positive_upper) * r(-1)
+        + solver.dual_multiplier(negative_lower) * r(0)
+        + solver.dual_multiplier(negative_upper) * r(-1);
+    assert_eq!(reconstructed, solver.lower_bound());
+}
+
 // ── Basic API: worked example §2.9 ───────────────────────────────────────────
 
 #[test]
@@ -599,4 +622,149 @@ fn solve_verbose_reports_foic_iterations() {
     if let (Some(fv), Some(lf)) = (first_vac, last_foic) {
         assert!(lf < fv, "F∅IC iterations must precede VAC iterations");
     }
+}
+
+// ── Exported certificates price client box rows like any other row ───────────
+
+// vac-lp works with reduced costs internally, but its exported certificates
+// must look like a traditional LP solver's: one dual multiplier per client
+// row — box rows included — with zero dual slack on every column,
+//
+//     Σ_i y_i·A_ij + y_lb_j − y_ub_j + (crisp unit-row fold) = c_j ,
+//
+// so a client can reconstruct the reported bound from the exported
+// multipliers alone, with no access to internal reduced-cost state.
+//
+// Shared scenario: min 3·x0 + 5·x1 s.t. x0 + x1 >= 1, ub = 4. The initial
+// vertex (x0 = 1, bound 3) has rc(x1) = 2 and 3 + 2 > 4, so x1 is rc-fixed
+// false and bound consistency then forces x0 true; the final bound is 3.
+
+struct BoxColumn {
+    var: vac_lp::model::VarId,
+    objective: i64,
+    lower: vac_lp::model::ConstraintId,
+    upper: vac_lp::model::ConstraintId,
+}
+
+fn add_box_column(s: &mut Solver, objective: i64) -> BoxColumn {
+    let var = s.add_variable(objective);
+    let lower = s.add_constraint(&[(var, 1)], 0, false);
+    let upper = s.add_constraint(&[(var, -1)], -1, false);
+    BoxColumn {
+        var,
+        objective,
+        lower,
+        upper,
+    }
+}
+
+fn box_pricing_scenario() -> (Solver, vac_lp::model::ConstraintId, [BoxColumn; 2]) {
+    let mut s = Solver::new();
+    let x0 = add_box_column(&mut s, 3);
+    let x1 = add_box_column(&mut s, 5);
+    let core = s.add_constraint(&[(x0.var, 1), (x1.var, 1)], 1, false);
+    s.set_upper_bound(r(4));
+    s.set_collect_certificate(true);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), r(3));
+    assert_eq!(s.fixed_literals(), &[(x1.var, false)]);
+    (s, core, [x0, x1])
+}
+
+#[test]
+fn final_certificate_has_zero_dual_slack_per_column() {
+    let (s, core, columns) = box_pricing_scenario();
+
+    // Both the row multipliers and the crisp unit-row folds are part of the
+    // same exported combination: rebalancing weight between them (e.g. when
+    // a fixing drains a row into a unit fold) must keep every column's
+    // slack at zero, which pins the box duals of the row's other columns.
+    for column in &columns {
+        let unit = match s.crisp_closure()[column.var.0 as usize] {
+            Some(true) => s.fold_unit_multiplier(column.var).unwrap_or(r(0)),
+            Some(false) => -s.fold_unit_multiplier(column.var).unwrap_or(r(0)),
+            None => r(0),
+        };
+        let priced = s.dual_multiplier(core) + s.dual_multiplier(column.lower)
+            - s.dual_multiplier(column.upper)
+            + unit;
+        assert_eq!(
+            priced,
+            r(column.objective),
+            "column {:?}: exported dual slack must be zero",
+            column.var
+        );
+    }
+
+    // The same combination prices the reported bound: Σ y_i·b_i over the
+    // core row (b = 1), the box uppers (b = −1), and the crisp unit rows
+    // (b = 1 for a true fix, 0 for a false fix).
+    let mut value = s.dual_multiplier(core);
+    for column in &columns {
+        value -= s.dual_multiplier(column.upper);
+        if s.crisp_closure()[column.var.0 as usize] == Some(true) {
+            value += s.fold_unit_multiplier(column.var).unwrap_or(r(0));
+        }
+    }
+    assert_eq!(value, s.lower_bound());
+}
+
+#[test]
+fn fixing_certificate_groups_price_client_box_rows() {
+    let (s, core, columns) = box_pricing_scenario();
+
+    let num_groups = s.certificate_groups().len();
+    assert!(num_groups > 0, "expected collected certificate groups");
+
+    // Each fixing group is a complete dual certificate in its own right and
+    // must price the client box rows exactly like the final certificate does
+    // (`certificate_group_multiplier` on a box-row id, not internal rc state).
+    for group in 0..num_groups {
+        let multiplier = |id| s.certificate_group_multiplier(group, id).unwrap_or(r(0));
+        for column in &columns {
+            let unit = match s.certificate_group_crisp_value(group, column.var) {
+                Some(true) => s
+                    .certificate_group_unit_multiplier(group, column.var)
+                    .unwrap_or(r(0)),
+                Some(false) => -s
+                    .certificate_group_unit_multiplier(group, column.var)
+                    .unwrap_or(r(0)),
+                None => r(0),
+            };
+            let priced =
+                multiplier(core) + multiplier(column.lower) - multiplier(column.upper) + unit;
+            assert_eq!(
+                priced,
+                r(column.objective),
+                "group {group} column {:?}: exported dual slack must be zero",
+                column.var
+            );
+        }
+    }
+}
+
+#[test]
+fn public_row_inspection_remains_aligned_after_a_derived_unit_row() {
+    let (mut solver, _core, columns) = box_pricing_scenario();
+    let event = solver
+        .fixing_events()
+        .first()
+        .copied()
+        .expect("scenario must produce a derived unit row");
+
+    let later = solver.add_constraint(&[(columns[0].var, 2)], 1, true);
+
+    assert_ne!(later.0 as usize, solver.num_constraints() - 1);
+    assert_eq!(solver.constraint_id(solver.num_constraints() - 1), later);
+    assert_eq!(solver.constraint_metadata(event.unit_row), (0, false));
+    assert_eq!(solver.constraint_num_terms(event.unit_row), 1);
+    assert_eq!(solver.constraint_term(event.unit_row, 0), (event.var, -1));
+    assert_eq!(solver.constraint_metadata(later), (1, true));
+    assert_eq!(solver.constraint_num_terms(later), 1);
+    assert_eq!(solver.constraint_term(later, 0), (columns[0].var, 2));
+
+    // Both accessors consume exactly the same public IDs even though `later`
+    // maps past the derived row to a different internal matrix index.
+    let _ = solver.dual_multiplier(event.unit_row);
+    let _ = solver.dual_multiplier(later);
 }
