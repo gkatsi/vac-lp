@@ -39,7 +39,10 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
 use crate::ticks::{
     TickCounter,
-    costs::{F0IC_CONSTRAINT_BETA, FOLD_ALPHA, FOLD_BETA, REPLAY_ALPHA, REPLAY_BETA},
+    costs::{
+        DOMAIN_WASTE_SWEEP_ALPHA, F0IC_CONSTRAINT_BETA, FOLD_ALPHA, FOLD_BETA, REPLAY_ALPHA,
+        REPLAY_BETA,
+    },
 };
 use crate::trail::{PropQueue, PropagationKind, Reason, Trail};
 
@@ -122,6 +125,9 @@ pub struct VacStats {
     pub conflict_cutoff_cancellations: u64,
     /// Domain-bound rows added to eliminate those later assignments.
     pub conflict_cutoff_bound_rows: u64,
+    /// Box-bound pairs whose mutual dual waste was eagerly cancelled into
+    /// `δ_∅` right after an applied conflict direction.
+    pub eager_domain_harvests: u64,
     /// Conflict analyses that returned a valid direction.
     pub conflict_selected_directions: u64,
     /// Total nonzero variable coefficients in selected conflict directions.
@@ -1525,6 +1531,59 @@ fn find_domain_bound_rows(
         }
     }
     (lower, upper)
+}
+
+/// Eagerly cancel the box-bound pair waste left behind by an applied conflict
+/// direction. Conflict-analysis weakening deposits dual mass on the box-bound
+/// rows, and mass on *both* rows of a pair prices the vacuous `0 >= -1` —
+/// pure waste no EPT/F∅IC move can reclaim (their moves only ever raise row
+/// duals). Without this pass the waste hides `δ_∅` mass until solve exit,
+/// weakening the mid-run `δ_∅ >= ub` conflict test and the `δ_∅ + rc >= ub`
+/// fixing scans.
+///
+/// Only the pure pair cancellation is performed eagerly: it leaves every
+/// reduced cost untouched, so rc-driven heuristics (virtual seeding, theta
+/// scheduling, knapsack pricing) see exactly the state they would have seen
+/// without it, while `δ_∅` gets strictly stronger. The rc-opposing
+/// projections are deliberately left to the solve-exit canonicalization
+/// ([`ReducedCosts::harvest_domain_pair`]): draining rc into `δ_∅` mid-run
+/// starves those heuristics and measurably weakens final bounds.
+///
+/// Sweeps the box-bound rows among the direction's dirty slack rows — the
+/// only place a new deposit can land — and returns the number of pairs
+/// cancelled.
+fn cancel_direction_domain_waste(
+    matrix: &ConstraintMatrix,
+    rc: &mut ReducedCosts,
+    lower_bounds: &[Option<ConstraintId>],
+    upper_bounds: &[Option<ConstraintId>],
+    dir: &Direction,
+    ticks: &mut TickCounter,
+) -> u64 {
+    ticks.charge(dir.dirty_slacks().len() as u64 * DOMAIN_WASTE_SWEEP_ALPHA);
+    let mut count = 0u64;
+    for &i in dir.dirty_slacks() {
+        if matrix.is_equality(i) || matrix.row_len(i) != 1 {
+            continue;
+        }
+        let (j, _) = matrix
+            .row(i)
+            .next()
+            .expect("row_len == 1 guarantees exactly one entry");
+        let (Some(lower), Some(upper)) = (lower_bounds[j.0 as usize], upper_bounds[j.0 as usize])
+        else {
+            continue;
+        };
+        if i != lower && i != upper {
+            continue;
+        }
+        // A pair whose rows are both dirty is cancelled on the first visit
+        // and no-ops on the second, so it is counted once.
+        if rc.cancel_domain_pair_waste(lower, upper) {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Reusable scratch for [`weaken_direction_with_root_units`], threaded from the
@@ -3362,6 +3421,14 @@ pub fn vac_with_stats(
                         consecutive_discards = 0;
                         continue;
                     }
+                    stats.eager_domain_harvests += cancel_direction_domain_waste(
+                        problem.matrix,
+                        rc,
+                        &lower_bounds,
+                        &upper_bounds,
+                        &dir,
+                        ticks,
+                    );
                     stats.ept_steps += 1;
                     if Dyadic::from_rational_exact(k).is_none() {
                         stats.nondyadic_steps += 1;
@@ -3451,6 +3518,14 @@ pub fn vac_with_stats(
                         continue;
                     }
                     apply_prepared_headroom_capped_effects(rc, &ept_buffers);
+                    stats.eager_domain_harvests += cancel_direction_domain_waste(
+                        problem.matrix,
+                        rc,
+                        &lower_bounds,
+                        &upper_bounds,
+                        &dir,
+                        ticks,
+                    );
                     if Dyadic::from_rational_exact(applied_k).is_none() {
                         stats.nondyadic_steps += 1;
                     }

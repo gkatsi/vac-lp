@@ -223,6 +223,27 @@ fn complete_root_closure_skips_optimization() {
     assert_eq!(solver.stats().theta_levels, 0);
 }
 
+/// Conflict-analysis weakening parks dual mass on both hidden box-bound rows
+/// of a column; the pair prices the vacuous `0 >= -1`, and no EPT/F∅IC move
+/// can reclaim the waste (their moves only ever raise row duals), so the
+/// post-step eager cancellation must bank it into `δ_∅` mid-run. Regression
+/// guard that the cancellation stays wired into the applied-direction path on
+/// both backends.
+#[test]
+fn eager_domain_dual_harvest_fires_mid_run() {
+    let input = std::fs::read_to_string("instances/fixtures/eager-domain-dual-harvest.lp").unwrap();
+    let model = parse_fixture_lp(&input);
+    let mut solver = Solver::from_model_with_budget(model, u64::MAX);
+
+    assert_eq!(solver.solve(), SolveResult::VACConsistent);
+    assert_eq!(solver.lower_bound(), r(9));
+    assert!(
+        solver.stats().eager_domain_harvests > 0,
+        "conflict weakening should park mutual dual mass on a box-bound pair \
+         and the post-step cancellation should reclaim it"
+    );
+}
+
 // Compares against exact rational LP optima in expected.tsv; the dyadic backend
 // coarsens to different (still valid) bounds, covered by dyadic_regression.sh.
 #[cfg(not(feature = "dyadic"))]
@@ -278,6 +299,11 @@ fn regression_test_instances_match_expected_bounds() {
             "dyadic-to-r-overflow.lp",
             SolveResult::VACConsistent,
             rat(1, 6),
+        ),
+        (
+            "eager-domain-dual-harvest.lp",
+            SolveResult::VACConsistent,
+            r(9),
         ),
         (
             "ept-overflow-2.lp",

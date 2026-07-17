@@ -211,6 +211,9 @@ pub struct SolveStats {
     pub conflict_cutoff_cancellations: u64,
     /// Domain-bound rows added to eliminate those later assignments.
     pub conflict_cutoff_bound_rows: u64,
+    /// Box-bound pairs whose mutual dual waste was eagerly cancelled into
+    /// `δ_∅` right after an applied conflict direction.
+    pub eager_domain_harvests: u64,
     /// Conflict analyses that returned a valid direction.
     pub conflict_selected_directions: u64,
     /// Total nonzero variable coefficients in selected conflict directions.
@@ -550,55 +553,21 @@ impl Solver {
     }
 
     /// Cancel opposing dual mass among each column's two hidden box-bound
-    /// rows and its signed reduced cost, banking the freed amount into `δ_∅`.
+    /// rows and its signed reduced cost, banking the freed amount into `δ_∅`
+    /// (see [`ReducedCosts::harvest_domain_pair`] for the projections).
     ///
-    /// The engine's bound-weakening steps park dual mass on the box rows, and
-    /// the fixpoint does not harvest the three elementary projections below —
-    /// without them `δ_∅` under-reports the bound its own ledger supports,
-    /// and an exported certificate (whose minimal completion performs these
-    /// cancellations implicitly) reconstructs MORE than the reported bound.
-    /// Each move preserves dual feasibility and the ledger identity, and
-    /// `δ_∅ + rc` of a forbidden value never decreases, so reduced-cost
-    /// fixing power is unaffected.
+    /// The VAC loop already cancels the pure pair waste eagerly after every
+    /// applied conflict direction, but the rc-opposing projections run only
+    /// here at solve exit (mid-run they would starve the rc-driven
+    /// heuristics). This full sweep makes the exported certificate
+    /// canonical — without it `δ_∅` under-reports the bound its own ledger
+    /// supports, and an exported certificate (whose minimal completion
+    /// performs these cancellations implicitly) reconstructs MORE than the
+    /// reported bound.
     fn canonicalize_domain_row_duals(&mut self) {
-        let zero = <ActiveScalar as Scalar>::zero();
         for j in 0..self.obj.len() {
-            let var = VarId(j as u32);
             let [lower, upper] = self.domain_row_for_var[j];
-            let mut y_l = self.rc.rc_slack(lower);
-            let mut y_u = self.rc.rc_slack(upper);
-            // (1) Mass on both rows cancels at pure profit: the pair prices
-            //     `0 >= -1`, worth its weight in `δ_∅`.
-            let both = if y_l < y_u { y_l } else { y_u };
-            if both > zero {
-                y_l -= both;
-                y_u -= both;
-                self.rc.add_delta_zero(both);
-            }
-            // Steps (2)/(3) move mass between a box row and the column's
-            // signed rc; fixed columns account their retained-value cost
-            // through the unit-multiplier ledger instead, so leave them
-            // to that machinery.
-            if self.rc.fixed_value(var).is_none() {
-                let s = self.rc.rc_signed(var);
-                if y_u > zero && s < zero {
-                    // (2) Upper-row dual opposing rc1: release `-x >= -1`,
-                    //     raising the signed rc toward zero.
-                    let d = if y_u < -s { y_u } else { -s };
-                    y_u -= d;
-                    self.rc.set_signed(var, s + d);
-                    self.rc.add_delta_zero(d);
-                } else if y_l > zero && s > zero {
-                    // (3) Lower-row dual opposing rc0: release `x >= 0`,
-                    //     lowering the signed rc toward zero.
-                    let d = if y_l < s { y_l } else { s };
-                    y_l -= d;
-                    self.rc.set_signed(var, s - d);
-                    self.rc.add_delta_zero(d);
-                }
-            }
-            self.rc.set_rc_slack(lower, y_l);
-            self.rc.set_rc_slack(upper, y_u);
+            self.rc.harvest_domain_pair(VarId(j as u32), lower, upper);
         }
     }
 
@@ -788,6 +757,7 @@ impl Solver {
             conflict_cutoff_literals: vac_stats.conflict_cutoff_literals,
             conflict_cutoff_cancellations: vac_stats.conflict_cutoff_cancellations,
             conflict_cutoff_bound_rows: vac_stats.conflict_cutoff_bound_rows,
+            eager_domain_harvests: vac_stats.eager_domain_harvests,
             conflict_selected_directions: vac_stats.conflict_selected_directions,
             conflict_direction_vars: vac_stats.conflict_direction_vars,
             conflict_direction_rows: vac_stats.conflict_direction_rows,
