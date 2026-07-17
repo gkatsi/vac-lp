@@ -1608,18 +1608,16 @@ impl Solver {
     }
 
     fn effective_objective(&self) -> Vec<i64> {
+        let cap = self
+            .objective_ceiling()
+            .map(|ceiling| floor_toward_zero(ceiling.max(rzero())));
         self.obj
             .iter()
-            .map(|&coefficient| self.effective_objective_coefficient(coefficient))
+            .map(|&coefficient| match cap {
+                Some(cap) => coefficient.clamp(-cap, cap),
+                None => coefficient,
+            })
             .collect()
-    }
-
-    fn effective_objective_coefficient(&self, coefficient: i64) -> i64 {
-        let Some(ceiling) = self.objective_ceiling() else {
-            return coefficient;
-        };
-        let cap = floor_toward_zero(ceiling.max(rzero()));
-        coefficient.clamp(-cap, cap)
     }
 
     fn internal_var_names(&self) -> Vec<String> {
