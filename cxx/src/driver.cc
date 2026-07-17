@@ -113,11 +113,14 @@ static void validate_solution(const vac_lp::Solver& solver,
             }
         }
 
+        // The exported rows price each column only up to its residual price
+        // (the box rows carry no folded-in reduced cost). Complete the
+        // certificate minimally on the client side: positive slack sits on
+        // the lower box row for free, negative slack pays on the upper row.
         const BigRational objective(solver.objective_coefficient(static_cast<uint32_t>(var)));
-        require(columns[var] == objective,
-                "nonzero exported dual slack for variable " + std::to_string(var) +
-                    ": priced=" + rational_string(columns[var]) +
-                    " objective=" + rational_string(objective));
+        const BigRational slack = objective - columns[var];
+        if (slack < 0)
+            reconstructed_bound += slack;
 
         const BigRational rc0 =
             rational(solver.reduced_cost(static_cast<uint32_t>(var), false));

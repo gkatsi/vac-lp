@@ -207,9 +207,10 @@ static void test_negative_objective_dual() {
     assert(res.stop_reason == SolveStatus::VACConsistent);
     assert(res.lower_bound_num == -1 && res.lower_bound_den == 1);
 
-    // The explicit upper-bound row absorbs the implicit bound reduced cost.
+    // Box rows report only their genuine slack dual (zero here); the client
+    // completes the negative column slack on the upper row itself.
     RationalFfi upper = solver->dual_multiplier(1);
-    assert(upper.num == 1 && upper.den == 1);
+    assert(upper.num == 0 && upper.den == 1);
 
     std::printf("PASS test_negative_objective_dual\n");
 }
@@ -284,14 +285,22 @@ static void test_fixture_duals(const char* fixture_manifest) {
         cfg.tick_budget = UINT64_MAX;
         cfg.trace_path = std::string{};
         auto solver = new_solver(cfg);
-        std::vector<std::pair<uint32_t, int64_t>> public_rows;
+        struct PublicRow {
+            uint32_t id;
+            int64_t rhs;
+            std::vector<uint32_t> vars;
+            std::vector<int64_t> coeffs;
+        };
+        std::vector<PublicRow> public_rows;
+        std::vector<int64_t> objectives(num_vars, 0);
 
         for (size_t var = 0; var < num_vars; ++var) {
-            int64_t objective = 0;
-            input >> objective;
-            assert(add_var(*solver, objective) == var);
-            public_rows.emplace_back(static_cast<uint32_t>(2 * var), 0);
-            public_rows.emplace_back(static_cast<uint32_t>(2 * var + 1), -1);
+            input >> objectives[var];
+            assert(add_var(*solver, objectives[var]) == var);
+            public_rows.push_back({static_cast<uint32_t>(2 * var), 0,
+                                   {static_cast<uint32_t>(var)}, {1}});
+            public_rows.push_back({static_cast<uint32_t>(2 * var + 1), -1,
+                                   {static_cast<uint32_t>(var)}, {-1}});
         }
 
         for (size_t row = 0; row < num_rows; ++row) {
@@ -307,7 +316,8 @@ static void test_fixture_duals(const char* fixture_manifest) {
                 rust::Slice<const uint32_t>(vars.data(), vars.size()),
                 rust::Slice<const int64_t>(coeffs.data(), coeffs.size()), rhs,
                 equality != 0);
-            public_rows.emplace_back(public_id, rhs);
+            public_rows.push_back(
+                {public_id, rhs, std::move(vars), std::move(coeffs)});
         }
         assert(input && "malformed generated fixture manifest");
 
@@ -315,16 +325,39 @@ static void test_fixture_duals(const char* fixture_manifest) {
         if (result.stop_reason == SolveStatus::Infeasible)
             continue;
 
+        // Σ y_i·b_i plus the crisp unit-row folds, then the client-side
+        // minimal completion of each column's residual price: positive slack
+        // sits on the lower box row for free, negative slack pays on the
+        // upper row.
         TestRational reconstructed;
-        for (auto [row, rhs] : public_rows)
-            reconstructed = add(
-                reconstructed,
-                multiply(as_test_rational(solver->dual_multiplier(row)), rhs));
+        std::vector<TestRational> priced(num_vars);
+        for (const auto& row : public_rows) {
+            TestRational multiplier =
+                as_test_rational(solver->dual_multiplier(row.id));
+            reconstructed = add(reconstructed, multiply(multiplier, row.rhs));
+            for (size_t term = 0; term < row.vars.size(); ++term)
+                priced[row.vars[term]] = add(
+                    priced[row.vars[term]],
+                    multiply(multiplier, row.coeffs[term]));
+        }
         for (uint32_t var = 0; var < num_vars; ++var) {
-            if (solver->crisp_value(var) == 2)
-                reconstructed = add(
-                    reconstructed,
-                    as_test_rational(solver->fold_unit_multiplier(var)));
+            uint8_t crisp = solver->crisp_value(var);
+            if (crisp == 0)
+                continue;
+            TestRational unit =
+                as_test_rational(solver->fold_unit_multiplier(var));
+            if (crisp == 2) {
+                reconstructed = add(reconstructed, unit);
+                priced[var] = add(priced[var], unit);
+            } else {
+                priced[var] = add(priced[var], multiply(unit, -1));
+            }
+        }
+        for (uint32_t var = 0; var < num_vars; ++var) {
+            TestRational slack =
+                add({objectives[var], 1}, multiply(priced[var], -1));
+            if (slack.num < 0)
+                reconstructed = add(reconstructed, slack);
         }
 
         RationalFfi reported{result.lower_bound_num, result.lower_bound_den};

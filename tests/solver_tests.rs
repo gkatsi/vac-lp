@@ -9,24 +9,23 @@ fn add_var(solver: &mut Solver, objective: i64) -> vac_lp::model::VarId {
 }
 
 #[test]
-fn solve_rejects_a_variable_missing_explicit_domain_rows() {
+fn variables_solve_with_the_implicit_unit_box() {
     let mut solver = Solver::new();
     let variable = solver.add_variable(1);
     let lower = solver.add_constraint(&[(variable, 1)], 0, false);
     assert_eq!(lower, vac_lp::model::ConstraintId(0));
 
-    assert_eq!(solver.solve(), SolveResult::InvalidModel);
-    assert_eq!(solver.ticks_elapsed(), 0);
+    // Box rows are optional: the implicit [0, 1] domain always applies,
+    // whether the caller passes neither, one, or both bound rows.
+    assert_eq!(solver.solve(), SolveResult::VACConsistent);
 
     let upper = solver.add_constraint(&[(variable, -1)], -1, false);
     assert_eq!(solver.solve(), SolveResult::VACConsistent);
-
-    solver.modify_constraint(upper, &[(variable, -1)], -2, false);
-    assert_eq!(solver.solve(), SolveResult::InvalidModel);
+    assert_eq!(solver.dual_multiplier(upper), r(0));
 }
 
 #[test]
-fn explicit_domain_rows_report_bound_dual_multipliers() {
+fn box_rows_are_ignored_and_report_zero_dual() {
     let mut solver = Solver::new();
     let positive = solver.add_variable(2);
     let positive_lower = solver.add_constraint(&[(positive, 1)], 0, false);
@@ -36,16 +35,49 @@ fn explicit_domain_rows_report_bound_dual_multipliers() {
     let negative_upper = solver.add_constraint(&[(negative, -1)], -1, false);
 
     assert_eq!(solver.solve(), SolveResult::VACConsistent);
-    assert_eq!(solver.dual_multiplier(positive_lower), r(2));
+    // Caller-passed box rows never become model rows: the bound-row column
+    // price is reconstructed by the client from the row duals and the true
+    // objective.
+    assert_eq!(solver.dual_multiplier(positive_lower), r(0));
     assert_eq!(solver.dual_multiplier(positive_upper), r(0));
     assert_eq!(solver.dual_multiplier(negative_lower), r(0));
-    assert_eq!(solver.dual_multiplier(negative_upper), r(3));
+    assert_eq!(solver.dual_multiplier(negative_upper), r(0));
 
-    let reconstructed = solver.dual_multiplier(positive_lower) * r(0)
-        + solver.dual_multiplier(positive_upper) * r(-1)
-        + solver.dual_multiplier(negative_lower) * r(0)
-        + solver.dual_multiplier(negative_upper) * r(-1);
+    // Client-side minimal completion: nothing is priced onto either column,
+    // so the slack is the objective coefficient itself. Positive slack sits
+    // on the lower row for free; negative slack pays on the upper row.
+    let positive_slack = r(2);
+    let negative_slack = r(-3);
+    let reconstructed = positive_slack.min(r(0)) + negative_slack.min(r(0));
     assert_eq!(reconstructed, solver.lower_bound());
+}
+
+#[test]
+fn ignored_box_rows_stay_inspectable_and_modifiable() {
+    let mut solver = Solver::new();
+    let x = solver.add_variable(1);
+    let y = solver.add_variable(1);
+    let box_row = solver.add_constraint(&[(x, 1)], 0, false);
+    let _real = solver.add_constraint(&[(x, 1), (y, 1)], 1, false);
+
+    // The ignored row's public ID stays inspectable.
+    assert_eq!(solver.constraint_metadata(box_row), (0, false));
+    assert_eq!(solver.constraint_num_terms(box_row), 1);
+    assert_eq!(solver.constraint_term(box_row, 0), (x, 1));
+
+    // Modifying within the implied box updates the stored metadata only.
+    solver.modify_constraint(box_row, &[(x, -1)], -1, false);
+    assert_eq!(solver.constraint_metadata(box_row), (-1, false));
+    assert_eq!(solver.constraint_term(box_row, 0), (x, -1));
+    assert_eq!(solver.dual_multiplier(box_row), r(0));
+    assert_eq!(solver.num_constraints(), 1);
+
+    // Tightening past the box materializes it as an ordinary model row.
+    solver.modify_constraint(box_row, &[(x, 1)], 1, false);
+    assert_eq!(solver.num_constraints(), 2);
+    assert_eq!(solver.constraint_metadata(box_row), (1, false));
+    assert_eq!(solver.solve(), SolveResult::VACConsistent);
+    assert_eq!(solver.lower_bound(), r(1));
 }
 
 // ── Basic API: worked example §2.9 ───────────────────────────────────────────
@@ -672,13 +704,24 @@ fn box_pricing_scenario() -> (Solver, vac_lp::model::ConstraintId, [BoxColumn; 2
 }
 
 #[test]
-fn final_certificate_has_zero_dual_slack_per_column() {
+fn client_completion_reconstructs_the_final_bound() {
     let (s, core, columns) = box_pricing_scenario();
 
-    // Both the row multipliers and the crisp unit-row folds are part of the
-    // same exported combination: rebalancing weight between them (e.g. when
-    // a fixing drains a row into a unit fold) must keep every column's
-    // slack at zero, which pins the box duals of the row's other columns.
+    // Row duals and crisp unit-row folds are the whole export; the residual
+    // column price stays with the client. Complete it minimally per column
+    // (positive slack sits on the lower box row for free, negative slack
+    // pays on the upper row) and the reported bound falls out exactly.
+    let mut reconstructed = r(0);
+    // Σ y_i·b_i over the core row (b = 1), the box rows (their genuine slack
+    // duals, b = 0 and −1), and the crisp unit rows (b = 1 for a true fix,
+    // 0 for a false fix).
+    reconstructed += s.dual_multiplier(core);
+    for column in &columns {
+        reconstructed -= s.dual_multiplier(column.upper);
+        if s.crisp_closure()[column.var.0 as usize] == Some(true) {
+            reconstructed += s.fold_unit_multiplier(column.var).unwrap_or(r(0));
+        }
+    }
     for column in &columns {
         let unit = match s.crisp_closure()[column.var.0 as usize] {
             Some(true) => s.fold_unit_multiplier(column.var).unwrap_or(r(0)),
@@ -688,56 +731,64 @@ fn final_certificate_has_zero_dual_slack_per_column() {
         let priced = s.dual_multiplier(core) + s.dual_multiplier(column.lower)
             - s.dual_multiplier(column.upper)
             + unit;
-        assert_eq!(
-            priced,
-            r(column.objective),
-            "column {:?}: exported dual slack must be zero",
-            column.var
-        );
+        let slack = r(column.objective) - priced;
+        reconstructed += slack.min(r(0));
     }
-
-    // The same combination prices the reported bound: Σ y_i·b_i over the
-    // core row (b = 1), the box uppers (b = −1), and the crisp unit rows
-    // (b = 1 for a true fix, 0 for a false fix).
-    let mut value = s.dual_multiplier(core);
-    for column in &columns {
-        value -= s.dual_multiplier(column.upper);
-        if s.crisp_closure()[column.var.0 as usize] == Some(true) {
-            value += s.fold_unit_multiplier(column.var).unwrap_or(r(0));
-        }
-    }
-    assert_eq!(value, s.lower_bound());
+    assert_eq!(reconstructed, s.lower_bound());
 }
 
 #[test]
-fn fixing_certificate_groups_price_client_box_rows() {
+fn fixing_certificate_groups_justify_fixings_via_column_slack() {
     let (s, core, columns) = box_pricing_scenario();
 
     let num_groups = s.certificate_groups().len();
     assert!(num_groups > 0, "expected collected certificate groups");
 
-    // Each fixing group is a complete dual certificate in its own right and
-    // must price the client box rows exactly like the final certificate does
-    // (`certificate_group_multiplier` on a box-row id, not internal rc state).
-    for group in 0..num_groups {
-        let multiplier = |id| s.certificate_group_multiplier(group, id).unwrap_or(r(0));
+    // Each fixing group is a complete dual certificate in its own right: its
+    // bound (reconstructed with minimal client-side completion) plus the
+    // fixed column's positive slack must reach the incumbent upper bound —
+    // that is what justifies fixing the variable to false.
+    for (group_index, group) in s.certificate_groups().iter().enumerate() {
+        let multiplier = |id| {
+            s.certificate_group_multiplier(group_index, id)
+                .unwrap_or(r(0))
+        };
+        let mut bound = multiplier(core);
         for column in &columns {
-            let unit = match s.certificate_group_crisp_value(group, column.var) {
+            bound -= multiplier(column.upper);
+            if s.certificate_group_crisp_value(group_index, column.var) == Some(true) {
+                bound += s
+                    .certificate_group_unit_multiplier(group_index, column.var)
+                    .unwrap_or(r(0));
+            }
+        }
+        let slack_of = |column: &BoxColumn| {
+            let unit = match s.certificate_group_crisp_value(group_index, column.var) {
                 Some(true) => s
-                    .certificate_group_unit_multiplier(group, column.var)
+                    .certificate_group_unit_multiplier(group_index, column.var)
                     .unwrap_or(r(0)),
                 Some(false) => -s
-                    .certificate_group_unit_multiplier(group, column.var)
+                    .certificate_group_unit_multiplier(group_index, column.var)
                     .unwrap_or(r(0)),
                 None => r(0),
             };
-            let priced =
-                multiplier(core) + multiplier(column.lower) - multiplier(column.upper) + unit;
-            assert_eq!(
-                priced,
-                r(column.objective),
-                "group {group} column {:?}: exported dual slack must be zero",
-                column.var
+            r(column.objective)
+                - (multiplier(core) + multiplier(column.lower) - multiplier(column.upper) + unit)
+        };
+        for column in &columns {
+            bound += slack_of(column).min(r(0));
+        }
+        for &(var, value) in group.fixings() {
+            assert!(!value, "scenario only fixes to false");
+            let column = columns
+                .iter()
+                .find(|column| column.var == var)
+                .expect("fixing refers to a scenario column");
+            assert!(
+                bound + slack_of(column) >= r(4),
+                "group {group_index}: bound {:?} + slack {:?} must reach the upper bound",
+                bound,
+                slack_of(column)
             );
         }
     }
@@ -767,4 +818,36 @@ fn public_row_inspection_remains_aligned_after_a_derived_unit_row() {
     // maps past the derived row to a different internal matrix index.
     let _ = solver.dual_multiplier(event.unit_row);
     let _ = solver.dual_multiplier(later);
+}
+
+// ── Huge weights stay representable across the export interface ─────────────
+
+// Regression test for the MSE22/23 crash: with objective coefficients near
+// 5·10^16, the objective-ceiling clamp leaves a residual `c_j − effective c_j`
+// of the same magnitude, and the *combined* box-row adjustment
+// `(c_j − effective c_j) − rc[j]` needs a numerator of ~2.75·10^19 once the
+// reduced cost carries a dyadic denominator (exact values observed on
+// MSE22Unique/86db83ff…wcnf, column 175: 42196596023005721·512 +
+// 5898330730165197995 = 27502987893944127147 > i64::MAX, odd, so nothing
+// cancels against the denominator 512) — unrepresentable in `Ratio<i64>`.
+// The solver therefore no longer combines the two terms: box rows export
+// only their genuine slack dual, and the client reconstructs the residual
+// column price in wide arithmetic on its side of the interface. Each
+// exported piece fits `Ratio<i64>` by construction.
+#[test]
+fn huge_weight_columns_export_without_box_pricing() {
+    let mut s = Solver::new();
+    let x = s.add_variable(53716773230359624);
+    let lower = s.add_constraint(&[(x, 1)], 0, false);
+    let upper = s.add_constraint(&[(x, -1)], -1, false);
+    // Incumbent upper bound clamps the effective objective coefficient to
+    // floor(ub) = 11520177207353903, leaving residual 42196596023005721.
+    s.set_upper_bound(r(11520177207353903));
+    // Signed reduced cost observed at the end of solve() on the crashing
+    // instance. Under the retired export this combination panicked inside
+    // the box-adjustment refresh.
+    s.set_signed_rc(x, rat(-5898330730165197995, 512));
+
+    assert_eq!(s.dual_multiplier(lower), r(0));
+    assert_eq!(s.dual_multiplier(upper), r(0));
 }

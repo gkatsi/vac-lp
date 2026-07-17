@@ -138,8 +138,10 @@ pub mod bridge {
         /// Reduced cost of `var` taking `value`.
         fn reduced_cost(self: &Solver, var: u32, value: bool) -> RationalFfi;
 
-        /// Dual multiplier for `constraint`; explicit box-bound rows absorb
-        /// their corresponding bound reduced cost.
+        /// Dual multiplier for `constraint`. Box-bound rows report only their
+        /// genuine slack dual; the residual column price belongs to the
+        /// client, which reconstructs it from the row duals and the true
+        /// objective.
         fn dual_multiplier(self: &Solver, constraint: u32) -> RationalFfi;
 
         /// Current lower bound δ_∅.

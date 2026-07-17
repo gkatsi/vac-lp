@@ -32,12 +32,15 @@ fn solve_model_through_rust_api(model: &Model) -> (SolveStatus, Rational, Ration
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
     let mut public_rows = Vec::new();
+    let mut row_terms: Vec<Vec<(u32, i64)>> = Vec::new();
 
     for (j, &objective) in model.obj.iter().enumerate() {
         assert_eq!(add_var!(solver, objective), j as u32);
         // `add_var!` creates the canonical domain rows in this order.
         public_rows.push(((2 * j) as u32, 0));
+        row_terms.push(vec![(j as u32, 1)]);
         public_rows.push(((2 * j + 1) as u32, -1));
+        row_terms.push(vec![(j as u32, -1)]);
     }
     for row in 0..model.matrix.num_constraints() {
         let row_id = vac_lp::model::ConstraintId(row as u32);
@@ -51,18 +54,41 @@ fn solve_model_through_rust_api(model: &Model) -> (SolveStatus, Rational, Ration
             model.matrix.is_equality(row_id),
         );
         public_rows.push((public_id, model.matrix.rhs(row_id)));
+        row_terms.push(terms.iter().map(|(var, coeff)| (var.0, *coeff)).collect());
     }
 
     let result = solver.solve();
     let reported = Rational::new(result.lower_bound_num, result.lower_bound_den);
+
+    // Σ y_i·b_i over the exported rows, plus the crisp unit-row folds.
     let mut reconstructed = Rational::from(0);
-    for (row, rhs) in public_rows {
-        reconstructed += ffi_rational(solver.dual_multiplier(row)) * Rational::from(rhs);
+    let mut priced = vec![Rational::from(0); model.num_vars];
+    for ((row, rhs), terms) in public_rows.iter().zip(&row_terms) {
+        let multiplier = ffi_rational(solver.dual_multiplier(*row));
+        reconstructed += multiplier * Rational::from(*rhs);
+        for &(var, coeff) in terms {
+            priced[var as usize] += multiplier * Rational::from(coeff);
+        }
     }
     for var in 0..model.num_vars as u32 {
-        if solver.crisp_value(var) == 2 {
-            reconstructed += ffi_rational(solver.fold_unit_multiplier(var));
+        let crisp = solver.crisp_value(var);
+        if crisp == 0 {
+            continue;
         }
+        let unit = ffi_rational(solver.fold_unit_multiplier(var));
+        if crisp == 2 {
+            reconstructed += unit;
+            priced[var as usize] += unit;
+        } else {
+            priced[var as usize] -= unit;
+        }
+    }
+    // Client-side minimal completion of the residual column price: positive
+    // slack sits on the lower box row for free, negative slack pays on the
+    // upper row.
+    for (var, priced) in priced.into_iter().enumerate() {
+        let slack = Rational::from(model.obj[var]) - priced;
+        reconstructed += slack.min(Rational::from(0));
     }
 
     (result.stop_reason, reported, reconstructed)
@@ -85,12 +111,15 @@ fn worked_example_lower_bound_is_one() {
 }
 
 #[test]
-fn missing_domain_rows_have_typed_status() {
+fn variables_without_bound_rows_solve_with_implicit_unit_box() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
     solver.add_variable(1);
 
-    assert_eq!(solver.solve().stop_reason, SolveStatus::InvalidModel);
+    let result = solver.solve();
+    assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
+    assert_eq!(result.lower_bound_num, 0);
+    assert_eq!(result.lower_bound_den, 1);
 }
 
 #[test]
@@ -200,12 +229,12 @@ fn negative_objective_api_bound_matches_exported_dual() {
     assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
     assert_eq!((result.lower_bound_num, result.lower_bound_den), (-1, 1));
 
-    // The explicit upper-bound row absorbs the implicit bound reduced cost, so
-    // the reported row duals alone reconstruct the lower bound.
+    // The box rows carry no folded-in bound reduced cost anymore; the client
+    // completes the negative column slack on the upper row itself.
     let upper = solver.dual_multiplier(1);
-    assert_eq!((upper.num, upper.den), (1, 1));
-    let reconstructed = Rational::new(-upper.num, upper.den);
-    assert_eq!(reconstructed, Rational::from(-1));
+    assert_eq!((upper.num, upper.den), (0, 1));
+    let slack = Rational::from(-1);
+    let reconstructed = slack.min(Rational::from(0));
     assert_eq!(
         reconstructed,
         Rational::new(result.lower_bound_num, result.lower_bound_den)

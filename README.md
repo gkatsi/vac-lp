@@ -84,11 +84,9 @@ let x0 = solver.add_variable(1);
 let x1 = solver.add_variable(2);
 let x2 = solver.add_variable(3);
 
-// Every variable needs explicit canonical box-bound rows.
-for x in [x0, x1, x2] {
-    solver.add_constraint(&[(x, 1)], 0, false);   // x >= 0
-    solver.add_constraint(&[(x, -1)], -1, false); // x <= 1
-}
+// Variables carry the implicit Boolean domain x in [0, 1]. Explicit
+// box-bound rows (x >= 0, -x >= -1, or looser) are accepted but ignored:
+// they keep their public ID and report a zero dual multiplier.
 
 // Add constraints: Σ terms >= rhs  (is_equality = false for >=, true for =).
 let c0 = solver.add_constraint(&[(x0, 1), (x1, 1), (x2, 1)], 1, false);
@@ -99,7 +97,7 @@ match solver.solve() {
     }
     SolveResult::Infeasible     => println!("Infeasible"),
     SolveResult::BudgetExhausted => println!("Partial: {}", solver.lower_bound()),
-    SolveResult::InvalidModel => println!("Missing explicit variable bounds"),
+    SolveResult::InvalidModel => unreachable!("bounds are implicit"),
 }
 
 // Access the dual solution.

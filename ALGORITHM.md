@@ -36,11 +36,15 @@ interface can normalize missing or wider bounds when `--clamp` is passed:
 So the solver works on a Boolean model with explicit bound constraints, not on
 an unrestricted LP.
 
-For models built through the incremental `Solver` API, the same invariant is
-checked at solve time. `add_variable` does not create constraints: callers must
-add canonical `x >= 0` and `-x >= -1` rows explicitly. The solver registers
-those ordinary unit rows as box bounds and returns `InvalidModel` without
-running VAC if either side is missing for any variable.
+For models built through the incremental `Solver` API, the `[0, 1]` domain is
+implicit. `add_variable` synthesizes a hidden canonical bound-row pair for the
+dual engine (conflict analysis weakens resolvents against those rows); the pair
+has no public ID, and its residual dual mass is canonicalized into `delta_zero`
+and the column's signed reduced cost at every solve exit, so `delta_zero`
+always equals the value of the exported certificate. Caller-passed rows already
+implied by the unit box (`x >= 0`, `-x >= -1`, or looser) are recognized as box
+bounds and ignored: they keep their public ID and report a zero dual
+multiplier. Tighter single-variable rows remain ordinary constraints.
 
 The low-level `vac()` entry point is therefore an expert interface: direct
 callers are expected to provide an already normalized Boolean model with those

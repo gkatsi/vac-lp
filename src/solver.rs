@@ -4,14 +4,11 @@
 //! Supports incremental use: `add_constraint`, `decompose_slack`,
 //! `modify_constraint`, and repeated `solve()` calls.
 
-use std::cell::OnceCell;
 use std::io::Write;
 use std::time::Duration;
 use std::time::Instant;
 
-use num_bigint::BigInt;
-use num_rational::BigRational;
-use num_traits::{Signed, ToPrimitive, Zero};
+use num_traits::Zero;
 
 use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
@@ -156,104 +153,24 @@ pub enum SolveResult {
     InvalidModel,
 }
 
-fn canonical_domain_row(
-    terms: &[(VarId, i64)],
-    rhs: i64,
-    is_equality: bool,
-) -> Option<(VarId, usize)> {
+/// A single-variable inequality `a·x >= rhs` already implied by the implicit
+/// Boolean domain `x ∈ [0, 1]` (i.e. `rhs <= min(0, a)`). Such rows carry no
+/// information, and materializing them in the matrix lets dual mass park on
+/// them opposite the column's unary reduced cost, making `δ_∅` under-report
+/// the bound its own ledger supports. They are recognized as box bounds and
+/// never enter the matrix; tighter singleton rows remain real constraints.
+fn implied_by_unit_box(terms: &[(VarId, i64)], rhs: i64, is_equality: bool) -> bool {
     if is_equality {
-        return None;
+        return false;
     }
     let mut nonzero = terms.iter().copied().filter(|(_, coeff)| *coeff != 0);
-    let (var, coeff) = nonzero.next()?;
+    let Some((_, coeff)) = nonzero.next() else {
+        return false;
+    };
     if nonzero.next().is_some() {
-        return None;
+        return false;
     }
-    match (coeff, rhs) {
-        (1, 0) => Some((var, 0)),
-        (-1, -1) => Some((var, 1)),
-        _ => None,
-    }
-}
-
-fn collect_domain_rows(
-    matrix: &ConstraintMatrix,
-    num_vars: usize,
-) -> Vec<[Option<ConstraintId>; 2]> {
-    let mut rows = vec![[None; 2]; num_vars];
-    for index in 0..matrix.num_constraints() {
-        let constraint = ConstraintId(index as u32);
-        let terms: Vec<_> = matrix.row(constraint).collect();
-        if let Some((var, side)) = canonical_domain_row(
-            &terms,
-            matrix.rhs(constraint),
-            matrix.is_equality(constraint),
-        ) {
-            rows[var.0 as usize][side] = Some(constraint);
-        }
-    }
-    rows
-}
-
-fn reverse_domain_rows(
-    rows: &[[Option<ConstraintId>; 2]],
-    num_constraints: usize,
-) -> Vec<Option<(VarId, u8)>> {
-    let mut reverse = vec![None; num_constraints];
-    for (var_index, bounds) in rows.iter().enumerate() {
-        for (side, row) in bounds.iter().enumerate() {
-            if let Some(row) = row {
-                reverse[row.0 as usize] = Some((VarId(var_index as u32), side as u8));
-            }
-        }
-    }
-    reverse
-}
-
-fn to_big_rational(value: Rational) -> BigRational {
-    BigRational::new(BigInt::from(*value.numer()), BigInt::from(*value.denom()))
-}
-
-fn narrow_big_rational(value: BigRational) -> Option<Rational> {
-    Some(Rational::new(
-        value.numer().to_i64()?,
-        value.denom().to_i64()?,
-    ))
-}
-
-fn compute_box_adjustments(
-    matrix: &ConstraintMatrix,
-    objective: &[i64],
-    row_multipliers: &[Rational],
-    closure: &[Option<bool>],
-    unit_multipliers: &[Option<Rational>],
-) -> Vec<Option<Rational>> {
-    let mut priced = vec![BigRational::zero(); objective.len()];
-    for (row, &multiplier) in row_multipliers.iter().enumerate() {
-        let multiplier = to_big_rational(multiplier);
-        for (column, coefficient) in matrix.row(ConstraintId(row as u32)) {
-            priced[column.0 as usize] += &multiplier * BigInt::from(coefficient);
-        }
-    }
-    for (var_index, value) in closure.iter().copied().enumerate() {
-        let Some(value) = value else { continue };
-        let Some(unit) = unit_multipliers[var_index] else {
-            continue;
-        };
-        let unit = to_big_rational(unit);
-        if value {
-            priced[var_index] += unit;
-        } else {
-            priced[var_index] -= unit;
-        }
-    }
-    priced
-        .into_iter()
-        .zip(objective)
-        .map(|(price, &coefficient)| {
-            narrow_big_rational(BigRational::from_integer(BigInt::from(coefficient)) - price)
-        })
-        .collect()
+    rhs <= coeff.min(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,6 +259,15 @@ struct ConstraintData {
     decomposition: Option<Decomposition>,
 }
 
+/// Content of a caller-passed row recognized as implied by the implicit
+/// `[0, 1]` box and therefore never materialized in the matrix. Retained so
+/// the public ID stays inspectable and modifiable.
+struct IgnoredBoxRow {
+    terms: Vec<(VarId, i64)>,
+    rhs: i64,
+    is_equality: bool,
+}
+
 #[allow(dead_code)]
 struct Decomposition {
     order_vars: Vec<VarId>,
@@ -353,7 +279,6 @@ struct Decomposition {
 struct EmbeddedGroup {
     closure: Vec<Option<bool>>,
     unit_multipliers: Vec<Option<Rational>>,
-    box_adjustments: OnceCell<Vec<Option<Rational>>>,
 }
 
 pub struct Solver {
@@ -424,17 +349,16 @@ pub struct Solver {
     public_model_constraints: Vec<ConstraintId>,
     /// Certificate-only unit row represented by each public constraint ID.
     public_unit_constraint: Vec<Option<(VarId, bool)>>,
+    /// Ignored box-bound row represented by each public constraint ID.
+    public_box_constraint: Vec<Option<IgnoredBoxRow>>,
     /// Stable unit-row ID for each variable once it becomes fixed.
     unit_row_for_var: Vec<[Option<ConstraintId>; 2]>,
-    /// Internal canonical box-bound rows for each variable: lower, then upper.
-    domain_row_for_var: Vec<[Option<ConstraintId>; 2]>,
-    /// Reverse lookup for canonical box-bound rows. Non-selected and non-bound
-    /// internal rows contain `None`.
-    domain_side_for_internal: Vec<Option<(VarId, u8)>>,
-    /// Residual column price assigned to each variable's selected box row in
-    /// the final exported dual. Positive values price the lower row; negative
-    /// values price the upper row.
-    final_box_adjustment: Vec<Rational>,
+    /// Hidden canonical box-bound rows for each variable: lower (`x >= 0`),
+    /// then upper (`-x >= -1`). Synthesized on `add_variable` for the dual
+    /// engine (conflict analysis weakens resolvents against them); they have
+    /// no public ID and their residual duals are canonicalized into `δ_∅`
+    /// and the column's signed reduced cost at every solve exit.
+    domain_row_for_var: Vec<[ConstraintId; 2]>,
     /// New fixing events produced by the most recent solve, in derivation order.
     /// Events returned by an earlier solve are not repeated.
     fixing_events: Vec<FixingEvent>,
@@ -484,10 +408,9 @@ impl Solver {
             public_to_internal_constraint: Vec::new(),
             public_model_constraints: Vec::new(),
             public_unit_constraint: Vec::new(),
+            public_box_constraint: Vec::new(),
             unit_row_for_var: Vec::new(),
             domain_row_for_var: Vec::new(),
-            domain_side_for_internal: Vec::new(),
-            final_box_adjustment: Vec::new(),
             fixing_events: Vec::new(),
             var_names: Vec::new(),
             warm_start_dirty: false,
@@ -498,16 +421,12 @@ impl Solver {
 
     /// Build a solver directly from an existing normalized model.
     ///
-    /// This path reuses the model rows as-is and does not append domain rows.
-    /// [`solve`](Self::solve) returns [`SolveResult::InvalidModel`] if the model
-    /// lacks either canonical box-bound row for any variable.
-    ///
     /// The public constraint mapping follows the imported model row order.
-    /// When the model already contains canonical domain constraints (for
-    /// example after [`ModelBuilder::build`](crate::model::ModelBuilder::build)
-    /// or LP parsing), those synthetic rows remain visible through
-    /// [`dual_multiplier`](Self::dual_multiplier), and later
-    /// [`add_constraint`](Self::add_constraint) calls return IDs after them.
+    /// Rows already implied by the implicit `[0, 1]` domain (for example the
+    /// box-bound rows [`ModelBuilder::build`](crate::model::ModelBuilder::build)
+    /// or LP parsing produce) keep their public IDs but never enter the
+    /// matrix, exactly as in [`add_constraint`](Self::add_constraint); later
+    /// `add_constraint` calls return IDs after them.
     pub fn from_model_with_budget(model: Model, budget: u64) -> Self {
         let Model {
             matrix,
@@ -517,26 +436,64 @@ impl Solver {
             var_names,
             var_index: _,
         } = model;
-        let num_constraints = matrix.num_constraints();
-        let constraints = (0..num_constraints)
-            .map(|i| {
-                let c_id = ConstraintId(i as u32);
-                ConstraintData {
-                    terms: matrix.row(c_id).collect(),
-                    rhs: matrix.rhs(c_id),
-                    is_equality: matrix.is_equality(c_id),
+        let num_public = matrix.num_constraints();
+        let mut constraints: Vec<ConstraintData> = Vec::new();
+        let mut kept_matrix = ConstraintMatrix::empty();
+        let mut public_to_internal = Vec::with_capacity(num_public);
+        let mut public_model = Vec::with_capacity(num_public);
+        let mut public_box: Vec<Option<IgnoredBoxRow>> = Vec::with_capacity(num_public);
+        for i in 0..num_public {
+            let c_id = ConstraintId(i as u32);
+            let terms: Vec<_> = matrix.row(c_id).collect();
+            let rhs = matrix.rhs(c_id);
+            let is_equality = matrix.is_equality(c_id);
+            if implied_by_unit_box(&terms, rhs, is_equality) {
+                public_to_internal.push(None);
+                public_box.push(Some(IgnoredBoxRow {
+                    terms,
+                    rhs,
+                    is_equality,
+                }));
+                continue;
+            }
+            public_box.push(None);
+            let internal_id = ConstraintId(constraints.len() as u32);
+            kept_matrix.push_row(&terms, rhs, is_equality);
+            constraints.push(ConstraintData {
+                terms,
+                rhs,
+                is_equality,
+                decomposition: None,
+            });
+            public_to_internal.push(Some(internal_id));
+            public_model.push(c_id);
+        }
+        // Hidden canonical box-bound rows for the dual engine, one pair per
+        // variable (see `domain_row_for_var`).
+        let mut domain_row_for_var = Vec::with_capacity(obj.len());
+        for j in 0..obj.len() {
+            let var = VarId(j as u32);
+            let mut pair = [ConstraintId(0); 2];
+            for (side, &(coeff, rhs)) in [(1i64, 0i64), (-1, -1)].iter().enumerate() {
+                let internal_id = ConstraintId(constraints.len() as u32);
+                kept_matrix.push_row(&[(var, coeff)], rhs, false);
+                constraints.push(ConstraintData {
+                    terms: vec![(var, coeff)],
+                    rhs,
+                    is_equality: false,
                     decomposition: None,
-                }
-            })
-            .collect();
-        let domain_row_for_var = collect_domain_rows(&matrix, obj.len());
-        let domain_side_for_internal = reverse_domain_rows(&domain_row_for_var, num_constraints);
+                });
+                pair[side] = internal_id;
+            }
+            domain_row_for_var.push(pair);
+        }
+        let num_internal = constraints.len();
         Self {
             obj: obj.clone(),
             constraints,
-            matrix,
-            csc_dirty: false,
-            rc: ReducedCosts::new(&obj, num_constraints),
+            matrix: kept_matrix,
+            csc_dirty: true,
+            rc: ReducedCosts::new(&obj, num_internal),
             upper_bound: None,
             verify_dual_each_iteration: false,
             pure_lp: false,
@@ -551,20 +508,12 @@ impl Solver {
             budget,
             last_ticks: 0,
             last_stats: SolveStats::default(),
-            public_to_internal_constraint: (0..num_constraints)
-                .map(|i| Some(ConstraintId(i as u32)))
-                .collect(),
-            public_model_constraints: (0..num_constraints)
-                .map(|i| ConstraintId(i as u32))
-                .collect(),
-            public_unit_constraint: vec![None; num_constraints],
+            public_to_internal_constraint: public_to_internal,
+            public_model_constraints: public_model,
+            public_unit_constraint: vec![None; num_public],
+            public_box_constraint: public_box,
             unit_row_for_var: vec![[None; 2]; obj.len()],
             domain_row_for_var,
-            domain_side_for_internal,
-            final_box_adjustment: obj
-                .iter()
-                .map(|&coefficient| Rational::from(coefficient))
-                .collect(),
             fixing_events: Vec::new(),
             var_names,
             warm_start_dirty: false,
@@ -579,8 +528,7 @@ impl Solver {
         self.var_names = names;
     }
 
-    /// Add a variable without adding any constraints. The caller must provide
-    /// canonical `x >= 0` and `-x >= -1` rows before calling [`solve`](Self::solve).
+    /// Add a variable with the implicit Boolean domain `x ∈ [0, 1]`.
     /// Returns its `VarId`.
     pub fn add_variable(&mut self, obj_coeff: i64) -> VarId {
         debug_assert!(
@@ -593,24 +541,88 @@ impl Solver {
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
         self.rc.push_variable(obj_coeff);
         self.unit_row_for_var.push([None; 2]);
-        self.domain_row_for_var.push([None; 2]);
-        self.final_box_adjustment.push(Rational::from(obj_coeff));
+        let lower = self.push_hidden_row(&[(id, 1)], 0);
+        let upper = self.push_hidden_row(&[(id, -1)], -1);
+        self.domain_row_for_var.push([lower, upper]);
         self.warm_start_dirty = true;
         self.csc_dirty = true;
         id
     }
 
-    fn add_internal_variable(&mut self, obj_coeff: i64) -> VarId {
-        let var = self.add_variable(obj_coeff);
-        self.add_constraint(&[(var, 1)], 0, false);
-        self.add_constraint(&[(var, -1)], -1, false);
-        var
+    /// Cancel opposing dual mass among each column's two hidden box-bound
+    /// rows and its signed reduced cost, banking the freed amount into `δ_∅`.
+    ///
+    /// The engine's bound-weakening steps park dual mass on the box rows, and
+    /// the fixpoint does not harvest the three elementary projections below —
+    /// without them `δ_∅` under-reports the bound its own ledger supports,
+    /// and an exported certificate (whose minimal completion performs these
+    /// cancellations implicitly) reconstructs MORE than the reported bound.
+    /// Each move preserves dual feasibility and the ledger identity, and
+    /// `δ_∅ + rc` of a forbidden value never decreases, so reduced-cost
+    /// fixing power is unaffected.
+    fn canonicalize_domain_row_duals(&mut self) {
+        let zero = <ActiveScalar as Scalar>::zero();
+        for j in 0..self.obj.len() {
+            let var = VarId(j as u32);
+            let [lower, upper] = self.domain_row_for_var[j];
+            let mut y_l = self.rc.rc_slack(lower);
+            let mut y_u = self.rc.rc_slack(upper);
+            // (1) Mass on both rows cancels at pure profit: the pair prices
+            //     `0 >= -1`, worth its weight in `δ_∅`.
+            let both = if y_l < y_u { y_l } else { y_u };
+            if both > zero {
+                y_l -= both;
+                y_u -= both;
+                self.rc.add_delta_zero(both);
+            }
+            // Steps (2)/(3) move mass between a box row and the column's
+            // signed rc; fixed columns account their retained-value cost
+            // through the unit-multiplier ledger instead, so leave them
+            // to that machinery.
+            if self.rc.fixed_value(var).is_none() {
+                let s = self.rc.rc_signed(var);
+                if y_u > zero && s < zero {
+                    // (2) Upper-row dual opposing rc1: release `-x >= -1`,
+                    //     raising the signed rc toward zero.
+                    let d = if y_u < -s { y_u } else { -s };
+                    y_u -= d;
+                    self.rc.set_signed(var, s + d);
+                    self.rc.add_delta_zero(d);
+                } else if y_l > zero && s > zero {
+                    // (3) Lower-row dual opposing rc0: release `x >= 0`,
+                    //     lowering the signed rc toward zero.
+                    let d = if y_l < s { y_l } else { s };
+                    y_l -= d;
+                    self.rc.set_signed(var, s - d);
+                    self.rc.add_delta_zero(d);
+                }
+            }
+            self.rc.set_rc_slack(lower, y_l);
+            self.rc.set_rc_slack(upper, y_u);
+        }
+    }
+
+    /// Append an internal-only inequality with no public ID: the hidden
+    /// canonical box-bound rows the dual engine weakens against.
+    fn push_hidden_row(&mut self, terms: &[(VarId, i64)], rhs: i64) -> ConstraintId {
+        let internal_id = ConstraintId(self.constraints.len() as u32);
+        self.constraints.push(ConstraintData {
+            terms: terms.to_vec(),
+            rhs,
+            is_equality: false,
+            decomposition: None,
+        });
+        self.matrix.push_row(terms, rhs, false);
+        self.rc.push_constraint();
+        internal_id
     }
 
     /// Add a constraint. Returns its `ConstraintId`.
     ///
-    /// A canonical single-variable row `x >= 0` or `-x >= -1` is registered as
-    /// that variable's lower or upper box bound, respectively.
+    /// A single-variable inequality already implied by the implicit `[0, 1]`
+    /// domain (`x >= 0`, `-x >= -1`, or looser) is recognized as a box bound
+    /// and ignored: it keeps its public ID but never enters the matrix, and
+    /// [`dual_multiplier`](Self::dual_multiplier) reports zero for it.
     pub fn add_constraint(
         &mut self,
         terms: &[(VarId, i64)],
@@ -618,6 +630,31 @@ impl Solver {
         is_equality: bool,
     ) -> ConstraintId {
         let id = ConstraintId(self.public_to_internal_constraint.len() as u32);
+        if implied_by_unit_box(terms, rhs, is_equality) {
+            self.public_to_internal_constraint.push(None);
+            self.public_unit_constraint.push(None);
+            self.public_box_constraint.push(Some(IgnoredBoxRow {
+                terms: terms.to_vec(),
+                rhs,
+                is_equality,
+            }));
+            return id;
+        }
+        self.public_to_internal_constraint.push(None);
+        self.public_unit_constraint.push(None);
+        self.public_box_constraint.push(None);
+        self.materialize_public_row(id, terms, rhs, is_equality);
+        id
+    }
+
+    /// Bind public ID `id` to a fresh internal model row.
+    fn materialize_public_row(
+        &mut self,
+        id: ConstraintId,
+        terms: &[(VarId, i64)],
+        rhs: i64,
+        is_equality: bool,
+    ) {
         let internal_id = ConstraintId(self.constraints.len() as u32);
         self.constraints.push(ConstraintData {
             terms: terms.to_vec(),
@@ -627,25 +664,12 @@ impl Solver {
         });
         self.matrix.push_row(terms, rhs, is_equality);
         self.rc.push_constraint();
-        self.public_to_internal_constraint.push(Some(internal_id));
+        self.public_to_internal_constraint[id.0 as usize] = Some(internal_id);
         self.public_model_constraints.push(id);
-        self.public_unit_constraint.push(None);
-        self.domain_side_for_internal.push(None);
-        if let Some((var, side)) = canonical_domain_row(terms, rhs, is_equality) {
-            if let Some(previous) = self.domain_row_for_var[var.0 as usize][side] {
-                self.domain_side_for_internal[previous.0 as usize] = None;
-            }
-            self.domain_row_for_var[var.0 as usize][side] = Some(internal_id);
-            self.domain_side_for_internal[internal_id.0 as usize] = Some((var, side as u8));
-        }
         self.csc_dirty = true;
-        id
     }
 
     /// Run VAC from the current state. Resets the tick counter.
-    ///
-    /// Returns [`SolveResult::InvalidModel`] without running VAC when any
-    /// variable lacks an explicit canonical `x >= 0` or `-x >= -1` row.
     pub fn solve(&mut self) -> SolveResult {
         self.solve_impl(&mut |_| {})
     }
@@ -658,21 +682,6 @@ impl Solver {
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
         let start = Instant::now();
         let mut ticks = TickCounter::new(self.budget);
-        if self
-            .domain_row_for_var
-            .iter()
-            .any(|bounds| bounds.iter().any(Option::is_none))
-        {
-            self.last_ticks = 0;
-            self.last_stats = SolveStats {
-                elapsed: start.elapsed(),
-                ..SolveStats::default()
-            };
-            self.last_result = SolveResult::InvalidModel;
-            self.last_infeasibility_source = None;
-            self.fixing_events.clear();
-            return SolveResult::InvalidModel;
-        }
         let effective_obj = self.effective_objective();
         self.revalidate_warm_start_if_needed(&effective_obj);
         let var_index = build_csc(&self.matrix, self.obj.len());
@@ -753,6 +762,7 @@ impl Solver {
         let blocked_constraints_at_stop = self.rc.num_blocked_constraints();
         self.rc.reset_rounding_zero_flags();
         self.rc.reset_blocked_constraint_flags();
+        self.canonicalize_domain_row_duals();
         self.last_ticks = ticks.elapsed();
 
         // Scalar-backend study: scan the final dual state for dyadic
@@ -871,13 +881,11 @@ impl Solver {
             self.embedded_groups.push(EmbeddedGroup {
                 closure: prefix_closure.clone(),
                 unit_multipliers,
-                box_adjustments: OnceCell::new(),
             });
             for &(var, value) in group.fixings() {
                 prefix_closure[var.0 as usize] = Some(value);
             }
         }
-        self.refresh_final_box_adjustments(&effective_obj);
         result
     }
 
@@ -980,15 +988,7 @@ impl Solver {
                 if internal.0 as usize >= group.num_multipliers() {
                     return None;
                 }
-                let mut multiplier = group.multiplier(internal.0 as usize);
-                if let Some((var, side)) = self.domain_side_for_internal[internal.0 as usize] {
-                    let adjustments = self.certificate_group_box_adjustments(group_index)?;
-                    let adjustment = adjustments[var.0 as usize]?;
-                    if (side == 0 && adjustment > rzero()) || (side == 1 && adjustment < rzero()) {
-                        multiplier = checked_add_wide(multiplier, adjustment.abs())?;
-                    }
-                }
-                Some(multiplier)
+                Some(group.multiplier(internal.0 as usize))
             }
             None => self
                 .public_unit_constraint
@@ -1133,37 +1133,28 @@ impl Solver {
 
     /// Dual multiplier for constraint `i`.
     ///
-    /// Canonical box-bound rows absorb the corresponding bound reduced cost:
-    /// `x >= 0` receives `rc1(x)` and `-x >= -1` receives `rc0(x)`. This lifts
-    /// the solver's implicit-bound dual representation to the explicit rows
-    /// supplied through the public API.
+    /// Recognized box-bound rows always report zero: they never enter the
+    /// matrix, so no dual mass can live on them. The column price
+    /// `c_j − Σ_i y_i A_ij` that a complete certificate places on the
+    /// `[0, 1]` bounds is determined by the row duals and the true
+    /// objective, so the client reconstructs it exactly on its side of the
+    /// interface (where the true, unclamped objective lives and the
+    /// arithmetic is wide enough for weight×denominator products).
     pub fn dual_multiplier(&self, constraint: ConstraintId) -> Rational {
         let index = constraint.0 as usize;
         match self.public_to_internal_constraint[index] {
-            Some(internal) => {
-                let mut multiplier = to_r(self.rc.rc_slack(internal));
-                if let Some((var, side)) = self.domain_side_for_internal[internal.0 as usize] {
-                    let adjustment = self.final_box_adjustment[var.0 as usize];
-                    if (side == 0 && adjustment > rzero()) || (side == 1 && adjustment < rzero()) {
-                        multiplier = checked_add_wide(multiplier, adjustment.abs())
-                            .expect("exported box-row multiplier fits the Rational interface");
-                    }
-                }
-                multiplier
-            }
-            None => {
-                let (var, value) = self.public_unit_constraint[index]
-                    .expect("certificate-only row has unit metadata");
-                if self.rc.fixed_value(var) == Some(value) {
-                    to_r(
-                        self.rc
-                            .unit_multiplier(var)
-                            .expect("unit row has a live multiplier"),
-                    )
-                } else {
-                    Rational::from(0)
-                }
-            }
+            Some(internal) => to_r(self.rc.rc_slack(internal)),
+            // Certificate-only unit row, or a recognized box row (no unit
+            // metadata): box rows never enter the matrix, so no dual mass
+            // can live on them.
+            None => match self.public_unit_constraint[index] {
+                Some((var, value)) if self.rc.fixed_value(var) == Some(value) => to_r(
+                    self.rc
+                        .unit_multiplier(var)
+                        .expect("unit row has a live multiplier"),
+                ),
+                _ => Rational::from(0),
+            },
         }
     }
 
@@ -1213,11 +1204,14 @@ impl Solver {
                 let row = &self.constraints[internal.0 as usize];
                 (row.rhs, row.is_equality)
             }
-            None => {
-                let (_, value) = self.public_unit_constraint[index]
-                    .expect("certificate-only row has unit metadata");
-                (i64::from(value), false)
-            }
+            None => match &self.public_box_constraint[index] {
+                Some(row) => (row.rhs, row.is_equality),
+                None => {
+                    let (_, value) = self.public_unit_constraint[index]
+                        .expect("certificate-only row has unit metadata");
+                    (i64::from(value), false)
+                }
+            },
         }
     }
 
@@ -1226,10 +1220,14 @@ impl Solver {
         let index = constraint.0 as usize;
         match self.public_to_internal_constraint[index] {
             Some(internal) => self.constraints[internal.0 as usize].terms.len(),
-            None => {
-                self.public_unit_constraint[index].expect("certificate-only row has unit metadata");
-                1
-            }
+            None => match &self.public_box_constraint[index] {
+                Some(row) => row.terms.len(),
+                None => {
+                    self.public_unit_constraint[index]
+                        .expect("certificate-only row has unit metadata");
+                    1
+                }
+            },
         }
     }
 
@@ -1238,12 +1236,15 @@ impl Solver {
         let constraint_index = constraint.0 as usize;
         match self.public_to_internal_constraint[constraint_index] {
             Some(internal) => self.constraints[internal.0 as usize].terms[index],
-            None => {
-                assert_eq!(index, 0, "unit rows contain exactly one term");
-                let (var, value) = self.public_unit_constraint[constraint_index]
-                    .expect("certificate-only row has unit metadata");
-                (var, if value { 1 } else { -1 })
-            }
+            None => match &self.public_box_constraint[constraint_index] {
+                Some(row) => row.terms[index],
+                None => {
+                    assert_eq!(index, 0, "unit rows contain exactly one term");
+                    let (var, value) = self.public_unit_constraint[constraint_index]
+                        .expect("certificate-only row has unit metadata");
+                    (var, if value { 1 } else { -1 })
+                }
+            },
         }
     }
 
@@ -1260,7 +1261,6 @@ impl Solver {
     /// Directly set the signed rc for a variable. For test setup only.
     pub fn set_signed_rc(&mut self, var: VarId, value: Rational) {
         self.rc.set_signed(var, from_r(value));
-        self.refresh_final_box_adjustment(var);
     }
 
     // ── Incrementality ────────────────────────────────────────────────────────
@@ -1276,8 +1276,9 @@ impl Solver {
         n: u32,
     ) -> Result<(Vec<VarId>, Vec<VarId>), String> {
         {
-            let internal_c = self.public_to_internal_constraint[c_id.0 as usize]
-                .expect("cannot decompose a derived unit row");
+            let Some(internal_c) = self.public_to_internal_constraint[c_id.0 as usize] else {
+                return Err("cannot decompose a derived unit row or an ignored box row".to_string());
+            };
             let cd = &self.constraints[internal_c.0 as usize];
             if cd.is_equality {
                 return Err("cannot decompose equality constraint".to_string());
@@ -1299,12 +1300,12 @@ impl Solver {
         // Allocate order + excess variables.
         let mut order_vars = Vec::with_capacity(n as usize);
         for _ in 0..n {
-            let v = self.add_internal_variable(0);
+            let v = self.add_variable(0);
             order_vars.push(v);
         }
         let mut excess_vars = Vec::with_capacity((n as usize).saturating_sub(1));
         for _ in 0..n.saturating_sub(1) {
-            let v = self.add_internal_variable(0);
+            let v = self.add_variable(0);
             excess_vars.push(v);
         }
 
@@ -1353,14 +1354,18 @@ impl Solver {
             self.rc.set_signed(ov, -old_rc_slack);
         }
         self.rc.set_rc_slack(internal_c, ActiveScalar::from(0));
-        let effective_obj = self.effective_objective();
-        self.refresh_final_box_adjustments(&effective_obj);
 
         Ok((order_vars, excess_vars))
     }
 
     /// Replace coefficients/RHS/type of constraint `c_id`.
     /// Reverts any decomposition. Best-effort warm start (keeps existing dual).
+    ///
+    /// An ignored box row keeps working here: while the new content is still
+    /// implied by the implicit `[0, 1]` box only its stored metadata changes,
+    /// and tightening it past the box materializes it as an ordinary model
+    /// row. (A model row modified INTO implied-box form stays a model row —
+    /// vacuous but valid.)
     pub fn modify_constraint(
         &mut self,
         c_id: ConstraintId,
@@ -1368,9 +1373,26 @@ impl Solver {
         rhs: i64,
         is_equality: bool,
     ) {
+        let index = c_id.0 as usize;
+        if self.public_to_internal_constraint[index].is_none() {
+            assert!(
+                self.public_box_constraint[index].is_some(),
+                "cannot modify a derived unit row"
+            );
+            if implied_by_unit_box(terms, rhs, is_equality) {
+                self.public_box_constraint[index] = Some(IgnoredBoxRow {
+                    terms: terms.to_vec(),
+                    rhs,
+                    is_equality,
+                });
+            } else {
+                self.public_box_constraint[index] = None;
+                self.materialize_public_row(c_id, terms, rhs, is_equality);
+            }
+            return;
+        }
         self.invalidate_fixing_ledger();
-        let internal_c = self.public_to_internal_constraint[c_id.0 as usize]
-            .expect("cannot modify a derived unit row");
+        let internal_c = self.public_to_internal_constraint[index].expect("resolved above");
         // If decomposed, revert: the order/excess vars are removed.
         // Full reset is conservative but safe.
         if self.constraints[internal_c.0 as usize]
@@ -1398,72 +1420,10 @@ impl Solver {
         cd.is_equality = is_equality;
 
         self.rebuild_matrix();
-        let effective_obj = self.effective_objective();
-        self.refresh_final_box_adjustments(&effective_obj);
         self.warm_start_dirty = true;
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
-
-    fn certificate_group_box_adjustments(&self, group_index: usize) -> Option<&[Option<Rational>]> {
-        let group = self.certificate.get(group_index)?;
-        let embedded = self.embedded_groups.get(group_index)?;
-        Some(
-            embedded
-                .box_adjustments
-                .get_or_init(|| {
-                    let row_multipliers = (0..group.num_multipliers())
-                        .map(|row| group.multiplier(row))
-                        .collect::<Vec<_>>();
-                    compute_box_adjustments(
-                        &self.matrix,
-                        &self.obj,
-                        &row_multipliers,
-                        &embedded.closure,
-                        &embedded.unit_multipliers,
-                    )
-                })
-                .as_slice(),
-        )
-    }
-
-    fn refresh_final_box_adjustments(&mut self, effective_obj: &[i64]) {
-        self.final_box_adjustment.clear();
-        self.final_box_adjustment.reserve(self.obj.len());
-        for (var_index, (&objective, &effective)) in self.obj.iter().zip(effective_obj).enumerate()
-        {
-            let objective_residual = Rational::from(objective - effective);
-            let adjustment = checked_add_wide(
-                objective_residual,
-                -to_r(self.rc.rc_signed(VarId(var_index as u32))),
-            )
-            .expect("exported box-row adjustment fits the Rational interface");
-            self.final_box_adjustment.push(adjustment);
-        }
-    }
-
-    fn refresh_final_box_adjustment(&mut self, var: VarId) {
-        let index = var.0 as usize;
-        let objective = self.obj[index];
-        let effective = self.effective_objective_coefficient(objective);
-        self.final_box_adjustment[index] = checked_add_wide(
-            Rational::from(objective - effective),
-            -to_r(self.rc.rc_signed(var)),
-        )
-        .expect("exported box-row adjustment fits the Rational interface");
-    }
-
-    fn rebuild_domain_row_indexes(&mut self) {
-        self.domain_row_for_var = collect_domain_rows(&self.matrix, self.obj.len());
-        self.domain_side_for_internal =
-            reverse_domain_rows(&self.domain_row_for_var, self.matrix.num_constraints());
-    }
-
-    fn invalidate_export_caches(&mut self) {
-        for group in &mut self.embedded_groups {
-            group.box_adjustments.take();
-        }
-    }
 
     /// Rebuild the CSR from `self.constraints` (used after modify/decompose).
     fn rebuild_matrix(&mut self) {
@@ -1471,8 +1431,6 @@ impl Solver {
         for cd in &self.constraints {
             self.matrix.push_row(&cd.terms, cd.rhs, cd.is_equality);
         }
-        self.rebuild_domain_row_indexes();
-        self.invalidate_export_caches();
         self.csc_dirty = true;
     }
 
@@ -1484,6 +1442,7 @@ impl Solver {
         let id = ConstraintId(self.public_to_internal_constraint.len() as u32);
         self.public_to_internal_constraint.push(None);
         self.public_unit_constraint.push(Some((var, value)));
+        self.public_box_constraint.push(None);
         self.unit_row_for_var[var.0 as usize][value_index] = Some(id);
         (id, true)
     }
@@ -1763,22 +1722,28 @@ mod tests {
     }
 
     #[test]
-    fn from_model_reuses_existing_rows_without_duplication() {
+    fn from_model_strips_implied_box_rows_but_keeps_their_public_ids() {
         let mut b = ModelBuilder::new();
         let x = b.add_variable(1);
         b.add_constraint(&[(x, 1)], 1, false);
+        // build() appends the canonical x >= 0 and -x >= -1 rows.
         let model = b.build();
-        let expected = model.num_constraints;
+        let num_public = model.num_constraints;
+        assert_eq!(num_public, 3);
 
         let s = Solver::from_model_with_budget(model, u64::MAX);
 
-        assert_eq!(s.constraints.len(), expected);
-        assert_eq!(s.matrix.num_constraints(), expected);
-        assert_eq!(s.public_to_internal_constraint.len(), expected);
+        assert_eq!(s.public_to_internal_constraint.len(), num_public);
+        // One kept model row plus the hidden box-bound pair for x.
+        assert_eq!(s.constraints.len(), 3);
+        assert_eq!(s.matrix.num_constraints(), 3);
+        assert_eq!(s.num_constraints(), 1);
+        assert_eq!(s.dual_multiplier(ConstraintId(1)), Rational::from(0));
+        assert_eq!(s.dual_multiplier(ConstraintId(2)), Rational::from(0));
     }
 
     #[test]
-    fn solve_rejects_imported_models_with_missing_domain_rows() {
+    fn imported_models_solve_with_implicit_unit_box() {
         use crate::sparse;
 
         let constraints = vec![crate::sparse::ConstraintEntry {
@@ -1799,41 +1764,29 @@ mod tests {
         let mut s = Solver::from_model_with_budget(model, u64::MAX);
         let result = s.solve();
 
-        assert_eq!(result, SolveResult::InvalidModel);
-        assert_eq!(s.matrix.num_constraints(), 1);
-        assert_eq!(s.public_to_internal_constraint.len(), 1);
+        assert_ne!(result, SolveResult::InvalidModel);
+        assert_eq!(s.lower_bound(), r(1));
     }
 
     #[test]
-    fn box_adjustment_accumulation_survives_large_cancelling_products() {
-        let mut matrix = ConstraintMatrix::empty();
-        matrix.push_row(&[(VarId(0), i64::MAX)], 0, true);
-        matrix.push_row(&[(VarId(0), -i64::MAX)], 0, true);
-
-        let adjustments = compute_box_adjustments(&matrix, &[0], &[r(2), r(2)], &[None], &[None]);
-
-        assert_eq!(adjustments, vec![Some(r(0))]);
-    }
-
-    #[test]
-    fn canonical_domain_rows_have_constant_time_reverse_lookup() {
+    fn implied_box_rows_are_recognized_and_ignored() {
         let mut solver = Solver::new();
         let variable = solver.add_variable(1);
-        let first_lower = solver.add_constraint(&[(variable, 1)], 0, false);
+        let lower = solver.add_constraint(&[(variable, 1)], 0, false);
         let upper = solver.add_constraint(&[(variable, -1)], -1, false);
-        let selected_lower = solver.add_constraint(&[(variable, 1)], 0, false);
+        let loose = solver.add_constraint(&[(variable, -1)], -2, false);
+        let tight = solver.add_constraint(&[(variable, 1)], 1, false);
 
-        assert_eq!(
-            solver.domain_side_for_internal[first_lower.0 as usize],
-            None
-        );
-        assert_eq!(
-            solver.domain_side_for_internal[upper.0 as usize],
-            Some((variable, 1))
-        );
-        assert_eq!(
-            solver.domain_side_for_internal[selected_lower.0 as usize],
-            Some((variable, 0))
-        );
+        for id in [lower, upper, loose] {
+            assert_eq!(
+                solver.public_to_internal_constraint[id.0 as usize], None,
+                "implied box row must not become a model row"
+            );
+            assert_eq!(solver.dual_multiplier(id), Rational::from(0));
+        }
+        assert!(solver.public_to_internal_constraint[tight.0 as usize].is_some());
+        // The hidden box-bound pair plus the kept tight row.
+        assert_eq!(solver.matrix.num_constraints(), 3);
+        assert_eq!(solver.num_constraints(), 1);
     }
 }
