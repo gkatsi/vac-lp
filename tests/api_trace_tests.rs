@@ -1,0 +1,108 @@
+//! Incremental API trace recording and fixture replay.
+
+use std::fs;
+use std::path::Path;
+
+use vac_lp::api_trace::replay_file;
+use vac_lp::solver::{SolveResult, Solver};
+
+#[test]
+fn all_incremental_fixtures_replay() {
+    let directory = Path::new("instances/incremental-fixtures");
+    let mut fixtures: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                Some("json" | "ndjson")
+            )
+        })
+        .collect();
+    fixtures.sort();
+    assert!(!fixtures.is_empty(), "incremental fixture corpus is empty");
+
+    for fixture in fixtures {
+        let summary =
+            replay_file(&fixture).unwrap_or_else(|error| panic!("{}: {error}", fixture.display()));
+        assert!(
+            summary.solves > 0,
+            "{} has no solve calls",
+            fixture.display()
+        );
+    }
+}
+
+#[test]
+fn recorded_ndjson_replays() {
+    let path = std::env::temp_dir().join(format!(
+        "vac-lp-api-trace-{}-{}.ndjson",
+        std::process::id(),
+        std::thread::current().name().unwrap_or("test")
+    ));
+
+    let mut solver = Solver::new();
+    solver.enable_api_trace(&path).unwrap();
+    let x = solver.add_variable(10);
+    let row = solver.add_constraint(&[(x, 1)], 1, false);
+    assert_eq!(solver.solve(), SolveResult::VACConsistent);
+    solver.modify_constraint(row, &[(x, -1)], 0, false);
+    solver.set_upper_bound(5.into());
+    assert_eq!(solver.solve(), SolveResult::VACConsistent);
+    solver.finish_api_trace().unwrap();
+
+    let summary = replay_file(&path).unwrap();
+    assert_eq!(summary.solves, 2);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn decomposition_records_one_atomic_operation() {
+    let path = std::env::temp_dir().join(format!(
+        "vac-lp-api-decompose-{}.ndjson",
+        std::process::id()
+    ));
+    let mut solver = Solver::new();
+    solver.enable_api_trace(&path).unwrap();
+    let x = solver.add_variable(1);
+    let y = solver.add_variable(1);
+    let row = solver.add_constraint(&[(x, 1), (y, 1)], 1, false);
+    let (order, excess) = solver.decompose_slack(row, 2).unwrap();
+    assert_eq!(order.len(), 2);
+    assert_eq!(excess.len(), 1);
+    solver.finish_api_trace().unwrap();
+
+    let trace = fs::read_to_string(&path).unwrap();
+    assert_eq!(trace.matches(r#""record":"add_variable""#).count(), 2);
+    assert_eq!(trace.matches(r#""record":"decompose_slack""#).count(), 1);
+    replay_file(&path).unwrap();
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn tracing_must_start_before_solver_calls() {
+    let mut solver = Solver::new();
+    solver.add_variable(1);
+    let error = solver
+        .enable_api_trace(std::env::temp_dir().join("too-late.ndjson"))
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn calls_are_flushed_before_they_return() {
+    let path =
+        std::env::temp_dir().join(format!("vac-lp-api-precall-{}.ndjson", std::process::id()));
+    let mut solver = Solver::new();
+    solver.enable_api_trace(&path).unwrap();
+    solver.try_set_upper_bound(10.into()).unwrap();
+    assert!(solver.try_set_upper_bound(11.into()).is_err());
+    solver.finish_api_trace().unwrap();
+
+    let trace = fs::read_to_string(&path).unwrap();
+    assert!(
+        trace.lines().any(|line| line.contains(r#""value":"11""#)),
+        "the rejected call must be durable for reproduction"
+    );
+    fs::remove_file(path).unwrap();
+}

@@ -1,0 +1,64 @@
+{
+  "records": [
+    {
+      "record": "header",
+      "format": "vac-lp-api-trace",
+      "version": 1,
+      "setup": {
+        "kind": "empty",
+        "budget": 18446744073709551615
+      }
+    },
+    {
+      "record": "add_variable",
+      "objective": 10,
+      "result": 0,
+      "alias": "x"
+    },
+    {
+      "record": "add_constraint",
+      "terms": [
+        { "var": "x", "coefficient": 1 }
+      ],
+      "rhs": 1,
+      "equality": false,
+      "result": 0,
+      "alias": "force_x"
+    },
+    {
+      "record": "solve"
+    },
+    {
+      "record": "observe_solve",
+      "result": "vac_consistent",
+      "lower_bound": "10",
+      "fixed": [],
+      "events": []
+    },
+    {
+      "record": "modify_constraint",
+      "constraint": "force_x",
+      "terms": [
+        { "var": "x", "coefficient": -1 }
+      ],
+      "rhs": 0,
+      "equality": false
+    },
+    {
+      "record": "set_upper_bound",
+      "value": "5"
+    },
+    {
+      "record": "solve"
+    },
+    {
+      "record": "observe_solve",
+      "result": "vac_consistent",
+      "lower_bound": "0",
+      "fixed": [
+        { "var": "x", "value": false }
+      ],
+      "events": []
+    }
+  ]
+}

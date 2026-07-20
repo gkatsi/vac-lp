@@ -5,11 +5,16 @@
 //! `modify_constraint`, and repeated `solve()` calls.
 
 use std::io::Write;
+use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
 use num_traits::Zero;
 
+use crate::api_trace::{
+    ApiTraceWriter, IdRef, TraceFixing, TraceFixingEvent, TraceRecord, TraceSetup, rational,
+    terms as trace_terms,
+};
 use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
@@ -378,6 +383,12 @@ pub struct Solver {
     /// conflict — a proof we actually derived; an `ElementaryProjection` conflict
     /// is an LP/Farkas argument RUP cannot replay, so it is declined.
     last_infeasibility_source: Option<InfeasibilitySource>,
+    /// Incremental API-call trace. This is distinct from the Perfetto
+    /// performance trace in [`crate::trace`].
+    api_trace: Option<ApiTraceWriter>,
+    /// Nesting depth for public operations implemented through other public
+    /// operations. Only the outer operation belongs in the API trace.
+    api_trace_suppression_depth: usize,
 }
 
 impl Solver {
@@ -419,6 +430,8 @@ impl Solver {
             warm_start_dirty: false,
             last_result: SolveResult::VACConsistent,
             last_infeasibility_source: None,
+            api_trace: None,
+            api_trace_suppression_depth: 0,
         }
     }
 
@@ -522,6 +535,68 @@ impl Solver {
             warm_start_dirty: false,
             last_result: SolveResult::VACConsistent,
             last_infeasibility_source: None,
+            api_trace: None,
+            api_trace_suppression_depth: 0,
+        }
+    }
+
+    /// Start recording subsequent incremental API calls as NDJSON.
+    ///
+    /// Call this before adding variables or constraints. Each completed call is
+    /// flushed immediately, so a solver crash leaves a replayable prefix. Use
+    /// [`finish_api_trace`](Self::finish_api_trace) to surface delayed I/O errors.
+    pub fn enable_api_trace(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        if !self.obj.is_empty()
+            || !self.public_to_internal_constraint.is_empty()
+            || self.upper_bound.is_some()
+            || self.verify_dual_each_iteration
+            || self.pure_lp
+            || self.fold_min != DEFAULT_FOLD_MIN
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "API tracing must be enabled before configuring or modifying the solver",
+            ));
+        }
+        self.enable_api_trace_with_setup(
+            path,
+            TraceSetup::Empty {
+                budget: self.budget,
+            },
+        )
+    }
+
+    pub(crate) fn enable_api_trace_with_setup(
+        &mut self,
+        path: impl AsRef<Path>,
+        setup: TraceSetup,
+    ) -> std::io::Result<()> {
+        if self.api_trace.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "API tracing is already enabled",
+            ));
+        }
+        self.api_trace = Some(ApiTraceWriter::create(path, setup)?);
+        if self.collect_certificate {
+            self.record_api_call(TraceRecord::SetCollectCertificate { enabled: true });
+        }
+        Ok(())
+    }
+
+    /// Flush and disable incremental API tracing.
+    pub fn finish_api_trace(&mut self) -> std::io::Result<()> {
+        match self.api_trace.take() {
+            Some(writer) => writer.finish(),
+            None => Ok(()),
+        }
+    }
+
+    fn record_api_call(&mut self, record: TraceRecord) {
+        if self.api_trace_suppression_depth == 0
+            && let Some(writer) = &mut self.api_trace
+        {
+            writer.record(&record);
         }
     }
 
@@ -539,6 +614,11 @@ impl Solver {
             "adding variables after reduced-cost fixing is unsupported: the retained fixing certificate may no longer be valid"
         );
         let id = VarId(self.obj.len() as u32);
+        self.record_api_call(TraceRecord::AddVariable {
+            objective: obj_coeff,
+            result: id.0,
+            alias: None,
+        });
         self.obj.push(obj_coeff);
         self.rc
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
@@ -599,6 +679,13 @@ impl Solver {
         is_equality: bool,
     ) -> ConstraintId {
         let id = ConstraintId(self.public_to_internal_constraint.len() as u32);
+        self.record_api_call(TraceRecord::AddConstraint {
+            terms: trace_terms(terms),
+            rhs,
+            equality: is_equality,
+            result: id.0,
+            alias: None,
+        });
         if implied_by_unit_box(terms, rhs, is_equality) {
             self.public_to_internal_constraint.push(None);
             self.public_unit_constraint.push(None);
@@ -649,6 +736,7 @@ impl Solver {
     }
 
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
+        self.record_api_call(TraceRecord::Solve);
         let start = Instant::now();
         let mut ticks = TickCounter::new(self.budget);
         let effective_obj = self.effective_objective();
@@ -856,6 +944,33 @@ impl Solver {
                 prefix_closure[var.0 as usize] = Some(value);
             }
         }
+        let lower_bound = self.lower_bound();
+        let fixed = self
+            .fixed_literals
+            .iter()
+            .map(|&(var, value)| TraceFixing {
+                var: var.into(),
+                value,
+            })
+            .collect();
+        let events = self
+            .fixing_events
+            .iter()
+            .map(|event| TraceFixingEvent {
+                var: event.var.into(),
+                value: event.value,
+                kind: event.kind.into(),
+                group: event.group,
+                unit_row: event.unit_row.into(),
+            })
+            .collect();
+        self.record_api_call(TraceRecord::ObserveSolve {
+            result: result.into(),
+            lower_bound: rational(&lower_bound),
+            fixed,
+            events,
+            ticks: None,
+        });
         result
     }
 
@@ -871,6 +986,9 @@ impl Solver {
     }
 
     pub fn try_set_upper_bound(&mut self, ub: Rational) -> Result<(), String> {
+        self.record_api_call(TraceRecord::SetUpperBound {
+            value: rational(&ub),
+        });
         if let Some(old) = self.upper_bound
             && ub > old
         {
@@ -889,6 +1007,7 @@ impl Solver {
     /// each EPT step and FOIC pass, plus a final check). The check evaluates the
     /// complete certificate, including derived fixing rows.
     pub fn set_verify_dual_each_iteration(&mut self, enabled: bool) {
+        self.record_api_call(TraceRecord::SetVerifyDualEachIteration { enabled });
         self.verify_dual_each_iteration = enabled;
     }
 
@@ -896,6 +1015,7 @@ impl Solver {
     /// reduced-cost fixing and no bound-consistency forcing, so δ_∅ is an exact
     /// LP-dual bound (`≤ LP_opt`).
     pub fn set_pure_lp(&mut self, enabled: bool) {
+        self.record_api_call(TraceRecord::SetPureLp { enabled });
         self.pure_lp = enabled;
     }
 
@@ -906,6 +1026,7 @@ impl Solver {
     /// unfolded matrix) — used by the fold differential test and as a tuning knob.
     /// Defaults to [`DEFAULT_FOLD_MIN`].
     pub fn set_fold_min(&mut self, fold_min: usize) {
+        self.record_api_call(TraceRecord::SetFoldMin { value: fold_min });
         self.fold_min = fold_min;
     }
 
@@ -915,6 +1036,7 @@ impl Solver {
     /// independent of [`set_verify_dual_each_iteration`](Self::set_verify_dual_each_iteration),
     /// which collects anyway in order to re-check at termination.
     pub fn set_collect_certificate(&mut self, enabled: bool) {
+        self.record_api_call(TraceRecord::SetCollectCertificate { enabled });
         self.collect_certificate = enabled;
     }
 
@@ -1245,6 +1367,15 @@ impl Solver {
         c_id: ConstraintId,
         n: u32,
     ) -> Result<(Vec<VarId>, Vec<VarId>), String> {
+        let first_var = self.obj.len() as u32;
+        self.record_api_call(TraceRecord::DecomposeSlack {
+            constraint: c_id.into(),
+            n,
+            order_vars: (first_var..first_var + n).collect(),
+            excess_vars: (first_var + n..first_var + n + n.saturating_sub(1)).collect(),
+            order_aliases: Vec::new(),
+            excess_aliases: Vec::new(),
+        });
         {
             let Some(internal_c) = self.public_to_internal_constraint[c_id.0 as usize] else {
                 return Err("cannot decompose a derived unit row or an ignored box row".to_string());
@@ -1268,6 +1399,9 @@ impl Solver {
         let old_rc_slack = self.rc.rc_slack(internal_c);
 
         // Allocate order + excess variables.
+        // `decompose_slack` is one public API action. Suppress the nested
+        // `add_variable` records or replay would allocate every variable twice.
+        self.api_trace_suppression_depth += 1;
         let mut order_vars = Vec::with_capacity(n as usize);
         for _ in 0..n {
             let v = self.add_variable(0);
@@ -1278,6 +1412,7 @@ impl Solver {
             let v = self.add_variable(0);
             excess_vars.push(v);
         }
+        self.api_trace_suppression_depth -= 1;
 
         // Modify original constraint: becomes equality, order vars replace slack.
         {
@@ -1343,6 +1478,12 @@ impl Solver {
         rhs: i64,
         is_equality: bool,
     ) {
+        self.record_api_call(TraceRecord::ModifyConstraint {
+            constraint: IdRef::from(c_id),
+            terms: trace_terms(terms),
+            rhs,
+            equality: is_equality,
+        });
         let index = c_id.0 as usize;
         if self.public_to_internal_constraint[index].is_none() {
             assert!(

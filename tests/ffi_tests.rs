@@ -3,7 +3,7 @@
 //! These do not cross the FFI boundary. The actual C++ integration coverage is
 //! in `cxx/src/test.cc`, driven by `tests/cxx_bridge_tests.rs`.
 
-use vac_lp::ffi::{Config, FixingKind, SolveStatus, new_solver};
+use vac_lp::ffi::{Config, FixingKind, SolveStatus, load_solver, new_solver};
 use vac_lp::lp_parser::{detect_input_format, parse_cli_input};
 use vac_lp::model::Model;
 use vac_lp::rational::Rational;
@@ -423,4 +423,68 @@ fn trace_path_in_config_produces_pftrace_file() {
         "pftrace file should be non-empty"
     );
     let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn ffi_api_trace_produces_replayable_ndjson() {
+    let tmp = std::env::temp_dir().join(format!("vac_ffi_api_trace_{}.ndjson", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+
+    let cfg = Config {
+        tick_budget: u64::MAX,
+        trace_path: String::new(),
+    };
+    let mut solver = new_solver(&cfg);
+    solver.enable_api_trace(tmp.to_str().unwrap()).unwrap();
+    let x = solver.add_variable(1);
+    solver.add_constraint(&[x], &[1], 1, false);
+    solver.solve();
+    solver.finish_api_trace().unwrap();
+
+    let summary = vac_lp::api_trace::replay_file(&tmp).unwrap();
+    assert_eq!(summary.solves, 1);
+    std::fs::remove_file(tmp).unwrap();
+}
+
+#[test]
+fn loaded_ffi_solver_trace_replays_the_source_then_incremental_calls() {
+    let tmp = std::env::temp_dir().join(format!(
+        "vac_ffi_loaded_api_trace_{}.ndjson",
+        std::process::id()
+    ));
+    let cfg = default_config();
+    let mut solver = load_solver(&cfg, "instances/fixtures/worked_example.lp", true).unwrap();
+    solver.enable_api_trace(tmp.to_str().unwrap()).unwrap();
+    solver.solve();
+    solver.modify_constraint(0, &[0], &[1], 1, false);
+    solver.solve();
+    solver.finish_api_trace().unwrap();
+
+    let summary = vac_lp::api_trace::replay_file(&tmp).unwrap();
+    assert_eq!(summary.solves, 2);
+    std::fs::remove_file(tmp).unwrap();
+}
+
+#[test]
+fn loaded_ffi_solver_rejects_tracing_after_unrecorded_calls() {
+    let cfg = default_config();
+    let fixture = "instances/fixtures/worked_example.lp";
+    let trace = std::env::temp_dir().join(format!(
+        "vac_ffi_late_api_trace_{}.ndjson",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&trace);
+
+    let mut modified = load_solver(&cfg, fixture, true).unwrap();
+    modified.modify_constraint(0, &[0], &[1], 1, false);
+    assert!(modified.enable_api_trace(trace.to_str().unwrap()).is_err());
+
+    let mut bounded = load_solver(&cfg, fixture, true).unwrap();
+    bounded.set_upper_bound(10, 1).unwrap();
+    assert!(bounded.enable_api_trace(trace.to_str().unwrap()).is_err());
+
+    let mut solved = load_solver(&cfg, fixture, true).unwrap();
+    solved.solve();
+    assert!(solved.enable_api_trace(trace.to_str().unwrap()).is_err());
+    assert!(!trace.exists(), "a rejected trace must not create a file");
 }

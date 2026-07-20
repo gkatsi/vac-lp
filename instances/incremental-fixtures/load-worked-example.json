@@ -1,0 +1,44 @@
+[
+  {
+    "record": "header",
+    "format": "vac-lp-api-trace",
+    "version": 1,
+    "setup": {
+      "kind": "load",
+      "budget": 18446744073709551615,
+      "path": "../fixtures/worked_example.lp",
+      "clamp": true
+    },
+    "variable_aliases": { "x1": 0 },
+    "constraint_aliases": { "cover": 0 }
+  },
+  {
+    "record": "solve"
+  },
+  {
+    "record": "observe_solve",
+    "result": "vac_consistent",
+    "lower_bound": "1",
+    "fixed": [],
+    "events": []
+  },
+  {
+    "record": "modify_constraint",
+    "constraint": "cover",
+    "terms": [
+      { "var": "x1", "coefficient": 1 }
+    ],
+    "rhs": 1,
+    "equality": false
+  },
+  {
+    "record": "solve"
+  },
+  {
+    "record": "observe_solve",
+    "result": "vac_consistent",
+    "lower_bound": "1",
+    "fixed": [],
+    "events": []
+  }
+]

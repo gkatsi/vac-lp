@@ -100,6 +100,13 @@ pub mod bridge {
         /// Parse an LP/MPS file with the Rust parser and construct a solver.
         fn load_solver(config: &Config, path: &str, clamp: bool) -> Result<Box<Solver>>;
 
+        /// Start recording subsequent API calls as NDJSON. This must be called
+        /// before adding variables or constraints.
+        fn enable_api_trace(self: &mut Solver, path: &str) -> Result<()>;
+
+        /// Flush and disable incremental API tracing.
+        fn finish_api_trace(self: &mut Solver) -> Result<()>;
+
         /// Add a 0/1 variable with objective coefficient `obj_coeff` without
         /// adding constraints. Add explicit `x >= 0` and `-x >= -1` rows before
         /// solving. Returns the variable ID (usable in `add_constraint`).
@@ -241,10 +248,41 @@ pub struct Solver {
     inner: crate::solver::Solver,
     /// Path to write Perfetto trace after each `solve()`. Empty = disabled.
     trace_path: String,
+    /// Non-empty for solvers imported from a file, allowing API tracing to
+    /// reproduce the import before recording later incremental calls.
+    api_trace_setup: Option<crate::api_trace::TraceSetup>,
+    /// Whether the imported model still exactly matches `api_trace_setup`.
+    api_trace_setup_pristine: bool,
 }
 
 impl Solver {
+    pub fn enable_api_trace(&mut self, path: &str) -> Result<(), FfiError> {
+        if self.api_trace_setup.is_some() && !self.api_trace_setup_pristine {
+            return Err(FfiError(
+                "API tracing must be enabled before modifying or solving a loaded model".into(),
+            ));
+        }
+        let result = match &self.api_trace_setup {
+            Some(setup) => self.inner.enable_api_trace_with_setup(path, setup.clone()),
+            None => self.inner.enable_api_trace(path),
+        };
+        result.map_err(|error| FfiError(error.to_string()))
+    }
+
+    pub fn finish_api_trace(&mut self) -> Result<(), FfiError> {
+        self.inner
+            .finish_api_trace()
+            .map_err(|error| FfiError(error.to_string()))
+    }
+
+    fn mark_loaded_setup_used(&mut self) {
+        if self.api_trace_setup.is_some() {
+            self.api_trace_setup_pristine = false;
+        }
+    }
+
     pub fn add_variable(&mut self, obj_coeff: i64) -> u32 {
+        self.mark_loaded_setup_used();
         self.inner.add_variable(obj_coeff).0
     }
 
@@ -255,6 +293,7 @@ impl Solver {
         rhs: i64,
         is_equality: bool,
     ) -> u32 {
+        self.mark_loaded_setup_used();
         let terms: Vec<(VarId, i64)> = vars
             .iter()
             .zip(coeffs)
@@ -264,6 +303,7 @@ impl Solver {
     }
 
     pub fn decompose_slack(&mut self, constraint: u32, n: u32) -> Result<u32, FfiError> {
+        self.mark_loaded_setup_used();
         let (order_vars, _) = self
             .inner
             .decompose_slack(ConstraintId(constraint), n)
@@ -282,6 +322,7 @@ impl Solver {
         rhs: i64,
         is_equality: bool,
     ) {
+        self.mark_loaded_setup_used();
         let terms: Vec<(VarId, i64)> = vars
             .iter()
             .zip(coeffs)
@@ -294,6 +335,7 @@ impl Solver {
     pub fn solve(&mut self) -> SolveResult {
         use crate::solver::SolveResult as SR;
 
+        self.mark_loaded_setup_used();
         if !self.trace_path.is_empty() {
             crate::trace::set_trace_output(std::path::PathBuf::from(&self.trace_path));
         }
@@ -384,6 +426,7 @@ impl Solver {
     }
 
     pub fn set_upper_bound(&mut self, num: i64, den: i64) -> Result<(), FfiError> {
+        self.mark_loaded_setup_used();
         if den <= 0 {
             return Err(FfiError("upper-bound denominator must be positive".into()));
         }
@@ -479,6 +522,7 @@ impl Solver {
     }
 
     pub fn set_collect_certificate(&mut self, enabled: bool) {
+        self.mark_loaded_setup_used();
         self.inner.set_collect_certificate(enabled);
     }
 
@@ -561,6 +605,8 @@ pub fn new_solver(config: &Config) -> Box<Solver> {
     Box::new(Solver {
         inner,
         trace_path: config.trace_path.clone(),
+        api_trace_setup: None,
+        api_trace_setup_pristine: true,
     })
 }
 
@@ -576,6 +622,15 @@ pub fn load_solver(config: &Config, path: &str, clamp: bool) -> Result<Box<Solve
     Ok(Box::new(Solver {
         inner,
         trace_path: config.trace_path.clone(),
+        api_trace_setup: Some(crate::api_trace::TraceSetup::Load {
+            budget: config.tick_budget,
+            path: std::fs::canonicalize(path)
+                .unwrap_or_else(|_| std::path::PathBuf::from(path))
+                .to_string_lossy()
+                .into_owned(),
+            clamp,
+        }),
+        api_trace_setup_pristine: true,
     }))
 }
 

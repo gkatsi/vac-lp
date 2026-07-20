@@ -215,6 +215,31 @@ static void test_negative_objective_dual() {
     std::printf("PASS test_negative_objective_dual\n");
 }
 
+static void test_api_trace() {
+    Config cfg;
+    cfg.tick_budget = UINT64_MAX;
+    cfg.trace_path = std::string{};
+    auto solver = new_solver(cfg);
+    const std::string path = "/tmp/vac_lp_cxx_api_trace.ndjson";
+    std::remove(path.c_str());
+
+    solver->enable_api_trace(path);
+    uint32_t x = solver->add_variable(1);
+    uint32_t vars[] = {x};
+    int64_t coefficients[] = {1};
+    solver->add_constraint(rust::Slice<const uint32_t>(vars, 1),
+                           rust::Slice<const int64_t>(coefficients, 1), 1,
+                           false);
+    solver->solve();
+    solver->finish_api_trace();
+
+    std::ifstream trace(path);
+    assert(trace.peek() != std::ifstream::traits_type::eof());
+    trace.close();
+    std::remove(path.c_str());
+    std::printf("PASS test_api_trace\n");
+}
+
 struct TestRational {
     __int128 num = 0;
     __int128 den = 1;
@@ -376,6 +401,7 @@ int main(int argc, char** argv) {
     test_equality_constraint();
     test_accessors();
     test_negative_objective_dual();
+    test_api_trace();
     if (argc == 2)
         test_fixture_duals(argv[1]);
     std::printf("All C++ tests passed.\n");

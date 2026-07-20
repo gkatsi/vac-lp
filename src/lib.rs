@@ -1,3 +1,4 @@
+pub mod api_trace;
 pub mod conflict;
 pub mod constraint_slack;
 pub mod debug;

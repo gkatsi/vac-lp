@@ -236,6 +236,27 @@ Reduced costs:
   x2: rc[0]=0 rc[1]=0
 ```
 
+## Incremental API traces
+
+Call `Solver::enable_api_trace(path)` before configuring the solver to record
+incremental API calls as newline-delimited JSON. Every call is written before
+it runs and flushed immediately, so a crash leaves the failing call in the
+trace. `finish_api_trace()` flushes the file and reports delayed I/O errors.
+
+```rust
+let mut solver = vac_lp::solver::Solver::new();
+solver.enable_api_trace("session.ndjson")?;
+// add_variable, add_constraint, solve, modify_constraint, ...
+solver.finish_api_trace()?;
+```
+
+The C++ bridge exposes the same `enable_api_trace` and `finish_api_trace`
+methods. Live NDJSON traces and formatted JSON documents can be replayed with
+`vac_lp::api_trace::replay_file`. Checked-in incremental regressions live in
+`instances/incremental-fixtures`; JSON fixtures may assign symbolic aliases to
+returned variable and constraint IDs. Rational values are strings such as
+`"3/2"`, and exact ticks are checked only when an observation includes `ticks`.
+
 ## Perfetto tracing
 
 Pass `--trace <path>` to emit a Perfetto `.pftrace` file for profiling:
