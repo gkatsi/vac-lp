@@ -867,3 +867,23 @@ fn huge_weight_columns_export_without_box_pricing() {
     assert_eq!(s.dual_multiplier(lower), r(0));
     assert_eq!(s.dual_multiplier(upper), r(0));
 }
+
+#[test]
+fn infeasible_root_closure_reports_the_literals_it_derived() {
+    // A bound-consistency conflict on the first closure build is an early exit,
+    // and every exit exports the crisp closure. The literals propagated ahead of
+    // the conflict are the stopping state the certificate log already records,
+    // so the closure must report them rather than an all-`None` vector claiming
+    // nothing was forced.
+    let mut s = Solver::new();
+    let x = add_var(&mut s, 1);
+    let y = add_var(&mut s, 1);
+    s.set_collect_certificate(true);
+    // `x >= 1` forces x = 1; `-x >= 0` then conflicts with it.
+    s.add_constraint(&[(x, 1)], 1, false);
+    s.add_constraint(&[(x, -1)], 0, false);
+    s.add_constraint(&[(y, 1), (x, 1)], 1, false);
+
+    assert_eq!(s.solve(), SolveResult::Infeasible);
+    assert_eq!(s.crisp_closure()[x.0 as usize], Some(true));
+}

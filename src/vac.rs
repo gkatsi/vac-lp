@@ -1188,6 +1188,16 @@ impl RootClosureCache {
                     rc_fixed.len(),
                 );
             }
+            // Record the closure before the conflict check, as the incremental
+            // branch below does: the literals propagated ahead of the conflict
+            // are the stopping state, and `bc_log` already carries them. Exiting
+            // first would export an all-`None` closure that reports nothing was
+            // forced. Nothing between here and the old position touches
+            // `crisp_set` or `root_trail`, so the converging path is unchanged.
+            crisp_set.fill(None);
+            for (j, v) in self.root_trail.entries_from(0) {
+                crisp_set[j.0 as usize] = Some(v);
+            }
             if conflict {
                 return Err(StopReason::Infeasible(
                     InfeasibilitySource::BoundConsistency,
@@ -1198,10 +1208,6 @@ impl RootClosureCache {
             self.trail.reset_from(&self.root_trail);
             self.root_len = self.trail.len();
             self.virtual_end = self.root_len;
-            crisp_set.fill(None);
-            for (j, v) in self.root_trail.entries_from(0) {
-                crisp_set[j.0 as usize] = Some(v);
-            }
             // The initial closure is deliberately NOT banked here: this branch
             // runs pre-F∅IC, and banking mutates `rc`, which would break the
             // unfolded dual identity F∅IC's accounting (and verification)
