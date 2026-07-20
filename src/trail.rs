@@ -131,6 +131,13 @@ impl Trail {
         self.literals.truncate(len);
     }
 
+    /// Pop the most recently pushed literal, unfixing its variable.
+    pub(crate) fn pop(&mut self) -> Option<(VarId, bool)> {
+        let (j, value) = Self::decode(self.literals.pop()?);
+        self.position[j.0 as usize] = NOT_ON_TRAIL;
+        Some((j, value))
+    }
+
     /// Change the value of an existing virtual assignment in place.
     pub(crate) fn update_virtual(&mut self, var: VarId, value: bool) {
         let pos = self.position(var).expect("virtual assignment is on trail");
@@ -352,5 +359,19 @@ mod tests {
         assert_eq!(trail.position(VarId(1)), Some(0));
         assert_eq!(trail.value(VarId(1)), Some(true));
         assert!(matches!(trail.reason(VarId(1)), Reason::Virtual));
+    }
+
+    #[test]
+    fn pop_returns_value_and_unfixes_variable() {
+        let mut trail = Trail::new(2);
+        trail.push_virtual(VarId(0), true);
+        trail.push_propagated(VarId(1), false, ConstraintId(3), PropagationKind::Bound, 1);
+
+        assert_eq!(trail.pop(), Some((VarId(1), false)));
+        assert!(!trail.is_fixed(VarId(1)));
+        assert_eq!(trail.value(VarId(0)), Some(true));
+        assert_eq!(trail.pop(), Some((VarId(0), true)));
+        assert!(trail.is_empty());
+        assert_eq!(trail.pop(), None);
     }
 }

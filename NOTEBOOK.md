@@ -47,6 +47,38 @@ more than the rescans it replaces when almost every constraint is touched. The
 net corpus result justified keeping it; the tradeoff is intrinsic, not an
 obvious implementation defect.
 
+#### Selective incremental slack rollback (2026-07-17)
+
+Ordinary projection restarts previously restored the working constraint slack
+from the virtual-seed snapshot by copying the complete `residual`, `lhs_max`,
+and `lhs_min` arrays. A direct prototype instead reversed every propagated
+literal with `ConstraintSlack::on_unfix` before patching changed virtual
+assignments. The first implementation traversed the suffix twice and was about
+1.3% slower on `problem` (6.343 versus 6.425 seconds in six-run grouped
+measurements).
+
+Popping each suffix literal and reversing its slack contribution in one pass
+changed the result. Six adjacent pairs on CPU 2, alternating binary order,
+averaged 6.68 seconds for dense restoration and 6.47 seconds for rollback on
+`problem`, a 3.2% improvement; rollback won five pairs. Bounds and deterministic
+ticks were unchanged.
+
+Unconditional rollback was not suitable for large propagated suffixes. A
+one-pair screen measured `judgment-aggregation` at 12.51/13.11 seconds
+(dense/rollback). A dirty-row prototype was worse: generation-stamp marking in
+the propagation hot path produced 6.245/7.193 seconds on `problem`, so it was
+discarded.
+
+The retained implementation selects rollback only when the propagated suffix
+has at most `MAX_INCREMENTAL_SLACK_ROLLBACK_LITERALS` entries; larger suffixes
+keep the dense snapshot copy. The named cutoff is `2^16`, between the observed
+average suffix sizes of about 14k on `problem` and 740k on
+`judgment-aggregation`. A selective one-pair screen measured 5.95/5.77 seconds
+on `problem` and 12.58/12.55 seconds on `judgment-aggregation` (baseline versus
+selective). `af-synthesis` was slightly slower in one noisy pair (3.14/3.22
+seconds), so the result should be rechecked if its workload becomes a primary
+target. All four default regression bounds remained exact.
+
 #### Incremental virtual-assignment slack base
 
 Only variables changed by an elementary projection can change virtual status.

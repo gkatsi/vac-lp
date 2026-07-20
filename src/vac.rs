@@ -926,8 +926,9 @@ struct RootClosureCache {
     trail: Trail,
     /// Incremental slack snapshot for `root_trail` (rebuilt with the closure).
     root_slack: ConstraintSlack,
-    /// Working slack, kept in sync with `trail`. Restored from `root_slack`
-    /// whenever `trail` is reset or truncated back to the root.
+    /// Working slack, kept in sync with `trail`. Propagated suffixes are rolled
+    /// back incrementally on ordinary iterations; root/theta rebuilds restore a
+    /// dense snapshot.
     slack: ConstraintSlack,
     queue: PropQueue,
     propagation_buffers: PropagationBuffers,
@@ -936,6 +937,9 @@ struct RootClosureCache {
     root_len: usize,
     /// End of the persistent `[root | virtual assignments]` trail prefix.
     virtual_end: usize,
+    /// Whether working slack was restored from the already-patched virtual
+    /// snapshot on the current restart.
+    slack_matches_vbase: bool,
 
     // ── Incremental virtual-phase base (§2.1) ─────────────────────────────────
     // The virtual seed set (root closure + variables fixed by the virtual phase)
@@ -949,9 +953,8 @@ struct RootClosureCache {
     /// Virtual decisions changed by the previous projection and awaiting a
     /// sparse update of the persistent working-trail segment.
     virtual_changes: Vec<VarId>,
-    /// `root_slack` with every current virtual seed applied. Working slack is
-    /// restored from this each iteration instead of from `root_slack` + a full
-    /// re-`on_fix` of the seeds.
+    /// `root_slack` with every current virtual seed applied. Used for rebuilds
+    /// and the large-suffix dense fallback instead of replaying every seed.
     vbase_slack: ConstraintSlack,
     /// Whether `seed_value` / `vbase_slack` are valid for the current theta/root.
     vbase_valid: bool,
@@ -1015,6 +1018,16 @@ struct RootClosureCache {
 /// Default geometric-fold floor (see [`RootClosureCache::fold_min`]).
 pub const DEFAULT_FOLD_MIN: usize = 64;
 
+/// Largest propagated suffix rolled back through variable incidences.
+///
+/// Beyond this point, scattered CSC updates lose to copying the three dense
+/// slack arrays. `2^16` leaves a wide margin above the small-suffix `problem`
+/// workload (about 14k literals per restart) while selecting dense restoration
+/// for `judgment-aggregation` (about 740k) in the 2026-07-17 screening.
+/// Recalibrate this workload cutoff when propagation behavior changes
+/// materially.
+const MAX_INCREMENTAL_SLACK_ROLLBACK_LITERALS: usize = 1 << 16;
+
 /// Log the BC-forced (`Propagated`) literals in `root_trail[from..]` into
 /// `bc_log` at `prefix` (their forcing rc-fixed prefix length), skipping rc-fixed
 /// (`Virtual`) entries and any variable already marked in `bc_logged`. A free
@@ -1063,6 +1076,7 @@ impl RootClosureCache {
             rc_fixed_len: 0,
             root_len: 0,
             virtual_end: 0,
+            slack_matches_vbase: false,
             seed_value: vec![0i8; num_vars],
             virtual_changes: Vec::new(),
             vbase_slack: ConstraintSlack::new(&folded_matrix),
@@ -1232,16 +1246,29 @@ impl RootClosureCache {
             self.root_len = self.trail.len();
             self.virtual_end = self.root_len;
         } else {
-            self.trail.truncate(self.virtual_end);
+            let propagated_len = self.trail.len() - self.virtual_end;
+            if propagated_len <= MAX_INCREMENTAL_SLACK_ROLLBACK_LITERALS {
+                // Small restart: pop and undo the suffix in one pass. Working
+                // slack then describes the old persistent virtual prefix.
+                while self.trail.len() > self.virtual_end {
+                    let (j, value) = self.trail.pop().expect("propagated suffix is non-empty");
+                    self.slack.on_unfix(&self.folded_csc, j, value);
+                }
+                self.slack_matches_vbase = false;
+            } else {
+                // Large restart: the seeded snapshot already contains virtual
+                // changes recorded after the preceding EPT.
+                self.slack.restore_from(&self.vbase_slack);
+                self.trail.truncate(self.virtual_end);
+                self.slack_matches_vbase = true;
+            }
         }
         // The working trail now contains the root closure and, when the root did
-        // not change, the persistent virtual segment. The propagated suffix has
-        // been removed. Working slack is *not* restored here:
-        // `apply_virtual_seeds` immediately
-        // restores it from the seeded snapshot (root + virtual seeds) in one
-        // O(nc) copy, so restoring it to the root first would be a redundant
-        // second copy — costly when `nc` is large. The standalone pre-loop call
-        // does not use the working slack.
+        // not change, the persistent virtual segment. Working slack now matches
+        // either the old virtual prefix (incremental path) or the already-patched
+        // virtual snapshot (dense path). Root/theta rebuilds restore the seeded
+        // snapshot in `apply_virtual_seeds`. The standalone pre-loop call does
+        // not use the working slack.
 
         // Permanent constraint fold (§2.2). `root_len` counts the crisp closure
         // literals exactly (one trail entry per member). Refold geometrically:
@@ -1300,7 +1327,8 @@ impl RootClosureCache {
     ///
     /// Must be called after [`prepare_pass`](Self::prepare_pass), which removes
     /// the propagated suffix but retains a valid virtual segment when the root
-    /// and theta epoch are unchanged. Working slack is fully restored here.
+    /// and theta epoch are unchanged. Ordinary iterations either arrive with a
+    /// dense restore already installed or patch slack alongside the trail.
     fn apply_virtual_seeds(&mut self, rc: &ReducedCosts, theta: ActiveScalar) {
         let rebuild = !self.vbase_valid
             || self.vbase_theta.as_ref() != Some(&theta)
@@ -1312,9 +1340,12 @@ impl RootClosureCache {
         #[cfg(debug_assertions)]
         self.assert_seeds_match_scan(rc, &theta);
 
-        // Working slack ← root closure + all seeds, in one O(nc) restore.
-        self.slack.restore_from(&self.vbase_slack);
         if rebuild {
+            // Root/theta/fold changes invalidate the relationship between the
+            // working state and the old seed base, so install the rebuilt dense
+            // snapshot.
+            self.slack.restore_from(&self.vbase_slack);
+            self.slack_matches_vbase = true;
             // Theta/root changes rebuild the complete segment. Sparse projection
             // updates below retain it across ordinary inner iterations.
             self.trail.truncate(self.root_len);
@@ -1330,13 +1361,35 @@ impl RootClosureCache {
             for &j in &self.virtual_changes {
                 let seed = self.seed_value[j.0 as usize];
                 if seed == 0 {
+                    if !self.slack_matches_vbase {
+                        let old_value = self
+                            .trail
+                            .value(j)
+                            .expect("removed virtual assignment is on trail");
+                        self.slack.on_unfix(&self.folded_csc, j, old_value);
+                    }
                     self.trail
                         .swap_remove_virtual(j, self.root_len, self.virtual_end);
                     self.virtual_end -= 1;
                 } else if self.trail.is_fixed(j) {
-                    self.trail.update_virtual(j, seed == 1);
+                    let new_value = seed == 1;
+                    let old_value = self
+                        .trail
+                        .value(j)
+                        .expect("updated virtual assignment is on trail");
+                    if new_value != old_value {
+                        if !self.slack_matches_vbase {
+                            self.slack.on_unfix(&self.folded_csc, j, old_value);
+                            self.slack.on_fix(&self.folded_csc, j, new_value);
+                        }
+                        self.trail.update_virtual(j, new_value);
+                    }
                 } else {
-                    self.trail.push_virtual(j, seed == 1);
+                    let new_value = seed == 1;
+                    if !self.slack_matches_vbase {
+                        self.slack.on_fix(&self.folded_csc, j, new_value);
+                    }
+                    self.trail.push_virtual(j, new_value);
                     self.virtual_end += 1;
                 }
             }
