@@ -1067,6 +1067,10 @@ impl Solver {
     /// Collection is cheap (one multiplier snapshot per fixing event) and
     /// independent of [`set_verify_dual_each_iteration`](Self::set_verify_dual_each_iteration),
     /// which collects anyway in order to re-check at termination.
+    ///
+    /// Set this before the first `solve()`, and leave it set: the accumulated
+    /// certificate has no way to fill in a solve that ran without it, so
+    /// [`write_prooflog`](Self::write_prooflog) declines afterwards.
     pub fn set_collect_certificate(&mut self, enabled: bool) {
         self.record_api_call(TraceRecord::SetCollectCertificate { enabled });
         self.collect_certificate = enabled;
@@ -1152,13 +1156,29 @@ impl Solver {
     }
 
     /// Write an OPB 0/1 ILP (`opb`) and a VeriPB proof (`pbp`) of the lower
-    /// bound that certifies every reduced-cost fixing from the most recent
-    /// `solve()`.
+    /// bound the solver currently reports, certifying every reduced-cost fixing
+    /// behind it.
+    ///
+    /// **This exists to be checked, not to be consumed.** It is public so the
+    /// API fuzzer (`tools/api-fuzz`) can use an external proof checker as its
+    /// soundness oracle without reimplementing the solver's dual bookkeeping;
+    /// it is also useful when debugging the solver itself. Callers are not
+    /// expected to consume the proofs a solve produces, and the emitter is not
+    /// held to a stability contract for that purpose. See `VERIPB.md` for the
+    /// proof conventions and `FUZZING.md` for how the fuzzer drives this.
+    ///
+    /// A sequence of incremental solves is certified by **one** proof, of the
+    /// bound the sequence ends on: the fixing ledger and its certificate
+    /// accumulate across solves, so this describes the whole sequence rather
+    /// than the last `solve()` alone.
     ///
     /// Requires [`set_collect_certificate(true)`](Self::set_collect_certificate)
-    /// before that `solve()`: without it, `certificate` and `bc_forced_log` are
-    /// empty and rc-fixed literals sitting in the converged closure would be
-    /// emitted as plain `rup` units that VeriPB cannot actually replay. Returns
+    /// before the first `solve()` whose fixings the proof must certify: without
+    /// it, `certificate` and `bc_forced_log` are empty and rc-fixed literals
+    /// sitting in the converged closure would be emitted as plain `rup` units
+    /// that VeriPB cannot actually replay. Collection is all-or-nothing — a
+    /// solve that ran without it leaves a permanent gap, since a later solve
+    /// records only its own facts. Returns
     /// [`ProofLogError::CertificateNotCollected`] otherwise (including when
     /// `solve()` was never called). When an upper bound is set it is injected as
     /// an *unchecked* axiom — the proof certifies only the lower bound. Requires

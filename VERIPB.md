@@ -12,10 +12,24 @@ The public entry point is `Solver::write_prooflog`; the CLI exposes it through
 `--prooflog`, `--proof-opb`, and `--proof-pbp`. The proof emitter is implemented
 in `src/prooflog.rs` and `vac::emit_prooflog`.
 
-`write_prooflog` requires `set_collect_certificate(true)` before the `solve()`
-it certifies; without collection the per-fixing certificates and BC-forced log
-are empty, so rc-fixed literals would be emitted as plain `rup` units VeriPB
-cannot replay. `write_prooflog` rejects that case with
+Proof logging is a **checking and debugging facility, not an output consumers
+are expected to use**. It is public so the API fuzzer (`tools/api-fuzz`, see
+`FUZZING.md`) can hold the solver to an external checker without duplicating
+the dual bookkeeping, and so a developer can inspect why a bound was derived.
+Nothing downstream reads these proofs, and the emitter carries no stability
+contract for such a reader.
+
+A sequence of incremental solves is certified by **one** proof, of the bound
+the sequence ends on. The fixing ledger and its certificate accumulate across
+solves — a solve records a certificate group only for what it newly fixes — so
+the emitted proof describes the whole sequence rather than the last `solve()`.
+
+`write_prooflog` requires `set_collect_certificate(true)` before the first
+`solve()` whose fixings it must certify; without collection the per-fixing
+certificates and BC-forced log are empty, so rc-fixed literals would be emitted
+as plain `rup` units VeriPB cannot replay. Collection is all-or-nothing: a solve
+that ran without it leaves a gap no later solve fills, because a later solve
+records only its own facts. `write_prooflog` rejects that case with
 `ProofLogError::CertificateNotCollected` rather than emit an unverifiable proof.
 
 ## Supported Scope
