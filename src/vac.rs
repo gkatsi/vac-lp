@@ -489,8 +489,13 @@ impl RcFixGroup {
     /// group's fixings, as an exact rational. This is the linear-combination
     /// coefficient a downstream `veripb` `pol` line multiplies constraint
     /// `constraint` by.
+    ///
+    /// A group retained from an earlier solve has one entry per row of the model
+    /// as it then stood, so a row added since is priced at zero: the group's
+    /// derivation did not use it, and a dual feasible for a model stays feasible
+    /// when a row enters at multiplier zero.
     pub fn multiplier(&self, constraint: usize) -> Rational {
-        to_r(self.slack[constraint])
+        self.slack.get(constraint).copied().map_or_else(rzero, to_r)
     }
 
     pub fn unit_multiplier(&self, var: VarId) -> Option<Rational> {

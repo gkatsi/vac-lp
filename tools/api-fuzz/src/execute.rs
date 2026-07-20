@@ -693,20 +693,34 @@ mod tests {
             return;
         };
         let fixture = Path::new("../../instances/incremental-fixtures")
-            .join("prooflog-repeated-solve-missing-derived-unit.ndjson");
-        let mut program = ApiProgram::read(&fixture).unwrap();
-        program.push(TraceRecord::Solve);
+            .join("dual-residual-mismatch-equality-pair.ndjson");
+        // The fixture was shrunk against an oracle that needs no certificate,
+        // so it does not enable collection. A campaign always does, from the
+        // first action; restore that and append a further solve, which must
+        // still be reached once the first solve's failure is tolerated.
+        let source = ApiProgram::read(&fixture).unwrap();
+        let mut records = vec![
+            source.records()[0].clone(),
+            TraceRecord::SetCollectCertificate { enabled: true },
+        ];
+        records.extend(source.actions().iter().cloned());
+        records.push(TraceRecord::Solve);
+        let program = ApiProgram::from_records(records).unwrap();
 
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let config = ExecuteConfig::new(veripb).tolerating(["ProofEmissionFailed".to_owned()]);
+        let config = ExecuteConfig::new(veripb).tolerating(["InvalidLpDual".to_owned()]);
         let report = execute(&program, trace.path(), &config).unwrap();
-        assert_eq!(report.tolerated.len(), 1, "one proof, so one failure");
-        assert_eq!(report.tolerated[0].kind, "ProofEmissionFailed");
-        assert!(report.proof.is_none(), "the proof was not established");
         assert_eq!(
-            report.checkpoints.len(),
-            3,
-            "every solve still reached the per-solve oracles"
+            report.tolerated.len(),
+            2,
+            "the solve appended after the failing one still ran"
+        );
+        assert!(
+            report
+                .tolerated
+                .iter()
+                .all(|failure| failure.fingerprint() == report.tolerated[0].fingerprint()),
+            "one defect shares one fingerprint"
         );
         vac_lp::api_trace::replay_file(trace.path()).unwrap();
     }

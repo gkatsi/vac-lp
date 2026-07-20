@@ -826,3 +826,72 @@ fn prooflog_rejects_fractional_upper_bound() {
         other => panic!("expected FractionalUpperBound, got {other:?}"),
     }
 }
+
+#[test]
+fn prooflog_certifies_a_bound_reached_over_several_solves() {
+    // A sequence of incremental solves yields one proof, of the bound the
+    // sequence ends on. A later solve records a certificate group only for what
+    // it newly fixes, so the fixings of earlier solves must keep the provenance
+    // those solves recorded: the second solve here fixes nothing new, and used
+    // to discard the first solve's group and leave `x1` unaccounted for.
+    let mut s = Solver::new();
+    s.set_collect_certificate(true);
+    let x0 = add_var(&mut s, 1);
+    s.set_upper_bound(r(1));
+    s.solve();
+    s.solve();
+    assert_eq!(s.fixed_literals(), &[(x0, false)]);
+
+    let (opb, pbp, used_axiom) = write_proof(&s);
+    assert!(used_axiom, "the cutoff is an unchecked axiom");
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the bound reached over two solves");
+    }
+}
+
+#[test]
+fn prooflog_certifies_fixings_carried_across_an_added_row() {
+    // As above, with the model growing between solves: the retained group has
+    // no multiplier for the row added after it was recorded, which prices that
+    // row at zero rather than reading off the end of the multiplier vector.
+    let mut s = Solver::new();
+    s.set_collect_certificate(true);
+    let x0 = add_var(&mut s, 4);
+    let x1 = add_var(&mut s, 4);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+    s.set_upper_bound(r(4));
+    s.solve();
+    let fixed_after_first = s.fixed_literals().to_vec();
+    assert!(!fixed_after_first.is_empty(), "the first solve rc-fixes");
+
+    s.add_constraint(&[(x0, 1)], 0, false);
+    s.solve();
+
+    let (opb, pbp, used_axiom) = write_proof(&s);
+    assert!(used_axiom);
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the bound across the added row");
+    }
+}
+
+#[test]
+fn prooflog_rejects_a_gap_in_certificate_collection() {
+    // Collection off for one solve leaves that solve's fixings without a group;
+    // a later collecting solve records only its own, so the gap is permanent
+    // and the proof must be declined rather than emitted with a fixing that no
+    // group justifies.
+    let mut s = Solver::new();
+    let x0 = add_var(&mut s, 1);
+    s.add_constraint(&[(x0, 1)], 1, false);
+    s.set_upper_bound(r(2));
+    s.solve();
+    s.set_collect_certificate(true);
+    s.solve();
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    match s.write_prooflog(&mut opb, &mut pbp) {
+        Err(ProofLogError::CertificateNotCollected) => {}
+        other => panic!("expected CertificateNotCollected, got {other:?}"),
+    }
+}

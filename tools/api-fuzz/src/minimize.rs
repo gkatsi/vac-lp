@@ -306,7 +306,7 @@ mod tests {
             return;
         }
         let fixture = Path::new("../../instances/incremental-fixtures")
-            .join("prooflog-repeated-solve-missing-derived-unit.ndjson");
+            .join("dual-residual-mismatch-equality-pair.ndjson");
         let program = ApiProgram::read(&fixture).unwrap();
         let mut actions = vec![
             TraceRecord::AddVariable {
@@ -329,13 +329,17 @@ mod tests {
         actions.extend(program.actions().iter().cloned());
         let padded = with_header(&program.records()[0], repair_actions(&actions));
 
-        let minimized = minimize_failure(&padded, "ProofEmissionFailed", veripb).unwrap();
-        assert!(minimized.actions().len() <= program.actions().len());
+        let minimized = minimize_failure(&padded, "InvalidLpDual", veripb).unwrap();
         assert!(
-            !minimized
-                .actions()
-                .iter()
-                .any(|record| matches!(record, TraceRecord::AddConstraint { .. }))
+            minimized.actions().len() <= program.actions().len(),
+            "the padding is shrunk back out"
+        );
+        assert!(
+            !minimized.actions().iter().any(|record| matches!(
+                record,
+                TraceRecord::AddConstraint { alias: Some(name), .. } if name == "pad"
+            )),
+            "the row that has nothing to do with the failure is removed"
         );
     }
 

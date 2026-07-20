@@ -43,7 +43,8 @@ pub enum ProofLogError {
     /// unsupported non-integer upper bound, or a missing provenance invariant (an
     /// emitter/solver bug, not a user-input error — see [`ProofEmitError`]).
     Emit(ProofEmitError),
-    /// The most recent `solve()` ran without certificate collection, so the
+    /// A `solve()` since the fixing ledger was last invalidated ran without
+    /// certificate collection, so the
     /// per-fixing dual certificates and BC-forced log needed to certify the
     /// bound are unavailable (or `solve()` was never called). Call
     /// [`set_collect_certificate(true)`](Solver::set_collect_certificate)
@@ -65,9 +66,9 @@ impl std::fmt::Display for ProofLogError {
             ProofLogError::Emit(e) => write!(f, "{e}"),
             ProofLogError::CertificateNotCollected => write!(
                 f,
-                "proof log unsupported: the most recent solve() ran without \
-                 certificate collection; call set_collect_certificate(true) \
-                 before solve()"
+                "proof log unsupported: a solve() ran without certificate \
+                 collection; call set_collect_certificate(true) before the \
+                 first solve() whose fixings the proof must certify"
             ),
             ProofLogError::InvalidModel => write!(
                 f,
@@ -322,22 +323,38 @@ pub struct Solver {
     /// export. Independent of `verify_dual_each_iteration`: collection is cheap
     /// (a multiplier snapshot per fixing event), the per-iteration verify is not.
     collect_certificate: bool,
-    /// Whether the most recent `solve()` call collected certificates (i.e.
-    /// `collect_certificate || verify_dual_each_iteration` at that time).
-    /// `write_prooflog` requires this — collection off means `certificate` and
-    /// `bc_forced_log` below are empty, so rc-fixed literals in `bc_closure`
-    /// would be emitted as unverifiable plain `rup` units. Starts `false`, which
-    /// also rejects a `write_prooflog` call before any `solve()`.
-    last_solve_collected_certificate: bool,
-    /// Reduced-cost-fixing certificate groups from the most recent `solve()`,
-    /// populated when `collect_certificate` (or verification) is enabled.
+    /// Whether at least one `solve()` has run and *every* `solve()` since the
+    /// fixing ledger was last invalidated collected certificates.
+    ///
+    /// `write_prooflog` requires this. A solve with collection off records
+    /// neither a group for what it rc-fixes nor an entry for what bound
+    /// consistency forces, and those literals would be emitted as unverifiable
+    /// plain `rup` units. Since the log is now accumulated rather than rebuilt
+    /// each solve, a later collecting solve records only its own facts and does
+    /// not repair the gap — hence `certificate_gap` is sticky. Starts `false`,
+    /// which also rejects a `write_prooflog` call before any `solve()`.
+    certificate_complete: bool,
+    /// Set by any `solve()` that ran without certificate collection; cleared
+    /// only when the fixing ledger is invalidated, which discards the facts the
+    /// missing provenance would have covered.
+    certificate_gap: bool,
+    /// Reduced-cost-fixing certificate groups, populated when
+    /// `collect_certificate` (or verification) is enabled.
+    ///
+    /// Accumulated over every `solve()` since the ledger was last invalidated,
+    /// in solve order, because `fixed_literals` is: a `solve()` carries the
+    /// existing fixings in as a recorded prefix and records a group only for
+    /// what it newly fixes, so a per-solve certificate would leave a fixing an
+    /// earlier solve made without provenance. Both are dropped together by
+    /// [`invalidate_fixing_ledger`](Self::invalidate_fixing_ledger).
     certificate: Vec<RcFixGroup>,
     /// BC-forced closure literals interleaved with `certificate`, each tagged with
     /// the rc-fixed prefix length at which it became forced. The prooflog emitter
     /// consumes this to emit a `rup` unit for every BC-forced literal in group
-    /// order without re-running propagation.
+    /// order without re-running propagation. Accumulated with `certificate`.
     bc_forced_log: Vec<(VarId, bool, usize)>,
-    /// Variables fixed by reduced-cost fixing in the most recent `solve()` call.
+    /// Variables fixed by reduced-cost fixing, accumulated over every `solve()`
+    /// since the ledger was last invalidated.
     fixed_literals: Vec<(VarId, bool)>,
     /// Converged crisp closure (rc-fixed ∪ BC-forced) from the most recent
     /// `solve()`, indexed by internal `VarId`. Captured for the prooflog
@@ -410,7 +427,8 @@ impl Solver {
             pure_lp: false,
             fold_min: DEFAULT_FOLD_MIN,
             collect_certificate: false,
-            last_solve_collected_certificate: false,
+            certificate_complete: false,
+            certificate_gap: false,
             certificate: Vec::new(),
             bc_forced_log: Vec::new(),
             fixed_literals: Vec::new(),
@@ -515,7 +533,8 @@ impl Solver {
             pure_lp: false,
             fold_min: DEFAULT_FOLD_MIN,
             collect_certificate: false,
-            last_solve_collected_certificate: false,
+            certificate_complete: false,
+            certificate_gap: false,
             certificate: Vec::new(),
             bc_forced_log: Vec::new(),
             fixed_literals: Vec::new(),
@@ -878,9 +897,14 @@ impl Solver {
             bound_is_dyadic,
         };
         self.fixed_literals = rc_fixed;
+        // Append rather than replace: this solve recorded groups only for the
+        // fixings it added past the prefix it inherited, so the fixings earlier
+        // solves made keep the provenance those solves recorded. Their
+        // `prefix_len` offsets continue from the inherited prefix, so the
+        // accumulated log stays in solve order.
         let (groups, bc_forced) = cert.into_parts();
-        self.certificate = groups;
-        self.bc_forced_log = bc_forced;
+        self.certificate.extend(groups);
+        self.bc_forced_log.extend(bc_forced);
         let mut event_data = Vec::new();
         let mut bc_event_index = 0;
         for (group_index, group) in self.certificate.iter().enumerate() {
@@ -918,7 +942,8 @@ impl Solver {
                 });
             }
         }
-        self.last_solve_collected_certificate = collecting;
+        self.certificate_gap |= !collecting;
+        self.certificate_complete = !self.certificate_gap;
         self.last_infeasibility_source = None;
         let result = match reason {
             StopReason::VACConsistent => SolveResult::VACConsistent,
@@ -1151,7 +1176,7 @@ impl Solver {
             return Err(ProofLogError::InvalidModel);
         }
         check_supported(&self.obj, &self.matrix)?;
-        if !self.last_solve_collected_certificate {
+        if !self.certificate_complete {
             return Err(ProofLogError::CertificateNotCollected);
         }
 
@@ -1573,6 +1598,7 @@ impl Solver {
         self.fixed_literals.clear();
         self.bc_closure.clear();
         self.certificate.clear();
+        self.certificate_gap = false;
         self.bc_forced_log.clear();
         self.embedded_groups.clear();
         self.fixing_events.clear();
