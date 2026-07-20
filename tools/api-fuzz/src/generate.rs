@@ -57,8 +57,10 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
         return add_variable(rng, state);
     }
 
-    let can_add_var = state.variables.len() < config.max_variables
-        && !(state.upper_bound.is_some() && state.solves != 0);
+    // Growing the model after a solve has reduced-cost-fixed is a supported
+    // use, and generated objective coefficients are non-negative, which is what
+    // keeps the retained fixings valid.
+    let can_add_var = state.variables.len() < config.max_variables;
     let modifiable: Vec<_> = state
         .rows
         .iter()
@@ -73,7 +75,6 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
         .filter_map(|(index, row)| {
             let structurally_eligible =
                 !row.equality && row.decomposition.is_none() && !row.is_ignored_box();
-            let fixing_ledger_allows_variables = state.upper_bound.is_none() || state.solves == 0;
             let max_slack = (row
                 .terms
                 .iter()
@@ -82,7 +83,6 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
                 - row.rhs)
                 .max(0) as u32;
             (structurally_eligible
-                && fixing_ledger_allows_variables
                 && max_slack <= config.max_decomposition
                 && state.variables.len() + (2 * max_slack.max(1) - 1) as usize
                     <= config.max_variables)

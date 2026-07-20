@@ -629,8 +629,8 @@ impl Solver {
     /// Returns its `VarId`.
     pub fn add_variable(&mut self, obj_coeff: i64) -> VarId {
         debug_assert!(
-            self.fixed_literals.is_empty(),
-            "adding variables after reduced-cost fixing is unsupported: the retained fixing certificate may no longer be valid"
+            self.fixed_literals.is_empty() || obj_coeff >= 0,
+            "adding a negative-objective variable after reduced-cost fixing is unsupported: it may invalidate the retained fixing certificate"
         );
         let id = VarId(self.obj.len() as u32);
         self.record_api_call(TraceRecord::AddVariable {
@@ -1614,11 +1614,24 @@ impl Solver {
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
 
         let Some((signed, delta_zero)) = self.try_rebuild_warm_start_state(effective_obj) else {
+            let fixed_values: Vec<_> = (0..self.rc.num_vars())
+                .filter_map(|index| {
+                    let var = VarId(index as u32);
+                    self.rc.fixed_value(var).map(|value| (var, value))
+                })
+                .collect();
             self.rc = ReducedCosts::new_with_ceiling(
                 effective_obj,
                 self.constraints.len(),
                 self.objective_ceiling().map(from_r),
             );
+            // A failed dual warm-start reconstruction may discard row
+            // multipliers, but it must not discard permanent fixing rows.
+            // Rebuild their simplest valid dual representation from the
+            // fixed assignments and the fresh objective reduced costs.
+            for (var, value) in fixed_values {
+                self.rc.bank_forced_value(var, value);
+            }
             self.warm_start_dirty = false;
             return;
         };

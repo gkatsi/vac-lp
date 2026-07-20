@@ -82,9 +82,12 @@ impl ModelState {
                 if *result != self.variables.len() as u32 {
                     return Err(ModelError::new("non-sequential variable result ID"));
                 }
-                if self.upper_bound.is_some() && self.solves != 0 {
+                // Growing the model after a solve has reduced-cost-fixed is
+                // supported for a non-negative objective coefficient, which
+                // leaves the retained fixings valid.
+                if *objective < 0 && self.upper_bound.is_some() && self.solves != 0 {
                     return Err(ModelError::new(
-                        "variable addition after an upper-bound solve is unsupported",
+                        "negative-objective variable addition after an upper-bound solve is unsupported",
                     ));
                 }
                 // A variable that takes the incumbent's objective to or past an

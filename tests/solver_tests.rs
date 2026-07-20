@@ -452,8 +452,8 @@ fn budget_exit_preserves_bound_consistency_events() {
 
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "adding variables after reduced-cost fixing is unsupported")]
-fn adding_variable_after_reduced_cost_fixing_is_rejected_in_debug_builds() {
+#[should_panic(expected = "adding a negative-objective variable after reduced-cost fixing")]
+fn adding_negative_variable_after_reduced_cost_fixing_is_rejected_in_debug_builds() {
     let mut s = Solver::new();
     let _x = add_var(&mut s, 5);
     s.set_upper_bound(r(3));
@@ -461,6 +461,22 @@ fn adding_variable_after_reduced_cost_fixing_is_rejected_in_debug_builds() {
     assert!(!s.fixed_literals().is_empty());
 
     let _y = add_var(&mut s, -10);
+}
+
+#[test]
+fn adding_nonnegative_variable_after_reduced_cost_fixing_is_supported() {
+    let mut s = Solver::new();
+    let x = add_var(&mut s, 5);
+    s.set_upper_bound(r(3));
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.fixed_literals(), &[(x, false)]);
+
+    let y = add_var(&mut s, 0);
+    s.add_constraint(&[(y, 1)], 1, false);
+
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.fixed_literals(), &[(x, false)]);
+    assert_eq!(s.crisp_closure()[y.0 as usize], Some(true));
 }
 
 // ── Two constraints, two variables ────────────────────────────────────────────
