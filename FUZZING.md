@@ -303,9 +303,16 @@ These checks are cheap and should run after every action:
 ### 5.2 VeriPB integer lower-bound oracle
 
 The primary soundness oracle is the existing VeriPB proof path, not a search for
-the true integer optimum. Generated runs enable certificate collection. After
-every solve checkpoint, the driver calls `Solver::write_prooflog` and runs
-VeriPB over the emitted OPB model and PBP proof.
+the true integer optimum. Generated runs enable certificate collection. Once the
+program's actions are exhausted, the driver calls `Solver::write_prooflog` and
+runs VeriPB over the emitted OPB model and PBP proof.
+
+The proof is emitted **once per program, for the bound the program ends on**,
+because that is how proof logging is used: a sequence of incremental solves
+yields one proof of the final bound, not one proof per solve. Emitting per solve
+would check intermediate states no consumer observes, and would spend a checker
+process on each. The oracles that do apply per solve — the planted incumbent and
+the exact pure-LP dual — still run at every solve.
 
 The checker is external, so its verdict vocabulary is part of the oracle: a
 derivation checked outright concludes `s VERIFIED`, while one resting on an
@@ -567,11 +574,11 @@ error string, which makes deduplication fragile.
 
 A single common defect otherwise ends every run at its first occurrence and
 hides every other oracle. A campaign may therefore declare a classification
-tolerated (`--tolerate KIND`). A tolerated checkpoint failure is counted by
-fingerprint and reported at the end of the campaign, but execution continues
-with the remaining actions so later solves still reach the other oracles.
-Tolerance applies only to checkpoint oracles; an invalid program or an API
-mismatch always ends the run.
+tolerated (`--tolerate KIND`). A tolerated failure is counted by fingerprint and
+reported at the end of the campaign, but execution continues with the remaining
+actions so later solves still reach the other oracles, and the run is not
+counted as a finding. Tolerance applies only to the oracles; an invalid program
+or an API mismatch always ends the run.
 
 Only a defect that is already captured as a fixture should be tolerated, and a
 tolerated classification must be removed again once the defect is fixed.

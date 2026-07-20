@@ -58,6 +58,7 @@ fn main() {
 
     let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
     let mut checkpoints = 0usize;
+    let mut proofs = 0usize;
     let mut failures = 0u64;
     let mut tolerated: BTreeMap<String, u64> = BTreeMap::new();
     let mut seen_fingerprints = HashSet::new();
@@ -71,6 +72,7 @@ fn main() {
         match execute(&program, &artifact, &config) {
             Ok(report) => {
                 checkpoints += report.checkpoints.len();
+                proofs += usize::from(report.proof.is_some());
                 for failure in &report.tolerated {
                     *tolerated.entry(failure.fingerprint()).or_default() += 1;
                 }
@@ -115,8 +117,8 @@ fn main() {
         println!("tolerated {count} occurrence(s) of {fingerprint}");
     }
     println!(
-        "completed {} run(s), verified {} solve checkpoint(s), found {} failure(s)",
-        options.runs, checkpoints, failures
+        "completed {} run(s), checked {} solve checkpoint(s) and {} proof(s), found {} failure(s)",
+        options.runs, checkpoints, proofs, failures
     );
     if failures != 0 {
         std::process::exit(1);

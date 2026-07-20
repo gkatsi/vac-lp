@@ -21,16 +21,18 @@ pub struct SolveCheckpoint {
     pub result: TraceSolveResult,
     pub lower_bound: Rational,
     pub exact_lp_bound: Option<BigRational>,
-    pub proof: ProofCheck,
 }
 
 #[derive(Debug, Clone)]
 pub struct ExecutionReport {
     pub completed_trace: ApiProgram,
     pub checkpoints: Vec<SolveCheckpoint>,
-    /// Checkpoint failures whose classification the caller asked to tolerate.
-    /// Execution continued past them so later actions still reach the other
-    /// oracles.
+    /// The proof of the bound the program ends on, checked once. `None` when
+    /// the program performed no solve, or when emitting it failed with a
+    /// tolerated classification.
+    pub proof: Option<ProofCheck>,
+    /// Failures whose classification the caller asked to tolerate. Execution
+    /// continued past them so later actions still reach the other oracles.
     pub tolerated: Vec<ExecutionFailure>,
 }
 
@@ -109,9 +111,10 @@ impl fmt::Display for ExecutionFailure {
 
 impl std::error::Error for ExecutionFailure {}
 
-/// Execute an action trace, checking every solve with VeriPB and, in pure-LP
-/// mode, the exact rational dual validator. The input trace is written before
-/// any solver call so a panic or abort leaves a replayable artifact.
+/// Execute an action trace, checking every solve against the incumbent and, in
+/// pure-LP mode, the exact rational dual validator, then checking the bound the
+/// program ends on with VeriPB. The input trace is written before any solver
+/// call so a panic or abort leaves a replayable artifact.
 pub fn execute(
     program: &ApiProgram,
     trace_path: impl AsRef<Path>,
@@ -136,6 +139,7 @@ pub fn execute(
     let RunOutput {
         completed,
         checkpoints,
+        proof,
         tolerated,
     } = catch_panics(|| run_actions(program, budget, config))??;
 
@@ -147,6 +151,7 @@ pub fn execute(
     Ok(ExecutionReport {
         completed_trace,
         checkpoints,
+        proof,
         tolerated,
     })
 }
@@ -154,6 +159,7 @@ pub fn execute(
 struct RunOutput {
     completed: Vec<TraceRecord>,
     checkpoints: Vec<SolveCheckpoint>,
+    proof: Option<ProofCheck>,
     tolerated: Vec<ExecutionFailure>,
 }
 
@@ -171,6 +177,8 @@ fn run_actions(
     let mut completed = vec![program.records()[0].clone()];
     let mut checkpoints = Vec::new();
     let mut tolerated = Vec::new();
+    // Index of the last solve, which the end-of-program proof certifies.
+    let mut last_solve = None;
 
     for (action_index, action) in program.actions().iter().enumerate() {
         let action_index = action_index + 1;
@@ -188,11 +196,11 @@ fn run_actions(
 
         if let Some(result) = solve_result {
             let observation = observation(&solver, result);
+            last_solve = Some(action_index);
             match check_solve(
                 &solver,
                 &model,
                 &public_constraint_ids,
-                config,
                 action_index,
                 result,
             ) {
@@ -203,9 +211,27 @@ fn run_actions(
             completed.push(observation);
         }
     }
+
+    // A sequence of incremental solves yields one proof, of the bound the
+    // sequence ends on — the way a consumer of proof logging uses it. Emitting
+    // one per solve would check states no caller observes and would spend a
+    // checker process on each.
+    let proof = match last_solve {
+        None => None,
+        Some(action_index) => match check_proof(&solver, config, action_index) {
+            Ok(check) => Some(check),
+            Err(failure) if config.tolerates(failure.kind) => {
+                tolerated.push(failure);
+                None
+            }
+            Err(failure) => return Err(failure),
+        },
+    };
+
     Ok(RunOutput {
         completed,
         checkpoints,
+        proof,
         tolerated,
     })
 }
@@ -244,12 +270,12 @@ pub(crate) fn catch_panics<T>(body: impl FnOnce() -> T) -> Result<T, ExecutionFa
     })
 }
 
-/// Run every oracle that applies to one completed solve.
+/// Run the oracles that apply to one completed solve. The proof of the bound is
+/// not among them: it is checked once for the whole program, by [`check_proof`].
 fn check_solve(
     solver: &Solver,
     model: &ModelState,
     public_constraint_ids: &[ConstraintId],
-    config: &ExecuteConfig,
     action_index: usize,
     result: SolveResult,
 ) -> Result<SolveCheckpoint, ExecutionFailure> {
@@ -296,6 +322,20 @@ fn check_solve(
     } else {
         None
     };
+    Ok(SolveCheckpoint {
+        result: result.into(),
+        lower_bound: solver.lower_bound(),
+        exact_lp_bound,
+    })
+}
+
+/// Emit and check the proof of the bound the program ends on. `action_index` is
+/// the last solve, the state the proof describes.
+fn check_proof(
+    solver: &Solver,
+    config: &ExecuteConfig,
+    action_index: usize,
+) -> Result<ProofCheck, ExecutionFailure> {
     let mut opb = Vec::new();
     let mut pbp = Vec::new();
     let summary = solver.write_prooflog(&mut opb, &mut pbp).map_err(|error| {
@@ -303,29 +343,18 @@ fn check_solve(
     })?;
     let proof = verify_proof(&config.veripb, &opb, &pbp, &summary);
     match &proof {
-        ProofCheck::Verified { .. } => {}
-        ProofCheck::Rejected { output } => {
-            return Err(ExecutionFailure::new(
-                action_index,
-                "ProofRejected",
-                output.clone(),
-            ));
-        }
-        ProofCheck::Unavailable { error } => {
-            return Err(ExecutionFailure::new(
-                action_index,
-                "VeriPbUnavailable",
-                error.clone(),
-            ));
-        }
+        ProofCheck::Verified { .. } => Ok(proof),
+        ProofCheck::Rejected { output } => Err(ExecutionFailure::new(
+            action_index,
+            "ProofRejected",
+            output.clone(),
+        )),
+        ProofCheck::Unavailable { error } => Err(ExecutionFailure::new(
+            action_index,
+            "VeriPbUnavailable",
+            error.clone(),
+        )),
     }
-
-    Ok(SolveCheckpoint {
-        result: result.into(),
-        lower_bound: solver.lower_bound(),
-        exact_lp_bound,
-        proof,
-    })
 }
 
 fn apply_solver_action(
@@ -671,13 +700,13 @@ mod tests {
         let trace = tempfile::NamedTempFile::new().unwrap();
         let config = ExecuteConfig::new(veripb).tolerating(["ProofEmissionFailed".to_owned()]);
         let report = execute(&program, trace.path(), &config).unwrap();
-        assert!(report.tolerated.len() >= 2, "later solves still executed");
-        assert!(
-            report
-                .tolerated
-                .iter()
-                .all(|failure| failure.fingerprint() == report.tolerated[0].fingerprint()),
-            "one defect shares one fingerprint"
+        assert_eq!(report.tolerated.len(), 1, "one proof, so one failure");
+        assert_eq!(report.tolerated[0].kind, "ProofEmissionFailed");
+        assert!(report.proof.is_none(), "the proof was not established");
+        assert_eq!(
+            report.checkpoints.len(),
+            3,
+            "every solve still reached the per-solve oracles"
         );
         vac_lp::api_trace::replay_file(trace.path()).unwrap();
     }
@@ -707,6 +736,7 @@ mod tests {
             let trace = tempfile::NamedTempFile::new().unwrap();
             let report = execute(&program, trace.path(), &ExecuteConfig::new(veripb)).unwrap();
             assert!(!report.checkpoints.is_empty());
+            assert!(report.proof.is_some(), "the program's bound is certified");
             vac_lp::api_trace::replay_file(trace.path()).unwrap();
         }
     }
