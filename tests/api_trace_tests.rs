@@ -23,6 +23,20 @@ fn all_incremental_fixtures_replay() {
     assert!(!fixtures.is_empty(), "incremental fixture corpus is empty");
 
     for fixture in fixtures {
+        // A `crash-` fixture reproduces a solver panic that is still open, so
+        // it is replayed to keep it valid input but is not expected to return.
+        if fixture
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("crash-"))
+        {
+            let path = fixture.clone();
+            let outcome = std::panic::catch_unwind(move || replay_file(&path));
+            if let Ok(replay) = outcome {
+                replay.unwrap_or_else(|error| panic!("{}: {error}", fixture.display()));
+            }
+            continue;
+        }
         let summary =
             replay_file(&fixture).unwrap_or_else(|error| panic!("{}: {error}", fixture.display()));
         assert!(

@@ -1,0 +1,12 @@
+{"record":"header","format":"vac-lp-api-trace","version":1,"setup":{"kind":"empty","budget":18446744073709551615}}
+{"record":"set_collect_certificate","enabled":true}
+{"record":"add_variable","objective":1,"result":0}
+{"record":"add_variable","objective":0,"result":1,"incumbent":true}
+{"record":"set_pure_lp","enabled":true}
+{"record":"add_variable","objective":1,"result":2,"incumbent":true}
+{"record":"add_constraint","terms":[{"var":0,"coefficient":-3},{"var":1,"coefficient":17},{"var":2,"coefficient":3}],"rhs":18,"equality":false,"alias":"c3"}
+{"record":"add_variable","objective":3,"result":3,"incumbent":true}
+{"record":"add_constraint","terms":[{"var":1,"coefficient":0}],"rhs":1,"equality":false,"alias":"c11"}
+{"record":"decompose_slack","constraint":"c3","n":2,"order_vars":[4,5],"excess_vars":[6]}
+{"record":"solve"}
+{"record":"solve"}
