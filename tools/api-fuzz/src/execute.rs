@@ -1,0 +1,501 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use num_bigint::BigInt;
+use num_rational::BigRational;
+use vac_lp::api_trace::{
+    IdRef, TraceFixing, TraceFixingEvent, TraceRecord, TraceSetup, TraceSolveResult,
+};
+use vac_lp::model::{ConstraintId, VarId};
+use vac_lp::rational::Rational;
+use vac_lp::solver::{ProofLogError, SolveResult, Solver};
+
+use crate::oracle::{ProofCheck, validate_pure_lp_dual, verify_proof};
+use crate::{ApiProgram, ModelState};
+
+#[derive(Debug, Clone)]
+pub struct SolveCheckpoint {
+    pub result: TraceSolveResult,
+    pub lower_bound: Rational,
+    pub exact_lp_bound: Option<BigRational>,
+    pub proof: ProofCheck,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecutionReport {
+    pub completed_trace: ApiProgram,
+    pub checkpoints: Vec<SolveCheckpoint>,
+}
+
+#[derive(Debug)]
+pub struct ExecutionFailure {
+    pub action_index: usize,
+    pub kind: &'static str,
+    pub message: String,
+}
+
+impl ExecutionFailure {
+    fn new(action_index: usize, kind: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            action_index,
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ExecutionFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} at action {}: {}",
+            self.kind, self.action_index, self.message
+        )
+    }
+}
+
+impl std::error::Error for ExecutionFailure {}
+
+/// Execute an action trace, checking every solve with VeriPB and, in pure-LP
+/// mode, the exact rational dual validator. The input trace is written before
+/// any solver call so a panic or abort leaves a replayable artifact.
+pub fn execute(
+    program: &ApiProgram,
+    trace_path: impl AsRef<Path>,
+    veripb: impl Into<PathBuf>,
+) -> Result<ExecutionReport, ExecutionFailure> {
+    program
+        .write_ndjson(&trace_path)
+        .map_err(|error| ExecutionFailure::new(0, "TraceWrite", error.to_string()))?;
+    let budget = match program.records().first() {
+        Some(TraceRecord::Header {
+            setup: TraceSetup::Empty { budget },
+            ..
+        }) => *budget,
+        _ => {
+            return Err(ExecutionFailure::new(
+                0,
+                "UnsupportedSetup",
+                "the initial runner supports empty-model traces only",
+            ));
+        }
+    };
+    let veripb = veripb.into();
+    let mut solver = Solver::with_budget(budget);
+    let mut model = ModelState::default();
+    let mut constraint_aliases = HashMap::new();
+    let mut public_constraint_ids = Vec::new();
+    let mut completed = vec![program.records()[0].clone()];
+    let mut checkpoints = Vec::new();
+
+    for (action_index, action) in program.actions().iter().enumerate() {
+        let action_index = action_index + 1;
+        model.apply(action).map_err(|error| {
+            ExecutionFailure::new(action_index, "InvalidProgram", error.to_string())
+        })?;
+        let solve_result = apply_solver_action(
+            &mut solver,
+            action,
+            action_index,
+            &mut constraint_aliases,
+            &mut public_constraint_ids,
+        )?;
+        completed.push(action.clone());
+
+        if let Some(result) = solve_result {
+            if result == SolveResult::Infeasible && model.witness_is_feasible() {
+                return Err(ExecutionFailure::new(
+                    action_index,
+                    "FalseInfeasible",
+                    "solver rejected the planted feasible assignment",
+                ));
+            }
+            if let Some(cutoff) = model.upper_bound {
+                if !model.witness_is_feasible() {
+                    return Err(ExecutionFailure::new(
+                        action_index,
+                        "InvalidIncumbent",
+                        "upper-bound witness no longer satisfies the model",
+                    ));
+                }
+                let claimed = ceil_rational(&solver.lower_bound());
+                let witness = BigInt::from(model.witness_objective());
+                if claimed > witness || model.witness_objective() >= cutoff {
+                    return Err(ExecutionFailure::new(
+                        action_index,
+                        "BoundExceedsIncumbent",
+                        format!(
+                            "ceil(lower bound)={claimed}, witness objective={witness}, cutoff={cutoff}"
+                        ),
+                    ));
+                }
+            }
+
+            let exact_lp_bound = if model.pure_lp && result != SolveResult::Infeasible {
+                Some(
+                    validate_pure_lp_dual(&solver, &model, &public_constraint_ids).map_err(
+                        |error| {
+                            ExecutionFailure::new(action_index, "InvalidLpDual", error.to_string())
+                        },
+                    )?,
+                )
+            } else {
+                None
+            };
+            let mut opb = Vec::new();
+            let mut pbp = Vec::new();
+            let summary = solver.write_prooflog(&mut opb, &mut pbp).map_err(|error| {
+                ExecutionFailure::new(action_index, proof_error_kind(&error), error.to_string())
+            })?;
+            let proof = verify_proof(&veripb, &opb, &pbp, &summary);
+            match &proof {
+                ProofCheck::Verified { .. } => {}
+                ProofCheck::Rejected { output } => {
+                    return Err(ExecutionFailure::new(
+                        action_index,
+                        "ProofRejected",
+                        output.clone(),
+                    ));
+                }
+                ProofCheck::Unavailable { error } => {
+                    return Err(ExecutionFailure::new(
+                        action_index,
+                        "VeriPbUnavailable",
+                        error.clone(),
+                    ));
+                }
+            }
+
+            let observation = observation(&solver, result);
+            completed.push(observation);
+            checkpoints.push(SolveCheckpoint {
+                result: result.into(),
+                lower_bound: solver.lower_bound(),
+                exact_lp_bound,
+                proof,
+            });
+        }
+    }
+
+    let completed_trace = ApiProgram::from_records(completed)
+        .expect("executor preserves the trace header and record schema");
+    completed_trace
+        .write_ndjson(trace_path)
+        .map_err(|error| ExecutionFailure::new(0, "TraceWrite", error.to_string()))?;
+    Ok(ExecutionReport {
+        completed_trace,
+        checkpoints,
+    })
+}
+
+fn apply_solver_action(
+    solver: &mut Solver,
+    action: &TraceRecord,
+    action_index: usize,
+    constraint_aliases: &mut HashMap<String, ConstraintId>,
+    public_constraint_ids: &mut Vec<ConstraintId>,
+) -> Result<Option<SolveResult>, ExecutionFailure> {
+    match action {
+        TraceRecord::AddVariable {
+            objective, result, ..
+        } => {
+            let actual = solver.add_variable(*objective).0;
+            expect_id(action_index, "variable", actual, *result)?;
+        }
+        TraceRecord::AddConstraint {
+            terms,
+            rhs,
+            equality,
+            result,
+            alias,
+        } => {
+            let terms = numeric_terms(terms, action_index)?;
+            let actual = solver.add_constraint(&terms, *rhs, *equality);
+            if let Some(result) = result {
+                expect_id(action_index, "constraint", actual.0, *result)?;
+            }
+            if let Some(alias) = alias
+                && constraint_aliases.insert(alias.clone(), actual).is_some()
+            {
+                return Err(ExecutionFailure::new(
+                    action_index,
+                    "InvalidProgram",
+                    "duplicate constraint alias",
+                ));
+            }
+            public_constraint_ids.push(actual);
+        }
+        TraceRecord::ModifyConstraint {
+            constraint,
+            terms,
+            rhs,
+            equality,
+        } => {
+            let constraint = resolve_constraint(constraint, action_index, constraint_aliases)?;
+            let terms = numeric_terms(terms, action_index)?;
+            solver.modify_constraint(constraint, &terms, *rhs, *equality);
+        }
+        TraceRecord::DecomposeSlack {
+            constraint,
+            n,
+            order_vars,
+            excess_vars,
+            ..
+        } => {
+            let constraint = resolve_constraint(constraint, action_index, constraint_aliases)?;
+            let (order, excess) = solver
+                .decompose_slack(constraint, *n)
+                .map_err(|error| ExecutionFailure::new(action_index, "ApiError", error))?;
+            let order: Vec<_> = order.into_iter().map(|var| var.0).collect();
+            let excess: Vec<_> = excess.into_iter().map(|var| var.0).collect();
+            if &order != order_vars || &excess != excess_vars {
+                return Err(ExecutionFailure::new(
+                    action_index,
+                    "IdMismatch",
+                    "decomposition returned unexpected variable IDs",
+                ));
+            }
+        }
+        TraceRecord::SetUpperBound { value } => {
+            solver
+                .try_set_upper_bound(parse_rational(value, action_index)?)
+                .map_err(|error| ExecutionFailure::new(action_index, "ApiError", error))?;
+        }
+        TraceRecord::SetVerifyDualEachIteration { enabled } => {
+            solver.set_verify_dual_each_iteration(*enabled);
+        }
+        TraceRecord::SetPureLp { enabled } => solver.set_pure_lp(*enabled),
+        TraceRecord::SetFoldMin { value } => solver.set_fold_min(*value),
+        TraceRecord::SetCollectCertificate { enabled } => {
+            solver.set_collect_certificate(*enabled);
+        }
+        TraceRecord::Solve => {
+            return Ok(Some(solver.solve()));
+        }
+        TraceRecord::Header { .. } | TraceRecord::ObserveSolve { .. } => {
+            return Err(ExecutionFailure::new(
+                action_index,
+                "InvalidProgram",
+                "unexpected record in action stream",
+            ));
+        }
+    }
+    Ok(None)
+}
+
+fn observation(solver: &Solver, result: SolveResult) -> TraceRecord {
+    TraceRecord::ObserveSolve {
+        result: result.into(),
+        lower_bound: rational_string(&solver.lower_bound()),
+        fixed: solver
+            .fixed_literals()
+            .iter()
+            .map(|&(var, value)| TraceFixing {
+                var: IdRef::Id(var.0),
+                value,
+            })
+            .collect(),
+        events: solver
+            .fixing_events()
+            .iter()
+            .map(|event| TraceFixingEvent {
+                var: IdRef::Id(event.var.0),
+                value: event.value,
+                kind: event.kind.into(),
+                group: event.group,
+                unit_row: IdRef::Id(event.unit_row.0),
+            })
+            .collect(),
+        ticks: None,
+    }
+}
+
+fn proof_error_kind(error: &ProofLogError) -> &'static str {
+    match error {
+        ProofLogError::Unsupported(_) => "ProofUnsupported",
+        ProofLogError::Emit(_) => "ProofEmissionFailed",
+        ProofLogError::Infeasible => "InfeasibilityUncertified",
+        ProofLogError::CertificateNotCollected => "CertificateNotCollected",
+        ProofLogError::InvalidModel => "InvalidModel",
+    }
+}
+
+fn numeric_terms(
+    terms: &[vac_lp::api_trace::TraceTerm],
+    action_index: usize,
+) -> Result<Vec<(VarId, i64)>, ExecutionFailure> {
+    terms
+        .iter()
+        .map(|term| {
+            Ok((
+                VarId(numeric_id(&term.var, action_index)?),
+                term.coefficient,
+            ))
+        })
+        .collect()
+}
+
+fn numeric_id(reference: &IdRef, action_index: usize) -> Result<u32, ExecutionFailure> {
+    match reference {
+        IdRef::Id(id) => Ok(*id),
+        IdRef::Alias(_) => Err(ExecutionFailure::new(
+            action_index,
+            "InvalidProgram",
+            "the initial executor accepts numeric IDs only",
+        )),
+    }
+}
+
+fn resolve_constraint(
+    reference: &IdRef,
+    action_index: usize,
+    aliases: &HashMap<String, ConstraintId>,
+) -> Result<ConstraintId, ExecutionFailure> {
+    match reference {
+        IdRef::Id(id) => Ok(ConstraintId(*id)),
+        IdRef::Alias(alias) => aliases.get(alias).copied().ok_or_else(|| {
+            ExecutionFailure::new(
+                action_index,
+                "InvalidProgram",
+                format!("unknown constraint alias {alias:?}"),
+            )
+        }),
+    }
+}
+
+fn expect_id(
+    action_index: usize,
+    kind: &str,
+    actual: u32,
+    expected: u32,
+) -> Result<(), ExecutionFailure> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(ExecutionFailure::new(
+            action_index,
+            "IdMismatch",
+            format!("{kind}: got {actual}, expected {expected}"),
+        ))
+    }
+}
+
+fn parse_rational(value: &str, action_index: usize) -> Result<Rational, ExecutionFailure> {
+    let (numerator, denominator) = value.split_once('/').unwrap_or((value, "1"));
+    let numerator = numerator.parse::<i64>().map_err(|error| {
+        ExecutionFailure::new(action_index, "InvalidProgram", error.to_string())
+    })?;
+    let denominator = denominator.parse::<i64>().map_err(|error| {
+        ExecutionFailure::new(action_index, "InvalidProgram", error.to_string())
+    })?;
+    if denominator == 0 {
+        return Err(ExecutionFailure::new(
+            action_index,
+            "InvalidProgram",
+            "zero rational denominator",
+        ));
+    }
+    Ok(Rational::new(numerator, denominator))
+}
+
+fn rational_string(value: &Rational) -> String {
+    if *value.denom() == 1 {
+        value.numer().to_string()
+    } else {
+        format!("{}/{}", value.numer(), value.denom())
+    }
+}
+
+fn ceil_rational(value: &Rational) -> BigInt {
+    let numerator = BigInt::from(*value.numer());
+    let denominator = BigInt::from(*value.denom());
+    let quotient = &numerator / &denominator;
+    let remainder = &numerator % &denominator;
+    if remainder > BigInt::from(0) {
+        quotient + 1
+    } else {
+        quotient
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vac_lp::api_trace::{TraceRecord, TraceTerm};
+
+    fn term(var: u32, coefficient: i64) -> TraceTerm {
+        TraceTerm {
+            var: IdRef::Id(var),
+            coefficient,
+        }
+    }
+
+    #[test]
+    fn pure_lp_fractional_bound_is_validated_and_replayable() {
+        let mut program = ApiProgram::empty(u64::MAX);
+        program.push(TraceRecord::SetCollectCertificate { enabled: true });
+        for result in 0..2 {
+            program.push(TraceRecord::AddVariable {
+                objective: 1,
+                result,
+                alias: None,
+            });
+        }
+        program.push(TraceRecord::AddConstraint {
+            terms: vec![term(0, 2), term(1, 2)],
+            rhs: 1,
+            equality: false,
+            result: Some(0),
+            alias: None,
+        });
+        program.push(TraceRecord::SetPureLp { enabled: true });
+        program.push(TraceRecord::Solve);
+
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let report = execute(&program, trace.path(), "veripb").unwrap();
+        assert_eq!(
+            report.checkpoints[0].exact_lp_bound,
+            Some(BigRational::new(BigInt::from(1), BigInt::from(2)))
+        );
+        vac_lp::api_trace::replay_file(trace.path()).unwrap();
+    }
+
+    #[test]
+    fn pure_lp_decomposition_chain_is_reconstructed() {
+        let mut program = ApiProgram::empty(u64::MAX);
+        program.push(TraceRecord::SetCollectCertificate { enabled: true });
+        for result in 0..2 {
+            program.push(TraceRecord::AddVariable {
+                objective: 1,
+                result,
+                alias: None,
+            });
+        }
+        program.push(TraceRecord::AddConstraint {
+            terms: vec![term(0, 1), term(1, 1)],
+            rhs: -1,
+            equality: false,
+            result: Some(0),
+            alias: None,
+        });
+        program.push(TraceRecord::DecomposeSlack {
+            constraint: IdRef::Id(0),
+            n: 3,
+            order_vars: vec![2, 3, 4],
+            excess_vars: vec![5, 6],
+            order_aliases: Vec::new(),
+            excess_aliases: Vec::new(),
+        });
+        program.push(TraceRecord::SetPureLp { enabled: true });
+        program.push(TraceRecord::Solve);
+
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let report = execute(&program, trace.path(), "veripb").unwrap();
+        assert_eq!(
+            report.checkpoints[0].exact_lp_bound,
+            Some(BigRational::from_integer(BigInt::from(0)))
+        );
+        vac_lp::api_trace::replay_file(trace.path()).unwrap();
+    }
+}

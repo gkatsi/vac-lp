@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 
 use vac_lp::api_trace::{IdRef, TraceRecord, TraceTerm};
@@ -13,7 +14,13 @@ pub struct Row {
     pub terms: Vec<(u32, i64)>,
     pub rhs: i64,
     pub equality: bool,
-    pub decomposed: bool,
+    pub decomposition: Option<Decomposition>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Decomposition {
+    pub order_vars: Vec<u32>,
+    pub excess_vars: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -23,6 +30,7 @@ pub struct ModelState {
     pub upper_bound: Option<i64>,
     pub pure_lp: bool,
     pub solves: usize,
+    constraint_aliases: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,18 +75,29 @@ impl ModelState {
                 rhs,
                 equality,
                 result,
-                ..
+                alias,
             } => {
-                if *result != self.rows.len() as u32 {
-                    return Err(ModelError::new("non-sequential constraint result ID"));
-                }
+                let row_index = self.rows.len();
                 let terms = self.resolve_terms(terms)?;
                 self.rows.push(Row {
                     terms,
                     rhs: *rhs,
                     equality: *equality,
-                    decomposed: false,
+                    decomposition: None,
                 });
+                if let Some(alias) = alias {
+                    if self
+                        .constraint_aliases
+                        .insert(alias.clone(), row_index)
+                        .is_some()
+                    {
+                        return Err(ModelError::new("duplicate constraint alias"));
+                    }
+                } else if result.is_none() {
+                    return Err(ModelError::new(
+                        "constraint needs either a result ID or an alias",
+                    ));
+                }
             }
             TraceRecord::ModifyConstraint {
                 constraint,
@@ -86,8 +105,12 @@ impl ModelState {
                 rhs,
                 equality,
             } => {
-                let id = numeric_id(constraint, "constraint")? as usize;
-                if self.rows.get(id).is_some_and(|row| row.decomposed) {
+                let id = self.resolve_constraint(constraint)?;
+                if self
+                    .rows
+                    .get(id)
+                    .is_some_and(|row| row.decomposition.is_some())
+                {
                     return Err(ModelError::new(
                         "the initial generator does not modify decomposed rows",
                     ));
@@ -108,12 +131,12 @@ impl ModelState {
                 excess_vars,
                 ..
             } => {
-                let id = numeric_id(constraint, "constraint")? as usize;
+                let id = self.resolve_constraint(constraint)?;
                 let row = self
                     .rows
                     .get_mut(id)
                     .ok_or_else(|| ModelError::new("unknown constraint ID"))?;
-                if row.equality || row.decomposed {
+                if row.equality || row.decomposition.is_some() {
                     return Err(ModelError::new("row cannot be decomposed"));
                 }
                 let max_slack = (row
@@ -146,7 +169,13 @@ impl ModelState {
                         "incumbent witness cannot be extended through decomposition",
                     ));
                 }
-                row.decomposed = true;
+                row.equality = true;
+                row.terms
+                    .extend(order_vars.iter().copied().map(|var| (var, -1)));
+                row.decomposition = Some(Decomposition {
+                    order_vars: order_vars.clone(),
+                    excess_vars: excess_vars.clone(),
+                });
                 for index in 0..*n {
                     self.variables.push(Variable {
                         objective: 0,
@@ -215,11 +244,24 @@ impl ModelState {
                 .filter(|(var, _)| self.variables[*var as usize].witness_value)
                 .map(|(_, coefficient)| *coefficient)
                 .sum();
-            if row.equality {
+            let public_row_holds = if row.equality {
                 lhs == row.rhs
             } else {
                 lhs >= row.rhs
-            }
+            };
+            let chains_hold = row.decomposition.as_ref().is_none_or(|decomposition| {
+                decomposition
+                    .order_vars
+                    .windows(2)
+                    .zip(&decomposition.excess_vars)
+                    .all(|(order, &excess)| {
+                        let left = i64::from(self.variables[order[0] as usize].witness_value)
+                            - i64::from(self.variables[excess as usize].witness_value);
+                        let right = i64::from(self.variables[order[1] as usize].witness_value);
+                        left == right
+                    })
+            });
+            public_row_holds && chains_hold
         })
     }
 
@@ -234,6 +276,17 @@ impl ModelState {
                 Ok((var, term.coefficient))
             })
             .collect()
+    }
+
+    fn resolve_constraint(&self, reference: &IdRef) -> Result<usize, ModelError> {
+        match reference {
+            IdRef::Id(id) => Ok(*id as usize),
+            IdRef::Alias(alias) => self
+                .constraint_aliases
+                .get(alias)
+                .copied()
+                .ok_or_else(|| ModelError::new("unknown constraint alias")),
+        }
     }
 }
 

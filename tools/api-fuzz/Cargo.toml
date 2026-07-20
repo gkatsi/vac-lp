@@ -8,9 +8,9 @@ default = ["dyadic"]
 dyadic = ["vac-lp/dyadic"]
 
 [dependencies]
+num-bigint = "0.4"
 num-rational = "0.4"
+num-traits = "0.2"
 serde_json = "1"
-vac-lp = { path = "../..", default-features = false }
-
-[dev-dependencies]
 tempfile = "3"
+vac-lp = { path = "../..", default-features = false }

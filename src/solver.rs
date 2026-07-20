@@ -683,7 +683,7 @@ impl Solver {
             terms: trace_terms(terms),
             rhs,
             equality: is_equality,
-            result: id.0,
+            result: Some(id.0),
             alias: None,
         });
         if implied_by_unit_box(terms, rhs, is_equality) {

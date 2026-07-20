@@ -28,6 +28,9 @@ pub fn generate(seed: u64, config: GenerateConfig) -> ApiProgram {
     let mut rng = SplitMix64::new(seed);
     let mut state = ModelState::default();
     let mut program = ApiProgram::empty(config.budget);
+    let collect = TraceRecord::SetCollectCertificate { enabled: true };
+    state.apply(&collect).expect("certificate action is valid");
+    program.push(collect);
 
     while program.actions().len() < config.max_actions {
         let action = choose_action(&mut rng, &state, config);
@@ -53,7 +56,7 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
         .rows
         .iter()
         .enumerate()
-        .filter(|(_, row)| !row.decomposed)
+        .filter(|(_, row)| row.decomposition.is_none())
         .map(|(index, _)| index)
         .collect();
     let decomposable: Vec<_> = state
@@ -61,7 +64,7 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
         .iter()
         .enumerate()
         .filter_map(|(index, row)| {
-            let structurally_eligible = !row.equality && !row.decomposed;
+            let structurally_eligible = !row.equality && row.decomposition.is_none();
             let fixing_ledger_allows_variables = state.upper_bound.is_none() || state.solves == 0;
             let max_slack = (row
                 .terms
@@ -106,7 +109,7 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
             let id = modifiable[rng.index(modifiable.len())];
             let (terms, rhs, equality) = random_row(rng, state, config);
             TraceRecord::ModifyConstraint {
-                constraint: IdRef::Id(id as u32),
+                constraint: IdRef::Alias(format!("c{id}")),
                 terms,
                 rhs,
                 equality,
@@ -116,7 +119,7 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
             let (id, n) = decomposable[rng.index(decomposable.len())];
             let first = state.variables.len() as u32;
             TraceRecord::DecomposeSlack {
-                constraint: IdRef::Id(id as u32),
+                constraint: IdRef::Alias(format!("c{id}")),
                 n,
                 order_vars: (first..first + n).collect(),
                 excess_vars: (first + n..first + 2 * n - 1).collect(),
@@ -152,8 +155,8 @@ fn add_constraint(rng: &mut SplitMix64, state: &ModelState, config: GenerateConf
         terms,
         rhs,
         equality,
-        result: state.rows.len() as u32,
-        alias: None,
+        result: None,
+        alias: Some(format!("c{}", state.rows.len())),
     }
 }
 

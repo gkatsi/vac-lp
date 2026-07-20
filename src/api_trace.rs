@@ -131,7 +131,8 @@ pub enum TraceRecord {
         terms: Vec<TraceTerm>,
         rhs: i64,
         equality: bool,
-        result: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,
     },
@@ -401,7 +402,9 @@ fn replay_record(
         } => {
             let terms = resolve_terms(terms, vars)?;
             let actual = solver.add_constraint(&terms, *rhs, *equality);
-            expect_id("constraint", actual.0, *result)?;
+            if let Some(result) = result {
+                expect_id("constraint", actual.0, *result)?;
+            }
             insert_alias(constraints, alias, actual)?;
         }
         TraceRecord::ModifyConstraint {
