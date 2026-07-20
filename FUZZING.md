@@ -307,6 +307,14 @@ the true integer optimum. Generated runs enable certificate collection. After
 every solve checkpoint, the driver calls `Solver::write_prooflog` and runs
 VeriPB over the emitted OPB model and PBP proof.
 
+The checker is external, so its verdict vocabulary is part of the oracle: a
+derivation checked outright concludes `s VERIFIED`, while one resting on an
+unchecked axiom concludes `s UNDER ASSERTIONS`. The driver accepts the latter
+only when the emitter reports that it wrote such an axiom, so an unsanctioned
+assumption is a finding rather than a pass. CI therefore pins the checker to a
+commit rather than tracking a branch; without it on `PATH` every certified
+check skips silently.
+
 For a finite reported rational bound `L`, the checked claim is
 
 ```text

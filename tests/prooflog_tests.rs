@@ -89,7 +89,18 @@ fn run_veripb(opb: &str, pbp: &str) -> Option<bool> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    Some(out.status.success() && combined.contains("VERIFIED"))
+    Some(out.status.success() && accepted(&combined, pbp.contains("\na ")))
+}
+
+/// Whether the checker reports the proof as established.
+///
+/// The conclusion is `s VERIFIED ...` for a derivation checked outright and
+/// `s UNDER ASSERTIONS ...` for one resting on an unchecked axiom, so the
+/// latter is accepted only for a proof that actually carries an `a` line.
+/// `s VERIFIED` is accepted either way, since checkers before the conclusion
+/// split report it in both cases.
+fn accepted(output: &str, used_axiom: bool) -> bool {
+    output.contains("s VERIFIED") || (used_axiom && output.contains("s UNDER ASSERTIONS"))
 }
 
 #[test]

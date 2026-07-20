@@ -42,6 +42,19 @@ pub fn proof_checker_available(veripb: &Path) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+/// Whether a checker run reports the proof as established.
+///
+/// The checker concludes with `s VERIFIED ...` for a derivation it checked
+/// outright and `s UNDER ASSERTIONS ...` for one that rests on an unchecked
+/// axiom. The emitter reports whether it wrote such an axiom, and the two must
+/// agree: an `UNDER ASSERTIONS` verdict on a derivation that declares no axiom
+/// means the bound rests on an assumption the fuzzer never sanctioned, which is
+/// a finding rather than a pass. `s VERIFIED` is accepted either way, since
+/// checkers before the conclusion split report it in both cases.
+fn proof_accepted(output: &str, used_unchecked_axiom: bool) -> bool {
+    output.contains("s VERIFIED") || (used_unchecked_axiom && output.contains("s UNDER ASSERTIONS"))
+}
+
 pub fn verify_proof(veripb: &Path, opb: &[u8], pbp: &[u8], summary: &ProofSummary) -> ProofCheck {
     let directory = match tempfile::tempdir() {
         Ok(directory) => directory,
@@ -72,7 +85,7 @@ pub fn verify_proof(veripb: &Path, opb: &[u8], pbp: &[u8], summary: &ProofSummar
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    if output.status.success() && combined.contains("VERIFIED") {
+    if output.status.success() && proof_accepted(&combined, summary.used_unchecked_axiom) {
         ProofCheck::Verified {
             used_unchecked_axiom: summary.used_unchecked_axiom,
             lower_bound: summary.lower_bound.clone(),

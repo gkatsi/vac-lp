@@ -95,7 +95,15 @@ fn veripb_ok(opb: &[u8], pbp: &[u8]) -> Option<bool> {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    Some(out.status.success() && combined.contains("VERIFIED"))
+    // The conclusion is `s VERIFIED ...` for a derivation checked outright and
+    // `s UNDER ASSERTIONS ...` for one resting on an unchecked axiom, so the
+    // latter is accepted only for a proof that actually carries an `a` line.
+    let used_axiom = String::from_utf8_lossy(pbp).contains("\na ");
+    Some(
+        out.status.success()
+            && (combined.contains("s VERIFIED")
+                || (used_axiom && combined.contains("s UNDER ASSERTIONS"))),
+    )
 }
 
 /// A single constraint: `(terms, rhs, is_equality)` with `terms` a list of
