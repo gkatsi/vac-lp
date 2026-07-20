@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use vac_api_fuzz::{
     ApiProgram, ExecuteConfig, GenerateConfig, execute, generate, minimize_failure, mutate,
@@ -200,6 +200,32 @@ fn fail(message: &str) -> ! {
     std::process::exit(1);
 }
 
+/// Sibling of `path` with a `.min` stem suffix, e.g.
+/// `finding.ndjson` -> `finding.min.ndjson`. Numbered if that name is taken, so
+/// repeated runs never overwrite an earlier result either.
+fn minimized_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().map_or_else(
+        || "trace".to_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let extension = path.extension().map_or_else(
+        || "ndjson".to_owned(),
+        |ext| ext.to_string_lossy().into_owned(),
+    );
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let candidate = directory.join(format!("{stem}.min.{extension}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    for index in 2.. {
+        let candidate = directory.join(format!("{stem}.min{index}.{extension}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("an unused name exists")
+}
+
 fn minimize(path: &PathBuf, options: &Options) -> ! {
     let program = ApiProgram::read(path).unwrap_or_else(|error| fail(&error));
     let probe = options.artifacts.join("minimize-probe.ndjson");
@@ -208,15 +234,19 @@ fn minimize(path: &PathBuf, options: &Options) -> ! {
         .unwrap_or_else(|| fail("the supplied trace does not fail"));
     let minimized = minimize_failure(&program, failure.kind, &options.veripb)
         .unwrap_or_else(|error| fail(&error.to_string()));
+    // Never in place: the input is usually a committed fixture, and a shrunk
+    // trace is a new artifact rather than a correction of that one.
+    let output = minimized_path(path);
     minimized
-        .write_ndjson(path)
-        .unwrap_or_else(|error| fail(&format!("{}: {error}", path.display())));
+        .write_ndjson(&output)
+        .unwrap_or_else(|error| fail(&format!("{}: {error}", output.display())));
     println!(
-        "minimized {} from {} to {} action(s), preserving {}",
+        "minimized {} from {} to {} action(s), preserving {}; wrote {}",
         path.display(),
         program.actions().len(),
         minimized.actions().len(),
-        failure.kind
+        failure.kind,
+        output.display()
     );
     std::process::exit(0);
 }
