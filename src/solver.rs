@@ -618,6 +618,7 @@ impl Solver {
             objective: obj_coeff,
             result: id.0,
             alias: None,
+            incumbent: false,
         });
         self.obj.push(obj_coeff);
         self.rc
@@ -667,6 +668,12 @@ impl Solver {
     }
 
     /// Add a constraint. Returns its `ConstraintId`.
+    ///
+    /// `terms` must name each variable at most once: a row is stored as a
+    /// sparse row of distinct columns, so a repeated variable would occupy two
+    /// independent entries of the same column and the propagation and knapsack
+    /// routines would not read it as one coefficient. Callers combine repeated
+    /// terms before calling.
     ///
     /// A single-variable inequality already implied by the implicit `[0, 1]`
     /// domain (`x >= 0`, `-x >= -1`, or looser) is recognized as a box bound
@@ -1465,6 +1472,9 @@ impl Solver {
 
     /// Replace coefficients/RHS/type of constraint `c_id`.
     /// Reverts any decomposition. Best-effort warm start (keeps existing dual).
+    ///
+    /// As in [`add_constraint`](Self::add_constraint), `terms` must name each
+    /// variable at most once.
     ///
     /// An ignored box row keeps working here: while the new content is still
     /// implied by the implicit `[0, 1]` box only its stored metadata changes,

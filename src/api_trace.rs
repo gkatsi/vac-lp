@@ -109,6 +109,10 @@ impl From<SolveResult> for TraceSolveResult {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum TraceRecord {
@@ -126,6 +130,10 @@ pub enum TraceRecord {
         result: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,
+        /// Value of this variable in the assignment a trace carries to justify
+        /// an upper bound. Recorded by generators, ignored by replay.
+        #[serde(default, skip_serializing_if = "is_false")]
+        incumbent: bool,
     },
     AddConstraint {
         terms: Vec<TraceTerm>,
@@ -388,6 +396,7 @@ fn replay_record(
             objective,
             result,
             alias,
+            ..
         } => {
             let actual = solver.add_variable(*objective);
             expect_id("variable", actual.0, *result)?;

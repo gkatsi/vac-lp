@@ -191,12 +191,14 @@ pub(crate) fn repair_actions(actions: &[TraceRecord]) -> Vec<TraceRecord> {
                 objective,
                 result,
                 alias,
+                incumbent,
             } => {
                 variables.insert(*result, next_var);
                 let action = TraceRecord::AddVariable {
                     objective: *objective,
                     result: next_var,
                     alias: alias.clone(),
+                    incumbent: *incumbent,
                 };
                 next_var += 1;
                 Some(action)
@@ -311,6 +313,7 @@ mod tests {
                 objective: 0,
                 result: 0,
                 alias: None,
+                incumbent: false,
             },
             TraceRecord::AddConstraint {
                 terms: vec![TraceTerm {
@@ -343,11 +346,13 @@ mod tests {
                 objective: 1,
                 result: 0,
                 alias: None,
+                incumbent: false,
             },
             TraceRecord::AddVariable {
                 objective: 2,
                 result: 1,
                 alias: None,
+                incumbent: false,
             },
             TraceRecord::AddConstraint {
                 terms: vec![TraceTerm {

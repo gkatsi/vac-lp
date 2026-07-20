@@ -1,0 +1,8 @@
+{"record":"header","format":"vac-lp-api-trace","version":1,"setup":{"kind":"empty","budget":18446744073709551615}}
+{"record":"add_variable","objective":0,"result":0}
+{"record":"add_variable","objective":0,"result":1,"incumbent":true}
+{"record":"set_pure_lp","enabled":true}
+{"record":"add_constraint","terms":[{"var":1,"coefficient":-1}],"rhs":-1,"equality":true,"alias":"c1"}
+{"record":"add_variable","objective":1,"result":2,"incumbent":true}
+{"record":"add_constraint","terms":[{"var":0,"coefficient":-1},{"var":2,"coefficient":1},{"var":1,"coefficient":-1}],"rhs":0,"equality":true,"alias":"c2"}
+{"record":"solve"}

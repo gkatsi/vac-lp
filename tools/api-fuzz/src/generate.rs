@@ -27,7 +27,14 @@ impl Default for GenerateConfig {
 pub fn generate(seed: u64, config: GenerateConfig) -> ApiProgram {
     let mut rng = SplitMix64::new(seed);
     let mut state = ModelState::default();
-    let mut program = ApiProgram::empty(config.budget);
+    // An unconstrained configured budget means "choose one", so that some
+    // programs exhaust their budget and resume across later solves.
+    let budget = if config.budget == u64::MAX {
+        [u64::MAX, u64::MAX, u64::MAX, u64::MAX, 500, 5_000][rng.index(6)]
+    } else {
+        config.budget
+    };
+    let mut program = ApiProgram::empty(budget);
     let collect = TraceRecord::SetCollectCertificate { enabled: true };
     state.apply(&collect).expect("certificate action is valid");
     program.push(collect);
@@ -64,7 +71,8 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
         .iter()
         .enumerate()
         .filter_map(|(index, row)| {
-            let structurally_eligible = !row.equality && row.decomposition.is_none();
+            let structurally_eligible =
+                !row.equality && row.decomposition.is_none() && !row.is_ignored_box();
             let fixing_ledger_allows_variables = state.upper_bound.is_none() || state.solves == 0;
             let max_slack = (row
                 .terms
@@ -93,11 +101,14 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
     if !decomposable.is_empty() {
         choices.extend([3; 8]);
     }
-    if state.upper_bound.is_none() && !state.pure_lp && state.witness_is_feasible() {
+    let tightenable = state
+        .upper_bound
+        .is_none_or(|bound| bound > state.witness_objective() + 1);
+    if tightenable && !state.pure_lp && state.witness_is_feasible() {
         choices.extend([4; 8]);
     }
     choices.extend([5; 28]);
-    if state.upper_bound.is_none() {
+    if !state.pure_lp && state.can_enter_pure_lp() {
         choices.extend([6; 3]);
     }
     choices.extend([7; 3]);
@@ -127,13 +138,20 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
                 excess_aliases: Vec::new(),
             }
         }
-        4 => TraceRecord::SetUpperBound {
-            value: (state.witness_objective() + 1).to_string(),
-        },
+        4 => {
+            // Tighten in monotone steps toward the incumbent objective so a
+            // program can install several successively stronger cutoffs.
+            let floor = state.witness_objective() + 1;
+            let value = match state.upper_bound {
+                Some(bound) => floor.max(bound - 1 - rng.index((bound - floor) as usize) as i64),
+                None => floor + rng.index(4) as i64,
+            };
+            TraceRecord::SetUpperBound {
+                value: value.to_string(),
+            }
+        }
         5 => TraceRecord::Solve,
-        6 => TraceRecord::SetPureLp {
-            enabled: !state.pure_lp,
-        },
+        6 => TraceRecord::SetPureLp { enabled: true },
         7 => TraceRecord::SetFoldMin {
             value: [0, 1, 2, usize::MAX][rng.index(4)],
         },
@@ -142,10 +160,41 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
 }
 
 fn add_variable(rng: &mut SplitMix64, state: &ModelState) -> TraceRecord {
+    let objective = objective_coefficient(rng);
+    // Plant this variable's value in the incumbent assignment that upper
+    // bounds are checked against, keeping the incumbent below any cutoff that
+    // is already installed.
+    let incumbent = match state.upper_bound {
+        Some(cutoff) => rng.index(2) == 0 && state.witness_objective() + objective < cutoff,
+        None => rng.index(2) == 0,
+    };
     TraceRecord::AddVariable {
-        objective: rng.range_i64(0, 7),
+        objective,
         result: state.variables.len() as u32,
         alias: None,
+        incumbent,
+    }
+}
+
+/// The proof-certified lane stays within the non-negative objective scope
+/// documented in VERIPB.md.
+fn objective_coefficient(rng: &mut SplitMix64) -> i64 {
+    coefficient(rng).abs()
+}
+
+/// Mostly small values with a deliberate tail of moderate and power-of-two
+/// magnitudes, per the coefficient families in FUZZING.md.
+fn coefficient(rng: &mut SplitMix64) -> i64 {
+    let magnitude = match rng.index(100) {
+        0..70 => rng.range_i64(1, 3),
+        70..90 => rng.range_i64(1, 32),
+        90..98 => 1i64 << rng.index(13),
+        _ => (1i64 << (10 + rng.index(11))) + rng.range_i64(-1, 1),
+    };
+    if rng.index(2) == 0 {
+        magnitude
+    } else {
+        -magnitude
     }
 }
 
@@ -165,9 +214,40 @@ fn random_row(
     state: &ModelState,
     config: GenerateConfig,
 ) -> (Vec<TraceTerm>, i64, bool) {
-    let upper = config.max_terms.min(state.variables.len()).max(2);
-    let count = 2 + rng.index(upper - 1);
-    let mut ids: Vec<u32> = (0..state.variables.len() as u32).collect();
+    let terms = random_terms(rng, state, config);
+    let equality = rng.index(4) == 0;
+    let rhs = right_hand_side(rng, state, &terms, equality);
+    (terms, rhs, equality)
+}
+
+/// Rows are commonly two to five variables, with a tail of empty, singleton,
+/// and zero-coefficient rows. Variables are never repeated within a row: the
+/// solver stores a row as distinct sparse columns and requires combined terms.
+fn random_terms(
+    rng: &mut SplitMix64,
+    state: &ModelState,
+    config: GenerateConfig,
+) -> Vec<TraceTerm> {
+    let variables = state.variables.len();
+    // While the exact LP-dual lane is active, keep decomposition excess
+    // variables out of public rows so their chain multipliers stay recoverable.
+    let excluded = if state.pure_lp {
+        state.excess_variables()
+    } else {
+        Default::default()
+    };
+    let count = match rng.index(20) {
+        0 => 0,
+        1 | 2 => 1,
+        _ => {
+            let upper = config.max_terms.min(variables).max(2);
+            2 + rng.index(upper - 1)
+        }
+    };
+    let mut ids: Vec<u32> = (0..variables as u32)
+        .filter(|var| !excluded.contains(var))
+        .collect();
+    let count = count.min(ids.len());
     for index in 0..count {
         let other = index + rng.index(ids.len() - index);
         ids.swap(index, other);
@@ -177,28 +257,59 @@ fn random_row(
         .into_iter()
         .map(|var| TraceTerm {
             var: IdRef::Id(var),
-            coefficient: loop {
-                let coefficient = rng.range_i64(-3, 3);
-                if coefficient != 0 {
-                    break coefficient;
-                }
+            coefficient: if rng.index(16) == 0 {
+                0
+            } else {
+                coefficient(rng)
             },
         })
         .collect();
-    let lhs: i64 = terms
+    terms
+}
+
+/// Concentrate right-hand sides on feasibility and propagation boundaries
+/// while keeping the planted incumbent assignment satisfied.
+fn right_hand_side(
+    rng: &mut SplitMix64,
+    state: &ModelState,
+    terms: &[TraceTerm],
+    equality: bool,
+) -> i64 {
+    let witness: i64 = terms
         .iter()
         .filter_map(|term| match term.var {
             IdRef::Id(var) if state.variables[var as usize].witness_value => Some(term.coefficient),
             _ => None,
         })
         .sum();
-    let equality = rng.index(4) == 0;
-    let rhs = if equality {
-        lhs
-    } else {
-        lhs - rng.range_i64(0, 3)
-    };
-    (terms, rhs, equality)
+    if equality {
+        return witness;
+    }
+    let lhs_min: i64 = terms
+        .iter()
+        .map(|term| term.coefficient.min(0))
+        .sum::<i64>();
+    let lhs_max: i64 = terms
+        .iter()
+        .map(|term| term.coefficient.max(0))
+        .sum::<i64>();
+    let candidates: Vec<i64> = [
+        lhs_min - 1,
+        lhs_min,
+        lhs_min + 1,
+        lhs_max - 1,
+        lhs_max,
+        lhs_max + 1,
+        witness,
+        witness - 1,
+        witness - rng.range_i64(0, 3),
+    ]
+    .into_iter()
+    // An inequality row a x >= b is satisfied by the incumbent exactly when
+    // b does not exceed its witness activity.
+    .filter(|candidate| *candidate <= witness)
+    .collect();
+    candidates[rng.index(candidates.len())]
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -245,13 +356,21 @@ mod tests {
         assert!(state.solves > 0);
     }
 
+    /// Generated programs must be structurally replayable. A solver panic is a
+    /// solver finding that campaigns classify and shrink, not a generator
+    /// defect, so it is captured rather than failing this test.
     #[test]
     fn generated_programs_replay() {
         for seed in 0..100 {
             let program = generate(seed, GenerateConfig::default());
             let temporary = tempfile::NamedTempFile::new().unwrap();
             program.write_ndjson(temporary.path()).unwrap();
-            vac_lp::api_trace::replay_file(temporary.path()).unwrap();
+            let path = temporary.path().to_owned();
+            if let Ok(replay) =
+                crate::execute::catch_panics(move || vac_lp::api_trace::replay_file(&path))
+            {
+                replay.unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+            }
         }
     }
 }

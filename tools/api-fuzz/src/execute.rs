@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use num_bigint::BigInt;
@@ -131,6 +133,37 @@ pub fn execute(
             ));
         }
     };
+    let RunOutput {
+        completed,
+        checkpoints,
+        tolerated,
+    } = catch_panics(|| run_actions(program, budget, config))??;
+
+    let completed_trace = ApiProgram::from_records(completed)
+        .expect("executor preserves the trace header and record schema");
+    completed_trace
+        .write_ndjson(trace_path)
+        .map_err(|error| ExecutionFailure::new(0, "TraceWrite", error.to_string()))?;
+    Ok(ExecutionReport {
+        completed_trace,
+        checkpoints,
+        tolerated,
+    })
+}
+
+struct RunOutput {
+    completed: Vec<TraceRecord>,
+    checkpoints: Vec<SolveCheckpoint>,
+    tolerated: Vec<ExecutionFailure>,
+}
+
+/// Drive the solver through the program, stopping at the first failure that
+/// the caller does not tolerate.
+fn run_actions(
+    program: &ApiProgram,
+    budget: u64,
+    config: &ExecuteConfig,
+) -> Result<RunOutput, ExecutionFailure> {
     let mut solver = Solver::with_budget(budget);
     let mut model = ModelState::default();
     let mut constraint_aliases = HashMap::new();
@@ -170,16 +203,44 @@ pub fn execute(
             completed.push(observation);
         }
     }
-
-    let completed_trace = ApiProgram::from_records(completed)
-        .expect("executor preserves the trace header and record schema");
-    completed_trace
-        .write_ndjson(trace_path)
-        .map_err(|error| ExecutionFailure::new(0, "TraceWrite", error.to_string()))?;
-    Ok(ExecutionReport {
-        completed_trace,
+    Ok(RunOutput {
+        completed,
         checkpoints,
         tolerated,
+    })
+}
+
+/// Run the solver with panics captured, so an assertion failure or arithmetic
+/// overflow is classified and shrunk like any other failure instead of ending
+/// the campaign. The panic location is part of the message, and therefore of
+/// the deduplication fingerprint.
+pub(crate) fn catch_panics<T>(body: impl FnOnce() -> T) -> Result<T, ExecutionFailure> {
+    thread_local! {
+        static LAST_PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    LAST_PANIC.with(|last| last.borrow_mut().take());
+    let previous = panic::take_hook();
+    panic::set_hook(Box::new(|info| {
+        let location = info
+            .location()
+            .map_or_else(|| "unknown location".to_owned(), ToString::to_string);
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".to_owned());
+        LAST_PANIC.with(|last| *last.borrow_mut() = Some(format!("{message} at {location}")));
+    }));
+    let outcome = panic::catch_unwind(AssertUnwindSafe(body));
+    panic::set_hook(previous);
+
+    outcome.map_err(|_| {
+        let message = LAST_PANIC
+            .with(|last| last.borrow_mut().take())
+            .unwrap_or_else(|| "panic".to_owned());
+        ExecutionFailure::new(0, "Crash", message)
     })
 }
 
@@ -192,7 +253,13 @@ fn check_solve(
     action_index: usize,
     result: SolveResult,
 ) -> Result<SolveCheckpoint, ExecutionFailure> {
-    if result == SolveResult::Infeasible && model.witness_is_feasible() {
+    // An incumbent whose objective reaches the cutoff is excluded by the
+    // search assumption, so it does not contradict an Infeasible result.
+    let witness_contradicts_infeasibility = model.witness_is_feasible()
+        && model
+            .upper_bound
+            .is_none_or(|cutoff| model.witness_objective() < cutoff);
+    if result == SolveResult::Infeasible && witness_contradicts_infeasibility {
         return Err(ExecutionFailure::new(
             action_index,
             "FalseInfeasible",
@@ -527,6 +594,7 @@ mod tests {
                 objective: 1,
                 result,
                 alias: None,
+                incumbent: false,
             });
         }
         program.push(TraceRecord::AddConstraint {
@@ -560,6 +628,7 @@ mod tests {
                 objective: 1,
                 result,
                 alias: None,
+                incumbent: false,
             });
         }
         program.push(TraceRecord::AddConstraint {

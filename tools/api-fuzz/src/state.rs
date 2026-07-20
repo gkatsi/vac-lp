@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use vac_lp::api_trace::{IdRef, TraceRecord, TraceTerm};
@@ -15,6 +15,25 @@ pub struct Row {
     pub rhs: i64,
     pub equality: bool,
     pub decomposition: Option<Decomposition>,
+}
+
+impl Row {
+    /// Mirror of the solver's box-bound recognition: a single-variable
+    /// inequality already implied by the Boolean domain never enters the
+    /// matrix, so it cannot be decomposed.
+    pub fn is_ignored_box(&self) -> bool {
+        if self.equality {
+            return false;
+        }
+        let mut nonzero = self
+            .terms
+            .iter()
+            .filter(|(_, coefficient)| *coefficient != 0);
+        let Some((_, coefficient)) = nonzero.next() else {
+            return false;
+        };
+        nonzero.next().is_none() && self.rhs <= (*coefficient).min(0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -55,7 +74,10 @@ impl ModelState {
         match action {
             TraceRecord::Header { .. } => return Err(ModelError::new("unexpected header")),
             TraceRecord::AddVariable {
-                objective, result, ..
+                objective,
+                result,
+                incumbent,
+                ..
             } => {
                 if *result != self.variables.len() as u32 {
                     return Err(ModelError::new("non-sequential variable result ID"));
@@ -65,9 +87,22 @@ impl ModelState {
                         "variable addition after an upper-bound solve is unsupported",
                     ));
                 }
+                // A variable that takes the incumbent's objective to or past an
+                // installed cutoff destroys the justification for the unchecked
+                // `obj <= ub - 1` axiom, and makes an Infeasible result correct
+                // rather than a soundness failure.
+                if let Some(cutoff) = self.upper_bound {
+                    let extended =
+                        self.witness_objective() + if *incumbent { *objective } else { 0 };
+                    if extended >= cutoff {
+                        return Err(ModelError::new(format!(
+                            "extended witness objective {extended} does not satisfy cutoff {cutoff}"
+                        )));
+                    }
+                }
                 self.variables.push(Variable {
                     objective: *objective,
-                    witness_value: false,
+                    witness_value: *incumbent,
                 });
             }
             TraceRecord::AddConstraint {
@@ -213,6 +248,21 @@ impl ModelState {
                         "the initial generator keeps pure-LP and incumbent campaigns separate",
                     ));
                 }
+                // Dual state retained from an earlier VAC solve can carry
+                // integer reasoning, so the bound of a later pure-LP solve is
+                // no longer required to be an LP-dual value. The exact dual
+                // lane therefore needs a history that is pure-LP throughout.
+                if *enabled && self.solves != 0 {
+                    return Err(ModelError::new(
+                        "pure-LP mode cannot be entered after a solve",
+                    ));
+                }
+                if *enabled && !self.can_enter_pure_lp() {
+                    return Err(ModelError::new(
+                        "a public row over a decomposition excess variable is outside \
+                         the exact LP-dual lane",
+                    ));
+                }
                 self.pure_lp = *enabled;
             }
             TraceRecord::Solve => self.solves += 1,
@@ -226,6 +276,28 @@ impl ModelState {
             }
         }
         Ok(())
+    }
+
+    /// Variables introduced as the excess of a slack decomposition. The exact
+    /// LP-dual validator recovers each hidden chain multiplier from its excess
+    /// variable's residual price, which is only possible while that variable
+    /// occurs nowhere else.
+    pub fn excess_variables(&self) -> HashSet<u32> {
+        self.rows
+            .iter()
+            .filter_map(|row| row.decomposition.as_ref())
+            .flat_map(|decomposition| decomposition.excess_vars.iter().copied())
+            .collect()
+    }
+
+    /// Whether the exact LP-dual lane can still validate this model.
+    pub fn can_enter_pure_lp(&self) -> bool {
+        let excess = self.excess_variables();
+        self.upper_bound.is_none()
+            && self.solves == 0
+            && !self.rows.iter().any(|row| {
+                row.decomposition.is_none() && row.terms.iter().any(|(var, _)| excess.contains(var))
+            })
     }
 
     pub fn witness_objective(&self) -> i64 {
