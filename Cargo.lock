@@ -972,6 +972,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
+name = "vac-api-fuzz"
+version = "0.1.0"
+dependencies = [
+ "num-rational",
+ "serde_json",
+ "tempfile",
+ "vac-lp",
+]
+
+[[package]]
 name = "vac-calibrate"
 version = "0.1.0"
 

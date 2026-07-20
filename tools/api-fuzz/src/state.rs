@@ -1,0 +1,247 @@
+use std::fmt;
+
+use vac_lp::api_trace::{IdRef, TraceRecord, TraceTerm};
+
+#[derive(Debug, Clone)]
+pub struct Variable {
+    pub objective: i64,
+    pub witness_value: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Row {
+    pub terms: Vec<(u32, i64)>,
+    pub rhs: i64,
+    pub equality: bool,
+    pub decomposed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ModelState {
+    pub variables: Vec<Variable>,
+    pub rows: Vec<Row>,
+    pub upper_bound: Option<i64>,
+    pub pure_lp: bool,
+    pub solves: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelError(String);
+
+impl ModelError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+impl ModelState {
+    pub fn apply(&mut self, action: &TraceRecord) -> Result<(), ModelError> {
+        match action {
+            TraceRecord::Header { .. } => return Err(ModelError::new("unexpected header")),
+            TraceRecord::AddVariable {
+                objective, result, ..
+            } => {
+                if *result != self.variables.len() as u32 {
+                    return Err(ModelError::new("non-sequential variable result ID"));
+                }
+                if self.upper_bound.is_some() && self.solves != 0 {
+                    return Err(ModelError::new(
+                        "variable addition after an upper-bound solve is unsupported",
+                    ));
+                }
+                self.variables.push(Variable {
+                    objective: *objective,
+                    witness_value: false,
+                });
+            }
+            TraceRecord::AddConstraint {
+                terms,
+                rhs,
+                equality,
+                result,
+                ..
+            } => {
+                if *result != self.rows.len() as u32 {
+                    return Err(ModelError::new("non-sequential constraint result ID"));
+                }
+                let terms = self.resolve_terms(terms)?;
+                self.rows.push(Row {
+                    terms,
+                    rhs: *rhs,
+                    equality: *equality,
+                    decomposed: false,
+                });
+            }
+            TraceRecord::ModifyConstraint {
+                constraint,
+                terms,
+                rhs,
+                equality,
+            } => {
+                let id = numeric_id(constraint, "constraint")? as usize;
+                if self.rows.get(id).is_some_and(|row| row.decomposed) {
+                    return Err(ModelError::new(
+                        "the initial generator does not modify decomposed rows",
+                    ));
+                }
+                let terms = self.resolve_terms(terms)?;
+                let row = self
+                    .rows
+                    .get_mut(id)
+                    .ok_or_else(|| ModelError::new("unknown constraint ID"))?;
+                row.terms = terms;
+                row.rhs = *rhs;
+                row.equality = *equality;
+            }
+            TraceRecord::DecomposeSlack {
+                constraint,
+                n,
+                order_vars,
+                excess_vars,
+                ..
+            } => {
+                let id = numeric_id(constraint, "constraint")? as usize;
+                let row = self
+                    .rows
+                    .get_mut(id)
+                    .ok_or_else(|| ModelError::new("unknown constraint ID"))?;
+                if row.equality || row.decomposed {
+                    return Err(ModelError::new("row cannot be decomposed"));
+                }
+                let max_slack = (row
+                    .terms
+                    .iter()
+                    .map(|(_, coefficient)| (*coefficient).max(0))
+                    .sum::<i64>()
+                    - row.rhs)
+                    .max(0) as u32;
+                if *n < max_slack {
+                    return Err(ModelError::new("decomposition is too small"));
+                }
+                let first = self.variables.len() as u32;
+                let expected_order: Vec<_> = (first..first + *n).collect();
+                let expected_excess: Vec<_> =
+                    (first + *n..first + *n + n.saturating_sub(1)).collect();
+                if *order_vars != expected_order || *excess_vars != expected_excess {
+                    return Err(ModelError::new("incorrect decomposition result IDs"));
+                }
+
+                let slack = row
+                    .terms
+                    .iter()
+                    .filter(|(var, _)| self.variables[*var as usize].witness_value)
+                    .map(|(_, coefficient)| *coefficient)
+                    .sum::<i64>()
+                    - row.rhs;
+                if !(0..=i64::from(*n)).contains(&slack) {
+                    return Err(ModelError::new(
+                        "incumbent witness cannot be extended through decomposition",
+                    ));
+                }
+                row.decomposed = true;
+                for index in 0..*n {
+                    self.variables.push(Variable {
+                        objective: 0,
+                        witness_value: i64::from(index) < slack,
+                    });
+                }
+                for index in 0..n.saturating_sub(1) {
+                    self.variables.push(Variable {
+                        objective: 0,
+                        witness_value: i64::from(index) + 1 == slack,
+                    });
+                }
+            }
+            TraceRecord::SetUpperBound { value } => {
+                let value = value
+                    .parse::<i64>()
+                    .map_err(|_| ModelError::new("generated upper bound is not integral"))?;
+                if self.upper_bound.is_some_and(|old| value > old) {
+                    return Err(ModelError::new("upper bound was relaxed"));
+                }
+                let witness_objective = self.witness_objective();
+                if witness_objective >= value {
+                    return Err(ModelError::new(format!(
+                        "witness objective {witness_objective} does not satisfy cutoff {value}"
+                    )));
+                }
+                if !self.witness_is_feasible() {
+                    return Err(ModelError::new("upper-bound witness is infeasible"));
+                }
+                self.upper_bound = Some(value);
+            }
+            TraceRecord::SetPureLp { enabled } => {
+                if *enabled && self.upper_bound.is_some() {
+                    return Err(ModelError::new(
+                        "the initial generator keeps pure-LP and incumbent campaigns separate",
+                    ));
+                }
+                self.pure_lp = *enabled;
+            }
+            TraceRecord::Solve => self.solves += 1,
+            TraceRecord::SetFoldMin { .. }
+            | TraceRecord::SetVerifyDualEachIteration { .. }
+            | TraceRecord::SetCollectCertificate { .. } => {}
+            TraceRecord::ObserveSolve { .. } => {
+                return Err(ModelError::new(
+                    "input programs do not contain observations",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn witness_objective(&self) -> i64 {
+        self.variables
+            .iter()
+            .filter(|variable| variable.witness_value)
+            .map(|variable| variable.objective)
+            .sum()
+    }
+
+    pub fn witness_is_feasible(&self) -> bool {
+        self.rows.iter().all(|row| {
+            let lhs: i64 = row
+                .terms
+                .iter()
+                .filter(|(var, _)| self.variables[*var as usize].witness_value)
+                .map(|(_, coefficient)| *coefficient)
+                .sum();
+            if row.equality {
+                lhs == row.rhs
+            } else {
+                lhs >= row.rhs
+            }
+        })
+    }
+
+    fn resolve_terms(&self, terms: &[TraceTerm]) -> Result<Vec<(u32, i64)>, ModelError> {
+        terms
+            .iter()
+            .map(|term| {
+                let var = numeric_id(&term.var, "variable")?;
+                if var as usize >= self.variables.len() {
+                    return Err(ModelError::new("unknown variable ID"));
+                }
+                Ok((var, term.coefficient))
+            })
+            .collect()
+    }
+}
+
+fn numeric_id(reference: &IdRef, kind: &str) -> Result<u32, ModelError> {
+    match reference {
+        IdRef::Id(id) => Ok(*id),
+        IdRef::Alias(_) => Err(ModelError::new(format!(
+            "generated programs use numeric {kind} IDs"
+        ))),
+    }
+}

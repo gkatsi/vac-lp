@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "tools/calibrate"]
+members = [".", "tools/api-fuzz", "tools/calibrate"]
 
 [package]
 name = "vac-lp"
