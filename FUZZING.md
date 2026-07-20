@@ -555,6 +555,19 @@ A failure fingerprint should combine classification with the first relevant
 panic location or violated invariant. It should not depend solely on the full
 error string, which makes deduplication fragile.
 
+### 8.1 Tolerated classifications
+
+A single common defect otherwise ends every run at its first occurrence and
+hides every other oracle. A campaign may therefore declare a classification
+tolerated (`--tolerate KIND`). A tolerated checkpoint failure is counted by
+fingerprint and reported at the end of the campaign, but execution continues
+with the remaining actions so later solves still reach the other oracles.
+Tolerance applies only to checkpoint oracles; an invalid program or an API
+mismatch always ends the run.
+
+Only a defect that is already captured as a fixture should be tolerated, and a
+tolerated classification must be removed again once the defect is fixed.
+
 ## 9. Minimization
 
 The minimizer consumes an `ApiProgram` and a predicate that reproduces a failure

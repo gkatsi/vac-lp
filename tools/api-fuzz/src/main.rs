@@ -1,7 +1,10 @@
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use vac_api_fuzz::{ApiProgram, GenerateConfig, execute, generate, minimize_failure, mutate};
+use vac_api_fuzz::{
+    ApiProgram, ExecuteConfig, GenerateConfig, execute, generate, minimize_failure, mutate,
+};
 
 struct Options {
     seed: u64,
@@ -13,6 +16,7 @@ struct Options {
     keep_successes: bool,
     minimize: Option<PathBuf>,
     seed_trace: Option<PathBuf>,
+    tolerate: Vec<String>,
 }
 
 impl Default for Options {
@@ -27,6 +31,7 @@ impl Default for Options {
             keep_successes: false,
             minimize: None,
             seed_trace: None,
+            tolerate: Vec::new(),
         }
     }
 }
@@ -51,8 +56,11 @@ fn main() {
         .as_ref()
         .map(|path| ApiProgram::read(path).unwrap_or_else(|error| fail(&error)));
 
+    let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
     let mut checkpoints = 0usize;
     let mut failures = 0u64;
+    let mut tolerated: BTreeMap<String, u64> = BTreeMap::new();
+    let mut seen_fingerprints = HashSet::new();
     for offset in 0..options.runs {
         let seed = options.seed.wrapping_add(offset);
         let program = seed_program.as_ref().map_or_else(
@@ -60,9 +68,12 @@ fn main() {
             |program| mutate(program, seed),
         );
         let artifact = options.artifacts.join(format!("seed-{seed}.ndjson"));
-        match execute(&program, &artifact, &options.veripb) {
+        match execute(&program, &artifact, &config) {
             Ok(report) => {
                 checkpoints += report.checkpoints.len();
+                for failure in &report.tolerated {
+                    *tolerated.entry(failure.fingerprint()).or_default() += 1;
+                }
                 if !options.keep_successes {
                     std::fs::remove_file(&artifact).unwrap_or_else(|error| {
                         fail(&format!("{}: {error}", artifact.display()));
@@ -70,6 +81,12 @@ fn main() {
                 }
             }
             Err(error) => {
+                failures += 1;
+                eprintln!("{error}");
+                if !seen_fingerprints.insert(error.fingerprint()) {
+                    eprintln!("duplicate fingerprint; not preserved");
+                    continue;
+                }
                 let kind = error.kind.to_ascii_lowercase().replace('_', "-");
                 let fixture = options.failures.join(format!("{kind}-seed-{seed}.ndjson"));
                 match minimize_failure(&program, error.kind, &options.veripb) {
@@ -90,11 +107,12 @@ fn main() {
                         });
                     }
                 }
-                eprintln!("{error}");
                 eprintln!("preserved {}", fixture.display());
-                failures += 1;
             }
         }
+    }
+    for (fingerprint, count) in &tolerated {
+        println!("tolerated {count} occurrence(s) of {fingerprint}");
     }
     println!(
         "completed {} run(s), verified {} solve checkpoint(s), found {} failure(s)",
@@ -125,6 +143,7 @@ fn parse_args() -> Result<Options, String> {
             Some("--seed-trace") => {
                 options.seed_trace = Some(path_value(&mut args, "--seed-trace")?)
             }
+            Some("--tolerate") => options.tolerate.push(value(&mut args, "--tolerate")?),
             Some("--help" | "-h") => {
                 usage();
                 std::process::exit(0);
@@ -169,6 +188,7 @@ fn usage() {
         "usage: vac-api-fuzz [--seed N] [--runs N] [--max-vars N] [--max-actions N]\n\
          \x20                    [--budget N] [--veripb PATH] [--artifacts DIR]\n\
          \x20                    [--failures DIR] [--keep-successes] [--seed-trace TRACE]\n\
+         \x20                    [--tolerate KIND]...\n\
          \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]"
     );
 }
@@ -181,7 +201,7 @@ fn fail(message: &str) -> ! {
 fn minimize(path: &PathBuf, options: &Options) -> ! {
     let program = ApiProgram::read(path).unwrap_or_else(|error| fail(&error));
     let probe = options.artifacts.join("minimize-probe.ndjson");
-    let failure = execute(&program, &probe, &options.veripb)
+    let failure = execute(&program, &probe, &ExecuteConfig::new(&options.veripb))
         .err()
         .unwrap_or_else(|| fail("the supplied trace does not fail"));
     let minimized = minimize_failure(&program, failure.kind, &options.veripb)

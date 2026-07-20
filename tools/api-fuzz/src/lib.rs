@@ -8,7 +8,7 @@ pub mod oracle;
 pub mod program;
 pub mod state;
 
-pub use execute::{ExecutionFailure, ExecutionReport, SolveCheckpoint, execute};
+pub use execute::{ExecuteConfig, ExecutionFailure, ExecutionReport, SolveCheckpoint, execute};
 pub use generate::{GenerateConfig, generate};
 pub use minimize::{MinimizeError, minimize_failure};
 pub use mutate::mutate;

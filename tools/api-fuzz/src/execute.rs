@@ -26,9 +26,39 @@ pub struct SolveCheckpoint {
 pub struct ExecutionReport {
     pub completed_trace: ApiProgram,
     pub checkpoints: Vec<SolveCheckpoint>,
+    /// Checkpoint failures whose classification the caller asked to tolerate.
+    /// Execution continued past them so later actions still reach the other
+    /// oracles.
+    pub tolerated: Vec<ExecutionFailure>,
 }
 
-#[derive(Debug)]
+/// Driver configuration. Tolerated classifications keep a campaign useful once
+/// one known defect is common enough to mask every other failure.
+#[derive(Debug, Clone)]
+pub struct ExecuteConfig {
+    pub veripb: PathBuf,
+    pub tolerate: Vec<String>,
+}
+
+impl ExecuteConfig {
+    pub fn new(veripb: impl Into<PathBuf>) -> Self {
+        Self {
+            veripb: veripb.into(),
+            tolerate: Vec::new(),
+        }
+    }
+
+    pub fn tolerating(mut self, kinds: impl IntoIterator<Item = String>) -> Self {
+        self.tolerate = kinds.into_iter().collect();
+        self
+    }
+
+    fn tolerates(&self, kind: &str) -> bool {
+        self.tolerate.iter().any(|tolerated| tolerated == kind)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ExecutionFailure {
     pub action_index: usize,
     pub kind: &'static str,
@@ -42,6 +72,26 @@ impl ExecutionFailure {
             kind,
             message: message.into(),
         }
+    }
+
+    /// Deduplication key: the classification plus the shape of its message,
+    /// with digits and identifiers folded out so two occurrences of one defect
+    /// on different variables share a key.
+    pub fn fingerprint(&self) -> String {
+        let mut shape = String::with_capacity(self.message.len());
+        let mut in_digits = false;
+        for character in self.message.chars() {
+            if character.is_ascii_digit() {
+                if !in_digits {
+                    shape.push('#');
+                    in_digits = true;
+                }
+            } else {
+                shape.push(character);
+                in_digits = false;
+            }
+        }
+        format!("{}:{}", self.kind, shape.trim())
     }
 }
 
@@ -63,7 +113,7 @@ impl std::error::Error for ExecutionFailure {}
 pub fn execute(
     program: &ApiProgram,
     trace_path: impl AsRef<Path>,
-    veripb: impl Into<PathBuf>,
+    config: &ExecuteConfig,
 ) -> Result<ExecutionReport, ExecutionFailure> {
     program
         .write_ndjson(&trace_path)
@@ -81,13 +131,13 @@ pub fn execute(
             ));
         }
     };
-    let veripb = veripb.into();
     let mut solver = Solver::with_budget(budget);
     let mut model = ModelState::default();
     let mut constraint_aliases = HashMap::new();
     let mut public_constraint_ids = Vec::new();
     let mut completed = vec![program.records()[0].clone()];
     let mut checkpoints = Vec::new();
+    let mut tolerated = Vec::new();
 
     for (action_index, action) in program.actions().iter().enumerate() {
         let action_index = action_index + 1;
@@ -104,77 +154,20 @@ pub fn execute(
         completed.push(action.clone());
 
         if let Some(result) = solve_result {
-            if result == SolveResult::Infeasible && model.witness_is_feasible() {
-                return Err(ExecutionFailure::new(
-                    action_index,
-                    "FalseInfeasible",
-                    "solver rejected the planted feasible assignment",
-                ));
-            }
-            if let Some(cutoff) = model.upper_bound {
-                if !model.witness_is_feasible() {
-                    return Err(ExecutionFailure::new(
-                        action_index,
-                        "InvalidIncumbent",
-                        "upper-bound witness no longer satisfies the model",
-                    ));
-                }
-                let claimed = ceil_rational(&solver.lower_bound());
-                let witness = BigInt::from(model.witness_objective());
-                if claimed > witness || model.witness_objective() >= cutoff {
-                    return Err(ExecutionFailure::new(
-                        action_index,
-                        "BoundExceedsIncumbent",
-                        format!(
-                            "ceil(lower bound)={claimed}, witness objective={witness}, cutoff={cutoff}"
-                        ),
-                    ));
-                }
-            }
-
-            let exact_lp_bound = if model.pure_lp && result != SolveResult::Infeasible {
-                Some(
-                    validate_pure_lp_dual(&solver, &model, &public_constraint_ids).map_err(
-                        |error| {
-                            ExecutionFailure::new(action_index, "InvalidLpDual", error.to_string())
-                        },
-                    )?,
-                )
-            } else {
-                None
-            };
-            let mut opb = Vec::new();
-            let mut pbp = Vec::new();
-            let summary = solver.write_prooflog(&mut opb, &mut pbp).map_err(|error| {
-                ExecutionFailure::new(action_index, proof_error_kind(&error), error.to_string())
-            })?;
-            let proof = verify_proof(&veripb, &opb, &pbp, &summary);
-            match &proof {
-                ProofCheck::Verified { .. } => {}
-                ProofCheck::Rejected { output } => {
-                    return Err(ExecutionFailure::new(
-                        action_index,
-                        "ProofRejected",
-                        output.clone(),
-                    ));
-                }
-                ProofCheck::Unavailable { error } => {
-                    return Err(ExecutionFailure::new(
-                        action_index,
-                        "VeriPbUnavailable",
-                        error.clone(),
-                    ));
-                }
-            }
-
             let observation = observation(&solver, result);
+            match check_solve(
+                &solver,
+                &model,
+                &public_constraint_ids,
+                config,
+                action_index,
+                result,
+            ) {
+                Ok(checkpoint) => checkpoints.push(checkpoint),
+                Err(failure) if config.tolerates(failure.kind) => tolerated.push(failure),
+                Err(failure) => return Err(failure),
+            }
             completed.push(observation);
-            checkpoints.push(SolveCheckpoint {
-                result: result.into(),
-                lower_bound: solver.lower_bound(),
-                exact_lp_bound,
-                proof,
-            });
         }
     }
 
@@ -186,6 +179,85 @@ pub fn execute(
     Ok(ExecutionReport {
         completed_trace,
         checkpoints,
+        tolerated,
+    })
+}
+
+/// Run every oracle that applies to one completed solve.
+fn check_solve(
+    solver: &Solver,
+    model: &ModelState,
+    public_constraint_ids: &[ConstraintId],
+    config: &ExecuteConfig,
+    action_index: usize,
+    result: SolveResult,
+) -> Result<SolveCheckpoint, ExecutionFailure> {
+    if result == SolveResult::Infeasible && model.witness_is_feasible() {
+        return Err(ExecutionFailure::new(
+            action_index,
+            "FalseInfeasible",
+            "solver rejected the planted feasible assignment",
+        ));
+    }
+    if let Some(cutoff) = model.upper_bound {
+        if !model.witness_is_feasible() {
+            return Err(ExecutionFailure::new(
+                action_index,
+                "InvalidIncumbent",
+                "upper-bound witness no longer satisfies the model",
+            ));
+        }
+        let claimed = ceil_rational(&solver.lower_bound());
+        let witness = BigInt::from(model.witness_objective());
+        if claimed > witness || model.witness_objective() >= cutoff {
+            return Err(ExecutionFailure::new(
+                action_index,
+                "BoundExceedsIncumbent",
+                format!(
+                    "ceil(lower bound)={claimed}, witness objective={witness}, cutoff={cutoff}"
+                ),
+            ));
+        }
+    }
+
+    let exact_lp_bound = if model.pure_lp && result != SolveResult::Infeasible {
+        Some(
+            validate_pure_lp_dual(solver, model, public_constraint_ids).map_err(|error| {
+                ExecutionFailure::new(action_index, "InvalidLpDual", error.to_string())
+            })?,
+        )
+    } else {
+        None
+    };
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    let summary = solver.write_prooflog(&mut opb, &mut pbp).map_err(|error| {
+        ExecutionFailure::new(action_index, proof_error_kind(&error), error.to_string())
+    })?;
+    let proof = verify_proof(&config.veripb, &opb, &pbp, &summary);
+    match &proof {
+        ProofCheck::Verified { .. } => {}
+        ProofCheck::Rejected { output } => {
+            return Err(ExecutionFailure::new(
+                action_index,
+                "ProofRejected",
+                output.clone(),
+            ));
+        }
+        ProofCheck::Unavailable { error } => {
+            return Err(ExecutionFailure::new(
+                action_index,
+                "VeriPbUnavailable",
+                error.clone(),
+            ));
+        }
+    }
+
+    Ok(SolveCheckpoint {
+        result: result.into(),
+        lower_bound: solver.lower_bound(),
+        exact_lp_bound,
+        proof,
     })
 }
 
@@ -468,7 +540,7 @@ mod tests {
         program.push(TraceRecord::Solve);
 
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let report = execute(&program, trace.path(), veripb).unwrap();
+        let report = execute(&program, trace.path(), &ExecuteConfig::new(veripb)).unwrap();
         assert_eq!(
             report.checkpoints[0].exact_lp_bound,
             Some(BigRational::new(BigInt::from(1), BigInt::from(2)))
@@ -509,12 +581,45 @@ mod tests {
         program.push(TraceRecord::Solve);
 
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let report = execute(&program, trace.path(), veripb).unwrap();
+        let report = execute(&program, trace.path(), &ExecuteConfig::new(veripb)).unwrap();
         assert_eq!(
             report.checkpoints[0].exact_lp_bound,
             Some(BigRational::from_integer(BigInt::from(0)))
         );
         vac_lp::api_trace::replay_file(trace.path()).unwrap();
+    }
+
+    #[test]
+    fn tolerated_failures_are_recorded_and_execution_continues() {
+        let Some(veripb) = proof_checker() else {
+            return;
+        };
+        let fixture = Path::new("../../instances/incremental-fixtures")
+            .join("prooflog-repeated-solve-missing-derived-unit.ndjson");
+        let mut program = ApiProgram::read(&fixture).unwrap();
+        program.push(TraceRecord::Solve);
+
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let config = ExecuteConfig::new(veripb).tolerating(["ProofEmissionFailed".to_owned()]);
+        let report = execute(&program, trace.path(), &config).unwrap();
+        assert!(report.tolerated.len() >= 2, "later solves still executed");
+        assert!(
+            report
+                .tolerated
+                .iter()
+                .all(|failure| failure.fingerprint() == report.tolerated[0].fingerprint()),
+            "one defect shares one fingerprint"
+        );
+        vac_lp::api_trace::replay_file(trace.path()).unwrap();
+    }
+
+    #[test]
+    fn fingerprint_folds_variable_specific_detail() {
+        let first = ExecutionFailure::new(3, "ProofEmissionFailed", "crisp var x1 lacks a unit");
+        let second = ExecutionFailure::new(9, "ProofEmissionFailed", "crisp var x27 lacks a unit");
+        assert_eq!(first.fingerprint(), second.fingerprint());
+        let other = ExecutionFailure::new(3, "ProofRejected", "crisp var x1 lacks a unit");
+        assert_ne!(first.fingerprint(), other.fingerprint());
     }
 
     #[test]
@@ -531,7 +636,7 @@ mod tests {
                 },
             );
             let trace = tempfile::NamedTempFile::new().unwrap();
-            let report = execute(&program, trace.path(), veripb).unwrap();
+            let report = execute(&program, trace.path(), &ExecuteConfig::new(veripb)).unwrap();
             assert!(!report.checkpoints.is_empty());
             vac_lp::api_trace::replay_file(trace.path()).unwrap();
         }

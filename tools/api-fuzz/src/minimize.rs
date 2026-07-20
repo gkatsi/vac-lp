@@ -4,7 +4,7 @@ use std::path::Path;
 
 use vac_lp::api_trace::{IdRef, TraceRecord, TraceTerm};
 
-use crate::{ApiProgram, execute};
+use crate::{ApiProgram, ExecuteConfig, execute};
 
 #[derive(Debug)]
 pub struct MinimizeError(String);
@@ -22,9 +22,10 @@ pub fn minimize_failure(
     expected_kind: &str,
     veripb: &Path,
 ) -> Result<ApiProgram, MinimizeError> {
+    let config = ExecuteConfig::new(veripb);
     let temporary = tempfile::tempdir().map_err(|error| MinimizeError(error.to_string()))?;
     let candidate_path = temporary.path().join("candidate.ndjson");
-    if !reproduces(program, expected_kind, veripb, &candidate_path) {
+    if !reproduces(program, expected_kind, &config, &candidate_path) {
         return Err(MinimizeError(format!(
             "input does not reproduce failure kind {expected_kind:?}"
         )));
@@ -47,7 +48,7 @@ pub fn minimize_failure(
             trial.drain(start..end);
             let trial = repair_actions(&trial);
             let candidate = with_header(&header, trial.clone());
-            if reproduces(&candidate, expected_kind, veripb, &candidate_path) {
+            if reproduces(&candidate, expected_kind, &config, &candidate_path) {
                 actions = trial;
                 granularity = granularity.saturating_sub(1).max(2);
                 reduced = true;
@@ -66,7 +67,7 @@ pub fn minimize_failure(
         &header,
         &mut actions,
         expected_kind,
-        veripb,
+        &config,
         &candidate_path,
     );
     Ok(with_header(&header, actions))
@@ -76,7 +77,7 @@ fn simplify_numbers(
     header: &TraceRecord,
     actions: &mut Vec<TraceRecord>,
     expected_kind: &str,
-    veripb: &Path,
+    config: &ExecuteConfig,
     candidate_path: &Path,
 ) {
     let mut index = 0;
@@ -87,7 +88,7 @@ fn simplify_numbers(
             trial[index] = replacement;
             let trial = repair_actions(&trial);
             let candidate = with_header(header, trial.clone());
-            if reproduces(&candidate, expected_kind, veripb, candidate_path) {
+            if reproduces(&candidate, expected_kind, config, candidate_path) {
                 *actions = trial;
                 break;
             }
@@ -166,8 +167,8 @@ fn numeric_candidates(value: i64) -> Vec<i64> {
         .collect()
 }
 
-fn reproduces(program: &ApiProgram, kind: &str, veripb: &Path, path: &Path) -> bool {
-    execute(program, path, veripb).is_err_and(|failure| failure.kind == kind)
+fn reproduces(program: &ApiProgram, kind: &str, config: &ExecuteConfig, path: &Path) -> bool {
+    execute(program, path, config).is_err_and(|failure| failure.kind == kind)
 }
 
 fn with_header(header: &TraceRecord, actions: Vec<TraceRecord>) -> ApiProgram {
