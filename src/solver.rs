@@ -52,6 +52,11 @@ pub enum ProofLogError {
     CertificateNotCollected,
     /// The model lacks explicit canonical bounds for one or more variables.
     InvalidModel,
+    /// A row or column was added or edited after the last `solve()`. The proof
+    /// would state the bound that solve reached over the rows as they stand
+    /// now — two different models — so it is declined. Call `solve()` again
+    /// before writing the proof.
+    ModelEditedSinceSolve,
 }
 
 impl std::fmt::Display for ProofLogError {
@@ -73,6 +78,12 @@ impl std::fmt::Display for ProofLogError {
             ProofLogError::InvalidModel => write!(
                 f,
                 "proof log unsupported: the model lacks explicit canonical variable bounds"
+            ),
+            ProofLogError::ModelEditedSinceSolve => write!(
+                f,
+                "proof log unsupported: the model was edited after the last \
+                 solve(); the bound was reached on a different model. Call \
+                 solve() again before writing the proof"
             ),
         }
     }
@@ -392,6 +403,15 @@ pub struct Solver {
     /// True when a structural constraint edit requires warm-start revalidation
     /// before the next `solve()`.
     warm_start_dirty: bool,
+    /// True when a row or column was added or edited since the last `solve()`.
+    ///
+    /// The proof is written against the model as it stands *now* while the
+    /// bound and duals it certifies were derived from the model as it stood at
+    /// the last `solve()`. If those disagree, the claim does not follow from
+    /// the rows we emit, so `write_prooflog` refuses rather than emit a proof
+    /// whose only guarantee is that VeriPB will reject it. Distinct from
+    /// `warm_start_dirty`, which is about what the *next* solve must redo.
+    model_edited_since_solve: bool,
     /// Result of the most recent `solve()` call. `write_prooflog` consults it to
     /// emit an infeasibility refutation rather than a lower-bound certificate.
     last_result: SolveResult,
@@ -446,6 +466,7 @@ impl Solver {
             fixing_events: Vec::new(),
             var_names: Vec::new(),
             warm_start_dirty: false,
+            model_edited_since_solve: false,
             last_result: SolveResult::VACConsistent,
             last_infeasibility_source: None,
             api_trace: None,
@@ -552,6 +573,7 @@ impl Solver {
             fixing_events: Vec::new(),
             var_names,
             warm_start_dirty: false,
+            model_edited_since_solve: false,
             last_result: SolveResult::VACConsistent,
             last_infeasibility_source: None,
             api_trace: None,
@@ -649,6 +671,7 @@ impl Solver {
         self.domain_row_for_var.push([lower, upper]);
         self.warm_start_dirty = true;
         self.csc_dirty = true;
+        self.model_edited_since_solve = true;
         id
     }
 
@@ -720,6 +743,10 @@ impl Solver {
                 rhs,
                 is_equality,
             }));
+            // An ignored box row never reaches the proof, but the rule stays
+            // uniform: every public model edit marks, so "was the model edited
+            // after the last solve?" needs no per-row reasoning to answer.
+            self.model_edited_since_solve = true;
             return id;
         }
         self.public_to_internal_constraint.push(None);
@@ -749,6 +776,7 @@ impl Solver {
         self.public_to_internal_constraint[id.0 as usize] = Some(internal_id);
         self.public_model_constraints.push(id);
         self.csc_dirty = true;
+        self.model_edited_since_solve = true;
     }
 
     /// Run VAC from the current state. Resets the tick counter.
@@ -769,6 +797,8 @@ impl Solver {
         self.revalidate_warm_start_if_needed(&effective_obj);
         let var_index = build_csc(&self.matrix, self.obj.len());
         self.csc_dirty = false;
+        // From here on the bound and duals describe the model as it stands now.
+        self.model_edited_since_solve = false;
         // Reported bounds are on the original objective; `δ_∅` bounds the
         // shifted (all-non-negative) objective, so shift every reported value
         // back by `Σ min(obj[j], 0)`. See `lower_bound`.
@@ -1195,6 +1225,9 @@ impl Solver {
         if self.last_result == SolveResult::InvalidModel {
             return Err(ProofLogError::InvalidModel);
         }
+        if self.model_edited_since_solve {
+            return Err(ProofLogError::ModelEditedSinceSolve);
+        }
         check_supported(&self.obj, &self.matrix)?;
         if !self.certificate_complete {
             return Err(ProofLogError::CertificateNotCollected);
@@ -1551,6 +1584,7 @@ impl Solver {
                     rhs,
                     is_equality,
                 });
+                self.model_edited_since_solve = true;
             } else {
                 self.public_box_constraint[index] = None;
                 self.materialize_public_row(c_id, terms, rhs, is_equality);
@@ -1598,6 +1632,7 @@ impl Solver {
             self.matrix.push_row(&cd.terms, cd.rhs, cd.is_equality);
         }
         self.csc_dirty = true;
+        self.model_edited_since_solve = true;
     }
 
     fn ensure_unit_constraint(&mut self, var: VarId, value: bool) -> (ConstraintId, bool) {

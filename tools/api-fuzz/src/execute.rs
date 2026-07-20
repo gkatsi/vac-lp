@@ -486,6 +486,7 @@ fn proof_error_kind(error: &ProofLogError) -> &'static str {
         ProofLogError::Infeasible => "InfeasibilityUncertified",
         ProofLogError::CertificateNotCollected => "CertificateNotCollected",
         ProofLogError::InvalidModel => "InvalidModel",
+        ProofLogError::ModelEditedSinceSolve => "ModelEditedSinceSolve",
     }
 }
 

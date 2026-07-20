@@ -32,6 +32,11 @@ that ran without it leaves a gap no later solve fills, because a later solve
 records only its own facts. `write_prooflog` rejects that case with
 `ProofLogError::CertificateNotCollected` rather than emit an unverifiable proof.
 
+The proof states the bound the last `solve()` reached over the rows as they
+stand when it is written, so those must be the same model. A row or column
+added or edited in between is rejected with
+`ProofLogError::ModelEditedSinceSolve`; call `solve()` again first.
+
 ## Supported Scope
 
 The current proof format supports non-negative objective coefficients. A

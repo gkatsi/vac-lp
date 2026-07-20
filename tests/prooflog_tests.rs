@@ -944,3 +944,62 @@ fn prooflog_certifies_a_bound_the_budget_cut_short() {
         "no budget in the sweep stopped the solve early, so nothing covered the early exit"
     );
 }
+
+#[test]
+fn prooflog_refuses_a_model_edited_after_the_last_solve() {
+    // The proof states the bound the last `solve()` reached, over the rows as
+    // they stand when it is written. An edit in between makes those two
+    // different models, so the claim need not follow from the rows emitted --
+    // VeriPB rightly rejects it. Refuse at the API instead of emitting a proof
+    // whose only guarantee is rejection.
+    let solved = || {
+        let mut s = Solver::new();
+        let x0 = add_var(&mut s, 1);
+        let x1 = add_var(&mut s, 1);
+        s.set_collect_certificate(true);
+        let c = s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+        s.solve();
+        (s, x0, c)
+    };
+
+    let (s, ..) = solved();
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    s.write_prooflog(&mut opb, &mut pbp)
+        .expect("the unedited model certifies");
+
+    // Every shape of model edit closes the proof until the next solve.
+    for edit in 0..3 {
+        let (mut s, x0, c) = solved();
+        match edit {
+            0 => s.modify_constraint(c, &[], 0, false),
+            1 => {
+                s.add_constraint(&[(x0, 1)], 1, false);
+            }
+            _ => {
+                s.add_variable(1);
+            }
+        }
+        let mut opb = Vec::new();
+        let mut pbp = Vec::new();
+        assert!(
+            matches!(
+                s.write_prooflog(&mut opb, &mut pbp),
+                Err(ProofLogError::ModelEditedSinceSolve)
+            ),
+            "edit {edit} must close the proof until the next solve"
+        );
+        // Re-solving re-establishes it: the refusal is about staleness, not
+        // about the edit being unsupported.
+        s.solve();
+        let mut opb = Vec::new();
+        let mut pbp = Vec::new();
+        assert!(
+            !matches!(
+                s.write_prooflog(&mut opb, &mut pbp),
+                Err(ProofLogError::ModelEditedSinceSolve)
+            ),
+            "edit {edit} must certify again after re-solving"
+        );
+    }
+}

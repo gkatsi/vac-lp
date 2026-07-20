@@ -47,6 +47,13 @@ pub fn minimize_failure(
             let mut trial = actions.clone();
             trial.drain(start..end);
             let trial = repair_actions(&trial);
+            // `repair_actions` can hand back an action the drain removed (the
+            // trailing solve), so a trial is only progress if it is strictly
+            // shorter -- otherwise ddmin would accept a same-length trial,
+            // reset the granularity, and loop forever.
+            if trial.len() >= actions.len() {
+                continue;
+            }
             let candidate = with_header(&header, trial.clone());
             if reproduces(&candidate, expected_kind, &config, &candidate_path) {
                 actions = trial;
@@ -269,6 +276,14 @@ pub(crate) fn repair_actions(actions: &[TraceRecord]) -> Vec<TraceRecord> {
             repaired.push(action);
         }
     }
+    // A program must end on a solve, matching how `generate` emits one: the
+    // proof describes the bound the program ends on, so a trailing model edit
+    // would have us certify a bound reached on a different model. Both ddmin
+    // and mutation can strip or displace the trailing solve, so restore it
+    // here rather than in each caller.
+    if !matches!(repaired.last(), Some(TraceRecord::Solve)) {
+        repaired.push(TraceRecord::Solve);
+    }
     repaired
 }
 
@@ -381,6 +396,41 @@ mod tests {
             TraceRecord::AddVariable { result: 0, .. }
         ));
         assert!(matches!(repaired[1], TraceRecord::AddConstraint { .. }));
-        assert_eq!(repaired.len(), 2);
+        // The dangling modify is dropped and repair restores the trailing solve.
+        assert!(matches!(repaired[2], TraceRecord::Solve));
+        assert_eq!(repaired.len(), 3);
+    }
+
+    #[test]
+    fn repair_ends_every_program_on_a_solve() {
+        // The proof describes the bound the program ends on, so a program that
+        // ends on a model edit would ask the emitter to certify a bound reached
+        // on a different model. ddmin and mutation both drop actions freely, so
+        // this is repair's job.
+        let trailing_edit = vec![
+            TraceRecord::AddVariable {
+                objective: 1,
+                result: 0,
+                alias: None,
+                incumbent: false,
+            },
+            TraceRecord::Solve,
+            TraceRecord::AddConstraint {
+                terms: vec![TraceTerm {
+                    var: IdRef::Id(0),
+                    coefficient: 1,
+                }],
+                rhs: 1,
+                equality: false,
+                result: None,
+                alias: None,
+            },
+        ];
+        let repaired = repair_actions(&trailing_edit);
+        assert!(matches!(repaired.last(), Some(TraceRecord::Solve)));
+
+        // Already ending on a solve, repair must not append a second one.
+        let already_solved = repair_actions(&repaired);
+        assert_eq!(already_solved.len(), repaired.len());
     }
 }
