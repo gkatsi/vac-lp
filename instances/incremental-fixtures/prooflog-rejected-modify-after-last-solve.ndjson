@@ -1,0 +1,8 @@
+{"record":"header","format":"vac-lp-api-trace","version":1,"setup":{"kind":"empty","budget":500}}
+{"record":"set_collect_certificate","enabled":true}
+{"record":"add_variable","objective":1,"result":0,"incumbent":true}
+{"record":"add_variable","objective":1,"result":1,"incumbent":true}
+{"record":"add_variable","objective":0,"result":2}
+{"record":"add_constraint","terms":[{"var":0,"coefficient":1},{"var":2,"coefficient":-3}],"rhs":1,"equality":false,"alias":"c1"}
+{"record":"solve"}
+{"record":"modify_constraint","constraint":"c1","terms":[],"rhs":0,"equality":false}

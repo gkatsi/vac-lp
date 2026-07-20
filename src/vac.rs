@@ -3052,10 +3052,23 @@ pub fn vac_with_stats(
     }
 
     let mut root_cache = RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled);
+    let mut out_crisp = out_crisp;
     macro_rules! finish {
         ($reason:expr) => {{
             if cert.enabled {
                 cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
+            }
+            // The closure export belongs with the `bc_log` transfer above: both
+            // hand the stopping state to the certificate. `crisp_set` is exactly
+            // what `bank_closure_forcings` has banked into `delta_zero`, so a
+            // solve that stops early (budget, conflict) must export it too — the
+            // emitter otherwise reads a stale (on a first solve, empty) closure,
+            // treats every BC-forced variable as free, and folds the trivial
+            // `x_k >= 0` axiom in place of the derived unit that banked the
+            // bound.
+            if let Some(out) = out_crisp.as_deref_mut() {
+                out.clear();
+                out.extend_from_slice(&crisp_set);
             }
             return $reason;
         }};
@@ -3082,10 +3095,6 @@ pub fn vac_with_stats(
         }
         if verify_dual_each_iteration {
             verify_dual(problem.matrix, problem.obj, rc, "complete root closure");
-        }
-        if let Some(out) = out_crisp {
-            out.clear();
-            out.extend_from_slice(&crisp_set);
         }
         finish!(StopReason::VACConsistent);
     }
@@ -3708,9 +3717,10 @@ pub fn vac_with_stats(
         verify_dual(problem.matrix, problem.obj, rc, "converged");
     }
 
-    // Export the converged crisp closure (rc-fixed ∪ BC-forced) so the prooflog
-    // emitter can fold exactly the BC-forced variables banked into δ_∅, rather
-    // than rebuilding a (possibly over-forcing) maximal closure.
+    // Export the crisp closure (rc-fixed ∪ BC-forced) so the prooflog emitter can
+    // fold exactly the BC-forced variables banked into δ_∅, rather than rebuilding
+    // a (possibly over-forcing) maximal closure. This is the convergence exit;
+    // `finish!` exports the same way for every early one.
     if let Some(out) = out_crisp {
         out.clear();
         out.extend_from_slice(&crisp_set);

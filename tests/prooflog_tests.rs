@@ -895,3 +895,52 @@ fn prooflog_rejects_a_gap_in_certificate_collection() {
         other => panic!("expected CertificateNotCollected, got {other:?}"),
     }
 }
+
+#[test]
+fn prooflog_certifies_a_bound_the_budget_cut_short() {
+    // A solve that stops on the tick budget has still banked its bound-
+    // consistency forcings into delta_zero, so the proof must fold their derived
+    // units. The closure export used to sit only on the convergence exit: an
+    // early stop left the emitter reading a stale (here empty) closure, which
+    // reads every forced variable as free and folds the trivial `x_k >= 0` axiom
+    // instead of the unit that banked the bound. The final `pol` then fell short
+    // of the reported bound by exactly the banked objective.
+    //
+    // Sweep the budget rather than pin one value: the tick count of a given stop
+    // differs between the two scalar backends and moves with any change to the
+    // work performed, so a fixed budget would silently stop covering the early
+    // exit. Every reachable stopping point must certify.
+    let mut cut_short = 0;
+    for budget in (100..=1500).step_by(100) {
+        let mut s = Solver::with_budget(budget);
+        let x0 = add_var(&mut s, 0);
+        let x1 = add_var(&mut s, 1);
+        let x2 = add_var(&mut s, 1);
+        let _x3 = add_var(&mut s, 1);
+        let x4 = add_var(&mut s, 3);
+        let _x5 = add_var(&mut s, 1);
+        s.set_collect_certificate(true);
+        // `256 x1 >= 255` forces x1 = 1 over the Boolean domain, banking its
+        // objective coefficient; the other rows keep the solve busy long enough
+        // that the smaller budgets stop it before it converges.
+        s.add_constraint(&[(x4, -3), (x0, 10)], -4, false);
+        s.add_constraint(&[(x1, 256)], 255, false);
+        s.add_constraint(&[(x2, 3), (x0, -1), (x4, 3)], 2, false);
+        if s.solve() != vac_lp::solver::SolveResult::BudgetExhausted {
+            continue;
+        }
+        cut_short += 1;
+
+        let (opb, pbp, _) = write_proof(&s);
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(
+                ok,
+                "veripb must verify the bound reached under budget {budget}"
+            );
+        }
+    }
+    assert!(
+        cut_short != 0,
+        "no budget in the sweep stopped the solve early, so nothing covered the early exit"
+    );
+}
