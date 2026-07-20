@@ -424,6 +424,18 @@ mod tests {
     use super::*;
     use vac_lp::api_trace::{TraceRecord, TraceTerm};
 
+    /// CI images do not ship the proof checker, so certified tests report a
+    /// skip rather than a failure when it is absent.
+    fn proof_checker() -> Option<&'static Path> {
+        let veripb = Path::new("veripb");
+        if crate::proof_checker_available(veripb) {
+            Some(veripb)
+        } else {
+            eprintln!("skipping: veripb is not available");
+            None
+        }
+    }
+
     fn term(var: u32, coefficient: i64) -> TraceTerm {
         TraceTerm {
             var: IdRef::Id(var),
@@ -433,6 +445,9 @@ mod tests {
 
     #[test]
     fn pure_lp_fractional_bound_is_validated_and_replayable() {
+        let Some(veripb) = proof_checker() else {
+            return;
+        };
         let mut program = ApiProgram::empty(u64::MAX);
         program.push(TraceRecord::SetCollectCertificate { enabled: true });
         for result in 0..2 {
@@ -453,7 +468,7 @@ mod tests {
         program.push(TraceRecord::Solve);
 
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let report = execute(&program, trace.path(), "veripb").unwrap();
+        let report = execute(&program, trace.path(), veripb).unwrap();
         assert_eq!(
             report.checkpoints[0].exact_lp_bound,
             Some(BigRational::new(BigInt::from(1), BigInt::from(2)))
@@ -463,6 +478,9 @@ mod tests {
 
     #[test]
     fn pure_lp_decomposition_chain_is_reconstructed() {
+        let Some(veripb) = proof_checker() else {
+            return;
+        };
         let mut program = ApiProgram::empty(u64::MAX);
         program.push(TraceRecord::SetCollectCertificate { enabled: true });
         for result in 0..2 {
@@ -491,11 +509,31 @@ mod tests {
         program.push(TraceRecord::Solve);
 
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let report = execute(&program, trace.path(), "veripb").unwrap();
+        let report = execute(&program, trace.path(), veripb).unwrap();
         assert_eq!(
             report.checkpoints[0].exact_lp_bound,
             Some(BigRational::from_integer(BigInt::from(0)))
         );
         vac_lp::api_trace::replay_file(trace.path()).unwrap();
+    }
+
+    #[test]
+    fn deterministic_campaign_smoke() {
+        let Some(veripb) = proof_checker() else {
+            return;
+        };
+        for seed in [2, 3, 4] {
+            let program = crate::generate(
+                seed,
+                crate::GenerateConfig {
+                    max_actions: 16,
+                    ..crate::GenerateConfig::default()
+                },
+            );
+            let trace = tempfile::NamedTempFile::new().unwrap();
+            let report = execute(&program, trace.path(), veripb).unwrap();
+            assert!(!report.checkpoints.is_empty());
+            vac_lp::api_trace::replay_file(trace.path()).unwrap();
+        }
     }
 }

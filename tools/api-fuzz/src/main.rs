@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use vac_api_fuzz::{GenerateConfig, execute, generate};
+use vac_api_fuzz::{ApiProgram, GenerateConfig, execute, generate, minimize_failure, mutate};
 
 struct Options {
     seed: u64,
@@ -11,6 +11,8 @@ struct Options {
     failures: PathBuf,
     veripb: PathBuf,
     keep_successes: bool,
+    minimize: Option<PathBuf>,
+    seed_trace: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -23,6 +25,8 @@ impl Default for Options {
             failures: PathBuf::from("instances/incremental-fixtures"),
             veripb: PathBuf::from("veripb"),
             keep_successes: false,
+            minimize: None,
+            seed_trace: None,
         }
     }
 }
@@ -39,12 +43,22 @@ fn main() {
     std::fs::create_dir_all(&options.failures).unwrap_or_else(|error| {
         fail(&format!("{}: {error}", options.failures.display()));
     });
+    if let Some(path) = &options.minimize {
+        minimize(path, &options);
+    }
+    let seed_program = options
+        .seed_trace
+        .as_ref()
+        .map(|path| ApiProgram::read(path).unwrap_or_else(|error| fail(&error)));
 
     let mut checkpoints = 0usize;
     let mut failures = 0u64;
     for offset in 0..options.runs {
         let seed = options.seed.wrapping_add(offset);
-        let program = generate(seed, options.generate);
+        let program = seed_program.as_ref().map_or_else(
+            || generate(seed, options.generate),
+            |program| mutate(program, seed),
+        );
         let artifact = options.artifacts.join(format!("seed-{seed}.ndjson"));
         match execute(&program, &artifact, &options.veripb) {
             Ok(report) => {
@@ -58,13 +72,24 @@ fn main() {
             Err(error) => {
                 let kind = error.kind.to_ascii_lowercase().replace('_', "-");
                 let fixture = options.failures.join(format!("{kind}-seed-{seed}.ndjson"));
-                std::fs::copy(&artifact, &fixture).unwrap_or_else(|copy_error| {
-                    fail(&format!(
-                        "failed to preserve {} as {}: {copy_error}",
-                        artifact.display(),
-                        fixture.display()
-                    ));
-                });
+                match minimize_failure(&program, error.kind, &options.veripb) {
+                    Ok(minimized) => {
+                        minimized
+                            .write_ndjson(&fixture)
+                            .unwrap_or_else(|write_error| {
+                                fail(&format!("{}: {write_error}", fixture.display()));
+                            })
+                    }
+                    Err(_) => {
+                        std::fs::copy(&artifact, &fixture).unwrap_or_else(|copy_error| {
+                            fail(&format!(
+                                "failed to preserve {} as {}: {copy_error}",
+                                artifact.display(),
+                                fixture.display()
+                            ));
+                        });
+                    }
+                }
                 eprintln!("{error}");
                 eprintln!("preserved {}", fixture.display());
                 failures += 1;
@@ -96,6 +121,10 @@ fn parse_args() -> Result<Options, String> {
             Some("--failures") => options.failures = path_value(&mut args, "--failures")?,
             Some("--veripb") => options.veripb = path_value(&mut args, "--veripb")?,
             Some("--keep-successes") => options.keep_successes = true,
+            Some("--minimize") => options.minimize = Some(path_value(&mut args, "--minimize")?),
+            Some("--seed-trace") => {
+                options.seed_trace = Some(path_value(&mut args, "--seed-trace")?)
+            }
             Some("--help" | "-h") => {
                 usage();
                 std::process::exit(0);
@@ -139,11 +168,33 @@ fn usage() {
     eprintln!(
         "usage: vac-api-fuzz [--seed N] [--runs N] [--max-vars N] [--max-actions N]\n\
          \x20                    [--budget N] [--veripb PATH] [--artifacts DIR]\n\
-         \x20                    [--failures DIR] [--keep-successes]"
+         \x20                    [--failures DIR] [--keep-successes] [--seed-trace TRACE]\n\
+         \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]"
     );
 }
 
 fn fail(message: &str) -> ! {
     eprintln!("{message}");
     std::process::exit(1);
+}
+
+fn minimize(path: &PathBuf, options: &Options) -> ! {
+    let program = ApiProgram::read(path).unwrap_or_else(|error| fail(&error));
+    let probe = options.artifacts.join("minimize-probe.ndjson");
+    let failure = execute(&program, &probe, &options.veripb)
+        .err()
+        .unwrap_or_else(|| fail("the supplied trace does not fail"));
+    let minimized = minimize_failure(&program, failure.kind, &options.veripb)
+        .unwrap_or_else(|error| fail(&error.to_string()));
+    minimized
+        .write_ndjson(path)
+        .unwrap_or_else(|error| fail(&format!("{}: {error}", path.display())));
+    println!(
+        "minimized {} from {} to {} action(s), preserving {}",
+        path.display(),
+        program.actions().len(),
+        minimized.actions().len(),
+        failure.kind
+    );
+    std::process::exit(0);
 }

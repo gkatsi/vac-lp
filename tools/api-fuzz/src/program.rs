@@ -65,6 +65,19 @@ impl ApiProgram {
         Ok(())
     }
 
+    pub fn read(path: impl AsRef<Path>) -> Result<Self, String> {
+        let input = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+        let records = input
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .map(|(index, line)| {
+                serde_json::from_str(line).map_err(|error| format!("line {}: {error}", index + 1))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Self::from_records(records)
+    }
+
     pub fn to_ndjson(&self) -> Result<String, serde_json::Error> {
         let mut output = Vec::new();
         for record in &self.records {

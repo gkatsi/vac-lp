@@ -33,6 +33,15 @@ pub enum ProofCheck {
     },
 }
 
+/// Whether the proof checker can be invoked at all. Tests and campaigns that
+/// require certified solves are skipped when it is absent.
+pub fn proof_checker_available(veripb: &Path) -> bool {
+    Command::new(veripb)
+        .arg("--help")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 pub fn verify_proof(veripb: &Path, opb: &[u8], pbp: &[u8], summary: &ProofSummary) -> ProofCheck {
     let directory = match tempfile::tempdir() {
         Ok(directory) => directory,

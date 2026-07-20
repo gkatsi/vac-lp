@@ -1,0 +1,6 @@
+{"record":"header","format":"vac-lp-api-trace","version":1,"setup":{"kind":"empty","budget":18446744073709551615}}
+{"record":"set_collect_certificate","enabled":true}
+{"record":"add_variable","objective":1,"result":0}
+{"record":"set_upper_bound","value":"1"}
+{"record":"solve"}
+{"record":"solve"}
