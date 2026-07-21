@@ -527,11 +527,8 @@ fn main() {
                     stats.discarded_directions
                 );
                 println!(
-                    "Conflict diagnostics: resolutions={} cutoff_literals={} cancellations={} bound_rows={} eager_harvests={} selected_directions={} direction_vars={} direction_rows={}",
+                    "Conflict diagnostics: resolutions={} eager_harvests={} selected_directions={} direction_vars={} direction_rows={}",
                     stats.conflict_resolutions,
-                    stats.conflict_cutoff_literals,
-                    stats.conflict_cutoff_cancellations,
-                    stats.conflict_cutoff_bound_rows,
                     stats.eager_domain_harvests,
                     stats.conflict_selected_directions,
                     stats.conflict_direction_vars,
@@ -659,18 +656,6 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!(
             "\"conflict_resolutions\":{}",
             ctx.stats.conflict_resolutions
-        ),
-        format!(
-            "\"conflict_cutoff_literals\":{}",
-            ctx.stats.conflict_cutoff_literals
-        ),
-        format!(
-            "\"conflict_cutoff_cancellations\":{}",
-            ctx.stats.conflict_cutoff_cancellations
-        ),
-        format!(
-            "\"conflict_cutoff_bound_rows\":{}",
-            ctx.stats.conflict_cutoff_bound_rows
         ),
         format!(
             "\"eager_domain_harvests\":{}",

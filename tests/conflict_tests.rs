@@ -1,5 +1,5 @@
 use vac_lp::conflict::{ConflictAnalysisResult, Direction, analyze_conflict};
-use vac_lp::model::{ConstraintId, ModelBuilder};
+use vac_lp::model::ModelBuilder;
 use vac_lp::propagation::ConflictKind;
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::scalar::a as r;
@@ -151,56 +151,6 @@ fn resolution_against_inequality() {
     assert_eq!(dir.slack_coeff(c1), r(-1));
     assert_eq!(dir.eq_weight(c0), r(0));
     assert_eq!(dir.eq_weight(c1), r(0));
-}
-
-// ── Same reason row can be reused after sibling weakening ───────────────────
-
-#[test]
-fn chronological_weakening_eliminates_same_batch_siblings() {
-    // C0 (reason):   x0 + x1 >= 1  (RHS=1)
-    // C1 (conflict): x0 - x1 >= 0  (RHS=0, undershoot when x0=0 and x1=1)
-    //
-    // Trail: x0=0 Propagated(C0), x1=1 Propagated(C0) — same reason.
-    // rc1(x0)=5, rc0(x1)=0, theta=10.
-    //
-    // Direction from C1 (σ=1): c_{x0}=1, c_{x1}=-1, rhs=0.
-    // Trail reversed → x1 first, then x0.
-    // This is an intentionally synthetic batch: the two deductions are not both
-    // implied by its entry state. Chronological weakening removes each sibling
-    // from the other's reason row, so the single reverse pass terminates without
-    // reintroducing either variable. The resulting zero direction is discarded.
-    let mut b = ModelBuilder::new();
-    let x = [b.add_variable(5), b.add_variable(0)];
-    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
-    let c1 = b.add_constraint(&[(x[0], 1), (x[1], -1)], 0, false);
-    let model = b.build();
-
-    let mut trail = Trail::new(2);
-    trail.push_propagated(x[0], false, c0, PropagationKind::Bound, 0);
-    trail.push_propagated(x[1], true, c0, PropagationKind::Bound, 0);
-
-    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
-    for i in 0..model.matrix.num_constraints() {
-        rc.set_rc_slack(ConstraintId(i as u32), r(100));
-    }
-    let theta = r(10);
-
-    let mut dir = Direction::new(2, model.matrix.num_constraints());
-    let result = analyze_conflict(
-        c1,
-        ConflictKind::Undershoot,
-        &model.matrix,
-        &trail,
-        &rc,
-        theta,
-        &mut dir,
-        &mut ticks(),
-        &[],
-    );
-
-    assert!(matches!(result, ConflictAnalysisResult::Abort));
-    assert_eq!(dir.coeff(x[0]), r(0));
-    assert_eq!(dir.coeff(x[1]), r(0));
 }
 
 // ── R ≤ 0 defensive check → Abort ────────────────────────────────────────────

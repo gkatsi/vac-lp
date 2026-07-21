@@ -281,33 +281,6 @@ fn mark_reason(
     }
 }
 
-fn fill_domain_bound_rows(
-    matrix: &ConstraintMatrix,
-    lower: &mut [Option<ConstraintId>],
-    upper: &mut [Option<ConstraintId>],
-    row_buf: &mut Vec<(VarId, i64)>,
-) {
-    lower.fill(None);
-    upper.fill(None);
-    for c_idx in 0..matrix.num_constraints() {
-        let c_id = ConstraintId(c_idx as u32);
-        if matrix.is_equality(c_id) {
-            continue;
-        }
-        row_buf.clear();
-        row_buf.extend(matrix.row(c_id));
-        if row_buf.len() != 1 {
-            continue;
-        }
-        let (j, a_j) = row_buf[0];
-        match (a_j, matrix.rhs(c_id)) {
-            (1, 0) => lower[j.0 as usize] = Some(c_id),
-            (-1, -1) => upper[j.0 as usize] = Some(c_id),
-            _ => {}
-        }
-    }
-}
-
 fn damages_current_direction(trail: &Trail, j: VarId, c_j: ActiveScalar) -> bool {
     let zero = ActiveScalar::zero();
     match trail.value(j) {
@@ -315,17 +288,6 @@ fn damages_current_direction(trail: &Trail, j: VarId, c_j: ActiveScalar) -> bool
         Some(true) => c_j < zero,
         None => false,
     }
-}
-
-fn row_term_exactly_cancels(
-    coefficient: ActiveScalar,
-    lambda: ActiveScalar,
-    row_coefficient: i64,
-) -> bool {
-    lambda
-        .checked_mul_narrow(ActiveScalar::from(row_coefficient))
-        .and_then(|term| coefficient.checked_add_narrow(term))
-        .is_some_and(|coefficient| coefficient == ActiveScalar::zero())
 }
 
 fn effective_rhs_fixed(dir: &Direction, fixed_set: &[Option<bool>]) -> Option<ActiveScalar> {
@@ -407,24 +369,15 @@ pub(crate) struct ConflictBuffers {
     fallback_dir: Direction,
     fallback_available: bool,
     candidate_breakpoints: Vec<(f64, f64)>,
-    lower_bounds: Vec<Option<ConstraintId>>,
-    upper_bounds: Vec<Option<ConstraintId>>,
     marked: Vec<u32>,
     mark_generation: u32,
-    weakened_stamp: Vec<u32>,
-    weakened_generation: u32,
     e_row: Vec<(VarId, i64)>,
-    row_scratch: Vec<(VarId, i64)>,
-    weakened_bounds: Vec<(ConstraintId, ActiveScalar)>,
     diagnostics: ConflictDiagnostics,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConflictDiagnostics {
     pub(crate) resolutions: u64,
-    pub(crate) cutoff_literals: u64,
-    pub(crate) cutoff_cancellations: u64,
-    pub(crate) cutoff_bound_rows: u64,
     pub(crate) selected_directions: u64,
     pub(crate) selected_direction_vars: u64,
     pub(crate) selected_direction_rows: u64,
@@ -437,15 +390,9 @@ impl ConflictBuffers {
             fallback_dir: Direction::new(num_vars, num_constraints),
             fallback_available: false,
             candidate_breakpoints: Vec::new(),
-            lower_bounds: Vec::new(),
-            upper_bounds: Vec::new(),
             marked: vec![0; num_vars],
             mark_generation: 0,
-            weakened_stamp: vec![0; num_vars],
-            weakened_generation: 0,
             e_row: Vec::new(),
-            row_scratch: Vec::new(),
-            weakened_bounds: Vec::new(),
             diagnostics: ConflictDiagnostics::default(),
         }
     }
@@ -494,24 +441,10 @@ impl ConflictBuffers {
         true
     }
 
-    fn prepare_for_conflict(&mut self, matrix: &ConstraintMatrix, nv: usize) {
-        if self.lower_bounds.len() != nv {
-            self.lower_bounds.resize(nv, None);
-            self.upper_bounds.resize(nv, None);
-            fill_domain_bound_rows(
-                matrix,
-                &mut self.lower_bounds,
-                &mut self.upper_bounds,
-                &mut self.row_scratch,
-            );
-        }
+    fn prepare_for_conflict(&mut self, _matrix: &ConstraintMatrix, nv: usize) {
         if self.marked.len() != nv {
             self.marked.resize(nv, 0);
             self.mark_generation = 0;
-        }
-        if self.weakened_stamp.len() != nv {
-            self.weakened_stamp.resize(nv, 0);
-            self.weakened_generation = 0;
         }
     }
 
@@ -523,16 +456,6 @@ impl ConflictBuffers {
             self.mark_generation += 1;
         }
         self.mark_generation
-    }
-
-    fn next_weakened_stamp(&mut self) -> u32 {
-        if self.weakened_generation == u32::MAX {
-            self.weakened_stamp.fill(0);
-            self.weakened_generation = 1;
-        } else {
-            self.weakened_generation += 1;
-        }
-        self.weakened_generation
     }
 }
 
@@ -929,63 +852,22 @@ pub(crate) fn analyze_conflict_with_buffers(
                     None => return ConflictAnalysisResult::Abort,
                 };
 
-                // Weaken away every row variable fixed at or after the entry
-                // state used to compute this propagation unless its row term
-                // exactly cancels the coefficient already in the direction.
-                // Resolution can then introduce only earlier trail assignments.
-                let sigma = if prop_overshoot { -1i64 } else { 1i64 };
-                let weakened_stamp = buffers.next_weakened_stamp();
-                buffers.weakened_bounds.clear();
-                let mut weakened_rhs_delta = zero;
+                // Update other variables in E. Reasons are chronological — the
+                // marking gate above never marks a literal fixed at or after the
+                // propagation's entry state — so resolution only ever introduces
+                // assignments earlier than the pivot. No weakening is needed to
+                // keep the resolvent chronological (it once was, before reasons
+                // were made chronological; see this commit's message).
+                // A reason row may still contain a variable fixed *after* the
+                // pivot — a sibling propagated in the same batch (same entry
+                // state). Such a sibling is never itself resolved (the marking
+                // gate above never marks a literal fixed at or after the entry
+                // state), so it stays as a leftover coefficient and the single
+                // reverse scan still terminates. Nothing to weaken away.
                 for &(k, a_k) in &e_row {
-                    if k == j
-                        || trail
-                            .position(k)
-                            .is_none_or(|position| position < antecedent_end as usize)
-                    {
+                    if k == j {
                         continue;
                     }
-                    buffers.diagnostics.cutoff_literals += 1;
-                    if row_term_exactly_cancels(dir.coeff[k.0 as usize], lambda, a_k) {
-                        buffers.diagnostics.cutoff_cancellations += 1;
-                        continue;
-                    }
-                    let oriented = sigma * a_k;
-                    let bound = if oriented < 0 {
-                        buffers.lower_bounds[k.0 as usize]
-                            .map(|row| (row, ActiveScalar::from(-a_k), zero))
-                    } else if oriented > 0 {
-                        buffers.upper_bounds[k.0 as usize]
-                            .map(|row| (row, ActiveScalar::from(a_k), ActiveScalar::from(-1i64)))
-                    } else {
-                        None
-                    };
-                    let Some((bound_row, beta, bound_rhs)) = bound else {
-                        continue;
-                    };
-                    buffers.diagnostics.cutoff_bound_rows += 1;
-                    buffers.weakened_stamp[k.0 as usize] = weakened_stamp;
-                    buffers.weakened_bounds.push((bound_row, beta));
-                    weakened_rhs_delta = match beta
-                        .checked_mul_narrow(bound_rhs)
-                        .and_then(|term| weakened_rhs_delta.checked_add_narrow(term))
-                    {
-                        Some(v) => v,
-                        None => return ConflictAnalysisResult::Abort,
-                    };
-                }
-
-                // Update other variables in E.
-                for &(k, a_k) in &e_row {
-                    if k == j || buffers.weakened_stamp[k.0 as usize] == weakened_stamp {
-                        continue;
-                    }
-                    debug_assert!(
-                        trail.position(k).is_none_or(|position| {
-                            position < trail.position(j).expect("resolved variable is fixed")
-                        }),
-                        "chronological resolution introduced a later fixed assignment"
-                    );
                     let term = match lambda.checked_mul_narrow(ActiveScalar::from(a_k)) {
                         Some(v) => v,
                         None => return ConflictAnalysisResult::Abort,
@@ -1025,29 +907,9 @@ pub(crate) fn analyze_conflict_with_buffers(
                     dir.slack_coeff[e_id.0 as usize] = new_sc;
                 }
 
-                for &(bound_row, beta) in &buffers.weakened_bounds {
-                    let delta = match (-lambda).checked_mul_narrow(beta) {
-                        Some(v) => v,
-                        None => return ConflictAnalysisResult::Abort,
-                    };
-                    let old_sc = dir.slack_coeff[bound_row.0 as usize];
-                    let new_sc = match old_sc.checked_add_narrow(delta) {
-                        Some(v) => v,
-                        None => return ConflictAnalysisResult::Abort,
-                    };
-                    if old_sc == zero && new_sc != zero {
-                        dir.dirty_slacks.push(bound_row);
-                    }
-                    dir.slack_coeff[bound_row.0 as usize] = new_sc;
-                }
-
-                // Update RHS: R += λ × (b_E + weakening rhs delta).
+                // Update RHS: R += λ × b_E.
                 let b_e = ActiveScalar::from(matrix.rhs(e_id));
-                let weakened_rhs = match b_e.checked_add_narrow(weakened_rhs_delta) {
-                    Some(v) => v,
-                    None => return ConflictAnalysisResult::Abort,
-                };
-                let rhs_delta = match lambda.checked_mul_narrow(weakened_rhs) {
+                let rhs_delta = match lambda.checked_mul_narrow(b_e) {
                     Some(v) => v,
                     None => return ConflictAnalysisResult::Abort,
                 };
@@ -1125,22 +987,10 @@ pub(crate) fn analyze_conflict_with_buffers(
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, candidate_proxy_score, row_term_exactly_cancels};
+    use super::{Direction, candidate_proxy_score};
     use crate::model::VarId;
     use crate::reduced_costs::ReducedCosts;
     use crate::scalar::a as r;
-
-    #[test]
-    fn detects_exact_row_term_cancellation() {
-        assert!(row_term_exactly_cancels(r(-6), r(2), 3));
-        assert!(!row_term_exactly_cancels(r(-5), r(2), 3));
-    }
-
-    #[cfg(not(feature = "dyadic"))]
-    #[test]
-    fn cancellation_probe_overflow_falls_back_to_weakening() {
-        assert!(!row_term_exactly_cancels(r(i64::MAX), r(2), 2));
-    }
 
     #[test]
     fn candidate_proxy_scores_structural_gain() {

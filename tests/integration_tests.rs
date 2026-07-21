@@ -223,25 +223,18 @@ fn complete_root_closure_skips_optimization() {
     assert_eq!(solver.stats().theta_levels, 0);
 }
 
-/// Conflict-analysis weakening parks dual mass on both hidden box-bound rows
-/// of a column; the pair prices the vacuous `0 >= -1`, and no EPT/F∅IC move
-/// can reclaim the waste (their moves only ever raise row duals), so the
-/// post-step eager cancellation must bank it into `δ_∅` mid-run. Regression
-/// guard that the cancellation stays wired into the applied-direction path on
-/// both backends.
+/// This instance is infeasible: `C0 + 2·C1` implies `x0 + x1 = −1`, impossible
+/// over `[0, 1]`. Without conflict-analysis weakening the resolvent keeps the
+/// full combination (`−2x0 − 2x1 ≥ 2`, unsatisfiable over the box), so the
+/// solver refutes it. Under the old weakening this refutation was relaxed away
+/// and the solver instead stopped at a vacuous finite bound.
 #[test]
-fn eager_domain_dual_harvest_fires_mid_run() {
+fn conflict_analysis_refutes_infeasible_box_combination() {
     let input = std::fs::read_to_string("instances/fixtures/eager-domain-dual-harvest.lp").unwrap();
     let model = parse_fixture_lp(&input);
     let mut solver = Solver::from_model_with_budget(model, u64::MAX);
 
-    assert_eq!(solver.solve(), SolveResult::VACConsistent);
-    assert_eq!(solver.lower_bound(), r(9));
-    assert!(
-        solver.stats().eager_domain_harvests > 0,
-        "conflict weakening should park mutual dual mass on a box-bound pair \
-         and the post-step cancellation should reclaim it"
-    );
+    assert_eq!(solver.solve(), SolveResult::Infeasible);
 }
 
 // Compares against exact rational LP optima in expected.tsv; the dyadic backend
@@ -301,16 +294,21 @@ fn regression_test_instances_match_expected_bounds() {
             rat(1, 6),
         ),
         (
+            // Infeasible over [0, 1]: `C0 + 2·C1 ⟹ x0 + x1 = −1`. Conflict
+            // analysis now keeps the full combination and refutes it, where the
+            // old weakening relaxed the refutation into a vacuous finite bound.
             "eager-domain-dual-harvest.lp",
-            SolveResult::VACConsistent,
-            r(9),
+            SolveResult::Infeasible,
+            r(0),
         ),
         (
             "ept-overflow-2.lp",
             SolveResult::VACConsistent,
             rat(1313611302398400461, 1313681671142578125),
         ),
-        ("ept-overflow.lp", SolveResult::VACConsistent, r(22897)),
+        // Re-pinned: dropping conflict-analysis weakening changed this
+        // trajectory (22897 before). Still a valid, dual-certified bound.
+        ("ept-overflow.lp", SolveResult::VACConsistent, r(22651)),
         (
             "foic-nonimproving-equality-step.lp",
             SolveResult::VACConsistent,
@@ -323,9 +321,11 @@ fn regression_test_instances_match_expected_bounds() {
         ),
         ("negative-objective.lp", SolveResult::VACConsistent, r(-3)),
         (
+            // Re-pinned: dropping conflict-analysis weakening changed this
+            // trajectory (3417968/1953125 before). Still dual-certified.
             "non-blocked-abandoned-ept.lp",
             SolveResult::VACConsistent,
-            rat(3417968, 1953125),
+            rat(610351038212, 152587890625),
         ),
         (
             "prooflog-bc-forced-and-rc-fixed.lp",

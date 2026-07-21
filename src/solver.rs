@@ -222,12 +222,6 @@ pub struct SolveStats {
     pub discarded_directions: u64,
     /// Propagated literals eliminated during conflict analysis.
     pub conflict_resolutions: u64,
-    /// Later assignments encountered while making elimination rows chronological.
-    pub conflict_cutoff_literals: u64,
-    /// Later assignments eliminated by exact algebraic cancellation.
-    pub conflict_cutoff_cancellations: u64,
-    /// Domain-bound rows added to eliminate those later assignments.
-    pub conflict_cutoff_bound_rows: u64,
     /// Box-bound pairs whose mutual dual waste was eagerly cancelled into
     /// `δ_∅` right after an applied conflict direction.
     pub eager_domain_harvests: u64,
@@ -898,9 +892,6 @@ impl Solver {
             blocked_epts: vac_stats.blocked_epts,
             discarded_directions: vac_stats.discarded_directions,
             conflict_resolutions: vac_stats.conflict_resolutions,
-            conflict_cutoff_literals: vac_stats.conflict_cutoff_literals,
-            conflict_cutoff_cancellations: vac_stats.conflict_cutoff_cancellations,
-            conflict_cutoff_bound_rows: vac_stats.conflict_cutoff_bound_rows,
             eager_domain_harvests: vac_stats.eager_domain_harvests,
             conflict_selected_directions: vac_stats.conflict_selected_directions,
             conflict_direction_vars: vac_stats.conflict_direction_vars,

@@ -119,12 +119,6 @@ pub struct VacStats {
     pub nondyadic_steps: u64,
     /// Propagated literals eliminated during conflict analysis.
     pub conflict_resolutions: u64,
-    /// Later assignments encountered while making elimination rows chronological.
-    pub conflict_cutoff_literals: u64,
-    /// Later assignments eliminated by exact algebraic cancellation.
-    pub conflict_cutoff_cancellations: u64,
-    /// Domain-bound rows added to eliminate those later assignments.
-    pub conflict_cutoff_bound_rows: u64,
     /// Box-bound pairs whose mutual dual waste was eagerly cancelled into
     /// `δ_∅` right after an applied conflict direction.
     pub eager_domain_harvests: u64,
@@ -3327,9 +3321,6 @@ pub fn vac_with_stats(
             );
             let diagnostics = conflict_buffers.diagnostics();
             stats.conflict_resolutions = diagnostics.resolutions;
-            stats.conflict_cutoff_literals = diagnostics.cutoff_literals;
-            stats.conflict_cutoff_cancellations = diagnostics.cutoff_cancellations;
-            stats.conflict_cutoff_bound_rows = diagnostics.cutoff_bound_rows;
             stats.conflict_selected_directions = diagnostics.selected_directions;
             stats.conflict_direction_vars = diagnostics.selected_direction_vars;
             stats.conflict_direction_rows = diagnostics.selected_direction_rows;
