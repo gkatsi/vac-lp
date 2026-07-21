@@ -38,7 +38,7 @@ an unrestricted LP.
 
 For models built through the incremental `Solver` API, the `[0, 1]` domain is
 implicit. `add_variable` synthesizes a hidden canonical bound-row pair for the
-dual engine (conflict analysis weakens resolvents against those rows); the pair
+dual engine (post-analysis root-unit weakening cites those rows); the pair
 has no public ID, and its residual dual mass is canonicalized into `delta_zero`
 and the column's signed reduced cost at every solve exit, so `delta_zero`
 always equals the value of the exported certificate. Caller-passed rows already
@@ -336,37 +336,22 @@ resolved. Resolution is driven by the current direction sign and the clausal
 reason. Variables flagged `rounding_zero` are skipped for the current theta
 level.
 
-### 9.1 Making an Elimination Row Chronological
+### 9.1 Later Assignments in a Reason Row
 
-A source row can contain assignments made at or after `antecedent_end`. They
-cannot be used as antecedents of the propagation. Simply deleting their terms
-would not preserve a valid linear combination, so conflict analysis normally
-eliminates them with the canonical domain rows `x_k >= 0` or `-x_k >= -1`.
+A reason row can contain a variable fixed at or after `antecedent_end` — a
+sibling propagated in the same batch, whose assignment cannot serve as an
+antecedent of the propagation. Such a sibling is never *resolved*: the marking
+step (step 4) only marks literals fixed strictly before the entry state, so a
+same-batch sibling is skipped when the reverse traversal reaches it. It is
+still *added* to the direction by the resolution that reaches it through some
+other row, where it stays as an ordinary leftover coefficient.
 
-If the oriented reason row after this preprocessing is
-
-`E_j = E + sum_t alpha_t B_t`,
-
-then resolution with `lambda` contributes `lambda` to the source row and
-`lambda alpha_t` to each domain-bound row. Those rows are ordinary inequalities
-in the working model, so their contributions appear as ordinary slack
-coefficients in the direction.
-
-There is one deliberately stronger case. Before adding a domain-bound row, the
-solver checks the coefficient that would result from retaining the source-row
-term:
-
-`c_k' = c_k + lambda a_Ek`.
-
-If `c_k' = 0` exactly, the term is retained and cancels algebraically. No later
-assignment then remains in the resulting direction, so the chronological
-invariant holds without weakening. If the cancellation check is not
-representable, the solver safely falls back to domain-bound weakening.
-
-After each resolution, every fixed variable introduced with a nonzero
-coefficient is earlier than the pivot. Consequently a single reverse traversal
-is sufficient: conflict analysis never needs to revisit an already passed
-assignment.
+Because the reverse traversal processes each trail position once and never
+resolves a sibling it has already passed, a single pass suffices: no row is
+ever revisited. The direction may therefore carry coefficients on later-fixed
+siblings; EPT handles them as ordinary variable breakpoints. Nothing is
+weakened away — the resolvent is the raw conic combination of the reason rows,
+which is also the least-relaxed (and so strongest) LP object.
 
 ### 9.2 Why the Previous Analysis Was Cyclic
 
@@ -386,13 +371,18 @@ did not exist when the propagation was made. Its stronger bounds on some
 instances depended on whichever direction this cyclic process happened to
 construct, rather than on a chronological implication argument.
 
-The cutoff design removes that ambiguity. A later assignment may participate
-only through a valid domain-bound weakening or through exact algebraic
-cancellation that removes it from the combined direction. The change is not
-trajectory preserving: VAC has no unique fixpoint, and chronological weakening
-can produce either better or worse bounds. Corpus measurements favored keeping
-exact cancellation because it avoids many unnecessary domain-bound rows while
-retaining the acyclic justification.
+The cutoff design removes that ambiguity at the source: a reason references
+only the state in which its propagation occurred, so the reverse traversal is
+acyclic on its own, with no repair. Earlier revisions still weakened
+later-fixed siblings out of the resolvent (against the domain rows, with an
+exact-cancellation fast path). That weakening is now dropped entirely.
+Weakening only ever *relaxes* the direction — it replaces `a_k x_k` by a box
+bound — so the raw resolvent is the strongest LP object; corpus measurements
+confirmed it is never worse on the bound and slightly cheaper per iteration,
+and it refutes some infeasible box combinations weakening used to relax away.
+Later-fixed siblings simply stay in the direction as leftover coefficients
+(§9.1). The change is not trajectory preserving: VAC has no unique fixpoint, so
+individual bounds can move either way, but they remain valid and dual-certified.
 
 ### 9.3 Candidate Directions
 
@@ -529,10 +519,9 @@ Concretely:
 - if a direction carries equality weight `w_i`, the multiplier of equality row
   `i` changes by `k w_i`
 
-Boolean bound rows introduced during reason weakening or later root-unit
-weakening are just ordinary inequality rows in the working model. Their
-multiplier updates follow the same `-k d_i` rule as every other inequality
-multiplier.
+Boolean bound rows introduced during root-unit weakening are just ordinary
+inequality rows in the working model. Their multiplier updates follow the same
+`-k d_i` rule as every other inequality multiplier.
 
 All arithmetic is checked before state is mutated. If the only problem is that
 some variable reduced-cost updates would become unrepresentable, the whole EPT
@@ -564,9 +553,9 @@ is characterized by four algorithmic choices:
    variable machinery.
 2. Root bound propagation is part of the solving loop and is rerun when the
    reduced-cost-fixed set grows.
-3. Propagated reasons record a chronological cutoff, and conflict analysis uses
-   a single reverse traversal with valid domain-bound weakening and selective
-   exact cancellation.
+3. Propagated reasons record a chronological cutoff, so conflict analysis is a
+   single reverse traversal with no weakening: a later-fixed sibling is never
+   resolved and simply remains in the direction as a leftover coefficient.
 4. Arithmetic representability failures on variable updates are handled by
    abandoning the EPT and suppressing the offending variables via
    `rounding_zero`.

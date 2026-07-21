@@ -4,6 +4,21 @@ Status notes for offline thinking (2026-07-17). Everything here was verified
 against the code and against measured ledger states; function names are given
 instead of line numbers.
 
+> **Update (2026-07-21).** Conflict-analysis weakening — the original source of
+> box-row dual mass described in §2 — has been **removed**. Reasons are now
+> chronological, so the resolvent is the raw conic combination of the reason
+> rows and is never weakened against the box rows (see `ALGORITHM.md` §9). The
+> *remaining* source of box-row dual mass is **post-analysis root-unit
+> weakening** (`weaken_direction_with_root_units`, `ALGORITHM.md` §10.3). The
+> ledger and identities (§1), the clash states and projections (§3), why the
+> fixpoint never self-harvests (§4), the export under-report fix (§6a), and the
+> exit canonicalization all remain current and apply unchanged to root-unit
+> deposits. The conflict-analysis narrative in §2 and the §5–§7 discussion are
+> kept as background, re-attributed to root-unit weakening where the mechanism
+> is the same; the specific per-resolution details (`weakened_bounds`, sibling
+> weakening) no longer exist. §5's minimal instance is now infeasible under the
+> raw resolvent — see the note there.
+
 ## 1. Setting: the hidden box rows and the ledger
 
 Every variable carries the implicit Boolean domain `x ∈ [0, 1]`. Since commit
@@ -16,11 +31,10 @@ upper:  -x_j >= -1        (a = -1, b = -1)
 ```
 
 The rows exist because the dual engine cites them **by `ConstraintId`**:
-conflict-analysis weakening (`conflict.rs`, the `weakened_bounds` machinery)
-and `weaken_direction_with_root_units` (`vac.rs`) add multiples of these rows
-to a resolvent. Deleting them from the matrix is not an option (tried; the
-engine panics — `"missing lower bound row for var"`,
-`"chronological resolution introduced a later fixed assignment"`).
+`weaken_direction_with_root_units` (`vac.rs`) adds multiples of these rows to a
+resolvent. Deleting them from the matrix is not an option (tried; the engine
+panics — `"missing lower bound row for var"`). (Conflict analysis also cited
+them until weakening was removed there; see the 2026-07-21 note above.)
 
 The dual ledger (checked by `verify_dual`, `vac.rs`) stores, per column `j`, a
 single **signed** reduced cost `s_j` with `rc0(j) = max(s_j, 0)`,
@@ -41,15 +55,20 @@ different `(y, s, δ_∅)` triples satisfy both identities for the same LP; they
 differ in how much of the provable bound is *materialized* in `δ_∅` versus
 parked elsewhere. Every state discussed below passes `verify_dual`.
 
-## 2. How mass arrives on the box rows: conflict-analysis weakening
+## 2. How mass arrives on the box rows: root-unit weakening
 
-During conflict analysis the direction is a conic combination
-`Σ_j c_j·x_j + Σ_i d_i·s_i ≥ R` built by resolving propagations backward.
-When the resolution uses an explaining row `E` with multiplier `λ`, every
-term `a_k·x_k` of `E` whose variable was assigned **at or after** the entry
-state of the propagation being resolved must be eliminated to keep the
-resolution chronological. The eliminator is standard PB weakening against the
-box row of matching orientation:
+Conflict analysis produces a direction `Σ_j c_j·x_j + Σ_i d_i·s_i ≥ R` — a raw
+conic combination of reason rows, no longer weakened (§9). After analysis,
+`weaken_direction_with_root_units` may relax that direction against the box
+rows: for a column `k` whose active reduced cost is zero and whose value is a
+root-level unit consequence, it removes `k`'s contribution using `k`'s reason
+row `E` (multiplier `λ`) together with the box row of matching orientation. The
+eliminator is standard PB weakening:
+
+(Historically this same deposit came from *per-resolution* conflict-analysis
+weakening, where the eliminated `a_k·x_k` was a same-batch sibling assigned at
+or after the propagation's entry state. That mechanism is gone; the algebra
+below is identical for the root-unit case.)
 
 ```
 to remove a_k > 0 :  add λ·a_k · (-x_k >= -1)      (upper row; rhs pays λ·a_k)
@@ -70,8 +89,8 @@ contribution without touching `E`'s other columns.
 
 ### Worked micro-example
 
-Row `E: x + z ≥ 1`, resolution multiplier `λ`, and `x` was assigned too late
-to be a legal antecedent. Weakening adds `λ·(-x ≥ -1)`:
+Row `E: x + z ≥ 1`, weakening multiplier `λ`, and `x` is the zero-cost root
+literal being weakened out. Weakening adds `λ·(-x ≥ -1)`:
 
 ```
 λ·(x + z ≥ 1)  +  λ·(-x ≥ -1)   =   λ·(z ≥ 0)
@@ -86,9 +105,9 @@ Now suppose `obj_x = 1`, i.e. `s_x = -1`, `rc1(x) = 1`: the ledger pays for
 holds `y_upper(x) = kλ > 0` — paying for `x`'s upper bound — **and**
 `rc1(x) = 1`. These oppose each other (§3, case b).
 
-Mass lands on **both** rows of one column when different resolutions weaken
-the same variable in opposite orientations (`a_k > 0` in one explaining row →
-upper; `a_k < 0` in another → lower), within one conflict or across several.
+Mass lands on **both** rows of one column when weakening removes the same
+variable in opposite orientations (`a_k > 0` in one reason row → upper;
+`a_k < 0` in another → lower).
 
 ## 3. The clash states and the three projections
 
@@ -136,14 +155,16 @@ nowhere.
   prices `y_c = 0` in the knapsack, so it never charges them.
 * `verify_dual` passes on the wasteful states (§1), so nothing trips.
 
-So once conflict weakening parks opposing mass, it stays parked until
-something outside the fixpoint removes it.
+So once weakening parks opposing mass, it stays parked until something outside
+the fixpoint removes it.
 
 ## 5. Measured examples
 
 Both from the OLLLP regression instances that exposed the bug (final ledger
 states, exact arithmetic; the whole-instance mismatch equals the sum of the
-per-column `gap_j`):
+per-column `gap_j`). These were measured under the former conflict-analysis
+weakening; the same clash states arise from root-unit weakening deposits, and
+the projections that resolve them are unchanged:
 
 * **red6, var 150:** `y_l = 262, y_u = 35, s = +35` (unfixed).
   Projection 1 harvests 35 (`y_l → 227, y_u → 0`), projection 3 harvests 35
@@ -156,9 +177,9 @@ per-column `gap_j`):
 These states are enshrined as unit tests of `harvest_domain_pair` in
 `tests/reduced_costs_tests.rs`.
 
-A minimal self-contained instance (found by sweeping the prooflog-fuzz
-generator; pair-waste states are rare there, ≈4 in 200k, vs ≈1 in 6k for
-rc-opposing states) is `instances/fixtures/eager-domain-dual-harvest.lp`:
+The instance `instances/fixtures/eager-domain-dual-harvest.lp` used to exhibit
+the pair-waste harvest under conflict-analysis weakening (lb = 9 with one eager
+cancellation):
 
 ```
 min  x0 + 2 x2 + 3 x3 + 3 x4
@@ -166,9 +187,13 @@ min  x0 + 2 x2 + 3 x3 + 3 x4
      - x0 - 2 x1 - x2 + x3 + x4 = 0
 ```
 
-lb = 9 on both backends, with one eager pair cancellation firing
-(`stats.eager_domain_harvests = 1`; guarded by
-`eager_domain_dual_harvest_fires_mid_run`).
+It no longer does: it is in fact **infeasible** over `[0, 1]`
+(`C0 + 2·C1 ⟹ x0 + x1 = −1`), and without weakening the raw resolvent keeps
+that combination and refutes it. Weakening had relaxed the refutation away and
+stopped at the vacuous finite bound 9. The instance is now a refutation guard
+(`conflict_analysis_refutes_infeasible_box_combination`). To exercise the
+pair-waste harvest itself, `harvest_domain_pair` is unit-tested directly in
+`tests/reduced_costs_tests.rs`.
 
 ## 6. The two issues
 
@@ -232,14 +257,15 @@ a. **Two roles, one number.** `s_j` serves both as *certificate content*
    `rc + box-completions`), after which the ledger could be kept **fully
    canonical at all times** with no cost?
 
-b. **Prevent at the source.** Weakening currently always pays from the box
-   row. When the weakened column holds opposing rc (the §2 example: weaken
-   `a_k > 0` while `rc1(k) > 0`), the deposit + later cancellation is a
+b. **Prevent at the source.** Root-unit weakening (the only remaining source)
+   always pays from the box row. When the weakened column holds opposing rc
+   (weaken `a_k > 0` while `rc1(k) > 0`), the deposit + later cancellation is a
    round-trip. Could the weakening pay **directly from the column's rc**
    (a "weaken against cost" step: consume `min(λ·a_k, rc1)` from `rc1`
    instead of depositing on the upper row), producing the canonical state
    outright? This changes the direction's slack bookkeeping but not its
-   validity.
+   validity. (Removing conflict-analysis weakening already eliminated its share
+   of these round-trips.)
 
 c. **Export-neutral reclaims.** `y_l > 0, s ≤ 0 → y_l -= d, rc1 += d`
    strictly *increases* `δ_∅ + rc1` (a stronger fixing certificate) at zero
@@ -248,12 +274,13 @@ c. **Export-neutral reclaims.** `y_l > 0, s ≤ 0 → y_l -= d, rc1 += d`
    rather than draining it — the opposite risk profile from 6b — but it
    still shifts rc-driven behavior and needs its own A/B.
 
-d. **Do the box rows need explicit duals at all?** They exist so weakening
-   can cancel one column of a shared row without touching the others (§2).
-   Is there a ledger formulation where that cancellation is representable
-   without a per-row multiplier — e.g. a per-(row, column) weakening record
-   folded into the row's effective coefficients — making the wasteful states
-   unrepresentable by construction?
+d. **Do the box rows need explicit duals at all?** They now exist only so
+   root-unit weakening can cancel one column of a shared row without touching
+   the others (§2). Is there a ledger formulation where that cancellation is
+   representable without a per-row multiplier — e.g. a per-(row, column)
+   weakening record folded into the row's effective coefficients — making the
+   wasteful states unrepresentable by construction? (Removing conflict-analysis
+   weakening shrinks how much cites these rows, so this is more tractable now.)
 
 e. **Gap formula as a potential.** `Σ_j gap_j` is exactly the invisible
    bound mass (verified on both instances in §5). Would tracking it as a
