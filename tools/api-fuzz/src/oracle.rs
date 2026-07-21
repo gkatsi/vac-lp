@@ -5,7 +5,7 @@ use std::process::Command;
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::Zero;
-use vac_lp::model::{ConstraintId, VarId};
+use vac_lp::model::ConstraintId;
 use vac_lp::rational::Rational;
 use vac_lp::solver::Solver;
 use vac_lp::vac::ProofSummary;
@@ -115,9 +115,25 @@ impl std::error::Error for DualValidationError {}
 
 /// Validate the complete pure-LP dual in unbounded exact arithmetic.
 ///
-/// Decomposition chain rows are internal to `Solver`. Their free equality
-/// multipliers are reconstructed from the excess-variable residual prices:
-/// each excess variable occurs only as `-e_k` in its chain, so `y_k = r_e_k`.
+/// The certificate is the public row multipliers together with the column
+/// prices reconstructed from them, checked against the reported bound. A
+/// `[0, 1]` variable's column price `c_j - Σ_i y_i A_ij` is dual-feasible at
+/// either sign — the box is two-sided — so it needs no sign check and
+/// contributes `min(price, 0)` to the dual objective.
+///
+/// We deliberately do not compare that reconstructed price to the solver's
+/// exported `reduced_cost`. The solver carries the `[0, 1]` bounds as explicit
+/// internal rows and lets their multipliers absorb the price, so `reduced_cost`
+/// reports the residual *after* those rows — ~0 for a box-pinned variable —
+/// while the price itself lives on internal box rows the public interface does
+/// not export. The two disagreeing is dual degeneracy, not a bug; the bound
+/// check below is what certifies the claim.
+///
+/// Decomposition chain rows are internal to `Solver`, and their free equality
+/// multipliers cannot be recovered from the exported reduced costs — an excess
+/// variable pinned at a box bound carries its dual price on an internal box row,
+/// so its reduced cost reads zero while the chain multiplier is nonzero. The
+/// solver exports the true values through `decomposition_chain_multipliers`.
 pub fn validate_pure_lp_dual(
     solver: &Solver,
     model: &ModelState,
@@ -149,16 +165,25 @@ pub fn validate_pure_lp_dual(
         });
 
         if let Some(decomposition) = &row.decomposition {
-            for (&excess, order) in decomposition
+            let chain_multipliers =
+                solver.decomposition_chain_multipliers(public_constraint_ids[index]);
+            if chain_multipliers.len() != decomposition.excess_vars.len() {
+                return Err(DualValidationError::new(format!(
+                    "row {index}: solver reports {} chain multipliers for {} excess variables",
+                    chain_multipliers.len(),
+                    decomposition.excess_vars.len()
+                )));
+            }
+            for ((&excess, order), multiplier) in decomposition
                 .excess_vars
                 .iter()
                 .zip(decomposition.order_vars.windows(2))
+                .zip(&chain_multipliers)
             {
-                let multiplier = signed_reduced_cost(solver, excess);
                 rows.push(DualRow {
                     terms: vec![(order[0], 1), (excess, -1), (order[1], -1)],
                     rhs: 0,
-                    multiplier,
+                    multiplier: to_big(multiplier),
                 });
             }
         }
@@ -177,13 +202,7 @@ pub fn validate_pure_lp_dual(
         }
     }
 
-    for (index, residual) in residuals.iter().enumerate() {
-        let exported = signed_reduced_cost(solver, index as u32);
-        if residual != &exported {
-            return Err(DualValidationError::new(format!(
-                "column {index} residual mismatch: reconstructed {residual}, exported {exported}"
-            )));
-        }
+    for residual in &residuals {
         if residual < &BigRational::zero() {
             bound += residual;
         }
@@ -196,11 +215,6 @@ pub fn validate_pure_lp_dual(
         )));
     }
     Ok(bound)
-}
-
-fn signed_reduced_cost(solver: &Solver, var: u32) -> BigRational {
-    let var = VarId(var);
-    to_big(&solver.reduced_cost(var, true)) - to_big(&solver.reduced_cost(var, false))
 }
 
 fn to_big(value: &Rational) -> BigRational {

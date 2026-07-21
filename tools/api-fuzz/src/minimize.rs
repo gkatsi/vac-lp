@@ -311,8 +311,11 @@ fn constraint_exists(reference: &IdRef, aliases: &HashSet<String>) -> bool {
 mod tests {
     use super::*;
 
-    /// End-to-end shrink of a padded copy of the committed repeated-solve
-    /// proof-emission fixture. Skipped when the proof checker is absent.
+    /// End-to-end shrink of a padded failing trace. The empty-model proof is a
+    /// stable rejection on both scalar backends (VeriPB refuses a
+    /// `conclusion BOUNDS 0 INF` over an empty database), so it anchors the
+    /// shrink without depending on a solver defect. Skipped when the proof
+    /// checker is absent.
     #[test]
     fn minimizes_a_padded_failure_to_the_fixture() {
         let veripb = Path::new("veripb");
@@ -320,41 +323,21 @@ mod tests {
             eprintln!("skipping: veripb is not available");
             return;
         }
-        let fixture = Path::new("../../instances/incremental-fixtures")
-            .join("dual-residual-mismatch-equality-pair.ndjson");
-        let program = ApiProgram::read(&fixture).unwrap();
-        let mut actions = vec![
-            TraceRecord::AddVariable {
-                objective: 0,
-                result: 0,
-                alias: None,
-                incumbent: false,
-            },
-            TraceRecord::AddConstraint {
-                terms: vec![TraceTerm {
-                    var: IdRef::Id(0),
-                    coefficient: 3,
-                }],
-                rhs: 0,
-                equality: false,
-                result: None,
-                alias: Some("pad".to_owned()),
-            },
-        ];
-        actions.extend(program.actions().iter().cloned());
-        let padded = with_header(&program.records()[0], repair_actions(&actions));
+        // Toggles that leave the empty model empty, so the rejection persists
+        // while ddmin strips them.
+        let mut padded = ApiProgram::empty(500);
+        padded.push(TraceRecord::SetVerifyDualEachIteration { enabled: true });
+        padded.push(TraceRecord::SetFoldMin { value: 5 });
+        padded.push(TraceRecord::SetCollectCertificate { enabled: true });
+        padded.push(TraceRecord::Solve);
 
-        let minimized = minimize_failure(&padded, "InvalidLpDual", veripb).unwrap();
-        assert!(
-            minimized.actions().len() <= program.actions().len(),
-            "the padding is shrunk back out"
-        );
+        let minimized = minimize_failure(&padded, "ProofRejected", veripb).unwrap();
         assert!(
             !minimized.actions().iter().any(|record| matches!(
                 record,
-                TraceRecord::AddConstraint { alias: Some(name), .. } if name == "pad"
+                TraceRecord::SetFoldMin { .. } | TraceRecord::SetVerifyDualEachIteration { .. }
             )),
-            "the row that has nothing to do with the failure is removed"
+            "the toggles that have nothing to do with the rejection are removed"
         );
     }
 

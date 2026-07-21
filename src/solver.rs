@@ -1335,6 +1335,32 @@ impl Solver {
         }
     }
 
+    /// Dual multipliers of the internal chain-equality rows created by
+    /// [`decompose_slack`](Self::decompose_slack) for constraint `c_id`, in the
+    /// order of its excess variables (chain `k` couples order variables `k` and
+    /// `k+1` through excess variable `k`). Empty when the constraint was never
+    /// decomposed.
+    ///
+    /// These free equality multipliers are the only part of the pure-LP dual a
+    /// client cannot reconstruct from the exported row multipliers and reduced
+    /// costs: an excess variable pinned at a `[0, 1]` bound carries its dual
+    /// price on the internal box row, so its exported reduced cost reads zero
+    /// while the chain multiplier is nonzero. The solver holds the true value,
+    /// so it exports it here rather than leaving the client to recover it.
+    pub fn decomposition_chain_multipliers(&self, c_id: ConstraintId) -> Vec<Rational> {
+        let Some(internal_c) = self.public_to_internal_constraint[c_id.0 as usize] else {
+            return Vec::new();
+        };
+        match &self.constraints[internal_c.0 as usize].decomposition {
+            Some(decomposition) => decomposition
+                .chain_constraints
+                .iter()
+                .map(|&chain| to_r(self.rc.rc_slack(chain)))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
+
     /// Current lower bound on the original objective.
     ///
     /// Internally the solver minimises a *shifted* objective in which each
@@ -1922,6 +1948,53 @@ mod tests {
                 (excess_vars[0], -1),
                 (order_vars[1], -1),
             ]
+        );
+    }
+
+    #[test]
+    fn decomposition_chain_multipliers_expose_chain_row_duals() {
+        // A slack decomposition whose excess variable is pinned at a box bound:
+        // its dual price lands on the internal box row, so its reduced cost reads
+        // zero while the chain multiplier is nonzero. The accessor reports the
+        // chain-row slacks directly, one per excess variable, in order.
+        let mut s = Solver::new();
+        let x0 = s.add_variable(0);
+        let x1 = s.add_variable(0);
+        let c0 = s.add_constraint(&[(x1, 1), (x0, -1)], -2, false);
+        let (order, excess) = s.decompose_slack(c0, 3).unwrap();
+        let x7 = s.add_variable(1);
+        s.set_pure_lp(true);
+        let c8 = s.add_constraint(&[(order[0], -1), (x7, 1)], 0, true);
+        s.solve();
+
+        let chain = s.decomposition_chain_multipliers(c0);
+        let internal_c = s.public_to_internal_constraint[c0.0 as usize].unwrap();
+        let expected: Vec<_> = s.constraints[internal_c.0 as usize]
+            .decomposition
+            .as_ref()
+            .unwrap()
+            .chain_constraints
+            .iter()
+            .map(|&id| to_r(s.rc.rc_slack(id)))
+            .collect();
+        assert_eq!(
+            chain.len(),
+            excess.len(),
+            "one multiplier per excess variable"
+        );
+        assert_eq!(
+            chain, expected,
+            "the exported values are the chain-row slacks"
+        );
+        assert_ne!(
+            chain[0],
+            Rational::from(0),
+            "the box-pinned excess variable's chain multiplier is nonzero, \
+             so its reduced cost cannot stand in for it"
+        );
+        assert!(
+            s.decomposition_chain_multipliers(c8).is_empty(),
+            "a constraint that was never decomposed exposes no chain multipliers"
         );
     }
 
