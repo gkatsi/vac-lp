@@ -36,6 +36,8 @@ struct Options {
     corpus_dir: Option<PathBuf>,
     /// Run every program in a child process rather than in this one.
     isolate: bool,
+    /// Also run every program through a binary built for the other backend.
+    both_backends: bool,
     /// How long a child may run before it is killed and reported as a timeout.
     timeout: Duration,
 }
@@ -59,6 +61,7 @@ impl Default for Options {
             other_backend: None,
             corpus_dir: None,
             isolate: false,
+            both_backends: false,
             timeout: DEFAULT_TIMEOUT,
         }
     }
@@ -338,9 +341,22 @@ impl Campaign {
         let artifact = options.artifacts.join(format!("{label}.ndjson"));
         if options.isolate {
             self.run_in_child(program, label, &artifact, options);
+            self.run_on_other_backend(program, label, &artifact, options);
             return;
         }
-        match execute(program, &artifact, config) {
+        self.run_here(program, label, &artifact, options, config);
+        self.run_on_other_backend(program, label, &artifact, options);
+    }
+
+    fn run_here(
+        &mut self,
+        program: &ApiProgram,
+        label: &str,
+        artifact: &Path,
+        options: &Options,
+        config: &ExecuteConfig,
+    ) {
+        match execute(program, artifact, config) {
             Ok(report) => {
                 self.checkpoints += report.checkpoints.len();
                 self.proofs += usize::from(report.proof.is_some());
@@ -350,17 +366,105 @@ impl Campaign {
                 // A history that passed its oracles owes one more property:
                 // running it again reproduces it exactly.
                 if let Err(error) = check_determinism(program, config) {
-                    self.preserve(&Finding::from(&error), label, program, &artifact, options);
+                    self.preserve(
+                        &Finding::from(&error),
+                        label,
+                        program,
+                        artifact,
+                        options,
+                        &reproducer(options),
+                    );
                     return;
                 }
-                if !options.keep_successes {
-                    std::fs::remove_file(&artifact).unwrap_or_else(|error| {
-                        fail(&format!("{}: {error}", artifact.display()));
-                    });
+                if !options.both_backends {
+                    self.discard_artifact(artifact, options);
                 }
             }
-            Err(error) => self.preserve(&Finding::from(&error), label, program, &artifact, options),
+            Err(error) => self.preserve(
+                &Finding::from(&error),
+                label,
+                program,
+                artifact,
+                options,
+                &reproducer(options),
+            ),
         }
+    }
+
+    /// Run the same program through a binary built for the other scalar
+    /// backend, and report what *it* made of it.
+    ///
+    /// Each execution is validated on its own (§5.5): both backends are exact,
+    /// and they round, block and stop in different places, so a difference
+    /// between them is not itself a failure. What this buys is coverage — the
+    /// arithmetic that blocks a step on one backend is not the arithmetic that
+    /// blocks it on the other — at one child process per program.
+    fn run_on_other_backend(
+        &mut self,
+        program: &ApiProgram,
+        label: &str,
+        artifact: &Path,
+        options: &Options,
+    ) {
+        if !options.both_backends {
+            return;
+        }
+        let Some(binary) = other_backend_binary(options) else {
+            fail(&format!(
+                "--both-backends needs a binary built for the {} backend; pass \
+                 --other-backend, or build the sibling described in FUZZING.md §9.5",
+                other_backend()
+            ));
+        };
+        program.write_ndjson(artifact).unwrap_or_else(|error| {
+            fail(&format!("{}: {error}", artifact.display()));
+        });
+        self.programs += 1;
+        let command = replay_command(
+            &binary,
+            artifact,
+            &options.artifacts,
+            &options.veripb,
+            &options.tolerate,
+        );
+        let outcome = run_isolated(command, options.timeout)
+            .unwrap_or_else(|error| fail(&format!("cannot run {}: {error}", binary.display())));
+        // A fixture is named for the backend that found it, since that is the
+        // binary the trace has to be replayed under to see it again.
+        let label = format!("{label}-{}", other_backend());
+        match &outcome {
+            Isolated::Passed {
+                checkpoints,
+                proofs,
+            } => {
+                self.checkpoints += checkpoints;
+                self.proofs += proofs;
+                self.discard_artifact(artifact, options);
+            }
+            // Shrunk by the binary that found it: a trial that reproduces on
+            // this backend says nothing about a failure that only the other one
+            // reaches.
+            failure => self.preserve(
+                &Finding::from_isolated(failure),
+                &label,
+                program,
+                artifact,
+                options,
+                &Reproducer::Isolated {
+                    binary,
+                    timeout: options.timeout,
+                },
+            ),
+        }
+    }
+
+    fn discard_artifact(&self, artifact: &Path, options: &Options) {
+        if options.keep_successes || !artifact.exists() {
+            return;
+        }
+        std::fs::remove_file(artifact).unwrap_or_else(|error| {
+            fail(&format!("{}: {error}", artifact.display()));
+        });
     }
 
     /// Execute one program in a child process, under a wall clock.
@@ -397,10 +501,8 @@ impl Campaign {
             } => {
                 self.checkpoints += checkpoints;
                 self.proofs += proofs;
-                if !options.keep_successes {
-                    std::fs::remove_file(artifact).unwrap_or_else(|error| {
-                        fail(&format!("{}: {error}", artifact.display()));
-                    });
+                if !options.both_backends {
+                    self.discard_artifact(artifact, options);
                 }
             }
             failure => self.preserve(
@@ -409,6 +511,7 @@ impl Campaign {
                 program,
                 artifact,
                 options,
+                &reproducer(options),
             ),
         }
     }
@@ -422,6 +525,7 @@ impl Campaign {
         program: &ApiProgram,
         artifact: &Path,
         options: &Options,
+        reproducer: &Reproducer,
     ) {
         // A non-finding means the generator emitted an off-contract or
         // malformed program — a generator bug, not a solver bug. Surface it, but
@@ -439,31 +543,27 @@ impl Campaign {
         }
         let kind = error.kind.to_ascii_lowercase().replace('_', "-");
         let fixture = options.failures.join(format!("{kind}-{label}.ndjson"));
-        let preserved = match minimize_failure_with(
-            program,
-            &error.kind,
-            &options.veripb,
-            &reproducer(options),
-        ) {
-            Ok(minimized) => {
-                minimized
-                    .write_ndjson(&fixture)
-                    .unwrap_or_else(|write_error| {
-                        fail(&format!("{}: {write_error}", fixture.display()));
+        let preserved =
+            match minimize_failure_with(program, &error.kind, &options.veripb, reproducer) {
+                Ok(minimized) => {
+                    minimized
+                        .write_ndjson(&fixture)
+                        .unwrap_or_else(|write_error| {
+                            fail(&format!("{}: {write_error}", fixture.display()));
+                        });
+                    Some(minimized)
+                }
+                Err(_) => {
+                    std::fs::copy(artifact, &fixture).unwrap_or_else(|copy_error| {
+                        fail(&format!(
+                            "failed to preserve {} as {}: {copy_error}",
+                            artifact.display(),
+                            fixture.display()
+                        ));
                     });
-                Some(minimized)
-            }
-            Err(_) => {
-                std::fs::copy(artifact, &fixture).unwrap_or_else(|copy_error| {
-                    fail(&format!(
-                        "failed to preserve {} as {}: {copy_error}",
-                        artifact.display(),
-                        fixture.display()
-                    ));
-                });
-                ApiProgram::read(&fixture).ok()
-            }
-        };
+                    ApiProgram::read(&fixture).ok()
+                }
+            };
         if let Some(preserved) = &preserved {
             write_observations(preserved, &fixture, options);
         }
@@ -514,6 +614,7 @@ fn parse_args() -> Result<Options, String> {
                 options.corpus_dir = Some(path_value(&mut args, "--corpus-dir")?)
             }
             Some("--isolate") => options.isolate = true,
+            Some("--both-backends") => options.both_backends = true,
             Some("--timeout") => {
                 options.timeout = Duration::from_secs(value(&mut args, "--timeout")?)
             }
@@ -567,6 +668,7 @@ fn usage() {
          \x20                    [--seed-dir DIR]\n\
          \x20                    [--tolerate KIND]... [--histories N]\n\
          \x20                    [--other-backend BINARY] [--isolate] [--timeout SECS]\n\
+         \x20                    [--both-backends]\n\
          \x20      vac-api-fuzz --corpus-dir DIR [--veripb PATH] [--failures DIR]\n\
          \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]\n\
          \x20                                          [--other-backend BINARY]\n\

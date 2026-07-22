@@ -459,6 +459,13 @@ drivers, but validate each execution independently. For each backend check:
 - validity of incumbent witnesses; and
 - deterministic replay within that fixed binary.
 
+`--both-backends` runs a campaign this way: every program goes through this
+binary and then through the sibling built for the other backend (the same
+sibling `--replay` and §9.5 use), and each outcome is judged on its own. A
+failure found there is preserved under a fixture name ending in that backend's
+name, and shrunk by that binary — a trial that reproduces here says nothing
+about a failure only the other backend reaches.
+
 Backend disagreement is useful for prioritizing and diagnosing a case, but is
 not by itself a correctness failure. A dyadic step can be rounded downward or
 abandoned, and even exact executions can reach different valid fixpoints from
@@ -829,9 +836,9 @@ Stages 1 to 3 are complete in `tools/api-fuzz`; stage 4 has begun.
 - **Stage 4** — the libFuzzer frontend over the shared action engine
   (`fuzz/fuzz_targets/api_program.rs`); the second-stage `--corpus-dir`
   revalidation that gives a saved corpus the oracles the hot path skips
-  (§10.2); and subprocess isolation with wall-clock timeouts, under `--isolate`,
-  including isolated shrinking (§10.3). The C++ driver and dyadic/rational
-  campaign coordination are not started.
+  (§10.2); subprocess isolation with wall-clock timeouts, under `--isolate`,
+  including isolated shrinking (§10.3); and dyadic/rational campaign
+  coordination, under `--both-backends` (§5.5). The C++ driver is not started.
 
 Of stage 5, fingerprint deduplication and promotion to
 `instances/incremental-fixtures/` are in; a short campaign runs in ordinary CI
