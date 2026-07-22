@@ -718,14 +718,37 @@ program and write the input trace before invoking the solver.
 
 ### 10.2 Coverage-guided runner
 
-After the action engine is stable, add a `cargo-fuzz` target. Decode libFuzzer's
-byte slice into weighted action decisions using the same state model. Arbitrary
-bytes must always produce a bounded valid program; rejected bytes waste coverage
-feedback.
+`fuzz/fuzz_targets/api_program.rs` is a `cargo-fuzz` target over the same action
+engine. It decodes libFuzzer's byte slice into weighted action decisions using
+the same state model, so the two frontends differ only in where a decision comes
+from: `Choices::index` is answered by a seeded stream for the deterministic
+runner and by the input bytes for this one.
 
-Coverage-guided runs should usually use cheap structural and internal dual
-checks. External VeriPB, cross-backend, and subprocess checks can run when a new
-corpus entry is saved or in a second validation stage.
+Every byte string decodes, including the empty one. Bytes that run out are
+answered as zeroes and end generation, and a decision consumes only as many
+bytes as its range needs — so a flipped byte usually changes one action, and a
+truncated input decodes to a shorter program, which is what makes libFuzzer's
+own shrinking useful here. Rejecting an input would spend a mutation for no
+coverage, so nothing rejects one.
+
+```bash
+cargo +nightly fuzz run api_program                    # dyadic
+cargo +nightly fuzz run --no-default-features api_program   # rational oracle
+```
+
+The target runs the cheap in-process oracles only: the model mirror, incumbent
+witnesses, the exact dual validator in pure-LP mode, and panics. VeriPB is an
+external process per program and would cost three orders of magnitude of
+throughput, so proof checking happens in a second stage over the saved corpus:
+
+```bash
+cargo run --release -p vac-api-fuzz -- --corpus-dir fuzz/corpus/api_program
+```
+
+`--corpus-dir` decodes the same bytes to the same programs and gives each one
+the full campaign treatment — VeriPB, the determinism oracle, alternative
+histories, and minimization of whatever fails. It runs on stable: a corpus is
+bytes, so reading one needs none of the fuzzer's toolchain.
 
 ### 10.3 Isolation and timeouts
 
@@ -757,7 +780,8 @@ tools/api-fuzz/
   src/minimize.rs                Dependency-aware minimizer
   src/corpus.rs                  Trace import/export and deduplication
 fuzz/
-  fuzz_targets/api_program.rs    Optional libFuzzer frontend
+  Cargo.toml                     Own workspace: nightly, sanitizer-instrumented
+  fuzz_targets/api_program.rs    libFuzzer frontend
 instances/incremental-fixtures/  Minimized permanent regressions
 instances/fuzz-seeds/            Larger non-regression seed traces
 ```
@@ -770,7 +794,7 @@ the same action semantics.
 
 ### What has landed
 
-Stages 1 to 3 are in `tools/api-fuzz`, less the two items named below.
+Stages 1 to 3 are complete in `tools/api-fuzz`; stage 4 has begun.
 
 - **Stage 1** — the model-aware generator, the model mirror, the incumbent
   witness, and the per-program VeriPB check.
@@ -783,7 +807,12 @@ Stages 1 to 3 are in `tools/api-fuzz`, less the two items named below.
   automatic replay of every minimized failure against the other scalar backend
   (§9.5).
 
-Stage 4 (libFuzzer, subprocess isolation, the FFI campaign) is not started.
+- **Stage 4** — the libFuzzer frontend over the shared action engine
+  (`fuzz/fuzz_targets/api_program.rs`), and the second-stage `--corpus-dir`
+  revalidation that gives a saved corpus the oracles the hot path skips
+  (§10.2). Subprocess isolation with wall-time enforcement, the C++ driver, and
+  dyadic/rational campaign coordination are not started.
+
 Of stage 5, fingerprint deduplication and promotion to
 `instances/incremental-fixtures/` are in; a short campaign runs in ordinary CI
 through `deterministic_campaign_smoke`, but nothing schedules a long one, and

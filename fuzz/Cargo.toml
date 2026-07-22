@@ -1,0 +1,34 @@
+[package]
+name = "vac-api-fuzz-targets"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+vac-api-fuzz = { path = "../tools/api-fuzz" }
+
+# The scalar backend is chosen the same way as everywhere else: the default is
+# dyadic, and `--no-default-features` builds the rational oracle. A campaign
+# runs one target per backend.
+[features]
+default = ["dyadic"]
+dyadic = ["vac-api-fuzz/dyadic"]
+
+[[bin]]
+name = "api_program"
+path = "fuzz_targets/api_program.rs"
+test = false
+doc = false
+bench = false
+
+# Keep line numbers in the crash reports libFuzzer prints.
+[profile.release]
+debug = 1
+
+# Its own workspace: this crate is built by cargo-fuzz with sanitizer flags and
+# a nightly toolchain, and must not be pulled into an ordinary workspace build.
+[workspace]

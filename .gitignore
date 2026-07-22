@@ -15,3 +15,9 @@
 # Local build / benchmark artifacts
 /vac-lp-dyadic
 /miplib-2017
+
+# Coverage-guided fuzzing (cargo-fuzz): build output, corpora, and crashes
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage

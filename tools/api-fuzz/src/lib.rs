@@ -12,7 +12,7 @@ pub mod state;
 pub use derive::{Derived, derive};
 pub use execute::{
     ExecuteConfig, ExecutionFailure, ExecutionReport, SolveCheckpoint, check_determinism,
-    completed_trace, execute, is_finding,
+    completed_trace, execute, execute_in_memory, is_finding,
 };
 
 /// The scalar backend this binary was built against. A trace's observations are
@@ -36,7 +36,7 @@ pub const fn other_backend() -> &'static str {
         "dyadic"
     }
 }
-pub use generate::{GenerateConfig, generate};
+pub use generate::{Choices, GenerateConfig, generate, generate_from_bytes, generate_with};
 pub use minimize::{MinimizeError, minimize_failure};
 pub use mutate::mutate;
 pub use oracle::{

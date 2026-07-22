@@ -1,5 +1,8 @@
 [workspace]
 members = [".", "tools/api-fuzz", "tools/calibrate"]
+# The libFuzzer targets are built by cargo-fuzz, on nightly and with sanitizer
+# instrumentation. They carry their own workspace and stay out of this one.
+exclude = ["fuzz"]
 
 [package]
 name = "vac-lp"

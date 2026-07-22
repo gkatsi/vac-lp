@@ -6,8 +6,8 @@ use vac_lp::api_trace::TraceRecord;
 
 use vac_api_fuzz::{
     ApiProgram, Derived, ExecuteConfig, ExecutionFailure, GenerateConfig, backend,
-    check_determinism, completed_trace, derive, execute, generate, is_finding, minimize_failure,
-    mutate, other_backend, program_is_valid,
+    check_determinism, completed_trace, derive, execute, generate, generate_from_bytes, is_finding,
+    minimize_failure, mutate, other_backend, program_is_valid,
 };
 
 struct Options {
@@ -29,6 +29,9 @@ struct Options {
     /// A sibling binary built against the other scalar backend, used to replay
     /// every minimized finding. `None` falls back to discovery.
     other_backend: Option<PathBuf>,
+    /// A libFuzzer corpus of raw byte strings to decode and run, instead of
+    /// generating programs from seeds.
+    corpus_dir: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -48,6 +51,7 @@ impl Default for Options {
             histories: 3,
             replay: None,
             other_backend: None,
+            corpus_dir: None,
         }
     }
 }
@@ -70,9 +74,12 @@ fn main() {
     if let Some(path) = &options.minimize {
         minimize(path, &options);
     }
+    let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
+    if let Some(directory) = &options.corpus_dir {
+        validate_corpus(directory, &options, &config);
+    }
     let seed_programs = seed_corpus(&options);
 
-    let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
     let mut campaign = Campaign::default();
     for offset in 0..options.runs {
         let seed = options.seed.wrapping_add(offset);
@@ -86,20 +93,7 @@ fn main() {
                 seed,
             )
         };
-        campaign.run(&program, seed, None, &options, &config);
-        // Each alternative history is a separate execution reaching the same
-        // caller-visible model, or an equivalent one, by another route. It is
-        // validated against the same oracles and never compared with the
-        // program it came from.
-        for history in histories(&program, seed, options.histories) {
-            campaign.run(
-                &history.program,
-                seed,
-                Some(history.name),
-                &options,
-                &config,
-            );
-        }
+        campaign.run_with_histories(&program, &format!("seed-{seed}"), seed, &options, &config);
     }
     campaign.report(options.runs);
     if campaign.failures != 0 {
@@ -155,6 +149,47 @@ fn seed_corpus(options: &Options) -> Vec<ApiProgram> {
     corpus
 }
 
+/// Re-run a libFuzzer corpus under the oracles the coverage-guided target is
+/// too hot to afford.
+///
+/// The target keeps a byte string whenever it reaches new coverage, decoding it
+/// with the shared generator and checking only what is cheap and in-process.
+/// Here the same bytes decode to the same programs and get the full treatment:
+/// VeriPB, the determinism oracle, alternative histories, and minimization of
+/// anything that fails. This is the second stage §10.2 asks for, and it runs on
+/// stable — a corpus is bytes, so reading it needs none of the fuzzer's
+/// toolchain.
+fn validate_corpus(directory: &Path, options: &Options, config: &ExecuteConfig) -> ! {
+    let mut entries: Vec<_> = std::fs::read_dir(directory)
+        .unwrap_or_else(|error| fail(&format!("{}: {error}", directory.display())))
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| path.is_file())
+        .collect();
+    entries.sort();
+    if entries.is_empty() {
+        fail(&format!("{}: no corpus entries", directory.display()));
+    }
+    let mut campaign = Campaign::default();
+    for (index, entry) in entries.iter().enumerate() {
+        let bytes = std::fs::read(entry)
+            .unwrap_or_else(|error| fail(&format!("{}: {error}", entry.display())));
+        let name = entry.file_name().map_or_else(
+            || format!("entry-{index}"),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        let program = generate_from_bytes(&bytes, options.generate);
+        campaign.run_with_histories(
+            &program,
+            &format!("corpus-{name}"),
+            index as u64,
+            options,
+            config,
+        );
+    }
+    campaign.report(entries.len() as u64);
+    std::process::exit(i32::from(campaign.failures != 0));
+}
+
 /// Turn certificate collection on in an imported program that never does.
 ///
 /// A minimized fixture usually has it stripped: whatever it reproduces happens
@@ -208,23 +243,37 @@ struct Campaign {
 }
 
 impl Campaign {
+    /// Execute one program and then the alternative histories that reach the
+    /// same caller-visible model, or an equivalent one, by another route. Each
+    /// is validated against the same oracles and never compared with the program
+    /// it came from. `rotation` picks which transformations this program gets.
+    fn run_with_histories(
+        &mut self,
+        program: &ApiProgram,
+        label: &str,
+        rotation: u64,
+        options: &Options,
+        config: &ExecuteConfig,
+    ) {
+        self.run(program, label, options, config);
+        for history in histories(program, rotation, options.histories) {
+            // A failure is reported and preserved under the transformation's
+            // name, since the derived program, not the one it came from, is what
+            // reproduces it.
+            let derived = format!("{label}-{}", history.name);
+            self.run(&history.program, &derived, options, config);
+        }
+    }
+
     /// Execute one program, preserving and shrinking a failure it exposes.
-    /// `history` names the transformation that derived it, if any: a failure is
-    /// reported and preserved under that name, since the derived program, not
-    /// the one it came from, is what reproduces it.
     fn run(
         &mut self,
         program: &ApiProgram,
-        seed: u64,
-        history: Option<&str>,
+        label: &str,
         options: &Options,
         config: &ExecuteConfig,
     ) {
         self.programs += 1;
-        let label = history.map_or_else(
-            || format!("seed-{seed}"),
-            |name| format!("seed-{seed}-{name}"),
-        );
         let artifact = options.artifacts.join(format!("{label}.ndjson"));
         match execute(program, &artifact, config) {
             Ok(report) => {
@@ -236,7 +285,7 @@ impl Campaign {
                 // A history that passed its oracles owes one more property:
                 // running it again reproduces it exactly.
                 if let Err(error) = check_determinism(program, config) {
-                    self.preserve(&error, &label, program, &artifact, options);
+                    self.preserve(&error, label, program, &artifact, options);
                     return;
                 }
                 if !options.keep_successes {
@@ -245,7 +294,7 @@ impl Campaign {
                     });
                 }
             }
-            Err(error) => self.preserve(&error, &label, program, &artifact, options),
+            Err(error) => self.preserve(&error, label, program, &artifact, options),
         }
     }
 
@@ -341,6 +390,9 @@ fn parse_args() -> Result<Options, String> {
             Some("--histories") => options.histories = value(&mut args, "--histories")?,
             Some("--seed-dir") => options.seed_dir = Some(path_value(&mut args, "--seed-dir")?),
             Some("--replay") => options.replay = Some(path_value(&mut args, "--replay")?),
+            Some("--corpus-dir") => {
+                options.corpus_dir = Some(path_value(&mut args, "--corpus-dir")?)
+            }
             Some("--other-backend") => {
                 options.other_backend = Some(path_value(&mut args, "--other-backend")?)
             }
@@ -391,6 +443,7 @@ fn usage() {
          \x20                    [--seed-dir DIR]\n\
          \x20                    [--tolerate KIND]... [--histories N]\n\
          \x20                    [--other-backend BINARY]\n\
+         \x20      vac-api-fuzz --corpus-dir DIR [--veripb PATH] [--failures DIR]\n\
          \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]\n\
          \x20                                          [--other-backend BINARY]\n\
          \x20      vac-api-fuzz --replay TRACE.ndjson [--veripb PATH]\n\

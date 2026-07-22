@@ -23,14 +23,33 @@ impl Default for GenerateConfig {
     }
 }
 
+/// Below this many actions a program is not worth executing — the model is
+/// still empty — so a spent decision source is asked for a few more rather than
+/// ending generation. The choices it answers with are arbitrary, not invalid.
+const MIN_ACTIONS: usize = 4;
+
 /// Generate a deterministic, structurally valid, witness-backed action trace.
 pub fn generate(seed: u64, config: GenerateConfig) -> ApiProgram {
-    let mut rng = SplitMix64::new(seed);
+    generate_with(&mut SplitMix64::new(seed), config)
+}
+
+/// Decode a byte slice into a program, for the coverage-guided frontend.
+///
+/// Every slice decodes, including an empty one: bytes that run out are answered
+/// as zeroes and end generation. Rejecting an input would spend a mutation for
+/// no coverage, which is the one thing a libFuzzer target must not do.
+pub fn generate_from_bytes(bytes: &[u8], config: GenerateConfig) -> ApiProgram {
+    generate_with(&mut ByteChoices::new(bytes), config)
+}
+
+/// Generate from an arbitrary decision source. Both frontends share this, so
+/// they share the state model, the action weights, and the validity guarantee.
+pub fn generate_with(choices: &mut dyn Choices, config: GenerateConfig) -> ApiProgram {
     let mut state = ModelState::default();
     // An unconstrained configured budget means "choose one", so that some
     // programs exhaust their budget and resume across later solves.
     let budget = if config.budget == u64::MAX {
-        [u64::MAX, u64::MAX, u64::MAX, u64::MAX, 500, 5_000][rng.index(6)]
+        [u64::MAX, u64::MAX, u64::MAX, u64::MAX, 500, 5_000][choices.index(6)]
     } else {
         config.budget
     };
@@ -39,8 +58,11 @@ pub fn generate(seed: u64, config: GenerateConfig) -> ApiProgram {
     state.apply(&collect).expect("certificate action is valid");
     program.push(collect);
 
-    while program.actions().len() < config.max_actions {
-        let action = choose_action(&mut rng, &state, config);
+    let floor = MIN_ACTIONS.min(config.max_actions);
+    while program.actions().len() < config.max_actions
+        && (!choices.spent() || program.actions().len() < floor)
+    {
+        let action = choose_action(choices, &state, config);
         state
             .apply(&action)
             .expect("generator emitted invalid action");
@@ -52,7 +74,7 @@ pub fn generate(seed: u64, config: GenerateConfig) -> ApiProgram {
     program
 }
 
-fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfig) -> TraceRecord {
+fn choose_action(rng: &mut dyn Choices, state: &ModelState, config: GenerateConfig) -> TraceRecord {
     if state.variables.len() < 2 {
         return add_variable(rng, state);
     }
@@ -168,7 +190,7 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
     }
 }
 
-fn add_variable(rng: &mut SplitMix64, state: &ModelState) -> TraceRecord {
+fn add_variable(rng: &mut dyn Choices, state: &ModelState) -> TraceRecord {
     let objective = objective_coefficient(rng);
     // Plant this variable's value in the incumbent assignment that upper
     // bounds are checked against, keeping the incumbent below any cutoff that
@@ -187,13 +209,13 @@ fn add_variable(rng: &mut SplitMix64, state: &ModelState) -> TraceRecord {
 
 /// The proof-certified lane stays within the non-negative objective scope
 /// documented in VERIPB.md.
-fn objective_coefficient(rng: &mut SplitMix64) -> i64 {
+fn objective_coefficient(rng: &mut dyn Choices) -> i64 {
     coefficient(rng).abs()
 }
 
 /// Mostly small values with a deliberate tail of moderate and power-of-two
 /// magnitudes, per the coefficient families in FUZZING.md.
-fn coefficient(rng: &mut SplitMix64) -> i64 {
+fn coefficient(rng: &mut dyn Choices) -> i64 {
     let magnitude = match rng.index(100) {
         0..70 => rng.range_i64(1, 3),
         70..90 => rng.range_i64(1, 32),
@@ -207,7 +229,11 @@ fn coefficient(rng: &mut SplitMix64) -> i64 {
     }
 }
 
-fn add_constraint(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfig) -> TraceRecord {
+fn add_constraint(
+    rng: &mut dyn Choices,
+    state: &ModelState,
+    config: GenerateConfig,
+) -> TraceRecord {
     let (terms, rhs, equality) = random_row(rng, state, config);
     TraceRecord::AddConstraint {
         terms,
@@ -219,7 +245,7 @@ fn add_constraint(rng: &mut SplitMix64, state: &ModelState, config: GenerateConf
 }
 
 fn random_row(
-    rng: &mut SplitMix64,
+    rng: &mut dyn Choices,
     state: &ModelState,
     config: GenerateConfig,
 ) -> (Vec<TraceTerm>, i64, bool) {
@@ -233,7 +259,7 @@ fn random_row(
 /// and zero-coefficient rows. Variables are never repeated within a row: the
 /// solver stores a row as distinct sparse columns and requires combined terms.
 fn random_terms(
-    rng: &mut SplitMix64,
+    rng: &mut dyn Choices,
     state: &ModelState,
     config: GenerateConfig,
 ) -> Vec<TraceTerm> {
@@ -279,7 +305,7 @@ fn random_terms(
 /// Concentrate right-hand sides on feasibility and propagation boundaries
 /// while keeping the planted incumbent assignment satisfied.
 fn right_hand_side(
-    rng: &mut SplitMix64,
+    rng: &mut dyn Choices,
     state: &ModelState,
     terms: &[TraceTerm],
     equality: bool,
@@ -321,6 +347,27 @@ fn right_hand_side(
     candidates[rng.index(candidates.len())]
 }
 
+/// Where a generated program's decisions come from.
+///
+/// The deterministic runner draws them from a seeded stream. The
+/// coverage-guided frontend draws them from libFuzzer's byte slice, so that a
+/// mutated byte is a changed decision and a truncated input is a shorter
+/// program — which is what lets libFuzzer's own shrinking work on a program
+/// rather than on a blob it cannot interpret.
+pub trait Choices {
+    /// A decision in `0..length`. `length` is always positive.
+    fn index(&mut self, length: usize) -> usize;
+
+    /// Whether the source has run out of decisions. A seeded stream never does.
+    fn spent(&self) -> bool {
+        false
+    }
+
+    fn range_i64(&mut self, min: i64, max: i64) -> i64 {
+        min + self.index((max - min + 1) as usize) as i64
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SplitMix64(u64);
 
@@ -336,13 +383,52 @@ impl SplitMix64 {
         value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         value ^ (value >> 31)
     }
+}
 
+impl Choices for SplitMix64 {
     fn index(&mut self, length: usize) -> usize {
         (self.next() % length as u64) as usize
     }
+}
 
-    fn range_i64(&mut self, min: i64, max: i64) -> i64 {
-        min + self.index((max - min + 1) as usize) as i64
+/// Decisions read off a byte slice, one decision at a time.
+///
+/// A decision consumes only as many bytes as its range needs, so flipping a
+/// byte usually changes one decision and leaves the rest of the program intact.
+/// Past the end every decision reads as zero, which keeps decoding total: there
+/// is no such thing as an input this rejects.
+struct ByteChoices<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> ByteChoices<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, position: 0 }
+    }
+
+    fn take(&mut self) -> u8 {
+        let byte = self.bytes.get(self.position).copied().unwrap_or(0);
+        self.position += 1;
+        byte
+    }
+}
+
+impl Choices for ByteChoices<'_> {
+    fn index(&mut self, length: usize) -> usize {
+        if length <= 1 {
+            return 0;
+        }
+        let width = ((usize::BITS - (length - 1).leading_zeros()).div_ceil(8) as usize).min(8);
+        let mut value = 0usize;
+        for _ in 0..width {
+            value = (value << 8) | self.take() as usize;
+        }
+        value % length
+    }
+
+    fn spent(&self) -> bool {
+        self.position >= self.bytes.len()
     }
 }
 
@@ -380,6 +466,67 @@ mod tests {
             {
                 replay.unwrap_or_else(|error| panic!("seed {seed}: {error}"));
             }
+        }
+    }
+
+    /// The contract the coverage-guided frontend rests on: *every* byte string
+    /// decodes to a program the model accepts and the executor can run, so no
+    /// mutation is ever wasted on a rejected input. The corpus here deliberately
+    /// includes the degenerate ends — empty, all-zero, all-ones — because those
+    /// are what a fuzzer starts from.
+    #[test]
+    fn every_byte_string_decodes_to_a_valid_program() {
+        let config = GenerateConfig::default();
+        let mut inputs: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            vec![0],
+            vec![0; 64],
+            vec![0xff; 64],
+            (0..=255u8).collect(),
+        ];
+        let mut rng = SplitMix64::new(7);
+        for length in 1..48 {
+            inputs.push((0..length).map(|_| rng.index(256) as u8).collect());
+        }
+        for bytes in &inputs {
+            let program = generate_from_bytes(bytes, config);
+            assert!(
+                crate::program_is_valid(program.actions()),
+                "{} byte(s) decoded to an invalid program",
+                bytes.len()
+            );
+            assert!(
+                program.actions().len() <= config.max_actions + 1,
+                "{} byte(s) decoded to {} actions",
+                bytes.len(),
+                program.actions().len()
+            );
+            assert!(matches!(program.actions().last(), Some(TraceRecord::Solve)));
+        }
+    }
+
+    /// A shorter input must decode to a program that is no longer, or
+    /// libFuzzer's own shrinking would work against the decoder.
+    #[test]
+    fn decoding_is_deterministic_and_shorter_input_is_no_longer() {
+        let config = GenerateConfig::default();
+        let bytes: Vec<u8> = (0..200u32).map(|index| (index * 37 % 251) as u8).collect();
+        let first = generate_from_bytes(&bytes, config);
+        let second = generate_from_bytes(&bytes, config);
+        assert_eq!(first.to_ndjson().unwrap(), second.to_ndjson().unwrap());
+
+        let mut previous = 0;
+        for length in [0, 1, 4, 16, 64, 200] {
+            let actions = generate_from_bytes(&bytes[..length], config)
+                .actions()
+                .len();
+            // Both may sit at the cap, where the closing solve can make one of
+            // them one action longer than the other.
+            assert!(
+                actions >= previous.min(config.max_actions),
+                "truncating to {length} byte(s) lengthened the program"
+            );
+            previous = actions;
         }
     }
 }

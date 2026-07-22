@@ -63,7 +63,11 @@ impl ExecuteConfig {
         self
     }
 
-    fn without_proof(&self) -> Self {
+    /// Drop proof emission and checking. The coverage-guided frontend runs this
+    /// way: VeriPB is an external process per program, which a run measured in
+    /// executions per second cannot afford, so the proof oracle belongs to the
+    /// second stage that revisits saved corpus entries.
+    pub fn without_proof(&self) -> Self {
         Self {
             proof: false,
             ..self.clone()
@@ -148,6 +152,24 @@ pub fn execute(
     program
         .write_ndjson(&trace_path)
         .map_err(|error| ExecutionFailure::new(0, "TraceWrite", error.to_string()))?;
+    let report = execute_in_memory(program, config)?;
+    report
+        .completed_trace
+        .write_ndjson(trace_path)
+        .map_err(|error| ExecutionFailure::new(0, "TraceWrite", error.to_string()))?;
+    Ok(report)
+}
+
+/// Execute a program without writing a trace beside it.
+///
+/// This is what the coverage-guided frontend runs: there the reproducer is the
+/// byte string libFuzzer already holds, so a file per execution would be pure
+/// overhead on the hot path. Everything else — the oracles, the classification —
+/// is the same as `execute`.
+pub fn execute_in_memory(
+    program: &ApiProgram,
+    config: &ExecuteConfig,
+) -> Result<ExecutionReport, ExecutionFailure> {
     let budget = program_budget(program)?;
     let mut completed = Vec::new();
     let RunOutput {
@@ -156,13 +178,9 @@ pub fn execute(
         tolerated,
     } = catch_panics(|| run_actions(program, budget, config, &mut completed))??;
 
-    let completed_trace = ApiProgram::from_records(completed)
-        .expect("executor preserves the trace header and record schema");
-    completed_trace
-        .write_ndjson(trace_path)
-        .map_err(|error| ExecutionFailure::new(0, "TraceWrite", error.to_string()))?;
     Ok(ExecutionReport {
-        completed_trace,
+        completed_trace: ApiProgram::from_records(completed)
+            .expect("executor preserves the trace header and record schema"),
         checkpoints,
         proof,
         tolerated,
@@ -1091,5 +1109,29 @@ mod tests {
             assert!(report.proof.is_some(), "the program's bound is certified");
             vac_lp::api_trace::replay_file(trace.path()).unwrap();
         }
+    }
+
+    /// The body of `fuzz/fuzz_targets/api_program.rs`, on inputs a fuzzer would
+    /// reach in its first seconds. The target itself is built by cargo-fuzz on
+    /// nightly and never runs in ordinary CI, so what it does is exercised here
+    /// instead: decode arbitrary bytes, run them in memory, and report only what
+    /// `is_finding` calls a finding.
+    #[test]
+    fn the_coverage_guided_target_runs_what_it_decodes() {
+        let config = ExecuteConfig::new("veripb").without_proof();
+        let generate = crate::GenerateConfig {
+            max_actions: 16,
+            ..crate::GenerateConfig::default()
+        };
+        let mut solved = 0;
+        for length in [0usize, 1, 3, 9, 27, 81, 243] {
+            let bytes: Vec<u8> = (0..length).map(|index| (index * 89 % 256) as u8).collect();
+            let program = crate::generate_from_bytes(&bytes, generate);
+            match execute_in_memory(&program, &config) {
+                Ok(report) => solved += report.checkpoints.len(),
+                Err(failure) => assert!(!is_finding(failure.kind), "{failure}"),
+            }
+        }
+        assert!(solved > 0, "no decoded program reached a solve");
     }
 }
