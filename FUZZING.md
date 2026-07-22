@@ -539,6 +539,13 @@ The final mathematical model is the same, but retained state differs. Validate
 each execution independently. Do not treat a difference in bounds, fixings,
 events, or ticks as a failure.
 
+`derive.rs` implements eleven of the transformations above. Still unwritten:
+permuting constraint insertion order, splitting or combining duplicate terms
+within a row, re-encoding a slack variable as a unary decomposition, and
+varying the per-solve budget. A transformation is worth adding only if some
+generated program admits it — `every_transformation_applies_to_some_program`
+holds each one to that.
+
 ## 7. Seed mutation
 
 Once trace replay is the common representation, existing fixtures and captured
@@ -729,6 +736,27 @@ the same action semantics.
 
 ## 12. Staged implementation plan
 
+### What has landed
+
+Stages 1 to 3 are in `tools/api-fuzz`, less the two items named below.
+
+- **Stage 1** — the model-aware generator, the model mirror, the incumbent
+  witness, and the per-program VeriPB check.
+- **Stage 2** — the exact `BigRational` pure-LP dual validator; alternative
+  histories (`derive.rs`), each validated independently; the determinism
+  oracle; and the repeated-solve bound check. Production traces are usable as
+  mutation seeds through `--seed-trace`, but no corpus directory imports them
+  in bulk.
+- **Stage 3** — dependency-aware action deletion and numeric simplification.
+  Minimized cases are not yet replayed through both backends automatically,
+  and observations are not regenerated as formatted JSON.
+
+Stage 4 (libFuzzer, subprocess isolation, the FFI campaign) is not started.
+Of stage 5, fingerprint deduplication and promotion to
+`instances/incremental-fixtures/` are in; a short campaign runs in ordinary CI
+through `deterministic_campaign_smoke`, but nothing schedules a long one, and
+action and state-transition coverage are not tracked.
+
 ### Immediate implementation checklist
 
 1. Create `tools/api-fuzz` with a deterministic, model-aware action generator
@@ -801,7 +829,8 @@ The first usable fuzzer should satisfy all of the following:
 
 1. A seed deterministically produces the same input trace.
 2. Every generated trace is structurally valid and replayable.
-3. Every solve within the documented proof scope is checked by VeriPB.
+3. Every program's bound is checked by VeriPB, at the scope §5.2 documents:
+   one proof per program, of the bound it ends on.
 4. Every finite pure-LP bound is reconstructed and validated exactly with
    `BigRational`.
 5. `add_constraint`, `modify_constraint`, `decompose_slack`, upper-bound
