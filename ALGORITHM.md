@@ -149,6 +149,10 @@ The implemented policy is:
   routinely escapes a backend, so every quotient is taken through checked
   arithmetic and every caller has a defined answer for a quotient the backend
   cannot represent
+- the breakpoint sweep divides values lifted into `Ratio<i64>`, where the
+  denominators multiply, so a quotient of two representable operands need not
+  be representable. A breakpoint carries a slope delta and so cannot be left
+  out of the sweep; the direction is discarded instead
 
 There is no floating-point-style underflow notion. The relevant failure modes
 are integer overflow and backend representability.

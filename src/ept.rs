@@ -3,7 +3,7 @@
 //! Given a direction from conflict analysis, computes the optimal step size k
 //! and applies the EPT update to reduced costs.
 
-use num_traits::{Signed, Zero};
+use num_traits::{CheckedDiv, Signed, Zero};
 
 #[allow(unused_imports)]
 use crate::charge_span;
@@ -27,6 +27,20 @@ use crate::ticks::{
 fn to_r(x: ActiveScalar) -> Rational {
     x.to_rational()
         .expect("active scalar value fits in Ratio<i64>")
+}
+
+/// Exact `a / b`, or `None` when the exact quotient does not fit in
+/// `Ratio<i64>`.
+///
+/// The sweep divides values lifted out of the backend, and division is the one
+/// operation that multiplies denominators: two dyadic values at the bottom of
+/// the exponent range divide to a denominator no `Ratio<i64>` can hold, even
+/// though each operand is representable and the dyadic backend would simply
+/// report the quotient as non-dyadic. `Ratio`'s `Div` panics on that; this
+/// performs the same cross-cancellation and reports it instead.
+#[inline]
+fn checked_ratio_div(a: Rational, b: Rational) -> Option<Rational> {
+    CheckedDiv::checked_div(&a, &b)
 }
 
 /// `Rational` zero, disambiguated from `Scalar::zero` (both traits are in scope
@@ -689,7 +703,12 @@ pub fn compute_step_size_with_buffers(
     for &i in dir.dirty_slacks() {
         let d_i = to_r(dir.slack_coeff(i));
         if d_i > zero {
-            let cap = to_r(rc.rc_slack(i)) / d_i;
+            // A cap that cannot be represented cannot bound `k`, and a step
+            // taken past an unknown cap would drive the slack negative. Give
+            // the direction up instead.
+            let Some(cap) = checked_ratio_div(to_r(rc.rc_slack(i)), d_i) else {
+                return EptStepResult::Discard;
+            };
             hard_cap = Some(match hard_cap {
                 None => cap,
                 Some(prev) => prev.min(cap),
@@ -748,15 +767,26 @@ pub fn compute_step_size_with_buffers(
         if rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
             continue;
         }
+        // Every breakpoint carries a slope delta, so one that cannot be
+        // represented cannot simply be left out: the sweep would then believe
+        // the slope stays favourable past the point where this variable's
+        // reduced cost runs out, and overshoot into negative reduced costs.
+        // Give the direction up instead. Where the true breakpoint lies below
+        // the smallest step the backend can represent, that is not merely
+        // conservative but exact — no positive step is feasible.
         if c_j > zero {
             // Breakpoint where rc1(j) is exhausted.
-            let k_val = to_r(rc.rc1(j)) / c_j;
+            let Some(k_val) = checked_ratio_div(to_r(rc.rc1(j)), c_j) else {
+                return EptStepResult::Discard;
+            };
             buffers.breakpoints.push((k_val, -c_j));
         } else {
             // c_j < 0: gain |c_j| per unit of k until rc0(j) is exhausted.
             let abs_c = -c_j;
             slope += abs_c; // initial slope includes gain from this direction term
-            let k_val = to_r(rc.rc0(j)) / abs_c;
+            let Some(k_val) = checked_ratio_div(to_r(rc.rc0(j)), abs_c) else {
+                return EptStepResult::Discard;
+            };
             buffers.breakpoints.push((k_val, -abs_c));
         }
     }
@@ -1021,11 +1051,20 @@ pub fn prepare_headroom_capped_effects(
             continue;
         }
         let breakpoint = if c_j > zero {
-            to_r(rc.rc1(j)) / c_j
+            checked_ratio_div(to_r(rc.rc1(j)), c_j)
         } else {
-            to_r(rc.rc0(j)) / (-c_j)
+            checked_ratio_div(to_r(rc.rc0(j)), -c_j)
         };
-        if applied_k < breakpoint && breakpoint <= target_k {
+        // These are the breakpoints the sweep already computed, from the same
+        // reduced costs — this runs before the step is applied — so the sweep
+        // would have discarded the direction had one been non-representable.
+        // Should that ever cease to hold, suppress the variable, which is the
+        // established response to a representability failure (§5.2).
+        let crossed = match breakpoint {
+            Some(breakpoint) => applied_k < breakpoint && breakpoint <= target_k,
+            None => true,
+        };
+        if crossed {
             buffers.capped_vars.push(j);
         }
     }
