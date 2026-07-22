@@ -743,6 +743,26 @@ cargo +nightly fuzz run api_program                    # dyadic
 cargo +nightly fuzz run --no-default-features api_program   # rational oracle
 ```
 
+Without `cargo-fuzz` installed, the same build is two commands. The explicit
+`--target` is not optional: it keeps the instrumentation off host build
+scripts, which otherwise fail to link.
+
+```bash
+cd fuzz
+RUSTFLAGS="-Cpasses=sancov-module \
+  -Cllvm-args=-sanitizer-coverage-level=4 \
+  -Cllvm-args=-sanitizer-coverage-inline-8bit-counters \
+  -Cllvm-args=-sanitizer-coverage-pc-table \
+  -Cllvm-args=-sanitizer-coverage-trace-compares \
+  --cfg fuzzing -Cdebug-assertions -Coverflow-checks" \
+  cargo +nightly build --release --target x86_64-unknown-linux-gnu
+./target/x86_64-unknown-linux-gnu/release/api_program -max_total_time=900 corpus/
+```
+
+`-Coverflow-checks` is load-bearing rather than incidental: an ordinary release
+campaign wraps silently where this one panics, and the first defect this target
+found was an unchecked subtraction that only a checked build reports.
+
 The target runs the cheap in-process oracles only: the model mirror, incumbent
 witnesses, the exact dual validator in pure-LP mode, and panics. VeriPB is an
 external process per program and would cost three orders of magnitude of
