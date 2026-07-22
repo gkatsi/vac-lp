@@ -327,15 +327,6 @@ impl std::ops::Mul for Dyadic {
     }
 }
 
-impl std::ops::Div for Dyadic {
-    type Output = Self;
-    #[inline]
-    fn div(self, rhs: Self) -> Self {
-        self.checked_div(rhs)
-            .expect("dyadic division not representable")
-    }
-}
-
 impl std::ops::AddAssign for Dyadic {
     #[inline]
     fn add_assign(&mut self, rhs: Self) {

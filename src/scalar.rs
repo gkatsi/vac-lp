@@ -21,11 +21,11 @@ use crate::rational::{
     floor_toward_zero, round_down,
 };
 use num_traits::{One, Signed, ToPrimitive, Zero};
-use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
+use std::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 
 /// The numeric contract required of a solver scalar backend.
 ///
-/// Infix operators (`+ - * /`, unary `-`, `+= -=`) are the "guaranteed
+/// Infix operators (`+ - *`, unary `-`, `+= -=`) are the "guaranteed
 /// representable" path: like `Ratio<i64>` arithmetic, they panic if the exact
 /// result does not fit. The `checked_*` methods are the disciplined path: they
 /// return `None` exactly when the mathematically exact result is not
@@ -33,6 +33,12 @@ use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 /// quotient), and never round. The algorithm's exactness guarantee lives in
 /// using `checked_*` (and blocking on `None`) everywhere a non-representable
 /// value could otherwise arise.
+///
+/// Division is deliberately **not** among the infix operators. It is the one
+/// operation whose result routinely escapes a backend — every non-dyadic
+/// quotient does, and so does any quotient at the bottom of the exponent range
+/// — so there is no "guaranteed representable" division to offer. Callers use
+/// [`Scalar::checked_div`] / [`Scalar::checked_div_int`] and handle `None`.
 pub trait Scalar:
     Copy
     + Ord
@@ -42,7 +48,6 @@ pub trait Scalar:
     + Add<Output = Self>
     + Sub<Output = Self>
     + Mul<Output = Self>
-    + Div<Output = Self>
     + Neg<Output = Self>
     + AddAssign
     + SubAssign

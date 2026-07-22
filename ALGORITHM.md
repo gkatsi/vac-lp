@@ -145,6 +145,10 @@ The implemented policy is:
   offending variables are also recorded as `rounding_zero`
 - if the accepted step fails in a non-variable update, or if a slack hard cap
   forces `k = 0`, that is treated as an internal algorithm bug
+- division has no infix form: it is the one operation whose exact result
+  routinely escapes a backend, so every quotient is taken through checked
+  arithmetic and every caller has a defined answer for a quotient the backend
+  cannot represent
 
 There is no floating-point-style underflow notion. The relevant failure modes
 are integer overflow and backend representability.
@@ -224,6 +228,12 @@ If a `theta` level produces no improvement, `theta` is decreased and
 
 - `theta / 2`
 - the largest reduced cost still strictly below the current `theta`
+
+The halving is only the accelerator, and a backend need not be able to
+represent it: a value at the bottom of the dyadic exponent range has no
+representable half, whatever its magnitude. The second rule alone already
+decreases `theta` strictly, so it is used on its own when the halving is not
+representable.
 
 ## 7. Propagation
 

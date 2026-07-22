@@ -620,18 +620,20 @@ pub(crate) fn analyze_conflict_with_buffers(
                 .filter(|&(k, _)| !trail.is_fixed(k))
                 .map(|(k, a)| (k, a, rc.knapsack_cost(k)))
                 .collect();
-            vars.sort_by(|a, b| {
-                let ra = if a.1 != 0 {
-                    a.2 / ActiveScalar::from(a.1)
+            // A ratio the backend cannot represent sorts last, as in the
+            // knapsack solver's own ordering.
+            let ratio = |(_, a, c): &(VarId, i64, ActiveScalar)| -> Option<ActiveScalar> {
+                if *a == 0 {
+                    Some(ActiveScalar::from(i64::MAX))
                 } else {
-                    ActiveScalar::from(i64::MAX)
-                };
-                let rb = if b.1 != 0 {
-                    b.2 / ActiveScalar::from(b.1)
-                } else {
-                    ActiveScalar::from(i64::MAX)
-                };
-                ra.cmp(&rb)
+                    c.checked_div_int(*a)
+                }
+            };
+            vars.sort_by(|a, b| match (ratio(a), ratio(b)) {
+                (Some(ra), Some(rb)) => ra.cmp(&rb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
             });
             // Greedy scan to find the split variable (same logic as knapsack solver).
             let mut residual = ActiveScalar::from(matrix.rhs(conflict_c));
@@ -668,10 +670,15 @@ pub(crate) fn analyze_conflict_with_buffers(
             let parts: Vec<String> = vars
                 .iter()
                 .map(|&(k, a, c)| {
-                    let ratio = if a != 0 {
-                        format!("{}", c / ActiveScalar::from(a))
-                    } else {
+                    let ratio = if a == 0 {
                         "∞".to_string()
+                    } else {
+                        // Diagnostic only: a quotient the backend cannot
+                        // represent is reported rather than computed.
+                        match c.checked_div_int(a) {
+                            Some(ratio) => format!("{ratio}"),
+                            None => "n/a".to_string(),
+                        }
                     };
                     let marker = if split_id == Some(k) { ">>" } else { "  " };
                     format!(

@@ -161,9 +161,9 @@ proptest! {
         if let Some(c) = a.checked_mul(b) {
             prop_assert_eq!(a * b, c);
         }
-        if let Some(c) = a.checked_div(b) {
-            prop_assert_eq!(a / b, c);
-        }
+        // Division has no infix counterpart: it is the one operation whose exact
+        // result routinely escapes the backend, so `checked_div` is the only way
+        // to spell it.
         prop_assert_eq!(-a, a.checked_neg().unwrap());
     }
 }

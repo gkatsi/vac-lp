@@ -3675,7 +3675,6 @@ pub fn vac_with_stats(
             // below theta. The halving ensures geometric convergence; the rc
             // jump skips past regions where no variable would be newly fixed.
             let zero = azero();
-            let half_theta = theta / ActiveScalar::from(2i64);
             let mut best_rc = zero;
             for j_idx in 0..nv {
                 let j = crate::model::VarId(j_idx as u32);
@@ -3687,7 +3686,15 @@ pub fn vac_with_stats(
             if best_rc <= zero {
                 break;
             }
-            theta = half_theta.min(best_rc);
+            // The halving is only the accelerator, and it is not always
+            // available: a backend value at the bottom of its representable
+            // range has no representable half. The rc jump alone still
+            // decreases theta strictly (`best_rc < theta` by construction), so
+            // fall back to it rather than treating the missing half as fatal.
+            theta = match theta.checked_div_int(2) {
+                Some(half_theta) => half_theta.min(best_rc),
+                None => best_rc,
+            };
             rc.reset_rounding_zero_flags();
             rc.reset_blocked_constraint_flags();
         }
