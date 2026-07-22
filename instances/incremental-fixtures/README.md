@@ -25,7 +25,28 @@ Each was checked against both scalar backends.
 
 | `foic-watchpoint-rc-step-overflow.ndjson` | fixed | Formerly panicked with an unchecked `Ratio<i64>` subtraction in `num-rational`, reached from a debug watchpoint in `apply_constraint_ept` (`src/vac.rs`) that reported large reduced-cost steps. The watchpoint widened both dual values and subtracted them on *every* updated variable, whether or not debug output was installed — so it was both unchecked arithmetic on a hot path and work nobody was reading. Two values that each fit in `Ratio<i64>` need not have a difference that does: dyadic duals acquire denominators near `2^62`, and subtracting multiplies those out. Fixed by skipping the watchpoint unless debug output is on and taking the difference through `checked_sub_wide`, reporting a step too large to represent instead of computing it — which is the event the watchpoint exists to notice. Dyadic only: rational duals stay in range under the solver's own checked arithmetic. Found by the coverage-guided frontend, whose instrumented build enables overflow checks. Kept as a passing regression fixture; replays cleanly on both backends. |
 
-| `ept-negative-slope-step-lowers-bound.ndjson` | fixed | A repeated solve reported a *lower* bound than the solve before it — δ_∅ fell from ≈ 0.0015 to ≈ −8184 with no model edit in between, breaking monotonicity. Not an overflow: every operation was checked and the resulting dual was still feasible, just far worse. The breakpoint sweep maximizes a concave gain function, so it reads the optimum off the last breakpoint at which the slope was still positive — correct only if the slope started positive. This direction aggregated to `rhs = −523775` with no term to offset it, so the slope was negative at `k = 0`, and the sweep stepped to the first breakpoint anyway, banking `k·rhs < 0`. `apply_constraint_ept` already guarded the same condition in F∅IC; the sweep now discards such a direction, which is the established response (§`EptStepResult::Discard`). Found by the coverage-guided frontend through the repeated-solve bound oracle, on an infeasible-then-modified incremental history. Bounds are unchanged across the regression corpus on both backends. Kept as a passing regression fixture; the property itself is asserted in `tests/ept_tests.rs`, since a bound that merely decreases does not panic. |
+| `ept-negative-slope-step-lowers-bound.ndjson` | fixed | A repeated solve reported a *lower* bound than the solve before it — δ_∅ fell from ≈ 0.0015 to ≈ −8184 with no model edit in between, breaking monotonicity. Not an overflow: every operation was checked and the resulting dual was still feasible, just far worse. The breakpoint sweep maximizes a concave gain function, so it reads the optimum off the last breakpoint at which the slope was still positive — correct only if the slope started positive. This direction aggregated to `rhs = −523775` with no term to offset it, so the slope was negative at `k = 0`, and the sweep stepped to the first breakpoint anyway, banking `k·rhs < 0`. `apply_constraint_ept` already guarded the same condition in F∅IC; the sweep now discards such a direction, which is the established response (§`EptStepResult::Discard`). But the direction should never have been offered: it came from conflict analysis, whose *root* cause is recorded below. Found by the coverage-guided frontend through the repeated-solve bound oracle, on an infeasible-then-modified incremental history. Bounds are unchanged across the regression corpus on both backends. Kept as a passing regression fixture; the property itself is asserted in `tests/ept_tests.rs`, since a bound that merely decreases does not panic. |
+
+Root cause of the same fixture: conflict analysis keeps two candidate
+directions — the conflicting row as seeded, and the final resolvent — scores
+them with a float proxy, and checks only the *winner* for an effective RHS above
+zero. The runner-up was never checked, and `select_fallback` hands it to the
+sweep verbatim when exact validation discards the winner. That is how a
+non-direction reached EPT here: the seed was sound (`R = 1`) and won, and the
+resolvent (`R = −523775`) became the fallback.
+
+The resolvent is vacuous for a reason worth stating, because it is not
+corruption and it is not specific to this instance. `c4: 1048577·x1 ≥ 1`
+conflicts; `c1: x0 − 1048577·x1 ≥ −523776` is the reason that propagated
+`x1 = 0`, and it propagated with slack to spare. Resolving `c4` against `c1` on
+`x1` cancels the coefficient exactly (λ = 1) and yields `x0 ≥ −523775` — valid,
+implied, and satisfied by every point of the box. Cancelling against a
+slack-carrying reason spends the slack, so resolution does not preserve
+violation; this is the ordinary behaviour of pseudo-Boolean conflict analysis,
+not a defect in the resolution step. The defect was recording such a resolvent
+as a candidate. `consider_candidate` now rejects any aggregation whose effective
+RHS is not above zero, which also stops a vacuous resolvent from *winning* the
+proxy score and aborting an analysis that had a usable seed all along.
 
 The remaining files are ordinary regression fixtures, not findings.
 

@@ -157,7 +157,10 @@ The implemented policy is:
   sweep reads the optimum off the last breakpoint at which the slope was still
   positive. That is the optimum only if the slope started positive: a direction
   whose slope is already non-positive at `k = 0` has its optimum there, and is
-  discarded rather than stepped along
+  discarded rather than stepped along. Conflict analysis will not offer such a
+  direction (§9.3), but root-unit weakening can produce one from a sound
+  direction — weakening trades a variable for a constant and may leave an
+  aggregation the box satisfies — so the sweep checks its own precondition
 - the sweep's running slope accumulates one sum per direction term, so it is the
   one quantity that reaches the representable limit by accumulation rather than
   from a single extreme operand. Its additions are checked too, over i128
@@ -443,9 +446,20 @@ conflict row. The solver therefore evaluates both:
 - the initial conflict direction
 - the direction after the single reverse traversal
 
-For each candidate it computes the actual step-size result using the same
-breakpoint and hard-cap logic as EPT. A finite candidate is scored by
-`effective_rhs * step`; an unbounded improving direction is preferred. The
+A candidate must first *be* a direction: its effective RHS must be above zero,
+which says the crisp closure already violates the aggregation. Resolution does
+not preserve that. Cancelling a variable against the reason that propagated it
+spends whatever slack the reason was carrying, and the resolvent can come out
+satisfied by every point of the box — `sum_j c_j x_j >= R` with `R <= 0` and all
+`c_j >= 0` is implied but vacuous. This is ordinary pseudo-Boolean conflict
+analysis behaviour, not an arithmetic fault, and such a resolvent is rejected
+rather than scored: no step along it can gain bound, and every positive step
+loses some. Rejecting it early also keeps a vacuous resolvent from outscoring a
+sound seed and aborting the analysis.
+
+For each surviving candidate the solver computes the actual step-size result
+using the same breakpoint and hard-cap logic as EPT. A finite candidate is
+scored by `effective_rhs * step`; an unbounded improving direction is preferred. The
 selected sparse direction may contain signed variable coefficients,
 inequality-slack coefficients, equality weights, and reduced-cost-fixed
 literals. Fixed literals are interpreted later through the effective RHS.

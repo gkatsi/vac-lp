@@ -409,6 +409,17 @@ impl ConflictBuffers {
         best_score: &mut Option<f64>,
         fallback_score: &mut Option<f64>,
     ) {
+        // A candidate is an aggregation that the crisp closure already
+        // violates, which is what an effective RHS above zero says. Resolution
+        // does not preserve that: cancelling a variable against a reason that
+        // propagated it with slack to spare spends the slack, and the resolvent
+        // can come out satisfied — `Σ c_j x_j ≥ R` with `R ≤ 0` and every
+        // `c_j ≥ 0` is true of every point in the box. Such an aggregation is
+        // not a direction, so do not record it as one: every positive step
+        // along it lowers δ_∅.
+        if effective_rhs_fixed(dir, rc_fixed_set).is_none_or(|r| r <= ActiveScalar::zero()) {
+            return;
+        }
         let Some(score) =
             candidate_proxy_score(dir, rc, rc_fixed_set, &mut self.candidate_breakpoints)
         else {
@@ -1048,6 +1059,46 @@ mod tests {
         assert_eq!(selected.coeff(VarId(0)), r(1));
         assert!(buffers.select_fallback(&mut selected));
         assert_eq!(selected.coeff(VarId(0)), r(2));
+        assert!(!buffers.select_fallback(&mut selected));
+    }
+
+    /// Resolution can produce an aggregation the box already satisfies, once a
+    /// cancellation has spent the slack the reason propagated with. It is not a
+    /// direction — every positive step along it lowers δ_∅ — so it must not be
+    /// held as the runner-up the caller falls back to.
+    #[test]
+    fn a_resolvent_the_box_already_satisfies_is_not_a_candidate() {
+        let rc = ReducedCosts::new(&[2], 0);
+        let mut buffers = super::ConflictBuffers::new(1, 0);
+        let mut best_score = None;
+        let mut fallback_score = None;
+
+        let mut conflicting = Direction::new(1, 0);
+        conflicting.rhs = r(1);
+        conflicting.set_coeff_with_source(VarId(0), r(1), None);
+        buffers.consider_candidate(
+            &conflicting,
+            &rc,
+            &[None],
+            &mut best_score,
+            &mut fallback_score,
+        );
+
+        // `x_0 ≥ -5`: satisfied by every point of the box, so no step along it
+        // can gain bound.
+        let mut vacuous = Direction::new(1, 0);
+        vacuous.rhs = r(-5);
+        vacuous.set_coeff_with_source(VarId(0), r(1), None);
+        buffers.consider_candidate(&vacuous, &rc, &[None], &mut best_score, &mut fallback_score);
+
+        assert!(
+            fallback_score.is_none(),
+            "a vacuous resolvent was kept as the runner-up"
+        );
+        buffers.fallback_available = fallback_score.is_some();
+        let mut selected = Direction::new(1, 0);
+        std::mem::swap(&mut selected, &mut buffers.best_dir);
+        assert_eq!(selected.rhs, r(1));
         assert!(!buffers.select_fallback(&mut selected));
     }
 }
