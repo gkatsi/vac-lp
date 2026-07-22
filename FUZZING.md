@@ -744,9 +744,8 @@ Stages 1 to 3 are in `tools/api-fuzz`, less the two items named below.
   witness, and the per-program VeriPB check.
 - **Stage 2** — the exact `BigRational` pure-LP dual validator; alternative
   histories (`derive.rs`), each validated independently; the determinism
-  oracle; and the repeated-solve bound check. Production traces are usable as
-  mutation seeds through `--seed-trace`, but no corpus directory imports them
-  in bulk.
+  oracle; the repeated-solve bound check; and corpus import, through
+  `--seed-trace` for one trace and `--seed-dir` for a directory of them.
 - **Stage 3** — dependency-aware action deletion and numeric simplification.
   Minimized cases are not yet replayed through both backends automatically,
   and observations are not regenerated as formatted JSON.
