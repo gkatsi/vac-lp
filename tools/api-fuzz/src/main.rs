@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use vac_lp::api_trace::TraceRecord;
+
 use vac_api_fuzz::{
     ApiProgram, Derived, ExecuteConfig, ExecutionFailure, GenerateConfig, check_determinism,
-    derive, execute, generate, is_finding, minimize_failure, mutate,
+    derive, execute, generate, is_finding, minimize_failure, mutate, program_is_valid,
 };
 
 struct Options {
@@ -17,6 +19,7 @@ struct Options {
     keep_successes: bool,
     minimize: Option<PathBuf>,
     seed_trace: Option<PathBuf>,
+    seed_dir: Option<PathBuf>,
     tolerate: Vec<String>,
     /// Alternative histories to run per generated program.
     histories: usize,
@@ -34,6 +37,7 @@ impl Default for Options {
             keep_successes: false,
             minimize: None,
             seed_trace: None,
+            seed_dir: None,
             tolerate: Vec::new(),
             histories: 3,
         }
@@ -55,19 +59,22 @@ fn main() {
     if let Some(path) = &options.minimize {
         minimize(path, &options);
     }
-    let seed_program = options
-        .seed_trace
-        .as_ref()
-        .map(|path| ApiProgram::read(path).unwrap_or_else(|error| fail(&error)));
+    let seed_programs = seed_corpus(&options);
 
     let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
     let mut campaign = Campaign::default();
     for offset in 0..options.runs {
         let seed = options.seed.wrapping_add(offset);
-        let program = seed_program.as_ref().map_or_else(
-            || generate(seed, options.generate),
-            |program| mutate(program, seed),
-        );
+        let program = if seed_programs.is_empty() {
+            generate(seed, options.generate)
+        } else {
+            // Draw from the corpus in turn, so a run of N covers every seed
+            // trace rather than mutating one of them N times.
+            mutate(
+                &seed_programs[(seed % seed_programs.len() as u64) as usize],
+                seed,
+            )
+        };
         campaign.run(&program, seed, None, &options, &config);
         // Each alternative history is a separate execution reaching the same
         // caller-visible model, or an equivalent one, by another route. It is
@@ -87,6 +94,77 @@ fn main() {
     if campaign.failures != 0 {
         std::process::exit(1);
     }
+}
+
+/// The programs a campaign mutates instead of generating, from `--seed-trace`,
+/// `--seed-dir`, or both. Empty when neither was given, which is the generated
+/// campaign.
+///
+/// A directory is read for what it holds rather than for what it should hold: a
+/// committed corpus also carries observations, other formats, and programs
+/// whose preconditions no longer hold, and none of those is a reason to refuse
+/// to start. A named `--seed-trace` is a direct instruction, so a bad one is an
+/// error instead.
+fn seed_corpus(options: &Options) -> Vec<ApiProgram> {
+    let mut corpus = Vec::new();
+    if let Some(path) = &options.seed_trace {
+        corpus.push(ApiProgram::read(path).unwrap_or_else(|error| fail(&error)));
+    }
+    let Some(directory) = &options.seed_dir else {
+        return corpus;
+    };
+    let mut paths: Vec<_> = std::fs::read_dir(directory)
+        .unwrap_or_else(|error| fail(&format!("{}: {error}", directory.display())))
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "ndjson")
+        })
+        .collect();
+    paths.sort();
+    let mut skipped = 0usize;
+    for path in paths {
+        match ApiProgram::read(&path) {
+            Ok(program) if program_is_valid(program.actions()) => {
+                corpus.push(collecting_certificates(program));
+            }
+            _ => skipped += 1,
+        }
+    }
+    println!(
+        "seeded from {} trace(s) in {}{}",
+        corpus.len(),
+        directory.display(),
+        if skipped == 0 {
+            String::new()
+        } else {
+            format!(" ({skipped} skipped as not action-only programs)")
+        }
+    );
+    corpus
+}
+
+/// Turn certificate collection on in an imported program that never does.
+///
+/// A minimized fixture usually has it stripped: whatever it reproduces happens
+/// before proof emission, so shrinking drops the call. Left alone, every
+/// mutation of that seed fails the proof oracle for a reason that belongs to the
+/// seed rather than to the solver, which is exactly the noise `is_finding` was
+/// meant to keep out. The generator opens every program this way, so imports
+/// join the same lane.
+fn collecting_certificates(program: ApiProgram) -> ApiProgram {
+    if program
+        .actions()
+        .iter()
+        .any(|action| matches!(action, TraceRecord::SetCollectCertificate { .. }))
+    {
+        return program;
+    }
+    let mut records = Vec::with_capacity(program.records().len() + 1);
+    records.push(program.records()[0].clone());
+    records.push(TraceRecord::SetCollectCertificate { enabled: true });
+    records.extend(program.actions().iter().cloned());
+    ApiProgram::from_records(records).expect("the imported header is unchanged")
 }
 
 /// Which alternative histories this seed runs. Every program derives the same
@@ -239,6 +317,7 @@ fn parse_args() -> Result<Options, String> {
             }
             Some("--tolerate") => options.tolerate.push(value(&mut args, "--tolerate")?),
             Some("--histories") => options.histories = value(&mut args, "--histories")?,
+            Some("--seed-dir") => options.seed_dir = Some(path_value(&mut args, "--seed-dir")?),
             Some("--help" | "-h") => {
                 usage();
                 std::process::exit(0);
@@ -283,6 +362,7 @@ fn usage() {
         "usage: vac-api-fuzz [--seed N] [--runs N] [--max-vars N] [--max-actions N]\n\
          \x20                    [--budget N] [--veripb PATH] [--artifacts DIR]\n\
          \x20                    [--failures DIR] [--keep-successes] [--seed-trace TRACE]\n\
+         \x20                    [--seed-dir DIR]\n\
          \x20                    [--tolerate KIND]... [--histories N]\n\
          \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]"
     );
