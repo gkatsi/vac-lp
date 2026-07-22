@@ -3,7 +3,7 @@
 //! Given a direction from conflict analysis, computes the optimal step size k
 //! and applies the EPT update to reduced costs.
 
-use num_traits::{CheckedDiv, Signed, Zero};
+use num_traits::{CheckedAdd, CheckedDiv, Signed, Zero};
 
 #[allow(unused_imports)]
 use crate::charge_span;
@@ -41,6 +41,21 @@ fn to_r(x: ActiveScalar) -> Rational {
 #[inline]
 fn checked_ratio_div(a: Rational, b: Rational) -> Option<Rational> {
     CheckedDiv::checked_div(&a, &b)
+}
+
+/// Exact `a + b`, or `None` when the exact sum does not fit in `Ratio<i64>`.
+///
+/// Addition takes the lcm of the denominators, so a sum of two representable
+/// values need not be representable — and `Ratio`'s `Add` panics rather than
+/// reports it. The running slope accumulates one such sum per direction term,
+/// which makes it the one place where an overflow is reached by accumulation
+/// rather than by a single extreme operand. Hence the i128 fallback, which the
+/// breakpoint divisions do without: a breakpoint too fine to represent means no
+/// representable step is feasible anyway, whereas a slope sum that overflows
+/// only in i64 costs an otherwise usable direction.
+#[inline]
+fn checked_ratio_add(a: Rational, b: Rational) -> Option<Rational> {
+    CheckedAdd::checked_add(&a, &b).or_else(|| checked_add_wide(a, b))
 }
 
 /// `Rational` zero, disambiguated from `Scalar::zero` (both traits are in scope
@@ -783,7 +798,11 @@ pub fn compute_step_size_with_buffers(
         } else {
             // c_j < 0: gain |c_j| per unit of k until rc0(j) is exhausted.
             let abs_c = -c_j;
-            slope += abs_c; // initial slope includes gain from this direction term
+            // Initial slope includes the gain from this direction term.
+            let Some(next_slope) = checked_ratio_add(slope, abs_c) else {
+                return EptStepResult::Discard;
+            };
+            slope = next_slope;
             let Some(k_val) = checked_ratio_div(to_r(rc.rc0(j)), abs_c) else {
                 return EptStepResult::Discard;
             };
@@ -853,7 +872,15 @@ pub fn compute_step_size_with_buffers(
             {
                 break 'sweep EptStepResult::Step(cap);
             }
-            slope += delta;
+            // A slope that is not representable cannot be tested against zero,
+            // so the sweep cannot say where the optimum lies. The slope was
+            // positive up to this breakpoint, so stepping to it would still be
+            // feasible and improving, but rather than carry a second partial
+            // exit for a case with no known instance, give the direction up.
+            let Some(next_slope) = checked_ratio_add(slope, *delta) else {
+                break 'sweep EptStepResult::Discard;
+            };
+            slope = next_slope;
             if slope <= zero {
                 break 'sweep if *k_t > zero {
                     EptStepResult::Step(*k_t)
