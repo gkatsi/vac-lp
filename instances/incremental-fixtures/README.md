@@ -3,15 +3,15 @@
 Replayable API traces in the schema of `src/api_trace.rs`. Every file here is
 replayed by `tests/api_trace_tests.rs`. Files whose name starts with `crash-`
 reproduce a panic that is still open, so that test replays them without
-requiring them to return.
+requiring them to return. There are none at present.
 
 Findings below were produced by `tools/api-fuzz` and shrunk by its minimizer.
 Each was checked against both scalar backends.
 
 | Fixture | Classification | Notes |
 |---|---|---|
-| `crash-dyadic-addition-not-representable.ndjson` | **open** | See the note below: `delta_zero` reaches the dyadic rounding of `1/3` and the next exact addition overflows, in `Dyadic::add` (`src/dyadic.rs:308`) under the fuzzer's executor and in the `bound_delta` subtraction (`src/solver.rs:1004`) under `replay_file`, which installs an iteration observer. A decomposed row, a solve, an equality row over two order variables, and a second solve. |
-| `crash-foic-ept-step-overflow.ndjson` | **open** | See the note below. A pure-LP program whose second solve reaches `apply_constraint_ept`'s `overflow!` (`src/vac.rs:4143`), the branch whose own message calls itself "a bug in knapsack or FOIC": the F∅IC step's headroom check lifts `delta_zero` back to a rational and the addition no longer fits. Reached by a row modified from an equality to an inequality, then an equality row pinning the same variable. |
+| `dyadic-significand-exhausted-addition.ndjson` | fixed | Formerly panicked in `Dyadic::add` (`src/dyadic.rs`) under the fuzzer's executor, and in the `bound_delta` subtraction (`src/solver.rs`) under `replay_file`, which installs an iteration observer. A decomposed row, a solve, an equality row over two order variables, and a second solve. See the note below for the condition and the fix. Kept as a passing regression fixture; replays cleanly on both backends. |
+| `foic-ept-step-overflow.ndjson` | fixed | Formerly reached `apply_constraint_ept`'s `overflow!` (`src/vac.rs`), the branch whose own message called itself "a bug in knapsack or FOIC". A pure-LP program: a row modified from an equality to an inequality, then an equality row pinning the same variable. See the note below. Kept as a passing regression fixture; replays cleanly on both backends. |
 | `prooflog-repeated-solve-missing-derived-unit.ndjson` | fixed | A second solve of a single variable under an upper bound left a converged crisp variable without a derived unit: the certificate log was replaced by each solve while the fixing ledger it describes accumulates, so a solve that fixed nothing new discarded the earlier solve's provenance. Fixed by accumulating the log. Kept as a regression fixture. |
 | `dual-residual-mismatch-equality-pair.ndjson` | fixed | Pure-LP solve of two equality rows that pins a variable at a `[0, 1]` box bound. The solver carries box bounds as explicit internal rows, so the pinned variable's dual price sits on its box row and its exported reduced cost reads zero — while the column price reconstructed from the public row multipliers is nonzero. This was an oracle bug: `validate_pure_lp_dual` wrongly required the reconstructed column price to equal the exported reduced cost. The reconstructed price is dual-feasible at either sign for a two-sided box, and the reported bound was correct throughout. Fixed by dropping that cross-check and certifying via the bound alone. Kept as a passing regression fixture. |
 | `pure-lp-decomposition-box-pinned-excess.ndjson` | fixed | Same root cause reaching the decomposition path: a slack decomposition whose excess variable is pinned at a box bound. The oracle reconstructed the hidden chain-equality multiplier from that excess variable's reduced cost, which reads zero because the price is on the box row, so the reconstructed dual fell short of the reported bound (a `dual objective mismatch`, previously masked by the residual cross-check above). Fixed by exporting the chain-row multipliers through `Solver::decomposition_chain_multipliers` and reconstructing from those. Kept as a passing regression fixture. |
@@ -25,30 +25,35 @@ Each was checked against both scalar backends.
 
 The remaining files are ordinary regression fixtures, not findings.
 
-## The condition behind both open crashes
+## Significand exhaustion, and what closed it
 
-The two `crash-` fixtures are one bug, and the panic site is a symptom rather
-than the defect. Each program carries a row with a coefficient of `3`, so a
-step of `1/3` arises, which no dyadic represents. The backend rounds the step
-down to the nearest representable value, as it is allowed to — but the nearest
-dyadic below `1/3` is `floor(2^62/3) · 2^-62`, a 61-bit mantissa sitting at the
-bottom of the exponent range. Once `delta_zero` holds that value it has no
-headroom left, and the *next* exact operation to touch it overflows, wherever
-that happens to be.
+Four fixtures here — the two above plus `domain-dual-harvest-addition-overflow`
+and `theta-halving-not-representable` — were one condition surfacing at
+different call sites.
 
-A 25 000-run campaign over 293 515 programs bears this out: 131 failures, every
-one a crash, folding to five distinct fingerprints across five source lines —
-`dyadic.rs:308`, three separate `overflow!` arms inside `apply_constraint_ept`
-(`vac.rs:4110`, `:4128`, `:4143`), and the `bound_delta` subtraction an
-iteration observer needs (`solver.rs:1004`). The same shape arrives from other
-non-dyadic steps, not just `1/3`: the campaign produced it from `2/5` and `1/9`
-as well. Both fixtures are dyadic-only; the rational backend replays each
-without panicking.
+`delta_zero` converges on the optimum from below. When that optimum is a
+rational no dyadic represents, the approach is an infinite series: each step is
+exactly representable, each partial sum is exactly representable, and each one
+consumes one more bit of a bounded significand. The value in these fixtures is
+`floor(2^62/3) · 2^-62`, which is exactly the 31-term partial sum of the series
+for `1/3`. After about sixty such steps the significand is spent, and the next
+exact operation on `delta_zero` — whichever one comes first — has nowhere to put
+its result.
 
-`domain-dual-harvest-addition-overflow` and `theta-halving-not-representable`
-were this same condition met at two further call sites, and each was fixed
-where it was met — which is why it keeps returning. Fixing the general case
-means bounding mantissa growth when a step is rounded, not hardening the next
-arithmetic site: rounding a step to a representable value keeps that step
-sound, but can leave the accumulated bound with no room for the operation
-after it.
+A 25 000-run campaign over 293 515 programs found 131 failures, every one a
+crash, folding to five fingerprints across five source lines: `Dyadic::add`,
+three separate `overflow!` arms in `apply_constraint_ept`, and the `bound_delta`
+subtraction an iteration observer needs. The same shape arrived from `2/5` and
+`1/9`, not just `1/3`. The two earlier fixtures were this condition met
+elsewhere, and each was fixed at its own call site, which is why it kept
+returning.
+
+Two changes closed it. An intermediate that does not fit now *rejects the step*
+rather than panicking: every such site sits in `apply_constraint_ept`'s
+pre-check phase, before the first mutation, so the row is left exactly as it was
+— the same outcome as choosing step 0 — and blocked for the theta level. And the
+solver now stops when a step gains no more than its convergence tolerance
+(`vac::DEFAULT_TOLERANCE`, `2^-20`), which ends the approach while the
+significand still has room. Together these abandon the series as soon as it
+stops being worth walking, rather than walking it until the arithmetic gives
+out.

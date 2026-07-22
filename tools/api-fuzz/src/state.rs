@@ -330,6 +330,7 @@ impl ModelState {
             }
             TraceRecord::Solve => self.solves += 1,
             TraceRecord::SetFoldMin { .. }
+            | TraceRecord::SetTolerance { .. }
             | TraceRecord::SetVerifyDualEachIteration { .. }
             | TraceRecord::SetCollectCertificate { .. } => {}
             TraceRecord::ObserveSolve { .. } => {

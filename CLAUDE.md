@@ -33,6 +33,10 @@ regression. All must pass before merging.
   - `rc1(j) = max(−rc[j], 0)` — cost of setting x_j = 1.
 - **rc_slack[i]** — dual multiplier for constraint i (also called the slack reduced cost).
 - **θ (theta)** — variable-fixing threshold; halved each pass when no progress.
+- **tolerance** — convergence tolerance (default `2^-20`, `Solver::set_tolerance`).
+  The loop stops when θ falls to it, or when a step gains bound but no more than
+  it. A step gaining *nothing* does not stop the loop — that means θ is still too
+  coarse, and the schedule lowers it instead.
 - **EPT** — Elementary Projection Transform: updates rc, rc_slack, delta_zero by applying a direction.
 - **Direction** — a set of per-constraint coefficients d_E computed by conflict analysis.
 - **F∅IC** — preprocessing pass that tightens the bound constraint-by-constraint before the VAC loop.

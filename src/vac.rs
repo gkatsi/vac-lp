@@ -104,6 +104,10 @@ pub struct VacStats {
     pub foic_passes: u64,
     /// Number of completed VAC theta-level iterations.
     pub theta_levels: u64,
+    /// Number of theta levels that ended the loop by gaining no more than the
+    /// convergence tolerance. At most one per solve; zero means the loop ended
+    /// for one of the other reasons.
+    pub tolerance_stops: u64,
     /// Number of conflict analyses attempted inside VAC.
     pub conflict_analyses: u64,
     /// Number of successful EPT steps applied.
@@ -1016,6 +1020,19 @@ struct RootClosureCache {
 
 /// Default geometric-fold floor (see [`RootClosureCache::fold_min`]).
 pub const DEFAULT_FOLD_MIN: usize = 64;
+
+/// Default convergence tolerance, `2^-20`.
+///
+/// Two things are measured against it: the variable-fixing threshold theta,
+/// which stops the loop once it falls this low, and the bound gained by a theta
+/// level, which stops the loop once a level gains no more than this.
+///
+/// A power of two rather than a round decimal, so the value is exact in both
+/// scalar backends. It is also far below the granularity that can matter: the
+/// bound is consumed as `ceil(delta_zero)`, so refining it by `2^-20` cannot
+/// change what a caller sees unless it crosses an integer, and a level gaining
+/// that little is not about to cross one.
+pub const DEFAULT_TOLERANCE: Rational = Rational::new_raw(1, 1 << 20);
 
 /// Largest propagated suffix rolled back through variable incidences.
 ///
@@ -1985,6 +2002,24 @@ fn weaken_direction_with_root_units(
 /// 3. **Dual sign**: `rc_slack[i] ≥ 0` for every inequality constraint.
 ///
 /// Uses `BigRational` for accumulation to avoid i64 overflow in the sums.
+/// Whether the bound moved since `entry`, but by no more than `tolerance`.
+///
+/// This is the convergence test. A step that gains nothing is not convergence —
+/// the schedule has other reasons to take a zero-gain step, and lowering theta
+/// is its answer to them. A step that gains a little is the tail of a bound
+/// approaching a value it will never quite reach, which is both the point at
+/// which further work stops being worth its cost and the point at which an
+/// exact backend starts running out of significand to express the next
+/// increment in.
+///
+/// A difference the comparison arithmetic cannot express counts as real
+/// progress: this is a stopping rule for a converging bound, not another way
+/// for arithmetic to end a solve.
+fn step_gain_is_negligible(rc: &ReducedCosts, entry: Rational, tolerance: Rational) -> bool {
+    checked_add_wide(to_r(rc.delta_zero()), -entry)
+        .is_some_and(|gain| gain > rzero() && gain <= tolerance)
+}
+
 fn verify_dual(matrix: &ConstraintMatrix, obj: &[i64], rc: &ReducedCosts, label: &str) {
     use num_bigint::BigInt;
     use num_rational::Ratio as BigRatio;
@@ -3005,6 +3040,7 @@ pub fn vac(
         verify_dual_each_iteration,
         false,
         DEFAULT_FOLD_MIN,
+        DEFAULT_TOLERANCE,
         &mut VacStats::default(),
         &mut CertLog::new(verify_dual_each_iteration),
         None,
@@ -3022,6 +3058,7 @@ pub fn vac_with_stats(
     verify_dual_each_iteration: bool,
     pure_lp: bool,
     fold_min: usize,
+    tolerance: Rational,
     stats: &mut VacStats,
     cert: &mut CertLog,
     out_crisp: Option<&mut Vec<Option<bool>>>,
@@ -3135,7 +3172,9 @@ pub fn vac_with_stats(
     // Computed *after* FOIC, which has already mutated `rc`/`rc_fixed_set`.
     let mut rc_fix_bound = upper_bound.map(|_| max_unfixed_rc(nv, rc, &crisp_set, &rc_fixed_set));
 
-    let epsilon = Rational::new(1i64, 1_000_000i64);
+    // The caller's convergence tolerance, floored at zero: a negative one would
+    // mean "never stop", which no schedule below is written to survive.
+    let tolerance = tolerance.max(rzero());
 
     // Auto-select initial theta: max rc side over all vars.
     let mut theta = initial_theta(nv, rc);
@@ -3152,16 +3191,20 @@ pub fn vac_with_stats(
     let mut replay = Vec::<ReplayEntry>::new();
     let mut replay_pending = false;
 
-    while to_r(theta) >= epsilon {
+    while to_r(theta) >= tolerance {
         if ticks.budget_exceeded() {
             finish!(StopReason::BudgetExhausted);
         }
 
+        // The bound this theta level starts from, to measure what it gained.
+        let level_entry_bound = to_r(rc.delta_zero());
         let mut improved = false;
         let mut theta_blocked = false;
         let mut consecutive_discards: u32 = 0;
 
         loop {
+            // The bound this pass starts from, to measure what a step gained.
+            let step_entry_bound = to_r(rc.delta_zero());
             if ticks.budget_exceeded() {
                 finish!(StopReason::BudgetExhausted);
             }
@@ -3531,6 +3574,10 @@ pub fn vac_with_stats(
                         ticks: ticks.elapsed(),
                         num_fixed: rc_fixed.len(),
                     });
+                    if step_gain_is_negligible(rc, step_entry_bound, tolerance) {
+                        stats.tolerance_stops += 1;
+                        finish!(StopReason::VACConsistent);
+                    }
                 }
                 EptStepResult::HeadroomCappedStep {
                     applied_k,
@@ -3669,6 +3716,24 @@ pub fn vac_with_stats(
             num_fixed: rc_fixed.len(),
         });
         stats.theta_levels += 1;
+
+        // Stop once a theta level gains something, but no more than the
+        // tolerance. What is left to win is finer than the caller asked to
+        // distinguish, and chasing it is how `delta_zero` walks toward values
+        // the backend cannot refine.
+        //
+        // A level that gains *nothing* is a different case and must not stop
+        // the loop: theta is simply still too coarse to fix anything, and the
+        // schedule's answer is to lower it and try again. Only a level that
+        // moved the bound a little says the bound is converging.
+        //
+        // An unrepresentable difference counts as real progress: the tolerance
+        // is a stopping rule for a converging bound, not another way for
+        // arithmetic to end a solve.
+        if step_gain_is_negligible(rc, level_entry_bound, tolerance) {
+            stats.tolerance_stops += 1;
+            break;
+        }
 
         if !improved || theta_blocked {
             // Next theta is the smaller of theta/2 and the largest rc strictly
@@ -3866,6 +3931,13 @@ fn foic_pass(
     for idx in 0..matrix.num_constraints() {
         let c_id = ConstraintId(idx as u32);
 
+        // A row whose step was rejected as not representable stays blocked
+        // until the next theta decrease. Rebuilding its knapsack would only
+        // reach the same rejection.
+        if rc.blocked_constraint(c_id) {
+            continue;
+        }
+
         charge_span!(ticks, F0IC_CONSTRAINT_BETA, "f0ic_constraint");
 
         // Build knapsack variables from this constraint row, excluding RC-fixed
@@ -3979,13 +4051,22 @@ fn apply_constraint_ept(
     let zero = rzero();
     let rc_safe_max = Rational::from(RC_SAFE_MAX);
 
-    // ── Helper: non-variable overflow in FOIC EPT is a bug ──────────────
+    // ── Helper: an intermediate that does not fit rejects the step ──────
+    //
+    // Every use is in the pre-check phase below, before the first mutation, so
+    // returning here leaves this constraint exactly as it was — equivalent to
+    // choosing step 0, the same decision the representability checks make.
+    //
+    // This is reachable, not a bug. `delta_zero` converges toward the optimum
+    // through exactly representable increments, each consuming one more bit of
+    // a bounded significand; once it nears a value the backend cannot refine
+    // further, an intermediate here no longer fits. Blocking the constraint
+    // keeps the next pass from rebuilding the same knapsack to fail the same
+    // way, and the flag clears on the next theta decrease.
     macro_rules! overflow {
         () => {{
-            panic!(
-                "apply_constraint_ept: overflow on C{} with k={} — step size too large (bug in knapsack or FOIC)",
-                c_id.0, k
-            );
+            rc.set_blocked_constraint(c_id, true);
+            return false;
         }};
     }
 
@@ -3997,9 +4078,11 @@ fn apply_constraint_ept(
         None => overflow!(),
     };
     // Representable in the active backend? (identity for Rational; the
-    // power-of-two test for Dyadic). Not representable → skip this constraint.
+    // power-of-two test for Dyadic). Not representable rejects the step, on the
+    // same terms as `overflow!`: nothing has been mutated, so the row is left as
+    // it was and blocked for this theta level.
     let Some(new_slack) = ActiveScalar::from_rational(new_slack) else {
-        return false;
+        overflow!();
     };
 
     // ── Pre-check k × rhs (will be reduced by fixed-variable contributions) ─
@@ -4148,7 +4231,7 @@ fn apply_constraint_ept(
         overflow!();
     }
     let Some(new_delta_zero) = ActiveScalar::from_rational(new_delta_zero) else {
-        return false;
+        overflow!();
     };
 
     // ── All checks passed — apply: δ_∅ first, then per-variable ─────────

@@ -215,12 +215,32 @@ impl ReducedCosts {
         }
         self.materialize_fixing(j, v);
         let banked = if v { self.rc1(j) } else { self.rc0(j) };
-        if banked > ActiveScalar::zero() {
-            let s = self.rc[j.0 as usize];
-            self.rc[j.0 as usize] = if v { s + banked } else { s - banked };
-            self.unit_multiplier[j.0 as usize] += banked;
-            self.delta_zero += banked;
+        if banked <= ActiveScalar::zero() {
+            return banked;
         }
+        // The three updates are one move: the cost leaves the reduced cost,
+        // appears on the unit multiplier, and lands in the bound. Only the
+        // whole move keeps the dual feasible, so unless every part of it is
+        // representable, none of it happens and nothing is banked. Declining
+        // costs bound and nothing else — the fixing itself stands, its unit
+        // multiplier simply stays where it was, and a later call can bank it
+        // once `delta_zero` has room again.
+        let s = self.rc[j.0 as usize];
+        let moved = if v {
+            s.checked_add(banked)
+        } else {
+            s.checked_sub(banked)
+        };
+        let (Some(new_rc), Some(new_multiplier), Some(new_delta_zero)) = (
+            moved,
+            self.unit_multiplier[j.0 as usize].checked_add(banked),
+            self.delta_zero.checked_add(banked),
+        ) else {
+            return ActiveScalar::zero();
+        };
+        self.rc[j.0 as usize] = new_rc;
+        self.unit_multiplier[j.0 as usize] = new_multiplier;
+        self.delta_zero = new_delta_zero;
         banked
     }
 

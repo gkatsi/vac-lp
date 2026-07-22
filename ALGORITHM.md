@@ -244,6 +244,32 @@ representable half, whatever its magnitude. The second rule alone already
 decreases `theta` strictly, so it is used on its own when the halving is not
 representable.
 
+### 6.4 Convergence Tolerance
+
+The loop stops when `theta` falls to the configured tolerance, and also when a
+step or a whole `theta` level gains no more bound than it. The default is
+`2^-20` (`vac::DEFAULT_TOLERANCE`), settable through `Solver::set_tolerance`.
+
+A step that gains *nothing* does not stop the loop. That is a different
+situation with its own answer: `theta` is still too coarse to fix anything, and
+the schedule lowers it and tries again. Only a step that moved the bound a
+little says the bound is converging.
+
+The rule matters more than the constant. `delta_zero` approaches the optimum
+from below, and when that optimum is a rational the backend cannot represent,
+the approach is an infinite series — each step exactly representable, each
+partial sum exactly representable, each one consuming one more bit of a bounded
+significand. Left alone, an exact backend walks that series until it runs out of
+significand and the next operation on `delta_zero` has nowhere to go. The
+tolerance ends the walk while there is still room, and gives up only bound that
+was never going to arrive: the result is consumed as `ceil(delta_zero)`, which
+a final `2^-20` cannot change unless it crosses an integer, and a step gaining
+that little is not about to cross one.
+
+Stopping early only forgoes improvement. The bound remains a valid lower bound
+at any tolerance, and the dual that certifies it remains feasible — it is simply
+a less optimal dual.
+
 ## 7. Propagation
 
 Propagation on a constraint has two logically distinct parts.

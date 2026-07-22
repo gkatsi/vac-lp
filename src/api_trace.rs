@@ -172,6 +172,10 @@ pub enum TraceRecord {
     SetFoldMin {
         value: usize,
     },
+    /// Convergence tolerance, as a rational string (`"1/1048576"`).
+    SetTolerance {
+        value: String,
+    },
     SetCollectCertificate {
         enabled: bool,
     },
@@ -457,6 +461,7 @@ fn replay_record(
         }
         TraceRecord::SetPureLp { enabled } => solver.set_pure_lp(*enabled),
         TraceRecord::SetFoldMin { value } => solver.set_fold_min(*value),
+        TraceRecord::SetTolerance { value } => solver.set_tolerance(parse_rational(value)?),
         TraceRecord::SetCollectCertificate { enabled } => {
             solver.set_collect_certificate(*enabled);
         }

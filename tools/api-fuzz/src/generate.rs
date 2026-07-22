@@ -112,6 +112,7 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
         choices.extend([6; 3]);
     }
     choices.extend([7; 3]);
+    choices.extend([8; 3]);
 
     match choices[rng.index(choices.len())] {
         0 => add_variable(rng, state),
@@ -154,6 +155,14 @@ fn choose_action(rng: &mut SplitMix64, state: &ModelState, config: GenerateConfi
         6 => TraceRecord::SetPureLp { enabled: true },
         7 => TraceRecord::SetFoldMin {
             value: [0, 1, 2, usize::MAX][rng.index(4)],
+        },
+        // Powers of two only: the tolerance is compared against exact scalars,
+        // and a coarse one is the interesting case (it stops the loop early,
+        // which must still leave a valid lower bound). Nothing below the
+        // default, which would spend the campaign's budget chasing increments
+        // the bound does not need.
+        8 => TraceRecord::SetTolerance {
+            value: format!("1/{}", 1u64 << [1, 4, 10, 20][rng.index(4)]),
         },
         _ => unreachable!(),
     }

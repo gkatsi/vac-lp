@@ -26,8 +26,8 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
 use crate::vac::{
-    CertLog, DEFAULT_FOLD_MIN, InfeasibilitySource, ProofEmitError, ProofGoal, ProofSummary,
-    RcFixGroup, StopReason, VacEvent, VacStats, emit_prooflog, vac_with_stats,
+    CertLog, DEFAULT_FOLD_MIN, DEFAULT_TOLERANCE, InfeasibilitySource, ProofEmitError, ProofGoal,
+    ProofSummary, RcFixGroup, StopReason, VacEvent, VacStats, emit_prooflog, vac_with_stats,
 };
 
 /// Why [`Solver::write_prooflog`] could not produce a proof log.
@@ -472,6 +472,10 @@ pub struct Solver {
     /// [`vac::DEFAULT_FOLD_MIN`]; exposed for tuning and the fold differential
     /// test via [`set_fold_min`](Self::set_fold_min).
     fold_min: usize,
+    /// Convergence tolerance: the loop stops once theta falls to it, or once a
+    /// whole theta level gains no more bound than it. Defaults to
+    /// [`vac::DEFAULT_TOLERANCE`]; see [`set_tolerance`](Self::set_tolerance).
+    tolerance: Rational,
     /// Whether to collect per-fixing dual certificates during `solve()` for
     /// export. Independent of `verify_dual_each_iteration`: collection is cheap
     /// (a multiplier snapshot per fixing event), the per-iteration verify is not.
@@ -588,6 +592,7 @@ impl Solver {
             verify_dual_each_iteration: false,
             pure_lp: false,
             fold_min: DEFAULT_FOLD_MIN,
+            tolerance: DEFAULT_TOLERANCE,
             collect_certificate: false,
             certificate_complete: false,
             certificate_gap: false,
@@ -695,6 +700,7 @@ impl Solver {
             verify_dual_each_iteration: false,
             pure_lp: false,
             fold_min: DEFAULT_FOLD_MIN,
+            tolerance: DEFAULT_TOLERANCE,
             collect_certificate: false,
             certificate_complete: false,
             certificate_gap: false,
@@ -735,6 +741,7 @@ impl Solver {
             || self.verify_dual_each_iteration
             || self.pure_lp
             || self.fold_min != DEFAULT_FOLD_MIN
+            || self.tolerance != DEFAULT_TOLERANCE
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1000,12 +1007,10 @@ impl Solver {
                     } => (IterPhase::Vac, bound, theta, t, num_fixed),
                 };
                 let bound = bound + bound_offset;
-                let bound_delta = checked_add_wide(bound, -prev_bound).unwrap_or_else(|| {
-                    panic!(
-                        "IterationInfo bound_delta overflow: bound={} prev_bound={}",
-                        bound, prev_bound
-                    )
-                });
+                // Reporting must never end a solve. A difference these two
+                // cannot express is a fact about the observer's arithmetic, not
+                // about the bound, so report no delta and carry on.
+                let bound_delta = checked_add_wide(bound, -prev_bound).unwrap_or_else(rzero);
                 on_iter(IterationInfo {
                     phase,
                     bound,
@@ -1023,6 +1028,7 @@ impl Solver {
             self.verify_dual_each_iteration,
             self.pure_lp,
             self.fold_min,
+            self.tolerance,
             &mut vac_stats,
             &mut cert,
             Some(&mut self.bc_closure),
@@ -1244,6 +1250,30 @@ impl Solver {
     pub fn set_fold_min(&mut self, fold_min: usize) {
         self.record_api_call(TraceRecord::SetFoldMin { value: fold_min });
         self.fold_min = fold_min;
+    }
+
+    /// Set the convergence tolerance. The VAC loop stops once the
+    /// variable-fixing threshold theta falls to it, and once a whole theta level
+    /// gains no more bound than it.
+    ///
+    /// Defaults to [`DEFAULT_TOLERANCE`] (`2^-20`). The bound is consumed as
+    /// `ceil(delta_zero)`, so a tolerance well below 1 costs nothing a caller
+    /// can observe while keeping the solver from chasing increments it cannot
+    /// represent. Raising it stops sooner and weakens the bound; lowering it
+    /// runs longer for less. A negative value is treated as zero.
+    ///
+    /// The bound stays a valid lower bound at any tolerance: stopping early
+    /// only forgoes improvement, it never overstates.
+    pub fn set_tolerance(&mut self, tolerance: Rational) {
+        self.record_api_call(TraceRecord::SetTolerance {
+            value: tolerance.to_string(),
+        });
+        self.tolerance = tolerance;
+    }
+
+    /// The convergence tolerance in force.
+    pub fn tolerance(&self) -> Rational {
+        self.tolerance
     }
 
     /// Enable or disable collection of per-fixing dual certificates during

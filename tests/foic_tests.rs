@@ -1,3 +1,5 @@
+#[cfg(not(feature = "dyadic"))]
+use vac_lp::model::ConstraintId;
 use vac_lp::model::{ModelBuilder, VarId};
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::scalar::{a as r, ar as rat};
@@ -332,21 +334,23 @@ fn equality_rhs_zero_zero_rc_variable_nonnegative_bound() {
 
 // ── Large-cost: overflow handled with i128 intermediates ─────────────────────
 
-// Triggers a Rational-backend numerator overflow (L*7 > i64::MAX); the dyadic
-// backend reaches this state via a different (blocking) path, so the panic is
-// Rational-specific.
+// Rational-specific: on the dyadic backend this row's step coarsens to zero
+// before `apply_constraint_ept` is reached, so the overflow path below is never
+// entered there.
 #[cfg(not(feature = "dyadic"))]
 #[test]
-#[should_panic(expected = "step size too large")]
-fn large_cost_overflow_panics() {
+fn large_cost_overflow_rejects_the_step_and_blocks_the_row() {
     // C: 6*x0 + x1 >= 7,  obj = [1537228672809129301, 1].
     //
-    // Knapsack y_c = 1537228672809129301/6.
-    // apply_constraint_ept would compute k * rhs = (L/6)*7:
-    //   numerator L*7 = 10_760_600_709_663_905_107 > i64::MAX.
+    // Knapsack y_c = 1537228672809129301/6, so `apply_constraint_ept` computes
+    // k * rhs = (L/6)*7, whose numerator L*7 = 10_760_600_709_663_905_107
+    // exceeds i64::MAX.
     //
-    // This overflow indicates a step-size bug — it should panic rather than
-    // silently discard the EPT.
+    // An intermediate that does not fit rejects the step. Nothing has been
+    // mutated at that point, so the row is left exactly as it was — the same
+    // outcome as choosing step 0 — and blocked, so the next pass does not
+    // rebuild the same knapsack to fail the same way. The bound simply does not
+    // improve here, which is sound: it is a lower bound.
     let mut b = ModelBuilder::new();
     let x0 = b.add_variable(1537228672809129301_i64);
     let x1 = b.add_variable(1);
@@ -365,5 +369,15 @@ fn large_cost_overflow_panics() {
         &mut Vec::<Option<bool>>::new(),
         &mut Vec::<(VarId, bool)>::new(),
         false,
+    );
+
+    assert!(
+        rc.blocked_constraint(ConstraintId(0)),
+        "the row whose step did not fit is blocked"
+    );
+    assert_eq!(
+        rc.delta_zero(),
+        rat(0, 1),
+        "a rejected step leaves the bound where it was"
     );
 }

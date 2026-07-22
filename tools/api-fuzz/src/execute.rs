@@ -596,6 +596,9 @@ fn apply_solver_action(
         }
         TraceRecord::SetPureLp { enabled } => solver.set_pure_lp(*enabled),
         TraceRecord::SetFoldMin { value } => solver.set_fold_min(*value),
+        TraceRecord::SetTolerance { value } => {
+            solver.set_tolerance(parse_rational(value, action_index)?);
+        }
         TraceRecord::SetCollectCertificate { enabled } => {
             solver.set_collect_certificate(*enabled);
         }

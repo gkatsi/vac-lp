@@ -321,11 +321,15 @@ fn regression_test_instances_match_expected_bounds() {
         ),
         ("negative-objective.lp", SolveResult::VACConsistent, r(-3)),
         (
-            // Re-pinned: dropping conflict-analysis weakening changed this
-            // trajectory (3417968/1953125 before). Still dual-certified.
+            // Re-pinned twice: dropping conflict-analysis weakening changed
+            // this trajectory (3417968/1953125 before), then the convergence
+            // tolerance ended its tail (610351038212/152587890625 before).
+            // This bound converges on 4 from below through fifths, so the
+            // tolerance gives up the last 4.4e-6 of a bound that was never
+            // going to reach it. Same ceiling; still dual-certified.
             "non-blocked-abandoned-ept.lp",
             SolveResult::VACConsistent,
-            rat(610351038212, 152587890625),
+            rat(366210216604, 91552734375),
         ),
         (
             "prooflog-bc-forced-and-rc-fixed.lp",
@@ -431,18 +435,57 @@ fn dyadic_to_r_overflow_solves_on_rational() {
     assert_eq!(s.lower_bound(), rat(1, 6));
 }
 
-/// Companion to `dyadic_to_r_overflow_solves_on_rational`: EPT must not commit a
-/// dyadic lower bound whose denominator cannot cross the `Ratio<i64>` API.
+/// The tolerance is a knob, and a coarser one must stop sooner for a weaker but
+/// still valid bound. Raising it to `2^-4` on the instance whose bound crawls
+/// toward `1/6` stops the crawl earlier and lands strictly lower, and lowering
+/// it below the default lets the crawl run further.
 #[cfg(feature = "dyadic")]
 #[test]
-fn dyadic_to_r_overflow_stops_at_representable_bound() {
+fn a_coarser_tolerance_stops_sooner_for_less_bound() {
+    let input = std::fs::read_to_string("instances/fixtures/dyadic-to-r-overflow.lp").unwrap();
+    let bound_at = |tolerance: Rational| {
+        let model = parse_fixture_lp(&input);
+        let mut s = Solver::from_model_with_budget(model, u64::MAX);
+        s.set_tolerance(tolerance);
+        assert_eq!(s.solve(), SolveResult::VACConsistent);
+        s.lower_bound()
+    };
+
+    // The response is monotone but stepped: this bound advances in jumps, so a
+    // range of tolerances lands in the same place. These three straddle two of
+    // the steps.
+    let coarse = bound_at(Rational::new(1, 2));
+    let default = bound_at(vac_lp::vac::DEFAULT_TOLERANCE);
+    let fine = bound_at(Rational::new(1, 1i64 << 40));
+
+    assert!(coarse < default, "{coarse} should be below {default}");
+    assert!(default < fine, "{default} should be below {fine}");
+    // Every one of them is a lower bound on the same LP optimum.
+    assert!(fine < Rational::new(1, 6), "{fine} stays below the optimum");
+}
+
+/// Companion to `dyadic_to_r_overflow_solves_on_rational`. The LP bound here is
+/// `1/6`, which no dyadic represents, so the backend approaches it one
+/// significand bit at a time. The convergence tolerance ends that walk once a
+/// step gains no more than `2^-20`, leaving a 33-bit denominator rather than the
+/// 61-bit one the walk used to reach.
+///
+/// What is given up is `~1.5e-10` of bound; both values have the same ceiling,
+/// which is what a caller consumes. What is bought is that the significand never
+/// runs out — the state where the next exact operation on `delta_zero` has
+/// nowhere to go.
+#[cfg(feature = "dyadic")]
+#[test]
+fn dyadic_to_r_overflow_stops_at_the_tolerance() {
     let input = std::fs::read_to_string("instances/fixtures/dyadic-to-r-overflow.lp").unwrap();
     let model = parse_fixture_lp(&input);
     let mut s = Solver::from_model_with_budget(model, u64::MAX);
     assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.lower_bound(), Rational::new(1431655765, 1i64 << 33));
     assert_eq!(
-        s.lower_bound(),
-        Rational::new(384307168202282325, 1i64 << 61)
+        s.lower_bound().ceil().to_integer(),
+        1,
+        "the ceiling a caller consumes is unchanged"
     );
 }
 
