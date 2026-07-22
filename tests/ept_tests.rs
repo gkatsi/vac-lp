@@ -482,3 +482,38 @@ fn rc_fixed_literals_shift_effective_rhs_in_step_size_and_ept() {
     assert_eq!(rc.delta_zero(), a(1));
     assert_eq!(rc.rc1(x[1]), a(0));
 }
+
+// ── A direction that only ever loses bound is discarded ──────────────────────
+
+#[test]
+fn a_direction_whose_slope_starts_non_positive_is_discarded() {
+    // The gain function is concave: every breakpoint delta is negative, so the
+    // slope only ever falls. The sweep reads the optimum off the last
+    // breakpoint at which the slope was still positive, which is the optimum
+    // only if the slope started positive. Here the aggregate rhs is negative
+    // and no term with c_j < 0 offsets it, so the slope is negative at k = 0
+    // and every positive step lowers delta_zero by k*|slope|.
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    let c0 = b.add_constraint(&[(x, 1)], 0, false).unwrap();
+    let model = b.build();
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+
+    let mut dir = Direction::new(1, model.matrix.num_constraints());
+    dir.rhs = a(-5);
+    dir.set_coeff(vac_lp::model::VarId(0), a(1));
+    dir.add_slack_coeff(c0, a(-1)).unwrap();
+
+    assert!(
+        matches!(
+            compute_step_size(&dir, &rc, &mut ticks(), &[]),
+            EptStepResult::Discard
+        ),
+        "a direction with a negative initial slope must be given up, not stepped along"
+    );
+
+    // And the bound it would have banked stays where it was.
+    let before = rc.delta_zero();
+    assert_eq!(before, a(0));
+    let _ = &mut rc;
+}

@@ -810,6 +810,19 @@ pub fn compute_step_size_with_buffers(
         }
     }
 
+    // Every breakpoint delta is negative, so the gain function is concave and
+    // its slope only ever falls. The sweep below therefore reads "the last
+    // breakpoint at which the slope was still positive" as the optimum, which
+    // is only the optimum if the slope was positive to begin with. A direction
+    // whose slope is already non-positive at k = 0 has its optimum *at* k = 0:
+    // every positive step lowers δ_∅ by k·|slope|, which an aggregate rhs below
+    // zero is enough to cause on its own. Give the direction up, the same
+    // answer `apply_constraint_ept` gives a projection whose net increment
+    // comes out negative.
+    if slope <= zero {
+        return EptStepResult::Discard;
+    }
+
     buffers.breakpoints.sort_unstable_by_key(|(a, _)| *a);
 
     // Debug: show slope profile for large steps

@@ -153,6 +153,11 @@ The implemented policy is:
   denominators multiply, so a quotient of two representable operands need not
   be representable. A breakpoint carries a slope delta and so cannot be left
   out of the sweep; the direction is discarded instead
+- the gain function is concave — every breakpoint delta is negative — so the
+  sweep reads the optimum off the last breakpoint at which the slope was still
+  positive. That is the optimum only if the slope started positive: a direction
+  whose slope is already non-positive at `k = 0` has its optimum there, and is
+  discarded rather than stepped along
 - the sweep's running slope accumulates one sum per direction term, so it is the
   one quantity that reaches the representable limit by accumulation rather than
   from a single extreme operand. Its additions are checked too, over i128
