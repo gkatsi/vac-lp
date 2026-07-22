@@ -790,24 +790,23 @@ mod tests {
 
     #[test]
     fn a_tolerated_failure_is_recorded_and_the_run_completes() {
-        let Some(veripb) = proof_checker() else {
-            return;
-        };
-        // VeriPB rejects the empty-model proof on both scalar backends. Tolerating
-        // that classification records the failure and lets `execute` return `Ok`
-        // rather than aborting the run at the first failing oracle.
+        // A solve that never turned certificate collection on cannot have its
+        // bound certified, so the proof check fails by construction rather than
+        // through a defect. Tolerating that classification records the failure
+        // and lets `execute` return `Ok` instead of aborting the run at the first
+        // failing oracle. No checker process runs: emission fails before it.
         let mut program = ApiProgram::empty(500);
-        program.push(TraceRecord::SetCollectCertificate { enabled: true });
         program.push(TraceRecord::Solve);
 
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let config = ExecuteConfig::new(veripb).tolerating(["ProofRejected".to_owned()]);
+        let config = ExecuteConfig::new(Path::new("veripb"))
+            .tolerating(["CertificateNotCollected".to_owned()]);
         let report = execute(&program, trace.path(), &config).unwrap();
-        assert_eq!(report.tolerated.len(), 1, "the rejected proof was recorded");
-        assert_eq!(report.tolerated[0].kind, "ProofRejected");
+        assert_eq!(report.tolerated.len(), 1, "the failed check was recorded");
+        assert_eq!(report.tolerated[0].kind, "CertificateNotCollected");
         assert!(
             report.proof.is_none(),
-            "no verified proof survives the rejection"
+            "no verified proof survives the failure"
         );
         vac_lp::api_trace::replay_file(trace.path()).unwrap();
     }

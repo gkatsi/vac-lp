@@ -71,7 +71,10 @@ The `.pbp` mirrors the data the VAC solver actually produced:
    later groups or by the final folded bound.
 4. Emit a final `pol` deriving `obj >= ceil(delta_zero)` from the converged dual
    state, using row multipliers, literal axioms, and any derived BC units that
-   must be folded.
+   must be folded. When the reconstruction has nothing to combine (every
+   multiplier zero, so the bound is 0), derive the trivially-true empty
+   constraint `rup >= 0` instead: the conclusion is checked against the
+   constraint database, so even a vacuous bound needs a constraint to rest on.
 5. Finish with `conclusion BOUNDS <lb> INF`. For unconditional BC infeasibility,
    the conclusion is `BOUNDS INF INF`.
 

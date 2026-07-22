@@ -2963,9 +2963,14 @@ pub fn emit_prooflog(
         }
     }
     let lb = reported;
-    // `δ_∅` may collapse to 0 (all multipliers zero); the trivial bound then needs
-    // no derivation. Otherwise emit the reconstructed `pol` and let VeriPB check it.
-    if !b.tokens_is_empty() {
+    // `δ_∅` may collapse to 0 (all multipliers zero), leaving nothing to combine.
+    // The claim `obj >= 0` is still vacuously true, but the conclusion is checked
+    // against the constraint database, which for a model with no rows is empty, so
+    // derive the trivially-true empty constraint to carry it. Otherwise emit the
+    // reconstructed `pol` and let VeriPB check it.
+    if b.tokens_is_empty() {
+        w.rup(">= 0")?;
+    } else {
         let prog = b.finish(Some(&d));
         w.pol(&prog)?;
     }

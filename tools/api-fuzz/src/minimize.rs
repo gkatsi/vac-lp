@@ -311,27 +311,21 @@ fn constraint_exists(reference: &IdRef, aliases: &HashSet<String>) -> bool {
 mod tests {
     use super::*;
 
-    /// End-to-end shrink of a padded failing trace. The empty-model proof is a
-    /// stable rejection on both scalar backends (VeriPB refuses a
-    /// `conclusion BOUNDS 0 INF` over an empty database), so it anchors the
-    /// shrink without depending on a solver defect. Skipped when the proof
-    /// checker is absent.
+    /// End-to-end shrink of a padded failing trace. A solve without certificate
+    /// collection cannot be certified by construction, so it anchors the shrink
+    /// without depending on a solver defect and without running the checker.
     #[test]
     fn minimizes_a_padded_failure_to_the_fixture() {
         let veripb = Path::new("veripb");
-        if !crate::proof_checker_available(veripb) {
-            eprintln!("skipping: veripb is not available");
-            return;
-        }
-        // Toggles that leave the empty model empty, so the rejection persists
-        // while ddmin strips them.
+        // Toggles that leave collection off, so the failure persists while ddmin
+        // strips them. Enabling dual verification would *turn collection on*, so
+        // that toggle is only useful here in its disabled form.
         let mut padded = ApiProgram::empty(500);
-        padded.push(TraceRecord::SetVerifyDualEachIteration { enabled: true });
+        padded.push(TraceRecord::SetVerifyDualEachIteration { enabled: false });
         padded.push(TraceRecord::SetFoldMin { value: 5 });
-        padded.push(TraceRecord::SetCollectCertificate { enabled: true });
         padded.push(TraceRecord::Solve);
 
-        let minimized = minimize_failure(&padded, "ProofRejected", veripb).unwrap();
+        let minimized = minimize_failure(&padded, "CertificateNotCollected", veripb).unwrap();
         assert!(
             !minimized.actions().iter().any(|record| matches!(
                 record,

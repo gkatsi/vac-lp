@@ -119,6 +119,24 @@ fn prooflog_no_upper_bound_emits_final_bound_only() {
     }
 }
 
+/// A model with no variables and no rows bounds the empty objective by 0, and
+/// the dual reconstruction has nothing to combine. The conclusion is still
+/// checked against the constraint database, which here is empty, so the trivial
+/// bound must be carried by an explicit derivation rather than left implicit.
+#[test]
+fn prooflog_empty_model_derives_its_trivial_bound() {
+    let mut s = Solver::new();
+    s.set_collect_certificate(true);
+    s.solve();
+    let (opb, pbp, used_axiom) = write_proof(&s);
+    assert!(!used_axiom, "no ub => no unchecked axiom");
+    assert!(pbp.contains("rup >= 0 ;"), "trivial bound is derived");
+    assert!(pbp.contains("conclusion BOUNDS 0 INF"));
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the empty-model proof:\n{pbp}");
+    }
+}
+
 #[test]
 fn prooflog_with_upper_bound_certifies_fixings() {
     let s = build_cover(Some(4));
