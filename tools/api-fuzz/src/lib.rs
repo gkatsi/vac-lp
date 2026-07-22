@@ -8,7 +8,9 @@ pub mod oracle;
 pub mod program;
 pub mod state;
 
-pub use execute::{ExecuteConfig, ExecutionFailure, ExecutionReport, SolveCheckpoint, execute};
+pub use execute::{
+    ExecuteConfig, ExecutionFailure, ExecutionReport, SolveCheckpoint, execute, is_finding,
+};
 pub use generate::{GenerateConfig, generate};
 pub use minimize::{MinimizeError, minimize_failure};
 pub use mutate::mutate;
@@ -16,4 +18,4 @@ pub use oracle::{
     DualValidationError, ProofCheck, proof_checker_available, validate_pure_lp_dual, verify_proof,
 };
 pub use program::ApiProgram;
-pub use state::{ModelError, ModelState};
+pub use state::{ModelError, ModelState, RejectKind};

@@ -50,7 +50,9 @@ fn worked_example_ept_applied() {
 fn setup_worked_example() -> (ReducedCosts, Direction, vac_lp::model::ConstraintId) {
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1), b.add_variable(1)];
-    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false);
+    let c0 = b
+        .add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false)
+        .unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(3);
@@ -102,7 +104,9 @@ fn bottleneck_ept_increases_delta_by_nine_halves() {
 fn setup_bottleneck() -> (ReducedCosts, Direction) {
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(5), b.add_variable(5), b.add_variable(0)]; // x,y,z
-    let c0 = b.add_constraint(&[(x[0], 10), (x[1], 10), (x[2], 1)], 10, false);
+    let c0 = b
+        .add_constraint(&[(x[0], 10), (x[1], 10), (x[2], 1)], 10, false)
+        .unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(3);
@@ -139,7 +143,9 @@ fn negative_coeff_projection_gain() {
     // apply_ept: δ_∅ += k*R + shift(x) = 2*1 + 2 = 4. (shift from c_x<0 gain)
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let e0 = b.add_constraint(&[(x[0], 1), (x[1], -1)], -1, true); // x0-x1=-1 equality
+    let e0 = b
+        .add_constraint(&[(x[0], 1), (x[1], -1)], -1, true)
+        .unwrap(); // x0-x1=-1 equality
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -189,7 +195,7 @@ fn infeasible_when_unbounded() {
     // No d_i>0 slacks (equality). Infeasible.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0)];
-    let c0 = b.add_constraint(&[(x[0], -1)], -3, true); // -x=-3 equality
+    let c0 = b.add_constraint(&[(x[0], -1)], -3, true).unwrap(); // -x=-3 equality
     let model = b.build();
 
     let mut trail = Trail::new(1);
@@ -441,7 +447,7 @@ fn rc_fixed_literals_shift_effective_rhs_in_step_size_and_ept() {
     // use the current bound x0=1, so the effective row is x1 >= 1.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(1)];
-    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false);
+    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);

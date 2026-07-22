@@ -477,24 +477,40 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
     }
 
     for raw in &raw_constraints {
-        let terms: Vec<(crate::model::VarId, i64)> = raw
-            .terms
-            .iter()
-            .map(|(c, name)| {
-                let idx = *var_map.get(name.as_str()).unwrap();
-                (crate::model::VarId(idx as u32), *c)
-            })
+        // Both front-ends may list a variable more than once in one row (MPS
+        // accumulates repeated column entries); the model builder requires
+        // distinct columns, so combine coefficients per variable here, dropping
+        // any that cancel to zero.
+        let mut order: Vec<usize> = Vec::with_capacity(raw.terms.len());
+        let mut combined: HashMap<usize, i64> = HashMap::with_capacity(raw.terms.len());
+        for (c, name) in &raw.terms {
+            let idx = *var_map.get(name.as_str()).unwrap();
+            if combined
+                .insert(idx, combined.get(&idx).copied().unwrap_or(0) + c)
+                .is_none()
+            {
+                order.push(idx);
+            }
+        }
+        let terms: Vec<(crate::model::VarId, i64)> = order
+            .into_iter()
+            .map(|idx| (crate::model::VarId(idx as u32), combined[&idx]))
+            .filter(|&(_, c)| c != 0)
             .collect();
+        let to_parse_error = |e: crate::solver::MisuseError| ParseError::Syntax(e.to_string());
         match raw.op {
             Op::Ge => {
-                b.add_constraint(&terms, raw.rhs, false);
+                b.add_constraint(&terms, raw.rhs, false)
+                    .map_err(to_parse_error)?;
             }
             Op::Le => {
                 let neg: Vec<_> = terms.iter().map(|&(v, c)| (v, -c)).collect();
-                b.add_constraint(&neg, -raw.rhs, false);
+                b.add_constraint(&neg, -raw.rhs, false)
+                    .map_err(to_parse_error)?;
             }
             Op::Eq => {
-                b.add_constraint(&terms, raw.rhs, true);
+                b.add_constraint(&terms, raw.rhs, true)
+                    .map_err(to_parse_error)?;
             }
         }
     }
@@ -507,8 +523,10 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
     }
     for (idx, normalized) in normalized_bounds.iter().enumerate() {
         let var = crate::model::VarId(idx as u32);
-        b.add_constraint(&[(var, 1)], normalized.effective.lower, false);
-        b.add_constraint(&[(var, -1)], -normalized.effective.upper, false);
+        b.add_constraint(&[(var, 1)], normalized.effective.lower, false)
+            .expect("single-term bound row is always valid");
+        b.add_constraint(&[(var, -1)], -normalized.effective.upper, false)
+            .expect("single-term bound row is always valid");
     }
 
     let mut model = b.build();

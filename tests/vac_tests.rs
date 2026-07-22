@@ -15,7 +15,9 @@ use vac_lp::vac::{StopReason, VacEvent, vac};
 fn worked_example_delta_zero_is_one() {
     let mut b = ModelBuilder::new();
     let _x = [b.add_variable(1), b.add_variable(1), b.add_variable(1)];
-    let _c0 = b.add_constraint(&[(_x[0], 1), (_x[1], 1), (_x[2], 1)], 1, false);
+    let _c0 = b
+        .add_constraint(&[(_x[0], 1), (_x[1], 1), (_x[2], 1)], 1, false)
+        .unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -64,7 +66,7 @@ fn infeasible_returns_infeasible() {
     // Step size → Infeasible. So vac returns StopReason::Infeasible.
     let mut b = ModelBuilder::new();
     let x = b.add_variable(0);
-    let _c0 = b.add_constraint(&[(x, -1)], -3, true); // -x=-3 equality
+    let _c0 = b.add_constraint(&[(x, -1)], -3, true).unwrap(); // -x=-3 equality
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -98,7 +100,9 @@ fn infeasible_returns_infeasible() {
 fn budget_exhaustion_stops_early() {
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1), b.add_variable(1)];
-    let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false);
+    let _c0 = b
+        .add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false)
+        .unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -131,7 +135,7 @@ fn budget_exhaustion_stops_early() {
 fn deterministic_output() {
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(2)];
-    let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let run = || {
@@ -163,8 +167,8 @@ fn deterministic_output() {
 fn two_independent_constraints() {
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
-    let _c0 = b.add_constraint(&[(x[0], 1)], 1, false);
-    let _c1 = b.add_constraint(&[(x[1], 1)], 1, false);
+    let _c0 = b.add_constraint(&[(x[0], 1)], 1, false).unwrap();
+    let _c1 = b.add_constraint(&[(x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -198,7 +202,7 @@ fn theta_halving_increases_bound() {
     // No improvement → θ/=2 → ... until ε. Result: δ_∅=2.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
-    let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false);
+    let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false).unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -240,7 +244,7 @@ fn stops_early_when_no_costs_below_theta() {
     let mut b = ModelBuilder::new();
     let x0 = b.add_variable(1);
     let x1 = b.add_variable(3);
-    b.add_constraint(&[(x0, 1), (x1, 2)], 2, false);
+    b.add_constraint(&[(x0, 1), (x1, 2)], 2, false).unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -305,7 +309,7 @@ fn consecutive_variable_breakpoint_discards() {
     let q = b.add_variable(2);
 
     // C0: a + b >= 2
-    b.add_constraint(&[(a, 1), (bv, 1)], 2, false);
+    b.add_constraint(&[(a, 1), (bv, 1)], 2, false).unwrap();
     // C1: 3a - v1 - v2 - v3 - v4 - v5 - p = 1 (equality)
     b.add_constraint(
         &[
@@ -319,9 +323,10 @@ fn consecutive_variable_breakpoint_discards() {
         ],
         1,
         true,
-    );
+    )
+    .unwrap();
     // C2: q - b >= 0
-    b.add_constraint(&[(q, 1), (bv, -1)], 0, false);
+    b.add_constraint(&[(q, 1), (bv, -1)], 0, false).unwrap();
 
     let model = b.build();
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -358,8 +363,8 @@ fn step_events_emitted_after_each_ept() {
     let mut b = ModelBuilder::new();
     let x0 = b.add_variable(0);
     let x1 = b.add_variable(0);
-    let _c0 = b.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
-    let c1 = b.add_constraint(&[(x0, 1), (x1, -1)], 0, true);
+    let _c0 = b.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
+    let c1 = b.add_constraint(&[(x0, 1), (x1, -1)], 0, true).unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -405,17 +410,19 @@ fn root_unit_weakening_restores_nonzero_step() {
     let k = b.add_variable(0);
     let y = b.add_variable(0);
 
-    b.add_constraint(&[(g, 1), (f, 1)], 1, false);
-    b.add_constraint(&[(j, 1), (k, -1)], 0, false);
-    b.add_constraint(&[(j, -1), (f, 1)], 0, false);
-    b.add_constraint(&[(e, -1), (d, 1)], 0, false);
-    b.add_constraint(&[(h, 1), (g, -1)], 0, false);
-    b.add_constraint(&[(e, 1), (f, -1)], 0, false);
-    b.add_constraint(&[(b0, -1), (c, -1)], 0, false);
-    b.add_constraint(&[(h, -1), (i, 1)], 0, false);
-    b.add_constraint(&[(y, -1), (k, 1)], 0, false);
-    b.add_constraint(&[(b0, 1), (a, 1), (d, -1)], 0, false);
-    b.add_constraint(&[(c, 1), (y, 1), (i, -1)], 0, false);
+    b.add_constraint(&[(g, 1), (f, 1)], 1, false).unwrap();
+    b.add_constraint(&[(j, 1), (k, -1)], 0, false).unwrap();
+    b.add_constraint(&[(j, -1), (f, 1)], 0, false).unwrap();
+    b.add_constraint(&[(e, -1), (d, 1)], 0, false).unwrap();
+    b.add_constraint(&[(h, 1), (g, -1)], 0, false).unwrap();
+    b.add_constraint(&[(e, 1), (f, -1)], 0, false).unwrap();
+    b.add_constraint(&[(b0, -1), (c, -1)], 0, false).unwrap();
+    b.add_constraint(&[(h, -1), (i, 1)], 0, false).unwrap();
+    b.add_constraint(&[(y, -1), (k, 1)], 0, false).unwrap();
+    b.add_constraint(&[(b0, 1), (a, 1), (d, -1)], 0, false)
+        .unwrap();
+    b.add_constraint(&[(c, 1), (y, 1), (i, -1)], 0, false)
+        .unwrap();
 
     let model = b.build();
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());

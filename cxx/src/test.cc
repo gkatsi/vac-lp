@@ -395,6 +395,30 @@ static void test_fixture_duals(const char* fixture_manifest) {
     std::printf("PASS test_fixture_duals (%zu fixtures)\n", num_instances);
 }
 
+// ── API misuse crosses the bridge as a thrown exception ─────────────────────
+
+static void test_api_misuse_throws() {
+    rust::Box<Solver> solver = new_solver(Config{});
+    uint32_t x = add_var(*solver, 1);
+
+    // A constraint naming the same variable twice is API misuse; the solver
+    // reports it, and cxx surfaces the Result::Err as a thrown exception rather
+    // than a silently corrupt row.
+    uint32_t vars[] = {x, x};
+    int64_t coeffs[] = {1, 1};
+    bool threw = false;
+    try {
+        solver->add_constraint(rust::Slice<const uint32_t>(vars, 2),
+                               rust::Slice<const int64_t>(coeffs, 2), 1, false);
+    } catch (const std::exception&) {
+        // cxx surfaces a Result::Err as a std::exception (rust::Error).
+        threw = true;
+    }
+    assert(threw && "repeated-term add_constraint must throw");
+
+    std::printf("PASS test_api_misuse_throws\n");
+}
+
 int main(int argc, char** argv) {
     test_worked_example();
     test_two_constraints();
@@ -402,6 +426,7 @@ int main(int argc, char** argv) {
     test_accessors();
     test_negative_objective_dual();
     test_api_trace();
+    test_api_misuse_throws();
     if (argc == 2)
         test_fixture_duals(argv[1]);
     std::printf("All C++ tests passed.\n");

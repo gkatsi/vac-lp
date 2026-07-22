@@ -19,9 +19,9 @@ mod tracing {
     use vac_lp::solver::Solver;
 
     fn add_var(solver: &mut Solver, objective: i64) -> vac_lp::model::VarId {
-        let var = solver.add_variable(objective);
-        solver.add_constraint(&[(var, 1)], 0, false);
-        solver.add_constraint(&[(var, -1)], -1, false);
+        let var = solver.add_variable(objective).unwrap();
+        solver.add_constraint(&[(var, 1)], 0, false).unwrap();
+        solver.add_constraint(&[(var, -1)], -1, false).unwrap();
         var
     }
     use vac_lp::trace::{finish_trace, set_trace_output};
@@ -35,7 +35,7 @@ mod tracing {
 
         let mut s = Solver::new();
         let x = add_var(&mut s, 1);
-        s.add_constraint(&[(x, 1)], 1, false);
+        s.add_constraint(&[(x, 1)], 1, false).unwrap();
         s.solve();
 
         finish_trace();
@@ -56,7 +56,7 @@ mod tracing {
 
         let mut s = Solver::new();
         let x = [add_var(&mut s, 1), add_var(&mut s, 1)];
-        s.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+        s.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
         s.solve();
 
         let events = finish_trace();

@@ -19,7 +19,9 @@ fn worked_example_delta_zero_is_one() {
     // Apply EPT: rc[xi][1] -= k*1 = 0. rc_slack[C0] += 1. delta_zero += 1*1.
     let mut b = ModelBuilder::new();
     let _x = [b.add_variable(1), b.add_variable(1), b.add_variable(1)];
-    let _c0 = b.add_constraint(&[(_x[0], 1), (_x[1], 1), (_x[2], 1)], 1, false);
+    let _c0 = b
+        .add_constraint(&[(_x[0], 1), (_x[1], 1), (_x[2], 1)], 1, false)
+        .unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -52,8 +54,8 @@ fn two_independent_constraints_delta_zero_is_two() {
     // F∅IC pass 1: C0: y_c=1, k=1; C1: y_c=1, k=1. delta_zero=2.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
-    let _c0 = b.add_constraint(&[(x[0], 1)], 1, false);
-    let _c1 = b.add_constraint(&[(x[1], 1)], 1, false);
+    let _c0 = b.add_constraint(&[(x[0], 1)], 1, false).unwrap();
+    let _c1 = b.add_constraint(&[(x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -155,8 +157,8 @@ fn multi_pass_converges() {
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
     // Two identical constraints
-    let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false);
-    let _c1 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false);
+    let _c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false).unwrap();
+    let _c1 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 2, false).unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -187,7 +189,7 @@ fn budget_exhaustion_stops_early() {
     // Use a budget of 0 ticks. foic should return immediately.
     let mut b = ModelBuilder::new();
     let x = b.add_variable(1);
-    let _c0 = b.add_constraint(&[(x, 1)], 1, false);
+    let _c0 = b.add_constraint(&[(x, 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -225,7 +227,7 @@ fn equality_constraint_foic() {
     // After: rc[x1][1]=0. rc_slack[C]=1. delta_zero=1*1=1.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(2), b.add_variable(1)];
-    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true); // equality
+    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true).unwrap(); // equality
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -264,7 +266,7 @@ fn fractional_step_size() {
     // rc_slack[C] += 1/2. delta_zero += 1/2 * 1 = 1/2.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
-    let c0 = b.add_constraint(&[(x[0], 2), (x[1], 2)], 1, false);
+    let c0 = b.add_constraint(&[(x[0], 2), (x[1], 2)], 1, false).unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -303,7 +305,8 @@ fn equality_rhs_zero_zero_rc_variable_nonnegative_bound() {
     //   With fix: y_c=0, k=0. Skip. delta_zero stays at 0. CORRECT.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(3), b.add_variable(0), b.add_variable(3)];
-    b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], -1)], 0, true); // equality
+    b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], -1)], 0, true)
+        .unwrap(); // equality
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
@@ -347,7 +350,7 @@ fn large_cost_overflow_panics() {
     let mut b = ModelBuilder::new();
     let x0 = b.add_variable(1537228672809129301_i64);
     let x1 = b.add_variable(1);
-    let _c0 = b.add_constraint(&[(x0, 6), (x1, 1)], 7, false);
+    let _c0 = b.add_constraint(&[(x0, 6), (x1, 1)], 7, false).unwrap();
     let model = b.build();
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());

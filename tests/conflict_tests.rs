@@ -20,7 +20,9 @@ fn worked_example_undershoot_no_resolution() {
     // All rc[xi][1]=1 >= θ=1 → no resolution needed.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1), b.add_variable(1)];
-    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false);
+    let c0 = b
+        .add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false)
+        .unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(3);
@@ -64,7 +66,9 @@ fn overshoot_equality_no_resolution() {
     // c_0<0: active x0=0, rc[x0][0]=2>=θ. c_1>0: active x1=1, rc[x1][1]=2>=θ. No resolution.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let c0 = b.add_constraint(&[(x[0], 1), (x[1], -1)], -1, true); // equality, b=-1
+    let c0 = b
+        .add_constraint(&[(x[0], 1), (x[1], -1)], -1, true)
+        .unwrap(); // equality, b=-1
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -115,8 +119,10 @@ fn resolution_against_inequality() {
     // Result: c_0=1, c_2=1, d_C0=-1, d_C1=-1, R=1.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
-    let c0 = b.add_constraint(&[(x[0], 1), (x[1], -1)], 0, false);
-    let c1 = b.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false);
+    let c0 = b
+        .add_constraint(&[(x[0], 1), (x[1], -1)], 0, false)
+        .unwrap();
+    let c1 = b.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(3);
@@ -170,8 +176,8 @@ fn abort_when_rhs_nonpositive() {
     // E0: x0+x1=1. x0=1 (virtual literal). λ=-1. R += -1×1 = -1 → R=0. Abort!
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let e0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true); // equality, rhs=1
-    let c_conflict = b.add_constraint(&[(x[1], 1)], 1, false); // x1 >= 1
+    let e0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true).unwrap(); // equality, rhs=1
+    let c_conflict = b.add_constraint(&[(x[1], 1)], 1, false).unwrap(); // x1 >= 1
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -220,8 +226,8 @@ fn abort_on_overflow() {
     //   c_0 += (-L) × 3 = -3L → overflow → Abort.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let e0 = b.add_constraint(&[(x[0], 3), (x[1], 1)], 0, true); // equality
-    let c_conflict = b.add_constraint(&[(x[1], L)], L, false); // L*x1 >= L
+    let e0 = b.add_constraint(&[(x[0], 3), (x[1], 1)], 0, true).unwrap(); // equality
+    let c_conflict = b.add_constraint(&[(x[1], L)], L, false).unwrap(); // L*x1 >= L
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -255,8 +261,10 @@ fn ticks_charged_for_resolution() {
     // The resolution_against_inequality test setup, just checking ticks.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
-    let c0 = b.add_constraint(&[(x[0], 1), (x[1], -1)], 0, false);
-    let c1 = b.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false);
+    let c0 = b
+        .add_constraint(&[(x[0], 1), (x[1], -1)], 0, false)
+        .unwrap();
+    let c1 = b.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(3);
@@ -293,7 +301,7 @@ fn direction_reset_clears_state() {
     // analysis should see clean state from first run.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
-    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -344,7 +352,7 @@ fn dirty_lists_populated() {
     // dirty_slacks should contain C0 (inequality slack).
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
-    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);

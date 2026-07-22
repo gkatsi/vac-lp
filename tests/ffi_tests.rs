@@ -10,9 +10,9 @@ use vac_lp::rational::Rational;
 
 macro_rules! add_var {
     ($solver:expr, $objective:expr) => {{
-        let var = $solver.add_variable($objective);
-        $solver.add_constraint(&[var], &[1], 0, false);
-        $solver.add_constraint(&[var], &[-1], -1, false);
+        let var = $solver.add_variable($objective).unwrap();
+        $solver.add_constraint(&[var], &[1], 0, false).unwrap();
+        $solver.add_constraint(&[var], &[-1], -1, false).unwrap();
         var
     }};
 }
@@ -47,12 +47,14 @@ fn solve_model_through_rust_api(model: &Model) -> (SolveStatus, Rational, Ration
         let terms: Vec<_> = model.matrix.row(row_id).collect();
         let vars: Vec<_> = terms.iter().map(|(var, _)| var.0).collect();
         let coeffs: Vec<_> = terms.iter().map(|(_, coeff)| *coeff).collect();
-        let public_id = solver.add_constraint(
-            &vars,
-            &coeffs,
-            model.matrix.rhs(row_id),
-            model.matrix.is_equality(row_id),
-        );
+        let public_id = solver
+            .add_constraint(
+                &vars,
+                &coeffs,
+                model.matrix.rhs(row_id),
+                model.matrix.is_equality(row_id),
+            )
+            .unwrap();
         public_rows.push((public_id, model.matrix.rhs(row_id)));
         row_terms.push(terms.iter().map(|(var, coeff)| (var.0, *coeff)).collect());
     }
@@ -103,7 +105,9 @@ fn worked_example_lower_bound_is_one() {
     let x0 = add_var!(solver, 1);
     let x1 = add_var!(solver, 1);
     let x2 = add_var!(solver, 1);
-    solver.add_constraint(&[x0, x1, x2], &[1, 1, 1], 1, false);
+    solver
+        .add_constraint(&[x0, x1, x2], &[1, 1, 1], 1, false)
+        .unwrap();
     let result = solver.solve();
     assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
     assert_eq!(result.lower_bound_num, 1);
@@ -114,7 +118,7 @@ fn worked_example_lower_bound_is_one() {
 fn variables_without_bound_rows_solve_with_implicit_unit_box() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
-    solver.add_variable(1);
+    solver.add_variable(1).unwrap();
 
     let result = solver.solve();
     assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
@@ -128,7 +132,7 @@ fn ticks_used_is_reported() {
     let mut solver = new_solver(&cfg);
     add_var!(solver, 1);
     add_var!(solver, 1);
-    solver.add_constraint(&[0, 1], &[1, 1], 1, false);
+    solver.add_constraint(&[0, 1], &[1, 1], 1, false).unwrap();
     let result = solver.solve();
     assert!(
         result.ticks_used > 0,
@@ -145,8 +149,8 @@ fn two_constraint_lower_bound_is_two() {
     let x0 = add_var!(solver, 1);
     let x1 = add_var!(solver, 1);
     let x2 = add_var!(solver, 1);
-    solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
-    solver.add_constraint(&[x1, x2], &[1, 1], 1, false);
+    solver.add_constraint(&[x0, x1], &[1, 1], 1, false).unwrap();
+    solver.add_constraint(&[x1, x2], &[1, 1], 1, false).unwrap();
     let result = solver.solve();
     assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
     // Both constraints require at least 1 active variable each; lb >= 1 per constraint.
@@ -164,7 +168,7 @@ fn equality_constraint_lower_bound_positive() {
     let mut solver = new_solver(&cfg);
     let x0 = add_var!(solver, 2);
     let x1 = add_var!(solver, 3);
-    solver.add_constraint(&[x0, x1], &[1, 1], 1, true);
+    solver.add_constraint(&[x0, x1], &[1, 1], 1, true).unwrap();
     let result = solver.solve();
     // With equality x0+x1=1, objective 2x0+3x1 >= 2, so lb >= 2.
     assert_eq!(result.stop_reason, SolveStatus::VACConsistent);
@@ -179,7 +183,7 @@ fn reduced_cost_returns_rational() {
     let mut solver = new_solver(&cfg);
     let x0 = add_var!(solver, 1);
     let x1 = add_var!(solver, 1);
-    solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
+    solver.add_constraint(&[x0, x1], &[1, 1], 1, false).unwrap();
     solver.solve();
 
     // After solving, rc0(x0) and rc1(x0) should be valid rationals.
@@ -199,7 +203,7 @@ fn dual_multiplier_returns_rational() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
     let x0 = add_var!(solver, 1);
-    solver.add_constraint(&[x0], &[1], 1, false);
+    solver.add_constraint(&[x0], &[1], 1, false).unwrap();
     solver.solve();
     let dm = solver.dual_multiplier(0);
     assert!(dm.den > 0);
@@ -211,7 +215,7 @@ fn lower_bound_accessor_matches_solve_result() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
     let x0 = add_var!(solver, 1);
-    solver.add_constraint(&[x0], &[1], 1, false);
+    solver.add_constraint(&[x0], &[1], 1, false).unwrap();
     let result = solver.solve();
     let lb = solver.lower_bound();
     assert_eq!(lb.num, result.lower_bound_num);
@@ -283,7 +287,7 @@ fn budget_exhausted_has_typed_status() {
     };
     let mut solver = new_solver(&cfg);
     add_var!(solver, 1);
-    solver.add_constraint(&[0], &[1], 1, false);
+    solver.add_constraint(&[0], &[1], 1, false).unwrap();
     let result = solver.solve();
     assert_eq!(result.stop_reason, SolveStatus::BudgetExhausted);
 }
@@ -297,7 +301,7 @@ fn decompose_slack_returns_first_order_var_id() {
     let x0 = add_var!(solver, 1);
     let x1 = add_var!(solver, 1);
     // x0 + x1 >= 1, max_slack = 2 - 1 = 1, so n=2 >= 1 is valid.
-    let c0 = solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
+    let c0 = solver.add_constraint(&[x0, x1], &[1, 1], 1, false).unwrap();
     let first_var = solver.decompose_slack(c0, 2);
     assert!(first_var.is_ok(), "decompose_slack should succeed");
     // The first order var ID should be 2 (after x0=0, x1=1).
@@ -306,7 +310,7 @@ fn decompose_slack_returns_first_order_var_id() {
     // Slack decomposition appended a hidden chain row. A later public row's
     // ID therefore differs from its internal matrix index, but dense model-row
     // enumeration must still return the public ID used by every accessor.
-    let later = solver.add_constraint(&[x0], &[2], 1, true);
+    let later = solver.add_constraint(&[x0], &[2], 1, true).unwrap();
     let last_index = solver.num_constraints() - 1;
     assert_eq!(solver.constraint_id(last_index), later);
     assert_eq!(solver.constraint_rhs(later), 1);
@@ -323,7 +327,7 @@ fn decompose_slack_fails_when_n_too_small() {
     let mut solver = new_solver(&cfg);
     let x0 = add_var!(solver, 1);
     let x1 = add_var!(solver, 1);
-    let c0 = solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
+    let c0 = solver.add_constraint(&[x0, x1], &[1, 1], 1, false).unwrap();
     // max_slack = 2 - 1 = 1, n=0 < 1 is invalid.
     let result = solver.decompose_slack(c0, 0);
     assert!(
@@ -340,10 +344,12 @@ fn modify_constraint_changes_rhs() {
     let mut solver = new_solver(&cfg);
     let x0 = add_var!(solver, 1);
     let x1 = add_var!(solver, 1);
-    let c0 = solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
+    let c0 = solver.add_constraint(&[x0, x1], &[1, 1], 1, false).unwrap();
     // Modify to make it infeasible: both vars contribute at most 1 each,
     // but require sum >= 3.
-    solver.modify_constraint(c0, &[x0, x1], &[1, 1], 3, false);
+    solver
+        .modify_constraint(c0, &[x0, x1], &[1, 1], 3, false)
+        .unwrap();
     let result = solver.solve();
     // With x0,x1 in {0,1}: max lhs = 2 < 3, so infeasible.
     assert_eq!(result.stop_reason, SolveStatus::Infeasible);
@@ -354,7 +360,7 @@ fn event_stream_exposes_live_unit_row_once() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);
     let x = add_var!(solver, 10);
-    solver.add_constraint(&[x], &[1], 1, false);
+    solver.add_constraint(&[x], &[1], 1, false).unwrap();
 
     let result = solver.solve();
     assert_eq!(result.lower_bound_num, 10);
@@ -414,7 +420,7 @@ fn trace_path_in_config_produces_pftrace_file() {
     let mut solver = new_solver(&cfg);
     let x0 = add_var!(solver, 1);
     let x1 = add_var!(solver, 1);
-    solver.add_constraint(&[x0, x1], &[1, 1], 1, false);
+    solver.add_constraint(&[x0, x1], &[1, 1], 1, false).unwrap();
     solver.solve();
 
     assert!(tmp.exists(), "pftrace file should have been created");
@@ -436,8 +442,8 @@ fn ffi_api_trace_produces_replayable_ndjson() {
     };
     let mut solver = new_solver(&cfg);
     solver.enable_api_trace(tmp.to_str().unwrap()).unwrap();
-    let x = solver.add_variable(1);
-    solver.add_constraint(&[x], &[1], 1, false);
+    let x = solver.add_variable(1).unwrap();
+    solver.add_constraint(&[x], &[1], 1, false).unwrap();
     solver.solve();
     solver.finish_api_trace().unwrap();
 
@@ -456,7 +462,7 @@ fn loaded_ffi_solver_trace_replays_the_source_then_incremental_calls() {
     let mut solver = load_solver(&cfg, "instances/fixtures/worked_example.lp", true).unwrap();
     solver.enable_api_trace(tmp.to_str().unwrap()).unwrap();
     solver.solve();
-    solver.modify_constraint(0, &[0], &[1], 1, false);
+    solver.modify_constraint(0, &[0], &[1], 1, false).unwrap();
     solver.solve();
     solver.finish_api_trace().unwrap();
 
@@ -476,7 +482,7 @@ fn loaded_ffi_solver_rejects_tracing_after_unrecorded_calls() {
     let _ = std::fs::remove_file(&trace);
 
     let mut modified = load_solver(&cfg, fixture, true).unwrap();
-    modified.modify_constraint(0, &[0], &[1], 1, false);
+    modified.modify_constraint(0, &[0], &[1], 1, false).unwrap();
     assert!(modified.enable_api_trace(trace.to_str().unwrap()).is_err());
 
     let mut bounded = load_solver(&cfg, fixture, true).unwrap();

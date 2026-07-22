@@ -2,24 +2,24 @@ use vac_lp::rational::{r, rat};
 use vac_lp::solver::{FixingKind, IterPhase, IterationInfo, SolveResult, Solver};
 
 fn add_var(solver: &mut Solver, objective: i64) -> vac_lp::model::VarId {
-    let var = solver.add_variable(objective);
-    solver.add_constraint(&[(var, 1)], 0, false);
-    solver.add_constraint(&[(var, -1)], -1, false);
+    let var = solver.add_variable(objective).unwrap();
+    solver.add_constraint(&[(var, 1)], 0, false).unwrap();
+    solver.add_constraint(&[(var, -1)], -1, false).unwrap();
     var
 }
 
 #[test]
 fn variables_solve_with_the_implicit_unit_box() {
     let mut solver = Solver::new();
-    let variable = solver.add_variable(1);
-    let lower = solver.add_constraint(&[(variable, 1)], 0, false);
+    let variable = solver.add_variable(1).unwrap();
+    let lower = solver.add_constraint(&[(variable, 1)], 0, false).unwrap();
     assert_eq!(lower, vac_lp::model::ConstraintId(0));
 
     // Box rows are optional: the implicit [0, 1] domain always applies,
     // whether the caller passes neither, one, or both bound rows.
     assert_eq!(solver.solve(), SolveResult::VACConsistent);
 
-    let upper = solver.add_constraint(&[(variable, -1)], -1, false);
+    let upper = solver.add_constraint(&[(variable, -1)], -1, false).unwrap();
     assert_eq!(solver.solve(), SolveResult::VACConsistent);
     assert_eq!(solver.dual_multiplier(upper), r(0));
 }
@@ -27,12 +27,12 @@ fn variables_solve_with_the_implicit_unit_box() {
 #[test]
 fn box_rows_are_ignored_and_report_zero_dual() {
     let mut solver = Solver::new();
-    let positive = solver.add_variable(2);
-    let positive_lower = solver.add_constraint(&[(positive, 1)], 0, false);
-    let positive_upper = solver.add_constraint(&[(positive, -1)], -1, false);
-    let negative = solver.add_variable(-3);
-    let negative_lower = solver.add_constraint(&[(negative, 1)], 0, false);
-    let negative_upper = solver.add_constraint(&[(negative, -1)], -1, false);
+    let positive = solver.add_variable(2).unwrap();
+    let positive_lower = solver.add_constraint(&[(positive, 1)], 0, false).unwrap();
+    let positive_upper = solver.add_constraint(&[(positive, -1)], -1, false).unwrap();
+    let negative = solver.add_variable(-3).unwrap();
+    let negative_lower = solver.add_constraint(&[(negative, 1)], 0, false).unwrap();
+    let negative_upper = solver.add_constraint(&[(negative, -1)], -1, false).unwrap();
 
     assert_eq!(solver.solve(), SolveResult::VACConsistent);
     // Caller-passed box rows never become model rows: the bound-row column
@@ -55,10 +55,10 @@ fn box_rows_are_ignored_and_report_zero_dual() {
 #[test]
 fn ignored_box_rows_stay_inspectable_and_modifiable() {
     let mut solver = Solver::new();
-    let x = solver.add_variable(1);
-    let y = solver.add_variable(1);
-    let box_row = solver.add_constraint(&[(x, 1)], 0, false);
-    let _real = solver.add_constraint(&[(x, 1), (y, 1)], 1, false);
+    let x = solver.add_variable(1).unwrap();
+    let y = solver.add_variable(1).unwrap();
+    let box_row = solver.add_constraint(&[(x, 1)], 0, false).unwrap();
+    let _real = solver.add_constraint(&[(x, 1), (y, 1)], 1, false).unwrap();
 
     // The ignored row's public ID stays inspectable.
     assert_eq!(solver.constraint_metadata(box_row), (0, false));
@@ -66,14 +66,18 @@ fn ignored_box_rows_stay_inspectable_and_modifiable() {
     assert_eq!(solver.constraint_term(box_row, 0), (x, 1));
 
     // Modifying within the implied box updates the stored metadata only.
-    solver.modify_constraint(box_row, &[(x, -1)], -1, false);
+    solver
+        .modify_constraint(box_row, &[(x, -1)], -1, false)
+        .unwrap();
     assert_eq!(solver.constraint_metadata(box_row), (-1, false));
     assert_eq!(solver.constraint_term(box_row, 0), (x, -1));
     assert_eq!(solver.dual_multiplier(box_row), r(0));
     assert_eq!(solver.num_constraints(), 1);
 
     // Tightening past the box materializes it as an ordinary model row.
-    solver.modify_constraint(box_row, &[(x, 1)], 1, false);
+    solver
+        .modify_constraint(box_row, &[(x, 1)], 1, false)
+        .unwrap();
     assert_eq!(solver.num_constraints(), 2);
     assert_eq!(solver.constraint_metadata(box_row), (1, false));
     assert_eq!(solver.solve(), SolveResult::VACConsistent);
@@ -88,7 +92,9 @@ fn worked_example_via_solver_api() {
     let x0 = add_var(&mut s, 1);
     let x1 = add_var(&mut s, 1);
     let x2 = add_var(&mut s, 1);
-    let _c0 = s.add_constraint(&[(x0, 1), (x1, 1), (x2, 1)], 1, false);
+    let _c0 = s
+        .add_constraint(&[(x0, 1), (x1, 1), (x2, 1)], 1, false)
+        .unwrap();
 
     let result = s.solve();
     assert!(
@@ -112,7 +118,7 @@ fn infeasible_lp_detected() {
     // -x = -3 (equality, x free with rc0=0, rc1=2). Should be infeasible.
     let mut s = Solver::new();
     let x = add_var(&mut s, 0);
-    let _c0 = s.add_constraint(&[(x, -1)], -3, true);
+    let _c0 = s.add_constraint(&[(x, -1)], -3, true).unwrap();
     s.set_signed_rc(x, r(-2)); // rc0=0, rc1=2
 
     let result = s.solve();
@@ -130,10 +136,10 @@ fn root_bound_propagation_runs_before_foic() {
     let d0 = add_var(&mut s, 0);
     let d1 = add_var(&mut s, 0);
     let t1 = add_var(&mut s, 1614);
-    s.add_constraint(&[(d0, 1), (d1, 1)], 1, false);
-    s.add_constraint(&[(t0, -1), (t1, -1)], 0, false);
-    s.add_constraint(&[(t0, 1), (d0, -1)], 0, false);
-    s.add_constraint(&[(t1, 1), (d1, -1)], 0, true);
+    s.add_constraint(&[(d0, 1), (d1, 1)], 1, false).unwrap();
+    s.add_constraint(&[(t0, -1), (t1, -1)], 0, false).unwrap();
+    s.add_constraint(&[(t0, 1), (d0, -1)], 0, false).unwrap();
+    s.add_constraint(&[(t1, 1), (d1, -1)], 0, true).unwrap();
 
     let result = s.solve();
     assert_eq!(result, SolveResult::Infeasible);
@@ -148,11 +154,12 @@ fn bound_propagation_precedes_virtual_phase_after_foic() {
     let d10 = add_var(&mut s, 0);
     let d16 = add_var(&mut s, 0);
     let t9 = add_var(&mut s, 0);
-    s.add_constraint(&[(d9, 1), (d10, 1), (d16, 1)], 1, false);
-    s.add_constraint(&[(t9, -1), (t10, -1)], 0, false);
-    s.add_constraint(&[(t9, 1), (d9, -1)], 0, false);
-    s.add_constraint(&[(d10, -1)], 0, false);
-    s.add_constraint(&[(t16, 1), (d16, -1)], 0, true);
+    s.add_constraint(&[(d9, 1), (d10, 1), (d16, 1)], 1, false)
+        .unwrap();
+    s.add_constraint(&[(t9, -1), (t10, -1)], 0, false).unwrap();
+    s.add_constraint(&[(t9, 1), (d9, -1)], 0, false).unwrap();
+    s.add_constraint(&[(d10, -1)], 0, false).unwrap();
+    s.add_constraint(&[(t16, 1), (d16, -1)], 0, true).unwrap();
     s.set_upper_bound(r(100000000));
 
     let mut iters: Vec<IterationInfo> = Vec::new();
@@ -201,7 +208,7 @@ fn negative_objective_coefficient_yields_negative_bound() {
     let mut s = Solver::new();
     let x = add_var(&mut s, -3);
     let y = add_var(&mut s, 2);
-    s.add_constraint(&[(x, 1), (y, 1)], 1, false);
+    s.add_constraint(&[(x, 1), (y, 1)], 1, false).unwrap();
 
     let result = s.solve();
 
@@ -218,9 +225,12 @@ fn rc_fix_gate_is_complete_after_ub_solve() {
     let mut s = Solver::new();
     let xs: Vec<_> = (0..8).map(|k| add_var(&mut s, 3 + k)).collect();
     // A few overlapping covering constraints to drive multi-step EPT + fixing.
-    s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false);
-    s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false);
-    s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false);
+    s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false)
+        .unwrap();
+    s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false)
+        .unwrap();
+    s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false)
+        .unwrap();
     s.set_upper_bound(r(12));
 
     let result = s.solve();
@@ -252,9 +262,12 @@ fn rc_fix_gate_is_complete_after_ub_solve() {
 fn rc_fix_certificate_validates_under_verification() {
     let mut s = Solver::new();
     let xs: Vec<_> = (0..8).map(|k| add_var(&mut s, 3 + k)).collect();
-    s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false);
-    s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false);
-    s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false);
+    s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false)
+        .unwrap();
+    s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false)
+        .unwrap();
+    s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false)
+        .unwrap();
     // ub above the LP optimum: fixings are then carried by the reduced costs
     // (δ_∅ < ub), not by the bound alone — the non-degenerate certificate regime.
     s.set_upper_bound(r(21));
@@ -280,8 +293,8 @@ fn closure_banking_uses_materialized_unit_before_foic() {
     let x0 = add_var(&mut s, 10);
     let x1 = add_var(&mut s, 1);
     let x2 = add_var(&mut s, 1);
-    s.add_constraint(&[(x0, 4)], 1, false);
-    s.add_constraint(&[(x1, 1), (x2, 1)], 1, false);
+    s.add_constraint(&[(x0, 4)], 1, false).unwrap();
+    s.add_constraint(&[(x1, 1), (x2, 1)], 1, false).unwrap();
 
     assert_eq!(s.solve(), SolveResult::VACConsistent);
     assert_eq!(s.lower_bound(), r(11));
@@ -295,9 +308,12 @@ fn closure_banking_uses_materialized_unit_before_foic() {
 fn certificate_collection_exposes_groups() {
     let mut s = Solver::new();
     let xs: Vec<_> = (0..8).map(|k| add_var(&mut s, 3 + k)).collect();
-    s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false);
-    s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false);
-    s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false);
+    s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false)
+        .unwrap();
+    s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false)
+        .unwrap();
+    s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false)
+        .unwrap();
     s.set_upper_bound(r(21));
     s.set_collect_certificate(true); // collection only — no per-iteration verify
 
@@ -344,9 +360,12 @@ fn fold_behind_wall_is_bit_identical_to_no_fold() {
     fn build() -> Solver {
         let mut s = Solver::new();
         let xs: Vec<_> = (0..8).map(|k| add_var(&mut s, 3 + k)).collect();
-        s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false);
-        s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false);
-        s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false);
+        s.add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false)
+            .unwrap();
+        s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false)
+            .unwrap();
+        s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false)
+            .unwrap();
         s.set_upper_bound(r(21));
         s.set_collect_certificate(true);
         s
@@ -390,13 +409,13 @@ fn fold_behind_wall_is_bit_identical_to_no_fold() {
 fn incremental_bound_nondecreasing() {
     let mut s = Solver::new();
     let x = [add_var(&mut s, 1), add_var(&mut s, 1)];
-    let _c0 = s.add_constraint(&[(x[0], 1)], 1, false);
+    let _c0 = s.add_constraint(&[(x[0], 1)], 1, false).unwrap();
 
     s.solve();
     let bound1 = s.lower_bound();
 
     // Add another independent constraint.
-    let _c1 = s.add_constraint(&[(x[1], 1)], 1, false);
+    let _c1 = s.add_constraint(&[(x[1], 1)], 1, false).unwrap();
     s.solve();
     let bound2 = s.lower_bound();
 
@@ -414,7 +433,7 @@ fn incremental_bound_nondecreasing() {
 fn ticks_elapsed_after_solve() {
     let mut s = Solver::new();
     let x = add_var(&mut s, 1);
-    s.add_constraint(&[(x, 1)], 1, false);
+    s.add_constraint(&[(x, 1)], 1, false).unwrap();
     assert_eq!(s.ticks_elapsed(), 0);
     s.solve();
     assert!(s.ticks_elapsed() > 0);
@@ -426,7 +445,7 @@ fn ticks_elapsed_after_solve() {
 fn budget_exhausted_with_zero_budget() {
     let mut s = Solver::with_budget(0);
     let x = add_var(&mut s, 1);
-    s.add_constraint(&[(x, 1)], 1, false);
+    s.add_constraint(&[(x, 1)], 1, false).unwrap();
     let result = s.solve();
     assert!(
         matches!(result, SolveResult::BudgetExhausted),
@@ -440,7 +459,7 @@ fn budget_exit_preserves_bound_consistency_events() {
     let mut s = Solver::with_budget(0);
     let x = add_var(&mut s, 10);
     let _y = add_var(&mut s, 1);
-    s.add_constraint(&[(x, 1)], 1, false);
+    s.add_constraint(&[(x, 1)], 1, false).unwrap();
     s.set_collect_certificate(true);
 
     assert_eq!(s.solve(), SolveResult::BudgetExhausted);
@@ -451,16 +470,20 @@ fn budget_exit_preserves_bound_consistency_events() {
 }
 
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "adding a negative-objective variable after reduced-cost fixing")]
-fn adding_negative_variable_after_reduced_cost_fixing_is_rejected_in_debug_builds() {
+fn adding_negative_variable_after_reduced_cost_fixing_is_rejected() {
     let mut s = Solver::new();
     let _x = add_var(&mut s, 5);
     s.set_upper_bound(r(3));
     assert_eq!(s.solve(), SolveResult::VACConsistent);
     assert!(!s.fixed_literals().is_empty());
 
-    let _y = add_var(&mut s, -10);
+    // The retained fixing certificate assumes non-negative later columns, so a
+    // negative-objective addition is reported rather than silently accepted.
+    let next = vac_lp::model::VarId(s.num_variables() as u32);
+    assert_eq!(
+        s.add_variable(-10),
+        Err(vac_lp::solver::MisuseError::NegativeObjectiveAfterFixing { var: next })
+    );
 }
 
 #[test]
@@ -472,7 +495,7 @@ fn adding_nonnegative_variable_after_reduced_cost_fixing_is_supported() {
     assert_eq!(s.fixed_literals(), &[(x, false)]);
 
     let y = add_var(&mut s, 0);
-    s.add_constraint(&[(y, 1)], 1, false);
+    s.add_constraint(&[(y, 1)], 1, false).unwrap();
 
     assert_eq!(s.solve(), SolveResult::VACConsistent);
     assert_eq!(s.fixed_literals(), &[(x, false)]);
@@ -485,8 +508,8 @@ fn adding_nonnegative_variable_after_reduced_cost_fixing_is_supported() {
 fn two_constraints_two_vars() {
     let mut s = Solver::new();
     let x = [add_var(&mut s, 1), add_var(&mut s, 1)];
-    s.add_constraint(&[(x[0], 1)], 1, false);
-    s.add_constraint(&[(x[1], 1)], 1, false);
+    s.add_constraint(&[(x[0], 1)], 1, false).unwrap();
+    s.add_constraint(&[(x[1], 1)], 1, false).unwrap();
     s.solve();
     assert_eq!(s.lower_bound(), r(2));
 }
@@ -498,7 +521,7 @@ fn fractional_lower_bound() {
     // 2x0+2x1>=1. F∅IC: k=1/2. bound=1/2.
     let mut s = Solver::new();
     let x = [add_var(&mut s, 1), add_var(&mut s, 1)];
-    s.add_constraint(&[(x[0], 2), (x[1], 2)], 1, false);
+    s.add_constraint(&[(x[0], 2), (x[1], 2)], 1, false).unwrap();
     s.solve();
     assert_eq!(s.lower_bound(), rat(1, 2));
 }
@@ -510,7 +533,7 @@ fn decompose_slack_creates_vars_and_constraints() {
     // C: x0+x1>=1. max_slack = 1+1-1 = 1. Decompose with n=2.
     let mut s = Solver::new();
     let x = [add_var(&mut s, 1), add_var(&mut s, 1)];
-    let c0 = s.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c0 = s.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
 
     let result = s.decompose_slack(c0, 2);
     assert!(
@@ -530,7 +553,7 @@ fn decompose_slack_fails_when_too_small() {
     // C: 3*x0>=2. max_slack = 3-2 = 1. Try n=0: fail.
     let mut s = Solver::new();
     let x = add_var(&mut s, 1);
-    let c0 = s.add_constraint(&[(x, 3)], 2, false);
+    let c0 = s.add_constraint(&[(x, 3)], 2, false).unwrap();
 
     let result = s.decompose_slack(c0, 0); // n=0 < max_slack=1
     assert!(result.is_err(), "should fail with n < max_slack");
@@ -543,11 +566,11 @@ fn modify_constraint_warm_start() {
     // C0: x0>=1 → bound=1. Modify to x0>=0. Dual should stay valid (≥ feasible).
     let mut s = Solver::new();
     let x = add_var(&mut s, 1);
-    let c0 = s.add_constraint(&[(x, 1)], 1, false);
+    let c0 = s.add_constraint(&[(x, 1)], 1, false).unwrap();
     s.solve();
     let bound_before = s.lower_bound();
 
-    s.modify_constraint(c0, &[(x, 1)], 0, false);
+    s.modify_constraint(c0, &[(x, 1)], 0, false).unwrap();
     s.solve();
     let bound_after = s.lower_bound();
 
@@ -563,12 +586,12 @@ fn modify_constraint_warm_start() {
 fn modify_constraint_revalidates_warm_start_before_initial_rc_fixing() {
     let mut s = Solver::new();
     let x = add_var(&mut s, 10);
-    let c0 = s.add_constraint(&[(x, 1)], 1, false);
+    let c0 = s.add_constraint(&[(x, 1)], 1, false).unwrap();
 
     assert_eq!(s.solve(), SolveResult::VACConsistent);
     assert_eq!(s.lower_bound(), r(10));
 
-    s.modify_constraint(c0, &[(x, -1)], 0, false);
+    s.modify_constraint(c0, &[(x, -1)], 0, false).unwrap();
     s.set_upper_bound(r(5));
 
     let result = s.solve();
@@ -586,15 +609,15 @@ fn modify_constraint_revalidates_warm_start_before_initial_rc_fixing() {
 fn modify_constraint_complete_closure_reaches_integer_optimum() {
     let mut s = Solver::new();
     let x = add_var(&mut s, 10);
-    let c0 = s.add_constraint(&[(x, 1)], 1, false);
+    let c0 = s.add_constraint(&[(x, 1)], 1, false).unwrap();
     assert_eq!(s.solve(), SolveResult::VACConsistent);
 
-    s.modify_constraint(c0, &[(x, 4)], 1, false);
+    s.modify_constraint(c0, &[(x, 4)], 1, false).unwrap();
     assert_eq!(s.solve(), SolveResult::VACConsistent);
 
     let mut fresh = Solver::new();
     let x_fresh = add_var(&mut fresh, 10);
-    fresh.add_constraint(&[(x_fresh, 4)], 1, false);
+    fresh.add_constraint(&[(x_fresh, 4)], 1, false).unwrap();
     assert_eq!(fresh.solve(), SolveResult::VACConsistent);
 
     assert_eq!(s.lower_bound(), r(10));
@@ -607,15 +630,15 @@ fn warm_start_revalidation_overflow_falls_back_to_cold_solve() {
 
     let mut s = Solver::new();
     let x = add_var(&mut s, big);
-    let c0 = s.add_constraint(&[(x, 1)], 1, false);
+    let c0 = s.add_constraint(&[(x, 1)], 1, false).unwrap();
     assert_eq!(s.solve(), SolveResult::VACConsistent);
 
-    s.modify_constraint(c0, &[(x, 5)], 1, false);
+    s.modify_constraint(c0, &[(x, 5)], 1, false).unwrap();
     assert_eq!(s.solve(), SolveResult::VACConsistent);
 
     let mut fresh = Solver::new();
     let x_fresh = add_var(&mut fresh, big);
-    fresh.add_constraint(&[(x_fresh, 5)], 1, false);
+    fresh.add_constraint(&[(x_fresh, 5)], 1, false).unwrap();
     assert_eq!(fresh.solve(), SolveResult::VACConsistent);
 
     assert_eq!(s.lower_bound(), fresh.lower_bound());
@@ -630,7 +653,7 @@ fn solve_verbose_reports_iterations() {
     let mut s = Solver::new();
     let x0 = add_var(&mut s, 1);
     let x1 = add_var(&mut s, 2);
-    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
 
     let mut iters: Vec<IterationInfo> = Vec::new();
     let result = s.solve_verbose(|info| iters.push(info));
@@ -656,7 +679,7 @@ fn solve_verbose_reports_foic_iterations() {
     let mut s = Solver::new();
     let x0 = add_var(&mut s, 1);
     let x1 = add_var(&mut s, 2);
-    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
 
     let mut iters: Vec<IterationInfo> = Vec::new();
     s.solve_verbose(|info| iters.push(info));
@@ -695,9 +718,9 @@ struct BoxColumn {
 }
 
 fn add_box_column(s: &mut Solver, objective: i64) -> BoxColumn {
-    let var = s.add_variable(objective);
-    let lower = s.add_constraint(&[(var, 1)], 0, false);
-    let upper = s.add_constraint(&[(var, -1)], -1, false);
+    let var = s.add_variable(objective).unwrap();
+    let lower = s.add_constraint(&[(var, 1)], 0, false).unwrap();
+    let upper = s.add_constraint(&[(var, -1)], -1, false).unwrap();
     BoxColumn {
         var,
         objective,
@@ -710,7 +733,9 @@ fn box_pricing_scenario() -> (Solver, vac_lp::model::ConstraintId, [BoxColumn; 2
     let mut s = Solver::new();
     let x0 = add_box_column(&mut s, 3);
     let x1 = add_box_column(&mut s, 5);
-    let core = s.add_constraint(&[(x0.var, 1), (x1.var, 1)], 1, false);
+    let core = s
+        .add_constraint(&[(x0.var, 1), (x1.var, 1)], 1, false)
+        .unwrap();
     s.set_upper_bound(r(4));
     s.set_collect_certificate(true);
     assert_eq!(s.solve(), SolveResult::VACConsistent);
@@ -819,7 +844,9 @@ fn public_row_inspection_remains_aligned_after_a_derived_unit_row() {
         .copied()
         .expect("scenario must produce a derived unit row");
 
-    let later = solver.add_constraint(&[(columns[0].var, 2)], 1, true);
+    let later = solver
+        .add_constraint(&[(columns[0].var, 2)], 1, true)
+        .unwrap();
 
     assert_ne!(later.0 as usize, solver.num_constraints() - 1);
     assert_eq!(solver.constraint_id(solver.num_constraints() - 1), later);
@@ -853,9 +880,9 @@ fn public_row_inspection_remains_aligned_after_a_derived_unit_row() {
 #[test]
 fn huge_weight_columns_export_without_box_pricing() {
     let mut s = Solver::new();
-    let x = s.add_variable(53716773230359624);
-    let lower = s.add_constraint(&[(x, 1)], 0, false);
-    let upper = s.add_constraint(&[(x, -1)], -1, false);
+    let x = s.add_variable(53716773230359624).unwrap();
+    let lower = s.add_constraint(&[(x, 1)], 0, false).unwrap();
+    let upper = s.add_constraint(&[(x, -1)], -1, false).unwrap();
     // Incumbent upper bound clamps the effective objective coefficient to
     // floor(ub) = 11520177207353903, leaving residual 42196596023005721.
     s.set_upper_bound(r(11520177207353903));
@@ -880,10 +907,83 @@ fn infeasible_root_closure_reports_the_literals_it_derived() {
     let y = add_var(&mut s, 1);
     s.set_collect_certificate(true);
     // `x >= 1` forces x = 1; `-x >= 0` then conflicts with it.
-    s.add_constraint(&[(x, 1)], 1, false);
-    s.add_constraint(&[(x, -1)], 0, false);
-    s.add_constraint(&[(y, 1), (x, 1)], 1, false);
+    s.add_constraint(&[(x, 1)], 1, false).unwrap();
+    s.add_constraint(&[(x, -1)], 0, false).unwrap();
+    s.add_constraint(&[(y, 1), (x, 1)], 1, false).unwrap();
 
     assert_eq!(s.solve(), SolveResult::Infeasible);
     assert_eq!(s.crisp_closure()[x.0 as usize], Some(true));
+}
+
+// ── API-misuse reporting ─────────────────────────────────────────────────────
+
+use vac_lp::model::{ConstraintId, VarId};
+use vac_lp::solver::MisuseError;
+
+#[test]
+fn add_constraint_rejects_a_repeated_variable() {
+    let mut s = Solver::new();
+    let x = add_var(&mut s, 1);
+    // The same column twice would occupy two independent sparse entries.
+    assert_eq!(
+        s.add_constraint(&[(x, 1), (x, 1)], 1, false),
+        Err(MisuseError::RepeatedTerm {
+            constraint: None,
+            var: x,
+        })
+    );
+}
+
+#[test]
+fn add_constraint_rejects_an_unknown_variable() {
+    let mut s = Solver::new();
+    add_var(&mut s, 1);
+    let ghost = VarId(7);
+    assert_eq!(
+        s.add_constraint(&[(ghost, 1)], 1, false),
+        Err(MisuseError::UnknownVariable { var: ghost })
+    );
+}
+
+#[test]
+fn modify_constraint_rejects_an_unknown_constraint() {
+    let mut s = Solver::new();
+    let x = add_var(&mut s, 1);
+    let ghost = ConstraintId(99);
+    assert_eq!(
+        s.modify_constraint(ghost, &[(x, 1)], 1, false),
+        Err(MisuseError::UnknownConstraint { constraint: ghost })
+    );
+}
+
+#[test]
+fn decompose_slack_rejects_an_equality_row() {
+    let mut s = Solver::new();
+    let x = add_var(&mut s, 1);
+    let y = add_var(&mut s, 1);
+    let eq = s.add_constraint(&[(x, 1), (y, 1)], 1, true).unwrap();
+    assert!(matches!(
+        s.decompose_slack(eq, 2),
+        Err(MisuseError::RowNotDecomposable { constraint, .. }) if constraint == eq
+    ));
+}
+
+#[test]
+fn try_set_upper_bound_rejects_a_relaxation() {
+    let mut s = Solver::new();
+    add_var(&mut s, 1);
+    s.try_set_upper_bound(r(1)).unwrap();
+    assert!(matches!(
+        s.try_set_upper_bound(r(5)),
+        Err(MisuseError::UpperBoundNotTightened { .. })
+    ));
+}
+
+#[test]
+fn valid_builder_calls_return_ok() {
+    let mut s = Solver::new();
+    let x = s.add_variable(1).unwrap();
+    let c = s.add_constraint(&[(x, 1)], 1, false);
+    assert!(c.is_ok());
+    assert!(s.modify_constraint(c.unwrap(), &[(x, 1)], 0, false).is_ok());
 }

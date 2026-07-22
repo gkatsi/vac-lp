@@ -19,6 +19,12 @@ impl std::fmt::Display for FfiError {
 
 impl std::error::Error for FfiError {}
 
+impl From<crate::solver::MisuseError> for FfiError {
+    fn from(error: crate::solver::MisuseError) -> Self {
+        FfiError(error.to_string())
+    }
+}
+
 // ── cxx bridge ────────────────────────────────────────────────────────────────
 
 #[cxx::bridge(namespace = "vac_lp")]
@@ -110,18 +116,21 @@ pub mod bridge {
         /// Add a 0/1 variable with objective coefficient `obj_coeff` without
         /// adding constraints. Add explicit `x >= 0` and `-x >= -1` rows before
         /// solving. Returns the variable ID (usable in `add_constraint`).
-        fn add_variable(self: &mut Solver, obj_coeff: i64) -> u32;
+        /// Throws on API misuse (a negative objective coefficient after
+        /// reduced-cost fixing).
+        fn add_variable(self: &mut Solver, obj_coeff: i64) -> Result<u32>;
 
         /// Add a linear constraint: `Σ coeffs[i]*vars[i] >= rhs`
         /// (or `= rhs` if `is_equality`). Warm start guaranteed.
-        /// Returns the constraint ID.
+        /// Returns the constraint ID. Throws on API misuse (an unknown or
+        /// repeated variable in the terms).
         fn add_constraint(
             self: &mut Solver,
             vars: &[u32],
             coeffs: &[i64],
             rhs: i64,
             is_equality: bool,
-        ) -> u32;
+        ) -> Result<u32>;
 
         /// Decompose the slack of inequality `constraint` into a unary
         /// encoding with `n` binary variables. Returns the ID of the
@@ -129,7 +138,8 @@ pub mod bridge {
         fn decompose_slack(self: &mut Solver, constraint: u32, n: u32) -> Result<u32>;
 
         /// Replace the coefficients/RHS/type of an existing constraint.
-        /// Reverts any prior slack decomposition.
+        /// Reverts any prior slack decomposition. Throws on API misuse (an
+        /// unknown constraint, a derived unit row, or bad terms).
         fn modify_constraint(
             self: &mut Solver,
             constraint: u32,
@@ -137,7 +147,7 @@ pub mod bridge {
             coeffs: &[i64],
             rhs: i64,
             is_equality: bool,
-        );
+        ) -> Result<()>;
 
         /// Run the VAC algorithm from the current dual state.
         fn solve(self: &mut Solver) -> SolveResult;
@@ -281,9 +291,9 @@ impl Solver {
         }
     }
 
-    pub fn add_variable(&mut self, obj_coeff: i64) -> u32 {
+    pub fn add_variable(&mut self, obj_coeff: i64) -> Result<u32, FfiError> {
         self.mark_loaded_setup_used();
-        self.inner.add_variable(obj_coeff).0
+        Ok(self.inner.add_variable(obj_coeff)?.0)
     }
 
     pub fn add_constraint(
@@ -292,14 +302,14 @@ impl Solver {
         coeffs: &[i64],
         rhs: i64,
         is_equality: bool,
-    ) -> u32 {
+    ) -> Result<u32, FfiError> {
         self.mark_loaded_setup_used();
         let terms: Vec<(VarId, i64)> = vars
             .iter()
             .zip(coeffs)
             .map(|(&v, &c)| (VarId(v), c))
             .collect();
-        self.inner.add_constraint(&terms, rhs, is_equality).0
+        Ok(self.inner.add_constraint(&terms, rhs, is_equality)?.0)
     }
 
     pub fn decompose_slack(&mut self, constraint: u32, n: u32) -> Result<u32, FfiError> {
@@ -307,7 +317,7 @@ impl Solver {
         let (order_vars, _) = self
             .inner
             .decompose_slack(ConstraintId(constraint), n)
-            .map_err(FfiError)?;
+            .map_err(FfiError::from)?;
         order_vars
             .first()
             .map(|v| v.0)
@@ -321,7 +331,7 @@ impl Solver {
         coeffs: &[i64],
         rhs: i64,
         is_equality: bool,
-    ) {
+    ) -> Result<(), FfiError> {
         self.mark_loaded_setup_used();
         let terms: Vec<(VarId, i64)> = vars
             .iter()
@@ -329,7 +339,8 @@ impl Solver {
             .map(|(&v, &c)| (VarId(v), c))
             .collect();
         self.inner
-            .modify_constraint(ConstraintId(constraint), &terms, rhs, is_equality);
+            .modify_constraint(ConstraintId(constraint), &terms, rhs, is_equality)?;
+        Ok(())
     }
 
     pub fn solve(&mut self) -> SolveResult {
@@ -432,7 +443,7 @@ impl Solver {
         }
         self.inner
             .try_set_upper_bound(crate::rational::Rational::new(num, den))
-            .map_err(FfiError)
+            .map_err(FfiError::from)
     }
 
     pub fn num_fixed_literals(&self) -> usize {

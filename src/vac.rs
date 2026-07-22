@@ -4201,7 +4201,7 @@ mod replay_tests {
         let mut builder = ModelBuilder::new();
         let x = builder.add_variable(0);
         let y = builder.add_variable(0);
-        let c = builder.add_constraint(&[(x, 1), (y, 1)], 2, false);
+        let c = builder.add_constraint(&[(x, 1), (y, 1)], 2, false).unwrap();
         let model = builder.build();
         let problem = Problem {
             matrix: &model.matrix,
@@ -4282,8 +4282,8 @@ mod replay_tests {
         let mut builder = ModelBuilder::new();
         let x = builder.add_variable(0);
         let y = builder.add_variable(0);
-        let changed = builder.add_constraint(&[(x, 1)], 0, false);
-        let still_productive = builder.add_constraint(&[(y, 1)], 1, false);
+        let changed = builder.add_constraint(&[(x, 1)], 0, false).unwrap();
+        let still_productive = builder.add_constraint(&[(y, 1)], 1, false).unwrap();
         let model = builder.build();
         let problem = Problem {
             matrix: &model.matrix,
@@ -4350,7 +4350,7 @@ mod replay_tests {
         let mut replay = Vec::new();
         for antecedent_end in 0..=REPLAY_UNPRODUCTIVE_LIMIT {
             let var = builder.add_variable(0);
-            let constraint = builder.add_constraint(&[(var, 1)], 0, false);
+            let constraint = builder.add_constraint(&[(var, 1)], 0, false).unwrap();
             replay.push(ReplayEntry {
                 var,
                 value: true,
@@ -4424,7 +4424,7 @@ mod tests {
         let mut b = ModelBuilder::new();
         let x = b.add_variable(0);
         let y = b.add_variable(0);
-        let reason_c = b.add_constraint(&[(x, -1), (y, -1)], 0, false);
+        let reason_c = b.add_constraint(&[(x, -1), (y, -1)], 0, false).unwrap();
         let model = b.build();
 
         let mut trail = Trail::new(model.num_vars);
@@ -4459,7 +4459,9 @@ mod tests {
         let mut b = ModelBuilder::new();
         let fixed = b.add_variable(5);
         let live = b.add_variable(1);
-        let c = b.add_constraint(&[(fixed, 1), (live, 1)], 1, false);
+        let c = b
+            .add_constraint(&[(fixed, 1), (live, 1)], 1, false)
+            .unwrap();
         let model = b.build();
         let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
         let mut rc_fixed_set = vec![None; model.num_vars];

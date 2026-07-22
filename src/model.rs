@@ -4,6 +4,7 @@
 //! coefficients), converts inequalities to equalities with implicit slack
 //! variables, and produces a `Model` containing the CSR/CSC indices.
 
+use crate::solver::MisuseError;
 use crate::sparse::{self, ConstraintEntry, ConstraintMatrix, VariableIndex};
 
 /// Identifier for a 0/1 variable. Indices are contiguous starting at 0.
@@ -99,19 +100,26 @@ impl ModelBuilder {
     /// during matrix construction.
     ///
     /// Returns the `ConstraintId` for the new constraint.
+    ///
+    /// # Errors
+    /// [`MisuseError::UnknownVariable`] if a term names a variable that has not
+    /// been added, or [`MisuseError::RepeatedTerm`] if one variable appears in
+    /// more than one term (a row is stored as sparse distinct columns, so a
+    /// repeat would corrupt the row).
     pub fn add_constraint(
         &mut self,
         terms: &[(VarId, i64)],
         rhs: i64,
         is_equality: bool,
-    ) -> ConstraintId {
+    ) -> Result<ConstraintId, MisuseError> {
+        crate::solver::validate_row_terms(terms, self.obj.len() as u32)?;
         let id = ConstraintId(self.constraints.len() as u32);
         self.constraints.push(ConstraintEntry {
             vars: terms.to_vec(),
             rhs,
             is_equality,
         });
-        id
+        Ok(id)
     }
 
     /// Finalise and build the model. Consumes the builder.

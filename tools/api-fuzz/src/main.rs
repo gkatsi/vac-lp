@@ -3,7 +3,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use vac_api_fuzz::{
-    ApiProgram, ExecuteConfig, GenerateConfig, execute, generate, minimize_failure, mutate,
+    ApiProgram, ExecuteConfig, GenerateConfig, execute, generate, is_finding, minimize_failure,
+    mutate,
 };
 
 struct Options {
@@ -83,6 +84,14 @@ fn main() {
                 }
             }
             Err(error) => {
+                // A non-finding means the generator emitted an off-contract or
+                // malformed program — a generator bug, not a solver bug. Surface
+                // it, but do not count it as a finding or minimize it (there is
+                // nothing to shrink toward).
+                if !is_finding(error.kind) {
+                    eprintln!("generator produced a non-finding ({error}); not preserved");
+                    continue;
+                }
                 failures += 1;
                 eprintln!("{error}");
                 if !seen_fingerprints.insert(error.fingerprint()) {
@@ -232,6 +241,15 @@ fn minimize(path: &PathBuf, options: &Options) -> ! {
     let failure = execute(&program, &probe, &ExecuteConfig::new(&options.veripb))
         .err()
         .unwrap_or_else(|| fail("the supplied trace does not fail"));
+    if !is_finding(failure.kind) {
+        fail(&format!(
+            "the supplied trace is not a reproducible finding: it fails as {} \
+             ({}). This is a property of the input, not a solver bug — often a \
+             capture (with observations) rather than an action-only program. \
+             Nothing to minimize.",
+            failure.kind, failure.message
+        ));
+    }
     let minimized = minimize_failure(&program, failure.kind, &options.veripb)
         .unwrap_or_else(|error| fail(&error.to_string()));
     // Never in place: the input is usually a committed fixture, and a shrunk

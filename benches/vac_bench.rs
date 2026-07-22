@@ -174,9 +174,12 @@ fn build_resolution_chain(n: usize) -> ConflictFixture {
 
     let mut reasons = Vec::with_capacity(n);
     for i in 1..=n {
-        reasons.push(b.add_constraint(&[(xs[i - 1], 1), (xs[i], -1)], 0, false));
+        reasons.push(
+            b.add_constraint(&[(xs[i - 1], 1), (xs[i], -1)], 0, false)
+                .unwrap(),
+        );
     }
-    let conflict = b.add_constraint(&[(xs[n], 1)], 1, false);
+    let conflict = b.add_constraint(&[(xs[n], 1)], 1, false).unwrap();
     let model = b.build();
 
     let num_constraints = model.matrix.num_constraints();
@@ -277,7 +280,7 @@ fn build_wide_direction(n: usize) -> StepSizeFixture {
     let mut b = ModelBuilder::new();
     let xs: Vec<VarId> = (0..n).map(|j| b.add_variable(spread(j))).collect();
     let terms: Vec<(VarId, i64)> = xs.iter().map(|&x| (x, 1)).collect();
-    let c0 = b.add_constraint(&terms, 1, false); // clause Σx ≥ 1
+    let c0 = b.add_constraint(&terms, 1, false).unwrap(); // clause Σx ≥ 1
     let model = b.build();
 
     let num_constraints = model.matrix.num_constraints();

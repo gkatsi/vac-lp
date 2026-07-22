@@ -34,9 +34,9 @@ fn parse_fixture_mps(input: &str) -> vac_lp::model::Model {
 fn add_vars(s: &mut Solver, objs: &[i64]) -> Vec<u32> {
     objs.iter()
         .map(|&objective| {
-            let var = s.add_variable(objective);
-            s.add_constraint(&[(var, 1)], 0, false);
-            s.add_constraint(&[(var, -1)], -1, false);
+            let var = s.add_variable(objective).unwrap();
+            s.add_constraint(&[(var, 1)], 0, false).unwrap();
+            s.add_constraint(&[(var, -1)], -1, false).unwrap();
             var.0
         })
         .collect()
@@ -44,12 +44,12 @@ fn add_vars(s: &mut Solver, objs: &[i64]) -> Vec<u32> {
 
 fn add_ineq(s: &mut Solver, pairs: &[(u32, i64)], rhs: i64) {
     let terms: Vec<(VarId, i64)> = pairs.iter().map(|&(v, c)| (VarId(v), c)).collect();
-    s.add_constraint(&terms, rhs, false);
+    s.add_constraint(&terms, rhs, false).unwrap();
 }
 
 fn add_eq(s: &mut Solver, pairs: &[(u32, i64)], rhs: i64) {
     let terms: Vec<(VarId, i64)> = pairs.iter().map(|&(v, c)| (VarId(v), c)).collect();
-    s.add_constraint(&terms, rhs, true);
+    s.add_constraint(&terms, rhs, true).unwrap();
 }
 
 // ── known-optimal lower bounds ────────────────────────────────────────────────
@@ -488,7 +488,7 @@ fn pure_lp_verify_dual_certifies_lp_bound() {
 fn verify_dual_includes_bound_consistency_unit_rows() {
     let mut s = Solver::new();
     let x = VarId(add_vars(&mut s, &[10])[0]);
-    s.add_constraint(&[(x, 1)], 1, false);
+    s.add_constraint(&[(x, 1)], 1, false).unwrap();
     s.set_verify_dual_each_iteration(true);
 
     assert_eq!(s.solve(), SolveResult::VACConsistent);
@@ -502,7 +502,7 @@ fn negative_coeff_trivial_lb() {
     let mut s = Solver::new();
     let x = add_vars(&mut s, &[1])[0];
     let terms = vec![(VarId(x), -1i64)];
-    s.add_constraint(&terms, -1, false); // -x1 >= -1, always true
+    s.add_constraint(&terms, -1, false).unwrap(); // -x1 >= -1, always true
     s.solve();
     assert!(s.lower_bound() >= r(0));
 }
@@ -517,7 +517,7 @@ fn dual_feasibility_worked_example() {
     let xs = add_vars(&mut s, &[1, 1, 1]);
     let c0 = {
         let terms = [(VarId(xs[0]), 1), (VarId(xs[1]), 1), (VarId(xs[2]), 1)];
-        s.add_constraint(&terms, 1, false)
+        s.add_constraint(&terms, 1, false).unwrap()
     };
     s.solve();
 

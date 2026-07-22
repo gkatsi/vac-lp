@@ -18,8 +18,8 @@ fn constraint_ids_are_sequential() {
     let mut b = ModelBuilder::new();
     let x = b.add_variable(1);
     let y = b.add_variable(1);
-    let c0 = b.add_constraint(&[(x, 1), (y, 1)], 1, false);
-    let c1 = b.add_constraint(&[(x, 1)], 1, true);
+    let c0 = b.add_constraint(&[(x, 1), (y, 1)], 1, false).unwrap();
+    let c1 = b.add_constraint(&[(x, 1)], 1, true).unwrap();
     assert_eq!(c0, ConstraintId(0));
     assert_eq!(c1, ConstraintId(1));
 }
@@ -38,7 +38,8 @@ fn single_inequality() {
     // x1 + x2 + x3 >= 1
     let mut b = ModelBuilder::new();
     let x: Vec<_> = (0..3).map(|_| b.add_variable(1)).collect();
-    b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false);
+    b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false)
+        .unwrap();
     let m = b.build();
     assert_eq!(m.num_vars, 3);
     assert_eq!(m.num_constraints, 7);
@@ -51,7 +52,7 @@ fn csr_coefficients() {
     let mut b = ModelBuilder::new();
     let x = b.add_variable(1);
     let y = b.add_variable(2);
-    b.add_constraint(&[(x, 3), (y, 5)], 4, false);
+    b.add_constraint(&[(x, 3), (y, 5)], 4, false).unwrap();
     let m = b.build();
     let c0 = ConstraintId(0);
     let entries: Vec<_> = m.matrix.row(c0).collect();
@@ -65,7 +66,7 @@ fn csr_coefficients() {
 fn csr_rhs() {
     let mut b = ModelBuilder::new();
     let x = b.add_variable(1);
-    b.add_constraint(&[(x, 1)], 7, false);
+    b.add_constraint(&[(x, 1)], 7, false).unwrap();
     let m = b.build();
     assert_eq!(m.matrix.rhs(ConstraintId(0)), 7);
 }
@@ -75,8 +76,8 @@ fn csr_is_equality_flags() {
     let mut b = ModelBuilder::new();
     let x = b.add_variable(1);
     let y = b.add_variable(1);
-    b.add_constraint(&[(x, 1)], 1, false); // inequality
-    b.add_constraint(&[(y, 1)], 1, true); // equality
+    b.add_constraint(&[(x, 1)], 1, false).unwrap(); // inequality
+    b.add_constraint(&[(y, 1)], 1, true).unwrap(); // equality
     let m = b.build();
     assert!(!m.matrix.is_equality(ConstraintId(0)));
     assert!(m.matrix.is_equality(ConstraintId(1)));
@@ -87,7 +88,7 @@ fn csr_zero_coefficients_dropped() {
     let mut b = ModelBuilder::new();
     let x = b.add_variable(1);
     let y = b.add_variable(1);
-    b.add_constraint(&[(x, 0), (y, 2)], 1, false);
+    b.add_constraint(&[(x, 0), (y, 2)], 1, false).unwrap();
     let m = b.build();
     let entries: Vec<_> = m.matrix.row(ConstraintId(0)).collect();
     assert_eq!(entries.len(), 1);
@@ -102,8 +103,8 @@ fn csr_multiple_constraints() {
     let x = b.add_variable(1);
     let y = b.add_variable(1);
     let z = b.add_variable(1);
-    b.add_constraint(&[(x, 1), (y, 1)], 1, false);
-    b.add_constraint(&[(y, 1), (z, 1)], 2, true);
+    b.add_constraint(&[(x, 1), (y, 1)], 1, false).unwrap();
+    b.add_constraint(&[(y, 1), (z, 1)], 2, true).unwrap();
     let m = b.build();
     assert_eq!(m.matrix.num_constraints(), 8);
     let c0: Vec<_> = m.matrix.row(ConstraintId(0)).collect();
@@ -125,8 +126,8 @@ fn csc_variable_appears_in_correct_constraints() {
     let x = b.add_variable(1);
     let y = b.add_variable(1);
     let z = b.add_variable(1);
-    b.add_constraint(&[(x, 1), (y, 1)], 1, false);
-    b.add_constraint(&[(y, 1), (z, 1)], 2, true);
+    b.add_constraint(&[(x, 1), (y, 1)], 1, false).unwrap();
+    b.add_constraint(&[(y, 1), (z, 1)], 2, true).unwrap();
     let m = b.build();
 
     let cx: Vec<_> = m.var_index.constraints_of(x).collect();
@@ -149,8 +150,8 @@ fn csc_with_coeff_matches_csr_rows() {
     let x = b.add_variable(1);
     let y = b.add_variable(1);
     let z = b.add_variable(1);
-    b.add_constraint(&[(x, 1), (y, -2)], 1, false);
-    b.add_constraint(&[(y, 3), (z, 1)], 2, true);
+    b.add_constraint(&[(x, 1), (y, -2)], 1, false).unwrap();
+    b.add_constraint(&[(y, 3), (z, 1)], 2, true).unwrap();
     let m = b.build();
 
     // Every (constraint, coeff) reported by the CSC for a variable must match
@@ -173,7 +174,7 @@ fn csc_variable_in_no_constraints() {
     let mut b = ModelBuilder::new();
     let x = b.add_variable(1);
     let _y = b.add_variable(1); // not used in any constraint
-    b.add_constraint(&[(x, 1)], 1, false);
+    b.add_constraint(&[(x, 1)], 1, false).unwrap();
     let m = b.build();
     let cy: Vec<_> = m.var_index.constraints_of(VarId(1)).collect();
     assert_eq!(cy.len(), 2);
@@ -183,7 +184,7 @@ fn csc_variable_in_no_constraints() {
 fn missing_domain_rows_are_added_once() {
     let mut b = ModelBuilder::new();
     let x = b.add_variable(1);
-    b.add_constraint(&[(x, 1)], 0, false);
+    b.add_constraint(&[(x, 1)], 0, false).unwrap();
     let m = b.build();
 
     assert_eq!(m.num_constraints, 2);
@@ -195,8 +196,8 @@ fn missing_domain_rows_are_added_once() {
 fn existing_domain_rows_are_not_duplicated() {
     let mut b = ModelBuilder::new();
     let x = b.add_variable(1);
-    b.add_constraint(&[(x, 1)], 0, false);
-    b.add_constraint(&[(x, -1)], -1, false);
+    b.add_constraint(&[(x, 1)], 0, false).unwrap();
+    b.add_constraint(&[(x, -1)], -1, false).unwrap();
     let m = b.build();
 
     assert_eq!(m.num_constraints, 2);
@@ -221,11 +222,14 @@ fn csr_csc_consistency() {
     let mut b = ModelBuilder::new();
     let vars: Vec<_> = (0..4).map(|_| b.add_variable(1)).collect();
     // C0: x0 + 2*x1 + x3 >= 3
-    b.add_constraint(&[(vars[0], 1), (vars[1], 2), (vars[3], 1)], 3, false);
+    b.add_constraint(&[(vars[0], 1), (vars[1], 2), (vars[3], 1)], 3, false)
+        .unwrap();
     // C1: x1 + x2 = 1
-    b.add_constraint(&[(vars[1], 1), (vars[2], 1)], 1, true);
+    b.add_constraint(&[(vars[1], 1), (vars[2], 1)], 1, true)
+        .unwrap();
     // C2: x0 + x2 + x3 >= 2
-    b.add_constraint(&[(vars[0], 1), (vars[2], 1), (vars[3], 1)], 2, false);
+    b.add_constraint(&[(vars[0], 1), (vars[2], 1), (vars[3], 1)], 2, false)
+        .unwrap();
     let m = b.build();
 
     for ci in 0..m.num_constraints {
@@ -251,4 +255,32 @@ fn objective_coefficients_preserved() {
     b.add_variable(0);
     let m = b.build();
     assert_eq!(m.obj, vec![3, 7, 0]);
+}
+
+// ── ModelBuilder API-misuse reporting ────────────────────────────────────────
+
+#[test]
+fn model_builder_rejects_a_repeated_variable() {
+    use vac_lp::solver::MisuseError;
+    let mut b = ModelBuilder::new();
+    let x = b.add_variable(1);
+    assert_eq!(
+        b.add_constraint(&[(x, 1), (x, 1)], 1, false),
+        Err(MisuseError::RepeatedTerm {
+            constraint: None,
+            var: x,
+        })
+    );
+}
+
+#[test]
+fn model_builder_rejects_an_unknown_variable() {
+    use vac_lp::solver::MisuseError;
+    let mut b = ModelBuilder::new();
+    b.add_variable(1);
+    let ghost = VarId(3);
+    assert_eq!(
+        b.add_constraint(&[(ghost, 1)], 1, false),
+        Err(MisuseError::UnknownVariable { var: ghost })
+    );
 }

@@ -10,9 +10,9 @@ use vac_lp::solver::{ProofLogError, Solver};
 use vac_lp::vac::ProofEmitError;
 
 fn add_var(solver: &mut Solver, objective: i64) -> vac_lp::model::VarId {
-    let var = solver.add_variable(objective);
-    solver.add_constraint(&[(var, 1)], 0, false);
-    solver.add_constraint(&[(var, -1)], -1, false);
+    let var = solver.add_variable(objective).unwrap();
+    solver.add_constraint(&[(var, 1)], 0, false).unwrap();
+    solver.add_constraint(&[(var, -1)], -1, false).unwrap();
     var
 }
 
@@ -32,9 +32,9 @@ fn build_cover(ub: Option<i64>) -> Solver {
     let x1 = add_var(&mut s, 1);
     let x2 = add_var(&mut s, 1);
     let x3 = add_var(&mut s, 1);
-    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
-    s.add_constraint(&[(x0, 1), (x2, 1)], 1, false);
-    s.add_constraint(&[(x0, 1), (x3, 1)], 1, false);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
+    s.add_constraint(&[(x0, 1), (x2, 1)], 1, false).unwrap();
+    s.add_constraint(&[(x0, 1), (x3, 1)], 1, false).unwrap();
     if let Some(u) = ub {
         s.set_upper_bound(r(u));
     }
@@ -151,8 +151,8 @@ fn prooflog_within_equality_cascade_infeasibility_emits_refutation() {
     let x0 = add_var(&mut s, 3);
     let x1 = add_var(&mut s, 0);
     let x2 = add_var(&mut s, 3);
-    s.add_constraint(&[(x0, -2), (x2, -1)], -1, true);
-    s.add_constraint(&[(x1, 2), (x2, 1)], 2, true);
+    s.add_constraint(&[(x0, -2), (x2, -1)], -1, true).unwrap();
+    s.add_constraint(&[(x1, 2), (x2, 1)], 2, true).unwrap();
     s.set_collect_certificate(true);
     assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
 
@@ -184,8 +184,8 @@ fn prooflog_bc_infeasible_emits_refutation() {
     let mut s = Solver::new();
     let x0 = add_var(&mut s, 0);
     let x1 = add_var(&mut s, 0);
-    s.add_constraint(&[(x0, 1), (x1, 1)], 2, false);
-    s.add_constraint(&[(x0, -1), (x1, -1)], -1, false);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 2, false).unwrap();
+    s.add_constraint(&[(x0, -1), (x1, -1)], -1, false).unwrap();
     s.set_collect_certificate(true);
     assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
 
@@ -217,7 +217,7 @@ fn prooflog_bc_infeasible_under_ub_certifies_bound() {
     // `INF INF`, because the refutation rests on the ub axiom.
     let mut s = Solver::new();
     let x0 = add_var(&mut s, 1);
-    s.add_constraint(&[(x0, 1)], 1, false);
+    s.add_constraint(&[(x0, 1)], 1, false).unwrap();
     s.set_upper_bound(r(1));
     s.set_collect_certificate(true);
     assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
@@ -246,7 +246,7 @@ fn prooflog_rejects_negative_objective() {
     let mut s = Solver::new();
     let x = add_var(&mut s, -1);
     let y = add_var(&mut s, 1);
-    s.add_constraint(&[(x, 1), (y, 1)], 1, false);
+    s.add_constraint(&[(x, 1), (y, 1)], 1, false).unwrap();
     s.solve();
     let mut opb = Vec::new();
     let mut pbp = Vec::new();
@@ -265,8 +265,8 @@ fn prooflog_equality_constraint_positive_dual_verifies() {
     let x0 = add_var(&mut s, 1);
     let x1 = add_var(&mut s, 1);
     let x2 = add_var(&mut s, 1);
-    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
-    s.add_constraint(&[(x1, 1), (x2, 1)], 1, true); // equality
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
+    s.add_constraint(&[(x1, 1), (x2, 1)], 1, true).unwrap(); // equality
     s.set_collect_certificate(true);
     s.solve();
     let (opb, pbp, _used) = write_proof(&s);
@@ -294,8 +294,9 @@ fn prooflog_equality_constraint_negative_dual_verifies() {
     let x0 = add_var(&mut s, 3);
     let x1 = add_var(&mut s, 0);
     let x2 = add_var(&mut s, 2);
-    s.add_constraint(&[(x1, 1), (x2, -1)], 0, true); // x1 = x2
-    s.add_constraint(&[(x0, -1), (x1, 1), (x2, 1)], 1, false);
+    s.add_constraint(&[(x1, 1), (x2, -1)], 0, true).unwrap(); // x1 = x2
+    s.add_constraint(&[(x0, -1), (x1, 1), (x2, 1)], 1, false)
+        .unwrap();
     s.set_collect_certificate(true);
     s.solve();
     let (opb, pbp, _used) = write_proof(&s);
@@ -333,9 +334,9 @@ fn prooflog_multivariable_bc_forcing_materialized() {
     let mut s = Solver::new();
     let x0 = add_var(&mut s, 0);
     let x1 = add_var(&mut s, 1);
-    s.add_constraint(&[(x0, 1)], 1, false);
-    s.add_constraint(&[(x1, 1)], 1, false);
-    s.add_constraint(&[(x0, -2), (x1, 1)], -1, true);
+    s.add_constraint(&[(x0, 1)], 1, false).unwrap();
+    s.add_constraint(&[(x1, 1)], 1, false).unwrap();
+    s.add_constraint(&[(x0, -2), (x1, 1)], -1, true).unwrap();
     s.set_collect_certificate(true);
     s.solve();
     assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "1");
@@ -366,9 +367,11 @@ fn prooflog_bc_forcing_multiplier_materialized() {
     let x1 = add_var(&mut s, 0);
     let x2 = add_var(&mut s, 1);
     let x3 = add_var(&mut s, 3);
-    s.add_constraint(&[(x0, 1), (x1, 1), (x3, 1)], 2, false);
-    s.add_constraint(&[(x0, -1), (x1, 1), (x2, 1), (x3, 1)], 1, true);
-    s.add_constraint(&[(x0, 1)], 1, false);
+    s.add_constraint(&[(x0, 1), (x1, 1), (x3, 1)], 2, false)
+        .unwrap();
+    s.add_constraint(&[(x0, -1), (x1, 1), (x2, 1), (x3, 1)], 1, true)
+        .unwrap();
+    s.add_constraint(&[(x0, 1)], 1, false).unwrap();
     s.set_collect_certificate(true);
     s.solve();
     let (opb, pbp, _used) = write_proof(&s);
@@ -395,7 +398,7 @@ fn prooflog_integer_bound_above_lp_certified_by_folding() {
     let mut s = Solver::new();
     let x0 = add_var(&mut s, 3);
     let x1 = add_var(&mut s, 0);
-    s.add_constraint(&[(x0, 1), (x1, 2)], 1, true);
+    s.add_constraint(&[(x0, 1), (x1, 2)], 1, true).unwrap();
     s.set_collect_certificate(true);
     s.solve();
     assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "3");
@@ -423,7 +426,8 @@ fn prooflog_integer_bound_folds_multiple_bc_forced_vars() {
     let x0 = add_var(&mut s, 3);
     let x1 = add_var(&mut s, 0);
     let x2 = add_var(&mut s, 0);
-    s.add_constraint(&[(x0, 1), (x1, 2), (x2, 4)], 1, true);
+    s.add_constraint(&[(x0, 1), (x1, 2), (x2, 4)], 1, true)
+        .unwrap();
     s.set_collect_certificate(true);
     s.solve();
     assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "3");
@@ -453,7 +457,7 @@ fn prooflog_integer_bound_folds_var_forced_to_one() {
     let mut s = Solver::new();
     let x0 = add_var(&mut s, 1);
     let x1 = add_var(&mut s, 1);
-    s.add_constraint(&[(x0, 1), (x1, -2)], -1, true);
+    s.add_constraint(&[(x0, 1), (x1, -2)], -1, true).unwrap();
     s.set_collect_certificate(true);
     s.solve();
     assert_eq!(s.lower_bound().ceil().to_integer().to_string(), "2");
@@ -490,7 +494,8 @@ fn prooflog_folds_rc_fixed_unit_into_final_bound() {
     let x1 = add_var(&mut s, 3);
     let x2 = add_var(&mut s, 2);
     let x3 = add_var(&mut s, 0);
-    s.add_constraint(&[(x0, -2), (x1, 2), (x2, 1), (x3, 1)], 2, false);
+    s.add_constraint(&[(x0, -2), (x1, 2), (x2, 1), (x3, 1)], 2, false)
+        .unwrap();
     s.set_upper_bound(r(3));
     s.set_collect_certificate(true);
     s.solve();
@@ -586,7 +591,7 @@ fn prooflog_rejects_negative_objective_with_equality() {
     let mut s = Solver::new();
     let x = add_var(&mut s, -1);
     let y = add_var(&mut s, 1);
-    s.add_constraint(&[(x, 1), (y, 1)], 1, true);
+    s.add_constraint(&[(x, 1), (y, 1)], 1, true).unwrap();
     s.solve();
     let mut opb = Vec::new();
     let mut pbp = Vec::new();
@@ -672,7 +677,8 @@ fn prooflog_infeasible_bc_forced_reaches_emitter() {
         &[(v[0], 1), (v[1], 2), (v[2], 1), (v[3], -2), (v[4], 2)],
         -1,
         true,
-    );
+    )
+    .unwrap();
     s.set_upper_bound(r(4));
     s.set_collect_certificate(true);
     assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
@@ -717,10 +723,14 @@ fn prooflog_infeasible_reduced_cost_fixing_pol() {
     let mut s = Solver::new();
     let objs = [1, 1, 2, 3, 1];
     let v: Vec<_> = objs.iter().map(|&o| add_var(&mut s, o)).collect();
-    s.add_constraint(&[(v[0], -1), (v[3], 2)], -1, false);
-    s.add_constraint(&[(v[1], 2), (v[3], -1), (v[4], -2)], -1, false);
-    s.add_constraint(&[(v[0], -2), (v[1], 1), (v[3], -2), (v[4], 2)], -1, true);
-    s.add_constraint(&[(v[0], -2), (v[2], -1), (v[3], -1), (v[4], 2)], 0, false);
+    s.add_constraint(&[(v[0], -1), (v[3], 2)], -1, false)
+        .unwrap();
+    s.add_constraint(&[(v[1], 2), (v[3], -1), (v[4], -2)], -1, false)
+        .unwrap();
+    s.add_constraint(&[(v[0], -2), (v[1], 1), (v[3], -2), (v[4], 2)], -1, true)
+        .unwrap();
+    s.add_constraint(&[(v[0], -2), (v[2], -1), (v[3], -1), (v[4], 2)], 0, false)
+        .unwrap();
     s.set_upper_bound(r(7));
     s.set_collect_certificate(true);
     assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
@@ -792,7 +802,7 @@ fn prooflog_without_collection_is_rejected() {
     // rather than silently emitting an unverifiable proof.
     let mut s = Solver::new();
     let x0 = add_var(&mut s, 1);
-    s.add_constraint(&[(x0, 1)], 1, false);
+    s.add_constraint(&[(x0, 1)], 1, false).unwrap();
     s.solve();
 
     let mut opb = Vec::new();
@@ -812,7 +822,7 @@ fn prooflog_rejects_fractional_upper_bound() {
     // internal invariant).
     let mut s = Solver::new();
     let x0 = add_var(&mut s, 1);
-    s.add_constraint(&[(x0, 1)], 1, false);
+    s.add_constraint(&[(x0, 1)], 1, false).unwrap();
     s.set_upper_bound(rat(5, 2));
     s.set_collect_certificate(true);
     s.solve();
@@ -858,13 +868,13 @@ fn prooflog_certifies_fixings_carried_across_an_added_row() {
     s.set_collect_certificate(true);
     let x0 = add_var(&mut s, 4);
     let x1 = add_var(&mut s, 4);
-    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
     s.set_upper_bound(r(4));
     s.solve();
     let fixed_after_first = s.fixed_literals().to_vec();
     assert!(!fixed_after_first.is_empty(), "the first solve rc-fixes");
 
-    s.add_constraint(&[(x0, 1)], 0, false);
+    s.add_constraint(&[(x0, 1)], 0, false).unwrap();
     s.solve();
 
     let (opb, pbp, used_axiom) = write_proof(&s);
@@ -882,7 +892,7 @@ fn prooflog_rejects_a_gap_in_certificate_collection() {
     // group justifies.
     let mut s = Solver::new();
     let x0 = add_var(&mut s, 1);
-    s.add_constraint(&[(x0, 1)], 1, false);
+    s.add_constraint(&[(x0, 1)], 1, false).unwrap();
     s.set_upper_bound(r(2));
     s.solve();
     s.set_collect_certificate(true);
@@ -923,9 +933,10 @@ fn prooflog_certifies_a_bound_the_budget_cut_short() {
         // `256 x1 >= 255` forces x1 = 1 over the Boolean domain, banking its
         // objective coefficient; the other rows keep the solve busy long enough
         // that the smaller budgets stop it before it converges.
-        s.add_constraint(&[(x4, -3), (x0, 10)], -4, false);
-        s.add_constraint(&[(x1, 256)], 255, false);
-        s.add_constraint(&[(x2, 3), (x0, -1), (x4, 3)], 2, false);
+        s.add_constraint(&[(x4, -3), (x0, 10)], -4, false).unwrap();
+        s.add_constraint(&[(x1, 256)], 255, false).unwrap();
+        s.add_constraint(&[(x2, 3), (x0, -1), (x4, 3)], 2, false)
+            .unwrap();
         if s.solve() != vac_lp::solver::SolveResult::BudgetExhausted {
             continue;
         }
@@ -957,7 +968,7 @@ fn prooflog_refuses_a_model_edited_after_the_last_solve() {
         let x0 = add_var(&mut s, 1);
         let x1 = add_var(&mut s, 1);
         s.set_collect_certificate(true);
-        let c = s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+        let c = s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
         s.solve();
         (s, x0, c)
     };
@@ -972,12 +983,12 @@ fn prooflog_refuses_a_model_edited_after_the_last_solve() {
     for edit in 0..3 {
         let (mut s, x0, c) = solved();
         match edit {
-            0 => s.modify_constraint(c, &[], 0, false),
+            0 => s.modify_constraint(c, &[], 0, false).unwrap(),
             1 => {
-                s.add_constraint(&[(x0, 1)], 1, false);
+                s.add_constraint(&[(x0, 1)], 1, false).unwrap();
             }
             _ => {
-                s.add_variable(1);
+                s.add_variable(1).unwrap();
             }
         }
         let mut opb = Vec::new();

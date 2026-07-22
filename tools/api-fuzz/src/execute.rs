@@ -14,6 +14,7 @@ use vac_lp::rational::Rational;
 use vac_lp::solver::{ProofLogError, SolveResult, Solver};
 
 use crate::oracle::{ProofCheck, validate_pure_lp_dual, verify_proof};
+use crate::state::{ModelError, RejectKind};
 use crate::{ApiProgram, ModelState};
 
 #[derive(Debug, Clone)]
@@ -111,6 +112,18 @@ impl fmt::Display for ExecutionFailure {
 
 impl std::error::Error for ExecutionFailure {}
 
+/// Whether a failure classification is a real finding worth preserving and
+/// shrinking, as opposed to a rejection of an off-contract or malformed input.
+///
+/// `MalformedTrace` (not an action-only program) and `OffContract` (a
+/// precondition the solver and the mirror agree is violated, or a harness-only
+/// guard) are properties of the *input*, not solver bugs. Minimizing them is
+/// meaningless — almost any fragment reproduces "the input is invalid" — so the
+/// minimizer must refuse them rather than shrink to unrelated garbage.
+pub fn is_finding(kind: &str) -> bool {
+    !matches!(kind, "MalformedTrace" | "OffContract")
+}
+
 /// Execute an action trace, checking every solve against the incumbent and, in
 /// pure-LP mode, the exact rational dual validator, then checking the bound the
 /// program ends on with VeriPB. The input trace is written before any solver
@@ -182,16 +195,56 @@ fn run_actions(
 
     for (action_index, action) in program.actions().iter().enumerate() {
         let action_index = action_index + 1;
-        model.apply(action).map_err(|error| {
-            ExecutionFailure::new(action_index, "InvalidProgram", error.to_string())
-        })?;
-        let solve_result = apply_solver_action(
+        // Run the model mirror and the real solver, then reconcile. The mirror
+        // is the oracle: if it and the solver disagree on whether an action is
+        // legal, the two contracts have drifted. Both are evaluated (not the
+        // mirror alone, short-circuiting the solver) so the cross-check sees the
+        // solver's own accept/reject.
+        let model_result = model.apply(action);
+        let solver_result = apply_solver_action(
             &mut solver,
             action,
             action_index,
             &mut constraint_aliases,
             &mut public_constraint_ids,
-        )?;
+        );
+        let solve_result = match (model_result, solver_result) {
+            (Ok(()), Ok(solve)) => solve,
+            // Both rejected: a consistent off-contract action. Not a finding —
+            // classify by the mirror's category so the minimizer never shrinks
+            // it as if it were a solver bug.
+            (Err(model_err), Err(_)) => return Err(reject_failure(action_index, &model_err)),
+            // The mirror accepted but the solver rejected. An `ApiMisuse` here
+            // is a precondition the mirror is missing (drift); any other solver
+            // failure (an id mismatch, a malformed record) surfaces as-is.
+            (Ok(()), Err(solver_fail)) => {
+                if solver_fail.kind == "ApiMisuse" {
+                    return Err(ExecutionFailure::new(
+                        action_index,
+                        "ContractMismatch",
+                        format!(
+                            "solver rejected an action the model mirror accepted: {}",
+                            solver_fail.message
+                        ),
+                    ));
+                }
+                return Err(solver_fail);
+            }
+            // The mirror rejected but the solver accepted. For a mirrored
+            // precondition that means the solver is too lax (drift); a
+            // harness-only or malformed rejection is the harness being
+            // intentionally stricter and is not a finding.
+            (Err(model_err), Ok(_)) => {
+                return match model_err.kind() {
+                    RejectKind::Mirror => Err(ExecutionFailure::new(
+                        action_index,
+                        "ContractMismatch",
+                        format!("model mirror rejected an action the solver accepted: {model_err}"),
+                    )),
+                    _ => Err(reject_failure(action_index, &model_err)),
+                };
+            }
+        };
         completed.push(action.clone());
 
         if let Some(result) = solve_result {
@@ -357,6 +410,19 @@ fn check_proof(
     }
 }
 
+/// Classify a consistent (mirror-and-solver-agree) or intentionally-stricter
+/// mirror rejection. These are never solver bugs, so they get a non-finding
+/// kind the minimizer will not shrink: a `MalformedTrace` for a format problem,
+/// an `OffContract` for anything else (a mirrored precondition both sides
+/// rejected, or a harness-only guard).
+fn reject_failure(action_index: usize, error: &ModelError) -> ExecutionFailure {
+    let kind = match error.kind() {
+        RejectKind::Malformed => "MalformedTrace",
+        RejectKind::Mirror | RejectKind::HarnessOnly => "OffContract",
+    };
+    ExecutionFailure::new(action_index, kind, error.to_string())
+}
+
 fn apply_solver_action(
     solver: &mut Solver,
     action: &TraceRecord,
@@ -364,11 +430,17 @@ fn apply_solver_action(
     constraint_aliases: &mut HashMap<String, ConstraintId>,
     public_constraint_ids: &mut Vec<ConstraintId>,
 ) -> Result<Option<SolveResult>, ExecutionFailure> {
+    // A `MisuseError` from the solver is an API-misuse rejection, distinct from a
+    // malformed trace: it means the solver reported a violated precondition. The
+    // oracle in `run_actions` cross-checks it against the `ModelState` mirror.
+    let misuse = |error: vac_lp::solver::MisuseError| {
+        ExecutionFailure::new(action_index, "ApiMisuse", error.to_string())
+    };
     match action {
         TraceRecord::AddVariable {
             objective, result, ..
         } => {
-            let actual = solver.add_variable(*objective).0;
+            let actual = solver.add_variable(*objective).map_err(misuse)?.0;
             expect_id(action_index, "variable", actual, *result)?;
         }
         TraceRecord::AddConstraint {
@@ -379,7 +451,9 @@ fn apply_solver_action(
             alias,
         } => {
             let terms = numeric_terms(terms, action_index)?;
-            let actual = solver.add_constraint(&terms, *rhs, *equality);
+            let actual = solver
+                .add_constraint(&terms, *rhs, *equality)
+                .map_err(misuse)?;
             if let Some(result) = result {
                 expect_id(action_index, "constraint", actual.0, *result)?;
             }
@@ -388,7 +462,7 @@ fn apply_solver_action(
             {
                 return Err(ExecutionFailure::new(
                     action_index,
-                    "InvalidProgram",
+                    "MalformedTrace",
                     "duplicate constraint alias",
                 ));
             }
@@ -402,7 +476,9 @@ fn apply_solver_action(
         } => {
             let constraint = resolve_constraint(constraint, action_index, constraint_aliases)?;
             let terms = numeric_terms(terms, action_index)?;
-            solver.modify_constraint(constraint, &terms, *rhs, *equality);
+            solver
+                .modify_constraint(constraint, &terms, *rhs, *equality)
+                .map_err(misuse)?;
         }
         TraceRecord::DecomposeSlack {
             constraint,
@@ -412,9 +488,7 @@ fn apply_solver_action(
             ..
         } => {
             let constraint = resolve_constraint(constraint, action_index, constraint_aliases)?;
-            let (order, excess) = solver
-                .decompose_slack(constraint, *n)
-                .map_err(|error| ExecutionFailure::new(action_index, "ApiError", error))?;
+            let (order, excess) = solver.decompose_slack(constraint, *n).map_err(misuse)?;
             let order: Vec<_> = order.into_iter().map(|var| var.0).collect();
             let excess: Vec<_> = excess.into_iter().map(|var| var.0).collect();
             if &order != order_vars || &excess != excess_vars {
@@ -428,7 +502,7 @@ fn apply_solver_action(
         TraceRecord::SetUpperBound { value } => {
             solver
                 .try_set_upper_bound(parse_rational(value, action_index)?)
-                .map_err(|error| ExecutionFailure::new(action_index, "ApiError", error))?;
+                .map_err(misuse)?;
         }
         TraceRecord::SetVerifyDualEachIteration { enabled } => {
             solver.set_verify_dual_each_iteration(*enabled);
@@ -444,7 +518,7 @@ fn apply_solver_action(
         TraceRecord::Header { .. } | TraceRecord::ObserveSolve { .. } => {
             return Err(ExecutionFailure::new(
                 action_index,
-                "InvalidProgram",
+                "MalformedTrace",
                 "unexpected record in action stream",
             ));
         }
@@ -510,7 +584,7 @@ fn numeric_id(reference: &IdRef, action_index: usize) -> Result<u32, ExecutionFa
         IdRef::Id(id) => Ok(*id),
         IdRef::Alias(_) => Err(ExecutionFailure::new(
             action_index,
-            "InvalidProgram",
+            "MalformedTrace",
             "the initial executor accepts numeric IDs only",
         )),
     }
@@ -526,7 +600,7 @@ fn resolve_constraint(
         IdRef::Alias(alias) => aliases.get(alias).copied().ok_or_else(|| {
             ExecutionFailure::new(
                 action_index,
-                "InvalidProgram",
+                "MalformedTrace",
                 format!("unknown constraint alias {alias:?}"),
             )
         }),
@@ -553,15 +627,15 @@ fn expect_id(
 fn parse_rational(value: &str, action_index: usize) -> Result<Rational, ExecutionFailure> {
     let (numerator, denominator) = value.split_once('/').unwrap_or((value, "1"));
     let numerator = numerator.parse::<i64>().map_err(|error| {
-        ExecutionFailure::new(action_index, "InvalidProgram", error.to_string())
+        ExecutionFailure::new(action_index, "MalformedTrace", error.to_string())
     })?;
     let denominator = denominator.parse::<i64>().map_err(|error| {
-        ExecutionFailure::new(action_index, "InvalidProgram", error.to_string())
+        ExecutionFailure::new(action_index, "MalformedTrace", error.to_string())
     })?;
     if denominator == 0 {
         return Err(ExecutionFailure::new(
             action_index,
-            "InvalidProgram",
+            "MalformedTrace",
             "zero rational denominator",
         ));
     }

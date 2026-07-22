@@ -250,9 +250,9 @@ pub struct ReplayError {
 }
 
 impl ReplayError {
-    fn new(message: impl Into<String>) -> Self {
+    fn new(message: impl fmt::Display) -> Self {
         Self {
-            message: message.into(),
+            message: message.to_string(),
         }
     }
 }
@@ -398,7 +398,7 @@ fn replay_record(
             alias,
             ..
         } => {
-            let actual = solver.add_variable(*objective);
+            let actual = solver.add_variable(*objective).map_err(ReplayError::new)?;
             expect_id("variable", actual.0, *result)?;
             insert_alias(vars, alias, actual)?;
         }
@@ -410,7 +410,9 @@ fn replay_record(
             alias,
         } => {
             let terms = resolve_terms(terms, vars)?;
-            let actual = solver.add_constraint(&terms, *rhs, *equality);
+            let actual = solver
+                .add_constraint(&terms, *rhs, *equality)
+                .map_err(ReplayError::new)?;
             if let Some(result) = result {
                 expect_id("constraint", actual.0, *result)?;
             }
@@ -424,7 +426,9 @@ fn replay_record(
         } => {
             let constraint = resolve_constraint(constraint, constraints)?;
             let terms = resolve_terms(terms, vars)?;
-            solver.modify_constraint(constraint, &terms, *rhs, *equality);
+            solver
+                .modify_constraint(constraint, &terms, *rhs, *equality)
+                .map_err(ReplayError::new)?;
         }
         TraceRecord::DecomposeSlack {
             constraint,

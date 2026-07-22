@@ -79,17 +79,20 @@ use vac_lp::solver::{Solver, SolveResult};
 
 let mut solver = Solver::new();
 
-// Add variables with objective coefficients.
-let x0 = solver.add_variable(1);
-let x1 = solver.add_variable(2);
-let x2 = solver.add_variable(3);
+// Add variables with objective coefficients. The model-building calls are
+// fallible: they return `Result<_, MisuseError>`, reporting a violated
+// precondition (a repeated or unknown variable, a relaxed upper bound, ...)
+// rather than corrupting the model or panicking.
+let x0 = solver.add_variable(1)?;
+let x1 = solver.add_variable(2)?;
+let x2 = solver.add_variable(3)?;
 
 // Variables carry the implicit Boolean domain x in [0, 1]. Explicit
 // box-bound rows (x >= 0, -x >= -1, or looser) are accepted but ignored:
 // they keep their public ID and report a zero dual multiplier.
 
 // Add constraints: Σ terms >= rhs  (is_equality = false for >=, true for =).
-let c0 = solver.add_constraint(&[(x0, 1), (x1, 1), (x2, 1)], 1, false);
+let c0 = solver.add_constraint(&[(x0, 1), (x1, 1), (x2, 1)], 1, false)?;
 
 match solver.solve() {
     SolveResult::VACConsistent => {
@@ -122,11 +125,11 @@ a target machine.
 Structural changes warm-start the dual solution:
 
 ```rust
-solver.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+solver.add_constraint(&[(x0, 1), (x1, 1)], 1, false)?;
 solver.solve();
 let lb1 = solver.lower_bound();
 
-solver.add_constraint(&[(x1, 1), (x2, 1)], 1, false);  // warm-start preserved
+solver.add_constraint(&[(x1, 1), (x2, 1)], 1, false)?;  // warm-start preserved
 solver.solve();                                           // continues from lb1
 let lb2 = solver.lower_bound();                          // lb2 >= lb1
 ```
@@ -136,7 +139,7 @@ let lb2 = solver.lower_bound();                          // lb2 >= lb1
 For MaxSAT integration, a continuous slack can be decomposed into a unary encoding:
 
 ```rust
-let c = solver.add_constraint(&[(x0, 1), (x1, 2)], 1, false);
+let c = solver.add_constraint(&[(x0, 1), (x1, 2)], 1, false)?;
 // max_slack = 1 + 2 − 1 = 2; n must be >= max_slack.
 let (order_vars, equality_vars) = solver.decompose_slack(c, 2).unwrap();
 ```

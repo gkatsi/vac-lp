@@ -156,15 +156,15 @@ fn build(obj: &[i64], constraints: &[Constraint], ub: Option<i64>) -> Solver {
     let vars: Vec<_> = obj
         .iter()
         .map(|&objective| {
-            let var = s.add_variable(objective);
-            s.add_constraint(&[(var, 1)], 0, false);
-            s.add_constraint(&[(var, -1)], -1, false);
+            let var = s.add_variable(objective).unwrap();
+            s.add_constraint(&[(var, 1)], 0, false).unwrap();
+            s.add_constraint(&[(var, -1)], -1, false).unwrap();
             var
         })
         .collect();
     for (terms, rhs, is_eq) in constraints {
         let mapped: Vec<_> = terms.iter().map(|&(j, a)| (vars[j], a)).collect();
-        s.add_constraint(&mapped, *rhs, *is_eq);
+        s.add_constraint(&mapped, *rhs, *is_eq).unwrap();
     }
     if let Some(ub) = ub {
         s.set_upper_bound(r(ub));

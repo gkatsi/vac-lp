@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use vac_lp::api_trace::replay_file;
+use vac_lp::rational::r;
 use vac_lp::solver::{SolveResult, Solver};
 
 #[test]
@@ -57,10 +58,10 @@ fn recorded_ndjson_replays() {
 
     let mut solver = Solver::new();
     solver.enable_api_trace(&path).unwrap();
-    let x = solver.add_variable(10);
-    let row = solver.add_constraint(&[(x, 1)], 1, false);
+    let x = solver.add_variable(10).unwrap();
+    let row = solver.add_constraint(&[(x, 1)], 1, false).unwrap();
     assert_eq!(solver.solve(), SolveResult::VACConsistent);
-    solver.modify_constraint(row, &[(x, -1)], 0, false);
+    solver.modify_constraint(row, &[(x, -1)], 0, false).unwrap();
     solver.set_upper_bound(5.into());
     assert_eq!(solver.solve(), SolveResult::VACConsistent);
     solver.finish_api_trace().unwrap();
@@ -78,9 +79,9 @@ fn decomposition_records_one_atomic_operation() {
     ));
     let mut solver = Solver::new();
     solver.enable_api_trace(&path).unwrap();
-    let x = solver.add_variable(1);
-    let y = solver.add_variable(1);
-    let row = solver.add_constraint(&[(x, 1), (y, 1)], 1, false);
+    let x = solver.add_variable(1).unwrap();
+    let y = solver.add_variable(1).unwrap();
+    let row = solver.add_constraint(&[(x, 1), (y, 1)], 1, false).unwrap();
     let (order, excess) = solver.decompose_slack(row, 2).unwrap();
     assert_eq!(order.len(), 2);
     assert_eq!(excess.len(), 1);
@@ -94,9 +95,59 @@ fn decomposition_records_one_atomic_operation() {
 }
 
 #[test]
+fn a_rejected_modify_of_a_derived_unit_row_leaves_the_trace_replayable() {
+    // `modify_constraint` on a solver-introduced derived unit row returns
+    // `NotModifiable`. Every precondition is checked before the call is
+    // recorded, so the rejected edit must not land in the trace — otherwise
+    // replay would re-issue it, hit the same rejection, and abort, breaking the
+    // guarantee that a recorded trace replays cleanly.
+    let path = std::env::temp_dir().join(format!(
+        "vac-lp-api-reject-modify-{}.ndjson",
+        std::process::id()
+    ));
+    let mut solver = Solver::new();
+    solver.enable_api_trace(&path).unwrap();
+    let x0 = solver.add_variable(3).unwrap();
+    let x1 = solver.add_variable(5).unwrap();
+    solver.add_constraint(&[(x0, 1)], 0, false).unwrap();
+    solver.add_constraint(&[(x0, -1)], -1, false).unwrap();
+    solver.add_constraint(&[(x1, 1)], 0, false).unwrap();
+    solver.add_constraint(&[(x1, -1)], -1, false).unwrap();
+    solver
+        .add_constraint(&[(x0, 1), (x1, 1)], 1, false)
+        .unwrap();
+    solver.set_upper_bound(r(4));
+    // Collecting the certificate materializes the reduced-cost fixing as a
+    // derived unit row exposed through `fixing_events`.
+    solver.set_collect_certificate(true);
+    assert_eq!(solver.solve(), SolveResult::VACConsistent);
+
+    let unit_row = solver
+        .fixing_events()
+        .first()
+        .expect("scenario must produce a derived unit row")
+        .unit_row;
+    assert!(matches!(
+        solver.modify_constraint(unit_row, &[(x0, 1)], 1, false),
+        Err(vac_lp::solver::MisuseError::NotModifiable { .. })
+    ));
+    solver.finish_api_trace().unwrap();
+
+    let trace = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        trace.matches(r#""record":"modify_constraint""#).count(),
+        0,
+        "a rejected modify must not be recorded"
+    );
+    // The decisive check: the persisted trace still replays to the end.
+    replay_file(&path).unwrap();
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn tracing_must_start_before_solver_calls() {
     let mut solver = Solver::new();
-    solver.add_variable(1);
+    solver.add_variable(1).unwrap();
     let error = solver
         .enable_api_trace(std::env::temp_dir().join("too-late.ndjson"))
         .unwrap_err();

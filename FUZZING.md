@@ -479,6 +479,28 @@ budget. The two executions must agree on:
 This comparison is strictly within one fixed binary. It does not compare tick
 counts across source revisions.
 
+### 5.7 API-contract mirror oracle
+
+The runner maintains a lightweight model mirror alongside the real solver and
+applies each action to both. The mirror encodes the solver's documented
+preconditions (a variable named once per row, known IDs, a decomposable target
+row, an only-tightened upper bound). The solver now reports a violated
+precondition as a typed `MisuseError` rather than corrupting state or panicking,
+so the two can be cross-checked directly:
+
+- both accept, or both reject: consistent — an accepted action proceeds; a
+  jointly-rejected action is off-contract input, classified `OffContract` (or
+  `MalformedTrace` for a non-action-only trace) and not treated as a finding;
+- they disagree on a *mirrored* precondition — the solver accepts what the mirror
+  forbids, or rejects what the mirror allows: `ContractMismatch`, a finding. The
+  two contracts have drifted and one is wrong.
+
+The mirror also enforces harness-only guards (proof-emission soundness, campaign
+separation) that the solver deliberately does not; those are not cross-checked.
+Because a malformed or off-contract input is a property of the input rather than
+a solver bug, the minimizer refuses to shrink one — otherwise almost any fragment
+reproduces "the input is invalid" and the shrink lands on unrelated garbage.
+
 ## 6. Metamorphic tests
 
 Metamorphic transformations create a second program with a mathematically
@@ -557,10 +579,19 @@ Each run should return one stable classification:
 - `InvalidIncumbent`: the assignment justifying an upper bound is infeasible or
   has objective greater than the supplied bound;
 - `ApiMismatch`: returned IDs or inspected rows disagree with the model;
+- `ContractMismatch`: the solver and the model mirror disagree on whether an
+  action violates a documented precondition (§5.7);
 - `ReplayMismatch`: a recorded trace does not reproduce with the same binary;
 - `Nondeterministic`: repeated identical runs disagree;
 - `PerformanceRegression`: a configured stable workload exceeds a separately
   defined threshold.
+
+Two classifications describe an *invalid input* rather than a solver defect and
+are therefore never findings: `MalformedTrace` (not a well-formed action-only
+program — e.g. a capture with solve observations) and `OffContract` (an action
+the solver and the mirror agree violates a precondition, or a harness-only
+guard). The minimizer refuses to shrink either; the campaign loop treats one, if
+the generator ever emits it, as a generator bug rather than a solver finding.
 
 A difference between histories or backends may be recorded as diagnostic
 metadata and used to prioritize a case, but it is not a failure classification

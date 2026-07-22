@@ -52,18 +52,68 @@ pub struct ModelState {
     constraint_aliases: HashMap<String, usize>,
 }
 
+/// How a [`ModelError`] relates to the real `Solver` API contract. The oracle
+/// in `execute` uses this to distinguish a mirror-drift bug from an intentional
+/// harness-only rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectKind {
+    /// The trace is not a well-formed action program (an observation in the
+    /// action stream, a missing result ID, an unresolvable alias, a
+    /// non-integral recorded bound). The `Solver` never sees these; they are a
+    /// harness-format concern only.
+    Malformed,
+    /// A precondition the `Solver` API also enforces (an unknown variable or
+    /// constraint, a non-decomposable row, a relaxed upper bound). The mirror
+    /// and the solver must agree: if the solver rejects one of these while the
+    /// mirror accepts, or vice versa, the two contracts have drifted.
+    Mirror,
+    /// A harness-only guard that keeps the generated program on-contract for
+    /// the downstream oracles (proof-emission soundness, campaign separation,
+    /// or a conservative superset of a solver rule). The `Solver` may accept
+    /// these; they are not cross-checked.
+    HarnessOnly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelError(String);
+pub struct ModelError {
+    kind: RejectKind,
+    message: String,
+}
 
 impl ModelError {
+    /// A malformed-trace rejection (see [`RejectKind::Malformed`]).
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            kind: RejectKind::Malformed,
+            message: message.into(),
+        }
+    }
+
+    /// A rejection that mirrors a `Solver` precondition (see
+    /// [`RejectKind::Mirror`]).
+    fn mirror(message: impl Into<String>) -> Self {
+        Self {
+            kind: RejectKind::Mirror,
+            message: message.into(),
+        }
+    }
+
+    /// A harness-only rejection (see [`RejectKind::HarnessOnly`]).
+    fn harness_only(message: impl Into<String>) -> Self {
+        Self {
+            kind: RejectKind::HarnessOnly,
+            message: message.into(),
+        }
+    }
+
+    pub fn kind(&self) -> RejectKind {
+        self.kind
     }
 }
 
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -98,7 +148,7 @@ impl ModelState {
                     let extended =
                         self.witness_objective() + if *incumbent { *objective } else { 0 };
                     if extended >= cutoff {
-                        return Err(ModelError::new(format!(
+                        return Err(ModelError::harness_only(format!(
                             "extended witness objective {extended} does not satisfy cutoff {cutoff}"
                         )));
                     }
@@ -157,7 +207,7 @@ impl ModelState {
                 let row = self
                     .rows
                     .get_mut(id)
-                    .ok_or_else(|| ModelError::new("unknown constraint ID"))?;
+                    .ok_or_else(|| ModelError::mirror("unknown constraint ID"))?;
                 row.terms = terms;
                 row.rhs = *rhs;
                 row.equality = *equality;
@@ -173,9 +223,9 @@ impl ModelState {
                 let row = self
                     .rows
                     .get_mut(id)
-                    .ok_or_else(|| ModelError::new("unknown constraint ID"))?;
-                if row.equality || row.decomposition.is_some() {
-                    return Err(ModelError::new("row cannot be decomposed"));
+                    .ok_or_else(|| ModelError::mirror("unknown constraint ID"))?;
+                if row.equality || row.decomposition.is_some() || row.is_ignored_box() {
+                    return Err(ModelError::mirror("row cannot be decomposed"));
                 }
                 let max_slack = (row
                     .terms
@@ -185,7 +235,7 @@ impl ModelState {
                     - row.rhs)
                     .max(0) as u32;
                 if *n < max_slack {
-                    return Err(ModelError::new("decomposition is too small"));
+                    return Err(ModelError::mirror("decomposition is too small"));
                 }
                 let first = self.variables.len() as u32;
                 let expected_order: Vec<_> = (first..first + *n).collect();
@@ -232,16 +282,18 @@ impl ModelState {
                     .parse::<i64>()
                     .map_err(|_| ModelError::new("generated upper bound is not integral"))?;
                 if self.upper_bound.is_some_and(|old| value > old) {
-                    return Err(ModelError::new("upper bound was relaxed"));
+                    return Err(ModelError::mirror("upper bound was relaxed"));
                 }
                 let witness_objective = self.witness_objective();
                 if witness_objective >= value {
-                    return Err(ModelError::new(format!(
+                    return Err(ModelError::harness_only(format!(
                         "witness objective {witness_objective} does not satisfy cutoff {value}"
                     )));
                 }
                 if !self.witness_is_feasible() {
-                    return Err(ModelError::new("upper-bound witness is infeasible"));
+                    return Err(ModelError::harness_only(
+                        "upper-bound witness is infeasible",
+                    ));
                 }
                 self.upper_bound = Some(value);
             }
@@ -341,16 +393,21 @@ impl ModelState {
     }
 
     fn resolve_terms(&self, terms: &[TraceTerm]) -> Result<Vec<(u32, i64)>, ModelError> {
-        terms
-            .iter()
-            .map(|term| {
-                let var = numeric_id(&term.var, "variable")?;
-                if var as usize >= self.variables.len() {
-                    return Err(ModelError::new("unknown variable ID"));
-                }
-                Ok((var, term.coefficient))
-            })
-            .collect()
+        let mut resolved = Vec::with_capacity(terms.len());
+        let mut seen = HashSet::with_capacity(terms.len());
+        for term in terms {
+            let var = numeric_id(&term.var, "variable")?;
+            if var as usize >= self.variables.len() {
+                return Err(ModelError::mirror("unknown variable ID"));
+            }
+            // Mirror the solver's `RepeatedTerm`: a variable may name each row
+            // at most once.
+            if !seen.insert(var) {
+                return Err(ModelError::mirror("repeated variable in terms"));
+            }
+            resolved.push((var, term.coefficient));
+        }
+        Ok(resolved)
     }
 
     fn resolve_constraint(&self, reference: &IdRef) -> Result<usize, ModelError> {

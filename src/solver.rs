@@ -4,6 +4,7 @@
 //! Supports incremental use: `add_constraint`, `decompose_slack`,
 //! `modify_constraint`, and repeated `solve()` calls.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -90,6 +91,153 @@ impl std::fmt::Display for ProofLogError {
 }
 
 impl std::error::Error for ProofLogError {}
+
+/// A precondition of a model-building call was violated: the client is misusing
+/// the API. Returned by the fallible builders ([`Solver::add_variable`],
+/// [`Solver::add_constraint`], [`Solver::modify_constraint`],
+/// [`Solver::decompose_slack`], [`Solver::try_set_upper_bound`], and
+/// [`ModelBuilder::add_constraint`](crate::model::ModelBuilder::add_constraint))
+/// so a caller learns it is off-contract rather than silently corrupting the
+/// model, tripping a debug-only assert, or panicking deep in the solver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MisuseError {
+    /// A constraint's terms name the same variable more than once. Rows are
+    /// stored as sparse columns, so a repeat would occupy two independent
+    /// entries of one column; callers must combine repeated terms first.
+    RepeatedTerm {
+        /// The row, when already assigned an ID (`modify_constraint`); `None`
+        /// while `add_constraint` is still validating the incoming terms.
+        constraint: Option<ConstraintId>,
+        var: VarId,
+    },
+    /// A term references a variable ID that has not been added.
+    UnknownVariable { var: VarId },
+    /// A constraint ID that names no public row.
+    UnknownConstraint { constraint: ConstraintId },
+    /// A negative-objective variable was added after reduced-cost fixing. The
+    /// retained fixing certificate assumes every later column has a
+    /// non-negative objective coefficient; a negative one may invalidate it.
+    NegativeObjectiveAfterFixing { var: VarId },
+    /// `modify_constraint` targeted a row that is not a modifiable public model
+    /// row (a derived unit row introduced by the solver).
+    NotModifiable { constraint: ConstraintId },
+    /// `decompose_slack` targeted a row that cannot be decomposed (a derived
+    /// unit row, an ignored box row, an equality, or an already-decomposed row).
+    RowNotDecomposable {
+        constraint: ConstraintId,
+        reason: &'static str,
+    },
+    /// `decompose_slack` was given too few slack values to cover the row.
+    InvalidDecomposition {
+        constraint: ConstraintId,
+        n: u32,
+        min_slack: u32,
+    },
+    /// An upper bound may only be tightened; the requested value is looser than
+    /// the one already installed.
+    UpperBoundNotTightened {
+        current: Rational,
+        requested: Rational,
+    },
+}
+
+impl std::fmt::Display for MisuseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MisuseError::RepeatedTerm { constraint, var } => match constraint {
+                Some(c) => write!(
+                    f,
+                    "API misuse: variable {} appears more than once in constraint {}",
+                    var.0, c.0
+                ),
+                None => write!(
+                    f,
+                    "API misuse: variable {} appears more than once in a constraint's terms",
+                    var.0
+                ),
+            },
+            MisuseError::UnknownVariable { var } => {
+                write!(f, "API misuse: unknown variable {}", var.0)
+            }
+            MisuseError::UnknownConstraint { constraint } => {
+                write!(f, "API misuse: unknown constraint {}", constraint.0)
+            }
+            MisuseError::NegativeObjectiveAfterFixing { var } => write!(
+                f,
+                "API misuse: variable {} added with a negative objective coefficient after \
+                 reduced-cost fixing; this may invalidate the retained fixing certificate",
+                var.0
+            ),
+            MisuseError::NotModifiable { constraint } => write!(
+                f,
+                "API misuse: constraint {} is not a modifiable public row (it is a derived unit row)",
+                constraint.0
+            ),
+            MisuseError::RowNotDecomposable { constraint, reason } => {
+                write!(
+                    f,
+                    "API misuse: cannot decompose constraint {}: {reason}",
+                    constraint.0
+                )
+            }
+            MisuseError::InvalidDecomposition {
+                constraint,
+                n,
+                min_slack,
+            } => write!(
+                f,
+                "API misuse: decompose_slack(constraint {}, n={n}) needs n >= {min_slack}",
+                constraint.0
+            ),
+            MisuseError::UpperBoundNotTightened { current, requested } => write!(
+                f,
+                "API misuse: upper bound may only be tightened (current {current}, requested {requested})"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for MisuseError {}
+
+/// Rows at or below this length use an allocation-free O(k^2) duplicate scan;
+/// longer rows switch to a hash set so a dense parsed constraint (tens of
+/// thousands of columns) cannot incur quadratic comparison cost.
+const DEDUP_LINEAR_SCAN_LIMIT: usize = 32;
+
+/// Validate the `terms` of a row against a model with `num_vars` variables:
+/// reject an out-of-range variable ([`MisuseError::UnknownVariable`]) or a
+/// variable that names the row more than once ([`MisuseError::RepeatedTerm`],
+/// with `constraint: None` — callers that know the row's ID remap it). Shared
+/// by [`Solver`] and [`ModelBuilder`](crate::model::ModelBuilder) so their
+/// term contracts cannot drift.
+pub(crate) fn validate_row_terms(terms: &[(VarId, i64)], num_vars: u32) -> Result<(), MisuseError> {
+    for &(var, _) in terms {
+        if var.0 >= num_vars {
+            return Err(MisuseError::UnknownVariable { var });
+        }
+    }
+    if terms.len() <= DEDUP_LINEAR_SCAN_LIMIT {
+        for (i, &(var, _)) in terms.iter().enumerate() {
+            if terms[..i].iter().any(|&(other, _)| other == var) {
+                return Err(MisuseError::RepeatedTerm {
+                    constraint: None,
+                    var,
+                });
+            }
+        }
+    } else {
+        let mut seen = HashSet::with_capacity(terms.len());
+        for &(var, _) in terms {
+            if !seen.insert(var) {
+                return Err(MisuseError::RepeatedTerm {
+                    constraint: None,
+                    var,
+                });
+            }
+        }
+    }
+    Ok(())
+}
 
 impl From<ProofUnsupported> for ProofLogError {
     fn from(e: ProofUnsupported) -> Self {
@@ -643,12 +791,18 @@ impl Solver {
 
     /// Add a variable with the implicit Boolean domain `x ∈ [0, 1]`.
     /// Returns its `VarId`.
-    pub fn add_variable(&mut self, obj_coeff: i64) -> VarId {
-        debug_assert!(
-            self.fixed_literals.is_empty() || obj_coeff >= 0,
-            "adding a negative-objective variable after reduced-cost fixing is unsupported: it may invalidate the retained fixing certificate"
-        );
+    /// Add a 0/1 variable with objective coefficient `obj_coeff`. Returns its
+    /// [`VarId`].
+    ///
+    /// # Errors
+    /// [`MisuseError::NegativeObjectiveAfterFixing`] if `obj_coeff < 0` after a
+    /// solve has reduced-cost-fixed any variable: the retained fixing
+    /// certificate assumes later columns are non-negative.
+    pub fn add_variable(&mut self, obj_coeff: i64) -> Result<VarId, MisuseError> {
         let id = VarId(self.obj.len() as u32);
+        if obj_coeff < 0 && !self.fixed_literals.is_empty() {
+            return Err(MisuseError::NegativeObjectiveAfterFixing { var: id });
+        }
         self.record_api_call(TraceRecord::AddVariable {
             objective: obj_coeff,
             result: id.0,
@@ -666,7 +820,7 @@ impl Solver {
         self.warm_start_dirty = true;
         self.csc_dirty = true;
         self.model_edited_since_solve = true;
-        id
+        Ok(id)
     }
 
     /// Cancel opposing dual mass among each column's two hidden box-bound
@@ -703,24 +857,32 @@ impl Solver {
         internal_id
     }
 
-    /// Add a constraint. Returns its `ConstraintId`.
+    /// Validate that `terms` name only known variables, each at most once.
     ///
-    /// `terms` must name each variable at most once: a row is stored as a
-    /// sparse row of distinct columns, so a repeated variable would occupy two
-    /// independent entries of the same column and the propagation and knapsack
-    /// routines would not read it as one coefficient. Callers combine repeated
-    /// terms before calling.
+    /// A row is stored as a sparse row of distinct columns, so a repeated
+    /// variable would occupy two independent entries of the same column and the
+    /// propagation and knapsack routines would not read it as one coefficient.
+    fn validate_terms(&self, terms: &[(VarId, i64)]) -> Result<(), MisuseError> {
+        validate_row_terms(terms, self.obj.len() as u32)
+    }
+
+    /// Add a constraint. Returns its `ConstraintId`.
     ///
     /// A single-variable inequality already implied by the implicit `[0, 1]`
     /// domain (`x >= 0`, `-x >= -1`, or looser) is recognized as a box bound
     /// and ignored: it keeps its public ID but never enters the matrix, and
     /// [`dual_multiplier`](Self::dual_multiplier) reports zero for it.
+    ///
+    /// # Errors
+    /// [`MisuseError::UnknownVariable`] or [`MisuseError::RepeatedTerm`] if
+    /// `terms` names an unknown variable or names one variable twice.
     pub fn add_constraint(
         &mut self,
         terms: &[(VarId, i64)],
         rhs: i64,
         is_equality: bool,
-    ) -> ConstraintId {
+    ) -> Result<ConstraintId, MisuseError> {
+        self.validate_terms(terms)?;
         let id = ConstraintId(self.public_to_internal_constraint.len() as u32);
         self.record_api_call(TraceRecord::AddConstraint {
             terms: trace_terms(terms),
@@ -741,13 +903,13 @@ impl Solver {
             // uniform: every public model edit marks, so "was the model edited
             // after the last solve?" needs no per-row reasoning to answer.
             self.model_edited_since_solve = true;
-            return id;
+            return Ok(id);
         }
         self.public_to_internal_constraint.push(None);
         self.public_unit_constraint.push(None);
         self.public_box_constraint.push(None);
         self.materialize_public_row(id, terms, rhs, is_equality);
-        id
+        Ok(id)
     }
 
     /// Bind public ID `id` to a fresh internal model row.
@@ -1038,16 +1200,17 @@ impl Solver {
             .expect("upper bound may only be tightened");
     }
 
-    pub fn try_set_upper_bound(&mut self, ub: Rational) -> Result<(), String> {
+    pub fn try_set_upper_bound(&mut self, ub: Rational) -> Result<(), MisuseError> {
         self.record_api_call(TraceRecord::SetUpperBound {
             value: rational(&ub),
         });
         if let Some(old) = self.upper_bound
             && ub > old
         {
-            return Err(format!(
-                "upper bound may only be tightened (current {old}, requested {ub})"
-            ));
+            return Err(MisuseError::UpperBoundNotTightened {
+                current: old,
+                requested: ub,
+            });
         }
         self.upper_bound = Some(ub);
         self.warm_start_dirty = true;
@@ -1468,7 +1631,10 @@ impl Solver {
         &mut self,
         c_id: ConstraintId,
         n: u32,
-    ) -> Result<(Vec<VarId>, Vec<VarId>), String> {
+    ) -> Result<(Vec<VarId>, Vec<VarId>), MisuseError> {
+        if c_id.0 as usize >= self.public_to_internal_constraint.len() {
+            return Err(MisuseError::UnknownConstraint { constraint: c_id });
+        }
         let first_var = self.obj.len() as u32;
         self.record_api_call(TraceRecord::DecomposeSlack {
             constraint: c_id.into(),
@@ -1480,19 +1646,32 @@ impl Solver {
         });
         {
             let Some(internal_c) = self.public_to_internal_constraint[c_id.0 as usize] else {
-                return Err("cannot decompose a derived unit row or an ignored box row".to_string());
+                return Err(MisuseError::RowNotDecomposable {
+                    constraint: c_id,
+                    reason: "it is a derived unit row or an ignored box row",
+                });
             };
             let cd = &self.constraints[internal_c.0 as usize];
             if cd.is_equality {
-                return Err("cannot decompose equality constraint".to_string());
+                return Err(MisuseError::RowNotDecomposable {
+                    constraint: c_id,
+                    reason: "it is an equality constraint",
+                });
             }
             if cd.decomposition.is_some() {
-                return Err("already decomposed".to_string());
+                return Err(MisuseError::RowNotDecomposable {
+                    constraint: c_id,
+                    reason: "it is already decomposed",
+                });
             }
             let max_slack =
                 (cd.terms.iter().map(|&(_, c)| c.max(0)).sum::<i64>() - cd.rhs).max(0) as u32;
             if n < max_slack {
-                return Err(format!("n={} < max_slack={}", n, max_slack));
+                return Err(MisuseError::InvalidDecomposition {
+                    constraint: c_id,
+                    n,
+                    min_slack: max_slack,
+                });
             }
         }
 
@@ -1506,12 +1685,16 @@ impl Solver {
         self.api_trace_suppression_depth += 1;
         let mut order_vars = Vec::with_capacity(n as usize);
         for _ in 0..n {
-            let v = self.add_variable(0);
+            let v = self
+                .add_variable(0)
+                .expect("internal add_variable(0) cannot violate a precondition");
             order_vars.push(v);
         }
         let mut excess_vars = Vec::with_capacity((n as usize).saturating_sub(1));
         for _ in 0..n.saturating_sub(1) {
-            let v = self.add_variable(0);
+            let v = self
+                .add_variable(0)
+                .expect("internal add_variable(0) cannot violate a precondition");
             excess_vars.push(v);
         }
         self.api_trace_suppression_depth -= 1;
@@ -1576,25 +1759,46 @@ impl Solver {
     /// and tightening it past the box materializes it as an ordinary model
     /// row. (A model row modified INTO implied-box form stays a model row —
     /// vacuous but valid.)
+    /// Replace the terms, RHS, and equality flag of an existing public row.
+    ///
+    /// # Errors
+    /// [`MisuseError::UnknownConstraint`] for an out-of-range ID,
+    /// [`MisuseError::NotModifiable`] for a derived unit row, or
+    /// [`MisuseError::UnknownVariable`] / [`MisuseError::RepeatedTerm`] for bad
+    /// terms.
     pub fn modify_constraint(
         &mut self,
         c_id: ConstraintId,
         terms: &[(VarId, i64)],
         rhs: i64,
         is_equality: bool,
-    ) {
+    ) -> Result<(), MisuseError> {
+        let index = c_id.0 as usize;
+        if index >= self.public_to_internal_constraint.len() {
+            return Err(MisuseError::UnknownConstraint { constraint: c_id });
+        }
+        self.validate_terms(terms).map_err(|error| match error {
+            MisuseError::RepeatedTerm { var, .. } => MisuseError::RepeatedTerm {
+                constraint: Some(c_id),
+                var,
+            },
+            other => other,
+        })?;
+        // Reject a derived unit row before recording, so a rejected call never
+        // lands in the API trace and every persisted record stays replayable.
+        if self.public_to_internal_constraint[index].is_none()
+            && self.public_box_constraint[index].is_none()
+        {
+            return Err(MisuseError::NotModifiable { constraint: c_id });
+        }
         self.record_api_call(TraceRecord::ModifyConstraint {
             constraint: IdRef::from(c_id),
             terms: trace_terms(terms),
             rhs,
             equality: is_equality,
         });
-        let index = c_id.0 as usize;
         if self.public_to_internal_constraint[index].is_none() {
-            assert!(
-                self.public_box_constraint[index].is_some(),
-                "cannot modify a derived unit row"
-            );
+            // Resolved above to a box row (the derived-unit case already returned).
             if implied_by_unit_box(terms, rhs, is_equality) {
                 self.public_box_constraint[index] = Some(IgnoredBoxRow {
                     terms: terms.to_vec(),
@@ -1606,7 +1810,7 @@ impl Solver {
                 self.public_box_constraint[index] = None;
                 self.materialize_public_row(c_id, terms, rhs, is_equality);
             }
-            return;
+            return Ok(());
         }
         self.invalidate_fixing_ledger();
         let internal_c = self.public_to_internal_constraint[index].expect("resolved above");
@@ -1638,6 +1842,7 @@ impl Solver {
 
         self.rebuild_matrix();
         self.warm_start_dirty = true;
+        Ok(())
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
@@ -1919,9 +2124,9 @@ mod tests {
     #[test]
     fn decompose_slack_chain_rows_use_internal_ids() {
         let mut s = Solver::new();
-        let x0 = s.add_variable(1);
-        let x1 = s.add_variable(1);
-        let c0 = s.add_constraint(&[(x0, 1), (x1, 1)], 1, false);
+        let x0 = s.add_variable(1).unwrap();
+        let x1 = s.add_variable(1).unwrap();
+        let c0 = s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
 
         let (order_vars, excess_vars) = s.decompose_slack(c0, 2).unwrap();
         let internal_c = s.public_to_internal_constraint[c0.0 as usize].unwrap();
@@ -1949,13 +2154,15 @@ mod tests {
         // zero while the chain multiplier is nonzero. The accessor reports the
         // chain-row slacks directly, one per excess variable, in order.
         let mut s = Solver::new();
-        let x0 = s.add_variable(0);
-        let x1 = s.add_variable(0);
-        let c0 = s.add_constraint(&[(x1, 1), (x0, -1)], -2, false);
+        let x0 = s.add_variable(0).unwrap();
+        let x1 = s.add_variable(0).unwrap();
+        let c0 = s.add_constraint(&[(x1, 1), (x0, -1)], -2, false).unwrap();
         let (order, excess) = s.decompose_slack(c0, 3).unwrap();
-        let x7 = s.add_variable(1);
+        let x7 = s.add_variable(1).unwrap();
         s.set_pure_lp(true);
-        let c8 = s.add_constraint(&[(order[0], -1), (x7, 1)], 0, true);
+        let c8 = s
+            .add_constraint(&[(order[0], -1), (x7, 1)], 0, true)
+            .unwrap();
         s.solve();
 
         let chain = s.decomposition_chain_multipliers(c0);
@@ -1992,7 +2199,7 @@ mod tests {
     #[test]
     fn reduced_cost_reports_signed_costs_directly() {
         let mut s = Solver::new();
-        let x = s.add_variable(0);
+        let x = s.add_variable(0).unwrap();
         s.rc.set_signed(x, r(3));
         assert_eq!(s.reduced_cost(x, false), r(3));
         assert_eq!(s.reduced_cost(x, true), r(0));
@@ -2002,7 +2209,7 @@ mod tests {
     fn from_model_strips_implied_box_rows_but_keeps_their_public_ids() {
         let mut b = ModelBuilder::new();
         let x = b.add_variable(1);
-        b.add_constraint(&[(x, 1)], 1, false);
+        b.add_constraint(&[(x, 1)], 1, false).unwrap();
         // build() appends the canonical x >= 0 and -x >= -1 rows.
         let model = b.build();
         let num_public = model.num_constraints;
@@ -2048,11 +2255,11 @@ mod tests {
     #[test]
     fn implied_box_rows_are_recognized_and_ignored() {
         let mut solver = Solver::new();
-        let variable = solver.add_variable(1);
-        let lower = solver.add_constraint(&[(variable, 1)], 0, false);
-        let upper = solver.add_constraint(&[(variable, -1)], -1, false);
-        let loose = solver.add_constraint(&[(variable, -1)], -2, false);
-        let tight = solver.add_constraint(&[(variable, 1)], 1, false);
+        let variable = solver.add_variable(1).unwrap();
+        let lower = solver.add_constraint(&[(variable, 1)], 0, false).unwrap();
+        let upper = solver.add_constraint(&[(variable, -1)], -1, false).unwrap();
+        let loose = solver.add_constraint(&[(variable, -1)], -2, false).unwrap();
+        let tight = solver.add_constraint(&[(variable, 1)], 1, false).unwrap();
 
         for id in [lower, upper, loose] {
             assert_eq!(

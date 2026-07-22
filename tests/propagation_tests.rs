@@ -22,7 +22,9 @@ fn undershoot_conflict_all_fixed_zero() {
     // Fix all to 0. residual=1, lhs_max=0 < 1 → conflict (undershoot).
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false);
+    let c = b
+        .add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false)
+        .unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(3);
@@ -65,7 +67,7 @@ fn undershoot_conflict_partially_fixed() {
     // Actually let's fix BOTH to 0 after: x0=0, fix x1=0 → conflict here.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -107,7 +109,7 @@ fn overshoot_conflict_equality() {
     // residual = 1 - 1 - 1 = -1. No free vars. lhs_min=0 > -1 → overshoot conflict.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true);
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -147,7 +149,7 @@ fn inequality_lhs_min_exceeds_residual_is_not_conflict() {
     // residual = 1 - 1 - 1 = -1. No free vars. lhs_min=0 > -1 → slack absorbs, OK.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -184,7 +186,7 @@ fn force_positive_coeff_to_one() {
     // Costs=0 so knapsack y_c=0 = rc_slack=0, LP conflict not triggered.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -220,7 +222,9 @@ fn simultaneous_forcings_preserve_discovery_order() {
     // hash iteration order.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 2, false);
+    let c = b
+        .add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 2, false)
+        .unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(3);
@@ -257,7 +261,7 @@ fn force_positive_coeff_to_zero_overshoot() {
     // Costs=0 so knapsack y_c=0 = rc_slack=0, LP conflict not triggered.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true);
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -292,7 +296,7 @@ fn contradiction_with_trail_is_conflict() {
     // But x1 is already fixed to 0 → contradiction conflict.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -332,7 +336,7 @@ fn knapsack_forces_expensive_var_to_zero() {
     // rc_knapsack(x1) = 0 - 0 = 0 → split.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(3), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -369,7 +373,7 @@ fn knapsack_forces_cheap_var_to_one() {
     // rc_knapsack(x1) = 3 - 0*1 = 3 > 0 → forced 0.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(3)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -404,7 +408,9 @@ fn knapsack_does_not_force_on_mixed_sign_zero_balance() {
     // must not force x1=1 merely because slack is expensive.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], -1), (x[1], 1)], 0, false);
+    let c = b
+        .add_constraint(&[(x[0], -1), (x[1], 1)], 0, false)
+        .unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(model.num_vars);
@@ -441,8 +447,8 @@ fn forced_vars_constraints_enqueued() {
     // x1 is in C1 → C1 must be enqueued (not C0).
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
-    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
-    let c1 = b.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false);
+    let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
+    let c1 = b.add_constraint(&[(x[1], 1), (x[2], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(3);
@@ -489,7 +495,7 @@ fn knapsack_lp_conflict_when_y_c_exceeds_rc_slack() {
     // → split at ratio 5. y_c = 5 > rc_slack = 0 → LP conflict.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(5), b.add_variable(5)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -532,7 +538,7 @@ fn knapsack_lp_conflict_when_y_c_exceeds_rc_slack() {
 fn ticks_charged_for_propagation() {
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(1), b.add_variable(1)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -568,7 +574,7 @@ fn satisfied_constraint_no_conflict() {
     // rc_knapsack(x1) = 0 - 0*1 = 0 → split, not forced.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false);
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -614,7 +620,7 @@ fn lp_rc_forcing_suppressed_when_y_c_within_theta() {
     // Without the gate, x2 would be spuriously forced to 0.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true); // equality
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true).unwrap(); // equality
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -661,7 +667,7 @@ fn lp_rc_forcing_active_when_y_c_exceeds_theta() {
     // Knapsack: y_c = 1/10. rc_knapsack(x2) = 1/2 - 1/10 = 2/5 > 0 → force x2=0.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false); // inequality
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap(); // inequality
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -707,7 +713,9 @@ fn equality_within_row_cascade_reaches_fixpoint() {
     // `apply_forcings` never queues — it excludes the forcing row itself).
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], -2), (x[1], -1)], -1, true);
+    let c = b
+        .add_constraint(&[(x[0], -2), (x[1], -1)], -1, true)
+        .unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
@@ -748,7 +756,9 @@ fn equality_cascade_exposes_conflict() {
     // rediscovered elsewhere. The fixpoint scan must detect it here.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], 2), (x[1], -3)], -2, true);
+    let c = b
+        .add_constraint(&[(x[0], 2), (x[1], -3)], -2, true)
+        .unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);

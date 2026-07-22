@@ -136,11 +136,19 @@ terminology specific to this codebase, unless necessary to express yourself.
 
 ```rust
 let mut solver = Solver::new();
-let x = solver.add_variable(1);   // warm-start guaranteed
-let c = solver.add_constraint(&[(x, 1)], 1, false);
+let x = solver.add_variable(1)?;   // warm-start guaranteed
+let c = solver.add_constraint(&[(x, 1)], 1, false)?;
 solver.solve();                    // converge
-solver.add_constraint(...);        // incremental: preserves dual state
+solver.add_constraint(...)?;       // incremental: preserves dual state
 solver.solve();                    // continues from prior bound
 ```
 
-`decompose_slack` and `modify_constraint` also support incremental use; see `solver.rs`.
+The model-building calls are fallible: `add_variable`, `add_constraint`,
+`modify_constraint`, `decompose_slack`, and `try_set_upper_bound` (and
+`ModelBuilder::add_constraint`) return `Result<_, MisuseError>`, reporting a
+violated precondition — a repeated or unknown variable, an unknown or
+non-modifiable constraint, a non-decomposable row, a relaxed upper bound, or a
+negative-objective column added after reduced-cost fixing — rather than
+silently corrupting the model or panicking. Over the C++ bridge these surface as
+a thrown `rust::Error`. `decompose_slack` and `modify_constraint` also support
+incremental use; see `solver.rs`.
