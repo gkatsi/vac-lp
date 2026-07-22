@@ -10,7 +10,24 @@ Each was checked against both scalar backends.
 
 | Fixture | Classification | Notes |
 |---|---|---|
-| `crash-dyadic-addition-not-representable.ndjson` | **open** | A decomposed row, a solve, then an equality row over two order variables and a coefficient of `-25`, and a second solve. `delta_zero` reaches a dyadic whose mantissa is within a factor of six of `i64::MAX` at the bottom of the exponent range (`1537228672809129301 · 2^-62`), after which no further exact addition fits. Which addition panics depends on the driver: under the fuzzer's executor it is `Dyadic::add` (`src/dyadic.rs:308`), under `replay_file`, which installs an iteration observer, it is the `bound_delta` subtraction that observer needs (`src/solver.rs:1004`). Dyadic-only — the rational backend replays it without panicking. Same family as `domain-dual-harvest-addition-overflow` and `theta-halving-not-representable`: an exact value driven to the exponent floor with a near-maximal mantissa. Those two were fixed at their own call sites; this is the general case and is still open. |
+| `crash-dyadic-addition-not-representable.ndjson` | **open** | See the note below: `delta_zero` reaches the dyadic rounding of `1/3` and the next exact addition overflows, in `Dyadic::add` (`src/dyadic.rs:308`) under the fuzzer's executor and in the `bound_delta` subtraction (`src/solver.rs:1004`) under `replay_file`, which installs an iteration observer. A decomposed row, a solve, an equality row over two order variables, and a second solve. |
+| `crash-foic-ept-step-overflow.ndjson` | **open** | See the note below. A pure-LP program whose second solve reaches `apply_constraint_ept`'s `overflow!` (`src/vac.rs:4143`), the branch whose own message calls itself "a bug in knapsack or FOIC": the F∅IC step's headroom check lifts `delta_zero` back to a rational and the addition no longer fits. Reached by a row modified from an equality to an inequality, then an equality row pinning the same variable. |
+
+Both open crashes share one condition, and it is worth stating once. Each
+program carries a row with a coefficient of `3`, so a step of `1/3` arises,
+which no dyadic represents. The backend rounds the step down to the nearest
+representable value, as it is allowed to — but the nearest dyadic below `1/3`
+is `floor(2^62/3) · 2^-62`, a 61-bit mantissa sitting at the bottom of the
+exponent range. Once `delta_zero` holds that value it has no headroom left,
+and the *next* exact operation to touch it overflows, wherever that happens to
+be: the three panic sites above are three symptoms, not three bugs. Both are
+dyadic-only; the rational backend replays each without panicking.
+
+`domain-dual-harvest-addition-overflow` and `theta-halving-not-representable`
+were the same condition met at two other call sites, and each was fixed where
+it was met. These two say the general case is still open: rounding a step to a
+representable value keeps that step sound but can leave the accumulated bound
+with no room for the operation after it.
 | `prooflog-repeated-solve-missing-derived-unit.ndjson` | fixed | A second solve of a single variable under an upper bound left a converged crisp variable without a derived unit: the certificate log was replaced by each solve while the fixing ledger it describes accumulates, so a solve that fixed nothing new discarded the earlier solve's provenance. Fixed by accumulating the log. Kept as a regression fixture. |
 | `dual-residual-mismatch-equality-pair.ndjson` | fixed | Pure-LP solve of two equality rows that pins a variable at a `[0, 1]` box bound. The solver carries box bounds as explicit internal rows, so the pinned variable's dual price sits on its box row and its exported reduced cost reads zero — while the column price reconstructed from the public row multipliers is nonzero. This was an oracle bug: `validate_pure_lp_dual` wrongly required the reconstructed column price to equal the exported reduced cost. The reconstructed price is dual-feasible at either sign for a two-sided box, and the reported bound was correct throughout. Fixed by dropping that cross-check and certifying via the bound alone. Kept as a passing regression fixture. |
 | `pure-lp-decomposition-box-pinned-excess.ndjson` | fixed | Same root cause reaching the decomposition path: a slack decomposition whose excess variable is pinned at a box bound. The oracle reconstructed the hidden chain-equality multiplier from that excess variable's reduced cost, which reads zero because the price is on the box row, so the reconstructed dual fell short of the reported bound (a `dual objective mismatch`, previously masked by the residual cross-check above). Fixed by exporting the chain-row multipliers through `Solver::decomposition_chain_multipliers` and reconstructing from those. Kept as a passing regression fixture. |
