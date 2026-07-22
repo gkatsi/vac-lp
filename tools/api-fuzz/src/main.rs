@@ -3,8 +3,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use vac_api_fuzz::{
-    ApiProgram, Derived, ExecuteConfig, GenerateConfig, derive, execute, generate, is_finding,
-    minimize_failure, mutate,
+    ApiProgram, Derived, ExecuteConfig, ExecutionFailure, GenerateConfig, check_determinism,
+    derive, execute, generate, is_finding, minimize_failure, mutate,
 };
 
 struct Options {
@@ -144,50 +144,65 @@ impl Campaign {
                 for failure in &report.tolerated {
                     *self.tolerated.entry(failure.fingerprint()).or_default() += 1;
                 }
+                // A history that passed its oracles owes one more property:
+                // running it again reproduces it exactly.
+                if let Err(error) = check_determinism(program, config) {
+                    self.preserve(&error, &label, program, &artifact, options);
+                    return;
+                }
                 if !options.keep_successes {
                     std::fs::remove_file(&artifact).unwrap_or_else(|error| {
                         fail(&format!("{}: {error}", artifact.display()));
                     });
                 }
             }
-            Err(error) => {
-                // A non-finding means the generator emitted an off-contract or
-                // malformed program — a generator bug, not a solver bug. Surface
-                // it, but do not count it as a finding or minimize it (there is
-                // nothing to shrink toward).
-                if !is_finding(error.kind) {
-                    eprintln!("generator produced a non-finding ({error}); not preserved");
-                    return;
-                }
-                self.failures += 1;
-                eprintln!("{label}: {error}");
-                if !self.seen_fingerprints.insert(error.fingerprint()) {
-                    eprintln!("duplicate fingerprint; not preserved");
-                    return;
-                }
-                let kind = error.kind.to_ascii_lowercase().replace('_', "-");
-                let fixture = options.failures.join(format!("{kind}-{label}.ndjson"));
-                match minimize_failure(program, error.kind, &options.veripb) {
-                    Ok(minimized) => {
-                        minimized
-                            .write_ndjson(&fixture)
-                            .unwrap_or_else(|write_error| {
-                                fail(&format!("{}: {write_error}", fixture.display()));
-                            })
-                    }
-                    Err(_) => {
-                        std::fs::copy(&artifact, &fixture).unwrap_or_else(|copy_error| {
-                            fail(&format!(
-                                "failed to preserve {} as {}: {copy_error}",
-                                artifact.display(),
-                                fixture.display()
-                            ));
-                        });
-                    }
-                }
-                eprintln!("preserved {}", fixture.display());
+            Err(error) => self.preserve(&error, &label, program, &artifact, options),
+        }
+    }
+
+    /// Report a failure and keep a trace that reproduces it, shrunk when the
+    /// minimizer can.
+    fn preserve(
+        &mut self,
+        error: &ExecutionFailure,
+        label: &str,
+        program: &ApiProgram,
+        artifact: &Path,
+        options: &Options,
+    ) {
+        // A non-finding means the generator emitted an off-contract or
+        // malformed program — a generator bug, not a solver bug. Surface it, but
+        // do not count it as a finding or minimize it (there is nothing to
+        // shrink toward).
+        if !is_finding(error.kind) {
+            eprintln!("generator produced a non-finding ({error}); not preserved");
+            return;
+        }
+        self.failures += 1;
+        eprintln!("{label}: {error}");
+        if !self.seen_fingerprints.insert(error.fingerprint()) {
+            eprintln!("duplicate fingerprint; not preserved");
+            return;
+        }
+        let kind = error.kind.to_ascii_lowercase().replace('_', "-");
+        let fixture = options.failures.join(format!("{kind}-{label}.ndjson"));
+        match minimize_failure(program, error.kind, &options.veripb) {
+            Ok(minimized) => minimized
+                .write_ndjson(&fixture)
+                .unwrap_or_else(|write_error| {
+                    fail(&format!("{}: {write_error}", fixture.display()));
+                }),
+            Err(_) => {
+                std::fs::copy(artifact, &fixture).unwrap_or_else(|copy_error| {
+                    fail(&format!(
+                        "failed to preserve {} as {}: {copy_error}",
+                        artifact.display(),
+                        fixture.display()
+                    ));
+                });
             }
         }
+        eprintln!("preserved {}", fixture.display());
     }
 
     fn report(&self, runs: u64) {

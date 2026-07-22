@@ -43,6 +43,10 @@ pub struct ExecutionReport {
 pub struct ExecuteConfig {
     pub veripb: PathBuf,
     pub tolerate: Vec<String>,
+    /// Whether to emit and check the proof of the bound the program ends on.
+    /// The determinism oracle runs the same program a second time and compares
+    /// what the solver reported, which a proof neither adds to nor changes.
+    pub proof: bool,
 }
 
 impl ExecuteConfig {
@@ -50,12 +54,20 @@ impl ExecuteConfig {
         Self {
             veripb: veripb.into(),
             tolerate: Vec::new(),
+            proof: true,
         }
     }
 
     pub fn tolerating(mut self, kinds: impl IntoIterator<Item = String>) -> Self {
         self.tolerate = kinds.into_iter().collect();
         self
+    }
+
+    fn without_proof(&self) -> Self {
+        Self {
+            proof: false,
+            ..self.clone()
+        }
     }
 
     fn tolerates(&self, kind: &str) -> bool {
@@ -136,19 +148,7 @@ pub fn execute(
     program
         .write_ndjson(&trace_path)
         .map_err(|error| ExecutionFailure::new(0, "TraceWrite", error.to_string()))?;
-    let budget = match program.records().first() {
-        Some(TraceRecord::Header {
-            setup: TraceSetup::Empty { budget },
-            ..
-        }) => *budget,
-        _ => {
-            return Err(ExecutionFailure::new(
-                0,
-                "UnsupportedSetup",
-                "the initial runner supports empty-model traces only",
-            ));
-        }
-    };
+    let budget = program_budget(program)?;
     let RunOutput {
         completed,
         checkpoints,
@@ -167,6 +167,64 @@ pub fn execute(
         proof,
         tolerated,
     })
+}
+
+fn program_budget(program: &ApiProgram) -> Result<u64, ExecutionFailure> {
+    match program.records().first() {
+        Some(TraceRecord::Header {
+            setup: TraceSetup::Empty { budget },
+            ..
+        }) => Ok(*budget),
+        _ => Err(ExecutionFailure::new(
+            0,
+            "UnsupportedSetup",
+            "the initial runner supports empty-model traces only",
+        )),
+    }
+}
+
+/// Run a program twice with the same binary, budget, and configuration, and
+/// require the two executions to agree on everything the caller can see: solve
+/// status, reported bound, fixing and event order, and the ticks each solve
+/// consumed. The comparison is strictly within one fixed binary; it says
+/// nothing about ticks across source revisions.
+///
+/// A program that fails is not compared: whether the same failure reproduces is
+/// the minimizer's question, and it asks it directly.
+pub fn check_determinism(
+    program: &ApiProgram,
+    config: &ExecuteConfig,
+) -> Result<(), ExecutionFailure> {
+    let config = config.without_proof();
+    let budget = program_budget(program)?;
+    let first = catch_panics(|| run_actions(program, budget, &config))??;
+    let second = catch_panics(|| run_actions(program, budget, &config))??;
+    for (index, (first, second)) in first.completed.iter().zip(&second.completed).enumerate() {
+        let (first, second) = (record_json(first), record_json(second));
+        if first != second {
+            return Err(ExecutionFailure::new(
+                index,
+                "Nondeterministic",
+                format!("replaying the program reported {second} where it first reported {first}"),
+            ));
+        }
+    }
+    if first.completed.len() != second.completed.len() {
+        return Err(ExecutionFailure::new(
+            0,
+            "Nondeterministic",
+            format!(
+                "replaying the program reported {} record(s) where it first reported {}",
+                second.completed.len(),
+                first.completed.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn record_json(record: &TraceRecord) -> String {
+    serde_json::to_string(record).unwrap_or_else(|error| format!("unserializable record: {error}"))
 }
 
 struct RunOutput {
@@ -192,6 +250,12 @@ fn run_actions(
     let mut tolerated = Vec::new();
     // Index of the last solve, which the end-of-program proof certifies.
     let mut last_solve = None;
+    // The bound the previous solve reported, and whether anything at all has
+    // happened since. Two solves with nothing in between see the same model
+    // from the same retained state, so the second cannot report less: the
+    // bound only accumulates. Across an edit no such claim holds.
+    let mut previous_bound: Option<Rational> = None;
+    let mut changed_since_solve = false;
 
     for (action_index, action) in program.actions().iter().enumerate() {
         let action_index = action_index + 1;
@@ -257,11 +321,34 @@ fn run_actions(
                 action_index,
                 result,
             ) {
-                Ok(checkpoint) => checkpoints.push(checkpoint),
+                Ok(checkpoint) => {
+                    if let Some(previous) = previous_bound.filter(|_| !changed_since_solve)
+                        && checkpoint.lower_bound < previous
+                    {
+                        let failure = ExecutionFailure::new(
+                            action_index,
+                            "BoundDecreased",
+                            format!(
+                                "a repeated solve reported {} after {}",
+                                checkpoint.lower_bound, previous
+                            ),
+                        );
+                        if config.tolerates(failure.kind) {
+                            tolerated.push(failure);
+                        } else {
+                            return Err(failure);
+                        }
+                    }
+                    previous_bound = Some(checkpoint.lower_bound);
+                    checkpoints.push(checkpoint);
+                }
                 Err(failure) if config.tolerates(failure.kind) => tolerated.push(failure),
                 Err(failure) => return Err(failure),
             }
+            changed_since_solve = false;
             completed.push(observation);
+        } else {
+            changed_since_solve = true;
         }
     }
 
@@ -269,7 +356,7 @@ fn run_actions(
     // sequence ends on — the way a consumer of proof logging uses it. Emitting
     // one per solve would check states no caller observes and would spend a
     // checker process on each.
-    let proof = match last_solve {
+    let proof = match last_solve.filter(|_| config.proof) {
         None => None,
         Some(action_index) => match check_proof(&solver, config, action_index) {
             Ok(check) => Some(check),
@@ -549,7 +636,10 @@ fn observation(solver: &Solver, result: SolveResult) -> TraceRecord {
                 unit_row: IdRef::Id(event.unit_row.0),
             })
             .collect(),
-        ticks: None,
+        // Ticks are a deterministic proxy for the work a solve did, so two runs
+        // of one binary must agree on them. They are recorded for that
+        // comparison, and are not expected to be stable across source changes.
+        ticks: Some(solver.ticks_elapsed()),
     }
 }
 
@@ -809,6 +899,62 @@ mod tests {
             "no verified proof survives the failure"
         );
         vac_lp::api_trace::replay_file(trace.path()).unwrap();
+    }
+
+    /// The determinism oracle compares what the solver reported, including the
+    /// ticks each solve consumed, so it needs a program that actually solves.
+    #[test]
+    fn a_generated_program_replays_identically() {
+        let config = ExecuteConfig::new(Path::new("veripb"));
+        for seed in [2, 3, 4, 5, 6] {
+            let program = crate::generate(seed, crate::GenerateConfig::default());
+            check_determinism(&program, &config)
+                .unwrap_or_else(|error| panic!("seed {seed}: {error}"));
+        }
+    }
+
+    /// The oracle has to be able to see a difference, or it proves nothing. A
+    /// hand-built pair of observations stands in for a solver that reported
+    /// different ticks for the same work.
+    #[test]
+    fn differing_ticks_are_nondeterminism() {
+        let observation = |ticks| TraceRecord::ObserveSolve {
+            result: TraceSolveResult::VacConsistent,
+            lower_bound: "0".to_owned(),
+            fixed: Vec::new(),
+            events: Vec::new(),
+            ticks: Some(ticks),
+        };
+        assert_ne!(record_json(&observation(17)), record_json(&observation(18)));
+    }
+
+    /// Two solves with nothing in between see the same model from the same
+    /// retained state, so the bound cannot fall between them.
+    #[test]
+    fn a_repeated_solve_may_not_lose_bound() {
+        let mut program = ApiProgram::empty(u64::MAX);
+        program.push(TraceRecord::AddVariable {
+            objective: 3,
+            result: 0,
+            alias: None,
+            incumbent: false,
+        });
+        program.push(TraceRecord::AddConstraint {
+            terms: vec![term(0, 1)],
+            rhs: 1,
+            equality: false,
+            result: None,
+            alias: Some("c0".to_owned()),
+        });
+        program.push(TraceRecord::Solve);
+        program.push(TraceRecord::Solve);
+
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let config = ExecuteConfig::new(Path::new("veripb"))
+            .tolerating(["CertificateNotCollected".to_owned()]);
+        let report = execute(&program, trace.path(), &config).unwrap();
+        assert_eq!(report.checkpoints.len(), 2);
+        assert!(report.checkpoints[1].lower_bound >= report.checkpoints[0].lower_bound);
     }
 
     #[test]

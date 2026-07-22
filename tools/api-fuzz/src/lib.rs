@@ -11,7 +11,8 @@ pub mod state;
 
 pub use derive::{Derived, derive};
 pub use execute::{
-    ExecuteConfig, ExecutionFailure, ExecutionReport, SolveCheckpoint, execute, is_finding,
+    ExecuteConfig, ExecutionFailure, ExecutionReport, SolveCheckpoint, check_determinism, execute,
+    is_finding,
 };
 pub use generate::{GenerateConfig, generate};
 pub use minimize::{MinimizeError, minimize_failure};
