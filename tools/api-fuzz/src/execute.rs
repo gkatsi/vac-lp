@@ -95,25 +95,34 @@ impl ExecutionFailure {
         }
     }
 
-    /// Deduplication key: the classification plus the shape of its message,
-    /// with digits and identifiers folded out so two occurrences of one defect
-    /// on different variables share a key.
+    /// Deduplication key: see [`fingerprint`].
     pub fn fingerprint(&self) -> String {
-        let mut shape = String::with_capacity(self.message.len());
-        let mut in_digits = false;
-        for character in self.message.chars() {
-            if character.is_ascii_digit() {
-                if !in_digits {
-                    shape.push('#');
-                    in_digits = true;
-                }
-            } else {
-                shape.push(character);
-                in_digits = false;
-            }
-        }
-        format!("{}:{}", self.kind, shape.trim())
+        fingerprint(self.kind, &self.message)
     }
+}
+
+/// Deduplication key: the classification plus the shape of its message, with
+/// digits folded out so two occurrences of one defect on different variables
+/// share a key.
+///
+/// A free function rather than a method, so that an outcome classified by a
+/// child process — which arrives as strings, not as an `ExecutionFailure` —
+/// keys into the same campaign vocabulary.
+pub fn fingerprint(kind: &str, message: &str) -> String {
+    let mut shape = String::with_capacity(message.len());
+    let mut in_digits = false;
+    for character in message.chars() {
+        if character.is_ascii_digit() {
+            if !in_digits {
+                shape.push('#');
+                in_digits = true;
+            }
+        } else {
+            shape.push(character);
+            in_digits = false;
+        }
+    }
+    format!("{}:{}", kind, shape.trim())
 }
 
 impl fmt::Display for ExecutionFailure {

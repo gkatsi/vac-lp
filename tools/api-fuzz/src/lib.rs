@@ -3,6 +3,7 @@
 pub mod derive;
 pub mod execute;
 pub mod generate;
+pub mod isolate;
 pub mod minimize;
 pub mod mutate;
 pub mod oracle;
@@ -37,7 +38,8 @@ pub const fn other_backend() -> &'static str {
     }
 }
 pub use generate::{Choices, GenerateConfig, generate, generate_from_bytes, generate_with};
-pub use minimize::{MinimizeError, minimize_failure};
+pub use isolate::{DEFAULT_TIMEOUT, Isolated, replay_command, run_isolated};
+pub use minimize::{MinimizeError, Reproducer, minimize_failure, minimize_failure_with};
 pub use mutate::mutate;
 pub use oracle::{
     DualValidationError, ProofCheck, proof_checker_available, validate_pure_lp_dual, verify_proof,

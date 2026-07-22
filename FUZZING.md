@@ -752,8 +752,10 @@ bytes, so reading one needs none of the fuzzer's toolchain.
 
 ### 10.3 Isolation and timeouts
 
-In-process execution gives the best throughput and coverage. Subprocess
-execution is required for:
+In-process execution gives the best throughput and coverage, and stays the
+default. `--isolate` runs every program in a child process instead, under a
+wall clock set by `--timeout SECS` (60 by default). Subprocess execution is
+required for:
 
 - FFI testing;
 - fatal signals or aborting assertions;
@@ -761,8 +763,24 @@ execution is required for:
 - comparing separately compiled backends; and
 - minimizing failures that corrupt process-global state.
 
-The controller should distinguish solver tick-budget exhaustion from an external
-wall-time timeout.
+The child is this same binary run with `--replay`, so the parent and the child
+share one classification vocabulary; the cross-backend replay of §9.5 is the
+same mechanism pointed at a differently built binary. A child adds three
+outcomes the in-process path cannot report at all — `Signaled`, `Timeout`, and
+`Unreadable` — because the process that would report them is the one that
+died. It costs a spawn and a re-read per program, and gives up the
+tolerated-failure accounting, which is why it is opt-in.
+
+**A wall-clock timeout is not tick-budget exhaustion.** The budget is
+deterministic and part of the program: reaching it is an ordinary result the
+solver reports and the campaign checks, and two runs of one binary reach it at
+exactly the same bound. A timeout is a property of one run on one machine, and
+means the run stopped making progress at all. They are separate outcomes and
+never collapse into each other.
+
+A failure found in a child is also *shrunk* in one (`Reproducer::Isolated`).
+This is not a detail: a failure that kills or hangs the process would take an
+in-process minimizer down on the first trial that still reproduced it.
 
 ## 11. Proposed source layout
 
@@ -778,6 +796,7 @@ tools/api-fuzz/
   src/execute.rs                 Rust driver and normalized outcomes
   src/oracle.rs                  VeriPB, incumbent, and exact dual checks
   src/minimize.rs                Dependency-aware minimizer
+  src/isolate.rs                 Child-process execution under a wall clock
   src/corpus.rs                  Trace import/export and deduplication
 fuzz/
   Cargo.toml                     Own workspace: nightly, sanitizer-instrumented
@@ -808,10 +827,11 @@ Stages 1 to 3 are complete in `tools/api-fuzz`; stage 4 has begun.
   (§9.5).
 
 - **Stage 4** — the libFuzzer frontend over the shared action engine
-  (`fuzz/fuzz_targets/api_program.rs`), and the second-stage `--corpus-dir`
+  (`fuzz/fuzz_targets/api_program.rs`); the second-stage `--corpus-dir`
   revalidation that gives a saved corpus the oracles the hot path skips
-  (§10.2). Subprocess isolation with wall-time enforcement, the C++ driver, and
-  dyadic/rational campaign coordination are not started.
+  (§10.2); and subprocess isolation with wall-clock timeouts, under `--isolate`,
+  including isolated shrinking (§10.3). The C++ driver and dyadic/rational
+  campaign coordination are not started.
 
 Of stage 5, fingerprint deduplication and promotion to
 `instances/incremental-fixtures/` are in; a short campaign runs in ordinary CI

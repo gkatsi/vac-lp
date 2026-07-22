@@ -1,13 +1,15 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use vac_lp::api_trace::TraceRecord;
 
 use vac_api_fuzz::{
-    ApiProgram, Derived, ExecuteConfig, ExecutionFailure, GenerateConfig, backend,
-    check_determinism, completed_trace, derive, execute, generate, generate_from_bytes, is_finding,
-    minimize_failure, mutate, other_backend, program_is_valid,
+    ApiProgram, DEFAULT_TIMEOUT, Derived, ExecuteConfig, ExecutionFailure, GenerateConfig,
+    Isolated, Reproducer, backend, check_determinism, completed_trace, derive, execute, generate,
+    generate_from_bytes, is_finding, minimize_failure_with, mutate, other_backend,
+    program_is_valid, replay_command, run_isolated,
 };
 
 struct Options {
@@ -32,6 +34,10 @@ struct Options {
     /// A libFuzzer corpus of raw byte strings to decode and run, instead of
     /// generating programs from seeds.
     corpus_dir: Option<PathBuf>,
+    /// Run every program in a child process rather than in this one.
+    isolate: bool,
+    /// How long a child may run before it is killed and reported as a timeout.
+    timeout: Duration,
 }
 
 impl Default for Options {
@@ -52,6 +58,8 @@ impl Default for Options {
             replay: None,
             other_backend: None,
             corpus_dir: None,
+            isolate: false,
+            timeout: DEFAULT_TIMEOUT,
         }
     }
 }
@@ -230,6 +238,59 @@ fn histories(program: &ApiProgram, seed: u64, limit: usize) -> Vec<Derived> {
     derived
 }
 
+/// A failure a campaign is about to report, however it was classified.
+///
+/// The in-process executor hands back an `ExecutionFailure`; a child process
+/// hands back a line of text. Both reduce to a kind and a message, which is all
+/// preservation, deduplication, and minimization need — so the campaign holds
+/// this rather than either.
+struct Finding {
+    kind: String,
+    message: String,
+}
+
+impl Finding {
+    fn from(failure: &ExecutionFailure) -> Self {
+        Self {
+            kind: failure.kind.to_owned(),
+            message: failure.to_string(),
+        }
+    }
+
+    fn from_isolated(outcome: &Isolated) -> Self {
+        Self {
+            kind: outcome.kind().to_owned(),
+            message: outcome.message(),
+        }
+    }
+
+    fn fingerprint(&self) -> String {
+        vac_api_fuzz::execute::fingerprint(&self.kind, &self.message)
+    }
+}
+
+impl std::fmt::Display for Finding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.kind, self.message)
+    }
+}
+
+/// How the minimizer should run its trials: the way the failure was found. A
+/// failure that killed or hung a child process would take an in-process
+/// minimizer down with it on the first trial that still reproduced.
+fn reproducer(options: &Options) -> Reproducer {
+    if !options.isolate {
+        return Reproducer::InProcess;
+    }
+    match std::env::current_exe() {
+        Ok(binary) => Reproducer::Isolated {
+            binary,
+            timeout: options.timeout,
+        },
+        Err(_) => Reproducer::InProcess,
+    }
+}
+
 /// Running totals over every program a campaign executes, base and derived
 /// alike.
 #[derive(Default)]
@@ -275,6 +336,10 @@ impl Campaign {
     ) {
         self.programs += 1;
         let artifact = options.artifacts.join(format!("{label}.ndjson"));
+        if options.isolate {
+            self.run_in_child(program, label, &artifact, options);
+            return;
+        }
         match execute(program, &artifact, config) {
             Ok(report) => {
                 self.checkpoints += report.checkpoints.len();
@@ -285,7 +350,7 @@ impl Campaign {
                 // A history that passed its oracles owes one more property:
                 // running it again reproduces it exactly.
                 if let Err(error) = check_determinism(program, config) {
-                    self.preserve(&error, label, program, &artifact, options);
+                    self.preserve(&Finding::from(&error), label, program, &artifact, options);
                     return;
                 }
                 if !options.keep_successes {
@@ -294,7 +359,57 @@ impl Campaign {
                     });
                 }
             }
-            Err(error) => self.preserve(&error, label, program, &artifact, options),
+            Err(error) => self.preserve(&Finding::from(&error), label, program, &artifact, options),
+        }
+    }
+
+    /// Execute one program in a child process, under a wall clock.
+    ///
+    /// This costs a spawn and a re-read per program, and gives up the tolerated
+    /// -failure accounting the in-process path collects, in exchange for the
+    /// three outcomes that path cannot report at all: a fatal signal, an
+    /// aborting assertion, and a run that never returns.
+    fn run_in_child(
+        &mut self,
+        program: &ApiProgram,
+        label: &str,
+        artifact: &Path,
+        options: &Options,
+    ) {
+        program.write_ndjson(artifact).unwrap_or_else(|error| {
+            fail(&format!("{}: {error}", artifact.display()));
+        });
+        let binary = std::env::current_exe()
+            .unwrap_or_else(|error| fail(&format!("cannot find this executable: {error}")));
+        let command = replay_command(
+            &binary,
+            artifact,
+            &options.artifacts,
+            &options.veripb,
+            &options.tolerate,
+        );
+        let outcome = run_isolated(command, options.timeout)
+            .unwrap_or_else(|error| fail(&format!("cannot run {}: {error}", binary.display())));
+        match &outcome {
+            Isolated::Passed {
+                checkpoints,
+                proofs,
+            } => {
+                self.checkpoints += checkpoints;
+                self.proofs += proofs;
+                if !options.keep_successes {
+                    std::fs::remove_file(artifact).unwrap_or_else(|error| {
+                        fail(&format!("{}: {error}", artifact.display()));
+                    });
+                }
+            }
+            failure => self.preserve(
+                &Finding::from_isolated(failure),
+                label,
+                program,
+                artifact,
+                options,
+            ),
         }
     }
 
@@ -302,7 +417,7 @@ impl Campaign {
     /// minimizer can.
     fn preserve(
         &mut self,
-        error: &ExecutionFailure,
+        error: &Finding,
         label: &str,
         program: &ApiProgram,
         artifact: &Path,
@@ -312,7 +427,7 @@ impl Campaign {
         // malformed program — a generator bug, not a solver bug. Surface it, but
         // do not count it as a finding or minimize it (there is nothing to
         // shrink toward).
-        if !is_finding(error.kind) {
+        if !is_finding(&error.kind) {
             eprintln!("generator produced a non-finding ({error}); not preserved");
             return;
         }
@@ -324,7 +439,12 @@ impl Campaign {
         }
         let kind = error.kind.to_ascii_lowercase().replace('_', "-");
         let fixture = options.failures.join(format!("{kind}-{label}.ndjson"));
-        let preserved = match minimize_failure(program, error.kind, &options.veripb) {
+        let preserved = match minimize_failure_with(
+            program,
+            &error.kind,
+            &options.veripb,
+            &reproducer(options),
+        ) {
             Ok(minimized) => {
                 minimized
                     .write_ndjson(&fixture)
@@ -350,7 +470,7 @@ impl Campaign {
         eprintln!(
             "preserved {} ({})",
             fixture.display(),
-            cross_backend_verdict(&fixture, error.kind, options)
+            cross_backend_verdict(&fixture, &error.kind, options)
         );
     }
 
@@ -392,6 +512,10 @@ fn parse_args() -> Result<Options, String> {
             Some("--replay") => options.replay = Some(path_value(&mut args, "--replay")?),
             Some("--corpus-dir") => {
                 options.corpus_dir = Some(path_value(&mut args, "--corpus-dir")?)
+            }
+            Some("--isolate") => options.isolate = true,
+            Some("--timeout") => {
+                options.timeout = Duration::from_secs(value(&mut args, "--timeout")?)
             }
             Some("--other-backend") => {
                 options.other_backend = Some(path_value(&mut args, "--other-backend")?)
@@ -442,7 +566,7 @@ fn usage() {
          \x20                    [--failures DIR] [--keep-successes] [--seed-trace TRACE]\n\
          \x20                    [--seed-dir DIR]\n\
          \x20                    [--tolerate KIND]... [--histories N]\n\
-         \x20                    [--other-backend BINARY]\n\
+         \x20                    [--other-backend BINARY] [--isolate] [--timeout SECS]\n\
          \x20      vac-api-fuzz --corpus-dir DIR [--veripb PATH] [--failures DIR]\n\
          \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]\n\
          \x20                                          [--other-backend BINARY]\n\
@@ -493,16 +617,28 @@ fn replay(path: &Path, options: &Options) -> ! {
     let program = ApiProgram::read(path).unwrap_or_else(|error| fail(&error));
     let probe = options.artifacts.join("replay-probe.ndjson");
     let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
-    match execute(&program, &probe, &config) {
-        Ok(_) => {
-            println!("{}: pass", backend());
-            std::process::exit(0)
-        }
+    let report = match execute(&program, &probe, &config) {
+        Ok(report) => report,
         Err(failure) => {
             println!("{}: fail {}: {}", backend(), failure.kind, failure.message);
             std::process::exit(1)
         }
+    };
+    // A program that passed owes one more property, and a caller that ran this
+    // in a child cannot check it for itself.
+    if let Err(failure) = check_determinism(&program, &config) {
+        println!("{}: fail {}: {}", backend(), failure.kind, failure.message);
+        std::process::exit(1)
     }
+    // The counts are how an isolating parent reports what was checked on its
+    // behalf; a reader can ignore everything after "pass".
+    println!(
+        "{}: pass checkpoints={} proofs={}",
+        backend(),
+        report.checkpoints.len(),
+        usize::from(report.proof.is_some())
+    );
+    std::process::exit(0)
 }
 
 /// The binary to replay findings against, built for the other scalar backend.
@@ -568,7 +704,7 @@ fn summarize_replay(reported: &str, kind: &str) -> String {
             reported.to_owned()
         };
     };
-    if body == "pass" {
+    if body == "pass" || body.starts_with("pass ") {
         return format!("does not reproduce on {other}");
     }
     match body
@@ -622,8 +758,13 @@ fn minimize(path: &PathBuf, options: &Options) -> ! {
             failure.kind, failure.message
         ));
     }
-    let minimized = minimize_failure(&program, failure.kind, &options.veripb)
-        .unwrap_or_else(|error| fail(&error.to_string()));
+    let minimized = minimize_failure_with(
+        &program,
+        failure.kind,
+        &options.veripb,
+        &reproducer(options),
+    )
+    .unwrap_or_else(|error| fail(&error.to_string()));
     // Never in place: the input is usually a committed fixture, and a shrunk
     // trace is a new artifact rather than a correction of that one.
     let output = minimized_path(path);

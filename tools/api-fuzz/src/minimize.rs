@@ -1,10 +1,60 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use vac_lp::api_trace::{IdRef, TraceRecord, TraceTerm};
 
+use crate::isolate::{replay_command, run_isolated};
 use crate::{ApiProgram, ExecuteConfig, execute};
+
+/// How the minimizer asks whether a shrunk candidate still fails.
+pub enum Reproducer {
+    /// In the minimizer's own process. Fastest by an order of magnitude, and
+    /// enough for any failure `catch_unwind` can see.
+    InProcess,
+    /// In a child process under a wall clock. Required to shrink a failure that
+    /// kills or hangs the process running it: in-process, the first trial that
+    /// still reproduces would take the minimizer down with it.
+    Isolated { binary: PathBuf, timeout: Duration },
+}
+
+/// Everything a trial needs, kept together so the shrinking passes take one
+/// argument rather than five.
+struct Trials<'a> {
+    expected: &'a str,
+    config: ExecuteConfig,
+    /// Where a candidate is written for the child to read, and where the
+    /// in-process executor writes its trace.
+    candidate: PathBuf,
+    reproducer: &'a Reproducer,
+}
+
+impl Trials<'_> {
+    /// Whether `program` still fails the way the input did.
+    fn reproduces(&self, program: &ApiProgram) -> bool {
+        match self.reproducer {
+            Reproducer::InProcess => execute(program, &self.candidate, &self.config)
+                .is_err_and(|failure| failure.kind == self.expected),
+            Reproducer::Isolated { binary, timeout } => {
+                if program.write_ndjson(&self.candidate).is_err() {
+                    return false;
+                }
+                let artifacts = self.candidate.parent().unwrap_or(Path::new("."));
+                let command = replay_command(
+                    binary,
+                    &self.candidate,
+                    artifacts,
+                    &self.config.veripb,
+                    &self.config.tolerate,
+                );
+                // A child that cannot be spawned at all says nothing about the
+                // candidate, so the trial is not taken as a reproduction.
+                run_isolated(command, *timeout).is_ok_and(|outcome| outcome.kind() == self.expected)
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct MinimizeError(String);
@@ -22,10 +72,23 @@ pub fn minimize_failure(
     expected_kind: &str,
     veripb: &Path,
 ) -> Result<ApiProgram, MinimizeError> {
-    let config = ExecuteConfig::new(veripb);
+    minimize_failure_with(program, expected_kind, veripb, &Reproducer::InProcess)
+}
+
+pub fn minimize_failure_with(
+    program: &ApiProgram,
+    expected_kind: &str,
+    veripb: &Path,
+    reproducer: &Reproducer,
+) -> Result<ApiProgram, MinimizeError> {
     let temporary = tempfile::tempdir().map_err(|error| MinimizeError(error.to_string()))?;
-    let candidate_path = temporary.path().join("candidate.ndjson");
-    if !reproduces(program, expected_kind, &config, &candidate_path) {
+    let trials = Trials {
+        expected: expected_kind,
+        config: ExecuteConfig::new(veripb),
+        candidate: temporary.path().join("candidate.ndjson"),
+        reproducer,
+    };
+    if !trials.reproduces(program) {
         return Err(MinimizeError(format!(
             "input does not reproduce failure kind {expected_kind:?}"
         )));
@@ -55,7 +118,7 @@ pub fn minimize_failure(
                 continue;
             }
             let candidate = with_header(&header, trial.clone());
-            if reproduces(&candidate, expected_kind, &config, &candidate_path) {
+            if trials.reproduces(&candidate) {
                 actions = trial;
                 granularity = granularity.saturating_sub(1).max(2);
                 reduced = true;
@@ -70,23 +133,11 @@ pub fn minimize_failure(
         }
     }
 
-    simplify_numbers(
-        &header,
-        &mut actions,
-        expected_kind,
-        &config,
-        &candidate_path,
-    );
+    simplify_numbers(&header, &mut actions, &trials);
     Ok(with_header(&header, actions))
 }
 
-fn simplify_numbers(
-    header: &TraceRecord,
-    actions: &mut Vec<TraceRecord>,
-    expected_kind: &str,
-    config: &ExecuteConfig,
-    candidate_path: &Path,
-) {
+fn simplify_numbers(header: &TraceRecord, actions: &mut Vec<TraceRecord>, trials: &Trials) {
     let mut index = 0;
     while index < actions.len() {
         let candidates = simplified_records(&actions[index]);
@@ -95,7 +146,7 @@ fn simplify_numbers(
             trial[index] = replacement;
             let trial = repair_actions(&trial);
             let candidate = with_header(header, trial.clone());
-            if reproduces(&candidate, expected_kind, config, candidate_path) {
+            if trials.reproduces(&candidate) {
                 *actions = trial;
                 break;
             }
@@ -172,10 +223,6 @@ fn numeric_candidates(value: i64) -> Vec<i64> {
         .into_iter()
         .filter(|candidate| *candidate != value)
         .collect()
-}
-
-fn reproduces(program: &ApiProgram, kind: &str, config: &ExecuteConfig, path: &Path) -> bool {
-    execute(program, path, config).is_err_and(|failure| failure.kind == kind)
 }
 
 fn with_header(header: &TraceRecord, actions: Vec<TraceRecord>) -> ApiProgram {
