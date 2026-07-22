@@ -19,6 +19,16 @@ fn all_incremental_fixtures_replay() {
                 Some("json" | "ndjson")
             )
         })
+        // A `.observations.json` sibling records what one backend reported when
+        // a fixture ran: its bounds, ticks and fixing order. That is a reading
+        // aid, not an input — replaying it here would assert one backend's
+        // numbers under both.
+        .filter(|path| {
+            !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".observations.json"))
+        })
         .collect();
     fixtures.sort();
     assert!(!fixtures.is_empty(), "incremental fixture corpus is empty");

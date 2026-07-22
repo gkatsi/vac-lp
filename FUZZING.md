@@ -666,8 +666,40 @@ last action intentionally has no following observation. For a permanent
 regression of a fixed bug, run the corrected binary and record the expected
 successful observations.
 
-The final artifact is formatted JSON under `instances/incremental-fixtures/`,
-with symbolic aliases added for readability where helpful.
+The regenerated observations are written as indented JSON beside the fixture,
+as `<name>.observations.json`, and the corpus replay skips them.
+
+They sit beside the fixture rather than in it because the two answer different
+questions. The fixture is an *input*, and stays action-only so that both scalar
+backends replay it — which §9.5 relies on. Observations record what one backend
+reported: its bounds, its ticks, its fixing order. Writing them into the fixture
+would make the corpus assert a trajectory, and a deliberate non-bit-identical
+change (which the determinism contract permits) would then have to re-pin every
+fixture rather than none. Move a fixture's observations inline only when its
+bounds are wanted as a regression assertion and both backends agree on them.
+
+### 9.5 Cross-backend replay
+
+Every minimized failure is replayed against a binary built for the other scalar
+backend, and the verdict is reported with the fixture. A finding that reproduces
+on both is an algorithmic one; a finding on one backend alone is about that
+backend's arithmetic, and the difference is easy to get backwards by hand.
+
+Both backends are exact, so neither is the authority on what bound a program
+*should* reach — they round, block and stop in different places. The replay
+therefore reports what the other backend did; it does not require agreement.
+
+```bash
+cargo build --release -p vac-api-fuzz
+cargo build --release -p vac-api-fuzz --no-default-features \
+    --target-dir target/rational
+cp target/rational/release/vac-api-fuzz target/release/vac-api-fuzz-rational
+```
+
+The sibling is found next to the running executable under that name, or named
+with `--other-backend`. Without one, campaigns run normally and say so per
+finding. `--replay TRACE` is the single-trace mode the two binaries use to ask
+each other the question, and is useful on its own.
 
 ## 10. Execution strategy
 
@@ -746,9 +778,10 @@ Stages 1 to 3 are in `tools/api-fuzz`, less the two items named below.
   histories (`derive.rs`), each validated independently; the determinism
   oracle; the repeated-solve bound check; and corpus import, through
   `--seed-trace` for one trace and `--seed-dir` for a directory of them.
-- **Stage 3** — dependency-aware action deletion and numeric simplification.
-  Minimized cases are not yet replayed through both backends automatically,
-  and observations are not regenerated as formatted JSON.
+- **Stage 3** — dependency-aware action deletion, numeric simplification,
+  regenerated observations as indented JSON beside each fixture (§9.4), and
+  automatic replay of every minimized failure against the other scalar backend
+  (§9.5).
 
 Stage 4 (libFuzzer, subprocess isolation, the FFI campaign) is not started.
 Of stage 5, fingerprint deduplication and promotion to
@@ -802,6 +835,9 @@ This stage should already find meaningful state-maintenance and soundness bugs.
 - Add row, variable, and numeric simplification.
 - Regenerate formatted JSON observations.
 - Automatically run minimized cases through both backends.
+
+All four have landed. The last two interact: see §9.4 for why the regenerated
+observations are a sibling of the fixture rather than part of it.
 
 ### Stage 4: Coverage-guided and FFI campaigns
 

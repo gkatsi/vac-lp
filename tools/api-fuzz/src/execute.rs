@@ -149,12 +149,12 @@ pub fn execute(
         .write_ndjson(&trace_path)
         .map_err(|error| ExecutionFailure::new(0, "TraceWrite", error.to_string()))?;
     let budget = program_budget(program)?;
+    let mut completed = Vec::new();
     let RunOutput {
-        completed,
         checkpoints,
         proof,
         tolerated,
-    } = catch_panics(|| run_actions(program, budget, config))??;
+    } = catch_panics(|| run_actions(program, budget, config, &mut completed))??;
 
     let completed_trace = ApiProgram::from_records(completed)
         .expect("executor preserves the trace header and record schema");
@@ -197,9 +197,10 @@ pub fn check_determinism(
 ) -> Result<(), ExecutionFailure> {
     let config = config.without_proof();
     let budget = program_budget(program)?;
-    let first = catch_panics(|| run_actions(program, budget, &config))??;
-    let second = catch_panics(|| run_actions(program, budget, &config))??;
-    for (index, (first, second)) in first.completed.iter().zip(&second.completed).enumerate() {
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    catch_panics(|| run_actions(program, budget, &config, &mut first))??;
+    catch_panics(|| run_actions(program, budget, &config, &mut second))??;
+    for (index, (first, second)) in first.iter().zip(&second).enumerate() {
         let (first, second) = (record_json(first), record_json(second));
         if first != second {
             return Err(ExecutionFailure::new(
@@ -209,18 +210,38 @@ pub fn check_determinism(
             ));
         }
     }
-    if first.completed.len() != second.completed.len() {
+    if first.len() != second.len() {
         return Err(ExecutionFailure::new(
             0,
             "Nondeterministic",
             format!(
                 "replaying the program reported {} record(s) where it first reported {}",
-                second.completed.len(),
-                first.completed.len()
+                second.len(),
+                first.len()
             ),
         ));
     }
     Ok(())
+}
+
+/// Re-run `program` and return the trace it completed, observations included,
+/// whether or not it ends in a failure.
+///
+/// A minimized program usually *does* fail, and the solves it completed before
+/// failing are the most useful thing to read about it. `execute` reports the
+/// failure and discards them; this keeps them. Proof emission is off — a proof
+/// is checked, not observed, and a program preserved for a proof rejection
+/// would fail here for the reason it was preserved.
+pub fn completed_trace(program: &ApiProgram, config: &ExecuteConfig) -> ApiProgram {
+    let config = config.without_proof();
+    let mut completed = Vec::new();
+    if let Ok(budget) = program_budget(program) {
+        let _ = catch_panics(|| run_actions(program, budget, &config, &mut completed));
+    }
+    if completed.is_empty() {
+        completed.push(program.records()[0].clone());
+    }
+    ApiProgram::from_records(completed).expect("the executor preserves the trace header")
 }
 
 fn record_json(record: &TraceRecord) -> String {
@@ -228,7 +249,6 @@ fn record_json(record: &TraceRecord) -> String {
 }
 
 struct RunOutput {
-    completed: Vec<TraceRecord>,
     checkpoints: Vec<SolveCheckpoint>,
     proof: Option<ProofCheck>,
     tolerated: Vec<ExecutionFailure>,
@@ -236,16 +256,21 @@ struct RunOutput {
 
 /// Drive the solver through the program, stopping at the first failure that
 /// the caller does not tolerate.
+///
+/// `completed` is the caller's, so the records of everything that ran survive a
+/// failure or a panic. `completed_trace` reads them back for exactly that.
 fn run_actions(
     program: &ApiProgram,
     budget: u64,
     config: &ExecuteConfig,
+    completed: &mut Vec<TraceRecord>,
 ) -> Result<RunOutput, ExecutionFailure> {
     let mut solver = Solver::with_budget(budget);
     let mut model = ModelState::default();
     let mut constraint_aliases = HashMap::new();
     let mut public_constraint_ids = Vec::new();
-    let mut completed = vec![program.records()[0].clone()];
+    completed.clear();
+    completed.push(program.records()[0].clone());
     let mut checkpoints = Vec::new();
     let mut tolerated = Vec::new();
     // Index of the last solve, which the end-of-program proof certifies.
@@ -369,7 +394,6 @@ fn run_actions(
     };
 
     Ok(RunOutput {
-        completed,
         checkpoints,
         proof,
         tolerated,
@@ -967,6 +991,85 @@ mod tests {
         assert_eq!(first.fingerprint(), second.fingerprint());
         let other = ExecutionFailure::new(3, "ProofRejected", "crisp var x1 lacks a unit");
         assert_ne!(first.fingerprint(), other.fingerprint());
+    }
+
+    /// The solves a failing program *did* complete are the readable part of it,
+    /// so they have to survive the failure that discarded the report.
+    #[test]
+    fn completed_trace_keeps_what_a_failing_program_observed() {
+        let mut program = ApiProgram::empty(500);
+        program.push(TraceRecord::AddVariable {
+            objective: 1,
+            result: 0,
+            alias: None,
+            incumbent: false,
+        });
+        program.push(TraceRecord::Solve);
+        // A modify of a constraint that was never added: both the mirror and the
+        // solver reject it, so execution stops here, one solve in.
+        program.push(TraceRecord::ModifyConstraint {
+            constraint: IdRef::Id(7),
+            terms: vec![term(0, 1)],
+            rhs: 1,
+            equality: false,
+        });
+        program.push(TraceRecord::Solve);
+
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let config = ExecuteConfig::new("veripb");
+        assert!(execute(&program, trace.path(), &config).is_err());
+
+        let completed = completed_trace(&program, &config);
+        let observations = completed
+            .records()
+            .iter()
+            .filter(|record| matches!(record, TraceRecord::ObserveSolve { .. }))
+            .count();
+        assert_eq!(observations, 1, "the solve before the rejection is kept");
+        assert!(
+            !completed
+                .records()
+                .iter()
+                .any(|record| matches!(record, TraceRecord::ModifyConstraint { .. })),
+            "the action that failed is not reported as having run"
+        );
+    }
+
+    /// The observations sibling is written as an indented document, which is the
+    /// other form `api_trace` loads. If it did not replay, it would be a file
+    /// nothing could read back.
+    #[test]
+    fn a_written_json_document_replays() {
+        let Some(veripb) = proof_checker() else {
+            return;
+        };
+        let mut program = ApiProgram::empty(u64::MAX);
+        program.push(TraceRecord::AddVariable {
+            objective: 3,
+            result: 0,
+            alias: None,
+            incumbent: false,
+        });
+        program.push(TraceRecord::AddConstraint {
+            terms: vec![term(0, 1)],
+            rhs: 1,
+            equality: false,
+            result: Some(0),
+            alias: None,
+        });
+        program.push(TraceRecord::Solve);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("observed.json");
+        let completed = completed_trace(&program, &ExecuteConfig::new(veripb));
+        assert!(
+            completed
+                .records()
+                .iter()
+                .any(|record| matches!(record, TraceRecord::ObserveSolve { .. }))
+        );
+        completed.write_json(&path).unwrap();
+        vac_lp::api_trace::replay_file(&path).unwrap();
     }
 
     #[test]

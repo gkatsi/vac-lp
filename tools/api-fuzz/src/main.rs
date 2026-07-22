@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use vac_lp::api_trace::TraceRecord;
 
 use vac_api_fuzz::{
-    ApiProgram, Derived, ExecuteConfig, ExecutionFailure, GenerateConfig, check_determinism,
-    derive, execute, generate, is_finding, minimize_failure, mutate, program_is_valid,
+    ApiProgram, Derived, ExecuteConfig, ExecutionFailure, GenerateConfig, backend,
+    check_determinism, completed_trace, derive, execute, generate, is_finding, minimize_failure,
+    mutate, other_backend, program_is_valid,
 };
 
 struct Options {
@@ -23,6 +24,11 @@ struct Options {
     tolerate: Vec<String>,
     /// Alternative histories to run per generated program.
     histories: usize,
+    /// Execute one trace and report the outcome, instead of running a campaign.
+    replay: Option<PathBuf>,
+    /// A sibling binary built against the other scalar backend, used to replay
+    /// every minimized finding. `None` falls back to discovery.
+    other_backend: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -40,6 +46,8 @@ impl Default for Options {
             seed_dir: None,
             tolerate: Vec::new(),
             histories: 3,
+            replay: None,
+            other_backend: None,
         }
     }
 }
@@ -56,6 +64,9 @@ fn main() {
     std::fs::create_dir_all(&options.failures).unwrap_or_else(|error| {
         fail(&format!("{}: {error}", options.failures.display()));
     });
+    if let Some(path) = &options.replay {
+        replay(path, &options);
+    }
     if let Some(path) = &options.minimize {
         minimize(path, &options);
     }
@@ -264,12 +275,15 @@ impl Campaign {
         }
         let kind = error.kind.to_ascii_lowercase().replace('_', "-");
         let fixture = options.failures.join(format!("{kind}-{label}.ndjson"));
-        match minimize_failure(program, error.kind, &options.veripb) {
-            Ok(minimized) => minimized
-                .write_ndjson(&fixture)
-                .unwrap_or_else(|write_error| {
-                    fail(&format!("{}: {write_error}", fixture.display()));
-                }),
+        let preserved = match minimize_failure(program, error.kind, &options.veripb) {
+            Ok(minimized) => {
+                minimized
+                    .write_ndjson(&fixture)
+                    .unwrap_or_else(|write_error| {
+                        fail(&format!("{}: {write_error}", fixture.display()));
+                    });
+                Some(minimized)
+            }
             Err(_) => {
                 std::fs::copy(artifact, &fixture).unwrap_or_else(|copy_error| {
                     fail(&format!(
@@ -278,9 +292,17 @@ impl Campaign {
                         fixture.display()
                     ));
                 });
+                ApiProgram::read(&fixture).ok()
             }
+        };
+        if let Some(preserved) = &preserved {
+            write_observations(preserved, &fixture, options);
         }
-        eprintln!("preserved {}", fixture.display());
+        eprintln!(
+            "preserved {} ({})",
+            fixture.display(),
+            cross_backend_verdict(&fixture, error.kind, options)
+        );
     }
 
     fn report(&self, runs: u64) {
@@ -318,6 +340,10 @@ fn parse_args() -> Result<Options, String> {
             Some("--tolerate") => options.tolerate.push(value(&mut args, "--tolerate")?),
             Some("--histories") => options.histories = value(&mut args, "--histories")?,
             Some("--seed-dir") => options.seed_dir = Some(path_value(&mut args, "--seed-dir")?),
+            Some("--replay") => options.replay = Some(path_value(&mut args, "--replay")?),
+            Some("--other-backend") => {
+                options.other_backend = Some(path_value(&mut args, "--other-backend")?)
+            }
             Some("--help" | "-h") => {
                 usage();
                 std::process::exit(0);
@@ -364,13 +390,142 @@ fn usage() {
          \x20                    [--failures DIR] [--keep-successes] [--seed-trace TRACE]\n\
          \x20                    [--seed-dir DIR]\n\
          \x20                    [--tolerate KIND]... [--histories N]\n\
-         \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]"
+         \x20                    [--other-backend BINARY]\n\
+         \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]\n\
+         \x20                                          [--other-backend BINARY]\n\
+         \x20      vac-api-fuzz --replay TRACE.ndjson [--veripb PATH]\n\
+         \n\
+         This binary is built against the {} backend. Every minimized finding is\n\
+         replayed against the other one, using --other-backend or a sibling of\n\
+         this executable named vac-api-fuzz-{}.",
+        backend(),
+        other_backend()
     );
 }
 
 fn fail(message: &str) -> ! {
     eprintln!("{message}");
     std::process::exit(1);
+}
+
+/// Sibling of a fixture holding the trace as it actually ran: the same actions,
+/// with the solve observations regenerated for the *shrunk* program, indented
+/// so it can be read.
+///
+/// It sits beside the fixture rather than in it because the two answer different
+/// questions. A fixture is an input, and stays action-only so it replays under
+/// either backend; observations record one backend's bounds, ticks and fixing
+/// order, which is what a reader wants and exactly what a portable input must
+/// not assert.
+fn observations_path(fixture: &Path) -> PathBuf {
+    let stem = fixture.file_stem().map_or_else(
+        || "trace".to_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    fixture.with_file_name(format!("{stem}.observations.json"))
+}
+
+fn write_observations(program: &ApiProgram, fixture: &Path, options: &Options) {
+    let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
+    let path = observations_path(fixture);
+    completed_trace(program, &config)
+        .write_json(&path)
+        .unwrap_or_else(|error| fail(&format!("{}: {error}", path.display())));
+}
+
+/// Execute one trace and report what it did, in a single line another process
+/// can parse. This is how a binary built against one backend asks a binary
+/// built against the other what a trace does there.
+fn replay(path: &Path, options: &Options) -> ! {
+    let program = ApiProgram::read(path).unwrap_or_else(|error| fail(&error));
+    let probe = options.artifacts.join("replay-probe.ndjson");
+    let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
+    match execute(&program, &probe, &config) {
+        Ok(_) => {
+            println!("{}: pass", backend());
+            std::process::exit(0)
+        }
+        Err(failure) => {
+            println!("{}: fail {}: {}", backend(), failure.kind, failure.message);
+            std::process::exit(1)
+        }
+    }
+}
+
+/// The binary to replay findings against, built for the other scalar backend.
+///
+/// Discovery looks for a sibling of this executable named for that backend,
+/// which is what the documented build produces. Absence is normal — one backend
+/// alone is a perfectly good campaign — so it is reported once and not treated
+/// as an error.
+fn other_backend_binary(options: &Options) -> Option<PathBuf> {
+    if let Some(path) = &options.other_backend {
+        if !path.exists() {
+            fail(&format!("{}: no such binary", path.display()));
+        }
+        return Some(path.clone());
+    }
+    let executable = std::env::current_exe().ok()?;
+    let sibling = executable
+        .parent()?
+        .join(format!("vac-api-fuzz-{}", other_backend()));
+    sibling.exists().then_some(sibling)
+}
+
+/// What the other backend makes of a trace this one found a failure in.
+///
+/// Both backends are exact, so a bound one reports is as valid as the other's —
+/// but they round, block, and stop in different places, and a finding that
+/// reproduces on only one of them is a different kind of finding from one that
+/// reproduces on both. Reading that off a fixture by hand is easy to get
+/// backwards, so the minimizer asks.
+fn cross_backend_verdict(fixture: &Path, kind: &str, options: &Options) -> String {
+    let Some(binary) = other_backend_binary(options) else {
+        return format!("not replayed on {}: no sibling binary", other_backend());
+    };
+    let mut command = std::process::Command::new(&binary);
+    command
+        .arg("--replay")
+        .arg(fixture)
+        .arg("--artifacts")
+        .arg(&options.artifacts)
+        .arg("--veripb")
+        .arg(&options.veripb);
+    for kind in &options.tolerate {
+        command.arg("--tolerate").arg(kind);
+    }
+    match command.output() {
+        Err(error) => format!("could not run {}: {error}", binary.display()),
+        Ok(output) => {
+            let reported = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            summarize_replay(&reported, kind)
+        }
+    }
+}
+
+/// Read one `--replay` line back as a verdict about `kind`, the failure the
+/// running backend found. The line is this binary's own output format, so an
+/// unrecognized one is passed through rather than guessed at.
+fn summarize_replay(reported: &str, kind: &str) -> String {
+    let other = other_backend();
+    let Some(body) = reported.strip_prefix(&format!("{other}: ")) else {
+        return if reported.is_empty() {
+            format!("{other} reported nothing")
+        } else {
+            reported.to_owned()
+        };
+    };
+    if body == "pass" {
+        return format!("does not reproduce on {other}");
+    }
+    match body
+        .strip_prefix("fail ")
+        .and_then(|rest| rest.split_once(':').map(|(kind, _)| kind))
+    {
+        Some(reported_kind) if reported_kind == kind => format!("reproduces on {other}"),
+        Some(reported_kind) => format!("reproduces on {other} as {reported_kind}"),
+        None => reported.to_owned(),
+    }
 }
 
 /// Sibling of `path` with a `.min` stem suffix, e.g.
@@ -422,13 +577,62 @@ fn minimize(path: &PathBuf, options: &Options) -> ! {
     minimized
         .write_ndjson(&output)
         .unwrap_or_else(|error| fail(&format!("{}: {error}", output.display())));
+    write_observations(&minimized, &output, options);
     println!(
-        "minimized {} from {} to {} action(s), preserving {}; wrote {}",
+        "minimized {} from {} to {} action(s), preserving {}; wrote {} and {}",
         path.display(),
         program.actions().len(),
         minimized.actions().len(),
         failure.kind,
-        output.display()
+        output.display(),
+        observations_path(&output).display()
     );
+    println!("{}: fail {}", backend(), failure.kind);
+    println!("{}", cross_backend_verdict(&output, failure.kind, options));
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two backends talk to each other in this format, so the reader of a
+    /// reply has to agree with the writer of one. Both are here.
+    #[test]
+    fn a_replay_line_reads_back_as_a_verdict() {
+        let other = other_backend();
+        assert_eq!(
+            summarize_replay(&format!("{other}: pass"), "Crash"),
+            format!("does not reproduce on {other}")
+        );
+        assert_eq!(
+            summarize_replay(&format!("{other}: fail Crash: overflow at x.rs:1"), "Crash"),
+            format!("reproduces on {other}")
+        );
+        assert_eq!(
+            summarize_replay(
+                &format!("{other}: fail ProofRejected: veripb said no"),
+                "Crash"
+            ),
+            format!("reproduces on {other} as ProofRejected")
+        );
+        // Anything not in the format is reported as it arrived rather than
+        // guessed at: it is the other process failing to run, not a verdict.
+        assert_eq!(
+            summarize_replay("error while loading shared libraries", "Crash"),
+            "error while loading shared libraries"
+        );
+        assert_eq!(
+            summarize_replay("", "Crash"),
+            format!("{other} reported nothing")
+        );
+    }
+
+    #[test]
+    fn observations_sit_beside_their_fixture() {
+        assert_eq!(
+            observations_path(Path::new("fixtures/crash-seed-1.ndjson")),
+            PathBuf::from("fixtures/crash-seed-1.observations.json")
+        );
+    }
 }

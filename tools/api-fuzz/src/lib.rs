@@ -11,9 +11,31 @@ pub mod state;
 
 pub use derive::{Derived, derive};
 pub use execute::{
-    ExecuteConfig, ExecutionFailure, ExecutionReport, SolveCheckpoint, check_determinism, execute,
-    is_finding,
+    ExecuteConfig, ExecutionFailure, ExecutionReport, SolveCheckpoint, check_determinism,
+    completed_trace, execute, is_finding,
 };
+
+/// The scalar backend this binary was built against. A trace's observations are
+/// this backend's — two backends agree on whether a bound is *valid*, not on
+/// which bound a tick budget stops at — so anything that records or compares
+/// them has to say which one produced it.
+pub const fn backend() -> &'static str {
+    if cfg!(feature = "dyadic") {
+        "dyadic"
+    } else {
+        "rational"
+    }
+}
+
+/// The name a sibling binary built against the other backend goes by, for
+/// `--other-backend` discovery.
+pub const fn other_backend() -> &'static str {
+    if cfg!(feature = "dyadic") {
+        "rational"
+    } else {
+        "dyadic"
+    }
+}
 pub use generate::{GenerateConfig, generate};
 pub use minimize::{MinimizeError, minimize_failure};
 pub use mutate::mutate;

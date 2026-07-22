@@ -78,6 +78,18 @@ impl ApiProgram {
         Self::from_records(records)
     }
 
+    /// Write the trace as one indented JSON document, the `.json` form
+    /// `api_trace` also loads. NDJSON is what a campaign writes, because a
+    /// process that dies mid-run still leaves every record that was flushed;
+    /// this form is for a trace someone is going to read.
+    pub fn write_json(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let mut output = BufWriter::new(File::create(path)?);
+        let document = serde_json::json!({ "records": &self.records });
+        serde_json::to_writer_pretty(&mut output, &document).map_err(io::Error::other)?;
+        output.write_all(b"\n")?;
+        output.flush()
+    }
+
     pub fn to_ndjson(&self) -> Result<String, serde_json::Error> {
         let mut output = Vec::new();
         for record in &self.records {
