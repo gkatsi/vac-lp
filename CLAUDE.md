@@ -15,7 +15,12 @@ cargo test --workspace                                          # all tests (dya
 cargo test --workspace --no-default-features                    # all tests (rational)
 cargo build -p vac-lp --bin vac-lp                              # standalone binary (dyadic)
 cargo bench --no-default-features --bench vac_bench -- --test  # compile-check benchmarks
+./scripts/regression.sh [--rational]                            # bound regression suite
 ```
+
+`regression.sh` builds the binary for the backend you ask for and pairs it with
+that backend's manifest; do not hand it a binary built elsewhere unless you also
+set `MANIFEST`.
 
 CI (`.gitlab-ci.yml`) runs exactly these checks in order: lint → test → bench →
 regression. All must pass before merging.

@@ -119,7 +119,6 @@ regression:
     - git lfs install
     - git lfs pull
   script:
-    - cargo build --release -p vac-lp --bin vac-lp
     - ./scripts/regression.sh
 
 # Same instances under the exact `Ratio<i64>` reference (oracle) backend, pinned
@@ -131,8 +130,7 @@ regression-rational:
     - git lfs install
     - git lfs pull
   script:
-    - cargo build --release -p vac-lp --bin vac-lp --no-default-features --target-dir target/rational
-    - VAC_LP_BIN=target/rational/release/vac-lp MANIFEST=instances/regression/expected-rational.tsv ./scripts/regression.sh
+    - ./scripts/regression.sh --rational
 
 # Builds the Rational reference and the dyadic binary, runs both on the fixtures,
 # and asserts every dyadic bound is dual-certified valid (≤ LP_opt) and agrees

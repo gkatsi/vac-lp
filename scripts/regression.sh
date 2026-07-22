@@ -8,12 +8,19 @@
 # any divergence is a genuine regression (or an intended bound change that must be
 # reflected in the manifest).
 #
+# The backend selects the binary and the manifest together: the two backends
+# converge to different exact bounds, so a binary checked against the other
+# backend's manifest reports failures that are not regressions.
+#
 # Usage:
-#   scripts/regression.sh                 # build release binary if needed, run all
+#   scripts/regression.sh                 # dyadic backend (default features)
+#   scripts/regression.sh --rational      # exact Ratio<i64> reference backend
 #   VAC_LP_BIN=/path/to/vac-lp scripts/regression.sh
+#                                         # run a prebuilt binary as-is (no build;
+#                                         # pairing it with the right manifest is
+#                                         # then the caller's responsibility)
 #   MANIFEST=instances/regression/expected-rational.tsv scripts/regression.sh
-#                                         # pin against a different manifest (the
-#                                         # backends converge to different bounds)
+#                                         # pin against a different manifest
 #   REGRESSION_TIMEOUT=900 scripts/regression.sh   # per-instance wall-clock guard (s)
 #
 # Exit status: 0 if every instance matches, 1 otherwise.
@@ -22,15 +29,40 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTANCE_DIR="$ROOT/instances/regression"
-MANIFEST="${MANIFEST:-$INSTANCE_DIR/expected.tsv}"
 TIMEOUT="${REGRESSION_TIMEOUT:-900}"
 
-# Locate (or build) the release binary.
-BIN="${VAC_LP_BIN:-$ROOT/target/release/vac-lp}"
-if [[ ! -x "$BIN" ]]; then
-    echo "Release binary not found at $BIN; building..."
-    cargo build --release -p vac-lp --bin vac-lp --manifest-path "$ROOT/Cargo.toml"
-    BIN="$ROOT/target/release/vac-lp"
+backend=dyadic
+for arg in "$@"; do
+    case "$arg" in
+        --dyadic) backend=dyadic ;;
+        --rational|--no-default-features) backend=rational ;;
+        *) echo "error: unknown argument '$arg'" >&2; exit 2 ;;
+    esac
+done
+
+if [[ "$backend" == rational ]]; then
+    # A separate target dir so the two backends do not evict each other's build.
+    feature_args=(--no-default-features --target-dir "$ROOT/target/rational")
+    default_bin="$ROOT/target/rational/release/vac-lp"
+    default_manifest="$INSTANCE_DIR/expected-rational.tsv"
+else
+    feature_args=()
+    default_bin="$ROOT/target/release/vac-lp"
+    default_manifest="$INSTANCE_DIR/expected.tsv"
+fi
+MANIFEST="${MANIFEST:-$default_manifest}"
+
+# Build unconditionally rather than only when the binary is missing. `target/`
+# holds one binary per target dir and several scripts build into it under either
+# backend, so an existing file is no evidence that it matches this run's backend
+# or even the current source; cargo is a no-op when it does.
+if [[ -n "${VAC_LP_BIN:-}" ]]; then
+    BIN="$VAC_LP_BIN"
+    [[ -x "$BIN" ]] || { echo "error: VAC_LP_BIN=$BIN is not executable" >&2; exit 2; }
+else
+    cargo build --release -p vac-lp --bin vac-lp \
+        --manifest-path "$ROOT/Cargo.toml" "${feature_args[@]}" || exit 2
+    BIN="$default_bin"
 fi
 
 command -v xz >/dev/null 2>&1 || { echo "error: xz not found on PATH"; exit 2; }
