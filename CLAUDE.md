@@ -20,35 +20,6 @@ cargo bench --no-default-features --bench vac_bench -- --test  # compile-check b
 CI (`.gitlab-ci.yml`) runs exactly these checks in order: lint → test → bench →
 regression. All must pass before merging.
 
-## Project structure
-
-```
-src/           Core library (rlib + staticlib for C++ linking)
-  rational.rs     Exact arithmetic: Rational = Ratio<i64>
-  dyadic.rs       Dyadic {base, exp} scalar (base · 2^exp)
-  scalar.rs       ActiveScalar alias: Dyadic (default) or Rational (--no-default-features)
-  model.rs        VarId, ConstraintId, ModelBuilder
-  sparse.rs       CSR (ConstraintMatrix) and CSC (VariableIndex)
-  reduced_costs.rs  rc[j], rc_slack[i], delta_zero
-  ticks.rs        Deterministic tick budget and cost constants
-  trail.rs        Assignment trail and PropQueue
-  knapsack.rs     Continuous knapsack LP solver
-  propagation.rs  Three-phase constraint propagation
-  conflict.rs     CDCL-style conflict analysis → Direction
-  ept.rs          Elementary projection, step-size computation
-  vac.rs          Main VAC loop and F∅IC preprocessing
-  solver.rs       Public Solver API (incremental, warm-start)
-  lp_parser.rs    CPLEX .lp format parser
-  trace.rs        Perfetto tracing (always compiled in)
-  ffi.rs          C++ interop via cxx bridge
-  bin/vac-lp.rs   CLI binary
-
-tools/calibrate/  Standalone tick-calibration tool
-tests/            Integration and unit tests (one file per module)
-benches/          Criterion benchmarks
-instances/        CPLEX .lp test instances
-```
-
 ## Algorithm terminology
 
 - **δ_∅** (`delta_zero`) — the global lower bound accumulated so far.
@@ -73,8 +44,7 @@ terminology specific to this codebase, unless necessary to express yourself.
   monotonically. Pure EPT keeps `delta_zero ≤ LP_opt`, but **bound-consistency forcing is
   integer reasoning** — it can round a fractional variable to an integer (e.g. `x≤0.5 ⇒ x=0`)
   and bank bound *above* the LP optimum. So `delta_zero ≤ LP_opt` holds only without
-  BC-forcing; the general guarantee is `≤ IP_opt`. (This is why `--prooflog` can't emit a pure
-  LP-dual certificate for such bounds — see `ProofLogError::BoundNotCertifiable`.)
+  BC-forcing; the general guarantee is `≤ IP_opt`.
 - **Determinism**: tick charges are integer constants; given the same instance, the solver
   always produces the same output regardless of platform clock. Determinism means *run-to-run
   reproducibility for a fixed binary*, not stability across code changes. The load-bearing
