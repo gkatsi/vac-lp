@@ -4245,36 +4245,60 @@ fn apply_constraint_ept(
         for (j, new_s) in var_updates {
             let old_s = rc.rc_signed(j);
             rc.set_signed(j, new_s);
-            // Watchpoint: track large rc changes on low-index variables
-            if (to_r(new_s) - to_r(old_s)).abs() > Rational::from(100_000i64) {
-                crate::debug_eprintln!(
-                    "[FOIC-WATCH] C{} var={} rc_signed: {} -> {} (k={})",
-                    c_id.0,
-                    j.0,
-                    old_s,
-                    new_s,
-                    k
-                );
-            }
+            watch_rc_step(c_id, j, old_s, new_s, &k);
             rc_fix_check_one(j, rc, ub, crisp_set, rc_fixed_set, rc_fixed);
         }
     } else {
         for (j, new_s) in var_updates {
             let old_s = rc.rc_signed(j);
             rc.set_signed(j, new_s);
-            if (to_r(new_s) - to_r(old_s)).abs() > Rational::from(100_000i64) {
-                crate::debug_eprintln!(
-                    "[FOIC-WATCH] C{} var={} rc_signed: {} -> {} (k={})",
-                    c_id.0,
-                    j.0,
-                    old_s,
-                    new_s,
-                    k
-                );
-            }
+            watch_rc_step(c_id, j, old_s, new_s, &k);
         }
     }
     true
+}
+
+/// How large a reduced-cost step the watchpoint below reports.
+const RC_STEP_WATCH: i64 = 100_000;
+
+/// Report a reduced cost that moves by a large step during F∅IC.
+///
+/// Only a reader ever sees this, so nothing is computed unless debug output is
+/// installed: the comparison widens two dual values to `Rational` and subtracts
+/// them, which is real work on a path that runs once per updated variable.
+///
+/// The difference is taken through checked arithmetic. Two values that each fit
+/// in `Ratio<i64>` can have a difference that does not — dual values acquire
+/// large denominators, and subtracting them multiplies those denominators out —
+/// and a step too large to represent is exactly the event this watchpoint is
+/// looking for, so it is reported rather than computed.
+#[inline]
+fn watch_rc_step(
+    c_id: ConstraintId,
+    j: VarId,
+    old_s: ActiveScalar,
+    new_s: ActiveScalar,
+    k: &Rational,
+) {
+    if !crate::debug::debug_output_enabled() {
+        return;
+    }
+    let large = match (old_s.to_rational(), new_s.to_rational()) {
+        (Some(old), Some(new)) => {
+            checked_sub_wide(new, old).is_none_or(|step| step.abs() > Rational::from(RC_STEP_WATCH))
+        }
+        _ => true,
+    };
+    if large {
+        crate::debug_eprintln!(
+            "[FOIC-WATCH] C{} var={} rc_signed: {} -> {} (k={})",
+            c_id.0,
+            j.0,
+            old_s,
+            new_s,
+            k
+        );
+    }
 }
 
 #[cfg(test)]

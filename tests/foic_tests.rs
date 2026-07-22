@@ -381,3 +381,28 @@ fn large_cost_overflow_rejects_the_step_and_blocks_the_row() {
         "a rejected step leaves the bound where it was"
     );
 }
+
+// Dyadic-specific: the watchpoint widens two dual values to `Ratio<i64>` and
+// subtracts them, and only dyadic values reach denominators whose product does
+// not fit. On the rational backend the values are already `Ratio<i64>` the
+// solver's own checked arithmetic keeps in range.
+#[cfg(feature = "dyadic")]
+#[test]
+fn the_foic_watchpoint_survives_a_step_it_cannot_represent() {
+    // The watchpoint is skipped entirely unless debug output is installed, so
+    // the fixture that found this (`foic-watchpoint-rc-step-overflow.ndjson`)
+    // replays without ever reaching it. Turn it on and replay: a reduced-cost
+    // step too large for `Ratio<i64>` is what it is looking for, and must be
+    // reported rather than panicked on.
+    vac_lp::debug::set_debug_output_enabled(true);
+    let replayed = std::panic::catch_unwind(|| {
+        vac_lp::api_trace::replay_file(
+            "instances/incremental-fixtures/foic-watchpoint-rc-step-overflow.ndjson",
+        )
+    });
+    vac_lp::debug::set_debug_output_enabled(false);
+    let summary = replayed
+        .expect("the watchpoint must not panic")
+        .expect("the fixture replays");
+    assert!(summary.solves > 0);
+}
