@@ -1,0 +1,10 @@
+{"record":"header","format":"vac-lp-api-trace","version":1,"setup":{"kind":"empty","budget":18446744073709551615}}
+{"record":"add_variable","objective":2,"result":0,"incumbent":true}
+{"record":"add_variable","objective":1,"result":1,"incumbent":true}
+{"record":"add_constraint","terms":[{"var":0,"coefficient":1},{"var":1,"coefficient":3}],"rhs":1,"equality":false,"alias":"c0"}
+{"record":"decompose_slack","constraint":"c0","n":3,"order_vars":[2,3,4],"excess_vars":[5,6]}
+{"record":"solve"}
+{"record":"add_constraint","terms":[],"rhs":0,"equality":false,"alias":"c3"}
+{"record":"add_variable","objective":1,"result":7}
+{"record":"modify_constraint","constraint":"c3","terms":[{"var":3,"coefficient":-25},{"var":4,"coefficient":-3},{"var":1,"coefficient":-3}],"rhs":-31,"equality":true}
+{"record":"solve"}
