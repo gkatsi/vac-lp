@@ -1,5 +1,6 @@
 //! Model-aware generation and validation of incremental VAC solver API traces.
 
+pub mod derive;
 pub mod execute;
 pub mod generate;
 pub mod minimize;
@@ -8,6 +9,7 @@ pub mod oracle;
 pub mod program;
 pub mod state;
 
+pub use derive::{Derived, derive};
 pub use execute::{
     ExecuteConfig, ExecutionFailure, ExecutionReport, SolveCheckpoint, execute, is_finding,
 };
@@ -18,4 +20,4 @@ pub use oracle::{
     DualValidationError, ProofCheck, proof_checker_available, validate_pure_lp_dual, verify_proof,
 };
 pub use program::ApiProgram;
-pub use state::{ModelError, ModelState, RejectKind};
+pub use state::{ModelError, ModelState, RejectKind, program_is_valid};

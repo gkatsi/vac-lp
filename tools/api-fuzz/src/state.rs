@@ -119,6 +119,14 @@ impl fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
+/// Whether a sequence of actions is a program the harness can execute: every
+/// precondition the mirror encodes holds, and the incumbent the program carries
+/// to justify its cutoffs stays feasible.
+pub fn program_is_valid(actions: &[TraceRecord]) -> bool {
+    let mut model = ModelState::default();
+    actions.iter().all(|action| model.apply(action).is_ok()) && model.witness_is_feasible()
+}
+
 impl ModelState {
     pub fn apply(&mut self, action: &TraceRecord) -> Result<(), ModelError> {
         match action {

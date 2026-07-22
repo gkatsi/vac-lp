@@ -3,8 +3,8 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use vac_api_fuzz::{
-    ApiProgram, ExecuteConfig, GenerateConfig, execute, generate, is_finding, minimize_failure,
-    mutate,
+    ApiProgram, Derived, ExecuteConfig, GenerateConfig, derive, execute, generate, is_finding,
+    minimize_failure, mutate,
 };
 
 struct Options {
@@ -18,6 +18,8 @@ struct Options {
     minimize: Option<PathBuf>,
     seed_trace: Option<PathBuf>,
     tolerate: Vec<String>,
+    /// Alternative histories to run per generated program.
+    histories: usize,
 }
 
 impl Default for Options {
@@ -33,6 +35,7 @@ impl Default for Options {
             minimize: None,
             seed_trace: None,
             tolerate: Vec::new(),
+            histories: 3,
         }
     }
 }
@@ -58,24 +61,88 @@ fn main() {
         .map(|path| ApiProgram::read(path).unwrap_or_else(|error| fail(&error)));
 
     let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
-    let mut checkpoints = 0usize;
-    let mut proofs = 0usize;
-    let mut failures = 0u64;
-    let mut tolerated: BTreeMap<String, u64> = BTreeMap::new();
-    let mut seen_fingerprints = HashSet::new();
+    let mut campaign = Campaign::default();
     for offset in 0..options.runs {
         let seed = options.seed.wrapping_add(offset);
         let program = seed_program.as_ref().map_or_else(
             || generate(seed, options.generate),
             |program| mutate(program, seed),
         );
-        let artifact = options.artifacts.join(format!("seed-{seed}.ndjson"));
-        match execute(&program, &artifact, &config) {
+        campaign.run(&program, seed, None, &options, &config);
+        // Each alternative history is a separate execution reaching the same
+        // caller-visible model, or an equivalent one, by another route. It is
+        // validated against the same oracles and never compared with the
+        // program it came from.
+        for history in histories(&program, seed, options.histories) {
+            campaign.run(
+                &history.program,
+                seed,
+                Some(history.name),
+                &options,
+                &config,
+            );
+        }
+    }
+    campaign.report(options.runs);
+    if campaign.failures != 0 {
+        std::process::exit(1);
+    }
+}
+
+/// Which alternative histories this seed runs. Every program derives the same
+/// set in the same order; rotating the start by the seed spreads the
+/// transformations across a campaign while keeping one seed's choice
+/// reproducible on its own.
+fn histories(program: &ApiProgram, seed: u64, limit: usize) -> Vec<Derived> {
+    let mut derived = derive(program);
+    if limit == 0 || derived.is_empty() {
+        return Vec::new();
+    }
+    if limit < derived.len() {
+        let start = (seed % derived.len() as u64) as usize;
+        derived.rotate_left(start);
+        derived.truncate(limit);
+    }
+    derived
+}
+
+/// Running totals over every program a campaign executes, base and derived
+/// alike.
+#[derive(Default)]
+struct Campaign {
+    programs: u64,
+    checkpoints: usize,
+    proofs: usize,
+    failures: u64,
+    tolerated: BTreeMap<String, u64>,
+    seen_fingerprints: HashSet<String>,
+}
+
+impl Campaign {
+    /// Execute one program, preserving and shrinking a failure it exposes.
+    /// `history` names the transformation that derived it, if any: a failure is
+    /// reported and preserved under that name, since the derived program, not
+    /// the one it came from, is what reproduces it.
+    fn run(
+        &mut self,
+        program: &ApiProgram,
+        seed: u64,
+        history: Option<&str>,
+        options: &Options,
+        config: &ExecuteConfig,
+    ) {
+        self.programs += 1;
+        let label = history.map_or_else(
+            || format!("seed-{seed}"),
+            |name| format!("seed-{seed}-{name}"),
+        );
+        let artifact = options.artifacts.join(format!("{label}.ndjson"));
+        match execute(program, &artifact, config) {
             Ok(report) => {
-                checkpoints += report.checkpoints.len();
-                proofs += usize::from(report.proof.is_some());
+                self.checkpoints += report.checkpoints.len();
+                self.proofs += usize::from(report.proof.is_some());
                 for failure in &report.tolerated {
-                    *tolerated.entry(failure.fingerprint()).or_default() += 1;
+                    *self.tolerated.entry(failure.fingerprint()).or_default() += 1;
                 }
                 if !options.keep_successes {
                     std::fs::remove_file(&artifact).unwrap_or_else(|error| {
@@ -90,17 +157,17 @@ fn main() {
                 // nothing to shrink toward).
                 if !is_finding(error.kind) {
                     eprintln!("generator produced a non-finding ({error}); not preserved");
-                    continue;
+                    return;
                 }
-                failures += 1;
-                eprintln!("{error}");
-                if !seen_fingerprints.insert(error.fingerprint()) {
+                self.failures += 1;
+                eprintln!("{label}: {error}");
+                if !self.seen_fingerprints.insert(error.fingerprint()) {
                     eprintln!("duplicate fingerprint; not preserved");
-                    continue;
+                    return;
                 }
                 let kind = error.kind.to_ascii_lowercase().replace('_', "-");
-                let fixture = options.failures.join(format!("{kind}-seed-{seed}.ndjson"));
-                match minimize_failure(&program, error.kind, &options.veripb) {
+                let fixture = options.failures.join(format!("{kind}-{label}.ndjson"));
+                match minimize_failure(program, error.kind, &options.veripb) {
                     Ok(minimized) => {
                         minimized
                             .write_ndjson(&fixture)
@@ -122,15 +189,16 @@ fn main() {
             }
         }
     }
-    for (fingerprint, count) in &tolerated {
-        println!("tolerated {count} occurrence(s) of {fingerprint}");
-    }
-    println!(
-        "completed {} run(s), checked {} solve checkpoint(s) and {} proof(s), found {} failure(s)",
-        options.runs, checkpoints, proofs, failures
-    );
-    if failures != 0 {
-        std::process::exit(1);
+
+    fn report(&self, runs: u64) {
+        for (fingerprint, count) in &self.tolerated {
+            println!("tolerated {count} occurrence(s) of {fingerprint}");
+        }
+        println!(
+            "completed {} run(s) over {} program(s), checked {} solve checkpoint(s) \
+             and {} proof(s), found {} failure(s)",
+            runs, self.programs, self.checkpoints, self.proofs, self.failures
+        );
     }
 }
 
@@ -155,6 +223,7 @@ fn parse_args() -> Result<Options, String> {
                 options.seed_trace = Some(path_value(&mut args, "--seed-trace")?)
             }
             Some("--tolerate") => options.tolerate.push(value(&mut args, "--tolerate")?),
+            Some("--histories") => options.histories = value(&mut args, "--histories")?,
             Some("--help" | "-h") => {
                 usage();
                 std::process::exit(0);
@@ -199,7 +268,7 @@ fn usage() {
         "usage: vac-api-fuzz [--seed N] [--runs N] [--max-vars N] [--max-actions N]\n\
          \x20                    [--budget N] [--veripb PATH] [--artifacts DIR]\n\
          \x20                    [--failures DIR] [--keep-successes] [--seed-trace TRACE]\n\
-         \x20                    [--tolerate KIND]...\n\
+         \x20                    [--tolerate KIND]... [--histories N]\n\
          \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]"
     );
 }
