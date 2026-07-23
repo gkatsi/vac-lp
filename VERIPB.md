@@ -40,9 +40,20 @@ added or edited in between is rejected with
 
 ## Supported Scope
 
-The current proof format supports non-negative objective coefficients. A
-negative objective coefficient is rejected with `ProofLogError::Unsupported`
-rather than encoded by complements.
+Objective coefficients of either sign are supported. A negative column
+`obj_k < 0` is handled through the same complement encoding the solver uses
+internally: `obj_k·x_k = obj_k + |obj_k|·~x_k`, so the reduced-cost fixing and
+`δ_∅ ≥ ub` conflict tests run in the complement-encoded objective space, where
+`δ_∅` is shifted up by `Σ|min(obj,0)|`. They compare it against the matching
+ceiling `ub' = ub − Σ min(obj,0)`, **not** the raw incumbent ub — comparing a
+complement-space `δ_∅` to the raw ub over-fixes (bank a spurious fixing VeriPB
+rejects). For a non-negative objective `ub' = ub`, so this is a no-op there.
+
+The final bound `pol` prices the complement axiom (`~x_k`) for a negative
+`d·obj_k`, and `PolBuilder::finish` performs its ceiling division on the
+literal-normalized form, so a negative accumulated coefficient divides with
+VeriPB's `d`-rule semantics. The conclusion bound is stated on the original
+objective.
 
 Both inequalities and equalities are supported. Inequalities are emitted as one
 `>=` OPB row. Equalities are emitted as two rows: the original `>=` row and the

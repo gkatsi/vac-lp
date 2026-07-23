@@ -3064,17 +3064,26 @@ pub fn emit_prooflog(
     // out); a free one is floored by its reduced cost. A variable the solver
     // reports as forced but for which no derived unit was logged is missing
     // provenance — a hard error, never floored over.
+    //
+    // A negative objective column (`d·obj_k < 0`) needs the complement axiom: a
+    // `pol` multiplier is non-negative, so the derived unit / box axiom whose
+    // coefficient shares the sign of `d·obj_k` is priced by `|d·obj_k|`. The
+    // banked bound is identical — for a negative column the objective term is
+    // minimized at `x_k = 1`, so a forced-to-1 variable's box upper bound banks
+    // the same `d·obj_k` the (positive-only) derived unit would.
     for (k, &ok) in obj.iter().enumerate() {
         let d_obj_k = &d * BigInt::from(ok);
         match bc_closure.get(k).copied().flatten() {
             Some(true) => {
+                // `uid` is required as the forcing's provenance even when the
+                // negative-column branch banks off the box instead.
                 let uid = crisp[k].map(|(_, id)| id).ok_or_else(|| {
                     ProofEmitError::self_check(format!(
                         "converged crisp var x{} lacks a derived unit",
                         k + 1
                     ))
                 })?;
-                if !d_obj_k.is_zero() {
+                if d_obj_k.is_positive() {
                     let co = [(k, BigInt::from(1))];
                     b.add(
                         &Term {
@@ -3084,16 +3093,28 @@ pub fn emit_prooflog(
                         },
                         &d_obj_k,
                     );
+                } else if d_obj_k.is_negative() {
+                    // Box upper bound `x_k <= 1` as `~x_k >= 0` (`-x_k >= -1`),
+                    // priced by `|d·obj_k|`: banks `d·obj_k` on both coeff and rhs.
+                    let co = [(k, BigInt::from(-1))];
+                    b.add(
+                        &Term {
+                            token: format!("~x{}", k + 1),
+                            coeffs: &co,
+                            rhs: BigInt::from(-1),
+                        },
+                        &(-&d_obj_k),
+                    );
                 }
             }
             Some(false) => {
-                if crisp[k].is_none() {
-                    return Err(ProofEmitError::self_check(format!(
+                let uid = crisp[k].map(|(_, id)| id).ok_or_else(|| {
+                    ProofEmitError::self_check(format!(
                         "converged crisp var x{} lacks a derived unit",
                         k + 1
-                    )));
-                }
-                if !d_obj_k.is_zero() {
+                    ))
+                })?;
+                if d_obj_k.is_positive() {
                     let co = [(k, BigInt::from(1))];
                     b.add(
                         &Term {
@@ -3102,6 +3123,18 @@ pub fn emit_prooflog(
                             rhs: BigInt::zero(),
                         },
                         &d_obj_k,
+                    );
+                } else if d_obj_k.is_negative() {
+                    // Derived unit `~x_k >= 1` (`-x_k >= 0`), priced by
+                    // `|d·obj_k|`: banks nothing (rhs 0), matching x_k = 0.
+                    let co = [(k, BigInt::from(-1))];
+                    b.add(
+                        &Term {
+                            token: format!("{uid}"),
+                            coeffs: &co,
+                            rhs: BigInt::zero(),
+                        },
+                        &(-&d_obj_k),
                     );
                 }
             }

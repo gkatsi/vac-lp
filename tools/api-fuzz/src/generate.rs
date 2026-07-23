@@ -207,8 +207,10 @@ fn add_variable(rng: &mut dyn Choices, state: &ModelState) -> TraceRecord {
     }
 }
 
-/// The proof-certified lane stays within the non-negative objective scope
-/// documented in VERIPB.md.
+/// The proof-certified lane keeps objective coefficients non-negative to avoid
+/// tangling with the `NegativeObjectiveAfterFixing` incremental-misuse rule
+/// (see `state.rs`); negative-objective proofs are exercised end-to-end with
+/// VeriPB by the dedicated `tests/prooflog_fuzz.rs` sweep instead.
 fn objective_coefficient(rng: &mut dyn Choices) -> i64 {
     coefficient(rng).abs()
 }

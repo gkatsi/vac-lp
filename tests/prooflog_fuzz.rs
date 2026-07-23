@@ -9,7 +9,7 @@
 //!     cargo test --release --test prooflog_fuzz -- --ignored --nocapture
 //! ```
 //!
-//! Classification per instance (non-negative objective + arbitrary `>=` / `=`
+//! Classification per instance (mixed-sign objective + arbitrary `>=` / `=`
 //! constraints, the proof-log's supported scope):
 //!
 //! * `ok` — a lower-bound proof was emitted; with `VACLP_FUZZ_VERIPB=1` it is
@@ -22,7 +22,6 @@
 //!   captured, so `write_prooflog` declines (`ProofLogError::Infeasible`). With
 //!   certificate collection on this should not occur; it is a provenance gap, not
 //!   an inherent limitation.
-//! * `unsupported` — outside the proof-log scope; skipped.
 //! * `other` — any other `write_prooflog` error, e.g. a `SelfCheckFailed`
 //!   provenance invariant (a missing derived unit or ub axiom).
 //! * `panic` / `timeout` — a solve-or-emit panic, or an instance that exceeds the
@@ -121,7 +120,9 @@ type Instance = (Vec<i64>, Vec<Constraint>, Option<i64>);
 fn gen_instance(rng: &mut Rng) -> Instance {
     let nv = rng.range(2, 5) as usize;
     let nc = rng.range(1, 4) as usize;
-    let obj: Vec<i64> = (0..nv).map(|_| rng.range(0, 3)).collect(); // non-negative
+    // Mixed-sign objective: negative columns exercise the proof's complement
+    // handling (the final `pol` prices `~x_k` for a negative `d·obj_k`).
+    let obj: Vec<i64> = (0..nv).map(|_| rng.range(-2, 3)).collect();
     let mut constraints = Vec::new();
     for _ in 0..nc {
         let mut terms = Vec::new();
@@ -242,8 +243,8 @@ fn prooflog_fuzz_sweep() {
     let mut rng = Rng(seed);
     let dir = dump_dir(seed);
 
-    let (mut ok, mut refuted, mut infeasible, mut unsupported, mut other, mut panics, mut timeouts) =
-        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut ok, mut refuted, mut infeasible, mut other, mut panics, mut timeouts) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
     let mut first_repro: Option<String> = None;
 
     // Catch emitter panics (e.g. the `pol` self-check) so a single bad instance
@@ -272,7 +273,6 @@ fn prooflog_fuzz_sweep() {
                 let (tag, detail): (&str, String) = match s.write_prooflog(&mut opb, &mut pbp) {
                     Ok(summary) if summary.infeasible => ("refuted", String::new()),
                     Ok(_) => ("ok", String::new()),
-                    Err(ProofLogError::Unsupported(_)) => ("unsupported", String::new()),
                     Err(ProofLogError::Infeasible) => ("infeasible", String::new()),
                     Err(e) => ("other", format!("{e:?}")),
                 };
@@ -304,7 +304,6 @@ fn prooflog_fuzz_sweep() {
             "ok" => ok += 1,
             "refuted" => refuted += 1,
             "infeasible" => infeasible += 1,
-            "unsupported" => unsupported += 1,
             tag => {
                 match tag {
                     "panic" => panics += 1,
@@ -326,7 +325,7 @@ fn prooflog_fuzz_sweep() {
     let _ = std::panic::take_hook();
     eprintln!(
         "fuzz seed={seed} count={count}: ok={ok} refuted={refuted} \
-         infeasible={infeasible} unsupported={unsupported} other={other} \
+         infeasible={infeasible} other={other} \
          panics={panics} timeouts={timeouts}"
     );
     if let Some(dir) = &dir

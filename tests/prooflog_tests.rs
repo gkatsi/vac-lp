@@ -260,17 +260,23 @@ fn prooflog_bc_infeasible_under_ub_certifies_bound() {
 }
 
 #[test]
-fn prooflog_rejects_negative_objective() {
+fn prooflog_negative_objective_verifies() {
+    // `min -x0 + x1  s.t.  x0 + x1 >= 1`; integer optimum -1 (x0=1). A negative
+    // objective column is encoded internally on the complement literal; the final
+    // `pol` prices `~x0` for the negative `d·obj` and VeriPB checks the bound.
     let mut s = Solver::new();
     let x = add_var(&mut s, -1);
     let y = add_var(&mut s, 1);
     s.add_constraint(&[(x, 1), (y, 1)], 1, false).unwrap();
+    s.set_collect_certificate(true);
     s.solve();
-    let mut opb = Vec::new();
-    let mut pbp = Vec::new();
-    match s.write_prooflog(&mut opb, &mut pbp) {
-        Err(ProofLogError::Unsupported(_)) => {}
-        other => panic!("expected Unsupported for negative objective, got {other:?}"),
+    let (opb, pbp, _) = write_proof(&s);
+    assert!(pbp.contains("~x1"), "expected a complement literal:\n{pbp}");
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the negative-objective proof:\n{opb}\n---\n{pbp}"
+        );
     }
 }
 
@@ -604,18 +610,45 @@ fn prooflog_chained_forcing_integer_bound_banks_off_branch() {
 }
 
 #[test]
-fn prooflog_rejects_negative_objective_with_equality() {
-    // Negative objective coefficients are still out of scope, equality or not.
+fn prooflog_negative_objective_with_equality_verifies() {
+    // As above but with an equality row (emitted as a `>=`/`<=` pair): the
+    // complement encoding of the negative column is orthogonal to the row split.
     let mut s = Solver::new();
     let x = add_var(&mut s, -1);
     let y = add_var(&mut s, 1);
     s.add_constraint(&[(x, 1), (y, 1)], 1, true).unwrap();
+    s.set_collect_certificate(true);
     s.solve();
-    let mut opb = Vec::new();
-    let mut pbp = Vec::new();
-    match s.write_prooflog(&mut opb, &mut pbp) {
-        Err(ProofLogError::Unsupported(_)) => {}
-        other => panic!("expected Unsupported for negative objective, got {other:?}"),
+    let (opb, pbp, _) = write_proof(&s);
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the negative-objective equality proof:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
+#[test]
+fn prooflog_negative_objective_with_upper_bound_verifies() {
+    // Negative objective column under an incumbent upper bound, so reduced-cost
+    // fixing is active. The fixing/conflict tests run in the complement-encoded
+    // space and must compare `δ_∅` against the ceiling `ub' = ub − Σ min(obj,0)`,
+    // not the raw ub, or a spurious fixing is banked that VeriPB rejects.
+    let mut s = Solver::new();
+    let x0 = add_var(&mut s, 5);
+    let x1 = add_var(&mut s, -2);
+    let x2 = add_var(&mut s, 1);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
+    s.add_constraint(&[(x0, 1), (x2, 1)], 1, false).unwrap();
+    s.set_upper_bound(r(3));
+    s.set_collect_certificate(true);
+    s.solve();
+    let (opb, pbp, _) = write_proof(&s);
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the negative-objective rc-fixing proof:\n{opb}\n---\n{pbp}"
+        );
     }
 }
 

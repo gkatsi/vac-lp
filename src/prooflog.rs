@@ -31,13 +31,16 @@
 //! non-negative while the contributed `slack[i]·a_ij` / `slack[i]·b_i` is the
 //! same either way.
 //!
-//! ## v1 scope
+//! ## Objective sign
 //!
-//! Non-negative objective (inequalities and equalities are both handled). A
-//! negative objective coefficient is rejected with [`ProofUnsupported`] rather
-//! than emitting an unsound proof.
+//! Objectives of either sign are handled (inequalities and equalities both). A
+//! negative column `obj_k < 0` is encoded internally on the complement literal
+//! `~x_k` (`obj_k·x_k = obj_k + |obj_k|·~x_k`); the reduced-cost fixing and
+//! `δ_∅ ≥ ub` conflict tests run in that complement space, comparing `δ_∅`
+//! against the ceiling `ub' = ub − Σ min(obj,0)`. The final `pol` prices the
+//! complement axiom for a negative `d·obj_k`, so VeriPB checks the bound
+//! directly on the original objective.
 
-use std::fmt;
 use std::io::{self, Write};
 
 use num_bigint::BigInt;
@@ -50,39 +53,6 @@ use crate::rational::Rational;
 use crate::sparse::ConstraintMatrix;
 
 pub(crate) type BigRational = BigRatio<BigInt>;
-
-/// Why a proof log cannot be produced for this instance (v1 limitations).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProofUnsupported {
-    /// Variable `j` has a negative objective coefficient (complement encoding
-    /// not yet handled in the proof).
-    NegativeObjective(usize),
-}
-
-impl fmt::Display for ProofUnsupported {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ProofUnsupported::NegativeObjective(j) => write!(
-                f,
-                "proof log unsupported: variable x{} has a negative objective \
-                 coefficient (only non-negative objectives are supported)",
-                j + 1
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ProofUnsupported {}
-
-/// Reject instances outside the v1 scope before any file is written. Equalities
-/// are supported (split into two `>=` rows); only a negative objective
-/// coefficient is rejected.
-pub fn check_supported(obj: &[i64], _matrix: &ConstraintMatrix) -> Result<(), ProofUnsupported> {
-    if let Some(j) = obj.iter().position(|&c| c < 0) {
-        return Err(ProofUnsupported::NegativeObjective(j));
-    }
-    Ok(())
-}
 
 fn to_big(r: Rational) -> BigRational {
     BigRational::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()))
@@ -221,18 +191,16 @@ impl PolBuilder {
     /// division). Mutates the in-memory constraint to match the emitted program
     /// so [`coeff`](Self::coeff)/[`rhs`](Self::rhs) stay in sync afterward.
     ///
-    /// # Division precondition
+    /// # Division semantics
     ///
     /// VeriPB's `d` (division) rule is defined on the *literal-normalized* form
     /// of a constraint: every coefficient is first made non-negative by
     /// rewriting `-c*x` as `c*~x` (with the rhs adjusted accordingly), the
     /// resulting non-negative coefficients and the rhs are divided with
-    /// ceiling, and the result is de-normalized back to the original
-    /// variables. Dividing a *variable*-indexed coefficient vector that still
-    /// contains a negative entry with plain integer `ceil` — as this method
-    /// does below — is not the same operation and can diverge from that
-    /// semantics, even though [`ceil_div`] itself computes a true mathematical
-    /// ceiling for either sign of numerator.
+    /// ceiling, and the result is de-normalized back to the original variables.
+    /// A plain `ceil_div` on a *variable*-indexed vector that still contains a
+    /// negative entry is **not** the same operation, even though [`ceil_div`]
+    /// computes a true mathematical ceiling for either sign.
     ///
     /// Counterexample: the row `-3*x >= -2` divided by `d = 2`.
     /// Literal-normalizing first (`-3*x = 3*~x - 3`) gives `3*~x >= 1`;
@@ -243,13 +211,10 @@ impl PolBuilder {
     /// `-1*x >= -1` (`x <= 1`) — vacuously true for a 0/1 variable, and a
     /// strictly weaker (different) constraint than the correct `-2*x >= -1`.
     ///
-    /// So: **division is only valid here when every accumulated coefficient
-    /// is already non-negative** (as is guaranteed today because every
-    /// dividing caller accumulates non-negative multiples of `>=`-normalized
-    /// rows against a non-negative objective — see `vac::emit_prooflog`). The
-    /// `debug_assert!` below enforces that precondition; if it fires, the
-    /// combination must be literal-normalized before this method is extended
-    /// to divide it.
+    /// This method therefore performs the literal-normalized division for
+    /// coefficients of either sign, so a negative accumulated column (e.g. a
+    /// negative objective coefficient in the final bound `pol`) divides exactly
+    /// as VeriPB's `d` rule will check it.
     pub(crate) fn finish(&mut self, divide_by: Option<&BigInt>) -> String {
         assert!(!self.tokens.is_empty(), "empty pol derivation");
         let mut prog = self.tokens.join(" ");
@@ -258,17 +223,32 @@ impl PolBuilder {
         }
         if let Some(d) = divide_by {
             assert!(d.is_positive(), "pol division by non-positive value");
-            debug_assert!(
-                self.coeffs.iter().all(|c| !c.is_negative()),
-                "pol division requires all accumulated coefficients to be \
-                 non-negative (VeriPB's `d` rule is defined on the \
-                 literal-normalized form; see the `finish` doc comment)"
-            );
             prog.push_str(&format!(" {d} d"));
-            for c in &mut self.coeffs {
-                *c = ceil_div(c, d);
+            // VeriPB's `d` rule divides the *literal-normalized* form: each
+            // coefficient is made non-negative by rewriting `-c·x` as `c·~x`
+            // (moving `+c` to the rhs), the resulting non-negative coefficients
+            // and the rhs are ceil-divided, and the result is de-normalized back
+            // to `x`. Mirror that here so a negative accumulated coefficient
+            // (e.g. a negative objective column) divides correctly — a plain
+            // `ceil_div` on a variable-indexed vector with negative entries does
+            // not match VeriPB's semantics (see the doc comment counterexample).
+            let mut norm_rhs = self.rhs.clone();
+            for c in &self.coeffs {
+                if c.is_negative() {
+                    norm_rhs -= c; // += |c|
+                }
             }
-            self.rhs = ceil_div(&self.rhs, d);
+            let mut denorm_shift = BigInt::zero();
+            for c in &mut self.coeffs {
+                if c.is_negative() {
+                    let a = ceil_div(&(-&*c), d); // ceil(|c|/d) >= 0
+                    denorm_shift -= &a; // rhs -= a on de-normalization
+                    *c = -a;
+                } else {
+                    *c = ceil_div(c, d);
+                }
+            }
+            self.rhs = ceil_div(&norm_rhs, d) + denorm_shift;
         }
         prog
     }
@@ -394,9 +374,12 @@ mod tests {
     /// The `debug_assert!` in `finish` must catch this before it can silently
     /// render a wrong (weaker) `pol` line.
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "pol division requires all accumulated coefficients")]
-    fn finish_division_rejects_negative_coefficient() {
+    fn finish_division_normalizes_negative_coefficient() {
+        // The doc-comment counterexample: `-3*x >= -2` divided by `d = 2`.
+        // Literal-normalizing (`-3*x = 3*~x - 3`) gives `3*~x >= 1`; dividing
+        // with ceiling gives `2*~x >= 1`; de-normalizing back to `x` gives
+        // `-2*x >= -1`. VeriPB divides on the same literal-normalized form, so
+        // the emitted `2 d` token is checked against exactly this constraint.
         let mut b = PolBuilder::new(1);
         let term = Term {
             token: "1".to_string(),
@@ -404,7 +387,10 @@ mod tests {
             rhs: BigInt::from(-2),
         };
         b.add(&term, &BigInt::one());
-        b.finish(Some(&BigInt::from(2)));
+        let prog = b.finish(Some(&BigInt::from(2)));
+        assert_eq!(prog, "1 2 d");
+        assert_eq!(b.coeff(0), &BigInt::from(-2));
+        assert_eq!(b.rhs(), &BigInt::from(-1));
     }
 
     /// A division whose accumulated coefficients are all non-negative must

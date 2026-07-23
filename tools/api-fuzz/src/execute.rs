@@ -699,7 +699,6 @@ fn observation(solver: &Solver, result: SolveResult) -> TraceRecord {
 
 fn proof_error_kind(error: &ProofLogError) -> &'static str {
     match error {
-        ProofLogError::Unsupported(_) => "ProofUnsupported",
         ProofLogError::Emit(_) => "ProofEmissionFailed",
         ProofLogError::Infeasible => "InfeasibilityUncertified",
         ProofLogError::CertificateNotCollected => "CertificateNotCollected",

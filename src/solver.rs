@@ -19,7 +19,6 @@ use crate::api_trace::{
 use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
-use crate::prooflog::{ProofUnsupported, check_supported};
 use crate::rational::{Rational, checked_add_wide, checked_mul_wide, floor_toward_zero};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
@@ -33,8 +32,6 @@ use crate::vac::{
 /// Why [`Solver::write_prooflog`] could not produce a proof log.
 #[derive(Debug)]
 pub enum ProofLogError {
-    /// The instance is outside the proof-log v1 scope.
-    Unsupported(ProofUnsupported),
     /// The instance is infeasible. The proof log certifies accumulated *lower
     /// bounds*, not infeasibility; there is no bound to reconstruct (any `δ_∅` is
     /// a stale partial). We emit nothing rather than claim a refutation the solver
@@ -63,7 +60,6 @@ pub enum ProofLogError {
 impl std::fmt::Display for ProofLogError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProofLogError::Unsupported(e) => write!(f, "{e}"),
             ProofLogError::Infeasible => write!(
                 f,
                 "proof log unsupported: the instance is infeasible; the proof log \
@@ -237,12 +233,6 @@ pub(crate) fn validate_row_terms(terms: &[(VarId, i64)], num_vars: u32) -> Resul
         }
     }
     Ok(())
-}
-
-impl From<ProofUnsupported> for ProofLogError {
-    fn from(e: ProofUnsupported) -> Self {
-        ProofLogError::Unsupported(e)
-    }
 }
 
 impl From<ProofEmitError> for ProofLogError {
@@ -973,6 +963,12 @@ impl Solver {
         // shifted (all-non-negative) objective, so shift every reported value
         // back by `Σ min(obj[j], 0)`. See `lower_bound`.
         let bound_offset = self.objective_sum_negative();
+        // The rc-fixing and `δ_∅ ≥ ub` conflict tests run in the internal
+        // (complement-encoded) objective space, where `δ_∅` is shifted up by
+        // `Σ|min(obj,0)|`. Compare it against the matching ceiling
+        // `ub' = ub − Σ min(obj,0)`, not the raw ub, or a negative objective
+        // column over-fixes. For a non-negative objective `ub' = ub`.
+        let objective_ceiling = self.objective_ceiling();
         let mut prev_bound = to_r(self.rc.delta_zero()) + bound_offset;
         let mut prev_ticks = 0u64;
         let mut rc_fixed = self.fixed_literals.clone();
@@ -1030,7 +1026,7 @@ impl Solver {
                 prev_bound = bound;
                 prev_ticks = total_ticks;
             },
-            self.upper_bound,
+            objective_ceiling,
             &mut rc_fixed,
             self.verify_dual_each_iteration,
             self.pure_lp,
@@ -1422,7 +1418,6 @@ impl Solver {
         if self.model_edited_since_solve {
             return Err(ProofLogError::ModelEditedSinceSolve);
         }
-        check_supported(&self.obj, &self.matrix)?;
         if !self.certificate_complete {
             return Err(ProofLogError::CertificateNotCollected);
         }
