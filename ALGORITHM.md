@@ -464,6 +464,38 @@ selected sparse direction may contain signed variable coefficients,
 inequality-slack coefficients, equality weights, and reduced-cost-fixed
 literals. Fixed literals are interpreted later through the effective RHS.
 
+### 9.4 Rejecting a Vacuous Direction Is a Stopping Condition, Not Always Optimality
+
+When *every* candidate from a conflict has `R <= 0`, the analysis yields no
+direction and the theta level is treated as blocked (as if the conflict had not
+arisen). For a single conflict this is sound and, in the common case, correct:
+`R` is the Farkas value `y^T b` of the reconstructed non-negative combination, so
+`R <= 0` means the wipeout does not certify infeasibility of the LP relaxation
+being priced against — the crisp system is LP-feasible at those bounds, and there
+is genuinely no improving direction. This is the ordinary VAC trade of optimality
+for simplicity.
+
+There is one case where it can leave a real bound on the table. `R` is driven
+negative only when resolution spends more slack than the running violation
+carries, and that slack is bounded by the *coefficient* the pivot variable is
+cancelled against — not by whether the reason is hard or soft (a hard pruning is
+just an infinite-cost tuple). So a reason with a large coefficient can overshoot a
+legitimate wipeout into `R <= 0`. If, at the same theta level, a *second,
+independent* conflict admits a positive direction, the solver can stop on the
+negative one before reaching it, because conflict analysis re-derives the same
+negative conflict from all non-blocked rows on every pass.
+
+The clean remedies (temporarily blocking the slack-carrying reason and re-enabling
+it once a positive direction is found, or suppressing that reason only for the
+offending pivot) are **intentionally postponed**. Two reasons: VAC deliberately
+trades optimality for simplicity and runtime, and the immediate target is MaxSAT,
+whose clauses and cardinality constraints have unit or small coefficients — the
+rounding gap is ~0, `R` stays positive, and the case does not arise. The trigger
+for revisiting this is a **large-coefficient** constraint (a PB row with big
+weights, or an encoding that introduces one) co-occurring with an independent
+second conflict at the same theta. `instances/incremental-fixtures/ept-negative-slope-step-lowers-bound.ndjson`
+is a single-conflict instance of the underlying `R <= 0` reconstruction.
+
 ## 10. EPT Step Size
 
 Given a direction, the solver computes the maximal improving step by combining:
