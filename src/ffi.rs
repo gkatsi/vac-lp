@@ -161,6 +161,18 @@ pub mod bridge {
         /// objective.
         fn dual_multiplier(self: &Solver, constraint: u32) -> RationalFfi;
 
+        /// Number of internal chain equalities created by `decompose_slack`
+        /// for this public constraint.
+        fn decomposition_num_chain_constraints(self: &Solver, constraint: u32) -> usize;
+
+        /// Current dual multiplier for one decomposition-chain equality.
+        /// Returns 0/1 if the constraint or chain index is out of range.
+        fn decomposition_chain_multiplier(
+            self: &Solver,
+            constraint: u32,
+            chain_index: usize,
+        ) -> RationalFfi;
+
         /// Current lower bound δ_∅.
         fn lower_bound(self: &Solver) -> RationalFfi;
 
@@ -219,6 +231,16 @@ pub mod bridge {
             self: &Solver,
             group: usize,
             constraint: usize,
+        ) -> RationalFfi;
+
+        /// Multiplier for one decomposition-chain equality in a reduced-cost
+        /// certificate group. Returns 0/1 for an invalid group, constraint, or
+        /// chain index.
+        fn certificate_group_decomposition_chain_multiplier(
+            self: &Solver,
+            group: usize,
+            constraint: u32,
+            chain_index: usize,
         ) -> RationalFfi;
 
         /// Number of fixings certified by `group`, or 0 if out of range.
@@ -382,6 +404,26 @@ impl Solver {
 
     pub fn dual_multiplier(&self, constraint: u32) -> RationalFfi {
         let r = self.inner.dual_multiplier(ConstraintId(constraint));
+        RationalFfi {
+            num: *r.numer(),
+            den: *r.denom(),
+        }
+    }
+
+    pub fn decomposition_num_chain_constraints(&self, constraint: u32) -> usize {
+        self.inner
+            .decomposition_num_chain_constraints(ConstraintId(constraint))
+    }
+
+    pub fn decomposition_chain_multiplier(
+        &self,
+        constraint: u32,
+        chain_index: usize,
+    ) -> RationalFfi {
+        let r = self
+            .inner
+            .decomposition_chain_multiplier(ConstraintId(constraint), chain_index)
+            .unwrap_or_else(|| crate::rational::Rational::from(0));
         RationalFfi {
             num: *r.numer(),
             den: *r.denom(),
@@ -552,6 +594,26 @@ impl Solver {
         let r = self
             .inner
             .certificate_group_multiplier(group, ConstraintId(constraint as u32))
+            .unwrap_or_else(|| crate::rational::Rational::from(0));
+        RationalFfi {
+            num: *r.numer(),
+            den: *r.denom(),
+        }
+    }
+
+    pub fn certificate_group_decomposition_chain_multiplier(
+        &self,
+        group: usize,
+        constraint: u32,
+        chain_index: usize,
+    ) -> RationalFfi {
+        let r = self
+            .inner
+            .certificate_group_decomposition_chain_multiplier(
+                group,
+                ConstraintId(constraint),
+                chain_index,
+            )
             .unwrap_or_else(|| crate::rational::Rational::from(0));
         RationalFfi {
             num: *r.numer(),

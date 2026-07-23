@@ -211,6 +211,37 @@ fn dual_multiplier_returns_rational() {
 }
 
 #[test]
+fn decomposition_chain_multipliers_cross_ffi() {
+    let cfg = default_config();
+    let mut solver = new_solver(&cfg);
+    let x0 = solver.add_variable(3).unwrap();
+    let x1 = solver.add_variable(5).unwrap();
+    let row = solver
+        .add_constraint(&[x1, x0], &[1, -1], -2, false)
+        .unwrap();
+    solver.decompose_slack(row, 3).unwrap();
+    solver.set_upper_bound(4, 1).unwrap();
+    solver.solve();
+
+    assert_eq!(solver.decomposition_num_chain_constraints(row), 2);
+    for chain in 0..2 {
+        let multiplier = solver.decomposition_chain_multiplier(row, chain);
+        assert!(multiplier.den > 0);
+    }
+    assert_eq!(solver.decomposition_num_chain_constraints(row + 1), 0);
+    let missing = solver.decomposition_chain_multiplier(row, 2);
+    assert_eq!((missing.num, missing.den), (0, 1));
+    assert!(solver.certificate_num_groups() > 0);
+    for group in 0..solver.certificate_num_groups() {
+        for chain in 0..2 {
+            let multiplier =
+                solver.certificate_group_decomposition_chain_multiplier(group, row, chain);
+            assert!(multiplier.den > 0);
+        }
+    }
+}
+
+#[test]
 fn lower_bound_accessor_matches_solve_result() {
     let cfg = default_config();
     let mut solver = new_solver(&cfg);

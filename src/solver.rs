@@ -1346,6 +1346,31 @@ impl Solver {
         }
     }
 
+    /// Multiplier for one internal chain-equality row created by
+    /// [`decompose_slack`](Self::decompose_slack), from a reduced-cost
+    /// certificate group.
+    ///
+    /// The public constraint identifies the decomposition and `chain_index`
+    /// follows the order of its excess variables. A group retained from before
+    /// the decomposition prices the new chain row at zero.
+    pub fn certificate_group_decomposition_chain_multiplier(
+        &self,
+        group_index: usize,
+        constraint: ConstraintId,
+        chain_index: usize,
+    ) -> Option<Rational> {
+        let group = self.certificate.get(group_index)?;
+        let internal = (*self
+            .public_to_internal_constraint
+            .get(constraint.0 as usize)?)?;
+        let chain = *self.constraints[internal.0 as usize]
+            .decomposition
+            .as_ref()?
+            .chain_constraints
+            .get(chain_index)?;
+        Some(group.multiplier(chain.0 as usize))
+    }
+
     pub fn certificate_group_crisp_value(&self, group: usize, var: VarId) -> Option<bool> {
         self.embedded_groups
             .get(group)?
@@ -1560,6 +1585,31 @@ impl Solver {
                 .collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Number of internal chain equalities owned by a public decomposed row.
+    pub fn decomposition_num_chain_constraints(&self, c_id: ConstraintId) -> usize {
+        self.public_to_internal_constraint
+            .get(c_id.0 as usize)
+            .copied()
+            .flatten()
+            .and_then(|internal| self.constraints[internal.0 as usize].decomposition.as_ref())
+            .map_or(0, |decomposition| decomposition.chain_constraints.len())
+    }
+
+    /// Current dual multiplier for one internal chain equality.
+    pub fn decomposition_chain_multiplier(
+        &self,
+        c_id: ConstraintId,
+        chain_index: usize,
+    ) -> Option<Rational> {
+        let internal = (*self.public_to_internal_constraint.get(c_id.0 as usize)?)?;
+        let chain = *self.constraints[internal.0 as usize]
+            .decomposition
+            .as_ref()?
+            .chain_constraints
+            .get(chain_index)?;
+        Some(to_r(self.rc.rc_slack(chain)))
     }
 
     /// Current lower bound on the original objective.

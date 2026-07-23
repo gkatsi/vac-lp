@@ -342,6 +342,36 @@ fn certificate_collection_exposes_groups() {
     }
 }
 
+#[test]
+fn certificate_groups_expose_decomposition_chain_multipliers() {
+    let mut s = Solver::new();
+    let xs: Vec<_> = (0..8).map(|k| add_var(&mut s, 3 + k)).collect();
+    let decomposed = s
+        .add_constraint(&[(xs[0], 1), (xs[1], 1), (xs[2], 1)], 1, false)
+        .unwrap();
+    s.decompose_slack(decomposed, 2).unwrap();
+    s.add_constraint(&[(xs[2], 1), (xs[3], 1), (xs[4], 1)], 1, false)
+        .unwrap();
+    s.add_constraint(&[(xs[4], 1), (xs[5], 1), (xs[6], 1), (xs[7], 1)], 2, false)
+        .unwrap();
+    s.set_upper_bound(r(21));
+    s.set_collect_certificate(true);
+
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert_eq!(s.decomposition_num_chain_constraints(decomposed), 1);
+    assert!(!s.certificate_groups().is_empty());
+    for group in 0..s.certificate_groups().len() {
+        assert!(
+            s.certificate_group_decomposition_chain_multiplier(group, decomposed, 0,)
+                .is_some()
+        );
+    }
+    assert!(
+        s.certificate_group_decomposition_chain_multiplier(0, decomposed, 1,)
+            .is_none()
+    );
+}
+
 // ── Permanent constraint fold behind the wall (§2.2) ──────────────────────────
 
 // The fold rewrites a *working* copy of the matrix (below-wall-fixed vars folded
