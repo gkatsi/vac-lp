@@ -530,6 +530,15 @@ impl RcFixGroup {
 /// Disabled by default: when `enabled` is false `record` is a no-op with no
 /// allocation, so the perf-measured solve path is untouched. Enabled only when
 /// certificate collection / dual verification is requested.
+/// The parts a [`CertLog`] yields when consumed: the reduced-cost-fixing groups,
+/// the interleaved BC-forced closure literals, and the Farkas dual-ray of an
+/// elementary-projection infeasibility (if the solve stopped on one).
+pub type CertParts = (
+    Vec<RcFixGroup>,
+    Vec<(VarId, bool, usize)>,
+    Option<Vec<Rational>>,
+);
+
 pub struct CertLog {
     enabled: bool,
     groups: Vec<RcFixGroup>,
@@ -543,6 +552,13 @@ pub struct CertLog {
     /// interleave `rup` BC units between the rc-fixing groups without re-running
     /// bound-consistency propagation.
     bc_forced: Vec<(VarId, bool, usize)>,
+    /// A Farkas dual-ray captured when a solve stops on an elementary-projection
+    /// (LP) conflict: the signed per-row multiplier for every constraint, in the
+    /// convention the emitter prices with (a positive multiplier selects the
+    /// `>=` row, a negative one the `<=` row). `None` for a bound-consistency
+    /// conflict (which terminates with a `rup` refutation) or a feasible solve.
+    /// Populated only when `enabled`.
+    farkas_ray: Option<Vec<Rational>>,
 }
 
 impl CertLog {
@@ -557,6 +573,7 @@ impl CertLog {
             recorded_len,
             initial_prefix: recorded_len,
             bc_forced: Vec::new(),
+            farkas_ray: None,
         }
     }
 
@@ -572,10 +589,32 @@ impl CertLog {
         &self.bc_forced
     }
 
-    /// Consume the log, yielding its certificate groups and interleaved BC-forced
-    /// literals.
-    pub fn into_parts(self) -> (Vec<RcFixGroup>, Vec<(VarId, bool, usize)>) {
-        (self.groups, self.bc_forced)
+    /// Consume the log, yielding its certificate groups, interleaved BC-forced
+    /// literals, and the Farkas dual-ray (present only for an elementary-projection
+    /// infeasibility).
+    pub fn into_parts(self) -> CertParts {
+        (self.groups, self.bc_forced, self.farkas_ray)
+    }
+
+    /// Record the Farkas dual-ray of an elementary-projection (LP) conflict from
+    /// the transient conflict direction that `compute_step_size` reported
+    /// infeasible. The emitter prices each constraint's `>=`/`<=` row by the
+    /// signed multiplier `eq_weight(i) − slack_coeff(i)`: at infeasibility no
+    /// hard cap bounds the step, so every inequality's `slack_coeff` is `≤ 0`,
+    /// making `−slack_coeff(i) ≥ 0` a valid Farkas multiplier on the `>=` row;
+    /// an equality's signed `eq_weight` selects the row matching its sign. No-op
+    /// when disabled.
+    fn record_farkas_ray(&mut self, dir: &Direction, nc: usize) {
+        if !self.enabled {
+            return;
+        }
+        let ray = (0..nc)
+            .map(|i| {
+                let c = ConstraintId(i as u32);
+                to_r(dir.eq_weight(c)) - to_r(dir.slack_coeff(c))
+            })
+            .collect();
+        self.farkas_ray = Some(ray);
     }
 
     /// Snapshot the live dual `rc` as the certificate for the fixings appended to
@@ -2314,10 +2353,17 @@ pub enum ProofGoal<'a> {
         /// fold it or floor every variable).
         bc_closure: &'a [Option<bool>],
     },
-    /// Certify infeasibility: the BC closure conflicts, so terminate the proof
-    /// with a `rup` contradiction instead of a final-bound `pol`. VeriPB replays
-    /// the same integer unit propagation over the derived fixings and rows.
-    Infeasible,
+    /// Certify infeasibility. With `farkas_ray` `None` (a bound-consistency
+    /// conflict), terminate with a `rup` contradiction — VeriPB replays the same
+    /// integer unit propagation over the derived fixings and rows. With a ray
+    /// present (an elementary-projection / LP conflict), emit a single `pol` that
+    /// prices the reduced rows by the ray and floors every residual variable to
+    /// its box bound, deriving a `0 >= positive` contradiction.
+    Infeasible {
+        /// The signed per-row Farkas multipliers, or `None` for a
+        /// bound-consistency conflict. See [`CertLog::record_farkas_ray`].
+        farkas_ray: Option<&'a [Rational]>,
+    },
 }
 
 /// Floor variable `k`'s reduced-cost term out of a `pol` accumulator, leaving
@@ -2862,8 +2908,76 @@ pub fn emit_prooflog(
             final_bound,
             bc_closure,
         } => (final_bound, bc_closure),
-        ProofGoal::Infeasible => {
-            w.rup(">= 1")?;
+        ProofGoal::Infeasible { farkas_ray } => {
+            match farkas_ray {
+                // Elementary-projection (LP) conflict: the ray is a non-negative
+                // combination of the (reduced) rows that derives `0 >= positive`.
+                // Price each row reduced by the full crisp closure, then floor
+                // every residual variable to its box bound — the reduction has
+                // already substituted the crisp columns, so a crisp variable
+                // contributes no residual and a free one is cancelled against
+                // `x_k >= 0` / `~x_k >= 0`. One `pol`, checked by VeriPB.
+                Some(ray) => {
+                    let dscale = denom_lcm(ray.iter().copied());
+                    let m: Vec<BigInt> = ray
+                        .iter()
+                        .map(|&r| (rat_to_big(r) * BigRational::from(dscale.clone())).to_integer())
+                        .collect();
+                    for i in 0..nc {
+                        if m[i].is_zero() {
+                            continue;
+                        }
+                        if m[i].is_positive() {
+                            reduce_cached(&mut w, nv, &mut red_ge[i], &crisp)?;
+                        } else {
+                            let le = red_le[i]
+                                .as_mut()
+                                .expect("negative Farkas multiplier needs a `<=` row");
+                            reduce_cached(&mut w, nv, le, &crisp)?;
+                        }
+                    }
+                    let mut b = PolBuilder::new(nv);
+                    for i in 0..nc {
+                        if m[i].is_zero() {
+                            continue;
+                        }
+                        let (id, coeffs, rhs) = if m[i].is_positive() {
+                            &red_ge[i]
+                        } else {
+                            red_le[i]
+                                .as_ref()
+                                .expect("negative Farkas multiplier needs a `<=` row")
+                        };
+                        b.add(
+                            &Term {
+                                token: format!("{id}"),
+                                coeffs,
+                                rhs: rhs.clone(),
+                            },
+                            &m[i].abs(),
+                        );
+                    }
+                    // Drive every residual variable coefficient to zero against its
+                    // box bound, leaving a term-free `0 >= B` with `B > 0`.
+                    for k in 0..nv {
+                        let residual = b.coeff(k).clone();
+                        prooflog_floor_var(&mut b, k, &residual);
+                    }
+                    if b.tokens_is_empty() {
+                        // A ray with no surviving rows cannot witness a
+                        // contradiction; fall back to the `rup` refutation.
+                        w.rup(">= 1")?;
+                    } else {
+                        let prog = b.finish(None);
+                        w.pol(&prog)?;
+                    }
+                }
+                // Bound-consistency conflict: a `rup` contradiction VeriPB replays
+                // by integer unit propagation over the derived fixings and rows.
+                None => {
+                    w.rup(">= 1")?;
+                }
+            }
             w.raw("output NONE;")?;
             // A ub-dependent conflict (rc-fixings rest on the unchecked `obj <=
             // ub-1` axiom) refutes `obj <= ub-1`, i.e. certifies the lower bound
@@ -3445,6 +3559,11 @@ pub fn vac_with_stats(
             match selected_result {
                 EptStepResult::Infeasible => {
                     crate::debug_eprintln!("[EPT] infeasible");
+                    // Capture the Farkas dual-ray before `finish!` discards the
+                    // direction: the emitter replays it as a single `pol`
+                    // contradiction (VeriPB checks it), rather than declining the
+                    // proof and masking any bug on this path.
+                    cert.record_farkas_ray(&dir, nc);
                     finish!(StopReason::Infeasible(
                         InfeasibilitySource::ElementaryProjection
                     ));

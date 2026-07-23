@@ -6,7 +6,8 @@
 
 - an OPB 0/1 ILP (`.opb`) containing the original objective and constraints;
 - a VeriPB proof (`.pbp`) certifying the reported lower bound, or certifying
-  infeasibility when the solver's contradiction is replayable by `rup`.
+  infeasibility — a `rup` contradiction for a bound-consistency conflict, or a
+  single Farkas `pol` for an elementary-projection (LP) conflict.
 
 The public entry point is `Solver::write_prooflog`; the CLI exposes it through
 `--prooflog`, `--proof-opb`, and `--proof-pbp`. The proof emitter is implemented
@@ -119,14 +120,27 @@ assertion or by redistributing a residual after solving.
 
 ## Infeasibility
 
-The proof logger emits an infeasibility refutation only when the solver records
-`InfeasibilitySource::BoundConsistency`. That proof is a `rup` contradiction:
+The proof logger emits an infeasibility refutation for both conflict sources.
+
+A `InfeasibilitySource::BoundConsistency` conflict is a `rup` contradiction:
 VeriPB replays the same integer propagation over the OPB rows and already
 derived units.
 
-Elementary-projection / LP-Farkas conflicts are not replayable by the current
-`rup` refutation path. For those, `write_prooflog` returns
-`ProofLogError::Infeasible` instead of emitting a proof.
+An `InfeasibilitySource::ElementaryProjection` (LP/Farkas) conflict is not
+`rup`-replayable, but its dual-ray is a single `pol`: the transient conflict
+direction that `compute_step_size` reported infeasible is a non-negative
+combination of the rows (`m[i] = eq_weight(i) − slack_coeff(i)`; at infeasibility
+no hard cap bounds the step, so every inequality's `slack_coeff` is `≤ 0`, making
+`−slack_coeff(i) ≥ 0` a valid Farkas multiplier on the `>=` row). The emitter
+prices each row reduced by the crisp closure, floors every residual variable to
+its box bound, and derives a `0 >= positive` contradiction. `write_prooflog`
+declines with `ProofLogError::Infeasible` only when the ray was not captured
+(provenance missing) — never merely because the conflict was an LP one.
+
+The solver captures the ray at the conflict site (`CertLog::record_farkas_ray`)
+rather than reconstructing it in the emitter; the emitter only logs it, and
+VeriPB checks it. Emitting a claim VeriPB might reject is deliberate: declining
+would mask a bug on this path (see Engineering Principles).
 
 ## Engineering Principles
 

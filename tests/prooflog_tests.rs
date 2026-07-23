@@ -770,6 +770,54 @@ fn prooflog_infeasible_reduced_cost_fixing_pol() {
     }
 }
 
+#[test]
+fn prooflog_infeasible_elementary_projection_farkas_pol() {
+    // An LP/Farkas infeasibility that bound consistency does *not* catch: the two
+    // rows are individually satisfiable over the [0,1] box, but no integer bound
+    // propagation forces a conflict — the infeasibility only appears as a
+    // non-negative combination of the rows (a Farkas dual-ray). The solver stops
+    // on an elementary-projection conflict, and write_prooflog emits that ray as a
+    // single `pol` deriving a `0 >= positive` contradiction, rather than declining.
+    // (Found by the randomized prooflog sweep; raw variables, no box rows, so the
+    // instance is exactly the one the solver reported infeasible.)
+    let mut s = Solver::new();
+    let x: Vec<_> = (0..3).map(|_| s.add_variable(1).unwrap()).collect();
+    s.add_constraint(&[(x[0], 1), (x[1], -1), (x[2], -1)], 0, false)
+        .unwrap();
+    s.add_constraint(&[(x[0], 2), (x[1], -2), (x[2], -1)], -1, true)
+        .unwrap();
+    s.set_collect_certificate(true);
+    assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
+    assert_eq!(
+        s.infeasibility_source(),
+        Some(vac_lp::vac::InfeasibilitySource::ElementaryProjection),
+        "this instance must exercise the LP/Farkas conflict, not bound consistency"
+    );
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    let summary = s
+        .write_prooflog(&mut opb, &mut pbp)
+        .expect("LP conflict must emit a Farkas refutation, not decline");
+    assert!(summary.infeasible, "summary must flag the refutation");
+    let opb = String::from_utf8(opb).unwrap();
+    let pbp = String::from_utf8(pbp).unwrap();
+    assert!(
+        pbp.contains("pol "),
+        "the refutation is a Farkas `pol`, not a `rup`:\n{pbp}"
+    );
+    assert!(
+        pbp.contains("conclusion BOUNDS INF INF"),
+        "no upper bound ⇒ unconditional infeasibility:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the Farkas refutation:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
 /// An rc-fixing whose group dual is a dual of the LP *reduced* by the
 /// already-fixed variables: the fixing (`x1 = 0`) is certified by combining the
 /// dual with the *reduced* rows (each original row substituted by the prefix

@@ -14,11 +14,14 @@
 //!
 //! * `ok` — a lower-bound proof was emitted; with `VACLP_FUZZ_VERIPB=1` it is
 //!   veripb-checked, and a rejected proof is reclassified `veripb_fail`.
-//! * `refuted` — the solver proved infeasibility by bound consistency; a `rup`
-//!   refutation is emitted and veripb-checked like any other emitted proof.
-//! * `infeasible` — the solver proved infeasibility by an elementary-projection
-//!   (LP/Farkas) step, which RUP cannot replay, so `write_prooflog` declines
-//!   (`ProofLogError::Infeasible`) — not a gap.
+//! * `refuted` — the solver proved infeasibility; a refutation is emitted and
+//!   veripb-checked like any other emitted proof. A bound-consistency conflict
+//!   yields a `rup` contradiction; an elementary-projection (LP/Farkas) conflict
+//!   yields a single Farkas `pol`.
+//! * `infeasible` — an elementary-projection conflict whose Farkas ray was not
+//!   captured, so `write_prooflog` declines (`ProofLogError::Infeasible`). With
+//!   certificate collection on this should not occur; it is a provenance gap, not
+//!   an inherent limitation.
 //! * `unsupported` — outside the proof-log scope; skipped.
 //! * `other` — any other `write_prooflog` error, e.g. a `SelfCheckFailed`
 //!   provenance invariant (a missing derived unit or ub axiom).

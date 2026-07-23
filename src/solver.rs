@@ -510,6 +510,11 @@ pub struct Solver {
     /// consumes this to emit a `rup` unit for every BC-forced literal in group
     /// order without re-running propagation. Accumulated with `certificate`.
     bc_forced_log: Vec<(VarId, bool, usize)>,
+    /// The Farkas dual-ray of the most recent solve's elementary-projection (LP)
+    /// conflict, used to emit its infeasibility refutation as a single `pol`.
+    /// Replaced each solve (an infeasibility is terminal); `None` after a feasible
+    /// solve or a bound-consistency conflict.
+    farkas_ray: Option<Vec<Rational>>,
     /// Variables fixed by reduced-cost fixing, accumulated over every `solve()`
     /// since the ledger was last invalidated.
     fixed_literals: Vec<(VarId, bool)>,
@@ -598,6 +603,7 @@ impl Solver {
             certificate_gap: false,
             certificate: Vec::new(),
             bc_forced_log: Vec::new(),
+            farkas_ray: None,
             fixed_literals: Vec::new(),
             bc_closure: Vec::new(),
             embedded_groups: Vec::new(),
@@ -706,6 +712,7 @@ impl Solver {
             certificate_gap: false,
             certificate: Vec::new(),
             bc_forced_log: Vec::new(),
+            farkas_ray: None,
             fixed_literals: Vec::new(),
             bc_closure: Vec::new(),
             embedded_groups: Vec::new(),
@@ -1091,9 +1098,12 @@ impl Solver {
         // solves made keep the provenance those solves recorded. Their
         // `prefix_len` offsets continue from the inherited prefix, so the
         // accumulated log stays in solve order.
-        let (groups, bc_forced) = cert.into_parts();
+        let (groups, bc_forced, farkas_ray) = cert.into_parts();
         self.certificate.extend(groups);
         self.bc_forced_log.extend(bc_forced);
+        // An infeasibility is terminal, so the ray describes this solve's conflict
+        // outright; replace rather than accumulate. A feasible solve clears it.
+        self.farkas_ray = farkas_ray;
         let mut event_data = Vec::new();
         let mut bc_event_index = 0;
         for (group_index, group) in self.certificate.iter().enumerate() {
@@ -1417,15 +1427,27 @@ impl Solver {
             return Err(ProofLogError::CertificateNotCollected);
         }
 
-        // Infeasible instances have no lower bound to certify. Emit a refutation
-        // only when the solver *itself* derived the infeasibility by bound
-        // consistency — a unit-propagation proof VeriPB's RUP faithfully replays
-        // (RUP ⊇ our BC). An elementary-projection (LP/Farkas) conflict is not
-        // `rup`-replayable, so it is declined rather than delegated to VeriPB.
+        // Infeasible instances have no lower bound to certify, only a refutation.
+        // A bound-consistency conflict is a unit-propagation proof VeriPB's RUP
+        // faithfully replays (RUP ⊇ our BC). An elementary-projection (LP/Farkas)
+        // conflict is not `rup`-replayable, but its dual-ray is a single-`pol`
+        // cutting-planes refutation — emit that and let VeriPB check it. Declining
+        // would only mask a bug on that path (see VERIPB.md, Engineering
+        // Principles). The ray is captured at the conflict; if the source is an
+        // LP conflict but no ray was recorded, the provenance is missing and a
+        // faithful proof cannot be rendered, so decline rather than emit a wrong
+        // one.
         if self.last_result == SolveResult::Infeasible {
-            if self.last_infeasibility_source != Some(InfeasibilitySource::BoundConsistency) {
-                return Err(ProofLogError::Infeasible);
-            }
+            let farkas_ray = match self.last_infeasibility_source {
+                Some(InfeasibilitySource::BoundConsistency) => None,
+                Some(InfeasibilitySource::ElementaryProjection) => {
+                    match self.farkas_ray.as_deref() {
+                        Some(ray) => Some(ray),
+                        None => return Err(ProofLogError::Infeasible),
+                    }
+                }
+                None => return Err(ProofLogError::Infeasible),
+            };
             let effective_obj = self.effective_objective();
             let var_index = build_csc(&self.matrix, self.obj.len());
             let var_names = self.internal_var_names();
@@ -1443,7 +1465,7 @@ impl Solver {
                 &self.rc,
                 &self.certificate,
                 &self.bc_forced_log,
-                ProofGoal::Infeasible,
+                ProofGoal::Infeasible { farkas_ray },
                 opb,
                 pbp,
             )?);
@@ -1557,6 +1579,14 @@ impl Solver {
     /// negative.
     pub fn lower_bound(&self) -> Rational {
         to_r(self.rc.delta_zero()) + self.objective_sum_negative()
+    }
+
+    /// How the most recent solve established infeasibility, or `None` if it did
+    /// not report infeasibility. Distinguishes a bound-consistency conflict (a
+    /// `rup` refutation) from an elementary-projection / LP conflict (a Farkas
+    /// `pol` refutation).
+    pub fn infeasibility_source(&self) -> Option<InfeasibilitySource> {
+        self.last_infeasibility_source
     }
 
     /// Number of variables in the current internal model.
