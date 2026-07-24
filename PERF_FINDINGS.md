@@ -32,13 +32,23 @@ When debug output is disabled, pass an empty name slice into the solve-time
 formatting. Check proof and certificate paths separately: they construct names
 outside this solve-time debug path and must retain their current output.
 
-## 3. Avoid rational work in the breakpoint sweep
+## 3. Avoid rational work in the breakpoint sweep (partly done)
 
 The projection breakpoint sweep is the main deliberate rational residue on the
-dyadic path. Breakpoint ordering and feasibility sign tests can often use exact
-cross-products without materializing reduced ratios, with a fallback when an
-intermediate does not fit. This is most attractive for rational-oracle
-upper-bound runs; its ceiling on the dyadic default is smaller.
+dyadic path. The **breakpoint ordering** was moved to an exact i128
+cross-product (bit-identical, ~2.2% on the sweep-heavy `problem.lp`; see
+`NOTEBOOK.md`, 2026-07-24) — a profile there put the old `Ratio<i64>` sort at
+4.75%, refuting the earlier "small ceiling on dyadic" estimate.
+
+Two residues remain, both left deferred because they are *not* bit-identical and
+sit in the correctness-critical `compute_step_size`:
+- defer the per-breakpoint division `k = rc/c_j` to only the selected
+  breakpoint (drops the `gcd`s, ~2.2%), accepting that an unrepresentable
+  non-winner ratio would no longer discard the whole direction;
+- accumulate the sweep slope in native `ActiveScalar` instead of `Ratio`
+  (~1.3%), accepting narrower i64-base overflow headroom on the dyadic backend.
+Both are problem-only ~1--2% and want a deliberate, separately-validated pass.
+Still most attractive for rational-oracle upper-bound runs.
 
 ## 4. Algorithmic experiments
 

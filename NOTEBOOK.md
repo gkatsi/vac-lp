@@ -466,6 +466,50 @@ were neutral (0.999x and 1.003x). The win tracks conflict-analysis volume, as
 expected. Retained: a small win where conflict analysis is hot, neutral
 elsewhere, and one fewer direction buffer.
 
+#### EPT breakpoint sort: i128 cross-product replaces Ratio compare (2026-07-24)
+
+The step-size sweep in `compute_step_size` orders its breakpoints by the step
+ratio `k = numer/denom`. It sorted a `Vec<(Ratio<i64>, Ratio<i64>)>` by the
+ratio key with `sort_unstable_by_key`, which uses `Ratio<i64>`'s own `Ord`. That
+comparison avoids overflow with a continued-fraction (Euclidean) recursion
+rather than a plain cross-multiply, and on the sweep-heavy `problem.lp.xz` it was
+the single largest slice of the function: a DWARF profile put
+`compute_step_size_with_buffers` at 14.4% inclusive, of which the sort alone was
+4.75% (versus 2.2% for the per-breakpoint `checked_div`+`gcd` and 1.3% for the
+`Ratio` slope accumulation). This refutes the standing note that item 3's ceiling
+on the dyadic backend is small — on an instance where the sweep dominates it is
+the biggest addressable chunk.
+
+`Ratio<i64>` is stored normalized with a strictly positive denominator, so
+`a < b ⇔ a.numer·b.denom < b.numer·a.denom`, and an `i64 × i64` product always
+fits in `i128`. The sort now uses `sort_unstable_by` with that exact i128
+cross-product, replacing the recursion with two multiplies and a compare. The
+order is identical for distinct ratios, and equal ratios compare equal either
+way — and because the sweep returns the crossing breakpoint's `k` value (shared
+by any tie) and slope accumulation is commutative, the selected step is invariant
+to how ties reorder. So the change is **bit-identical**: all four regression
+instances match on bound, `ticks`, and iteration counts; only wall time differs.
+No tick fixture changes (the sort tick charge is by breakpoint count, unchanged).
+
+Eight alternating pinned pairs on `problem` (discarding two thermal-ramp warm-up
+pairs) measured ~6.66 s baseline versus ~6.51 s, item3 faster in 5 of 6 steady
+pairs (~2.2%). `af` (knapsack-heavy) and `judgment` (propagation-heavy) were
+neutral — their sweeps are neither frequent nor wide, so the sort is not on their
+critical path. The win is confined to instances where the breakpoint sweep
+dominates, and it is free of trajectory risk. Retained.
+
+**Deferred (measured, not taken):** the remaining rational residue is the
+per-breakpoint division (`k = rc/c_j`, 2.2%) and the `Ratio` slope accumulation
+(1.3%). Deferring the division to only the *selected* breakpoint would drop the
+`gcd`s, but it changes discard behaviour: today an unrepresentable ratio for
+*any* breakpoint discards the whole direction, whereas a deferred division only
+tests the winner — a non-bit-identical divergence. Moving the slope to native
+`ActiveScalar` similarly narrows overflow headroom on the dyadic backend
+(i64-base sums versus the current i128 fallback), another possible divergence.
+Both are problem-only ~1--2% with real bit-identity/soundness surface on a
+correctness-critical function, so they were left for a deliberate,
+separately-validated pass rather than folded into this safe change.
+
 #### Exact-arithmetic work
 
 The active scalar abstraction and native dyadic arithmetic removed most

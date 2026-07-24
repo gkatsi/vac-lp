@@ -823,7 +823,17 @@ pub fn compute_step_size_with_buffers(
         return EptStepResult::Discard;
     }
 
-    buffers.breakpoints.sort_unstable_by_key(|(a, _)| *a);
+    // Order breakpoints by their step ratio `k = numer/denom`. `Ratio<i64>`'s
+    // own `Ord` avoids overflow with a continued-fraction recursion, which is
+    // costly and dominates this sweep on projection-heavy inputs. Each ratio is
+    // stored normalized with a positive denominator, so an exact cross-product
+    // in `i128` (an `i64 × i64` product never overflows) yields the identical
+    // total order at a fraction of the cost.
+    buffers.breakpoints.sort_unstable_by(|(a, _), (b, _)| {
+        let lhs = *a.numer() as i128 * *b.denom() as i128;
+        let rhs = *b.numer() as i128 * *a.denom() as i128;
+        lhs.cmp(&rhs)
+    });
 
     // Debug: show slope profile for large steps
     {
