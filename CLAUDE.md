@@ -25,6 +25,20 @@ set `MANIFEST`.
 CI (`.gitlab-ci.yml`) runs exactly these checks in order: lint → test → bench →
 regression. All must pass before merging.
 
+## Performance work
+
+Two committed documents govern performance work; consult both before starting:
+
+- **`PERF_FINDINGS.md`** — the queue of *untried* performance directions,
+  ordered by present estimate of value. Pick the next experiment from here.
+  Re-profile the current binary before choosing: the ordering can drift as the
+  solver changes.
+- **`NOTEBOOK.md`** — the historical record of completed investigations,
+  measurements, and *rejected* experiments, plus general lessons. Check it to
+  avoid re-running a dead end. **Update it as findings land** (what was measured,
+  the numbers, and whether the change was retained or reverted), and move any
+  item that graduates out of `PERF_FINDINGS.md`.
+
 ## Algorithm terminology
 
 - **δ_∅** (`delta_zero`) — the global lower bound accumulated so far.
