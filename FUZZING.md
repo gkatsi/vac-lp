@@ -816,6 +816,32 @@ A failure found in a child is also *shrunk* in one (`Reproducer::Isolated`).
 This is not a detail: a failure that kills or hangs the process would take an
 in-process minimizer down on the first trial that still reproduced it.
 
+### 10.4 Action and state-transition coverage
+
+Source-code coverage answers "which lines ran". It does not answer the question
+§12 stage 5 asks to track separately: which *actions* the generator has emitted,
+and which model *state class* it emitted them from. A campaign can execute for a
+long time and never modify a row after decomposing it, or never tighten an upper
+bound once one is installed — gaps a line counter cannot see, because the line
+that adds a constraint is the same line whether or not a cutoff already exists.
+
+`coverage.rs` tracks both. Every program a campaign runs — base, alternative
+history, corpus entry, or seed mutation — is walked through the same model mirror
+the executor trusts, and each action contributes its `ActionKind` and the
+`(StateClass, ActionKind)` transition it took. The state class is deliberately
+coarse: it holds only the caller-visible features the action weights in
+`generate.rs` branch on — how many variables exist (none, one, several), whether
+any rows do, whether an upper bound is installed, whether pure-LP is engaged, and
+whether a solve has happened — so two models in one class offer the generator the
+same menu of legal actions. Both are sets, so a program observed twice, or the
+same actions reached by two histories, never inflate the totals.
+
+Every campaign prints a one-line summary — how many of the action kinds were
+reached, how many distinct transitions, and which actions were never generated —
+and `--coverage` dumps the full `class -> action` matrix. The summary is honest
+about its own generator: it currently reports `SetVerifyDual` as never generated,
+because the weighted generator does not emit per-iteration dual verification.
+
 ## 11. Proposed source layout
 
 ```text
@@ -831,6 +857,7 @@ tools/api-fuzz/
   src/oracle.rs                  VeriPB, incumbent, and exact dual checks
   src/minimize.rs                Dependency-aware minimizer
   src/isolate.rs                 Child-process execution under a wall clock
+  src/coverage.rs                Action and state-transition coverage of a campaign
   src/ffi_check.rs               C++/FFI cross-check against the native API
   src/corpus.rs                  Trace import/export and deduplication
 cxx/src/api_driver.cc            C++/FFI program driver (replays a bridged history)
@@ -875,8 +902,9 @@ Stages 1 to 4 are complete in `tools/api-fuzz`; stage 5 has begun.
 
 Of stage 5, fingerprint deduplication and promotion to
 `instances/incremental-fixtures/` are in; a short campaign runs in ordinary CI
-through `deterministic_campaign_smoke`, but nothing schedules a long one, and
-action and state-transition coverage are not tracked.
+through `deterministic_campaign_smoke`; and action and state-transition coverage
+are tracked and reported (`coverage.rs`, §10.4). What remains is scheduling a
+long campaign — nothing runs one yet.
 
 ### Immediate implementation checklist
 
@@ -952,7 +980,7 @@ a short cross-check in CI.
 - Promote every confirmed, minimized failure to
   `instances/incremental-fixtures/`.
 - Track corpus coverage and action/state-transition coverage separately from
-  source-code coverage.
+  source-code coverage (`coverage.rs`, reported every campaign; §10.4).
 
 ## 13. Initial acceptance criteria
 

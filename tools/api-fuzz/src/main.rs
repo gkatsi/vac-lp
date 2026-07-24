@@ -6,7 +6,7 @@ use std::time::Duration;
 use vac_lp::api_trace::TraceRecord;
 
 use vac_api_fuzz::{
-    ApiProgram, DEFAULT_TIMEOUT, Derived, ExecuteConfig, ExecutionFailure, FfiOutcome,
+    ApiProgram, Coverage, DEFAULT_TIMEOUT, Derived, ExecuteConfig, ExecutionFailure, FfiOutcome,
     GenerateConfig, Isolated, Reproducer, backend, check_determinism, check_ffi_contract,
     completed_trace, derive, execute, generate, generate_from_bytes, is_finding,
     minimize_failure_with, mutate, other_backend, program_is_valid, replay_command, run_isolated,
@@ -44,6 +44,9 @@ struct Options {
     /// also driven through the bridge and its caller-visible observations are
     /// checked against a native reference run of the same history.
     ffi_driver: Option<PathBuf>,
+    /// Print the full `class -> action` transition matrix at the end, not just
+    /// the one-line coverage summary.
+    coverage_detail: bool,
 }
 
 impl Default for Options {
@@ -68,6 +71,7 @@ impl Default for Options {
             both_backends: false,
             timeout: DEFAULT_TIMEOUT,
             ffi_driver: None,
+            coverage_detail: false,
         }
     }
 }
@@ -111,7 +115,7 @@ fn main() {
         };
         campaign.run_with_histories(&program, &format!("seed-{seed}"), seed, &options, &config);
     }
-    campaign.report(options.runs);
+    campaign.report(options.runs, options.coverage_detail);
     if campaign.failures != 0 {
         std::process::exit(1);
     }
@@ -202,7 +206,7 @@ fn validate_corpus(directory: &Path, options: &Options, config: &ExecuteConfig) 
             config,
         );
     }
-    campaign.report(entries.len() as u64);
+    campaign.report(entries.len() as u64, options.coverage_detail);
     std::process::exit(i32::from(campaign.failures != 0));
 }
 
@@ -311,6 +315,9 @@ struct Campaign {
     ffi_matched: u64,
     tolerated: BTreeMap<String, u64>,
     seen_fingerprints: HashSet<String>,
+    /// Which actions and state transitions the campaign has generated, tracked
+    /// separately from source-code coverage (FUZZING.md §12 stage 5).
+    coverage: Coverage,
 }
 
 impl Campaign {
@@ -345,6 +352,10 @@ impl Campaign {
         config: &ExecuteConfig,
     ) {
         self.programs += 1;
+        // Record what the state machine exercised before running it, so the
+        // coverage report reflects every program the campaign generated,
+        // whatever its oracles then made of it.
+        self.coverage.observe(program);
         let artifact = options.artifacts.join(format!("{label}.ndjson"));
         if options.isolate {
             self.run_in_child(program, label, &artifact, options);
@@ -632,7 +643,7 @@ impl Campaign {
         );
     }
 
-    fn report(&self, runs: u64) {
+    fn report(&self, runs: u64, coverage_detail: bool) {
         for (fingerprint, count) in &self.tolerated {
             println!("tolerated {count} occurrence(s) of {fingerprint}");
         }
@@ -641,6 +652,12 @@ impl Campaign {
                 "cross-checked {} program(s) through the C++/FFI interface",
                 self.ffi_matched
             );
+        }
+        println!("{}", self.coverage.summary());
+        if coverage_detail {
+            for line in self.coverage.transition_lines() {
+                println!("  {line}");
+            }
         }
         println!(
             "completed {} run(s) over {} program(s), checked {} solve checkpoint(s) \
@@ -688,6 +705,7 @@ fn parse_args() -> Result<Options, String> {
             Some("--ffi-driver") => {
                 options.ffi_driver = Some(path_value(&mut args, "--ffi-driver")?)
             }
+            Some("--coverage") => options.coverage_detail = true,
             Some("--help" | "-h") => {
                 usage();
                 std::process::exit(0);
@@ -735,7 +753,7 @@ fn usage() {
          \x20                    [--seed-dir DIR]\n\
          \x20                    [--tolerate KIND]... [--histories N]\n\
          \x20                    [--other-backend BINARY] [--isolate] [--timeout SECS]\n\
-         \x20                    [--both-backends] [--ffi-driver BINARY]\n\
+         \x20                    [--both-backends] [--ffi-driver BINARY] [--coverage]\n\
          \x20      vac-api-fuzz --corpus-dir DIR [--veripb PATH] [--failures DIR]\n\
          \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]\n\
          \x20                                          [--other-backend BINARY]\n\

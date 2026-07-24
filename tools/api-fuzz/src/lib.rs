@@ -1,5 +1,6 @@
 //! Model-aware generation and validation of incremental VAC solver API traces.
 
+pub mod coverage;
 pub mod derive;
 pub mod execute;
 pub mod ffi_check;
@@ -11,6 +12,7 @@ pub mod oracle;
 pub mod program;
 pub mod state;
 
+pub use coverage::{ActionKind, Coverage, StateClass};
 pub use derive::{Derived, derive};
 pub use execute::{
     ExecuteConfig, ExecutionFailure, ExecutionReport, SolveCheckpoint, check_determinism,
