@@ -135,6 +135,7 @@ fn choose_action(rng: &mut dyn Choices, state: &ModelState, config: GenerateConf
     }
     choices.extend([7; 3]);
     choices.extend([8; 3]);
+    choices.extend([9; 3]);
 
     match choices[rng.index(choices.len())] {
         0 => add_variable(rng, state),
@@ -186,6 +187,11 @@ fn choose_action(rng: &mut dyn Choices, state: &ModelState, config: GenerateConf
         8 => TraceRecord::SetTolerance {
             value: format!("1/{}", 1u64 << [1, 4, 10, 20][rng.index(4)]),
         },
+        // Arm the solver's own per-iteration exact-dual re-check for the solves
+        // that follow, so the campaign exercises the certificate (including
+        // derived fixing rows) after every EPT step and F∅IC pass, not only at
+        // termination. The default is off, so `true` is the state-changing case.
+        9 => TraceRecord::SetVerifyDualEachIteration { enabled: true },
         _ => unreachable!(),
     }
 }

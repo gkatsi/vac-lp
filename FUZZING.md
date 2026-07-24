@@ -839,8 +839,11 @@ same actions reached by two histories, never inflate the totals.
 Every campaign prints a one-line summary — how many of the action kinds were
 reached, how many distinct transitions, and which actions were never generated —
 and `--coverage` dumps the full `class -> action` matrix. The summary is honest
-about its own generator: it currently reports `SetVerifyDual` as never generated,
-because the weighted generator does not emit per-iteration dual verification.
+about its own generator, and it earned its keep on the first run: it reported
+`SetVerifyDual` as never generated, because the weighted menu did not emit
+per-iteration dual verification. That gap is now closed — the generator emits
+`SetVerifyDualEachIteration(true)`, arming the solver's own exact-dual re-check
+for the solves that follow, so a full sweep now reaches every action kind.
 
 ### 10.5 Scheduled soak
 
