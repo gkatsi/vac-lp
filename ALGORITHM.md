@@ -21,6 +21,9 @@ can bank an integer-valid improvement above the LP relaxation optimum. The
 general guarantee is therefore `delta_zero <= IP_opt`, not necessarily
 `delta_zero <= LP_opt`.
 
+Objective coefficients of either sign are accepted; a negative coefficient is
+handled by a constant shift into an all-non-negative objective (Section 5.3).
+
 ## 2. Normalized Boolean Problem
 
 The library parser accepts LP-style input only when every variable has explicit
@@ -94,6 +97,10 @@ into
 `+c xbar_j`
 
 or do any other `x <-> xbar` transformation.
+
+This is a statement about *constraint-row and direction* coefficients. A
+negative *objective* coefficient is handled separately, by a constant shift in
+cost space rather than a complement variable in the matrix; see Section 5.3.
 
 ## 5. Dual State
 
@@ -190,6 +197,37 @@ when the current `solve()` call finishes.
 
 This is the implemented progress mechanism for arithmetic representability
 failures.
+
+## 5.3 Objective Sign and the Shifted Objective
+
+Objective coefficients of either sign are accepted, but the dual state is
+maintained over a *shifted* objective in which every coefficient is
+non-negative. A negative coefficient `obj[j] = -a` (with `a > 0`) is read as a
+non-negative cost `a` on the `x_j = 0` side, using the identity
+
+`obj[j] x_j = min(obj[j], 0) + |min(obj[j], 0)| xbar_j`.
+
+The constant `min(obj[j], 0)` is collected across all columns, and the
+non-negative remainder is what the signed reduced costs price. So `delta_zero`
+accumulates in the shifted space — raised by `sum_j |min(obj[j], 0)|` — and
+every reported bound is shifted back down by the constant
+
+`sum_j min(obj[j], 0)` (a non-positive number).
+
+This is a cost-space reinterpretation only. It introduces no complement variable
+and no complement row into the working model, and it changes no constraint row:
+directions still carry signed coefficients on the original variables (Section 4).
+
+Reduced-cost fixing (Section 12) compares the shifted `delta_zero` against a
+correspondingly shifted ceiling
+
+`ub' = ub - sum_j min(obj[j], 0)`,
+
+not the raw incumbent upper bound; comparing a shifted `delta_zero` against the
+raw `ub` would over-fix. For a non-negative objective the shift is zero and
+`ub' = ub`, so this is a no-op there. Because existing fixings were validated
+against the current ceiling, the incremental API refuses a new negative-objective
+column once reduced-cost fixing has begun.
 
 ## 6. High-Level Solve Loop
 
