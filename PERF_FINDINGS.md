@@ -74,6 +74,54 @@ and fewer allocations may improve end-to-end time more than solver changes.
 Treat this as a separate workload goal so parser wins are not mistaken for
 propagation wins.
 
+## 5. Memory footprint
+
+A `massif` profile (2026-07-24) put peak resident memory at roughly **810 bytes
+per internal constraint**, scaling linearly: `af-synthesis-stb-50-200-5` peaks at
+392 MB over 482 k internal constraints, `judgment-aggregation-kemeny-00043` at
+4.7 GB over 5.78 M. There is no super-linear blowup — it is a large per-row
+constant times a row count that is itself inflated by materialized bound rows.
+The peak occurs *during solve*, not parse (parser strings are freed by then).
+Every instance in the corpus has all constraint coefficients in {−1, 0, +1}.
+
+Peak attribution (from the `af` snapshot, representative):
+
+| allocator | ~MB | note |
+| --- | --- | --- |
+| `Solver::from_model_with_budget` (CSR + initial buffers) | 130 | matrix build + index/dual init |
+| `ConstraintSlack::new` — seven `Vec<i64>` | 81 | residual / lhs_max / lhs_min / max_abs + three `base_*` reset snapshots |
+| `Direction` + `ConflictBuffers` | 46 | conflict working buffers |
+| `ConstraintMatrix::fold_below_wall_into` | 29 | folded working matrix (third matrix copy) |
+| `build_csc_into` (CSC transpose) | 24 | duplicates the CSR coefficients |
+| raw input `String` | 22 | still alive through the solve |
+| `ReducedCosts`, `PropQueue` | 14 | dual + queue state |
+
+Roughly 73% of the internal constraints are trivial single-variable domain rows
+(`x ≥ 0`, `−x ≥ −1`): judgment materializes ~4.2 M of them out of 5.78 M, each
+carrying full `ConstraintSlack` (56 B) and `rc_slack` (16 B) state.
+
+Candidates, with the direction decided on 2026-07-24:
+
+- **(5a, top priority) Represent box-bound rows implicitly instead of
+  materializing them.** These ~73% of rows dominate the per-constraint mass. The
+  algorithm currently relies on explicit domain rows for dual pricing, so this is
+  an algorithmic change, not a refactor. Recent work has already removed most uses
+  of the dual multiplier of a box-bound constraint (see the box-mass oracle-bug
+  fix and `decomposition_chain_multipliers`); the next step is to examine the
+  *last remaining use* of those box-bound multipliers and fold it entirely into
+  the reduced cost, after which the explicit rows need not be stored at all. This
+  is the memory direction to pursue first.
+- **(5b, do immediately) Drop the raw input `String` after parsing.** It is a
+  `main` local held until program exit for no reason; `parse_cli_input` returns an
+  owned `Model`. Frees ~22 MB on `af`, ~115 MB on judgment. Trivial, zero risk.
+- **(rejected) Narrow the coefficient / slack integer widths (`i64` → `i8`/`i32`)
+  exploiting unit coefficients.** Largest raw byte lever, but risky and unsound in
+  general: the solver must keep working when coefficients are not all ±1, so a
+  representation keyed on unit coefficients is not acceptable.
+- **(rejected) Drop the three `base_*` reset snapshots in `ConstraintSlack`** (recompute
+  on reset) and **(rejected) drop the duplicated CSC `coeff`** (look up via CSR).
+  Both are deliberate speed/memory tradeoffs and are not worth reversing.
+
 ## Recommended next experiment
 
 Choose the follow-up by workload goal. For end-to-end performance on the slow
@@ -82,6 +130,9 @@ corpus time is in instances with no projection-driven virtual-set updates, and
 the slowest such cases expose parsing, allocation, sorting, and sparse-matrix
 construction costs. For projection-heavy MaxSAT workloads, measure the
 breakpoint representation work in item 2 before trying a trajectory-changing
-algorithmic experiment. The rejected ordered conflict index, direct-row
-iteration measurement, completed candidate proxy, guided propagation replay,
-and conservative replay-call skipping are recorded in `NOTEBOOK.md`.
+algorithmic experiment. To reduce peak memory on the large instances, item 5:
+land the trivial input-`String` drop (5b) first, then pursue implicit box-bound
+rows (5a) by folding the last box-bound dual-multiplier use into the reduced
+cost. The rejected ordered conflict index, direct-row iteration measurement,
+completed candidate proxy, guided propagation replay, and conservative
+replay-call skipping are recorded in `NOTEBOOK.md`.
