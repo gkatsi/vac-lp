@@ -546,6 +546,26 @@ add, ~1.3%) is still deferred: moving it to native dyadic narrows i64 overflow
 headroom versus the current i128 fallback, a non-bit-identical change on a
 correctness-critical path.
 
+#### Rejected: `in_queue` flag as `Vec<u8>` instead of `Vec<bool>` (2026-07-24)
+
+`PropQueue::in_queue` is the dedup flag touched by `enqueue`/`dequeue`/`cancel`/
+`clear`; the profile of `problem` puts those ops at roughly 8–10% combined, so the
+flag load is visible. `PERF_FINDINGS` item 1 proposed comparing the flag's
+representation against `Vec<u8>`, on the premise that `Vec<bool>` is bit-packed and
+`u8` is a "larger" representation that might trade codegen for cache traffic.
+
+That premise is simply wrong: Rust's `Vec<bool>` is **one byte per element** —
+byte-identical layout to `Vec<u8>` — so there is no footprint difference to trade,
+only a codegen difference (a `bool` load carries the 0/1 validity invariant; a `u8`
+needs an explicit `!= 0`). After optimization these are equivalent. Swapping the
+field to `Vec<u8>` (with `== 0` / `!= 0` / `0` / `1` in place of the bool literals)
+was **bit-identical** on all four regression instances, as expected — semantics
+unchanged. Benchmarks confirmed no effect: on `problem` (projection-heavy, where the
+flag work is most visible) seven steady alternating pinned pairs split 4/3 with means
+6.323 s vs 6.331 s (0.13%); on `af` (clause-heavy) four steady pairs meant 2.643 s
+vs 2.645 s (0.08%). Both within noise. Reverted; item 1 closed. Lesson: `Vec<bool>`
+in Rust is not a bitset, so "bool vs u8" is never a cache-footprint question.
+
 #### Exact-arithmetic work
 
 The active scalar abstraction and native dyadic arithmetic removed most

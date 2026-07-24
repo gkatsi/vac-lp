@@ -8,17 +8,7 @@ Profile the current binary before choosing an item. The ideas are ordered by
 the present estimate of value and tractability, but profiles and solver changes
 can invalidate that ordering.
 
-## 1. Compare the `in_queue` flag representation
-
-The `VecDeque`-to-cursor-vector replacement for `PropQueue` landed on
-2026-07-24 (bit-identical, ~1.02--1.05x on `problem.lp`; see `NOTEBOOK.md`).
-The remaining untried piece is the flag representation: compare the bit-packed
-`in_queue: Vec<bool>` with `Vec<u8>`. The `problem.lp.xz` profile contains
-visible `Vec<bool>` indexing work, but the larger representation can increase
-cache traffic on constraint-heavy inputs, so measure both the projection-heavy
-and the clause-heavy workloads before deciding.
-
-## 2. Avoid constructing variable names when debug output is disabled
+## 1. Avoid constructing variable names when debug output is disabled
 
 `Solver::solve_impl` unconditionally calls `internal_var_names`, cloning or
 formatting one `String` per variable before entering VAC. The VAC propagation,
@@ -32,7 +22,7 @@ When debug output is disabled, pass an empty name slice into the solve-time
 formatting. Check proof and certificate paths separately: they construct names
 outside this solve-time debug path and must retain their current output.
 
-## 3. Avoid rational work in the breakpoint sweep (mostly done)
+## 2. Avoid rational work in the breakpoint sweep (mostly done)
 
 The projection breakpoint sweep is the main deliberate rational residue on the
 dyadic path. Two of the three pieces are done, both **bit-identical** (see
@@ -55,7 +45,7 @@ separately-validated pass. Still most attractive for rational-oracle
 upper-bound runs, where the division reduction does not help (that backend is
 `Ratio` already) but the ordering change does.
 
-## 4. Algorithmic experiments
+## 3. Algorithmic experiments
 
 The following may reduce the number or cost of full propagation passes, but all
 can change the solver trajectory:
@@ -77,7 +67,7 @@ tick-weighted version is preferable in principle but should wait until tick
 calibration and profile coverage are sufficient. Compare certified bound
 progress per wall-clock time, not just gain per projection.
 
-## 5. Parser work
+## 4. Parser work
 
 For parse-heavy inputs, variable registration with a faster deterministic hash
 and fewer allocations may improve end-to-end time more than solver changes.
@@ -87,11 +77,11 @@ propagation wins.
 ## Recommended next experiment
 
 Choose the follow-up by workload goal. For end-to-end performance on the slow
-MIPLIB subset, profile parser and model construction in item 5: most of the
+MIPLIB subset, profile parser and model construction in item 4: most of the
 corpus time is in instances with no projection-driven virtual-set updates, and
 the slowest such cases expose parsing, allocation, sorting, and sparse-matrix
 construction costs. For projection-heavy MaxSAT workloads, measure the
-breakpoint representation work in item 3 before trying a trajectory-changing
+breakpoint representation work in item 2 before trying a trajectory-changing
 algorithmic experiment. The rejected ordered conflict index, direct-row
 iteration measurement, completed candidate proxy, guided propagation replay,
 and conservative replay-call skipping are recorded in `NOTEBOOK.md`.
