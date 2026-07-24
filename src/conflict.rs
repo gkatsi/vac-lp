@@ -365,8 +365,11 @@ fn candidate_proxy_score(
 }
 
 pub(crate) struct ConflictBuffers {
-    best_dir: Direction,
-    fallback_dir: Direction,
+    /// Preserves the first candidate (the pre-resolution direction) across the
+    /// resolution loop, which mutates the working direction into the second
+    /// candidate. After selection it holds the runner-up, so `select_fallback`
+    /// can swap it back into the working direction.
+    snapshot: Direction,
     fallback_available: bool,
     candidate_breakpoints: Vec<(f64, f64)>,
     marked: Vec<u32>,
@@ -386,8 +389,7 @@ pub(crate) struct ConflictDiagnostics {
 impl ConflictBuffers {
     pub(crate) fn new(num_vars: usize, num_constraints: usize) -> Self {
         Self {
-            best_dir: Direction::new(num_vars, num_constraints),
-            fallback_dir: Direction::new(num_vars, num_constraints),
+            snapshot: Direction::new(num_vars, num_constraints),
             fallback_available: false,
             candidate_breakpoints: Vec::new(),
             marked: vec![0; num_vars],
@@ -401,54 +403,78 @@ impl ConflictBuffers {
         self.diagnostics
     }
 
-    fn consider_candidate(
+    /// Score a candidate aggregation, or `None` if it is not a direction.
+    ///
+    /// A candidate is an aggregation that the crisp closure already violates,
+    /// which is what an effective RHS above zero says. Resolution does not
+    /// preserve that: cancelling a variable against a reason that propagated it
+    /// with slack to spare spends the slack, and the resolvent can come out
+    /// satisfied — `Σ c_j x_j ≥ R` with `R ≤ 0` and every `c_j ≥ 0` is true of
+    /// every point in the box. Such an aggregation is not a direction, so it
+    /// scores `None`: every positive step along it lowers δ_∅.
+    fn score_candidate(
         &mut self,
         dir: &Direction,
         rc: &ReducedCosts,
         rc_fixed_set: &[Option<bool>],
-        best_score: &mut Option<f64>,
-        fallback_score: &mut Option<f64>,
-    ) {
-        // A candidate is an aggregation that the crisp closure already
-        // violates, which is what an effective RHS above zero says. Resolution
-        // does not preserve that: cancelling a variable against a reason that
-        // propagated it with slack to spare spends the slack, and the resolvent
-        // can come out satisfied — `Σ c_j x_j ≥ R` with `R ≤ 0` and every
-        // `c_j ≥ 0` is true of every point in the box. Such an aggregation is
-        // not a direction, so do not record it as one: every positive step
-        // along it lowers δ_∅.
+    ) -> Option<f64> {
         if effective_rhs_fixed(dir, rc_fixed_set).is_none_or(|r| r <= ActiveScalar::zero()) {
-            return;
+            return None;
         }
-        let Some(score) =
-            candidate_proxy_score(dir, rc, rc_fixed_set, &mut self.candidate_breakpoints)
-        else {
-            return;
-        };
-        if best_score.as_ref().is_none_or(|best| score > *best) {
-            if best_score.is_some() {
-                self.fallback_dir.copy_from_active(&self.best_dir);
-                *fallback_score = *best_score;
+        candidate_proxy_score(dir, rc, rc_fixed_set, &mut self.candidate_breakpoints)
+    }
+
+    /// Place the winning candidate in `dir` and the runner-up in `snapshot`,
+    /// returning the winning score.
+    ///
+    /// Conflict analysis produces at most two candidates: the first is preserved
+    /// in `snapshot` (the resolution loop having mutated the working direction
+    /// into the second, which is left in `dir`). The winner is selected by
+    /// strictly-greater score, so a tie keeps the first candidate — matching the
+    /// previous selection order. Swapping rather than copying leaves the winner
+    /// in `dir` without an extra active-support copy of either candidate.
+    fn select_candidate(
+        &mut self,
+        dir: &mut Direction,
+        score_first: Option<f64>,
+        score_second: Option<f64>,
+    ) -> Option<f64> {
+        self.fallback_available = false;
+        match (score_first, score_second) {
+            (None, None) => None,
+            (None, Some(second)) => {
+                // The second candidate already occupies `dir`; no runner-up.
+                Some(second)
             }
-            *best_score = Some(score);
-            self.best_dir.copy_from_active(dir);
-        } else if fallback_score
-            .as_ref()
-            .is_none_or(|fallback| score > *fallback)
-        {
-            *fallback_score = Some(score);
-            self.fallback_dir.copy_from_active(dir);
+            (Some(first), None) => {
+                // Only the first candidate is a direction; bring it back.
+                std::mem::swap(dir, &mut self.snapshot);
+                Some(first)
+            }
+            (Some(first), Some(second)) => {
+                self.fallback_available = true;
+                if second > first {
+                    // Second wins and already occupies `dir`; first is the
+                    // runner-up in `snapshot`.
+                    Some(second)
+                } else {
+                    // First wins; swap it into `dir`, leaving the second in
+                    // `snapshot` as the runner-up.
+                    std::mem::swap(dir, &mut self.snapshot);
+                    Some(first)
+                }
+            }
         }
     }
 
     /// Replace the proxy winner with the runner-up after exact validation has
     /// discarded the winner. Conflict analysis currently produces at most two
-    /// candidates, so one reusable fallback direction is sufficient.
+    /// candidates, so one reusable runner-up snapshot is sufficient.
     pub(crate) fn select_fallback(&mut self, dir: &mut Direction) -> bool {
         if !std::mem::take(&mut self.fallback_available) {
             return false;
         }
-        std::mem::swap(dir, &mut self.fallback_dir);
+        std::mem::swap(dir, &mut self.snapshot);
         true
     }
 
@@ -744,10 +770,12 @@ pub(crate) fn analyze_conflict_with_buffers(
             .join(", ")
     );
 
-    let mut best_score: Option<f64> = None;
-    let mut fallback_score: Option<f64> = None;
-    buffers.fallback_available = false;
-    buffers.consider_candidate(dir, rc, rc_fixed_set, &mut best_score, &mut fallback_score);
+    // Score the first candidate (the pre-resolution direction) and preserve it,
+    // since the resolution loop below mutates `dir` into the second candidate.
+    let score_first = buffers.score_candidate(dir, rc, rc_fixed_set);
+    if score_first.is_some() {
+        buffers.snapshot.copy_from_active(dir);
+    }
 
     let _ = theta;
     let mut resolution_progress = false;
@@ -950,21 +978,21 @@ pub(crate) fn analyze_conflict_with_buffers(
         }
     }
 
-    if resolution_progress {
-        buffers.consider_candidate(dir, rc, rc_fixed_set, &mut best_score, &mut fallback_score);
-    }
-
-    buffers.fallback_available = fallback_score.is_some();
-    if best_score.is_some() {
-        std::mem::swap(dir, &mut buffers.best_dir);
-    }
+    // Score the second candidate (the resolved direction, now in `dir`) and
+    // place the winner in `dir`, leaving the runner-up in `snapshot`.
+    let score_second = if resolution_progress {
+        buffers.score_candidate(dir, rc, rc_fixed_set)
+    } else {
+        None
+    };
+    let best_score = buffers.select_candidate(dir, score_first, score_second);
 
     // Defensive check: discard direction if R ≤ 0. Use the *effective* RHS —
     // the raw `dir.rhs` with every crisp closure fact (rc-fixed and BC-forced)
     // folded in. Those facts are not resolved into `dir.rhs` (the wall sits
     // above them, so CA folds rather than resolves them), so the raw `dir.rhs`
     // understates the true RHS; comparing it to zero would wrongly abort an
-    // otherwise valid direction. `consider_candidate` scores with the same
+    // otherwise valid direction. `score_candidate` scores with the same
     // effective RHS.
     let effective_rhs = effective_rhs_fixed(dir, rc_fixed_set);
     if effective_rhs.is_none_or(|r| r <= zero) {
@@ -1034,32 +1062,28 @@ mod tests {
     fn candidate_proxy_retains_runner_up() {
         let rc = ReducedCosts::new(&[2], 0);
         let mut buffers = super::ConflictBuffers::new(1, 0);
-        let mut best_score = None;
-        let mut fallback_score = None;
 
-        let mut winner = Direction::new(1, 0);
-        winner.rhs = r(1);
-        winner.set_coeff_with_source(VarId(0), r(1), None);
-        buffers.consider_candidate(&winner, &rc, &[None], &mut best_score, &mut fallback_score);
+        // First candidate: the pre-resolution direction, preserved in `snapshot`.
+        let mut first = Direction::new(1, 0);
+        first.rhs = r(1);
+        first.set_coeff_with_source(VarId(0), r(1), None);
+        let score_first = buffers.score_candidate(&first, &rc, &[None]);
+        buffers.snapshot.copy_from_active(&first);
 
-        let mut runner_up = Direction::new(1, 0);
-        runner_up.rhs = r(1);
-        runner_up.set_coeff_with_source(VarId(0), r(2), None);
-        buffers.consider_candidate(
-            &runner_up,
-            &rc,
-            &[None],
-            &mut best_score,
-            &mut fallback_score,
-        );
+        // Second candidate: the resolved direction, left in the working `dir`.
+        let mut dir = Direction::new(1, 0);
+        dir.rhs = r(1);
+        dir.set_coeff_with_source(VarId(0), r(2), None);
+        let score_second = buffers.score_candidate(&dir, &rc, &[None]);
 
-        buffers.fallback_available = fallback_score.is_some();
-        let mut selected = Direction::new(1, 0);
-        std::mem::swap(&mut selected, &mut buffers.best_dir);
-        assert_eq!(selected.coeff(VarId(0)), r(1));
-        assert!(buffers.select_fallback(&mut selected));
-        assert_eq!(selected.coeff(VarId(0)), r(2));
-        assert!(!buffers.select_fallback(&mut selected));
+        let selected = buffers.select_candidate(&mut dir, score_first, score_second);
+        assert!(selected.is_some());
+        // The first candidate scores higher, so it wins and lands in `dir`; the
+        // second is retained as the runner-up.
+        assert_eq!(dir.coeff(VarId(0)), r(1));
+        assert!(buffers.select_fallback(&mut dir));
+        assert_eq!(dir.coeff(VarId(0)), r(2));
+        assert!(!buffers.select_fallback(&mut dir));
     }
 
     /// Resolution can produce an aggregation the box already satisfies, once a
@@ -1070,35 +1094,32 @@ mod tests {
     fn a_resolvent_the_box_already_satisfies_is_not_a_candidate() {
         let rc = ReducedCosts::new(&[2], 0);
         let mut buffers = super::ConflictBuffers::new(1, 0);
-        let mut best_score = None;
-        let mut fallback_score = None;
 
-        let mut conflicting = Direction::new(1, 0);
-        conflicting.rhs = r(1);
-        conflicting.set_coeff_with_source(VarId(0), r(1), None);
-        buffers.consider_candidate(
-            &conflicting,
-            &rc,
-            &[None],
-            &mut best_score,
-            &mut fallback_score,
-        );
+        let mut first = Direction::new(1, 0);
+        first.rhs = r(1);
+        first.set_coeff_with_source(VarId(0), r(1), None);
+        let score_first = buffers.score_candidate(&first, &rc, &[None]);
+        buffers.snapshot.copy_from_active(&first);
 
         // `x_0 ≥ -5`: satisfied by every point of the box, so no step along it
         // can gain bound.
-        let mut vacuous = Direction::new(1, 0);
-        vacuous.rhs = r(-5);
-        vacuous.set_coeff_with_source(VarId(0), r(1), None);
-        buffers.consider_candidate(&vacuous, &rc, &[None], &mut best_score, &mut fallback_score);
-
+        let mut dir = Direction::new(1, 0);
+        dir.rhs = r(-5);
+        dir.set_coeff_with_source(VarId(0), r(1), None);
+        let score_second = buffers.score_candidate(&dir, &rc, &[None]);
         assert!(
-            fallback_score.is_none(),
+            score_second.is_none(),
+            "a vacuous resolvent was scored as a candidate"
+        );
+
+        let selected = buffers.select_candidate(&mut dir, score_first, score_second);
+        assert!(selected.is_some());
+        assert!(
+            !buffers.fallback_available,
             "a vacuous resolvent was kept as the runner-up"
         );
-        buffers.fallback_available = fallback_score.is_some();
-        let mut selected = Direction::new(1, 0);
-        std::mem::swap(&mut selected, &mut buffers.best_dir);
-        assert_eq!(selected.rhs, r(1));
-        assert!(!buffers.select_fallback(&mut selected));
+        // The first candidate is the only direction, so it wins and lands in `dir`.
+        assert_eq!(dir.rhs, r(1));
+        assert!(!buffers.select_fallback(&mut dir));
     }
 }

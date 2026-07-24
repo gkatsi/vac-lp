@@ -432,6 +432,40 @@ neutral (0.999x over ten pairs, within noise), as expected where knapsack
 arithmetic rather than the queue is the critical path. `very-long-running` runs
 in 0.03 s, below the timing floor. No instance regressed. Retained.
 
+#### Conflict candidates: one runner-up snapshot replaces two copies (2026-07-24)
+
+Conflict analysis produces at most two candidates: the pre-resolution direction
+and the post-resolution resolvent. Selection used two spare `Direction` buffers
+(`best_dir`, `fallback_dir`) and copied candidates between them with
+`copy_from_active` — up to three active-support copies when the second candidate
+won (promote first to best, demote it to fallback, promote second to best), two
+when the first won. The `problem.lp.xz` profile attributed roughly 1.0% self
+time to `copy_from_active` and part of another 0.6% to `reset`.
+
+The pre-resolution candidate must be preserved across the resolution loop (which
+mutates the working direction into the second candidate), so one snapshot is
+unavoidable. Everything else is now swaps: the winner is left in the working
+direction and the runner-up in the single `snapshot` buffer, so no candidate is
+copied a second time. `fallback_dir` and `best_dir` collapse into one buffer.
+
+This is not bit-identical. The selected direction previously always came from
+`copy_from_active`, which strips dirty-list entries whose coefficient resolution
+drove back to zero; leaving the resolvent in place keeps those stale entries, so
+`cancel_direction_domain_waste` — which charges and iterates over
+`dir.dirty_slacks()` — does a little more work. The effect is tiny and additive:
+`problem` moved by +1690 ticks on 1.37e9, `judgment` by +9, with `af` and
+`very-long-running` unchanged. Every bound is identical and still dual-certified
+(regression VAC-consistent), and iteration and resolution counts are unchanged;
+only the tick total shifts, to match the extra sweep iteration. No fixture pins
+the old totals.
+
+Eight alternating pinned pairs on `problem` measured 6.881 s baseline versus
+6.791 s (geometric mean 1.012x, 6 of 8 pairs). The conflict-light `judgment`
+(728 resolutions, versus 63881 on `problem`) and the knapsack-dominated `af`
+were neutral (0.999x and 1.003x). The win tracks conflict-analysis volume, as
+expected. Retained: a small win where conflict analysis is hot, neutral
+elsewhere, and one fewer direction buffer.
+
 #### Exact-arithmetic work
 
 The active scalar abstraction and native dyadic arithmetic removed most
