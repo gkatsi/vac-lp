@@ -6,10 +6,10 @@ use std::time::Duration;
 use vac_lp::api_trace::TraceRecord;
 
 use vac_api_fuzz::{
-    ApiProgram, DEFAULT_TIMEOUT, Derived, ExecuteConfig, ExecutionFailure, GenerateConfig,
-    Isolated, Reproducer, backend, check_determinism, completed_trace, derive, execute, generate,
-    generate_from_bytes, is_finding, minimize_failure_with, mutate, other_backend,
-    program_is_valid, replay_command, run_isolated,
+    ApiProgram, DEFAULT_TIMEOUT, Derived, ExecuteConfig, ExecutionFailure, FfiOutcome,
+    GenerateConfig, Isolated, Reproducer, backend, check_determinism, check_ffi_contract,
+    completed_trace, derive, execute, generate, generate_from_bytes, is_finding,
+    minimize_failure_with, mutate, other_backend, program_is_valid, replay_command, run_isolated,
 };
 
 struct Options {
@@ -40,6 +40,10 @@ struct Options {
     both_backends: bool,
     /// How long a child may run before it is killed and reported as a timeout.
     timeout: Duration,
+    /// The C++/FFI program driver. When set, every FFI-comparable program is
+    /// also driven through the bridge and its caller-visible observations are
+    /// checked against a native reference run of the same history.
+    ffi_driver: Option<PathBuf>,
 }
 
 impl Default for Options {
@@ -63,6 +67,7 @@ impl Default for Options {
             isolate: false,
             both_backends: false,
             timeout: DEFAULT_TIMEOUT,
+            ffi_driver: None,
         }
     }
 }
@@ -302,6 +307,8 @@ struct Campaign {
     checkpoints: usize,
     proofs: usize,
     failures: u64,
+    /// Programs whose caller-visible observations the FFI interface reproduced.
+    ffi_matched: u64,
     tolerated: BTreeMap<String, u64>,
     seen_fingerprints: HashSet<String>,
 }
@@ -341,11 +348,62 @@ impl Campaign {
         let artifact = options.artifacts.join(format!("{label}.ndjson"));
         if options.isolate {
             self.run_in_child(program, label, &artifact, options);
-            self.run_on_other_backend(program, label, &artifact, options);
-            return;
+        } else {
+            self.run_here(program, label, &artifact, options, config);
         }
-        self.run_here(program, label, &artifact, options, config);
         self.run_on_other_backend(program, label, &artifact, options);
+        self.run_ffi_check(program, label, &artifact, options);
+    }
+
+    /// Drive an FFI-comparable program through the C++ bridge and require its
+    /// caller-visible observations to match a native reference run of the same
+    /// history (§3.2, §10.3). A divergence is a boundary defect; a program the
+    /// bridge cannot represent with equivalent semantics is skipped.
+    fn run_ffi_check(
+        &mut self,
+        program: &ApiProgram,
+        label: &str,
+        artifact: &Path,
+        options: &Options,
+    ) {
+        let Some(driver) = &options.ffi_driver else {
+            return;
+        };
+        let outcome =
+            check_ffi_contract(program, driver, options.timeout).unwrap_or_else(|error| {
+                fail(&format!(
+                    "cannot run FFI driver {}: {error}",
+                    driver.display()
+                ));
+            });
+        match &outcome {
+            FfiOutcome::NotApplicable => {}
+            FfiOutcome::Matched { .. } => self.ffi_matched += 1,
+            _ => {
+                if let Some((kind, message)) = outcome.finding() {
+                    // An earlier passing oracle may have discarded the artifact,
+                    // so restore it before preserving: `preserve` copies it if
+                    // the minimizer cannot reproduce the finding to shrink it.
+                    program.write_ndjson(artifact).unwrap_or_else(|error| {
+                        fail(&format!("{}: {error}", artifact.display()));
+                    });
+                    self.preserve(
+                        &Finding {
+                            kind: kind.to_owned(),
+                            message,
+                        },
+                        &format!("{label}-ffi"),
+                        program,
+                        artifact,
+                        options,
+                        &Reproducer::Ffi {
+                            driver: driver.clone(),
+                            timeout: options.timeout,
+                        },
+                    );
+                }
+            }
+        }
     }
 
     fn run_here(
@@ -578,6 +636,12 @@ impl Campaign {
         for (fingerprint, count) in &self.tolerated {
             println!("tolerated {count} occurrence(s) of {fingerprint}");
         }
+        if self.ffi_matched != 0 {
+            println!(
+                "cross-checked {} program(s) through the C++/FFI interface",
+                self.ffi_matched
+            );
+        }
         println!(
             "completed {} run(s) over {} program(s), checked {} solve checkpoint(s) \
              and {} proof(s), found {} failure(s)",
@@ -620,6 +684,9 @@ fn parse_args() -> Result<Options, String> {
             }
             Some("--other-backend") => {
                 options.other_backend = Some(path_value(&mut args, "--other-backend")?)
+            }
+            Some("--ffi-driver") => {
+                options.ffi_driver = Some(path_value(&mut args, "--ffi-driver")?)
             }
             Some("--help" | "-h") => {
                 usage();
@@ -668,7 +735,7 @@ fn usage() {
          \x20                    [--seed-dir DIR]\n\
          \x20                    [--tolerate KIND]... [--histories N]\n\
          \x20                    [--other-backend BINARY] [--isolate] [--timeout SECS]\n\
-         \x20                    [--both-backends]\n\
+         \x20                    [--both-backends] [--ffi-driver BINARY]\n\
          \x20      vac-api-fuzz --corpus-dir DIR [--veripb PATH] [--failures DIR]\n\
          \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]\n\
          \x20                                          [--other-backend BINARY]\n\

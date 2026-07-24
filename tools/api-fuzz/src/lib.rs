@@ -2,6 +2,7 @@
 
 pub mod derive;
 pub mod execute;
+pub mod ffi_check;
 pub mod generate;
 pub mod isolate;
 pub mod minimize;
@@ -15,6 +16,7 @@ pub use execute::{
     ExecuteConfig, ExecutionFailure, ExecutionReport, SolveCheckpoint, check_determinism,
     completed_trace, execute, execute_in_memory, is_finding,
 };
+pub use ffi_check::{FfiOutcome, check_ffi_contract};
 
 /// The scalar backend this binary was built against. A trace's observations are
 /// this backend's — two backends agree on whether a bound is *valid*, not on

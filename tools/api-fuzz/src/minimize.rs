@@ -17,6 +17,10 @@ pub enum Reproducer {
     /// kills or hangs the process running it: in-process, the first trial that
     /// still reproduces would take the minimizer down with it.
     Isolated { binary: PathBuf, timeout: Duration },
+    /// By re-running the C++/FFI cross-check. Required to shrink an
+    /// `FfiContractMismatch` or driver failure, which surfaces only from
+    /// comparing the two interfaces and not from any single in-process run.
+    Ffi { driver: PathBuf, timeout: Duration },
 }
 
 /// Everything a trial needs, kept together so the shrinking passes take one
@@ -51,6 +55,19 @@ impl Trials<'_> {
                 // A child that cannot be spawned at all says nothing about the
                 // candidate, so the trial is not taken as a reproduction.
                 run_isolated(command, *timeout).is_ok_and(|outcome| outcome.kind() == self.expected)
+            }
+            Reproducer::Ffi { driver, timeout } => {
+                // A trial reproduces only if the FFI cross-check still reports a
+                // finding of the same kind. A shrink that renders the program
+                // not FFI-comparable produces no finding and is not a
+                // reproduction, so ddmin will not accept it.
+                crate::ffi_check::check_ffi_contract(program, driver, *timeout).is_ok_and(
+                    |outcome| {
+                        outcome
+                            .finding()
+                            .is_some_and(|(kind, _)| kind == self.expected)
+                    },
+                )
             }
         }
     }

@@ -94,6 +94,15 @@ binary-smoke:
     - cargo run -p vac-lp --bin vac-lp -- --clamp --output-format json instances/fixtures/worked_example.lp
     - ./scripts/build_ffi_driver.sh
     - ./target/release/vac-lp-ffi --clamp instances/fixtures/worked_example.lp
+    # Build the C++/FFI program driver and cross-check the bridge against the
+    # native API over a short campaign (FUZZING.md §3.2, §10.3). The FFI oracle
+    # needs no proof checker, so VeriPbUnavailable is tolerated here; a genuine
+    # boundary mismatch still fails the campaign.
+    - ./scripts/build_ffi_api_driver.sh
+    - cargo run -p vac-api-fuzz -- --seed 1 --runs 60 --histories 1
+      --tolerate VeriPbUnavailable --artifacts target/api-fuzz
+      --failures target/api-fuzz-failures
+      --ffi-driver ./target/release/vac-lp-api-ffi
     - cargo build -p vac-calibrate
 
 # ── Bench (compile check only) ────────────────────────────────────────────────

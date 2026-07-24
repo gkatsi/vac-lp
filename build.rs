@@ -6,4 +6,5 @@ fn main() {
     println!("cargo:rerun-if-changed=src/ffi.rs");
     println!("cargo:rerun-if-changed=cxx/src/test.cc");
     println!("cargo:rerun-if-changed=cxx/src/driver.cc");
+    println!("cargo:rerun-if-changed=cxx/src/api_driver.cc");
 }

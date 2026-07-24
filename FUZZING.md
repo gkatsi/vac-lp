@@ -140,8 +140,15 @@ values.
 
 The first driver calls the Rust API in-process. Further drivers should use:
 
-- the C++ interface, preferably in a subprocess so boundary failures and signals
-  are isolated;
+- the C++ interface, in a subprocess so boundary failures and signals are
+  isolated. This is `cxx/src/api_driver.cc`: it replays a bridged history and
+  prints one canonical caller-visible observation per solve, which `ffi_check.rs`
+  compares against a native reference run of the same history (enabled with
+  `--ffi-driver`). Only the operations the bridge exposes with equivalent
+  semantics are compared; a program's semantics-changing modes (`set_pure_lp`,
+  `set_fold_min`, `set_tolerance`, per-iteration dual verification) are not on
+  the bridge, so they are dropped and the remaining bridged operations are
+  compared under the reduced history, which both interfaces run identically;
 - the default dyadic backend;
 - the exact rational backend; and
 - VeriPB as the integer lower-bound proof checker.
@@ -824,7 +831,10 @@ tools/api-fuzz/
   src/oracle.rs                  VeriPB, incumbent, and exact dual checks
   src/minimize.rs                Dependency-aware minimizer
   src/isolate.rs                 Child-process execution under a wall clock
+  src/ffi_check.rs               C++/FFI cross-check against the native API
   src/corpus.rs                  Trace import/export and deduplication
+cxx/src/api_driver.cc            C++/FFI program driver (replays a bridged history)
+scripts/build_ffi_api_driver.sh  Builds the C++/FFI program driver
 fuzz/
   Cargo.toml                     Own workspace: nightly, sanitizer-instrumented
   fuzz_targets/api_program.rs    libFuzzer frontend
@@ -840,7 +850,7 @@ the same action semantics.
 
 ### What has landed
 
-Stages 1 to 3 are complete in `tools/api-fuzz`; stage 4 has begun.
+Stages 1 to 4 are complete in `tools/api-fuzz`; stage 5 has begun.
 
 - **Stage 1** — the model-aware generator, the model mirror, the incumbent
   witness, and the per-program VeriPB check.
@@ -857,8 +867,11 @@ Stages 1 to 3 are complete in `tools/api-fuzz`; stage 4 has begun.
   (`fuzz/fuzz_targets/api_program.rs`); the second-stage `--corpus-dir`
   revalidation that gives a saved corpus the oracles the hot path skips
   (§10.2); subprocess isolation with wall-clock timeouts, under `--isolate`,
-  including isolated shrinking (§10.3); and dyadic/rational campaign
-  coordination, under `--both-backends` (§5.5). The C++ driver is not started.
+  including isolated shrinking (§10.3); dyadic/rational campaign coordination,
+  under `--both-backends` (§5.5); and the C++/FFI program driver
+  (`cxx/src/api_driver.cc`), which replays a bridged history and whose
+  caller-visible observations are cross-checked against a native reference run
+  under `--ffi-driver` (`ffi_check.rs`, §3.2, §10.3).
 
 Of stage 5, fingerprint deduplication and promotion to
 `instances/incremental-fixtures/` are in; a short campaign runs in ordinary CI
@@ -923,6 +936,13 @@ observations are a sibling of the fixture rather than part of it.
   operations whose contract requires equivalent caller-visible behavior under
   the same history.
 - Add dyadic/rational campaign coordination.
+
+All four have landed. The C++ driver is `cxx/src/api_driver.cc`, built by
+`scripts/build_ffi_api_driver.sh`; `--ffi-driver` runs it as a subprocess and
+`ffi_check.rs` compares its per-solve observations against a native reference
+run, stripping the semantics-changing modes the bridge does not expose so only
+equivalent-contract operations are compared. `binary-smoke` builds it and runs
+a short cross-check in CI.
 
 ### Stage 5: Continuous operation
 

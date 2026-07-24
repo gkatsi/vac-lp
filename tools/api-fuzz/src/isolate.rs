@@ -104,8 +104,19 @@ pub fn replay_command(
     command
 }
 
-/// Run `command` to completion, or kill it once `timeout` has passed, and read
-/// what it said.
+/// What a child process left behind: how it exited and everything it wrote to
+/// stdout. A timed-out child reports `timed_out` and whatever it managed to
+/// print before it was killed.
+#[derive(Debug, Clone)]
+pub struct Captured {
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    pub stdout: String,
+    pub timed_out: Option<Duration>,
+}
+
+/// Run `command` to completion, or kill it once `timeout` has passed, and return
+/// how it exited together with its stdout.
 ///
 /// The child's stdout is collected to a temporary file rather than a pipe. A
 /// pipe would be the obvious choice for one line of output, but the parent
@@ -113,7 +124,7 @@ pub fn replay_command(
 /// the buffer would block forever — deadlocking exactly the case this exists to
 /// catch. Its stderr is left alone, so a campaign's own progress reporting
 /// still reaches the terminal.
-pub fn run_isolated(mut command: Command, timeout: Duration) -> io::Result<Isolated> {
+pub fn capture(mut command: Command, timeout: Duration) -> io::Result<Captured> {
     let captured = tempfile::NamedTempFile::new()?;
     let path: PathBuf = captured.path().to_owned();
     command.stdout(Stdio::from(captured.reopen()?));
@@ -121,9 +132,15 @@ pub fn run_isolated(mut command: Command, timeout: Duration) -> io::Result<Isola
 
     let started = Instant::now();
     let mut child = command.spawn()?;
-    let status = loop {
+    loop {
         if let Some(status) = child.try_wait()? {
-            break status;
+            let stdout = std::fs::read_to_string(&path).unwrap_or_default();
+            return Ok(Captured {
+                code: exit_code(&status),
+                signal: signal(&status),
+                stdout,
+                timed_out: None,
+            });
         }
         let waited = started.elapsed();
         if waited >= timeout {
@@ -131,13 +148,29 @@ pub fn run_isolated(mut command: Command, timeout: Duration) -> io::Result<Isola
             // Reap it, so the campaign does not accumulate zombies over a run
             // that times out often.
             child.wait()?;
-            return Ok(Isolated::TimedOut { after: waited });
+            let stdout = std::fs::read_to_string(&path).unwrap_or_default();
+            return Ok(Captured {
+                code: None,
+                signal: None,
+                stdout,
+                timed_out: Some(waited),
+            });
         }
         std::thread::sleep(POLL.min(timeout.saturating_sub(waited)));
-    };
+    }
+}
 
-    let output = std::fs::read_to_string(&path).unwrap_or_default();
-    Ok(read_verdict(&output, exit_code(&status), signal(&status)))
+/// Run `command` under `timeout` and read its `--replay` verdict.
+pub fn run_isolated(command: Command, timeout: Duration) -> io::Result<Isolated> {
+    let captured = capture(command, timeout)?;
+    if let Some(after) = captured.timed_out {
+        return Ok(Isolated::TimedOut { after });
+    }
+    Ok(read_verdict(
+        &captured.stdout,
+        captured.code,
+        captured.signal,
+    ))
 }
 
 /// Read one line of `--replay` output, given how the child exited.
