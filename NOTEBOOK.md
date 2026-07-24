@@ -396,6 +396,42 @@ knapsack gather was slower; the important win was avoiding repeated walks over
 folded entries during queue seeding and propagation. Constraint identifiers
 stay stable, with fully folded rows represented as empty rows.
 
+#### Propagation queue: cursor vector replaces the ring buffer (2026-07-24)
+
+`PropQueue` previously stored pending constraint ids in a `VecDeque`. The
+projection-heavy `problem.lp.xz` DWARF profile attributed a small but real slice
+of `vac_with_stats` to the ring-buffer index arithmetic (roughly 2--3% across
+overlapping call paths: wrapping, `pop_front`, `push_back`). The queue never
+inserts at the front, so the deque was replaced with a reusable `Vec` consumed
+by a monotonically advancing head cursor: enqueue appends, dequeue reads at the
+cursor and advances it, and `clear` resets the surviving suffix before
+truncating the vector and cursor to zero. The stale-occurrence and cancellation
+semantics are unchanged, so propagation order — and therefore the whole solver
+trajectory — is identical.
+
+The clear-fill-drain cycle bounds each projection iteration, and `Vec::clear`
+retains capacity, so allocation reuse is preserved; the vector grows only within
+a single iteration. `clear` only needs to reset entries at or beyond the cursor,
+because dequeue already reset the flags and stale counts of everything it passed
+— exactly the suffix the old `pop_front` drain loop processed.
+
+On `problem.lp` the change is bit-identical (same bound `591675/4`, same
+`ticks = 1370662133`, same iteration and diagnostic counts; only wall time
+differs). Twelve pinned-core Hyperfine runs measured 6.899 s baseline versus
+6.576 s (1.05x, near-disjoint ranges) in block order; eight alternating pinned
+pairs — the drift-controlled protocol — measured cursor faster in 7 of 8 pairs
+with a geometric-mean speedup of 1.022x, the single loss being a warm-up cache
+artifact in the first measured pair. The magnitude lands in the profile's
+predicted 2--3% ceiling.
+
+The other regression instances confirm the expected shape and are all
+trajectory-identical. The propagation-heavy `judgment-aggregation-kemeny-00043`
+(11.8M replay calls) improved by about 1.9% (geometric mean 1.019x over six
+alternating pairs). The knapsack-dominated `af-synthesis-stb-50-200-5` was
+neutral (0.999x over ten pairs, within noise), as expected where knapsack
+arithmetic rather than the queue is the critical path. `very-long-running` runs
+in 0.03 s, below the timing floor. No instance regressed. Retained.
+
 #### Exact-arithmetic work
 
 The active scalar abstraction and native dyadic arithmetic removed most

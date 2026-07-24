@@ -1,7 +1,5 @@
 //! Trail (assignment stack) and propagation queue (§4.4, §4.5).
 
-use std::collections::VecDeque;
-
 use crate::model::{ConstraintId, VarId};
 
 const NOT_ON_TRAIL: u32 = u32::MAX;
@@ -255,8 +253,18 @@ impl Trail {
 // ── Propagation queue ─────────────────────────────────────────────────────────
 
 /// FIFO constraint propagation queue with deduplication.
+///
+/// The pending occurrences live in a reusable `Vec` consumed by a monotonically
+/// advancing `head` cursor, rather than a `VecDeque`. Enqueue appends, dequeue
+/// advances the cursor, and `clear` resets the surviving flags before truncating
+/// the vector and cursor. This drops the ring-buffer index arithmetic while
+/// keeping allocation reuse: the backing capacity is retained across the
+/// clear-fill-drain cycle that bounds each projection iteration. Occurrences
+/// before the cursor have already been consumed, so the length grows only within
+/// a single iteration.
 pub struct PropQueue {
-    queue: VecDeque<ConstraintId>,
+    queue: Vec<ConstraintId>,
+    head: usize,
     in_queue: Vec<bool>,
     stale: Vec<u32>,
     queued: usize,
@@ -265,7 +273,8 @@ pub struct PropQueue {
 impl PropQueue {
     pub fn new(num_constraints: usize) -> Self {
         Self {
-            queue: VecDeque::new(),
+            queue: Vec::new(),
+            head: 0,
             in_queue: vec![false; num_constraints],
             stale: vec![0; num_constraints],
             queued: 0,
@@ -278,7 +287,7 @@ impl PropQueue {
             let index = id.0 as usize;
             self.in_queue[index] = true;
             self.queued += 1;
-            self.queue.push_back(id);
+            self.queue.push(id);
         }
     }
 
@@ -300,7 +309,9 @@ impl PropQueue {
     /// Dequeue the next constraint, or `None` if empty.
     /// Clears the `in_queue` flag so the constraint can be re-enqueued.
     pub fn dequeue(&mut self) -> Option<ConstraintId> {
-        while let Some(id) = self.queue.pop_front() {
+        while self.head < self.queue.len() {
+            let id = self.queue[self.head];
+            self.head += 1;
             let index = id.0 as usize;
             if self.stale[index] > 0 {
                 self.stale[index] -= 1;
@@ -321,11 +332,17 @@ impl PropQueue {
 
     /// Drain the queue and reset all flags.
     pub fn clear(&mut self) {
-        while let Some(id) = self.queue.pop_front() {
+        // Only occurrences at or beyond the cursor are still pending; entries
+        // before it were consumed by `dequeue`, which already reset their flags
+        // and stale counts. Resetting the surviving suffix therefore restores
+        // every flag a re-fill relies on.
+        for &id in &self.queue[self.head..] {
             let index = id.0 as usize;
             self.in_queue[index] = false;
             self.stale[index] = 0;
         }
+        self.queue.clear();
+        self.head = 0;
         self.queued = 0;
     }
 }
@@ -359,6 +376,67 @@ mod tests {
         assert_eq!(trail.position(VarId(1)), Some(0));
         assert_eq!(trail.value(VarId(1)), Some(true));
         assert!(matches!(trail.reason(VarId(1)), Reason::Virtual));
+    }
+
+    #[test]
+    fn prop_queue_dequeues_in_fifo_order_and_deduplicates() {
+        let mut q = PropQueue::new(4);
+        q.enqueue(ConstraintId(2));
+        q.enqueue(ConstraintId(0));
+        q.enqueue(ConstraintId(2)); // duplicate: no second occurrence
+        q.enqueue(ConstraintId(3));
+
+        assert_eq!(q.dequeue(), Some(ConstraintId(2)));
+        assert_eq!(q.dequeue(), Some(ConstraintId(0)));
+        assert_eq!(q.dequeue(), Some(ConstraintId(3)));
+        assert_eq!(q.dequeue(), None);
+        assert!(q.is_empty());
+
+        // Dequeue cleared the flags, so the same ids may be scheduled again.
+        q.enqueue(ConstraintId(0));
+        assert_eq!(q.dequeue(), Some(ConstraintId(0)));
+    }
+
+    #[test]
+    fn prop_queue_cancel_skips_stale_occurrence_and_keeps_reenqueue() {
+        let mut q = PropQueue::new(4);
+        q.enqueue(ConstraintId(1));
+        q.enqueue(ConstraintId(2));
+        // Cancel 1: its occurrence stays in the vector, counted as stale.
+        q.cancel(ConstraintId(1));
+        assert!(!q.is_empty()); // 2 is still pending
+        // Re-enqueue 1: appended after the stale occurrence.
+        q.enqueue(ConstraintId(1));
+
+        // 2 comes first; the stale occurrence of 1 is skipped, then its live one.
+        assert_eq!(q.dequeue(), Some(ConstraintId(2)));
+        assert_eq!(q.dequeue(), Some(ConstraintId(1)));
+        assert_eq!(q.dequeue(), None);
+    }
+
+    #[test]
+    fn prop_queue_clear_after_partial_drain_resets_pending_suffix() {
+        let mut q = PropQueue::new(4);
+        q.enqueue(ConstraintId(0));
+        q.enqueue(ConstraintId(1));
+        q.cancel(ConstraintId(2)); // no-op: never enqueued
+        q.enqueue(ConstraintId(2));
+        q.enqueue(ConstraintId(3));
+
+        // Drain part of the queue, advancing the cursor past 0 and 1.
+        assert_eq!(q.dequeue(), Some(ConstraintId(0)));
+        assert_eq!(q.dequeue(), Some(ConstraintId(1)));
+
+        // Clear must reset the surviving suffix (2, 3) so they can be re-scheduled.
+        q.clear();
+        assert!(q.is_empty());
+        assert_eq!(q.dequeue(), None);
+
+        q.enqueue(ConstraintId(3));
+        q.enqueue(ConstraintId(2));
+        assert_eq!(q.dequeue(), Some(ConstraintId(3)));
+        assert_eq!(q.dequeue(), Some(ConstraintId(2)));
+        assert_eq!(q.dequeue(), None);
     }
 
     #[test]

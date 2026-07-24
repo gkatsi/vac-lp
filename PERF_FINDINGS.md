@@ -8,27 +8,15 @@ Profile the current binary before choosing an item. The ideas are ordered by
 the present estimate of value and tractability, but profiles and solver changes
 can invalidate that ordering.
 
-## 1. Simplify propagation queue storage
+## 1. Compare the `in_queue` flag representation
 
-The performance-core section of the `problem.lp.xz` DWARF profile attributes a
-material part of `vac_with_stats` to `PropQueue`'s `VecDeque`: approximately
-2.35% reaches ring-index wrapping, 1.48% reaches `pop_front`, and 0.81% reaches
-`push_back`. These are overlapping call-path percentages, so they indicate a
-roughly 2--3% ceiling rather than additive costs.
-
-`PropQueue` requires FIFO append, sequential dequeue, cancellation, and bulk
-clear, but never needs insertion at the front. Test a reusable
-`Vec<ConstraintId>` plus a head cursor. Enqueue appends, dequeue advances the
-cursor, and clear resets the remaining flags before clearing the vector and
-cursor. Preserve the existing stale-entry and cancellation semantics exactly
-so propagation order does not change. This should remove the ring-buffer index
-wrapping while retaining allocation reuse.
-
-As a separate micro-experiment, compare the bit-packed `in_queue: Vec<bool>`
-with `Vec<u8>`. The profile contains visible `Vec<bool>` indexing work, but the
-larger representation can increase cache traffic on constraint-heavy inputs;
-do not combine this change with the `VecDeque` replacement when first measuring
-either effect.
+The `VecDeque`-to-cursor-vector replacement for `PropQueue` landed on
+2026-07-24 (bit-identical, ~1.02--1.05x on `problem.lp`; see `NOTEBOOK.md`).
+The remaining untried piece is the flag representation: compare the bit-packed
+`in_queue: Vec<bool>` with `Vec<u8>`. The `problem.lp.xz` profile contains
+visible `Vec<bool>` indexing work, but the larger representation can increase
+cache traffic on constraint-heavy inputs, so measure both the projection-heavy
+and the clause-heavy workloads before deciding.
 
 ## 2. Retain conflict candidates with one direction snapshot
 
