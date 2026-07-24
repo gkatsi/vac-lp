@@ -33,6 +33,12 @@ pub struct Direction {
     pub rhs: ActiveScalar,
     /// Variables with non-zero (or recently non-zero) coeff.
     dirty_vars: Vec<VarId>,
+    /// Membership flag for `dirty_vars`, keeping it duplicate-free: set the
+    /// first time a variable is pushed, cleared on `reset`. A variable whose
+    /// coefficient is cancelled to zero and later re-introduced during the same
+    /// analysis must not be pushed a second time — otherwise summing consumers
+    /// (e.g. the fixed-variable RHS fold) would count it twice.
+    in_dirty: Vec<bool>,
     /// Constraints with non-zero (or recently non-zero) slack_coeff.
     dirty_slacks: Vec<ConstraintId>,
     /// Equality constraints with non-zero (or recently non-zero) eq_weight.
@@ -53,6 +59,7 @@ impl Direction {
             eq_weight: vec![zero; num_constraints],
             rhs: zero,
             dirty_vars: Vec::new(),
+            in_dirty: vec![false; num_vars],
             dirty_slacks: Vec::new(),
             dirty_eq_weights: Vec::new(),
             introduced_by: vec![NO_INTRODUCER; num_vars],
@@ -77,8 +84,10 @@ impl Direction {
         self.eq_weight[i.0 as usize]
     }
 
-    /// Variables with possibly non-zero coefficients (may contain duplicates
-    /// or zero-valued entries; callers should filter).
+    /// Variables with possibly non-zero coefficients. Duplicate-free (each
+    /// variable appears at most once), but may contain zero-valued entries left
+    /// behind by cancellation; callers that care about only non-zero
+    /// coefficients should filter.
     pub fn dirty_vars(&self) -> &[VarId] {
         &self.dirty_vars
     }
@@ -106,6 +115,7 @@ impl Direction {
         for &j in &self.dirty_vars {
             self.coeff[j.0 as usize] = zero;
             self.introduced_by[j.0 as usize] = NO_INTRODUCER;
+            self.in_dirty[j.0 as usize] = false;
         }
         for &i in &self.dirty_slacks {
             self.slack_coeff[i.0 as usize] = zero;
@@ -140,6 +150,7 @@ impl Direction {
             self.coeff[j.0 as usize] = value;
             self.introduced_by[j.0 as usize] = other.introduced_by[j.0 as usize];
             self.dirty_vars.push(j);
+            self.in_dirty[j.0 as usize] = true;
         }
         for &i in &other.dirty_slacks {
             let value = other.slack_coeff[i.0 as usize];
@@ -200,8 +211,9 @@ impl Direction {
     }
 
     pub fn set_coeff(&mut self, j: VarId, value: ActiveScalar) {
-        if self.coeff[j.0 as usize] == ActiveScalar::zero() && value != ActiveScalar::zero() {
+        if value != ActiveScalar::zero() && !self.in_dirty[j.0 as usize] {
             self.dirty_vars.push(j);
+            self.in_dirty[j.0 as usize] = true;
         }
         self.coeff[j.0 as usize] = value;
         if value == ActiveScalar::zero() {
@@ -217,7 +229,10 @@ impl Direction {
     ) {
         let old = self.coeff[j.0 as usize];
         if old == ActiveScalar::zero() && value != ActiveScalar::zero() {
-            self.dirty_vars.push(j);
+            if !self.in_dirty[j.0 as usize] {
+                self.dirty_vars.push(j);
+                self.in_dirty[j.0 as usize] = true;
+            }
             self.introduced_by[j.0 as usize] = source.map_or(NO_INTRODUCER, |c| c.0);
         } else if value == ActiveScalar::zero() {
             self.introduced_by[j.0 as usize] = NO_INTRODUCER;
@@ -1033,10 +1048,41 @@ pub(crate) fn analyze_conflict_with_buffers(
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, candidate_proxy_score};
+    use super::{Direction, candidate_proxy_score, effective_rhs_fixed};
     use crate::model::VarId;
     use crate::reduced_costs::ReducedCosts;
     use crate::scalar::a as r;
+
+    /// A variable whose coefficient is introduced, cancelled to zero, then
+    /// re-introduced during the same conflict analysis must appear in
+    /// `dirty_vars` exactly once. A duplicate entry would be double-counted by
+    /// every consumer that sums over `dirty_vars` — notably the fixed-variable
+    /// RHS fold, which would then over-credit the step and over-report δ_∅.
+    /// Regression for the red6 trace, where a fixed variable resolved back into
+    /// the direction inflated the bound by exactly 1.
+    #[test]
+    fn reintroduced_variable_stays_duplicate_free_and_folds_once() {
+        let mut dir = Direction::new(1, 0);
+        let v = VarId(0);
+
+        // Introduce, cancel, re-introduce — the sequence conflict resolution
+        // produces when a reason row adds a coefficient a later row removes and
+        // a third row adds back.
+        dir.set_coeff_with_source(v, r(-1), None);
+        dir.set_coeff_with_source(v, r(0), None);
+        dir.set_coeff_with_source(v, r(-1), None);
+
+        assert_eq!(
+            dir.dirty_vars().iter().filter(|&&j| j == v).count(),
+            1,
+            "re-introduced variable must not be listed twice"
+        );
+
+        // With the variable fixed to 1, the fold subtracts −c_j·v = 1 once.
+        // A duplicate entry would subtract it twice, giving 2.
+        dir.rhs = r(0);
+        assert_eq!(effective_rhs_fixed(&dir, &[Some(true)]), Some(r(1)));
+    }
 
     #[test]
     fn candidate_proxy_scores_structural_gain() {
