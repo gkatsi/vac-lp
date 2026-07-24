@@ -107,6 +107,22 @@ proptest! {
     }
 
     #[test]
+    fn checked_ratio_matches_oracle(a in dyadic_strategy(), b in dyadic_strategy()) {
+        let (ar, br) = (a.to_rational().unwrap(), b.to_rational().unwrap());
+        // Unlike `checked_div`, `checked_ratio` yields the exact rational
+        // quotient (never non-dyadic-`None`), so its oracle is the exact wide
+        // division: `Some` exactly when the reduced quotient fits `Ratio<i64>`.
+        match a.checked_ratio(b) {
+            Some(q) => {
+                prop_assert_eq!(q, checked_div_wide(ar, br).unwrap());
+            }
+            None => {
+                prop_assert!(b.is_zero() || checked_div_wide(ar, br).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn ordering_matches_oracle(a in dyadic_strategy(), b in dyadic_strategy()) {
         let (ar, br) = (a.to_rational().unwrap(), b.to_rational().unwrap());
         prop_assert_eq!(a.cmp(&b), ar.cmp(&br));

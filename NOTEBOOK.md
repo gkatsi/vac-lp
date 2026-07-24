@@ -510,6 +510,42 @@ Both are problem-only ~1--2% with real bit-identity/soundness surface on a
 correctness-critical function, so they were left for a deliberate,
 separately-validated pass rather than folded into this safe change.
 
+#### EPT breakpoint division: reduce from dyadic parts (2026-07-24)
+
+The per-breakpoint division (the *first* deferred item above) turned out to be
+takeable **bit-identically** after all — by making each division cheaper rather
+than deferring it. The sweep computes `k = rc/c_j` by lifting both operands to
+`Ratio<i64>` and dividing, whose reduction runs an **i128** gcd (`__umodti3` in
+the profile) because `Ratio<i64>` division cross-multiplies into i128 before
+reducing. But on the dyadic backend `rc` and `c_j` have **odd** significands
+(canonical form), so `rc/c_j = (base_r/base_c)·2^(e_r−e_c)` reduces with a plain
+**i64** gcd of the two significands, after which the power-of-two exponent folds
+onto the (still coprime) odd numerator or denominator — so `Ratio::new_raw` skips
+the reduction `Ratio::new` would repeat. This is exactly the dyadic module's
+existing `to_rational` trick, extended to a quotient.
+
+Added `Scalar::checked_ratio(self, denom) -> Option<Rational>`: the `Rational`
+impl is the narrow `CheckedDiv` (identical to the old `checked_ratio_div`, so the
+oracle backend is untouched); the `Dyadic` impl is the i64-gcd construction. All
+four breakpoint/hard-cap division sites in `compute_step_size` and the refinement
+pass now use it, and the old `checked_ratio_div` helper is gone. A proptest
+(`checked_ratio_matches_oracle`) pins the dyadic result to the exact wide-division
+oracle: equal value whenever representable, `None` on the same conditions.
+
+The dyadic `checked_ratio` differs from the *narrow* `Ratio` division only when a
+pre-reduction i64 cross-product overflows on a large-but-reducible quotient — the
+narrow path spuriously discards there, the reduce-first path succeeds. That
+divergence does not arise on the corpus: all four regression instances are
+**bit-identical** (same bound, ticks, iteration counts). A re-profile put
+`checked_ratio` at 0.61% of `compute_step_size`, down from the old `checked_div`'s
+2.23% (gcd 1.51%) — the i128 `__umodti3` under the sweep is gone. Nine alternating
+pinned pairs on `problem` (one warm-up discarded) measured ~6.53 s versus ~6.41 s,
+new faster in 8 of 8 steady pairs (~1.8%). `af` was neutral-to-slightly-faster
+(~1%) and `judgment` neutral. Retained. The slope-accumulation residue (`Ratio`
+add, ~1.3%) is still deferred: moving it to native dyadic narrows i64 overflow
+headroom versus the current i128 fallback, a non-bit-identical change on a
+correctness-critical path.
+
 #### Exact-arithmetic work
 
 The active scalar abstraction and native dyadic arithmetic removed most

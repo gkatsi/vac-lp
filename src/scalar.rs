@@ -86,6 +86,14 @@ pub trait Scalar:
     fn checked_sub(self, rhs: Self) -> Option<Self>;
     fn checked_mul(self, rhs: Self) -> Option<Self>;
     fn checked_div(self, rhs: Self) -> Option<Self>;
+
+    /// Exact `self / denom` as a `Ratio<i64>`, or `None` when the reduced
+    /// quotient does not fit. Distinct from [`checked_div`](Scalar::checked_div),
+    /// which yields a backend value and so fails on every non-dyadic quotient:
+    /// this always yields a rational, as the breakpoint sweep requires. The
+    /// `Dyadic` implementation reduces via an i64 gcd of the two significands
+    /// rather than `Ratio<i64>`'s i128 gcd.
+    fn checked_ratio(self, denom: Self) -> Option<Rational>;
     fn checked_add_int(self, k: i64) -> Option<Self>;
     fn checked_mul_int(self, k: i64) -> Option<Self>;
     fn checked_div_int(self, k: i64) -> Option<Self>;
@@ -170,6 +178,12 @@ impl Scalar for Rational {
     #[inline]
     fn checked_div(self, rhs: Self) -> Option<Self> {
         checked_div_wide(self, rhs)
+    }
+    #[inline]
+    fn checked_ratio(self, denom: Self) -> Option<Rational> {
+        // The narrow `Ratio<i64>` checked division — identical to the sweep's
+        // historical breakpoint division on this backend.
+        num_traits::CheckedDiv::checked_div(&self, &denom)
     }
     #[inline]
     fn checked_add_int(self, k: i64) -> Option<Self> {
@@ -268,6 +282,10 @@ impl Scalar for Dyadic {
     #[inline]
     fn checked_div(self, rhs: Self) -> Option<Self> {
         Dyadic::checked_div(self, rhs)
+    }
+    #[inline]
+    fn checked_ratio(self, denom: Self) -> Option<Rational> {
+        Dyadic::checked_ratio(self, denom)
     }
     #[inline]
     fn checked_add_int(self, k: i64) -> Option<Self> {

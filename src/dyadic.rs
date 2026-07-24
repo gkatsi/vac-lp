@@ -44,6 +44,18 @@ fn shl_checked(base: i64, s: u32) -> Option<i64> {
     i64::try_from((base as i128) << s).ok()
 }
 
+/// `gcd(a, b)` for two `u64`s. Plain Euclid; the callers pass odd significands,
+/// so the first step is a single modulo and the loop is short.
+#[inline]
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
 impl Dyadic {
     /// Normalize `base · 2^exp` to canonical form, or `None` if the exact value
     /// cannot cross the solver's `Ratio<i64>` interface. Factors all powers of
@@ -209,6 +221,45 @@ impl Dyadic {
             // would otherwise run on every dual-state read.
             Some(Rational::new_raw(self.base, den))
         }
+    }
+
+    /// Exact `self / rhs` as a reduced `Ratio<i64>`, or `None` when the exact
+    /// quotient does not fit `Ratio<i64>`.
+    ///
+    /// The quotient of two dyadic values routinely escapes the dyadic backend
+    /// (odd / odd is not dyadic), so the sweep computes step ratios as rationals.
+    /// Lifting both operands and dividing with `Ratio<i64>`'s own checked
+    /// division reduces through an i128 gcd (`__umodti3`). Computing from the
+    /// dyadic parts avoids it: canonical significands are odd, so the reduction
+    /// is a single i64 gcd of the two significands, after which the power-of-two
+    /// exponent is folded onto the odd numerator or denominator (they stay
+    /// coprime, so `new_raw` may skip the gcd `Ratio::new` would run).
+    pub fn checked_ratio(self, rhs: Self) -> Option<Rational> {
+        if rhs.base == 0 {
+            return None; // division by zero
+        }
+        if self.base == 0 {
+            return Some(Rational::zero());
+        }
+        // Canonical significands are odd; reduce them with an i64 gcd.
+        let g = gcd_u64(self.base.unsigned_abs(), rhs.base.unsigned_abs()) as i64;
+        let mut numer = self.base / g; // odd magnitude, sign of self.base
+        let mut denom = rhs.base / g; // odd magnitude, sign of rhs.base
+        if denom < 0 {
+            // An odd significand is never `i64::MIN`, so negation cannot overflow.
+            numer = -numer;
+            denom = -denom;
+        }
+        // Fold `2^(exp_self - exp_rhs)` onto whichever side keeps it an integer.
+        // The landing side is odd and the other stays odd, so the fraction is
+        // still in lowest terms with a positive denominator.
+        let e = self.exp as i32 - rhs.exp as i32;
+        if e >= 0 {
+            numer = shl_checked(numer, e as u32)?;
+        } else {
+            denom = shl_checked(denom, (-e) as u32)?;
+        }
+        Some(Rational::new_raw(numer, denom))
     }
 
     /// Exact conversion from `Ratio<i64>`, or `None` if the (reduced)

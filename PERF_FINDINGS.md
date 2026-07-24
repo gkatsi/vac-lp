@@ -32,23 +32,28 @@ When debug output is disabled, pass an empty name slice into the solve-time
 formatting. Check proof and certificate paths separately: they construct names
 outside this solve-time debug path and must retain their current output.
 
-## 3. Avoid rational work in the breakpoint sweep (partly done)
+## 3. Avoid rational work in the breakpoint sweep (mostly done)
 
 The projection breakpoint sweep is the main deliberate rational residue on the
-dyadic path. The **breakpoint ordering** was moved to an exact i128
-cross-product (bit-identical, ~2.2% on the sweep-heavy `problem.lp`; see
-`NOTEBOOK.md`, 2026-07-24) — a profile there put the old `Ratio<i64>` sort at
-4.75%, refuting the earlier "small ceiling on dyadic" estimate.
+dyadic path. Two of the three pieces are done, both **bit-identical** (see
+`NOTEBOOK.md`, 2026-07-24) — a profile put the old `Ratio<i64>` work well above
+the earlier "small ceiling on dyadic" estimate:
+- **breakpoint ordering** → exact i128 cross-product, replacing `Ratio`'s
+  continued-fraction `Ord` (old sort 4.75%; ~2.2% on `problem.lp`);
+- **per-breakpoint division** `k = rc/c_j` → `Scalar::checked_ratio`, which on
+  the dyadic backend reduces from the odd significands with an i64 gcd + shift
+  instead of `Ratio<i64>`'s i128 gcd (old `checked_div` 2.23% → 0.61%; ~1.8% on
+  `problem.lp`).
 
-Two residues remain, both left deferred because they are *not* bit-identical and
-sit in the correctness-critical `compute_step_size`:
-- defer the per-breakpoint division `k = rc/c_j` to only the selected
-  breakpoint (drops the `gcd`s, ~2.2%), accepting that an unrepresentable
-  non-winner ratio would no longer discard the whole direction;
-- accumulate the sweep slope in native `ActiveScalar` instead of `Ratio`
-  (~1.3%), accepting narrower i64-base overflow headroom on the dyadic backend.
-Both are problem-only ~1--2% and want a deliberate, separately-validated pass.
-Still most attractive for rational-oracle upper-bound runs.
+One residue remains: accumulate the sweep **slope** in native `ActiveScalar`
+instead of `Ratio` (~1.3%). This one is *not* bit-identical — native dyadic
+addition narrows the i64-base overflow headroom versus the current `Ratio` add's
+i128 fallback (added precisely because the slope reaches overflow by
+accumulation), so it can prematurely discard a direction the current code keeps.
+Problem-only ~1.3% on a correctness-critical path; wants a deliberate,
+separately-validated pass. Still most attractive for rational-oracle
+upper-bound runs, where the division reduction does not help (that backend is
+`Ratio` already) but the ordering change does.
 
 ## 4. Algorithmic experiments
 

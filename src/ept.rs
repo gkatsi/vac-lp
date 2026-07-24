@@ -3,7 +3,7 @@
 //! Given a direction from conflict analysis, computes the optimal step size k
 //! and applies the EPT update to reduced costs.
 
-use num_traits::{CheckedAdd, CheckedDiv, Signed, Zero};
+use num_traits::{CheckedAdd, Signed, Zero};
 
 #[allow(unused_imports)]
 use crate::charge_span;
@@ -27,20 +27,6 @@ use crate::ticks::{
 fn to_r(x: ActiveScalar) -> Rational {
     x.to_rational()
         .expect("active scalar value fits in Ratio<i64>")
-}
-
-/// Exact `a / b`, or `None` when the exact quotient does not fit in
-/// `Ratio<i64>`.
-///
-/// The sweep divides values lifted out of the backend, and division is the one
-/// operation that multiplies denominators: two dyadic values at the bottom of
-/// the exponent range divide to a denominator no `Ratio<i64>` can hold, even
-/// though each operand is representable and the dyadic backend would simply
-/// report the quotient as non-dyadic. `Ratio`'s `Div` panics on that; this
-/// performs the same cross-cancellation and reports it instead.
-#[inline]
-fn checked_ratio_div(a: Rational, b: Rational) -> Option<Rational> {
-    CheckedDiv::checked_div(&a, &b)
 }
 
 /// Exact `a + b`, or `None` when the exact sum does not fit in `Ratio<i64>`.
@@ -721,7 +707,7 @@ pub fn compute_step_size_with_buffers(
             // A cap that cannot be represented cannot bound `k`, and a step
             // taken past an unknown cap would drive the slack negative. Give
             // the direction up instead.
-            let Some(cap) = checked_ratio_div(to_r(rc.rc_slack(i)), d_i) else {
+            let Some(cap) = rc.rc_slack(i).checked_ratio(dir.slack_coeff(i)) else {
                 return EptStepResult::Discard;
             };
             hard_cap = Some(match hard_cap {
@@ -791,7 +777,7 @@ pub fn compute_step_size_with_buffers(
         // conservative but exact — no positive step is feasible.
         if c_j > zero {
             // Breakpoint where rc1(j) is exhausted.
-            let Some(k_val) = checked_ratio_div(to_r(rc.rc1(j)), c_j) else {
+            let Some(k_val) = rc.rc1(j).checked_ratio(dir.coeff(j)) else {
                 return EptStepResult::Discard;
             };
             buffers.breakpoints.push((k_val, -c_j));
@@ -803,7 +789,7 @@ pub fn compute_step_size_with_buffers(
                 return EptStepResult::Discard;
             };
             slope = next_slope;
-            let Some(k_val) = checked_ratio_div(to_r(rc.rc0(j)), abs_c) else {
+            let Some(k_val) = rc.rc0(j).checked_ratio(-dir.coeff(j)) else {
                 return EptStepResult::Discard;
             };
             buffers.breakpoints.push((k_val, -abs_c));
@@ -1101,9 +1087,9 @@ pub fn prepare_headroom_capped_effects(
             continue;
         }
         let breakpoint = if c_j > zero {
-            checked_ratio_div(to_r(rc.rc1(j)), c_j)
+            rc.rc1(j).checked_ratio(dir.coeff(j))
         } else {
-            checked_ratio_div(to_r(rc.rc0(j)), -c_j)
+            rc.rc0(j).checked_ratio(-dir.coeff(j))
         };
         // These are the breakpoints the sweep already computed, from the same
         // reduced costs — this runs before the step is applied — so the sweep
