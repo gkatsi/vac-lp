@@ -15,6 +15,10 @@ use vac_api_fuzz::{
 struct Options {
     seed: u64,
     runs: u64,
+    /// Stop generating new programs once this many seconds of wall clock have
+    /// passed, whatever `runs` remain. A scheduled soak sets this so it exits
+    /// cleanly under the runner's job-timeout ceiling rather than being killed.
+    max_seconds: Option<u64>,
     generate: GenerateConfig,
     artifacts: PathBuf,
     failures: PathBuf,
@@ -54,6 +58,7 @@ impl Default for Options {
         Self {
             seed: 0,
             runs: 1,
+            max_seconds: None,
             generate: GenerateConfig::default(),
             artifacts: PathBuf::from("target/api-fuzz"),
             failures: PathBuf::from("instances/incremental-fixtures"),
@@ -100,8 +105,22 @@ fn main() {
     }
     let seed_programs = seed_corpus(&options);
 
+    let deadline = options
+        .max_seconds
+        .map(|seconds| std::time::Instant::now() + Duration::from_secs(seconds));
     let mut campaign = Campaign::default();
+    let mut completed = 0;
     for offset in 0..options.runs {
+        // A wall-clock stop, so a scheduled soak ends itself cleanly under the
+        // runner's ceiling. It is checked between programs — never mid-program —
+        // so every run the campaign reports is a whole one.
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            println!(
+                "reached the {}s wall clock after {completed} run(s)",
+                options.max_seconds.unwrap()
+            );
+            break;
+        }
         let seed = options.seed.wrapping_add(offset);
         let program = if seed_programs.is_empty() {
             generate(seed, options.generate)
@@ -114,8 +133,9 @@ fn main() {
             )
         };
         campaign.run_with_histories(&program, &format!("seed-{seed}"), seed, &options, &config);
+        completed += 1;
     }
-    campaign.report(options.runs, options.coverage_detail);
+    campaign.report(completed, options.coverage_detail);
     if campaign.failures != 0 {
         std::process::exit(1);
     }
@@ -674,6 +694,7 @@ fn parse_args() -> Result<Options, String> {
         match argument.to_str() {
             Some("--seed") => options.seed = value(&mut args, "--seed")?,
             Some("--runs") => options.runs = value(&mut args, "--runs")?,
+            Some("--max-seconds") => options.max_seconds = Some(value(&mut args, "--max-seconds")?),
             Some("--max-vars") => options.generate.max_variables = value(&mut args, "--max-vars")?,
             Some("--max-actions") => {
                 options.generate.max_actions = value(&mut args, "--max-actions")?
@@ -747,7 +768,8 @@ fn path_value(args: &mut impl Iterator<Item = OsString>, option: &str) -> Result
 
 fn usage() {
     eprintln!(
-        "usage: vac-api-fuzz [--seed N] [--runs N] [--max-vars N] [--max-actions N]\n\
+        "usage: vac-api-fuzz [--seed N] [--runs N] [--max-seconds N]\n\
+         \x20                    [--max-vars N] [--max-actions N]\n\
          \x20                    [--budget N] [--veripb PATH] [--artifacts DIR]\n\
          \x20                    [--failures DIR] [--keep-successes] [--seed-trace TRACE]\n\
          \x20                    [--seed-dir DIR]\n\

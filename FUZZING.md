@@ -842,6 +842,39 @@ and `--coverage` dumps the full `class -> action` matrix. The summary is honest
 about its own generator: it currently reports `SetVerifyDual` as never generated,
 because the weighted generator does not emit per-iteration dual verification.
 
+### 10.5 Scheduled soak
+
+The deterministic runner also serves as a long-running soak. `--max-seconds N`
+stops generating new programs once `N` seconds of wall clock have passed,
+checked between programs so every run it reports is a whole one. This is what
+makes a scheduled campaign robust: it ends *itself* cleanly and uploads its
+artifacts wherever the CI runner's job-timeout ceiling happens to sit, rather
+than being killed mid-run and losing them.
+
+The ceiling matters because GitLab caps every job. This project's per-job
+timeout is the default one hour (`build_timeout` in the project API), and a
+runner may enforce a shorter maximum that overrides a longer job value. So the
+`fuzz-soak` job sets `FUZZ_SECONDS` (default 2400) well under its `timeout: 1h`
+backstop, leaving room for the release build, the VeriPB install, and the
+artifact upload. The job runs every oracle — VeriPB, the exact dual,
+determinism, alternative histories, and the C++/FFI cross-check — with each
+program isolated in a child so a signal or hang is caught rather than ending the
+campaign, and seeds from the pipeline ID so each run explores fresh programs.
+
+GitLab keeps the *cadence* in a pipeline schedule, not in `.gitlab-ci.yml`; the
+YAML only gates the job to `$CI_PIPELINE_SOURCE == "schedule"`. Create the weekly
+schedule once, in the UI under Settings → CI/CD → Pipeline schedules targeting
+`main`, or via the API:
+
+```bash
+glab api --method POST projects/:id/pipeline_schedules \
+  -f description="weekly fuzz soak" -f ref=main \
+  -f cron="0 3 * * 1" -f cron_timezone="Europe/Paris" -f active=true
+# optional: raise the per-run budget for this schedule only
+glab api --method POST projects/:id/pipeline_schedules/:schedule_id/variables \
+  -f key=FUZZ_SECONDS -f value=3000
+```
+
 ## 11. Proposed source layout
 
 ```text
@@ -902,9 +935,11 @@ Stages 1 to 4 are complete in `tools/api-fuzz`; stage 5 has begun.
 
 Of stage 5, fingerprint deduplication and promotion to
 `instances/incremental-fixtures/` are in; a short campaign runs in ordinary CI
-through `deterministic_campaign_smoke`; and action and state-transition coverage
-are tracked and reported (`coverage.rs`, §10.4). What remains is scheduling a
-long campaign — nothing runs one yet.
+through `deterministic_campaign_smoke`; action and state-transition coverage are
+tracked and reported (`coverage.rs`, §10.4); and a wall-clock-limited long
+campaign is wired as the schedule-only `fuzz-soak` CI job (§10.5). All that is
+left is to create the weekly pipeline schedule that drives it, which lives in
+GitLab rather than in the repository.
 
 ### Immediate implementation checklist
 
@@ -975,7 +1010,8 @@ a short cross-check in CI.
 ### Stage 5: Continuous operation
 
 - Run a short deterministic seed set in ordinary CI.
-- Run longer coverage-guided campaigns on a schedule.
+- Run longer campaigns on a schedule (`fuzz-soak`, §10.5; the weekly pipeline
+  schedule that drives it is created in GitLab, not in the repository).
 - Deduplicate by failure fingerprint.
 - Promote every confirmed, minimized failure to
   `instances/incremental-fixtures/`.

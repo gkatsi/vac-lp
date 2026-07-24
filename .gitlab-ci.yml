@@ -37,6 +37,7 @@ stages:
   - test
   - bench
   - regression
+  - soak
 
 # ── Lint ──────────────────────────────────────────────────────────────────────
 
@@ -148,3 +149,47 @@ dyadic-soundness:
   stage: regression
   script:
     - ./scripts/dyadic_regression.sh
+
+# ── Soak (scheduled long fuzz campaign) ───────────────────────────────────────
+#
+# A long incremental-API fuzz campaign (FUZZING.md §12 stage 5), run only from a
+# pipeline schedule — the ordinary push/MR pipeline does not carry it. GitLab
+# keeps the cadence in the schedule, not here: create a *weekly* schedule under
+# Settings → CI/CD → Pipeline schedules (or via the API, see FUZZING.md §10.5),
+# targeting `main`. Every scheduled pipeline runs this one job.
+#
+# The campaign self-limits its wall clock with --max-seconds, so it ends cleanly
+# and uploads its artifacts wherever the runner's own job-timeout ceiling sits
+# (this project's is 1h; a runner may cap lower). `timeout: 1h` is only a
+# backstop; FUZZ_SECONDS (default 2400 = 40 min, overridable as a schedule
+# variable) is the real limit and stays comfortably under it, leaving room for
+# the release build, the VeriPB install, and the artifact upload.
+#
+# Every oracle is on: VeriPB proofs, the exact dual, determinism, alternative
+# histories, and the C++/FFI cross-check, each program isolated in a child so a
+# signal or hang is caught rather than taking the campaign down. A finding turns
+# the scheduled pipeline red and is preserved under target/api-fuzz-failures/.
+# The seed is the pipeline ID, so each weekly run explores fresh programs.
+fuzz-soak:
+  stage: soak
+  timeout: 1h
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq g++ libboost-dev
+    - rustup component add rustfmt clippy
+    - !reference [.veripb, script]
+  script:
+    - export PATH="$CI_PROJECT_DIR/.veripb/bin:$PATH"
+    - ./scripts/build_ffi_api_driver.sh
+    - cargo run --release -p vac-api-fuzz --
+      --seed "${CI_PIPELINE_ID:-0}"
+      --runs 100000000 --max-seconds "${FUZZ_SECONDS:-2400}"
+      --isolate --ffi-driver ./target/release/vac-lp-api-ffi
+      --artifacts target/api-fuzz --failures target/api-fuzz-failures
+      --coverage
+  artifacts:
+    when: always
+    paths:
+      - target/api-fuzz-failures/
+    expire_in: 90 days
