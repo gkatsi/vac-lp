@@ -546,6 +546,37 @@ add, ~1.3%) is still deferred: moving it to native dyadic narrows i64 overflow
 headroom versus the current i128 fallback, a non-bit-identical change on a
 correctness-critical path.
 
+#### Memory profile: where peak RSS goes (2026-07-24)
+
+A `massif` run on the standalone binary (default dyadic backend) put peak resident
+memory at roughly **810 bytes per internal constraint**, scaling linearly:
+`af-synthesis-stb-50-200-5` peaks at 392 MB over 482 k internal constraints,
+`judgment-aggregation-kemeny-00043` at 4.7 GB over 5.78 M. No super-linear blowup —
+a large per-row constant times a row count inflated by materialized bound rows. The
+peak snapshot lands *during solve*, not parse; parser strings are freed by then.
+Every corpus instance has all constraint coefficients in {−1, 0, +1}.
+
+Peak attribution (from the `af` snapshot, representative):
+
+| allocator | ~MB | note |
+| --- | --- | --- |
+| `Solver::from_model_with_budget` (CSR + initial buffers) | 130 | matrix build + index/dual init |
+| `ConstraintSlack::new` — seven `Vec<i64>` | 81 | residual / lhs_max / lhs_min / max_abs + three `base_*` reset snapshots |
+| `Direction` + `ConflictBuffers` | 46 | conflict working buffers |
+| `ConstraintMatrix::fold_below_wall_into` | 29 | folded working matrix (third matrix copy) |
+| `build_csc_into` (CSC transpose) | 24 | duplicates the CSR coefficients |
+| raw input `String` | 22 | still alive through the solve (fixed, see below) |
+| `ReducedCosts`, `PropQueue` | 14 | dual + queue state |
+
+Roughly **73%** of the internal constraints are trivial single-variable domain rows
+(`x ≥ 0`, `−x ≥ −1`): judgment materializes ~4.2 M of 5.78 M. Each carries full
+`ConstraintSlack` (56 B) and `rc_slack` (16 B) state plus its matrix entries, yet is
+inert for propagation (a 0/1 column can never violate `x ≥ 0` or `x ≤ 1`). The rows
+exist only as the dual reservoir the conflict engine parks box-bound multipliers on
+(`harvest_domain_pair` reclaims them at exit). Removing them is `PERF_FINDINGS`
+item 5; the two `i64→i8/i32` narrowing and dedup-reversal ideas were rejected there
+(unsound for non-unit coefficients / deliberate speed tradeoffs).
+
 #### Memory: free the raw input text before solving (2026-07-24)
 
 A `massif` profile of the standalone binary showed the raw file contents (the
@@ -555,9 +586,9 @@ parser borrows it and returns an owned `Model`, so the text is dead after parsin
 but it was a `main` local that lived until program exit. Dropping it right after
 `parse_cli_input` cut peak RSS by 4.8% on `af` (−21.7 MB), 2.8% on `problem`, and
 1.9% on judgment (−90 MB; the freed 115 MB overlaps other solve-time growth so the
-net is smaller than the file). Output bit-identical on all four instances. This is
-`PERF_FINDINGS` item 5b; see item 5 there for the full memory profile and the
-larger box-bound-row direction (5a).
+net is smaller than the file). Output bit-identical on all four instances. This
+was `PERF_FINDINGS` item 5b, now done; the memory profile it came from is the entry
+above, and the larger box-bound-row direction remains as `PERF_FINDINGS` item 5.
 
 #### Rejected: `in_queue` flag as `Vec<u8>` instead of `Vec<bool>` (2026-07-24)
 
