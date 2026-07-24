@@ -546,6 +546,19 @@ add, ~1.3%) is still deferred: moving it to native dyadic narrows i64 overflow
 headroom versus the current i128 fallback, a non-bit-identical change on a
 correctness-critical path.
 
+#### Memory: free the raw input text before solving (2026-07-24)
+
+A `massif` profile of the standalone binary showed the raw file contents (the
+`String` returned by `read_lp_file`) still resident during the solve — 22 MB on
+`af-synthesis-stb-50-200-5`, ~115 MB on `judgment-aggregation-kemeny-00043`. The
+parser borrows it and returns an owned `Model`, so the text is dead after parsing,
+but it was a `main` local that lived until program exit. Dropping it right after
+`parse_cli_input` cut peak RSS by 4.8% on `af` (−21.7 MB), 2.8% on `problem`, and
+1.9% on judgment (−90 MB; the freed 115 MB overlaps other solve-time growth so the
+net is smaller than the file). Output bit-identical on all four instances. This is
+`PERF_FINDINGS` item 5b; see item 5 there for the full memory profile and the
+larger box-bound-row direction (5a).
+
 #### Rejected: `in_queue` flag as `Vec<u8>` instead of `Vec<bool>` (2026-07-24)
 
 `PropQueue::in_queue` is the dedup flag touched by `enqueue`/`dequeue`/`cancel`/

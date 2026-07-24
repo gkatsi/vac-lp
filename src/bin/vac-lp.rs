@@ -366,6 +366,11 @@ fn main() {
         }
     };
 
+    // The parsed model and warnings own their data; the raw file text is not
+    // needed during the solve. Release it now so it does not sit resident
+    // through solving (~115 MB on the largest corpus instance).
+    drop(content);
+
     let lp_warning = lp_warnings.render(print_non01_vars);
     if !lp_warning.is_empty() && !quiet {
         eprintln!("warning: {}", lp_warning);

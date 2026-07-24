@@ -111,9 +111,10 @@ Candidates, with the direction decided on 2026-07-24:
   *last remaining use* of those box-bound multipliers and fold it entirely into
   the reduced cost, after which the explicit rows need not be stored at all. This
   is the memory direction to pursue first.
-- **(5b, do immediately) Drop the raw input `String` after parsing.** It is a
+- **(5b, DONE 2026-07-24) Drop the raw input `String` after parsing.** It was a
   `main` local held until program exit for no reason; `parse_cli_input` returns an
-  owned `Model`. Frees ~22 MB on `af`, ~115 MB on judgment. Trivial, zero risk.
+  owned `Model`. Peak RSS fell 4.8% on `af` (−21.7 MB), 2.8% on `problem`, and
+  1.9% on judgment (−90 MB); output bit-identical. See `NOTEBOOK.md`.
 - **(rejected) Narrow the coefficient / slack integer widths (`i64` → `i8`/`i32`)
   exploiting unit coefficients.** Largest raw byte lever, but risky and unsound in
   general: the solver must keep working when coefficients are not all ±1, so a
