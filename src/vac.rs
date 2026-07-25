@@ -1886,7 +1886,13 @@ fn weaken_direction_with_root_units(
                 bound_rhs_delta = total_rhs;
             }
 
-            let Some(rhs_delta) = checked_mul_int(alpha, unit_rhs) else {
+            // The aggregate's RHS is `Σ multiplier · b` over the rows just
+            // added: the reason row at `reason_delta`, plus the bound rows
+            // already priced into `bound_rhs_delta`. `unit_rhs` is the RHS of
+            // the *derived unit*, which has those same bound rows netted out
+            // of it — charging it here would count them a second time and
+            // understate the direction.
+            let Some(rhs_delta) = checked_mul_int(reason_delta, matrix.rhs(reason_c)) else {
                 return CandidateResult::Overflow;
             };
             let Some(rhs_total) = checked_add(rhs_delta, bound_rhs_delta).ok() else {
@@ -1995,7 +2001,11 @@ fn weaken_direction_with_root_units(
             let Some(cand2_rhs_i64) = lower_sum.checked_sub(matrix.rhs(reason_c)) else {
                 return false;
             };
-            if let CandidateResult::Overflow = try_apply(
+            // A successful application has already zeroed this variable's
+            // coefficient; falling through would re-weaken it against its own
+            // bound row using the stale pre-application `c_j`, depositing a
+            // second time and charging the bound row's RHS again.
+            match try_apply(
                 dir,
                 slack_updates,
                 eq_updates,
@@ -2004,7 +2014,9 @@ fn weaken_direction_with_root_units(
                 cand2_rhs_i64,
                 true,
             ) {
-                return false;
+                CandidateResult::Applied => continue,
+                CandidateResult::Overflow => return false,
+                CandidateResult::NotApplicable => {}
             }
         }
 
@@ -4684,11 +4696,38 @@ mod tests {
         CertLog, WeakenBuffers, find_domain_bound_rows, foic_pass, weaken_direction_with_root_units,
     };
     use crate::conflict::Direction;
-    use crate::model::ModelBuilder;
-    use crate::rational::r;
+    use crate::model::{ConstraintId, ModelBuilder};
+    use crate::rational::{Rational, r};
     use crate::reduced_costs::ReducedCosts;
+    use crate::sparse::ConstraintMatrix;
     use crate::ticks::TickCounter;
     use crate::trail::{PropagationKind, Trail};
+
+    /// The aggregate RHS the direction's own row multipliers support,
+    /// `Σ_i mult_i · b_i` (`mult_i = −slack_coeff(i)` for an inequality,
+    /// `eq_weight(i)` for an equality). A direction claims the inequality
+    /// `Σ_j c_j x_j >= rhs`, so `rhs` must equal this sum — offset by
+    /// `base_rhs` for the tests below, which seed a bare coefficient without
+    /// the rows that would have introduced it.
+    fn rhs_supported_by_multipliers(
+        matrix: &ConstraintMatrix,
+        dir: &Direction,
+        base_rhs: Rational,
+    ) -> Rational {
+        let mut total = base_rhs;
+        for i in 0..matrix.num_constraints() {
+            let c = ConstraintId(i as u32);
+            let mult = if matrix.is_equality(c) {
+                dir.eq_weight(c)
+            } else {
+                -dir.slack_coeff(c)
+            };
+            if mult != r(0) {
+                total += mult * r(matrix.rhs(c));
+            }
+        }
+        total
+    }
 
     #[test]
     fn root_unit_weakening_uses_lower_bound_for_negative_coeff() {
@@ -4723,6 +4762,99 @@ mod tests {
         assert_eq!(dir.coeff(x), r(0));
         assert_eq!(dir.slack_coeff(lower_x), r(-1));
         assert_eq!(dir.rhs, r(1));
+        assert_eq!(
+            dir.rhs,
+            rhs_supported_by_multipliers(&model.matrix, &dir, r(1))
+        );
+    }
+
+    /// Weakening against the row that propagated a root unit prices the row's
+    /// *other* variables at their box bounds, and those bounds' RHS must be
+    /// charged exactly once. `3x + y >= 4` forces `x = 1` (because `y <= 1`),
+    /// and the aggregate `1·(3x + y >= 4) + 1·(−y >= −1)` is `3x >= 3` — so
+    /// the weakened direction's RHS is `1·4 + 1·(−1) = 3`, not `2`.
+    #[test]
+    fn root_unit_weakening_charges_bound_row_rhs_once() {
+        let mut b = ModelBuilder::new();
+        let x = b.add_variable(0);
+        let y = b.add_variable(0);
+        let reason_c = b.add_constraint(&[(x, 3), (y, 1)], 4, false).unwrap();
+        let model = b.build();
+
+        let mut trail = Trail::new(model.num_vars);
+        trail.push_propagated(x, true, reason_c, PropagationKind::Bound, 0);
+
+        let mut dir = Direction::new(model.num_vars, model.matrix.num_constraints());
+        dir.set_coeff(x, r(-3));
+        dir.rhs = r(0);
+
+        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+        let (lower_bounds, upper_bounds) = find_domain_bound_rows(&model.matrix, model.num_vars);
+
+        assert!(weaken_direction_with_root_units(
+            &model.matrix,
+            &trail,
+            1,
+            &lower_bounds,
+            &upper_bounds,
+            &mut dir,
+            &rc,
+            &mut WeakenBuffers::default(),
+        ));
+
+        let upper_y = upper_bounds[y.0 as usize].expect("missing -y >= -1 row");
+        assert_eq!(dir.coeff(x), r(0));
+        assert_eq!(dir.slack_coeff(reason_c), r(-1));
+        assert_eq!(dir.slack_coeff(upper_y), r(-1));
+        assert_eq!(
+            dir.rhs,
+            rhs_supported_by_multipliers(&model.matrix, &dir, r(0))
+        );
+        assert_eq!(dir.rhs, r(3));
+    }
+
+    /// The same charge-once requirement on the equality branch, which enters
+    /// the aggregate with a negative multiplier. `x − y = −1` forces `x = 0`
+    /// (because `y <= 1`), and `−1·(x − y = −1) + 1·(−y >= −1)` is `−x >= 0` —
+    /// so the weakened direction's RHS is `(−1)·(−1) + 1·(−1) = 0`, not `−1`.
+    #[test]
+    fn root_unit_weakening_charges_bound_row_rhs_once_for_equalities() {
+        let mut b = ModelBuilder::new();
+        let x = b.add_variable(0);
+        let y = b.add_variable(0);
+        let reason_c = b.add_constraint(&[(x, 1), (y, -1)], -1, true).unwrap();
+        let model = b.build();
+
+        let mut trail = Trail::new(model.num_vars);
+        trail.push_propagated(x, false, reason_c, PropagationKind::Bound, 0);
+
+        let mut dir = Direction::new(model.num_vars, model.matrix.num_constraints());
+        dir.set_coeff(x, r(1));
+        dir.rhs = r(0);
+
+        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+        let (lower_bounds, upper_bounds) = find_domain_bound_rows(&model.matrix, model.num_vars);
+
+        assert!(weaken_direction_with_root_units(
+            &model.matrix,
+            &trail,
+            1,
+            &lower_bounds,
+            &upper_bounds,
+            &mut dir,
+            &rc,
+            &mut WeakenBuffers::default(),
+        ));
+
+        let upper_y = upper_bounds[y.0 as usize].expect("missing -y >= -1 row");
+        assert_eq!(dir.coeff(x), r(0));
+        assert_eq!(dir.eq_weight(reason_c), r(-1));
+        assert_eq!(dir.slack_coeff(upper_y), r(-1));
+        assert_eq!(
+            dir.rhs,
+            rhs_supported_by_multipliers(&model.matrix, &dir, r(0))
+        );
+        assert_eq!(dir.rhs, r(0));
     }
 
     #[test]
