@@ -96,6 +96,19 @@ impl ReducedCosts {
         }
     }
 
+    /// The more expensive of the two sides: `max(rc0(j), rc1(j))`.
+    ///
+    /// Equal to `|rc_signed(j)|`, because `rc0 = max(s, 0)` and `rc1 = max(-s, 0)`
+    /// are never both non-zero. Taking it as an absolute value rather than a
+    /// `max` of the two sides costs a sign test instead of a comparison of two
+    /// scalars — which for the dyadic backend is a `u128` exponent alignment,
+    /// and this is evaluated per variable in the reduced-cost fixing scan.
+    #[inline]
+    pub fn rc_magnitude(&self, j: VarId) -> ActiveScalar {
+        let s = self.rc[j.0 as usize];
+        if s < ActiveScalar::zero() { -s } else { s }
+    }
+
     /// Raw signed value `rc[j][0] - rc[j][1]`.
     #[inline]
     pub fn rc_signed(&self, j: VarId) -> ActiveScalar {

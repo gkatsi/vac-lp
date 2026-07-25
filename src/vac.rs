@@ -374,75 +374,114 @@ fn rc_fix_scan(
     }
 }
 
-/// Largest reduced cost that could still produce an rc-fixing, over all
-/// currently *unfixed* variables. A free `j` is rc-fixable iff
+/// The reduced cost that decides both whether `j` can be rc-fixed and how much
+/// `j` contributes to the §3.4 gate bound. A free `j` is rc-fixable iff
 /// `delta_zero + max(rc0(j), rc1(j)) >= ub`; a BC-forced `x_j = v` only via its
-/// disagreeing side `rc_v(j)` (see [`rc_fix_candidate`]). So while
-/// `delta_zero + max_unfixed_rc < ub`, no variable can be fixed and the O(nv)
-/// [`rc_fix_scan`] can be skipped entirely (§3.4). O(nv). The max is taken with
-/// native `ActiveScalar` comparisons (`to_r` is order-preserving, so the winner
-/// is identical to the old rational scan), and returned in the active backend so
-/// the gate in [`rc_fix_after_step`] stays native too.
-#[allow(clippy::needless_range_loop)] // index needed for `set` lookup + VarId
-fn max_unfixed_rc(
-    nv: usize,
-    rc: &ReducedCosts,
-    crisp: &[Option<bool>],
-    set: &[Option<bool>],
-) -> ActiveScalar {
-    let mut m = azero();
-    for j_idx in 0..nv {
-        if set[j_idx].is_some() {
-            continue;
-        }
-        let j = VarId(j_idx as u32);
-        let v = match crisp[j_idx] {
-            Some(true) => rc.rc1(j),
-            Some(false) => rc.rc0(j),
-            None => rc.rc0(j).max(rc.rc1(j)),
-        };
-        if v > m {
-            m = v;
-        }
+/// disagreeing side `rc_v(j)` (see [`rc_fix_candidate`]).
+#[inline]
+fn rc_fix_magnitude(j: VarId, rc: &ReducedCosts, crisp: &[Option<bool>]) -> ActiveScalar {
+    match crisp[j.0 as usize] {
+        Some(true) => rc.rc1(j),
+        Some(false) => rc.rc0(j),
+        None => rc.rc_magnitude(j),
     }
-    m
 }
 
-/// Incremental, scan-skipping replacement for the per-EPT-step
-/// [`rc_fix_scan`] (§3.4). `bound` is a maintained *over-estimate* of
-/// [`max_unfixed_rc`]: it starts equal to it and is bumped up by every EPT
-/// step's dirty variables (whose reduced costs just changed), so it stays
-/// `>=` the true max over unfixed vars between full scans.
+/// Per-solve state for the post-EPT-step reduced-cost fixing scan (§3.4).
 ///
-/// While `delta_zero + bound < ub`, no unfixed variable can be rc-fixed
-/// (`rc0,rc1 <= max(rc0,rc1) <= bound`), so the full O(nv) scan is provably a
-/// no-op and is skipped. When the gate fires, a full [`rc_fix_scan`] runs
-/// (identical fixings, identical order) and `bound` is re-tightened to the true
-/// max over the *remaining* unfixed vars. The produced `rc_fixed` list is
-/// therefore bit-identical to scanning every step.
-#[allow(clippy::too_many_arguments)]
-fn rc_fix_after_step(
-    nv: usize,
-    rc: &ReducedCosts,
-    ub: Rational,
-    dirty: &[VarId],
-    bound: &mut ActiveScalar,
-    crisp: &[Option<bool>],
-    set: &mut [Option<bool>],
-    list: &mut Vec<(VarId, bool)>,
-) {
-    // The step raised rc only for `dirty`; keep `bound` a valid over-estimate.
-    for &j in dirty {
-        let m = rc.rc0(j).max(rc.rc1(j));
-        if m > *bound {
-            *bound = m;
+/// Holds the two things the scan needs across steps: which columns are still
+/// candidates, and an over-estimate of the largest reduced cost among them.
+struct RcFixScan {
+    /// Column indices not yet rc-fixed, ascending. The scan walks this rather
+    /// than `0..nv`, so a column fixed once is never revisited — on a MaxSAT
+    /// instance a large fraction is already fixed before the VAC loop starts,
+    /// and under a plain index scan every pass pays for them. Retaining in
+    /// place keeps the order ascending, so fixings are produced in exactly the
+    /// order a full index scan would produce them.
+    unfixed: Vec<u32>,
+    /// Over-estimate of `max(rc_fix_magnitude(j))` over `unfixed`: exact after
+    /// each scan, then bumped up by every EPT step's dirty variables (whose
+    /// reduced costs just changed), so it stays `>=` the true max in between.
+    ///
+    /// While `delta_zero + bound < ub`, no unfixed variable can be rc-fixed
+    /// (`rc0, rc1 <= max(rc0, rc1) <= bound`), so the scan is provably a no-op
+    /// and is skipped.
+    bound: ActiveScalar,
+}
+
+impl RcFixScan {
+    /// Seed from the current `set`. Must be built *after* F∅IC, which has
+    /// already fixed columns of its own.
+    #[allow(clippy::needless_range_loop)] // index is the payload, not just a lookup
+    fn new(nv: usize, rc: &ReducedCosts, crisp: &[Option<bool>], set: &[Option<bool>]) -> Self {
+        let mut unfixed = Vec::with_capacity(nv);
+        let mut bound = azero();
+        for j_idx in 0..nv {
+            if set[j_idx].is_some() {
+                continue;
+            }
+            let j = VarId(j_idx as u32);
+            let m = rc_fix_magnitude(j, rc, crisp);
+            if m > bound {
+                bound = m;
+            }
+            unfixed.push(j_idx as u32);
         }
+        Self { unfixed, bound }
     }
-    if !FixTest::new(rc.delta_zero(), ub).fixable(*bound) {
-        return;
+
+    /// Fix what the step made fixable, and re-tighten `bound`.
+    ///
+    /// The scan and the re-tightening are one pass: a column that survives the
+    /// fixing test is exactly a column the gate bound must cover, and both read
+    /// the same `rc_fix_magnitude`. Fixings are identical, and in identical
+    /// order, to scanning every column every step.
+    fn after_step(
+        &mut self,
+        rc: &ReducedCosts,
+        ub: Rational,
+        dirty: &[VarId],
+        crisp: &[Option<bool>],
+        set: &mut [Option<bool>],
+        list: &mut Vec<(VarId, bool)>,
+    ) {
+        // The step raised rc only for `dirty`; keep `bound` a valid over-estimate.
+        for &j in dirty {
+            let m = rc.rc_magnitude(j);
+            if m > self.bound {
+                self.bound = m;
+            }
+        }
+        let test = FixTest::new(rc.delta_zero(), ub);
+        if !test.fixable(self.bound) {
+            return;
+        }
+
+        let mut bound = azero();
+        self.unfixed.retain(|&j_idx| {
+            let j = VarId(j_idx);
+            debug_assert!(
+                set[j_idx as usize].is_none(),
+                "unfixed list holds a fixed column"
+            );
+            let m = rc_fix_magnitude(j, rc, crisp);
+            // `m` is one of `rc0`/`rc1` (or their max), so `!fixable(m)` proves
+            // neither side fixes and lets the common case cost one comparison
+            // instead of `rc_fix_candidate`'s two.
+            if test.fixable(m)
+                && let Some(v) = rc_fix_candidate(j, rc, &test, crisp)
+            {
+                set[j_idx as usize] = Some(v);
+                list.push((j, v));
+                return false;
+            }
+            if m > bound {
+                bound = m;
+            }
+            true
+        });
+        self.bound = bound;
     }
-    rc_fix_scan(nv, rc, ub, crisp, set, list);
-    *bound = max_unfixed_rc(nv, rc, crisp, set);
 }
 
 /// Reduced-cost-fixing certificate group: the consistent dual that justified one
@@ -2899,10 +2938,10 @@ pub fn vac_with_stats(
         finish!(StopReason::BudgetExhausted);
     }
 
-    // Over-estimate of `max_unfixed_rc`, maintained across EPT steps so the
-    // per-step rc-fixing scan can be skipped when no variable can fix (§3.4).
-    // Computed *after* FOIC, which has already mutated `rc`/`rc_fixed_set`.
-    let mut rc_fix_bound = upper_bound.map(|_| max_unfixed_rc(nv, rc, &crisp_set, &rc_fixed_set));
+    // Candidate columns plus the gate bound for the per-step rc-fixing scan
+    // (§3.4). Seeded *after* FOIC, which has already mutated `rc`/`rc_fixed_set`.
+    let mut rc_fix_scan_state =
+        upper_bound.map(|_| RcFixScan::new(nv, rc, &crisp_set, &rc_fixed_set));
 
     // The caller's convergence tolerance, floored at zero: a negative one would
     // mean "never stop", which no schedule below is written to survive.
@@ -3232,13 +3271,11 @@ pub fn vac_with_stats(
                     }
                     improved = true;
                     consecutive_discards = 0;
-                    if let (Some(ub), Some(bound)) = (upper_bound, rc_fix_bound.as_mut()) {
-                        rc_fix_after_step(
-                            nv,
+                    if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
+                        scan.after_step(
                             rc,
                             ub,
                             dir.dirty_vars(),
-                            bound,
                             &crisp_set,
                             &mut rc_fixed_set,
                             rc_fixed,
@@ -3328,13 +3365,11 @@ pub fn vac_with_stats(
                     }
                     improved = true;
                     consecutive_discards = 0;
-                    if let (Some(ub), Some(bound)) = (upper_bound, rc_fix_bound.as_mut()) {
-                        rc_fix_after_step(
-                            nv,
+                    if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
+                        scan.after_step(
                             rc,
                             ub,
                             dir.dirty_vars(),
-                            bound,
                             &crisp_set,
                             &mut rc_fixed_set,
                             rc_fixed,
