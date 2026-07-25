@@ -85,6 +85,99 @@ For parse-heavy inputs, variable registration with a faster deterministic hash
 and fewer allocations may beat solver changes on end-to-end time. Treat as a
 separate workload goal so parser wins are not mistaken for propagation wins.
 
+## 6a. Add the missing cost shapes, then re-price the constraint visit
+
+Measured 2026-07-25; see `NOTEBOOK.md`, "Cross-instance tick error: missing cost
+shapes, not a mispriced one". Visiting one constraint costs **~30 ns**, measured
+independently in two disjoint regions (31.6 ns in `bc_closure_rebuild`, 29.2 ns
+in `foic_pass`). It is charged `PROP_BETA = 8`. Streaming a row entry costs
+**0.76 ns** and is charged `PROP_ALPHA = 3`. Measured fixed:variable is ~40:1
+against 2.7:1 charged.
+
+Three terms are needed, not two — a slack check and a row pull-in are separately
+skippable, and their ratio is instance-dependent:
+
+| term | today | measured |
+|---|---:|---:|
+| slack check per constraint visit | `PROP_BETA` = 8 | 31.6 ns |
+| row pull-in per forcing scan | **unpriced** | 58.5 ns |
+| per row entry | `PROP_ALPHA` = 3 | 0.76 ns |
+
+**Do not implement those three constants as measured — they are refuted.** Held
+out against three unlike MIPLIB instances they underpredict by 2.0× (`square47`),
+3.0× (`scpn2`), and 32.6× (`a2864-99blp`). The fit was exactly determined
+(3 unknowns, 3 instances) and therefore unfalsifiable.
+
+The reason is that **different instances are dominated by different uncharged
+terms**, so pricing the constraint visit alone cannot close the gap. Add the
+missing shapes *first*, then re-fit everything together:
+
+| shape | where | dominates | status |
+|---|---|---|---|
+| **O(num_variables)** | `Trail::clear` → `position.fill(NOT_ON_TRAIL)` | `scpn2` (1 M vars) | **removed** — now `truncate(0)` |
+| **per-forcing column fan-out, O(degree(j))** | `slack.on_fix` + re-enqueue, per *forced* variable | `a2864-99blp` | **charged** — `FIX_COLUMN_ALPHA`, 25.0 → 0.900 ns/tick |
+| O(num_constraints) | `slack.reset_to_empty` + enqueue-all | — | open |
+
+Both landed the same day (see `NOTEBOOK.md`). `charge_span!` also gained an
+`items =` clause so `vac-calibrate` can fit constants by regression on reported
+work instead of inverting `tick_amount` by the constant under test — use that
+for any further re-fit rather than hand-solving region equations.
+
+Remaining in this item: the O(nc) shape above, the regions in item 6 below, and
+splitting the charge points that mix two shapes under one name
+(`ca_score_candidate` reports only `scanned`, not the breakpoint sort;
+`knapsack_sort` reports `n`, not `n log n`), whose `ns/item` is a blend until
+split.
+
+Further caveats:
+
+- `q = 0.76` does not fit in an integer tick beside a 40:1 ratio, so the whole
+  constant set needs rescaling ~4× (`q`=3, slack≈126, pull-in≈234). Budgets would
+  then buy ~4× less work again, ~11× cumulative with the previous re-fit. If this
+  lands, rescale **once, deliberately**, and re-derive `probe_tick_budget` in
+  `instances/miplib-2017-interesting.csv` — it is already stale by 2.7×.
+- `KNAPSACK_SORT_*` measured 1.041 ns/tick. It is correctly scaled; leave it.
+- Do **not** add a cache-line or "modulo 256" surcharge for long rows. It is
+  collinear with the per-entry term (lines spanned ∝ nnz), so it is
+  unidentifiable, and at 0.76 ns/entry the data says long rows already amortize —
+  any curvature there is concave, not convex.
+- Hold out against `miplib-2017/` (symlinked local checkout, 1065 instances).
+  The four regression instances cannot falsify a three-parameter model; pick
+  holdouts that vary *shape* — many variables, high column degree, long rows —
+  not just size.
+
+## 6. Charge the regions that still charge nothing
+
+The conflict-analysis half of this item is done (see `NOTEBOOK.md`, "Tick re-fit
+against measured coverage"): the trail walk, candidate scoring, and analysis
+setup are priced, `REPLAY_COLLECT_ALPHA` was split off `REPLAY_ALPHA`, and every
+constant was re-fitted to ~1 ns/tick on `problem.lp`. What remains is the rest of
+the uncharged wall time — **14.0% of the solve**, unchanged by the re-fit since
+none of it charges anything:
+
+| region | share of solve | shape |
+|---|---:|---|
+| `vac_pass/prepare_pass` | 5.3% | closure maintenance; already has `bc_closure_*` children that *do* charge, so the uncharged part is the surrounding bookkeeping |
+| `virtual_seeds/virtual_base_rebuild` | 2.5% | dense snapshot rebuild, `O(root + dirty)` |
+| `vac_pass/enqueue_scan` | 2.3% | one pass over `is_partial_crisp`, `O(nc)` plus touched rows |
+| `vac_pass/virtual_base_update` | 1.6% | sparse patch over the step's dirty vars |
+| `theta_level/theta_schedule` | 1.0% | `O(nv)` scan for the next theta |
+
+Each is a bounded scan whose size is known at the charge site, so each takes an
+ordinary `n · ALPHA + BETA` charge fitted the same way. Two cautions from the
+conflict-analysis pass: add a region's terms and fit them *together* (a formula
+with the right terms in the wrong proportion fit worse than one missing a term),
+and check the mixed-charge-point breakdown before reading any region's rate as a
+single constant's.
+
+`conflict_analysis`'s own code is now 1.4 ms at 12.9 ns/tick — the residual is
+`prepare_for_conflict` and the debug-closure setup, 0.07% of the solve. Not worth
+a charge point on its own; revisit if it grows.
+
+Note the gap figure is a lower bound that rises as regions get finer: it went
+14.1% → 18.7% when conflict analysis was split, then back to 14.0% once the
+newly-exposed regions were charged.
+
 ## Recommended next experiment
 
 For upper-bound (branch-and-bound) workloads, item 4: the rc-fixing scan is the

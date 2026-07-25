@@ -99,10 +99,13 @@ impl Trail {
         self.literals.push(Self::encode(var, value));
     }
 
-    /// Clear the trail (unfix all variables).
+    /// Clear the trail (unfix all variables). O(len), not O(num_vars):
+    /// `position[j]` is `NOT_ON_TRAIL` for every variable off the trail, so only
+    /// the entries actually present need resetting. A dense fill here cost the
+    /// root closure a pass over the whole variable array on every rebuild —
+    /// 0.4 ms of a 0.48 ms region on a million-variable instance, and uncharged.
     pub fn clear(&mut self) {
-        self.literals.clear();
-        self.position.fill(NOT_ON_TRAIL);
+        self.truncate(0);
     }
 
     /// Replace the current trail with `other` in O(len(self) + len(other)).
@@ -451,5 +454,37 @@ mod tests {
         assert_eq!(trail.pop(), Some((VarId(0), true)));
         assert!(trail.is_empty());
         assert_eq!(trail.pop(), None);
+    }
+
+    /// `clear` resets only the variables actually on the trail, which is correct
+    /// exactly while `position[j] != NOT_ON_TRAIL` implies `j` is on it. The
+    /// previous dense fill masked any path that broke that invariant; this
+    /// pins it down after the mutators that repair positions out of order.
+    #[test]
+    fn clear_unfixes_every_variable_after_out_of_order_removals() {
+        let mut trail = Trail::new(6);
+        trail.push_virtual(VarId(0), true);
+        trail.push_virtual(VarId(1), false);
+        trail.push_virtual(VarId(2), true);
+        // swap_remove_virtual moves the last virtual entry into the hole, so
+        // VarId(2)'s position changes without it leaving the trail.
+        trail.swap_remove_virtual(VarId(1), 0, 3);
+        trail.push_propagated(VarId(3), true, ConstraintId(0), PropagationKind::Bound, 0);
+        trail.push_propagated(VarId(4), false, ConstraintId(1), PropagationKind::Bound, 0);
+        trail.truncate(trail.len() - 1);
+
+        trail.clear();
+
+        assert!(trail.is_empty());
+        for j in 0..6u32 {
+            assert!(
+                !trail.is_fixed(VarId(j)),
+                "variable {j} still fixed after clear"
+            );
+            assert_eq!(trail.position(VarId(j)), None);
+        }
+        // The trail is reusable: a fresh push lands at position 0.
+        trail.push_virtual(VarId(5), true);
+        assert_eq!(trail.position(VarId(5)), Some(0));
     }
 }

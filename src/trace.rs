@@ -1,27 +1,64 @@
 //! Perfetto tracing support (§7.1).
 //!
 //! `set_trace_output(path)` installs a thread-local `TraceWriter`.
-//! `charge_span!` records instant events to the thread-local writer.
+//! `charge_span!` records instant events to the thread-local writer;
+//! `trace_scope!` records a nested duration slice covering a region of code.
 //! `finish_trace()` serialises the accumulated events to a `.pftrace` file
 //! and returns the number of events written.
 //!
-//! When no trace output has been installed (the common case), `charge_span!`
-//! does a single thread-local check that short-circuits immediately.
+//! When no trace output has been installed (the common case), both macros do a
+//! single relaxed atomic check that short-circuits immediately.
+//!
+//! The two event kinds answer different questions. A charge instant says "these
+//! ticks were charged here"; a duration slice says "this region took this long".
+//! Together they let `vac-calibrate` split the traced wall time into time spent
+//! under a charge point and time spent in code that charges nothing — the
+//! latter is invisible to any analysis built on instants alone, because an
+//! instant has no width to compare a region's duration against.
 
-pub use tracing_impl::{finish_trace, record_charge, set_trace_output};
+pub use tracing_impl::{
+    finish_trace, record_charge, record_charge_with_items, record_span_begin, record_span_end,
+    set_trace_output,
+};
 
 // ── SpanGuard ────────────────────────────────────────────────────────────────
 
-/// Span guard returned by `charge_span!`. Currently unused at drop time.
+/// Guard returned by `trace_scope!`: opens a duration slice on construction and
+/// closes it on drop, so every exit path (including `?`, `break`, and an early
+/// `return`) leaves the trace's slice nesting balanced.
 pub struct SpanGuard {
-    _name: &'static str,
+    name: &'static str,
 }
 
 impl SpanGuard {
-    #[allow(dead_code)]
-    pub(crate) fn new(name: &'static str) -> Self {
-        Self { _name: name }
+    pub fn new(name: &'static str) -> Self {
+        record_span_begin(name);
+        Self { name }
     }
+}
+
+impl Drop for SpanGuard {
+    fn drop(&mut self) {
+        record_span_end(self.name);
+    }
+}
+
+// ── trace_scope! macro ────────────────────────────────────────────────────────
+
+/// Open a duration slice named `$name` covering the rest of the enclosing block.
+///
+/// ```no_run
+/// use vac_lp::trace_scope;
+/// fn phase() {
+///     trace_scope!("phase");
+///     // ... work attributed to "phase" ...
+/// }
+/// ```
+#[macro_export]
+macro_rules! trace_scope {
+    ($name:literal) => {
+        let _vac_trace_scope = $crate::trace::SpanGuard::new($name);
+    };
 }
 
 // ── charge_span! macro ────────────────────────────────────────────────────────
@@ -29,13 +66,27 @@ impl SpanGuard {
 /// Charge `$amount` ticks to `$ticks` and record an instant trace event
 /// named `$name` if a trace output has been installed on this thread.
 ///
+/// The `items = $n` form additionally records the *work count* the charge was
+/// computed from. Prefer it wherever the charge is not a flat per-call cost:
+/// without it, `vac-calibrate` can only recover `n` by dividing the amount by
+/// the very constant it is trying to fit, which is circular and breaks entirely
+/// once a charge point mixes two constants. With it, the calibration regresses
+/// duration on observed work and the constants fall out as coefficients.
+///
 /// ```no_run
 /// use vac_lp::{charge_span, ticks::TickCounter};
 /// let mut t = TickCounter::new(u64::MAX);
 /// charge_span!(t, 42u64, "example");
+/// charge_span!(t, 7u64 * 6, "per_item_example", items = 7u64);
 /// ```
 #[macro_export]
 macro_rules! charge_span {
+    ($ticks:expr, $amount:expr, $name:literal, items = $items:expr) => {{
+        let _amt: u64 = $amount;
+        let _items: u64 = $items;
+        $ticks.charge(_amt);
+        $crate::trace::record_charge_with_items($name, _amt, _items, $ticks.elapsed());
+    }};
     ($ticks:expr, $amount:expr, $name:literal) => {{
         let _amt: u64 = $amount;
         $ticks.charge(_amt);
@@ -67,10 +118,27 @@ mod tracing_impl {
 
     // ── TraceEvent ────────────────────────────────────────────────────────────
 
+    /// Perfetto `TrackEvent.type` values we emit.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum EventKind {
+        SliceBegin = 1,
+        SliceEnd = 2,
+        Instant = 3,
+    }
+
     struct TraceEvent {
+        kind: EventKind,
         name: &'static str,
         timestamp_ns: u64,
+        /// Ticks charged by this event. Zero for slice boundaries, which charge
+        /// nothing themselves — a slice's ticks are the instants nested in it.
         tick_amount: u64,
+        /// Work count the charge was computed from (row non-zeros, column
+        /// degree, trail entries, ...). Zero means "not reported": either a flat
+        /// per-call charge, or a call site that has not been given an `items =`
+        /// clause yet. Calibration regresses duration on this rather than
+        /// back-solving it out of `tick_amount`.
+        items: u64,
         tick_total: u64,
     }
 
@@ -113,19 +181,73 @@ mod tracing_impl {
         if ACTIVE_WRITERS.load(Ordering::Relaxed) == 0 {
             return;
         }
-        record_charge_slow(name, amount, total);
+        record_charge_slow(name, amount, 0, total);
+    }
+
+    /// As [`record_charge`], additionally recording the work count the charge
+    /// was computed from. See `charge_span!`'s `items =` form.
+    #[inline]
+    pub fn record_charge_with_items(name: &'static str, amount: u64, items: u64, total: u64) {
+        if ACTIVE_WRITERS.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        record_charge_slow(name, amount, items, total);
+    }
+
+    /// Open a duration slice on the current thread's track. Prefer the
+    /// `trace_scope!` macro, whose guard cannot leave a slice unclosed.
+    #[inline]
+    pub fn record_span_begin(name: &'static str) {
+        if ACTIVE_WRITERS.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        record_slice_slow(EventKind::SliceBegin, name);
+    }
+
+    /// Close the innermost open duration slice on the current thread's track.
+    #[inline]
+    pub fn record_span_end(name: &'static str) {
+        if ACTIVE_WRITERS.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        record_slice_slow(EventKind::SliceEnd, name);
     }
 
     #[cold]
     #[inline(never)]
-    fn record_charge_slow(name: &'static str, amount: u64, total: u64) {
+    fn record_charge_slow(name: &'static str, amount: u64, items: u64, total: u64) {
+        push_event(EventKind::Instant, name, amount, items, total);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_slice_slow(kind: EventKind, name: &'static str) {
+        // A slice boundary charges nothing; `tick_total` carries the running
+        // total so far, which lets a reader bracket a region's tick spend
+        // without re-summing the instants inside it.
+        let total = last_total();
+        push_event(kind, name, 0, 0, total);
+    }
+
+    fn last_total() -> u64 {
+        WRITER.with(|w| {
+            w.borrow()
+                .as_ref()
+                .and_then(|tw| tw.events.last().map(|e| e.tick_total))
+                .unwrap_or(0)
+        })
+    }
+
+    fn push_event(kind: EventKind, name: &'static str, amount: u64, items: u64, total: u64) {
         WRITER.with(|w| {
             if let Some(ref mut tw) = *w.borrow_mut() {
                 let timestamp_ns = tw.start.elapsed().as_nanos() as u64;
                 tw.events.push(TraceEvent {
+                    kind,
                     name,
                     timestamp_ns,
                     tick_amount: amount,
+                    items,
                     tick_total: total,
                 });
             }
@@ -161,7 +283,7 @@ mod tracing_impl {
     //   field 11 = TrackEvent (length-delimited)
     //
     // TrackEvent:
-    //   field  9 = type: 3 = TYPE_INSTANT
+    //   field  9 = type: 1 = TYPE_SLICE_BEGIN, 2 = TYPE_SLICE_END, 3 = TYPE_INSTANT
     //   field 11 = track_uuid (uint64)
     //   field 23 = name (string)
     //   field  4 = repeated DebugAnnotation
@@ -204,8 +326,11 @@ mod tracing_impl {
         write_uint32(&mut pkt, 10, 1);
         // TrackEvent (field 11)
         let mut te = Vec::new();
-        write_uint32(&mut te, 9, 3); // TYPE_INSTANT
+        write_uint32(&mut te, 9, ev.kind as u32);
         write_uint64(&mut te, 11, TRACK_UUID);
+        // The name rides on the closing boundary too: it is redundant for
+        // perfetto (which pairs by nesting) but lets a reader detect a
+        // mismatched pair rather than silently mis-attributing a region.
         write_string(&mut te, 23, ev.name);
         // DebugAnnotation: tick_amount
         let mut da1 = Vec::new();
@@ -217,6 +342,15 @@ mod tracing_impl {
         write_string(&mut da2, 6, "tick_total");
         write_uint64(&mut da2, 4, ev.tick_total);
         write_bytes(&mut te, 4, &da2);
+        // DebugAnnotation: items. Omitted when zero — "not reported" and "zero
+        // items" are the same thing for a fit, and skipping it keeps the trace
+        // the same size for the charge points that have no natural item count.
+        if ev.items != 0 {
+            let mut da3 = Vec::new();
+            write_string(&mut da3, 6, "items");
+            write_uint64(&mut da3, 4, ev.items);
+            write_bytes(&mut te, 4, &da3);
+        }
         write_bytes(&mut pkt, 11, &te);
         write_bytes(out, 1, &pkt);
     }

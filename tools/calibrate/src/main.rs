@@ -1,27 +1,70 @@
 //! Tick calibration tool (§7.3).
 //!
-//! Pipeline:
+//! Two independent analyses run over the same traces.
+//!
+//! **Correlation** — how well a charge point's tick amount predicts its wall
+//! time:
 //!   1. For each .lp instance, run `vac-lp --trace <tmp.pftrace> <instance>`.
 //!   2. Parse the resulting pftrace files.
 //!   3. Extract (wall_time_delta, tick_amount) pairs per charge point.
 //!   4. Linear regression: wall_time_ns = α × tick_amount + β.
 //!   5. Report R² and flag charge points below --threshold.
 //!
+//! **Coverage** — how much of the solve is charged at all. Correlation is blind
+//! to this: it only ever sees the code that *does* charge, so a solver whose
+//! charge points are individually perfect can still track wall time badly
+//! because most of the run happens in code no charge point covers. The duration
+//! slices the solver emits (`trace_scope!`) give every instrumented region a
+//! width, so this pass can subtract child slices from their parent and attribute
+//! the leftover self time to the region that actually spent it. Self time in a
+//! region where no ticks were charged is a *gap*: real wall time the tick
+//! counter never saw. Gaps are reported largest-first and flagged against
+//! `--gap-threshold`.
+//!
 //! Usage:
-//!   vac-calibrate [--binary <path>] [--threshold <f64>] <instances...>
+//!   vac-calibrate [--binary <path>] [--threshold <f64>]
+//!                 [--gap-threshold <f64>] [--min-gap-ms <f64>] <instances...>
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Instant;
 
 // ── Data types ────────────────────────────────────────────────────────────────
 
-/// A single charge-point event parsed from a pftrace file.
+/// Perfetto `TrackEvent.type` values the solver emits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    /// A tick charge: carries `tick_amount`, has no duration.
+    Instant,
+    /// Opens a duration slice.
+    SliceBegin,
+    /// Closes the innermost open duration slice.
+    SliceEnd,
+}
+
+/// A single event parsed from a pftrace file.
 #[derive(Debug, Clone)]
 pub struct CalibrationEvent {
+    pub kind: EventKind,
     pub name: String,
     pub timestamp_ns: u64,
+    /// Ticks charged here. Always zero for slice boundaries.
     pub tick_amount: u64,
+    /// Work count the charge was computed from — row non-zeros, column degree,
+    /// trail entries. Zero when the call site reports none (a flat per-call
+    /// charge, or one not yet given an `items =` clause). This is what makes the
+    /// per-charge-point fit a regression on observed work rather than an
+    /// inversion of `tick_amount` by the constant being fitted.
+    pub items: u64,
+}
+
+/// A region's measured cost, in nanoseconds, per charge call and per work item.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkFit {
+    pub per_call_ns: f64,
+    pub per_item_ns: f64,
+    pub r_squared: f64,
 }
 
 /// Per-charge-point statistics from regression.
@@ -121,18 +164,28 @@ fn parse_packet(data: &[u8]) -> Option<CalibrationEvent> {
     let ts = timestamp_ns?;
     let te_data = track_event?;
 
-    let (name, tick_amount) = parse_track_event(te_data)?;
+    let (name, kind, tick_amount, items) = parse_track_event(te_data)?;
+    let is_instant = kind == EventKind::Instant;
     Some(CalibrationEvent {
+        kind,
         name,
         timestamp_ns: ts,
-        tick_amount,
+        // A slice boundary charges nothing; only an instant carries ticks.
+        tick_amount: if is_instant { tick_amount } else { 0 },
+        items: if is_instant { items } else { 0 },
     })
 }
 
-/// Extract (name, tick_amount) from a TrackEvent body.
-fn parse_track_event(data: &[u8]) -> Option<(String, u64)> {
+/// Extract (name, kind, tick_amount) from a TrackEvent body.
+///
+/// A packet with no recognised `type` is skipped rather than guessed at: the
+/// span tree is built by matching begin/end pairs, and an event of unknown
+/// polarity would corrupt the nesting for everything after it.
+fn parse_track_event(data: &[u8]) -> Option<(String, EventKind, u64, u64)> {
     let mut name: Option<String> = None;
-    let mut tick_amount: Option<u64> = None;
+    let mut kind: Option<EventKind> = None;
+    let mut tick_amount: u64 = 0;
+    let mut items: u64 = 0;
     let mut pos = 0;
 
     while pos < data.len() {
@@ -140,6 +193,17 @@ fn parse_track_event(data: &[u8]) -> Option<(String, u64)> {
         pos = p;
 
         match (field, wire_type) {
+            (9, 0) => {
+                // type
+                let (v, p) = read_varint(data, pos)?;
+                kind = match v {
+                    1 => Some(EventKind::SliceBegin),
+                    2 => Some(EventKind::SliceEnd),
+                    3 => Some(EventKind::Instant),
+                    _ => None,
+                };
+                pos = p;
+            }
             (23, 2) => {
                 // Event name (string)
                 let (bytes, p) = read_length_delimited(data, pos)?;
@@ -149,8 +213,11 @@ fn parse_track_event(data: &[u8]) -> Option<(String, u64)> {
             (4, 2) => {
                 // DebugAnnotation
                 let (da_data, p) = read_length_delimited(data, pos)?;
-                if let Some(v) = parse_debug_annotation_tick_amount(da_data) {
-                    tick_amount = Some(v);
+                if let Some(v) = parse_debug_annotation_named(da_data, "tick_amount") {
+                    tick_amount = v;
+                }
+                if let Some(v) = parse_debug_annotation_named(da_data, "items") {
+                    items = v;
                 }
                 pos = p;
             }
@@ -160,12 +227,12 @@ fn parse_track_event(data: &[u8]) -> Option<(String, u64)> {
         }
     }
 
-    Some((name?, tick_amount?))
+    Some((name?, kind?, tick_amount, items))
 }
 
-/// Extract the `tick_amount` uint_value from a DebugAnnotation if its name is
-/// "tick_amount". Returns `None` for other annotations (e.g. "tick_total").
-fn parse_debug_annotation_tick_amount(data: &[u8]) -> Option<u64> {
+/// Extract a named uint_value from a DebugAnnotation. Returns `None` when the
+/// annotation carries a different name (e.g. "tick_total") or no value.
+fn parse_debug_annotation_named(data: &[u8], want: &str) -> Option<u64> {
     let mut da_name: Option<String> = None;
     let mut da_value: Option<u64> = None;
     let mut pos = 0;
@@ -193,7 +260,7 @@ fn parse_debug_annotation_tick_amount(data: &[u8]) -> Option<u64> {
         }
     }
 
-    if da_name.as_deref() == Some("tick_amount") {
+    if da_name.as_deref() == Some(want) {
         da_value
     } else {
         None
@@ -282,24 +349,50 @@ pub fn linear_regression(pairs: &[(f64, f64)]) -> (f64, f64, f64) {
 
 // ── Calibration ───────────────────────────────────────────────────────────────
 
+/// Analyse the charge points of a single trace (see `calibrate_traces`).
+pub fn calibrate(events: &[CalibrationEvent], threshold: f64) -> CalibrationReport {
+    calibrate_traces(std::slice::from_ref(&events.to_vec()), threshold)
+}
+
 /// Analyse events from one or more trace files and produce a calibration report.
 ///
 /// For each charge point:
-/// - Compute wall_time_delta[i] = timestamp[i] - timestamp[i-1] (global order).
+/// - Compute wall_time_delta[i] = timestamp[i] - timestamp[i-1] (per trace).
 /// - Collect (tick_amount, wall_time_delta) per charge-point name.
 /// - Run linear regression.
-pub fn calibrate(events: &[CalibrationEvent], threshold: f64) -> CalibrationReport {
-    // Sort by timestamp (they should already be ordered, but be safe).
-    let mut sorted = events.to_vec();
-    sorted.sort_by_key(|e| e.timestamp_ns);
-
-    // Compute wall-time deltas (time since previous event, globally ordered).
-    let mut prev_ts = 0u64;
-    let mut deltas: Vec<(&CalibrationEvent, u64)> = Vec::with_capacity(sorted.len());
-    for ev in &sorted {
-        let delta = ev.timestamp_ns.saturating_sub(prev_ts);
-        deltas.push((ev, delta));
-        prev_ts = ev.timestamp_ns;
+///
+/// Traces stay separate for the delta computation: each trace's clock starts at
+/// its own `set_trace_output`, so a delta taken across a file boundary would
+/// measure the difference between two unrelated clocks.
+pub fn calibrate_traces(traces: &[Vec<CalibrationEvent>], threshold: f64) -> CalibrationReport {
+    // Only charge instants take part in the regression. Slice boundaries carry
+    // no ticks, and letting them split the intervals would hand each charge a
+    // wall time truncated at the nearest span boundary.
+    let mut sorted: Vec<CalibrationEvent> = Vec::new();
+    let mut deltas: Vec<(&CalibrationEvent, u64)> = Vec::new();
+    for trace in traces {
+        let mut charges: Vec<CalibrationEvent> = trace
+            .iter()
+            .filter(|e| e.kind == EventKind::Instant)
+            .cloned()
+            .collect();
+        charges.sort_by_key(|e| e.timestamp_ns);
+        sorted.append(&mut charges);
+    }
+    // Deltas are computed per trace, so restart the clock at each trace's first
+    // event. `sorted` holds the traces back to back in input order.
+    let mut offset = 0usize;
+    for trace in traces {
+        let n = trace
+            .iter()
+            .filter(|e| e.kind == EventKind::Instant)
+            .count();
+        let mut prev_ts = 0u64;
+        for ev in &sorted[offset..offset + n] {
+            deltas.push((ev, ev.timestamp_ns.saturating_sub(prev_ts)));
+            prev_ts = ev.timestamp_ns;
+        }
+        offset += n;
     }
 
     // Group (tick_amount, wall_time_delta) pairs by charge-point name.
@@ -346,6 +439,408 @@ pub fn calibrate(events: &[CalibrationEvent], threshold: f64) -> CalibrationRepo
     }
 }
 
+// ── Span coverage / gap analysis ──────────────────────────────────────────────
+
+/// Aggregated statistics for one span *path* (a span name qualified by its
+/// chain of enclosing spans), summed over every occurrence in every trace.
+#[derive(Debug, Clone)]
+pub struct SpanStats {
+    /// Enclosing span names, outermost first, ending with this span's own name.
+    pub path: Vec<String>,
+    /// Order in which this path was first entered — a pre-order walk of the tree.
+    pub first_seen: usize,
+    pub calls: usize,
+    /// Wall time between this span's begin and end, summed over occurrences.
+    pub total_ns: u64,
+    /// Wall time inside nested child spans.
+    pub child_ns: u64,
+    /// Ticks charged directly in this span (not inside a nested child span).
+    pub self_ticks: u64,
+    /// Ticks charged anywhere in this span's subtree.
+    pub subtree_ticks: u64,
+    /// One `(subtree_ticks, duration_ns)` sample per occurrence, for the fit
+    /// below. Regions are coarse, so this stays small — thousands of entries at
+    /// most, against millions of charge instants.
+    pub samples: Vec<(f64, f64)>,
+    /// One `(charge_calls, items, duration_ns)` sample per occurrence. This is
+    /// the *work* fit: regressing duration on counts the solver actually
+    /// reported recovers a charge point's constants in nanoseconds directly,
+    /// instead of dividing `tick_amount` by the constant under test.
+    pub work_samples: Vec<(f64, f64, f64)>,
+    /// Charge instants recorded directly in this region, and the work counts
+    /// they reported, summed over occurrences.
+    pub self_charge_calls: u64,
+    pub self_items: u64,
+    /// Ticks charged directly in this region, split by charge point, as
+    /// `(ticks, occurrences)`. A region that mixes several charge points cannot
+    /// have any one of their constants fitted from its aggregate rate; this
+    /// says which constants are in play and in what proportion. The occurrence
+    /// count is what separates a fixed per-call cost from a per-item one:
+    /// `ticks / count` recovers the mean charge, and hence the mean item count
+    /// the region was charged for.
+    pub ticks_by_charge: HashMap<String, (u64, u64)>,
+}
+
+impl SpanStats {
+    /// Wall time spent in this span's own code, excluding nested child spans.
+    /// This is what a charge point here would have to account for.
+    pub fn self_ns(&self) -> u64 {
+        self.total_ns.saturating_sub(self.child_ns)
+    }
+
+    /// True when this span's own code charges no ticks at all: its self time is
+    /// wall time the tick counter never observed.
+    pub fn is_gap(&self) -> bool {
+        self.self_ticks == 0 && self.self_ns() > 0
+    }
+
+    pub fn name(&self) -> &str {
+        self.path.last().map(String::as_str).unwrap_or("")
+    }
+
+    pub fn depth(&self) -> usize {
+        self.path.len().saturating_sub(1)
+    }
+
+    /// Fit this region's duration against the ticks charged inside it, across
+    /// its occurrences: `(ns_per_tick, R²)`.
+    ///
+    /// This is the question the per-charge-point regression cannot answer. That
+    /// one pairs each charge instant with the interval since the previous
+    /// instant — at millions of events a few nanoseconds apart, those intervals
+    /// are mostly timer noise and unrelated code, which is why its R² values sit
+    /// near zero for the busiest charge points. A region has a real measured
+    /// duration, so the fit here says whether the charge *formula* has the right
+    /// shape: a high R² with an off-average slope means the shape is right and
+    /// only the constant is mis-scaled, while a low R² means the formula is
+    /// missing a term and no constant will fix it.
+    pub fn tick_fit(&self) -> Option<(f64, f64)> {
+        if self.self_ticks == 0 || self.samples.len() < 2 || !self.fit_is_meaningful() {
+            return None;
+        }
+        let (slope, _, r2) = linear_regression(&self.samples);
+        Some((slope, r2))
+    }
+
+    /// Least-squares fit of this region's self time onto the work its charge
+    /// points reported: `self_ns ≈ per_call · calls + per_item · items`.
+    ///
+    /// The coefficients are nanoseconds, and they are what the tick constants
+    /// should be proportional to — `BETA` tracks `per_call`, `ALPHA` tracks
+    /// `per_item`. Unlike the ns/tick rate, this does not presuppose the current
+    /// constants are right: it reads the counts the solver reported and asks
+    /// what they cost. Returns `None` unless the region reports item counts and
+    /// the two regressors are actually distinguishable — if every occurrence has
+    /// the same items-per-call ratio the system is collinear and only their sum
+    /// is identifiable, in which case reporting two coefficients would be
+    /// inventing precision.
+    pub fn work_fit(&self) -> Option<WorkFit> {
+        if self.self_items == 0 || self.work_samples.len() < 3 || !self.fit_is_meaningful() {
+            return None;
+        }
+        // Normal equations for [calls, items] with no intercept: the region is
+        // entered many times, and a constant term would just absorb per_call.
+        let (mut scc, mut sci, mut sii, mut scd, mut sid, mut sdd) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for &(c, i, d) in &self.work_samples {
+            scc += c * c;
+            sci += c * i;
+            sii += i * i;
+            scd += c * d;
+            sid += i * d;
+            sdd += d * d;
+        }
+        let det = scc * sii - sci * sci;
+        // Collinear regressors (or a degenerate region): not identifiable. The
+        // test is relative — `det / (scc·sii)` is `1 − r²` for the two
+        // regressors, so this rejects a region whose items-per-call ratio barely
+        // varies across occurrences, where only the sum of the two coefficients
+        // is determined and reporting both would invent precision.
+        if scc <= 0.0 || sii <= 0.0 || det / (scc * sii) < 1e-6 {
+            return None;
+        }
+        let per_call = (sii * scd - sci * sid) / det;
+        let per_item = (scc * sid - sci * scd) / det;
+        // R² against the no-intercept model, so it is comparable to the
+        // residual share of total variation about zero.
+        let ss_res: f64 = self
+            .work_samples
+            .iter()
+            .map(|&(c, i, d)| {
+                let e = d - per_call * c - per_item * i;
+                e * e
+            })
+            .sum();
+        let r2 = if sdd > 0.0 { 1.0 - ss_res / sdd } else { 0.0 };
+        Some(WorkFit {
+            per_call_ns: per_call,
+            per_item_ns: per_item,
+            r_squared: r2,
+        })
+    }
+
+    /// Whether occurrences are long enough for a duration fit to mean anything.
+    ///
+    /// A region entered tens of thousands of times for a microsecond apiece is
+    /// measured by a clock whose own granularity and read cost are a visible
+    /// fraction of that. The resulting R² describes the timer, not the charge
+    /// formula, so it is withheld rather than reported as a near-zero fit that
+    /// invites the wrong conclusion.
+    pub fn fit_is_meaningful(&self) -> bool {
+        const MIN_MEAN_OCCURRENCE_NS: u64 = 10_000;
+        self.calls > 0 && self.total_ns / self.calls as u64 >= MIN_MEAN_OCCURRENCE_NS
+    }
+}
+
+/// Coverage report: where the traced wall time went, and how much of it no
+/// charge point ever saw.
+#[derive(Debug, Default)]
+pub struct SpanReport {
+    pub spans: Vec<SpanStats>,
+    /// Wall time under the outermost spans (the traced region as a whole).
+    pub root_ns: u64,
+    /// Ticks charged outside any span. Instrumentation blind spot, not a gap in
+    /// the solver: these ticks exist but cannot be attributed to a region.
+    pub unattributed_ticks: u64,
+    /// Spans still open when the trace ended (closed at the last timestamp).
+    pub truncated_spans: usize,
+    /// End events with no matching open span. A non-zero count means the tree
+    /// below is unreliable.
+    pub unmatched_ends: usize,
+}
+
+impl SpanReport {
+    /// Wall time in regions whose own code charges ticks.
+    pub fn charged_ns(&self) -> u64 {
+        self.spans
+            .iter()
+            .filter(|s| s.self_ticks > 0)
+            .map(|s| s.self_ns())
+            .sum()
+    }
+
+    /// Wall time in regions whose own code charges nothing — the gap.
+    pub fn gap_ns(&self) -> u64 {
+        self.spans
+            .iter()
+            .filter(|s| s.is_gap())
+            .map(SpanStats::self_ns)
+            .sum()
+    }
+
+    /// Fraction of the traced wall time that no charge point accounts for.
+    pub fn gap_fraction(&self) -> f64 {
+        if self.root_ns == 0 {
+            return 0.0;
+        }
+        self.gap_ns() as f64 / self.root_ns as f64
+    }
+
+    /// Nanoseconds per tick across all charging regions — the reference rate a
+    /// per-region rate is compared against.
+    pub fn global_ns_per_tick(&self) -> f64 {
+        let ticks: u64 = self.spans.iter().map(|s| s.self_ticks).sum();
+        if ticks == 0 {
+            return 0.0;
+        }
+        self.charged_ns() as f64 / ticks as f64
+    }
+
+    /// Gap regions, largest self time first.
+    pub fn gaps(&self) -> Vec<&SpanStats> {
+        let mut v: Vec<&SpanStats> = self.spans.iter().filter(|s| s.is_gap()).collect();
+        v.sort_by_key(|s| std::cmp::Reverse(s.self_ns()));
+        v
+    }
+}
+
+/// A span opened but not yet closed.
+struct OpenSpan {
+    name: String,
+    start_ns: u64,
+    child_ns: u64,
+    self_ticks: u64,
+    subtree_ticks: u64,
+    self_charge_calls: u64,
+    self_items: u64,
+    ticks_by_charge: HashMap<String, (u64, u64)>,
+}
+
+/// Build the span tree from one or more traces and aggregate it by span path.
+///
+/// Each trace gets a fresh stack: slices never nest across files. Events are
+/// consumed in file order, which is emission order — timestamps can tie at
+/// clock granularity, so sorting by them could invert a begin/end pair.
+pub fn analyze_spans(traces: &[Vec<CalibrationEvent>]) -> SpanReport {
+    let mut report = SpanReport::default();
+    let mut by_path: HashMap<Vec<String>, SpanStats> = HashMap::new();
+    let mut next_ordinal = 0usize;
+
+    for trace in traces {
+        let mut stack: Vec<OpenSpan> = Vec::new();
+        let last_ts = trace.last().map(|e| e.timestamp_ns).unwrap_or(0);
+
+        for ev in trace {
+            match ev.kind {
+                EventKind::Instant => match stack.last_mut() {
+                    Some(top) => {
+                        top.self_ticks += ev.tick_amount;
+                        top.subtree_ticks += ev.tick_amount;
+                        top.self_charge_calls += 1;
+                        top.self_items += ev.items;
+                        let slot = top.ticks_by_charge.entry(ev.name.clone()).or_default();
+                        slot.0 += ev.tick_amount;
+                        slot.1 += 1;
+                    }
+                    None => report.unattributed_ticks += ev.tick_amount,
+                },
+                EventKind::SliceBegin => {
+                    stack.push(OpenSpan {
+                        name: ev.name.clone(),
+                        start_ns: ev.timestamp_ns,
+                        child_ns: 0,
+                        self_ticks: 0,
+                        subtree_ticks: 0,
+                        self_charge_calls: 0,
+                        self_items: 0,
+                        ticks_by_charge: HashMap::new(),
+                    });
+                    // Reserve the ordinal on entry, so the report lists a parent
+                    // before its children even though spans close innermost-first.
+                    let path: Vec<String> = stack.iter().map(|o| o.name.clone()).collect();
+                    by_path.entry(path.clone()).or_insert_with(|| {
+                        let ord = next_ordinal;
+                        next_ordinal += 1;
+                        SpanStats {
+                            path,
+                            first_seen: ord,
+                            calls: 0,
+                            total_ns: 0,
+                            child_ns: 0,
+                            self_ticks: 0,
+                            subtree_ticks: 0,
+                            samples: Vec::new(),
+                            work_samples: Vec::new(),
+                            self_charge_calls: 0,
+                            self_items: 0,
+                            ticks_by_charge: HashMap::new(),
+                        }
+                    });
+                }
+                EventKind::SliceEnd => {
+                    // The name on the closing boundary must match the innermost
+                    // open span. A mismatch means the writer's nesting broke;
+                    // record it and drop the event rather than closing the wrong
+                    // region and silently mis-attributing everything after it.
+                    match stack.last() {
+                        Some(top) if top.name == ev.name => {
+                            let closed = stack.pop().expect("checked non-empty");
+                            close_span(
+                                &mut stack,
+                                &mut by_path,
+                                closed,
+                                ev.timestamp_ns,
+                                &mut report,
+                            );
+                        }
+                        _ => report.unmatched_ends += 1,
+                    }
+                }
+            }
+        }
+
+        // A trace can end mid-span (the solver was killed, or the writer was
+        // flushed inside a region). Close what is left at the last timestamp so
+        // its time is still attributed, and say how many were affected.
+        while let Some(closed) = stack.pop() {
+            report.truncated_spans += 1;
+            close_span(&mut stack, &mut by_path, closed, last_ts, &mut report);
+        }
+    }
+
+    // Order the tree as a depth-first walk: a span follows its parent, and
+    // siblings keep the order they were first entered in. Sorting on a span's
+    // own `first_seen` alone would not do this — a child discovered late (a
+    // conflict only analysed at the third theta level, say) carries a higher
+    // ordinal than its parent's later siblings and would be printed under the
+    // wrong one.
+    let ordinals: HashMap<Vec<String>, usize> = by_path
+        .iter()
+        .map(|(path, st)| (path.clone(), st.first_seen))
+        .collect();
+    let mut spans: Vec<SpanStats> = by_path.into_values().filter(|s| s.calls > 0).collect();
+    spans.sort_by_cached_key(|s| {
+        (1..=s.path.len())
+            .map(|n| ordinals.get(&s.path[..n]).copied().unwrap_or(usize::MAX))
+            .collect::<Vec<usize>>()
+    });
+    report.spans = spans;
+    report
+}
+
+/// Fold a closed span into its aggregate and into its parent's child totals.
+fn close_span(
+    stack: &mut [OpenSpan],
+    by_path: &mut HashMap<Vec<String>, SpanStats>,
+    closed: OpenSpan,
+    end_ns: u64,
+    report: &mut SpanReport,
+) {
+    let duration = end_ns.saturating_sub(closed.start_ns);
+    let mut path: Vec<String> = stack.iter().map(|o| o.name.clone()).collect();
+    path.push(closed.name.clone());
+
+    let entry = by_path.entry(path).or_insert_with(|| SpanStats {
+        path: Vec::new(),
+        first_seen: usize::MAX,
+        calls: 0,
+        total_ns: 0,
+        child_ns: 0,
+        self_ticks: 0,
+        subtree_ticks: 0,
+        samples: Vec::new(),
+        work_samples: Vec::new(),
+        self_charge_calls: 0,
+        self_items: 0,
+        ticks_by_charge: HashMap::new(),
+    });
+    if entry.path.is_empty() {
+        entry.path = stack.iter().map(|o| o.name.clone()).collect();
+        entry.path.push(closed.name.clone());
+    }
+    entry.calls += 1;
+    entry.total_ns += duration;
+    entry.child_ns += closed.child_ns;
+    entry.self_ticks += closed.self_ticks;
+    entry.subtree_ticks += closed.subtree_ticks;
+    entry
+        .samples
+        .push((closed.subtree_ticks as f64, duration as f64));
+    entry.self_charge_calls += closed.self_charge_calls;
+    entry.self_items += closed.self_items;
+    // Self time, not total: the charge counts below are this region's own, so
+    // regressing them on a duration that includes nested children would price
+    // the children's work into this region's constants.
+    entry.work_samples.push((
+        closed.self_charge_calls as f64,
+        closed.self_items as f64,
+        duration.saturating_sub(closed.child_ns) as f64,
+    ));
+    for (charge, (amount, count)) in closed.ticks_by_charge {
+        let slot = entry.ticks_by_charge.entry(charge).or_default();
+        slot.0 += amount;
+        slot.1 += count;
+    }
+
+    match stack.last_mut() {
+        Some(parent) => {
+            parent.child_ns += duration;
+            parent.subtree_ticks += closed.subtree_ticks;
+        }
+        // An outermost span: its duration is the traced region's wall time.
+        None => report.root_ns += duration,
+    }
+}
+
 // ── Report printer ────────────────────────────────────────────────────────────
 
 fn print_report(report: &CalibrationReport) {
@@ -375,18 +870,259 @@ fn print_report(report: &CalibrationReport) {
     }
 }
 
+fn ms(ns: u64) -> f64 {
+    ns as f64 / 1_000_000.0
+}
+
+/// Print the span tree, then the gap summary.
+///
+/// `gap_threshold` is the fraction of traced wall time that may go uncharged
+/// before the run is flagged; `min_gap_ms` suppresses gaps too small to chase.
+fn print_span_report(report: &SpanReport, gap_threshold: f64, min_gap_ms: f64) {
+    println!("\n\nSpan coverage — where the traced wall time went");
+    println!("{}", "-".repeat(96));
+
+    if report.spans.is_empty() {
+        println!(
+            "No duration slices in the trace. Coverage analysis needs `trace_scope!`\n\
+             regions in the solver; charge instants alone have no width to compare."
+        );
+        return;
+    }
+
+    println!(
+        "{:<40} {:>7} {:>12} {:>12} {:>14} {:>9} {:>7}",
+        "Span", "Calls", "Total(ms)", "Self(ms)", "Self ticks", "ns/tick", "R²"
+    );
+
+    let global_rate = report.global_ns_per_tick();
+    for st in &report.spans {
+        let indent = "  ".repeat(st.depth());
+        let label = format!("{indent}{}", st.name());
+        let rate = if st.self_ticks > 0 {
+            format!("{:.3}", st.self_ns() as f64 / st.self_ticks as f64)
+        } else {
+            // No charge here at all: there is no rate to report, only a gap.
+            String::from("GAP")
+        };
+        let fit = match st.tick_fit() {
+            Some((_, r2)) => format!("{r2:.4}"),
+            None => String::new(),
+        };
+        println!(
+            "{:<40} {:>7} {:>12.3} {:>12.3} {:>14} {:>9} {:>7}",
+            truncate(&label, 40),
+            st.calls,
+            ms(st.total_ns),
+            ms(st.self_ns()),
+            st.self_ticks,
+            rate,
+            fit,
+        );
+    }
+
+    // ── Summary ──
+    let root = report.root_ns;
+    let charged = report.charged_ns();
+    let gap = report.gap_ns();
+    println!("\nTraced wall time (outermost spans): {:.3} ms", ms(root));
+    println!(
+        "  charged   {:>12.3} ms  ({:>5.1}%)  in regions that charge ticks",
+        ms(charged),
+        100.0 * charged as f64 / root.max(1) as f64,
+    );
+    println!(
+        "  GAP       {:>12.3} ms  ({:>5.1}%)  in regions that charge nothing",
+        ms(gap),
+        100.0 * gap as f64 / root.max(1) as f64,
+    );
+    if global_rate > 0.0 {
+        println!("  charged regions average {global_rate:.3} ns/tick");
+        println!(
+            "  R² fits each region's duration against the ticks charged in it, across its\n\
+             \x20 occurrences. High R² with an off-average ns/tick means the charge formula has\n\
+             \x20 the right shape and a mis-scaled constant; low R² means it is missing a term."
+        );
+    }
+    if report.unattributed_ticks > 0 {
+        println!(
+            "  note: {} ticks were charged outside any span (region unknown)",
+            report.unattributed_ticks
+        );
+    }
+    if report.truncated_spans > 0 {
+        println!(
+            "  note: {} span(s) were still open when the trace ended; closed at the last event",
+            report.truncated_spans
+        );
+    }
+    if report.unmatched_ends > 0 {
+        println!(
+            "  WARNING: {} unmatched slice-end event(s) — the tree above is unreliable",
+            report.unmatched_ends
+        );
+    }
+
+    let fitted: Vec<(&SpanStats, WorkFit)> = report
+        .spans
+        .iter()
+        .filter_map(|s| s.work_fit().map(|f| (s, f)))
+        .collect();
+    if !fitted.is_empty() {
+        println!(
+            "\nMeasured cost of reported work — regression of self time on the counts\n\
+             the charge points reported, independent of the current constants:"
+        );
+        println!(
+            "  {:<28} {:>12} {:>12} {:>8}  charge points",
+            "Region", "ns/call", "ns/item", "R²"
+        );
+        for (st, fit) in fitted {
+            let mut names: Vec<&String> = st.ticks_by_charge.keys().collect();
+            names.sort();
+            let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+            println!(
+                "  {:<28} {:>12.2} {:>12.3} {:>8.4}  {}",
+                st.name(),
+                fit.per_call_ns,
+                fit.per_item_ns,
+                fit.r_squared,
+                names.join(", ")
+            );
+        }
+        println!(
+            "  A region with one charge point reads its constants directly:\n\
+             \x20   BETA tracks ns/call, ALPHA tracks ns/item, both at 1 tick ≈ 1 ns.\n\
+             \x20 A negative ns/call means the fixed cost is not separately identified —\n\
+             \x20   usually the call count barely varies across occurrences. The ns/item\n\
+             \x20   figure is still usable; the ns/call one is not.\n\
+             \x20 A region listed with several charge points fits their blend, not any\n\
+             \x20   one constant, and its ns/item mixes whatever they each count."
+        );
+    }
+
+    let mixed: Vec<&SpanStats> = report
+        .spans
+        .iter()
+        .filter(|s| s.ticks_by_charge.len() > 1)
+        .collect();
+    if !mixed.is_empty() {
+        println!("\nRegions mixing charge points — no single constant is fitted by their rate:");
+        for st in mixed {
+            let mut parts: Vec<(&String, &(u64, u64))> = st.ticks_by_charge.iter().collect();
+            parts.sort_by_key(|(name, v)| (std::cmp::Reverse(v.0), (*name).clone()));
+            println!("  {} ({:.3} ms self)", st.name(), st.self_ns() as f64 / 1e6);
+            for (name, (amount, count)) in parts {
+                println!(
+                    "      {:<26} {:>5.1}%  ticks {:>14}  calls {:>12}  mean {:>9.2}",
+                    name,
+                    100.0 * *amount as f64 / st.self_ticks.max(1) as f64,
+                    amount,
+                    count,
+                    *amount as f64 / (*count).max(1) as f64,
+                );
+            }
+        }
+    }
+
+    let gaps = report.gaps();
+    let shown: Vec<_> = gaps
+        .iter()
+        .filter(|s| ms(s.self_ns()) >= min_gap_ms)
+        .take(15)
+        .collect();
+    if !shown.is_empty() {
+        println!("\nLargest uncharged regions (self time, at least {min_gap_ms} ms):");
+        for st in shown {
+            println!(
+                "  {:>10.3} ms  ({:>5.1}%)  {}",
+                ms(st.self_ns()),
+                100.0 * st.self_ns() as f64 / root.max(1) as f64,
+                st.path.join("/"),
+            );
+        }
+    }
+
+    if report.gap_fraction() > gap_threshold {
+        println!(
+            "\nWARN: {:.1}% of traced wall time is charged no ticks (threshold {:.1}%). \
+             Tick totals will drift from wall time by roughly this much regardless of \
+             how well the existing charge points correlate.",
+            100.0 * report.gap_fraction(),
+            100.0 * gap_threshold,
+        );
+    } else {
+        println!(
+            "\nCoverage OK: uncharged wall time {:.1}% within threshold {:.1}%",
+            100.0 * report.gap_fraction(),
+            100.0 * gap_threshold,
+        );
+    }
+}
+
+/// Print the per-instance wall time the trace does *not* cover: everything
+/// outside the outermost span (parsing, model building, teardown).
+fn print_process_coverage(rows: &[(String, u64, u64)]) {
+    if rows.is_empty() {
+        return;
+    }
+    println!("\n\nProcess coverage — wall time outside the traced region");
+    println!("{}", "-".repeat(96));
+    println!(
+        "{:<40} {:>14} {:>14} {:>14}",
+        "Instance", "Process(ms)", "Traced(ms)", "Untraced(ms)"
+    );
+    for (name, process_ns, traced_ns) in rows {
+        println!(
+            "{:<40} {:>14.3} {:>14.3} {:>14.3}",
+            truncate(name, 40),
+            ms(*process_ns),
+            ms(*traced_ns),
+            ms(process_ns.saturating_sub(*traced_ns)),
+        );
+    }
+}
+
+/// Right-trim a label to `width`, marking the cut so a truncated span path is
+/// never mistaken for a shorter one.
+fn truncate(s: &str, width: usize) -> String {
+    if s.chars().count() <= width {
+        return s.to_string();
+    }
+    let keep: String = s.chars().take(width.saturating_sub(1)).collect();
+    format!("{keep}…")
+}
+
 // ── CLI / main ────────────────────────────────────────────────────────────────
 
 fn usage() {
-    eprintln!("Usage: vac-calibrate [--binary <path>] [--threshold <f64>] <instances...>");
-    eprintln!("  --binary <path>     Path to vac-lp binary [default: vac-lp]");
-    eprintln!("  --threshold <f>     R² threshold for WARN status [default: 0.85]");
+    eprintln!(
+        "Usage: vac-calibrate [--binary <path>] [--threshold <f64>] \
+         [--gap-threshold <f64>] [--min-gap-ms <f64>] <instances...>"
+    );
+    eprintln!("  --binary <path>       Path to vac-lp binary [default: vac-lp]");
+    eprintln!("  --threshold <f>       R² threshold for WARN status [default: 0.85]");
+    eprintln!(
+        "  --gap-threshold <f>   Fraction of traced wall time allowed to charge no\n\
+         \x20                       ticks before WARN [default: 0.10]"
+    );
+    eprintln!(
+        "  --min-gap-ms <f>      Hide uncharged regions below this self time\n\
+         \x20                       [default: 1.0]"
+    );
+    eprintln!(
+        "  --solver-arg <arg>    Extra argument for vac-lp (repeatable), e.g.\n\
+         \x20                       --solver-arg --clamp --solver-arg --budget=1e9"
+    );
 }
 
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
     let mut binary = String::from("vac-lp");
     let mut threshold = 0.85f64;
+    let mut gap_threshold = 0.10f64;
+    let mut min_gap_ms = 1.0f64;
+    let mut solver_args: Vec<String> = Vec::new();
     let mut instances: Vec<PathBuf> = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -407,6 +1143,32 @@ fn main() {
                     std::process::exit(1);
                 });
             }
+            "--gap-threshold" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("--gap-threshold requires a value");
+                    std::process::exit(1);
+                });
+                gap_threshold = v.parse().unwrap_or_else(|_| {
+                    eprintln!("--gap-threshold must be a float");
+                    std::process::exit(1);
+                });
+            }
+            "--min-gap-ms" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("--min-gap-ms requires a value");
+                    std::process::exit(1);
+                });
+                min_gap_ms = v.parse().unwrap_or_else(|_| {
+                    eprintln!("--min-gap-ms must be a float");
+                    std::process::exit(1);
+                });
+            }
+            "--solver-arg" => {
+                solver_args.push(args.next().unwrap_or_else(|| {
+                    eprintln!("--solver-arg requires a value");
+                    std::process::exit(1);
+                }));
+            }
             "--help" | "-h" => {
                 usage();
                 return;
@@ -422,7 +1184,11 @@ fn main() {
     }
 
     let tmp_dir = std::env::temp_dir();
-    let mut all_events: Vec<CalibrationEvent> = Vec::new();
+    // One entry per instance: the traces stay separate so slice nesting and
+    // wall-time deltas are never computed across two different clocks.
+    let mut traces: Vec<Vec<CalibrationEvent>> = Vec::new();
+    // (instance, process wall time, traced wall time) for the process-coverage table.
+    let mut process_rows: Vec<(String, u64, u64)> = Vec::new();
 
     for instance in &instances {
         let trace_path = tmp_dir.join(format!(
@@ -433,11 +1199,16 @@ fn main() {
                 .unwrap_or("trace")
         ));
 
-        // Run vac-lp with tracing.
+        // Run vac-lp with tracing. The process wall time brackets everything the
+        // trace cannot see (argument parsing, LP reading, model building,
+        // teardown), which the trace's own clock starts too late to measure.
+        let started = Instant::now();
         let status = Command::new(&binary)
             .args(["--trace", trace_path.to_str().unwrap()])
+            .args(&solver_args)
             .arg(instance)
             .status();
+        let process_ns = started.elapsed().as_nanos() as u64;
 
         match status {
             Ok(s) if s.success() => {}
@@ -455,7 +1226,16 @@ fn main() {
             Ok(bytes) => {
                 let events = parse_pftrace(&bytes);
                 eprintln!("{}: {} events", instance.display(), events.len());
-                all_events.extend(events);
+                let traced_ns = analyze_spans(std::slice::from_ref(&events)).root_ns;
+                // The file name, not the whole path: the table has one row per
+                // instance, and long shared directory prefixes are what would
+                // get truncated away, leaving the rows indistinguishable.
+                let label = instance
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| instance.display().to_string());
+                process_rows.push((label, process_ns, traced_ns));
+                traces.push(events);
                 let _ = std::fs::remove_file(&trace_path);
             }
             Err(e) => {
@@ -464,13 +1244,17 @@ fn main() {
         }
     }
 
-    if all_events.is_empty() {
+    if traces.iter().all(Vec::is_empty) {
         eprintln!("No events collected. Run vac-lp with --trace to enable tracing.");
         std::process::exit(1);
     }
 
-    let report = calibrate(&all_events, threshold);
+    let report = calibrate_traces(&traces, threshold);
     print_report(&report);
+
+    let spans = analyze_spans(&traces);
+    print_span_report(&spans, gap_threshold, min_gap_ms);
+    print_process_coverage(&process_rows);
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -513,7 +1297,16 @@ mod tests {
 
     const TRACK_UUID: u64 = 0x7661_636c_7000_0001;
 
-    fn make_pftrace(events: &[(&str, u64, u64)]) -> Vec<u8> {
+    fn type_of(kind: EventKind) -> u32 {
+        match kind {
+            EventKind::SliceBegin => 1,
+            EventKind::SliceEnd => 2,
+            EventKind::Instant => 3,
+        }
+    }
+
+    /// Build a pftrace from `(kind, name, timestamp, tick_amount)` tuples.
+    fn make_pftrace_kinds(events: &[(EventKind, &str, u64, u64)]) -> Vec<u8> {
         let mut out = Vec::new();
         // track descriptor packet
         let mut pkt = Vec::new();
@@ -524,12 +1317,12 @@ mod tests {
         write_bytes_t(&mut pkt, 60, &td);
         write_bytes_t(&mut out, 1, &pkt);
 
-        for &(name, ts, tick_amount) in events {
+        for &(kind, name, ts, tick_amount) in events {
             let mut pkt = Vec::new();
             write_uint64_t(&mut pkt, 8, ts);
             write_uint32_t(&mut pkt, 10, 1);
             let mut te = Vec::new();
-            write_uint32_t(&mut te, 9, 3);
+            write_uint32_t(&mut te, 9, type_of(kind));
             write_uint64_t(&mut te, 11, TRACK_UUID);
             write_string_t(&mut te, 23, name);
             let mut da1 = Vec::new();
@@ -544,6 +1337,52 @@ mod tests {
             write_bytes_t(&mut out, 1, &pkt);
         }
         out
+    }
+
+    fn make_pftrace(events: &[(&str, u64, u64)]) -> Vec<u8> {
+        let kinds: Vec<(EventKind, &str, u64, u64)> = events
+            .iter()
+            .map(|&(n, ts, amt)| (EventKind::Instant, n, ts, amt))
+            .collect();
+        make_pftrace_kinds(&kinds)
+    }
+
+    fn instant(name: &str, ts: u64, ticks: u64) -> CalibrationEvent {
+        CalibrationEvent {
+            kind: EventKind::Instant,
+            name: name.into(),
+            timestamp_ns: ts,
+            tick_amount: ticks,
+            items: 0,
+        }
+    }
+
+    fn begin(name: &str, ts: u64) -> CalibrationEvent {
+        CalibrationEvent {
+            kind: EventKind::SliceBegin,
+            name: name.into(),
+            timestamp_ns: ts,
+            tick_amount: 0,
+            items: 0,
+        }
+    }
+
+    fn end(name: &str, ts: u64) -> CalibrationEvent {
+        CalibrationEvent {
+            kind: EventKind::SliceEnd,
+            name: name.into(),
+            timestamp_ns: ts,
+            tick_amount: 0,
+            items: 0,
+        }
+    }
+
+    fn span<'a>(report: &'a SpanReport, path: &[&str]) -> &'a SpanStats {
+        report
+            .spans
+            .iter()
+            .find(|s| s.path == path)
+            .unwrap_or_else(|| panic!("no span at {path:?}"))
     }
 
     // ── parse_pftrace ─────────────────────────────────────────────────────────
@@ -609,46 +1448,14 @@ mod tests {
     #[test]
     fn calibrate_groups_by_charge_point() {
         let events = vec![
-            CalibrationEvent {
-                name: "knapsack_sort".into(),
-                timestamp_ns: 1_000,
-                tick_amount: 10,
-            },
-            CalibrationEvent {
-                name: "constraint_prop".into(),
-                timestamp_ns: 2_000,
-                tick_amount: 20,
-            },
-            CalibrationEvent {
-                name: "knapsack_sort".into(),
-                timestamp_ns: 3_000,
-                tick_amount: 10,
-            },
-            CalibrationEvent {
-                name: "constraint_prop".into(),
-                timestamp_ns: 4_000,
-                tick_amount: 20,
-            },
-            CalibrationEvent {
-                name: "knapsack_sort".into(),
-                timestamp_ns: 5_000,
-                tick_amount: 10,
-            },
-            CalibrationEvent {
-                name: "constraint_prop".into(),
-                timestamp_ns: 6_000,
-                tick_amount: 20,
-            },
-            CalibrationEvent {
-                name: "knapsack_sort".into(),
-                timestamp_ns: 7_000,
-                tick_amount: 10,
-            },
-            CalibrationEvent {
-                name: "constraint_prop".into(),
-                timestamp_ns: 8_000,
-                tick_amount: 20,
-            },
+            instant("knapsack_sort", 1_000, 10),
+            instant("constraint_prop", 2_000, 20),
+            instant("knapsack_sort", 3_000, 10),
+            instant("constraint_prop", 4_000, 20),
+            instant("knapsack_sort", 5_000, 10),
+            instant("constraint_prop", 6_000, 20),
+            instant("knapsack_sort", 7_000, 10),
+            instant("constraint_prop", 8_000, 20),
         ];
         let report = calibrate(&events, 0.85);
         assert_eq!(report.charge_points.len(), 2);
@@ -673,35 +1480,247 @@ mod tests {
         let mut t = 0u64;
         for &dt in &times {
             t += dt;
-            events.push(CalibrationEvent {
-                name: "flaky_point".into(),
-                timestamp_ns: t,
-                tick_amount: 10, // constant ticks, varying wall time → low R²
-            });
+            // constant ticks, varying wall time → low R²
+            events.push(instant("flaky_point", t, 10));
         }
         let report = calibrate(&events, 0.85);
         let stat = &report.charge_points[0];
         assert!(!stat.ok, "low R² should set ok=false");
     }
 
+    // ── parse_pftrace: slice kinds ────────────────────────────────────────────
+
+    #[test]
+    fn parse_recovers_slice_begin_and_end() {
+        let data = make_pftrace_kinds(&[
+            (EventKind::SliceBegin, "solve", 1_000, 0),
+            (EventKind::Instant, "ept_apply", 1_500, 7),
+            (EventKind::SliceEnd, "solve", 2_000, 0),
+        ]);
+        let events = parse_pftrace(&data);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].kind, EventKind::SliceBegin);
+        assert_eq!(events[0].name, "solve");
+        assert_eq!(events[1].kind, EventKind::Instant);
+        assert_eq!(events[1].tick_amount, 7);
+        assert_eq!(events[2].kind, EventKind::SliceEnd);
+    }
+
+    // ── analyze_spans ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn self_time_excludes_nested_children() {
+        // solve spans 0..1000; child occupies 200..700 (500 ns), leaving 500 ns
+        // of self time in solve itself.
+        let trace = vec![
+            begin("solve", 0),
+            begin("child", 200),
+            instant("charge", 300, 10),
+            end("child", 700),
+            end("solve", 1_000),
+        ];
+        let report = analyze_spans(&[trace]);
+        assert_eq!(report.root_ns, 1_000);
+        assert_eq!(span(&report, &["solve"]).total_ns, 1_000);
+        assert_eq!(span(&report, &["solve"]).self_ns(), 500);
+        assert_eq!(span(&report, &["solve", "child"]).self_ns(), 500);
+    }
+
+    #[test]
+    fn ticks_attribute_to_the_innermost_open_span() {
+        let trace = vec![
+            begin("solve", 0),
+            instant("outer_charge", 100, 3),
+            begin("child", 200),
+            instant("inner_charge", 300, 10),
+            end("child", 700),
+            end("solve", 1_000),
+        ];
+        let report = analyze_spans(&[trace]);
+        let solve = span(&report, &["solve"]);
+        assert_eq!(solve.self_ticks, 3, "only the charge outside `child`");
+        assert_eq!(solve.subtree_ticks, 13, "both charges");
+        assert_eq!(span(&report, &["solve", "child"]).self_ticks, 10);
+    }
+
+    #[test]
+    fn uncharged_self_time_is_reported_as_a_gap() {
+        // The user's case: solve takes 5 s, only 3 s of it is under a charge.
+        let trace = vec![
+            begin("solve", 0),
+            begin("charged", 0),
+            instant("work", 1_000, 100),
+            end("charged", 3_000_000_000),
+            begin("silent", 3_000_000_000),
+            end("silent", 5_000_000_000),
+            end("solve", 5_000_000_000),
+        ];
+        let report = analyze_spans(&[trace]);
+        assert_eq!(report.root_ns, 5_000_000_000);
+        assert_eq!(report.charged_ns(), 3_000_000_000);
+        assert_eq!(report.gap_ns(), 2_000_000_000);
+        assert!((report.gap_fraction() - 0.4).abs() < 1e-9);
+
+        let gaps = report.gaps();
+        assert_eq!(gaps[0].path, ["solve", "silent"]);
+        assert!(!span(&report, &["solve", "charged"]).is_gap());
+    }
+
+    #[test]
+    fn repeated_occurrences_of_a_path_accumulate() {
+        let trace = vec![
+            begin("solve", 0),
+            begin("pass", 100),
+            end("pass", 200),
+            begin("pass", 300),
+            end("pass", 700),
+            end("solve", 1_000),
+        ];
+        let report = analyze_spans(&[trace]);
+        let pass = span(&report, &["solve", "pass"]);
+        assert_eq!(pass.calls, 2);
+        assert_eq!(pass.total_ns, 500);
+    }
+
+    #[test]
+    fn same_name_under_different_parents_stays_separate() {
+        let trace = vec![
+            begin("solve", 0),
+            begin("foic", 0),
+            begin("scan", 0),
+            end("scan", 100),
+            end("foic", 100),
+            begin("vac", 100),
+            begin("scan", 100),
+            end("scan", 400),
+            end("vac", 400),
+            end("solve", 400),
+        ];
+        let report = analyze_spans(&[trace]);
+        assert_eq!(span(&report, &["solve", "foic", "scan"]).total_ns, 100);
+        assert_eq!(span(&report, &["solve", "vac", "scan"]).total_ns, 300);
+    }
+
+    #[test]
+    fn a_late_discovered_child_still_sorts_under_its_parent() {
+        // `b` is only entered on the second `a`, after `c` already exists, so
+        // its own first-seen ordinal is higher than `c`'s.
+        let trace = vec![
+            begin("root", 0),
+            begin("a", 0),
+            end("a", 10),
+            begin("c", 10),
+            end("c", 20),
+            begin("a", 20),
+            begin("b", 20),
+            end("b", 30),
+            end("a", 30),
+            end("root", 40),
+        ];
+        let report = analyze_spans(&[trace]);
+        let names: Vec<&str> = report.spans.iter().map(|s| s.name()).collect();
+        assert_eq!(
+            names,
+            ["root", "a", "b", "c"],
+            "b belongs under a, not after c"
+        );
+    }
+
+    #[test]
+    fn parents_are_listed_before_their_children() {
+        let trace = vec![
+            begin("solve", 0),
+            begin("child", 10),
+            end("child", 20),
+            end("solve", 30),
+        ];
+        let report = analyze_spans(&[trace]);
+        let names: Vec<&str> = report.spans.iter().map(|s| s.name()).collect();
+        assert_eq!(
+            names,
+            ["solve", "child"],
+            "report order is a pre-order walk"
+        );
+    }
+
+    #[test]
+    fn unclosed_span_is_closed_at_the_last_event() {
+        // The solve was cut short (budget exhausted, kill) inside `pass`.
+        let trace = vec![
+            begin("solve", 0),
+            begin("pass", 100),
+            instant("work", 900, 5),
+            end("solve", 1_000),
+        ];
+        let report = analyze_spans(&[trace]);
+        // `solve`'s end cannot close `pass`, so it is dropped as unmatched and
+        // both spans are closed at the last timestamp.
+        assert_eq!(report.unmatched_ends, 1);
+        assert_eq!(report.truncated_spans, 2);
+        assert_eq!(span(&report, &["solve", "pass"]).total_ns, 900);
+        assert_eq!(report.root_ns, 1_000);
+    }
+
+    #[test]
+    fn ticks_charged_outside_any_span_are_flagged_not_dropped() {
+        let trace = vec![
+            instant("orphan", 100, 42),
+            begin("solve", 200),
+            end("solve", 300),
+        ];
+        let report = analyze_spans(&[trace]);
+        assert_eq!(report.unattributed_ticks, 42);
+    }
+
+    #[test]
+    fn traces_do_not_nest_across_files() {
+        // Two runs, each with its own clock starting at 0. Concatenating them
+        // into one stack would make the second run's spans children of the first.
+        let a = vec![begin("solve", 0), end("solve", 1_000)];
+        let b = vec![begin("solve", 0), end("solve", 3_000)];
+        let report = analyze_spans(&[a, b]);
+        assert_eq!(report.spans.len(), 1);
+        let solve = span(&report, &["solve"]);
+        assert_eq!(solve.calls, 2);
+        assert_eq!(solve.total_ns, 4_000);
+        assert_eq!(report.root_ns, 4_000);
+    }
+
+    #[test]
+    fn empty_trace_has_no_spans_and_no_gap() {
+        let report = analyze_spans(&[vec![]]);
+        assert!(report.spans.is_empty());
+        assert_eq!(report.root_ns, 0);
+        assert_eq!(report.gap_fraction(), 0.0);
+    }
+
+    #[test]
+    fn slice_boundaries_do_not_enter_the_regression() {
+        // The slices bracket the charges tightly; if a boundary were treated as
+        // an interval start, each charge's wall time would collapse to zero.
+        let trace = vec![
+            begin("solve", 0),
+            instant("work", 1_000, 10),
+            instant("work", 3_000, 20),
+            end("solve", 3_000),
+        ];
+        let report = calibrate_traces(&[trace], 0.85);
+        let work = report
+            .charge_points
+            .iter()
+            .find(|s| s.name == "work")
+            .unwrap();
+        assert_eq!(work.count, 2, "slice boundaries are not charge points");
+        assert_eq!(work.total_time_ns, 3_000);
+        assert_eq!(work.total_ticks, 30);
+    }
+
     #[test]
     fn calibrate_totals_are_correct() {
         let events = vec![
-            CalibrationEvent {
-                name: "ept_apply".into(),
-                timestamp_ns: 1_000,
-                tick_amount: 5,
-            },
-            CalibrationEvent {
-                name: "ept_apply".into(),
-                timestamp_ns: 3_000,
-                tick_amount: 10,
-            },
-            CalibrationEvent {
-                name: "ept_apply".into(),
-                timestamp_ns: 7_000,
-                tick_amount: 20,
-            },
+            instant("ept_apply", 1_000, 5),
+            instant("ept_apply", 3_000, 10),
+            instant("ept_apply", 7_000, 20),
         ];
         let report = calibrate(&events, 0.85);
         let stat = &report.charge_points[0];

@@ -861,6 +861,384 @@ work the solver no longer performs. Conversely, new unticked collection or
 maintenance can make ticks undercount CPU time and should receive a calibrated
 charge if retained.
 
+## Tick coverage measurement (2026-07-25)
+
+Ticks had drifted out of step with wall time, and `vac-calibrate` could not say
+why: it regressed wall time against tick amount *per charge point*, so it only
+ever observed code that charges. Code charging nothing is invisible to that
+analysis no matter how badly it distorts the total. Recalibrating the constants
+in `src/ticks.rs` cannot fix a total whose error comes from work that is never
+counted.
+
+The trace had the same blind spot by construction. `charge_span!` records a
+Perfetto *instant*, which has no width; the old tool paired each instant with
+the interval since the previous one, so every nanosecond between two charges was
+attributed to the later charge and the sum was the whole run by definition. No
+arrangement of instants can distinguish counted from uncounted time.
+
+### Duration slices
+
+`trace_scope!` was added alongside `charge_span!`. It opens a Perfetto slice
+(`TYPE_SLICE_BEGIN` / `TYPE_SLICE_END`) via a guard whose `Drop` closes it, so
+the nesting stays balanced across `finish!` returns, `break`, and `continue` —
+all of which the VAC loop uses. Regions were marked in `solve_impl` and along
+the VAC loop (`vac`, `theta_level`, `vac_pass`, `prepare_pass`, `propagation`,
+`conflict_analysis`, `ept_step_size`, `ept_apply_step`, `replay`,
+`virtual_seeds`, `enqueue_scan`, `theta_schedule`, `foic_pass`, `build_csc`,
+`dyadic_scan`). The three remaining raw `ticks.charge` calls (replay batch,
+replay collect, matrix fold) were routed through `charge_span!` so the traced
+charges account for every tick charged.
+
+`vac-calibrate` builds the span tree, subtracts nested children from each
+region's total to get its **self time**, and attributes each charge instant to
+the innermost region enclosing it. Self time in a region with no charge is a
+**gap**. It also fits each region's duration against the ticks charged inside it
+across occurrences, which is what separates a mis-scaled constant from a charge
+formula missing a term. The correlation report is unchanged except that slice boundaries are
+excluded from it and wall-time deltas are no longer computed across two traces'
+independent clocks.
+
+Cost when no trace is installed: two relaxed atomic loads per region. Measured
+old-versus-new on `problem.lp` in an old/new/old/new sandwich (12 runs each,
+quiesced): 2.159 s, 2.217 s, 2.198 s, 2.190 s. The first position is
+consistently the fastest for either binary, so the difference is machine
+warm-up, not the instrumentation. Bounds are bit-identical; the regression suite
+passes unchanged.
+
+### First measurement (`problem.lp`, dyadic, converged)
+
+Of 1998 ms of traced solve time, 81.3% is inside a region that charges ticks and
+18.7% is not. The uncharged regions, largest first:
+
+| region | self time | share of solve |
+|---|---:|---:|
+| `vac_pass/prepare_pass` | 104.6 ms | 5.2% |
+| `ca_score_candidate` | 69.9 ms | 3.5% |
+| `virtual_seeds/virtual_base_rebuild` | 51.6 ms | 2.6% |
+| `vac_pass/enqueue_scan` | 46.6 ms | 2.3% |
+| `vac_pass/virtual_base_update` | 31.7 ms | 1.6% |
+| `theta_level/theta_schedule` | 19.5 ms | 1.0% |
+| `conflict_analysis` (own code) | 18.2 ms | 0.9% |
+
+**Coverage is a lower bound on uncounted time, and improves as regions get
+finer.** The first run marked conflict analysis as one region: it charged ticks,
+so all 331 ms counted as charged and the gap read 14.1%. Splitting it into
+`ca_score_candidate` and `ca_resolution_loop` moved 88 ms into the gap and the
+figure rose to 18.7%. A region is credited as charged if it charges anything at
+all, so any coarse region hides uncharged work inside itself. Never read the
+charged fraction as an achievement; read the gap as "at least this much".
+
+The per-region rates are the larger finding. Across the charged regions the
+average is 3.27 ns/tick, but the spread within them is about 15×:
+
+| region | self time | self ticks | ns/tick | R² |
+|---|---:|---:|---:|---:|
+| `propagation` | 474.6 ms | 269,660,204 | 1.76 | 0.65 |
+| `replay` | 542.5 ms | 161,622,895 | 3.36 | 0.91 |
+| `ept_step_size` | 250.4 ms | 36,519,254 | 6.86 | 0.83 |
+| `foic_pass` | 31.5 ms | 4,599,400 | 6.85 | 0.00 |
+| `ept_apply_step` | 49.6 ms | 5,383,132 | 9.21 | 0.95 |
+| `ca_resolution_loop` | 240.5 ms | 9,134,212 | 26.33 | 0.69 |
+
+The R² column is a second regression the instant-based one cannot perform: it
+fits each region's *measured duration* against the ticks charged inside it,
+across the region's occurrences. The per-charge-point R² pairs each instant with
+the interval since the previous instant, and at millions of events a few
+nanoseconds apart those intervals are mostly timer noise — which is why
+`constraint_prop` scores 0.0000 there despite being a well-formed charge. A
+region has a real width, so its fit separates the two failure modes: high R²
+with an off-average rate means the formula has the right shape and a mis-scaled
+constant, and low R² means the formula is missing a term.
+
+### Where conflict analysis actually diverges
+
+Conflict analysis charges `RESOLUTION_ALPHA * nnz + RESOLUTION_BETA` (3, 5) once
+per resolution, about 143 ticks each over 63,881 resolutions. Its span breaks
+down as three separate defects, only one of which is a constant:
+
+1. **Scale.** The resolution loop runs at 26.33 ns/tick against propagation's
+   1.76, so a row entry costs about 82 ns of real time in resolution and 3.6 ns
+   in propagation, while being charged only 1.5× more (`ALPHA` 3 against 2).
+   Resolution does dyadic multiply-add per entry where propagation does integer
+   slack arithmetic, so a large constant factor is expected; roughly 15× is not.
+2. **A missing term.** R² = 0.69 leaves real variance unexplained. The loop is
+   `for j in trail.iter_rev_above(*wall)`, which walks *every* trail entry above
+   the wall and charges only for those with a non-zero direction coefficient, so
+   its cost carries a term in trail length that no charge counts. `mark_reason`
+   also rescans the reason row inside the loop. This is a shape defect: no value
+   of `RESOLUTION_ALPHA` fixes it. Charging the scan itself would confirm it.
+3. **Uncharged neighbours.** 88 ms — 27% of conflict analysis — is in
+   `score_candidate` (two calls per analysis, each scanning the accumulated
+   direction's dirty support and sorting breakpoints) and the marking/selection
+   tail. Both scale with the direction's support rather than with any reason
+   row, so neither belongs in a per-resolution charge.
+
+`ca_snapshot` never appears in the tree on this instance: `score_first` is always
+`None`, so the pre-resolution candidate is never a direction here and the
+runner-up snapshot is never taken. Worth knowing before optimising that path.
+
+## Cross-instance tick error: missing cost shapes, not a mispriced one (2026-07-25)
+
+The re-fit below left one defect standing: the same binary reads ~1 ns/tick on
+`problem.lp` and ~3.9 on `af-synthesis`. Hypothesis tested here — the cost model
+prices iterating a row but not *reaching* it, so instances with many short rows
+are undercharged. The two calibration instances sit at opposite ends of that
+spectrum (`problem.lp`: 7,033 rows of mean length 46; `af-synthesis`: 432,096
+rows of mean length 4.4), which makes a fixed-per-row term identifiable.
+
+### The probe
+
+`bc_closure_rebuild` is the only region that charges nothing but constraint
+scanning — no knapsack, no replay — and it sweeps every row exactly once:
+
+| instance | slack checks | row scans | entries | self time |
+|---|---:|---:|---:|---:|
+| `af-synthesis` | 432,096 | **0** | 0 | 13.656 ms |
+| `problem` | 7,033 | 7,033 | 323,505 | 0.881 ms |
+| `kemeny` | 1,572,864 | 1,572,864 | 5,242,880 | 145.744 ms |
+
+`af-synthesis`'s root closure ran **zero** forcing scans — the slack test skipped
+every one — which isolates the per-constraint cost with no row touched at all:
+**31.6 ns**, charged 8 ticks.
+
+### Holdouts
+
+A two-term model (fixed per constraint + per entry) fitted on `problem` +
+`af-synthesis` predicts `kemeny` at 60.4 ms against 145.7 ms measured — **2.41×
+low**. Two terms are not enough: a slack check and a row pull-in are *separately
+skippable*, so their ratio moves with the instance and no single constant prices
+both. Adding a row pull-in term fits all three (31.6 / 58.5 / 0.76 ns), but that
+system is exactly determined and hence unvalidated.
+
+The real validation came from a disjoint region. `foic_pass` (knapsack + F∅IC,
+no closure code) fitted on the same two instances gives **29.24 ns per constraint
+visit** — an independent corroboration of the 31.6 ns above, from different code
+on a different path — and knapsack at 1.041 ns/tick, i.e. `KNAPSACK_SORT_*` is
+already correctly scaled. It predicts `kemeny` 1.33× low.
+
+### The three-instance fit was overfitting
+
+Three MIPLIB instances with unlike shapes, held out and scored against
+`A=31.60, B=58.51, q=0.7642`:
+
+| instance | predicted | measured | | dominated by |
+|---|---:|---:|---:|---|
+| `square47` | 50.9 ms | 102.6 ms | **2.0×** | per-entry row scan (54.5 M entries) |
+| `scpn2` | 0.16 ms | 0.48 ms | **3.0×** | `trail.clear()`, O(nv) |
+| `a2864-99blp` | 2.08 ms | 67.9 ms | **32.6×** | per-forcing column fan-out |
+
+The model fails on all three, and **different instances are dominated by
+different uncharged terms** — which is precisely why three parameters fitted to
+three instances succeeded and then generalized to nothing. `rebuild_BC_closure`
+has at least four cost shapes and the charge points cover one:
+
+1. **O(num_variables)** — `Trail::clear()` did `position.fill(NOT_ON_TRAIL)`, a
+   dense fill over every variable. `scpn2` has 1,000,000 variables; the 4 MB fill
+   was 0.24 ms of a 0.48 ms region. **Fixed**: `clear` is now `truncate(0)`,
+   O(len), which `reset_from` already used deliberately. `scpn2`'s root closure
+   halved (0.480 → 0.239 ms); neutral on instances with fewer variables, as
+   expected. Semantically identical — regression bounds bit-identical on both
+   backends. The sparse form relies on `position[j] != NOT_ON_TRAIL ⇒ j` is on
+   the trail, an invariant the dense fill was masking, now pinned by
+   `clear_unfixes_every_variable_after_out_of_order_removals`. One call site
+   (`rebuild_BC_closure`), once per solve, so this is a cost-model fix — removing
+   a shape ticks cannot express — more than a speed win.
+2. **Per-forcing column fan-out** — `slack.on_fix` runs per *forced variable*
+   over `degree(j)`, **indexed by column, not row**. Dominates `a2864-99blp`:
+   44,568 constraint visits and 786 k entries cost ~2 ms under any row-indexed
+   model, and cost 68 ms.
+3. **O(num_constraints)** — `slack.reset_to_empty` (three memcpys) plus the
+   enqueue-all sweep.
+4. **Per-constraint visit and per-entry row scan** — the only shapes charged.
+
+The cost model has no column-indexed vocabulary at all: every constant is
+`n · ALPHA + BETA` over a row. Shape 2 cannot be expressed without adding one.
+
+### What this settles
+
+- **Measured fixed:variable is ~40:1; charged is 2.7:1.** Re-pricing the
+  constraint visit remains a real and large error — `scpn2`'s apparent 96 ns per
+  check dissolves once its O(nv) fill is attributed, so that 3× spread was an
+  artifact rather than evidence against a ~30 ns constant.
+- **Residency is *not* the main residual.** The earlier reading of holdout 2 —
+  1.33× unexplained on `kemeny`, attributed to working-set size — did not
+  survive the MIPLIB holdouts. Most of the cross-instance error is missing terms
+  with *different functional shapes*, not the same shape mispriced. That is the
+  better outcome: missing terms are fixable, residency is not. Do not re-derive
+  the residency conclusion from the three-instance numbers alone.
+- **Never fit n parameters to n instances and call it validated.** The fit was
+  exactly determined, hence unfalsifiable, and it read as confirmation for two
+  turns. Hold out unlike shapes — a many-variables instance, a
+  high-column-degree instance — before trusting any tick constant.
+- **A cache-line / "modulo 256" surcharge is the wrong instrument.** Lines
+  spanned is proportional to nnz, so such a term is collinear with the per-entry
+  term and cannot be fitted separately; and at 0.76 ns/entry, streaming is
+  already under a clock per entry, so any real curvature is concave, not convex.
+- **This is a departure from Knuth's mems, not an application of it.** Counting
+  every word touched as one unit gives α ≈ β — essentially the current model. The
+  data says the first touch is worth ~40 of the rest.
+
+Caveat on interpretation: a region's self time includes its *uncharged* loop
+overhead, so ~30 ns is the cost of a whole constraint visit, not of a cache miss
+specifically — a sequential sweep of 432 k slack records should not miss on every
+access. That is the right quantity for a charge point to price, but the
+cache-miss reading is a hypothesis the timing does not confirm.
+
+### Acted on (same day)
+
+Three changes followed directly from the holdout, all verified on both backends
+with regression bounds unchanged:
+
+1. **`Trail::clear` is now `truncate(0)`** (see shape 1 above).
+2. **Column-indexed charge point.** `FIX_COLUMN_ALPHA` prices one pass over one
+   column entry; sites that patch slack *and* re-enqueue charge `2 · degree`,
+   the root closure charges `degree`. Fitted at **1.82 ns/entry** on
+   `a2864-99blp`, whose root closure is 97.6% this charge point — 37.4 M entries
+   in 68.1 ms. That region went from **25.0 ns/tick to 0.900**, confirming the
+   fan-out diagnosis quantitatively. `problem.lp`'s gap fell 14.0% → 11.7%.
+3. **`charge_span!` gained an `items =` clause**, and the trace carries the work
+   count beside the tick amount. This is the methodological fix: previously the
+   only way to recover `n` was `tick_amount / ALPHA`, which is circular (it
+   decodes the data using the constant under test) and impossible once a charge
+   point mixes two constants. `vac-calibrate` now reports a **work fit** —
+   `self_ns ≈ per_call · calls + per_item · items` by least squares over
+   occurrences — so constants come out in nanoseconds as regression *outputs*.
+   It independently reproduces two constants fitted the old way: `ept_apply`
+   measures 19.92 ns/item against `EPT_ALPHA = 19`, `ca_reset` 4.44 against
+   `CA_RESET_ALPHA = 4`.
+
+Two traps found while building the work fit, both worth remembering: regress
+**self** time, not total, or a parent's constants absorb its children's work
+(this produced a −4 ms/call intercept); and make the collinearity guard
+*relative* (`det / (scc · sii)`, which is `1 − r²` for the two regressors) — an
+absolute ε-scaled threshold silently rejected every region.
+
+Still unrecorded: charge points that mix two shapes under one name report only
+one item count (`ca_score_candidate` reports `scanned`, not the breakpoint sort;
+`knapsack_sort` reports `n`, not `n log n`), so their `ns/item` is a blend.
+Splitting those is the natural next step.
+
+Queued as `PERF_FINDINGS.md` item 6a. Do **not** implement the three-parameter
+fit as measured — it is refuted. The actionable order is: add the missing shapes
+first (O(nv) clear, column fan-out), then re-fit everything together against a
+holdout set that includes `square47`, `scpn2`, and `a2864-99blp`.
+
+MIPLIB instances are available at `miplib-2017/` (symlink to a local checkout,
+1065 instances) and make good holdouts; the four regression instances alone
+cannot falsify a three-parameter model.
+
+`vac-calibrate` gained absolute ticks and call counts per charge point per
+region for this; the previous percentage-only breakdown could not separate a
+fixed per-call cost from a per-item one.
+
+## Tick re-fit against measured coverage (2026-07-25)
+
+Acting on the coverage measurement above. Three charge points were added to
+conflict analysis, one constant was split, and every constant was re-fitted.
+
+### The charge points
+
+`RESOLUTION_*` prices one resolution against the row it reads, which left three
+costs unpriced. Splitting conflict analysis into sub-regions measured each:
+
+| region | self time | what was unpriced |
+|---|---:|---|
+| `ca_resolution_loop` (walk) | 197 ms | the trail walk that *finds* the rows |
+| `ca_score_candidate` | 70 ms | two scans of the direction plus a breakpoint sort |
+| `ca_reset` + tail | 18 ms | clearing the previous direction, marking, the final RHS fold |
+
+The walk is **77% of the resolution loop** — the loop visits every trail entry
+above the wall and resolves only those with a non-zero coefficient, so its cost
+carries a trail-length term no reason row determines. This is why the region sat
+at 26 ns/tick with R² = 0.69: not a mis-scaled constant, a missing term.
+
+Charges added: `CA_TRAIL_SCAN_ALPHA` per entry above the wall (once up front —
+the loop can `return Abort` partway, and a per-entry charge would sit on the
+hottest path), `CA_SCORE_ALPHA`/`CA_SCORE_SORT_ALPHA` (linear plus `b·log₂ b`
+for the sort, following the knapsack precedent), `CA_RESET_ALPHA`/`CA_BETA`,
+`CA_MARK_ALPHA`, `CA_RHS_ALPHA`.
+
+Adding the scan term alone made the region's fit *worse* (R² 0.69 → 0.46): with
+`ALPHA = 1` the scan took 92% of the region's ticks, over-weighting cheap
+skipped entries against expensive resolutions. Nesting `ca_resolve_one` inside
+the walk separated the two so each could be fitted independently. **A charge
+formula with the right terms in the wrong proportion can fit worse than one
+missing a term outright** — add the term and re-fit together, never separately.
+
+### One constant, two jobs
+
+`REPLAY_ALPHA` priced both the replay batch (which re-runs propagators) and the
+replay *collection* loop (which copies trail entries into a vec). Backing the
+blend out of the mixed regions put them at 29.3 and 4.0 ns/tick — a 7× spread
+under one constant. `REPLAY_COLLECT_ALPHA` now prices the collection.
+
+This needed a per-region, per-charge-point tick breakdown, since four regions
+mix charge points (`propagation` is 91% forcing / 5% prop / 5% knapsack sort,
+`replay` is 88% forcing / 7% replay batch / 5% prop). `vac-calibrate` reports
+the split and flags those regions: their aggregate rate fits no single constant.
+
+### The fit
+
+Solving the region equations for per-charge-point rates and rescaling to a
+common target gives **1 tick ≈ 1 ns** on `problem.lp`. Measured after:
+
+| region | before | after |
+|---|---:|---:|
+| `propagation` | 1.76 | 1.07 |
+| `ca_resolution_loop` (walk) | — | 0.85 |
+| `ca_resolve_one` | 26.33 (whole loop) | 0.97 |
+| `ca_score_candidate` | uncharged | 0.96 |
+| `ca_reset` | uncharged | 0.99 |
+| `replay` | 3.36 | 1.06 |
+| `ept_step_size` | 6.86 | 1.00 |
+| `ept_apply_step` | 9.21 | 0.99 |
+| `foic_pass` | 6.85 | 1.00 |
+
+Spread across regions fell from 15× to 1.5× (0.85–1.29), and the average is
+1.016 ns/tick. Propagation's fit also improved (R² 0.65 → 0.98) purely from
+rebalancing `PROP_ALPHA`/`PROP_BETA` from 2/5 to 3/8.
+
+**Budgets now buy about 2.7× less work**: the same solve charges ~1.79 G ticks
+where it charged ~660 M. Nothing in CI depends on a budget, but the
+`probe_tick_budget` column in `instances/miplib-2017-interesting.csv` and any
+externally recorded budget now mean proportionally less.
+
+### What the fit cannot do
+
+On `af-synthesis` the same binary averages 3.74 ns/tick, and its propagation
+runs at 4.01 against `foic_pass` at 0.77 — a 5× spread that fitting `problem.lp`
+does not remove, and fitting `af-synthesis` would only invert. That instance is
+21× larger and its propagation is memory-bound; a per-nnz charge cannot express
+cache behaviour. Ticks remain a proxy that is proportional *within* a run, which
+is what a deterministic budget needs, and not a cross-instance wall-clock
+predictor. Do not chase this by re-fitting per instance.
+
+### Diagnostics counters, not charges
+
+`SolveStats.conflict_direction_vars`/`_rows` were computed by three filtered
+scans of the direction's dirty lists per analysis, unconditionally. Charging
+that would have put statistics collection into every user's budget. Instead
+`Direction` maintains live non-zero counts: every writer already branches on the
+zero/non-zero transition, so this is one increment inside an existing branch and
+the scans are gone. Guarded by
+`nonzero_counts_track_cancellation_and_reintroduction`, which checks the
+counters against the scan they replaced through cancellation, re-introduction,
+`copy_from_active`, and `reset` — a drift there would silently corrupt the
+reported stats.
+
+### Verification
+
+Both backends' tests and lints pass. Regression bounds are **unchanged** on both
+manifests: the corpus runs unbudgeted, so tick constants cannot affect it — no
+manifest re-derivation was needed, and the exact-tick assertions are computed
+from the constants rather than hardcoded. The stale C++ FFI driver had to be
+rebuilt (`scripts/build_ffi_api_driver.sh`); it compares tick counts against the
+native run and fails loudly when built against different constants.
+
+Net runtime cost of the added charges, spans, and counters, minus the removed
+scans, on `problem.lp` in an A/B/A/B sandwich: 2.285 / 2.278 / 2.298 s — within
+noise of the baseline.
+
 ## Conflict analysis: chronological reasons
 
 Status: implemented. This section records the motivation, the rejected cyclic

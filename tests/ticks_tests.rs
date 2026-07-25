@@ -68,6 +68,15 @@ fn cost_constants_nonzero() {
     assert!(costs::EPT_ALPHA > 0);
     assert!(costs::F0IC_CONSTRAINT_BETA > 0);
     assert!(costs::VAC_ITERATION > 0);
+    assert!(costs::REPLAY_COLLECT_ALPHA > 0);
+    assert!(costs::CA_TRAIL_SCAN_ALPHA > 0);
+    assert!(costs::CA_RESET_ALPHA > 0);
+    assert!(costs::CA_BETA > 0);
+    assert!(costs::CA_MARK_ALPHA > 0);
+    assert!(costs::CA_SCORE_ALPHA > 0);
+    assert!(costs::CA_SCORE_SORT_ALPHA > 0);
+    assert!(costs::CA_RHS_ALPHA > 0);
+    assert!(costs::FIX_COLUMN_ALPHA > 0);
     assert!(costs::FOLD_ALPHA > 0);
     assert!(costs::FOLD_BETA > 0);
     assert!(costs::REPLAY_ALPHA > 0);

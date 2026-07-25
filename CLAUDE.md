@@ -120,10 +120,27 @@ terminology specific to this codebase, unless necessary to express yourself.
 ## Adding a new charge point
 
 1. Pick cost constants in `ticks.rs` (`ALPHA` = per-item, `BETA` = fixed overhead).
-2. Call `ticks.charge(n * ALPHA + BETA)` at the appropriate site in the algorithm.
-3. Add a `charge_span!("name", tick_amount)` call in `trace.rs` wrappers if tracing
-   for the calibration tool is desired.
-4. Update `ticks_tests.rs` to assert the new constants are non-zero.
+   They are fitted so **one tick ≈ one nanosecond** on `problem.lp`; a new charge
+   point should land there too. One constant must price one kind of work — if the
+   same `ALPHA` covers two call sites with different per-item costs, split it.
+2. Charge via `charge_span!(ticks, n * ALPHA + BETA, "name", items = n)` at the
+   appropriate site. Prefer it to a bare `ticks.charge`: it charges identically and also
+   records the amount in the trace, which is what `vac-calibrate` regresses and
+   attributes to a region. **Always pass `items =` unless the charge is a flat
+   per-call cost** — without it the only way to recover `n` is `amount / ALPHA`,
+   which decodes the data using the constant being fitted, and which breaks
+   entirely once a region mixes charge points. With it, `vac-calibrate`'s work
+   fit reports the measured ns/call and ns/item directly.
+3. Update `ticks_tests.rs` to assert the new constants are non-zero.
+
+Charges are indexed by *row* (`n` = non-zeros in a constraint) or by *column*
+(`n` = `var_index.degree(j)`, the rows containing a variable). Fixing a variable
+is column-shaped; leaving that unpriced put one instance's root closure 25× off.
+
+Mark a *region* (rather than a charge) with `trace_scope!("name")`, which opens a
+duration slice until the end of the enclosing block. `vac-calibrate` subtracts nested
+slices from their parent and reports any region whose own time charges no ticks as a
+gap, so a new solver phase should get a scope even before it gets a charge point.
 
 ## Incremental usage pattern
 

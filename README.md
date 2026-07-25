@@ -269,20 +269,31 @@ cargo run --bin vac-lp -- --trace out.pftrace instance.lp
 ```
 
 Open `out.pftrace` in [Perfetto UI](https://ui.perfetto.dev) to inspect per-charge-point
-tick usage.
+tick usage. The trace carries two kinds of event: instants at each tick charge
+(`charge_span!`), annotated with the amount charged, and nested duration slices over the
+solver's phases (`trace_scope!`), which give each region a width to compare that amount
+against.
 
 ## Tick calibration tool
 
-The `vac-calibrate` binary estimates the wall-time cost of each tick unit on the current
-machine by running the solver on a set of instances with tracing enabled and fitting a
-linear regression:
+The `vac-calibrate` binary runs the solver on a set of instances with tracing enabled and
+reports two things: how well each charge point's ticks predict its wall time
+(**correlation**), and how much of the solve any charge point covers at all
+(**coverage**).
 
 ```
 cargo build -p vac-calibrate
-./target/debug/vac-calibrate [--binary <vac-lp>] [--threshold <r2>] <instances...>
+./target/debug/vac-calibrate [--binary <vac-lp>] [--threshold <r2>]
+                             [--gap-threshold <f>] [--min-gap-ms <f>]
+                             [--solver-arg <arg>]... <instances...>
 ```
 
-Output example:
+`--solver-arg` is repeatable and passes extra flags through to `vac-lp` (`--clamp` and a
+`--budget` are the usual ones).
+
+### Correlation
+
+A linear regression of wall time against tick amount, per charge point:
 
 ```
 Charge Point             Count   Total Ticks   Total Time(ms)      R²  Status
@@ -296,6 +307,46 @@ WARN: one or more charge points have R² < 0.85
 
 A `WARN` status indicates that the tick model for that charge point is poorly linear on
 this hardware; the cost constants in `src/ticks.rs` may need adjustment.
+
+### Coverage
+
+Correlation only ever sees code that *does* charge, so it cannot detect the other way
+ticks drift from wall time: solving spending its time in code no charge point covers.
+The solver marks regions with `trace_scope!`, which emit duration slices; the coverage
+pass subtracts each region's nested children from its total to get its **self time**, and
+attributes charge instants to the innermost region enclosing them. Self time in a region
+that charges nothing is a **gap** — real wall time the tick counter never saw.
+
+```
+Span                                       Calls    Total(ms)     Self(ms)     Self ticks   ns/tick
+solve                                          1     2068.054        4.220              0       GAP
+  vac                                          1     2061.786        5.283              0       GAP
+    theta_level                               36     2020.877        0.101              0       GAP
+      vac_pass                               818     2001.240       37.286        9323165     3.999
+        prepare_pass                         818      111.302      111.302              0       GAP
+        propagation                          818      501.745      501.745      269660204     1.861
+        conflict_analysis                    782      331.048      331.048        9134212    36.243
+
+Traced wall time (outermost spans): 2068.054 ms
+  charged       1776.249 ms  ( 85.9%)  in regions that charge ticks
+  GAP            291.805 ms  ( 14.1%)  in regions that charge nothing
+```
+
+Gaps are then listed largest-first, and the run is flagged when the uncharged fraction
+exceeds `--gap-threshold` (default 0.10); `--min-gap-ms` hides regions too small to be
+worth chasing. The gap is a **lower bound**: a region counts as charged if it charges
+anything at all, so a coarse region hides uncharged work inside itself, and marking more
+regions can only move the figure up.
+
+The `ns/tick` and `R²` columns compare the charged regions against each other. `R²` fits
+a region's measured duration against the ticks charged inside it, across its occurrences
+— a fit the per-charge-point regression cannot produce, since its intervals between
+adjacent instants are mostly timer noise. A region with high `R²` and an off-average
+`ns/tick` has the right charge formula and a mis-scaled constant; low `R²` means the
+formula is missing a term, and no constant will fix it.
+
+A final table compares each instance's process wall time against the traced region, which
+covers the solve only — the difference is reading and building the model.
 
 This is primarily meant to be used during development to measure time
 deterministically, approximating actual performance on *some* real

@@ -12,7 +12,10 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
 use crate::ticks::{
     TickCounter,
-    costs::{RESOLUTION_ALPHA, RESOLUTION_BETA},
+    costs::{
+        CA_BETA, CA_MARK_ALPHA, CA_RESET_ALPHA, CA_RHS_ALPHA, CA_SCORE_ALPHA, CA_SCORE_SORT_ALPHA,
+        CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA, RESOLUTION_BETA,
+    },
 };
 use crate::trail::{Reason, Trail};
 
@@ -46,6 +49,15 @@ pub struct Direction {
     /// Constraint that first introduced each currently-active variable into the
     /// direction during this conflict analysis.
     introduced_by: Vec<u32>,
+    /// Live counts of genuinely non-zero entries, maintained by every writer
+    /// below. The dirty lists keep entries that cancellation has since driven
+    /// back to zero, so a count of the *active* support previously meant
+    /// re-scanning all three lists. Every writer already branches on the
+    /// zero/non-zero transition, so maintaining these costs one increment
+    /// inside an existing branch and removes the scans entirely.
+    nonzero_vars: usize,
+    nonzero_slacks: usize,
+    nonzero_eq_weights: usize,
 }
 
 impl Direction {
@@ -63,7 +75,21 @@ impl Direction {
             dirty_slacks: Vec::new(),
             dirty_eq_weights: Vec::new(),
             introduced_by: vec![NO_INTRODUCER; num_vars],
+            nonzero_vars: 0,
+            nonzero_slacks: 0,
+            nonzero_eq_weights: 0,
         }
+    }
+
+    /// Number of variables with a non-zero coefficient.
+    pub fn nonzero_vars(&self) -> usize {
+        self.nonzero_vars
+    }
+
+    /// Number of rows the direction prices: non-zero slack coefficients plus
+    /// non-zero equality resolution weights.
+    pub fn nonzero_rows(&self) -> usize {
+        self.nonzero_slacks + self.nonzero_eq_weights
     }
 
     /// Coefficient `c_j` of variable `j`.
@@ -127,6 +153,9 @@ impl Direction {
         self.dirty_slacks.clear();
         self.dirty_eq_weights.clear();
         self.rhs = zero;
+        self.nonzero_vars = 0;
+        self.nonzero_slacks = 0;
+        self.nonzero_eq_weights = 0;
     }
 
     /// Copy only the active entries from `other`, reusing the dense buffers.
@@ -151,6 +180,7 @@ impl Direction {
             self.introduced_by[j.0 as usize] = other.introduced_by[j.0 as usize];
             self.dirty_vars.push(j);
             self.in_dirty[j.0 as usize] = true;
+            self.nonzero_vars += 1;
         }
         for &i in &other.dirty_slacks {
             let value = other.slack_coeff[i.0 as usize];
@@ -159,6 +189,7 @@ impl Direction {
             }
             self.slack_coeff[i.0 as usize] = value;
             self.dirty_slacks.push(i);
+            self.nonzero_slacks += 1;
         }
         for &i in &other.dirty_eq_weights {
             let value = other.eq_weight[i.0 as usize];
@@ -167,13 +198,18 @@ impl Direction {
             }
             self.eq_weight[i.0 as usize] = value;
             self.dirty_eq_weights.push(i);
+            self.nonzero_eq_weights += 1;
         }
     }
 
     #[cfg(all(test, not(feature = "dyadic")))]
     pub(crate) fn set_slack_coeff_for_test(&mut self, i: ConstraintId, value: ActiveScalar) {
-        if self.slack_coeff[i.0 as usize] == ActiveScalar::zero() && value != ActiveScalar::zero() {
+        let old = self.slack_coeff[i.0 as usize];
+        if old == ActiveScalar::zero() && value != ActiveScalar::zero() {
             self.dirty_slacks.push(i);
+            self.nonzero_slacks += 1;
+        } else if old != ActiveScalar::zero() && value == ActiveScalar::zero() {
+            self.nonzero_slacks -= 1;
         }
         self.slack_coeff[i.0 as usize] = value;
     }
@@ -189,6 +225,9 @@ impl Direction {
             .ok_or(crate::rational::Overflow)?;
         if old == ActiveScalar::zero() && new_val != ActiveScalar::zero() {
             self.dirty_slacks.push(i);
+            self.nonzero_slacks += 1;
+        } else if old != ActiveScalar::zero() && new_val == ActiveScalar::zero() {
+            self.nonzero_slacks -= 1;
         }
         self.slack_coeff[i.0 as usize] = new_val;
         Ok(())
@@ -205,15 +244,24 @@ impl Direction {
             .ok_or(crate::rational::Overflow)?;
         if old == ActiveScalar::zero() && new_val != ActiveScalar::zero() {
             self.dirty_eq_weights.push(i);
+            self.nonzero_eq_weights += 1;
+        } else if old != ActiveScalar::zero() && new_val == ActiveScalar::zero() {
+            self.nonzero_eq_weights -= 1;
         }
         self.eq_weight[i.0 as usize] = new_val;
         Ok(())
     }
 
     pub fn set_coeff(&mut self, j: VarId, value: ActiveScalar) {
+        let old = self.coeff[j.0 as usize];
         if value != ActiveScalar::zero() && !self.in_dirty[j.0 as usize] {
             self.dirty_vars.push(j);
             self.in_dirty[j.0 as usize] = true;
+        }
+        if old == ActiveScalar::zero() && value != ActiveScalar::zero() {
+            self.nonzero_vars += 1;
+        } else if old != ActiveScalar::zero() && value == ActiveScalar::zero() {
+            self.nonzero_vars -= 1;
         }
         self.coeff[j.0 as usize] = value;
         if value == ActiveScalar::zero() {
@@ -234,8 +282,12 @@ impl Direction {
                 self.in_dirty[j.0 as usize] = true;
             }
             self.introduced_by[j.0 as usize] = source.map_or(NO_INTRODUCER, |c| c.0);
+            self.nonzero_vars += 1;
         } else if value == ActiveScalar::zero() {
             self.introduced_by[j.0 as usize] = NO_INTRODUCER;
+            if old != ActiveScalar::zero() {
+                self.nonzero_vars -= 1;
+            }
         }
         self.coeff[j.0 as usize] = value;
     }
@@ -432,7 +484,26 @@ impl ConflictBuffers {
         dir: &Direction,
         rc: &ReducedCosts,
         rc_fixed_set: &[Option<bool>],
+        ticks: &mut TickCounter,
     ) -> Option<f64> {
+        crate::trace_scope!("ca_score_candidate");
+        // Both passes below walk the direction's dirty lists, and the score
+        // sorts one breakpoint per contributing variable. None of this is
+        // proportional to any single reason row, so it is priced here against
+        // the direction's own size rather than folded into `RESOLUTION_*`.
+        let scanned = (dir.dirty_vars().len() + dir.dirty_slacks().len()) as u64;
+        let breakpoints = dir.nonzero_vars() as u64;
+        let log2b = if breakpoints > 0 {
+            (u64::BITS - breakpoints.leading_zeros()) as u64
+        } else {
+            0
+        };
+        charge_span!(
+            ticks,
+            CA_SCORE_ALPHA * scanned + CA_SCORE_SORT_ALPHA * breakpoints * log2b,
+            "ca_score_candidate",
+            items = scanned
+        );
         if effective_rhs_fixed(dir, rc_fixed_set).is_none_or(|r| r <= ActiveScalar::zero()) {
             return None;
         }
@@ -564,6 +635,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     dir: &mut Direction,
     buffers: &mut ConflictBuffers,
 ) -> ConflictAnalysisResult {
+    crate::trace_scope!("conflict_analysis");
     let ConflictContext {
         matrix,
         trail,
@@ -574,7 +646,21 @@ pub(crate) fn analyze_conflict_with_buffers(
         ticks,
         var_names,
     } = ctx;
-    dir.reset();
+    {
+        crate::trace_scope!("ca_reset");
+        // `reset` clears the previous analysis's support, so its cost is that
+        // direction's size, not this conflict's.
+        let previous_support = (dir.dirty_vars().len()
+            + dir.dirty_slacks().len()
+            + dir.dirty_eq_weights().len()) as u64;
+        charge_span!(
+            ticks,
+            CA_RESET_ALPHA * previous_support + CA_BETA,
+            "ca_reset",
+            items = previous_support
+        );
+        dir.reset();
+    }
 
     let vname = |j: VarId| -> String {
         var_names
@@ -764,6 +850,15 @@ pub(crate) fn analyze_conflict_with_buffers(
     let nv = dir.coeff.len();
     buffers.prepare_for_conflict(matrix, nv);
     let mark_stamp = buffers.next_mark_stamp();
+    // The per-resolution `mark_reason` calls inside the loop below re-read the
+    // explaining row that `RESOLUTION_ALPHA` already prices; this one marks the
+    // conflicting row once per analysis and is priced here.
+    charge_span!(
+        ticks,
+        CA_MARK_ALPHA * matrix.row_len(conflict_c) as u64,
+        "ca_mark_conflict",
+        items = matrix.row_len(conflict_c) as u64
+    );
     mark_reason(
         conflict_c,
         kind.overshoot(),
@@ -787,13 +882,29 @@ pub(crate) fn analyze_conflict_with_buffers(
 
     // Score the first candidate (the pre-resolution direction) and preserve it,
     // since the resolution loop below mutates `dir` into the second candidate.
-    let score_first = buffers.score_candidate(dir, rc, rc_fixed_set);
+    let score_first = buffers.score_candidate(dir, rc, rc_fixed_set, ticks);
     if score_first.is_some() {
+        crate::trace_scope!("ca_snapshot");
         buffers.snapshot.copy_from_active(dir);
     }
 
     let _ = theta;
     let mut resolution_progress = false;
+    let _resolution_scope = crate::trace::SpanGuard::new("ca_resolution_loop");
+    // The walk below visits every trail entry above the wall and resolves only
+    // those with a non-zero coefficient, so the scan is a cost in its own right
+    // that `RESOLUTION_*` (priced per resolution, against the explaining row)
+    // cannot express. Charged once here rather than per entry: the loop can
+    // `return Abort` partway on overflow, which would skip an end-of-loop
+    // charge, and a per-entry charge would add a call on the hottest path in
+    // the analysis. Charging the whole walk up front over-charges only on the
+    // rare abort, which is the safe direction for a budget.
+    charge_span!(
+        ticks,
+        CA_TRAIL_SCAN_ALPHA * (trail.len().saturating_sub(*wall)) as u64,
+        "ca_trail_scan",
+        items = trail.len().saturating_sub(*wall) as u64
+    );
     for j in trail.iter_rev_above(*wall) {
         let c_j = dir.coeff[j.0 as usize];
         if c_j == zero {
@@ -820,6 +931,11 @@ pub(crate) fn analyze_conflict_with_buffers(
                 antecedent_end,
                 ..
             } => {
+                // Separated from the enclosing scan so the two costs can be
+                // priced independently: the walk visits every trail entry, this
+                // arm runs only for the few that resolve, and one rate cannot
+                // describe both.
+                crate::trace_scope!("ca_resolve_one");
                 let Some(_pos) = trail.position(j) else {
                     crate::debug_eprintln!("[CA] {}: skip (missing trail position)", vname(j));
                     continue;
@@ -881,7 +997,8 @@ pub(crate) fn analyze_conflict_with_buffers(
                 charge_span!(
                     ticks,
                     RESOLUTION_ALPHA * nnz + RESOLUTION_BETA,
-                    "conflict_resolution"
+                    "conflict_resolution",
+                    items = nnz
                 );
 
                 // Find a_{E,j}.
@@ -993,10 +1110,12 @@ pub(crate) fn analyze_conflict_with_buffers(
         }
     }
 
+    drop(_resolution_scope);
+
     // Score the second candidate (the resolved direction, now in `dir`) and
     // place the winner in `dir`, leaving the runner-up in `snapshot`.
     let score_second = if resolution_progress {
-        buffers.score_candidate(dir, rc, rc_fixed_set)
+        buffers.score_candidate(dir, rc, rc_fixed_set, ticks)
     } else {
         None
     };
@@ -1009,27 +1128,26 @@ pub(crate) fn analyze_conflict_with_buffers(
     // understates the true RHS; comparing it to zero would wrongly abort an
     // otherwise valid direction. `score_candidate` scores with the same
     // effective RHS.
-    let effective_rhs = effective_rhs_fixed(dir, rc_fixed_set);
+    let effective_rhs = {
+        crate::trace_scope!("ca_final_rhs_check");
+        charge_span!(
+            ticks,
+            CA_RHS_ALPHA * dir.dirty_vars().len() as u64,
+            "ca_final_rhs",
+            items = dir.dirty_vars().len() as u64
+        );
+        effective_rhs_fixed(dir, rc_fixed_set)
+    };
     if effective_rhs.is_none_or(|r| r <= zero) {
         crate::debug_eprintln!("[CA] abort: effective R <= 0 (raw rhs={})", dir.rhs);
         return ConflictAnalysisResult::Abort;
     }
 
-    let selected_vars = dir
-        .dirty_vars()
-        .iter()
-        .filter(|&&j| dir.coeff(j) != zero)
-        .count() as u64;
-    let selected_rows = dir
-        .dirty_slacks()
-        .iter()
-        .filter(|&&i| dir.slack_coeff(i) != zero)
-        .count() as u64
-        + dir
-            .dirty_eq_weights()
-            .iter()
-            .filter(|&&i| dir.eq_weight(i) != zero)
-            .count() as u64;
+    // The direction maintains these counts as it is built, so reporting them
+    // costs no scan of the dirty lists (which carry cancelled entries and would
+    // have to be filtered).
+    let selected_vars = dir.nonzero_vars() as u64;
+    let selected_rows = dir.nonzero_rows() as u64;
     buffers.diagnostics.selected_direction_vars += selected_vars;
     buffers.diagnostics.selected_direction_rows += selected_rows;
     buffers.diagnostics.selected_directions += 1;
@@ -1049,9 +1167,66 @@ pub(crate) fn analyze_conflict_with_buffers(
 #[cfg(test)]
 mod tests {
     use super::{Direction, candidate_proxy_score, effective_rhs_fixed};
-    use crate::model::VarId;
+    use crate::model::{ConstraintId, VarId};
     use crate::reduced_costs::ReducedCosts;
     use crate::scalar::a as r;
+
+    /// The live non-zero counters must equal what a filtered scan of the dirty
+    /// lists would report, through cancellation and re-introduction. They
+    /// replace exactly that scan when conflict analysis records how large the
+    /// selected direction was, so a drift here silently corrupts `SolveStats`.
+    #[test]
+    fn nonzero_counts_track_cancellation_and_reintroduction() {
+        let zero = r(0);
+        let mut dir = Direction::new(3, 2);
+        let scanned = |d: &Direction| -> (usize, usize) {
+            (
+                d.dirty_vars()
+                    .iter()
+                    .filter(|&&j| d.coeff(j) != zero)
+                    .count(),
+                d.dirty_slacks()
+                    .iter()
+                    .filter(|&&i| d.slack_coeff(i) != zero)
+                    .count()
+                    + d.dirty_eq_weights()
+                        .iter()
+                        .filter(|&&i| d.eq_weight(i) != zero)
+                        .count(),
+            )
+        };
+
+        dir.set_coeff_with_source(VarId(0), r(2), None);
+        dir.set_coeff(VarId(1), r(3));
+        dir.add_slack_coeff(ConstraintId(0), r(1)).unwrap();
+        dir.add_eq_weight(ConstraintId(1), r(1)).unwrap();
+        assert_eq!((dir.nonzero_vars(), dir.nonzero_rows()), scanned(&dir));
+        assert_eq!(dir.nonzero_vars(), 2);
+        assert_eq!(dir.nonzero_rows(), 2);
+
+        // Cancel to zero: the dirty lists keep the entries, the counts must not.
+        dir.set_coeff(VarId(1), zero);
+        dir.add_slack_coeff(ConstraintId(0), r(-1)).unwrap();
+        assert_eq!((dir.nonzero_vars(), dir.nonzero_rows()), scanned(&dir));
+        assert_eq!(dir.nonzero_vars(), 1);
+        assert_eq!(dir.nonzero_rows(), 1);
+
+        // Re-introduce the cancelled variable — already in `dirty_vars`, so the
+        // count must rise without a second push.
+        dir.set_coeff_with_source(VarId(1), r(5), None);
+        assert_eq!((dir.nonzero_vars(), dir.nonzero_rows()), scanned(&dir));
+        assert_eq!(dir.dirty_vars().len(), 2, "no duplicate push");
+
+        // A copy carries only the active entries, so its counts are its own.
+        let mut copy = Direction::new(3, 2);
+        copy.set_coeff(VarId(2), r(7));
+        copy.copy_from_active(&dir);
+        assert_eq!((copy.nonzero_vars(), copy.nonzero_rows()), scanned(&copy));
+        assert_eq!(copy.nonzero_vars(), dir.nonzero_vars());
+
+        dir.reset();
+        assert_eq!((dir.nonzero_vars(), dir.nonzero_rows()), (0, 0));
+    }
 
     /// A variable whose coefficient is introduced, cancelled to zero, then
     /// re-introduced during the same conflict analysis must appear in
@@ -1108,19 +1283,20 @@ mod tests {
     fn candidate_proxy_retains_runner_up() {
         let rc = ReducedCosts::new(&[2], 0);
         let mut buffers = super::ConflictBuffers::new(1, 0);
+        let mut ticks = super::TickCounter::unlimited();
 
         // First candidate: the pre-resolution direction, preserved in `snapshot`.
         let mut first = Direction::new(1, 0);
         first.rhs = r(1);
         first.set_coeff_with_source(VarId(0), r(1), None);
-        let score_first = buffers.score_candidate(&first, &rc, &[None]);
+        let score_first = buffers.score_candidate(&first, &rc, &[None], &mut ticks);
         buffers.snapshot.copy_from_active(&first);
 
         // Second candidate: the resolved direction, left in the working `dir`.
         let mut dir = Direction::new(1, 0);
         dir.rhs = r(1);
         dir.set_coeff_with_source(VarId(0), r(2), None);
-        let score_second = buffers.score_candidate(&dir, &rc, &[None]);
+        let score_second = buffers.score_candidate(&dir, &rc, &[None], &mut ticks);
 
         let selected = buffers.select_candidate(&mut dir, score_first, score_second);
         assert!(selected.is_some());
@@ -1140,11 +1316,12 @@ mod tests {
     fn a_resolvent_the_box_already_satisfies_is_not_a_candidate() {
         let rc = ReducedCosts::new(&[2], 0);
         let mut buffers = super::ConflictBuffers::new(1, 0);
+        let mut ticks = super::TickCounter::unlimited();
 
         let mut first = Direction::new(1, 0);
         first.rhs = r(1);
         first.set_coeff_with_source(VarId(0), r(1), None);
-        let score_first = buffers.score_candidate(&first, &rc, &[None]);
+        let score_first = buffers.score_candidate(&first, &rc, &[None], &mut ticks);
         buffers.snapshot.copy_from_active(&first);
 
         // `x_0 ≥ -5`: satisfied by every point of the box, so no step along it
@@ -1152,7 +1329,7 @@ mod tests {
         let mut dir = Direction::new(1, 0);
         dir.rhs = r(-5);
         dir.set_coeff_with_source(VarId(0), r(1), None);
-        let score_second = buffers.score_candidate(&dir, &rc, &[None]);
+        let score_second = buffers.score_candidate(&dir, &rc, &[None], &mut ticks);
         assert!(
             score_second.is_none(),
             "a vacuous resolvent was scored as a candidate"

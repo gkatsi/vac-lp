@@ -89,6 +89,7 @@ pub fn build_csc(matrix: &ConstraintMatrix, num_vars: usize) -> VariableIndex {
 /// matrix (the fold is geometric, so the per-refold `col_count`/`fill_pos`
 /// scratch allocation is amortized over `O(log)` rebuilds per solve).
 pub fn build_csc_into(dst: &mut VariableIndex, matrix: &ConstraintMatrix, num_vars: usize) {
+    crate::trace_scope!("build_csc");
     let nv = num_vars;
     let nc = matrix.num_constraints();
 
@@ -239,6 +240,16 @@ impl VariableIndex {
     }
 
     /// Iterate over `ConstraintId`s that contain variable `j`.
+    /// Number of constraints containing variable `j` (its column degree), in
+    /// O(1). Fixing `j` costs O(degree) twice over — once to patch the slack of
+    /// every affected row, once to re-enqueue them — so this is the item count
+    /// for the column-indexed charge points.
+    pub fn degree(&self, j: VarId) -> u64 {
+        let start = self.col_start[j.0 as usize];
+        let end = self.col_start[j.0 as usize + 1];
+        (end - start) as u64
+    }
+
     pub fn constraints_of(&self, j: VarId) -> impl Iterator<Item = ConstraintId> + '_ {
         let start = self.col_start[j.0 as usize] as usize;
         let end = self.col_start[j.0 as usize + 1] as usize;

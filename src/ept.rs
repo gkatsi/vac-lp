@@ -695,6 +695,7 @@ pub fn compute_step_size_with_buffers(
     rc_fixed_set: &[Option<bool>],
     buffers: &mut EptBuffers,
 ) -> EptStepResult {
+    crate::trace_scope!("ept_step_size");
     let zero = rzero();
     let rc_limit = Rational::from(i64::MAX / 4);
 
@@ -745,7 +746,8 @@ pub fn compute_step_size_with_buffers(
         charge_span!(
             ticks,
             KNAPSACK_SORT_ALPHA * n_nonzero * log2n + KNAPSACK_SORT_BETA * n_nonzero,
-            "knapsack_sort"
+            "knapsack_sort",
+            items = n_nonzero
         );
     }
 
@@ -1007,6 +1009,7 @@ pub fn apply_ept_with_buffers(
     rc_fixed_set: &[Option<bool>],
     buffers: &mut EptBuffers,
 ) -> bool {
+    crate::trace_scope!("ept_apply_step");
     let zero = rzero();
 
     for &j in dir.dirty_vars() {
@@ -1032,7 +1035,7 @@ pub fn apply_ept_with_buffers(
         .iter()
         .filter(|&&j| to_r(dir.coeff(j)) != zero)
         .count() as u64;
-    charge_span!(ticks, EPT_ALPHA * n_dirty, "ept_apply");
+    charge_span!(ticks, EPT_ALPHA * n_dirty, "ept_apply", items = n_dirty);
 
     let precheck = precheck_ept_with_buffers(dir, k, rc, rc_fixed_set, buffers);
     let new_delta_zero = match precheck {

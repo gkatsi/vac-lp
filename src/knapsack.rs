@@ -105,7 +105,8 @@ pub fn solve_knapsack_with_buffers(
         charge_span!(
             ticks,
             KNAPSACK_SORT_ALPHA * n * log2n + KNAPSACK_SORT_BETA * n,
-            "knapsack_sort"
+            "knapsack_sort",
+            items = n
         );
     }
 

@@ -16,7 +16,7 @@ use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
-    costs::{PROP_ALPHA, PROP_BETA},
+    costs::{FIX_COLUMN_ALPHA, PROP_ALPHA, PROP_BETA},
 };
 use crate::trail::{PropQueue, PropagationKind, Trail};
 use std::fmt::Write;
@@ -147,6 +147,7 @@ fn apply_forcings(
     problem: &Problem<'_>,
     trail: &mut Trail,
     slack: &mut crate::constraint_slack::ConstraintSlack,
+    ticks: &mut TickCounter,
     enqueue_constraint: &mut impl FnMut(ConstraintId),
     buffers: &mut PropagationBuffers,
     vname: &impl Fn(crate::model::VarId) -> String,
@@ -201,6 +202,18 @@ fn apply_forcings(
             PropagationKind::Bound
         };
         trail.push_propagated(j, val, c_id, kind, antecedent_end);
+
+        // Both loops below walk `j`'s column: the slack patch touches every row
+        // containing `j`, then the re-enqueue visits the same rows again — two
+        // passes, hence `2 · degree`.
+        let degree = problem.var_index.degree(j);
+        charge_span!(
+            ticks,
+            2 * FIX_COLUMN_ALPHA * degree,
+            "fix_column_update",
+            items = 2 * degree
+        );
+
         slack.on_fix(problem.var_index, j, val);
 
         for other_c in problem.var_index.constraints_of(j) {
@@ -323,6 +336,7 @@ fn propagate_constraint_with_enqueuer(
         ctx.problem,
         ctx.trail,
         ctx.slack,
+        ctx.ticks,
         enqueue_constraint,
         buffers,
         &vname,
@@ -402,6 +416,7 @@ fn propagate_bounds_only_with_enqueuer<const WITHIN_ROW_FIXPOINT: bool>(
         ctx.problem,
         ctx.trail,
         ctx.slack,
+        ctx.ticks,
         enqueue_constraint,
         buffers,
         &vname,
@@ -510,6 +525,7 @@ pub fn propagate_knapsack_split_with_buffers(
         ctx.problem,
         ctx.trail,
         ctx.slack,
+        ctx.ticks,
         &mut enqueue,
         buffers,
         &vname,
@@ -654,7 +670,12 @@ fn bound_consistency<const WITHIN_ROW_FIXPOINT: bool>(
             // analysis cannot resolve (it alternates between the two
             // literals without progress).
             let nnz = matrix.row_len(c_id) as u64;
-            charge_span!(ticks, PROP_ALPHA * nnz, "constraint_prop_forcing");
+            charge_span!(
+                ticks,
+                PROP_ALPHA * nnz,
+                "constraint_prop_forcing",
+                items = nnz
+            );
             for (j, a_j) in matrix.row(c_id) {
                 if trail.is_fixed(j) {
                     continue;
@@ -713,7 +734,12 @@ fn forcing_scan_fixpoint(
     buffers.begin_forcing_generation();
     let nnz = matrix.row_len(c_id) as u64;
     loop {
-        charge_span!(ticks, PROP_ALPHA * nnz, "constraint_prop_forcing");
+        charge_span!(
+            ticks,
+            PROP_ALPHA * nnz,
+            "constraint_prop_forcing",
+            items = nnz
+        );
         let pass_start = buffers.forcings.len();
         for (j, a_j) in matrix.row(c_id) {
             // The seen-set is consulted only once something was collected, so

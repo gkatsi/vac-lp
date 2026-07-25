@@ -883,11 +883,18 @@ impl Solver {
     }
 
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
+        crate::trace_scope!("solve");
         self.record_api_call(TraceRecord::Solve);
         let start = Instant::now();
         let mut ticks = TickCounter::new(self.budget);
-        let effective_obj = self.effective_objective();
-        self.revalidate_warm_start_if_needed(&effective_obj);
+        let effective_obj = {
+            crate::trace_scope!("effective_objective");
+            self.effective_objective()
+        };
+        {
+            crate::trace_scope!("warm_start_revalidate");
+            self.revalidate_warm_start_if_needed(&effective_obj);
+        }
         let var_index = build_csc(&self.matrix, self.obj.len());
         self.csc_dirty = false;
         // From here on the bound and duals describe the model as it stands now.
@@ -979,13 +986,17 @@ impl Solver {
         // representability (pure measurement; the solve ran on `Ratio<i64>`).
         let total_rc = var_index.num_vars();
         let total_slacks = self.matrix.num_constraints();
-        let nondyadic_rc = (0..total_rc)
-            .filter(|&j| !is_dyadic(to_r(self.rc.rc_signed(VarId(j as u32)))))
-            .count();
-        let nondyadic_slacks = (0..total_slacks)
-            .filter(|&i| !is_dyadic(to_r(self.rc.rc_slack(ConstraintId(i as u32)))))
-            .count();
-        let bound_is_dyadic = is_dyadic(to_r(self.rc.delta_zero()));
+        let (nondyadic_rc, nondyadic_slacks, bound_is_dyadic) = {
+            crate::trace_scope!("dyadic_scan");
+            let nondyadic_rc = (0..total_rc)
+                .filter(|&j| !is_dyadic(to_r(self.rc.rc_signed(VarId(j as u32)))))
+                .count();
+            let nondyadic_slacks = (0..total_slacks)
+                .filter(|&i| !is_dyadic(to_r(self.rc.rc_slack(ConstraintId(i as u32)))))
+                .count();
+            let bound_is_dyadic = is_dyadic(to_r(self.rc.delta_zero()));
+            (nondyadic_rc, nondyadic_slacks, bound_is_dyadic)
+        };
 
         self.last_stats = SolveStats {
             foic_passes: vac_stats.foic_passes,

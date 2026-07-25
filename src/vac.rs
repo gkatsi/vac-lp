@@ -36,7 +36,10 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
 use crate::ticks::{
     TickCounter,
-    costs::{F0IC_CONSTRAINT_BETA, FOLD_ALPHA, FOLD_BETA, REPLAY_ALPHA, REPLAY_BETA},
+    costs::{
+        F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, REPLAY_ALPHA, REPLAY_BETA,
+        REPLAY_COLLECT_ALPHA,
+    },
 };
 use crate::trail::{PropQueue, PropagationKind, Reason, Trail};
 
@@ -361,6 +364,7 @@ fn rc_fix_scan(
     set: &mut [Option<bool>],
     list: &mut Vec<(VarId, bool)>,
 ) {
+    crate::trace_scope!("rc_fix_scan");
     let test = FixTest::new(rc.delta_zero(), ub);
     for j_idx in 0..nv {
         if set[j_idx].is_some() {
@@ -445,6 +449,7 @@ impl RcFixScan {
         set: &mut [Option<bool>],
         list: &mut Vec<(VarId, bool)>,
     ) {
+        crate::trace_scope!("rc_fix_after_step");
         // The step raised rc only for `dirty`; keep `bound` a valid over-estimate.
         for &j in dirty {
             let m = rc.rc_magnitude(j);
@@ -702,6 +707,7 @@ fn rebuild_BC_closure(
     propagation_buffers: &mut PropagationBuffers,
     pure_lp: bool,
 ) -> Option<(ConstraintId, ConflictKind)> {
+    crate::trace_scope!("bc_closure_rebuild");
     trail.clear();
     slack.reset_to_empty();
     queue.clear();
@@ -717,6 +723,15 @@ fn rebuild_BC_closure(
 
     for &(j, v) in rc_fixed {
         trail.push_virtual(j, v);
+        // One pass over the column: every row is enqueued unconditionally below,
+        // so unlike the propagation path there is no second walk to re-enqueue.
+        let degree = problem.var_index.degree(j);
+        charge_span!(
+            ticks,
+            FIX_COLUMN_ALPHA * degree,
+            "fix_column_update",
+            items = degree
+        );
         slack.on_fix(problem.var_index, j, v);
     }
     for c_idx in 0..problem.matrix.num_constraints() {
@@ -751,12 +766,21 @@ fn extend_BC_closure(
     queue: &mut PropQueue,
     propagation_buffers: &mut PropagationBuffers,
 ) -> Option<(ConstraintId, ConflictKind)> {
+    crate::trace_scope!("bc_closure_extend");
     queue.clear();
 
     for &(j, v) in new_fixings {
         match trail.value(j) {
             None => {
                 trail.push_virtual(j, v);
+                // Two passes over the column: slack patch, then enqueue.
+                let degree = problem.var_index.degree(j);
+                charge_span!(
+                    ticks,
+                    2 * FIX_COLUMN_ALPHA * degree,
+                    "fix_column_update",
+                    items = 2 * degree
+                );
                 slack.on_fix(problem.var_index, j, v);
                 for c_id in problem.var_index.constraints_of(j) {
                     queue.enqueue(c_id);
@@ -831,6 +855,7 @@ fn propagate_BC_to_fixpoint(
 /// are skipped: they are fixed by `obj < ub`, not a constraint, and keep their
 /// bound contribution in their own rc.
 fn bank_closure_forcings(trail: &Trail, from: usize, rc: &mut ReducedCosts) {
+    crate::trace_scope!("bank_closure_forcings");
     for (j, v) in trail.entries_from(from) {
         if !matches!(trail.reason(j), Reason::Propagated { .. }) {
             continue;
@@ -879,6 +904,7 @@ fn replay_productive_propagators(
     knapsack_queue: &mut PropQueue,
     stats: &mut VacStats,
 ) -> Option<(ConstraintId, ConflictKind)> {
+    crate::trace_scope!("replay");
     stats.replay_attempts += 1;
     let mut cursor = 0;
     let mut unproductive_streak = 0u64;
@@ -895,7 +921,12 @@ fn replay_productive_propagators(
             }
             batch_end += 1;
         }
-        ticks.charge((batch_end - cursor) as u64 * REPLAY_ALPHA + REPLAY_BETA);
+        charge_span!(
+            ticks,
+            (batch_end - cursor) as u64 * REPLAY_ALPHA + REPLAY_BETA,
+            "replay_batch",
+            items = (batch_end - cursor) as u64
+        );
 
         let mut complete = true;
         let mut matched_before = 0usize;
@@ -1201,6 +1232,7 @@ impl RootClosureCache {
         rc_fixed: &[(VarId, bool)],
         crisp_set: &mut [Option<bool>],
     ) -> Result<usize, StopReason> {
+        crate::trace_scope!("prepare_pass");
         // BC-closure propagation runs on the *folded* working matrix (of the
         // current epoch): the crisp members discovered here are not yet folded
         // (they still have live rows/columns), and the folded rows carry the
@@ -1375,7 +1407,12 @@ impl RootClosureCache {
         {
             let nv = crisp_set.len();
             let nnz = problem.matrix.nnz() as u64;
-            ticks.charge(nnz * FOLD_ALPHA + FOLD_BETA);
+            charge_span!(
+                ticks,
+                nnz * FOLD_ALPHA + FOLD_BETA,
+                "matrix_fold",
+                items = nnz
+            );
             self.folded_matrix
                 .fold_below_wall_into(problem.matrix, crisp_set);
             build_csc_into(&mut self.folded_csc, &self.folded_matrix, nv);
@@ -1421,6 +1458,7 @@ impl RootClosureCache {
     /// and theta epoch are unchanged. Ordinary iterations either arrive with a
     /// dense restore already installed or patch slack alongside the trail.
     fn apply_virtual_seeds(&mut self, rc: &ReducedCosts, theta: ActiveScalar) {
+        crate::trace_scope!("virtual_seeds");
         let rebuild = !self.vbase_valid
             || self.vbase_theta.as_ref() != Some(&theta)
             || self.vbase_rc_fixed_len != self.rc_fixed_len;
@@ -1501,6 +1539,7 @@ impl RootClosureCache {
 
     /// Full rebuild of the seed base from a fresh `nv` scan.
     fn rebuild_virtual_base(&mut self, rc: &ReducedCosts, theta: ActiveScalar) {
+        crate::trace_scope!("virtual_base_rebuild");
         self.virtual_changes.clear();
         self.vbase_slack.restore_from(&self.root_slack);
         self.seed_value.iter_mut().for_each(|s| *s = 0);
@@ -1526,6 +1565,7 @@ impl RootClosureCache {
         theta: ActiveScalar,
         dirty: &[VarId],
     ) {
+        crate::trace_scope!("virtual_base_update");
         // If the base is stale for any other reason, skip — the next
         // `apply_virtual_seeds` will rebuild from scratch.
         if !self.vbase_valid
@@ -1685,6 +1725,7 @@ fn step_gain_is_negligible(rc: &ReducedCosts, entry: Rational, tolerance: Ration
 }
 
 fn verify_dual(matrix: &ConstraintMatrix, obj: &[i64], rc: &ReducedCosts, label: &str) {
+    crate::trace_scope!("verify_dual");
     use num_bigint::BigInt;
     use num_rational::Ratio as BigRatio;
     type BigRational = BigRatio<BigInt>;
@@ -2835,6 +2876,7 @@ pub fn vac_with_stats(
     cert: &mut CertLog,
     out_crisp: Option<&mut Vec<Option<bool>>>,
 ) -> StopReason {
+    crate::trace_scope!("vac");
     let nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
 
@@ -2961,6 +3003,7 @@ pub fn vac_with_stats(
     let mut replay_pending = false;
 
     while to_r(theta) >= tolerance {
+        crate::trace_scope!("theta_level");
         if ticks.budget_exceeded() {
             finish!(StopReason::BudgetExhausted);
         }
@@ -2972,6 +3015,7 @@ pub fn vac_with_stats(
         let mut consecutive_discards: u32 = 0;
 
         loop {
+            crate::trace_scope!("vac_pass");
             // The bound this pass starts from, to measure what a step gained.
             let step_entry_bound = to_r(rc.delta_zero());
             if ticks.budget_exceeded() {
@@ -3023,13 +3067,16 @@ pub fn vac_with_stats(
             // bit-identical no-op the original scan wasted work on.
             // `is_partial_crisp` has one entry per constraint, so iterating it
             // visits every `ConstraintId` in ascending order (== `0..nc`).
-            for (c_idx, &partial) in is_partial_crisp.iter().enumerate() {
-                let c_id = ConstraintId(c_idx as u32);
-                if rc.blocked_constraint(c_id) {
-                    continue;
-                }
-                if partial || fmatrix.row(c_id).any(|(j, _)| trail.is_fixed(j)) {
-                    bound_queue.enqueue(c_id);
+            {
+                crate::trace_scope!("enqueue_scan");
+                for (c_idx, &partial) in is_partial_crisp.iter().enumerate() {
+                    let c_id = ConstraintId(c_idx as u32);
+                    if rc.blocked_constraint(c_id) {
+                        continue;
+                    }
+                    if partial || fmatrix.row(c_id).any(|(j, _)| trail.is_fixed(j)) {
+                        bound_queue.enqueue(c_id);
+                    }
                 }
             }
 
@@ -3053,6 +3100,7 @@ pub fn vac_with_stats(
                 None
             };
 
+            let _propagation_scope = crate::trace::SpanGuard::new("propagation");
             while conflict.is_none() && (!bound_queue.is_empty() || !knapsack_queue.is_empty()) {
                 if let Some(c_id) = bound_queue.dequeue() {
                     stats.ordinary_propagator_calls += 1;
@@ -3102,6 +3150,8 @@ pub fn vac_with_stats(
                     }
                 }
             }
+
+            drop(_propagation_scope);
 
             // Shadow validation (§1.1): the incrementally-maintained slack must
             // still match a fresh recomputation from the (folded) trail, conflict
@@ -3409,7 +3459,12 @@ pub fn vac_with_stats(
                 });
             }
             replay_pending = !replay.is_empty();
-            ticks.charge(replay.len() as u64 * REPLAY_ALPHA);
+            charge_span!(
+                ticks,
+                replay.len() as u64 * REPLAY_COLLECT_ALPHA,
+                "replay_collect",
+                items = replay.len() as u64
+            );
             root_cache.update_virtual_base_dirty(rc, theta, dir.dirty_vars());
         }
 
@@ -3440,6 +3495,7 @@ pub fn vac_with_stats(
         }
 
         if !improved || theta_blocked {
+            crate::trace_scope!("theta_schedule");
             // Next theta is the smaller of theta/2 and the largest rc strictly
             // below theta. The halving ensures geometric convergence; the rc
             // jump skips past regions where no variable would be newly fixed.
@@ -3627,6 +3683,7 @@ fn foic_pass(
     rc_fixed: &mut Vec<(VarId, bool)>,
     cert: &mut CertLog,
 ) -> bool {
+    crate::trace_scope!("foic_pass");
     let zero = rzero();
     let mut improved = false;
     let mut vars = Vec::new();
