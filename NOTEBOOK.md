@@ -738,6 +738,53 @@ validate dual feasibility and lower-bound correctness, compare convergence and
 wall-clock time, and consciously re-pin regression results if the change is
 accepted.
 
+#### Removing the implicit [0, 1] domain rows (2026-07-25)
+
+The two hidden box rows per column (`x >= 0`, `-x >= -1`) were removed, together
+with the post-analysis root-unit weakening that was their last remaining reader.
+That was a correctness/design change — no step of the algorithm priced those rows
+any more — but it is also the largest single memory and propagation win measured
+so far. Bounds are bit-identical across both regression suites, both backends,
+and both external OLLLP API traces, so this is a pure work reduction.
+
+Measured on the dyadic backend, median of five **interleaved** rounds
+(one run of each binary per round, so thermal drift and background load hit all
+three equally — the machine had a persistent ~25% single-core load that could not
+be quiesced, and blocked A-then-B runs on it gave differences of up to 2x that
+interleaving showed to be drift):
+
+| instance | pre-removal | weakening gone | box rows gone |
+|---|---|---|---|
+| problem | 6.42 s / 286 MB | 6.06 s (1.06x) / 271 MB (1.06x) | **2.25 s (2.85x)** / **146 MB (1.97x)** |
+| judgment | 13.92 s / 4513 MB | 13.63 s (1.02x) / 4289 MB (1.05x) | **10.29 s (1.35x)** / **2572 MB (1.75x)** |
+| af | 2.78 s / 418 MB | 2.81 s (0.99x) / 403 MB (1.04x) | 2.64 s (1.05x) / 383 MB (1.09x) |
+
+Reading:
+
+- **The weakening removal is performance-neutral** (1.06x / 1.02x / 0.99x). It
+  was worth doing because the mechanism was inert, not because it was slow. Its
+  small memory drop is the second dense `Direction` (nv coefficients plus nc
+  slack and equality weights) that the candidate comparison kept alive.
+- **The row removal is where the win is**, and it scales with how much of the
+  matrix was domain rows. F0IC sweeps every row each pass and the enqueue scan
+  visits every row per iteration, so deleting ~73% of the rows cuts both by
+  roughly 4x — hence 2.85x on the projection-heavy instance and only 1.05x on
+  `af`, whose rows are mostly real clauses.
+- **The memory prediction was too optimistic.** The attribution of ~810 B per
+  internal constraint predicted ~3.4 GB off judgment; the actual saving is
+  1.94 GB (4.5 GB to 2.6 GB). A domain row carries one matrix entry, so it costs
+  well under the average row; per-row averages overstate what removing the
+  cheapest rows can return.
+
+Hazard hit while measuring: `scripts/build_ffi_api_driver.sh` with
+`CARGO_FEATURE_ARGS=--no-default-features` builds `-p vac-lp --lib` into the
+**default** target directory, which silently leaves `target/release` holding a
+rational-backend library. A binary taken from there afterwards is the wrong
+backend, and the first run of this benchmark compared dyadic against rational
+without failing — it was caught only because the reported bounds differed.
+Build benchmark binaries in their own worktree or target directory, and assert
+the bound before trusting a timing.
+
 #### Profile the right CPU
 
 On hybrid CPUs, combining performance- and efficiency-core event sections once
