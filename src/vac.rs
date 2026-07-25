@@ -37,7 +37,8 @@ use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
 use crate::ticks::{
     TickCounter,
     costs::{
-        F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, REPLAY_ALPHA, REPLAY_BETA,
+        F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, RC_FIX_COLUMN_ALPHA,
+        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
         REPLAY_COLLECT_ALPHA,
     },
 };
@@ -255,36 +256,50 @@ fn fixable_ge(
 /// single native `ActiveScalar` compare — no `Dyadic → Ratio<i64>` widening,
 /// which the 2026-07-05 dyadic profile put at ~18% of the ub path (`Ratio::cmp`
 /// plus `to_r` under `rc_fix_scan`/`max_unfixed_rc`). Whenever `ub` and `δ_∅`
-/// are both backend-representable (always, for the common integer `ub`),
-/// `native` is `Some` and no variable's reduced cost is ever lifted to
-/// `Rational`. The exact rational context is retained for the fallback
-/// (non-dyadic `ub`, or backend overflow); the decision is identical either way,
-/// so fixings stay bit-identical.
-struct FixTest {
-    /// Native threshold `ub − δ_∅`, when representable in the active backend.
-    native: Option<ActiveScalar>,
-    /// Exact `δ_∅`, for the rational fallback.
-    dz: Rational,
-    /// Exact `ub`, for the rational fallback.
-    ub: Rational,
-    /// Rational threshold `ub − δ_∅` (`None` at extreme denominators), for the
-    /// fallback's gcd-free compare.
-    rational: Option<Rational>,
+/// are both backend-representable (always, for the common integer `ub`) this is
+/// the `Native` arm and no variable's reduced cost is ever lifted to
+/// `Rational`; `Exact` carries the fallback for a non-dyadic `ub` or a backend
+/// overflow. The decision is identical either way, so fixings stay
+/// bit-identical.
+enum FixTest {
+    /// The threshold in the active backend, plus an `f64` at or below it for
+    /// [`FixTest::rejects`].
+    Native {
+        threshold: ActiveScalar,
+        approx: f64,
+    },
+    /// Exact context for a threshold the backend cannot hold: `δ_∅`, `ub`, and
+    /// the rational threshold (`None` at extreme denominators, where the
+    /// gcd-free compare is unavailable and the wide sum decides instead).
+    Exact {
+        dz: Rational,
+        ub: Rational,
+        threshold: Option<Rational>,
+    },
 }
 
 impl FixTest {
     #[inline]
     fn new(dz_scalar: ActiveScalar, ub: Rational) -> Self {
-        // `native` is `Some` when `ub − δ_∅` is exact in the backend: for
-        // `Dyadic` that holds for any integer `ub` (integer − dyadic is closed),
-        // barring base overflow; `checked_sub` reports the rest as `None`.
-        let native = ActiveScalar::from_rational(ub).and_then(|u| u.checked_sub(dz_scalar));
-        let dz = to_r(dz_scalar);
-        Self {
-            native,
-            dz,
-            ub,
-            rational: fix_threshold(dz, ub),
+        // The native threshold exists when `ub − δ_∅` is exact in the backend:
+        // for `Dyadic` that holds for any integer `ub` (integer − dyadic is
+        // closed), barring base overflow; `checked_sub` reports the rest as
+        // `None`. Only then is the exact context skipped — building it costs a
+        // `Ratio<i64>` subtraction (an i128 gcd) that the common case never
+        // reads, and this runs once per EPT step.
+        match ActiveScalar::from_rational(ub).and_then(|u| u.checked_sub(dz_scalar)) {
+            Some(threshold) => Self::Native {
+                threshold,
+                approx: threshold.lower_f64(),
+            },
+            None => {
+                let dz = to_r(dz_scalar);
+                Self::Exact {
+                    dz,
+                    ub,
+                    threshold: fix_threshold(dz, ub),
+                }
+            }
         }
     }
 
@@ -293,9 +308,32 @@ impl FixTest {
     /// backend-representable.
     #[inline]
     fn fixable(&self, rc_val: ActiveScalar) -> bool {
-        match self.native {
-            Some(t) => rc_val >= t,
-            None => fixable_ge(to_r(rc_val), &self.rational, self.dz, self.ub),
+        match self {
+            Self::Native { threshold, .. } => rc_val >= *threshold,
+            Self::Exact { dz, ub, threshold } => fixable_ge(to_r(rc_val), threshold, *dz, *ub),
+        }
+    }
+
+    /// Conservative pre-filter: `true` proves no reduced cost of magnitude at
+    /// most `magnitude_ub` is fixable, so [`FixTest::fixable`] need not run.
+    ///
+    /// `magnitude_ub` must be an upper bound of the exact magnitude
+    /// ([`Scalar::abs_upper_f64`]) and `approx` a lower bound of the exact
+    /// threshold, so the two roundings both point away from firing: the filter
+    /// can only ever *miss* a rejection, never claim one wrongly. Fixings —
+    /// which ones, and in which order — are therefore exactly those of the
+    /// unfiltered scan.
+    ///
+    /// This is what makes the per-column scan cheap. The exact test is a
+    /// `Dyadic` comparison, which aligns both significands in `u128` behind a
+    /// `leading_zeros` guard; the overwhelmingly common answer is "not
+    /// fixable", and that answer is available from one `f64` compare. The
+    /// fallback arm never rejects, so it simply keeps the exact behaviour.
+    #[inline]
+    fn rejects(&self, magnitude_ub: f64) -> bool {
+        match self {
+            Self::Native { approx, .. } => magnitude_ub < *approx,
+            Self::Exact { .. } => false,
         }
     }
 }
@@ -332,22 +370,42 @@ fn rc_fix_candidate(
     }
 }
 
+/// Where reduced-cost fixings are recorded. `set` answers "is `j` already
+/// fixed" — every scan consults it to skip settled columns — and `list` keeps
+/// them in discovery order, which is what the certificate groups replay. The
+/// two are only ever written together, so they travel together.
+struct RcFixSink<'a> {
+    set: &'a mut [Option<bool>],
+    list: &'a mut Vec<(VarId, bool)>,
+}
+
+impl RcFixSink<'_> {
+    #[inline]
+    fn is_fixed(&self, j_idx: usize) -> bool {
+        self.set[j_idx].is_some()
+    }
+
+    #[inline]
+    fn record(&mut self, j: VarId, v: bool) {
+        self.set[j.0 as usize] = Some(v);
+        self.list.push((j, v));
+    }
+}
+
 #[inline]
 fn rc_fix_check_one(
     j: VarId,
     rc: &ReducedCosts,
     ub: Rational,
     crisp: &[Option<bool>],
-    set: &mut [Option<bool>],
-    list: &mut Vec<(VarId, bool)>,
+    sink: &mut RcFixSink<'_>,
 ) {
-    if set[j.0 as usize].is_some() {
+    if sink.is_fixed(j.0 as usize) {
         return;
     }
     let test = FixTest::new(rc.delta_zero(), ub);
     if let Some(v) = rc_fix_candidate(j, rc, &test, crisp) {
-        set[j.0 as usize] = Some(v);
-        list.push((j, v));
+        sink.record(j, v);
     }
 }
 
@@ -355,25 +413,29 @@ fn rc_fix_check_one(
 /// If `delta_zero + rc[j][v] >= ub`, variable `j` is fixed to `1-v`
 /// (BC-forced literals per [`rc_fix_candidate`]). New fixings are appended to
 /// `list` and recorded in `set`. O(nv).
-#[allow(clippy::needless_range_loop)] // index needed for write-back
 fn rc_fix_scan(
     nv: usize,
     rc: &ReducedCosts,
     ub: Rational,
     crisp: &[Option<bool>],
-    set: &mut [Option<bool>],
-    list: &mut Vec<(VarId, bool)>,
+    sink: &mut RcFixSink<'_>,
+    ticks: &mut TickCounter,
 ) {
     crate::trace_scope!("rc_fix_scan");
+    charge_span!(
+        ticks,
+        nv as u64 * RC_FIX_FULL_ALPHA,
+        "rc_fix_scan",
+        items = nv as u64
+    );
     let test = FixTest::new(rc.delta_zero(), ub);
     for j_idx in 0..nv {
-        if set[j_idx].is_some() {
+        if sink.is_fixed(j_idx) {
             continue;
         }
         let j = VarId(j_idx as u32);
         if let Some(v) = rc_fix_candidate(j, rc, &test, crisp) {
-            set[j_idx] = Some(v);
-            list.push((j, v));
+            sink.record(j, v);
         }
     }
 }
@@ -391,6 +453,16 @@ fn rc_fix_magnitude(j: VarId, rc: &ReducedCosts, crisp: &[Option<bool>]) -> Acti
     }
 }
 
+/// An `f64` upper bound of [`rc_fix_magnitude`], for [`FixTest::rejects`].
+///
+/// It bounds `|rc(j)|`, which dominates all three branches above — `rc0` and
+/// `rc1` are `max(±rc, 0)` — so it needs neither the crisp assignment nor a
+/// branch, and stays valid as the closure forces further literals.
+#[inline]
+fn magnitude_ub(j: VarId, rc: &ReducedCosts) -> f64 {
+    rc.rc_signed(j).abs_upper_f64()
+}
+
 /// Per-solve state for the post-EPT-step reduced-cost fixing scan (§3.4).
 ///
 /// Holds the two things the scan needs across steps: which columns are still
@@ -403,89 +475,114 @@ struct RcFixScan {
     /// place keeps the order ascending, so fixings are produced in exactly the
     /// order a full index scan would produce them.
     unfixed: Vec<u32>,
-    /// Over-estimate of `max(rc_fix_magnitude(j))` over `unfixed`: exact after
-    /// each scan, then bumped up by every EPT step's dirty variables (whose
-    /// reduced costs just changed), so it stays `>=` the true max in between.
+    /// Over-estimate of `max(rc_fix_magnitude(j))` over `unfixed`, as an `f64`
+    /// upper bound: re-derived by each scan, then bumped up by every EPT step's
+    /// dirty variables (whose reduced costs just changed), so it stays `>=` the
+    /// true max in between.
     ///
-    /// While `delta_zero + bound < ub`, no unfixed variable can be rc-fixed
-    /// (`rc0, rc1 <= max(rc0, rc1) <= bound`), so the scan is provably a no-op
-    /// and is skipped.
-    bound: ActiveScalar,
+    /// While `delta_zero + bound_ub < ub`, no unfixed variable can be rc-fixed
+    /// (`rc0, rc1 <= max(rc0, rc1) <= bound_ub`), so the scan is provably a
+    /// no-op and is skipped. Holding it as a rounded-up `f64` rather than an
+    /// exact scalar makes the gate very slightly weaker — it can let through a
+    /// scan that an exact bound would have skipped — but that scan then fixes
+    /// nothing, and in exchange the per-column maximum costs an `f64` compare
+    /// rather than a `Dyadic` one.
+    bound_ub: f64,
 }
 
 impl RcFixScan {
     /// Seed from the current `set`. Must be built *after* F∅IC, which has
     /// already fixed columns of its own.
     #[allow(clippy::needless_range_loop)] // index is the payload, not just a lookup
-    fn new(nv: usize, rc: &ReducedCosts, crisp: &[Option<bool>], set: &[Option<bool>]) -> Self {
+    fn new(nv: usize, rc: &ReducedCosts, set: &[Option<bool>]) -> Self {
         let mut unfixed = Vec::with_capacity(nv);
-        let mut bound = azero();
+        let mut bound_ub = 0.0;
         for j_idx in 0..nv {
             if set[j_idx].is_some() {
                 continue;
             }
             let j = VarId(j_idx as u32);
-            let m = rc_fix_magnitude(j, rc, crisp);
-            if m > bound {
-                bound = m;
+            let m = magnitude_ub(j, rc);
+            if m > bound_ub {
+                bound_ub = m;
             }
             unfixed.push(j_idx as u32);
         }
-        Self { unfixed, bound }
+        Self { unfixed, bound_ub }
     }
 
-    /// Fix what the step made fixable, and re-tighten `bound`.
+    /// Fix what the step made fixable, and re-tighten `bound_ub`.
     ///
     /// The scan and the re-tightening are one pass: a column that survives the
     /// fixing test is exactly a column the gate bound must cover, and both read
-    /// the same `rc_fix_magnitude`. Fixings are identical, and in identical
-    /// order, to scanning every column every step.
+    /// the same magnitude. Fixings are identical, and in identical order, to
+    /// scanning every column every step.
     fn after_step(
         &mut self,
         rc: &ReducedCosts,
         ub: Rational,
         dirty: &[VarId],
         crisp: &[Option<bool>],
-        set: &mut [Option<bool>],
-        list: &mut Vec<(VarId, bool)>,
+        sink: &mut RcFixSink<'_>,
+        ticks: &mut TickCounter,
     ) {
         crate::trace_scope!("rc_fix_after_step");
-        // The step raised rc only for `dirty`; keep `bound` a valid over-estimate.
-        for &j in dirty {
-            let m = rc.rc_magnitude(j);
-            if m > self.bound {
-                self.bound = m;
+        let test = {
+            crate::trace_scope!("rc_fix_gate");
+            charge_span!(
+                ticks,
+                dirty.len() as u64 * RC_FIX_GATE_ALPHA + RC_FIX_GATE_BETA,
+                "rc_fix_gate",
+                items = dirty.len() as u64
+            );
+            // The step raised rc only for `dirty`; keep `bound_ub` a valid over-estimate.
+            for &j in dirty {
+                let m = magnitude_ub(j, rc);
+                if m > self.bound_ub {
+                    self.bound_ub = m;
+                }
             }
-        }
-        let test = FixTest::new(rc.delta_zero(), ub);
-        if !test.fixable(self.bound) {
+            FixTest::new(rc.delta_zero(), ub)
+        };
+        if test.rejects(self.bound_ub) {
             return;
         }
 
-        let mut bound = azero();
+        crate::trace_scope!("rc_fix_columns");
+        charge_span!(
+            ticks,
+            self.unfixed.len() as u64 * RC_FIX_COLUMN_ALPHA,
+            "rc_fix_columns",
+            items = self.unfixed.len() as u64
+        );
+        let mut bound_ub = 0.0;
         self.unfixed.retain(|&j_idx| {
             let j = VarId(j_idx);
             debug_assert!(
-                set[j_idx as usize].is_none(),
+                !sink.is_fixed(j_idx as usize),
                 "unfixed list holds a fixed column"
             );
-            let m = rc_fix_magnitude(j, rc, crisp);
-            // `m` is one of `rc0`/`rc1` (or their max), so `!fixable(m)` proves
-            // neither side fixes and lets the common case cost one comparison
-            // instead of `rc_fix_candidate`'s two.
-            if test.fixable(m)
-                && let Some(v) = rc_fix_candidate(j, rc, &test, crisp)
-            {
-                set[j_idx as usize] = Some(v);
-                list.push((j, v));
-                return false;
+            let m_ub = magnitude_ub(j, rc);
+            // `m_ub` bounds every reduced cost of `j` from above, so a filter
+            // rejection settles the column outright. Only the survivors pay for
+            // the exact scalar comparison — and `rc_fix_magnitude` is itself one
+            // of `rc0`/`rc1` (or their max), so `!fixable(m)` then proves neither
+            // side fixes in one comparison instead of `rc_fix_candidate`'s two.
+            if !test.rejects(m_ub) {
+                let m = rc_fix_magnitude(j, rc, crisp);
+                if test.fixable(m)
+                    && let Some(v) = rc_fix_candidate(j, rc, &test, crisp)
+                {
+                    sink.record(j, v);
+                    return false;
+                }
             }
-            if m > bound {
-                bound = m;
+            if m_ub > bound_ub {
+                bound_ub = m_ub;
             }
             true
         });
-        self.bound = bound;
+        self.bound_ub = bound_ub;
     }
 }
 
@@ -2903,7 +3000,17 @@ pub fn vac_with_stats(
     let mut crisp_set: Vec<Option<bool>> = vec![None; nv];
 
     if let Some(ub) = upper_bound {
-        rc_fix_scan(nv, rc, ub, &crisp_set, &mut rc_fixed_set, rc_fixed);
+        rc_fix_scan(
+            nv,
+            rc,
+            ub,
+            &crisp_set,
+            &mut RcFixSink {
+                set: &mut rc_fixed_set,
+                list: rc_fixed,
+            },
+            ticks,
+        );
         cert.record(rc, nc, rc_fixed);
     }
 
@@ -2982,8 +3089,7 @@ pub fn vac_with_stats(
 
     // Candidate columns plus the gate bound for the per-step rc-fixing scan
     // (§3.4). Seeded *after* FOIC, which has already mutated `rc`/`rc_fixed_set`.
-    let mut rc_fix_scan_state =
-        upper_bound.map(|_| RcFixScan::new(nv, rc, &crisp_set, &rc_fixed_set));
+    let mut rc_fix_scan_state = upper_bound.map(|_| RcFixScan::new(nv, rc, &rc_fixed_set));
 
     // The caller's convergence tolerance, floored at zero: a negative one would
     // mean "never stop", which no schedule below is written to survive.
@@ -3327,8 +3433,11 @@ pub fn vac_with_stats(
                             ub,
                             dir.dirty_vars(),
                             &crisp_set,
-                            &mut rc_fixed_set,
-                            rc_fixed,
+                            &mut RcFixSink {
+                                set: &mut rc_fixed_set,
+                                list: rc_fixed,
+                            },
+                            ticks,
                         );
                         cert.record(rc, nc, rc_fixed);
                     }
@@ -3421,8 +3530,11 @@ pub fn vac_with_stats(
                             ub,
                             dir.dirty_vars(),
                             &crisp_set,
-                            &mut rc_fixed_set,
-                            rc_fixed,
+                            &mut RcFixSink {
+                                set: &mut rc_fixed_set,
+                                list: rc_fixed,
+                            },
+                            ticks,
                         );
                         cert.record(rc, nc, rc_fixed);
                     }
@@ -3767,7 +3879,17 @@ fn foic_pass(
     // Full scan catches variables made fixable by δ_∅ increases that did not
     // involve their own reduced cost changing.
     if improved && let Some(ub) = upper_bound {
-        rc_fix_scan(nv, rc, ub, crisp_set, rc_fixed_set, rc_fixed);
+        rc_fix_scan(
+            nv,
+            rc,
+            ub,
+            crisp_set,
+            &mut RcFixSink {
+                set: rc_fixed_set,
+                list: rc_fixed,
+            },
+            ticks,
+        );
         cert.record(rc, matrix.num_constraints(), rc_fixed);
     }
 
@@ -4007,7 +4129,16 @@ fn apply_constraint_ept(
             let old_s = rc.rc_signed(j);
             rc.set_signed(j, new_s);
             watch_rc_step(c_id, j, old_s, new_s, &k);
-            rc_fix_check_one(j, rc, ub, crisp_set, rc_fixed_set, rc_fixed);
+            rc_fix_check_one(
+                j,
+                rc,
+                ub,
+                crisp_set,
+                &mut RcFixSink {
+                    set: rc_fixed_set,
+                    list: rc_fixed,
+                },
+            );
         }
     } else {
         for (j, new_s) in var_updates {

@@ -861,6 +861,90 @@ work the solver no longer performs. Conversely, new unticked collection or
 maintenance can make ticks undercount CPU time and should receive a calibrated
 charge if retained.
 
+## Reduced-cost fixing: an `f64` pre-filter, and the upper-bound path priced (2026-07-25)
+
+Two items landed together, deliberately: `PERF_FINDINGS` item 4 (make the
+per-column fixing decision cheaper) and item 6b (charge the region at all). The
+charge had to come second so the constant would price the scan as it *is*, not
+as it was.
+
+### The pre-filter
+
+Per-column, the scan cost about 37 cycles, and none of it was loop overhead: it
+was one `FixTest::fixable`, a `Dyadic` comparison that widens both significands
+to `u128` and shifts by a `leading_zeros`-guarded distance. Two such comparisons
+ran per column, in fact — one for the fixing test, one to re-tighten the gate
+bound.
+
+Both are now decided in floating point. `Scalar` grew `abs_upper_f64` (an `f64`
+at or above `|self|`) and `lower_f64` (at or below `self`); the scan compares a
+rounded-**up** reduced-cost magnitude against a rounded-**down** threshold.
+Both roundings point away from firing, so the filter can only ever *fail* to
+reject — every column it does not reject still gets the exact comparison, and
+the fixings, and their order, are exactly those of the unfiltered scan. The run
+is bit-identical.
+
+The conversion is exact enough to be cheap because a canonical `Dyadic` is
+confined to `-62 ≤ exp < 63` (`from_parts` rejects a smaller exponent, and
+`base · 2^exp` must fit an `i64`). So `2^exp` is always a normal `f64`, the
+scaling is exact, the only rounding is `i64 → f64` on the significand, and one
+`next_up` dominates it. No infinity or underflow case exists to handle, and the
+power of two is built from its exponent field rather than by calling `exp2`.
+
+Two consequences worth noting:
+
+- The gate bound is now an `f64` over-estimate rather than an exact scalar, so
+  it is very slightly weaker: it can let through a scan an exact bound would
+  have skipped. That scan then fixes nothing. Worth it — the exact version cost
+  a `Dyadic` comparison per column to maintain.
+- The bound tracks `|rc(j)|` rather than `rc_fix_magnitude(j)`. It dominates all
+  three of that function's branches, needs neither the crisp assignment nor a
+  branch, and — unlike a cached crisp-aware magnitude — stays valid as the
+  closure forces further literals.
+
+`FixTest` became an enum in the process. It had been eagerly building the
+rational fallback context (`to_r` plus a `Ratio<i64>` subtraction, i128 gcd and
+all) on every construction, for a branch the common integer-`ub` case never
+reads. That is once per EPT step: 400 ns × 1712 steps on `problem.lp`. The
+`Native`/`Exact` split makes the fallback's cost fall where it is used, and
+makes the region's per-call cost small enough to stop distorting the fit.
+
+**Measured**, `problem.lp --upper-bound 200000`, dyadic, 10 runs each:
+5.530 s ± 0.084 → **4.480 s ± 0.098, 1.23× faster**. Per column, 7.4 ns
+unfiltered (`rc_fix_scan`, which has no filter, measured independently) against
+3.34 ns filtered. Bounds unchanged on both backends, with and without an upper
+bound.
+
+### The charge points
+
+| constant | prices | fitted |
+|---|---|---:|
+| `RC_FIX_GATE_ALPHA` / `_BETA` | per dirty variable folded into the gate bound; per step to build the threshold | 2 / 16 |
+| `RC_FIX_COLUMN_ALPHA` | per column tested after a step | 3 |
+| `RC_FIX_FULL_ALPHA` | per column in the unfiltered root / post-F∅IC scan | 7 |
+
+`RC_FIX_GATE_BETA` is **not** identified by the fit: every step folds thousands
+of dirty variables, so the items-per-call ratio barely varies and only the sum
+of the two terms is determined — `vac-calibrate` correctly declines to report
+two coefficients. It is priced from what the threshold construction does rather
+than read off a regression, and it is negligible either way (0.2% of the
+region's ticks).
+
+Upper-bound coverage: **33.2% uncharged → 9.1%**, with all three new regions
+reading 1.11–1.22 ns/tick against a charged-region average of 1.275. The no-ub
+path is untouched at 12.0% and 1.185 ns/tick.
+
+### What is left
+
+`rc_fix_columns` is still 11.4% of the upper-bound solve, but it is no longer a
+*decision* cost — at 3.34 ns per column against a 16-byte reduced cost it is a
+streaming cost, and the next lever would be narrowing what the scan reads (a
+parallel array of `f64` magnitudes is 8 bytes, `f32` 4) rather than making the
+comparison cheaper. That trades the no-new-state property this change kept, so
+it needs its own justification. Its R² is ~0.01, which says nothing bad: the
+column count barely varies across steps, so there is no variation for the fit to
+explain.
+
 ## Tick coverage measurement (2026-07-25)
 
 Ticks had drifted out of step with wall time, and `vac-calibrate` could not say

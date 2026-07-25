@@ -93,6 +93,32 @@ pub mod costs {
     /// read-modify-write into three constraint-indexed arrays, so it prices
     /// above `PROP_ALPHA`'s sequential row scan, as expected.
     pub const FIX_COLUMN_ALPHA: u64 = 2;
+
+    // ── Reduced-cost fixing ──────────────────────────────────────────────────
+    //
+    // The rc-fixing scan runs once per successful EPT step and is the dominant
+    // cost of an upper-bound run — 25% of `problem.lp --upper-bound 200000`
+    // before it was priced at all, which is why ticks used to undercount that
+    // path by a third.
+
+    /// Post-step gate: α per dirty variable folded into the scan's bound,
+    /// β per step to rebuild the fixing threshold. Measured 2.35 ns per dirty
+    /// variable — a scattered read of the variable's reduced cost, so above the
+    /// scan's sequential 3 ns per *two* columns. β is not separately
+    /// identifiable here (every step folds thousands of dirty variables, so the
+    /// fit cannot separate the two terms) and is priced from what the threshold
+    /// construction does: one representability test and one subtraction.
+    pub const RC_FIX_GATE_ALPHA: u64 = 2;
+    pub const RC_FIX_GATE_BETA: u64 = 16;
+    /// Post-step column scan: α per column still unfixed. One `f64` filter
+    /// comparison each, and the exact test on the few that survive it. At
+    /// 3.34 ns per column against a 16-byte reduced cost, this is now a
+    /// streaming cost rather than a decision cost.
+    pub const RC_FIX_COLUMN_ALPHA: u64 = 3;
+    /// Full scan over every column (the root and post-F∅IC passes): α per
+    /// column. Twice `RC_FIX_COLUMN_ALPHA` because it has no filter — every
+    /// column pays the exact comparison, measured 7.4 ns against 3.34.
+    pub const RC_FIX_FULL_ALPHA: u64 = 7;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

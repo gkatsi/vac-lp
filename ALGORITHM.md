@@ -645,6 +645,20 @@ and application. They do not remove literals from the symbolic direction; they
 change how those literals are interpreted when computing the effective RHS of
 the restricted problem.
 
+The test is run for every still-unfixed column after every EPT step, so its
+cost per column governs the whole upper-bound path. Three things keep it cheap,
+none of which changes which fixings are made:
+
+- the condition `δ_∅ + rc(j) ≥ ub` is rewritten as `rc(j) ≥ ub − δ_∅` so the
+  threshold is built once per step rather than a sum per column;
+- an over-estimate of the largest remaining reduced cost is carried between
+  steps, and the scan is skipped outright while that over-estimate proves no
+  column can fix;
+- each column is first tested in floating point, against a rounded-up bound of
+  its reduced cost and a rounded-down bound of the threshold. Both roundings
+  point away from firing, so the filter can only fail to reject; every column
+  it does not reject is decided by the exact comparison as before.
+
 ## 13. What Most Distinguishes the Implemented Solver
 
 Relative to a simple “VAC for linear rows” description, the implemented solver

@@ -182,6 +182,64 @@ proptest! {
         // to spell it.
         prop_assert_eq!(-a, a.checked_neg().unwrap());
     }
+
+    /// The soundness contract of the reduced-cost fixing filter: the scan skips
+    /// the exact comparison whenever the two `f64` bounds separate, so a
+    /// separation must imply the exact inequality. Only this direction matters
+    /// — a filter that fails to separate merely costs the exact test.
+    #[test]
+    fn f64_bounds_never_separate_a_pair_that_is_not_ordered(
+        a in dyadic_strategy(),
+        b in dyadic_strategy(),
+    ) {
+        if a.abs_upper_f64() < b.lower_f64() {
+            let abs_a = if a.signum() < 0 { -a } else { a };
+            prop_assert!(abs_a < b);
+        }
+    }
+
+    #[test]
+    fn rational_f64_bounds_never_separate_a_pair_that_is_not_ordered(
+        an in -100_000i64..=100_000, ad in 1i64..=1_000,
+        bn in -100_000i64..=100_000, bd in 1i64..=1_000,
+    ) {
+        let (a, b) = (Rational::new(an, ad), Rational::new(bn, bd));
+        if Scalar::abs_upper_f64(a) < Scalar::lower_f64(b) {
+            let abs_a = if an < 0 { -a } else { a };
+            prop_assert!(abs_a < b);
+        }
+    }
+}
+
+#[test]
+fn f64_bounds_round_outward_past_the_significand() {
+    // 2^53 + 1 is the smallest odd integer no `f64` holds, and round-to-nearest
+    // takes it *down* to 2^53. An upper bound that inherited that rounding
+    // would understate the magnitude, which is exactly the direction the fixing
+    // filter cannot tolerate.
+    let n = (1i64 << 53) + 1;
+    let d = Dyadic::from_int(n);
+    assert!(d.abs_upper_f64() > (1u64 << 53) as f64);
+    assert!(Dyadic::from_int(-n).abs_upper_f64() > (1u64 << 53) as f64);
+    assert!(d.lower_f64() <= (1u64 << 53) as f64);
+    // Both ends of the exponent range a canonical value can reach: `exp` is at
+    // least -62 (no larger `Ratio<i64>` denominator) and `base · 2^exp` must
+    // fit an `i64`, so `2^exp` is always a normal `f64` — no infinity, no
+    // underflow to zero, and the scaling itself is exact.
+    for v in [
+        Dyadic::new(1, -62).unwrap(),
+        Dyadic::new(3, -1).unwrap(),
+        Dyadic::new(3, 61).unwrap(),
+        Dyadic::new(1, 62).unwrap(),
+    ] {
+        assert!(v.abs_upper_f64() >= v.to_f64(), "{v}");
+        assert!(v.lower_f64() <= v.to_f64(), "{v}");
+        assert!(v.abs_upper_f64().is_finite(), "{v}");
+        assert!(v.lower_f64() > 0.0, "{v}");
+    }
+    // Non-vacuity: well-separated values must actually separate, or the filter
+    // would be sound but useless.
+    assert!(Dyadic::from_int(1).abs_upper_f64() < Dyadic::from_int(1_000_000).lower_f64());
 }
 
 /// True iff `r` is `Some` and dyadic-representable.

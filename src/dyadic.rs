@@ -303,6 +303,36 @@ impl Dyadic {
         (self.base as f64) * (self.exp as f64).exp2()
     }
 
+    /// `base · 2^exp` with `base` and the scaling handled separately, so the
+    /// only rounding is the `i64 → f64` conversion of the significand.
+    ///
+    /// A canonical value satisfies `-62 ≤ exp < 63`: `from_parts` rejects
+    /// `exp < -62` (no `Ratio<i64>` denominator) and requires `base · 2^exp` to
+    /// fit an `i64`, so `2^exp` is always a normal `f64` and the product neither
+    /// overflows nor underflows. That makes the scaling exact and lets the power
+    /// of two be built from its exponent field, rather than by calling `exp2`.
+    #[inline]
+    fn scaled(self, significand: f64) -> f64 {
+        debug_assert!(self.base == 0 || (-62..63).contains(&self.exp));
+        significand * f64::from_bits(((self.exp as i64 + 1023) as u64) << 52)
+    }
+
+    /// An `f64` that is **≥ `|self|`**. See [`Scalar::abs_upper_f64`].
+    ///
+    /// [`Scalar::abs_upper_f64`]: crate::scalar::Scalar::abs_upper_f64
+    #[inline]
+    pub fn abs_upper_f64(self) -> f64 {
+        self.scaled(self.base.unsigned_abs() as f64).next_up()
+    }
+
+    /// An `f64` that is **≤ `self`**. See [`Scalar::lower_f64`].
+    ///
+    /// [`Scalar::lower_f64`]: crate::scalar::Scalar::lower_f64
+    #[inline]
+    pub fn lower_f64(self) -> f64 {
+        self.scaled(self.base as f64).next_down()
+    }
+
     /// `self + k` for integer `k`, or `None` if not representable.
     #[inline]
     pub fn checked_add_int(self, k: i64) -> Option<Self> {

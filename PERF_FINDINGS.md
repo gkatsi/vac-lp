@@ -52,32 +52,29 @@ experiments. For adaptive replay, first decide how to estimate the ordinary rati
 without adding work to the hot FIFO loop. Compare certified bound progress per
 wall-clock time, not gain per projection.
 
-## 4. Make the per-column reduced-cost fixing decision cheaper
+## 4. Narrow what the reduced-cost fixing scan reads
 
-The per-EPT-step rc-fixing scan is still ~28% of the upper-bound run on
-`problem.lp` after the two passes were fused (`NOTEBOOK.md`). What is left is not
-loop overhead — it is the cost of one decision, about **37 cycles per column**.
-Each decision is a `FixTest::fixable`, and `Dyadic`'s comparison widens both
-sides to `u128` and does a variable-distance shift guarded by `leading_zeros`.
+The per-column *decision* cost is gone: an `f64` pre-filter took it from 7.4 ns
+to 3.34 ns per column and the upper-bound run from 5.53 s to 4.48 s, 1.23×
+(`NOTEBOOK.md`, "Reduced-cost fixing: an `f64` pre-filter"). What remains is
+11.4% of the upper-bound solve and is now a **streaming** cost: 3.34 ns per
+column against a 16-byte `rc[j]`, at roughly 4.8 GB/s.
 
-The standard remedy is an exact prefilter: a parallel `Vec<f64>` holding a
-rounded-**up** upper bound of `|rc[j]|`, refreshed only for the step's dirty
-columns in the O(dirty) loop that already runs. `approx[j] < threshold` proves
-the column cannot fix; anything else falls through to the exact comparison. No
-false negatives, so fixings stay bit-identical, and the common case becomes one
-vectorizable `f64` compare. Clamp to `+inf` when the exponent leaves `f64` range.
+The lever left is therefore bandwidth, not arithmetic. A parallel array of the
+`f64` magnitudes is 8 bytes per column, an `f32` one 4 — and an `f32` rounded
+outward is still a sound filter. Either would need maintaining wherever `rc[j]`
+is written, which is the property the current change deliberately avoided
+having, so it needs its own justification. Note that a stale entry is *safe* as
+long as it is refreshed upward for the step's dirty columns: the array bounds
+`|rc[j]|` from above and every other writer (`bank_forced_value`) only shrinks
+the magnitude. Check that claim against every writer before relying on it.
 
-This is instance-independent — every scan on every instance pays the per-column
-cost — which is what makes it preferable to a skip structure. **Do not build a
-blocked or bucketed skip structure yet**: it would work (only 0.49% of
-512-column blocks hold a fixable column at ub=150000), but only one corpus
-instance runs long enough under an upper bound to justify the design. Add
-upper-bound-exercising instances to the regression corpus first.
-
-Related and cheap: the scan is not tick-charged at all, so ticks undercount the
-upper-bound path badly (287M ticks/s without an upper bound against 126M with
-one). Adding a charge point would restore ticks as a CPU-time proxy, at the cost
-of re-pinning exact-tick fixtures.
+**Do not build a blocked or bucketed skip structure yet**: it would work (only
+0.49% of 512-column blocks hold a fixable column at ub=150000), but only one
+corpus instance runs long enough under an upper bound to justify the design. Add
+upper-bound-exercising instances to the regression corpus first — the corpus
+still does not exercise this path at all, so nothing here is protected by a
+bound regression.
 
 ## 5. Parser work
 
@@ -155,57 +152,19 @@ Further caveats:
   run-to-run noise, but pooled *cross-instance* disagreement is the error that
   actually misleads, and it is already in the data the tool has.
 
-## 6b. Charge `rc_fix_after_step` (the upper-bound coverage gap)
+## 6b. Remaining upper-bound coverage
 
-Every constant in `ticks.rs` was fitted on runs with **no upper bound**, because
-that is what the regression corpus and the calibration runs do. With
-`--upper-bound 200000` on `problem.lp` the gap is **33.2%, against 11.8%
-without** — but it is one region, not a systemic failure:
-
-| region | share of ub solve | note |
-|---|---:|---|
-| `rc_fix_after_step` | **25.4%** | 1.53 s over 1712 calls, charges nothing — three quarters of the ub gap, and the largest uncharged region anywhere |
-| `vac_pass/prepare_pass` | 3.0% | |
-| `virtual_seeds/virtual_base_rebuild` | 1.8% | 125 rebuilds against 47 without a ub |
-| `virtual_base_update` | 1.3% | |
-| `virtual_seeds` (self) | 0.6% | |
-| `theta_schedule` | 0.5% | |
-| `enqueue_scan` | 0.4% | |
-| `rc_fix_scan` | 0.04% | at root and after F∅IC |
-
-Everything that *is* charged holds up on the ub path — charged regions average
-1.30 ns/tick against 1.16 without, and the per-region rates barely move:
-
-| region | no ub | with ub |
-|---|---:|---:|
-| `ept_step_size` | 0.995, R² 0.83 | 1.078, R² 0.84 |
-| `ept_apply_step` | 0.978, R² 0.97 | 1.054, R² 0.97 |
-| `propagation` | 1.09 | 1.35 |
-| `replay` | 1.10 | 1.55 |
-
-So this is a pure coverage gap with a single dominant cause. `rc_fix_after_step`
-runs once per successful step and rescans columns against the new reduced costs;
-item 4 already proposes making that scan cheaper, so **do item 4 and charge this
-region together** — the charge should price whatever the scan is after that work,
-not before.
-
-**Correction (2026-07-25).** An earlier revision of this item reported the ub
-path as 4.5× slower with `ept_step_size` at 5.27 ns/tick (R² 0.03) and
-`ept_apply_step` at 15.91 — a claimed 16× per-dirty-variable anomaly. That
-measurement was taken with a **rational-backend binary**: `scripts/regression.sh
---rational` rebuilds `target/release/vac-lp` with `--no-default-features`, and
-the calibration ran straight after it. There is no EPT anomaly on the dyadic
-backend. Two lessons, both already known and both re-learned the hard way:
-assert the backend before trusting any timing (`--quiet` on `problem.lp` prints
-`591675/4` for dyadic, `294175/2` for rational), and treat a *call-count* change
-between two runs as proof the binary changed, not as noise.
-
-The `dirty_vars` zero-entry hypothesis was tested and is also dead: scanned
-entries exceed non-zero ones by 1.049× on both paths identically, so `EPT_ALPHA
-* n_dirty` is the right shape.
+Done: the 33.2% upper-bound gap was one region, `rc_fix_after_step`, and it is
+now charged (`NOTEBOOK.md`). The gap is **9.1%**, against 12.0% without an upper
+bound, so the two paths are finally measured on the same footing. What is left
+on the ub path is the same set of regions as item 6 below, at similar shares —
+`prepare_pass` 3.6%, `virtual_base_rebuild` 2.2%, `virtual_base_update` 1.5%,
+`enqueue_scan` 0.4%, `theta_schedule` 0.5%. Nothing ub-specific remains.
 
 Note the `probe_tick_budget` column in `instances/miplib-2017-interesting.csv`
-was produced on the ub path, so it is measured through this 33% gap.
+was produced on the ub path *before* this was charged, so those numbers are both
+measured through the old 33% gap and priced with the old constants. Re-derive
+them if they are used for anything.
 
 ## 6. Charge the regions that still charge nothing
 
@@ -241,8 +200,14 @@ newly-exposed regions were charged.
 
 ## Recommended next experiment
 
-For upper-bound (branch-and-bound) workloads, item 4: the rc-fixing scan is the
-single largest remaining cost there and the fix does not change the trajectory.
+Item 6: the uncharged regions are the same five on both the plain and the
+upper-bound path now, they are each a bounded scan, and pricing them is the last
+thing standing between the tick model and honest coverage on either path.
+Item 4's remaining half — narrowing what the rc-fixing scan *reads* — is the
+largest single upper-bound cost, but it now buys bandwidth rather than removing
+work, and it costs an invariant to maintain, so it is no longer the obvious
+first pick it was.
+
 Otherwise choose by workload goal. For end-to-end time on the slow MIPLIB subset,
 profile parser and model construction (item 5): most corpus time is in instances with no
 projection-driven virtual-set updates, dominated by parsing, allocation, sorting,

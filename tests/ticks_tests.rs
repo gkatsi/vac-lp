@@ -77,6 +77,10 @@ fn cost_constants_nonzero() {
     assert!(costs::CA_SCORE_SORT_ALPHA > 0);
     assert!(costs::CA_RHS_ALPHA > 0);
     assert!(costs::FIX_COLUMN_ALPHA > 0);
+    assert!(costs::RC_FIX_GATE_ALPHA > 0);
+    assert!(costs::RC_FIX_GATE_BETA > 0);
+    assert!(costs::RC_FIX_COLUMN_ALPHA > 0);
+    assert!(costs::RC_FIX_FULL_ALPHA > 0);
     assert!(costs::FOLD_ALPHA > 0);
     assert!(costs::FOLD_BETA > 0);
     assert!(costs::REPLAY_ALPHA > 0);

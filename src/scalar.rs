@@ -64,6 +64,19 @@ pub trait Scalar:
     /// Approximate value as `f64` (display / diagnostics only).
     fn to_f64(self) -> f64;
 
+    /// An `f64` guaranteed to be **≥ `|self|`**.
+    ///
+    /// Unlike [`to_f64`](Scalar::to_f64), whose rounding direction is
+    /// unspecified, this rounds outward, which makes it sound as a filter:
+    /// `a.abs_upper_f64() < b.lower_f64()` *proves* `|a| < b`, so a caller may
+    /// skip the exact comparison whenever it holds. The converse is not claimed
+    /// — a filter that does not fire says nothing and the exact test must run.
+    fn abs_upper_f64(self) -> f64;
+
+    /// An `f64` guaranteed to be **≤ `self`**. The other half of the filter
+    /// described on [`abs_upper_f64`](Scalar::abs_upper_f64).
+    fn lower_f64(self) -> f64;
+
     /// Exact value as `Ratio<i64>`, or `None` if it does not fit.
     fn to_rational(self) -> Option<Rational>;
     /// Exact value of `num/den`, or `None` if not representable in this backend.
@@ -142,6 +155,18 @@ impl Scalar for Rational {
     #[inline]
     fn to_f64(self) -> f64 {
         ToPrimitive::to_f64(&self).expect("rational fits in f64")
+    }
+    #[inline]
+    fn abs_upper_f64(self) -> f64 {
+        // Three roundings (numerator, denominator, quotient), each at most half
+        // an ulp, so two outward steps dominate the error.
+        let q = (self.numer().unsigned_abs() as f64) / (self.denom().unsigned_abs() as f64);
+        q.next_up().next_up()
+    }
+    #[inline]
+    fn lower_f64(self) -> f64 {
+        let q = (*self.numer() as f64) / (*self.denom() as f64);
+        q.next_down().next_down()
     }
     #[inline]
     fn to_rational(self) -> Option<Rational> {
@@ -239,6 +264,14 @@ impl Scalar for Dyadic {
     #[inline]
     fn to_f64(self) -> f64 {
         Dyadic::to_f64(self)
+    }
+    #[inline]
+    fn abs_upper_f64(self) -> f64 {
+        Dyadic::abs_upper_f64(self)
+    }
+    #[inline]
+    fn lower_f64(self) -> f64 {
+        Dyadic::lower_f64(self)
     }
     #[inline]
     fn to_rational(self) -> Option<Rational> {
