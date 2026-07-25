@@ -785,6 +785,67 @@ without failing — it was caught only because the reported bounds differed.
 Build benchmark binaries in their own worktree or target directory, and assert
 the bound before trusting a timing.
 
+#### Fusing the reduced-cost fixing scan (2026-07-25)
+
+With the domain rows gone, propagation on `problem.lp` got ~2.85x cheaper and the
+per-step rc-fixing scan became the largest single cost of the upper-bound path.
+Two passes were run per EPT step over every column: `rc_fix_scan`, then
+`max_unfixed_rc` to re-tighten the section 3.4 gate bound. They read the same
+`rc`, the same crisp assignment, and computed the same per-column quantity.
+
+Merged into one pass, walking a retained list of not-yet-fixed columns instead of
+`0..nv`. `Vec::retain` preserves order, so fixings are produced in the same order
+a full index scan produces them. Also replaced `max(rc0(j), rc1(j))` with
+`ReducedCosts::rc_magnitude` = `|rc_signed(j)|`: the two sides are never both
+non-zero, so this is a sign test rather than a comparison of two scalars, and a
+dyadic comparison is a `u128` exponent alignment.
+
+Bit-identical: 16 (instance, upper bound) pairs across all four regression
+instances, comparing full `--print-solution` output — every constraint dual,
+every column's reduced costs, and the ordered fixed-literal list, about 20M lines
+per pass — plus identical ticks and iteration counts.
+
+Median of five interleaved rounds, dyadic, load settled below 0.6 first:
+
+| ub on problem.lp | before | after | speedup |
+|---|---|---|---|
+| 148000 | 5.15 s | 4.31 s | 1.19x |
+| 150000 | 6.50 s | 5.50 s | 1.18x |
+| 160000 | 5.75 s | 4.80 s | 1.20x |
+| 200000 | 6.42 s | 5.17 s | 1.24x |
+
+Lessons, mostly about measurement:
+
+- **Do not size a hot block from one `perf record` run.** A single profile put
+  the rc-fixing symbols at 52% of the run. Repeated profiles of the *same binary*
+  put the same symbols anywhere from 40% to 100%, and unrelated symbols swung
+  from 2% to 25% between runs. Directly clocking the region instead gave a stable
+  answer: **40% before, 28% after, scan time 2.50 s to 1.36 s (1.8x)**. Those
+  numbers predict 1.22x overall, which is what the A/B benchmark measured.
+- **Skipped work is not the same as done work.** The pre-change loop already
+  skipped fixed columns with an `is_some()` test. Densifying was predicted to be
+  worth 1.66x because ~40% of the 158535 columns are already fixed before the VAC
+  loop starts; it was worth far less, because a skipped column costs a couple of
+  cycles against roughly 37 for an evaluated one. The gain came from halving the
+  number of *evaluations*, not from shortening the loop.
+- The section 3.4 gate is **dead on two of the four regression instances**: on
+  `problem` and `very-long-running` it fires on 100% of EPT steps at every upper
+  bound tried, because it tests a single global max over all unfixed columns and
+  one heavy column anywhere holds it open. On `problem` at ub=150000 that is 1641
+  full scans yielding 2802 fixings; at ub=200000, 1712 scans yielding 126.
+
+Not pursued, deliberately: a blocked or bucketed skip structure over the columns.
+Measured hot-block fractions are tiny (0.49% of 512-column blocks contain a
+fixable column at ub=150000, 0.02% at ub=200000), so it would work — but only
+`problem.lp` runs long enough under an upper bound for it to matter (1522-1712
+steps, against 11-75 for every other corpus instance). **The corpus cannot
+support that design decision yet**; it needs instances that exercise a long
+upper-bound run first.
+
+Still open: the scan is ~28% of the upper-bound run, and the per-column decision
+costs ~37 cycles. That cost is instance-independent — every scan on every
+instance pays it — and is the robust target. See `PERF_FINDINGS.md`.
+
 #### Profile the right CPU
 
 On hybrid CPUs, combining performance- and efficiency-core event sections once
