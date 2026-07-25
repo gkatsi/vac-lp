@@ -155,45 +155,57 @@ Further caveats:
   run-to-run noise, but pooled *cross-instance* disagreement is the error that
   actually misleads, and it is already in the data the tool has.
 
-## 6b. The upper-bound path is uncalibrated (largest remaining tick error)
+## 6b. Charge `rc_fix_after_step` (the upper-bound coverage gap)
 
 Every constant in `ticks.rs` was fitted on runs with **no upper bound**, because
 that is what the regression corpus and the calibration runs do. With
-`--upper-bound` the same instance takes 4.5× longer (11.2 s vs 2.5 s on
-`problem.lp`) and the tick model degrades sharply: **gap 32.0%, against 11.7%
-without**. Measured with
-`vac-calibrate --solver-arg --upper-bound --solver-arg 200000`.
+`--upper-bound 200000` on `problem.lp` the gap is **33.2%, against 11.8%
+without** — but it is one region, not a systemic failure:
 
-Uncharged regions on the ub path, share of solve:
-
-| region | share | note |
+| region | share of ub solve | note |
 |---|---:|---|
-| `rc_fix_after_step` | **17.4%** | 1.95 s over 1589 calls, charges nothing at all — the single largest uncharged region anywhere |
-| `virtual_seeds/virtual_base_rebuild` | 9.7% | 1.09 s; 654 rebuilds against 47 without a ub |
-| `vac_pass/prepare_pass` | 1.7% | |
-| `virtual_seeds` (self) | 1.6% | |
-| `virtual_base_update` | 0.7% | |
+| `rc_fix_after_step` | **25.4%** | 1.53 s over 1712 calls, charges nothing — three quarters of the ub gap, and the largest uncharged region anywhere |
+| `vac_pass/prepare_pass` | 3.0% | |
+| `virtual_seeds/virtual_base_rebuild` | 1.8% | 125 rebuilds against 47 without a ub |
+| `virtual_base_update` | 1.3% | |
+| `virtual_seeds` (self) | 0.6% | |
 | `theta_schedule` | 0.5% | |
-| `enqueue_scan` | 0.3% | |
+| `enqueue_scan` | 0.4% | |
+| `rc_fix_scan` | 0.04% | at root and after F∅IC |
 
-Worse, two regions that are *well* calibrated without a ub are badly wrong with
-one — this is not a coverage gap but a mis-priced formula:
+Everything that *is* charged holds up on the ub path — charged regions average
+1.30 ns/tick against 1.16 without, and the per-region rates barely move:
 
-| region | share | no ub | with ub |
-|---|---:|---:|---:|
-| `ept_step_size` | 22.7% | 1.02 ns/tick, R² 0.90 | **5.27 ns/tick, R² 0.03** |
-| `ept_apply_step` | 14.2% | 1.00 ns/tick, R² 0.97 | **15.91 ns/tick, R² 0.74** |
+| region | no ub | with ub |
+|---|---:|---:|
+| `ept_step_size` | 0.995, R² 0.83 | 1.078, R² 0.84 |
+| `ept_apply_step` | 0.978, R² 0.97 | 1.054, R² 0.97 |
+| `propagation` | 1.09 | 1.35 |
+| `replay` | 1.10 | 1.55 |
 
-`ept_apply_step` costs ~302 ns per dirty variable on the ub path against ~19
-without — a 16× difference that `EPT_ALPHA` cannot express, and `ept_step_size`'s
-R² of 0.03 says its formula is missing a term outright rather than being
-mis-scaled. Together these two are 37% of the ub solve. Diagnose them before
-adding any new charge point: they are worth more than every uncharged region in
-item 6 combined.
+So this is a pure coverage gap with a single dominant cause. `rc_fix_after_step`
+runs once per successful step and rescans columns against the new reduced costs;
+item 4 already proposes making that scan cheaper, so **do item 4 and charge this
+region together** — the charge should price whatever the scan is after that work,
+not before.
+
+**Correction (2026-07-25).** An earlier revision of this item reported the ub
+path as 4.5× slower with `ept_step_size` at 5.27 ns/tick (R² 0.03) and
+`ept_apply_step` at 15.91 — a claimed 16× per-dirty-variable anomaly. That
+measurement was taken with a **rational-backend binary**: `scripts/regression.sh
+--rational` rebuilds `target/release/vac-lp` with `--no-default-features`, and
+the calibration ran straight after it. There is no EPT anomaly on the dyadic
+backend. Two lessons, both already known and both re-learned the hard way:
+assert the backend before trusting any timing (`--quiet` on `problem.lp` prints
+`591675/4` for dyadic, `294175/2` for rational), and treat a *call-count* change
+between two runs as proof the binary changed, not as noise.
+
+The `dirty_vars` zero-entry hypothesis was tested and is also dead: scanned
+entries exceed non-zero ones by 1.049× on both paths identically, so `EPT_ALPHA
+* n_dirty` is the right shape.
 
 Note the `probe_tick_budget` column in `instances/miplib-2017-interesting.csv`
-was produced on the ub path, so it is calibrated against the *worst* part of the
-model.
+was produced on the ub path, so it is measured through this 33% gap.
 
 ## 6. Charge the regions that still charge nothing
 
