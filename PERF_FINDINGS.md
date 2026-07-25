@@ -58,44 +58,12 @@ For parse-heavy inputs, variable registration with a faster deterministic hash
 and fewer allocations may beat solver changes on end-to-end time. Treat as a
 separate workload goal so parser wins are not mistaken for propagation wins.
 
-## 5. Represent box-bound rows implicitly (memory)
-
-Peak RSS is ~810 bytes per internal constraint and **~73% of internal
-constraints are the two hidden domain rows per variable** (`x ≥ 0`, `−x ≥ −1`);
-judgment materializes ~4.2 M of 5.78 M, reaching 4.7 GB (profile and attribution
-in `NOTEBOOK.md`). These rows are **inert for propagation** — a 0/1 column can
-never violate them — and exist only as the per-column dual reservoir the conflict
-engine parks box-bound multipliers on, reclaimed at solve exit by
-`ReducedCosts::harvest_domain_pair`. Storing them as full matrix rows costs
-`ConstraintSlack` (56 B) + `rc_slack` (16 B) + CSR/CSC entries each.
-
-The direction: hold each column's lower/upper box-bound multiplier as **two
-scalars in `ReducedCosts`** instead of `rc_slack` on two materialized rows, and
-drop the rows from the working matrix entirely. Touch points to work through:
-
-- **conflict deposit** — `try_apply_bound`/`cancel_direction_domain_waste` in
-  `vac.rs` deposit mass on `lower_bounds[k]`/`upper_bounds[k]` via the direction's
-  slack channel; this needs a per-column bound-multiplier channel on `Direction`
-  instead of a `ConstraintId` slack entry;
-- **harvest** — `harvest_domain_pair`/`cancel_domain_pair_waste` already operate
-  per column; repoint them at the two scalars;
-- **dual-feasibility identity** — the box rows contribute `y_l·1 + y_u·(−1)` to
-  column `j`; keep that term in the invariant `Σ rc_slack·a + signed_rc = obj`
-  once the rows are gone;
-- **certificate / VeriPB export** — the exported proof references these rows'
-  multipliers; represent them as per-column box duals (see the box-mass work that
-  already removed most box-bound multiplier uses and added
-  `decomposition_chain_multipliers`).
-
-Removing the rows also drops them from `ConstraintSlack` and the per-iteration
-enqueue scan, so this is a propagation-time win as well as the memory win.
-
 ## Recommended next experiment
 
 Choose by workload goal. For end-to-end time on the slow MIPLIB subset, profile
 parser and model construction (item 4): most corpus time is in instances with no
 projection-driven virtual-set updates, dominated by parsing, allocation, sorting,
 and sparse-matrix construction. For projection-heavy MaxSAT workloads, item 3's
-trajectory-changing experiments. To cut peak memory (and per-iteration
-propagation) on the large instances, item 5 — the box-bound-row elimination — is
-the highest-value structural change.
+trajectory-changing experiments. The box-bound-row elimination that used to sit
+here as item 5 is done: the rows are gone, so peak memory on the large instances
+is no longer dominated by them.

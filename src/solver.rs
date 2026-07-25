@@ -527,12 +527,6 @@ pub struct Solver {
     public_box_constraint: Vec<Option<IgnoredBoxRow>>,
     /// Stable unit-row ID for each variable once it becomes fixed.
     unit_row_for_var: Vec<[Option<ConstraintId>; 2]>,
-    /// Hidden canonical box-bound rows for each variable: lower (`x >= 0`),
-    /// then upper (`-x >= -1`). Synthesized on `add_variable` for the dual
-    /// engine (conflict analysis weakens resolvents against them); they have
-    /// no public ID and their residual duals are canonicalized into `δ_∅`
-    /// and the column's signed reduced cost at every solve exit.
-    domain_row_for_var: Vec<[ConstraintId; 2]>,
     /// New fixing events produced by the most recent solve, in derivation order.
     /// Events returned by an earlier solve are not repeated.
     fixing_events: Vec<FixingEvent>,
@@ -602,7 +596,6 @@ impl Solver {
             public_unit_constraint: Vec::new(),
             public_box_constraint: Vec::new(),
             unit_row_for_var: Vec::new(),
-            domain_row_for_var: Vec::new(),
             fixing_events: Vec::new(),
             var_names: Vec::new(),
             warm_start_dirty: false,
@@ -663,25 +656,6 @@ impl Solver {
             public_to_internal.push(Some(internal_id));
             public_model.push(c_id);
         }
-        // Hidden canonical box-bound rows for the dual engine, one pair per
-        // variable (see `domain_row_for_var`).
-        let mut domain_row_for_var = Vec::with_capacity(obj.len());
-        for j in 0..obj.len() {
-            let var = VarId(j as u32);
-            let mut pair = [ConstraintId(0); 2];
-            for (side, &(coeff, rhs)) in [(1i64, 0i64), (-1, -1)].iter().enumerate() {
-                let internal_id = ConstraintId(constraints.len() as u32);
-                kept_matrix.push_row(&[(var, coeff)], rhs, false);
-                constraints.push(ConstraintData {
-                    terms: vec![(var, coeff)],
-                    rhs,
-                    is_equality: false,
-                    decomposition: None,
-                });
-                pair[side] = internal_id;
-            }
-            domain_row_for_var.push(pair);
-        }
         let num_internal = constraints.len();
         Self {
             obj: obj.clone(),
@@ -711,7 +685,6 @@ impl Solver {
             public_unit_constraint: vec![None; num_public],
             public_box_constraint: public_box,
             unit_row_for_var: vec![[None; 2]; obj.len()],
-            domain_row_for_var,
             fixing_events: Vec::new(),
             var_names,
             warm_start_dirty: false,
@@ -815,47 +788,10 @@ impl Solver {
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
         self.rc.push_variable(obj_coeff);
         self.unit_row_for_var.push([None; 2]);
-        let lower = self.push_hidden_row(&[(id, 1)], 0);
-        let upper = self.push_hidden_row(&[(id, -1)], -1);
-        self.domain_row_for_var.push([lower, upper]);
         self.warm_start_dirty = true;
         self.csc_dirty = true;
         self.model_edited_since_solve = true;
         Ok(id)
-    }
-
-    /// Cancel opposing dual mass among each column's two hidden box-bound
-    /// rows and its signed reduced cost, banking the freed amount into `δ_∅`
-    /// (see [`ReducedCosts::harvest_domain_pair`] for the projections).
-    ///
-    /// The VAC loop already cancels the pure pair waste eagerly after every
-    /// applied conflict direction, but the rc-opposing projections run only
-    /// here at solve exit (mid-run they would starve the rc-driven
-    /// heuristics). This full sweep makes the exported certificate
-    /// canonical — without it `δ_∅` under-reports the bound its own ledger
-    /// supports, and an exported certificate (whose minimal completion
-    /// performs these cancellations implicitly) reconstructs MORE than the
-    /// reported bound.
-    fn canonicalize_domain_row_duals(&mut self) {
-        for j in 0..self.obj.len() {
-            let [lower, upper] = self.domain_row_for_var[j];
-            self.rc.harvest_domain_pair(VarId(j as u32), lower, upper);
-        }
-    }
-
-    /// Append an internal-only inequality with no public ID: the hidden
-    /// canonical box-bound rows the dual engine weakens against.
-    fn push_hidden_row(&mut self, terms: &[(VarId, i64)], rhs: i64) -> ConstraintId {
-        let internal_id = ConstraintId(self.constraints.len() as u32);
-        self.constraints.push(ConstraintData {
-            terms: terms.to_vec(),
-            rhs,
-            is_equality: false,
-            decomposition: None,
-        });
-        self.matrix.push_row(terms, rhs, false);
-        self.rc.push_constraint();
-        internal_id
     }
 
     /// Validate that `terms` name only known variables, each at most once.
@@ -1037,7 +973,6 @@ impl Solver {
         let blocked_constraints_at_stop = self.rc.num_blocked_constraints();
         self.rc.reset_rounding_zero_flags();
         self.rc.reset_blocked_constraint_flags();
-        self.canonicalize_domain_row_duals();
         self.last_ticks = ticks.elapsed();
 
         // Scalar-backend study: scan the final dual state for dyadic
@@ -1565,9 +1500,9 @@ impl Solver {
     ///
     /// These free equality multipliers are the only part of the pure-LP dual a
     /// client cannot reconstruct from the exported row multipliers and reduced
-    /// costs: an excess variable pinned at a `[0, 1]` bound carries its dual
-    /// price on the internal box row, so its exported reduced cost reads zero
-    /// while the chain multiplier is nonzero. The solver holds the true value,
+    /// costs: an excess variable pinned at a `[0, 1]` bound has an exported
+    /// reduced cost of zero while its chain multiplier is nonzero, so nothing
+    /// the client can see carries that price. The solver holds the true value,
     /// so it exports it here rather than leaving the client to recover it.
     pub fn decomposition_chain_multipliers(&self, c_id: ConstraintId) -> Vec<Rational> {
         let Some(internal_c) = self.public_to_internal_constraint[c_id.0 as usize] else {
@@ -2251,8 +2186,8 @@ mod tests {
     #[test]
     fn decomposition_chain_multipliers_expose_chain_row_duals() {
         // A slack decomposition whose excess variable is pinned at a box bound:
-        // its dual price lands on the internal box row, so its reduced cost reads
-        // zero while the chain multiplier is nonzero. The accessor reports the
+        // its reduced cost reads zero while the chain multiplier is nonzero, so
+        // no exported quantity carries that dual price. The accessor reports the
         // chain-row slacks directly, one per excess variable, in order.
         let mut s = Solver::new();
         let x0 = s.add_variable(0).unwrap();
@@ -2319,9 +2254,10 @@ mod tests {
         let s = Solver::from_model_with_budget(model, u64::MAX);
 
         assert_eq!(s.public_to_internal_constraint.len(), num_public);
-        // One kept model row plus the hidden box-bound pair for x.
-        assert_eq!(s.constraints.len(), 3);
-        assert_eq!(s.matrix.num_constraints(), 3);
+        // Only the kept model row: the `[0, 1]` domain is implicit, so the
+        // recognized box rows leave nothing behind in the working matrix.
+        assert_eq!(s.constraints.len(), 1);
+        assert_eq!(s.matrix.num_constraints(), 1);
         assert_eq!(s.num_constraints(), 1);
         assert_eq!(s.dual_multiplier(ConstraintId(1)), Rational::from(0));
         assert_eq!(s.dual_multiplier(ConstraintId(2)), Rational::from(0));
@@ -2370,8 +2306,8 @@ mod tests {
             assert_eq!(solver.dual_multiplier(id), Rational::from(0));
         }
         assert!(solver.public_to_internal_constraint[tight.0 as usize].is_some());
-        // The hidden box-bound pair plus the kept tight row.
-        assert_eq!(solver.matrix.num_constraints(), 3);
+        // Only the kept tight row; the recognized box rows are dropped.
+        assert_eq!(solver.matrix.num_constraints(), 1);
         assert_eq!(solver.num_constraints(), 1);
     }
 }

@@ -34,25 +34,21 @@ interface can normalize missing or wider bounds when `--clamp` is passed:
 - the `Bounds` section is interpreted as a restriction of the Boolean domain
 - repeated bounds are intersected
 - incompatible bounds are rejected
-- every accepted user variable ends up with explicit Boolean bound rows
+- every accepted user variable ends up with a Boolean domain
 
-So the solver works on a Boolean model with explicit bound constraints, not on
-an unrestricted LP.
+So the solver works on a Boolean model, not on an unrestricted LP.
 
-For models built through the incremental `Solver` API, the `[0, 1]` domain is
-implicit. `add_variable` synthesizes a hidden canonical bound-row pair for the
-dual engine; the pair has no public ID, and any residual dual mass on it is
-canonicalized into `delta_zero` and the column's signed reduced cost at every
-solve exit, so `delta_zero` always equals the value of the exported
-certificate. No step of the current algorithm prices those rows, so that
-canonicalization has nothing to reclaim. Caller-passed rows already
-implied by the unit box (`x >= 0`, `-x >= -1`, or looser) are recognized as box
-bounds and ignored: they keep their public ID and report a zero dual
-multiplier. Tighter single-variable rows remain ordinary constraints.
+The `[0, 1]` domain is never materialized as matrix rows. Every routine that
+reads a column — propagation slacks, the knapsack, step sizing — has the
+Boolean domain built into its arithmetic, so a row asserting it would be
+redundant. Rows implied by the unit box (`x >= 0`, `-x >= -1`, or looser),
+whether written by the caller or produced by LP parsing, are recognized and
+ignored: they keep their public ID and report a zero dual multiplier. Tighter
+single-variable rows remain ordinary constraints.
 
-The low-level `vac()` entry point is therefore an expert interface: direct
-callers are expected to provide an already normalized Boolean model with those
-bound rows present.
+This is why the working matrix can be much smaller than the model as written:
+on a MaxSAT-derived instance the two domain rows per column would otherwise be
+the majority of all rows.
 
 ## 3. Internal Rows and Slack Variables
 
@@ -250,9 +246,8 @@ This propagation is trail-based and reason-preserving. It is not itself a dual
 update. Its role is to expose root implications and root conflicts early,
 before the VAC virtual phase explores avoidable states.
 
-This root closure relies on the canonical Boolean domain rows being present in
-the working model, whether they came from parsing or were inserted by the
-solver before the `solve()` call.
+The closure does not need domain rows in the working model: propagation bounds
+each column by its Boolean domain directly.
 
 ### 6.2 F∅IC Preprocessing
 
@@ -629,11 +624,6 @@ Concretely:
   inequality row `i` changes by `-k d_i`
 - if a direction carries equality weight `w_i`, the multiplier of equality row
   `i` changes by `k w_i`
-
-The hidden Boolean bound rows are just ordinary inequality rows in the working
-model. Their multiplier updates would follow the same `-k d_i` rule as every
-other inequality multiplier, but no direction the solver builds carries a
-coefficient on them.
 
 All arithmetic is checked before state is mutated. If the only problem is that
 some variable reduced-cost updates would become unrepresentable, the whole EPT
