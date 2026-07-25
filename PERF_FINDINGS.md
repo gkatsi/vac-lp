@@ -145,6 +145,55 @@ Further caveats:
   The four regression instances cannot falsify a three-parameter model; pick
   holdouts that vary *shape* — many variables, high column degree, long rows —
   not just size.
+- **Make `vac-calibrate` report cross-trace dispersion.** Given several
+  instances it pools them into one average per region, so a region costing
+  1 ns/tick on one instance and 25 on another reports a comfortable middle and
+  nothing looks wrong — the disagreement only became visible by running each
+  instance separately by hand. Report per-region min/max (and which trace) across
+  the supplied traces, and flag any region whose rate varies by more than some
+  factor. That is worth more than adding repeated runs: repeats would quantify
+  run-to-run noise, but pooled *cross-instance* disagreement is the error that
+  actually misleads, and it is already in the data the tool has.
+
+## 6b. The upper-bound path is uncalibrated (largest remaining tick error)
+
+Every constant in `ticks.rs` was fitted on runs with **no upper bound**, because
+that is what the regression corpus and the calibration runs do. With
+`--upper-bound` the same instance takes 4.5× longer (11.2 s vs 2.5 s on
+`problem.lp`) and the tick model degrades sharply: **gap 32.0%, against 11.7%
+without**. Measured with
+`vac-calibrate --solver-arg --upper-bound --solver-arg 200000`.
+
+Uncharged regions on the ub path, share of solve:
+
+| region | share | note |
+|---|---:|---|
+| `rc_fix_after_step` | **17.4%** | 1.95 s over 1589 calls, charges nothing at all — the single largest uncharged region anywhere |
+| `virtual_seeds/virtual_base_rebuild` | 9.7% | 1.09 s; 654 rebuilds against 47 without a ub |
+| `vac_pass/prepare_pass` | 1.7% | |
+| `virtual_seeds` (self) | 1.6% | |
+| `virtual_base_update` | 0.7% | |
+| `theta_schedule` | 0.5% | |
+| `enqueue_scan` | 0.3% | |
+
+Worse, two regions that are *well* calibrated without a ub are badly wrong with
+one — this is not a coverage gap but a mis-priced formula:
+
+| region | share | no ub | with ub |
+|---|---:|---:|---:|
+| `ept_step_size` | 22.7% | 1.02 ns/tick, R² 0.90 | **5.27 ns/tick, R² 0.03** |
+| `ept_apply_step` | 14.2% | 1.00 ns/tick, R² 0.97 | **15.91 ns/tick, R² 0.74** |
+
+`ept_apply_step` costs ~302 ns per dirty variable on the ub path against ~19
+without — a 16× difference that `EPT_ALPHA` cannot express, and `ept_step_size`'s
+R² of 0.03 says its formula is missing a term outright rather than being
+mis-scaled. Together these two are 37% of the ub solve. Diagnose them before
+adding any new charge point: they are worth more than every uncharged region in
+item 6 combined.
+
+Note the `probe_tick_budget` column in `instances/miplib-2017-interesting.csv`
+was produced on the ub path, so it is calibrated against the *worst* part of the
+model.
 
 ## 6. Charge the regions that still charge nothing
 
