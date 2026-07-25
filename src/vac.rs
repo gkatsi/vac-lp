@@ -30,19 +30,13 @@ use crate::propagation::{
     propagate_constraint_with_buffers, propagate_knapsack_split_with_buffers,
 };
 use crate::rational::Rational;
-use crate::rational::{
-    checked_add, checked_add_wide, checked_div_int, checked_mul_int, checked_mul_wide,
-    checked_sub_wide,
-};
+use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
 use crate::ticks::{
     TickCounter,
-    costs::{
-        DOMAIN_WASTE_SWEEP_ALPHA, F0IC_CONSTRAINT_BETA, FOLD_ALPHA, FOLD_BETA, REPLAY_ALPHA,
-        REPLAY_BETA,
-    },
+    costs::{F0IC_CONSTRAINT_BETA, FOLD_ALPHA, FOLD_BETA, REPLAY_ALPHA, REPLAY_BETA},
 };
 use crate::trail::{PropQueue, PropagationKind, Reason, Trail};
 
@@ -123,9 +117,6 @@ pub struct VacStats {
     pub nondyadic_steps: u64,
     /// Propagated literals eliminated during conflict analysis.
     pub conflict_resolutions: u64,
-    /// Box-bound pairs whose mutual dual waste was eagerly cancelled into
-    /// `δ_∅` right after an applied conflict direction.
-    pub eager_domain_harvests: u64,
     /// Conflict analyses that returned a valid direction.
     pub conflict_selected_directions: u64,
     /// Total nonzero variable coefficients in selected conflict directions.
@@ -1620,423 +1611,6 @@ fn virtual_seed_value(
     }
 }
 
-fn find_domain_bound_rows(
-    matrix: &ConstraintMatrix,
-    nv: usize,
-) -> (Vec<Option<ConstraintId>>, Vec<Option<ConstraintId>>) {
-    let mut lower = vec![None; nv];
-    let mut upper = vec![None; nv];
-    for c_idx in 0..matrix.num_constraints() {
-        let c_id = ConstraintId(c_idx as u32);
-        if matrix.is_equality(c_id) {
-            continue;
-        }
-        if matrix.row_len(c_id) != 1 {
-            continue;
-        }
-        let (j, a_j) = matrix
-            .row(c_id)
-            .next()
-            .expect("row_len == 1 guarantees exactly one entry");
-        match (a_j, matrix.rhs(c_id)) {
-            (1, 0) => lower[j.0 as usize] = Some(c_id),
-            (-1, -1) => upper[j.0 as usize] = Some(c_id),
-            _ => {}
-        }
-    }
-    (lower, upper)
-}
-
-/// Eagerly cancel the box-bound pair waste left behind by an applied conflict
-/// direction. Conflict-analysis weakening deposits dual mass on the box-bound
-/// rows, and mass on *both* rows of a pair prices the vacuous `0 >= -1` —
-/// pure waste no EPT/F∅IC move can reclaim (their moves only ever raise row
-/// duals). Without this pass the waste hides `δ_∅` mass until solve exit,
-/// weakening the mid-run `δ_∅ >= ub` conflict test and the `δ_∅ + rc >= ub`
-/// fixing scans.
-///
-/// Only the pure pair cancellation is performed eagerly: it leaves every
-/// reduced cost untouched, so rc-driven heuristics (virtual seeding, theta
-/// scheduling, knapsack pricing) see exactly the state they would have seen
-/// without it, while `δ_∅` gets strictly stronger. The rc-opposing
-/// projections are deliberately left to the solve-exit canonicalization
-/// ([`ReducedCosts::harvest_domain_pair`]): draining rc into `δ_∅` mid-run
-/// starves those heuristics and measurably weakens final bounds.
-///
-/// Sweeps the box-bound rows among the direction's dirty slack rows — the
-/// only place a new deposit can land — and returns the number of pairs
-/// cancelled.
-fn cancel_direction_domain_waste(
-    matrix: &ConstraintMatrix,
-    rc: &mut ReducedCosts,
-    lower_bounds: &[Option<ConstraintId>],
-    upper_bounds: &[Option<ConstraintId>],
-    dir: &Direction,
-    ticks: &mut TickCounter,
-) -> u64 {
-    ticks.charge(dir.dirty_slacks().len() as u64 * DOMAIN_WASTE_SWEEP_ALPHA);
-    let mut count = 0u64;
-    for &i in dir.dirty_slacks() {
-        if matrix.is_equality(i) || matrix.row_len(i) != 1 {
-            continue;
-        }
-        let (j, _) = matrix
-            .row(i)
-            .next()
-            .expect("row_len == 1 guarantees exactly one entry");
-        let (Some(lower), Some(upper)) = (lower_bounds[j.0 as usize], upper_bounds[j.0 as usize])
-        else {
-            continue;
-        };
-        if i != lower && i != upper {
-            continue;
-        }
-        // A pair whose rows are both dirty is cancelled on the first visit
-        // and no-ops on the second, so it is counted once.
-        if rc.cancel_domain_pair_waste(lower, upper) {
-            count += 1;
-        }
-    }
-    count
-}
-
-/// Reusable scratch for [`weaken_direction_with_root_units`], threaded from the
-/// VAC inner loop so the per-iteration / per-dirty-var weakening does not
-/// allocate in the steady state (§3.3). All four buffers are cleared and
-/// reused on each call; capacity is retained across calls.
-#[derive(Default)]
-struct WeakenBuffers {
-    /// Snapshot of `dir.dirty_vars()` taken before the loop mutates `dir`.
-    vars: Vec<VarId>,
-    /// The reason row currently being weakened against.
-    row: Vec<(VarId, i64)>,
-    /// Per-candidate slack-coefficient updates accumulated by `try_apply`.
-    slack_updates: Vec<(ConstraintId, Rational)>,
-    /// Per-candidate equality-weight updates accumulated by `try_apply`.
-    eq_updates: Vec<(ConstraintId, Rational)>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn weaken_direction_with_root_units(
-    matrix: &ConstraintMatrix,
-    trail: &Trail,
-    root_len: usize,
-    lower_bounds: &[Option<ConstraintId>],
-    upper_bounds: &[Option<ConstraintId>],
-    dir: &mut Direction,
-    rc: &ReducedCosts,
-    buffers: &mut WeakenBuffers,
-) -> bool {
-    fn accumulate_constraint_update(
-        updates: &mut Vec<(ConstraintId, Rational)>,
-        row: ConstraintId,
-        delta: Rational,
-    ) -> Result<(), crate::rational::Overflow> {
-        if delta == rzero() {
-            return Ok(());
-        }
-        if let Some((_, total)) = updates.iter_mut().find(|(id, _)| *id == row) {
-            *total = checked_add(*total, delta)?;
-        } else {
-            updates.push((row, delta));
-        }
-        Ok(())
-    }
-
-    enum CandidateResult {
-        Applied,
-        NotApplicable,
-        Overflow,
-    }
-
-    let zero = rzero();
-    // Disjoint borrows of the four scratch fields so the `row` slice and the
-    // `slack_updates`/`eq_updates` buffers can be held simultaneously.
-    let WeakenBuffers {
-        vars,
-        row: row_buf,
-        slack_updates,
-        eq_updates,
-    } = buffers;
-    vars.clear();
-    vars.extend_from_slice(dir.dirty_vars());
-
-    for &j in vars.iter() {
-        let c_j = to_r(dir.coeff(j));
-        if c_j == zero {
-            continue;
-        }
-        let active_rc = if c_j > zero {
-            to_r(rc.rc1(j))
-        } else {
-            to_r(rc.rc0(j))
-        };
-        if active_rc != zero {
-            continue;
-        }
-        let Some(pos) = trail.position(j) else {
-            continue;
-        };
-        if pos >= root_len {
-            continue;
-        }
-        let Reason::Propagated {
-            constraint: reason_c,
-            ..
-        } = trail.reason(j)
-        else {
-            continue;
-        };
-        let Some(val_j) = trail.value(j) else {
-            continue;
-        };
-
-        row_buf.clear();
-        row_buf.extend(matrix.row(reason_c));
-        let row: &[(VarId, i64)] = row_buf;
-        let Some(a_j) = row.iter().find(|(k, _)| *k == j).map(|(_, a)| *a) else {
-            continue;
-        };
-
-        let try_apply = |dir: &mut Direction,
-                         slack_updates: &mut Vec<(ConstraintId, Rational)>,
-                         eq_updates: &mut Vec<(ConstraintId, Rational)>,
-                         reason_mult: i64,
-                         unit_coeff: i64,
-                         unit_rhs: i64,
-                         use_lower_for_positive: bool|
-         -> CandidateResult {
-            let matches_unit = if !val_j {
-                unit_coeff < 0 && unit_rhs == 0
-            } else {
-                unit_coeff > 0 && unit_rhs == unit_coeff
-            };
-            if !matches_unit {
-                return CandidateResult::NotApplicable;
-            }
-
-            let Some(alpha) = checked_div_int(-c_j, unit_coeff) else {
-                return CandidateResult::Overflow;
-            };
-            if alpha < zero {
-                return CandidateResult::NotApplicable;
-            }
-
-            let Some(reason_delta) = checked_mul_int(alpha, reason_mult) else {
-                return CandidateResult::Overflow;
-            };
-            slack_updates.clear();
-            eq_updates.clear();
-            if matrix.is_equality(reason_c) {
-                eq_updates.push((reason_c, reason_delta));
-            } else {
-                slack_updates.push((reason_c, -reason_delta));
-            }
-
-            let mut bound_rhs_delta = zero;
-            for &(k, a_k) in row {
-                if k == j || a_k == 0 {
-                    continue;
-                }
-                let (bound_row, mult, bound_rhs) = if use_lower_for_positive {
-                    if a_k > 0 {
-                        (
-                            lower_bounds[k.0 as usize].unwrap_or_else(|| {
-                                panic!("missing lower bound row for var {}", k.0)
-                            }),
-                            a_k,
-                            0i64,
-                        )
-                    } else {
-                        (
-                            upper_bounds[k.0 as usize].unwrap_or_else(|| {
-                                panic!("missing upper bound row for var {}", k.0)
-                            }),
-                            -a_k,
-                            -1i64,
-                        )
-                    }
-                } else if a_k > 0 {
-                    (
-                        upper_bounds[k.0 as usize]
-                            .unwrap_or_else(|| panic!("missing upper bound row for var {}", k.0)),
-                        a_k,
-                        -1i64,
-                    )
-                } else {
-                    (
-                        lower_bounds[k.0 as usize]
-                            .unwrap_or_else(|| panic!("missing lower bound row for var {}", k.0)),
-                        -a_k,
-                        0i64,
-                    )
-                };
-                let Some(bound_delta) = checked_mul_int(alpha, mult) else {
-                    return CandidateResult::Overflow;
-                };
-                if accumulate_constraint_update(slack_updates, bound_row, -bound_delta).is_err() {
-                    return CandidateResult::Overflow;
-                }
-                let Some(rhs_term) = checked_mul_int(bound_delta, bound_rhs) else {
-                    return CandidateResult::Overflow;
-                };
-                let Some(total_rhs) = checked_add(bound_rhs_delta, rhs_term).ok() else {
-                    return CandidateResult::Overflow;
-                };
-                bound_rhs_delta = total_rhs;
-            }
-
-            // The aggregate's RHS is `Σ multiplier · b` over the rows just
-            // added: the reason row at `reason_delta`, plus the bound rows
-            // already priced into `bound_rhs_delta`. `unit_rhs` is the RHS of
-            // the *derived unit*, which has those same bound rows netted out
-            // of it — charging it here would count them a second time and
-            // understate the direction.
-            let Some(rhs_delta) = checked_mul_int(reason_delta, matrix.rhs(reason_c)) else {
-                return CandidateResult::Overflow;
-            };
-            let Some(rhs_total) = checked_add(rhs_delta, bound_rhs_delta).ok() else {
-                return CandidateResult::Overflow;
-            };
-            let Some(new_rhs) = checked_add(to_r(dir.rhs), rhs_total).ok() else {
-                return CandidateResult::Overflow;
-            };
-            for &(i, delta) in eq_updates.iter() {
-                if checked_add(to_r(dir.eq_weight(i)), delta).is_err() {
-                    return CandidateResult::Overflow;
-                }
-            }
-            for &(i, delta) in slack_updates.iter() {
-                if checked_add(to_r(dir.slack_coeff(i)), delta).is_err() {
-                    return CandidateResult::Overflow;
-                }
-            }
-
-            for &(i, delta) in eq_updates.iter() {
-                let Some(delta) = ActiveScalar::from_rational(delta) else {
-                    return CandidateResult::Overflow;
-                };
-                if dir.add_eq_weight(i, delta).is_err() {
-                    return CandidateResult::Overflow;
-                }
-            }
-            for &(i, delta) in slack_updates.iter() {
-                let Some(delta) = ActiveScalar::from_rational(delta) else {
-                    return CandidateResult::Overflow;
-                };
-                if dir.add_slack_coeff(i, delta).is_err() {
-                    return CandidateResult::Overflow;
-                }
-            }
-            let Some(new_rhs) = ActiveScalar::from_rational(new_rhs) else {
-                return CandidateResult::Overflow;
-            };
-            dir.rhs = new_rhs;
-            dir.set_coeff(j, azero());
-            CandidateResult::Applied
-        };
-
-        let try_apply_bound = |dir: &mut Direction,
-                               bound_row: ConstraintId,
-                               unit_coeff: i64,
-                               unit_rhs: i64|
-         -> CandidateResult {
-            let Some(alpha) = checked_div_int(-c_j, unit_coeff) else {
-                return CandidateResult::Overflow;
-            };
-            if alpha < zero {
-                return CandidateResult::NotApplicable;
-            }
-
-            let Some(rhs_delta) = checked_mul_int(alpha, unit_rhs) else {
-                return CandidateResult::Overflow;
-            };
-            let Some(new_rhs) = checked_add(to_r(dir.rhs), rhs_delta).ok() else {
-                return CandidateResult::Overflow;
-            };
-            let slack_delta = -alpha;
-            if checked_add(to_r(dir.slack_coeff(bound_row)), slack_delta).is_err() {
-                return CandidateResult::Overflow;
-            }
-            if slack_delta != zero {
-                let Some(slack_delta) = ActiveScalar::from_rational(slack_delta) else {
-                    return CandidateResult::Overflow;
-                };
-                if dir.add_slack_coeff(bound_row, slack_delta).is_err() {
-                    return CandidateResult::Overflow;
-                }
-            }
-            let Some(new_rhs) = ActiveScalar::from_rational(new_rhs) else {
-                return CandidateResult::Overflow;
-            };
-            dir.rhs = new_rhs;
-            dir.set_coeff(j, azero());
-            CandidateResult::Applied
-        };
-
-        let Some(upper_sum) = row
-            .iter()
-            .filter(|(k, _)| *k != j)
-            .try_fold(0i64, |acc, &(_, a_k)| acc.checked_add(a_k.max(0)))
-        else {
-            return false;
-        };
-        let Some(cand1_rhs_i64) = matrix.rhs(reason_c).checked_sub(upper_sum) else {
-            return false;
-        };
-        match try_apply(dir, slack_updates, eq_updates, 1, a_j, cand1_rhs_i64, false) {
-            CandidateResult::Applied => continue,
-            CandidateResult::Overflow => return false,
-            CandidateResult::NotApplicable => {}
-        }
-
-        if matrix.is_equality(reason_c) {
-            let Some(lower_sum) = row
-                .iter()
-                .filter(|(k, _)| *k != j)
-                .try_fold(0i64, |acc, &(_, a_k)| acc.checked_add(a_k.min(0)))
-            else {
-                return false;
-            };
-            let Some(cand2_rhs_i64) = lower_sum.checked_sub(matrix.rhs(reason_c)) else {
-                return false;
-            };
-            // A successful application has already zeroed this variable's
-            // coefficient; falling through would re-weaken it against its own
-            // bound row using the stale pre-application `c_j`, depositing a
-            // second time and charging the bound row's RHS again.
-            match try_apply(
-                dir,
-                slack_updates,
-                eq_updates,
-                -1,
-                -a_j,
-                cand2_rhs_i64,
-                true,
-            ) {
-                CandidateResult::Applied => continue,
-                CandidateResult::Overflow => return false,
-                CandidateResult::NotApplicable => {}
-            }
-        }
-
-        let bound_fallback = if c_j < zero {
-            lower_bounds[j.0 as usize].map(|row| (row, 1, 0))
-        } else {
-            upper_bounds[j.0 as usize].map(|row| (row, -1, -1))
-        };
-        if let Some((bound_row, unit_coeff, unit_rhs)) = bound_fallback {
-            match try_apply_bound(dir, bound_row, unit_coeff, unit_rhs) {
-                CandidateResult::Applied => continue,
-                CandidateResult::Overflow => return false,
-                CandidateResult::NotApplicable => {}
-            }
-        }
-    }
-
-    true
-}
-
 /// Verify the dual invariants of the current reduced-cost state; panics on any
 /// violation. The identity is checked after every EPT step and F∅IC pass (and
 /// once more at convergence), not just at termination.
@@ -3274,7 +2848,6 @@ pub fn vac_with_stats(
             return $reason;
         }};
     }
-    let (lower_bounds, upper_bounds) = find_domain_bound_rows(problem.matrix, nv);
     if let Err(reason) = root_cache
         .prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set)
         .map(|_| ())
@@ -3340,11 +2913,9 @@ pub fn vac_with_stats(
 
     // Pre-allocate reusable structures.
     let mut dir = Direction::new(nv, nc);
-    let mut weakened_dir = Direction::new(nv, nc);
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
-    let mut weaken_buffers = WeakenBuffers::default();
     let mut bound_queue = PropQueue::new(nc);
     let mut knapsack_queue = PropQueue::new(nc);
     let mut replay = Vec::<ReplayEntry>::new();
@@ -3540,58 +3111,8 @@ pub fn vac_with_stats(
             }
 
             let selected_result = loop {
-                let original_result =
+                let selected_result =
                     compute_step_size_with_buffers(&dir, rc, ticks, &crisp_set, &mut ept_buffers);
-                let mut selected_result = original_result;
-                weakened_dir.copy_from_active(&dir);
-                let weakened = weaken_direction_with_root_units(
-                    problem.matrix,
-                    trail,
-                    root_len,
-                    &lower_bounds,
-                    &upper_bounds,
-                    &mut weakened_dir,
-                    rc,
-                    &mut weaken_buffers,
-                );
-                if weakened {
-                    let weakened_result = compute_step_size_with_buffers(
-                        &weakened_dir,
-                        rc,
-                        ticks,
-                        &crisp_set,
-                        &mut ept_buffers,
-                    );
-                    let prefer_weakened = match (&selected_result, &weakened_result) {
-                        (EptStepResult::Infeasible, _) => false,
-                        (_, EptStepResult::Infeasible) => true,
-                        (EptStepResult::Discard, EptStepResult::Step(_)) => true,
-                        (
-                            EptStepResult::Discard,
-                            EptStepResult::HeadroomCappedStep { applied_k, .. },
-                        ) => *applied_k > rzero(),
-                        (EptStepResult::Step(_), EptStepResult::Discard) => false,
-                        (EptStepResult::HeadroomCappedStep { .. }, EptStepResult::Discard) => false,
-                        (EptStepResult::Discard, EptStepResult::Discard) => false,
-                        (EptStepResult::Step(k0), EptStepResult::Step(k1)) => k1 > k0,
-                        (
-                            EptStepResult::Step(k0),
-                            EptStepResult::HeadroomCappedStep { applied_k: k1, .. },
-                        ) => k1 > k0,
-                        (
-                            EptStepResult::HeadroomCappedStep { applied_k: k0, .. },
-                            EptStepResult::Step(k1),
-                        ) => k1 >= k0,
-                        (
-                            EptStepResult::HeadroomCappedStep { applied_k: k0, .. },
-                            EptStepResult::HeadroomCappedStep { applied_k: k1, .. },
-                        ) => k1 > k0,
-                    };
-                    if prefer_weakened {
-                        selected_result = weakened_result;
-                        std::mem::swap(&mut dir, &mut weakened_dir);
-                    }
-                }
                 if matches!(selected_result, EptStepResult::Discard)
                     && conflict_buffers.select_fallback(&mut dir)
                 {
@@ -3697,14 +3218,6 @@ pub fn vac_with_stats(
                         consecutive_discards = 0;
                         continue;
                     }
-                    stats.eager_domain_harvests += cancel_direction_domain_waste(
-                        problem.matrix,
-                        rc,
-                        &lower_bounds,
-                        &upper_bounds,
-                        &dir,
-                        ticks,
-                    );
                     stats.ept_steps += 1;
                     if Dyadic::from_rational_exact(k).is_none() {
                         stats.nondyadic_steps += 1;
@@ -3798,14 +3311,6 @@ pub fn vac_with_stats(
                         continue;
                     }
                     apply_prepared_headroom_capped_effects(rc, &ept_buffers);
-                    stats.eager_domain_harvests += cancel_direction_domain_waste(
-                        problem.matrix,
-                        rc,
-                        &lower_bounds,
-                        &upper_bounds,
-                        &dir,
-                        ticks,
-                    );
                     if Dyadic::from_rational_exact(applied_k).is_none() {
                         stats.nondyadic_steps += 1;
                     }
@@ -4692,170 +4197,11 @@ mod replay_tests {
 
 #[cfg(all(test, not(feature = "dyadic")))]
 mod tests {
-    use super::{
-        CertLog, WeakenBuffers, find_domain_bound_rows, foic_pass, weaken_direction_with_root_units,
-    };
-    use crate::conflict::Direction;
-    use crate::model::{ConstraintId, ModelBuilder};
-    use crate::rational::{Rational, r};
+    use super::{CertLog, foic_pass};
+    use crate::model::ModelBuilder;
+    use crate::rational::r;
     use crate::reduced_costs::ReducedCosts;
-    use crate::sparse::ConstraintMatrix;
     use crate::ticks::TickCounter;
-    use crate::trail::{PropagationKind, Trail};
-
-    /// The aggregate RHS the direction's own row multipliers support,
-    /// `Σ_i mult_i · b_i` (`mult_i = −slack_coeff(i)` for an inequality,
-    /// `eq_weight(i)` for an equality). A direction claims the inequality
-    /// `Σ_j c_j x_j >= rhs`, so `rhs` must equal this sum — offset by
-    /// `base_rhs` for the tests below, which seed a bare coefficient without
-    /// the rows that would have introduced it.
-    fn rhs_supported_by_multipliers(
-        matrix: &ConstraintMatrix,
-        dir: &Direction,
-        base_rhs: Rational,
-    ) -> Rational {
-        let mut total = base_rhs;
-        for i in 0..matrix.num_constraints() {
-            let c = ConstraintId(i as u32);
-            let mult = if matrix.is_equality(c) {
-                dir.eq_weight(c)
-            } else {
-                -dir.slack_coeff(c)
-            };
-            if mult != r(0) {
-                total += mult * r(matrix.rhs(c));
-            }
-        }
-        total
-    }
-
-    #[test]
-    fn root_unit_weakening_uses_lower_bound_for_negative_coeff() {
-        let mut b = ModelBuilder::new();
-        let x = b.add_variable(0);
-        let y = b.add_variable(0);
-        let reason_c = b.add_constraint(&[(x, -1), (y, -1)], 0, false).unwrap();
-        let model = b.build();
-
-        let mut trail = Trail::new(model.num_vars);
-        trail.push_propagated(x, false, reason_c, PropagationKind::Bound, 0);
-
-        let mut dir = Direction::new(model.num_vars, model.matrix.num_constraints());
-        dir.set_coeff(x, r(-1));
-        dir.rhs = r(1);
-
-        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
-        let (lower_bounds, upper_bounds) = find_domain_bound_rows(&model.matrix, model.num_vars);
-
-        assert!(weaken_direction_with_root_units(
-            &model.matrix,
-            &trail,
-            1,
-            &lower_bounds,
-            &upper_bounds,
-            &mut dir,
-            &rc,
-            &mut WeakenBuffers::default(),
-        ));
-
-        let lower_x = lower_bounds[x.0 as usize].expect("missing x >= 0 row");
-        assert_eq!(dir.coeff(x), r(0));
-        assert_eq!(dir.slack_coeff(lower_x), r(-1));
-        assert_eq!(dir.rhs, r(1));
-        assert_eq!(
-            dir.rhs,
-            rhs_supported_by_multipliers(&model.matrix, &dir, r(1))
-        );
-    }
-
-    /// Weakening against the row that propagated a root unit prices the row's
-    /// *other* variables at their box bounds, and those bounds' RHS must be
-    /// charged exactly once. `3x + y >= 4` forces `x = 1` (because `y <= 1`),
-    /// and the aggregate `1·(3x + y >= 4) + 1·(−y >= −1)` is `3x >= 3` — so
-    /// the weakened direction's RHS is `1·4 + 1·(−1) = 3`, not `2`.
-    #[test]
-    fn root_unit_weakening_charges_bound_row_rhs_once() {
-        let mut b = ModelBuilder::new();
-        let x = b.add_variable(0);
-        let y = b.add_variable(0);
-        let reason_c = b.add_constraint(&[(x, 3), (y, 1)], 4, false).unwrap();
-        let model = b.build();
-
-        let mut trail = Trail::new(model.num_vars);
-        trail.push_propagated(x, true, reason_c, PropagationKind::Bound, 0);
-
-        let mut dir = Direction::new(model.num_vars, model.matrix.num_constraints());
-        dir.set_coeff(x, r(-3));
-        dir.rhs = r(0);
-
-        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
-        let (lower_bounds, upper_bounds) = find_domain_bound_rows(&model.matrix, model.num_vars);
-
-        assert!(weaken_direction_with_root_units(
-            &model.matrix,
-            &trail,
-            1,
-            &lower_bounds,
-            &upper_bounds,
-            &mut dir,
-            &rc,
-            &mut WeakenBuffers::default(),
-        ));
-
-        let upper_y = upper_bounds[y.0 as usize].expect("missing -y >= -1 row");
-        assert_eq!(dir.coeff(x), r(0));
-        assert_eq!(dir.slack_coeff(reason_c), r(-1));
-        assert_eq!(dir.slack_coeff(upper_y), r(-1));
-        assert_eq!(
-            dir.rhs,
-            rhs_supported_by_multipliers(&model.matrix, &dir, r(0))
-        );
-        assert_eq!(dir.rhs, r(3));
-    }
-
-    /// The same charge-once requirement on the equality branch, which enters
-    /// the aggregate with a negative multiplier. `x − y = −1` forces `x = 0`
-    /// (because `y <= 1`), and `−1·(x − y = −1) + 1·(−y >= −1)` is `−x >= 0` —
-    /// so the weakened direction's RHS is `(−1)·(−1) + 1·(−1) = 0`, not `−1`.
-    #[test]
-    fn root_unit_weakening_charges_bound_row_rhs_once_for_equalities() {
-        let mut b = ModelBuilder::new();
-        let x = b.add_variable(0);
-        let y = b.add_variable(0);
-        let reason_c = b.add_constraint(&[(x, 1), (y, -1)], -1, true).unwrap();
-        let model = b.build();
-
-        let mut trail = Trail::new(model.num_vars);
-        trail.push_propagated(x, false, reason_c, PropagationKind::Bound, 0);
-
-        let mut dir = Direction::new(model.num_vars, model.matrix.num_constraints());
-        dir.set_coeff(x, r(1));
-        dir.rhs = r(0);
-
-        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
-        let (lower_bounds, upper_bounds) = find_domain_bound_rows(&model.matrix, model.num_vars);
-
-        assert!(weaken_direction_with_root_units(
-            &model.matrix,
-            &trail,
-            1,
-            &lower_bounds,
-            &upper_bounds,
-            &mut dir,
-            &rc,
-            &mut WeakenBuffers::default(),
-        ));
-
-        let upper_y = upper_bounds[y.0 as usize].expect("missing -y >= -1 row");
-        assert_eq!(dir.coeff(x), r(0));
-        assert_eq!(dir.eq_weight(reason_c), r(-1));
-        assert_eq!(dir.slack_coeff(upper_y), r(-1));
-        assert_eq!(
-            dir.rhs,
-            rhs_supported_by_multipliers(&model.matrix, &dir, r(0))
-        );
-        assert_eq!(dir.rhs, r(0));
-    }
 
     #[test]
     fn foic_folds_root_closure_variables_out_of_knapsack_rows() {

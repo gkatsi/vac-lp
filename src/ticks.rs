@@ -25,9 +25,6 @@ pub mod costs {
     /// Guided propagation replay: per saved/checked literal and per batch.
     pub const REPLAY_ALPHA: u64 = 1;
     pub const REPLAY_BETA: u64 = 1;
-    /// Eager box-pair waste sweep after an applied direction: α per dirty
-    /// slack row visited.
-    pub const DOMAIN_WASTE_SWEEP_ALPHA: u64 = 1;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

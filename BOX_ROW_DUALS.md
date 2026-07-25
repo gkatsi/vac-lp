@@ -4,6 +4,20 @@ Status notes for offline thinking (2026-07-17). Everything here was verified
 against the code and against measured ledger states; function names are given
 instead of line numbers.
 
+> **Update (2026-07-25). This document is now historical.** Post-analysis
+> root-unit weakening — the last remaining source of box-row dual mass, per the
+> 2026-07-21 note below — has been **removed**. Every column it targeted is in
+> the root closure, so the step-size sweep already prices that column's
+> coefficient at its fixed value while the box route prices it at `lb = 0` /
+> `ub = 1`; the weakened direction's step is therefore never strictly larger and
+> it was never once adopted, measured over 2500+ offers across the regression
+> corpus and the external OLLLP instances. With no depositor left, **no dual
+> mass can reach a box row at all**: the ledger states, clash projections and
+> exit canonicalization described below are unreachable, and the two hidden rows
+> per column are inert. What remains live is §1's ledger identity and the
+> observation that a box-pinned column's dual price is not visible in its
+> exported reduced cost.
+>
 > **Update (2026-07-21).** Conflict-analysis weakening — the original source of
 > box-row dual mass described in §2 — has been **removed**. Reasons are now
 > chronological, so the resolvent is the raw conic combination of the reason

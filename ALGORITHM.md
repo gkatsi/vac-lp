@@ -41,10 +41,11 @@ an unrestricted LP.
 
 For models built through the incremental `Solver` API, the `[0, 1]` domain is
 implicit. `add_variable` synthesizes a hidden canonical bound-row pair for the
-dual engine (post-analysis root-unit weakening cites those rows); the pair
-has no public ID, and its residual dual mass is canonicalized into `delta_zero`
-and the column's signed reduced cost at every solve exit, so `delta_zero`
-always equals the value of the exported certificate. Caller-passed rows already
+dual engine; the pair has no public ID, and any residual dual mass on it is
+canonicalized into `delta_zero` and the column's signed reduced cost at every
+solve exit, so `delta_zero` always equals the value of the exported
+certificate. No step of the current algorithm prices those rows, so that
+canonicalization has nothing to reclaim. Caller-passed rows already
 implied by the unit box (`x >= 0`, `-x >= -1`, or looser) are recognized as box
 bounds and ignored: they keep their public ID and report a zero dual
 multiplier. Tighter single-variable rows remain ordinary constraints.
@@ -165,9 +166,8 @@ The implemented policy is:
   positive. That is the optimum only if the slope started positive: a direction
   whose slope is already non-positive at `k = 0` has its optimum there, and is
   discarded rather than stepped along. Conflict analysis will not offer such a
-  direction (§9.3), but root-unit weakening can produce one from a sound
-  direction — weakening trades a variable for a constant and may leave an
-  aggregation the box satisfies — so the sweep checks its own precondition
+  direction (§9.3), but the sweep checks its own precondition rather than
+  relying on that
 - the sweep's running slope accumulates one sum per direction term, so it is the
   one quantity that reaches the representable limit by accumulation rather than
   from a single extreme operand. Its additions are checked too, over i128
@@ -585,8 +585,7 @@ and inequality-slack hard caps. For a finite positive step `k`, the score is
 A direction reported as improving without a finite cap is treated as the best
 candidate. A discarded or nonpositive step is not a candidate. This score is
 used only to choose a direction; the selected direction's step is recomputed in
-the main VAC loop, where backend coarsening and root-unit weakening are also
-considered.
+the main VAC loop, where backend coarsening is also considered.
 
 ### 10.2 Zero-Step Slack Hard Caps
 
@@ -601,31 +600,9 @@ In the current algorithm this is treated as a bug, not as a suppressible
 zero-progress case. The intended invariant is that such a direction should not
 be produced by the maintained dual/conflict-analysis pipeline.
 
-### 10.3 Post-Analysis Root-Unit Weakening
-
-After conflict analysis, the solver may weaken the derived direction using
-root-valid unit consequences:
-
-- only literals fixed in the root-closure prefix are considered
-- only propagated root literals are used, not virtual literals
-- only zero-active-cost literals are targeted
-- the weakening uses the propagation reason row together with the explicit
-  Boolean bound rows
-
-Algorithmically, this is an LP-valid cleanup step that removes zero-cost root
-literal baggage from the direction when the corresponding unit consequence is
-already available at the root.
-
-The rewrite is atomic:
-
-- if it can be represented exactly, the weakened direction replaces the
-  original one
-- if the weakening arithmetic is unrepresentable, the original direction is
-  kept unchanged
-
-If weakening fails and the original direction still has only a zero step at
-the current `theta`, the solver abandons that `theta` level and decreases
-`theta` rather than rediscovering the same blocked direction forever.
+If a direction still has only a zero step at the current `theta`, the solver
+abandons that `theta` level and decreases `theta` rather than rediscovering the
+same blocked direction forever.
 
 ## 11. Applying an EPT
 
@@ -653,9 +630,10 @@ Concretely:
 - if a direction carries equality weight `w_i`, the multiplier of equality row
   `i` changes by `k w_i`
 
-Boolean bound rows introduced during root-unit weakening are just ordinary
-inequality rows in the working model. Their multiplier updates follow the same
-`-k d_i` rule as every other inequality multiplier.
+The hidden Boolean bound rows are just ordinary inequality rows in the working
+model. Their multiplier updates would follow the same `-k d_i` rule as every
+other inequality multiplier, but no direction the solver builds carries a
+coefficient on them.
 
 All arithmetic is checked before state is mutated. If the only problem is that
 some variable reduced-cost updates would become unrepresentable, the whole EPT
