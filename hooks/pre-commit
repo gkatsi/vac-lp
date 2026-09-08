@@ -24,8 +24,18 @@ cargo clippy --workspace --lib --bins --tests -- -D warnings || fail "clippy"
 pass "clippy"
 
 # Exact Ratio<i64> reference (oracle) backend, including benches.
+#
+# Every --no-default-features build goes to target/rational, so that
+# target/release always holds the dyadic build and target/rational/release
+# always holds the oracle. Without this the bench step below — which builds the
+# package's binaries, as `cargo bench` does — leaves a Rational
+# target/release/vac-lp behind on every successful commit, and the next thing to
+# profile or benchmark that path silently measures the wrong backend.
+RATIONAL_TARGET=(--target-dir "$PWD/target/rational")
+
 step "clippy (rational)"
-cargo clippy --workspace --all-targets --no-default-features -- -D warnings || fail "clippy (rational)"
+cargo clippy --workspace --all-targets --no-default-features "${RATIONAL_TARGET[@]}" \
+    -- -D warnings || fail "clippy (rational)"
 pass "clippy (rational)"
 
 step "test"
@@ -33,7 +43,8 @@ cargo test --workspace || fail "cargo test --workspace"
 pass "test"
 
 step "test (rational)"
-cargo test --workspace --no-default-features || fail "cargo test --workspace --no-default-features"
+cargo test --workspace --no-default-features "${RATIONAL_TARGET[@]}" \
+    || fail "cargo test --workspace --no-default-features"
 pass "test (rational)"
 
 step "binary smoke"
@@ -48,7 +59,8 @@ pass "binary smoke"
 # Benches are Rational-backend perf artifacts, so build them against the
 # reference backend (see .gitlab-ci.yml bench-build).
 step "bench (compile check)"
-cargo bench --no-default-features --bench vac_bench -- --test || fail "bench compile"
+cargo bench --no-default-features "${RATIONAL_TARGET[@]}" --bench vac_bench -- --test \
+    || fail "bench compile"
 pass "bench (compile check)"
 
 echo -e "\n${GREEN}${BOLD}All checks passed.${RESET}"

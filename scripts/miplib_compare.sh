@@ -60,9 +60,12 @@ WORK="$(mktemp -d -t miplib-cmp.XXXXXX)"
 cleanup() { rm -rf "$RATIONAL_BIN" "$DYADIC_BIN" "$WORK"; }
 trap cleanup EXIT
 
+# The oracle builds into target/rational so it never displaces the dyadic
+# binary in target/release. See CLAUDE.md, "Build and test".
 echo "Building reference (Ratio<i64>) binary..." >&2
-cargo build --quiet --release --no-default-features --bin vac-lp || exit 1
-cp target/release/vac-lp "$RATIONAL_BIN"; chmod +x "$RATIONAL_BIN"
+cargo build --quiet --release --no-default-features --target-dir target/rational \
+    --bin vac-lp || exit 1
+cp target/rational/release/vac-lp "$RATIONAL_BIN"; chmod +x "$RATIONAL_BIN"
 echo "Building dyadic binary..." >&2
 cargo build --quiet --release --bin vac-lp || exit 1
 cp target/release/vac-lp "$DYADIC_BIN"; chmod +x "$DYADIC_BIN"

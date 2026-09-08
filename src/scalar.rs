@@ -355,6 +355,19 @@ pub type ActiveScalar = Rational;
 #[cfg(feature = "dyadic")]
 pub type ActiveScalar = Dyadic;
 
+/// Name of the backend this build selected, for anything that reports which
+/// binary it is looking at.
+///
+/// The two backends produce different bounds, different trajectories and
+/// different tick counts from the same source, and nothing about a binary's
+/// path says which one it is. A measurement taken against the wrong one is
+/// wrong in ways that read as a real result — a changed trajectory, a shifted
+/// rate — so every tool that is handed a binary should say what it found.
+#[cfg(feature = "dyadic")]
+pub const BACKEND_NAME: &str = "dyadic";
+#[cfg(not(feature = "dyadic"))]
+pub const BACKEND_NAME: &str = "rational";
+
 /// Construct the active backend's value for integer `n`. The `ActiveScalar`
 /// analogue of [`crate::rational::r`], for backend-agnostic tests: on the
 /// default (`Rational`) backend it is identical to `r(n)`; under `--features

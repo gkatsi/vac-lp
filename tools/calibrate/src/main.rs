@@ -1538,6 +1538,21 @@ fn main() {
         std::process::exit(1);
     }
 
+    // Say which binary this is before spending minutes measuring it. The two
+    // scalar backends produce different trajectories, different tick counts and
+    // different rates from the same source, and nothing about a path says which
+    // one built it — a `--no-default-features` build in a shared target
+    // directory has repeatedly been profiled by mistake and read as a result.
+    match Command::new(&binary).arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            print!("Calibrating {}", String::from_utf8_lossy(&out.stdout));
+        }
+        _ => println!(
+            "Calibrating {} (backend unknown: it does not answer --version)",
+            binary
+        ),
+    }
+
     let tmp_dir = std::env::temp_dir();
     // One entry per instance: the traces stay separate so slice nesting and
     // wall-time deltas are never computed across two different clocks.

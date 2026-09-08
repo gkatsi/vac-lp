@@ -292,6 +292,17 @@ fn main() {
                 prooflog = true;
                 proof_pbp = Some(args[i].clone());
             }
+            "--version" => {
+                // Names the backend, not just the version: the two produce
+                // different bounds and tick counts from the same source, and a
+                // binary's path does not say which one built it.
+                println!(
+                    "vac-lp {} ({} backend)",
+                    env!("CARGO_PKG_VERSION"),
+                    vac_lp::scalar::BACKEND_NAME
+                );
+                return;
+            }
             arg if arg.starts_with('-') => {
                 eprintln!("error: unknown option: {}", arg);
                 process::exit(1);
@@ -381,6 +392,10 @@ fn main() {
     let model_stats = compute_model_stats(&model);
 
     if matches!(output_format, OutputFormat::Text) && !quiet {
+        // First line of every text run: which backend produced everything
+        // below. Bounds, trajectories and tick counts all differ between the
+        // two, so a saved log without this is not interpretable.
+        println!("Backend: {}", vac_lp::scalar::BACKEND_NAME);
         if let Some(stats) = &model_stats {
             match (stats.constraint_min, stats.constraint_max) {
                 (Some(constraint_min), Some(constraint_max)) => println!(
@@ -651,6 +666,10 @@ struct JsonOutputContext<'a> {
 
 fn print_json(ctx: &JsonOutputContext<'_>) {
     let mut fields = vec![
+        // The backend belongs with the numbers it produced: a bound, a tick
+        // count and a stop reason mean different things under the two, and a
+        // stored JSON record without it cannot be compared to another.
+        format!("\"backend\":\"{}\"", vac_lp::scalar::BACKEND_NAME),
         format!(
             "\"lower_bound\":{{\"num\":{},\"den\":{}}}",
             ctx.bound.numer(),

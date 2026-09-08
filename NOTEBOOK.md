@@ -1040,6 +1040,69 @@ numbers here worth quoting; the ns/tick figures are not resolvable at this
 region's size. Retain the fix on the argument that ticks should price work
 actually performed — not on a measured improvement, because there isn't one.
 
+## The backend mix-up was structural, and it fired on every commit (2026-09-08)
+
+Profiling the new rate check produced nonsense — a trajectory with 2168
+`vac_pass` calls against the 1777 measured an hour earlier, `ept_apply_step` at
+15.6 ns/tick against 1.08. The tell was the bound: `1566258259692179539 /
+10590289920000`, a denominator that is not a power of two. `target/release/vac-lp`
+was the **Rational** binary.
+
+This has happened repeatedly and had been filed as a caution about
+`--no-default-features` builds. It is not a caution; it is structural, and it
+fires on **every successful commit**:
+
+```
+cargo build --release -p vac-lp --bin vac-lp        → md5 c2e5f7e4…
+cargo bench --no-default-features --bench vac_bench -- --test
+                                                     → md5 952253b5…
+```
+
+`cargo bench`, like `cargo test`, builds the package's *binaries* as well as the
+bench target. The hook's bench step is the last thing before "All checks passed",
+so the guaranteed post-commit state of the tree was a Rational
+`target/release/vac-lp`. Every measurement taken after a commit and before the
+next dyadic build was of the wrong backend.
+
+### The fix was already in the tree, applied once
+
+`regression.sh` had it right and had had it right all along:
+
+```bash
+feature_args=(--no-default-features --target-dir "$ROOT/target/rational")
+```
+
+Generalized to an invariant, now in `CLAUDE.md`: **`target/release` is always the
+dyadic build; `target/rational/release` is always the oracle.** Every
+`--no-default-features` invocation carries `--target-dir target/rational` — the
+pre-commit hook's clippy, test and bench steps, the three matching CI jobs,
+`dyadic_regression.sh` and `miplib_compare.sh` (which built rational then copied,
+clobbering as a side effect), and both FFI driver scripts.
+
+It is not only a safety change. The two backends were evicting each other's
+artifacts from the shared directories, so every backend switch paid a full
+rebuild; separate directories keep both warm.
+
+### The FFI driver test was comparing across backends
+
+`build_ffi_api_driver.sh` wrote to `target/release/vac-lp-api-ffi` under either
+backend, and `api_ffi_driver()` looked there unconditionally — so a rational
+`cargo test` run checked a *dyadic* driver against a Rational native run, on a
+test whose whole point is comparing tick counts. Each backend now builds its
+driver into its own target directory and the test selects on
+`cfg!(feature = "dyadic")`. The rational run's FFI test genuinely passes now
+rather than passing by accident or skipping.
+
+### A path cannot carry this, so the binary says it
+
+The target-dir rule cannot protect a tool pointed at a binary *by path* —
+`vac-calibrate --binary`, a copy in a scratch directory, a `mktemp` from one of
+the comparison scripts. So the binary reports its own backend: `vac-lp
+--version`, a `Backend:` line on every text run, and a `"backend"` field in the
+JSON, with `vac-calibrate` printing what the binary it was handed says before it
+measures anything. The signal that caught this today was a denominator; it should
+be a line of output.
+
 ## `vac-calibrate` judges the rate it was only printing (2026-09-08)
 
 The last of item 7. Every defect the pass fixed — a region priced at 429 ns/tick,

@@ -7,20 +7,41 @@ exact `Ratio<i64>` reference (oracle) backend is `--no-default-features`. CI
 runs both backends for lint/test; benches are Rational-backend artifacts and
 build only with `--no-default-features`.
 
+**The two backends never share a target directory.** `--no-default-features`
+always carries `--target-dir target/rational`, so:
+
+> `target/release` is **always** the dyadic build.
+> `target/rational/release` is **always** the oracle.
+
+Keep it that way in any new command or script. A shared directory lets whichever
+backend built last decide what a later `target/release/...` path means, and the
+result reads as a real measurement: a different trajectory, a shifted rate, a
+bound that moved. `cargo bench` and `cargo test` build the package's *binaries*
+too, so an innocuous-looking rational bench step is enough to replace
+`target/release/vac-lp`.
+
 ```bash
 cargo fmt --all                                                 # format
 cargo clippy --workspace --lib --bins --tests -- -D warnings   # lint, dyadic (zero warnings)
-cargo clippy --workspace --all-targets --no-default-features -- -D warnings  # lint, rational
+cargo clippy --workspace --all-targets --no-default-features --target-dir target/rational -- -D warnings
 cargo test --workspace                                          # all tests (dyadic)
-cargo test --workspace --no-default-features                    # all tests (rational)
+cargo test --workspace --no-default-features --target-dir target/rational
 cargo build -p vac-lp --bin vac-lp                              # standalone binary (dyadic)
-cargo bench --no-default-features --bench vac_bench -- --test  # compile-check benchmarks
+cargo bench --no-default-features --target-dir target/rational --bench vac_bench -- --test
 ./scripts/regression.sh [--rational]                            # bound regression suite
 ```
 
 `regression.sh` builds the binary for the backend you ask for and pairs it with
 that backend's manifest; do not hand it a binary built elsewhere unless you also
-set `MANIFEST`.
+set `MANIFEST`. `build_ffi_driver.sh` and `build_ffi_api_driver.sh` follow the
+same rule: with `CARGO_FEATURE_ARGS=--no-default-features` they build from and
+write to `target/rational`.
+
+**The binary says which backend it is** — `vac-lp --version`, a `Backend:` line
+on every text run, and a `"backend"` field in the JSON. `vac-calibrate` prints
+what the binary it was handed reports before it measures anything. Check it
+before trusting a number: tools are pointed at binaries *by path* (`--binary`, a
+copy in a scratch directory), where no build rule can protect them.
 
 CI (`.gitlab-ci.yml`) runs exactly these checks in order: lint → test → bench →
 regression. All must pass before merging.
@@ -143,9 +164,8 @@ people most often:
 - **Read the rate, not only R².** Coverage asks whether a region is charged, R²
   whether the formula has the right shape, and `ns/tick` whether it has the right
   scale — they fail independently. `vac-calibrate` flags the last two.
-- **Assert the bound before trusting a measurement.** A `--no-default-features`
-  build (`regression.sh --rational`, the FFI driver script) leaves a Rational
-  binary in `target/release`.
+- **Check the backend before trusting a measurement.** `vac-calibrate` prints it;
+  so does `vac-lp --version`. See "Build and test" for why a path is not enough.
 
 ## Incremental usage pattern
 

@@ -60,7 +60,7 @@ clippy:
 clippy-rational:
   stage: lint
   script:
-    - cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+    - cargo clippy --workspace --all-targets --no-default-features --target-dir target/rational -- -D warnings
 
 # ── Test ──────────────────────────────────────────────────────────────────────
 
@@ -85,7 +85,7 @@ test-rational:
     - rustup component add rustfmt clippy
     - !reference [.veripb, script]
   script:
-    - cargo test --workspace --no-default-features
+    - cargo test --workspace --no-default-features --target-dir target/rational
 
 binary-smoke:
   stage: test
@@ -113,7 +113,7 @@ binary-smoke:
 bench-build:
   stage: bench
   script:
-    - cargo bench --no-default-features --bench vac_bench -- --test
+    - cargo bench --no-default-features --target-dir target/rational --bench vac_bench -- --test
 
 # ── Regression (longer-running, LFS instances) ────────────────────────────────
 #

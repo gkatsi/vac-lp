@@ -689,7 +689,15 @@ mod tests {
         }
         // Tests run with the crate directory as the working directory; the
         // driver is built into the workspace target directory two levels up.
-        let path = std::path::Path::new("../../target/release/vac-lp-api-ffi");
+        // Each backend has its own, because this test compares tick counts:
+        // a dyadic driver against a Rational native run reports a mismatch that
+        // is only a build mix-up. `build_ffi_api_driver.sh` writes them to the
+        // paths named here.
+        let path = if cfg!(feature = "dyadic") {
+            std::path::Path::new("../../target/release/vac-lp-api-ffi")
+        } else {
+            std::path::Path::new("../../target/rational/release/vac-lp-api-ffi")
+        };
         path.exists().then(|| path.to_owned())
     }
 
