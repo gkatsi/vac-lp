@@ -127,6 +127,9 @@ pub struct VacStats {
     pub conflict_direction_vars: u64,
     /// Total nonzero constraint-row coefficients in selected conflict directions.
     pub conflict_direction_rows: u64,
+    /// How conflict analysis chose between its pre-resolution and resolved
+    /// candidate directions.
+    pub candidates: crate::conflict::CandidateStats,
     /// Projection iterations that attempted guided propagation replay.
     pub replay_attempts: u64,
     /// Propagator batches invoked during guided replay.
@@ -3297,6 +3300,7 @@ pub fn vac_with_stats(
             stats.conflict_selected_directions = diagnostics.selected_directions;
             stats.conflict_direction_vars = diagnostics.selected_direction_vars;
             stats.conflict_direction_rows = diagnostics.selected_direction_rows;
+            stats.candidates = diagnostics.candidates;
             if matches!(ca_result, ConflictAnalysisResult::Abort) {
                 // Arithmetic overflow or R<=0: this theta level cannot make
                 // progress through the current conflict. Treat it as blocked
@@ -3305,16 +3309,8 @@ pub fn vac_with_stats(
                 break;
             }
 
-            let selected_result = loop {
-                let selected_result =
-                    compute_step_size_with_buffers(&dir, rc, ticks, &crisp_set, &mut ept_buffers);
-                if matches!(selected_result, EptStepResult::Discard)
-                    && conflict_buffers.select_fallback(&mut dir)
-                {
-                    continue;
-                }
-                break selected_result;
-            };
+            let selected_result =
+                compute_step_size_with_buffers(&dir, rc, ticks, &crisp_set, &mut ept_buffers);
 
             // ── Phase 4: Compute step size ─────────────────────────────────
             match selected_result {

@@ -366,6 +366,9 @@ pub struct SolveStats {
     pub conflict_direction_vars: u64,
     /// Total nonzero constraint-row coefficients in selected conflict directions.
     pub conflict_direction_rows: u64,
+    /// How conflict analysis chose between its pre-resolution and resolved
+    /// candidate directions.
+    pub candidates: crate::conflict::CandidateStats,
     pub replay_attempts: u64,
     pub replay_calls: u64,
     pub replay_productive_calls: u64,
@@ -1009,6 +1012,7 @@ impl Solver {
             conflict_selected_directions: vac_stats.conflict_selected_directions,
             conflict_direction_vars: vac_stats.conflict_direction_vars,
             conflict_direction_rows: vac_stats.conflict_direction_rows,
+            candidates: vac_stats.candidates,
             replay_attempts: vac_stats.replay_attempts,
             replay_calls: vac_stats.replay_calls,
             replay_productive_calls: vac_stats.replay_productive_calls,

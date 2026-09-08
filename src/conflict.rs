@@ -434,10 +434,9 @@ fn candidate_proxy_score(
 pub(crate) struct ConflictBuffers {
     /// Preserves the first candidate (the pre-resolution direction) across the
     /// resolution loop, which mutates the working direction into the second
-    /// candidate. After selection it holds the runner-up, so `select_fallback`
-    /// can swap it back into the working direction.
+    /// candidate, so that selection can swap the winner back into the working
+    /// direction.
     snapshot: Direction,
-    fallback_available: bool,
     candidate_breakpoints: Vec<(f64, f64)>,
     marked: Vec<u32>,
     mark_generation: u32,
@@ -451,13 +450,51 @@ pub(crate) struct ConflictDiagnostics {
     pub(crate) selected_directions: u64,
     pub(crate) selected_direction_vars: u64,
     pub(crate) selected_direction_rows: u64,
+    pub(crate) candidates: CandidateStats,
+}
+
+/// How conflict analysis chose between its two candidate directions.
+///
+/// The analysis scores the conflicting row as it stands *before* resolution and
+/// again after, and keeps whichever the proxy prefers. These counters record
+/// how often the pre-resolution aggregation is what actually gets applied, which
+/// is the only justification for carrying it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CandidateStats {
+    /// The resolution loop eliminated nothing, so the two candidates are the
+    /// same aggregation and there was no choice to make.
+    pub unresolved: u64,
+    /// Both scored; the resolvent won on strictly greater proxy score.
+    pub both_resolvent: u64,
+    /// Both scored; the pre-resolution aggregation won. Selection is by
+    /// strictly-greater score, so a tie lands here.
+    pub both_pre: u64,
+    /// Only the resolvent scored as a direction.
+    pub resolvent_only: u64,
+    /// The resolvent was not a direction — resolution spent the violation — and
+    /// the pre-resolution aggregation was applied instead.
+    pub pre_only: u64,
+    /// Neither candidate was a direction; the analysis aborts.
+    pub neither: u64,
+}
+
+impl CandidateStats {
+    /// Analyses whose *selected* direction is the pre-resolution aggregation
+    /// rather than the resolvent.
+    pub fn pre_resolution_wins(&self) -> u64 {
+        self.both_pre + self.pre_only
+    }
+
+    /// Analyses where a choice between two distinct candidates existed.
+    pub fn contested(&self) -> u64 {
+        self.both_pre + self.both_resolvent
+    }
 }
 
 impl ConflictBuffers {
     pub(crate) fn new(num_vars: usize, num_constraints: usize) -> Self {
         Self {
             snapshot: Direction::new(num_vars, num_constraints),
-            fallback_available: false,
             candidate_breakpoints: Vec::new(),
             marked: vec![0; num_vars],
             mark_generation: 0,
@@ -524,44 +561,47 @@ impl ConflictBuffers {
         dir: &mut Direction,
         score_first: Option<f64>,
         score_second: Option<f64>,
+        resolved: bool,
     ) -> Option<f64> {
-        self.fallback_available = false;
+        let counts = &mut self.diagnostics.candidates;
         match (score_first, score_second) {
-            (None, None) => None,
+            (None, None) => {
+                counts.neither += 1;
+                None
+            }
             (None, Some(second)) => {
                 // The second candidate already occupies `dir`; no runner-up.
+                if resolved {
+                    counts.resolvent_only += 1;
+                } else {
+                    counts.unresolved += 1;
+                }
                 Some(second)
             }
             (Some(first), None) => {
-                // Only the first candidate is a direction; bring it back.
+                // Only the first candidate is a direction; bring it back. With
+                // no resolution behind it that *is* the resolvent, unchanged.
+                if resolved {
+                    counts.pre_only += 1;
+                } else {
+                    counts.unresolved += 1;
+                }
                 std::mem::swap(dir, &mut self.snapshot);
                 Some(first)
             }
             (Some(first), Some(second)) => {
-                self.fallback_available = true;
                 if second > first {
-                    // Second wins and already occupies `dir`; first is the
-                    // runner-up in `snapshot`.
+                    // Second wins and already occupies `dir`.
+                    counts.both_resolvent += 1;
                     Some(second)
                 } else {
-                    // First wins; swap it into `dir`, leaving the second in
-                    // `snapshot` as the runner-up.
+                    // First wins; swap it into `dir`.
+                    counts.both_pre += 1;
                     std::mem::swap(dir, &mut self.snapshot);
                     Some(first)
                 }
             }
         }
-    }
-
-    /// Replace the proxy winner with the runner-up after exact validation has
-    /// discarded the winner. Conflict analysis currently produces at most two
-    /// candidates, so one reusable runner-up snapshot is sufficient.
-    pub(crate) fn select_fallback(&mut self, dir: &mut Direction) -> bool {
-        if !std::mem::take(&mut self.fallback_available) {
-            return false;
-        }
-        std::mem::swap(dir, &mut self.snapshot);
-        true
     }
 
     fn prepare_for_conflict(&mut self, _matrix: &ConstraintMatrix, nv: usize) {
@@ -1114,12 +1154,14 @@ pub(crate) fn analyze_conflict_with_buffers(
 
     // Score the second candidate (the resolved direction, now in `dir`) and
     // place the winner in `dir`, leaving the runner-up in `snapshot`.
+    // Without resolution the working direction is still the first candidate,
+    // already scored above.
     let score_second = if resolution_progress {
         buffers.score_candidate(dir, rc, rc_fixed_set, ticks)
     } else {
         None
     };
-    let best_score = buffers.select_candidate(dir, score_first, score_second);
+    let best_score = buffers.select_candidate(dir, score_first, score_second, resolution_progress);
 
     // Defensive check: discard direction if R ≤ 0. Use the *effective* RHS —
     // the raw `dir.rhs` with every crisp closure fact (rc-fixed and BC-forced)
@@ -1280,7 +1322,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_proxy_retains_runner_up() {
+    fn candidate_selection_swaps_in_the_winning_first_candidate() {
         let rc = ReducedCosts::new(&[2], 0);
         let mut buffers = super::ConflictBuffers::new(1, 0);
         let mut ticks = super::TickCounter::unlimited();
@@ -1298,20 +1340,16 @@ mod tests {
         dir.set_coeff_with_source(VarId(0), r(2), None);
         let score_second = buffers.score_candidate(&dir, &rc, &[None], &mut ticks);
 
-        let selected = buffers.select_candidate(&mut dir, score_first, score_second);
-        assert!(selected.is_some());
-        // The first candidate scores higher, so it wins and lands in `dir`; the
-        // second is retained as the runner-up.
+        let selected = buffers.select_candidate(&mut dir, score_first, score_second, true);
+        assert_eq!(selected, score_first);
+        // The first candidate scores higher, so it wins and lands in `dir`.
         assert_eq!(dir.coeff(VarId(0)), r(1));
-        assert!(buffers.select_fallback(&mut dir));
-        assert_eq!(dir.coeff(VarId(0)), r(2));
-        assert!(!buffers.select_fallback(&mut dir));
     }
 
     /// Resolution can produce an aggregation the box already satisfies, once a
     /// cancellation has spent the slack the reason propagated with. It is not a
-    /// direction — every positive step along it lowers δ_∅ — so it must not be
-    /// held as the runner-up the caller falls back to.
+    /// direction — every positive step along it lowers δ_∅ — so it must not
+    /// score, and the pre-resolution candidate must be the one applied.
     #[test]
     fn a_resolvent_the_box_already_satisfies_is_not_a_candidate() {
         let rc = ReducedCosts::new(&[2], 0);
@@ -1335,14 +1373,10 @@ mod tests {
             "a vacuous resolvent was scored as a candidate"
         );
 
-        let selected = buffers.select_candidate(&mut dir, score_first, score_second);
-        assert!(selected.is_some());
-        assert!(
-            !buffers.fallback_available,
-            "a vacuous resolvent was kept as the runner-up"
-        );
+        let selected = buffers.select_candidate(&mut dir, score_first, score_second, true);
+        assert_eq!(selected, score_first);
         // The first candidate is the only direction, so it wins and lands in `dir`.
         assert_eq!(dir.rhs, r(1));
-        assert!(!buffers.select_fallback(&mut dir));
+        assert_eq!(buffers.diagnostics().candidates.pre_only, 1);
     }
 }

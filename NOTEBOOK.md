@@ -861,6 +861,149 @@ work the solver no longer performs. Conversely, new unticked collection or
 maintenance can make ticks undercount CPU time and should receive a calibrated
 charge if retained.
 
+## How often the pre-resolution candidate wins (2026-07-26)
+
+Conflict analysis carries two candidate directions — the conflicting row as it
+stands, and the resolvent after the single reverse trail pass — scores both with
+the `f64` proxy and applies the better. It also kept the loser as a runner-up to
+retry if exact step-size validation discarded the winner; that retry is deleted
+as of this entry. The mechanism dates to `04903aa4` (2026-03-31), "compute step size for all
+intermediate directions and keep the best", when analysis made several greedy
+passes and intermediate directions were a real population; chronological reasons
+later collapsed that population to two. The question asked here was whether the
+second candidate still earns its keep, since keeping one direction would delete
+the snapshot, the runner-up retry, and the proxy scoring machinery outright —
+with one candidate there is nothing to rank, and direction-ness is already
+decided by the effective-RHS check the analysis performs at the end.
+
+**Answer: it earns its keep, but only through one of its three mechanisms, and
+materially on only two instances in the corpus.** Do not remove it. The
+runner-up retry, by contrast, was dead and has been removed — see "What went"
+below.
+
+### Instrumentation
+
+`CandidateStats` (in `conflict.rs`, surfaced through `VacStats`/`SolveStats` and
+both binary output formats) classifies every analysis:
+
+| counter | meaning |
+|---|---|
+| `unresolved` | the resolution loop eliminated nothing, so the two candidates are the same object and no choice existed |
+| `resolvent_only` | resolution happened; only the resolvent scored |
+| `both_resolvent` | both scored, resolvent won on strictly greater score |
+| `both_pre` | both scored, pre-resolution row won (ties land here — selection is strictly-greater) |
+| `pre_only` | resolution spent the violation and left `R ≤ 0`; only the pre-resolution row survived |
+| `neither` | neither scored; the analysis aborts and the theta level is blocked |
+| `fallback` / `fallback_to_pre` | exact validation discarded the proxy winner and the runner-up was retried, and how often that runner-up was the pre-resolution row |
+
+The two `fallback` counters existed only to answer this question and were removed
+with the mechanism they measured; the rest of `CandidateStats` is retained. Three
+ablations were placed behind a `VACLP_CANDIDATES` environment variable read once
+per process, and removed once measured:
+`resolvent` drops the first candidate but still scores the resolvent (isolates
+*value*); `resolvent-cheap` also drops the proxy score (isolates *cost*);
+`prefer-resolvent` scores both exactly as today but breaks the choice toward the
+resolvent, so it differs from shipped behaviour in precisely the `both_pre`
+decisions and nowhere else (isolates *attribution*).
+
+### Frequency, whole corpus
+
+31 `.lp`/`.mps` fixtures, 4 regression instances, 17 incremental API traces, and
+all 1065 MIPLIB-2017 instances (of which 415 are comparable — the rest are
+rejected at parse for float coefficients or non-0/1 bounds, or time out).
+**66,593 conflict analyses:**
+
+| | count | share |
+|---|---:|---:|
+| `unresolved` | 17,789 | 26.7% |
+| `both_resolvent` | 41,887 | 62.9% |
+| `resolvent_only` | 6,490 | 9.7% |
+| `neither` | 356 | 0.5% |
+| **`both_pre`** | **70** | **0.105%** |
+| **`pre_only`** | **1** | **0.002%** |
+| **`fallback`** | **0** | **0 of 41,957 opportunities** |
+
+The 70 `both_pre` are confined to seven MIPLIB instances (30 `aflow30a`, 35
+`aflow40b`, 1 each `air03`/`air04`/`air05`/`n3div36`/`t1717`). The single
+`pre_only` is one incremental fixture. On the MaxSAT-shaped instances the first
+candidate scores `None` *every time*: the raw conflicting row is a direction
+only when the crisp closure alone already violates it, and there it takes
+resolving out the propagated literals to expose the violation.
+
+### Value
+
+Ablating to the resolvent alone changes 6 of 415 comparable MIPLIB instances and
+1 of 52 elsewhere; the other 409 are bit-identical. `prefer-resolvent`
+reproduces the ablated result *exactly* on all six, which attributes the entire
+effect to the `both_pre` decisions — the `pre_only` rescue and the fallback
+contribute nothing.
+
+| instance | with both | resolvent only | at equal tick budget |
+|---|---|---|---|
+| `aflow30a` | 552,743 (budget, 43,821 it) | 4,079 (VAC-consistent, 582 it) | 8,213 vs 4,079 |
+| `aflow40b` | 29,944 (budget, 14,404 it) | 1,324 (VAC-consistent, 194 it) | 1,339 vs 1,324 |
+| `air03` | 210,644 | 198,949 (−5.6%) | — |
+| `n3div36` | 80,330 | 78,273 (−2.6%) | — |
+| `air04` | 50,669 (budget) | 50,337 (−0.7%) | 50,370 vs 50,337 |
+| `air05` | 24,043 | 24,433 (**+1.6%**) | — |
+| `ept-negative-slope-step-lowers-bound.ndjson` | 0.0015039428899408 | 0.0015039428899399 | — |
+
+Note MIPLIB absolute values are not the published bounds: `--clamp` forces every
+domain to [0,1], so these are bounds for a different LP. Only the comparison is
+meaningful.
+
+The `aflow` pair is the whole story. Losing 30 and 35 direction choices does not
+merely cost a little bound — it makes the solver reach a *fixpoint* 135× and 23×
+lower and declare VAC-consistency there. That is legitimate (VAC has no unique
+fixpoint) and it is not an artefact of spending more work: at the ablation's own
+tick count the two-candidate run is still 2× ahead on `aflow30a`. `air05` shows
+the effect is not one-directional — there dropping the candidate helps by 1.6%.
+
+### Cost
+
+Removing the scoring entirely (`resolvent-cheap`, bit-identical bound on
+`problem.lp`, `af-synthesis`, `very-long-running`) is worth **−3.9%** of charged
+ticks on `problem.lp` (1.880 G → 1.806 G), −6.2% on `very-long-running`, and
+−0.002% on `af-synthesis` (only 33 analyses). Wall clock could not resolve it:
+repeated interleaved runs on `problem.lp` spread 1.73–2.60 s against a ~3%
+expected effect, and single-direction batches disagreed with interleaved ones.
+Treat the tick figure as the honest number and the wall-clock as "below noise".
+That the removed charge is 3.9% while the trajectory is identical also *overstates*
+the real work, and by a large factor. `score_candidate` charges
+`CA_SCORE_ALPHA * scanned + CA_SCORE_SORT_ALPHA * b log b` *before* it tests the
+effective RHS; when that test rejects the candidate the breakpoint sweep and its
+sort never run, so the sort term is charged for work not done. On `problem.lp`
+the test rejects **every one of the 782 pre-resolution scorings**. The true cost
+of keeping the second candidate is therefore well under 3.9% of ticks, which is
+itself already below what wall clock can resolve.
+
+That mis-charge is a real defect independent of this question, and the decision
+to keep the candidate makes fixing it unconditional rather than optional — it was
+initially recorded as possibly moot on the theory that `score_candidate` might go
+away entirely. It does not. The fix is queued as an untried item in
+`PERF_FINDINGS.md` (item 6a); the measurement above is the whole of the evidence
+for it.
+
+### What went: the runner-up retry (removed 2026-09-08)
+
+`select_fallback` fired **0 times in 41,957 opportunities** — every analysis that
+had a runner-up available. The exact step size never once discarded a direction
+the proxy had ranked first. Its original trigger — "the proxy winner *and its
+root-unit-weakened form* are both discarded" (`1040d179`) — had lost half its
+meaning when root-unit weakening was deleted in `124a0804`.
+
+Removed: the retry loop around `compute_step_size_with_buffers` in `vac.rs`
+(now a single call), `ConflictBuffers::select_fallback`, the
+`fallback_available` and `fallback_holds_pre` flags, and the two fallback
+counters. The `snapshot` field stays — it is what preserves the first candidate
+across the resolution loop, which is a live mechanism (above). Regression suite
+bit-identical on all four instances, so no fixture re-pin.
+
+The instrumentation itself is retained: `CandidateStats` costs one predictable
+branch and one `u64` increment per conflict analysis — tens of thousands of
+increments across an entire corpus run, against 1.88 G charged ticks on
+`problem.lp` alone — and it is the only way to see this choice being made.
+
 ## Reduced-cost fixing: an `f64` pre-filter, and the upper-bound path priced (2026-07-25)
 
 Two items landed together, deliberately: `PERF_FINDINGS` item 4 (make the

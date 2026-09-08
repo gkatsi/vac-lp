@@ -538,6 +538,20 @@ fn main() {
                     stats.conflict_direction_vars,
                     stats.conflict_direction_rows,
                 );
+                {
+                    let c = stats.candidates;
+                    println!(
+                        "Direction candidates: pre_wins={} (both_pre={} pre_only={}) resolvent_wins={} (both={} only={}) unresolved={} neither={}",
+                        c.pre_resolution_wins(),
+                        c.both_pre,
+                        c.pre_only,
+                        c.both_resolvent + c.resolvent_only,
+                        c.both_resolvent,
+                        c.resolvent_only,
+                        c.unresolved,
+                        c.neither,
+                    );
+                }
                 println!("Time: {:.3}s", stats.elapsed.as_secs_f64());
                 {
                     let pct = |n: usize, d: usize| {
@@ -672,6 +686,15 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!(
             "\"conflict_direction_rows\":{}",
             ctx.stats.conflict_direction_rows
+        ),
+        format!(
+            "\"candidates\":{{\"both_pre\":{},\"both_resolvent\":{},\"pre_only\":{},\"resolvent_only\":{},\"unresolved\":{},\"neither\":{}}}",
+            ctx.stats.candidates.both_pre,
+            ctx.stats.candidates.both_resolvent,
+            ctx.stats.candidates.pre_only,
+            ctx.stats.candidates.resolvent_only,
+            ctx.stats.candidates.unresolved,
+            ctx.stats.candidates.neither,
         ),
         format!("\"replay_attempts\":{}", ctx.stats.replay_attempts),
         format!("\"replay_calls\":{}", ctx.stats.replay_calls),

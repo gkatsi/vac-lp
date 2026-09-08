@@ -126,6 +126,16 @@ splitting the charge points that mix two shapes under one name
 `knapsack_sort` reports `n`, not `n log n`), whose `ns/item` is a blend until
 split.
 
+**`ca_score_candidate` charges its sort term before the test that can skip it.**
+`ConflictBuffers::score_candidate` charges `CA_SCORE_ALPHA * scanned +
+CA_SCORE_SORT_ALPHA * b log b` up front, but the effective-RHS test that follows
+returns early without running the breakpoint sweep or its sort. Move the sort
+term after that test, or charge the two phases separately, so an early return
+pays only for the `effective_rhs_fixed` scan it performs. Charging for work not
+done is the opposite of the usual error and it inflates conflict analysis's
+share of any budget. Measured over-count and why the candidate it prices is
+staying: `NOTEBOOK.md`, "How often the pre-resolution candidate wins".
+
 Further caveats:
 
 - `q = 0.76` does not fit in an integer tick beside a 40:1 ratio, so the whole
