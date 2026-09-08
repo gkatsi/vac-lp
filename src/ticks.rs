@@ -174,8 +174,8 @@ pub mod costs {
     /// Dense slack snapshot copy (`ConstraintSlack::restore_from`): α per
     /// constraint. Three `copy_from_slice` calls over constraint-indexed arrays,
     /// so this is sequential bandwidth and prices well below a scattered column
-    /// patch. This is the `O(num_constraints)` shape `PERF_FINDINGS` item 6a
-    /// listed as open.
+    /// patch. This is the `O(num_constraints)` shape the cross-instance tick
+    /// error was missing (`NOTEBOOK.md`, 2026-07-25).
     pub const SLACK_RESTORE_ALPHA: u64 = 1;
     /// Virtual-seed evaluation, dense rebuild: α per variable passed to
     /// `virtual_seed_value` by the sequential `0..nv` scan. Measured 5.51 ns —

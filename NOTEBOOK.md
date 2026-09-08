@@ -1093,6 +1093,59 @@ have to be noticed. An instance whose ns/tick sits well outside this band is the
 signal — and the knapsack's missing flat term, `n ≈ 3` under an `n·log₂n` price,
 is the first thing to suspect when one appears.
 
+### What is left unpriced, for whoever trips the trigger
+
+Parking the re-pricing leaves a known list. It is recorded here rather than in
+`PERF_FINDINGS.md` because none of it is work to pick up on its merits — it is
+what to read first if an instance ever lands outside the ns/tick band.
+
+**The constraint visit is under-charged and the row entry over-charged.**
+Measured 2026-07-25 (entry above): a constraint visit costs ~30 ns, corroborated
+independently in two disjoint regions (31.6 ns in `bc_closure_rebuild`, 29.2 ns
+in `foic_pass`), and a row entry 0.76 ns. Measured fixed:variable is ~40:1
+against 2.7:1 charged. Three terms are wanted, not two, because a slack check and
+a row pull-in are separately skippable and their ratio moves with the instance:
+
+| term | charged | measured |
+|---|---:|---:|
+| slack check per constraint visit | `PROP_BETA` = 8 | 31.6 ns |
+| row pull-in per forcing scan | **unpriced** | 58.5 ns |
+| per row entry | `PROP_ALPHA` = 3 | 0.76 ns |
+
+**Those three values are refuted and must not be implemented as measured.** Held
+out against three unlike MIPLIB instances they underpredict by 2.0× (`square47`),
+3.0× (`scpn2`) and 32.6× (`a2864-99blp`); the fit was exactly determined by three
+instances and therefore unfalsifiable.
+
+**The knapsack's missing flat term is the first suspect.** `knapsack_sort` is the
+largest single charge point in the model — 42% of `propagation`'s ticks over
+5.4 M calls — and it applies an `n·log₂n` price to a mean `n` of ~3, taking 82%
+of the knapsack's 115.6 ticks per call. What it is really pricing is the fixed
+cost of entering the knapsack, for which there is no constant. Adding one is two
+lines; giving it a defensible value is the problem, since at `n ≈ 3` the flat,
+linear and `n log n` shapes are near-collinear and the region is withheld.
+
+**Any re-pricing is a single deliberate rescale, not a sequence of fixes.**
+`q = 0.76` does not fit an integer tick beside a 40:1 ratio, so the whole set
+needs scaling ~4× (`q` = 3, slack ≈ 126, pull-in ≈ 234), and budgets would then
+buy ~4× less work again — roughly 11× cumulative with the previous re-fit. Do it
+once, and re-derive `probe_tick_budget` in `instances/miplib-2017-interesting.csv`
+in the same change; it is already stale by ~3.2×.
+
+Two things already ruled out, so they are not re-tried: a cache-line or
+"modulo 256" surcharge for long rows (collinear with the per-entry term, hence
+unidentifiable — and at 0.76 ns/entry the curvature is concave, not convex), and
+widening the corpus to separate a region's charge points (refuted above).
+
+Finally, two regions that no constant can price, and that should be left where
+they are rather than re-scaled to flatter a merged number: `enqueue_scan`
+disagrees 7.0× across instances and solving its two measurements for a per-scan
+and a per-probe cost yields a *negative* per-probe cost, and `bc_closure_rebuild`
+disagrees 3.2× as a cold first-touch pass over state the rest of the solve keeps
+warm. Both are correctly priced on `problem.lp`, the instance the model is
+calibrated to. What would express them is a working-set-residency term, which a
+model of compile-time constants has no way to represent.
+
 ## Splitting the blended charge points, and what the joint fit then saw (2026-09-08)
 
 Four charge points priced two or more different shapes under one name. Each was
@@ -1382,8 +1435,8 @@ check changed rather than the constants:
   rather than letting a single instance's rate read as the corpus's.
 
 The two-instance run went from 4 findings to 2, and both survivors are regions no
-compile-time constant can price. They are recorded in `PERF_FINDINGS.md` item 7
-with the standing instruction not to re-scale them.
+compile-time constant can price. They are recorded in "Wide knapsacks do not
+identify the split" below, with the standing instruction not to re-scale them.
 
 All four regression instances hold their bounds on both backends; the exact-tick
 fixtures did not move, and the FFI driver was rebuilt for both.
@@ -2109,6 +2162,13 @@ visit** — an independent corroboration of the 31.6 ns above, from different co
 on a different path — and knapsack at 1.041 ns/tick, i.e. `KNAPSACK_SORT_*` is
 already correctly scaled. It predicts `kemeny` 1.33× low.
 
+> **Superseded 2026-09-08 on the knapsack.** That 1.041 ns/tick was a correct
+> rate over an *incoherent charge point*: `knapsack_sort` then covered five
+> per-variable passes across two files, including the EPT breakpoint sort in
+> `ept.rs`, which is not the knapsack at all. A region rate says nothing about a
+> constant whose name spans unrelated work. See "Splitting the blended charge
+> points" below.
+
 ### The three-instance fit was overfitting
 
 Three MIPLIB instances with unlike shapes, held out and scored against
@@ -2211,10 +2271,12 @@ one item count (`ca_score_candidate` reports `scanned`, not the breakpoint sort;
 `knapsack_sort` reports `n`, not `n log n`), so their `ns/item` is a blend.
 Splitting those is the natural next step.
 
-Queued as `PERF_FINDINGS.md` item 6a. Do **not** implement the three-parameter
-fit as measured — it is refuted. The actionable order is: add the missing shapes
-first (O(nv) clear, column fan-out), then re-fit everything together against a
-holdout set that includes `square47`, `scpn2`, and `a2864-99blp`.
+> **Outcome (2026-09-08).** The splits were made and the joint fit built; see
+> "Splitting the blended charge points" below. The re-fit this entry calls for
+> was then **not** done, deliberately — the budget's cross-instance ns/tick
+> spread is 3.0×, which is what a budget actually promises, so the values were
+> left alone. See "Wide knapsacks do not identify the split" for the decision and
+> its trigger.
 
 MIPLIB instances are available at `miplib-2017/` (symlink to a local checkout,
 1065 instances) and make good holdouts; the four regression instances alone
