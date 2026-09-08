@@ -14,7 +14,7 @@ use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
-    costs::{EPT_ALPHA, KNAPSACK_SORT_ALPHA, KNAPSACK_SORT_BETA},
+    costs::{EPT_ALPHA, EPT_BREAKPOINT_ALPHA, EPT_BREAKPOINT_SORT_ALPHA},
 };
 
 /// Lift a stored `ActiveScalar` dual value into exact `Rational` for the
@@ -741,19 +741,28 @@ pub fn compute_step_size_with_buffers(
         .filter(|&&j| to_r(dir.coeff(j)) != zero)
         .count() as u64;
 
-    if n_nonzero > 0 {
-        let log2n = (u64::BITS - n_nonzero.leading_zeros()) as u64;
-        charge_span!(
-            ticks,
-            KNAPSACK_SORT_ALPHA * n_nonzero * log2n + KNAPSACK_SORT_BETA * n_nonzero,
-            "knapsack_sort",
-            items = n_nonzero
-        );
-    }
-
     let Some(rhs) = effective_rhs(dir, rc_fixed_set) else {
         return EptStepResult::Discard;
     };
+
+    // Charged past the discard arm, which returns before a single breakpoint
+    // is collected. The sort and the two linear passes over the breakpoints
+    // are separate shapes and carry separate constants: sharing one made the
+    // fitted cost a blend whose weight was set by the calibration instance's
+    // own ratio of n to log n.
+    let sort_items = n_nonzero * (u64::BITS - n_nonzero.leading_zeros()) as u64;
+    charge_span!(
+        ticks,
+        EPT_BREAKPOINT_SORT_ALPHA * sort_items,
+        "ept_breakpoint_sort",
+        items = sort_items
+    );
+    charge_span!(
+        ticks,
+        EPT_BREAKPOINT_ALPHA * n_nonzero,
+        "ept_breakpoint_scan",
+        items = n_nonzero
+    );
     // The breakpoint sweep is intrinsically rational (breakpoints are step
     // ratios `rc/c_j` — division is not closed in `Dyadic`), so it runs in exact
     // `Rational`. `effective_rhs` is now native; lift it once for the slope.

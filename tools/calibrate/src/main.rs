@@ -68,11 +68,29 @@ pub struct CalibrationEvent {
 }
 
 /// A region's measured cost, in nanoseconds, per charge call and per work item.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct WorkFit {
     pub per_call_ns: f64,
+    /// Pooled `ns/item` over every charge point in the region — the blend. Kept
+    /// for regions with a single charge point, where it *is* the constant.
     pub per_item_ns: f64,
+    /// One `ns/item` per charge point, named, when the region's occurrences vary
+    /// enough to tell them apart. A region mixing several charge points has no
+    /// single per-item cost, and this is what replaces the pooled figure there.
+    pub per_point_ns: Vec<(String, f64)>,
     pub r_squared: f64,
+}
+
+/// One occurrence of a region: what it cost, and the work its charge points
+/// reported while it ran.
+#[derive(Debug, Clone)]
+pub struct WorkSample {
+    pub calls: f64,
+    /// Items pooled over every charge point — the regressor the single-point fit
+    /// uses, and the blend the multi-point fit replaces.
+    pub items: f64,
+    pub self_ns: f64,
+    pub items_by_point: Vec<(String, f64)>,
 }
 
 /// Per-charge-point statistics from regression.
@@ -474,7 +492,7 @@ pub struct SpanStats {
     /// the *work* fit: regressing duration on counts the solver actually
     /// reported recovers a charge point's constants in nanoseconds directly,
     /// instead of dividing `tick_amount` by the constant under test.
-    pub work_samples: Vec<(f64, f64, f64)>,
+    pub work_samples: Vec<WorkSample>,
     /// Charge instants recorded directly in this region, and the work counts
     /// they reported, summed over occurrences.
     pub self_charge_calls: u64,
@@ -599,35 +617,75 @@ impl SpanStats {
         if self.self_items == 0 || self.work_samples.len() < 3 || !self.fit_is_meaningful() {
             return None;
         }
-        // Normal equations for [calls, items] with no intercept: the region is
-        // entered many times, and a constant term would just absorb per_call.
-        let (mut scc, mut sci, mut sii, mut scd, mut sid, mut sdd) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        for &(c, i, d) in &self.work_samples {
-            scc += c * c;
-            sci += c * i;
-            sii += i * i;
-            scd += c * d;
-            sid += i * d;
-            sdd += d * d;
-        }
-        let det = scc * sii - sci * sci;
-        // Collinear regressors (or a degenerate region): not identifiable. The
-        // test is relative — `det / (scc·sii)` is `1 − r²` for the two
-        // regressors, so this rejects a region whose items-per-call ratio barely
-        // varies across occurrences, where only the sum of the two coefficients
-        // is determined and reporting both would invent precision.
-        if scc <= 0.0 || sii <= 0.0 || det / (scc * sii) < 1e-6 {
-            return None;
-        }
-        let per_call = (sii * scd - sci * sid) / det;
-        let per_item = (scc * sid - sci * scd) / det;
-        // R² against the no-intercept model, so it is comparable to the
-        // residual share of total variation about zero.
-        let ss_res: f64 = self
+        // Regressors: the call count, then one item count per charge point. A
+        // region with a single charge point is the old two-regressor fit; a
+        // region with several is what used to be reported as one pooled
+        // `ns/item` that fitted no constant in it.
+        let mut names: Vec<String> = self.ticks_by_charge.keys().cloned().collect();
+        names.sort();
+        let rows: Vec<(Vec<f64>, f64)> = self
             .work_samples
             .iter()
-            .map(|&(c, i, d)| {
-                let e = d - per_call * c - per_item * i;
+            .map(|s| {
+                let mut x = Vec::with_capacity(names.len() + 1);
+                x.push(s.calls);
+                for name in &names {
+                    x.push(
+                        s.items_by_point
+                            .iter()
+                            .find(|(n, _)| n == name)
+                            .map(|(_, v)| *v)
+                            .unwrap_or(0.0),
+                    );
+                }
+                (x, s.self_ns)
+            })
+            .collect();
+        // No intercept: the region is entered many times, and a constant term
+        // would just absorb the per-call cost.
+        let beta = solve_normal_equations(&rows)?;
+
+        let per_call = beta[0];
+        let per_point: Vec<(String, f64)> = names
+            .iter()
+            .cloned()
+            .zip(beta[1..].iter().copied())
+            .collect();
+        // The pooled per-item figure stays meaningful only where there is one
+        // charge point to pool; with several it is the blend this fit exists to
+        // replace, so it is reported as the weighted mean and the caller is
+        // expected to read the per-point list instead.
+        let per_item = if per_point.len() == 1 {
+            per_point[0].1
+        } else {
+            let total: f64 = self.self_items as f64;
+            if total > 0.0 {
+                per_point
+                    .iter()
+                    .map(|(name, c)| {
+                        let items: f64 = self
+                            .work_samples
+                            .iter()
+                            .filter_map(|s| {
+                                s.items_by_point
+                                    .iter()
+                                    .find(|(n, _)| n == name)
+                                    .map(|(_, v)| *v)
+                            })
+                            .sum();
+                        c * items / total
+                    })
+                    .sum()
+            } else {
+                0.0
+            }
+        };
+
+        let sdd: f64 = rows.iter().map(|(_, d)| d * d).sum();
+        let ss_res: f64 = rows
+            .iter()
+            .map(|(x, d)| {
+                let e = d - x.iter().zip(&beta).map(|(xi, bi)| xi * bi).sum::<f64>();
                 e * e
             })
             .sum();
@@ -635,6 +693,7 @@ impl SpanStats {
         Some(WorkFit {
             per_call_ns: per_call,
             per_item_ns: per_item,
+            per_point_ns: per_point,
             r_squared: r2,
         })
     }
@@ -899,6 +958,97 @@ impl SpanReport {
     }
 }
 
+/// Least-squares solve of `X·β ≈ y` through the normal equations, by Gaussian
+/// elimination with partial pivoting.
+///
+/// Returns `None` when the system is not identifiable — which for this tool is
+/// the common case worth refusing rather than an edge case. Two charge points
+/// whose item counts move together across every occurrence (a per-row cost and a
+/// per-entry cost on rows of near-constant length, say) determine only their
+/// combination, and solving anyway yields two confident numbers whose *sum* is
+/// right and whose split is arbitrary. The pivot ratio below is a cheap proxy
+/// for the conditioning of `XᵀX`: it generalises the `det / (scc·sii)` test the
+/// two-regressor version used, which was exactly `1 − r²` between the two
+/// columns.
+fn solve_normal_equations(rows: &[(Vec<f64>, f64)]) -> Option<Vec<f64>> {
+    /// Smallest tolerated ratio between the weakest and strongest pivot.
+    const MIN_PIVOT_RATIO: f64 = 1e-6;
+
+    let k = rows.first()?.0.len();
+    if k == 0 || rows.len() < k + 1 {
+        return None;
+    }
+    // Augmented normal matrix [XᵀX | Xᵀy].
+    let mut m = vec![vec![0.0f64; k + 1]; k];
+    for (x, d) in rows {
+        for i in 0..k {
+            for j in 0..k {
+                m[i][j] += x[i] * x[j];
+            }
+            m[i][k] += x[i] * d;
+        }
+    }
+    // A column that is all zeros carries no information: the charge point never
+    // reported items here, so its coefficient is not merely ill-determined but
+    // absent. Refuse rather than return a zero that reads as a measurement.
+    if (0..k).any(|i| m[i][i] <= 0.0) {
+        return None;
+    }
+    // Scale each row by its diagonal so the pivot ratio compares like with like;
+    // the columns are counts with wildly different units (calls against millions
+    // of items) and an unscaled pivot ratio would only measure that.
+    let scale: Vec<f64> = (0..k).map(|i| m[i][i].sqrt()).collect();
+    for i in 0..k {
+        for j in 0..k {
+            m[i][j] /= scale[i] * scale[j];
+        }
+        m[i][k] /= scale[i];
+    }
+
+    let mut max_pivot: f64 = 0.0;
+    let mut min_pivot = f64::INFINITY;
+    for col in 0..k {
+        let (piv_row, piv) = (col..k)
+            .map(|r| (r, m[r][col].abs()))
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))?;
+        if piv == 0.0 {
+            return None;
+        }
+        m.swap(col, piv_row);
+        max_pivot = max_pivot.max(piv);
+        min_pivot = min_pivot.min(piv);
+        for r in (col + 1)..k {
+            let f = m[r][col] / m[col][col];
+            if f == 0.0 {
+                continue;
+            }
+            let (above, below) = m.split_at_mut(r);
+            let pivot_row = &above[col];
+            let row = &mut below[0];
+            for (dst, src) in row[col..=k].iter_mut().zip(&pivot_row[col..=k]) {
+                *dst -= f * src;
+            }
+        }
+    }
+    if max_pivot <= 0.0 || min_pivot / max_pivot < MIN_PIVOT_RATIO {
+        return None;
+    }
+
+    let mut beta = vec![0.0f64; k];
+    for i in (0..k).rev() {
+        let mut acc = m[i][k];
+        for j in (i + 1)..k {
+            acc -= m[i][j] * beta[j];
+        }
+        beta[i] = acc / m[i][i];
+    }
+    // Undo the row scaling applied above.
+    for i in 0..k {
+        beta[i] /= scale[i];
+    }
+    Some(beta)
+}
+
 /// A span opened but not yet closed.
 struct OpenSpan {
     name: String,
@@ -909,6 +1059,11 @@ struct OpenSpan {
     self_charge_calls: u64,
     self_items: u64,
     ticks_by_charge: HashMap<String, (u64, u64)>,
+    /// Items reported by each charge point during *this* occurrence. The
+    /// aggregate in `ticks_by_charge` cannot substitute: separating two charge
+    /// points' costs needs their counts to vary against each other across
+    /// occurrences, which only per-occurrence figures show.
+    items_by_charge: HashMap<String, u64>,
 }
 
 /// Build the span tree from one or more traces and aggregate it by span path.
@@ -936,6 +1091,7 @@ pub fn analyze_spans(traces: &[Vec<CalibrationEvent>]) -> SpanReport {
                         let slot = top.ticks_by_charge.entry(ev.name.clone()).or_default();
                         slot.0 += ev.tick_amount;
                         slot.1 += 1;
+                        *top.items_by_charge.entry(ev.name.clone()).or_default() += ev.items;
                     }
                     None => report.unattributed_ticks += ev.tick_amount,
                 },
@@ -949,6 +1105,7 @@ pub fn analyze_spans(traces: &[Vec<CalibrationEvent>]) -> SpanReport {
                         self_charge_calls: 0,
                         self_items: 0,
                         ticks_by_charge: HashMap::new(),
+                        items_by_charge: HashMap::new(),
                     });
                     // Reserve the ordinal on entry, so the report lists a parent
                     // before its children even though spans close innermost-first.
@@ -1077,11 +1234,18 @@ fn close_span(
     // Self time, not total: the charge counts below are this region's own, so
     // regressing them on a duration that includes nested children would price
     // the children's work into this region's constants.
-    entry.work_samples.push((
-        closed.self_charge_calls as f64,
-        closed.self_items as f64,
-        duration.saturating_sub(closed.child_ns) as f64,
-    ));
+    let mut items_by_point: Vec<(String, f64)> = closed
+        .items_by_charge
+        .iter()
+        .map(|(name, items)| (name.clone(), *items as f64))
+        .collect();
+    items_by_point.sort_by(|a, b| a.0.cmp(&b.0));
+    entry.work_samples.push(WorkSample {
+        calls: closed.self_charge_calls as f64,
+        items: closed.self_items as f64,
+        self_ns: duration.saturating_sub(closed.child_ns) as f64,
+        items_by_point,
+    });
     for (charge, (amount, count)) in closed.ticks_by_charge {
         let slot = entry.ticks_by_charge.entry(charge).or_default();
         slot.0 += amount;
@@ -1266,27 +1430,97 @@ fn print_span_report(
             "Region", "ns/call", "ns/item", "R²"
         );
         for (st, fit) in fitted {
-            let mut names: Vec<&String> = st.ticks_by_charge.keys().collect();
-            names.sort();
-            let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+            let single = fit.per_point_ns.len() == 1;
+            // A negative per-item cost is not a small number, it is an
+            // impossible one: no count saves time by being larger. It means the
+            // joint fit put its weight on a difference between charge points
+            // that nearly move together, and cleared the conditioning guard
+            // only narrowly. One negative coefficient condemns the whole split
+            // rather than its own term alone — the other costs come out of the
+            // same solve, balanced against it.
+            let identified = fit.per_point_ns.iter().all(|(_, ns)| *ns >= 0.0);
             println!(
                 "  {:<28} {:>12.2} {:>12.3} {:>8.4}  {}",
                 st.name(),
                 fit.per_call_ns,
                 fit.per_item_ns,
                 fit.r_squared,
-                names.join(", ")
+                if single {
+                    fit.per_point_ns[0].0.clone()
+                } else if identified {
+                    format!("{} charge points, fitted below", fit.per_point_ns.len())
+                } else {
+                    format!(
+                        "{} charge points, split NOT identified",
+                        fit.per_point_ns.len()
+                    )
+                }
             );
+            // Each charge point's own ns/item, which is the number its constant
+            // should equal. Printed only where there is more than one, since with
+            // one it is the pooled figure already in the row above.
+            if !single {
+                for (name, ns) in &fit.per_point_ns {
+                    println!(
+                        "  {:<28} {:>12} {:>12.3}{}",
+                        format!("    {name}"),
+                        "",
+                        ns,
+                        if identified { "" } else { "  ?" }
+                    );
+                }
+            }
         }
         println!(
-            "  A region with one charge point reads its constants directly:\n\
-             \x20   BETA tracks ns/call, ALPHA tracks ns/item, both at 1 tick ≈ 1 ns.\n\
+            "  ns/item is the cost of one item the charge point reported, so it is\n\
+             \x20   what that point's ALPHA should equal at 1 tick ≈ 1 ns; ns/call is\n\
+             \x20   the region's fixed cost per entry and tracks BETA.\n\
+             \x20 A region's charge points are fitted jointly, each item count its own\n\
+             \x20   regressor, so a region mixing several still yields one constant per\n\
+             \x20   point rather than a blend. That needs their counts to move against\n\
+             \x20   each other across occurrences: where they do not, the split is not\n\
+             \x20   determined and the region is withheld from this table entirely\n\
+             \x20   rather than shown with a confident arbitrary one.\n\
+             \x20 A split marked NOT identified returned a negative cost for one of its\n\
+             \x20   points, which no amount of work can have. Its counts move together\n\
+             \x20   too closely for the guard to have caught; read none of that region's\n\
+             \x20   per-point figures, not merely the negative one.\n\
              \x20 A negative ns/call means the fixed cost is not separately identified —\n\
              \x20   usually the call count barely varies across occurrences. The ns/item\n\
-             \x20   figure is still usable; the ns/call one is not.\n\
-             \x20 A region listed with several charge points fits their blend, not any\n\
-             \x20   one constant, and its ns/item mixes whatever they each count."
+             \x20   figures are still usable; the ns/call one is not."
         );
+
+        // Regions that report work but whose split is not determined. Listing
+        // them matters: they used to appear above with a pooled `ns/item` that
+        // fitted no constant, and dropping them silently would read as the tool
+        // losing regions rather than declining to invent a number.
+        let withheld: Vec<&SpanStats> = report
+            .spans
+            .iter()
+            .filter(|s| {
+                s.self_items > 0
+                    && s.work_samples.len() >= 3
+                    && s.fit_is_meaningful()
+                    && s.work_fit().is_none()
+            })
+            .collect();
+        if !withheld.is_empty() {
+            println!(
+                "  Not fitted — these report work, but their charge points' counts move\n\
+                 \x20 together across every occurrence, so only a combination of their\n\
+                 \x20 costs is determined. Separate them by finding a workload that\n\
+                 \x20 drives one to zero, or by giving them their own regions:"
+            );
+            for st in withheld {
+                let mut names: Vec<&str> = st.ticks_by_charge.keys().map(|n| n.as_str()).collect();
+                names.sort_unstable();
+                println!(
+                    "  {:<28} {}",
+                    format!("    {}", st.name()),
+                    names.join(", ")
+                );
+            }
+        }
     }
 
     let mixed: Vec<&SpanStats> = report
@@ -1295,7 +1529,10 @@ fn print_span_report(
         .filter(|s| s.ticks_by_charge.len() > 1)
         .collect();
     if !mixed.is_empty() {
-        println!("\nRegions mixing charge points — no single constant is fitted by their rate:");
+        println!(
+            "\nRegions mixing charge points — their ns/tick is a blend of several\n\
+             constants; the table above fits each one separately:"
+        );
         for st in mixed {
             let mut parts: Vec<(&String, &(u64, u64))> = st.ticks_by_charge.iter().collect();
             parts.sort_by_key(|(name, v)| (std::cmp::Reverse(v.0), (*name).clone()));
@@ -1763,6 +2000,16 @@ mod tests {
         }
     }
 
+    fn work(name: &str, ts: u64, ticks: u64, items: u64) -> CalibrationEvent {
+        CalibrationEvent {
+            kind: EventKind::Instant,
+            name: name.into(),
+            timestamp_ns: ts,
+            tick_amount: ticks,
+            items,
+        }
+    }
+
     fn begin(name: &str, ts: u64) -> CalibrationEvent {
         CalibrationEvent {
             kind: EventKind::SliceBegin,
@@ -2119,6 +2366,85 @@ mod tests {
         assert_eq!(work.count, 2, "slice boundaries are not charge points");
         assert_eq!(work.total_time_ns, 3_000);
         assert_eq!(work.total_ticks, 30);
+    }
+
+    #[test]
+    fn two_charge_points_in_one_region_are_fitted_to_their_own_costs() {
+        // The knapsack shape: a sort charging one quantity and a linear pass
+        // charging another, in the same region. Pooling their items fits one
+        // number to two costs; regressing on each separately recovers both.
+        // Here the sort costs 5 ns/item and the scan 2 ns/item, and the item
+        // counts are deliberately not proportional across occurrences — that is
+        // the variation the split is identified from.
+        let mut trace = vec![begin("solve", 0)];
+        let mut t = 0u64;
+        // Occurrences are scaled into the tens of microseconds: below ~10 µs
+        // apiece the fit is withheld as timer noise, and a test that tripped
+        // that would pass for the wrong reason.
+        for (sort_items, scan_items) in [
+            (10_000u64, 1_000u64),
+            (10_000, 90_000),
+            (80_000, 5_000),
+            (30_000, 30_000),
+            (5_000, 100_000),
+            (90_000, 10_000),
+        ] {
+            let dur = 5 * sort_items + 2 * scan_items;
+            trace.push(begin("knapsack", t));
+            trace.push(work("sort", t + 1, 1, sort_items));
+            trace.push(work("scan", t + 2, 1, scan_items));
+            t += dur;
+            trace.push(end("knapsack", t));
+        }
+        trace.push(end("solve", t));
+
+        let report = analyze_spans(&[trace]);
+        let region = span(&report, &["solve", "knapsack"]);
+        let fit = region.work_fit().expect("two counts that move apart");
+
+        let by = |n: &str| {
+            fit.per_point_ns
+                .iter()
+                .find(|(name, _)| name == n)
+                .map(|(_, v)| *v)
+                .expect("charge point fitted")
+        };
+        assert!((by("sort") - 5.0).abs() < 1e-6, "sort: {}", by("sort"));
+        assert!((by("scan") - 2.0).abs() < 1e-6, "scan: {}", by("scan"));
+    }
+
+    #[test]
+    fn charge_points_whose_counts_move_together_are_withheld_not_split_arbitrarily() {
+        // Same two points, but every occurrence reports about twice as many scan
+        // items as sort items. Only the combination is determined — 5·n + 2·2n
+        // is indistinguishable from 1·n + 4·2n — so any split the solver
+        // returned would be an artefact. The region is withheld instead.
+        //
+        // The ratio is perturbed rather than exact on purpose. Exactly
+        // proportional columns make the normal matrix singular and a pivot lands
+        // on zero, which any solver notices; real measurements are never that
+        // tidy, and it is the *nearly* singular case the conditioning guard has
+        // to catch. The jitter here is ~1e-4 of the count, which leaves the
+        // system solvable and its answer meaningless.
+        let mut trace = vec![begin("solve", 0)];
+        let mut t = 0u64;
+        for (round, sort_items) in [10_000u64, 25_000, 40_000, 70_000, 90_000, 130_000]
+            .into_iter()
+            .enumerate()
+        {
+            let scan_items = 2 * sort_items + round as u64 % 3;
+            let dur = 5 * sort_items + 2 * scan_items;
+            trace.push(begin("knapsack", t));
+            trace.push(work("sort", t + 1, 1, sort_items));
+            trace.push(work("scan", t + 2, 1, scan_items));
+            t += dur;
+            trace.push(end("knapsack", t));
+        }
+        trace.push(end("solve", t));
+
+        let report = analyze_spans(&[trace]);
+        let region = span(&report, &["solve", "knapsack"]);
+        assert!(region.work_fit().is_none());
     }
 
     #[test]

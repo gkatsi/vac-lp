@@ -1040,6 +1040,82 @@ numbers here worth quoting; the ns/tick figures are not resolvable at this
 region's size. Retain the fix on the argument that ticks should price work
 actually performed — not on a measured improvement, because there isn't one.
 
+## Splitting the blended charge points, and what the joint fit then saw (2026-09-08)
+
+Four charge points priced two or more different shapes under one name. Each was
+split, and `vac-calibrate` was taught to fit a region's points *jointly* — one
+regressor per point, so a mixed region yields a constant each rather than a
+pooled `ns/item` that fits none of them.
+
+**The tool change.** `work_fit` builds one column per charge point from the item
+counts that point reported, plus the region's call count, and solves the normal
+equations with diagonal scaling and partial pivoting. Collinear columns are
+rejected on a pivot-ratio test rather than split arbitrarily: a region whose
+points move together on every occurrence is withheld and its point names listed,
+which is the honest answer and, as it turns out, the common one.
+`propagation`, `replay` and `foic_pass` are all withheld.
+
+**`ca_score_candidate` → `ca_score_scan` + `ca_score_sort`.** The clean case. The
+blend fitted 24.5 ns per scanned entry; split, the walk is **14–17 ns/entry** and
+the sort **0.4–0.7 ns per `b·log₂b` unit** (R² 0.98). Note the blend lies
+*outside* both: pooling forced the sort's ticks — 92% of the region's charge — to
+be explained by the walk's item count. Both constants are currently 2.
+
+Those are ranges over two runs, not rounding. The split is firmly identified —
+the walk costs tens of times the sort unit in both — but at 66 ms of region self
+time its *scale* moves ±25% between runs, which is the usual caution about a
+single calibration run at region scale and applies to a joint fit exactly as it
+does to a pooled one. Re-pricing needs repeated runs, not one.
+
+**`knapsack_sort` was two charge points in two files.** `compute_step_size`
+priced the EPT breakpoint sort with the knapsack's constants *and emitted it under
+the knapsack's name*, so every fit ever run pooled two unrelated pieces of work:
+one sorts exact `Rational` step ratios, the other native keys. Nothing in the
+coverage, R² or rate checks can see this — to the tool they were one point
+appearing in several regions. Now `ept_breakpoint_sort` / `ept_breakpoint_scan`,
+charged past the discard arm that used to return before a breakpoint was
+collected. The sort fits at 13.5–15.0 ns/unit against a constant of 7; the scan
+term is **not identified** (−59 and −78 ns on two runs), `n` and `n·log₂n` not
+moving far enough apart over one instance's range of `n`. A negative cost is the
+tell that the pivot-ratio guard let a near-collinear pair through, and it
+condemns the sort figure beside it too — both come out of the same solve.
+
+**The knapsack's own split is the substantive finding.** Its single constant hid
+five per-variable passes; it is now four points — `knapsack_sort` (`n·log₂n`),
+`knapsack_linear` (the transform and pricing loops, unconditional and therefore
+deliberately inseparable), `knapsack_scan` (charged after the greedy loop against
+its true trip count), and `knapsack_fallback` (the interval reconstruction, only
+when the scan did not pin the dual). The counts that came back:
+
+| point | calls (propagation) | mean ticks | implied items |
+|---|---|---|---|
+| `knapsack_sort` | 5,380,366 | 94.38 | 13.5 sort-units |
+| `knapsack_linear` | 5,380,366 | 14.68 | **n ≈ 2.9** |
+| `knapsack_fallback` | 5,267,435 (97.9%) | 4.43 | n |
+| `knapsack_scan` | 5,380,366 | 2.14 | **≈ 1.1 entries** |
+
+The largest charge point in the whole model is an `n·log₂n` sort of a
+**three-element array**, taking 82% of the knapsack's 115.6 ticks per call. The
+greedy scan reaches about one entry before breaking, so the old `β·n` was
+charging `n` for a loop that walks one. What the sort term is actually pricing is
+the fixed cost of entering the knapsack 5.4 M times, for which the model has no
+flat constant at all. At `n ≈ 3` the flat, linear and `n log n` shapes are
+near-collinear, so no fit over this corpus can apportion them — that needs a
+workload with wide knapsacks, and it is the head of the re-pricing work.
+
+**Values were apportioned, not re-fitted.** Splitting a constant requires
+dividing it: `KNAPSACK_SORT_BETA`'s 7 became `knapsack_linear` 5 + `knapsack_scan`
+2 + `knapsack_fallback` 2, which holds the per-call total roughly where it was.
+No *new* constant was introduced and no existing value was re-scaled. The
+measured re-pricing is a separate, single, deliberate step (`PERF_FINDINGS.md`
+item 6a) — the constants above are known to be 2× to 7× off, and changing them
+piecemeal would invalidate `probe_tick_budget` twice.
+
+Tick totals move (the charges now sit past the discard arm and price the scan's
+real trip count); bounds do not — the regression corpus is bit-identical across
+all 11 rows on both backends, no budget being imposed. The exact-tick FFI
+fixtures were re-pinned and both drivers rebuilt.
+
 ## Pinning the upper-bound path (2026-09-08)
 
 The regression corpus solved every instance as a raw relaxation, so nothing in it

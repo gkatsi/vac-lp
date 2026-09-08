@@ -15,9 +15,30 @@
 /// low R² is missing a term. Constants are relative to each other; scaling them
 /// all by a common factor only changes what a budget number buys.
 pub mod costs {
-    /// Knapsack sort: α·n·log₂(n) + β·n where n = free variables
+    /// Knapsack sort: α per n·log₂(n) comparison-unit, n = free variables.
     pub const KNAPSACK_SORT_ALPHA: u64 = 7;
-    pub const KNAPSACK_SORT_BETA: u64 = 7;
+    /// The two passes the knapsack makes over every variable on every call —
+    /// the sign transform on the way in, the reduced-cost pricing loop on the
+    /// way out. One constant covers both deliberately: they run the same
+    /// number of times on every call, so no workload separates them and a
+    /// constant each would be unidentifiable.
+    pub const KNAPSACK_LINEAR_ALPHA: u64 = 5;
+    /// Greedy fill, per entry the scan actually reached. It breaks at the
+    /// split variable, typically far short of n, so this is charged after the
+    /// loop against its true trip count rather than up front against n.
+    pub const KNAPSACK_SCAN_ALPHA: u64 = 2;
+    /// EPT breakpoint sweep: α per n·log₂(n) sort-unit, β per breakpoint for
+    /// the collect and sweep passes; n = direction entries with a non-zero
+    /// coefficient. This shared the knapsack's constants and its charge-point
+    /// name until the fit was asked to separate them: it is a different piece
+    /// of work, sorting exact `Rational` step ratios where the knapsack sorts
+    /// native keys, and the two do not agree on a price.
+    pub const EPT_BREAKPOINT_SORT_ALPHA: u64 = 7;
+    pub const EPT_BREAKPOINT_ALPHA: u64 = 7;
+    /// Dual reconstruction from the feasibility interval: one further pass
+    /// over every variable, run only when the greedy scan did not pin the
+    /// dual itself.
+    pub const KNAPSACK_FALLBACK_ALPHA: u64 = 2;
     /// Constraint propagation: α·nnz per forcing scan, β per propagator call.
     pub const PROP_ALPHA: u64 = 3;
     pub const PROP_BETA: u64 = 8;

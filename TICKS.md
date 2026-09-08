@@ -105,9 +105,22 @@ out put them at 29.3 and 4.0 ns/tick — a 7× spread under one constant
 (*Tick re-fit*). `vac-calibrate` flags regions that mix charge points: their
 aggregate rate fits no single constant, so read the per-charge-point split.
 
-Still blended, and known: `ca_score_candidate` reports `scanned` but its formula
-also carries the sort's `b log b`, and `knapsack_sort` reports `n`, not
-`n log n`. Their `ns/item` is a blend until split.
+Splitting those two settled how wrong a blend can be. `ca_score_candidate`
+reported `scanned` while its formula also carried the sort's `b log b`; under one
+name it fitted 24.5 ns per scanned entry, and under two it fitted **13.8 ns for
+the walk and 0.71 ns for the sort unit** — the blend was not between them, it was
+outside them, because the pooled fit had to explain the sort's ticks using the
+walk's item count.
+
+**A charge point can borrow another's name, and nothing will say so.**
+`compute_step_size` priced the EPT breakpoint sort with `KNAPSACK_SORT_ALPHA`
+and emitted it as `"knapsack_sort"`. It is not the knapsack: it sorts exact
+`Rational` step ratios where the knapsack sorts native keys. Every fit ever run
+pooled the two, and no coverage, R², or rate check can detect it — to the tool
+they are one charge point that happens to appear in several regions. It surfaced
+only when the knapsack's own split gave `knapsack_sort` a different item count
+and the name turned up in `ept_step_size` still carrying the old one. **Grep a
+charge point's name before reusing its constant.**
 
 **Two passes over the same quantity cannot share a constant, even in
 principle.** `conflict_analysis` walked the conflicting row twice — once to mark
@@ -246,6 +259,37 @@ because one probes a 25 k-variable `is_fixed` array that stays resident and the
 other a 158 k one that does not. Working-set residency is not expressible in a
 compile-time constant. **Record such a region and leave it alone** — re-scaling it
 to flatter the merged number breaks the instance the constant was fitted on.
+
+### Fit a region's points jointly, and distrust a negative cost
+
+`vac-calibrate` regresses a region's self time on one item count per charge
+point, so a region mixing several yields a constant each rather than a blend.
+That needs the counts to move *against* each other: where they do not, only a
+combination is determined. The tool withholds those regions and names their
+points, rather than printing an arbitrary split — `propagation`, `replay` and
+`foic_pass` are all withheld, their points moving together on every occurrence.
+
+The guard is a pivot-ratio conditioning test, and it is not airtight. When it
+lets a near-collinear pair through, the tell is a **negative** per-item cost: no
+count saves time by being larger. `ept_breakpoint_scan` fits at −59 ns beside a
+sort term on the same `n`, because `n` and `n·log₂n` barely move apart over one
+instance's range of `n`. Read no per-point figure from such a region, not merely
+the negative one — the others come out of the same solve, balanced against it.
+
+### Check the mean item count before believing a shape
+
+`knapsack_sort` is the largest single charge point in the model: 42% of
+`propagation`'s ticks, 5.4 M calls. Splitting the knapsack's passes apart showed
+its mean call carries **~3 variables** — `knapsack_linear` averages 14.7 ticks at
+5/item — and that the greedy scan reaches about **one** entry before breaking.
+An `n·log₂n` term is nonetheless taking 82% of the knapsack's charge (94.4 of
+115.6 ticks per call). Sorting three elements does not cost 94 ticks; what that
+term is really pricing is the per-call cost of entering the knapsack at all,
+for which the model has no flat constant. **A term whose shape is right can still
+be carrying work of a different shape entirely, and only the item count says so.**
+At `n ≈ 3` the flat, linear and `n log n` terms are near-collinear, so no fit
+over this corpus can apportion them; identifying it needs a workload whose
+knapsacks are wide.
 
 ### Diagnostics are counted, not charged
 

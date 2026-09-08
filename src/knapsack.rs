@@ -23,7 +23,9 @@ use crate::model::VarId;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
-    costs::{KNAPSACK_SORT_ALPHA, KNAPSACK_SORT_BETA},
+    costs::{
+        KNAPSACK_FALLBACK_ALPHA, KNAPSACK_LINEAR_ALPHA, KNAPSACK_SCAN_ALPHA, KNAPSACK_SORT_ALPHA,
+    },
 };
 
 pub struct KnapsackVar {
@@ -99,17 +101,6 @@ pub fn solve_knapsack_with_buffers(
 ) -> ActiveScalar {
     buffers.forced.clear();
 
-    let n = vars.len() as u64;
-    if n > 0 {
-        let log2n = u64::BITS as u64 - n.leading_zeros() as u64;
-        charge_span!(
-            ticks,
-            KNAPSACK_SORT_ALPHA * n * log2n + KNAPSACK_SORT_BETA * n,
-            "knapsack_sort",
-            items = n
-        );
-    }
-
     buffers.transformed.clear();
     buffers.transformed.reserve(vars.len());
     let mut transformed_residual = residual;
@@ -148,6 +139,7 @@ pub fn solve_knapsack_with_buffers(
         rc_slack,
         transformed_residual,
         &mut buffers.forced,
+        ticks,
     )
 }
 
@@ -156,9 +148,32 @@ fn solve_positive_knapsack(
     rc_slack: Option<ActiveScalar>,
     residual: ActiveScalar,
     forced: &mut Vec<(VarId, bool)>,
+    ticks: &mut TickCounter,
 ) -> ActiveScalar {
     debug_assert!(vars.iter().all(|v| v.w_j >= 0));
     let has_complements = vars.iter().any(|v| v.complemented);
+
+    // Four passes over the variables happen between here and the return, and
+    // they do not share a shape: the sort is n·log n, two are unconditionally
+    // linear, one stops early, and one runs only on a branch. Charging them
+    // under a single name is what made the old `knapsack_sort` constant fit no
+    // instance but the one it was fitted on. The charges are placed where the
+    // work is known to have happened — the sort and the linear passes are
+    // certain from here, the other two are charged after they run.
+    let n = vars.len() as u64;
+    let sort_items = n * (u64::BITS as u64 - n.leading_zeros() as u64);
+    charge_span!(
+        ticks,
+        KNAPSACK_SORT_ALPHA * sort_items,
+        "knapsack_sort",
+        items = sort_items
+    );
+    charge_span!(
+        ticks,
+        KNAPSACK_LINEAR_ALPHA * n,
+        "knapsack_linear",
+        items = n
+    );
 
     // Order by ratio. When both ratios are representable (always on `Rational`,
     // and the dyadic-friendly case otherwise) compare the precomputed values
@@ -193,7 +208,9 @@ fn solve_positive_knapsack(
     //
     // After exact fill (remaining = 0) with an inequality, the scan
     // continues into Phase B so that cheap-enough variables are not missed.
+    let mut scanned: u64 = 0;
     'scan: for (i, v) in vars.iter_mut().enumerate() {
+        scanned += 1;
         let contribution = ActiveScalar::from(v.w_j);
 
         if remaining > zero {
@@ -269,6 +286,13 @@ fn solve_positive_knapsack(
             }
         }
     }
+
+    charge_span!(
+        ticks,
+        KNAPSACK_SCAN_ALPHA * scanned,
+        "knapsack_scan",
+        items = scanned
+    );
 
     // ── Determine y_c ──────────────────────────────────────────────────────
     let used_fallback = y_c.is_none();
@@ -355,6 +379,15 @@ fn solve_positive_knapsack(
             (None, None) => zero,
         }
     });
+
+    if used_fallback {
+        charge_span!(
+            ticks,
+            KNAPSACK_FALLBACK_ALPHA * n,
+            "knapsack_fallback",
+            items = n
+        );
+    }
 
     // Fallback / Phase-B / complemented-split prices do not in general pin the
     // reduced-cost sign of complemented literals. Keep the old conservative

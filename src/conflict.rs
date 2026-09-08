@@ -561,9 +561,21 @@ impl ConflictBuffers {
         };
         charge_span!(
             ticks,
-            CA_SCORE_ALPHA * scanned + CA_SCORE_SORT_ALPHA * breakpoints * log2b,
-            "ca_score_candidate",
+            CA_SCORE_ALPHA * scanned,
+            "ca_score_scan",
             items = scanned
+        );
+        // The walk is linear in the direction's support and the sort is not,
+        // so they are charged apart. Under one name the fit sees a single item
+        // count and returns a blend of the two costs, weighted by whichever
+        // ratio of support to breakpoints the calibration instance happened to
+        // have — a number that then holds on no other instance.
+        let sort_items = breakpoints * log2b;
+        charge_span!(
+            ticks,
+            CA_SCORE_SORT_ALPHA * sort_items,
+            "ca_score_sort",
+            items = sort_items
         );
         candidate_proxy_score(dir, rc, rc_fixed_set, &mut self.candidate_breakpoints)
     }

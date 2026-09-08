@@ -144,10 +144,26 @@ Both landed the same day (see `NOTEBOOK.md`). `charge_span!` also gained an
 work instead of inverting `tick_amount` by the constant under test — use that
 for any further re-fit rather than hand-solving region equations.
 
-Remaining in this item: splitting the charge points that mix two shapes under one
-name (`ca_score_candidate` reports only `scanned`, not the breakpoint sort;
-`knapsack_sort` reports `n`, not `n log n`), whose `ns/item` is a blend until
-split. The uncharged regions (old item 6) and the O(nc) shape are done — see
+The charge points that mixed two shapes under one name are now **split**, and
+`vac-calibrate` fits a region's points jointly rather than pooling them (see
+`NOTEBOOK.md`, "Splitting the blended charge points"). `ca_score_candidate`
+became `ca_score_scan` + `ca_score_sort`; `knapsack_sort` became four points; and
+the EPT breakpoint sort, which had been borrowing the knapsack's constants *and
+its charge-point name*, became `ept_breakpoint_sort` + `ept_breakpoint_scan`.
+Values were apportioned, not re-fitted — no constant was re-scaled, so the
+re-pricing below is unaffected and still to do.
+
+**Start the re-pricing with the knapsack's missing flat term.** The split showed
+`knapsack_sort` — the largest single charge point in the model, 42% of
+`propagation`'s ticks over 5.4 M calls — is an `n·log₂n` term applied to a mean
+`n` of **~3**, taking 82% of the knapsack's 115.6 ticks per call. It is pricing
+the fixed cost of entering the knapsack, for which there is no constant. At
+`n ≈ 3` the flat, linear and `n log n` shapes are near-collinear, so identifying
+it needs a workload with **wide** knapsacks; the four regression instances cannot
+do it. This is the same "missing shape, not a mispriced one" failure this item is
+named for, in the term the item's own caveats told us to leave alone (see below).
+
+The uncharged regions (old item 6) and the O(nc) shape are done — see
 `NOTEBOOK.md`, "Item 6: the VAC-loop maintenance regions priced". Coverage is now
 0.5% / 0.8% / 2.2% uncharged on `problem.lp` / the ub path / `af-synthesis`, and
 `af-synthesis`'s average came in from 3.26–3.68 to 2.541 ns/tick, so the
@@ -160,7 +176,11 @@ Further caveats:
   then buy ~4× less work again, ~11× cumulative with the previous re-fit. If this
   lands, rescale **once, deliberately**, and re-derive `probe_tick_budget` in
   `instances/miplib-2017-interesting.csv` — it is already stale by 2.7×.
-- `KNAPSACK_SORT_*` measured 1.041 ns/tick. It is correctly scaled; leave it.
+- ~~`KNAPSACK_SORT_*` measured 1.041 ns/tick. It is correctly scaled; leave it.~~
+  **Withdrawn.** That rate was measured on a charge point that covered five
+  per-variable passes across two files, including work in `ept.rs` that is not
+  the knapsack at all. A correct region rate over an incoherent charge point says
+  nothing about the constant; see the paragraph above.
 - Do **not** add a cache-line or "modulo 256" surcharge for long rows. It is
   collinear with the per-entry term (lines spanned ∝ nnz), so it is
   unidentifiable, and at 0.76 ns/entry the data says long rows already amortize —
@@ -169,7 +189,10 @@ Further caveats:
   The four regression instances cannot falsify a three-parameter model; pick
   holdouts that vary *shape* — many variables, high column degree, long rows —
   not just size.
-- **Make `vac-calibrate` report cross-trace dispersion.** Given several
+- ~~**Make `vac-calibrate` report cross-trace dispersion.**~~ **Done** — the tool
+  tests dispersion before the level, prints the per-trace breakdown on every
+  finding, and says when fewer traces timed a region than the run has. Kept here
+  for the reasoning: given several
   instances it pools them into one average per region, so a region costing
   1 ns/tick on one instance and 25 on another reports a comfortable middle and
   nothing looks wrong — the disagreement only became visible by running each
@@ -177,7 +200,10 @@ Further caveats:
   the supplied traces, and flag any region whose rate varies by more than some
   factor. That is worth more than adding repeated runs: repeats would quantify
   run-to-run noise, but pooled *cross-instance* disagreement is the error that
-  actually misleads, and it is already in the data the tool has.
+  actually misleads, and it is already in the data the tool has. The repeats it
+  argues against are, however, now needed for the re-pricing itself: two runs put
+  `ca_score_scan` at 13.8 and 17.4 ns/entry. Cross-instance disagreement was the
+  right thing to chase first; it is not the only error left.
 
 ## 6b. Remaining upper-bound coverage
 
