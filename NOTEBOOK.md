@@ -1040,6 +1040,54 @@ numbers here worth quoting; the ns/tick figures are not resolvable at this
 region's size. Retain the fix on the argument that ticks should price work
 actually performed — not on a measured improvement, because there isn't one.
 
+## Pinning the upper-bound path (2026-09-08)
+
+The regression corpus solved every instance as a raw relaxation, so nothing in it
+reached reduced-cost fixing, bound-consistency forcing, or the Farkas ray behind
+an `infeasible` verdict. Those are the paths where a defect is *silent* — an
+over-fixing produces a wrong bound rather than a slow one — and the one real bug
+of that shape (the complement-encoded rc-fixing predicate) was caught by VeriPB,
+not by any test.
+
+`scripts/regression.sh` gained an optional fifth manifest column of extra solver
+arguments, so one instance can be pinned under several configurations. Seven
+upper-bound rows were added to both backends' manifests:
+
+| instance | `--upper-bound` | dyadic result | unbounded |
+|---|---:|---|---|
+| `very-long-running` | 29600 | infeasible | 29599.5 |
+| | 40000 | 29615.625 | |
+| `af-synthesis` | 12 | infeasible | 10.390245 |
+| `judgment-aggregation` | 426 | 424.791667 | 425.458333 |
+| `problem` | 148000 | 147925.142517 | 147918.75 |
+| | 150000 | 147934.937692 | |
+| | 200000 | 147932.721398 | |
+
+Every row pins a value no other row produces. The two `infeasible` rows sit below
+their instance's optimum, so they pin that the solver still *proves* it: a change
+that weakens the bound enough to lose the proof reports a bound there and fails.
+
+**The bound is not monotone in the upper bound**, which is why three values are
+pinned on `problem.lp` rather than one. The *tightest* of them, 148000, yields
+the *weakest* bound — below both 150000 and 200000. A smaller gap does fix more
+variables, but reduced-cost fixing is incomplete and the fixings change the
+trajectory, so which variables are fixed and in what order decides the fixpoint
+reached; more fixing is not more bound. (The 150000-versus-200000 pair runs the
+expected way round and is the unremarkable half of the table.)
+
+Cost: the suite goes from 4 rows to 11, 15 s to 42 s on the dyadic backend and
+17 s to 68 s on the rational one. Both CI regression jobs still finish inside two
+minutes between them.
+
+**What this does not cover**, recorded because the gap is easy to mistake for
+closed. Every corpus instance has a non-negative objective, so no choice of upper
+bound exercises the complement-encoded predicate where the bug actually was; that
+needs a derived instance, not a configuration. And the rows pin the final bound,
+so an over-fixing that happens not to move it would pass — the sharper check for
+that is the certificate, not the manifest. It also does nothing for item 4's
+design question: `problem.lp` remains the only instance spending real time in the
+scan.
+
 ## Retiring a generation instead of walking the queue (2026-09-08)
 
 Charging `PropQueue::clear` for the occurrences it walks (previous entry) made

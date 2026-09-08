@@ -77,12 +77,28 @@ long as it is refreshed upward for the step's dirty columns: the array bounds
 `|rc[j]|` from above and every other writer (`bank_forced_value`) only shrinks
 the magnitude. Check that claim against every writer before relying on it.
 
+The path is now *protected* but still not *represented*. Seven upper-bound rows
+were added to the regression corpus on 2026-09-08 (`NOTEBOOK.md`, "Pinning the
+upper-bound path"), so a change that alters rc-fixing, BC-forcing, or the
+infeasibility proof fails a bound regression rather than passing silently. What
+that did not change is the workload:
+
 **Do not build a blocked or bucketed skip structure yet**: it would work (only
-0.49% of 512-column blocks hold a fixable column at ub=150000), but only one
-corpus instance runs long enough under an upper bound to justify the design. Add
-upper-bound-exercising instances to the regression corpus first — the corpus
-still does not exercise this path at all, so nothing here is protected by a
-bound regression.
+0.49% of 512-column blocks hold a fixable column at ub=150000), but `problem.lp`
+is still the only corpus instance that spends real time in the scan — af adds
+nothing under a bound, `very-long-running` finishes in 10 ms, and `judgment`
+moves at one upper bound only. Designing a skip structure against a single
+workload is what the earlier heap experiment did, and it measured a wash. Source
+instances that are large *and* long-running under an upper bound before
+designing to them.
+
+Two holes the new rows cannot fill, both needing instances rather than
+configurations: every corpus instance has a non-negative objective, so the
+complement-encoded rc-fixing predicate (`objective_ceiling = ub − Σmin(obj)`) is
+still uncovered — that is where a real over-fixing bug lived, and VeriPB caught
+it, not the corpus; and the rows pin the final bound, so an over-fixing that
+happens not to move it would pass. A derived instance (complement some columns of
+an existing one) closes the first cheaply.
 
 ## 5. Parser work
 

@@ -8,6 +8,11 @@
 # any divergence is a genuine regression (or an intended bound change that must be
 # reflected in the manifest).
 #
+# A manifest row may carry a fifth column of extra solver arguments, so the same
+# instance can be pinned under several configurations — that is how the
+# upper-bound path (reduced-cost fixing, bound-consistency forcing, and the
+# infeasibility proof) is covered, since no unbounded solve reaches it.
+#
 # The backend selects the binary and the manifest together: the two backends
 # converge to different exact bounds, so a binary checked against the other
 # backend's manifest reports failures that are not regressions.
@@ -85,27 +90,36 @@ failed_names=()
 # jq dependency in the CI image.
 json_field() { grep -o "\"$2\":[0-9]*" <<<"$1" | head -1 | cut -d: -f2; }
 
-while IFS=$'\t' read -r file stop num den; do
+while IFS=$'\t' read -r file stop num den args; do
     [[ -z "${file:-}" || "${file:0:1}" == "#" ]] && continue
+
+    # Optional fifth column: extra solver arguments, so one instance can be
+    # pinned under several configurations. A row without it reads as empty and
+    # behaves exactly as before. Split on whitespace deliberately — the column
+    # holds a flag list, not a single value.
+    read -r -a extra_args <<<"${args:-}"
+    label="$file"
+    [[ -n "${args:-}" ]] && label="$file [$args]"
 
     src="$INSTANCE_DIR/$file"
     if [[ ! -f "$src" ]]; then
-        echo "MISSING  $file (not found in $INSTANCE_DIR)"
-        fail=$((fail + 1)); failed_names+=("$file"); continue
+        echo "MISSING  $label (not found in $INSTANCE_DIR)"
+        fail=$((fail + 1)); failed_names+=("$label"); continue
     fi
 
     lp="$tmp/${file%.xz}"
     xz -dc "$src" >"$lp"
 
     start=$(date +%s.%N)
-    out="$(timeout "$TIMEOUT" "$BIN" --clamp --output-format json "$lp" 2>/dev/null)"
+    out="$(timeout "$TIMEOUT" "$BIN" --clamp --output-format json \
+        ${extra_args[@]+"${extra_args[@]}"} "$lp" 2>/dev/null)"
     rc=$?
     elapsed=$(awk -v s="$start" -v e="$(date +%s.%N)" 'BEGIN{printf "%.1f", e-s}')
     rm -f "$lp"
 
     if [[ $rc -ne 0 ]]; then
-        echo "FAIL     $file (solver exit $rc after ${elapsed}s; timeout=${TIMEOUT}s)"
-        fail=$((fail + 1)); failed_names+=("$file"); continue
+        echo "FAIL     $label (solver exit $rc after ${elapsed}s; timeout=${TIMEOUT}s)"
+        fail=$((fail + 1)); failed_names+=("$label"); continue
     fi
 
     got_stop="$(grep -o '"stop_reason":"[^"]*"' <<<"$out" | cut -d'"' -f4)"
@@ -113,13 +127,13 @@ while IFS=$'\t' read -r file stop num den; do
     got_den="$(json_field "$out" den)"
 
     if [[ "$got_stop" == "$stop" && "$got_num" == "$num" && "$got_den" == "$den" ]]; then
-        echo "ok       $file  -> $got_num/$got_den ($got_stop, ${elapsed}s)"
+        echo "ok       $label  -> $got_num/$got_den ($got_stop, ${elapsed}s)"
         pass=$((pass + 1))
     else
-        echo "FAIL     $file  (${elapsed}s)"
+        echo "FAIL     $label  (${elapsed}s)"
         echo "             expected: $num/$den ($stop)"
         echo "             got:      $got_num/$got_den ($got_stop)"
-        fail=$((fail + 1)); failed_names+=("$file")
+        fail=$((fail + 1)); failed_names+=("$label")
     fi
 done <"$MANIFEST"
 
