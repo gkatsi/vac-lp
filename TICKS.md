@@ -260,6 +260,32 @@ other a 158 k one that does not. Working-set residency is not expressible in a
 compile-time constant. **Record such a region and leave it alone** — re-scaling it
 to flatter the merged number breaks the instance the constant was fitted on.
 
+### The budget only has to be a good proxy — stop when it is
+
+The model exists so a budget authorizes a reproducible amount of work. That
+promise is worth exactly the agreement of **ns/tick across instances**, which
+`vac-calibrate` prints per instance with the spread, and warns on past
+`--rate-threshold`. Individual constants can be several times off at no cost so
+long as the errors do not pull instances apart — measured 2026-09-08, the spread
+is **3.0×** over MaxSAT clauses, set covering, set partitioning and a random
+graph, which is serviceable. **Do not re-price constants while that holds.**
+Re-fitting installs new scale errors as readily as it removes them: two runs of
+the identical binary put `ca_score_scan` at 13.8 and 17.4 ns/entry, and `nw04`
+puts the same constant at 0.99. Chase the shapes, which are structural and
+stable; leave the values until an instance falls outside the band.
+
+### More instances do not fix a collinearity inside a region
+
+A region's charge points can be inseparable because of what the *region* does,
+not what the workload does. One entry into `propagation` drains some number of
+constraints off the queue, and that single quantity drives `constraint_prop`,
+`constraint_prop_forcing`, `fix_column_update` and all four knapsack points in
+proportion — on every instance, because it is a property of the code. Adding
+`nw04`, `scpn2` and `graph40-80-1rand` to the corpus left the region withheld
+exactly as before. **Ask whether one occurrence can vary the counts against each
+other before reaching for more instances**; if it cannot, only splitting the
+region will do it, and that costs run time on the hot path.
+
 ### Fit a region's points jointly, and distrust a negative cost
 
 `vac-calibrate` regresses a region's self time on one item count per charge

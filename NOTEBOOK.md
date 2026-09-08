@@ -1040,6 +1040,59 @@ numbers here worth quoting; the ns/tick figures are not resolvable at this
 region's size. Retain the fix on the argument that ticks should price work
 actually performed — not on a measured improvement, because there isn't one.
 
+## Wide knapsacks do not identify the split; the budget is fine anyway (2026-09-08)
+
+Two questions, after the charge points were split apart: can a wider corpus
+identify what the fit withheld, and does it matter?
+
+**No, and no.** Adding MIPLIB instances with wide rows — `nw04` (set
+partitioning), `scpn2` (set covering), `graph40-80-1rand` — to `problem.lp`
+left `propagation` and `foic_pass` withheld exactly as before. The reasoning
+that more instances would help was wrong, and wrong in an instructive way: the
+collinearity is not between *instances*, it is within every single occurrence.
+One entry into `propagation` drains some number of constraints off the queue,
+and that one quantity drives `constraint_prop`, `constraint_prop_forcing`,
+`fix_column_update` and all four knapsack points together. No instance changes
+that, because it is a property of the region, not of the workload. **Only
+splitting the region separates them** — and that means `trace_scope!` calls on a
+5.4 M-call path, at roughly 1.2% of run time, to price constants that are not
+currently costing anything.
+
+The wider corpus did show how far the per-point figures travel. `ca_score_scan`
+fits at 14–17 ns/entry on the MaxSAT instances and **0.99 ns** on `nw04`; the
+five-instance pool splits the difference at 4.6. That is the same
+working-set-residency effect already recorded for `enqueue_scan`, and it means
+these constants have no single correct value to find.
+
+**What actually matters is whether a tick still buys comparable work.** A budget
+is a promise about how much work it authorizes, and that promise is worth
+exactly the agreement of ns/tick across instances — individual constants can be
+several times off, and several are, at no cost, so long as the errors do not
+pull instances apart. `vac-calibrate` had been computing each trace's ns/tick
+all along, as the baseline for its dispersion check, and never printing it. It
+now does, with the spread, on every run:
+
+| instance | shape | ticks | ns/tick |
+|---|---|---:|---:|
+| `nw04` | set partitioning, wide rows | 511,247,077 | 0.979 |
+| `scpn2` | set covering, wide rows | 4,666,074,995 | 1.065 |
+| `problem.lp` | MaxSAT clauses | 2,222,533,206 | 1.251 |
+| `graph40-80-1rand` | random graph | 220,289,032 | 2.895 |
+| `af-synthesis-stb-50-200-5` | MaxSAT clauses | 1,210,242,205 | 2.915 |
+
+**3.0×** end to end, and roughly bimodal rather than a smear: three instances
+near 1 ns/tick and two near 2.9, which matches the earlier finding that
+`af-synthesis`'s propagation is memory-bound where `problem.lp`'s is not. Across
+four unrelated problem shapes that is a serviceable proxy, and the tick model is
+therefore **good enough as it stands**.
+
+So the re-pricing is not worth doing now. The trigger to revisit is a **poor
+correlation between run time and ticks**, which is now a printed number and a
+`WARN` past `--rate-threshold` (default 3.0×), rather than something that would
+have to be noticed. An instance whose ns/tick sits well outside this band is the
+signal — and the knapsack's missing flat term, `n ≈ 3` under an `n·log₂n` price,
+is the first thing to suspect when one appears.
+
 ## Splitting the blended charge points, and what the joint fit then saw (2026-09-08)
 
 Four charge points priced two or more different shapes under one name. Each was

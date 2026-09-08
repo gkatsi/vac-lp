@@ -164,6 +164,11 @@ people most often:
   percent, count cycles (`perf stat -e cycles` under `taskset`) rather than
   timing it — on a loaded machine `hyperfine`'s σ can exceed the effect and
   invert its sign.
+- **Stop when the budget is a good enough proxy.** What matters is ns/tick
+  agreeing across instances (`vac-calibrate` prints it per instance with the
+  spread); it is 3.0× and serviceable. Individual constants being several times
+  off costs nothing while that holds — fix *shapes*, not values, until an
+  instance falls outside the band.
 - **Read the rate, not only R².** Coverage asks whether a region is charged, R²
   whether the formula has the right shape, and `ns/tick` whether it has the right
   scale — they fail independently. `vac-calibrate` flags the last two.

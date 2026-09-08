@@ -108,6 +108,22 @@ separate workload goal so parser wins are not mistaken for propagation wins.
 
 ## 6a. Add the missing cost shapes, then re-price the constraint visit
 
+> **Parked 2026-09-08 — the budget is good enough.** Across five instances of
+> four unrelated shapes (MaxSAT clauses, set covering, set partitioning, random
+> graph) ns/tick spans **3.0×**, 0.979 to 2.915. A tick therefore buys roughly
+> comparable work everywhere, which is the whole of what a budget promises;
+> individual constants being 2–7× off costs nothing while that holds. The shapes
+> below are split and correct, and the *values* are deliberately not re-fitted.
+>
+> **Revisit when run time and ticks stop correlating.** `vac-calibrate` now
+> prints per-instance ns/tick and the spread on every run, and warns past
+> `--rate-threshold`. An instance landing well outside the band is the trigger;
+> the knapsack's missing flat term (below) is the first suspect. Re-fitting
+> before then would install new scale errors, not remove them — two runs of the
+> identical binary put `ca_score_scan` at 13.8 and 17.4 ns/entry, and `nw04` puts
+> it at 0.99.
+
+
 Measured 2026-07-25; see `NOTEBOOK.md`, "Cross-instance tick error: missing cost
 shapes, not a mispriced one". Visiting one constraint costs **~30 ns**, measured
 independently in two disjoint regions (31.6 ns in `bc_closure_rebuild`, 29.2 ns
@@ -158,10 +174,19 @@ re-pricing below is unaffected and still to do.
 `propagation`'s ticks over 5.4 M calls — is an `n·log₂n` term applied to a mean
 `n` of **~3**, taking 82% of the knapsack's 115.6 ticks per call. It is pricing
 the fixed cost of entering the knapsack, for which there is no constant. At
-`n ≈ 3` the flat, linear and `n log n` shapes are near-collinear, so identifying
-it needs a workload with **wide** knapsacks; the four regression instances cannot
-do it. This is the same "missing shape, not a mispriced one" failure this item is
-named for, in the term the item's own caveats told us to leave alone (see below).
+`n ≈ 3` the flat, linear and `n log n` shapes are near-collinear. This is the
+same "missing shape, not a mispriced one" failure this item is named for, in the
+term the item's own caveats told us to leave alone (see below).
+
+~~Identifying it needs a workload with wide knapsacks.~~ **Tried and refuted.**
+Adding `nw04`, `scpn2` and `graph40-80-1rand` changed nothing: `propagation` and
+`foic_pass` stay withheld. The collinearity is not between instances but *within
+every occurrence* — one entry into `propagation` drains some number of
+constraints off the queue, and that single quantity drives every charge point in
+the region together, on every workload. Only splitting the region separates
+them, which means `trace_scope!` calls on a 5.4 M-call path (~1.2% of run time)
+to price constants that currently cost nothing. Not worth it until the trigger
+above fires.
 
 The uncharged regions (old item 6) and the O(nc) shape are done — see
 `NOTEBOOK.md`, "Item 6: the VAC-loop maintenance regions priced". Coverage is now

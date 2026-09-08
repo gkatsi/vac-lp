@@ -841,8 +841,8 @@ impl SpanReport {
         self.charged_ns() as f64 / ticks as f64
     }
 
-    /// Average ns/tick within one input trace, over every region that charges.
-    pub fn trace_ns_per_tick(&self, idx: usize) -> Option<f64> {
+    /// One trace's charged nanoseconds and ticks, summed over every region.
+    pub fn trace_charged(&self, idx: usize) -> (u64, u64) {
         let mut ns = 0u64;
         let mut ticks = 0u64;
         for st in &self.spans {
@@ -851,6 +851,12 @@ impl SpanReport {
                 ticks += t;
             }
         }
+        (ns, ticks)
+    }
+
+    /// Average ns/tick within one input trace, over every region that charges.
+    pub fn trace_ns_per_tick(&self, idx: usize) -> Option<f64> {
+        let (ns, ticks) = self.trace_charged(idx);
         (ticks > 0).then(|| ns as f64 / ticks as f64)
     }
 
@@ -1673,23 +1679,60 @@ fn print_span_report(
 
 /// Print the per-instance wall time the trace does *not* cover: everything
 /// outside the outermost span (parsing, model building, teardown).
-fn print_process_coverage(rows: &[(String, u64, u64)]) {
+fn print_process_coverage(rows: &[(String, u64, u64)], spans: &SpanReport, spread_threshold: f64) {
     if rows.is_empty() {
         return;
     }
     println!("\n\nProcess coverage — wall time outside the traced region");
     println!("{}", "-".repeat(96));
     println!(
-        "{:<40} {:>14} {:>14} {:>14}",
-        "Instance", "Process(ms)", "Traced(ms)", "Untraced(ms)"
+        "{:<32} {:>13} {:>13} {:>13} {:>14} {:>9}",
+        "Instance", "Process(ms)", "Traced(ms)", "Untraced(ms)", "Ticks", "ns/tick"
     );
-    for (name, process_ns, traced_ns) in rows {
+    let mut rates: Vec<f64> = Vec::new();
+    for (idx, (name, process_ns, traced_ns)) in rows.iter().enumerate() {
+        let (_, ticks) = spans.trace_charged(idx);
+        let rate = spans.trace_ns_per_tick(idx);
+        if let Some(r) = rate {
+            rates.push(r);
+        }
         println!(
-            "{:<40} {:>14.3} {:>14.3} {:>14.3}",
-            truncate(name, 40),
+            "{:<32} {:>13.3} {:>13.3} {:>13.3} {:>14} {:>9}",
+            truncate(name, 32),
             ms(*process_ns),
             ms(*traced_ns),
             ms(process_ns.saturating_sub(*traced_ns)),
+            ticks,
+            rate.map_or_else(|| "—".to_string(), |r| format!("{r:.3}")),
+        );
+    }
+
+    // The standing question about the budget, and the only one that decides
+    // whether the cost model is good enough: does a tick buy the same work
+    // everywhere? A budget is a promise about how much work it authorizes, and
+    // that promise is worth exactly the agreement of this column. Individual
+    // constants can be several times off — and several are — without costing
+    // anything as long as the errors do not pull different instances apart.
+    let (Some(lo), Some(hi)) = (
+        rates.iter().copied().reduce(f64::min),
+        rates.iter().copied().reduce(f64::max),
+    ) else {
+        return;
+    };
+    if lo <= 0.0 || rates.len() < 2 {
+        return;
+    }
+    let spread = hi / lo;
+    println!(
+        "\n  A tick budget authorizes the same work on two instances only so far as\n\
+         \x20 their ns/tick agree. Here the same budget buys {spread:.1}x more work on one\n\
+         \x20 than another ({lo:.3} to {hi:.3} ns/tick). Uncharged wall time, reported\n\
+         \x20 above, pulls them apart further and independently."
+    );
+    if spread > spread_threshold {
+        println!(
+            "WARN: ns/tick varies {spread:.1}x across instances (threshold {spread_threshold:.1}x) \
+             — the budget is a poor proxy for run time on this corpus."
         );
     }
 }
@@ -1897,7 +1940,7 @@ fn main() {
 
     let spans = analyze_spans(&traces);
     print_span_report(&spans, gap_threshold, min_gap_ms, rate_threshold);
-    print_process_coverage(&process_rows);
+    print_process_coverage(&process_rows, &spans, rate_threshold);
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -2659,6 +2702,34 @@ mod tests {
         assert_eq!(scan.trace_rates(1_000).len(), 1);
         assert!(scan.rate_spread(1_000).is_none());
         assert!(report.rate_findings(3.0, 1_000).is_empty());
+    }
+
+    #[test]
+    fn a_trace_charged_pair_agrees_with_the_rate_it_derives() {
+        // The budget-fidelity column and the dispersion baseline must be the
+        // same measurement: a per-instance rate printed as a headline while the
+        // findings normalized against a different one would let the table and
+        // the warnings disagree about which instance is the outlier.
+        let a = vec![begin("solve", 0), instant("r", 1, 100), end("solve", 2_000)];
+        let b = vec![begin("solve", 0), instant("r", 1, 50), end("solve", 3_000)];
+        let spans = analyze_spans(&[a, b]);
+
+        for idx in 0..2 {
+            let (ns, ticks) = spans.trace_charged(idx);
+            assert!(ticks > 0, "trace {idx} charged nothing");
+            let rate = spans.trace_ns_per_tick(idx).expect("rate");
+            assert!(
+                (rate - ns as f64 / ticks as f64).abs() < 1e-9,
+                "trace {idx}: {rate} from ({ns}, {ticks})"
+            );
+        }
+
+        // 2 us over 100 ticks against 3 us over 50: 20 against 60 ns/tick, so a
+        // tick buys three times the work on the first instance — the factor the
+        // spread line reports.
+        let lo = spans.trace_ns_per_tick(0).unwrap();
+        let hi = spans.trace_ns_per_tick(1).unwrap();
+        assert!((hi / lo - 3.0).abs() < 1e-6, "spread {}", hi / lo);
     }
 
     #[test]
