@@ -1,0 +1,177 @@
+# TICKS.md — the tick cost model and its calibration
+
+The authoritative reference for `src/ticks.rs`, `charge_span!`, `trace_scope!`,
+and `tools/calibrate`. Read it before adding a charge point, changing a cost
+constant, or quoting a tick measurement.
+
+`NOTEBOOK.md` holds the chronological evidence; this document holds the rules
+those investigations produced. Sections below cite the notebook entry that
+established each one.
+
+## What ticks are for
+
+Ticks are a **deterministic proxy for CPU time**. The load-bearing guarantee is
+that the same binary, run twice with the same tick budget, stops at exactly the
+same bound — something a CPU-time budget could never promise. Constants are
+fitted so that **one tick ≈ one nanosecond** on `problem.lp`.
+
+Two consequences bound every use of them:
+
+- Ticks are proportional to work *within* a run. They are **not** a
+  cross-instance wall-clock predictor. The same binary averages ~1 ns/tick on
+  `problem.lp` and ~3.7 on `af-synthesis`, whose propagation is memory-bound;
+  a per-nnz charge cannot express cache behaviour. **Do not chase this by
+  re-fitting per instance** — fitting one instance only inverts the spread.
+- If a change alters the work performed, the tick count is *expected* to change
+  to match. Never re-insert work the new code does not do in order to preserve a
+  prior total; re-pin the fixtures instead. See `CLAUDE.md`, "Determinism".
+
+## The two instruments
+
+| macro | records | what `vac-calibrate` does with it |
+|---|---|---|
+| `charge_span!(ticks, amount, "name", items = n)` | a **charge**: a Perfetto instant carrying the amount and the item count | fits ns/call and ns/item per charge point |
+| `trace_scope!("name")` | a **region**: a duration slice closed by the guard's `Drop` | subtracts nested slices to get self time, attributes charges to the innermost enclosing region, fits duration against ticks charged inside |
+
+A region whose self time charges no ticks is reported as a **gap**. A new solver
+phase should get a `trace_scope!` even before it gets a charge point.
+
+Tracing is always compiled in. With no trace installed a region costs two
+relaxed atomic loads and a charge costs one TLS read plus a `RefCell` borrow,
+~3–5 ns; measured end-to-end as within noise (*Tick coverage measurement*).
+
+## Adding a charge point
+
+1. Pick cost constants in `ticks.rs` (`ALPHA` = per-item, `BETA` = fixed
+   overhead). They are fitted so one tick ≈ one nanosecond on `problem.lp`; a
+   new charge point should land there too. **One constant must price one kind of
+   work** — if the same `ALPHA` would cover two call sites with different
+   per-item costs, split it.
+2. Charge via `charge_span!(ticks, n * ALPHA + BETA, "name", items = n)`. Prefer
+   it to a bare `ticks.charge`: it charges identically and also records the
+   amount in the trace, which is what `vac-calibrate` regresses. **Always pass
+   `items =` unless the charge is a flat per-call cost** — without it the only
+   way to recover `n` is `amount / ALPHA`, which decodes the data using the
+   constant being fitted, and which breaks entirely once a region mixes charge
+   points.
+3. Update `ticks_tests.rs` to assert the new constants are non-zero.
+
+Charges are indexed by **row** (`n` = non-zeros in a constraint) or by **column**
+(`n` = `var_index.degree(j)`, the rows containing a variable). Fixing a variable
+is column-shaped; leaving that unpriced put one instance's root closure 25× off.
+A site that walks a column twice charges `2 · degree · α`: price a single pass,
+so one constant keeps meaning one kind of work.
+
+## Rules
+
+### Charge for work actually performed
+
+A charge placed before the test that can skip the work prices work not done.
+`score_candidate` charged `CA_SCORE_ALPHA * scanned + CA_SCORE_SORT_ALPHA *
+b log b` up front and only then tested the effective RHS; a rejected candidate
+paid for a breakpoint build and sort that never ran. The gate now charges
+separately (*The `score_candidate` over-charge*).
+
+**The deliberate exception is a cheap per-item charge on a hot path.**
+`CA_TRAIL_SCAN_ALPHA` is charged once up front for the whole trail walk even
+though the loop can `return Abort` partway, because a per-entry charge would sit
+on the hottest path in conflict analysis. The distinction is between
+approximating a bounded loop that usually runs to completion, and billing for a
+distinct expensive phase that is frequently skipped. When in doubt, give the
+skippable phase its own charge point and its own scope.
+
+### One constant, one kind of work
+
+`REPLAY_ALPHA` priced both the replay batch (which re-runs propagators) and the
+replay collection loop (which copies trail entries into a vec). Backing the blend
+out put them at 29.3 and 4.0 ns/tick — a 7× spread under one constant
+(*Tick re-fit*). `vac-calibrate` flags regions that mix charge points: their
+aggregate rate fits no single constant, so read the per-charge-point split.
+
+Still blended, and known: `ca_score_candidate` reports `scanned` but its formula
+also carries the sort's `b log b`, and `knapsack_sort` reports `n`, not
+`n log n`. Their `ns/item` is a blend until split.
+
+### Region granularity: coverage is a lower bound, never an achievement
+
+A region is credited as charged if it charges *anything at all*, so a coarse
+region hides uncharged work inside itself. Splitting conflict analysis into
+`ca_score_candidate` and `ca_resolution_loop` moved 88 ms into the gap and the
+measured gap rose from 14.1% to 18.7%. **Read the gap as "at least this much"**
+(*Tick coverage measurement*).
+
+### Read R² before touching a constant
+
+The region fit — measured duration against ticks charged inside it, across the
+region's occurrences — separates the two failure modes:
+
+- **High R², off-average ns/tick** → right formula shape, mis-scaled constant.
+- **Low R²** → the formula is missing a term. No value of the constant fixes it.
+
+`ca_resolution_loop` sat at 26.33 ns/tick with R² = 0.69 because the loop walks
+*every* trail entry above the wall and charged only for those it resolved: a
+missing trail-length term, not a mis-scaled `RESOLUTION_ALPHA`.
+
+Prefer the region fit to the per-charge-point one. The latter pairs each instant
+with the interval since the previous instant, and at millions of events a few
+nanoseconds apart those intervals are mostly timer noise — which is why a
+well-formed charge like `constraint_prop` scores R² ≈ 0 there.
+
+### Add a term and re-fit together, never separately
+
+Adding the trail-scan term alone made the region's fit *worse* (R² 0.69 → 0.46):
+at `ALPHA = 1` the scan took 92% of the region's ticks, over-weighting cheap
+skipped entries against expensive resolutions. **A formula with the right terms
+in the wrong proportion can fit worse than one missing a term outright.**
+
+### Missing shapes first, constants second
+
+Different instances are dominated by *different uncharged terms*, so re-pricing
+one term cannot close a cross-instance gap. A three-constant fit against three
+instances is exactly determined and therefore unfalsifiable; held out against
+unlike instances it underpredicted by 2.0×, 3.0×, and 32.6×. Add the missing
+shapes, then re-fit everything together (*Cross-instance tick error*).
+
+### Diagnostics are counted, not charged
+
+Statistics collection must not enter a user's budget. `conflict_direction_vars`/
+`_rows` were three filtered scans per analysis; they became live counters
+maintained inside branches the writers already take, guarded by a test that
+checks them against the scan they replaced.
+
+`CandidateStats` is the same shape: one branch and one `u64` increment per
+conflict analysis, charging nothing.
+
+## Measuring a change to the cost model
+
+**Quote tick counts. They are deterministic.** Measured milliseconds at region
+scale are not resolvable, and a single `vac-calibrate` run will mislead you: one
+sample read 1.001 ns/tick before a change and 1.043 after, which looks like a
+clean regression, but three runs of each measured the same region doing
+identical work at 97/127/180 ms and 82/100/144 ms. A 4% shift inside a ±40%
+spread is not a measurement (*The `score_candidate` over-charge*).
+
+Before quoting any wall-clock number, **interleave the binaries** — one run of
+each per round, so thermal drift and background load hit both equally — and take
+a median of several rounds. Blocked A-then-B runs on a machine carrying a
+persistent ~25% single-core load produced differences of up to 2× that
+interleaving showed to be drift (*Memory footprint*), and single-direction
+batches have disagreed with interleaved ones on a ~3% effect. Quiesce the
+machine first; interleaving is what remains when you cannot.
+
+**The regression corpus runs unbudgeted**, so tick constants cannot move it.
+Passing it confirms bounds are unaffected; it is *not* evidence that a budgeted
+run is unaffected. Nothing in CI depends on a budget.
+
+## What a change to the constants breaks
+
+- **Budgets buy proportionally different work.** The last re-fit made the same
+  solve charge ~1.79 G ticks where it charged ~660 M — a 2.7× shift. If a
+  rescale lands, do it **once, deliberately**, and re-derive the
+  `probe_tick_budget` column in `instances/miplib-2017-interesting.csv`.
+- **The C++ FFI driver compares tick counts** against the native run and fails
+  loudly when built against different constants. Rebuild it with
+  `scripts/build_ffi_api_driver.sh`.
+- **Exact-tick assertions** in the test suite are computed from the constants
+  rather than hardcoded, so they follow a re-fit automatically. If you add one,
+  keep it that way.

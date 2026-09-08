@@ -27,7 +27,7 @@ regression. All must pass before merging.
 
 ## Performance work
 
-Two committed documents govern performance work; consult both before starting:
+Three committed documents govern performance work; consult them before starting:
 
 - **`PERF_FINDINGS.md`** — the queue of *untried* performance directions,
   ordered by present estimate of value. Pick the next experiment from here.
@@ -38,6 +38,9 @@ Two committed documents govern performance work; consult both before starting:
   avoid re-running a dead end. **Update it as findings land** (what was measured,
   the numbers, and whether the change was retained or reverted), and move any
   item that graduates out of `PERF_FINDINGS.md`.
+- **`TICKS.md`** — the tick cost model and its calibration methodology: the rules
+  the investigations in `NOTEBOOK.md` produced, distilled. Consult it for any
+  work touching `ticks.rs`, `charge_span!`, `trace_scope!`, or `vac-calibrate`.
 
 ## Algorithm terminology
 
@@ -117,30 +120,26 @@ terminology specific to this codebase, unless necessary to express yourself.
   `VERIPB.md`. Read this document before doing any work on
   VeriPB-related parts of the code.
 
-## Adding a new charge point
+## Ticks and charge points
 
-1. Pick cost constants in `ticks.rs` (`ALPHA` = per-item, `BETA` = fixed overhead).
-   They are fitted so **one tick ≈ one nanosecond** on `problem.lp`; a new charge
-   point should land there too. One constant must price one kind of work — if the
-   same `ALPHA` covers two call sites with different per-item costs, split it.
-2. Charge via `charge_span!(ticks, n * ALPHA + BETA, "name", items = n)` at the
-   appropriate site. Prefer it to a bare `ticks.charge`: it charges identically and also
-   records the amount in the trace, which is what `vac-calibrate` regresses and
-   attributes to a region. **Always pass `items =` unless the charge is a flat
-   per-call cost** — without it the only way to recover `n` is `amount / ALPHA`,
-   which decodes the data using the constant being fitted, and which breaks
-   entirely once a region mixes charge points. With it, `vac-calibrate`'s work
-   fit reports the measured ns/call and ns/item directly.
-3. Update `ticks_tests.rs` to assert the new constants are non-zero.
+`TICKS.md` is the authoritative reference for the tick cost model: what ticks
+guarantee, how to add a charge point, how to read a `vac-calibrate` fit, and how
+to measure a change to the constants. **Read it before adding a charge point,
+changing a cost constant, or quoting a tick measurement.** The rules that catch
+people most often:
 
-Charges are indexed by *row* (`n` = non-zeros in a constraint) or by *column*
-(`n` = `var_index.degree(j)`, the rows containing a variable). Fixing a variable
-is column-shaped; leaving that unpriced put one instance's root closure 25× off.
-
-Mark a *region* (rather than a charge) with `trace_scope!("name")`, which opens a
-duration slice until the end of the enclosing block. `vac-calibrate` subtracts nested
-slices from their parent and reports any region whose own time charges no ticks as a
-gap, so a new solver phase should get a scope even before it gets a charge point.
+- **One constant prices one kind of work.** Split an `ALPHA` that covers two call
+  sites with different per-item costs.
+- **Charge for work actually performed** — a charge placed before the test that
+  skips the work prices work not done. `TICKS.md` records the one deliberate
+  exception and why it is one.
+- **Always pass `items =`** to `charge_span!` unless the charge is a flat
+  per-call cost; without it `vac-calibrate` can only recover `n` by dividing by
+  the constant under test.
+- **Mark a region with `trace_scope!`** even before it has a charge point — a
+  region that charges nothing is reported as a gap.
+- **Quote tick counts, not milliseconds.** Ticks are deterministic; a single
+  calibration run at region scale is noise.
 
 ## Incremental usage pattern
 
