@@ -195,10 +195,6 @@ pub mod costs {
     /// constraints and additionally probes ~16,880 entries in 66.5 µs per call,
     /// leaving ~3.1 ns per probe once the scan above is accounted for.
     pub const ENQUEUE_ROW_ALPHA: u64 = 3;
-    /// Propagation queue clear: α per occurrence still pending when the queue
-    /// is reset. Each resets a membership flag and a stale count, both writes
-    /// scattered across constraint-indexed arrays.
-    pub const PROP_QUEUE_CLEAR_ALPHA: u64 = 1;
     /// Theta schedule: α per variable scanned for the largest reduced cost below
     /// the current theta. Measured 6.57 ns: two reduced-cost reads, a max and
     /// three comparisons, over an array too large for L2.

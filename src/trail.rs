@@ -268,27 +268,62 @@ impl Trail {
 pub struct PropQueue {
     queue: Vec<ConstraintId>,
     head: usize,
-    in_queue: Vec<bool>,
+    /// Membership stamp: constraint `i` is queued iff `stamp[i] == generation`.
+    /// Stamping rather than flagging is what makes `clear` O(1); the array is
+    /// the same byte per constraint the flag was.
+    stamp: Vec<u8>,
+    /// Stale occurrence count in the low 24 bits, tagged in the top 8 with the
+    /// generation it belongs to. A word left behind by an earlier generation
+    /// reads as zero, so it retires with the stamps and costs `dequeue` the same
+    /// single load an untagged count did.
     stale: Vec<u32>,
     queued: usize,
+    /// Cycles over `1..=u8::MAX`, never 0 — `stamp[i] = 0` and `stale[i] = 0`
+    /// therefore mean "not queued" and "no stale occurrences" under every
+    /// generation, which is what lets both arrays be abandoned rather than
+    /// walked.
+    generation: u8,
 }
+
+/// Low bits of a `stale` word: the count. 16.7 M cancellations of one
+/// constraint between two clears, against a `u32`'s 4.3 G — a bound the
+/// `expect` below still checks rather than assumes.
+const STALE_COUNT_MASK: u32 = 0x00ff_ffff;
+const STALE_GEN_SHIFT: u32 = 24;
 
 impl PropQueue {
     pub fn new(num_constraints: usize) -> Self {
         Self {
             queue: Vec::new(),
             head: 0,
-            in_queue: vec![false; num_constraints],
+            stamp: vec![0; num_constraints],
             stale: vec![0; num_constraints],
             queued: 0,
+            generation: 1,
         }
+    }
+
+    /// Stale occurrences recorded for `index` in the current generation.
+    #[inline]
+    fn stale_count(&self, index: usize) -> u32 {
+        let word = self.stale[index];
+        if (word >> STALE_GEN_SHIFT) as u8 == self.generation {
+            word & STALE_COUNT_MASK
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn set_stale_count(&mut self, index: usize, count: u32) {
+        self.stale[index] = ((self.generation as u32) << STALE_GEN_SHIFT) | count;
     }
 
     /// Enqueue a constraint. No-op if already in the queue.
     pub fn enqueue(&mut self, id: ConstraintId) {
-        if !self.in_queue[id.0 as usize] {
-            let index = id.0 as usize;
-            self.in_queue[index] = true;
+        let index = id.0 as usize;
+        if self.stamp[index] != self.generation {
+            self.stamp[index] = self.generation;
             self.queued += 1;
             self.queue.push(id);
         }
@@ -300,28 +335,32 @@ impl PropQueue {
     /// newest occurrence without storing a generation in every queue entry.
     pub fn cancel(&mut self, id: ConstraintId) {
         let index = id.0 as usize;
-        if self.in_queue[index] {
-            self.in_queue[index] = false;
-            self.stale[index] = self.stale[index]
-                .checked_add(1)
-                .expect("propagation queue stale count overflow");
+        if self.stamp[index] == self.generation {
+            self.stamp[index] = 0;
+            let count = self.stale_count(index) + 1;
+            assert!(
+                count <= STALE_COUNT_MASK,
+                "propagation queue stale count overflow"
+            );
+            self.set_stale_count(index, count);
             self.queued -= 1;
         }
     }
 
     /// Dequeue the next constraint, or `None` if empty.
-    /// Clears the `in_queue` flag so the constraint can be re-enqueued.
+    /// Clears the membership stamp so the constraint can be re-enqueued.
     pub fn dequeue(&mut self) -> Option<ConstraintId> {
         while self.head < self.queue.len() {
             let id = self.queue[self.head];
             self.head += 1;
             let index = id.0 as usize;
-            if self.stale[index] > 0 {
-                self.stale[index] -= 1;
+            let stale = self.stale_count(index);
+            if stale > 0 {
+                self.set_stale_count(index, stale - 1);
                 continue;
             }
-            debug_assert!(self.in_queue[index]);
-            self.in_queue[index] = false;
+            debug_assert_eq!(self.stamp[index], self.generation);
+            self.stamp[index] = 0;
             self.queued -= 1;
             return Some(id);
         }
@@ -333,29 +372,25 @@ impl PropQueue {
         self.queued == 0
     }
 
-    /// How many occurrences `clear` would still have to walk: the ones at or
-    /// beyond the cursor. Zero once propagation has drained the queue, and up
-    /// to one per constraint when propagation stopped early on a conflict —
-    /// which is what makes the cost of a clear worth charging rather than
-    /// assuming.
-    pub fn pending_occurrences(&self) -> usize {
-        self.queue.len() - self.head
-    }
-
-    /// Drain the queue and reset all flags.
+    /// Drain the queue and reset all flags, in O(1).
+    ///
+    /// Retiring the generation invalidates every stamp and stale count at once,
+    /// so nothing per-constraint is touched. Only the wrap needs the arrays
+    /// zeroed, and it arrives once per 255 clears: an amortised 5/255 of a byte
+    /// per constraint per clear, far below what any cost constant could express,
+    /// which is why this carries no charge point (`TICKS.md`, "Charge for work
+    /// actually performed").
     pub fn clear(&mut self) {
-        // Only occurrences at or beyond the cursor are still pending; entries
-        // before it were consumed by `dequeue`, which already reset their flags
-        // and stale counts. Resetting the surviving suffix therefore restores
-        // every flag a re-fill relies on.
-        for &id in &self.queue[self.head..] {
-            let index = id.0 as usize;
-            self.in_queue[index] = false;
-            self.stale[index] = 0;
-        }
         self.queue.clear();
         self.head = 0;
         self.queued = 0;
+        if self.generation == u8::MAX {
+            self.stamp.fill(0);
+            self.stale.fill(0);
+            self.generation = 1;
+        } else {
+            self.generation += 1;
+        }
     }
 }
 
@@ -448,6 +483,53 @@ mod tests {
         q.enqueue(ConstraintId(2));
         assert_eq!(q.dequeue(), Some(ConstraintId(3)));
         assert_eq!(q.dequeue(), Some(ConstraintId(2)));
+        assert_eq!(q.dequeue(), None);
+    }
+
+    #[test]
+    fn clear_retires_a_stale_count_rather_than_leaving_it_to_skip_a_later_entry() {
+        // The suffix walk `clear` replaced zeroed the stale counts as well as
+        // the membership flags. A generation that retired only membership would
+        // leave this count behind, and the re-enqueued 1 below would be skipped
+        // as a stale occurrence and silently never propagated.
+        let mut q = PropQueue::new(4);
+        q.enqueue(ConstraintId(1));
+        q.cancel(ConstraintId(1));
+
+        q.clear();
+
+        q.enqueue(ConstraintId(1));
+        assert_eq!(q.dequeue(), Some(ConstraintId(1)));
+        assert_eq!(q.dequeue(), None);
+    }
+
+    #[test]
+    fn the_generation_wrap_resets_both_arrays() {
+        // The generation is a `u8` and cycles, so the wrap has to zero what it
+        // has been abandoning. What survives a clear is precisely the state the
+        // clear does *not* walk: a stamp still set because its constraint was
+        // never dequeued, and a stale count still tagged with that generation.
+        // Both are left behind here deliberately — a round that drains the queue
+        // leaves nothing for the wrap to mishandle and tests nothing.
+        let mut q = PropQueue::new(4);
+        q.enqueue(ConstraintId(2));
+        q.enqueue(ConstraintId(3));
+        q.cancel(ConstraintId(3));
+        q.clear();
+
+        // Cycle the generation the whole way back to the value those two were
+        // written under, so a missing reset makes them read as current again.
+        for _ in 0..(u8::MAX as usize - 1) {
+            q.clear();
+        }
+
+        // Without the wrap's reset, 2's stamp reads as membership and its
+        // enqueue is dropped, and 3's stale count reads as one occurrence to
+        // skip — so both constraints go silently unscheduled.
+        q.enqueue(ConstraintId(2));
+        q.enqueue(ConstraintId(3));
+        assert_eq!(q.dequeue(), Some(ConstraintId(2)));
+        assert_eq!(q.dequeue(), Some(ConstraintId(3)));
         assert_eq!(q.dequeue(), None);
     }
 

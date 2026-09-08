@@ -1040,6 +1040,70 @@ numbers here worth quoting; the ns/tick figures are not resolvable at this
 region's size. Retain the fix on the argument that ticks should price work
 actually performed — not on a measured improvement, because there isn't one.
 
+## Retiring a generation instead of walking the queue (2026-09-08)
+
+Charging `PropQueue::clear` for the occurrences it walks (previous entry) made
+the case for not walking them. `clear` reset two constraint-indexed arrays —
+membership and the stale count — for every occurrence still pending, and the
+codebase already had the alternative in `next_mark_stamp`: stamp the entries with
+a generation and retire the generation instead.
+
+The design keeps the memory footprint identical, which matters because the
+enqueue scan streams the membership array over every constraint:
+
+- membership becomes `stamp: Vec<u8>`, queued iff `stamp[i] == generation` —
+  the same byte per constraint the `bool` occupied, rather than the `u32` the
+  obvious version of this trick would have cost;
+- the stale count keeps its `u32` with the generation packed into the top 8 bits,
+  so `dequeue` still reads one word from one array;
+- the generation cycles over `1..=255`, never 0, so `stamp[i] = 0` means "not
+  queued" under every generation — that is what lets `dequeue` and `cancel` retire
+  an entry without knowing the generation;
+- the wrap zeroes both arrays, once per 255 clears.
+
+`cancel` is live (three call sites), so the stale counts are load-bearing for FIFO
+order and had to retire with the stamps rather than be dropped. Skipping stale
+occurrences by membership alone would accept the *first* occurrence of a
+re-enqueued constraint instead of the newest, which changes propagation order.
+
+**The result is bit-identical**, and the tick counts prove it more sharply than
+the bounds do: the totals fall by exactly the deleted charge and by nothing else
+— 2,233,624,759 → 2,227,436,120 on `problem.lp`, a difference of 6,188,639, which
+is precisely what `queue_clear` had been charging; and 1,211,913,120 →
+1,201,625,021 on `af-synthesis`, a difference of 10,288,099, likewise exact. Same
+bound, same iteration counts, same blocked/discarded counts.
+
+**Measuring it needed cycle counts, not wall time.** `hyperfine` on a machine at
+load 2.2 reported the new binary **2% slower** on `af-synthesis` with σ = 8% — a
+verdict with the wrong sign, on an expected effect near 1%. Two instruments
+settled it:
+
+| instrument | head | new | |
+|---|---:|---:|---|
+| `queue_clear` region self time | 28.371 ms | 0.003 ms | the operation is gone |
+| instructions | 18.901 G | 18.913 G | +0.07%, a wash |
+| cycles (median of 5) | 10.284 G | 10.151 G | −1.3%, no overlap |
+
+The instruction count barely moves while cycles fall, which says what was
+actually removed: not work but cache traffic. Every one of the five `new` runs
+came in below every one of the five `head` runs. On `problem.lp` (7,033
+constraints against af's 432,096, so far less suffix to walk) the medians favour
+the new code by ~1.25% but three of eight pairs invert — directionally right,
+within noise there.
+
+**General lesson: for a change under a few percent on a machine that is not
+quiet, count cycles rather than time it.** Wall time on a loaded box has a
+standard deviation several times the effect, and a single `hyperfine` verdict at
+that ratio is as likely to invert the sign as to report it. `perf stat -e cycles`
+under `taskset` separated a 1.3% change cleanly in five runs. Instructions
+alongside cycles is what distinguishes "does less work" from "touches less
+memory", and they can disagree — here they did.
+
+The charge point went with the walk. The clear now costs an amortised 5/255 of a
+byte per constraint, below what any constant could express, so it carries none;
+the `trace_scope!` stays, so a future change that makes it O(n) again shows up as
+a region rather than hiding in `vac_pass`.
+
 ## The rate check's first findings, and what each one turned out to be (2026-09-08)
 
 The rate check from the previous entry produced four findings on the two-instance
@@ -1094,7 +1158,9 @@ could never have found it.
 
 `PROP_QUEUE_CLEAR_ALPHA = 1` per pending occurrence fits both: 1.006 ns/tick on
 `problem.lp` and 2.559 against `af-synthesis`'s own 2.558 average. `vac_pass` self
-on `af-synthesis` fell from 25.99 ms to 0.841 ms.
+on `af-synthesis` fell from 25.99 ms to 0.841 ms. (That constant was deleted the
+same day — pricing the walk correctly made it obvious the walk should not exist;
+see the entry below.)
 
 **`enqueue_scan` at 4.1× and `bc_closure_rebuild` at 3.3× — neither was
 mispriced.** Both read correctly on `problem.lp` alone (0.906 and 0.956 ns/tick),

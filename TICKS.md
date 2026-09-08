@@ -87,6 +87,16 @@ row**, because it returns on the first row the relaxation will not price and on
 `problem.lp` reaches 14 rows of 7033 — an up-front `nnz` charge would have
 billed 500× the work performed (*Item 7: the three re-fits*).
 
+**A charge that fits well can still be the wrong answer.** Pricing
+`PropQueue::clear` per pending occurrence fit both instances at α = 1 and made it
+plain the walk should not exist: retiring a generation resets the same state in
+O(1). The constant was deleted with the walk. **A region that is now genuinely
+O(1) carries no charge point but keeps its `trace_scope!`** — the clear's
+amortised cost is 5/255 of a byte per constraint, below anything a constant could
+express, and the scope is what would show a future change making it O(n) again.
+This is the second deliberate exception to charging for work performed, after
+`WARM_START_SIGN_ALPHA`'s integer floor.
+
 ### One constant, one kind of work
 
 `REPLAY_ALPHA` priced both the replay batch (which re-runs propagators) and the

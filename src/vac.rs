@@ -38,9 +38,9 @@ use crate::ticks::{
     TickCounter,
     costs::{
         BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA,
-        F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, PROP_QUEUE_CLEAR_ALPHA,
-        RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA,
-        REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
+        F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, RC_FIX_COLUMN_ALPHA,
+        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
+        REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
         VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
@@ -3261,20 +3261,10 @@ pub fn vac_with_stats(
             };
             // Both queues are drained empty when propagation reaches a
             // fixpoint, but a conflict breaks out of the loop below with
-            // whatever it had left — up to one occurrence per constraint. The
-            // clear then walks that suffix, resetting two constraint-indexed
-            // flags per entry, so the cost is the pending count and not the
-            // constant a drained queue suggests.
+            // whatever it had left — up to one occurrence per constraint.
+            // Retiring a generation resets that in O(1); see `PropQueue::clear`.
             {
                 crate::trace_scope!("queue_clear");
-                let pending = (bound_queue.pending_occurrences()
-                    + knapsack_queue.pending_occurrences()) as u64;
-                charge_span!(
-                    ticks,
-                    PROP_QUEUE_CLEAR_ALPHA * pending,
-                    "queue_clear",
-                    items = pending
-                );
                 bound_queue.clear();
                 knapsack_queue.clear();
             }

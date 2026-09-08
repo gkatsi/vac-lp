@@ -77,7 +77,6 @@ fn cost_constants_nonzero() {
     assert!(costs::CA_SCORE_SORT_ALPHA > 0);
     assert!(costs::BC_REBUILD_RESET_ALPHA > 0);
     assert!(costs::BC_REBUILD_ENQUEUE_ALPHA > 0);
-    assert!(costs::PROP_QUEUE_CLEAR_ALPHA > 0);
     assert!(costs::CA_SEED_ALPHA > 0);
     assert!(costs::CA_RHS_FINAL_ALPHA > 0);
     assert!(costs::CA_RHS_GATE_ALPHA > 0);

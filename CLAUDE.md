@@ -160,7 +160,10 @@ people most often:
 - **Mark a region with `trace_scope!`** even before it has a charge point — a
   region that charges nothing is reported as a gap.
 - **Quote tick counts, not milliseconds.** Ticks are deterministic; a single
-  calibration run at region scale is noise.
+  calibration run at region scale is noise. For a wall-clock change under a few
+  percent, count cycles (`perf stat -e cycles` under `taskset`) rather than
+  timing it — on a loaded machine `hyperfine`'s σ can exceed the effect and
+  invert its sign.
 - **Read the rate, not only R².** Coverage asks whether a region is charged, R²
   whether the formula has the right shape, and `ns/tick` whether it has the right
   scale — they fail independently. `vac-calibrate` flags the last two.
