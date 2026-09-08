@@ -72,13 +72,20 @@ b log b` up front and only then tested the effective RHS; a rejected candidate
 paid for a breakpoint build and sort that never ran. The gate now charges
 separately (*The `score_candidate` over-charge*).
 
-**The deliberate exception is a cheap per-item charge on a hot path.**
+**The deliberate exceptions are cheap per-item charges on bounded loops that
+normally run to completion.**
 `CA_TRAIL_SCAN_ALPHA` is charged once up front for the whole trail walk even
 though the loop can `return Abort` partway, because a per-entry charge would sit
 on the hottest path in conflict analysis. The distinction is between
 approximating a bounded loop that usually runs to completion, and billing for a
 distinct expensive phase that is frequently skipped. When in doubt, give the
 skippable phase its own charge point and its own scope.
+
+`WARM_START_SIGN_ALPHA` is charged the same way for the same reason. Its
+neighbour is the counter-example: the warm-start knapsack loop charges **per
+row**, because it returns on the first row the relaxation will not price and on
+`problem.lp` reaches 14 rows of 7033 — an up-front `nnz` charge would have
+billed 500× the work performed (*Item 7: the three re-fits*).
 
 ### One constant, one kind of work
 
@@ -133,6 +140,16 @@ with the interval since the previous instant, and at millions of events a few
 nanoseconds apart those intervals are mostly timer noise — which is why a
 well-formed charge like `constraint_prop` scores R² ≈ 0 there.
 
+### Two paths that zero different terms identify a split exactly
+
+A region charging `α·scanned + β·probed` cannot be fitted from one run: the fit
+sees only the blend. The upper-bound path never reaches the enqueue scan's row
+probe, so it prices `α` alone (2.05 ns per constraint); subtracting that from the
+path that does probe recovers `β` (~3.1 ns). The confirmation is not a better R²
+but the collapse of the **cross-path disagreement** — 2.053 against 0.891 ns/tick
+before, 1.006 against 1.066 after. Look for a workload that switches a term off
+before assuming a two-term formula is unidentifiable (*Item 7: the three re-fits*).
+
 ### Add a term and re-fit together, never separately
 
 Adding the trail-scan term alone made the region's fit *worse* (R² 0.69 → 0.46):
@@ -147,6 +164,16 @@ one term cannot close a cross-instance gap. A three-constant fit against three
 instances is exactly determined and therefore unfalsifiable; held out against
 unlike instances it underpredicted by 2.0×, 3.0×, and 32.6×. Add the missing
 shapes, then re-fit everything together (*Cross-instance tick error*).
+
+### A rate an order off may mean unbilled, not mispriced
+
+`warm_start_revalidate` read 429 ns/tick because the phase it covers ended with
+`let mut ticks = TickCounter::unlimited();` — a local counter, constructed,
+charged, and dropped. The work was never in any budget. **A discarded counter is
+invisible to every check the tool runs**: `charge_span!` emits its trace event
+regardless, so coverage counts the region as charged and reports no gap. Before
+re-scaling a constant to close a rate an order off the others, check that the
+charges reach the solve's counter at all (*Item 7: the three re-fits*).
 
 ### Diagnostics are counted, not charged
 

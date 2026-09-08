@@ -70,10 +70,20 @@ pub mod costs {
     /// plus a sort of the breakpoints, σ·b·log₂(b) over the b breakpoints built.
     pub const CA_SCORE_ALPHA: u64 = 2;
     pub const CA_SCORE_SORT_ALPHA: u64 = 2;
-    /// Effective-RHS fold: α per direction variable folded. Prices the two
-    /// sites that run the identical walk — the final `R ≤ 0` check and the gate
-    /// `score_candidate` applies before it builds any breakpoints.
-    pub const CA_RHS_ALPHA: u64 = 1;
+    /// Effective-RHS fold: α per direction variable folded. The identical walk
+    /// runs at two sites and costs 2× as much at one of them, so it is priced
+    /// by two constants rather than one.
+    ///
+    /// The final `R ≤ 0` check follows the resolution loop, which has just
+    /// touched every variable it folds: 3766 entries per call in 7.53 µs, or
+    /// 2.00 ns each. The gate `score_candidate` applies before building any
+    /// breakpoints walks a candidate's colder list: 1905 entries per call in
+    /// 7.52 µs, or 3.95 ns each. Equal time per call at half the entries is a
+    /// per-item rate that changed, not a fixed cost — a `BETA` here would be
+    /// fitted against a call-count variation that does not exist. Same shape as
+    /// `VSEED_EVAL_ALPHA` against `VSEED_PATCH_ALPHA`.
+    pub const CA_RHS_FINAL_ALPHA: u64 = 2;
+    pub const CA_RHS_GATE_ALPHA: u64 = 4;
 
     // ── Column-indexed work ──────────────────────────────────────────────────
     //
@@ -155,15 +165,71 @@ pub mod costs {
     /// Per-iteration enqueue scan: α per constraint visited. Every constraint is
     /// tested for a blocked flag and a partial-crisp flag, both sequential reads
     /// of constraint-indexed arrays.
-    pub const ENQUEUE_SCAN_ALPHA: u64 = 1;
+    ///
+    /// Identified exactly by the upper-bound run, where the row probe below
+    /// never fires: 1777 scans charging 7033 items each — `num_constraints`,
+    /// with no probe term — took 25.7 ms, or 2.05 ns per constraint.
+    pub const ENQUEUE_SCAN_ALPHA: u64 = 2;
     /// Enqueue scan row probe: α per row entry tested for a fixed variable. Only
     /// non-partial, unblocked rows reach the probe, and it stops at the first
     /// fixed entry, so this counts entries actually visited.
-    pub const ENQUEUE_ROW_ALPHA: u64 = 4;
+    ///
+    /// Recovered by subtraction, which is what makes this a determined fit
+    /// rather than a blend: the run without an upper bound scans the same 7033
+    /// constraints and additionally probes ~16,880 entries in 66.5 µs per call,
+    /// leaving ~3.1 ns per probe once the scan above is accounted for.
+    pub const ENQUEUE_ROW_ALPHA: u64 = 3;
     /// Theta schedule: α per variable scanned for the largest reduced cost below
     /// the current theta. Measured 6.57 ns: two reduced-cost reads, a max and
     /// three comparisons, over an array too large for L2.
     pub const THETA_SCAN_ALPHA: u64 = 7;
+    // ── Warm-start revalidation ──────────────────────────────────────────────
+    //
+    // Run once per `solve()` when the model has been edited since the last one.
+    // It rebuilds the dual from the stored row multipliers in wide rational
+    // arithmetic and then re-prices every row against a knapsack relaxation.
+    // The knapsack calls charged a *discarded* counter until now, so this whole
+    // phase — 13.3 ms of `problem.lp --upper-bound 200000`, 429 ns/tick — was
+    // outside every budget while still emitting trace events.
+
+    /// Warm-start dual rebuild: α per matrix entry visited, for **one** pass.
+    /// Both sites charge it separately — the multiplier accumulation into
+    /// `signed` and the knapsack's per-row candidate build — because each
+    /// performs one wide-rational multiply-add per entry.
+    ///
+    /// Fitted on the accumulation walk, which isolates it: 323,505 entries in
+    /// 7.30/9.24/8.96 ms over three runs, a median 27.7 ns each. That is an
+    /// order above `PROP_ALPHA`'s row scan because every entry costs a
+    /// `Rational` multiply and add — gcd normalization, not a machine word —
+    /// and lands in `signed` by a scattered write. The candidate build rides
+    /// along on 631 of those entries, 0.2% of the constant's traffic.
+    pub const WARM_START_ROW_ALPHA: u64 = 27;
+    /// Warm-start per-variable pass: α per variable per pass over `signed`.
+    /// Three passes run (unit rows, objective, ceiling transfer) and are
+    /// charged together at one point rather than three points pricing the
+    /// identical walk; the caller's `set_signed` install is a fourth pass and
+    /// charges separately because it runs only when the rebuild succeeds.
+    /// Measured 1.65 ns per variable per pass: two of the three passes skip
+    /// every unfixed variable after one lookup.
+    pub const WARM_START_VAR_ALPHA: u64 = 2;
+    /// Warm-start reconstruction failure: α per variable. The fallback path
+    /// collects the fixed assignments, allocates a fresh `ReducedCosts` over
+    /// every variable and constraint, and re-banks the fixings. Measured
+    /// 8.4 ns per variable — allocation and initialization, which is why it is
+    /// four times a rational pass rather than a fraction of one.
+    pub const WARM_START_FALLBACK_ALPHA: u64 = 8;
+    /// Warm-start sign-feasibility scan: α per row. One sequential read of the
+    /// row's multiplier and a comparison, measured 0.43 ns — below the integer
+    /// floor, so this is priced at the minimum and over-charges ~2×. The whole
+    /// scan is 7 k ticks against the rebuild's 7 M, so the rounding is inert.
+    ///
+    /// Charged up front for the whole scan although a sign-infeasible row can
+    /// end it early. Like `CA_TRAIL_SCAN_ALPHA`, this approximates a bounded
+    /// loop that normally runs to completion, rather than billing for a
+    /// distinct expensive phase that is frequently skipped — the knapsack loop
+    /// below is the latter and charges per row.
+    pub const WARM_START_SIGN_ALPHA: u64 = 1;
+
     /// Working-trail rollback: α per literal popped off the propagated suffix.
     /// The column fan-out of the accompanying `on_unfix` is priced separately by
     /// `FIX_COLUMN_ALPHA`, so this is the pop itself: measured 10.72 ns per

@@ -16,6 +16,7 @@ use crate::api_trace::{
     ApiTraceWriter, IdRef, TraceFixing, TraceFixingEvent, TraceRecord, TraceSetup, rational,
     terms as trace_terms,
 };
+use crate::charge_span;
 use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
@@ -24,6 +25,9 @@ use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::ticks::TickCounter;
+use crate::ticks::costs::{
+    WARM_START_FALLBACK_ALPHA, WARM_START_ROW_ALPHA, WARM_START_SIGN_ALPHA, WARM_START_VAR_ALPHA,
+};
 use crate::vac::{
     CertLog, DEFAULT_FOLD_MIN, DEFAULT_TOLERANCE, InfeasibilitySource, ProofEmitError, ProofGoal,
     ProofSummary, RcFixGroup, StopReason, VacEvent, VacStats, emit_prooflog, vac_with_stats,
@@ -896,7 +900,7 @@ impl Solver {
         };
         {
             crate::trace_scope!("warm_start_revalidate");
-            self.revalidate_warm_start_if_needed(&effective_obj);
+            self.revalidate_warm_start_if_needed(&effective_obj, &mut ticks);
         }
         let var_index = build_csc(&self.matrix, self.obj.len());
         self.csc_dirty = false;
@@ -1933,7 +1937,7 @@ impl Solver {
         self.unit_row_for_var.fill([None; 2]);
     }
 
-    fn revalidate_warm_start_if_needed(&mut self, effective_obj: &[i64]) {
+    fn revalidate_warm_start_if_needed(&mut self, effective_obj: &[i64], ticks: &mut TickCounter) {
         if !self.warm_start_dirty {
             return;
         }
@@ -1941,7 +1945,16 @@ impl Solver {
         self.rc
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
 
-        let Some((signed, delta_zero)) = self.try_rebuild_warm_start_state(effective_obj) else {
+        let num_vars = self.rc.num_vars() as u64;
+        let Some((signed, delta_zero)) = self.try_rebuild_warm_start_state(effective_obj, ticks)
+        else {
+            crate::trace_scope!("warm_start_fallback");
+            charge_span!(
+                ticks,
+                WARM_START_FALLBACK_ALPHA * num_vars,
+                "warm_start_fallback",
+                items = num_vars
+            );
             let fixed_values: Vec<_> = (0..self.rc.num_vars())
                 .filter_map(|index| {
                     let var = VarId(index as u32);
@@ -1964,6 +1977,13 @@ impl Solver {
             return;
         };
 
+        crate::trace_scope!("warm_start_install");
+        charge_span!(
+            ticks,
+            WARM_START_VAR_ALPHA * num_vars,
+            "warm_start_install",
+            items = num_vars
+        );
         for (j_idx, slot) in signed.iter().enumerate() {
             self.rc.set_signed(VarId(j_idx as u32), from_r(*slot));
         }
@@ -1976,91 +1996,141 @@ impl Solver {
     fn try_rebuild_warm_start_state(
         &mut self,
         effective_obj: &[i64],
+        ticks: &mut TickCounter,
     ) -> Option<(Vec<Rational>, Rational)> {
         let zero = rzero();
+        let num_constraints = self.matrix.num_constraints();
+        let num_vars = effective_obj.len() as u64;
 
         // Sign-feasibility is necessary but not sufficient.
-        for i_raw in 0..self.matrix.num_constraints() {
-            let i = ConstraintId(i_raw as u32);
-            if !self.matrix.is_equality(i) && to_r(self.rc.rc_slack(i)) < rzero() {
-                return None;
+        {
+            crate::trace_scope!("warm_start_sign_scan");
+            let nc = num_constraints as u64;
+            charge_span!(
+                ticks,
+                WARM_START_SIGN_ALPHA * nc,
+                "warm_start_sign_scan",
+                items = nc
+            );
+            for i_raw in 0..num_constraints {
+                let i = ConstraintId(i_raw as u32);
+                if !self.matrix.is_equality(i) && to_r(self.rc.rc_slack(i)) < rzero() {
+                    return None;
+                }
             }
         }
 
         let mut signed = vec![zero; effective_obj.len()];
         let mut delta_zero = zero;
 
-        for i_raw in 0..self.matrix.num_constraints() {
-            let i = ConstraintId(i_raw as u32);
-            let y = to_r(self.rc.rc_slack(i));
-            let rhs_term = checked_mul_wide(y, Rational::from(self.matrix.rhs(i)))?;
-            delta_zero = checked_add_wide(delta_zero, rhs_term)?;
-            for (j, a) in self.matrix.row(i) {
-                let contrib = checked_mul_wide(y, Rational::from(a))?;
-                signed[j.0 as usize] = checked_add_wide(signed[j.0 as usize], contrib)?;
-            }
-        }
-
-        // Certificate-only unit rows participate in the same dual. They stay
-        // outside `matrix`, so include their column and RHS contributions
-        // explicitly when rebuilding after an incumbent tightening.
-        for (j_idx, slot) in signed.iter_mut().enumerate() {
-            let j = VarId(j_idx as u32);
-            let Some(value) = self.rc.fixed_value(j) else {
-                continue;
-            };
-            let unit = to_r(
-                self.rc
-                    .unit_multiplier(j)
-                    .expect("fixed variable has a unit multiplier"),
+        {
+            crate::trace_scope!("warm_start_dual_rebuild");
+            let entries = self.matrix.nnz() as u64;
+            charge_span!(
+                ticks,
+                WARM_START_ROW_ALPHA * entries,
+                "warm_start_dual_rebuild",
+                items = entries
             );
-            let coeff = Rational::from(if value { 1 } else { -1 });
-            *slot = checked_add_wide(*slot, checked_mul_wide(unit, coeff)?)?;
-            if value {
-                delta_zero = checked_add_wide(delta_zero, unit)?;
+            for i_raw in 0..num_constraints {
+                let i = ConstraintId(i_raw as u32);
+                let y = to_r(self.rc.rc_slack(i));
+                let rhs_term = checked_mul_wide(y, Rational::from(self.matrix.rhs(i)))?;
+                delta_zero = checked_add_wide(delta_zero, rhs_term)?;
+                for (j, a) in self.matrix.row(i) {
+                    let contrib = checked_mul_wide(y, Rational::from(a))?;
+                    signed[j.0 as usize] = checked_add_wide(signed[j.0 as usize], contrib)?;
+                }
             }
         }
 
-        for (j_idx, slot) in signed.iter_mut().enumerate() {
-            let neg_obj =
-                checked_mul_wide(Rational::from(effective_obj[j_idx]), Rational::from(-1))?;
-            *slot = checked_add_wide(*slot, neg_obj)?;
-        }
+        let unit_updates = {
+            crate::trace_scope!("warm_start_var_passes");
+            // Three sequential passes over `signed`, each doing one lookup and
+            // at most one wide-rational update per variable. Charged once for
+            // all three rather than at each, which would be three charge points
+            // pricing the identical walk.
+            charge_span!(
+                ticks,
+                WARM_START_VAR_ALPHA * 3 * num_vars,
+                "warm_start_var_passes",
+                items = num_vars
+            );
 
-        // Tightening the objective ceiling can expose additional reduced cost
-        // on a fixed value. Absorb it immediately on the already-derived unit
-        // row so the retained assignment remains node-consistent.
-        let mut unit_updates = Vec::new();
-        for (j_idx, slot) in signed.iter_mut().enumerate() {
-            let j = VarId(j_idx as u32);
-            let Some(value) = self.rc.fixed_value(j) else {
-                continue;
-            };
-            let transfer = if value {
-                if *slot < zero { -*slot } else { zero }
-            } else if *slot > zero {
-                *slot
-            } else {
-                zero
-            };
-            if transfer == zero {
-                continue;
+            // Certificate-only unit rows participate in the same dual. They stay
+            // outside `matrix`, so include their column and RHS contributions
+            // explicitly when rebuilding after an incumbent tightening.
+            for (j_idx, slot) in signed.iter_mut().enumerate() {
+                let j = VarId(j_idx as u32);
+                let Some(value) = self.rc.fixed_value(j) else {
+                    continue;
+                };
+                let unit = to_r(
+                    self.rc
+                        .unit_multiplier(j)
+                        .expect("fixed variable has a unit multiplier"),
+                );
+                let coeff = Rational::from(if value { 1 } else { -1 });
+                *slot = checked_add_wide(*slot, checked_mul_wide(unit, coeff)?)?;
+                if value {
+                    delta_zero = checked_add_wide(delta_zero, unit)?;
+                }
             }
-            let old = to_r(self.rc.unit_multiplier(j)?);
-            let new = checked_add_wide(old, transfer)?;
-            unit_updates.push((j, from_r(new)));
-            if value {
-                delta_zero = checked_add_wide(delta_zero, transfer)?;
+
+            for (j_idx, slot) in signed.iter_mut().enumerate() {
+                let neg_obj =
+                    checked_mul_wide(Rational::from(effective_obj[j_idx]), Rational::from(-1))?;
+                *slot = checked_add_wide(*slot, neg_obj)?;
             }
-            *slot = zero;
-        }
+
+            // Tightening the objective ceiling can expose additional reduced cost
+            // on a fixed value. Absorb it immediately on the already-derived unit
+            // row so the retained assignment remains node-consistent.
+            let mut unit_updates = Vec::new();
+            for (j_idx, slot) in signed.iter_mut().enumerate() {
+                let j = VarId(j_idx as u32);
+                let Some(value) = self.rc.fixed_value(j) else {
+                    continue;
+                };
+                let transfer = if value {
+                    if *slot < zero { -*slot } else { zero }
+                } else if *slot > zero {
+                    *slot
+                } else {
+                    zero
+                };
+                if transfer == zero {
+                    continue;
+                }
+                let old = to_r(self.rc.unit_multiplier(j)?);
+                let new = checked_add_wide(old, transfer)?;
+                unit_updates.push((j, from_r(new)));
+                if value {
+                    delta_zero = checked_add_wide(delta_zero, transfer)?;
+                }
+                *slot = zero;
+            }
+            unit_updates
+        };
+
         // Keep a warm start only if every current multiplier is still within
         // the row price that F∅IC would accept. F∅IC can raise multipliers,
         // never lower them.
-        let mut ticks = TickCounter::unlimited();
-        for i_raw in 0..self.matrix.num_constraints() {
+        crate::trace_scope!("warm_start_knapsack_check");
+        let mut vars = Vec::new();
+        for i_raw in 0..num_constraints {
             let i = ConstraintId(i_raw as u32);
-            let mut vars = Vec::new();
+            // Charged per row, not once for the whole matrix: the loop returns
+            // on the first row whose multiplier the knapsack will not price, so
+            // an up-front charge over `nnz` would bill for rows never reached.
+            let row_len = self.matrix.row_len(i) as u64;
+            charge_span!(
+                ticks,
+                WARM_START_ROW_ALPHA * row_len,
+                "warm_start_knapsack_setup",
+                items = row_len
+            );
+            vars.clear();
             for (j, a_j) in self.matrix.row(i) {
                 let c_j = checked_mul_wide(signed[j.0 as usize], Rational::from(-1))?;
                 vars.push(KnapsackVar {
@@ -2077,7 +2147,7 @@ impl Solver {
                     Some(self.rc.rc_slack(i))
                 },
                 ActiveScalar::from(self.matrix.rhs(i)),
-                &mut ticks,
+                ticks,
             );
             if self.rc.rc_slack(i) > kr.y_c {
                 return None;

@@ -1040,6 +1040,102 @@ numbers here worth quoting; the ns/tick figures are not resolvable at this
 region's size. Retain the fix on the argument that ticks should price work
 actually performed — not on a measured improvement, because there isn't one.
 
+## Item 7: the three re-fits, and a phase that charged a discarded counter (2026-09-08)
+
+Closing item 7's constants in one pass, since a constants change costs one
+FFI-driver rebuild and one budget re-derivation whether it moves one or four.
+Bounds are identical on both paths and both backends; tick totals move 1.20%
+(upper bound) and 0.15% (without), so `probe_tick_budget` stays ~3.2× stale
+rather than getting worse.
+
+### Warm-start revalidation was charging a counter nobody read
+
+The profile said `warm_start_revalidate` charged 30,919 ticks for 13.3 ms —
+429 ns/tick, the worst-priced site in the tree by two orders of magnitude.
+`PERF_FINDINGS` proposed a flat per-call charge, on the reasoning that it runs
+once per solve. That was the wrong remedy, because the number was not a
+mis-scaled constant at all. `try_rebuild_warm_start_state` ended with
+
+```rust
+let mut ticks = TickCounter::unlimited();
+for i_raw in 0..self.matrix.num_constraints() {
+    ...
+    let kr = solve_knapsack(&vars, ..., &mut ticks);
+```
+
+— a **local counter, constructed and dropped**. The knapsack calls charged into
+it, so the solver's budget never saw them, while `charge_span!` still emitted the
+trace events. The 30,919 ticks were `knapsack_sort` charges leaking into the
+trace from a phase that billed the user nothing. Not an under-priced region: an
+*unbilled* one.
+
+The counter is now the solve's own, and the phase carries five regions:
+
+| region | shape | constant | measured |
+|---|---|---|---|
+| `warm_start_sign_scan` | per row | `WARM_START_SIGN_ALPHA = 1` | 0.43 ns |
+| `warm_start_dual_rebuild` | per matrix entry | `WARM_START_ROW_ALPHA = 27` | 27.7 ns |
+| `warm_start_var_passes` | 3 × per variable | `WARM_START_VAR_ALPHA = 2` | 1.65 ns |
+| `warm_start_install` | per variable | `WARM_START_VAR_ALPHA` | success path only |
+| `warm_start_fallback` | per variable | `WARM_START_FALLBACK_ALPHA = 8` | 8.4 ns |
+
+`WARM_START_ROW_ALPHA` at 27 is an order above `PROP_ALPHA`'s row scan and is
+meant to be: every entry costs a `Rational` multiply and add — gcd
+normalization, not a machine word — landing in `signed` by a scattered write.
+The fallback is four times a rational pass because it is allocation and
+initialization, not arithmetic: a fresh `ReducedCosts` over every variable and
+constraint. Two mistakes were caught while placing these:
+
+- The first cut charged the knapsack loop `nnz` up front. The loop returns on
+  the first row whose multiplier the relaxation will not price, and on
+  `problem.lp` it **reaches 14 rows of 7033** before bailing — an up-front charge
+  would have billed 500× the work performed. It charges per row now.
+- The first cut also charged four per-variable passes in `try_rebuild`. The
+  fourth is the caller's `set_signed` install, which runs only when the rebuild
+  *succeeds* — and on this instance it does not. Charged separately at the site.
+
+The region now leaves 0.202 ms uncharged (`set_objective_ceiling`), against
+13.3 ms before.
+
+**Lesson: a wildly off ns/tick is worth reading as "is this charged at all?"
+before reaching for a constant.** A discarded `TickCounter` is invisible to
+every check the tool runs — coverage sees the region as charged, because trace
+events are emitted either way.
+
+### The enqueue split: both paths now land on 1.0
+
+`(ENQUEUE_SCAN_ALPHA, ENQUEUE_ROW_ALPHA)` from (1, 4) to (2, 3), as the
+`workCV` column had identified. The confirmation is that the *cross-path
+disagreement* collapses, which no single-path fit could have shown:
+
+| | before | after |
+|---|---|---|
+| upper bound (no probes) | 2.053 ns/tick | **1.006** |
+| no upper bound | 0.891 ns/tick | **1.066** |
+
+A 2.3× spread between two paths becomes 1.06×. That is the signature of a
+correct split: one path zeroed the probe term and identified the scan, and the
+constant recovered by subtraction then priced the other path too.
+
+### `CA_RHS_ALPHA` split per site
+
+To `CA_RHS_FINAL_ALPHA = 2` and `CA_RHS_GATE_ALPHA = 4`, on the diagnosis
+recorded above — identical code, 2× the per-entry cost at the colder site.
+
+| | before (no ub / ub) | after |
+|---|---|---|
+| `ca_final_rhs_check` | 1.374 / 1.999 | **0.803 / 1.062** |
+| `ca_score_rhs_check` | 2.746 / 3.946 | **0.728 / 1.004** |
+
+The two sites now agree to within 10% instead of differing by 2.0×, which is the
+claim being tested; both landing near 1 ns/tick is the target.
+
+### Incidental
+
+The knapsack revalidation loop allocated a fresh `Vec` per constraint inside the
+loop. Hoisted and cleared, per the no-allocation-in-solve-paths convention. It
+is once per solve, not a steady-state path, so no measurable effect is claimed.
+
 ## Reading a low R²: a degenerate regressor is not a missing term (2026-09-08)
 
 `PERF_FINDINGS` item 7 led with `rc_fix_columns` fitting its duration at

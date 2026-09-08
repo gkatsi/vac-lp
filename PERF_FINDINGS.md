@@ -168,63 +168,42 @@ was produced on the ub path *before* this was charged, so those numbers are both
 measured through the old 33% gap and priced with the old constants. Re-derive
 them if they are used for anything.
 
-## 7. Charge defects the 2026-09-08 profile exposed
+## 7. Make `vac-calibrate` flag on rate, not only on R²
 
-Measured over three rounds; see `NOTEBOOK.md`, "Profile refresh" and "Reading a
-low R²". These are model-honesty defects, not speedups. The `rc_fix_columns`
-bullet that led this item is resolved — its low R² was a degenerate regressor,
-not a missing term, and `vac-calibrate` now says so itself.
+The constants half of this item is done — see `NOTEBOOK.md`, "Item 7: the three
+re-fits". What remains is the reason none of those defects announced itself.
 
-- **`ENQUEUE_SCAN_ALPHA` and `ENQUEUE_ROW_ALPHA` are mis-split, and the two
-  paths identify the split exactly.** The upper-bound run never reaches the row
-  probe (12,497,641 ticks over 1777 calls is 7033 = `num_constraints` exactly),
-  so it prices the bare scan alone: 2.05 ns per constraint against `ALPHA = 1`.
-  Subtracting that from the no-upper-bound run — 7033 constraints plus ~16,880
-  probes in 66.5 µs — leaves ~3.1 ns per probe against `ROW_ALPHA = 4`. So
-  (1, 4) should be about (2, 3). This is a properly determined two-parameter
-  fit rather than a blend: one path zeroes one of the terms.
-- **`warm_start_revalidate` charges 30,919 ticks for 11.4–13.3 ms — 369–429
-  ns/tick**, the worst-priced site in the tree by two orders of magnitude. Only
-  0.2% of the ub solve, and it is one call per solve, so it needs a flat per-call
-  charge rather than a fitted `ALPHA`.
-- **`CA_RHS_ALPHA`'s two sites differ 2× in per-item cost, and it is locality,
-  not a missing `BETA`.** The two sites take the *same* time per call — 7.52 µs
-  at `ca_score_rhs_check` against 7.53 µs at `ca_final_rhs_check` — while the
-  final site folds twice as many entries (3766 against 1905 per call). Equal
-  time at double the work is a per-item rate that halves, not a fixed cost: the
-  final check walks variables the resolution loop has just touched, the gate
-  walks a candidate's colder list. Same shape as `VSEED_EVAL_ALPHA` against
-  `VSEED_PATCH_ALPHA` (5.51 against 14.4 ns for the identical call), and it wants
-  the same remedy — split the constant per site, do not add a `BETA` that no
-  call-count variation identifies.
+A charge point's sole status is `ok: r2 >= threshold`, the span report tests only
+the aggregate gap fraction, and `ns/tick` is printed everywhere and compared to
+nothing — the one number the model is fitted to is never asserted. Worse, the
+check that does run is the noise-dominated per-charge-point regression, so 16 of
+19 rows WARN at R² ≈ 0 including well-formed charges, and nobody reads the table.
+A region reading 429 ns/tick passed with `Coverage OK`.
 
-**Make `vac-calibrate` flag on rate, not only on R².** A charge point's sole
-status is `ok: r2 >= threshold`, the span report tests only the aggregate gap
-fraction, and `ns/tick` is printed everywhere and compared to nothing — the one
-number the model is fitted to is never asserted. Worse, the check that does run
-is the noise-dominated per-charge-point regression, so 16 of 19 rows WARN at
-R² ≈ 0 including well-formed charges, and nobody reads the table. Flag on the
-*region* fit's ns/tick against a factor of the 1 ns/tick target, above a minimum
-self-time. This is the same class of defect as the cross-trace dispersion item in
-6a: the tool reports the number and never judges it. Do both in one pass.
+Flag on the *region* fit's ns/tick against a factor of the 1 ns/tick target,
+above a minimum self-time. Two refinements the re-fit pass argues for:
+
+- **Flag cross-path dispersion, not just the level.** The enqueue split showed
+  itself as 2.053 against 0.891 ns/tick on two runs of the same instance, and
+  each figure alone looks unremarkable. This is the same defect as the
+  cross-trace dispersion item in 6a — do both in one pass.
+- **A region an order off is more likely unbilled than mispriced.** A discarded
+  `TickCounter` is invisible to every check the tool runs: coverage counts the
+  region as charged, because `charge_span!` emits its trace event whether or not
+  the counter it charges is ever read. Worth a distinct message at the extreme
+  end of the rate scale.
 
 ## Recommended next experiment
 
-Item 7's remaining constants — the enqueue split is exactly identified and the
-`CA_RHS` split is diagnosed, so both are re-fits rather than investigations. Do
-them in one pass with the `warm_start_revalidate` per-call charge, since a
-constants change costs one FFI-driver rebuild and one budget re-derivation
-whether it moves one constant or four.
-
-Then item 4 — the largest single upper-bound cost, but it now buys bandwidth
+Item 4 — the largest single upper-bound cost, but it now buys bandwidth
 rather than removing work and costs an invariant to maintain, so it is no longer
 the obvious first pick it was. It is no longer *blocked*: `rc_fix_columns` fits
 at 1.18–1.19 ns/tick and reads `const` rather than a false R² ≈ 0, so a rewrite
 of that scan can now be told apart from a change to it.
 
 Note that `probe_tick_budget` in `instances/miplib-2017-interesting.csv` is now
-stale by ~3.2× cumulative (2.7× from the re-fit, a further 1.18× from item 6).
-Re-derive it before any budgeted comparison.
+stale by ~3.2× cumulative (2.7× from the re-fit, a further 1.18× from item 6,
+and 1.012× from item 7's re-fits). Re-derive it before any budgeted comparison.
 
 Item 3's replay bullet has been sized and drops accordingly: 16.7% of replay
 calls are unproductive without an upper bound and 18.5% with one (the fixed

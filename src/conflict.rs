@@ -13,8 +13,9 @@ use crate::sparse::ConstraintMatrix;
 use crate::ticks::{
     TickCounter,
     costs::{
-        CA_BETA, CA_MARK_ALPHA, CA_RESET_ALPHA, CA_RHS_ALPHA, CA_SCORE_ALPHA, CA_SCORE_SORT_ALPHA,
-        CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA, RESOLUTION_BETA,
+        CA_BETA, CA_MARK_ALPHA, CA_RESET_ALPHA, CA_RHS_FINAL_ALPHA, CA_RHS_GATE_ALPHA,
+        CA_SCORE_ALPHA, CA_SCORE_SORT_ALPHA, CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA,
+        RESOLUTION_BETA,
     },
 };
 use crate::trail::{Reason, Trail};
@@ -525,15 +526,22 @@ impl ConflictBuffers {
     ) -> Option<f64> {
         crate::trace_scope!("ca_score_candidate");
         // The gate below is one `effective_rhs_fixed` walk over the direction's
-        // variables and nothing more, so it is priced with the same constant as
-        // the identical walk at `ca_final_rhs` and scoped separately, leaving one
-        // charge point per region. It is charged apart from the proxy because a
-        // candidate the gate rejects returns here: the breakpoint build and its
-        // sort never run, and charging for them prices work not done.
+        // variables and nothing more, scoped separately so the region keeps one
+        // charge point. It is charged apart from the proxy because a candidate
+        // the gate rejects returns here: the breakpoint build and its sort never
+        // run, and charging for them prices work not done. The walk is the same
+        // code as `ca_final_rhs` but costs twice as much per entry — that one
+        // runs on variables the resolution loop has just touched, this one on a
+        // candidate's colder list — so the two carry separate constants.
         let effective_rhs = {
             crate::trace_scope!("ca_score_rhs_check");
             let folded = dir.dirty_vars().len() as u64;
-            charge_span!(ticks, CA_RHS_ALPHA * folded, "ca_score_rhs", items = folded);
+            charge_span!(
+                ticks,
+                CA_RHS_GATE_ALPHA * folded,
+                "ca_score_rhs",
+                items = folded
+            );
             effective_rhs_fixed(dir, rc_fixed_set)
         };
         if effective_rhs.is_none_or(|r| r <= ActiveScalar::zero()) {
@@ -1187,7 +1195,7 @@ pub(crate) fn analyze_conflict_with_buffers(
         crate::trace_scope!("ca_final_rhs_check");
         charge_span!(
             ticks,
-            CA_RHS_ALPHA * dir.dirty_vars().len() as u64,
+            CA_RHS_FINAL_ALPHA * dir.dirty_vars().len() as u64,
             "ca_final_rhs",
             items = dir.dirty_vars().len() as u64
         );
