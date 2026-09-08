@@ -1040,6 +1040,71 @@ numbers here worth quoting; the ns/tick figures are not resolvable at this
 region's size. Retain the fix on the argument that ticks should price work
 actually performed — not on a measured improvement, because there isn't one.
 
+## Reading a low R²: a degenerate regressor is not a missing term (2026-09-08)
+
+`PERF_FINDINGS` item 7 led with `rc_fix_columns` fitting its duration at
+R² 0.00–0.13 over 1712 occurrences on 11.8% of the upper-bound solve, while its
+sibling `rc_fix_gate` — the same shaped scan — fit at 0.83–0.91. The item warned
+against assuming a missing term. It was right to: **there is no missing term.**
+
+`rc_fix_columns` charges `items = self.unfixed.len()`. That count shrinks only
+when a column is actually fixed, and a whole `--upper-bound 200000` run fixes
+126 columns against a mean of ~98,043. The regressor moves by about 0.13% across
+the entire population. R² is the fraction of variance explained; with essentially
+no variance to explain, it is ~0 **no matter how good the formula is**. The fit
+was measuring the timer.
+
+### The tell is the regressor's spread, so report it
+
+`work_fit()` already rejected this case silently — its determinant test
+(`det / (scc * sii) < 1e-6`) is why `rc_fix_columns` never appeared in the
+work-fit table at all. The region fit had no such guard, so it printed a number
+that could only mislead. `vac-calibrate` now:
+
+- computes the coefficient of variation of the per-occurrence charge and prints
+  it as a **`workCV`** column beside R²;
+- prints `const` in place of R² below a 1% spread, where the charge is
+  near-constant and the fit is noise.
+
+Four regions were reclassified on the upper-bound path — `rc_fix_columns`
+(1.192 ns/tick), `enqueue_scan` (2.053), `theta_schedule` (0.762), `rc_fix_scan`
+(1.170) — every one of them well-calibrated and every one previously carrying a
+false R² ≈ 0.
+
+**Rule: read R² against `workCV`. A low R² is evidence of a missing term only
+when the regressor actually moved.** The two cases want opposite responses —
+add a term, or leave the formula alone and read the rate.
+
+### What the column exposed on its own
+
+Printing the spread immediately settled two more of item 7's questions.
+
+**The enqueue split is exactly identified, and it is wrong.** `enqueue_scan`
+reads `workCV` 0.0% on the upper-bound path and 95.3% without one, which is the
+whole story: with an upper bound the row probe never fires (12,497,641 ticks over
+1777 calls is 7033 = `num_constraints`, exactly the `ALPHA` term), so that path
+prices the bare scan alone at **2.05 ns per constraint against `ALPHA = 1`**.
+Subtracting it from the no-upper-bound run — 7033 constraints plus ~16,880 probes
+in 66.5 µs — leaves **~3.1 ns per probe against `ROW_ALPHA = 4`**. One path
+zeroing one term is what makes this a determined two-parameter fit rather than a
+blend; (1, 4) should be about (2, 3).
+
+**`CA_RHS_ALPHA`'s two sites disagree 2×, and it is locality, not a missing
+`BETA`.** `PERF_FINDINGS` read the 1.8× spread as a missing per-call term. The
+per-call durations refute that: `ca_score_rhs_check` takes 7.52 µs per call and
+`ca_final_rhs_check` 7.53 µs — while the final site folds *twice* as many entries
+(3766 against 1905 per call). Equal time at double the work is a per-item rate
+that halves, not a fixed cost. The final check walks variables the resolution
+loop has just touched; the gate walks a candidate's colder list. Identical code,
+identical instruction count, 2× the cost — the same phenomenon as
+`VSEED_EVAL_ALPHA` against `VSEED_PATCH_ALPHA` (5.51 against 14.4 ns for the
+identical call, reached in index order versus through a scattered dirty list).
+The remedy is to split the constant per site; a `BETA` here would be fitted
+against a call-count variation that does not exist.
+
+Both re-fits are queued in item 7 rather than applied here, so that the
+diagnostic instrument and the constants it condemns land in separate commits.
+
 ## Item 6: the VAC-loop maintenance regions priced (2026-09-08)
 
 Acting on the profile above. The six regions that charged nothing now charge,

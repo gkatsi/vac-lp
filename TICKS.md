@@ -92,6 +92,15 @@ Still blended, and known: `ca_score_candidate` reports `scanned` but its formula
 also carries the sort's `b log b`, and `knapsack_sort` reports `n`, not
 `n log n`. Their `ns/item` is a blend until split.
 
+**Two sites running identical code can want different constants.** The same call
+measures 5.51 ns reached by a sequential `0..nv` scan and 14.4 ns reached through
+a scattered dirty list (`VSEED_EVAL_ALPHA` against `VSEED_PATCH_ALPHA`), and
+`effective_rhs_fixed` costs 2.0 ns per entry after the resolution loop has warmed
+its variables against 3.9 ns from a colder candidate list. Locality is a kind of
+work. **The tell is equal time per call at different item counts** — that is a
+per-item rate that changed, not a fixed cost, and adding a `BETA` will not fit it
+(*Reading a low R²*).
+
 ### Region granularity: coverage is a lower bound, never an achievement
 
 A region is credited as charged if it charges *anything at all*, so a coarse
@@ -111,6 +120,13 @@ region's occurrences — separates the two failure modes:
 `ca_resolution_loop` sat at 26.33 ns/tick with R² = 0.69 because the loop walks
 *every* trail entry above the wall and charged only for those it resolved: a
 missing trail-length term, not a mis-scaled `RESOLUTION_ALPHA`.
+
+**Read R² against `workCV`, the column beside it.** R² is the fraction of
+variance explained, so a charge that barely varies scores ~0 however good the
+formula is. `rc_fix_columns` charges `unfixed.len()`, which a whole upper-bound
+run moves by 0.13%; its R² ≈ 0 was measuring the timer, not a missing term.
+Below a 1% spread `vac-calibrate` prints `const` instead of a fit — read the
+rate there and leave the formula alone (*Reading a low R²*).
 
 Prefer the region fit to the per-charge-point one. The latter pairs each instant
 with the interval since the previous instant, and at millions of events a few

@@ -518,8 +518,52 @@ impl SpanStats {
         if self.self_ticks == 0 || self.samples.len() < 2 || !self.fit_is_meaningful() {
             return None;
         }
+        if !self.tick_regressor_varies() {
+            return None;
+        }
         let (slope, _, r2) = linear_regression(&self.samples);
         Some((slope, r2))
+    }
+
+    /// Relative spread of the ticks charged per occurrence — the regressor the
+    /// fit above regresses duration on.
+    ///
+    /// A region that charges nearly the same amount every time carries almost no
+    /// signal to fit: `R²` is a ratio of explained to total variation in the
+    /// regressor, so when the regressor is constant it collapses to zero however
+    /// well the formula describes the work. `rc_fix_columns` charges
+    /// `unfixed.len()`, which moves only as columns get fixed — 126 of ~98,000
+    /// across a whole upper-bound run — and reported `R² = 0.0004` for a charge
+    /// that is not wrong at all.
+    ///
+    /// This is the same degeneracy [`work_fit`](Self::work_fit) already rejects
+    /// through its determinant test; the rate fit needs it too, or it reports a
+    /// missing term wherever the work per call is simply constant.
+    pub fn tick_regressor_cv(&self) -> Option<f64> {
+        if self.samples.len() < 2 {
+            return None;
+        }
+        let n = self.samples.len() as f64;
+        let mean = self.samples.iter().map(|&(x, _)| x).sum::<f64>() / n;
+        if mean <= 0.0 {
+            return None;
+        }
+        let var = self
+            .samples
+            .iter()
+            .map(|&(x, _)| (x - mean) * (x - mean))
+            .sum::<f64>()
+            / n;
+        Some(var.sqrt() / mean)
+    }
+
+    /// Whether the per-occurrence tick charge varies enough for a fit to mean
+    /// anything. The threshold is deliberately loose: below a 1% coefficient of
+    /// variation the regressor is constant for practical purposes, and any `R²`
+    /// computed from it describes the timer, not the charge formula.
+    pub fn tick_regressor_varies(&self) -> bool {
+        const MIN_TICK_CV: f64 = 0.01;
+        self.tick_regressor_cv().is_some_and(|cv| cv >= MIN_TICK_CV)
     }
 
     /// Least-squares fit of this region's self time onto the work its charge
@@ -891,8 +935,8 @@ fn print_span_report(report: &SpanReport, gap_threshold: f64, min_gap_ms: f64) {
     }
 
     println!(
-        "{:<40} {:>7} {:>12} {:>12} {:>14} {:>9} {:>7}",
-        "Span", "Calls", "Total(ms)", "Self(ms)", "Self ticks", "ns/tick", "R²"
+        "{:<40} {:>7} {:>12} {:>12} {:>14} {:>9} {:>7} {:>6}",
+        "Span", "Calls", "Total(ms)", "Self(ms)", "Self ticks", "ns/tick", "R²", "workCV"
     );
 
     let global_rate = report.global_ns_per_tick();
@@ -907,10 +951,25 @@ fn print_span_report(report: &SpanReport, gap_threshold: f64, min_gap_ms: f64) {
         };
         let fit = match st.tick_fit() {
             Some((_, r2)) => format!("{r2:.4}"),
+            // Distinguish "the work per call is constant, so there is nothing to
+            // fit" from "not fitted" — otherwise a region with a perfectly good
+            // charge formula reads the same as one that was never measured, and
+            // a reader chasing a low R² goes looking for a term that is not
+            // missing.
+            None if st.self_ticks > 0 && st.fit_is_meaningful() && !st.tick_regressor_varies() => {
+                String::from("const")
+            }
             None => String::new(),
         };
+        // How much the per-occurrence charge varies. Without it a low R² is
+        // unreadable: it means "formula missing a term" only when the regressor
+        // actually moved, and the two cases want opposite responses.
+        let cv = match st.tick_regressor_cv() {
+            Some(cv) if st.self_ticks > 0 => format!("{:.1}%", 100.0 * cv),
+            _ => String::new(),
+        };
         println!(
-            "{:<40} {:>7} {:>12.3} {:>12.3} {:>14} {:>9} {:>7}",
+            "{:<40} {:>7} {:>12.3} {:>12.3} {:>14} {:>9} {:>7} {:>6}",
             truncate(&label, 40),
             st.calls,
             ms(st.total_ns),
@@ -918,6 +977,7 @@ fn print_span_report(report: &SpanReport, gap_threshold: f64, min_gap_ms: f64) {
             st.self_ticks,
             rate,
             fit,
+            cv,
         );
     }
 
@@ -941,7 +1001,11 @@ fn print_span_report(report: &SpanReport, gap_threshold: f64, min_gap_ms: f64) {
         println!(
             "  R² fits each region's duration against the ticks charged in it, across its\n\
              \x20 occurrences. High R² with an off-average ns/tick means the charge formula has\n\
-             \x20 the right shape and a mis-scaled constant; low R² means it is missing a term."
+             \x20 the right shape and a mis-scaled constant; low R² means it is missing a term.\n\
+             \x20 Read it against workCV, the relative spread of the per-occurrence charge: a low\n\
+             \x20 R² is only evidence of a missing term when the regressor actually moved. Below\n\
+             \x20 a 1% spread the charge is near-constant, the fit measures the timer, and the\n\
+             \x20 R² column reads `const` instead."
         );
     }
     if report.unattributed_ticks > 0 {
