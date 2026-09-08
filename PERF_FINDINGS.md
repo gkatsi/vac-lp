@@ -172,16 +172,19 @@ The conflict-analysis half of this item is done (see `NOTEBOOK.md`, "Tick re-fit
 against measured coverage"): the trail walk, candidate scoring, and analysis
 setup are priced, `REPLAY_COLLECT_ALPHA` was split off `REPLAY_ALPHA`, and every
 constant was re-fitted to ~1 ns/tick on `problem.lp`. What remains is the rest of
-the uncharged wall time — **14.0% of the solve**, unchanged by the re-fit since
-none of it charges anything:
+the uncharged wall time — **12.0% of the solve** without an upper bound and
+9.2–9.7% with one, unchanged by the re-fit since none of it charges anything.
+Re-measured 2026-09-08 over three rounds, shares stable to ±0.1 pp
+(`NOTEBOOK.md`, "Profile refresh"):
 
-| region | share of solve | shape |
-|---|---:|---|
-| `vac_pass/prepare_pass` | 5.3% | closure maintenance; already has `bc_closure_*` children that *do* charge, so the uncharged part is the surrounding bookkeeping |
-| `virtual_seeds/virtual_base_rebuild` | 2.5% | dense snapshot rebuild, `O(root + dirty)` |
-| `vac_pass/enqueue_scan` | 2.3% | one pass over `is_partial_crisp`, `O(nc)` plus touched rows |
-| `vac_pass/virtual_base_update` | 1.6% | sparse patch over the step's dirty vars |
-| `theta_level/theta_schedule` | 1.0% | `O(nv)` scan for the next theta |
+| region | no ub | ub | shape |
+|---|---:|---:|---|
+| `vac_pass/prepare_pass` | 4.7% | 3.4% | closure maintenance; already has `bc_closure_*` children that *do* charge, so the uncharged part is the surrounding bookkeeping |
+| `virtual_seeds/virtual_base_rebuild` | 2.1% | 2.2% | dense snapshot rebuild, `O(root + dirty)` |
+| `vac_pass/enqueue_scan` | 2.0% | 0.5% | one pass over `is_partial_crisp`, `O(nc)` plus touched rows |
+| `vac_pass/virtual_base_update` | 1.3% | 1.5% | sparse patch over the step's dirty vars |
+| `theta_level/theta_schedule` | 0.8% | 0.6% | `O(nv)` scan for the next theta |
+| `vac_pass/virtual_seeds` (own code) | 0.7% | 0.6% | the seeding pass itself, distinct from the rebuild child above |
 
 Each is a bounded scan whose size is known at the charge site, so each takes an
 ordinary `n · ALPHA + BETA` charge fitted the same way. Two cautions from the
@@ -195,18 +198,59 @@ single constant's.
 a charge point on its own; revisit if it grows.
 
 Note the gap figure is a lower bound that rises as regions get finer: it went
-14.1% → 18.7% when conflict analysis was split, then back to 14.0% once the
+14.1% → 18.7% when conflict analysis was split, then back to 12.0% once the
 newly-exposed regions were charged.
+
+## 7. Charge defects the 2026-09-08 profile exposed
+
+Measured over three rounds; see `NOTEBOOK.md`, "Profile refresh". All three are
+model-honesty defects, not speedups.
+
+- **`rc_fix_columns` fits its duration at R² 0.00–0.13** over 1712 occurrences,
+  on 11.8% of the upper-bound solve, while its sibling `rc_fix_gate` — the same
+  shaped scan — fits at 0.83–0.91. **Do not assume a missing term.** The scan
+  covers nearly every column on every call, so the regressor may carry almost no
+  variance, which produces R² ≈ 0 by construction. Report the spread of the
+  charged `n` across occurrences to tell the two apart. Do this **before item 4**,
+  which rewrites what that scan reads: without it there is no way to tell whether
+  the rewrite improved the model or merely changed it.
+- **`warm_start_revalidate` charges 30,919 ticks for 11.4–12.1 ms — 369–393
+  ns/tick**, the worst-priced site in the tree by two orders of magnitude. Only
+  0.2% of the ub solve, and it is one call per solve, so it needs a flat per-call
+  charge rather than a fitted `ALPHA`.
+- **`CA_RHS_ALPHA` under-prices its walk, and its two sites disagree 1.8×.**
+  `ca_final_rhs_check` reads 1.70/2.52 ns/tick (no ub / ub), `ca_score_rhs_check`
+  3.16/4.45. Same function, same constant; the gate's calls carry about half the
+  entries, so the gap points at a missing per-call term, not a mis-scaled `ALPHA`.
+  Fit the two sites together — they are one kind of work priced at two call sites,
+  which is precisely the configuration that identifies a `BETA`.
+
+**Make `vac-calibrate` flag on rate, not only on R².** None of the above produced
+a warning; the run's only verdict was `Coverage OK`. A charge point's sole status
+is `ok: r2 >= threshold`, the span report tests only the aggregate gap fraction,
+and `ns/tick` is printed everywhere and compared to nothing — the one number the
+model is fitted to is never asserted. Worse, the check that does run is the
+noise-dominated per-charge-point regression, so 16 of 19 rows WARN at R² ≈ 0
+including well-formed charges, and nobody reads the table. Flag on the *region*
+fit's ns/tick against a factor of the 1 ns/tick target, above a minimum self-time.
+This is the same class of defect as the cross-trace dispersion item in 6a: the
+tool reports the number and never judges it. Do both in one pass.
 
 ## Recommended next experiment
 
-Item 6: the uncharged regions are the same five on both the plain and the
+Item 6: the uncharged regions are the same six on both the plain and the
 upper-bound path now, they are each a bounded scan, and pricing them is the last
 thing standing between the tick model and honest coverage on either path.
-Item 4's remaining half — narrowing what the rc-fixing scan *reads* — is the
-largest single upper-bound cost, but it now buys bandwidth rather than removing
-work, and it costs an invariant to maintain, so it is no longer the obvious
-first pick it was.
+Then item 7's `rc_fix_columns` question, which is cheap and gates whether item 4
+can be evaluated at all. Then item 4 — the largest single upper-bound cost, but
+it now buys bandwidth rather than removing work and costs an invariant to
+maintain, so it is no longer the obvious first pick it was.
+
+Item 3's replay bullet has been sized and drops accordingly: 16.7% of replay
+calls are unproductive without an upper bound and 18.5% with one (the fixed
+256-call drought limit is binding on both), so a perfect yield rule caps out near
+5–6% of solve time on the largest region, and realistically well under. That is
+no longer clearly ahead of item 5 for end-to-end MIPLIB time.
 
 Otherwise choose by workload goal. For end-to-end time on the slow MIPLIB subset,
 profile parser and model construction (item 5): most corpus time is in instances with no

@@ -1040,6 +1040,101 @@ numbers here worth quoting; the ns/tick figures are not resolvable at this
 region's size. Retain the fix on the argument that ticks should price work
 actually performed — not on a measured improvement, because there isn't one.
 
+## Profile refresh: the queue re-checked against the current binary (2026-09-08)
+
+Re-profiling before picking the next `PERF_FINDINGS` item, as that document
+instructs. Three interleaved rounds each of `problem.lp --clamp`, the same under
+`--upper-bound 200000`, and `af-synthesis`, at load 1.2–1.6 on 12 cores.
+
+**Quote shares, not milliseconds.** Absolute times swung 26% between rounds on
+identical work — charged time 2264 / 2806 / 2844 ms, round 1 fastest, the
+warm-up effect already recorded above. Region *shares* were stable to ±0.1 pp
+across rounds, and the charged-region average reads 1.20–1.51 ns/tick against
+the 1.016 the re-fit achieved, which is the load rather than model drift.
+
+### Where the time goes
+
+| region | no ub | ub=200000 | charged? |
+|---|---:|---:|---|
+| `replay` | **35.1%** | **29.6%** | yes, 4 charge points |
+| `propagation` | **22.8%** | **17.5%** | yes, 4 charge points |
+| `ept_step_size` | 10.5% | 12.8% | yes |
+| `rc_fix_columns` | — | **11.8%** | yes |
+| `ca_resolution_loop` (incl. `ca_resolve_one`) | 10.6% | 9.7% | yes |
+| `prepare_pass` | 4.7% | 3.4% | **gap** |
+| `ca_score_candidate` | 2.6% | 3.0% | yes |
+| `ept_apply_step` | 2.1% | 2.5% | yes |
+| `virtual_base_rebuild` | 2.1% | 2.2% | **gap** |
+| `enqueue_scan` | 2.0% | 0.5% | **gap** |
+| `virtual_base_update` | 1.3% | 1.5% | **gap** |
+| `theta_schedule` | 0.8% | 0.6% | **gap** |
+| `virtual_seeds` (own code) | 0.7% | 0.6% | **gap** |
+
+Gap totals: **12.0%** without an upper bound (12.0/12.2/12.0 across rounds) and
+**9.2–9.7%** with one. Item 6's headline 14.0% was stale; 12.0% is what item 6b
+already recorded. The five regions it lists are confirmed, and `virtual_seeds`'s
+*own* code is a sixth, distinct from the `virtual_base_rebuild` child it names.
+
+Item 4 is confirmed unchanged: `rc_fix_columns` is 11.8% of the ub solve against
+the 11.4% recorded. `af-synthesis` still averages 3.26–3.68 ns/tick against
+1.20–1.51 on `problem.lp`, so item 6a's cross-instance dispersion is untouched.
+
+### Replay sized
+
+Replay is the largest region on both paths, and item 3's yield-rule bullet is the
+only thing in the queue aimed at it. The stats now bound it: **16.7% of replay
+calls are unproductive** (260,113 of 1,554,127) without an upper bound and 18.5%
+(557,598 of 3,020,748) with one, and `replay_longest_unproductive_streak` is
+exactly 256 on both — the fixed drought limit is binding. A perfect yield rule
+therefore caps out near 5–6% of total solve time, and realistically well under.
+Worth knowing before committing to a trajectory-changing experiment.
+
+### Three charge defects the profile exposed
+
+1. **`rc_fix_columns` region R² is 0.00–0.13** over 1712 occurrences, on 11.8% of
+   the ub solve, while its sibling `rc_fix_gate` — the same shaped scan — fits at
+   0.83–0.91. Do not call this a missing term yet: the scan covers nearly every
+   column on every call, so the regressor may carry almost no variance, which
+   produces R² ≈ 0 by construction. Distinguishing the two is one experiment, and
+   it should happen *before* item 4 rewrites what that scan reads.
+2. **`warm_start_revalidate` charges 30,919 ticks for 11.4–12.1 ms: 369–393
+   ns/tick**, consistent across all three rounds. Roughly 370× under-priced, and
+   the worst-priced site in the tree by two orders of magnitude. Only 0.2% of the
+   ub solve, so this is model honesty, not speed.
+3. **`CA_RHS_ALPHA` under-prices its walk and its two sites disagree.**
+   `ca_final_rhs_check` reads 1.70 (no ub) / 2.52 (ub) ns/tick; `ca_score_rhs_check`
+   reads 3.16 / 4.45. Same function, same constant, 1.8× apart — and the gate's
+   calls carry about half the entries of the final check's, which points at a
+   missing per-call term rather than a mis-scaled `ALPHA`.
+
+`ca_resolution_loop` also still has the lowest region R² of any major region
+(0.55–0.74), and `ca_trail_scan`'s work fit returns wildly unstable ns/call
+across rounds (−61,550, +8,915, +132,814). The missing-term diagnosis in item 6a
+stands.
+
+### `vac-calibrate` cannot flag any of this
+
+None of the three defects above produced a warning; the ub run's only verdict was
+`Coverage OK: uncharged wall time 9.2% within threshold 10.0%`. Three structural
+blind spots, all in the tool rather than the data:
+
+- **No rate check exists anywhere.** `ok: r2 >= threshold` is the only status a
+  charge point can get, and the span report tests only the aggregate gap
+  fraction. `ns/tick` is printed everywhere and compared to nothing — the single
+  number the whole model is fitted to is never asserted.
+- **The one check that does run is noise-dominated**, exactly as this notebook
+  already established for the per-charge-point regression: 16 of 19 charge points
+  WARN, most at R² ≈ 0, including well-formed charges like `constraint_prop`. A
+  table that cries wolf on 84% of its rows is a table nobody reads, which is how
+  a 370 ns/tick region passes unnoticed.
+- **A single-occurrence region cannot be fitted at all**, so it escapes even that
+  check. `warm_start_revalidate` is called once per solve.
+
+The fix is to flag on *rate*, using the region fit rather than the charge-point
+one, above a minimum self-time so small regions do not spam. Queued in
+`PERF_FINDINGS.md` beside the cross-trace dispersion item, which is the same
+class of defect: the tool reports the number and never judges it.
+
 ## Reduced-cost fixing: an `f64` pre-filter, and the upper-bound path priced (2026-07-25)
 
 Two items landed together, deliberately: `PERF_FINDINGS` item 4 (make the
