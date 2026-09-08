@@ -121,6 +121,54 @@ pub mod costs {
     /// column. Twice `RC_FIX_COLUMN_ALPHA` because it has no filter — every
     /// column pays the exact comparison, measured 7.4 ns against 3.34.
     pub const RC_FIX_FULL_ALPHA: u64 = 7;
+
+    // ── VAC-loop maintenance ─────────────────────────────────────────────────
+    //
+    // The bookkeeping around a projection iteration: restoring the working
+    // slack, rebuilding or patching the virtual seed segment, choosing the rows
+    // to enqueue, and picking the next theta. None of it is propagation or
+    // projection, and all of it was uncharged until now — 12.0% of the solve
+    // without an upper bound. Each is a bounded scan whose size is known at the
+    // charge site. Column fan-out inside them (`on_fix`/`on_unfix`) is priced by
+    // `FIX_COLUMN_ALPHA` above, not re-priced here.
+
+    /// Dense slack snapshot copy (`ConstraintSlack::restore_from`): α per
+    /// constraint. Three `copy_from_slice` calls over constraint-indexed arrays,
+    /// so this is sequential bandwidth and prices well below a scattered column
+    /// patch. This is the `O(num_constraints)` shape `PERF_FINDINGS` item 6a
+    /// listed as open.
+    pub const SLACK_RESTORE_ALPHA: u64 = 1;
+    /// Virtual-seed evaluation, dense rebuild: α per variable passed to
+    /// `virtual_seed_value` by the sequential `0..nv` scan. Measured 5.51 ns —
+    /// a scattered read of the variable's reduced cost, reached in index order.
+    /// Cross-checks against `THETA_SCAN_ALPHA`, which walks the same array with
+    /// a different predicate and measures 6.57.
+    pub const VSEED_EVAL_ALPHA: u64 = 6;
+    /// Virtual-seed evaluation, sparse patch: α per variable in the step's dirty
+    /// list. The identical call measures **14.4 ns** here against 5.51 in the
+    /// rebuild — same work, but reached through a scattered dirty list rather
+    /// than in index order, so it is a separate constant rather than a blend.
+    pub const VSEED_PATCH_ALPHA: u64 = 14;
+    /// Virtual segment application: α per trail entry pushed, patched, or
+    /// removed while installing the seed segment.
+    pub const VSEED_APPLY_ALPHA: u64 = 2;
+    /// Per-iteration enqueue scan: α per constraint visited. Every constraint is
+    /// tested for a blocked flag and a partial-crisp flag, both sequential reads
+    /// of constraint-indexed arrays.
+    pub const ENQUEUE_SCAN_ALPHA: u64 = 1;
+    /// Enqueue scan row probe: α per row entry tested for a fixed variable. Only
+    /// non-partial, unblocked rows reach the probe, and it stops at the first
+    /// fixed entry, so this counts entries actually visited.
+    pub const ENQUEUE_ROW_ALPHA: u64 = 4;
+    /// Theta schedule: α per variable scanned for the largest reduced cost below
+    /// the current theta. Measured 6.57 ns: two reduced-cost reads, a max and
+    /// three comparisons, over an array too large for L2.
+    pub const THETA_SCAN_ALPHA: u64 = 7;
+    /// Working-trail rollback: α per literal popped off the propagated suffix.
+    /// The column fan-out of the accompanying `on_unfix` is priced separately by
+    /// `FIX_COLUMN_ALPHA`, so this is the pop itself: measured 10.72 ns per
+    /// literal including an average column degree of 2.3, hence 8 net.
+    pub const TRAIL_POP_ALPHA: u64 = 8;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

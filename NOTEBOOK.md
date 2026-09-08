@@ -1040,6 +1040,97 @@ numbers here worth quoting; the ns/tick figures are not resolvable at this
 region's size. Retain the fix on the argument that ticks should price work
 actually performed — not on a measured improvement, because there isn't one.
 
+## Item 6: the VAC-loop maintenance regions priced (2026-09-08)
+
+Acting on the profile above. The six regions that charged nothing now charge,
+and tick coverage goes from **12.0% uncharged to 0.5%** without an upper bound,
+9.2–9.7% to **0.8%** with one, and 9.9–10.3% to **2.2%** on `af-synthesis`.
+
+### The shapes
+
+Each region turned out to mix two or three shapes whose ratio moves with the
+instance, so none of them takes a single `n · ALPHA + BETA`:
+
+| region | shapes charged |
+|---|---|
+| `restart` (in `prepare_pass`) | literals popped off the propagated suffix + their column fan-out; or, on the large-restart branch, a dense `O(nc)` slack copy |
+| `virtual_base_rebuild` | dense `O(nc)` copy + `O(nv)` seed scan + column fan-out of the seeds that land |
+| `virtual_base_update` | per dirty variable + column fan-out of the seeds that change |
+| `virtual_seeds` | dense `O(nc)` copy + `O(nv)` array scan (rebuild path); per applied change + column fan-out (patch path) |
+| `enqueue_scan` | per constraint visited + per row entry probed |
+| `theta_schedule` | `O(nv)` scan |
+
+Column fan-out is priced by the existing `FIX_COLUMN_ALPHA` throughout rather
+than re-priced per site, and the dense copy by one new `SLACK_RESTORE_ALPHA` —
+which is the `O(num_constraints)` shape item 6a listed as open.
+
+The enqueue scan's row probe `.any(|(j, _)| trail.is_fixed(j))` short-circuits at
+the first fixed entry, so the entries it visits are **counted** rather than
+derived from row length. Charging `nnz` there would have priced rows never read —
+the defect fixed in `score_candidate` earlier the same week.
+
+### The fit
+
+Charged once with every `ALPHA = 1` to read ns/item off the measured rates, then
+scaled. Resulting rates, all six inside 0.94–1.26 ns/tick against the 1.0 target:
+
+| region | before | after | R² |
+|---|---:|---:|---:|
+| `restart` | uncharged | 1.146 | 0.80 |
+| `virtual_base_rebuild` | uncharged | 0.968 | 0.05 |
+| `virtual_base_update` | uncharged | 0.988 | 0.87 |
+| `virtual_seeds` | uncharged | 1.262 | 0.95 |
+| `enqueue_scan` | uncharged | 0.993 | 0.50 |
+| `theta_schedule` | uncharged | 0.940 | — |
+
+**`VSEED_EVAL_ALPHA` had to be split.** The identical `virtual_seed_value` call
+measures **5.51 ns** in the dense rebuild, which walks `0..nv` in index order, and
+**14.4 ns** in the sparse update, which reaches the same array through the step's
+scattered dirty list — 2.6× for the same work at a different access pattern.
+That is the "one constant, one kind of work" rule biting in its subtlest form:
+not two different jobs under one name, but one job whose cost is set by how it is
+reached. `VSEED_PATCH_ALPHA` now prices the scattered site.
+
+Two cross-checks fell out. `THETA_SCAN_ALPHA` walks the same reduced-cost array
+with a different predicate and measures 6.57 against the rebuild's 5.51, which is
+the consistency the two constants should have. And the enqueue scan splits into a
+1 ns sequential constraint visit against a 4 ns scattered `trail.is_fixed` probe,
+the same 4× sequential-versus-scattered ratio.
+
+### The 44 µs/call intercept was a fit artifact
+
+The α=1 measurement showed `prepare_pass` carrying 43.9 µs per call that no item
+count explained, which read as a large missing term. It was not. Scoping the
+restart block moved 146.590 of `prepare_pass`'s 146.811 ms into `restart`,
+leaving 0.222 ms behind: the intercept came from fitting **two branches**
+(pop-suffix and dense-restore) as one population, where the branch taken is not a
+function of the item count. Splitting a region is the cheaper diagnostic than
+inventing a term — and this is the second time this week that reading an R² or an
+intercept without splitting first would have produced a wrong constant.
+
+### Cost and verification
+
+Ticks rise as expected, since work that was performed and not counted is now
+counted: 1.883 G → 2.223 G (+18.1%) on `problem.lp`, 3.611 G → 4.116 G (+14.0%)
+under `--upper-bound 200000`. **Budgets buy correspondingly less work**, on top of
+the 2.7× from the previous re-fit; `probe_tick_budget` in
+`instances/miplib-2017-interesting.csv` is now stale by ~3.2× cumulative.
+
+`af-synthesis`'s charged-region average also improved as a side effect, 3.26–3.68
+→ 2.541 ns/tick, because the newly-charged regions were a larger share of its
+uncharged time than of `problem.lp`'s. Item 6a's cross-instance dispersion is
+narrower but not gone.
+
+Bounds and stop reasons unchanged on all four regression instances under both
+backends — the corpus runs unbudgeted, so constants cannot move it. The stale C++
+FFI driver failed loudly on the tick comparison, as designed, and was rebuilt.
+
+### What is left uncharged
+
+0.5% on `problem.lp`: `build_csc`, `dyadic_scan`, `effective_objective`, and the
+`solve`/`vac` prologues — one-off setup, not loop work. Stop here; the next
+finer split would cost more than it can find.
+
 ## Profile refresh: the queue re-checked against the current binary (2026-09-08)
 
 Re-profiling before picking the next `PERF_FINDINGS` item, as that document

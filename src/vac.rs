@@ -37,9 +37,10 @@ use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
 use crate::ticks::{
     TickCounter,
     costs::{
-        F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, RC_FIX_COLUMN_ALPHA,
-        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
-        REPLAY_COLLECT_ALPHA,
+        ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA, F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA,
+        FOLD_BETA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA,
+        REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA,
+        TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{PropQueue, PropagationKind, Reason, Trail};
@@ -1469,21 +1470,40 @@ impl RootClosureCache {
             self.root_len = self.trail.len();
             self.virtual_end = self.root_len;
         } else {
+            crate::trace_scope!("restart");
             let propagated_len = self.trail.len() - self.virtual_end;
             if propagated_len <= MAX_INCREMENTAL_SLACK_ROLLBACK_LITERALS {
                 // Small restart: pop and undo the suffix in one pass. Working
                 // slack then describes the old persistent virtual prefix.
+                let mut popped_columns: u64 = 0;
                 while self.trail.len() > self.virtual_end {
                     let (j, value) = self.trail.pop().expect("propagated suffix is non-empty");
+                    popped_columns += self.folded_csc.degree(j);
                     self.slack.on_unfix(&self.folded_csc, j, value);
                 }
                 self.slack_matches_vbase = false;
+                // The two restart branches are separate charge points: one is
+                // column fan-out over the popped suffix, the other a dense copy
+                // over constraints, and which runs depends on the suffix length.
+                charge_span!(
+                    ticks,
+                    propagated_len as u64 * TRAIL_POP_ALPHA + popped_columns * FIX_COLUMN_ALPHA,
+                    "restart_pop",
+                    items = propagated_len as u64
+                );
             } else {
                 // Large restart: the seeded snapshot already contains virtual
                 // changes recorded after the preceding EPT.
                 self.slack.restore_from(&self.vbase_slack);
                 self.trail.truncate(self.virtual_end);
                 self.slack_matches_vbase = true;
+                let nc = self.slack.num_constraints() as u64;
+                charge_span!(
+                    ticks,
+                    nc * SLACK_RESTORE_ALPHA,
+                    "restart_restore",
+                    items = nc
+                );
             }
         }
         // The working trail now contains the root closure and, when the root did
@@ -1557,13 +1577,18 @@ impl RootClosureCache {
     /// the propagated suffix but retains a valid virtual segment when the root
     /// and theta epoch are unchanged. Ordinary iterations either arrive with a
     /// dense restore already installed or patch slack alongside the trail.
-    fn apply_virtual_seeds(&mut self, rc: &ReducedCosts, theta: ActiveScalar) {
+    fn apply_virtual_seeds(
+        &mut self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        ticks: &mut TickCounter,
+    ) {
         crate::trace_scope!("virtual_seeds");
         let rebuild = !self.vbase_valid
             || self.vbase_theta.as_ref() != Some(&theta)
             || self.vbase_rc_fixed_len != self.rc_fixed_len;
         if rebuild {
-            self.rebuild_virtual_base(rc, theta);
+            self.rebuild_virtual_base(rc, theta, ticks);
         }
 
         #[cfg(debug_assertions)]
@@ -1586,7 +1611,21 @@ impl RootClosureCache {
                 }
             }
             self.virtual_end = self.trail.len();
+            // The dense snapshot copy plus one pass over the seed array; the
+            // entries pushed are counted by the array scan that finds them.
+            let scanned = self.seed_value.len() as u64;
+            charge_span!(
+                ticks,
+                self.slack.num_constraints() as u64 * SLACK_RESTORE_ALPHA
+                    + scanned * VSEED_APPLY_ALPHA,
+                "virtual_seeds_rebuild",
+                items = scanned
+            );
         } else {
+            // Each change patches the trail and, when working slack has drifted
+            // from the base, one or two column fan-outs.
+            let applied = self.virtual_changes.len() as u64;
+            let mut patched_columns: u64 = 0;
             for &j in &self.virtual_changes {
                 let seed = self.seed_value[j.0 as usize];
                 if seed == 0 {
@@ -1595,6 +1634,7 @@ impl RootClosureCache {
                             .trail
                             .value(j)
                             .expect("removed virtual assignment is on trail");
+                        patched_columns += self.folded_csc.degree(j);
                         self.slack.on_unfix(&self.folded_csc, j, old_value);
                     }
                     self.trail
@@ -1608,6 +1648,7 @@ impl RootClosureCache {
                         .expect("updated virtual assignment is on trail");
                     if new_value != old_value {
                         if !self.slack_matches_vbase {
+                            patched_columns += 2 * self.folded_csc.degree(j);
                             self.slack.on_unfix(&self.folded_csc, j, old_value);
                             self.slack.on_fix(&self.folded_csc, j, new_value);
                         }
@@ -1616,6 +1657,7 @@ impl RootClosureCache {
                 } else {
                     let new_value = seed == 1;
                     if !self.slack_matches_vbase {
+                        patched_columns += self.folded_csc.degree(j);
                         self.slack.on_fix(&self.folded_csc, j, new_value);
                     }
                     self.trail.push_virtual(j, new_value);
@@ -1623,6 +1665,12 @@ impl RootClosureCache {
                 }
             }
             self.virtual_changes.clear();
+            charge_span!(
+                ticks,
+                applied * VSEED_APPLY_ALPHA + patched_columns * FIX_COLUMN_ALPHA,
+                "virtual_seeds_apply",
+                items = applied
+            );
         }
 
         #[cfg(debug_assertions)]
@@ -1638,19 +1686,38 @@ impl RootClosureCache {
     }
 
     /// Full rebuild of the seed base from a fresh `nv` scan.
-    fn rebuild_virtual_base(&mut self, rc: &ReducedCosts, theta: ActiveScalar) {
+    fn rebuild_virtual_base(
+        &mut self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        ticks: &mut TickCounter,
+    ) {
         crate::trace_scope!("virtual_base_rebuild");
         self.virtual_changes.clear();
         self.vbase_slack.restore_from(&self.root_slack);
         self.seed_value.iter_mut().for_each(|s| *s = 0);
         let nv = self.seed_value.len();
+        // Three shapes here, priced separately because their ratio moves with
+        // the instance: a dense snapshot copy over constraints, a scan over
+        // every variable, and the column fan-out of the seeds that land.
+        let nc = self.vbase_slack.num_constraints() as u64;
+        let mut seeded_columns: u64 = 0;
         for j_idx in 0..nv {
             let j = VarId(j_idx as u32);
             if let Some(v) = virtual_seed_value(&self.root_trail, rc, theta, j) {
                 self.seed_value[j_idx] = if v { 1 } else { 2 };
+                seeded_columns += self.folded_csc.degree(j);
                 self.vbase_slack.on_fix(&self.folded_csc, j, v);
             }
         }
+        charge_span!(
+            ticks,
+            nc * SLACK_RESTORE_ALPHA
+                + nv as u64 * VSEED_EVAL_ALPHA
+                + seeded_columns * FIX_COLUMN_ALPHA,
+            "virtual_base_rebuild",
+            items = nv as u64
+        );
         self.vbase_valid = true;
         self.vbase_theta = Some(theta);
         self.vbase_rc_fixed_len = self.rc_fixed_len;
@@ -1664,16 +1731,19 @@ impl RootClosureCache {
         rc: &ReducedCosts,
         theta: ActiveScalar,
         dirty: &[VarId],
+        ticks: &mut TickCounter,
     ) {
         crate::trace_scope!("virtual_base_update");
         // If the base is stale for any other reason, skip — the next
-        // `apply_virtual_seeds` will rebuild from scratch.
+        // `apply_virtual_seeds` will rebuild from scratch. Charged after the
+        // gate: an early return here evaluates no seed at all.
         if !self.vbase_valid
             || self.vbase_theta.as_ref() != Some(&theta)
             || self.vbase_rc_fixed_len != self.rc_fixed_len
         {
             return;
         }
+        let mut patched_columns: u64 = 0;
         for &j in dirty {
             let new = match virtual_seed_value(&self.root_trail, rc, theta, j) {
                 Some(true) => 1i8,
@@ -1685,14 +1755,23 @@ impl RootClosureCache {
                 continue;
             }
             if old != 0 {
+                patched_columns += self.folded_csc.degree(j);
                 self.vbase_slack.on_unfix(&self.folded_csc, j, old == 1);
             }
             if new != 0 {
+                patched_columns += self.folded_csc.degree(j);
                 self.vbase_slack.on_fix(&self.folded_csc, j, new == 1);
             }
             self.seed_value[j.0 as usize] = new;
             self.virtual_changes.push(j);
         }
+        let evaluated = dirty.len() as u64;
+        charge_span!(
+            ticks,
+            evaluated * VSEED_PATCH_ALPHA + patched_columns * FIX_COLUMN_ALPHA,
+            "virtual_base_update",
+            items = evaluated
+        );
     }
 
     /// Force a full seed-base rebuild on the next pass (used after an EPT abandon,
@@ -3147,7 +3226,7 @@ pub fn vac_with_stats(
             // than resolving it.
 
             // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
-            root_cache.apply_virtual_seeds(rc, theta);
+            root_cache.apply_virtual_seeds(rc, theta, ticks);
             let replay_start = root_cache.virtual_end;
             let (trail, slack, fmatrix, fcsc, is_partial_crisp) = root_cache.working();
             // Propagation reads the folded matrix (crisp vars folded out); CA /
@@ -3178,15 +3257,37 @@ pub fn vac_with_stats(
             // visits every `ConstraintId` in ascending order (== `0..nc`).
             {
                 crate::trace_scope!("enqueue_scan");
+                // The row probe short-circuits at the first fixed entry, so the
+                // entries it visits are counted rather than derived from row
+                // length: charging `nnz` here would price rows never read.
+                let mut probed: u64 = 0;
                 for (c_idx, &partial) in is_partial_crisp.iter().enumerate() {
                     let c_id = ConstraintId(c_idx as u32);
                     if rc.blocked_constraint(c_id) {
                         continue;
                     }
-                    if partial || fmatrix.row(c_id).any(|(j, _)| trail.is_fixed(j)) {
+                    let enqueue = partial || {
+                        let mut found = false;
+                        for (j, _) in fmatrix.row(c_id) {
+                            probed += 1;
+                            if trail.is_fixed(j) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    if enqueue {
                         bound_queue.enqueue(c_id);
                     }
                 }
+                let scanned = is_partial_crisp.len() as u64;
+                charge_span!(
+                    ticks,
+                    scanned * ENQUEUE_SCAN_ALPHA + probed * ENQUEUE_ROW_ALPHA,
+                    "enqueue_scan",
+                    items = scanned
+                );
             }
 
             // ── Phase 2: Propagation ───────────────────────────────────────
@@ -3573,7 +3674,7 @@ pub fn vac_with_stats(
                 "replay_collect",
                 items = replay.len() as u64
             );
-            root_cache.update_virtual_base_dirty(rc, theta, dir.dirty_vars());
+            root_cache.update_virtual_base_dirty(rc, theta, dir.dirty_vars(), ticks);
         }
 
         on_event(VacEvent::Theta {
@@ -3607,6 +3708,12 @@ pub fn vac_with_stats(
             // Next theta is the smaller of theta/2 and the largest rc strictly
             // below theta. The halving ensures geometric convergence; the rc
             // jump skips past regions where no variable would be newly fixed.
+            charge_span!(
+                ticks,
+                nv as u64 * THETA_SCAN_ALPHA,
+                "theta_scan",
+                items = nv as u64
+            );
             let zero = azero();
             let mut best_rc = zero;
             for j_idx in 0..nv {

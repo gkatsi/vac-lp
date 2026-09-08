@@ -85,4 +85,12 @@ fn cost_constants_nonzero() {
     assert!(costs::FOLD_BETA > 0);
     assert!(costs::REPLAY_ALPHA > 0);
     assert!(costs::REPLAY_BETA > 0);
+    assert!(costs::SLACK_RESTORE_ALPHA > 0);
+    assert!(costs::VSEED_EVAL_ALPHA > 0);
+    assert!(costs::VSEED_PATCH_ALPHA > 0);
+    assert!(costs::VSEED_APPLY_ALPHA > 0);
+    assert!(costs::ENQUEUE_SCAN_ALPHA > 0);
+    assert!(costs::ENQUEUE_ROW_ALPHA > 0);
+    assert!(costs::THETA_SCAN_ALPHA > 0);
+    assert!(costs::TRAIL_POP_ALPHA > 0);
 }

@@ -113,18 +113,21 @@ missing shapes *first*, then re-fit everything together:
 |---|---|---|---|
 | **O(num_variables)** | `Trail::clear` → `position.fill(NOT_ON_TRAIL)` | `scpn2` (1 M vars) | **removed** — now `truncate(0)` |
 | **per-forcing column fan-out, O(degree(j))** | `slack.on_fix` + re-enqueue, per *forced* variable | `a2864-99blp` | **charged** — `FIX_COLUMN_ALPHA`, 25.0 → 0.900 ns/tick |
-| O(num_constraints) | `slack.reset_to_empty` + enqueue-all | — | open |
+| O(num_constraints) | dense slack snapshot copy (`restore_from`) | — | **charged** — `SLACK_RESTORE_ALPHA`, with item 6 |
 
 Both landed the same day (see `NOTEBOOK.md`). `charge_span!` also gained an
 `items =` clause so `vac-calibrate` can fit constants by regression on reported
 work instead of inverting `tick_amount` by the constant under test — use that
 for any further re-fit rather than hand-solving region equations.
 
-Remaining in this item: the O(nc) shape above, the regions in item 6 below, and
-splitting the charge points that mix two shapes under one name
-(`ca_score_candidate` reports only `scanned`, not the breakpoint sort;
+Remaining in this item: splitting the charge points that mix two shapes under one
+name (`ca_score_candidate` reports only `scanned`, not the breakpoint sort;
 `knapsack_sort` reports `n`, not `n log n`), whose `ns/item` is a blend until
-split.
+split. The uncharged regions (old item 6) and the O(nc) shape are done — see
+`NOTEBOOK.md`, "Item 6: the VAC-loop maintenance regions priced". Coverage is now
+0.5% / 0.8% / 2.2% uncharged on `problem.lp` / the ub path / `af-synthesis`, and
+`af-synthesis`'s average came in from 3.26–3.68 to 2.541 ns/tick, so the
+cross-instance spread this item is about is narrower but not closed.
 
 Further caveats:
 
@@ -156,50 +159,14 @@ Further caveats:
 
 Done: the 33.2% upper-bound gap was one region, `rc_fix_after_step`, and it is
 now charged (`NOTEBOOK.md`). The gap is **9.1%**, against 12.0% without an upper
-bound, so the two paths are finally measured on the same footing. What is left
-on the ub path is the same set of regions as item 6 below, at similar shares —
-`prepare_pass` 3.6%, `virtual_base_rebuild` 2.2%, `virtual_base_update` 1.5%,
-`enqueue_scan` 0.4%, `theta_schedule` 0.5%. Nothing ub-specific remains.
+bound, so the two paths are finally measured on the same footing. Those regions are now
+charged too (`NOTEBOOK.md`, "Item 6"), taking the ub gap to **0.8%**. Nothing
+ub-specific remains, and nothing in this item remains.
 
 Note the `probe_tick_budget` column in `instances/miplib-2017-interesting.csv`
 was produced on the ub path *before* this was charged, so those numbers are both
 measured through the old 33% gap and priced with the old constants. Re-derive
 them if they are used for anything.
-
-## 6. Charge the regions that still charge nothing
-
-The conflict-analysis half of this item is done (see `NOTEBOOK.md`, "Tick re-fit
-against measured coverage"): the trail walk, candidate scoring, and analysis
-setup are priced, `REPLAY_COLLECT_ALPHA` was split off `REPLAY_ALPHA`, and every
-constant was re-fitted to ~1 ns/tick on `problem.lp`. What remains is the rest of
-the uncharged wall time — **12.0% of the solve** without an upper bound and
-9.2–9.7% with one, unchanged by the re-fit since none of it charges anything.
-Re-measured 2026-09-08 over three rounds, shares stable to ±0.1 pp
-(`NOTEBOOK.md`, "Profile refresh"):
-
-| region | no ub | ub | shape |
-|---|---:|---:|---|
-| `vac_pass/prepare_pass` | 4.7% | 3.4% | closure maintenance; already has `bc_closure_*` children that *do* charge, so the uncharged part is the surrounding bookkeeping |
-| `virtual_seeds/virtual_base_rebuild` | 2.1% | 2.2% | dense snapshot rebuild, `O(root + dirty)` |
-| `vac_pass/enqueue_scan` | 2.0% | 0.5% | one pass over `is_partial_crisp`, `O(nc)` plus touched rows |
-| `vac_pass/virtual_base_update` | 1.3% | 1.5% | sparse patch over the step's dirty vars |
-| `theta_level/theta_schedule` | 0.8% | 0.6% | `O(nv)` scan for the next theta |
-| `vac_pass/virtual_seeds` (own code) | 0.7% | 0.6% | the seeding pass itself, distinct from the rebuild child above |
-
-Each is a bounded scan whose size is known at the charge site, so each takes an
-ordinary `n · ALPHA + BETA` charge fitted the same way. Two cautions from the
-conflict-analysis pass: add a region's terms and fit them *together* (a formula
-with the right terms in the wrong proportion fit worse than one missing a term),
-and check the mixed-charge-point breakdown before reading any region's rate as a
-single constant's.
-
-`conflict_analysis`'s own code is now 1.4 ms at 12.9 ns/tick — the residual is
-`prepare_for_conflict` and the debug-closure setup, 0.07% of the solve. Not worth
-a charge point on its own; revisit if it grows.
-
-Note the gap figure is a lower bound that rises as regions get finer: it went
-14.1% → 18.7% when conflict analysis was split, then back to 12.0% once the
-newly-exposed regions were charged.
 
 ## 7. Charge defects the 2026-09-08 profile exposed
 
@@ -238,13 +205,14 @@ tool reports the number and never judges it. Do both in one pass.
 
 ## Recommended next experiment
 
-Item 6: the uncharged regions are the same six on both the plain and the
-upper-bound path now, they are each a bounded scan, and pricing them is the last
-thing standing between the tick model and honest coverage on either path.
-Then item 7's `rc_fix_columns` question, which is cheap and gates whether item 4
-can be evaluated at all. Then item 4 — the largest single upper-bound cost, but
-it now buys bandwidth rather than removing work and costs an invariant to
-maintain, so it is no longer the obvious first pick it was.
+Item 7's `rc_fix_columns` question: it is cheap and it gates whether item 4 can be
+evaluated at all. Then item 4 — the largest single upper-bound cost, but it now
+buys bandwidth rather than removing work and costs an invariant to maintain, so
+it is no longer the obvious first pick it was.
+
+Note that `probe_tick_budget` in `instances/miplib-2017-interesting.csv` is now
+stale by ~3.2× cumulative (2.7× from the re-fit, a further 1.18× from item 6).
+Re-derive it before any budgeted comparison.
 
 Item 3's replay bullet has been sized and drops accordingly: 16.7% of replay
 calls are unproductive without an upper bound and 18.5% with one (the fixed
