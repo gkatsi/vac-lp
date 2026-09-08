@@ -116,6 +116,35 @@ region hides uncharged work inside itself. Splitting conflict analysis into
 measured gap rose from 14.1% to 18.7%. **Read the gap as "at least this much"**
 (*Tick coverage measurement*).
 
+### Read the rate, not only R²
+
+`vac-calibrate` checks three independent things, and a run can pass two while
+failing the third:
+
+| verdict | asks | fails when |
+|---|---|---|
+| coverage / `GAP` | is this region charged **at all**? | a region charges nothing |
+| R² | does the formula have the right **shape**? | it is missing a term |
+| ns/tick | does it have the right **scale**? | the constant is out |
+
+Nothing compared `ns/tick` to anything until 2026-09-08, which is how a region
+priced at 429 ns/tick sat in a run reporting `Coverage OK`. Each region's rate is
+now checked against the run's average (`MISPRICED`, default 3×) and, across
+several traces, against itself (`DISPERSED`); `--rate-threshold` moves the bar.
+
+**Cross-trace comparison must divide out each trace's own average.** Instances
+differ in absolute ns/tick for reasons no cost model expresses — `af-synthesis`
+runs several times `problem.lp`'s rate because its propagation is memory-bound —
+and that offset moves every region of the run together. Comparing raw rates
+reports the whole span tree of the slower instance; comparing normalized ones
+leaves only regions moving *against their own run*, which is what a constant can
+fix.
+
+**A rate 20× over reads as `UNBILLED?`, not `MISPRICED`.** No plausible per-item
+cost is out by that much while its formula still tracks the region's shape; the
+likelier cause is charges that never reach the solve's counter. See the rule
+below.
+
 ### Read R² before touching a constant
 
 The region fit — measured duration against ticks charged inside it, across the

@@ -1040,6 +1040,78 @@ numbers here worth quoting; the ns/tick figures are not resolvable at this
 region's size. Retain the fix on the argument that ticks should price work
 actually performed — not on a measured improvement, because there isn't one.
 
+## `vac-calibrate` judges the rate it was only printing (2026-09-08)
+
+The last of item 7. Every defect the pass fixed — a region priced at 429 ns/tick,
+an enqueue split 2.3× apart on two workloads, an `effective_rhs_fixed` walk
+costing 2× at one of its two sites — was visible in output the tool already
+produced, and none of it was *flagged*. The run's verdict was `Coverage OK`.
+
+The reason is that the tool checked two things and the defects were in a third:
+
+| verdict | asks | fails when |
+|---|---|---|
+| coverage / `GAP` | is this region charged **at all**? | a region charges nothing |
+| R² | does the formula have the right **shape**? | it is missing a term |
+| ns/tick | does it have the right **scale**? | the constant is out |
+
+`ns/tick` — the one number the constants are fitted to — was printed in every row
+and compared to nothing. Worse, the check that did run was the noise-dominated
+per-charge-point regression, which WARNed 16 of 19 rows including well-formed
+charges, so the table had trained its reader to ignore it.
+
+### What the check does
+
+Each region's rate is compared against the run's average, above a minimum self
+time (`--min-gap-ms`, default 1 ms — below that a rate is a ratio of two small
+numbers, and flagging on it is how the previous check came to be ignored):
+
+- **`MISPRICED`** — more than `--rate-threshold` (default 3×) off the average.
+- **`UNBILLED?`** — more than 20× over. No plausible per-item cost is out by that
+  much while its formula still tracks the region's shape, so the message says to
+  check that the charges reach the solve's counter *before* re-scaling anything.
+  This is the `warm_start_revalidate` shape, and it is invisible to coverage:
+  `charge_span!` emits its trace event whether or not the counter it charges is
+  ever read, so the region is counted as charged and reports no gap.
+- **`DISPERSED`** — the region's rate disagrees across input traces.
+
+### Cross-trace comparison has to be normalized, or it reports the instance
+
+The first cut compared raw per-trace rates, and on `problem.lp` + `af-synthesis`
+it flagged `propagation` at 1.21 against 4.16 ns/tick. That is not a defect in
+`PROP_ALPHA`: `af-synthesis` is memory-bound and runs several times `problem.lp`'s
+rate **everywhere**, a property `NOTEBOOK` and `TICKS.md` already record and no
+cost model can express. The offset moves every region of the run together, so
+comparing raw rates reports the slower instance's whole span tree and buries the
+real finding.
+
+Dividing each per-trace rate by that trace's own average removes it. `propagation`
+normalizes to ~1.0 on both and drops out; what survives is `vac_pass` at 0.92
+against 11.75 — a region genuinely moving against its own run, which is the
+"different instances are dominated by different uncharged terms" lesson showing up
+as a flag rather than as a paragraph.
+
+### What it says about the current model
+
+One trace, `problem.lp --upper-bound 200000`: **1 of 28 regions** flags —
+`conflict_analysis`, 17.2 ns/tick against a 1.25 average. Its self time is the
+per-analysis overhead outside the sub-regions, priced by `CA_BETA` and
+`CA_MARK_ALPHA` alone, and 4 ms of it is charged 233 k ticks.
+
+Two traces, `problem.lp` + `af-synthesis`, no upper bound: 4 of 20 —
+`vac_pass` (dispersed, above), `conflict_analysis` again, `enqueue_scan` at 4.2×,
+and `bc_closure_rebuild` at 3.2×. Queued in `PERF_FINDINGS`; the point of the
+exercise is that they are now queued by the tool rather than found by reading.
+
+### Incidental
+
+Measuring this caught the recorded cross-backend trap again: the pre-commit
+hook's `regression.sh --rational` rebuilds `target/release/vac-lp` with
+`--no-default-features`, so the first rate runs were profiling the **Rational**
+binary. The tell was in the output — a different trajectory (2168 `vac_pass`
+against 1777) and a bound with a non-power-of-two denominator. Assert the bound
+before trusting any measurement taken after a rational build.
+
 ## Item 7: the three re-fits, and a phase that charged a discarded counter (2026-09-08)
 
 Closing item 7's constants in one pass, since a constants change costs one

@@ -21,6 +21,14 @@
 //! counter never saw. Gaps are reported largest-first and flagged against
 //! `--gap-threshold`.
 //!
+//! **Rate** — whether the ticks a region does charge are *scaled* right. This is
+//! independent of both analyses above: a region can charge for all of its wall
+//! time (no gap) with a formula that tracks its work perfectly (high R²) and
+//! still be priced an order out, because nothing so far compared `ns/tick` — the
+//! one number the constants are fitted to — against anything. Each region's rate
+//! is checked against the run's average and, across several traces, against
+//! itself; both are flagged at `--rate-threshold`.
+//!
 //! Usage:
 //!   vac-calibrate [--binary <path>] [--threshold <f64>]
 //!                 [--gap-threshold <f64>] [--min-gap-ms <f64>] <instances...>
@@ -479,6 +487,15 @@ pub struct SpanStats {
     /// `ticks / count` recovers the mean charge, and hence the mean item count
     /// the region was charged for.
     pub ticks_by_charge: HashMap<String, (u64, u64)>,
+    /// `(self_ns, self_ticks)` for this region in each input trace, indexed by
+    /// the trace's position on the command line. The merged rate averages a
+    /// region that is well-calibrated on one workload and an order out on
+    /// another into something unremarkable; the two-term enqueue scan read
+    /// 2.05 ns/tick where its row probe never fired and 0.89 where it did, and
+    /// neither figure alone looks wrong. Keeping the traces apart is what makes
+    /// that visible — and, when one workload switches a term off, what
+    /// identifies the split.
+    pub per_trace: Vec<(u64, u64)>,
 }
 
 impl SpanStats {
@@ -633,6 +650,82 @@ impl SpanStats {
         const MIN_MEAN_OCCURRENCE_NS: u64 = 10_000;
         self.calls > 0 && self.total_ns / self.calls as u64 >= MIN_MEAN_OCCURRENCE_NS
     }
+
+    /// This region's measured cost of one charged tick. `None` when it charges
+    /// nothing — there is no rate, only a gap.
+    ///
+    /// **This is the number the whole cost model is fitted to**, and until now
+    /// nothing compared it to anything. R² asks whether the charge formula has
+    /// the right *shape*; this asks whether it has the right *scale*, and the
+    /// two fail independently: a region can track its own work perfectly and
+    /// still be priced an order out.
+    pub fn ns_per_tick(&self) -> Option<f64> {
+        if self.self_ticks == 0 {
+            return None;
+        }
+        Some(self.self_ns() as f64 / self.self_ticks as f64)
+    }
+
+    /// Per-trace rates for this region, as `(trace index, ns/tick)`, keeping
+    /// only traces where it did at least `min_self_ns` of work. Traces below
+    /// that are dropped rather than averaged in: a region that barely runs on
+    /// one instance produces a rate made of timer noise, and comparing against
+    /// it invents disagreement.
+    pub fn trace_rates(&self, min_self_ns: u64) -> Vec<(usize, f64)> {
+        self.per_trace
+            .iter()
+            .enumerate()
+            .filter(|(_, (ns, ticks))| *ticks > 0 && *ns >= min_self_ns)
+            .map(|(i, (ns, ticks))| (i, *ns as f64 / *ticks as f64))
+            .collect()
+    }
+
+    /// How far the per-trace rates spread, as `(low, high)`, when at least two
+    /// traces exercise this region enough to compare. Raw rates: see
+    /// `SpanReport::normalized_trace_rates` for the comparison worth judging.
+    pub fn rate_spread(&self, min_self_ns: u64) -> Option<(f64, f64)> {
+        let rates = self.trace_rates(min_self_ns);
+        if rates.len() < 2 {
+            return None;
+        }
+        let low = rates.iter().map(|(_, r)| *r).fold(f64::INFINITY, f64::min);
+        let high = rates
+            .iter()
+            .map(|(_, r)| *r)
+            .fold(f64::NEG_INFINITY, f64::max);
+        Some((low, high))
+    }
+}
+
+/// What a region's measured rate says about its charge, worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateFinding {
+    /// The rate is so far above the others that the likely cause is not a
+    /// mis-scaled constant but charges that never reach the solve's counter —
+    /// a local `TickCounter`, or work outside every charge point in a region
+    /// some *other* charge point makes look covered. Coverage cannot see this:
+    /// `charge_span!` emits its trace event whether or not the counter it
+    /// charges is ever read, so the region is counted as charged and reported
+    /// with no gap.
+    Unbilled,
+    /// The rate departs from the average by more than the threshold. The charge
+    /// formula's scale is wrong here, whatever its shape.
+    Mispriced,
+    /// The region's rate disagrees across input traces by more than the
+    /// threshold. Neither figure need look wrong on its own; the disagreement
+    /// is the finding, and a workload that switches one term off is what
+    /// identifies a split.
+    Dispersed,
+}
+
+impl RateFinding {
+    pub fn label(self) -> &'static str {
+        match self {
+            RateFinding::Unbilled => "UNBILLED?",
+            RateFinding::Mispriced => "MISPRICED",
+            RateFinding::Dispersed => "DISPERSED",
+        }
+    }
 }
 
 /// Coverage report: where the traced wall time went, and how much of it no
@@ -689,6 +782,95 @@ impl SpanReport {
         self.charged_ns() as f64 / ticks as f64
     }
 
+    /// Average ns/tick within one input trace, over every region that charges.
+    pub fn trace_ns_per_tick(&self, idx: usize) -> Option<f64> {
+        let mut ns = 0u64;
+        let mut ticks = 0u64;
+        for st in &self.spans {
+            if let Some((n, t)) = st.per_trace.get(idx) {
+                ns += n;
+                ticks += t;
+            }
+        }
+        (ticks > 0).then(|| ns as f64 / ticks as f64)
+    }
+
+    /// A region's per-trace rates, each divided by that trace's own average.
+    ///
+    /// **This, not the raw rate, is what a cross-trace comparison should judge.**
+    /// Instances differ in absolute ns/tick for reasons no cost model can
+    /// express — `af-synthesis` runs several times the nanoseconds per tick of
+    /// `problem.lp` because its propagation is memory-bound — and that offset
+    /// moves every region of the run together. Dividing it out leaves only
+    /// regions that move *differently from their own trace*, which is the
+    /// symptom of a formula whose terms the two workloads exercise in different
+    /// proportion. Judging raw rates instead reports the whole span tree of the
+    /// slower instance, and the real finding is lost in it.
+    pub fn normalized_trace_rates(&self, st: &SpanStats, min_self_ns: u64) -> Vec<(usize, f64)> {
+        st.trace_rates(min_self_ns)
+            .into_iter()
+            .filter_map(|(idx, rate)| {
+                let base = self.trace_ns_per_tick(idx)?;
+                (base > 0.0).then_some((idx, rate / base))
+            })
+            .collect()
+    }
+
+    /// Regions whose measured rate departs from the model, worst first.
+    ///
+    /// Only regions doing at least `min_self_ns` of their own work are judged.
+    /// Below that a rate is a ratio of two small numbers and says nothing;
+    /// flagging on it would bury the real findings, which is how the previous
+    /// check — 16 of 19 charge points at `WARN` — came to be ignored.
+    pub fn rate_findings(
+        &self,
+        factor: f64,
+        min_self_ns: u64,
+    ) -> Vec<(&SpanStats, RateFinding, f64)> {
+        /// A rate this far above the average is more likely unbilled work than
+        /// a mis-scaled constant: no plausible per-item cost is out by 20×
+        /// while its formula still tracks the region's shape.
+        const UNBILLED_FACTOR: f64 = 20.0;
+
+        let average = self.global_ns_per_tick();
+        if average <= 0.0 {
+            return Vec::new();
+        }
+        let mut found: Vec<(&SpanStats, RateFinding, f64)> = Vec::new();
+        for st in &self.spans {
+            if st.self_ns() < min_self_ns {
+                continue;
+            }
+            let Some(rate) = st.ns_per_tick() else {
+                continue;
+            };
+            let off = rate / average;
+            let off = if off < 1.0 { 1.0 / off } else { off };
+            if rate / average >= UNBILLED_FACTOR {
+                found.push((st, RateFinding::Unbilled, rate / average));
+            } else if off >= factor {
+                found.push((st, RateFinding::Mispriced, off));
+            } else {
+                // Only reported when the level itself passes: a region already
+                // flagged as mispriced does not need a second line saying its
+                // traces disagree about how mispriced it is.
+                let rates = self.normalized_trace_rates(st, min_self_ns);
+                if rates.len() >= 2 {
+                    let low = rates.iter().map(|(_, r)| *r).fold(f64::INFINITY, f64::min);
+                    let high = rates
+                        .iter()
+                        .map(|(_, r)| *r)
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    if low > 0.0 && high / low >= factor {
+                        found.push((st, RateFinding::Dispersed, high / low));
+                    }
+                }
+            }
+        }
+        found.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        found
+    }
+
     /// Gap regions, largest self time first.
     pub fn gaps(&self) -> Vec<&SpanStats> {
         let mut v: Vec<&SpanStats> = self.spans.iter().filter(|s| s.is_gap()).collect();
@@ -719,7 +901,7 @@ pub fn analyze_spans(traces: &[Vec<CalibrationEvent>]) -> SpanReport {
     let mut by_path: HashMap<Vec<String>, SpanStats> = HashMap::new();
     let mut next_ordinal = 0usize;
 
-    for trace in traces {
+    for (trace_idx, trace) in traces.iter().enumerate() {
         let mut stack: Vec<OpenSpan> = Vec::new();
         let last_ts = trace.last().map(|e| e.timestamp_ns).unwrap_or(0);
 
@@ -767,6 +949,7 @@ pub fn analyze_spans(traces: &[Vec<CalibrationEvent>]) -> SpanReport {
                             self_charge_calls: 0,
                             self_items: 0,
                             ticks_by_charge: HashMap::new(),
+                            per_trace: Vec::new(),
                         }
                     });
                 }
@@ -784,6 +967,7 @@ pub fn analyze_spans(traces: &[Vec<CalibrationEvent>]) -> SpanReport {
                                 closed,
                                 ev.timestamp_ns,
                                 &mut report,
+                                trace_idx,
                             );
                         }
                         _ => report.unmatched_ends += 1,
@@ -797,7 +981,14 @@ pub fn analyze_spans(traces: &[Vec<CalibrationEvent>]) -> SpanReport {
         // its time is still attributed, and say how many were affected.
         while let Some(closed) = stack.pop() {
             report.truncated_spans += 1;
-            close_span(&mut stack, &mut by_path, closed, last_ts, &mut report);
+            close_span(
+                &mut stack,
+                &mut by_path,
+                closed,
+                last_ts,
+                &mut report,
+                trace_idx,
+            );
         }
     }
 
@@ -828,6 +1019,7 @@ fn close_span(
     closed: OpenSpan,
     end_ns: u64,
     report: &mut SpanReport,
+    trace_idx: usize,
 ) {
     let duration = end_ns.saturating_sub(closed.start_ns);
     let mut path: Vec<String> = stack.iter().map(|o| o.name.clone()).collect();
@@ -846,6 +1038,7 @@ fn close_span(
         self_charge_calls: 0,
         self_items: 0,
         ticks_by_charge: HashMap::new(),
+        per_trace: Vec::new(),
     });
     if entry.path.is_empty() {
         entry.path = stack.iter().map(|o| o.name.clone()).collect();
@@ -874,6 +1067,12 @@ fn close_span(
         slot.0 += amount;
         slot.1 += count;
     }
+    if entry.per_trace.len() <= trace_idx {
+        entry.per_trace.resize(trace_idx + 1, (0, 0));
+    }
+    let slot = &mut entry.per_trace[trace_idx];
+    slot.0 += duration.saturating_sub(closed.child_ns);
+    slot.1 += closed.self_ticks;
 
     match stack.last_mut() {
         Some(parent) => {
@@ -922,7 +1121,12 @@ fn ms(ns: u64) -> f64 {
 ///
 /// `gap_threshold` is the fraction of traced wall time that may go uncharged
 /// before the run is flagged; `min_gap_ms` suppresses gaps too small to chase.
-fn print_span_report(report: &SpanReport, gap_threshold: f64, min_gap_ms: f64) {
+fn print_span_report(
+    report: &SpanReport,
+    gap_threshold: f64,
+    min_gap_ms: f64,
+    rate_threshold: f64,
+) {
     println!("\n\nSpan coverage — where the traced wall time went");
     println!("{}", "-".repeat(96));
 
@@ -1089,6 +1293,53 @@ fn print_span_report(report: &SpanReport, gap_threshold: f64, min_gap_ms: f64) {
         }
     }
 
+    let findings = report.rate_findings(rate_threshold, (min_gap_ms * 1e6) as u64);
+    if !findings.is_empty() {
+        println!(
+            "\nRegions whose measured rate departs from the model — the number the\n\
+             constants are fitted to, checked against the average rather than printed:"
+        );
+        println!(
+            "  {:<32} {:>10} {:>10} {:>9}  finding",
+            "Region", "self(ms)", "ns/tick", "vs avg"
+        );
+        for (st, finding, off) in &findings {
+            let detail = match finding {
+                RateFinding::Dispersed => {
+                    let rates = report.normalized_trace_rates(st, (min_gap_ms * 1e6) as u64);
+                    let each: Vec<String> = rates.iter().map(|(_, r)| format!("{r:.2}")).collect();
+                    format!(
+                        "{}  vs each trace's own average: {}",
+                        finding.label(),
+                        each.join(" / ")
+                    )
+                }
+                _ => finding.label().to_string(),
+            };
+            println!(
+                "  {:<32} {:>10.3} {:>10.3} {:>8.1}x  {}",
+                truncate(st.name(), 32),
+                ms(st.self_ns()),
+                st.ns_per_tick().unwrap_or(0.0),
+                off,
+                detail,
+            );
+        }
+        println!(
+            "  MISPRICED is a scale error: the formula may track the region's work\n\
+             \x20  perfectly and still be priced {rate_threshold:.1}x off. R² will not show it.\n\
+             \x20 UNBILLED? means check that the charges reach the solve's counter at all\n\
+             \x20  before re-scaling anything — a discarded `TickCounter` still emits its\n\
+             \x20  trace events, so coverage counts the region as charged and reports no gap.\n\
+             \x20 DISPERSED is one region priced differently by different workloads, after\n\
+             \x20  dividing out each trace's own average — instances differ in absolute\n\
+             \x20  ns/tick for reasons no cost model expresses, and that offset moves every\n\
+             \x20  region together. What is left is a region moving against its own run.\n\
+             \x20  Look for a term one workload switches off: that identifies a split\n\
+             \x20  exactly, where a single trace can only fit the blend."
+        );
+    }
+
     let gaps = report.gaps();
     let shown: Vec<_> = gaps
         .iter()
@@ -1120,6 +1371,29 @@ fn print_span_report(report: &SpanReport, gap_threshold: f64, min_gap_ms: f64) {
             "\nCoverage OK: uncharged wall time {:.1}% within threshold {:.1}%",
             100.0 * report.gap_fraction(),
             100.0 * gap_threshold,
+        );
+    }
+
+    // Coverage and rate are independent verdicts: a solve can charge for all of
+    // its wall time and still price it wrongly, which is exactly the state the
+    // 2026-09-08 profile was in when it reported `Coverage OK`.
+    let judged = report
+        .spans
+        .iter()
+        .filter(|s| s.self_ticks > 0 && s.self_ns() >= (min_gap_ms * 1e6) as u64)
+        .count();
+    if findings.is_empty() {
+        println!(
+            "Rate OK: {judged} region(s) over {min_gap_ms} ms priced within {rate_threshold:.1}x \
+             of {:.3} ns/tick",
+            report.global_ns_per_tick(),
+        );
+    } else {
+        println!(
+            "WARN: {} of {judged} region(s) over {min_gap_ms} ms are priced more than \
+             {rate_threshold:.1}x off {:.3} ns/tick, or disagree across traces by more.",
+            findings.len(),
+            report.global_ns_per_tick(),
         );
     }
 }
@@ -1162,7 +1436,8 @@ fn truncate(s: &str, width: usize) -> String {
 fn usage() {
     eprintln!(
         "Usage: vac-calibrate [--binary <path>] [--threshold <f64>] \
-         [--gap-threshold <f64>] [--min-gap-ms <f64>] <instances...>"
+         [--gap-threshold <f64>] [--min-gap-ms <f64>] [--rate-threshold <f64>] \
+         <instances...>"
     );
     eprintln!("  --binary <path>       Path to vac-lp binary [default: vac-lp]");
     eprintln!("  --threshold <f>       R² threshold for WARN status [default: 0.85]");
@@ -1173,6 +1448,11 @@ fn usage() {
     eprintln!(
         "  --min-gap-ms <f>      Hide uncharged regions below this self time\n\
          \x20                       [default: 1.0]"
+    );
+    eprintln!(
+        "  --rate-threshold <f>  Factor a region's ns/tick may depart from the\n\
+         \x20                       average, or disagree across traces, before WARN\n\
+         \x20                       [default: 3.0]"
     );
     eprintln!(
         "  --solver-arg <arg>    Extra argument for vac-lp (repeatable), e.g.\n\
@@ -1186,6 +1466,7 @@ fn main() {
     let mut threshold = 0.85f64;
     let mut gap_threshold = 0.10f64;
     let mut min_gap_ms = 1.0f64;
+    let mut rate_threshold = 3.0f64;
     let mut solver_args: Vec<String> = Vec::new();
     let mut instances: Vec<PathBuf> = Vec::new();
 
@@ -1224,6 +1505,16 @@ fn main() {
                 });
                 min_gap_ms = v.parse().unwrap_or_else(|_| {
                     eprintln!("--min-gap-ms must be a float");
+                    std::process::exit(1);
+                });
+            }
+            "--rate-threshold" => {
+                let v = args.next().unwrap_or_else(|| {
+                    eprintln!("--rate-threshold requires a value");
+                    std::process::exit(1);
+                });
+                rate_threshold = v.parse().unwrap_or_else(|_| {
+                    eprintln!("--rate-threshold must be a float");
                     std::process::exit(1);
                 });
             }
@@ -1317,7 +1608,7 @@ fn main() {
     print_report(&report);
 
     let spans = analyze_spans(&traces);
-    print_span_report(&spans, gap_threshold, min_gap_ms);
+    print_span_report(&spans, gap_threshold, min_gap_ms, rate_threshold);
     print_process_coverage(&process_rows);
 }
 
@@ -1777,6 +2068,195 @@ mod tests {
         assert_eq!(work.count, 2, "slice boundaries are not charge points");
         assert_eq!(work.total_time_ns, 3_000);
         assert_eq!(work.total_ticks, 30);
+    }
+
+    #[test]
+    fn a_region_priced_far_off_the_average_is_flagged() {
+        // `fair` carries the run and sets the average at 1 ns/tick. `costly`
+        // charges 100 k ticks for 500 us of work — 5 ns each, a scale error
+        // that no R² would say a word about, since both charges are constant.
+        let trace = vec![
+            begin("solve", 0),
+            begin("fair", 0),
+            instant("a", 1, 100_000_000),
+            end("fair", 100_000_000),
+            begin("costly", 100_000_000),
+            instant("b", 100_000_001, 100_000),
+            end("costly", 100_500_000),
+            end("solve", 100_500_000),
+        ];
+        let report = analyze_spans(&[trace]);
+        let findings = report.rate_findings(3.0, 0);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].0.name(), "costly");
+        assert_eq!(findings[0].1, RateFinding::Mispriced);
+    }
+
+    #[test]
+    fn a_rate_an_order_out_reads_as_unbilled_rather_than_mispriced() {
+        // The `warm_start_revalidate` shape: the region charges a token amount
+        // because its real charges went to a counter nobody reads.
+        let trace = vec![
+            begin("solve", 0),
+            begin("normal", 0),
+            instant("a", 1, 1_000_000),
+            end("normal", 1_000_000),
+            begin("leaking", 1_000_000),
+            instant("b", 1_000_001, 100),
+            end("leaking", 11_000_000),
+            end("solve", 11_000_000),
+        ];
+        let report = analyze_spans(&[trace]);
+        let findings = report.rate_findings(3.0, 0);
+        assert_eq!(findings[0].0.name(), "leaking");
+        assert_eq!(findings[0].1, RateFinding::Unbilled);
+    }
+
+    #[test]
+    fn a_region_the_traces_disagree_about_is_flagged_though_its_average_is_fine() {
+        // The enqueue-scan shape. `baseline` carries each run and fixes what
+        // "normal" costs there; `scan` matches it on the first trace and runs
+        // four times dearer than its own run on the second. The merged rate
+        // hides this — it lands within 15% of the merged average — so only the
+        // per-trace comparison has anything to say.
+        let fast = vec![
+            begin("solve", 0),
+            begin("baseline", 0),
+            instant("a", 1, 1_000_000_000),
+            end("baseline", 1_000_000_000),
+            begin("scan", 1_000_000_000),
+            instant("b", 1_000_000_001, 100_000_000),
+            end("scan", 1_100_000_000),
+            end("solve", 1_100_000_000),
+        ];
+        let slow = vec![
+            begin("solve", 0),
+            begin("baseline", 0),
+            instant("a", 1, 10_000_000),
+            end("baseline", 40_000_000),
+            begin("scan", 40_000_000),
+            instant("b", 40_000_001, 1_000_000),
+            end("scan", 56_000_000),
+            end("solve", 56_000_000),
+        ];
+        let report = analyze_spans(&[fast, slow]);
+        let scan = span(&report, &["solve", "scan"]);
+
+        // Raw: 1.0 against 16.0 ns/tick, but the second trace is four times
+        // dearer everywhere, so most of that gap is the instance, not the charge.
+        let (low, high) = scan.rate_spread(0).expect("two traces exercise it");
+        assert!((low - 1.0).abs() < 1e-9 && (high - 16.0).abs() < 1e-9);
+
+        // Against each trace's own average, 4× of the gap divides out and a
+        // ~3.1× disagreement remains. That is the part a constant could fix.
+        let norm = report.normalized_trace_rates(scan, 0);
+        assert!((norm[0].1 - 1.0).abs() < 1e-6);
+        assert!(norm[1].1 > 3.0 && norm[1].1 < 3.3);
+
+        let findings = report.rate_findings(3.0, 0);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].0.name(), "scan");
+        assert_eq!(findings[0].1, RateFinding::Dispersed);
+    }
+
+    #[test]
+    fn an_instance_that_is_slower_everywhere_is_not_a_finding() {
+        // `af-synthesis` runs several times the ns/tick of `problem.lp` because
+        // its propagation is memory-bound. That is a documented property of the
+        // instance, not a defect in any constant, and it moves every region
+        // together — so nothing should flag.
+        let fast = vec![
+            begin("solve", 0),
+            begin("a", 0),
+            instant("x", 1, 1_000_000),
+            end("a", 1_000_000),
+            begin("b", 1_000_000),
+            instant("y", 1_000_001, 1_000_000),
+            end("b", 2_000_000),
+            end("solve", 2_000_000),
+        ];
+        let slow = vec![
+            begin("solve", 0),
+            begin("a", 0),
+            instant("x", 1, 1_000_000),
+            end("a", 4_000_000),
+            begin("b", 4_000_000),
+            instant("y", 4_000_001, 1_000_000),
+            end("b", 8_000_000),
+            end("solve", 8_000_000),
+        ];
+        let report = analyze_spans(&[fast, slow]);
+        let a = span(&report, &["solve", "a"]);
+        assert_eq!(a.rate_spread(0), Some((1.0, 4.0)));
+        for (_, r) in report.normalized_trace_rates(a, 0) {
+            assert!((r - 1.0).abs() < 1e-9);
+        }
+        assert!(report.rate_findings(3.0, 0).is_empty());
+    }
+
+    #[test]
+    fn a_region_too_small_to_time_is_not_judged() {
+        // A rate built from a handful of nanoseconds is a ratio of noise.
+        // Flagging on it is how a check comes to be ignored.
+        let trace = vec![
+            begin("solve", 0),
+            begin("big", 0),
+            instant("a", 1, 1000),
+            end("big", 1_000_000),
+            begin("tiny", 1_000_000),
+            instant("b", 1_000_001, 1),
+            end("tiny", 1_000_100),
+            end("solve", 1_000_100),
+        ];
+        let report = analyze_spans(&[trace]);
+        assert!(span(&report, &["solve", "tiny"]).ns_per_tick().unwrap() > 50.0);
+        assert!(report.rate_findings(3.0, 1_000_000).is_empty());
+    }
+
+    #[test]
+    fn a_trace_that_barely_exercises_a_region_does_not_invent_disagreement() {
+        // The region runs properly in one trace and for 100 ns in the other.
+        // Comparing the two would report a spread made of the short one's noise.
+        let real = vec![
+            begin("solve", 0),
+            begin("scan", 0),
+            instant("a", 1, 1_000_000),
+            end("scan", 1_000_000),
+            end("solve", 1_000_000),
+        ];
+        let sliver = vec![
+            begin("solve", 0),
+            begin("scan", 0),
+            instant("a", 1, 1),
+            end("scan", 100),
+            end("solve", 100),
+        ];
+        let report = analyze_spans(&[real, sliver]);
+        let scan = span(&report, &["solve", "scan"]);
+        assert_eq!(scan.trace_rates(1_000).len(), 1);
+        assert!(scan.rate_spread(1_000).is_none());
+        assert!(report.rate_findings(3.0, 1_000).is_empty());
+    }
+
+    #[test]
+    fn per_trace_totals_sum_to_the_merged_ones() {
+        let a = vec![
+            begin("solve", 0),
+            instant("x", 1, 300),
+            end("solve", 1_000_000),
+        ];
+        let b = vec![
+            begin("solve", 0),
+            instant("x", 1, 700),
+            end("solve", 3_000_000),
+        ];
+        let report = analyze_spans(&[a, b]);
+        let solve = span(&report, &["solve"]);
+        assert_eq!(solve.per_trace, vec![(1_000_000, 300), (3_000_000, 700)]);
+        let ns: u64 = solve.per_trace.iter().map(|(ns, _)| ns).sum();
+        let ticks: u64 = solve.per_trace.iter().map(|(_, t)| t).sum();
+        assert_eq!(ns, solve.self_ns());
+        assert_eq!(ticks, solve.self_ticks);
     }
 
     #[test]

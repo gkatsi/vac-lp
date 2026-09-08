@@ -140,6 +140,12 @@ people most often:
   region that charges nothing is reported as a gap.
 - **Quote tick counts, not milliseconds.** Ticks are deterministic; a single
   calibration run at region scale is noise.
+- **Read the rate, not only R².** Coverage asks whether a region is charged, R²
+  whether the formula has the right shape, and `ns/tick` whether it has the right
+  scale — they fail independently. `vac-calibrate` flags the last two.
+- **Assert the bound before trusting a measurement.** A `--no-default-features`
+  build (`regression.sh --rational`, the FFI driver script) leaves a Rational
+  binary in `target/release`.
 
 ## Incremental usage pattern
 

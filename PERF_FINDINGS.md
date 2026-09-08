@@ -168,30 +168,33 @@ was produced on the ub path *before* this was charged, so those numbers are both
 measured through the old 33% gap and priced with the old constants. Re-derive
 them if they are used for anything.
 
-## 7. Make `vac-calibrate` flag on rate, not only on R²
+## 7. The rate check's first findings
 
-The constants half of this item is done — see `NOTEBOOK.md`, "Item 7: the three
-re-fits". What remains is the reason none of those defects announced itself.
+Item 7 is otherwise closed — see `NOTEBOOK.md`, "Item 7: the three re-fits" and
+"`vac-calibrate` judges the rate it was only printing". `vac-calibrate` now flags
+regions whose measured `ns/tick` departs from the run's average, or disagrees
+across traces after each trace's own average is divided out. These are what it
+found on the current binary; all are model-honesty defects, not speedups.
 
-A charge point's sole status is `ok: r2 >= threshold`, the span report tests only
-the aggregate gap fraction, and `ns/tick` is printed everywhere and compared to
-nothing — the one number the model is fitted to is never asserted. Worse, the
-check that does run is the noise-dominated per-charge-point regression, so 16 of
-19 rows WARN at R² ≈ 0 including well-formed charges, and nobody reads the table.
-A region reading 429 ns/tick passed with `Coverage OK`.
+- **`conflict_analysis` self time is priced 9–14× off** (17.2 ns/tick against a
+  1.25 average on the upper-bound run, 4.0 ms of self time). Its self time is the
+  per-analysis overhead *outside* the sub-regions — reason marking and the
+  once-per-analysis setup — carried by `CA_BETA` and `CA_MARK_ALPHA` alone, which
+  between them charge 233 k ticks for it. The region is small in absolute terms,
+  so this is worth a constant, not an investigation.
+- **`vac_pass` disagrees 12.8× across instances** (0.92 against 11.75, normalized
+  to each trace's own average). `problem.lp` and `af-synthesis` are dominated by
+  *different uncharged terms* inside the pass, which is the cross-instance lesson
+  from 2026-07-25 arriving as a flag. Look for the shape `af-synthesis` spends its
+  `vac_pass` self time on before touching any constant — this is a missing term,
+  not a scale error, and item 6's charge points did not reach it.
+- **`enqueue_scan` at 4.2× and `bc_closure_rebuild` at 3.2×** on the two-instance
+  run. Both were within tolerance on `problem.lp` alone, so both are candidates
+  for the same treatment as the enqueue split: find the workload that switches one
+  term off, and fit the two terms apart rather than re-scaling the blend.
 
-Flag on the *region* fit's ns/tick against a factor of the 1 ns/tick target,
-above a minimum self-time. Two refinements the re-fit pass argues for:
-
-- **Flag cross-path dispersion, not just the level.** The enqueue split showed
-  itself as 2.053 against 0.891 ns/tick on two runs of the same instance, and
-  each figure alone looks unremarkable. This is the same defect as the
-  cross-trace dispersion item in 6a — do both in one pass.
-- **A region an order off is more likely unbilled than mispriced.** A discarded
-  `TickCounter` is invisible to every check the tool runs: coverage counts the
-  region as charged, because `charge_span!` emits its trace event whether or not
-  the counter it charges is ever read. Worth a distinct message at the extreme
-  end of the rate scale.
+Re-check the list before acting on it — the queue is the tool's output now, and it
+moves whenever a constant does.
 
 ## Recommended next experiment
 
