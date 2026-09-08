@@ -164,6 +164,9 @@ people most often:
 - **Read the rate, not only R².** Coverage asks whether a region is charged, R²
   whether the formula has the right shape, and `ns/tick` whether it has the right
   scale — they fail independently. `vac-calibrate` flags the last two.
+- **Read a multi-instance rate per trace, not merged.** The merged `ns/tick` is
+  weighted by instance size, so the largest input sets it and a constant correct
+  where it was fitted can still read `MISPRICED`.
 - **Check the backend before trusting a measurement.** `vac-calibrate` prints it;
   so does `vac-lp --version`. See "Build and test" for why a path is not enough.
 

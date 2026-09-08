@@ -14,7 +14,7 @@ use crate::ticks::{
     TickCounter,
     costs::{
         CA_BETA, CA_MARK_ALPHA, CA_RESET_ALPHA, CA_RHS_FINAL_ALPHA, CA_RHS_GATE_ALPHA,
-        CA_SCORE_ALPHA, CA_SCORE_SORT_ALPHA, CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA,
+        CA_SCORE_ALPHA, CA_SCORE_SORT_ALPHA, CA_SEED_ALPHA, CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA,
         RESOLUTION_BETA,
     },
 };
@@ -756,12 +756,30 @@ pub(crate) fn analyze_conflict_with_buffers(
 
     dir.rhs = sigma * ActiveScalar::from(matrix.rhs(conflict_c));
 
-    for (j, a_j) in matrix.row(conflict_c) {
-        let c_j = sigma * ActiveScalar::from(a_j);
-        if c_j == zero {
-            continue;
+    {
+        crate::trace_scope!("ca_seed_direction");
+        // Seeding the direction is a second pass over the conflicting row,
+        // distinct from the `mark_reason` walk priced by `CA_MARK_ALPHA` and
+        // several times dearer per entry: each `set_coeff_with_source` is a
+        // scattered write into a variable-indexed array too large for L2, plus
+        // a dirty-list push, where marking writes one stamp. Scoped apart from
+        // the marking so the two can be fitted at all — both scale with the
+        // same `row_len(conflict_c)`, so a single constant covering them is
+        // unidentifiable as well as wrong.
+        let entries = matrix.row_len(conflict_c) as u64;
+        charge_span!(
+            ticks,
+            CA_SEED_ALPHA * entries,
+            "ca_seed_direction",
+            items = entries
+        );
+        for (j, a_j) in matrix.row(conflict_c) {
+            let c_j = sigma * ActiveScalar::from(a_j);
+            if c_j == zero {
+                continue;
+            }
+            dir.set_coeff_with_source(j, c_j, Some(conflict_c));
         }
-        dir.set_coeff_with_source(j, c_j, Some(conflict_c));
     }
 
     if matrix.is_equality(conflict_c) {
@@ -914,21 +932,24 @@ pub(crate) fn analyze_conflict_with_buffers(
     // The per-resolution `mark_reason` calls inside the loop below re-read the
     // explaining row that `RESOLUTION_ALPHA` already prices; this one marks the
     // conflicting row once per analysis and is priced here.
-    charge_span!(
-        ticks,
-        CA_MARK_ALPHA * matrix.row_len(conflict_c) as u64,
-        "ca_mark_conflict",
-        items = matrix.row_len(conflict_c) as u64
-    );
-    mark_reason(
-        conflict_c,
-        kind.overshoot(),
-        matrix,
-        trail,
-        &mut buffers.marked,
-        mark_stamp,
-        None,
-    );
+    {
+        crate::trace_scope!("ca_mark_conflict");
+        charge_span!(
+            ticks,
+            CA_MARK_ALPHA * matrix.row_len(conflict_c) as u64,
+            "ca_mark_conflict",
+            items = matrix.row_len(conflict_c) as u64
+        );
+        mark_reason(
+            conflict_c,
+            kind.overshoot(),
+            matrix,
+            trail,
+            &mut buffers.marked,
+            mark_stamp,
+            None,
+        );
+    }
     crate::debug_eprintln!(
         "[CA] reason: {}",
         buffers

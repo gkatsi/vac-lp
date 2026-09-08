@@ -99,6 +99,15 @@ Still blended, and known: `ca_score_candidate` reports `scanned` but its formula
 also carries the sort's `b log b`, and `knapsack_sort` reports `n`, not
 `n log n`. Their `ns/item` is a blend until split.
 
+**Two passes over the same quantity cannot share a constant, even in
+principle.** `conflict_analysis` walked the conflicting row twice — once to mark
+the reason, once to seed the direction — under `CA_MARK_ALPHA` alone. Both scale
+with the same `row_len`, so the blend is not merely wrong but *unidentifiable*:
+no run varies one without the other, and no fit can recover either. Scoping them
+apart made them measurable and they were 12.7 and 21.7 ns per entry. The hidden
+pass had left the marking constant under-priced 4× on its own account for as long
+as it existed (*The rate check's first findings*).
+
 **Two sites running identical code can want different constants.** The same call
 measures 5.51 ns reached by a sequential `0..nv` scan and 14.4 ns reached through
 a scattered dirty list (`VSEED_EVAL_ALPHA` against `VSEED_PATCH_ALPHA`), and
@@ -203,6 +212,30 @@ invisible to every check the tool runs**: `charge_span!` emits its trace event
 regardless, so coverage counts the region as charged and reports no gap. Before
 re-scaling a constant to close a rate an order off the others, check that the
 charges reach the solve's counter at all (*Item 7: the three re-fits*).
+
+### A merged rate belongs to whichever instance holds the region's mass
+
+The rate a multi-instance run reports for a region is one number over every
+trace's self time, so the largest instance sets it. `enqueue_scan` and
+`bc_closure_rebuild` both read `MISPRICED` on a two-instance run and both were
+*correct* on `problem.lp`, the instance the constants are fitted to —
+`af-synthesis` holds 432,096 of the 439,129 constraints between them and so holds
+the regions' rates. **Read the per-trace column before touching the constant**;
+`vac-calibrate` now prints it on every finding, and says so when fewer traces
+timed the region than the run has. Dispersion is tested before the level for the
+same reason: when the traces disagree, "mispriced" is the wrong word for it.
+
+### Some regions cannot be priced by a constant at all
+
+When two instances disagree about a region, first look for a term one of them
+switches off (*Two paths that zero different terms*). If none exists, solve the
+measurements for the constants directly — a *negative* fitted cost proves no
+constant pair fits. `enqueue_scan`'s per-probe cost comes out at −5.15 ns across
+`problem.lp` and `af-synthesis`: the shape is identical and the cost is not,
+because one probes a 25 k-variable `is_fixed` array that stays resident and the
+other a 158 k one that does not. Working-set residency is not expressible in a
+compile-time constant. **Record such a region and leave it alone** — re-scaling it
+to flatter the merged number breaks the instance the constant was fitted on.
 
 ### Diagnostics are counted, not charged
 

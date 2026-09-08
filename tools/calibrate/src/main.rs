@@ -844,31 +844,51 @@ impl SpanReport {
             let Some(rate) = st.ns_per_tick() else {
                 continue;
             };
+            // Dispersion is tested first, and not only when the level passes.
+            // The merged rate is one number over every trace's self time, so a
+            // region the traces disagree about has a merged rate that is a
+            // mass-weighted blend of their two answers — and mass follows
+            // instance size, not fit quality. One large instance can drag the
+            // blend past the threshold while the constant is correct on the
+            // instance it was fitted to, and `MISPRICED` then sends you to
+            // re-scale a constant that wants a term or nothing at all.
+            // Disagreement is the finding whenever it is present.
+            let rates = self.normalized_trace_rates(st, min_self_ns);
+            let spread = if rates.len() >= 2 {
+                let low = rates.iter().map(|(_, r)| *r).fold(f64::INFINITY, f64::min);
+                let high = rates
+                    .iter()
+                    .map(|(_, r)| *r)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if low > 0.0 { Some(high / low) } else { None }
+            } else {
+                None
+            };
+            if spread.is_some_and(|spread| spread >= factor) {
+                found.push((st, RateFinding::Dispersed, spread.unwrap_or_default()));
+                continue;
+            }
             let off = rate / average;
             let off = if off < 1.0 { 1.0 / off } else { off };
             if rate / average >= UNBILLED_FACTOR {
                 found.push((st, RateFinding::Unbilled, rate / average));
             } else if off >= factor {
                 found.push((st, RateFinding::Mispriced, off));
-            } else {
-                // Only reported when the level itself passes: a region already
-                // flagged as mispriced does not need a second line saying its
-                // traces disagree about how mispriced it is.
-                let rates = self.normalized_trace_rates(st, min_self_ns);
-                if rates.len() >= 2 {
-                    let low = rates.iter().map(|(_, r)| *r).fold(f64::INFINITY, f64::min);
-                    let high = rates
-                        .iter()
-                        .map(|(_, r)| *r)
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    if low > 0.0 && high / low >= factor {
-                        found.push((st, RateFinding::Dispersed, high / low));
-                    }
-                }
             }
         }
         found.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
         found
+    }
+
+    /// How many traces this report merges. A region need not appear in all of
+    /// them, so this is the denominator a per-region trace count is read
+    /// against, not a count of anything measured.
+    pub fn trace_count(&self) -> usize {
+        self.spans
+            .iter()
+            .map(|s| s.per_trace.len())
+            .max()
+            .unwrap_or(0)
     }
 
     /// Gap regions, largest self time first.
@@ -1303,18 +1323,34 @@ fn print_span_report(
             "  {:<32} {:>10} {:>10} {:>9}  finding",
             "Region", "self(ms)", "ns/tick", "vs avg"
         );
+        let traces = report.trace_count();
         for (st, finding, off) in &findings {
-            let detail = match finding {
-                RateFinding::Dispersed => {
-                    let rates = report.normalized_trace_rates(st, (min_gap_ms * 1e6) as u64);
-                    let each: Vec<String> = rates.iter().map(|(_, r)| format!("{r:.2}")).collect();
-                    format!(
-                        "{}  vs each trace's own average: {}",
-                        finding.label(),
-                        each.join(" / ")
-                    )
-                }
-                _ => finding.label().to_string(),
+            // Every finding carries its per-trace breakdown, not just the
+            // dispersed ones. A level verdict is the merged rate, which is one
+            // number over every trace's self time and so belongs to whichever
+            // instance holds the region's mass: `MISPRICED` next to a per-trace
+            // list reading `0.86 / 2.34` says at a glance that the constant is
+            // right where it was fitted, which the verdict alone denies. Where
+            // fewer traces timed the region than the report has, that is said
+            // instead — the merged rate then describes those instances and not
+            // the corpus, and the dispersion check had nothing to compare.
+            let rates = report.normalized_trace_rates(st, (min_gap_ms * 1e6) as u64);
+            let detail = if rates.len() >= 2 {
+                let each: Vec<String> = rates.iter().map(|(_, r)| format!("{r:.2}")).collect();
+                format!(
+                    "{}  vs each trace's own average: {}",
+                    finding.label(),
+                    each.join(" / ")
+                )
+            } else if traces > 1 {
+                format!(
+                    "{}  on {} of {} traces; the rest spend too little here to time",
+                    finding.label(),
+                    rates.len(),
+                    traces
+                )
+            } else {
+                finding.label().to_string()
             };
             println!(
                 "  {:<32} {:>10.3} {:>10.3} {:>8.1}x  {}",
@@ -2168,6 +2204,52 @@ mod tests {
         assert!((norm[0].1 - 1.0).abs() < 1e-6);
         assert!(norm[1].1 > 3.0 && norm[1].1 < 3.3);
 
+        let findings = report.rate_findings(3.0, 0);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].0.name(), "scan");
+        assert_eq!(findings[0].1, RateFinding::Dispersed);
+    }
+
+    #[test]
+    fn a_region_two_traces_disagree_about_is_dispersed_even_when_its_level_is_also_off() {
+        // The real enqueue-scan shape, which is why the order of the two tests
+        // matters. The merged rate is one number over every trace's self time,
+        // so the trace holding the region's mass sets it: here the second trace
+        // spends 40x the self time in `scan` and drags the merged rate far
+        // enough below the average to clear the level threshold on its own.
+        // The constant is nonetheless correct on the first trace, and a
+        // `MISPRICED` verdict would send someone to re-scale it.
+        let fitted = vec![
+            begin("solve", 0),
+            begin("baseline", 0),
+            instant("a", 1, 1_000_000_000),
+            end("baseline", 1_000_000_000),
+            begin("scan", 1_000_000_000),
+            instant("b", 1_000_000_001, 10_000_000),
+            end("scan", 1_010_000_000),
+            end("solve", 1_010_000_000),
+        ];
+        // Same charge shape, 100x the ticks for 10x the time: on this instance
+        // the scan is priced an order high, and it owns the merged rate.
+        let dominant = vec![
+            begin("solve", 0),
+            begin("baseline", 0),
+            instant("a", 1, 1_000_000_000),
+            end("baseline", 1_000_000_000),
+            begin("scan", 1_000_000_000),
+            instant("b", 1_000_000_001, 1_000_000_000),
+            end("scan", 1_100_000_000),
+            end("solve", 1_100_000_000),
+        ];
+        let report = analyze_spans(&[fitted, dominant]);
+        let scan = span(&report, &["solve", "scan"]);
+
+        // The level alone reads as a scale error well past the threshold.
+        let average = report.global_ns_per_tick();
+        let rate = scan.ns_per_tick().expect("scan charges ticks");
+        assert!(average / rate > 3.0);
+
+        // But the traces disagree by more, and that is the finding reported.
         let findings = report.rate_findings(3.0, 0);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].0.name(), "scan");

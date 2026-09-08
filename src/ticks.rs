@@ -64,8 +64,16 @@ pub mod costs {
     pub const CA_RESET_ALPHA: u64 = 4;
     /// Conflict analysis fixed overhead, per analysis.
     pub const CA_BETA: u64 = 20;
-    /// Reason marking: α·nnz over the row being marked.
-    pub const CA_MARK_ALPHA: u64 = 3;
+    /// Reason marking: α·nnz over the row being marked. A stamp write per
+    /// entry, scattered across an array indexed by variable and far larger
+    /// than L2, so it costs a miss rather than a store: 12.7 ns measured.
+    pub const CA_MARK_ALPHA: u64 = 13;
+    /// Direction seeding: α per entry of the conflicting row written into the
+    /// direction. A second pass over the same row as the marking above, priced
+    /// separately because it is the dearer of the two: a scattered write into a
+    /// variable-indexed array too large for L2 plus a dirty-list push, against
+    /// marking's single stamp: 21.7 ns measured against the marking's 12.7.
+    pub const CA_SEED_ALPHA: u64 = 22;
     /// Candidate scoring: α per direction entry scanned (variables and slacks)
     /// plus a sort of the breakpoints, σ·b·log₂(b) over the b breakpoints built.
     pub const CA_SCORE_ALPHA: u64 = 2;
@@ -162,6 +170,14 @@ pub mod costs {
     /// Virtual segment application: α per trail entry pushed, patched, or
     /// removed while installing the seed segment.
     pub const VSEED_APPLY_ALPHA: u64 = 2;
+    /// Bound-consistency closure rebuild, reset: α per constraint. Three
+    /// constraint-indexed arrays copied back to their base values, so a
+    /// sequential `memcpy` of a scalar each rather than any per-entry work.
+    pub const BC_REBUILD_RESET_ALPHA: u64 = 1;
+    /// Bound-consistency closure rebuild, initial enqueue: α per constraint. The
+    /// rebuild starts from an empty state, so every constraint is enqueued
+    /// unconditionally — a queue push and a membership-flag write each.
+    pub const BC_REBUILD_ENQUEUE_ALPHA: u64 = 1;
     /// Per-iteration enqueue scan: α per constraint visited. Every constraint is
     /// tested for a blocked flag and a partial-crisp flag, both sequential reads
     /// of constraint-indexed arrays.
@@ -179,6 +195,10 @@ pub mod costs {
     /// constraints and additionally probes ~16,880 entries in 66.5 µs per call,
     /// leaving ~3.1 ns per probe once the scan above is accounted for.
     pub const ENQUEUE_ROW_ALPHA: u64 = 3;
+    /// Propagation queue clear: α per occurrence still pending when the queue
+    /// is reset. Each resets a membership flag and a stale count, both writes
+    /// scattered across constraint-indexed arrays.
+    pub const PROP_QUEUE_CLEAR_ALPHA: u64 = 1;
     /// Theta schedule: α per variable scanned for the largest reduced cost below
     /// the current theta. Measured 6.57 ns: two reduced-cost reads, a max and
     /// three comparisons, over an array too large for L2.

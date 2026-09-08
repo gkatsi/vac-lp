@@ -20,6 +20,14 @@ fallback in the debug-only formatting. Check the proof and certificate paths
 separately: they build names outside this path and must keep their output. Cost
 was below 1% on `problem.lp`, likely more visible on variable-heavy inputs.
 
+The discard arm of the EPT step in `vac.rs` is a second, sharper instance of the
+same shape: it builds `bottleneck_vars` and `slack_info` — a `Vec<String>` with a
+`format!` per dirty variable and per dirty slack — before the `debug_eprintln!`
+that is a no-op unless debug output is on, and before an `assert!` whose message
+is formatted lazily anyway. Both instances measured here record zero discards, so
+this costs nothing on them and was invisible to the rate check; it is a hazard on
+whatever input does discard rather than a present cost.
+
 ## 2. Accumulate the breakpoint sweep slope in native `ActiveScalar`
 
 The projection breakpoint sweep still accumulates its running **slope** in
@@ -168,33 +176,32 @@ was produced on the ub path *before* this was charged, so those numbers are both
 measured through the old 33% gap and priced with the old constants. Re-derive
 them if they are used for anything.
 
-## 7. The rate check's first findings
+## 7. Two regions the model cannot price with a constant
 
-Item 7 is otherwise closed — see `NOTEBOOK.md`, "Item 7: the three re-fits" and
-"`vac-calibrate` judges the rate it was only printing". `vac-calibrate` now flags
-regions whose measured `ns/tick` departs from the run's average, or disagrees
-across traces after each trace's own average is divided out. These are what it
-found on the current binary; all are model-honesty defects, not speedups.
+Item 7 is otherwise closed — see `NOTEBOOK.md`, "The rate check's first findings,
+and what each one turned out to be". Two of the four survive, and neither is a
+constant waiting to be re-fitted: both are correctly priced on `problem.lp`, the
+instance the model is calibrated to, and wrong on `af-synthesis` by a factor no
+per-item cost reproduces.
 
-- **`conflict_analysis` self time is priced 9–14× off** (17.2 ns/tick against a
-  1.25 average on the upper-bound run, 4.0 ms of self time). Its self time is the
-  per-analysis overhead *outside* the sub-regions — reason marking and the
-  once-per-analysis setup — carried by `CA_BETA` and `CA_MARK_ALPHA` alone, which
-  between them charge 233 k ticks for it. The region is small in absolute terms,
-  so this is worth a constant, not an investigation.
-- **`vac_pass` disagrees 12.8× across instances** (0.92 against 11.75, normalized
-  to each trace's own average). `problem.lp` and `af-synthesis` are dominated by
-  *different uncharged terms* inside the pass, which is the cross-instance lesson
-  from 2026-07-25 arriving as a flag. Look for the shape `af-synthesis` spends its
-  `vac_pass` self time on before touching any constant — this is a missing term,
-  not a scale error, and item 6's charge points did not reach it.
-- **`enqueue_scan` at 4.2× and `bc_closure_rebuild` at 3.2×** on the two-instance
-  run. Both were within tolerance on `problem.lp` alone, so both are candidates
-  for the same treatment as the enqueue split: find the workload that switches one
-  term off, and fit the two terms apart rather than re-scaling the blend.
+- **`enqueue_scan` disagrees 7.0× across instances** (0.88 on `problem.lp`, 0.13
+  on `af-synthesis`, each against its own trace's average). Solving the two
+  measurements for a per-scan and a per-probe cost gives a *negative* per-probe
+  cost, so no pair of constants fits both: `af-synthesis` probes 432 k short rows
+  against a 25 k-variable `is_fixed` array that stays resident, where
+  `problem.lp` probes into a 158 k-variable one that does not. The shape is
+  identical and the cost is not.
+- **`bc_closure_rebuild` disagrees 3.2×** (0.86 against 2.73) for the same reason
+  one level down: it is a cold first-touch pass over state the rest of the solve
+  then keeps warm.
 
-Re-check the list before acting on it — the queue is the tool's output now, and it
-moves whenever a constant does.
+What would actually close these is a cost model with a term for working-set
+residency, which the current one has no way to express — every constant is
+compile-time. Until then the honest reading is that ticks over-charge
+instances with small variable counts and under-charge cold passes, and the
+per-trace column says by how much. Do not re-scale either constant to make the
+merged number look better: that would break the instance the constants were
+fitted on to flatter one that was never in the fit.
 
 ## Recommended next experiment
 
@@ -206,7 +213,9 @@ of that scan can now be told apart from a change to it.
 
 Note that `probe_tick_budget` in `instances/miplib-2017-interesting.csv` is now
 stale by ~3.2× cumulative (2.7× from the re-fit, a further 1.18× from item 6,
-and 1.012× from item 7's re-fits). Re-derive it before any budgeted comparison.
+and 1.012× from item 7's first re-fits; item 7's second round adds the conflict
+row passes, the closure-rebuild reset, and the propagation-queue clear).
+Re-derive it before any budgeted comparison.
 
 Item 3's replay bullet has been sized and drops accordingly: 16.7% of replay
 calls are unproductive without an upper bound and 18.5% with one (the fixed

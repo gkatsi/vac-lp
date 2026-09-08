@@ -37,10 +37,11 @@ use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
 use crate::ticks::{
     TickCounter,
     costs::{
-        ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA, F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA,
-        FOLD_BETA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA,
-        REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA,
-        TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA,
+        F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, PROP_QUEUE_CLEAR_ALPHA,
+        RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA,
+        REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
+        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{PropQueue, PropagationKind, Reason, Trail};
@@ -809,9 +810,21 @@ fn rebuild_BC_closure(
     pure_lp: bool,
 ) -> Option<(ConstraintId, ConflictKind)> {
     crate::trace_scope!("bc_closure_rebuild");
-    trail.clear();
-    slack.reset_to_empty();
-    queue.clear();
+    // Charged before the pure-LP return below, which happens after the reset:
+    // the copies are performed either way.
+    let nc = problem.matrix.num_constraints() as u64;
+    {
+        crate::trace_scope!("bc_rebuild_reset");
+        charge_span!(
+            ticks,
+            BC_REBUILD_RESET_ALPHA * nc,
+            "bc_rebuild_reset",
+            items = nc
+        );
+        trail.clear();
+        slack.reset_to_empty();
+        queue.clear();
+    }
 
     // Pure-LP mode: build no closure at all. Skipping bound-consistency propagation
     // leaves the trail empty (so `crisp_set` stays empty and `root_len` = 0, which
@@ -835,8 +848,17 @@ fn rebuild_BC_closure(
         );
         slack.on_fix(problem.var_index, j, v);
     }
-    for c_idx in 0..problem.matrix.num_constraints() {
-        queue.enqueue(ConstraintId(c_idx as u32));
+    {
+        crate::trace_scope!("bc_rebuild_enqueue");
+        charge_span!(
+            ticks,
+            BC_REBUILD_ENQUEUE_ALPHA * nc,
+            "bc_rebuild_enqueue",
+            items = nc
+        );
+        for c_idx in 0..problem.matrix.num_constraints() {
+            queue.enqueue(ConstraintId(c_idx as u32));
+        }
     }
 
     propagate_BC_to_fixpoint(problem, rc, ticks, trail, slack, queue, propagation_buffers)
@@ -3237,8 +3259,25 @@ pub fn vac_with_stats(
                 obj: problem.obj,
                 var_names: problem.var_names,
             };
-            bound_queue.clear();
-            knapsack_queue.clear();
+            // Both queues are drained empty when propagation reaches a
+            // fixpoint, but a conflict breaks out of the loop below with
+            // whatever it had left — up to one occurrence per constraint. The
+            // clear then walks that suffix, resetting two constraint-indexed
+            // flags per entry, so the cost is the pending count and not the
+            // constant a drained queue suggests.
+            {
+                crate::trace_scope!("queue_clear");
+                let pending = (bound_queue.pending_occurrences()
+                    + knapsack_queue.pending_occurrences()) as u64;
+                charge_span!(
+                    ticks,
+                    PROP_QUEUE_CLEAR_ALPHA * pending,
+                    "queue_clear",
+                    items = pending
+                );
+                bound_queue.clear();
+                knapsack_queue.clear();
+            }
 
             // Enqueue seed scan on the FOLDED matrix. A constraint needs
             // propagation this iteration iff it has an unfixed var that a forcing

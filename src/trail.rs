@@ -333,6 +333,15 @@ impl PropQueue {
         self.queued == 0
     }
 
+    /// How many occurrences `clear` would still have to walk: the ones at or
+    /// beyond the cursor. Zero once propagation has drained the queue, and up
+    /// to one per constraint when propagation stopped early on a conflict —
+    /// which is what makes the cost of a clear worth charging rather than
+    /// assuming.
+    pub fn pending_occurrences(&self) -> usize {
+        self.queue.len() - self.head
+    }
+
     /// Drain the queue and reset all flags.
     pub fn clear(&mut self) {
         // Only occurrences at or beyond the cursor are still pending; entries

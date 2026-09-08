@@ -1040,6 +1040,111 @@ numbers here worth quoting; the ns/tick figures are not resolvable at this
 region's size. Retain the fix on the argument that ticks should price work
 actually performed — not on a measured improvement, because there isn't one.
 
+## The rate check's first findings, and what each one turned out to be (2026-09-08)
+
+The rate check from the previous entry produced four findings on the two-instance
+run (`problem.lp` and `af-synthesis-stb-50-200-5.lp`, both `--clamp`). Working
+them one at a time was worth more than the constants they moved, because only one
+of the four was the thing its verdict said it was.
+
+**`conflict_analysis`, `MISPRICED` 10.5× — real, and a split.** Its self time is
+whatever `conflict_analysis` does outside its sub-regions, and the only charge
+reaching it was `CA_MARK_ALPHA · row_len(conflict_c)`. Reading the region turned
+up a *second* pass over that same row: the loop seeding the direction from the
+conflicting constraint, one `set_coeff_with_source` per entry, charging nothing.
+`prepare_for_conflict` and `next_mark_stamp` were ruled out first — both are O(1)
+in the steady state.
+
+Both passes scale with the same `row_len`, which is exactly why one constant
+could not stand in for both: a single α covering them is not merely wrong, it is
+*unidentifiable* — no run separates them, because nothing varies one without the
+other. Scoping them apart (`ca_seed_direction`, `ca_mark_conflict`) made them
+measurable, and they are not close:
+
+| pass | measured | constant |
+|---|---:|---|
+| direction seed | 21.7 ns/entry | `CA_SEED_ALPHA = 22` |
+| reason marking | 12.7 ns/entry | `CA_MARK_ALPHA` 3 → 13 |
+
+Both are cache misses per entry — a scattered write into a variable-indexed array
+larger than L2 against a single stamp write — which is why the seed is only 1.7×
+the marking rather than the order the code shapes suggest. Afterwards both read
+1.01 and 1.02 ns/tick. The marking constant had been under-priced 4× on its own
+account for as long as it existed; sharing a region with dearer work hid it.
+
+Splitting them leaves `conflict_analysis`'s own self time charging nothing —
+0.9 ms across both instances, now reported as a gap. That is honest: the residual
+really is uncharged, and 0.02% of traced time is not worth a constant.
+
+**`vac_pass`, `DISPERSED` 13.7× — real, and a missing term.** `problem.lp` read
+0.92 against its own average and `af-synthesis` 12.66, so the flag said a term one
+workload switches off. Bisecting the pass with temporary `SpanGuard`s found all of
+it in one stretch: 28.5 ms of self time between `apply_virtual_seeds` returning
+and the enqueue scan, over 55 passes.
+
+The stretch contains almost nothing — and `bound_queue.clear()` and
+`knapsack_queue.clear()`. `PropQueue::clear` walks the occurrences at or beyond
+the cursor, resetting two constraint-indexed flags each. A queue propagation
+drained is free to clear; a queue propagation *abandoned on a conflict* holds up
+to one occurrence per constraint. `af-synthesis` breaks out on a conflict in 33 of
+55 passes with 432,096 constraints enqueued; `problem.lp` has 7,033. Same code,
+and the cost is present on one instance and absent on the other — which is the
+shape the dispersion check exists to point at, and the reason the merged rate
+could never have found it.
+
+`PROP_QUEUE_CLEAR_ALPHA = 1` per pending occurrence fits both: 1.006 ns/tick on
+`problem.lp` and 2.559 against `af-synthesis`'s own 2.558 average. `vac_pass` self
+on `af-synthesis` fell from 25.99 ms to 0.841 ms.
+
+**`enqueue_scan` at 4.1× and `bc_closure_rebuild` at 3.3× — neither was
+mispriced.** Both read correctly on `problem.lp` alone (0.906 and 0.956 ns/tick),
+the instance the constants are fitted to. Their merged rates were `af-synthesis`
+speaking: it holds 432,096 of the 439,129 constraints across the two traces, so it
+holds the regions' mass, and the merged rate is a mass-weighted blend.
+
+For `enqueue_scan` the two instances are not reconcilable. Solving
+
+| instance | scans/call | probes/call | ns/call |
+|---|---:|---:|---:|
+| `problem.lp` | 7,033 | 16,880 | 58,600 |
+| `af-synthesis` | 432,096 | 1,470,000 | 1,369,000 |
+
+for a per-scan and a per-probe cost gives a per-probe cost of **−5.15 ns**. No
+pair of constants fits both, so this is not a fit that was done badly. It is a
+working-set difference: `af-synthesis` probes into a 25 k-variable `is_fixed`
+array that stays resident where `problem.lp` probes into a 158 k one that does
+not. `bc_closure_rebuild` is the same story one level down — a cold first-touch
+pass over state the rest of the solve keeps warm.
+
+Two genuinely uncharged O(nc) terms did turn up in the closure rebuild while
+looking: the reset (three constraint-indexed arrays copied back to base) and the
+unconditional enqueue of every constraint. Both fit at α = 1 and neither explains
+the gap — together they are 1.4% of the region's ticks. Charged anyway, because
+the rule is to charge for work performed.
+
+**What the tool learned.** Two of four verdicts were wrong in the same way, so the
+check changed rather than the constants:
+
+- *Dispersion is now tested before the level, not only when the level passes.* The
+  old order reasoned that a mispriced region does not need a second line saying
+  its traces disagree about how mispriced it is. That is backwards. The merged
+  rate is one number over every trace's self time, so when the traces disagree it
+  is a blend weighted by instance size — and `MISPRICED` then sends someone to
+  re-scale a constant that is correct where it was fitted.
+- *Every finding now prints its per-trace breakdown*, not just the dispersed ones.
+  `bc_closure_rebuild` sits on the seam — 2.7× dispersion, 3.2× level, so it
+  reports `MISPRICED` at the default threshold — and `0.86 / 2.73` beside that
+  verdict says at a glance what the verdict denies.
+- *Where fewer traces timed a region than the report has*, the line says so
+  rather than letting a single instance's rate read as the corpus's.
+
+The two-instance run went from 4 findings to 2, and both survivors are regions no
+compile-time constant can price. They are recorded in `PERF_FINDINGS.md` item 7
+with the standing instruction not to re-scale them.
+
+All four regression instances hold their bounds on both backends; the exact-tick
+fixtures did not move, and the FFI driver was rebuilt for both.
+
 ## The backend mix-up was structural, and it fired on every commit (2026-09-08)
 
 Profiling the new rate check produced nonsense — a trajectory with 2168
