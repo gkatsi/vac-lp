@@ -524,10 +524,26 @@ impl ConflictBuffers {
         ticks: &mut TickCounter,
     ) -> Option<f64> {
         crate::trace_scope!("ca_score_candidate");
-        // Both passes below walk the direction's dirty lists, and the score
+        // The gate below is one `effective_rhs_fixed` walk over the direction's
+        // variables and nothing more, so it is priced with the same constant as
+        // the identical walk at `ca_final_rhs` and scoped separately, leaving one
+        // charge point per region. It is charged apart from the proxy because a
+        // candidate the gate rejects returns here: the breakpoint build and its
+        // sort never run, and charging for them prices work not done.
+        let effective_rhs = {
+            crate::trace_scope!("ca_score_rhs_check");
+            let folded = dir.dirty_vars().len() as u64;
+            charge_span!(ticks, CA_RHS_ALPHA * folded, "ca_score_rhs", items = folded);
+            effective_rhs_fixed(dir, rc_fixed_set)
+        };
+        if effective_rhs.is_none_or(|r| r <= ActiveScalar::zero()) {
+            return None;
+        }
+        // Past the gate the proxy walks the dirty lists again — its own
+        // effective-RHS fold, the slack pass, and the breakpoint build — and
         // sorts one breakpoint per contributing variable. None of this is
-        // proportional to any single reason row, so it is priced here against
-        // the direction's own size rather than folded into `RESOLUTION_*`.
+        // proportional to any single reason row, so it is priced against the
+        // direction's own size rather than folded into `RESOLUTION_*`.
         let scanned = (dir.dirty_vars().len() + dir.dirty_slacks().len()) as u64;
         let breakpoints = dir.nonzero_vars() as u64;
         let log2b = if breakpoints > 0 {
@@ -541,9 +557,6 @@ impl ConflictBuffers {
             "ca_score_candidate",
             items = scanned
         );
-        if effective_rhs_fixed(dir, rc_fixed_set).is_none_or(|r| r <= ActiveScalar::zero()) {
-            return None;
-        }
         candidate_proxy_score(dir, rc, rc_fixed_set, &mut self.candidate_breakpoints)
     }
 

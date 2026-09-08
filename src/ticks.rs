@@ -70,7 +70,9 @@ pub mod costs {
     /// plus a sort of the breakpoints, σ·b·log₂(b) over the b breakpoints built.
     pub const CA_SCORE_ALPHA: u64 = 2;
     pub const CA_SCORE_SORT_ALPHA: u64 = 2;
-    /// Effective-RHS fold: α per direction variable folded.
+    /// Effective-RHS fold: α per direction variable folded. Prices the two
+    /// sites that run the identical walk — the final `R ≤ 0` check and the gate
+    /// `score_candidate` applies before it builds any breakpoints.
     pub const CA_RHS_ALPHA: u64 = 1;
 
     // ── Column-indexed work ──────────────────────────────────────────────────

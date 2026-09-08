@@ -968,21 +968,12 @@ ticks on `problem.lp` (1.880 G → 1.806 G), −6.2% on `very-long-running`, and
 repeated interleaved runs on `problem.lp` spread 1.73–2.60 s against a ~3%
 expected effect, and single-direction batches disagreed with interleaved ones.
 Treat the tick figure as the honest number and the wall-clock as "below noise".
-That the removed charge is 3.9% while the trajectory is identical also *overstates*
-the real work, and by a large factor. `score_candidate` charges
-`CA_SCORE_ALPHA * scanned + CA_SCORE_SORT_ALPHA * b log b` *before* it tests the
-effective RHS; when that test rejects the candidate the breakpoint sweep and its
-sort never run, so the sort term is charged for work not done. On `problem.lp`
-the test rejects **every one of the 782 pre-resolution scorings**. The true cost
-of keeping the second candidate is therefore well under 3.9% of ticks, which is
-itself already below what wall clock can resolve.
-
-That mis-charge is a real defect independent of this question, and the decision
-to keep the candidate makes fixing it unconditional rather than optional — it was
-initially recorded as possibly moot on the theory that `score_candidate` might go
-away entirely. It does not. The fix is queued as an untried item in
-`PERF_FINDINGS.md` (item 6a); the measurement above is the whole of the evidence
-for it.
+That the removed charge is 3.9% while the trajectory is identical also somewhat
+*overstates* the real work: `score_candidate` charged
+`CA_SCORE_ALPHA * scanned + CA_SCORE_SORT_ALPHA * b log b` *before* it tested the
+effective RHS, so a candidate the test rejected paid for a breakpoint sweep and
+sort that never ran. That is fixed below, and the fix revises the size of the
+error sharply downward.
 
 ### What went: the runner-up retry (removed 2026-09-08)
 
@@ -1003,6 +994,51 @@ The instrumentation itself is retained: `CandidateStats` costs one predictable
 branch and one `u64` increment per conflict analysis — tens of thousands of
 increments across an entire corpus run, against 1.88 G charged ticks on
 `problem.lp` alone — and it is the only way to see this choice being made.
+
+### The `score_candidate` over-charge, fixed and re-measured (2026-09-08)
+
+`score_candidate` charged its whole formula up front and only then tested the
+effective RHS, so a rejected candidate paid for a breakpoint build and sort it
+never ran. The gate is now charged separately, scoped as `ca_score_rhs_check`
+and priced with `CA_RHS_ALPHA` — the constant already used at `ca_final_rhs`,
+which runs the identical `effective_rhs_fixed` walk. An early return now pays for
+that walk and nothing else, and each region again holds exactly one charge point.
+
+**The recorded size of the defect was wrong, and measuring it properly reversed
+the sign of the tick change.** The claim carried into `PERF_FINDINGS` was that the
+RHS test rejects *every one of the 782 pre-resolution scorings* on `problem.lp`.
+It does not. The trace counts 1,564 scoring calls (782 analyses × both candidates)
+and 1,307 that reach the proxy, so the gate rejects **257, or 16.4%** — and it
+rejects some of *both* candidates, not the pre-resolution one specifically. The
+earlier figure conflated two different ways of scoring `None`: the gate's `R ≤ 0`,
+and the proxy's own `hard_cap == 0` return further down. It is the latter that
+makes the pre-resolution candidate score `None` every time on MaxSAT-shaped
+instances, and no charge was ever wrong about that path.
+
+So the saving on 257 rejected calls is outweighed by pricing the gate on all
+1,564, and charged ticks go **up**, not down:
+
+| | `problem.lp` | `very-long-running` | `af-synthesis` |
+|---|---:|---:|---:|
+| before | 1,879,877,103 | 11,374,596 | 818,850,592 |
+| after | 1,882,570,913 | 11,400,138 | 818,852,223 |
+| | +0.14% | +0.22% | +0.0002% |
+
+Within the `ca_score_candidate` region alone it is +3.6% (73.80 M → 76.49 M),
+because the accepted path walks `dirty_vars` three times — the gate, the proxy's
+own fold, and the breakpoint build — and had been charged for about two. Bounds
+and stop reasons are unchanged on every regression instance under both backends,
+and no instance here runs on a budget, so nothing needed re-pinning.
+
+**Calibration cannot adjudicate this, and one sample said otherwise.** A single
+`vac-calibrate` run put the region at 1.001 ns/tick before and 1.043 after, which
+reads as a small regression. Three runs of each show that reading is noise: the
+same region, doing identical work, measures 97, 127, and 180 ms on the old binary
+and 82, 100, and 144 ms on the new. The ~4% calibration shift sits inside a ±40%
+measurement spread. The tick counts above are deterministic and are the only
+numbers here worth quoting; the ns/tick figures are not resolvable at this
+region's size. Retain the fix on the argument that ticks should price work
+actually performed — not on a measured improvement, because there isn't one.
 
 ## Reduced-cost fixing: an `f64` pre-filter, and the upper-bound path priced (2026-07-25)
 
