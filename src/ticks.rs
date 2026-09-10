@@ -23,6 +23,10 @@ pub mod costs {
     /// number of times on every call, so no workload separates them and a
     /// constant each would be unidentifiable.
     pub const KNAPSACK_LINEAR_ALPHA: u64 = 5;
+    /// The sort-free pre-pass that decides whether a knapsack solve can deduce
+    /// anything at all: one read of every entry in the row, cheaper per entry
+    /// than the greedy fill because it neither transforms nor writes.
+    pub const KNAPSACK_INERT_ALPHA: u64 = 2;
     /// Greedy fill, per entry the scan actually reached. It breaks at the
     /// split variable, typically far short of n, so this is charged after the
     /// loop against its true trip count rather than up front against n.

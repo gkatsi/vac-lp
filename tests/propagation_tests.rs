@@ -1,5 +1,10 @@
-use vac_lp::model::{ModelBuilder, Problem};
-use vac_lp::propagation::{ConflictKind, PropResult, propagate_constraint};
+use vac_lp::constraint_slack::ConstraintSlack;
+use vac_lp::model::{ConstraintId, ModelBuilder, Problem, VarId};
+use vac_lp::propagation::{
+    ConflictKind, PropResult, PropagationBuffers, PropagationContext,
+    propagate_bounds_split_with_buffers, propagate_constraint, propagate_constraint_with_buffers,
+    propagate_knapsack_split_with_buffers,
+};
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::scalar::a as r;
 // `rat` is only used by the Rational-only (non-dyadic-valued) tests below.
@@ -532,6 +537,126 @@ fn knapsack_lp_conflict_when_y_c_exceeds_rc_slack() {
     assert!(!trail.is_fixed(x[1]));
 }
 
+#[test]
+fn lp_dual_conflict_fires_when_a_sub_theta_price_covers_theta() {
+    // C: x0 + ... + x9 >= 9, every rc1 = 1, theta = 2. The knapsack fills nine
+    // items at ratio 1, so y_c = 1 — half the threshold, and the price gate
+    // alone would stay shut. But raising the row's multiplier by 1 banks
+    // 1 * 9 = 9, four and a half thresholds' worth, so the conflict must fire.
+    let mut b = ModelBuilder::new();
+    let x: Vec<_> = (0..10).map(|_| b.add_variable(1)).collect();
+    let row: Vec<_> = x.iter().map(|&j| (j, 1)).collect();
+    let c = b.add_constraint(&row, 9, false).unwrap();
+    let model = b.build();
+
+    let mut trail = Trail::new(x.len());
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
+    let mut t = ticks();
+
+    let res = propagate_constraint(
+        c,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+            obj: &model.obj,
+        },
+        &mut trail,
+        &rc,
+        Some(r(2)), // theta = 2 = 2 * y_c
+        &mut queue,
+        &mut t,
+    );
+    assert!(
+        matches!(
+            res,
+            PropResult::Conflict {
+                constraint: _,
+                kind: ConflictKind::LpDual
+            }
+        ),
+        "expected LP-dual conflict from a sub-theta price on a wide row, got {res:?}"
+    );
+    // The forcing gate is the narrower one and is unchanged: nothing is forced.
+    assert!(x.iter().all(|&j| !trail.is_fixed(j)));
+}
+
+#[test]
+fn lp_dual_conflict_declines_when_the_banked_bound_is_under_theta() {
+    // Same shape, one unit of residual: y_c = 1 banks 1 * 1 = 1 < theta = 2.
+    // Below a threshold's worth, so the conflict stays suppressed and the
+    // theta schedule is left to lower the threshold instead.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
+    let mut t = ticks();
+
+    let res = propagate_constraint(
+        c,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+            obj: &model.obj,
+        },
+        &mut trail,
+        &rc,
+        Some(r(2)),
+        &mut queue,
+        &mut t,
+    );
+    assert!(matches!(res, PropResult::Ok), "got {res:?}");
+    assert!(!trail.is_fixed(x[0]));
+    assert!(!trail.is_fixed(x[1]));
+}
+
+#[test]
+fn knapsack_step_off_leaves_the_lp_dual_conflict_undetected() {
+    // The model of `knapsack_lp_conflict_when_y_c_exceeds_rc_slack`, propagated
+    // with the knapsack step switched off: bound consistency has nothing to say
+    // about `x0 + x1 >= 1` with both free, so the row comes back clean. The
+    // deduction is not lost for good — once theta falls far enough to fix the
+    // costly literals away, the row fails bound consistency instead.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(5), b.add_variable(5)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
+    let model = b.build();
+
+    let problem = Problem {
+        matrix: &model.matrix,
+        var_index: &model.var_index,
+        var_names: &[],
+        obj: &model.obj,
+    };
+    let mut trail = Trail::new(2);
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut slack = ConstraintSlack::new(problem.matrix);
+    slack.rebuild_from_trail(problem.var_index, &trail);
+    let mut queue = PropQueue::new(model.matrix.num_constraints());
+    let mut buffers = PropagationBuffers::default();
+    let mut t = ticks();
+    let mut ctx = PropagationContext {
+        problem: &problem,
+        trail: &mut trail,
+        slack: &mut slack,
+        rc: &rc,
+        theta: None,
+        knapsack: false,
+        ticks: &mut t,
+    };
+
+    let res = propagate_constraint_with_buffers(c, &mut ctx, &mut buffers, &mut queue);
+    assert!(matches!(res, PropResult::Ok), "got {res:?}");
+    assert!(!trail.is_fixed(x[0]));
+    assert!(!trail.is_fixed(x[1]));
+}
+
 // ── Tick counter ─────────────────────────────────────────────────────────────
 
 #[test]
@@ -788,5 +913,226 @@ fn equality_cascade_exposes_conflict() {
             }
         ),
         "cascade x0=0 leaves -3·x1 = -2: must conflict, got {res:?}"
+    );
+}
+
+// ── Enqueue-time filtering of the knapsack queue ──────────────────────────────
+//
+// `propagate_bounds_split_with_buffers` offers a row to the knapsack queue only
+// when the row could still deduce something once the bound queue has drained.
+// The test is constant time and reads a witness the dequeue pre-pass left
+// behind, so a row is filtered from its *second* offer onwards; the helper
+// below therefore reports one answer per propagation round.
+
+/// Propagate `c` once per round, applying that round's fixings first, and
+/// report for each round whether the row was offered to the knapsack queue. A
+/// round that is offered also runs the knapsack step, so the witness that step
+/// records is visible to later rounds. Trail, slack and buffers persist across
+/// rounds; reduced costs stay at their initial values, as they do within one
+/// propagation pass.
+fn knapsack_offers(
+    model: &vac_lp::model::Model,
+    c: ConstraintId,
+    theta: Option<vac_lp::scalar::ActiveScalar>,
+    rounds: &[&[(VarId, bool)]],
+) -> Vec<bool> {
+    let problem = Problem {
+        matrix: &model.matrix,
+        var_index: &model.var_index,
+        var_names: &[],
+        obj: &model.obj,
+    };
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut trail = Trail::new(model.obj.len());
+    let mut slack = ConstraintSlack::new(problem.matrix);
+    let mut bound_queue = PropQueue::new(model.matrix.num_constraints());
+    let mut knapsack_queue = PropQueue::new(model.matrix.num_constraints());
+    let mut buffers = PropagationBuffers::default();
+    let mut t = ticks();
+
+    let mut offered = Vec::with_capacity(rounds.len());
+    for fixings in rounds {
+        for &(j, value) in *fixings {
+            trail.push_virtual(j, value);
+        }
+        slack.rebuild_from_trail(problem.var_index, &trail);
+
+        let mut ctx = PropagationContext {
+            problem: &problem,
+            trail: &mut trail,
+            slack: &mut slack,
+            rc: &rc,
+            theta,
+            knapsack: true,
+            ticks: &mut t,
+        };
+        let res = propagate_bounds_split_with_buffers(
+            c,
+            &mut ctx,
+            &mut buffers,
+            &mut bound_queue,
+            &mut knapsack_queue,
+        );
+        assert!(matches!(res, PropResult::Ok), "bound pass: {res:?}");
+        let this_round = knapsack_queue.dequeue() == Some(c);
+        offered.push(this_round);
+
+        if this_round {
+            let mut ctx = PropagationContext {
+                problem: &problem,
+                trail: &mut trail,
+                slack: &mut slack,
+                rc: &rc,
+                theta,
+                knapsack: true,
+                ticks: &mut t,
+            };
+            let res = propagate_knapsack_split_with_buffers(
+                c,
+                &mut ctx,
+                &mut buffers,
+                &mut bound_queue,
+                &mut knapsack_queue,
+            );
+            assert!(matches!(res, PropResult::Ok), "knapsack pass: {res:?}");
+        }
+    }
+    offered
+}
+
+#[test]
+fn a_free_literal_covering_the_requirement_takes_the_row_off_the_queue() {
+    // x0 + x1 >= 1 with both literals free: one of them alone satisfies the row
+    // at no cost, so the knapsack dual cannot exceed rc_slack and the step has
+    // nothing to bank. The first offer stands — no witness has been recorded
+    // yet — and the pre-pass that then runs supplies one.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
+    let model = b.build();
+    assert_eq!(
+        knapsack_offers(&model, c, Some(r(2)), &[&[], &[]]),
+        [true, false]
+    );
+}
+
+#[test]
+fn costly_literals_leave_the_row_on_the_queue() {
+    // The same row with both literals priced: coverage now costs something, so
+    // the dual may exceed rc_slack and the row must be solved every time. The
+    // price is kept under theta so the solve itself deduces nothing and the
+    // rounds stay comparable.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(1), b.add_variable(1)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
+    let model = b.build();
+    assert_eq!(
+        knapsack_offers(&model, c, Some(r(2)), &[&[], &[]]),
+        [true, true]
+    );
+}
+
+#[test]
+fn an_equality_row_is_always_offered_to_the_knapsack_queue() {
+    // Equality rows price slack as infinite, so nothing caps their dual: the
+    // free-literal argument does not apply and the row is admitted anyway.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true).unwrap();
+    let model = b.build();
+    assert_eq!(
+        knapsack_offers(&model, c, Some(r(2)), &[&[], &[]]),
+        [true, true]
+    );
+}
+
+#[test]
+fn without_a_threshold_every_row_is_offered() {
+    // With no theta there is no gate to compare the dual against, so the filter
+    // declines to rule the row out however cheap its literals are.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
+    let model = b.build();
+    assert_eq!(knapsack_offers(&model, c, None, &[&[], &[]]), [true, true]);
+}
+
+#[test]
+fn a_row_already_satisfied_stays_off_the_queue_from_the_start() {
+    // x0 + x1 + x2 >= 1 with x0 fixed to 1: the requirement is met, so the
+    // knapsack LP is degenerate however the remaining literals are priced. This
+    // reads off the incremental slack alone and needs no witness.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(5), b.add_variable(5), b.add_variable(5)];
+    let c = b
+        .add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false)
+        .unwrap();
+    let model = b.build();
+    assert_eq!(
+        knapsack_offers(&model, c, Some(r(2)), &[&[(x[0], true)]]),
+        [false]
+    );
+}
+
+#[test]
+fn a_fully_fixed_row_stays_off_the_queue_from_the_start() {
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(5), b.add_variable(5)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
+    let model = b.build();
+    assert_eq!(
+        knapsack_offers(&model, c, Some(r(2)), &[&[(x[0], true), (x[1], true)]]),
+        [false]
+    );
+}
+
+#[test]
+fn fixing_the_witness_away_puts_the_row_back_on_the_queue() {
+    // 3*x0 + x1 + x2 + x3 >= 2: x0 alone covers the requirement, so the second
+    // round is filtered. Fix x0 to 0 and no single free literal covers 2 any
+    // more, so the row is offered again — the cached witness is re-derived
+    // against the current trail rather than trusted.
+    let mut b = ModelBuilder::new();
+    let x = [
+        b.add_variable(0),
+        b.add_variable(0),
+        b.add_variable(0),
+        b.add_variable(0),
+    ];
+    let c = b
+        .add_constraint(&[(x[0], 3), (x[1], 1), (x[2], 1), (x[3], 1)], 2, false)
+        .unwrap();
+    let model = b.build();
+    assert_eq!(
+        knapsack_offers(&model, c, Some(r(2)), &[&[], &[], &[(x[0], false)]]),
+        [true, false, true]
+    );
+}
+
+#[test]
+fn a_negative_coefficient_literal_can_be_the_witness() {
+    // x0 + x1 - 3*x2 >= -1 transforms to weight 3 on the complement of x2 and a
+    // requirement of 2, which only that literal covers. It is free when its
+    // objective coefficient is non-negative, and priced when it is not.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
+    let c = b
+        .add_constraint(&[(x[0], 1), (x[1], 1), (x[2], -3)], -1, false)
+        .unwrap();
+    let free = b.build();
+    assert_eq!(
+        knapsack_offers(&free, c, Some(r(2)), &[&[], &[]]),
+        [true, false]
+    );
+
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0), b.add_variable(-5)];
+    let c = b
+        .add_constraint(&[(x[0], 1), (x[1], 1), (x[2], -3)], -1, false)
+        .unwrap();
+    let priced = b.build();
+    assert_eq!(
+        knapsack_offers(&priced, c, Some(r(2)), &[&[], &[]]),
+        [true, true]
     );
 }

@@ -461,6 +461,10 @@ pub struct Solver {
     /// only by EPT/FOIC dual ascent and is an exact LP-dual bound (`≤ LP_opt`). The
     /// full solver's tighter BC integer bounds (δ_∅ > LP_opt) are given up here.
     pure_lp: bool,
+    /// Whether the knapsack step of propagation (§7.2) runs. Off leaves bound
+    /// consistency as the only propagator; deductions are deferred to smaller
+    /// theta rather than lost.
+    knapsack_propagation: bool,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
     /// [`vac::DEFAULT_FOLD_MIN`]; exposed for tuning and the fold differential
@@ -584,6 +588,7 @@ impl Solver {
             upper_bound: None,
             verify_dual_each_iteration: false,
             pure_lp: false,
+            knapsack_propagation: true,
             fold_min: DEFAULT_FOLD_MIN,
             tolerance: DEFAULT_TOLERANCE,
             collect_certificate: false,
@@ -673,6 +678,7 @@ impl Solver {
             upper_bound: None,
             verify_dual_each_iteration: false,
             pure_lp: false,
+            knapsack_propagation: true,
             fold_min: DEFAULT_FOLD_MIN,
             tolerance: DEFAULT_TOLERANCE,
             collect_certificate: false,
@@ -977,6 +983,7 @@ impl Solver {
             &mut rc_fixed,
             self.verify_dual_each_iteration,
             self.pure_lp,
+            self.knapsack_propagation,
             self.fold_min,
             self.tolerance,
             &mut vac_stats,
@@ -1187,6 +1194,21 @@ impl Solver {
     pub fn set_verify_dual_each_iteration(&mut self, enabled: bool) {
         self.record_api_call(TraceRecord::SetVerifyDualEachIteration { enabled });
         self.verify_dual_each_iteration = enabled;
+    }
+
+    /// Enable or disable the knapsack step of propagation (§7.2). Default on.
+    ///
+    /// With it off, bound consistency is the only propagator. No conflict is
+    /// lost outright: a row the knapsack would have priced above the threshold
+    /// fails bound consistency once theta has fallen far enough to fix its
+    /// cheap literals away, so the conflict arrives at a later theta level.
+    ///
+    /// Measurement switch, not part of the replayable API surface: it is not
+    /// written to the API trace, because the trace exists for the fuzzer to
+    /// replay and minimize the programs it generates, and the generator does
+    /// not emit this one.
+    pub fn set_knapsack_propagation(&mut self, enabled: bool) {
+        self.knapsack_propagation = enabled;
     }
 
     /// Enable or disable pure-LP mode: solve the raw LP relaxation with no

@@ -217,6 +217,17 @@ impl ConstraintMatrix {
         (start..end).map(|k| (VarId(self.col_idx[k]), self.coeff[k]))
     }
 
+    /// The `k`-th `(VarId, coeff)` entry of constraint `i`, or `None` when `k`
+    /// is past the end of the row. Lets a caller remember a position in a row
+    /// and re-read it later without walking the row again.
+    #[inline]
+    pub fn row_entry(&self, i: ConstraintId, k: usize) -> Option<(VarId, i64)> {
+        let start = self.row_start[i.0 as usize] as usize;
+        let end = self.row_start[i.0 as usize + 1] as usize;
+        let at = start.checked_add(k)?;
+        (at < end).then(|| (VarId(self.col_idx[at]), self.coeff[at]))
+    }
+
     /// Number of nonzeros (entries) in constraint `i`.
     pub fn row_len(&self, i: ConstraintId) -> usize {
         let start = self.row_start[i.0 as usize] as usize;

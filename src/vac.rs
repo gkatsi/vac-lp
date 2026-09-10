@@ -954,6 +954,7 @@ fn propagate_BC_to_fixpoint(
             slack,
             rc,
             theta: None,
+            knapsack: true,
             ticks,
         };
         match propagate_bounds_only_with_buffers(c_id, &mut ctx, propagation_buffers, queue) {
@@ -1021,6 +1022,7 @@ fn replay_productive_propagators(
     slack: &mut ConstraintSlack,
     rc: &ReducedCosts,
     theta: ActiveScalar,
+    knapsack_propagation: bool,
     ticks: &mut TickCounter,
     buffers: &mut PropagationBuffers,
     bound_queue: &mut PropQueue,
@@ -1079,6 +1081,7 @@ fn replay_productive_propagators(
                     slack,
                     rc,
                     theta: Some(theta),
+                    knapsack: knapsack_propagation,
                     ticks,
                 };
                 propagate_bounds_split_with_buffers(
@@ -1102,6 +1105,7 @@ fn replay_productive_propagators(
                     slack,
                     rc,
                     theta: Some(theta),
+                    knapsack: knapsack_propagation,
                     ticks,
                 };
                 propagate_constraint_with_buffers(c_id, &mut ctx, buffers, bound_queue)
@@ -3053,6 +3057,7 @@ pub fn vac(
         rc_fixed,
         verify_dual_each_iteration,
         false,
+        true,
         DEFAULT_FOLD_MIN,
         DEFAULT_TOLERANCE,
         &mut VacStats::default(),
@@ -3071,6 +3076,7 @@ pub fn vac_with_stats(
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
     pure_lp: bool,
+    knapsack_propagation: bool,
     fold_min: usize,
     tolerance: Rational,
     stats: &mut VacStats,
@@ -3329,6 +3335,7 @@ pub fn vac_with_stats(
                     slack,
                     rc,
                     theta,
+                    knapsack_propagation,
                     ticks,
                     &mut propagation_buffers,
                     &mut bound_queue,
@@ -3349,6 +3356,7 @@ pub fn vac_with_stats(
                         slack,
                         rc,
                         theta: Some(theta),
+                        knapsack: knapsack_propagation,
                         ticks,
                     };
                     match propagate_bounds_split_with_buffers(
@@ -3372,6 +3380,7 @@ pub fn vac_with_stats(
                         slack,
                         rc,
                         theta: Some(theta),
+                        knapsack: knapsack_propagation,
                         ticks,
                     };
                     match propagate_knapsack_split_with_buffers(
@@ -4377,6 +4386,7 @@ mod replay_tests {
                 &mut slack,
                 &rc,
                 r(1),
+                true,
                 &mut ticks,
                 &mut buffers,
                 &mut bound_queue,
@@ -4397,6 +4407,7 @@ mod replay_tests {
         let mut direct_buffers = PropagationBuffers::default();
         let mut direct_ticks = TickCounter::unlimited();
         let mut ctx = PropagationContext {
+            knapsack: true,
             problem: &problem,
             trail: &mut direct_trail,
             slack: &mut direct_slack,
@@ -4470,6 +4481,7 @@ mod replay_tests {
                 &mut slack,
                 &rc,
                 r(1),
+                true,
                 &mut ticks,
                 &mut buffers,
                 &mut bound_queue,
@@ -4529,6 +4541,7 @@ mod replay_tests {
                 &mut slack,
                 &rc,
                 r(1),
+                true,
                 &mut ticks,
                 &mut buffers,
                 &mut bound_queue,

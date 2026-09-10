@@ -339,6 +339,55 @@ This can produce:
 - an LP-dual conflict, meaning the row multiplier should increase beyond the
   current slack price
 
+Inside a theta level the two outcomes are gated separately, because they carry
+different obligations. A forcing is integer reasoning that lands on the trail
+as a conflict-analysis reason, and is admitted only when the knapsack dual
+exceeds theta. A conflict only raises a multiplier, which is dual ascent and
+cannot take the bound past the LP optimum, so it is admitted whenever the row
+banks a threshold's worth of bound: the dual is a price *per unit of coverage*,
+and the bound an elementary projection on the row banks is that price times the
+row's reduced right-hand side. Gating the conflict on the price alone hides
+every row whose price is below theta and whose reduced right-hand side is
+large — a row
+reduced to `x_1 + ... + x_10 >= 9` whose literals each cost `theta/2` banks
+`4.5*theta` at a price of `theta/2`. Rows whose reduced right-hand side is not
+positive are excluded from the product test; conflict analysis derives `R <= 0`
+from them.
+
+The step can be switched off entirely (`Solver::set_knapsack_propagation`,
+`--no-knapsack`), leaving bound consistency as the only propagator. No
+deduction is lost outright — a row the knapsack would have priced above the
+threshold fails bound consistency once theta has fallen far enough to fix its
+cheap literals away — but the deferral changes where the loop converges, in
+both directions.
+
+A sort-free pre-pass skips the whole step for a row that cannot deduce
+anything. The greedy fill takes items in ratio order, so when the free literals
+that cost nothing already cover the reduced right-hand side it never reaches a
+positively
+priced item and the dual comes out no larger than the slack price: the conflict
+test cannot fire, and neither can the forcing gate as long as the slack price
+is itself no larger than theta. Equality rows are excluded, since the slack
+price does not cap their dual.
+
+The same condition is also tested *before* a row joins the knapsack queue, in
+O(1) and without reading the row. Bound consistency maintains the row's reduced
+right-hand side and the most negative contribution its unfixed literals can
+make, so their difference gives the coverage the row still requires; a row that
+requires none, or whose slack price already sits outside `[0, theta]`, or all of
+whose literals are fixed, cannot deduce and is not offered. Where coverage is
+still required the test consults a witness recorded by the pre-pass — the
+position of one free zero-cost literal whose weight alone covered the
+requirement — and re-checks in O(1) that it is still free, still zero-cost and
+still wide enough. So a row is filtered from its second offer onward, and no row
+is ever scanned twice for this.
+
+The filter is conservative in the only direction that matters: it may offer a
+row that the pre-pass then rejects, but it never withholds one that could
+deduce. Within a propagation pass the reduced costs and theta are fixed, so only
+the trail moves, and every fixing enqueues the other rows containing that
+variable — a row that becomes able to deduce is always re-offered.
+
 ### 7.3 Guided Replay
 
 After a successful elementary projection, the propagated suffix is saved as a

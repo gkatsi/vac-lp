@@ -1923,6 +1923,440 @@ one, above a minimum self-time so small regions do not spam. Queued in
 `PERF_FINDINGS.md` beside the cross-trace dispersion item, which is the same
 class of defect: the tool reports the number and never judges it.
 
+## The knapsack's gate priced a step, not a bound (2026-09-10)
+
+A design discussion asked a plain question. A row that VAC's fixings have
+reduced to `x_1 + ... + x_10 >= 9`, every literal costing `theta/2`, cannot be
+satisfied for less than `4.5*theta`. Why does nothing fire on it?
+
+**Because the threshold gate compared a price against theta while the bound at
+stake is a price times a residual.** `y_c` is the marginal cost of covering one
+more unit, equivalently the largest elementary-projection step the row admits
+on its own: raising the multiplier by `t` drops every literal's reduced cost by
+`t*a_j`, so node consistency caps `t` at the cheapest ratio, and the bound the
+step banks is `t * l'`. On the example the price is `theta/2` and the bound
+`9 * theta/2`, and `lp_active = y_c > theta` shut the conflict out. The gate was
+not wrong for the forcings it also covered — those are integer deductions that
+land on the trail as conflict-analysis reasons — but it was the wrong shape for
+the conflict, which only raises a multiplier and so stays inside
+`delta_zero <= LP_opt`.
+
+The gate now splits. Forcings keep `y_c > theta`; the conflict adds
+`(y_c - rc_slack) * residual >= theta` for rows with a positive residual. The
+residual condition is not cosmetic: a satisfied row yields `R <= 0` and conflict
+analysis aborts on it, which is what the original gate was suppressing when it
+was introduced as "do not mark a conflict for objective < theta".
+
+**On the corpus this changed nothing, because the conflict never reaches the
+gate.** Bit-identical bounds on all 22 regression entries, both backends.
+Instrumenting the call site said why: over 414,765 knapsack solves inside theta
+levels on `af-synthesis-stb-50-200-5`, `y_c > rc_slack` was true **zero** times.
+The test that blocks it sits one line earlier than the one that was fixed, and
+the reason is structural — F∅IC leaves every row priced at its own single-row
+optimum, and the dual reconstruction caps `y_c` at `rc_slack` on the fallback
+path by construction.
+
+The distribution of those solves said something more useful:
+
+| `y_c` | `rc_slack` | residual | solves |
+|---|---|---:|---:|
+| 0 | 0 | −1 | 343,910 |
+| 0 | 0 | 1 | 42,837 |
+| 0 | 0 | 0 | 27,981 |
+| anything else | | | 37 |
+
+**414,728 of 414,765 solves gather a row, sort it and scan it to return zero.**
+Those rows have free literals costing nothing that already cover what is left to
+cover, so the greedy fill never reaches a priced item.
+
+### Skipping the solve that cannot deduce anything
+
+That is decidable without the sort. If the free literals of transformed cost
+`<= 0` carry total weight at least the transformed residual, the fill stops
+among them and `y_c <= rc_slack` on every path out of the solver — so the
+conflict test `y_c > rc_slack` fails, and with `rc_slack <= theta` so does the
+forcing gate. `knapsack_is_inert` checks exactly that in one pass over the row,
+ahead of the gather, and answers `false` on any overflow: a skipped row has to
+be provably inert, not probably. Equality rows are excluded, since they price
+slack as infinite and `rc_slack` does not cap their dual. The pass is traced as
+`knapsack_inert` and charged `KNAPSACK_INERT_ALPHA` per row entry; the constant
+is set by analogy with the greedy fill rather than fitted, which the current
+ns/tick spread makes harmless.
+
+Median `SolveStats::elapsed` over 15 interleaved runs pinned to one core, range
+in brackets, dyadic backend. That timer covers `solve()` only, so parsing and
+decompression are out of it:
+
+| instance | baseline | with the skip | |
+|---|---:|---:|---:|
+| `af-synthesis-stb-50-200-5` | 2.109 s [2.011–2.218] | 1.588 s [1.523–1.712] | **1.33×** |
+| `judgment-aggregation-kemeny-00043` | 3.874 s [3.687–4.528] | 3.959 s [3.732–4.462] | 0.98× |
+| `problem.lp` | 2.443 s [2.398–2.562] | 2.477 s [2.395–2.596] | 0.99× |
+| `problem.lp --upper-bound 200000` | 5.014 s [4.849–5.689] | 5.051 s [4.865–5.393] | 0.99× |
+
+Bounds bit-identical on both regression manifests. **Only `af-synthesis`
+separates** — its two ranges are disjoint; the other three overlap almost
+entirely and are a wash, if anything a hair negative, which is what a pre-pass
+that reads a row and then runs the solve anyway ought to cost. The spread
+matches the fully-fixed-row skip already in the split knapsack propagator, which
+takes 80–99% of the calls on `problem` and `judgment` and leaves the new test
+little to remove there; on `af-synthesis` the calls that survived it were nearly
+all inert.
+
+A first pass measured whole-process cycles under `perf stat` instead, and read
+1.03× and 1.01× on `problem` and `judgment` — wins, where the solver-only timer
+shows a wash. Parsing and decompression are a large share of those processes and
+dilute everything in them: **`perf stat` on the whole binary is the wrong
+instrument for a change inside the solve loop.**
+
+### Where the knapsack step is active at all: MIPLIB, not MaxSAT
+
+The clause corpus turned out to be the wrong place to have been looking. Over
+the 95 MIPLIB-2017 instances that complete VAC (`instances/miplib-2017-interesting.csv`,
+`--clamp --debug`), **13 show any knapsack activity at all and 82 show none**:
+
+| instance | knapsack forcings | LP-dual conflicts | conflicts |
+|---|---:|---:|---:|
+| `air04` | 0 | 17 | 5,018 |
+| `air05` | 0 | 15 | 466 |
+| `air03` | 0 | 12 | 362 |
+| `t1722` | 0 | 11 | 239 |
+| `nw04` | 0 | 9 | 34 |
+| `t1717` | 0 | 4 | 189 |
+| `n2seq36q` | 0 | 1 | 3 |
+| `n3seq24` | 0 | 1 | 1 |
+| `netdiversion` | 53 | 0 | 176 |
+| `n3div36` | 24 | 0 | 4 |
+| `wnq-n100-mw99-14` | 23 | 0 | 28 |
+| `supportcase10` | 21 | 0 | 9 |
+| `f2000` | 4 | 0 | 115 |
+
+**The LP-dual conflicts cluster on set partitioning** — `air03`/`air04`/`air05`
+and `nw04` are equality-row instances, and an equality row passes no slack price
+to the knapsack, so nothing caps `y_c` at the row's own multiplier. That is the
+structural reason the MaxSAT corpus sees none: its rows are inequalities, and
+the dual reconstruction caps `y_c` at `rc_slack` on the fallback path.
+
+### Removing the step entirely
+
+`--no-knapsack` (`Solver::set_knapsack_propagation`) leaves bound consistency as
+the only propagator. The expectation was that nothing is lost, only deferred: a
+row the knapsack prices above the threshold fails bound consistency once theta
+has fallen far enough to fix its cheap literals away.
+
+**Half right.** The deferral is visible and often free — same bound, more theta
+levels: `air03` 20→30, `air04` 26→43, `t1722` 15→26, `netdiversion` 14→19. But
+the loop stops on a theta level that gains no more than the tolerance, so a
+deferred conflict is sometimes a conflict never reached, and taking a different
+route sometimes lands somewhere better. Both happen:
+
+Bounds, and the cost of keeping the step, over the 13 active instances. Times
+are median `SolveStats::elapsed` over 9 interleaved runs on one pinned core;
+the last two columns are with/without, so above 1 means the step costs:
+
+| instance | bound with | bound without | theta levels | ticks | time |
+|---|---:|---:|---:|---:|---:|
+| `n2seq36q` | **6400** | 5600 | 10 → 9 | 1.13 | 1.09 |
+| `n3seq24` | **6400** | 5600 | 11 → 10 | 1.09 | 1.02 |
+| `nw04` | **5866** | 5834 | 14 → 21 | 1.21 | 1.28 |
+| `wnq-n100-mw99-14` | **173.213** | 172.472 | 15 → 15 | 1.07 | 1.26 |
+| `air05` | 23908.189 | **24043.052** | 17 → 41 | 0.71 | 0.75 |
+| `t1717` | 110789.750 | **110802.250** | 15 → 18 | 1.14 | 1.17 |
+| `air03` | same | same | 20 → 30 | 0.99 | 0.99 |
+| `air04` | same | same | 26 → 43 | 1.00 | 1.01 |
+| `t1722` | same | same | 15 → 26 | 1.05 | 1.13 |
+| `netdiversion` | same | same | 14 → 19 | 1.00 | 1.04 |
+| `n3div36` | same | same | 13 → 13 | 1.29 | 1.22 |
+| `supportcase10` | same | same | 14 → 14 | 1.10 | 1.34 |
+| `f2000` | same | same | 12 → 12 | 1.01 | 1.06 |
+
+Ticks and time agree in sign everywhere here but not in size:
+`supportcase10` reads 1.10 in ticks and 1.34 in time, `wnq-n100-mw99-14` 1.07
+against 1.26. The tick figure is the deterministic one and the right thing to
+put in a budget; it is not the right thing to decide a design question with.
+
+So the step is **not a pure accelerator, and it is not free either**. Four
+instances lose bound without it, two gain, seven are unchanged; keeping it costs
+up to 1.34× of the solve on the instances where it does anything, and 1.81× on
+`af-synthesis`, where it does nothing at all. That is a real trade rather than a
+free win, and which way it falls is not something this corpus predicts: the
+instances that need it and the instances it merely taxes look alike from
+outside.
+
+On the MaxSAT trio it earns nothing whatever — identical bound and identical
+theta-level count with and without — and on one of them it is far from free:
+
+| instance | ticks with/without | time with/without | |
+|---|---:|---:|---:|
+| `af-synthesis-stb-50-200-5` | 730.3 M / 656.3 M = 1.11 | 1.583 s / 0.877 s | **1.81×** |
+| `judgment-aggregation-kemeny-00043` | 3941.0 M / 3790.8 M = 1.04 | 4.018 s / 3.750 s | 1.07× |
+| `problem.lp` | 2222.5 M / 2140.0 M = 1.04 | 2.328 s / 2.126 s | 1.10× |
+
+**The tick model badly underprices this path on `af-synthesis`**: 1.11× of the
+ticks, 1.81× of the time. That is the same instance already recorded at 2.9
+ns/tick against `problem.lp`'s 1.25 — its propagation is memory-bound, and the
+knapsack queue traffic and the scattered reads behind it are exactly the work a
+per-item constant cannot see. Taken with the baseline above, turning the step
+off entirely is **2.40×** on `af-synthesis` (2.109 s → 0.877 s) for no bound at
+all, where the inert pre-pass alone bought 1.33×: what costs the time there is
+not the solve the pre-pass removes but the queue that carries the rows to it.
+This is the first instance to fall visibly outside the ns/tick band since the
+budget was parked as good enough, and it is the trigger that section named.
+
+### Two new corpora, and what they said about switching the step off
+
+The MaxSAT trio and the 13 active MIPLIB rows are too thin to decide whether the
+knapsack step earns its keep, and both under-represent non-unit coefficients. Two
+larger corpora were built (`scripts/opb2lp.py`, `scripts/wcnf2lp.py`; symlinked
+into the tree as `pb-lp/` and `maxsat-2024-lp/`, and **not** in the repository —
+they are 715 MB):
+
+- **Pseudo-Boolean evaluation, 413 instances.** PB26's archives are linked from
+  its page but 404; PB25's `selected-PB25.tar` is the latest that serves. The
+  `OPT-LIN` categories only (`DEC-*` has no objective, `*-NLC` has product terms),
+  filtered to `intsize <= 24` bits, which drops the whole above-64-bit tail.
+- **MaxSAT evaluation 2024, 510 instances**, everything under 50 MB uncompressed.
+  Solve times: median 0.139 s, p75 0.945 s, p90 5.6 s, p99 84 s, max 163 s — a
+  quarter of the set runs long enough to time properly, where 297 of the 413 PB
+  instances finish under 50 ms.
+
+The question put to them was a proposed heuristic: switch the knapsack off when
+the constraints have unit coefficients and a unit right-hand side. **It is
+exactly backwards.** Classifying rows in the frame the solver actually sees
+(weight `|a_j|`, requirement `rhs + sum_{a_j<0} |a_j|`, so a clause with negated
+literals still counts as a clause), across the PB corpus:
+
+| | LP-dual conflict fires | knapsack forcing fires |
+|---|---:|---:|
+| every row a clause (134 instances) | **0** | 9 |
+| some non-clause row (279) | 10 | 18 |
+
+The LP-dual *conflict* is provably dead on a clause row — with all weights one
+and a requirement of one the knapsack dual is `min_j c_j`, which is the
+single-literal projection `rc_slack` already carries, so `y_c > rc_slack` cannot
+hold. That part of the heuristic is sound and is already subsumed by the inert
+pre-pass. But the *forcing* gate is a different deduction and fires on clause
+rows perfectly happily, and it is where the value is:
+
+| | identical bound | higher with the step | lower with the step |
+|---|---:|---:|---:|
+| PB25, 413 instances | 396 | 12 | 5 |
+| MaxSAT 2024, 510 instances (all clause rows) | 459 | **43** | 5 |
+
+and the MaxSAT gains are an order of magnitude larger than anything PB produced:
+`+15.8%` (`pseudoBoolean_factor-size=9-P=83-Q=367`), `+15.6%`, `+15.2%`, `+13.0%`
+(`RBAC_role_smallcomp_multiple`), `+7.7%`, `+5.9%` (`planning_driverlog05cc`),
+`+5.1%` (`af-synthesis_stb_50_160_5`), against a worst loss of `-13.9%` on one
+`RBAC_role_smallcomp` row. So the heuristic would forfeit the largest bound gains
+in the study on precisely the corpus this solver exists for. **Dropped.**
+
+The price of keeping the step, median of 3–5 interleaved runs on one pinned core,
+counting only instances whose bound *and* theta-level count are unchanged, so the
+ratio is pure overhead:
+
+| corpus | n | min | median | p90 | max |
+|---|---:|---:|---:|---:|---:|
+| PB25, 40 slowest | 25 | 0.911 | **1.051** | 1.081 | 1.171 |
+| MaxSAT 2024, 45 slowest | 35 | 0.899 | **1.067** | 1.548 | 1.847 |
+
+Around 5–7% in the middle, with a tail that is one family at a time (`CSG*` at
+1.55–1.85×, none of it earning anything).
+
+### Preprocessing is why `af-synthesis` looks like pure overhead
+
+The corpus `af-synthesis-stb-50-200-5.lp.xz` is a *preprocessed* form of the 2024
+instance `af-synthesis_wt-af-synthesis_stb_50_200_5`. Both forms, same harness:
+
+| | bound with / without | theta levels with → without | time with / without |
+|---|---|---:|---:|
+| preprocessed (corpus) | 10388.9 / 10388.9 | 22 → **22** | 2.154 s / 1.141 s = **1.89×** |
+| raw (converted) | 8583.4 / 8583.4 | 14 → **21** | 1.431 s / 1.280 s = **1.12×** |
+
+Same verdict on the bound, opposite reading of the step. On the raw instance the
+knapsack is worth seven theta levels for 12% of the time; on the preprocessed one
+it changes the schedule by nothing and costs 89%. Preprocessing has already
+extracted what the step would have found, and the step then keeps paying to
+re-derive it. `af-synthesis` is therefore the *worst* case for the knapsack, not
+the typical one, and any conclusion drawn from it alone will overstate the cost.
+(The two LPs differ in their optimum, so they are different relaxations, not two
+encodings of one.)
+
+### A parallel sweep cannot measure a timeout
+
+The 510-instance sweep ran six-way and reported three `RBAC_role_domino`
+instances timing out at 180 s with the step and finishing without it. That was an
+artifact: contention inflates every run about 1.6×, enough to push the slower
+configuration over the wall. Re-run on one pinned core, **all six converge**
+`VAC-consistent`:
+
+| instance | time with / without | bound with / without | theta | VAC iterations | ticks |
+|---|---:|---:|---:|---:|---:|
+| `role_domino_0.5_6` | 177.9 s / 37.3 s = 4.8× | **32993.5** / 32560.1 | 24 / 19 | 641 / 296 | 31.6 G / 13.9 G |
+| `role_domino_0.5_7` | 133.0 s / 37.9 s = 3.5× | **32773.3** / 32367.3 | 20 / 21 | 505 / 294 | 25.2 G / 14.4 G |
+| `role_domino_0.7_7` | 124.2 s / 26.5 s = 4.7× | **21742.2** / 20949.1 | 18 / 19 | 549 / 311 | 23.7 G / 12.4 G |
+
+The cost is not per-iteration overhead: the step roughly *doubles* the VAC
+iteration count (641 against 296) as well as the ticks, at a comparable ns/tick.
+It finds more work, it does not merely do the same work more slowly. Timed
+against each other rather than at convergence the gap is far smaller — the
+knapsack run passes the other's *final* bound at 39.1 s, 44.6 s and 62.0 s
+against 37.3 s, 37.9 s and 26.5 s — and then spends the remaining two thirds of
+its run climbing 1.3–3.8% above it. Under an anytime budget the two are close.
+
+**Never read a timeout off a parallel sweep.** Use one for bounds, which are
+deterministic, and re-measure anything time-shaped on a quiet pinned core.
+
+### What this does not settle
+
+The gate fix is still unexercised code. The PB corpus supplies what the MaxSAT
+one could not — 279 instances carrying non-clause rows, and 10 of them raising
+LP-dual conflicts — but the conflicts that fire there pass the *price* test, so
+the product disjunct has yet to be the reason for a single one. The case to look
+for remains a row that fixings have made narrow and demanding: most of its
+coverage fixed away, several units still required. That is a bound-quality
+question rather than a speed one, so it is recorded here and not in
+`PERF_FINDINGS.md`.
+
+What the two corpora do settle is that **the step is worth keeping**. It is not
+the free accelerator it was taken for, and it is not the dead weight
+`af-synthesis` made it look like either; it is a real trade that falls in its
+favour 55 times against 10 across 923 instances, at a median 5–7% of solve time.
+The open question is no longer *whether* to run it but *where*: the pre-pass aims
+at not paying for it on rows that cannot use it, and so does the enqueue-time
+filter in the next entry.
+
+
+## Filtering the knapsack queue at enqueue, and why the queue was not the cost (2026-09-10)
+
+Was `PERF_FINDINGS` item 1, now deleted. The dequeue-time pre-pass rejects almost
+every row it is handed, and the item's premise was that the queue carrying those
+rows to a rejected solve is where the time goes. That premise is wrong on
+clause-heavy inputs, and finding out cost most of the work recorded here. The
+filter landed anyway, on the strength of the corpora where it does pay.
+
+### What landed
+
+`propagate_bounds_split_with_buffers` now consults
+`knapsack_enqueue_is_pointless` before offering a row, and declines to offer one
+it can rule out. The test is constant time and never walks the row:
+
+- fully fixed (`lhs_max == 0 && lhs_min == 0`), or requirement already met, from
+  the incremental slack alone. `need = residual − lhs_min` is the requirement in
+  the knapsack's transformed frame and `ConstraintSlack` already carries both
+  terms, so it costs no scan;
+- otherwise, a cached *witness* — the position of one free literal whose weight
+  covers `need` on its own — re-validated against the current trail and reduced
+  costs by `ConstraintMatrix::row_entry`.
+
+The witness comes from `knapsack_is_inert`, the dequeue pre-pass, which walks the
+row regardless: it now tracks the widest free literal it passes and reports it
+through an out-parameter. So a row is filtered from its *second* offer onward and
+nothing scans a row twice.
+
+Declining an offer is sound because within a propagation pass `ReducedCosts` is
+immutable and theta is fixed, so only the trail moves — and `apply_forcings`
+enqueues every *other* row containing a variable it fixes, while the row itself
+is enqueued after its own forcings land. A row that becomes able to deduce is
+always re-offered. Every path that cannot prove inertness admits the row,
+arithmetic that does not fit included.
+
+### What it is worth
+
+180 instances, medians of three interleaved runs pinned to one core. **The bound
+and the theta-level count are identical on every one**, and both regression
+manifests matched without re-pinning on both backends.
+
+| corpus | n | total | median | range | faster / slower |
+|---|---:|---:|---:|---|---:|
+| MaxSAT 2024 | 45 | 124.4 s → 124.6 s (0.999×) | 0.978 | 0.849–1.243 | 13 / 23 |
+| PB25 | 40 | 43.8 s → 43.0 s (1.017×) | 1.023 | 0.940–1.253 | 22 / 5 |
+| MIPLIB 2017 | 95 | 25.5 s → 24.7 s (1.033×) | 1.000 | 0.928–1.333 | 22 / 6 |
+
+The MaxSAT column splits cleanly on the **tick ratio**, which is the honest
+measure of whether the filter removed solver work rather than merely queue
+traffic:
+
+| tick ratio | families | wall |
+|---|---|---|
+| ≥ 1.018 | CSG (×6), af-synthesis (×2), haplotyping | 1.02–1.24 |
+| ≈ 1.000–1.005 | upgradeability, css-refactoring, causal-discovery, judgment-aggregation, synplicate | 0.85–1.03 |
+
+So it is a redistribution, not a free win: it buys 6–24% where rows reach the
+pre-pass scan and costs 5–11% where they do not. It was kept for the PB and
+MIPLIB gains, with the MaxSAT wash understood and recorded.
+
+### The premise, falsified
+
+Instrumenting the verdict showed the filter rejecting **93–100% of offers on
+every instance measured, losers included**. On
+`maxsat-2024-lp/upgradeability_wt-rand196_l2` it rejects 97.8% of 60,829,823
+offers — nearly all the queue traffic the item wanted gone — and the instance
+still runs 9% slower.
+
+`perf stat` on that instance, baseline against the filter:
+
+| | cycles | instructions | cache-misses |
+|---|---:|---:|---:|
+| baseline | 11.85 G | 25.46 G | 25.95 M |
+| filter | 13.13 G | 27.15 G | 41.30 M |
+
+About 28 extra instructions and 0.25 extra cache misses per offer. The whole
+enqueue path is only **~130 cycles per offer** on a clause-heavy input, so any
+per-offer test at all is several percent — and a fully-fixed row is rejected at
+dequeue in three reads, so filtering it there was never expensive. The queue is
+cheap. What is expensive is the pre-pass *scan*, and only rows that reach it are
+worth intercepting.
+
+### Three discriminators that do not predict the sign
+
+Each was implemented as a self-disabling sample and measured; each traded one
+extreme for the other, and all three were reverted.
+
+| rule | `rand196_l2` (loses 0.909) | `ebay` (loses 0.885) | CSG (gains 1.190) | `wnq_12` (gains 1.154) |
+|---|---:|---:|---:|---:|
+| rejections backed by a witness | 6.9% | 15.3% | 46.1% | **0.0%** |
+| rejections that saved a scan | 47.1% | **76.6%** | 72.4% | **7.5%** |
+| entries saved per offer | low | low | **low** | high |
+
+The first two are anti-correlated at the extremes: `ebay` saves a scan on 76.6%
+of its rejections and loses 11%, while `wnq_12` does so on 7.5% and gains 15%.
+The third is the principled one — the saving is the *length* of the row scan
+avoided, the cost is per offer, so only entries per offer compares them — and it
+recovers every loser (0.909 → 0.992, 0.885 → 0.973, 0.922 → 0.982) but switches
+off CSG, which gains 19% while saving too few entries per offer to stay on.
+
+**Lesson: a per-offer test on a path this cheap has no adaptive rule to hide
+behind.** Every signal available at enqueue time is a proxy for work that has not
+happened yet, and the three natural proxies each misread one of the two regimes.
+Do not re-derive them.
+
+### Also tried, and worse
+
+- **Rescanning the row at enqueue** when the cached witness did not hold. It paid
+  for a full scan on exactly the rows it then admitted, and the dequeue pre-pass
+  scanned them again: 0.989× over 26 MaxSAT instances, worst 0.829. Replaced by
+  taking the witness from the pre-pass, which walks the row anyway.
+- **Reading the witness before the state gates**, on the theory that the cheapest
+  discriminator should come first. Worse on every instance measured (the PB
+  winner fell from 1.156 to 0.960): most rejections come from the state gates, so
+  moving them behind a memory read costs more than it saves. This also refuted
+  the gate reads being the expense, which is what sent the investigation to
+  `perf`.
+- **`InertScan` as a returned struct** rather than an out-parameter. A wash
+  (0.983/0.994/0.988/0.971/0.967 against 0.978/1.014/0.949/0.960/0.973), so the
+  ~2% cost of tracking the widest free literal is inherent to the tracking, not
+  to the return type. The out-parameter was kept for the plain `bool` return.
+
+### Measurement notes
+
+Two runs had to be thrown away and redone. One ran two copies of the sweep
+concurrently against the same output file, both pinned to the same core — the
+script now takes an `flock`. Another had `cargo build` running beside it and read
+the baseline 15% slow. A third was contaminated by an unrelated desktop process
+holding 46% of a core. **Rebuild every binary before the first timing run, then
+touch nothing until the last one lands.**
+
+
 ## Reduced-cost fixing: an `f64` pre-filter, and the upper-bound path priced (2026-07-25)
 
 Two items landed together, deliberately: `PERF_FINDINGS` item 4 (make the

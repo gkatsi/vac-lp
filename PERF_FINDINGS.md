@@ -129,14 +129,14 @@ single deliberate rescale that also re-derives `probe_tick_budget`. The first
 suspect is named there: the knapsack's missing flat per-call term.
 
 The other work these items tracked is done — coverage (old items 6 and 6b), the
-rate check (item 7), and the charge-point splits — and is recorded in
+rate check (old item 7), and the charge-point splits — and is recorded in
 `NOTEBOOK.md` under its 2026-09-08 entries.
 
 ## Recommended next experiment
 
-Item 4 — the largest single upper-bound cost, but it now buys bandwidth
-rather than removing work and costs an invariant to maintain, so it is no longer
-the obvious first pick it was. It is no longer *blocked*: `rc_fix_columns` fits
+Item 4 — the largest single upper-bound cost, but it now buys bandwidth rather
+than removing work and costs an invariant to maintain, so it is no longer the
+obvious first pick it once was. It is no longer *blocked*: `rc_fix_columns` fits
 at 1.18–1.19 ns/tick and reads `const` rather than a false R² ≈ 0, so a rewrite
 of that scan can now be told apart from a change to it.
 
@@ -152,9 +152,13 @@ calls are unproductive without an upper bound and 18.5% with one (the fixed
 no longer clearly ahead of item 5 for end-to-end MIPLIB time.
 
 Otherwise choose by workload goal. For end-to-end time on the slow MIPLIB subset,
-profile parser and model construction (item 5): most corpus time is in instances with no
-projection-driven virtual-set updates, dominated by parsing, allocation, sorting,
-and sparse-matrix construction. For projection-heavy MaxSAT workloads, item 3's
-trajectory-changing experiments. The box-bound-row elimination that used to sit
-here is done: the rows are gone, so peak memory on the large instances is no
-longer dominated by them.
+profile parser and model construction (item 5): most corpus time is in instances
+with no projection-driven virtual-set updates, dominated by parsing, allocation,
+sorting, and sparse-matrix construction. For projection-heavy MaxSAT workloads,
+item 3's trajectory-changing experiments. The box-bound-row elimination that used
+to sit here is done: the rows are gone, so peak memory on the large instances is
+no longer dominated by them.
+
+Not the knapsack queue: the item that used to lead this file has landed, and
+`NOTEBOOK.md`, "Filtering the knapsack queue at enqueue", records why the queue
+traffic was never the cost. Read it before proposing anything else there.

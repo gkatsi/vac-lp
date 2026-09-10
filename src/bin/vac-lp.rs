@@ -10,6 +10,7 @@
 //! Options:
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
+//!   --no-knapsack          Propagate bound consistency only (no knapsack LP step)
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
 //!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
@@ -145,6 +146,7 @@ fn main() {
     let mut trace_path: Option<String> = None;
     let mut verify_dual_each_iteration = false;
     let mut pure_lp = false;
+    let mut knapsack_propagation = true;
     let mut fold_min: Option<usize> = None;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
@@ -210,6 +212,9 @@ fn main() {
             }
             "--pure-lp" => {
                 pure_lp = true;
+            }
+            "--no-knapsack" => {
+                knapsack_propagation = false;
             }
             "--fold-min" => {
                 i += 1;
@@ -326,6 +331,9 @@ fn main() {
             eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
             eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
             eprintln!(
+                "  --no-knapsack         Propagate bound consistency only (no knapsack LP step)"
+            );
+            eprintln!(
                 "  --pure-lp             Solve the raw LP relaxation: no rc-fixing, no BC-forcing"
             );
             eprintln!(
@@ -426,6 +434,7 @@ fn main() {
     let mut solver = Solver::from_model_with_budget(model, tick_budget);
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
     solver.set_pure_lp(pure_lp);
+    solver.set_knapsack_propagation(knapsack_propagation);
     if let Some(fm) = fold_min {
         solver.set_fold_min(fm);
     }

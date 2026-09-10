@@ -16,7 +16,7 @@ use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
-    costs::{FIX_COLUMN_ALPHA, PROP_ALPHA, PROP_BETA},
+    costs::{FIX_COLUMN_ALPHA, KNAPSACK_INERT_ALPHA, PROP_ALPHA, PROP_BETA},
 };
 use crate::trail::{PropQueue, PropagationKind, Trail};
 use std::fmt::Write;
@@ -59,7 +59,18 @@ pub struct PropagationBuffers {
     constraint_str: String,
     debug_output: bool,
     knapsack: KnapsackBuffers,
+    /// Per-constraint cached witness of knapsack inertness: the position within
+    /// the row of a free zero-cost literal whose weight alone covers the
+    /// requirement. `NO_WATCH` when none is known. Written only by the
+    /// dequeue-time pre-pass, which walks the row anyway, and read only by the
+    /// enqueue-time filter, which re-derives the witness's validity against
+    /// current state in O(1) — so a stale entry costs one comparison and can
+    /// never give a wrong answer.
+    knapsack_watch: Vec<u32>,
 }
+
+/// `knapsack_watch` entry meaning "no witness known for this row".
+const NO_WATCH: u32 = u32::MAX;
 
 impl Default for PropagationBuffers {
     fn default() -> Self {
@@ -73,6 +84,7 @@ impl Default for PropagationBuffers {
             constraint_str: String::new(),
             debug_output: crate::debug::debug_output_enabled(),
             knapsack: KnapsackBuffers::default(),
+            knapsack_watch: Vec::new(),
         }
     }
 }
@@ -113,12 +125,293 @@ pub struct PropagationContext<'a> {
     pub slack: &'a mut crate::constraint_slack::ConstraintSlack,
     pub rc: &'a ReducedCosts,
     pub theta: Option<ActiveScalar>,
+    /// Whether the knapsack step of §7.2 runs at all. Turning it off leaves
+    /// bound consistency as the only propagator: no deduction is lost for good,
+    /// because a row the knapsack would have conflicted on fails bound
+    /// consistency once theta has fallen far enough to fix its cheap literals
+    /// away — the conflict is deferred, not dropped.
+    pub knapsack: bool,
     pub ticks: &'a mut TickCounter,
 }
 
 struct PreparedPropagation {
     residual: ActiveScalar,
     is_eq: bool,
+}
+
+/// Whether an LP-dual conflict on a row is worth raising at threshold `theta`.
+///
+/// `y_c` is a price *per unit of coverage*, not a bound. Raising the row's
+/// multiplier from `rc_slack` to `y_c` is an elementary projection of step
+/// `y_c - rc_slack` on a row whose reduced right-hand side is `residual`, so
+/// the bound it banks is the product of the two. Testing the price alone hides
+/// every row whose price is sub-threshold and whose right-hand side is large:
+/// `x_1 + ... + x_10 >= 9` with each `rc1(x_i) = theta/2` banks `4.5*theta` at a
+/// price of `theta/2`, and stays invisible until theta has halved past the
+/// price — the more the row is worth, the longer it waits.
+///
+/// The price test survives as a disjunct so nothing that fires today stops
+/// firing. Rows with a non-positive right-hand side are excluded from the new
+/// one: they are already satisfied, and conflict analysis derives `R <= 0`
+/// from them and aborts.
+fn lp_dual_conflict_active(
+    y_c: ActiveScalar,
+    rc_slack: ActiveScalar,
+    residual: ActiveScalar,
+    theta: Option<ActiveScalar>,
+) -> bool {
+    let Some(th) = theta else {
+        return true;
+    };
+    if y_c > th {
+        return true;
+    }
+    if residual <= ActiveScalar::zero() {
+        return false;
+    }
+    y_c.checked_sub(rc_slack)
+        .and_then(|step| step.checked_mul(residual))
+        .is_some_and(|gain| gain >= th)
+}
+
+/// A sort-free test for a knapsack solve that cannot deduce anything.
+///
+/// The greedy fill takes items in ratio order, so if the free literals that
+/// cost nothing already cover the row's reduced right-hand side it never
+/// reaches a positively priced item, and every path out of the solver then
+/// leaves `y_c <= rc_slack`.
+/// The LP-dual conflict test `y_c > rc_slack` fails, and when `rc_slack` is
+/// itself no larger than the threshold so does the forcing gate `y_c > theta`:
+/// the gather, the sort and the scan are pure overhead.
+///
+/// Costs are read in the solver's transformed frame — a negative coefficient
+/// becomes a positive weight carrying the complemented literal's cost and
+/// raises the requirement by that weight. Equality rows are excluded by the
+/// caller: they price slack as infinite, so `rc_slack` does not cap their dual.
+///
+/// Returns `false` on any overflow; a skipped row must be provably inert.
+///
+/// Sets `witness` to the position of a single free literal that covers the
+/// requirement on its own, or to `NO_WATCH` when the row has none — a row inert
+/// only through several literals together does not, and neither does a row that
+/// is not inert at all. This is the O(1) test the enqueue-time filter re-checks,
+/// and the scan is walking the row regardless, so it costs an out-parameter
+/// rather than a pass of its own.
+fn knapsack_is_inert(
+    matrix: &crate::sparse::ConstraintMatrix,
+    c_id: ConstraintId,
+    rc: &ReducedCosts,
+    trail: &Trail,
+    residual: i64,
+    witness: &mut u32,
+    ticks: &mut TickCounter,
+) -> bool {
+    crate::trace_scope!("knapsack_inert");
+    let entries = matrix.row_len(c_id) as u64;
+    charge_span!(
+        ticks,
+        KNAPSACK_INERT_ALPHA * entries,
+        "knapsack_inert",
+        items = entries
+    );
+
+    *witness = NO_WATCH;
+    let zero = ActiveScalar::zero();
+    let mut need = residual;
+    let mut free_capacity: i64 = 0;
+    // Widest free literal seen so far. The requirement is only final once the
+    // row has been walked, so whether one literal covers it alone is decided
+    // afterwards.
+    let mut widest_k = NO_WATCH;
+    let mut widest_w = i64::MIN;
+    for (k, (j, a_j)) in (0_u32..).zip(matrix.row(c_id)) {
+        if trail.is_fixed(j) {
+            continue;
+        }
+        let cost = rc.knapsack_cost(j);
+        let (w_j, is_free) = if a_j < 0 {
+            let Some(w_j) = a_j.checked_neg() else {
+                return false;
+            };
+            let Some(next) = need.checked_add(w_j) else {
+                return false;
+            };
+            need = next;
+            // The complemented literal carries `-cost`.
+            (w_j, cost >= zero)
+        } else {
+            (a_j, cost <= zero)
+        };
+        if is_free {
+            let Some(next) = free_capacity.checked_add(w_j) else {
+                return false;
+            };
+            free_capacity = next;
+            if w_j > widest_w {
+                widest_w = w_j;
+                widest_k = k;
+            }
+        }
+    }
+    if widest_w >= need {
+        *witness = widest_k;
+    }
+    free_capacity >= need
+}
+
+/// Whether the knapsack step of §7.2 can be skipped outright for `c_id`.
+///
+/// Only inside a theta level: with no threshold the forcing gate is open and a
+/// zero price still pins literals, so the solve has to run. Equality rows are
+/// excluded because `rc_slack` does not cap their dual.
+fn knapsack_solve_is_skippable(
+    c_id: ConstraintId,
+    ctx: &mut PropagationContext<'_>,
+    is_eq: bool,
+    watch: &mut Vec<u32>,
+) -> bool {
+    if !ctx.knapsack {
+        return true;
+    }
+    if is_eq {
+        return false;
+    }
+    let Some(th) = ctx.theta else {
+        return false;
+    };
+    let rc_slack = ctx.rc.rc_slack(c_id);
+    if rc_slack < ActiveScalar::zero() || rc_slack > th {
+        return false;
+    }
+    let mut witness = NO_WATCH;
+    let inert = knapsack_is_inert(
+        ctx.problem.matrix,
+        c_id,
+        ctx.rc,
+        ctx.trail,
+        ctx.slack.residual(c_id),
+        &mut witness,
+        ctx.ticks,
+    );
+    // This scan is the only place a witness is ever found: it walks the row for
+    // the inertness test regardless, so remembering what it saw is free, and it
+    // is what lets the enqueue-time filter stay O(1). A row with no witness
+    // keeps whatever it had — the enqueue side re-validates before trusting it,
+    // and an entry that has gone stale may become valid again on backtrack.
+    if witness != NO_WATCH {
+        let index = c_id.0 as usize;
+        if watch.len() <= index {
+            watch.resize(index + 1, NO_WATCH);
+        }
+        watch[index] = witness;
+    }
+    inert
+}
+
+/// Whether the free literal at row position `k` alone covers `need`.
+///
+/// Reads the costs in the knapsack solver's transformed frame: a negative
+/// coefficient becomes a positive weight carrying the complemented literal's
+/// cost, so it is free when that cost is non-negative.
+#[inline]
+fn watch_covers(
+    matrix: &crate::sparse::ConstraintMatrix,
+    c_id: ConstraintId,
+    k: usize,
+    rc: &ReducedCosts,
+    trail: &Trail,
+    need: i64,
+) -> bool {
+    let Some((j, a_j)) = matrix.row_entry(c_id, k) else {
+        return false;
+    };
+    if trail.is_fixed(j) {
+        return false;
+    }
+    let zero = ActiveScalar::zero();
+    let cost = rc.knapsack_cost(j);
+    let (w_j, is_free) = if a_j < 0 {
+        match a_j.checked_neg() {
+            Some(w) => (w, cost >= zero),
+            None => return false,
+        }
+    } else {
+        (a_j, cost <= zero)
+    };
+    is_free && w_j >= need
+}
+
+/// Decide at *enqueue* time that a row cannot deduce anything at dequeue.
+///
+/// The driver drains `bound_queue` to a fixpoint before touching
+/// `knapsack_queue`, so a row's state when it is enqueued is not its state when
+/// it is dequeued and the two tests are not interchangeable in general. They are
+/// here, for one reason: within a propagation pass `ReducedCosts` is immutable
+/// (the context holds it by shared reference) and `theta` is fixed, so the only
+/// state that moves is the trail — and `apply_forcings` enqueues every *other*
+/// row containing a variable it fixes, while this row is enqueued after its own
+/// forcings have landed. A row that becomes able to deduce is therefore always
+/// re-offered, and declining it now costs no deduction.
+///
+/// Constant time, and deliberately so: it never walks the row. A first cut that
+/// rescanned the row when the cached witness did not hold paid for that scan on
+/// exactly the rows it then admitted, and the dequeue pre-pass walked them a
+/// second time — a wash on MaxSAT 2024 overall, and 1.21x slower on the worst
+/// instance. The witness now comes from the dequeue pre-pass, which walks the
+/// row anyway, so a row is filtered from its second offer onwards and an
+/// unfiltered row costs a handful of comparisons.
+///
+/// Conservative throughout: every path that cannot prove inertness admits the
+/// row, including arithmetic that does not fit.
+fn knapsack_enqueue_is_pointless(
+    c_id: ConstraintId,
+    ctx: &PropagationContext<'_>,
+    watch: &[u32],
+) -> bool {
+    // A fully-fixed row has no variable left to force and its feasibility is
+    // settled by the bound pass; the dequeue side skips it too.
+    if ctx.slack.lhs_max(c_id) == 0 && ctx.slack.lhs_min(c_id) == 0 {
+        return true;
+    }
+    // Equality rows price slack as infinite, so nothing caps their dual and the
+    // dequeue side always solves them.
+    if ctx.problem.matrix.is_equality(c_id) {
+        return false;
+    }
+    let Some(th) = ctx.theta else {
+        return false;
+    };
+    let rc_slack = ctx.rc.rc_slack(c_id);
+    if rc_slack < ActiveScalar::zero() || rc_slack > th {
+        return false;
+    }
+    // The requirement in the solver's transformed frame, in O(1):
+    // `need = residual + Σ_{unfixed, a<0} |a_j| = residual − lhs_min`.
+    let Some(need) = ctx
+        .slack
+        .residual(c_id)
+        .checked_sub(ctx.slack.lhs_min(c_id))
+    else {
+        return false;
+    };
+    if need <= 0 {
+        return true;
+    }
+
+    match watch.get(c_id.0 as usize) {
+        Some(&cached) if cached != NO_WATCH => watch_covers(
+            ctx.problem.matrix,
+            c_id,
+            cached as usize,
+            ctx.rc,
+            ctx.trail,
+            need,
+        ),
+        // No witness recorded yet: the row has not reached the dequeue pre-pass
+        // since the buffers were last grown, so admit it and let that pre-pass
+        // both answer the question and leave the witness behind.
+        _ => false,
+    }
 }
 
 fn fill_knapsack_vars(
@@ -251,6 +544,7 @@ pub fn propagate_constraint(
         slack: &mut slack,
         rc,
         theta,
+        knapsack: true,
         ticks,
     };
     propagate_constraint_with_buffers(c_id, &mut ctx, &mut buffers, queue)
@@ -289,38 +583,49 @@ fn propagate_constraint_with_enqueuer(
         Err(result) => return result,
     };
 
-    fill_knapsack_vars(
-        &mut buffers.knapsack_vars,
-        ctx.problem.matrix,
-        c_id,
-        ctx.rc,
-        ctx.trail,
-    );
+    if !knapsack_solve_is_skippable(c_id, ctx, prepared.is_eq, &mut buffers.knapsack_watch) {
+        fill_knapsack_vars(
+            &mut buffers.knapsack_vars,
+            ctx.problem.matrix,
+            c_id,
+            ctx.rc,
+            ctx.trail,
+        );
 
-    let slack_price = if prepared.is_eq {
-        None
-    } else {
-        Some(ctx.rc.rc_slack(c_id))
-    };
-    let y_c = solve_knapsack_with_buffers(
-        &buffers.knapsack_vars,
-        slack_price,
-        prepared.residual,
-        ctx.ticks,
-        &mut buffers.knapsack,
-    );
-
-    let lp_active = ctx.theta.is_none_or(|th| y_c > th);
-    if y_c > ctx.rc.rc_slack(c_id) && lp_active {
-        return PropResult::Conflict {
-            constraint: c_id,
-            kind: ConflictKind::LpDual,
+        let slack_price = if prepared.is_eq {
+            None
+        } else {
+            Some(ctx.rc.rc_slack(c_id))
         };
-    }
+        let y_c = solve_knapsack_with_buffers(
+            &buffers.knapsack_vars,
+            slack_price,
+            prepared.residual,
+            ctx.ticks,
+            &mut buffers.knapsack,
+        );
 
-    if lp_active {
-        for &(j, val) in buffers.knapsack.forced() {
-            buffers.forcings.push((j, val, true));
+        // The conflict and the forcings are gated separately. Raising a
+        // multiplier is dual ascent and stays within `delta_zero <= LP_opt`, so
+        // the conflict may fire on any row that banks a threshold's worth of
+        // bound. A forcing is integer reasoning that lands on the trail as a
+        // conflict-analysis reason, and its justification is the price
+        // exceeding the threshold; it keeps the narrower gate.
+        let rc_slack_c = ctx.rc.rc_slack(c_id);
+        let lp_active = ctx.theta.is_none_or(|th| y_c > th);
+        if y_c > rc_slack_c
+            && lp_dual_conflict_active(y_c, rc_slack_c, prepared.residual, ctx.theta)
+        {
+            return PropResult::Conflict {
+                constraint: c_id,
+                kind: ConflictKind::LpDual,
+            };
+        }
+
+        if lp_active {
+            for &(j, val) in buffers.knapsack.forced() {
+                buffers.forcings.push((j, val, true));
+            }
         }
     }
 
@@ -367,6 +672,7 @@ pub fn propagate_bounds_only(
         slack: &mut slack,
         rc,
         theta: None,
+        knapsack: true,
         ticks,
     };
     propagate_bounds_only_with_buffers(c_id, &mut ctx, &mut buffers, queue)
@@ -434,7 +740,10 @@ pub fn propagate_bounds_split_with_buffers(
     // Entry-state scan (not the fixpoint): these forcings land on the working
     // trail as conflict-analysis reasons — see `forcing_scan_fixpoint`.
     let result = propagate_bounds_only_with_enqueuer::<false>(c_id, ctx, buffers, &mut enqueue);
-    if matches!(result, PropResult::Ok) {
+    if ctx.knapsack
+        && matches!(result, PropResult::Ok)
+        && !knapsack_enqueue_is_pointless(c_id, ctx, &buffers.knapsack_watch)
+    {
         knapsack_queue.enqueue(c_id);
     }
     result
@@ -471,6 +780,10 @@ pub fn propagate_knapsack_split_with_buffers(
     // the incrementally-maintained residual directly (O(1)); only the knapsack
     // LP step (step 3) remains.
     let is_eq = ctx.problem.matrix.is_equality(c_id);
+    if knapsack_solve_is_skippable(c_id, ctx, is_eq, &mut buffers.knapsack_watch) {
+        buffers.forcings.clear();
+        return PropResult::Ok;
+    }
     let residual = ActiveScalar::from(ctx.slack.residual(c_id));
     if buffers.debug_output {
         build_constraint_debug_str(c_id, ctx.problem, ctx.trail, buffers);
@@ -497,8 +810,15 @@ pub fn propagate_knapsack_split_with_buffers(
         &mut buffers.knapsack,
     );
 
+    // The conflict and the forcings are gated separately. Raising a multiplier
+    // is dual ascent and stays within `delta_zero <= LP_opt`, so the conflict
+    // may fire on any row that banks a threshold's worth of bound. A forcing is
+    // integer reasoning that lands on the trail as a conflict-analysis reason,
+    // and its justification is the price exceeding the threshold; it keeps the
+    // narrower gate.
+    let rc_slack_c = ctx.rc.rc_slack(c_id);
     let lp_active = ctx.theta.is_none_or(|th| y_c > th);
-    if y_c > ctx.rc.rc_slack(c_id) && lp_active {
+    if y_c > rc_slack_c && lp_dual_conflict_active(y_c, rc_slack_c, residual, ctx.theta) {
         return PropResult::Conflict {
             constraint: c_id,
             kind: ConflictKind::LpDual,
