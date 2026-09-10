@@ -1,0 +1,892 @@
+# Bound Quality: Directions Beyond VAC
+
+Status: design discussion, 2026-09-08. Nothing here is built. The purpose is
+to record what each direction would entail, which questions decide its value,
+and the order in which to attack them. `ALGORITHM.md` is the reference for the
+solver as it stands; this document assumes it.
+
+Four directions: a simplex-derived improving direction (§1), more integer
+reasoning in conflict analysis (§2), propagators for structured row groups
+(§3), and learned rows from element-wise max of Farkas rays, stored outside
+the working model and activated lazily (§4). §5 is the measurement plan, §6
+the order, §7 what is still open. Two things are taken as given: the solver
+being used as the bounding engine of a search, and the validity of the
+element-wise max derivation.
+
+## 0. Two facts that shape everything below
+
+### 0.1 The projection step is already direction-agnostic and exact
+
+The elementary projection step (`ALGORITHM.md` §10–11) takes a vector of row
+multipliers, folds the fixed literals into the effective right-hand side, and
+sweeps the reduced-cost breakpoints and slack caps exactly. That sweep is a
+bound-flipping dual ratio test: it keeps moving past breakpoints while the
+slope stays positive and stops at the maximal improving step. It does not care
+where the multipliers came from. Conflict analysis happens to be the only
+producer today, but any source of row multipliers — a simplex pivot row, a
+Farkas ray from an external LP solver, a rounded aggregate, a cut — plugs into
+the same contract with **no soundness exposure**: a useless proposal costs
+work, never bound and never dual feasibility.
+
+Consequence: floating point can do the *search* for a direction as long as
+exact arithmetic does the *step*. Most of the tension between "use a real
+simplex" and "keep the rational guarantees" disappears once the two roles are
+separated this way.
+
+### 0.2 What VAC-consistency certifies, and the gap it leaves
+
+The solver's wipeout detector is per-row reasoning on the θ-crisp subproblem:
+bound propagation plus a single-row knapsack relaxation priced by the row's
+slack multiplier (§7). Convergence means no single row, given the propagated
+bounds, exhibits a wipeout. The distance from `δ_∅` to the LP optimum is
+therefore exactly the class of subproblems that are propagation-consistent but
+LP-infeasible — the multi-row Farkas arguments propagation cannot construct —
+plus whatever the tolerance forgoes.
+
+That distance has never been measured on the corpus. `NOTEBOOK.md` records no
+comparison of a converged `δ_∅` against `LP_opt`, and no decomposition of the
+remaining gap into the LP part and the integrality part. All four directions are
+sized by it, so measuring it comes first (§5).
+
+Prior, to be tested rather than trusted: on clausal MaxSAT the LP relaxation is
+itself weak (`x = ½` satisfies every clause of length ≥ 2), so VAC is probably
+close to `LP_opt` there and the room is almost entirely LP → IP. Direction 1
+matters on cardinality- and PB-heavy encodings and on MIPLIB-style rows;
+direction 2 is where a MaxSAT bound has to come from.
+
+## 1. Direction 1: a simplex step from the VAC dual
+
+### 1.1 What "construct a basis for the current solution" actually entails
+
+The dual point VAC converges to is generically not a vertex. Directions are
+conic combinations of reason rows, not pivot rows, and no basis is maintained.
+So the first step is not a pivot but a **crossover**: push the dual-feasible
+point to a vertex without losing feasibility or objective. That is a sequence
+of up to `m` null-space directions on the active set — each a linear solve —
+before the first simplex iteration exists.
+
+Dual simplex pricing then needs primal basic values `x_B = B⁻¹(b − N x_N)` to
+pick the leaving variable. VAC has no primal point at all; it has a partial
+0/1 assignment (the crisp closure) and a dual. So the primal side has to be
+built from scratch as well.
+
+After that come factorization and updates, on `m ≈ 10⁵–10⁶` for the larger
+corpus instances. In exact arithmetic, in-house, this is not a realistic
+target: SoPlex's exact mode and QSopt_ex both search in floating point and
+rationalize only the final basis (one exact sparse LU, one exact solve), and
+continue in rationals only for the handful of pivots the rounding cost them.
+
+### 1.2 The dyadic backend is not the obstacle it looks like
+
+A pivot-row direction has rational entries, but a direction is a ray: scaling
+by `det(B)` makes it integer (Cramer), and scaling is free. The step is
+already rounded down to a representable dyadic when necessary. So
+representability of the *direction* is not the problem.
+
+The actual tension is elsewhere. If the direction is computed in floating
+point and rounded to a dyadic vector, its coefficients on the basic columns
+are not exactly zero, those reduced costs move off zero after the step, and
+basicness is lost. A true basis needs exact directions. A floating-point
+direction gives a *simplex-flavoured proposal*, not a simplex iteration. One
+can have exact linear algebra or floating-point search, not a maintained basis
+with both.
+
+### 1.3 The better cut of the same idea: a Farkas oracle, no basis of ours
+
+What the solver lacks relative to `LP_opt` is a wipeout detector stronger than
+propagation (§0.2). That does not require *our* dual to be basic. It requires
+deciding LP feasibility of the crisp subproblem, and when infeasible,
+obtaining the certificate.
+
+Define the subproblem at threshold θ:
+
+- variables with both reduced costs below θ are free in `[0, 1]`; all others
+  are at their cheap bound;
+- rows with a positive slack multiplier are treated as **tight** (their slack
+  column has positive reduced cost, so its cheap value is 0);
+- equality rows stay equalities; the root closure and reduced-cost fixings are
+  folded as today.
+
+Hand this feasibility LP to an external solver. Two outcomes:
+
+- **Infeasible.** The Farkas ray is a vector of row multipliers whose
+  aggregate is violated over the box — a direction with positive effective RHS
+  by construction. Pass it to the exact sweep. It either yields a positive
+  step (bound gained, dual updated, certificate intact) or, if the rounded ray
+  is no longer improving in exact arithmetic, is discarded like any other
+  candidate.
+- **Feasible.** The feasible point is complementary to the current dual by
+  construction of the subproblem, so at θ → 0 the current dual is optimal for
+  the (reduced) LP and `δ_∅ = LP_opt` of the LP reduced by the fixings. This is
+  a **proof of LP optimality**, which the solver has never been able to state.
+
+This is the OSAC-by-LP formulation made incremental: the oracle warm-starts
+between steps (only bounds and the tight-row set change), it works on the free
+support rather than the whole instance, and nothing in the certificate depends
+on it being right. It also answers the objection that we cannot match a
+production simplex: we do not try. HiGHS (MIT, callable through the cxx bridge
+already in the tree) or SoPlex would be the oracle; the projection machinery
+stays the certifier, and the proof log is unchanged because the final `pol`
+uses multipliers.
+
+### 1.4 Open questions, in the order they should be answered
+
+1. **Free-support size at convergence.** The oracle's cost is the size of the
+   subproblem, not of the instance. Instrument the converged state: number of
+   free variables and of rows touching them, per corpus instance.
+2. **Ray density.** VAC directions are sparse by construction; Farkas rays need
+   not be, and the projection cost is per support entry. Measure on the
+   instances where the oracle finds infeasibility.
+3. **Exact-test failure rate.** How often does the floating-point ray, once
+   rounded, fail the exact positive-RHS test? Near-degenerate subproblems will
+   return rays that certify nothing exactly; a tolerance-based stop is needed
+   and its threshold has to be measured, not guessed.
+4. **Schedule.** Finisher versus replacement. The recommendation is finisher:
+   invoke when a θ level at `θ ≤ τ` yields nothing, for some `τ` above the
+   tolerance. Replacing the VAC loop with the oracle throughout is a different
+   solver and should be compared on certified bound per millisecond, not on
+   gain per projection.
+5. **Interaction with integer reasoning.** With BC-forced and rc-fixed
+   literals folded, `δ_∅` can already exceed the LP optimum of the original
+   problem. The oracle then certifies optimality of the *reduced* LP, which is
+   the right object (the dual is a dual of the reduced LP — see `VERIPB.md`,
+   "Integer Bounds and Folding"). Nothing new, but worth stating in the code.
+
+Effort: a Farkas-oracle finisher on HiGHS is weeks (FFI, subproblem
+extraction with incremental bound updates, ray-to-direction adapter, tests). An
+in-house exact dual simplex is months and would be slower than the oracle.
+
+## 2. Direction 2: more integer reasoning
+
+### 2.1 Direction 2a: saturation and division during conflict analysis
+
+**Value.** Conflict analysis today returns the raw conic combination of the
+reason rows (§9.1) — an LP object, implied by the relaxation, so the direction
+it yields cannot push `δ_∅` past `LP_opt` except through the bound-consistency
+forcing that happens around it. Ceiling division and saturation make the
+aggregate integer-valid but LP-unimplied, and the step along it can bank bound
+above `LP_opt`.
+
+It also attacks the postponed problem of §9.4 directly. The observation at the
+centre of RoundingSat is that pseudo-Boolean resolution without division can
+lose the conflict — the resolvent is implied but satisfiable — and that
+dividing the reason by the pivot coefficient (after weakening what must be
+weakened) keeps the resolvent conflicting. The `R ≤ 0` vacuous resolvent that
+§9.4 rejects is that phenomenon; the ceiling on the right-hand side is exactly
+what lifts `R` back above zero. So 2a is a robustness change as well as a
+bound change.
+
+On pure clausal input the gain from saturation is limited to literals that
+enter the aggregate twice (a variable introduced through two reasons, which
+propagation-derived directions do produce: `Direction::in_dirty` exists because
+of it). Division pays on cardinality and PB rows.
+
+**First step: a counting diagnostic, before any machinery.** Instrument
+conflict analysis to record, per resolution and per final aggregate, whether
+saturation or division would strictly tighten the row, and what the exact
+projection step would gain with the rounded row versus the raw one. Read-only,
+zero risk, and it says whether the rest of this section is worth building on
+the corpus we have.
+
+**The two-row view (per resolution step).** At each resolution the analysis
+holds exactly two constraints: the running aggregate `D` and the reason row
+`E`, both over 0/1 variables with the root closure folded. That is a small
+enough system to solve to *fractional* optimality under the current reduced
+costs as objective — a two-row LP over a box, a one-parameter knapsack search
+or a tiny simplex. The fractional optimum `x*` is what MIP separation needs and
+what VAC otherwise lacks:
+
+- it gives the LP bound of the two-row subsystem, so the difference to the
+  two-row *integer* optimum is the room any strengthening of this resolvent can
+  win — a per-step measurement that says whether a cut is worth deriving;
+- it gives MIR the complementation choice. On a pure 0/1 row MIR is a
+  Chvátal–Gomory cut after complementing a subset of variables chosen from
+  `x*` and picking the divisor from a coefficient (Marchand–Wolsey); the pivot
+  variable is typically fractional in `x*`, which is precisely what a conic
+  combination cannot cut off and rounding can;
+- with a small support, the two-row 0/1 knapsack polytope can be attacked
+  directly (enumeration or DP) to find the strongest valid inequality violated
+  by `x*` — an upper bound on what any cut family can achieve at that step.
+
+What must hold for a strengthened resolvent to be *used*: it must stay
+conflicting for the crisp closure (positive effective RHS, positive initial
+slope), and it must have a derivation the proof log can emit. MIR-on-0/1 is
+CG-derivable (literal axioms, multiplication, division: one `pol` line). More
+general two-row cuts — those from lattice-free sets, Andersen–Louveaux–
+Weismantel–Wolsey and successors — are aimed at tableau rows with continuous
+nonbasic variables and do not obviously buy anything over CG on a pure 0/1
+two-row system; they also lack a one-line derivation. Stay with CG/MIR.
+
+**Where to round.** Two choices, both to be measured:
+
+- *final aggregate only*: one derived row per projection, the simplest
+  reification;
+- *reason-side at each resolution*: RoundingSat's choice, keeps the conflict
+  alive through the traversal, but every weakening gives something up.
+
+**Reification — the design that the user's framing points at.** The dual state
+already keeps derived unit rows as first-class certificate rows with their own
+multipliers, kept out of the propagation matrix (`ALGORITHM.md` §5). A rounded
+aggregate is the same object for a non-unit row: a **derived row** `D` with a
+cutting-planes derivation from existing rows, its own slack multiplier, and
+the invariant that `δ_∅` is exactly the value of the complete certificate. The
+direction carries a coefficient on `D`; applying the step moves `D`'s
+multiplier; the cost the direction stashes in `D`'s slack is then real dual
+mass on a real row.
+
+The design decision is whether `D` joins only the certificate or the **working
+model**. It should join the working model:
+
+- a row with a positive multiplier must take part in propagation with its
+  slack price, or later conflict analysis can never build a direction that
+  lowers that multiplier and the mass is stranded;
+- the incremental `add_constraint` already preserves dual state, so the
+  plumbing for "a row appears mid-solve" exists;
+- a derived row in the propagation matrix is a *learned constraint*: later
+  wipeouts are found with less propagation. That is a second benefit, and the
+  reason to expect derived rows to pay even when their own step is small.
+
+What this brings in:
+
+- **Row lifecycle.** Every rounded analysis adds a row, so there is a pool.
+  Rows with a zero multiplier can be deleted freely (subject to proof-log
+  `del` bookkeeping if a kept row was derived from them). Rows with a positive
+  multiplier cannot be deleted without losing bound. This is the cut-pool /
+  learned-clause-deletion problem, with the multiplier as the activity score
+  nature provides. Shared with 2b, so not wasted.
+- **Proof log.** Native. Each kept row is one `pol` with `d`/`s`; the builder
+  already performs literal-normalized division. The final bound `pol`
+  references derived row IDs by their multipliers. This matches the principle
+  that the emitter logs what the algorithm did and derives nothing itself.
+  Stored per row: the `(row, multiplier)` list, the divisor, the saturation
+  points. One subtlety: conflict analysis works on rows with the root closure
+  folded into the RHS, so dividing the folded row is dividing *row + literal
+  axioms*; the emitter adds those axioms before the `d`, as the row-reduction
+  map already does for unit rows.
+- **Validity scope.** A derived row is valid under the fixings in force when
+  it was derived. Root fixings under a fixed upper bound are permanent
+  because the API forbids relaxing the bound, so derived rows are permanent
+  too. Adding constraints later keeps them valid. `modify_constraint` and
+  `decompose_slack` on a *source* row of a derived row do not: the derived row
+  must be dropped, or the modification refused. `modify_constraint` currently
+  replaces a row arbitrarily (it may relax), so this needs a rule before
+  derived rows exist.
+- **Backend.** No issue. Derivations stay integer; division keeps coefficients
+  small, which helps the `i64` base rather than hurting it.
+
+### 2.2 Direction 2b: MIP cuts in conflict analysis
+
+**The reframing that makes it tractable.** MIP separation is against a
+fractional primal `x*`; VAC has none globally (§1.1), although 2a's two-row
+view provides one locally. What VAC has globally is a dual state and a partial
+0/1 assignment. The useful notion is **dual separation**: a valid inequality is
+useful iff its single-row knapsack relaxation, priced by the current reduced
+costs, cannot be satisfied at zero cost — iff the single-row projection
+(F∅IC, §6.2) on it banks bound. So a cut integrates as:
+
+1. derive a valid row (with a loggable derivation);
+2. run the existing single-row projection on it;
+3. keep it if its multiplier ended positive, otherwise drop it.
+
+No machinery beyond 2a's row lifecycle. The hierarchy this sits in:
+
+    propagation  <  LP feasibility of the crisp subproblem  <  LP + cuts  <  IP feasibility
+                    (direction 1's oracle)                      (2b)
+
+with 2a being the orthogonal move of making the *explanation* of a wipeout
+integer-strong rather than the *detector*.
+
+**Cut families ranked by fit:**
+
+1. **Chvátal–Gomory / division** — that is 2a.
+2. **Lifted cover inequalities** on the aggregated row. The aggregate is a
+   knapsack, the crisp closure hands over the cover, and sequential lifting is
+   knapsack work the solver already has code for.
+3. **Zero-half / odd-cycle cuts.** The classic strengthening of clausal LPs
+   (odd cycles are what separates the Max-2-SAT LP from the integer hull).
+   Separation against a 0/1 partial assignment among the free variables is a
+   graph search. Highest expected value for MaxSAT specifically.
+4. **Clique cuts** from the conflict graph of binary clauses. Better as
+   preprocessing rows than inside conflict analysis; short CP derivation.
+5. **MIR** in the global sense. Needs a fractional point and a continuous
+   relaxation; least natural globally. Locally, in the two-row form of §2.1,
+   it is the natural thing to try first, and conflict analysis hands it the
+   row aggregation MIP solvers otherwise have to search for.
+
+**Cheapest possible experiment, needing nothing new:** add clique and odd-cycle
+rows as ordinary constraints *before* solving and see whether the converged
+bound moves. That prices the cut families on this corpus before any design.
+
+## 3. Direction 3: propagators for structured row groups
+
+### 3.1 What a group propagator is, in this solver's terms
+
+Conflict analysis produces a set of duals: multipliers over rows whose
+aggregate is violated by the crisp closure, which the projection step then
+turns into bound. A group propagator does the same job for one structured
+subset of rows, faster and possibly stronger than row-by-row propagation, and
+hands its output to the *global* analysis in the same currency. Concretely,
+for a group `G` of rows it must, given the trail and the current multipliers
+of `G`'s rows:
+
+- report the literals `G` forces and whether `G` is wiped out;
+- for each such deduction, supply a set of duals over `G`'s rows whose
+  aggregate forces the literal (or is violated). The global analysis consumes
+  that aggregate as a reason row — it needs a nonzero coefficient on the pivot,
+  which an aggregate that forces the pivot has by construction — and
+  everything below (elimination, step, certificate, proof log) is unchanged.
+
+The Lagrangian-relaxation analogy holds with one difference: relaxation only
+wants the substructure's optimum, whereas here the substructure has to yield
+implications with duals, so that a wipeout spanning several substructures is
+still resolved by the one global conflict analysis. That is what keeps our
+conflict analysis rather than replacing it.
+
+Two consequences of the reason contract in `ALGORITHM.md` §8, minor but
+real: a reason is reconstructed at its `antecedent_end` cutoff only if
+resolved, so the propagator must be able to re-derive its duals for a trail
+*prefix*; and it must be resettable to the root closure cheaply, since each θ
+iteration restarts propagation from there (§6.3) and guided replay re-executes
+propagator calls in order (§7.3). A group is one propagator in that queue.
+
+### 3.2 Three species of structure, worth different things
+
+1. **Network submatrices, flows, alldifferent.** Totally unimodular, so the
+   group's LP has integral vertices *and integral duals*. Min-cost flow
+   (bipartite matching for alldifferent) is an exact Farkas oracle for the
+   group — direction 1's oracle restricted to a substructure, but
+   combinatorial, exact, and with integer potentials, so no rational
+   arithmetic at all. Propagation is Hall-set strength, well beyond per-row
+   knapsack reasoning; the duals are cut-based Farkas multipliers (0/±1
+   potentials), LP-valid, so certificate and proof log are untouched. A win
+   on both bound and speed wherever the structure exists. Detection: SCIP's
+   network-matrix detection (Bixby–Cunningham style); user declaration first.
+2. **WCSP cost functions in the local polytope encoding.** The rows are the
+   marginalization equalities; their multipliers are the reparametrization
+   messages of dual decomposition (Schlesinger's LP, MPLP, TRW-S).
+   Propagating a cost function under the current multipliers is soft-arc-
+   consistency reasoning priced by our dual — toulbar2's per-function
+   reasoning as a propagator of the LP VAC, with the rows still in the
+   certificate. It replaces knapsack reasoning over `O(d²)` rows per function
+   with a `d × d` minimum scan. The LP ceiling is the same (the local
+   polytope LP *is* what the rows say), the fixpoint may differ, the win is
+   speed. The duals it supplies are dual arguments on the local polytope,
+   hence LP-valid.
+3. **Cardinality and PB encodings arriving as CNF** (totalizer, sequential
+   counter). Relevant only for pre-encoded input; when the encoder is ours,
+   the PB row goes in natively, which is already supported.
+
+### 3.3 Design points
+
+- **Explain only, or also move duals?** Explain only, at first: all dual
+  motion through the global analysis and projection step. The natural second
+  step is a single-group projection — solve the group's LP exactly under the
+  current reduced costs (min-cost flow, message passing) and bank its optimum
+  — which is F∅IC (§6.2) over a structure instead of a row, and where the
+  Lagrangian flavour actually lives. Backend caveat: network duals are
+  integral, local-polytope duals are rational in general, so the dyadic
+  backend may have to round such a step downward as it does today.
+- **Group rows leave the ordinary queue.** Otherwise the work is done twice.
+  The propagator must then subsume the row-by-row reasoning it displaces
+  (bound propagation on each row), or it is weaker on the cases the rows
+  caught alone.
+- **Width of explanations.** A flow-cut explanation is sparse in rows and can
+  be wide in variables. The projection cost is per support entry, as for any
+  wide direction (see §4.4).
+- **Working matrix interaction.** The folded working matrix and the enqueue
+  scan need a group to expose cheaply which of its variables moved. Rows of a
+  group with fixed variables folded out use the existing row-reduction map.
+- **Annotation API and invalidation.** Structure is declared on constraint
+  IDs; `modify_constraint` or `decompose_slack` on a member row dissolves the
+  group (its rows fall back to ordinary propagation). Detection, when it
+  comes, is a presolve pass that produces the same annotations.
+
+### 3.4 Measure before building
+
+The detector alone gives the deciding number: the share of propagation time
+spent in rows it would assign to a group, per corpus instance. For WCSP
+inputs that share is near 100% by construction; for MaxSAT it is whatever
+cardinality structure survives encoding; for MIPLIB it is the network share.
+
+## 4. Direction 4: learned rows from element-wise max of Farkas rays
+
+### 4.1 The object
+
+The solver is used as the bounding engine of a search (assumed given). At a
+failed node the Farkas ray of the failure is a row valid under the node's
+path. For a node whose children failed under `x = 1` with `C₁ ≥ l₁` and under
+`x = 0` with `C₂ ≥ l₂` — both in literal-normalized form, all coefficients
+non-negative — the learned row is the **element-wise** combination
+
+    max(C₁, C₂) ≥ min(l₁, l₂)     e.g.  x → 2y + 3z ≥ 2,  ¬x → 3y + 2z ≥ 3   ⇒   3y + 3z ≥ 2
+
+valid unconditionally (whichever branch a solution lies in, its row holds and
+the combination dominates it), and a **linear row** — so it can be a reason,
+a direction component, and a certificate row like any other. It is not
+LP-implied: the LP resolvent of the same two rays, with the tightest lifting
+of the conditions (`C₁ − l₁x ≥ 0`, `C₂ + l₂x ≥ l₂`, combined to cancel `x`),
+is `12y + 13z ≥ 6` here, and `3y + 3z ≥ 2` cuts off `(y, z) = (½, 0)`, which
+the resolvent admits. A positive multiplier on a learned row therefore lifts
+`δ_∅` above `LP_opt`, as bound-consistency forcing already does, and the
+guarantee that remains is `δ_∅ ≤ IP_opt`. Certifying the derivation in VeriPB
+is not straightforward; it is deferred, and taken as given here.
+
+What a leaf ray looks like matters for everything below. A node fails when
+`δ_∅ ≥ ub`, and the certificate of that is the node's converged dual: the
+whole multiplier vector plus the rc-fixing groups and BC units. Expanded, it
+is the **reduced-cost row**
+
+    obj(x) ≥ δ_leaf + Σ_j rc_j ℓ_j        (under the node's path)
+
+— the same row the rc-fixing predicate reads, with width = number of
+variables with nonzero reduced cost at the node and, once the objective cut
+is folded, right-hand side = the gap. Element-wise max over siblings takes
+the coefficient-wise maximum and the minimum right-hand side. This is the
+bound-exceeding conflict of MIP conflict analysis, with the disjunction
+replaced by the element-wise max.
+
+**The root row is the optimality certificate.** With `δ_leaf ≥ ub` at every
+leaf, the max carried to the root is the unconditional
+
+    obj(x) ≥ min_leaf δ_leaf + Σ_j rc'_j ℓ_j  ≥  IP_opt
+
+where `rc'_j` is the smallest reduced cost the leaves place on the *same*
+side of `x_j`, and 0 where they disagree on the side. It is a global,
+integer-valid reduced-cost row at the IP optimum: it carries the bound
+`obj ≥ IP_opt`, a reduced-cost vector to fix against, and it stays valid
+under later added constraints and a tighter incumbent. Its derivation is a
+tree — a case split at every internal node — which no conic combination of
+the original rows can reproduce, since a conic combination proves at most
+`LP_opt`. The maintained certificate can *use* the row (a row with a
+multiplier, like a derived unit row) but cannot *derive* it; that is the
+deferred VeriPB question. Internal rows are conditional strengthenings whose
+value is reuse at nodes sharing their prefix; the root row's value is the
+certificate and the warm bound.
+
+**The max is representation-sensitive.** Two dead children `x → ȳ ≥ 2` and
+`¬x → z̄ ≥ 2` (each unsatisfiable over the box) combine to `ȳ + z̄ ≥ 2`,
+which is satisfiable: the infeasibility both carried is lost. Weakening each
+to `0 ≥ 1` first gives `0 ≥ 1` at the root. So the rule is not monotone in
+the strength of its inputs; it is strongest when the two rows are written
+over a *common support*, and children must be canonicalized toward each
+other — weakened, divided, saturated — before combining. The example above
+shows the mild form: dividing both rows by 3 first yields `y + z ≥ 1`
+directly rather than `3y + 3z ≥ 2`. Whether the root row actually reaches
+`IP_opt` is decided by this canonicalization.
+
+**Basis choice is a strength knob, not a validity requirement.** The
+domination argument needs only `x_j ≥ 0`: for `x` in branch 1,
+`Σ_j max(a₁ⱼ, a₂ⱼ) x_j ≥ Σ_j a₁ⱼ x_j ≥ l₁`, whatever the signs. So the
+solver's signed-variable form works directly, with no complement machinery.
+But per variable either row may be written over `x_j` or over `x̄_j`, the
+choice changes the result, and where the two leaves put reduced cost on
+opposite sides of `x_j` that variable contributes nothing to `rc'`.
+
+### 4.2 The problem: width
+
+Learned rows are wide (the union of nonzero-rc supports, tending toward all
+variables up the tree) with a **small right-hand side** (the minimum gap).
+That combination is what makes them expensive and hard to shrink:
+
+- **Weakening cannot narrow them.** Dropping literal `j` costs `a_j` of
+  right-hand side; with `l = min gap` and coefficients of the order of the
+  reduced costs, a few drops make the row vacuous (`3y + 3z ≥ 2` loses both
+  literals). Chvátal–Gomory division shrinks *coefficients* (`3y + 3z ≥ 2` →
+  `y + z ≥ 1`), never width.
+- **Width grows with height.** Coefficients are maxima, right-hand sides
+  minima; the root row is the widest. It is also the certificate (§4.1), so
+  width is the price of the strongest row, not a sign of a weak one. Which
+  internal rows to keep for reuse is a choice, not "all".
+- **Every cost in this solver is per support entry.** A row in the working
+  model costs `O(w)` per propagation, `O(w log w)` per knapsack call, is
+  enqueued whenever *any* support variable moves (for a dense row: always),
+  and a direction through it has `O(w)` dirty variables for the step, the
+  rc-fixing scan and the working-matrix update. With `k` such rows of width
+  near `n`, `k·n` competes with the original `nnz`, and that is the LP
+  grinding to a halt in our terms.
+
+So the row is never in the LP in the MIP sense. In this solver it must be a
+row whose participation is gated — which the architecture already
+half-provides.
+
+### 4.3 Storage: the trie is the search tree's prefix structure
+
+A row learned at a node is conditional on that node's remaining path prefix
+`p₁ … p_d` (the root's is unconditional). Lifted, it is the ordinary row
+`C + l·Σ_i (1 − p_i) ≥ l`, usable at any node, whose "condition part" is
+satisfied at zero cost as soon as one `p_i` is cheaply false. Storing rows
+in a trie keyed by decision prefixes shares exactly that condition part: a
+subtrie is dead, in one check, while any prefix literal can be falsified at
+no cost. Merging isomorphic subtries into a diagram needs identical rows at
+the merged nodes; after canonicalization (normalization, saturation,
+division) that is plausible for the condition structure and unlikely for
+bodies made of reduced-cost vectors. Bodies are stored explicitly — a max
+row is no longer a combination of rows, so the sparse-over-rows
+representation of a ray is lost at the first max.
+
+### 4.4 Activation: not fixedness, but zero-cost cover
+
+Bound propagation on a row fires only once enough of its literals are fixed,
+so activating a row when its literals become crisp is exact for it. Knapsack
+propagation is different: the row can force a literal, or show a wipeout,
+when nothing is fixed — every literal slightly below θ, with the cheapest
+completion still costing θ or more. A fixedness gate under-detects there.
+
+The gate that is exact for both is the **zero-cost cover**: let `W₀` be the
+weight of the row's literals whose true side has reduced cost exactly zero,
+and `a_max` the largest such coefficient. If `W₀ − a_max ≥ l`, the row is
+satisfiable at zero cost with any one literal removed, so it forces nothing
+and is not violated, at any θ. Only when that fails can the knapsack fire,
+and only then is it run. Three properties make this cheap:
+
+- a reduced cost leaves zero only on a projection step's dirty variables, so
+  the cover is re-checked incrementally, exactly where the enqueue scan
+  already looks;
+- the cover is a watched-weight scheme: keep enough zero-cost literals to
+  reach `l + a_max` and re-check only when a *watched* one moves. Because
+  `l` is the minimum gap, the watched set is small however wide the row —
+  the same fact that makes the row hard to weaken makes it cheap to gate;
+- for the lifted condition part the gate reduces to "some prefix literal is
+  free at zero cost", which the trie walk answers per subtrie.
+
+For an active row, the knapsack itself can stay far below `O(w log w)`: with
+`l` small relative to the coefficients the cheapest completion is a few
+literals, a selection by cost-to-coefficient ratio rather than a sort.
+
+### 4.5 Traversal: which stored rows the knapsack fires on
+
+After a projection step, and after every decision or backtrack of the search,
+the question is whether the knapsack propagator (§7.2) would fire on some
+stored row, and on which. The stored rows are outside the working model, so
+their multipliers are zero; that fixes what "fire" means for them.
+
+**What the knapsack does on a row with multiplier zero.** The LP-based
+propagator on a row is the fractional covering knapsack over its free
+literals, priced by the reduced costs, with the row's multiplier as the price
+of surplus. Its dual value `y` is the marginal cost of covering the reduced
+right-hand side with the cheapest free literals. Its forcings are gated on `y > θ`, and a
+free literal costs less than θ with an integer coefficient of at least one,
+so its ratio is below θ: a row whose multiplier is zero is never *forced* on
+by the knapsack propagator during a θ level. Its conflict needs `y` to exceed
+the row's own multiplier, and that does not happen either — across 414,765
+knapsack solves inside θ levels on `af-synthesis-stb-50-200-5`, `y` never
+once exceeded the multiplier, and in 414,728 of them both were zero because
+literals costing nothing already covered the row's reduced right-hand side.
+(The propagator
+fires inside a θ level only through the slack price of a row whose multiplier
+already exceeds θ: on `af-synthesis-stb-50-200-5`, 1,499 such forcings
+against 377,223 bound forcings and no LP-dual conflict among 33 conflicts; on
+`judgment-aggregation-kemeny-00043`, none against 26.4 million bound forcings
+and 78 conflicts; on `problem.lp` with upper bound 200000, none against 15.4
+million bound forcings and 1,712 conflicts — measured 2026-09-10 with
+`--debug`.) Those figures are for the rows of the working model, not for
+stored rows; what they establish is that the propagator's own criterion is
+inert here, so the traversal needs its own. What a stored row *can* do is bank
+bound through the single-row projection of §6.2: raising its multiplier
+from 0 by `t` gains
+
+    t·l' − Σ_ℓ max(t·a_ℓ − cost(ℓ), 0)
+
+over its unfixed literals, with `l'` the right-hand side left after folding
+the fixed ones. That expression is the Lagrangian of the covering knapsack in the
+multiplier `t`; its maximum is at `t = y`, and by LP duality the maximum
+*equals* the knapsack optimum
+
+    V_r = min { Σ_ℓ cost(ℓ)·ℓ : Σ_ℓ a_ℓ·ℓ ≥ l',  0 ≤ ℓ ≤ 1 }.
+
+So "the knapsack fires on stored row `r`" means `V_r > 0`, and `V_r` is the
+bound that activating `r` banks at once. Afterwards the row has a positive
+multiplier, sits in the working model, and propagates like any other; the
+trie is no longer involved. `V_r = 0` iff the row is satisfiable at zero
+cost, which is the `W₀ ≥ l'` half of the gate of §4.4 without the `a_max`
+term: the knapsack criterion is the LP one, and it is decided by the
+zero-cost weight alone.
+
+**The lifted row's value along a path.** A row stored at node `v` with prefix
+`p₁ … p_d` is, lifted, `C_r + l_r·Σ_i p̄_i ≥ l_r`. Every prefix negation
+carries the coefficient `l_r`, so one of them covers the row by itself and a
+fractional cover never uses two: only the cheapest matters. Write
+
+    cost(p̄_i) = 0   if p̄_i is free at zero cost, or fixed true (p_i refuted)
+               = ∞   if p_i is fixed true (decided, or forced)
+               = the reduced cost of p_i's false side otherwise
+
+and `c(v) = min_i cost(p̄_i)` over the path. `c` is non-increasing down the
+trie, `c(root) = ∞`, and along the current search path `c = ∞`. The lifted
+row's value is the fractional cover of `l'` by the body literals together
+with one extra literal of cost `c(v)` and weight `l_r`:
+
+    V_r(v) = min_{f ∈ [0,1]}  f·c(v) + V_r^body((1 − f)·l')
+
+where `V_r^body(·)` is the body's knapsack value as a function of the
+right-hand side — convex, piecewise linear, computed by the greedy in ratio
+order, and `∞` where the free body literals cannot reach it. Two
+consequences:
+
+- `V_r(v) > 0`  ⟺  `c(v) > 0` and `V_r^body(l') > 0`. One prefix literal
+  free at zero cost kills the row, whatever its body — the "one check" of
+  §4.3, exact for this criterion.
+- `V_r(v) ≤ min( c(v), V_r^body(l') )`, and `V_r(v) = ∞` — the stored row is
+  violated under the current fixings, a conflict inherited from an earlier
+  failure — iff both are `∞`.
+
+**The recurrence.** Define per node the *bottleneck value*
+
+    B(v) = max( max_{r at v} V_r^body(l'_r),  max_{c child of v} min( cost(p̄_c), B(c) ) )
+
+the largest, over rows in the subtrie, of `min(V_r^body, c)` with `c` taken
+over the prefix *below* `v`. It is path-independent, so it is a bottom-up
+quantity with the structure of a widest-path computation: max over rows and
+children, min over edges. With `c(v)` the top-down path minimum:
+
+- the best value of any row in the subtrie of `v` is at most
+  `min( c(v), B(v) )`;
+- **some stored row fires iff `B(root) > 0`**, in `O(1)`;
+- a stored row is violated at the current node iff `B(root) = ∞` along a
+  path of `∞` edges, which the walk finds first.
+
+**Pseudocode.** Per row, keep the right-hand side `l'` and the body's zero-cost
+weight `W₀` (the watched set of §4.4 with the single threshold `l'`), and the
+prefix of its ratio-ordered free literals that the greedy consumes; since
+`l'` is the minimum gap and the coefficients are of the order of reduced
+costs, that prefix is a few literals. Per variable keep an occurrence list:
+the trie edges labelled with it or its negation, and the rows watching it.
+
+    cost(ℓ):                                // price of making literal ℓ true
+        if ℓ fixed true:  return 0
+        if ℓ fixed false: return ∞
+        return reduced cost of ℓ's variable on ℓ's side      // 0 on the cheap side
+
+    cover(items, need):                     // fractional covering knapsack value
+        V ← 0
+        for (cost, a) in items by increasing cost / a:       // zero-cost first
+            take ← min(a, need); V ← V + take · cost / a; need ← need − take
+            if need = 0: return V
+        return ∞                            // the free literals cannot reach `need`
+
+    body_value(r):                          // V_r^body(l'), fixed literals folded
+        l' ← l_r − Σ { a_j : j ∈ body(r), ℓ_j fixed true }
+        if l' ≤ 0: return 0
+        return cover({ (cost(ℓ_j), a_j) : j ∈ body(r), ℓ_j free }, l')
+
+    lifted_value(r, c):                     // V_r(v) with path minimum c = c(v)
+        return cover({ (cost(ℓ_j), a_j) : j ∈ body(r), ℓ_j free } ∪ { (c, l_r) }, l')
+
+    recompute(v):
+        return max( max_{r at v} val[r],  max_{c child of v} min( cost(p̄_c), B(c) ) )
+
+    on_change(x):                           // reduced cost of x moved, or x got fixed/unfixed
+        for each row r watching x:
+            val[r] ← body_value(r); lift(node(r))
+        for each edge (v → c) labelled x or x̄:
+            lift(v)                                          // cost(p̄_c) is read, not stored
+
+    lift(v):                                // propagate a changed value upward
+        loop:
+            new ← recompute(v)
+            if new = B(v): return
+            B(v) ← new
+            if v = root: return
+            v ← parent(v)
+
+    any_fires():
+        return B(root) > 0
+
+    best_rows(τ, out):                      // rows with V_r(v) ≥ τ, best first
+        heap ← { (min(∞, B(root)), root, ∞) }               // (upper bound, node, c(v))
+        while heap not empty:
+            (ub, v, c) ← pop max
+            if ub < τ: return
+            for each row r at v with min(c, val[r]) ≥ τ:
+                V ← lifted_value(r, c)
+                if V ≥ τ: push (r, V) to out
+            for each child c' of v:
+                c'' ← min(c, cost(p̄_{c'}))
+                if min(c'', B(c')) ≥ τ: push (min(c'', B(c')), c', c'') to heap
+
+`on_change` is the single entry point for every event that moves a literal
+between costly, free at zero cost, and fixed: a projection step's dirty
+variables, a reduced-cost or bound-consistency fixing, and a decision or its
+undo in the search. `best_rows` is a best-first search under the bound
+`min(c(v), B(v))`; with `τ` set to the current θ, or to the tolerance, it
+returns the rows whose activation would gain at least that, largest gain
+first, and visits a node only if its subtrie holds one. Activation itself is
+the incremental `add_constraint` of the lifted row followed by the
+single-row projection, which sets the multiplier to `y`.
+
+**Cost.** The root answer is free. The walk is output-sensitive. The
+maintenance is where the work is: per changed variable, its edge occurrences
+and its *watched* row occurrences, then one `lift` per changed value. The
+lift stops at the first node whose bottleneck value does not move, which is
+common: a change below a subtrie whose value is set by a different branch
+does not reach the root, and a change on an edge that is not the minimum of
+its path is absorbed at the parent. `recompute` is linear in the node's rows
+and children, or logarithmic with a heap per node; in a trie of decision
+prefixes the branching is small.
+
+**Example.** Take the two rows of §4.1: `2y + 3z ≥ 2` stored under the prefix
+`x`, `3y + 2z ≥ 3` under `x̄`. Reduced costs: `y` free with cost 2 on its
+true side, `z` costly at 4, `x` at 1 on its true side and 3 on its false
+side. Bodies: the first covers 2 with `y` alone (ratio 1), value 2; the
+second covers 3 with `y` alone (ratio ⅔), value 2. Edges: `cost(x̄) = 3` on
+the edge `x`, `cost(x) = 1` on the edge `x̄`. Then `B(root) = max( min(3, 2),
+min(1, 2) ) = 2 > 0`: something fires. The walk pops the root with bound `∞`,
+pushes the `x` child with bound 2 and the `x̄` child with bound 1, and takes
+them in that order: under `x` the body's `y` at ratio 1 beats the prefix
+literal `x̄` at ratio 3/2, so `V = 2`; under `x̄` the prefix literal `x` at
+ratio ⅓ beats the body's `y` at ⅔ and covers all three units for `V = 1`.
+Activating the first banks 2. Now let `y`'s reduced cost drop to 0: both
+bodies become satisfiable at zero cost (`W₀ = 2 ≥ 2` and `W₀ = 3 ≥ 3`), both
+values fall to 0, `B(root) = 0`, and nothing fires — although the `x̄`-row,
+with `W₀ − a_max = 0 < 3`, would still force `y` under bound propagation at
+a small enough θ.
+
+**The bound-propagation criterion, for contrast.** If a stored row were to
+be activated whenever bound propagation could force one of its literals at
+some θ — the full gate of §4.4, with the `a_max` term — the same structure
+works with counts in place of costs: a row is inert once *two* prefix
+negations are free at zero cost (or one is fixed true), rather than one, and
+a row's requirement is a level in `{0, 1, 2}` instead of a value. That
+criterion activates rows that can act only through multi-row conflict
+analysis, never on their own; the knapsack criterion above activates a row
+exactly when it banks bound by itself, and is the one taken here.
+
+**Merged subtries.** `B(v)` depends only on the subgraph below `v`, so it is
+well-defined on the diagram of §4.3 with shared nodes; `c(v)` is a property
+of the path, and the walk enters a shared node from the path with the
+largest `c`.
+
+### 4.6 Rows that stop paying
+
+A learned row acquires a positive multiplier through the global analysis or
+a single-row projection on it. Then it is part of the certificate and cannot
+be removed without losing bound. It can, however, be **demoted to
+certificate-only**: kept in the dual with its multiplier frozen, removed
+from the propagation matrix — the status derived unit rows already have
+(`solver.rs`, certificate-only rows). The cost of demotion is that no later
+direction can lower that multiplier; the bound stays valid. Rows with a zero
+multiplier are deleted outright, by subtrie, with "propagated recently" as
+the activity signal.
+
+### 4.7 What the derivation needs from the solver
+
+- **Common basis and canonicalization.** The max is valid in any common
+  basis, including the solver's signed-variable form (§4.1), so no complement
+  machinery is needed. What is needed is the canonicalization step before
+  combining — weakening, division, saturation toward a common support — and
+  a per-variable choice of side; both are strength decisions with no
+  soundness exposure.
+- **Integrality and magnitude.** Rays are rational (dyadic denominators of
+  `2^45` occur on the corpus); the max of two rationals rows is rational.
+  Scale to integers and shrink by Chvátal–Gomory division (round
+  coefficients and right-hand side up), which keeps validity and fits `i64`;
+  weakening is not available for the reason in §4.2.
+- **Incumbent dependence.** Leaf rays use the objective cut `obj ≤ ub − 1`,
+  so learned rows are valid relative to the incumbent. Tightening `ub` keeps
+  them valid; relaxing it would not, and the API already forbids relaxing.
+- **Cross-node validity.** A learned row is valid at every node whose path
+  includes its prefix, and — lifted — everywhere. The dual state itself is a
+  valid warm start at every child.
+
+### 4.8 Measure before building
+
+Two numbers are available today. The width of a leaf row is the number of
+variables with nonzero reduced cost at convergence: print it on the corpus,
+with and without an upper bound. The right-hand side is the gap `ub − δ_∅` at
+the node, in units of the smallest coefficient — that ratio says how few
+literals the watched cover needs. Both come from the existing state with no
+search on top.
+
+## 5. Measurement plan (do this first)
+
+Goal: decompose the remaining gap per instance into `LP_opt − δ_∅` (direction
+1's ceiling) and `IP − LP_opt` (direction 2's room), and size directions 3
+and 4 from the converged state.
+
+- Instances: the regression corpus (`instances/regression/`), both the raw
+  rows and the upper-bound rows, plus a slice of MaxSAT-evaluation instances
+  covering clausal, cardinality-encoded and PB inputs, plus the
+  `miplib-2017-interesting.csv` set that completes VAC, plus WCSP instances
+  in the local polytope encoding for direction 3.
+- Reference values: `LP_opt` from HiGHS or SoPlex on the same `.lp` file
+  (SoPlex exact where the rational value matters); IP optimum or best known
+  from SCIP with a time limit, or the MaxSAT-evaluation reference results.
+- For each instance record: converged `δ_∅` (dyadic and oracle backends),
+  `LP_opt`, IP/best-known, wall time of each, and at convergence:
+  - the size of the free support and the number of rows touching it
+    (§1.4 item 1);
+  - the number of variables with nonzero reduced cost and the gap in units of
+    the smallest reduced cost (§4.8);
+  - the share of propagation time in rows a structure detector would claim
+    (§3.4), once a detector exists.
+- From the same runs, the 2a counting diagnostic (§2.1) once it exists: how
+  often rounding would tighten, and the gain delta.
+
+Deliverable: one table, one entry in `NOTEBOOK.md`. It decides the order in
+§6, so nothing there should be started before it exists.
+
+## 6. Recommended order
+
+1. **Measure** (§5). A day or two with HiGHS/SCIP, plus the two counters.
+2. **2a**, starting with the counting diagnostic, then final-aggregate
+   rounding with derived rows in the working model, then reason-side rounding
+   and the two-row MIR experiment. Contained, has a playbook (RoundingSat),
+   fixes §9.4, proof logging is native, and it builds the derived-row
+   lifecycle that 2b, 3 and 4 all need.
+3. **Direction 3**, network/flow species first: self-contained, exact in
+   integers, pays on both axes. The WCSP species next if WCSP inputs are a
+   target; it is pure speed.
+4. **Direction 1 as a Farkas-oracle finisher** (§1.3). Engineering with a
+   hard ceiling (`LP_opt`) and one genuine byproduct — a proof of LP
+   optimality — sized by the §5 numbers.
+5. **Direction 4**, once a search exists to feed it: the gate of §4.4 and
+   the demotion of §4.6 are the parts to build first, on rows learned from
+   the solver's own infeasibility ray, before any trie; the walk of §4.5
+   comes with the trie.
+6. **2b**, cuts-as-preprocessing-rows first to price the families, then in-CA
+   derivation for whichever family paid.
+
+Dependencies: 2a's derived-row lifecycle underlies 2b, 3 (integer-strength
+group explanations, if any) and 4; direction 3's propagator interface is
+the natural host for 4's stored rows. The one thing not to build: an
+in-house simplex with a maintained basis. The projection contract makes an
+external solver a safe oracle, and the certificate never depends on it.
+
+## 7. Open points
+
+Decisions that are still open, or that the discussion so far has not touched:
+
+- **Certificate-only versus working-model rows.** Learned and derived rows
+  can live in either. The rule proposed here — working model while they
+  propagate, certificate-only once they stop, deleted while their multiplier
+  is zero — needs the demotion path built and a policy for when to demote.
+- **Trie keyed by decision prefixes, or by literal sequences?** §4.3 takes
+  the search-tree reading (rows attached to prefixes, valid under them). A
+  trie over the rows' own literal sequences would share bodies instead, and
+  shares nothing unless bodies are canonicalized. The two are not exclusive.
+- **Which internal rows to keep.** The root row is kept as the certificate;
+  internal rows pay only through reuse (§4.1). The cheapest policy is "the
+  rows whose watched cover has ever failed".
+- **Canonicalization before the max.** §4.1 shows the rule is not monotone
+  in its inputs' strength. What to weaken or divide each child toward, and
+  how to pick each variable's side, is the open design question that
+  decides whether the root reaches `IP_opt`; it has the same flavour as
+  RoundingSat's reason-side rounding and should be measured the same way.
+- **Learned rows in the θ schedule.** A wide row with a small right-hand
+  side is exactly the kind of row that fires by knapsack rather than by
+  fixedness (§4.4). Whether that interacts with the rounding-zero and
+  tolerance rules of §6.4 — a learned row could make the final approach to
+  the bound longer, not shorter — is unmeasured.
+- **Explanations through learned rows in the proof log.** The row is a
+  reason like any other once it exists, so the only proof-log question is
+  its own introduction, which is deferred. Internally, the brute-force
+  enumeration the fuzz harness already uses can validate learned rows on
+  small instances, which is the check to have before VeriPB.
+- **Group explanations that are not LP-valid.** Every species in §3.2 has
+  LP-valid duals; a propagator that wants an integer-strength explanation
+  (a Hall set expressed as a CG cut rather than a flow cut) is a derived row
+  and follows 2a's path.
+- **Search-side facts taken as given here:** node-local bounds and
+  backtracking, the child's warm start from the parent's dual, and the
+  policy for restarts. They are assumed easy and are not designed in this
+  document.
