@@ -21,3 +21,5 @@
 /fuzz/corpus
 /fuzz/artifacts
 /fuzz/coverage
+/pb-lp
+/maxsat-2024-lp
