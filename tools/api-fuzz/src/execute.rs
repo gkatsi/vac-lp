@@ -1357,6 +1357,17 @@ mod tests {
         );
         completed.write_json(&path).unwrap();
         vac_lp::api_trace::replay_file(&path).unwrap();
+
+        // The harness reads it back too, so `--replay`, `--seed-trace` and
+        // `--minimize` accept the document form, and it runs as the same program.
+        let read = ApiProgram::read(&path).expect("the harness reads its own document");
+        assert_eq!(
+            format!("{:?}", read.records()),
+            format!("{:?}", completed.records())
+        );
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        execute(&read, trace.path(), &ExecuteConfig::new().without_proof())
+            .expect("its observations hold");
     }
 
     #[test]

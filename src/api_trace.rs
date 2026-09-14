@@ -294,7 +294,10 @@ pub fn replay_file(path: impl AsRef<Path>) -> Result<ReplaySummary, ReplayError>
     replay_records(path, &records)
 }
 
-fn parse_records(input: &str) -> Result<Vec<TraceRecord>, ReplayError> {
+/// Parse a trace in any of the forms a trace is written in: a JSON array of
+/// records, a JSON document `{"records": [...]}` (the formatted form), or NDJSON
+/// with one record per line (the live form).
+pub fn parse_records(input: &str) -> Result<Vec<TraceRecord>, ReplayError> {
     if let Ok(records) = serde_json::from_str::<Vec<TraceRecord>>(input) {
         return Ok(records);
     }

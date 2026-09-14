@@ -139,6 +139,18 @@ fn main() {
     }
 }
 
+/// Whether a file in a seed directory is a trace: NDJSON or a JSON document.
+/// A `.observations.json` sibling is excluded. It records what one backend
+/// reported for the fixture beside it, and as a program it would hold the other
+/// backend to those numbers.
+fn is_trace_file(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    (name.ends_with(".ndjson") || name.ends_with(".json")) && !name.ends_with(".observations.json")
+}
+
 /// The programs a campaign mutates instead of generating, from `--seed-trace`,
 /// `--seed-dir`, or both. Empty when neither was given, which is the generated
 /// campaign.
@@ -160,10 +172,7 @@ fn seed_corpus(options: &Options) -> Vec<ApiProgram> {
     let mut paths: Vec<_> = std::fs::read_dir(directory)
         .unwrap_or_else(|error| fail(&format!("{}: {error}", directory.display())))
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "ndjson")
-        })
+        .filter(|path| is_trace_file(path))
         .collect();
     paths.sort();
     let mut skipped = 0usize;

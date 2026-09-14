@@ -2,7 +2,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-use vac_lp::api_trace::{FORMAT_NAME, FORMAT_VERSION, TraceRecord, TraceSetup};
+use vac_lp::api_trace::{FORMAT_NAME, FORMAT_VERSION, TraceRecord, TraceSetup, parse_records};
 
 /// An action-only API trace. Solve observations are added by execution.
 #[derive(Debug, Clone)]
@@ -65,16 +65,11 @@ impl ApiProgram {
         Ok(())
     }
 
+    /// Read a trace in any form `api_trace` replays: NDJSON as a campaign writes
+    /// it, or the JSON document [`write_json`](Self::write_json) writes.
     pub fn read(path: impl AsRef<Path>) -> Result<Self, String> {
         let input = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-        let records = input
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| !line.trim().is_empty())
-            .map(|(index, line)| {
-                serde_json::from_str(line).map_err(|error| format!("line {}: {error}", index + 1))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let records = parse_records(&input).map_err(|error| error.to_string())?;
         Self::from_records(records)
     }
 
