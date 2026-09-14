@@ -5,6 +5,11 @@ replayed by `tests/api_trace_tests.rs`. Files whose name starts with `crash-`
 reproduce a panic that is still open, so that test replays them without
 requiring them to return. There are none at present.
 
+`tools/api-fuzz/tests/fixtures.rs` also runs each fixture under the fuzzer's
+oracles (proof, witness, pure-LP dual, recorded observations), with certificate
+collection turned on. The few the harness cannot run are listed there with the
+reason, and a listed fixture that starts passing fails the test.
+
 Findings below were produced by `tools/api-fuzz` and shrunk by its minimizer.
 Each was checked against both scalar backends.
 

@@ -37,6 +37,29 @@ impl ApiProgram {
         }
     }
 
+    /// Turn certificate collection on in an imported program that never does.
+    ///
+    /// A minimized fixture usually has it stripped: whatever it reproduces happens
+    /// before proof emission, so shrinking drops the call. Left alone, every
+    /// mutation of that seed fails the proof oracle for a reason that belongs to the
+    /// seed rather than to the solver, which is exactly the noise `is_finding` was
+    /// meant to keep out. The generator opens every program this way, so imports
+    /// join the same lane.
+    pub fn collecting_certificates(self) -> Self {
+        if self
+            .actions()
+            .iter()
+            .any(|action| matches!(action, TraceRecord::SetCollectCertificate { .. }))
+        {
+            return self;
+        }
+        let mut records = Vec::with_capacity(self.records.len() + 1);
+        records.push(self.records[0].clone());
+        records.push(TraceRecord::SetCollectCertificate { enabled: true });
+        records.extend(self.actions().iter().cloned());
+        Self { records }
+    }
+
     pub fn records(&self) -> &[TraceRecord] {
         &self.records
     }

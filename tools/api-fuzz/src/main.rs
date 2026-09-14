@@ -3,8 +3,6 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use vac_lp::api_trace::TraceRecord;
-
 use vac_api_fuzz::{
     ApiProgram, Coverage, DEFAULT_TIMEOUT, Derived, ExecuteConfig, ExecutionFailure, FfiOutcome,
     GenerateConfig, Isolated, Reproducer, backend, check_determinism, check_ffi_contract,
@@ -179,7 +177,7 @@ fn seed_corpus(options: &Options) -> Vec<ApiProgram> {
     for path in paths {
         match ApiProgram::read(&path) {
             Ok(program) if program_is_valid(program.actions()) => {
-                corpus.push(collecting_certificates(program));
+                corpus.push(program.collecting_certificates());
             }
             _ => skipped += 1,
         }
@@ -236,29 +234,6 @@ fn validate_corpus(directory: &Path, options: &Options, config: &ExecuteConfig) 
     }
     campaign.report(entries.len() as u64, options.coverage_detail);
     std::process::exit(i32::from(campaign.failures != 0));
-}
-
-/// Turn certificate collection on in an imported program that never does.
-///
-/// A minimized fixture usually has it stripped: whatever it reproduces happens
-/// before proof emission, so shrinking drops the call. Left alone, every
-/// mutation of that seed fails the proof oracle for a reason that belongs to the
-/// seed rather than to the solver, which is exactly the noise `is_finding` was
-/// meant to keep out. The generator opens every program this way, so imports
-/// join the same lane.
-fn collecting_certificates(program: ApiProgram) -> ApiProgram {
-    if program
-        .actions()
-        .iter()
-        .any(|action| matches!(action, TraceRecord::SetCollectCertificate { .. }))
-    {
-        return program;
-    }
-    let mut records = Vec::with_capacity(program.records().len() + 1);
-    records.push(program.records()[0].clone());
-    records.push(TraceRecord::SetCollectCertificate { enabled: true });
-    records.extend(program.actions().iter().cloned());
-    ApiProgram::from_records(records).expect("the imported header is unchanged")
 }
 
 /// Which alternative histories this seed runs. Every program derives the same
