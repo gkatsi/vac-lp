@@ -44,7 +44,10 @@ fn a_child_replays_a_program_and_reports_what_it_checked() {
     // The counts are the point: an isolating campaign never sees the solves
     // itself, and reports what the child checked on its behalf.
     assert!(checkpoints > 0, "the child reported no solve checkpoints");
-    assert_eq!(proofs, 1, "the child reported no proof");
+    assert_eq!(
+        proofs, checkpoints,
+        "the child certified every solve it checked"
+    );
 }
 
 /// A child given a program it cannot run reports a classification, not a crash

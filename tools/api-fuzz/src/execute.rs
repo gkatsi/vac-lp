@@ -26,19 +26,29 @@ pub struct SolveCheckpoint {
     pub result: TraceSolveResult,
     pub lower_bound: Rational,
     pub exact_lp_bound: Option<BigRational>,
+    /// The checked proof of this solve's bound. `None` when the build has no
+    /// linked checker, when the caller turned proofs off, or when emitting the
+    /// proof failed with a classification the caller tolerates.
+    pub proof: Option<ProofCheck>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ExecutionReport {
     pub completed_trace: ApiProgram,
     pub checkpoints: Vec<SolveCheckpoint>,
-    /// The proof of the bound the program ends on, checked once. `None` when
-    /// the program performed no solve, or when emitting it failed with a
-    /// tolerated classification.
-    pub proof: Option<ProofCheck>,
     /// Failures whose classification the caller asked to tolerate. Execution
     /// continued past them so later actions still reach the other oracles.
     pub tolerated: Vec<ExecutionFailure>,
+}
+
+impl ExecutionReport {
+    /// How many of the program's solves had their bound certified.
+    pub fn proofs(&self) -> usize {
+        self.checkpoints
+            .iter()
+            .filter(|checkpoint| checkpoint.proof.is_some())
+            .count()
+    }
 }
 
 /// Driver configuration. Tolerated classifications keep a campaign useful once
@@ -190,7 +200,6 @@ pub fn execute_in_memory(
     let mut completed = Vec::new();
     let RunOutput {
         checkpoints,
-        proof,
         tolerated,
     } = catch_panics(|| run_actions(program, budget, config, &mut completed))??;
 
@@ -198,7 +207,6 @@ pub fn execute_in_memory(
         completed_trace: ApiProgram::from_records(completed)
             .expect("executor preserves the trace header and record schema"),
         checkpoints,
-        proof,
         tolerated,
     })
 }
@@ -284,7 +292,6 @@ fn record_json(record: &TraceRecord) -> String {
 
 struct RunOutput {
     checkpoints: Vec<SolveCheckpoint>,
-    proof: Option<ProofCheck>,
     tolerated: Vec<ExecutionFailure>,
 }
 
@@ -307,8 +314,6 @@ fn run_actions(
     completed.push(program.records()[0].clone());
     let mut checkpoints = Vec::new();
     let mut tolerated = Vec::new();
-    // Index of the last solve, which the end-of-program proof certifies.
-    let mut last_solve = None;
     // The bound the previous solve reported, and whether anything at all has
     // happened since. Two solves with nothing in between see the same model
     // from the same retained state, so the second cannot report less: the
@@ -372,7 +377,6 @@ fn run_actions(
 
         if let Some(result) = solve_result {
             let observation = observation(&solver, result);
-            last_solve = Some(action_index);
             match check_solve(
                 &solver,
                 &model,
@@ -380,7 +384,7 @@ fn run_actions(
                 action_index,
                 result,
             ) {
-                Ok(checkpoint) => {
+                Ok(mut checkpoint) => {
                     if let Some(previous) = previous_bound.filter(|_| !changed_since_solve)
                         && checkpoint.lower_bound < previous
                     {
@@ -399,6 +403,19 @@ fn run_actions(
                         }
                     }
                     previous_bound = Some(checkpoint.lower_bound);
+                    // Certify this solve's bound now, while the solver still
+                    // describes the state that produced it: a later edit would
+                    // make the proof unemittable, and a later solve would
+                    // replace the bound with its own.
+                    if config.proof {
+                        match check_proof(&solver, action_index) {
+                            Ok(proof) => checkpoint.proof = proof,
+                            Err(failure) if config.tolerates(failure.kind) => {
+                                tolerated.push(failure);
+                            }
+                            Err(failure) => return Err(failure),
+                        }
+                    }
                     checkpoints.push(checkpoint);
                 }
                 Err(failure) if config.tolerates(failure.kind) => tolerated.push(failure),
@@ -411,25 +428,8 @@ fn run_actions(
         }
     }
 
-    // A sequence of incremental solves yields one proof, of the bound the
-    // sequence ends on — the way a consumer of proof logging uses it. Emitting
-    // one per solve would check states no caller observes and would spend a
-    // checker process on each.
-    let proof = match last_solve.filter(|_| config.proof) {
-        None => None,
-        Some(action_index) => match check_proof(&solver, action_index) {
-            Ok(check) => check,
-            Err(failure) if config.tolerates(failure.kind) => {
-                tolerated.push(failure);
-                None
-            }
-            Err(failure) => return Err(failure),
-        },
-    };
-
     Ok(RunOutput {
         checkpoints,
-        proof,
         tolerated,
     })
 }
@@ -468,8 +468,9 @@ pub(crate) fn catch_panics<T>(body: impl FnOnce() -> T) -> Result<T, ExecutionFa
     })
 }
 
-/// Run the oracles that apply to one completed solve. The proof of the bound is
-/// not among them: it is checked once for the whole program, by [`check_proof`].
+/// Run the oracles that apply to one completed solve, other than the proof of
+/// the bound: the caller adds that, from [`check_proof`], to the checkpoint
+/// this returns.
 fn check_solve(
     solver: &Solver,
     model: &ModelState,
@@ -524,6 +525,7 @@ fn check_solve(
         result: result.into(),
         lower_bound: solver.lower_bound(),
         exact_lp_bound,
+        proof: None,
     })
 }
 
@@ -920,7 +922,7 @@ mod tests {
             "the pure-LP dual validated"
         );
         assert!(
-            report.proof.is_some(),
+            report.checkpoints[0].proof.is_some(),
             "the reconstructed bound is certified"
         );
         vac_lp::api_trace::replay_file(trace.path()).unwrap();
@@ -942,10 +944,7 @@ mod tests {
         let report = execute(&program, trace.path(), &config).unwrap();
         assert_eq!(report.tolerated.len(), 1, "the failed check was recorded");
         assert_eq!(report.tolerated[0].kind, "CertificateNotCollected");
-        assert!(
-            report.proof.is_none(),
-            "no verified proof survives the failure"
-        );
+        assert_eq!(report.proofs(), 0, "no verified proof survives the failure");
         vac_lp::api_trace::replay_file(trace.path()).unwrap();
     }
 
@@ -1103,7 +1102,11 @@ mod tests {
             let trace = tempfile::NamedTempFile::new().unwrap();
             let report = execute(&program, trace.path(), &ExecuteConfig::new()).unwrap();
             assert!(!report.checkpoints.is_empty());
-            assert!(report.proof.is_some(), "the program's bound is certified");
+            assert_eq!(
+                report.proofs(),
+                report.checkpoints.len(),
+                "every solve the program ran is certified"
+            );
             vac_lp::api_trace::replay_file(trace.path()).unwrap();
         }
     }

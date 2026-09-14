@@ -446,7 +446,7 @@ impl Campaign {
         match execute(program, artifact, config) {
             Ok(report) => {
                 self.checkpoints += report.checkpoints.len();
-                self.proofs += usize::from(report.proof.is_some());
+                self.proofs += report.proofs();
                 for failure in &report.tolerated {
                     *self.tolerated.entry(failure.fingerprint()).or_default() += 1;
                 }
@@ -829,7 +829,7 @@ fn replay(path: &Path, options: &Options) -> ! {
         "{}: pass checkpoints={} proofs={}",
         backend(),
         report.checkpoints.len(),
-        usize::from(report.proof.is_some())
+        report.proofs()
     );
     std::process::exit(0)
 }

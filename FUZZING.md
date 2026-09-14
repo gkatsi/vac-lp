@@ -310,22 +310,27 @@ These checks are cheap and should run after every action:
 ### 5.2 VeriPB integer lower-bound oracle
 
 The primary soundness oracle is the existing VeriPB proof path, not a search for
-the true integer optimum. Generated runs enable certificate collection. Once the
-program's actions are exhausted, the driver calls `Solver::write_prooflog` and
-runs VeriPB over the emitted OPB model and PBP proof.
+the true integer optimum. Generated runs enable certificate collection. After
+every solve, the driver calls `Solver::write_prooflog` and checks the emitted
+OPB model and PBP proof.
 
-The proof is emitted **once per program, for the bound the program ends on**,
-because that is how proof logging is used: a sequence of incremental solves
-yields one proof of the final bound, not one proof per solve. Emitting per solve
-would check intermediate states no consumer observes, and would spend a checker
-process on each. The oracles that do apply per solve — the planted incumbent and
-the exact pure-LP dual — still run at every solve.
+The proof is emitted **per solve**, not once for the program. A consumer of
+proof logging asks for one proof, of the bound its sequence of solves ends on,
+and for a long time the fuzzer imitated that — which meant a wrong bound
+reported by any but the last solve of a program was certified by nothing, and
+survived as long as a later solve raised the bound over it. Certifying each
+solve is what closes that: it costs one emission and one check per solve
+(13 µs + 26 µs against 74 µs to run a whole generated program — a 2000-run
+campaign checks 81178 proofs where it used to check 8000, for 5.8 s of wall
+clock against 4.0 s), and each is checked in the state that produced it, so a
+proof is never emitted over a model edited since its solve.
 
 The checker runs **in this process**, as a library dependency pinned to a
 revision in `tools/api-fuzz/Cargo.toml`. Checking a generated program's proof
 takes tens of microseconds; spawning `veripb` takes milliseconds, nearly all of
 it exec() before the process reads a byte (measured: 26 µs against 4.2 ms per
-proof over 2000 generated programs). Nothing skips when no checker binary is on
+proof over 2000 generated programs). That gap is what makes per-solve
+certification affordable at all. Nothing skips when no checker binary is on
 `PATH`, and the pin is what keeps a checker change from reaching the oracle
 without a deliberate bump.
 
@@ -1048,8 +1053,8 @@ The first usable fuzzer should satisfy all of the following:
 
 1. A seed deterministically produces the same input trace.
 2. Every generated trace is structurally valid and replayable.
-3. Every program's bound is checked by VeriPB, at the scope §5.2 documents:
-   one proof per program, of the bound it ends on.
+3. Every bound a solve reports is checked by VeriPB, at the scope §5.2
+   documents: one proof per solve, in the state that produced it.
 4. Every finite pure-LP bound is reconstructed and validated exactly with
    `BigRational`.
 5. `add_constraint`, `modify_constraint`, `decompose_slack`, upper-bound
