@@ -343,8 +343,13 @@ pub(crate) fn repair_actions(actions: &[TraceRecord]) -> Vec<TraceRecord> {
                 // The incumbent names variables by ID, so it is renumbered with
                 // them. A shrink that dropped one of them leaves a solution the
                 // program no longer has: the cutoff keeps its value and reverts
-                // to an assumption, which the witness (now cheaper by the
-                // dropped variable) still beats.
+                // to an assumption. The witness, cheaper by the dropped
+                // variable's objective, beats that cutoff only when the
+                // objective was positive. When it was zero the witness sits at
+                // the cutoff, the mirror refuses the bare cutoff as harness-only,
+                // and the candidate is discarded. That costs a shrink, not a
+                // false finding. The dropped record is gone by now, so its
+                // objective cannot be read here to keep the cutoff justified.
                 let remapped: Option<Vec<u32>> = incumbent
                     .iter()
                     .map(|var| variables.get(var).copied())
