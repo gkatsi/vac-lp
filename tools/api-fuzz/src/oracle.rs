@@ -1,6 +1,4 @@
 use std::fmt;
-use std::path::Path;
-use std::process::Command;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -8,7 +6,10 @@ use num_traits::Zero;
 use vac_lp::model::ConstraintId;
 use vac_lp::rational::Rational;
 use vac_lp::solver::Solver;
+#[cfg(feature = "checker")]
 use vac_lp::vac::ProofSummary;
+#[cfg(feature = "checker")]
+use veripb::{Bound, CheckerConfig, FormulaFormat, IncrementalChecker};
 
 use crate::ModelState;
 
@@ -28,71 +29,101 @@ pub enum ProofCheck {
     Rejected {
         output: String,
     },
-    Unavailable {
-        error: String,
-    },
 }
 
-/// Whether the proof checker can be invoked at all. Tests and campaigns that
-/// require certified solves are skipped when it is absent.
-pub fn proof_checker_available(veripb: &Path) -> bool {
-    Command::new(veripb)
-        .arg("--help")
-        .output()
-        .is_ok_and(|output| output.status.success())
-}
-
-/// Whether a checker run reports the proof as established.
+#[cfg(feature = "checker")]
+/// Whether the proof declares an unchecked axiom (VeriPB rule `a`).
 ///
-/// The checker concludes with `s VERIFIED ...` for a derivation it checked
-/// outright and `s UNDER ASSERTIONS ...` for one that rests on an unchecked
-/// axiom. The emitter reports whether it wrote such an axiom, and the two must
-/// agree: an `UNDER ASSERTIONS` verdict on a derivation that declares no axiom
-/// means the bound rests on an assumption the fuzzer never sanctioned, which is
-/// a finding rather than a pass. `s VERIFIED` is accepted either way, since
-/// checkers before the conclusion split report it in both cases.
-fn proof_accepted(output: &str, used_unchecked_axiom: bool) -> bool {
-    output.contains("s VERIFIED") || (used_unchecked_axiom && output.contains("s UNDER ASSERTIONS"))
+/// The emitter reports the same thing in [`ProofSummary::used_unchecked_axiom`],
+/// and the two must agree: a proof that rests on an axiom the emitter does not
+/// declare is a bound the fuzzer never sanctioned. The checker settles this in
+/// its own `s UNDER ASSERTIONS` verdict but does not expose the flag behind it,
+/// so the reading is taken from the emitted proof, whose grammar is ours: the
+/// emitter writes exactly one rule that begins with `a`.
+fn declares_axiom(pbp: &[u8]) -> bool {
+    pbp.split(|byte| *byte == b'\n')
+        .any(|line| line.first() == Some(&b'a'))
 }
 
-pub fn verify_proof(veripb: &Path, opb: &[u8], pbp: &[u8], summary: &ProofSummary) -> ProofCheck {
-    let directory = match tempfile::tempdir() {
-        Ok(directory) => directory,
-        Err(error) => {
-            return ProofCheck::Unavailable {
-                error: error.to_string(),
-            };
-        }
-    };
-    let opb_path = directory.path().join("instance.opb");
-    let pbp_path = directory.path().join("proof.pbp");
-    if let Err(error) = std::fs::write(&opb_path, opb).and_then(|()| std::fs::write(&pbp_path, pbp))
-    {
-        return ProofCheck::Unavailable {
-            error: error.to_string(),
+#[cfg(feature = "checker")]
+/// Check a proof of the bound a solve reported, in this process.
+///
+/// The checker runs as a library rather than as a child process: a generated
+/// program's proof checks in tens of microseconds, where spawning `veripb`
+/// costs milliseconds of exec() before it reads a byte. That is what lets every
+/// solve be certified instead of only the last one of a program.
+pub fn verify_proof(opb: &[u8], pbp: &[u8], summary: &ProofSummary) -> ProofCheck {
+    if declares_axiom(pbp) != summary.used_unchecked_axiom {
+        return ProofCheck::Rejected {
+            output: format!(
+                "emitter reported used_unchecked_axiom={} for a proof that {} one",
+                summary.used_unchecked_axiom,
+                if summary.used_unchecked_axiom {
+                    "writes no"
+                } else {
+                    "writes"
+                }
+            ),
         };
     }
-    let output = match Command::new(veripb).arg(&opb_path).arg(&pbp_path).output() {
-        Ok(output) => output,
+    let config = CheckerConfig::default();
+    let mut checker = match IncrementalChecker::from_bytes(opb, FormulaFormat::OPB, &config) {
+        Ok(checker) => checker,
         Err(error) => {
-            return ProofCheck::Unavailable {
-                error: error.to_string(),
+            return ProofCheck::Rejected {
+                output: format!("the emitted OPB did not load: {error}"),
             };
         }
     };
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    if output.status.success() && proof_accepted(&combined, summary.used_unchecked_axiom) {
-        ProofCheck::Verified {
-            used_unchecked_axiom: summary.used_unchecked_axiom,
-            lower_bound: summary.lower_bound.clone(),
-            infeasible: summary.infeasible,
+    if let Err(error) = checker.feed(pbp) {
+        return ProofCheck::Rejected {
+            output: error.to_string(),
+        };
+    }
+    if let Err(error) = checker.finalize() {
+        return ProofCheck::Rejected {
+            output: error.to_string(),
+        };
+    }
+    let Some(conclusion) = checker.verified_conclusion() else {
+        return ProofCheck::Rejected {
+            output: "the proof ended without a checked conclusion".to_owned(),
+        };
+    };
+    // The conclusion the emitter writes is `BOUNDS <lb> INF`, or `BOUNDS INF
+    // INF` for an unconditional refutation. Requiring the checked bound to be
+    // the bound the solver claimed is stronger than reading a verdict line:
+    // a proof that checks for a *different* bound certifies nothing about the
+    // solve that produced it.
+    match &conclusion.lower_bound {
+        Some(Bound::Bounded(checked)) => {
+            let checked: BigInt = checked
+                .to_string()
+                .parse()
+                .expect("a checked bound is an integer");
+            if checked != summary.lower_bound {
+                return ProofCheck::Rejected {
+                    output: format!(
+                        "the proof checks for lower bound {checked}, the solve claimed {}",
+                        summary.lower_bound
+                    ),
+                };
+            }
         }
-    } else {
-        ProofCheck::Rejected { output: combined }
+        Some(Bound::Unbounded) if summary.infeasible => {}
+        bound => {
+            return ProofCheck::Rejected {
+                output: format!(
+                    "conclusion lower bound {bound:?} does not match a claim of {}",
+                    summary.lower_bound
+                ),
+            };
+        }
+    }
+    ProofCheck::Verified {
+        used_unchecked_axiom: summary.used_unchecked_axiom,
+        lower_bound: summary.lower_bound.clone(),
+        infeasible: summary.infeasible,
     }
 }
 

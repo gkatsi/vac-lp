@@ -4,8 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["dyadic"]
+default = ["dyadic", "checker"]
 dyadic = ["vac-lp/dyadic"]
+# Link the proof checker into this binary rather than spawning it. On by
+# default: an in-process check of a generated program's proof costs ~26 µs
+# against ~4.2 ms for a `veripb` process, nearly all of which is exec(). The
+# libFuzzer target builds without it, so the coverage-instrumented binary never
+# contains the checker — see FUZZING.md §10.2.
+checker = ["dep:veripb"]
 
 [dependencies]
 num-bigint = "0.4"
@@ -14,3 +20,7 @@ num-traits = "0.2"
 serde_json = "1"
 tempfile = "3"
 vac-lp = { path = "../..", default-features = false }
+# Pinned to a revision, like the `veripb` install in `.gitlab-ci.yml`: the
+# checker's verdict vocabulary is part of the oracle, so a checker change must
+# not reach the fuzzer without a deliberate bump.
+veripb = { git = "https://gitlab.com/gkatsi/VeriPB.git", rev = "b24da8f7937256ebc57ca77092946815c297b483", optional = true }

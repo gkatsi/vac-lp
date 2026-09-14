@@ -45,8 +45,8 @@ pub use generate::{Choices, GenerateConfig, generate, generate_from_bytes, gener
 pub use isolate::{DEFAULT_TIMEOUT, Isolated, replay_command, run_isolated};
 pub use minimize::{MinimizeError, Reproducer, minimize_failure, minimize_failure_with};
 pub use mutate::mutate;
-pub use oracle::{
-    DualValidationError, ProofCheck, proof_checker_available, validate_pure_lp_dual, verify_proof,
-};
+#[cfg(feature = "checker")]
+pub use oracle::verify_proof;
+pub use oracle::{DualValidationError, ProofCheck, validate_pure_lp_dual};
 pub use program::ApiProgram;
 pub use state::{ModelError, ModelState, RejectKind, program_is_valid};

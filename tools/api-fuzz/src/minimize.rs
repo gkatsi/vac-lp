@@ -45,13 +45,8 @@ impl Trials<'_> {
                     return false;
                 }
                 let artifacts = self.candidate.parent().unwrap_or(Path::new("."));
-                let command = replay_command(
-                    binary,
-                    &self.candidate,
-                    artifacts,
-                    &self.config.veripb,
-                    &self.config.tolerate,
-                );
+                let command =
+                    replay_command(binary, &self.candidate, artifacts, &self.config.tolerate);
                 // A child that cannot be spawned at all says nothing about the
                 // candidate, so the trial is not taken as a reproduction.
                 run_isolated(command, *timeout).is_ok_and(|outcome| outcome.kind() == self.expected)
@@ -87,21 +82,19 @@ impl std::error::Error for MinimizeError {}
 pub fn minimize_failure(
     program: &ApiProgram,
     expected_kind: &str,
-    veripb: &Path,
 ) -> Result<ApiProgram, MinimizeError> {
-    minimize_failure_with(program, expected_kind, veripb, &Reproducer::InProcess)
+    minimize_failure_with(program, expected_kind, &Reproducer::InProcess)
 }
 
 pub fn minimize_failure_with(
     program: &ApiProgram,
     expected_kind: &str,
-    veripb: &Path,
     reproducer: &Reproducer,
 ) -> Result<ApiProgram, MinimizeError> {
     let temporary = tempfile::tempdir().map_err(|error| MinimizeError(error.to_string()))?;
     let trials = Trials {
         expected: expected_kind,
-        config: ExecuteConfig::new(veripb),
+        config: ExecuteConfig::new(),
         candidate: temporary.path().join("candidate.ndjson"),
         reproducer,
     };
@@ -377,10 +370,12 @@ mod tests {
 
     /// End-to-end shrink of a padded failing trace. A solve without certificate
     /// collection cannot be certified by construction, so it anchors the shrink
-    /// without depending on a solver defect and without running the checker.
+    /// without depending on a solver defect: the emitter rejects it before the
+    /// checker sees a byte. The anchor is still the proof path, which only the
+    /// `checker` feature turns on.
+    #[cfg(feature = "checker")]
     #[test]
     fn minimizes_a_padded_failure_to_the_fixture() {
-        let veripb = Path::new("veripb");
         // Toggles that leave collection off, so the failure persists while ddmin
         // strips them. Enabling dual verification would *turn collection on*, so
         // that toggle is only useful here in its disabled form.
@@ -389,7 +384,7 @@ mod tests {
         padded.push(TraceRecord::SetFoldMin { value: 5 });
         padded.push(TraceRecord::Solve);
 
-        let minimized = minimize_failure(&padded, "CertificateNotCollected", veripb).unwrap();
+        let minimized = minimize_failure(&padded, "CertificateNotCollected").unwrap();
         assert!(
             !minimized.actions().iter().any(|record| matches!(
                 record,

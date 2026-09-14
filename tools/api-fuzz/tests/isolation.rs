@@ -9,23 +9,13 @@
 use std::path::Path;
 use std::time::Duration;
 
-use vac_api_fuzz::{GenerateConfig, Isolated, generate, replay_command, run_isolated};
-
-fn proof_checker() -> Option<&'static Path> {
-    let veripb = Path::new("veripb");
-    if vac_api_fuzz::proof_checker_available(veripb) {
-        Some(veripb)
-    } else {
-        eprintln!("skipping: veripb is not available");
-        None
-    }
-}
+#[cfg(feature = "checker")]
+use vac_api_fuzz::{GenerateConfig, Isolated, generate};
+use vac_api_fuzz::{replay_command, run_isolated};
 
 #[test]
+#[cfg(feature = "checker")]
 fn a_child_replays_a_program_and_reports_what_it_checked() {
-    let Some(veripb) = proof_checker() else {
-        return;
-    };
     let directory = tempfile::tempdir().unwrap();
     let trace = directory.path().join("program.ndjson");
     let program = generate(
@@ -41,7 +31,6 @@ fn a_child_replays_a_program_and_reports_what_it_checked() {
         Path::new(env!("CARGO_BIN_EXE_vac-api-fuzz")),
         &trace,
         directory.path(),
-        veripb,
         &[],
     );
     let outcome = run_isolated(command, Duration::from_secs(120)).unwrap();
@@ -62,9 +51,6 @@ fn a_child_replays_a_program_and_reports_what_it_checked() {
 /// of its own — and the parent reads it back as one.
 #[test]
 fn a_child_reports_a_failure_the_parent_can_classify() {
-    let Some(veripb) = proof_checker() else {
-        return;
-    };
     let directory = tempfile::tempdir().unwrap();
     let trace = directory.path().join("not-a-program.ndjson");
     std::fs::write(&trace, "{\"record\":\"solve\"}\n").unwrap();
@@ -73,7 +59,6 @@ fn a_child_reports_a_failure_the_parent_can_classify() {
         Path::new(env!("CARGO_BIN_EXE_vac-api-fuzz")),
         &trace,
         directory.path(),
-        veripb,
         &[],
     );
     let outcome = run_isolated(command, Duration::from_secs(60)).unwrap();

@@ -321,13 +321,23 @@ would check intermediate states no consumer observes, and would spend a checker
 process on each. The oracles that do apply per solve — the planted incumbent and
 the exact pure-LP dual — still run at every solve.
 
-The checker is external, so its verdict vocabulary is part of the oracle: a
-derivation checked outright concludes `s VERIFIED`, while one resting on an
-unchecked axiom concludes `s UNDER ASSERTIONS`. The driver accepts the latter
-only when the emitter reports that it wrote such an axiom, so an unsanctioned
-assumption is a finding rather than a pass. CI therefore pins the checker to a
-commit rather than tracking a branch; without it on `PATH` every certified
-check skips silently.
+The checker runs **in this process**, as a library dependency pinned to a
+revision in `tools/api-fuzz/Cargo.toml`. Checking a generated program's proof
+takes tens of microseconds; spawning `veripb` takes milliseconds, nearly all of
+it exec() before the process reads a byte (measured: 26 µs against 4.2 ms per
+proof over 2000 generated programs). Nothing skips when no checker binary is on
+`PATH`, and the pin is what keeps a checker change from reaching the oracle
+without a deliberate bump.
+
+Two things are checked, not one. The conclusion the checker verified must name
+the bound the solve claimed — a proof that checks out for a *different* bound
+certifies nothing about the solve that produced it. And an unchecked axiom must
+have been declared: the emitter reports whether it wrote one, the proof is read
+for whether it contains one, and they must agree, so a bound resting on an
+assumption the fuzzer never sanctioned is a finding rather than a pass. That
+last reading comes from the proof rather than from the checker's `s UNDER
+ASSERTIONS` verdict only because the library exposes the checked conclusion and
+not the assertion flag behind it.
 
 For a finite reported rational bound `L`, the checked claim is
 
@@ -771,9 +781,20 @@ campaign wraps silently where this one panics, and the first defect this target
 found was an unchecked subtraction that only a checked build reports.
 
 The target runs the cheap in-process oracles only: the model mirror, incumbent
-witnesses, the exact dual validator in pure-LP mode, and panics. VeriPB is an
-external process per program and would cost three orders of magnitude of
-throughput, so proof checking happens in a second stage over the saved corpus:
+witnesses, the exact dual validator in pure-LP mode, and panics. The proof
+checker is left out of this binary on purpose, and `fuzz/Cargo.toml` takes
+`vac-api-fuzz` with `default-features = false` to enforce it: everything
+cargo-fuzz compiles is instrumented, so a linked checker would report its own
+coverage, and libFuzzer would spend mutations reaching VeriPB rules instead of
+solver states. (rustc exposes no per-crate sancov ignorelist — `-Cllvm-args`
+has no such option, and per-package `profile.rustflags` are appended *before*
+the global ones, so they cannot switch instrumentation back off. Leaving the
+checker out of the dependency graph is the ignore list.)
+
+Cost is not the reason: an in-process check of one of these proofs costs ~26 µs
+against ~74 µs to run the program itself. Proof checking therefore happens in a
+second stage over the saved corpus, which certifies every solve of every entry
+libFuzzer kept:
 
 ```bash
 cargo run --release -p vac-api-fuzz -- --corpus-dir fuzz/corpus/api_program

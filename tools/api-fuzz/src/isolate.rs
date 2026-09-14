@@ -87,7 +87,6 @@ pub fn replay_command(
     binary: &Path,
     trace: &Path,
     artifacts: &Path,
-    veripb: &Path,
     tolerate: &[String],
 ) -> Command {
     let mut command = Command::new(binary);
@@ -95,9 +94,7 @@ pub fn replay_command(
         .arg("--replay")
         .arg(trace)
         .arg("--artifacts")
-        .arg(artifacts)
-        .arg("--veripb")
-        .arg(veripb);
+        .arg(artifacts);
     for kind in tolerate {
         command.arg("--tolerate").arg(kind);
     }

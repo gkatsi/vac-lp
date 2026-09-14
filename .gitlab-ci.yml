@@ -85,7 +85,10 @@ test-rational:
     - rustup component add rustfmt clippy
     - !reference [.veripb, script]
   script:
-    - cargo test --workspace --no-default-features --target-dir target/rational
+    # `--no-default-features` selects the backend, and would also drop the
+    # fuzzer's linked proof checker, so that feature is asked for by name.
+    - cargo test --workspace --no-default-features --features vac-api-fuzz/checker
+      --target-dir target/rational
 
 binary-smoke:
   stage: test

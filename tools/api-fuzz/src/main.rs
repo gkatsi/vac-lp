@@ -22,7 +22,6 @@ struct Options {
     generate: GenerateConfig,
     artifacts: PathBuf,
     failures: PathBuf,
-    veripb: PathBuf,
     keep_successes: bool,
     minimize: Option<PathBuf>,
     seed_trace: Option<PathBuf>,
@@ -62,7 +61,6 @@ impl Default for Options {
             generate: GenerateConfig::default(),
             artifacts: PathBuf::from("target/api-fuzz"),
             failures: PathBuf::from("instances/incremental-fixtures"),
-            veripb: PathBuf::from("veripb"),
             keep_successes: false,
             minimize: None,
             seed_trace: None,
@@ -99,7 +97,7 @@ fn main() {
     if let Some(path) = &options.minimize {
         minimize(path, &options);
     }
-    let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
+    let config = ExecuteConfig::new().tolerating(options.tolerate.clone());
     if let Some(directory) = &options.corpus_dir {
         validate_corpus(directory, &options, &config);
     }
@@ -509,13 +507,7 @@ impl Campaign {
             fail(&format!("{}: {error}", artifact.display()));
         });
         self.programs += 1;
-        let command = replay_command(
-            &binary,
-            artifact,
-            &options.artifacts,
-            &options.veripb,
-            &options.tolerate,
-        );
+        let command = replay_command(&binary, artifact, &options.artifacts, &options.tolerate);
         let outcome = run_isolated(command, options.timeout)
             .unwrap_or_else(|error| fail(&format!("cannot run {}: {error}", binary.display())));
         // A fixture is named for the backend that found it, since that is the
@@ -574,13 +566,7 @@ impl Campaign {
         });
         let binary = std::env::current_exe()
             .unwrap_or_else(|error| fail(&format!("cannot find this executable: {error}")));
-        let command = replay_command(
-            &binary,
-            artifact,
-            &options.artifacts,
-            &options.veripb,
-            &options.tolerate,
-        );
+        let command = replay_command(&binary, artifact, &options.artifacts, &options.tolerate);
         let outcome = run_isolated(command, options.timeout)
             .unwrap_or_else(|error| fail(&format!("cannot run {}: {error}", binary.display())));
         match &outcome {
@@ -632,27 +618,26 @@ impl Campaign {
         }
         let kind = error.kind.to_ascii_lowercase().replace('_', "-");
         let fixture = options.failures.join(format!("{kind}-{label}.ndjson"));
-        let preserved =
-            match minimize_failure_with(program, &error.kind, &options.veripb, reproducer) {
-                Ok(minimized) => {
-                    minimized
-                        .write_ndjson(&fixture)
-                        .unwrap_or_else(|write_error| {
-                            fail(&format!("{}: {write_error}", fixture.display()));
-                        });
-                    Some(minimized)
-                }
-                Err(_) => {
-                    std::fs::copy(artifact, &fixture).unwrap_or_else(|copy_error| {
-                        fail(&format!(
-                            "failed to preserve {} as {}: {copy_error}",
-                            artifact.display(),
-                            fixture.display()
-                        ));
+        let preserved = match minimize_failure_with(program, &error.kind, reproducer) {
+            Ok(minimized) => {
+                minimized
+                    .write_ndjson(&fixture)
+                    .unwrap_or_else(|write_error| {
+                        fail(&format!("{}: {write_error}", fixture.display()));
                     });
-                    ApiProgram::read(&fixture).ok()
-                }
-            };
+                Some(minimized)
+            }
+            Err(_) => {
+                std::fs::copy(artifact, &fixture).unwrap_or_else(|copy_error| {
+                    fail(&format!(
+                        "failed to preserve {} as {}: {copy_error}",
+                        artifact.display(),
+                        fixture.display()
+                    ));
+                });
+                ApiProgram::read(&fixture).ok()
+            }
+        };
         if let Some(preserved) = &preserved {
             write_observations(preserved, &fixture, options);
         }
@@ -702,7 +687,6 @@ fn parse_args() -> Result<Options, String> {
             Some("--budget") => options.generate.budget = value(&mut args, "--budget")?,
             Some("--artifacts") => options.artifacts = path_value(&mut args, "--artifacts")?,
             Some("--failures") => options.failures = path_value(&mut args, "--failures")?,
-            Some("--veripb") => options.veripb = path_value(&mut args, "--veripb")?,
             Some("--keep-successes") => options.keep_successes = true,
             Some("--minimize") => options.minimize = Some(path_value(&mut args, "--minimize")?),
             Some("--seed-trace") => {
@@ -770,16 +754,16 @@ fn usage() {
     eprintln!(
         "usage: vac-api-fuzz [--seed N] [--runs N] [--max-seconds N]\n\
          \x20                    [--max-vars N] [--max-actions N]\n\
-         \x20                    [--budget N] [--veripb PATH] [--artifacts DIR]\n\
+         \x20                    [--budget N] [--artifacts DIR]\n\
          \x20                    [--failures DIR] [--keep-successes] [--seed-trace TRACE]\n\
          \x20                    [--seed-dir DIR]\n\
          \x20                    [--tolerate KIND]... [--histories N]\n\
          \x20                    [--other-backend BINARY] [--isolate] [--timeout SECS]\n\
          \x20                    [--both-backends] [--ffi-driver BINARY] [--coverage]\n\
-         \x20      vac-api-fuzz --corpus-dir DIR [--veripb PATH] [--failures DIR]\n\
-         \x20      vac-api-fuzz --minimize TRACE.ndjson [--veripb PATH]\n\
+         \x20      vac-api-fuzz --corpus-dir DIR [--failures DIR]\n\
+         \x20      vac-api-fuzz --minimize TRACE.ndjson\n\
          \x20                                          [--other-backend BINARY]\n\
-         \x20      vac-api-fuzz --replay TRACE.ndjson [--veripb PATH]\n\
+         \x20      vac-api-fuzz --replay TRACE.ndjson\n\
          \n\
          This binary is built against the {} backend. Every minimized finding is\n\
          replayed against the other one, using --other-backend or a sibling of\n\
@@ -812,7 +796,7 @@ fn observations_path(fixture: &Path) -> PathBuf {
 }
 
 fn write_observations(program: &ApiProgram, fixture: &Path, options: &Options) {
-    let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
+    let config = ExecuteConfig::new().tolerating(options.tolerate.clone());
     let path = observations_path(fixture);
     completed_trace(program, &config)
         .write_json(&path)
@@ -825,7 +809,7 @@ fn write_observations(program: &ApiProgram, fixture: &Path, options: &Options) {
 fn replay(path: &Path, options: &Options) -> ! {
     let program = ApiProgram::read(path).unwrap_or_else(|error| fail(&error));
     let probe = options.artifacts.join("replay-probe.ndjson");
-    let config = ExecuteConfig::new(&options.veripb).tolerating(options.tolerate.clone());
+    let config = ExecuteConfig::new().tolerating(options.tolerate.clone());
     let report = match execute(&program, &probe, &config) {
         Ok(report) => report,
         Err(failure) => {
@@ -886,9 +870,7 @@ fn cross_backend_verdict(fixture: &Path, kind: &str, options: &Options) -> Strin
         .arg("--replay")
         .arg(fixture)
         .arg("--artifacts")
-        .arg(&options.artifacts)
-        .arg("--veripb")
-        .arg(&options.veripb);
+        .arg(&options.artifacts);
     for kind in &options.tolerate {
         command.arg("--tolerate").arg(kind);
     }
@@ -955,7 +937,7 @@ fn minimized_path(path: &Path) -> PathBuf {
 fn minimize(path: &PathBuf, options: &Options) -> ! {
     let program = ApiProgram::read(path).unwrap_or_else(|error| fail(&error));
     let probe = options.artifacts.join("minimize-probe.ndjson");
-    let failure = execute(&program, &probe, &ExecuteConfig::new(&options.veripb))
+    let failure = execute(&program, &probe, &ExecuteConfig::new())
         .err()
         .unwrap_or_else(|| fail("the supplied trace does not fail"));
     if !is_finding(failure.kind) {
@@ -967,13 +949,8 @@ fn minimize(path: &PathBuf, options: &Options) -> ! {
             failure.kind, failure.message
         ));
     }
-    let minimized = minimize_failure_with(
-        &program,
-        failure.kind,
-        &options.veripb,
-        &reproducer(options),
-    )
-    .unwrap_or_else(|error| fail(&error.to_string()));
+    let minimized = minimize_failure_with(&program, failure.kind, &reproducer(options))
+        .unwrap_or_else(|error| fail(&error.to_string()));
     // Never in place: the input is usually a committed fixture, and a shrunk
     // trace is a new artifact rather than a correction of that one.
     let output = minimized_path(path);

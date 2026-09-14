@@ -9,7 +9,13 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-vac-api-fuzz = { path = "../tools/api-fuzz" }
+# `default-features = false` is the ignore list: it keeps the proof checker out
+# of this crate's dependency graph. Everything cargo-fuzz compiles here is
+# instrumented, and an instrumented checker would feed its own coverage back to
+# libFuzzer, which would then spend mutations reaching VeriPB rules instead of
+# solver states. The corpus stage checks the proofs, in process (FUZZING.md
+# §10.2).
+vac-api-fuzz = { path = "../tools/api-fuzz", default-features = false }
 
 # The scalar backend is chosen the same way as everywhere else: the default is
 # dyadic, and `--no-default-features` builds the rational oracle. A campaign

@@ -4,9 +4,12 @@
 //! libFuzzer supplies bytes; the shared generator decodes them into a valid API
 //! program and the shared executor runs it. Only the cheap in-process oracles
 //! run here — incumbent witnesses, the API-contract mirror, the exact dual
-//! validator in pure-LP mode, and panics. VeriPB is an external process per
-//! program, so proof checking belongs to the second stage that revisits saved
-//! corpus entries:
+//! validator in pure-LP mode, and panics. The proof checker is deliberately not
+//! linked into this binary: everything cargo-fuzz builds is instrumented, and a
+//! checker that reports its own coverage would have libFuzzer optimizing for
+//! VeriPB rules rather than solver states. Proof checking is the second stage
+//! that revisits saved corpus entries, where it costs tens of microseconds a
+//! program:
 //!
 //! ```text
 //! cargo +nightly fuzz run api_program
@@ -28,7 +31,7 @@ fuzz_target!(|data: &[u8]| {
     // solver findings.
     assert!(program_is_valid(program.actions()), "decoded an invalid program");
 
-    let config = ExecuteConfig::new("veripb").without_proof();
+    let config = ExecuteConfig::new();
     if let Err(failure) = execute_in_memory(&program, &config) {
         // A non-finding is a rejected input, not a defect. Everything else is
         // reported by panicking, which is how libFuzzer is told to keep the

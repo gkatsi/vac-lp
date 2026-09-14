@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -11,9 +11,13 @@ use vac_lp::api_trace::{
 };
 use vac_lp::model::{ConstraintId, VarId};
 use vac_lp::rational::Rational;
-use vac_lp::solver::{ProofLogError, SolveResult, Solver};
+#[cfg(feature = "checker")]
+use vac_lp::solver::ProofLogError;
+use vac_lp::solver::{SolveResult, Solver};
 
-use crate::oracle::{ProofCheck, validate_pure_lp_dual, verify_proof};
+#[cfg(feature = "checker")]
+use crate::oracle::verify_proof;
+use crate::oracle::{ProofCheck, validate_pure_lp_dual};
 use crate::state::{ModelError, RejectKind};
 use crate::{ApiProgram, ModelState};
 
@@ -41,20 +45,25 @@ pub struct ExecutionReport {
 /// one known defect is common enough to mask every other failure.
 #[derive(Debug, Clone)]
 pub struct ExecuteConfig {
-    pub veripb: PathBuf,
     pub tolerate: Vec<String>,
-    /// Whether to emit and check the proof of the bound the program ends on.
+    /// Whether to emit and check the proof of the bound each solve reports.
     /// The determinism oracle runs the same program a second time and compares
     /// what the solver reported, which a proof neither adds to nor changes.
     pub proof: bool,
 }
 
+impl Default for ExecuteConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ExecuteConfig {
-    pub fn new(veripb: impl Into<PathBuf>) -> Self {
+    pub fn new() -> Self {
         Self {
-            veripb: veripb.into(),
             tolerate: Vec::new(),
-            proof: true,
+            // A build without the linked checker has nothing to check with.
+            proof: cfg!(feature = "checker"),
         }
     }
 
@@ -63,10 +72,8 @@ impl ExecuteConfig {
         self
     }
 
-    /// Drop proof emission and checking. The coverage-guided frontend runs this
-    /// way: VeriPB is an external process per program, which a run measured in
-    /// executions per second cannot afford, so the proof oracle belongs to the
-    /// second stage that revisits saved corpus entries.
+    /// Drop proof emission and checking, for the oracles that re-run a program
+    /// and compare it with itself rather than with its certificate.
     pub fn without_proof(&self) -> Self {
         Self {
             proof: false,
@@ -410,8 +417,8 @@ fn run_actions(
     // checker process on each.
     let proof = match last_solve.filter(|_| config.proof) {
         None => None,
-        Some(action_index) => match check_proof(&solver, config, action_index) {
-            Ok(check) => Some(check),
+        Some(action_index) => match check_proof(&solver, action_index) {
+            Ok(check) => check,
             Err(failure) if config.tolerates(failure.kind) => {
                 tolerated.push(failure);
                 None
@@ -520,32 +527,37 @@ fn check_solve(
     })
 }
 
-/// Emit and check the proof of the bound the program ends on. `action_index` is
-/// the last solve, the state the proof describes.
+/// Emit and check the proof of the bound a solve reported. `action_index` is
+/// that solve, the state the proof describes.
+#[cfg(feature = "checker")]
 fn check_proof(
     solver: &Solver,
-    config: &ExecuteConfig,
     action_index: usize,
-) -> Result<ProofCheck, ExecutionFailure> {
+) -> Result<Option<ProofCheck>, ExecutionFailure> {
     let mut opb = Vec::new();
     let mut pbp = Vec::new();
     let summary = solver.write_prooflog(&mut opb, &mut pbp).map_err(|error| {
         ExecutionFailure::new(action_index, proof_error_kind(&error), error.to_string())
     })?;
-    let proof = verify_proof(&config.veripb, &opb, &pbp, &summary);
+    let proof = verify_proof(&opb, &pbp, &summary);
     match &proof {
-        ProofCheck::Verified { .. } => Ok(proof),
+        ProofCheck::Verified { .. } => Ok(Some(proof)),
         ProofCheck::Rejected { output } => Err(ExecutionFailure::new(
             action_index,
             "ProofRejected",
             output.clone(),
         )),
-        ProofCheck::Unavailable { error } => Err(ExecutionFailure::new(
-            action_index,
-            "VeriPbUnavailable",
-            error.clone(),
-        )),
     }
+}
+
+/// Without the linked checker there is nothing to certify with, and
+/// [`ExecuteConfig::proof`] is false, so this is never reached.
+#[cfg(not(feature = "checker"))]
+fn check_proof(
+    _solver: &Solver,
+    _action_index: usize,
+) -> Result<Option<ProofCheck>, ExecutionFailure> {
+    Ok(None)
 }
 
 /// Classify a consistent (mirror-and-solver-agree) or intentionally-stricter
@@ -697,6 +709,7 @@ fn observation(solver: &Solver, result: SolveResult) -> TraceRecord {
     }
 }
 
+#[cfg(feature = "checker")]
 fn proof_error_kind(error: &ProofLogError) -> &'static str {
     match error {
         ProofLogError::Emit(_) => "ProofEmissionFailed",
@@ -810,18 +823,6 @@ mod tests {
     use super::*;
     use vac_lp::api_trace::{TraceRecord, TraceTerm};
 
-    /// CI images do not ship the proof checker, so certified tests report a
-    /// skip rather than a failure when it is absent.
-    fn proof_checker() -> Option<&'static Path> {
-        let veripb = Path::new("veripb");
-        if crate::proof_checker_available(veripb) {
-            Some(veripb)
-        } else {
-            eprintln!("skipping: veripb is not available");
-            None
-        }
-    }
-
     fn term(var: u32, coefficient: i64) -> TraceTerm {
         TraceTerm {
             var: IdRef::Id(var),
@@ -830,10 +831,8 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "checker")]
     fn pure_lp_fractional_bound_is_validated_and_replayable() {
-        let Some(veripb) = proof_checker() else {
-            return;
-        };
         let mut program = ApiProgram::empty(u64::MAX);
         program.push(TraceRecord::SetCollectCertificate { enabled: true });
         for result in 0..2 {
@@ -855,7 +854,7 @@ mod tests {
         program.push(TraceRecord::Solve);
 
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let report = execute(&program, trace.path(), &ExecuteConfig::new(veripb)).unwrap();
+        let report = execute(&program, trace.path(), &ExecuteConfig::new()).unwrap();
         assert_eq!(
             report.checkpoints[0].exact_lp_bound,
             Some(BigRational::new(BigInt::from(1), BigInt::from(2)))
@@ -864,10 +863,8 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "checker")]
     fn pure_lp_decomposition_chain_is_reconstructed() {
-        let Some(veripb) = proof_checker() else {
-            return;
-        };
         let mut program = ApiProgram::empty(u64::MAX);
         program.push(TraceRecord::SetCollectCertificate { enabled: true });
         for result in 0..2 {
@@ -897,7 +894,7 @@ mod tests {
         program.push(TraceRecord::Solve);
 
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let report = execute(&program, trace.path(), &ExecuteConfig::new(veripb)).unwrap();
+        let report = execute(&program, trace.path(), &ExecuteConfig::new()).unwrap();
         assert_eq!(
             report.checkpoints[0].exact_lp_bound,
             Some(BigRational::from_integer(BigInt::from(0)))
@@ -906,10 +903,8 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "checker")]
     fn pure_lp_box_pinned_excess_dual_is_reconstructed() {
-        let Some(veripb) = proof_checker() else {
-            return;
-        };
         // A slack decomposition whose excess variable is pinned at a box bound.
         // That variable's dual price sits on an internal box row, so its exported
         // reduced cost reads zero; the oracle must take the chain multiplier from
@@ -919,7 +914,7 @@ mod tests {
             .join("pure-lp-decomposition-box-pinned-excess.ndjson");
         let program = ApiProgram::read(&fixture).unwrap();
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let report = execute(&program, trace.path(), &ExecuteConfig::new(veripb)).unwrap();
+        let report = execute(&program, trace.path(), &ExecuteConfig::new()).unwrap();
         assert!(
             report.checkpoints[0].exact_lp_bound.is_some(),
             "the pure-LP dual validated"
@@ -932,6 +927,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "checker")]
     fn a_tolerated_failure_is_recorded_and_the_run_completes() {
         // A solve that never turned certificate collection on cannot have its
         // bound certified, so the proof check fails by construction rather than
@@ -942,8 +938,7 @@ mod tests {
         program.push(TraceRecord::Solve);
 
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let config = ExecuteConfig::new(Path::new("veripb"))
-            .tolerating(["CertificateNotCollected".to_owned()]);
+        let config = ExecuteConfig::new().tolerating(["CertificateNotCollected".to_owned()]);
         let report = execute(&program, trace.path(), &config).unwrap();
         assert_eq!(report.tolerated.len(), 1, "the failed check was recorded");
         assert_eq!(report.tolerated[0].kind, "CertificateNotCollected");
@@ -958,7 +953,7 @@ mod tests {
     /// ticks each solve consumed, so it needs a program that actually solves.
     #[test]
     fn a_generated_program_replays_identically() {
-        let config = ExecuteConfig::new(Path::new("veripb"));
+        let config = ExecuteConfig::new();
         for seed in [2, 3, 4, 5, 6] {
             let program = crate::generate(seed, crate::GenerateConfig::default());
             check_determinism(&program, &config)
@@ -1003,8 +998,7 @@ mod tests {
         program.push(TraceRecord::Solve);
 
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let config = ExecuteConfig::new(Path::new("veripb"))
-            .tolerating(["CertificateNotCollected".to_owned()]);
+        let config = ExecuteConfig::new().tolerating(["CertificateNotCollected".to_owned()]);
         let report = execute(&program, trace.path(), &config).unwrap();
         assert_eq!(report.checkpoints.len(), 2);
         assert!(report.checkpoints[1].lower_bound >= report.checkpoints[0].lower_bound);
@@ -1042,7 +1036,7 @@ mod tests {
         program.push(TraceRecord::Solve);
 
         let trace = tempfile::NamedTempFile::new().unwrap();
-        let config = ExecuteConfig::new("veripb");
+        let config = ExecuteConfig::new();
         assert!(execute(&program, trace.path(), &config).is_err());
 
         let completed = completed_trace(&program, &config);
@@ -1066,9 +1060,6 @@ mod tests {
     /// nothing could read back.
     #[test]
     fn a_written_json_document_replays() {
-        let Some(veripb) = proof_checker() else {
-            return;
-        };
         let mut program = ApiProgram::empty(u64::MAX);
         program.push(TraceRecord::AddVariable {
             objective: 3,
@@ -1087,7 +1078,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("observed.json");
-        let completed = completed_trace(&program, &ExecuteConfig::new(veripb));
+        let completed = completed_trace(&program, &ExecuteConfig::new());
         assert!(
             completed
                 .records()
@@ -1099,10 +1090,8 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "checker")]
     fn deterministic_campaign_smoke() {
-        let Some(veripb) = proof_checker() else {
-            return;
-        };
         for seed in [2, 3, 4] {
             let program = crate::generate(
                 seed,
@@ -1112,7 +1101,7 @@ mod tests {
                 },
             );
             let trace = tempfile::NamedTempFile::new().unwrap();
-            let report = execute(&program, trace.path(), &ExecuteConfig::new(veripb)).unwrap();
+            let report = execute(&program, trace.path(), &ExecuteConfig::new()).unwrap();
             assert!(!report.checkpoints.is_empty());
             assert!(report.proof.is_some(), "the program's bound is certified");
             vac_lp::api_trace::replay_file(trace.path()).unwrap();
@@ -1126,7 +1115,7 @@ mod tests {
     /// `is_finding` calls a finding.
     #[test]
     fn the_coverage_guided_target_runs_what_it_decodes() {
-        let config = ExecuteConfig::new("veripb").without_proof();
+        let config = ExecuteConfig::new().without_proof();
         let generate = crate::GenerateConfig {
             max_actions: 16,
             ..crate::GenerateConfig::default()
