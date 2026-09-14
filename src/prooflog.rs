@@ -303,6 +303,30 @@ impl<'a> PbpWriter<'a> {
         Ok(self.next_id)
     }
 
+    /// Write a solution-improving line `soli {literals} : {value} ;` (VeriPB
+    /// rule `soli`), returning the id of the constraint VeriPB derives from it.
+    ///
+    /// `assignment` is complete — one literal per column — and `value` is the
+    /// objective value claimed for it. The checker propagates the assignment
+    /// against the formula, recomputes its objective value and compares it with
+    /// the claim, and only then adds `obj <= value - 1` to the database. That
+    /// constraint is what [`axiom`](Self::axiom) would otherwise assert
+    /// unchecked, which is the whole point of preferring this.
+    pub(crate) fn solution_improving(
+        &mut self,
+        assignment: &[bool],
+        value: &BigInt,
+    ) -> io::Result<usize> {
+        write!(self.w, "soli")?;
+        for (j, &value) in assignment.iter().enumerate() {
+            let negation = if value { "" } else { "~" };
+            write!(self.w, " {negation}x{}", j + 1)?;
+        }
+        writeln!(self.w, " : {value} ;")?;
+        self.next_id += 1;
+        Ok(self.next_id)
+    }
+
     /// Write a `pol {prog};` line (a reverse-polish cutting-planes
     /// derivation), returning its assigned constraint id.
     pub(crate) fn pol(&mut self, prog: &str) -> io::Result<usize> {

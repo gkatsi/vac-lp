@@ -17,6 +17,7 @@
 //   mod    <pubidx> <i64 rhs> <0|1 eq> <n> <v c>...  modify_constraint
 //   dec    <pubidx> <u32 n>                        decompose_slack
 //   ub     <i64 num> <i64 den>                     set_upper_bound
+//   ubi    <i64 num> <i64 den> <n> <v>...          set_upper_bound_with_incumbent
 //   solve                                          solve
 //
 // Constraints are referenced by public insertion index (`pubidx`), the order in
@@ -219,6 +220,17 @@ int main(int argc, char** argv) {
                     if (!read(in, num) || !read(in, den))
                         throw std::runtime_error("malformed ub");
                     solver->set_upper_bound(num, den);
+                } else if (keyword == "ubi") {
+                    int64_t num, den;
+                    size_t n;
+                    if (!read(in, num) || !read(in, den) || !read(in, n))
+                        throw std::runtime_error("malformed ubi");
+                    std::vector<uint32_t> incumbent(n);
+                    for (size_t i = 0; i < n; ++i)
+                        if (!read(in, incumbent[i]))
+                            throw std::runtime_error("malformed ubi incumbent");
+                    solver->set_upper_bound_with_incumbent(
+                        num, den, rust::Slice<const uint32_t>(incumbent.data(), incumbent.size()));
                 } else if (keyword == "solve") {
                     const SolveResult result = solver->solve();
                     std::printf("S %s\n", solve_signature(*solver, result).c_str());

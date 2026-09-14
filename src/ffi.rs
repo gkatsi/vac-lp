@@ -194,6 +194,17 @@ pub mod bridge {
         /// Set or tighten the incumbent cutoff used by reduced-cost fixing.
         fn set_upper_bound(self: &mut Solver, num: i64, den: i64) -> Result<()>;
 
+        /// Set the cutoff and the solution it comes from: `incumbent` lists the
+        /// variables that solution assigns 1, and its objective value must be
+        /// exactly `num/den`. The emitted proof then derives the cutoff from the
+        /// logged solution instead of asserting it unchecked.
+        fn set_upper_bound_with_incumbent(
+            self: &mut Solver,
+            num: i64,
+            den: i64,
+            incumbent: &[u32],
+        ) -> Result<()>;
+
         /// Reduced-cost fixings accumulated by this optimization session.
         fn num_fixed_literals(self: &Solver) -> usize;
         fn fixed_literal(self: &Solver, index: usize) -> Fixing;
@@ -485,6 +496,25 @@ impl Solver {
         }
         self.inner
             .try_set_upper_bound(crate::rational::Rational::new(num, den))
+            .map_err(FfiError::from)
+    }
+
+    pub fn set_upper_bound_with_incumbent(
+        &mut self,
+        num: i64,
+        den: i64,
+        incumbent: &[u32],
+    ) -> Result<(), FfiError> {
+        self.mark_loaded_setup_used();
+        if den <= 0 {
+            return Err(FfiError("upper-bound denominator must be positive".into()));
+        }
+        let incumbent: Vec<VarId> = incumbent.iter().copied().map(VarId).collect();
+        self.inner
+            .try_set_upper_bound_with_incumbent(
+                crate::rational::Rational::new(num, den),
+                &incumbent,
+            )
             .map_err(FfiError::from)
     }
 

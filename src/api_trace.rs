@@ -109,10 +109,6 @@ impl From<SolveResult> for TraceSolveResult {
     }
 }
 
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
 pub enum TraceRecord {
@@ -130,10 +126,13 @@ pub enum TraceRecord {
         result: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         alias: Option<String>,
-        /// Value of this variable in the assignment a trace carries to justify
-        /// an upper bound. Recorded by generators, ignored by replay.
-        #[serde(default, skip_serializing_if = "is_false")]
-        incumbent: bool,
+        /// This variable's value in the assignment a *generated* trace plants to
+        /// keep its model satisfiable and to check reported bounds against.
+        /// Absent from any trace a `Solver` recorded, which is how a reader
+        /// tells a trace that carries a witness from one that does not; replay
+        /// ignores it either way.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        witness: Option<bool>,
     },
     AddConstraint {
         terms: Vec<TraceTerm>,
@@ -162,6 +161,12 @@ pub enum TraceRecord {
     },
     SetUpperBound {
         value: String,
+        /// The solution that justifies the bound: the variables it assigns 1,
+        /// everything else 0. Absent when the caller supplied no solution, in
+        /// which case the proof asserts the bound as an unchecked axiom rather
+        /// than deriving it from a logged solution.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incumbent: Option<Vec<u32>>,
     },
     SetVerifyDualEachIteration {
         enabled: bool,
@@ -451,10 +456,19 @@ fn replay_record(
             insert_aliases(vars, order_aliases, &actual_order)?;
             insert_aliases(vars, excess_aliases, &actual_excess)?;
         }
-        TraceRecord::SetUpperBound { value } => {
-            solver
-                .try_set_upper_bound(parse_rational(value)?)
-                .map_err(ReplayError::new)?;
+        TraceRecord::SetUpperBound { value, incumbent } => {
+            let bound = parse_rational(value)?;
+            match incumbent {
+                None => solver
+                    .try_set_upper_bound(bound)
+                    .map_err(ReplayError::new)?,
+                Some(incumbent) => {
+                    let incumbent: Vec<VarId> = incumbent.iter().copied().map(VarId).collect();
+                    solver
+                        .try_set_upper_bound_with_incumbent(bound, &incumbent)
+                        .map_err(ReplayError::new)?;
+                }
+            }
         }
         TraceRecord::SetVerifyDualEachIteration { enabled } => {
             solver.set_verify_dual_each_iteration(*enabled);

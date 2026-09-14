@@ -139,6 +139,17 @@ pub enum MisuseError {
         current: Rational,
         requested: Rational,
     },
+    /// The incumbent supplied with an upper bound does not satisfy the model.
+    /// `row` is the internal row index, which counts the solver's own
+    /// decomposition chains alongside the caller's.
+    IncumbentInfeasible { row: u32 },
+    /// The incumbent supplied with an upper bound is not worth that bound. A
+    /// cutoff is justified by a solution of exactly that value; a better
+    /// solution justifies a better cutoff.
+    IncumbentObjectiveMismatch {
+        objective: i64,
+        upper_bound: Rational,
+    },
 }
 
 impl std::fmt::Display for MisuseError {
@@ -192,6 +203,18 @@ impl std::fmt::Display for MisuseError {
             MisuseError::UpperBoundNotTightened { current, requested } => write!(
                 f,
                 "API misuse: upper bound may only be tightened (current {current}, requested {requested})"
+            ),
+            MisuseError::IncumbentInfeasible { row } => write!(
+                f,
+                "API misuse: the incumbent supplied with the upper bound violates internal row {row}"
+            ),
+            MisuseError::IncumbentObjectiveMismatch {
+                objective,
+                upper_bound,
+            } => write!(
+                f,
+                "API misuse: the incumbent supplied with the upper bound is worth {objective}, \
+                 not the bound {upper_bound} it is meant to justify"
             ),
         }
     }
@@ -452,6 +475,14 @@ pub struct Solver {
     rc: ReducedCosts,
     /// Upper bound on the optimum used for reduced-cost fixing (if set).
     upper_bound: Option<Rational>,
+    /// The incumbent that justifies `upper_bound`: a feasible assignment whose
+    /// objective value *is* that bound, indexed by column. Supplied by the
+    /// caller through
+    /// [`try_set_upper_bound_with_incumbent`](Self::try_set_upper_bound_with_incumbent)
+    /// and kept extended through the columns the solver introduces itself. With
+    /// one, the proof log derives `obj <= ub - 1` from a logged solution
+    /// (VeriPB's `soli`) instead of asserting it as an unchecked axiom.
+    incumbent: Option<Vec<bool>>,
     /// Whether to verify the dual solution after every iteration inside `solve()`
     /// (each EPT step and FOIC pass, plus a final check) over original and
     /// derived fixing rows.
@@ -586,6 +617,7 @@ impl Solver {
             csc_dirty: false,
             rc: ReducedCosts::new(&[], 0),
             upper_bound: None,
+            incumbent: None,
             verify_dual_each_iteration: false,
             pure_lp: false,
             knapsack_propagation: true,
@@ -676,6 +708,7 @@ impl Solver {
             csc_dirty: true,
             rc: ReducedCosts::new(&obj, num_internal),
             upper_bound: None,
+            incumbent: None,
             verify_dual_each_iteration: false,
             pure_lp: false,
             knapsack_propagation: true,
@@ -794,9 +827,15 @@ impl Solver {
             objective: obj_coeff,
             result: id.0,
             alias: None,
-            incumbent: false,
+            witness: None,
         });
         self.obj.push(obj_coeff);
+        // A column the incumbent never mentioned takes its default value. It
+        // occurs in no row yet, so the assignment stays feasible, and `false`
+        // contributes nothing to the objective, so it stays worth `upper_bound`.
+        if let Some(incumbent) = &mut self.incumbent {
+            incumbent.push(false);
+        }
         self.rc
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
         self.rc.push_variable(obj_coeff);
@@ -1172,7 +1211,93 @@ impl Solver {
     pub fn try_set_upper_bound(&mut self, ub: Rational) -> Result<(), MisuseError> {
         self.record_api_call(TraceRecord::SetUpperBound {
             value: rational(&ub),
+            incumbent: None,
         });
+        // A cutoff supplied without a solution to justify it retires whatever
+        // solution justified the last one: that one was worth at least this
+        // much, or this call would be a relaxation.
+        self.incumbent = None;
+        self.install_upper_bound(ub)
+    }
+
+    /// Set the upper bound and name the solution it comes from: `incumbent`
+    /// lists the variables that solution assigns 1, and its objective value must
+    /// be exactly `ub`.
+    ///
+    /// This is the difference between a proof that rests on an assumption and
+    /// one that does not. `set_upper_bound` alone leaves `obj <= ub - 1`
+    /// unjustified, and the emitted proof declares it as an unchecked axiom
+    /// (VeriPB rule `a`); with an incumbent the proof logs the solution itself
+    /// and VeriPB *derives* `obj <= ub - 1` from it, so the certified lower
+    /// bound rests on nothing but the model.
+    ///
+    /// A client whose cutoff is stronger than any solution it holds — the
+    /// probe of a binary search, say — has nothing to log here and should call
+    /// [`try_set_upper_bound`](Self::try_set_upper_bound).
+    ///
+    /// The assignment is checked against the model once, here. Afterwards it is
+    /// the caller's standing claim: columns the solver introduces are extended
+    /// into it, but a row added later that the incumbent violates is not
+    /// diagnosed again — it surfaces as a rejected `soli` line when the proof is
+    /// checked.
+    pub fn try_set_upper_bound_with_incumbent(
+        &mut self,
+        ub: Rational,
+        incumbent: &[VarId],
+    ) -> Result<(), MisuseError> {
+        self.record_api_call(TraceRecord::SetUpperBound {
+            value: rational(&ub),
+            incumbent: Some(incumbent.iter().map(|var| var.0).collect()),
+        });
+        let mut assignment = vec![false; self.obj.len()];
+        for &var in incumbent {
+            if var.0 as usize >= assignment.len() {
+                return Err(MisuseError::UnknownVariable { var });
+            }
+            assignment[var.0 as usize] = true;
+        }
+        if let Some(row) = self.unsatisfied_row(&assignment) {
+            return Err(MisuseError::IncumbentInfeasible { row });
+        }
+        let objective: i64 = self
+            .obj
+            .iter()
+            .zip(&assignment)
+            .filter(|&(_, value)| *value)
+            .map(|(&coefficient, _)| coefficient)
+            .sum();
+        if Rational::from(objective) != ub {
+            return Err(MisuseError::IncumbentObjectiveMismatch {
+                objective,
+                upper_bound: ub,
+            });
+        }
+        self.install_upper_bound(ub)?;
+        self.incumbent = Some(assignment);
+        Ok(())
+    }
+
+    /// The first internal row `assignment` does not satisfy, if any.
+    fn unsatisfied_row(&self, assignment: &[bool]) -> Option<u32> {
+        self.constraints
+            .iter()
+            .position(|row| {
+                let lhs: i64 = row
+                    .terms
+                    .iter()
+                    .filter(|(var, _)| assignment[var.0 as usize])
+                    .map(|(_, coefficient)| *coefficient)
+                    .sum();
+                if row.is_equality {
+                    lhs != row.rhs
+                } else {
+                    lhs < row.rhs
+                }
+            })
+            .map(|row| row as u32)
+    }
+
+    fn install_upper_bound(&mut self, ub: Rational) -> Result<(), MisuseError> {
         if let Some(old) = self.upper_bound
             && ub > old
         {
@@ -1454,6 +1579,7 @@ impl Solver {
                 &self.obj,
                 &effective_obj,
                 self.upper_bound,
+                self.incumbent.as_deref(),
                 &self.rc,
                 &self.certificate,
                 &self.bc_forced_log,
@@ -1482,6 +1608,7 @@ impl Solver {
             &self.obj,
             &effective_obj,
             self.upper_bound,
+            self.incumbent.as_deref(),
             &self.rc,
             &self.certificate,
             &self.bc_forced_log,
@@ -1775,6 +1902,29 @@ impl Solver {
             excess_vars.push(v);
         }
         self.api_trace_suppression_depth -= 1;
+
+        // Extend the incumbent over the new columns. The row's slack under the
+        // incumbent decides them: `s` order variables are 1, and the excess
+        // variable that closes the chain at `s` is 1. `s` lies in `0..=n`
+        // because the incumbent satisfies the row and `n` covers its maximum
+        // slack, so this always extends rather than failing.
+        if let Some(incumbent) = &self.incumbent {
+            let cd = &self.constraints[internal_c.0 as usize];
+            let slack: i64 = cd
+                .terms
+                .iter()
+                .filter(|(var, _)| incumbent[var.0 as usize])
+                .map(|(_, coefficient)| *coefficient)
+                .sum::<i64>()
+                - cd.rhs;
+            let incumbent = self.incumbent.as_mut().expect("checked just above");
+            for (index, var) in order_vars.iter().enumerate() {
+                incumbent[var.0 as usize] = (index as i64) < slack;
+            }
+            for (index, var) in excess_vars.iter().enumerate() {
+                incumbent[var.0 as usize] = index as i64 + 1 == slack;
+            }
+        }
 
         // Modify original constraint: becomes equality, order vars replace slack.
         {

@@ -1113,3 +1113,193 @@ fn prooflog_refuses_a_model_edited_after_the_last_solve() {
         );
     }
 }
+
+// ── Logged incumbents ─────────────────────────────────────────────────────────
+
+/// The cutoff the solver reasons from is `obj <= ub - 1`. Supplied on its own it
+/// is an assumption and the proof says so; supplied with the solution it comes
+/// from, VeriPB derives it and the certified bound rests on the model alone.
+#[test]
+fn prooflog_logged_incumbent_replaces_the_unchecked_axiom() {
+    let mut s = Solver::new();
+    let x0 = add_var(&mut s, 10);
+    let x1 = add_var(&mut s, 1);
+    let x2 = add_var(&mut s, 1);
+    let x3 = add_var(&mut s, 1);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
+    s.add_constraint(&[(x0, 1), (x2, 1)], 1, false).unwrap();
+    s.add_constraint(&[(x0, 1), (x3, 1)], 1, false).unwrap();
+    // The cover's optimum: the three cheap columns, worth 3.
+    s.try_set_upper_bound_with_incumbent(r(3), &[x1, x2, x3])
+        .unwrap();
+    s.set_collect_certificate(true);
+    s.solve();
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    let summary = s.write_prooflog(&mut opb, &mut pbp).expect("prooflog");
+    let (opb, pbp) = (
+        String::from_utf8(opb).unwrap(),
+        String::from_utf8(pbp).unwrap(),
+    );
+    assert!(!summary.used_unchecked_axiom, "the cutoff is derived");
+    assert!(summary.logged_solution, "from a logged solution");
+    assert!(!pbp.contains("\na "), "no axiom line survives:\n{pbp}");
+    assert!(
+        pbp.contains("soli ~x1 x2 x3 x4"),
+        "the solution is logged in full:\n{pbp}"
+    );
+    assert!(pbp.contains(" : 3 ;"), "with its objective value:\n{pbp}");
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the logged-solution proof:\n{pbp}");
+    }
+}
+
+/// A cutoff is justified by a solution of exactly that value. A better solution
+/// justifies a better cutoff, and a worse one justifies nothing.
+#[test]
+fn an_incumbent_must_be_worth_the_bound_it_justifies() {
+    let mut s = Solver::new();
+    let x0 = add_var(&mut s, 1);
+    let x1 = add_var(&mut s, 1);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
+    let error = s
+        .try_set_upper_bound_with_incumbent(r(4), &[x0])
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            vac_lp::solver::MisuseError::IncumbentObjectiveMismatch { objective: 1, .. }
+        ),
+        "got {error:?}"
+    );
+}
+
+#[test]
+fn an_incumbent_must_satisfy_the_model() {
+    let mut s = Solver::new();
+    let x0 = add_var(&mut s, 1);
+    let x1 = add_var(&mut s, 1);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
+    // The all-zero assignment is worth 0 but leaves the cover row unsatisfied.
+    let error = s.try_set_upper_bound_with_incumbent(r(0), &[]).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            vac_lp::solver::MisuseError::IncumbentInfeasible { .. }
+        ),
+        "got {error:?}"
+    );
+}
+
+/// A slack decomposition introduces columns the caller never saw, so the
+/// incumbent it supplied would no longer be a full assignment. The solver
+/// extends it: the row's slack under the incumbent decides the order and excess
+/// variables exactly as the decomposition's chain requires.
+#[test]
+fn prooflog_logged_incumbent_survives_a_decomposition() {
+    let mut s = Solver::new();
+    let x0 = add_var(&mut s, 1);
+    let x1 = add_var(&mut s, 1);
+    let row = s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
+    s.try_set_upper_bound_with_incumbent(r(1), &[x0]).unwrap();
+    s.decompose_slack(row, 1).unwrap();
+    s.set_collect_certificate(true);
+    s.solve();
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    let summary = s.write_prooflog(&mut opb, &mut pbp).expect("prooflog");
+    let (opb, pbp) = (
+        String::from_utf8(opb).unwrap(),
+        String::from_utf8(pbp).unwrap(),
+    );
+    assert!(summary.logged_solution);
+    // x0 = 1, x1 = 0, and the single order variable takes the row's slack, 0.
+    assert!(
+        pbp.contains("soli x1 ~x2 ~x3 : 1 ;"),
+        "the extended solution is logged:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the extended-solution proof:\n{pbp}");
+    }
+}
+
+/// A cutoff supplied on its own retires the solution that justified the last
+/// one: that solution was worth at least as much as the old bound, so it cannot
+/// justify a tighter one.
+#[test]
+fn a_bare_upper_bound_retires_the_logged_solution() {
+    let mut s = Solver::new();
+    let x0 = add_var(&mut s, 1);
+    let x1 = add_var(&mut s, 1);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
+    s.try_set_upper_bound_with_incumbent(r(1), &[x0]).unwrap();
+    s.set_upper_bound(r(0));
+    s.set_collect_certificate(true);
+    s.solve();
+
+    let (_, pbp, used_axiom) = write_proof(&s);
+    assert!(used_axiom, "the tighter cutoff rests on an assumption");
+    assert!(!pbp.contains("soli"), "no solution is claimed:\n{pbp}");
+}
+
+/// Past the cutoff the solver's bound is conditional, and a logged solution
+/// makes that visible: `BOUNDS lb INF` with `lb > ub` is a claim the logged
+/// solution itself refutes, and VeriPB rejects it
+/// (`ConclusionBoundsLBLargerBestSolution`). The strongest truthful claim is
+/// `obj >= ub`, so the conclusion is clamped there.
+///
+/// Shrunk from a campaign failure (`seed 84`). The cutoff is the cover's own
+/// optimum, so the restricted system `obj <= ub - 1` is contradictory and
+/// delta-zero runs past 4.
+#[test]
+fn a_logged_solution_clamps_the_conclusion_to_its_own_cutoff() {
+    let mut s = Solver::new();
+    let x0 = add_var(&mut s, 1);
+    let x1 = add_var(&mut s, 2);
+    let x2 = add_var(&mut s, 1);
+    s.try_set_upper_bound_with_incumbent(r(4), &[x0, x1, x2])
+        .unwrap();
+    s.add_constraint(&[(x2, 4), (x1, 2), (x0, 12)], 18, false)
+        .unwrap();
+    s.set_collect_certificate(true);
+    s.solve();
+    // Two more solves over columns the incumbent never mentioned, which is how
+    // the campaign reached it: each extends the logged solution by a zero.
+    add_var(&mut s, 1);
+    s.solve();
+    add_var(&mut s, 0);
+    s.solve();
+
+    // The clamp is load-bearing only if the solver really did run past the
+    // cutoff, so this is asserted rather than assumed.
+    assert!(
+        s.lower_bound() > r(4),
+        "delta-zero past the cutoff: {}",
+        s.lower_bound()
+    );
+
+    let (opb, pbp) = {
+        let mut opb = Vec::new();
+        let mut pbp = Vec::new();
+        let summary = s.write_prooflog(&mut opb, &mut pbp).expect("prooflog");
+        assert!(summary.logged_solution, "the cutoff is derived");
+        assert_eq!(
+            summary.lower_bound,
+            num_bigint::BigInt::from(4),
+            "clamped to the cutoff the solution justifies"
+        );
+        (
+            String::from_utf8(opb).unwrap(),
+            String::from_utf8(pbp).unwrap(),
+        )
+    };
+    assert!(
+        pbp.contains("conclusion BOUNDS 4 INF"),
+        "the conclusion is the clamped bound:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the clamped conclusion:\n{pbp}");
+    }
+}

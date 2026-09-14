@@ -2201,6 +2201,10 @@ pub struct ProofSummary {
     /// true, the `.pbp` certifies only the lower bound and VeriPB reports an
     /// unchecked assumption.
     pub used_unchecked_axiom: bool,
+    /// Whether the same cutoff was instead derived from a solution logged in the
+    /// proof (`soli`), which VeriPB checks. Exclusive with
+    /// `used_unchecked_axiom`; both are false when no cutoff was set.
+    pub logged_solution: bool,
     /// The lower bound asserted in the conclusion, `ceil(δ_∅)`. For an
     /// infeasibility refutation this is the ub the closure conflict rests on (the
     /// conclusion is `BOUNDS ub INF`), or `0` when the conclusion is `INF INF`
@@ -2489,6 +2493,7 @@ pub fn emit_prooflog(
     obj: &[i64],
     eff_obj: &[i64],
     ub: Option<Rational>,
+    incumbent: Option<&[bool]>,
     rc: &ReducedCosts,
     groups: &[RcFixGroup],
     bc_forced: &[(VarId, bool, usize)],
@@ -2592,9 +2597,14 @@ pub fn emit_prooflog(
     let mut w = PbpWriter::new(pbp);
     w.header(rows.total)?;
 
-    // ---- unchecked axiom: obj <= ub-1  <=>  Σ -obj_j x_j >= 1-ub ----
+    // ---- the cutoff: obj <= ub-1  <=>  Σ -obj_j x_j >= 1-ub ----
+    // Derived from a logged solution worth `ub` when the caller supplied one
+    // (VeriPB rule `soli`), and asserted as an unchecked axiom (rule `a`)
+    // otherwise. Either way the constraint that enters the database is the
+    // same, so everything downstream reduces and prices it identically.
     let mut used_axiom = false;
-    // The upper-bound axiom's reduced form (map entry): its pbp id, coeffs, rhs,
+    let mut logged_solution = false;
+    // The cutoff constraint's reduced form (map entry): its pbp id, coeffs, rhs,
     // reduced by the crisp prefix as the group `pol`s consume it.
     let mut red_ub: Option<ReducedRow> = None;
     if let Some(ubv) = ub {
@@ -2608,13 +2618,21 @@ pub fn emit_prooflog(
             .filter(|&(_, &o)| o != 0)
             .map(|(j, &o)| (j, BigInt::from(-o)))
             .collect();
-        let mut body = String::new();
-        for (j, c) in &coeffs {
-            body.push_str(&format!(" {} x{}", c, j + 1));
-        }
-        body.push_str(&format!(" >= {rhs}"));
-        let id = w.axiom(&body)?;
-        used_axiom = true;
+        let id = match incumbent {
+            Some(assignment) => {
+                logged_solution = true;
+                w.solution_improving(assignment, &BigInt::from(*ubv.numer()))?
+            }
+            None => {
+                let mut body = String::new();
+                for (j, c) in &coeffs {
+                    body.push_str(&format!(" {} x{}", c, j + 1));
+                }
+                body.push_str(&format!(" >= {rhs}"));
+                used_axiom = true;
+                w.axiom(&body)?
+            }
+        };
         red_ub = Some((id, coeffs, rhs));
     }
 
@@ -2867,6 +2885,7 @@ pub fn emit_prooflog(
             w.raw("end pseudo-Boolean proof;")?;
             return Ok(ProofSummary {
                 used_unchecked_axiom: used_axiom,
+                logged_solution,
                 lower_bound: lb,
                 infeasible: true,
             });
@@ -3015,7 +3034,17 @@ pub fn emit_prooflog(
             }
         }
     }
-    let lb = reported;
+    // A logged solution makes `obj <= ub - 1` a checked constraint rather than an
+    // assumption, so the bound derived under it is a claim about the problem
+    // itself. A `δ_∅` past the cutoff says that restricted system is
+    // contradictory — nothing beats the logged solution — and the strongest
+    // thing then true of the problem is `obj >= ub`. Claiming the derived value
+    // instead would be claiming the logged solution does not exist, and VeriPB
+    // rejects it on exactly those grounds.
+    let lb = match ub.filter(|_| logged_solution) {
+        Some(u) if reported > BigInt::from(*u.numer()) => BigInt::from(*u.numer()),
+        _ => reported,
+    };
     // `δ_∅` may collapse to 0 (all multipliers zero), leaving nothing to combine.
     // The claim `obj >= 0` is still vacuously true, but the conclusion is checked
     // against the constraint database, which for a model with no rows is empty, so
@@ -3034,6 +3063,7 @@ pub fn emit_prooflog(
 
     Ok(ProofSummary {
         used_unchecked_axiom: used_axiom,
+        logged_solution,
         lower_bound: lb,
         infeasible: false,
     })
