@@ -358,7 +358,16 @@ without a deliberate bump.
 
 Two things are checked, not one. The conclusion the checker verified must name
 the bound the solve claimed — a proof that checks out for a *different* bound
-certifies nothing about the solve that produced it. And an unchecked axiom must
+certifies nothing about the solve that produced it. That claim is worked out
+from what the solver reported and from the model mirror's cutoff
+(`ExpectedConclusion` in `oracle.rs`), not read from the emitter's
+`ProofSummary`: the summary describes the conclusion the emitter chose to write,
+so holding the proof to it would accept a proof of a weaker bound. The claim is
+`ceil(L)`, clamped to `ub` under a justified cutoff (below); for a refutation it
+is `ub` under a cutoff and infeasibility without one. The emitter's
+`logged_solution` must likewise match whether the program supplied a solution
+for its cutoff, and its summarized bound must match the checked one. And an
+unchecked axiom must
 have been declared: the emitter reports whether it wrote one, the proof is read
 for whether it contains one, and they must agree, so a bound resting on an
 assumption the fuzzer never sanctioned is a finding rather than a pass. That

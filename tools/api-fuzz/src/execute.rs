@@ -17,7 +17,7 @@ use vac_lp::solver::{SolveResult, Solver};
 
 #[cfg(feature = "checker")]
 use crate::oracle::verify_proof;
-use crate::oracle::{ProofCheck, validate_pure_lp_dual};
+use crate::oracle::{ExpectedConclusion, ProofCheck, validate_pure_lp_dual};
 use crate::state::{ModelError, RejectKind};
 use crate::{ApiProgram, ModelState};
 
@@ -430,7 +430,12 @@ fn run_actions(
                     // make the proof unemittable, and a later solve would
                     // replace the bound with its own.
                     if config.proof {
-                        match check_proof(&solver, action_index) {
+                        let expected = ExpectedConclusion::of(
+                            result == SolveResult::Infeasible,
+                            &solver.lower_bound(),
+                            &model,
+                        );
+                        match check_proof(&solver, &expected, action_index) {
                             Ok(proof) => checkpoint.proof = proof,
                             Err(failure) if config.tolerates(failure.kind) => {
                                 tolerated.push(failure);
@@ -561,6 +566,7 @@ fn check_solve(
 #[cfg(feature = "checker")]
 fn check_proof(
     solver: &Solver,
+    expected: &ExpectedConclusion,
     action_index: usize,
 ) -> Result<Option<ProofCheck>, ExecutionFailure> {
     let mut opb = Vec::new();
@@ -568,7 +574,7 @@ fn check_proof(
     let summary = solver.write_prooflog(&mut opb, &mut pbp).map_err(|error| {
         ExecutionFailure::new(action_index, proof_error_kind(&error), error.to_string())
     })?;
-    let proof = verify_proof(&opb, &pbp, &summary);
+    let proof = verify_proof(&opb, &pbp, &summary, expected);
     match &proof {
         ProofCheck::Verified { .. } => Ok(Some(proof)),
         ProofCheck::Rejected { output } => Err(ExecutionFailure::new(
@@ -584,6 +590,7 @@ fn check_proof(
 #[cfg(not(feature = "checker"))]
 fn check_proof(
     _solver: &Solver,
+    _expected: &ExpectedConclusion,
     _action_index: usize,
 ) -> Result<Option<ProofCheck>, ExecutionFailure> {
     Ok(None)
@@ -917,7 +924,7 @@ fn rational_string(value: &Rational) -> String {
     }
 }
 
-fn ceil_rational(value: &Rational) -> BigInt {
+pub(crate) fn ceil_rational(value: &Rational) -> BigInt {
     let numerator = BigInt::from(*value.numer());
     let denominator = BigInt::from(*value.denom());
     let quotient = &numerator / &denominator;

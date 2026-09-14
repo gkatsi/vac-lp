@@ -31,6 +31,47 @@ pub enum ProofCheck {
     },
 }
 
+/// What a solve's proof must conclude, worked out from what the solve reported
+/// and from the model mirror's account of the cutoff — never from the emitter's
+/// [`ProofSummary`](vac_lp::vac::ProofSummary), which describes the conclusion the emitter chose to write
+/// and so cannot say whether that was the right one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedConclusion {
+    /// The certified lower bound, or `None` for an unconditional refutation
+    /// (`BOUNDS INF INF`).
+    pub lower_bound: Option<BigInt>,
+    /// Whether the cutoff in force is justified by a solution the proof logs.
+    pub logged_solution: bool,
+}
+
+impl ExpectedConclusion {
+    /// The conclusion a solve must reach when it reported `bound`, or
+    /// infeasibility, under the mirror's cutoff.
+    ///
+    /// A refutation certifies the cutoff when there is one — `obj <= ub - 1` is
+    /// what it contradicts — and infeasibility outright when there is not.
+    /// Otherwise the proof certifies `ceil(bound)`, except past a cutoff a
+    /// logged solution justifies: there the solver's bound is conditional on
+    /// the cutoff, the logged solution refutes anything above `ub`, and `ub` is
+    /// the strongest claim that holds.
+    pub fn of(infeasible: bool, bound: &Rational, model: &ModelState) -> Self {
+        let logged_solution = model.upper_bound.is_some() && model.incumbent.is_some();
+        let lower_bound = if infeasible {
+            model.upper_bound.map(BigInt::from)
+        } else {
+            let claimed = crate::execute::ceil_rational(bound);
+            Some(match model.upper_bound.filter(|_| logged_solution) {
+                Some(cutoff) if claimed > BigInt::from(cutoff) => BigInt::from(cutoff),
+                _ => claimed,
+            })
+        };
+        Self {
+            lower_bound,
+            logged_solution,
+        }
+    }
+}
+
 #[cfg(feature = "checker")]
 /// Whether the proof declares an unchecked axiom (VeriPB rule `a`).
 ///
@@ -52,7 +93,30 @@ fn declares_axiom(pbp: &[u8]) -> bool {
 /// program's proof checks in tens of microseconds, where spawning `veripb`
 /// costs milliseconds of exec() before it reads a byte. That is what lets every
 /// solve be certified instead of only the last one of a program.
-pub fn verify_proof(opb: &[u8], pbp: &[u8], summary: &ProofSummary) -> ProofCheck {
+///
+/// The checked conclusion is held to `expected`, the claim the solve made. A
+/// proof that checks for some other bound certifies nothing about that solve,
+/// and the emitter's own summary cannot stand in for the claim: it reports the
+/// conclusion the emitter wrote, right or wrong.
+pub fn verify_proof(
+    opb: &[u8],
+    pbp: &[u8],
+    summary: &ProofSummary,
+    expected: &ExpectedConclusion,
+) -> ProofCheck {
+    if summary.logged_solution != expected.logged_solution {
+        return ProofCheck::Rejected {
+            output: format!(
+                "emitter reported logged_solution={} where the program {} a solution for its cutoff",
+                summary.logged_solution,
+                if expected.logged_solution {
+                    "supplied"
+                } else {
+                    "supplied no"
+                }
+            ),
+        };
+    }
     if declares_axiom(pbp) != summary.used_unchecked_axiom {
         return ProofCheck::Rejected {
             output: format!(
@@ -92,33 +156,51 @@ pub fn verify_proof(opb: &[u8], pbp: &[u8], summary: &ProofSummary) -> ProofChec
     };
     // The conclusion the emitter writes is `BOUNDS <lb> INF`, or `BOUNDS INF
     // INF` for an unconditional refutation. Requiring the checked bound to be
-    // the bound the solver claimed is stronger than reading a verdict line:
-    // a proof that checks for a *different* bound certifies nothing about the
+    // the bound the solve claimed is stronger than reading a verdict line: a
+    // proof that checks for a *different* bound certifies nothing about the
     // solve that produced it.
-    match &conclusion.lower_bound {
-        Some(Bound::Bounded(checked)) => {
-            let checked: BigInt = checked
+    let checked = match &conclusion.lower_bound {
+        Some(Bound::Bounded(checked)) => Some(
+            checked
                 .to_string()
-                .parse()
-                .expect("a checked bound is an integer");
-            if checked != summary.lower_bound {
-                return ProofCheck::Rejected {
-                    output: format!(
-                        "the proof checks for lower bound {checked}, the solve claimed {}",
-                        summary.lower_bound
-                    ),
-                };
-            }
-        }
-        Some(Bound::Unbounded) if summary.infeasible => {}
-        bound => {
+                .parse::<BigInt>()
+                .expect("a checked bound is an integer"),
+        ),
+        Some(Bound::Unbounded) => None,
+        None => {
             return ProofCheck::Rejected {
-                output: format!(
-                    "conclusion lower bound {bound:?} does not match a claim of {}",
-                    summary.lower_bound
-                ),
+                output: "the checked conclusion carries no lower bound".to_owned(),
             };
         }
+    };
+    let show = |bound: &Option<BigInt>| match bound {
+        Some(bound) => bound.to_string(),
+        None => "INF".to_owned(),
+    };
+    if checked != expected.lower_bound {
+        return ProofCheck::Rejected {
+            output: format!(
+                "the proof checks for lower bound {}, the solve claimed {}",
+                show(&checked),
+                show(&expected.lower_bound)
+            ),
+        };
+    }
+    // The summary is what a caller reads instead of the proof, so it must say
+    // what the proof says.
+    let reported = if summary.infeasible && checked.is_none() {
+        None
+    } else {
+        Some(summary.lower_bound.clone())
+    };
+    if reported != checked {
+        return ProofCheck::Rejected {
+            output: format!(
+                "the emitter summarized lower bound {} for a proof that checks for {}",
+                show(&reported),
+                show(&checked)
+            ),
+        };
     }
     ProofCheck::Verified {
         used_unchecked_axiom: summary.used_unchecked_axiom,
@@ -250,4 +332,130 @@ pub fn validate_pure_lp_dual(
 
 fn to_big(value: &Rational) -> BigRational {
     BigRational::new(BigInt::from(*value.numer()), BigInt::from(*value.denom()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vac_lp::api_trace::TraceRecord;
+
+    fn model(actions: &[TraceRecord]) -> ModelState {
+        let mut model = ModelState::default();
+        for action in actions {
+            model.apply(action).expect("a valid program");
+        }
+        model
+    }
+
+    fn variable(objective: i64, result: u32, witness: bool) -> TraceRecord {
+        TraceRecord::AddVariable {
+            objective,
+            result,
+            alias: None,
+            witness: Some(witness),
+        }
+    }
+
+    /// The expectation comes from the reported bound and the mirror's cutoff.
+    /// Only a cutoff a logged solution justifies caps it.
+    #[test]
+    fn the_expected_conclusion_is_capped_only_by_a_justified_cutoff() {
+        let past_the_cutoff = Rational::new(11, 2);
+
+        let justified = model(&[
+            variable(4, 0, true),
+            TraceRecord::SetUpperBound {
+                value: "4".to_owned(),
+                incumbent: Some(vec![0]),
+            },
+        ]);
+        assert_eq!(
+            ExpectedConclusion::of(false, &past_the_cutoff, &justified),
+            ExpectedConclusion {
+                lower_bound: Some(BigInt::from(4)),
+                logged_solution: true,
+            }
+        );
+
+        let bare = model(&[
+            variable(4, 0, false),
+            TraceRecord::SetUpperBound {
+                value: "5".to_owned(),
+                incumbent: None,
+            },
+        ]);
+        assert_eq!(
+            ExpectedConclusion::of(false, &past_the_cutoff, &bare),
+            ExpectedConclusion {
+                lower_bound: Some(BigInt::from(6)),
+                logged_solution: false,
+            }
+        );
+        assert_eq!(
+            ExpectedConclusion::of(true, &past_the_cutoff, &bare).lower_bound,
+            Some(BigInt::from(5)),
+            "a refutation under a cutoff certifies the cutoff"
+        );
+        assert_eq!(
+            ExpectedConclusion::of(true, &Rational::from(0), &model(&[])).lower_bound,
+            None,
+            "and with no cutoff, infeasibility outright"
+        );
+    }
+
+    /// A proof VeriPB accepts still fails the oracle when it certifies something
+    /// other than what the solve claimed, or rests on a different cutoff.
+    #[test]
+    #[cfg(feature = "checker")]
+    fn a_verified_proof_of_another_claim_is_rejected() {
+        use vac_lp::api_trace::{IdRef, TraceTerm};
+
+        let actions = [
+            TraceRecord::SetCollectCertificate { enabled: true },
+            variable(3, 0, true),
+            TraceRecord::AddConstraint {
+                terms: vec![TraceTerm {
+                    var: IdRef::Id(0),
+                    coefficient: 1,
+                }],
+                rhs: 1,
+                equality: false,
+                result: None,
+                alias: Some("c0".to_owned()),
+            },
+        ];
+        let mut solver = Solver::new();
+        solver.set_collect_certificate(true);
+        let x = solver.add_variable(3).unwrap();
+        solver.add_constraint(&[(x, 1)], 1, false).unwrap();
+        solver.solve();
+        let mut opb = Vec::new();
+        let mut pbp = Vec::new();
+        let summary = solver.write_prooflog(&mut opb, &mut pbp).unwrap();
+
+        let expected = ExpectedConclusion::of(false, &solver.lower_bound(), &model(&actions));
+        assert_eq!(expected.lower_bound, Some(BigInt::from(3)));
+        assert!(matches!(
+            verify_proof(&opb, &pbp, &summary, &expected),
+            ProofCheck::Verified { .. }
+        ));
+
+        let weaker = ExpectedConclusion {
+            lower_bound: Some(BigInt::from(2)),
+            ..expected.clone()
+        };
+        let ProofCheck::Rejected { output } = verify_proof(&opb, &pbp, &summary, &weaker) else {
+            panic!("a proof of 3 does not certify a claim of 2");
+        };
+        assert!(output.contains("the solve claimed 2"), "{output}");
+
+        let justified = ExpectedConclusion {
+            logged_solution: true,
+            ..expected
+        };
+        assert!(matches!(
+            verify_proof(&opb, &pbp, &summary, &justified),
+            ProofCheck::Rejected { .. }
+        ));
+    }
 }

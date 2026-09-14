@@ -47,6 +47,6 @@ pub use minimize::{MinimizeError, Reproducer, minimize_failure, minimize_failure
 pub use mutate::mutate;
 #[cfg(feature = "checker")]
 pub use oracle::verify_proof;
-pub use oracle::{DualValidationError, ProofCheck, validate_pure_lp_dual};
+pub use oracle::{DualValidationError, ExpectedConclusion, ProofCheck, validate_pure_lp_dual};
 pub use program::ApiProgram;
 pub use state::{ModelError, ModelState, RejectKind, program_is_valid};
