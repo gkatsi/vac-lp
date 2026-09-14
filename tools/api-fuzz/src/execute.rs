@@ -478,37 +478,41 @@ fn check_solve(
     action_index: usize,
     result: SolveResult,
 ) -> Result<SolveCheckpoint, ExecutionFailure> {
-    // An incumbent whose objective reaches the cutoff is excluded by the
-    // search assumption, so it does not contradict an Infeasible result.
-    let witness_contradicts_infeasibility = model.witness_is_feasible()
-        && model
-            .upper_bound
-            .is_none_or(|cutoff| model.witness_objective() < cutoff);
-    if result == SolveResult::Infeasible && witness_contradicts_infeasibility {
-        return Err(ExecutionFailure::new(
-            action_index,
-            "FalseInfeasible",
-            "solver rejected the planted feasible assignment",
-        ));
-    }
-    if let Some(cutoff) = model.upper_bound {
-        if !model.witness_is_feasible() {
+    // The oracles below stand or fall on the program having planted a point the
+    // search is still allowed to reach: a witness that satisfies the model and
+    // beats the cutoff. A trace recorded from a real client plants none, and a
+    // cutoff a program *justifies* excludes the witness that justified it — in
+    // both cases the proof is the oracle instead, and for the justified cutoff
+    // it is one that rests on nothing.
+    if let Some(objective) = model.witness_objective() {
+        // Under a cutoff the witness is also the program's claim that the
+        // cutoff leaves something to find, so losing it is a finding of its own
+        // rather than an oracle quietly switching off.
+        if model.upper_bound.is_some() && !model.witness_is_feasible() {
             return Err(ExecutionFailure::new(
                 action_index,
-                "InvalidIncumbent",
-                "upper-bound witness no longer satisfies the model",
+                "InvalidWitness",
+                "the planted witness no longer satisfies the model",
             ));
         }
-        let claimed = ceil_rational(&solver.lower_bound());
-        let witness = BigInt::from(model.witness_objective());
-        if claimed > witness || model.witness_objective() >= cutoff {
-            return Err(ExecutionFailure::new(
-                action_index,
-                "BoundExceedsIncumbent",
-                format!(
-                    "ceil(lower bound)={claimed}, witness objective={witness}, cutoff={cutoff}"
-                ),
-            ));
+        if model.witness_is_feasible() && model.upper_bound.is_none_or(|cutoff| objective < cutoff)
+        {
+            if result == SolveResult::Infeasible {
+                return Err(ExecutionFailure::new(
+                    action_index,
+                    "FalseInfeasible",
+                    "solver rejected the planted feasible assignment",
+                ));
+            }
+            let claimed = ceil_rational(&solver.lower_bound());
+            let witness = BigInt::from(objective);
+            if claimed > witness {
+                return Err(ExecutionFailure::new(
+                    action_index,
+                    "BoundExceedsWitness",
+                    format!("ceil(lower bound)={claimed}, witness objective={witness}"),
+                ));
+            }
         }
     }
 
@@ -651,10 +655,17 @@ fn apply_solver_action(
                 ));
             }
         }
-        TraceRecord::SetUpperBound { value } => {
-            solver
-                .try_set_upper_bound(parse_rational(value, action_index)?)
-                .map_err(misuse)?;
+        TraceRecord::SetUpperBound { value, incumbent } => {
+            let bound = parse_rational(value, action_index)?;
+            match incumbent {
+                None => solver.try_set_upper_bound(bound).map_err(misuse)?,
+                Some(incumbent) => {
+                    let incumbent: Vec<VarId> = incumbent.iter().copied().map(VarId).collect();
+                    solver
+                        .try_set_upper_bound_with_incumbent(bound, &incumbent)
+                        .map_err(misuse)?;
+                }
+            }
         }
         TraceRecord::SetVerifyDualEachIteration { enabled } => {
             solver.set_verify_dual_each_iteration(*enabled);
@@ -842,7 +853,7 @@ mod tests {
                 objective: 1,
                 result,
                 alias: None,
-                incumbent: false,
+                witness: Some(false),
             });
         }
         program.push(TraceRecord::AddConstraint {
@@ -874,7 +885,7 @@ mod tests {
                 objective: 1,
                 result,
                 alias: None,
-                incumbent: false,
+                witness: Some(false),
             });
         }
         program.push(TraceRecord::AddConstraint {
@@ -984,7 +995,7 @@ mod tests {
             objective: 3,
             result: 0,
             alias: None,
-            incumbent: false,
+            witness: Some(false),
         });
         program.push(TraceRecord::AddConstraint {
             terms: vec![term(0, 1)],
@@ -1021,7 +1032,7 @@ mod tests {
             objective: 1,
             result: 0,
             alias: None,
-            incumbent: false,
+            witness: Some(false),
         });
         program.push(TraceRecord::Solve);
         // A modify of a constraint that was never added: both the mirror and the
@@ -1064,7 +1075,7 @@ mod tests {
             objective: 3,
             result: 0,
             alias: None,
-            incumbent: false,
+            witness: Some(false),
         });
         program.push(TraceRecord::AddConstraint {
             terms: vec![term(0, 1)],

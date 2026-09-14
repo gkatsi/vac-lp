@@ -216,7 +216,7 @@ fn split_upper_bound(actions: &[TraceRecord]) -> Option<Vec<TraceRecord>> {
     let index = actions
         .iter()
         .position(|action| matches!(action, TraceRecord::SetUpperBound { .. }))?;
-    let TraceRecord::SetUpperBound { value } = &actions[index] else {
+    let TraceRecord::SetUpperBound { value, .. } = &actions[index] else {
         return None;
     };
     // This is the program's first cutoff, so a looser one cannot relax a bound
@@ -228,6 +228,10 @@ fn split_upper_bound(actions: &[TraceRecord]) -> Option<Vec<TraceRecord>> {
         [
             TraceRecord::SetUpperBound {
                 value: looser.to_string(),
+                // A looser cutoff is not the one the program's solution
+                // justifies, so this step rests on an assumption whatever the
+                // step after it does.
+                incumbent: None,
             },
             TraceRecord::Solve,
         ],
@@ -277,16 +281,32 @@ fn permute_variables(actions: &[TraceRecord]) -> Option<Vec<TraceRecord>> {
         return None;
     }
     for action in &mut out {
-        if let TraceRecord::AddConstraint { terms, .. }
-        | TraceRecord::ModifyConstraint { terms, .. } = action
-        {
-            for term in terms.iter_mut() {
-                if let IdRef::Id(id) = &mut term.var
-                    && let Some(&renamed) = remap.get(id)
-                {
-                    *id = renamed;
+        match action {
+            TraceRecord::AddConstraint { terms, .. }
+            | TraceRecord::ModifyConstraint { terms, .. } => {
+                for term in terms.iter_mut() {
+                    if let IdRef::Id(id) = &mut term.var
+                        && let Some(&renamed) = remap.get(id)
+                    {
+                        *id = renamed;
+                    }
                 }
             }
+            // The incumbent names variables too: an assignment left under the
+            // old numbering would be a different assignment, and the proof
+            // would log a solution the model does not have.
+            TraceRecord::SetUpperBound {
+                incumbent: Some(incumbent),
+                ..
+            } => {
+                for var in incumbent.iter_mut() {
+                    if let Some(&renamed) = remap.get(var) {
+                        *var = renamed;
+                    }
+                }
+                incumbent.sort_unstable();
+            }
+            _ => {}
         }
     }
     Some(out)
@@ -581,6 +601,49 @@ mod tests {
         for (name, _) in TRANSFORMS {
             assert!(seen.contains(name), "no generated program derives {name}");
         }
+    }
+
+    /// Renumbering the variables must renumber the assignment that justifies a
+    /// cutoff. Left alone it names a different point, and the proof logs a
+    /// solution the model does not have — which is what a campaign hit, as 52
+    /// `soli` rejections reading "the given solution is conflicting with a
+    /// constraint on the saved trail".
+    #[test]
+    fn permuting_renames_the_incumbent_too() {
+        let actions = vec![
+            TraceRecord::AddVariable {
+                objective: 5,
+                result: 0,
+                alias: None,
+                witness: Some(false),
+            },
+            TraceRecord::AddVariable {
+                objective: 1,
+                result: 1,
+                alias: None,
+                witness: Some(true),
+            },
+            TraceRecord::SetUpperBound {
+                value: "1".to_owned(),
+                incumbent: Some(vec![1]),
+            },
+            TraceRecord::Solve,
+        ];
+        let permuted = permute_variables(&actions).expect("two variables permute");
+        // The cheap column is declared second now, so the solution worth 1
+        // names id 1 before and id 0 after.
+        let TraceRecord::SetUpperBound {
+            incumbent: Some(incumbent),
+            ..
+        } = &permuted[2]
+        else {
+            panic!("the cutoff survives the permutation");
+        };
+        assert_eq!(incumbent, &vec![0]);
+        assert!(
+            program_is_valid(&permuted),
+            "the permuted program still satisfies the mirror"
+        );
     }
 
     /// Scaling a row must not change which rows the solver recognizes as box

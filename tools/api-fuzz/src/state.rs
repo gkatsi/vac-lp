@@ -6,7 +6,6 @@ use vac_lp::api_trace::{IdRef, TraceRecord, TraceTerm};
 #[derive(Debug, Clone)]
 pub struct Variable {
     pub objective: i64,
-    pub witness_value: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -42,14 +41,41 @@ pub struct Decomposition {
     pub excess_vars: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ModelState {
     pub variables: Vec<Variable>,
     pub rows: Vec<Row>,
     pub upper_bound: Option<i64>,
     pub pure_lp: bool,
     pub solves: usize,
+    /// The assignment a generated program plants to keep its model satisfiable,
+    /// read off the `witness` field its `add_variable` records carry. A trace a
+    /// `Solver` recorded carries none, and then every check that reads it is
+    /// skipped rather than run against a reconstruction that is not the
+    /// program's own.
+    pub witness: Option<Vec<bool>>,
+    /// The solution the program handed to `set_upper_bound` to justify its
+    /// cutoff, which the proof logs. Mirrors `Solver::incumbent`, including the
+    /// way the solver extends it over columns introduced after the call.
+    pub incumbent: Option<Vec<bool>>,
     constraint_aliases: HashMap<String, usize>,
+}
+
+impl Default for ModelState {
+    fn default() -> Self {
+        Self {
+            variables: Vec::new(),
+            rows: Vec::new(),
+            upper_bound: None,
+            pure_lp: false,
+            solves: 0,
+            // A program with no variables carries a witness vacuously; the
+            // first `add_variable` that does not name one retires it.
+            witness: Some(Vec::new()),
+            incumbent: None,
+            constraint_aliases: HashMap::new(),
+        }
+    }
 }
 
 /// How a [`ModelError`] relates to the real `Solver` API contract. The oracle
@@ -120,8 +146,8 @@ impl fmt::Display for ModelError {
 impl std::error::Error for ModelError {}
 
 /// Whether a sequence of actions is a program the harness can execute: every
-/// precondition the mirror encodes holds, and the incumbent the program carries
-/// to justify its cutoffs stays feasible.
+/// precondition the mirror encodes holds, and the witness the program plants
+/// stays feasible.
 pub fn program_is_valid(actions: &[TraceRecord]) -> bool {
     let mut model = ModelState::default();
     actions.iter().all(|action| model.apply(action).is_ok()) && model.witness_is_feasible()
@@ -134,7 +160,7 @@ impl ModelState {
             TraceRecord::AddVariable {
                 objective,
                 result,
-                incumbent,
+                witness,
                 ..
             } => {
                 if *result != self.variables.len() as u32 {
@@ -148,22 +174,30 @@ impl ModelState {
                         "negative-objective variable addition after an upper-bound solve is unsupported",
                     ));
                 }
-                // A variable that takes the incumbent's objective to or past an
-                // installed cutoff destroys the justification for the unchecked
-                // `obj <= ub - 1` axiom, and makes an Infeasible result correct
-                // rather than a soundness failure.
-                if let Some(cutoff) = self.upper_bound {
-                    let extended =
-                        self.witness_objective() + if *incumbent { *objective } else { 0 };
+                let witness_value = self.extend_witness(*witness)?;
+                // A variable that takes the witness's objective to or past an
+                // installed cutoff destroys what makes an `Infeasible` result a
+                // soundness failure rather than a correct answer, so the
+                // oracles in `execute` would have nothing left to say.
+                if let (Some(cutoff), Some(true)) = (self.upper_bound, witness_value) {
+                    let extended = self.witness_objective().unwrap_or_default() + *objective;
                     if extended >= cutoff {
                         return Err(ModelError::harness_only(format!(
                             "extended witness objective {extended} does not satisfy cutoff {cutoff}"
                         )));
                     }
                 }
+                if let Some(witness) = &mut self.witness {
+                    witness.push(witness_value.expect("a present witness assigns every variable"));
+                }
+                // The solver extends its incumbent over a new column with the
+                // value that leaves the assignment feasible and its objective
+                // unchanged.
+                if let Some(incumbent) = &mut self.incumbent {
+                    incumbent.push(false);
+                }
                 self.variables.push(Variable {
                     objective: *objective,
-                    witness_value: *incumbent,
                 });
             }
             TraceRecord::AddConstraint {
@@ -253,18 +287,8 @@ impl ModelState {
                     return Err(ModelError::new("incorrect decomposition result IDs"));
                 }
 
-                let slack = row
-                    .terms
-                    .iter()
-                    .filter(|(var, _)| self.variables[*var as usize].witness_value)
-                    .map(|(_, coefficient)| *coefficient)
-                    .sum::<i64>()
-                    - row.rhs;
-                if !(0..=i64::from(*n)).contains(&slack) {
-                    return Err(ModelError::new(
-                        "incumbent witness cannot be extended through decomposition",
-                    ));
-                }
+                let terms = row.terms.clone();
+                let rhs = row.rhs;
                 row.equality = true;
                 row.terms
                     .extend(order_vars.iter().copied().map(|var| (var, -1)));
@@ -272,36 +296,76 @@ impl ModelState {
                     order_vars: order_vars.clone(),
                     excess_vars: excess_vars.clone(),
                 });
-                for index in 0..*n {
-                    self.variables.push(Variable {
-                        objective: 0,
-                        witness_value: i64::from(index) < slack,
-                    });
+                for _ in 0..*n + n.saturating_sub(1) {
+                    self.variables.push(Variable { objective: 0 });
                 }
-                for index in 0..n.saturating_sub(1) {
-                    self.variables.push(Variable {
-                        objective: 0,
-                        witness_value: i64::from(index) + 1 == slack,
-                    });
+                // Both assignments run through the solver's own extension: the
+                // row's slack under the assignment decides how far the order
+                // chain is switched on and which excess variable closes it.
+                for assignment in [self.witness.as_mut(), self.incumbent.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    let slack = terms
+                        .iter()
+                        .filter(|(var, _)| assignment[*var as usize])
+                        .map(|(_, coefficient)| *coefficient)
+                        .sum::<i64>()
+                        - rhs;
+                    if !(0..=i64::from(*n)).contains(&slack) {
+                        return Err(ModelError::new(
+                            "planted assignment cannot be extended through decomposition",
+                        ));
+                    }
+                    assignment.extend((0..*n).map(|index| i64::from(index) < slack));
+                    assignment.extend(
+                        (0..n.saturating_sub(1)).map(|index| i64::from(index) + 1 == slack),
+                    );
                 }
             }
-            TraceRecord::SetUpperBound { value } => {
+            TraceRecord::SetUpperBound { value, incumbent } => {
                 let value = value
                     .parse::<i64>()
                     .map_err(|_| ModelError::new("generated upper bound is not integral"))?;
                 if self.upper_bound.is_some_and(|old| value > old) {
                     return Err(ModelError::mirror("upper bound was relaxed"));
                 }
-                let witness_objective = self.witness_objective();
-                if witness_objective >= value {
-                    return Err(ModelError::harness_only(format!(
-                        "witness objective {witness_objective} does not satisfy cutoff {value}"
-                    )));
-                }
-                if !self.witness_is_feasible() {
-                    return Err(ModelError::harness_only(
-                        "upper-bound witness is infeasible",
-                    ));
+                match incumbent {
+                    // A cutoff with no solution behind it rests on an
+                    // assumption, and the oracles that stand in for the missing
+                    // proof need a planted point that still beats it.
+                    None => {
+                        if let Some(objective) = self.witness_objective()
+                            && objective >= value
+                        {
+                            return Err(ModelError::harness_only(format!(
+                                "witness objective {objective} does not satisfy cutoff {value}"
+                            )));
+                        }
+                        self.incumbent = None;
+                    }
+                    // A cutoff the program justifies: the solver checks that the
+                    // solution satisfies the model and is worth exactly the
+                    // bound, so the mirror must agree on both.
+                    Some(incumbent) => {
+                        let mut assignment = vec![false; self.variables.len()];
+                        for &var in incumbent {
+                            let slot = assignment.get_mut(var as usize).ok_or_else(|| {
+                                ModelError::mirror("incumbent names an unknown variable")
+                            })?;
+                            *slot = true;
+                        }
+                        if !self.is_feasible(&assignment) {
+                            return Err(ModelError::mirror("incumbent does not satisfy the model"));
+                        }
+                        let objective = self.objective_of(&assignment);
+                        if objective != value {
+                            return Err(ModelError::mirror(format!(
+                                "incumbent is worth {objective}, not the cutoff {value}"
+                            )));
+                        }
+                        self.incumbent = Some(assignment);
+                    }
                 }
                 self.upper_bound = Some(value);
             }
@@ -364,20 +428,59 @@ impl ModelState {
             })
     }
 
-    pub fn witness_objective(&self) -> i64 {
+    /// The witness value the next `add_variable` record establishes, or `None`
+    /// once the program has shown it carries no witness at all. A program that
+    /// names one for some variables and not others is malformed: the assignment
+    /// would have a hole exactly where a bound check would read it.
+    fn extend_witness(&mut self, recorded: Option<bool>) -> Result<Option<bool>, ModelError> {
+        match (self.witness.is_some(), recorded) {
+            (true, Some(value)) => Ok(Some(value)),
+            (false, None) => Ok(None),
+            (true, None) if self.variables.is_empty() => {
+                self.witness = None;
+                Ok(None)
+            }
+            (true, None) => Err(ModelError::new(
+                "the program stops naming witness values part-way through",
+            )),
+            (false, Some(_)) => Err(ModelError::new(
+                "the program starts naming witness values part-way through",
+            )),
+        }
+    }
+
+    /// What the planted witness costs, or `None` for a program that plants none.
+    pub fn witness_objective(&self) -> Option<i64> {
+        self.witness
+            .as_ref()
+            .map(|witness| self.objective_of(witness))
+    }
+
+    /// Whether the planted witness still satisfies the model. Vacuously true
+    /// for a program that plants none.
+    pub fn witness_is_feasible(&self) -> bool {
+        self.witness
+            .as_ref()
+            .is_none_or(|witness| self.is_feasible(witness))
+    }
+
+    fn objective_of(&self, assignment: &[bool]) -> i64 {
         self.variables
             .iter()
-            .filter(|variable| variable.witness_value)
-            .map(|variable| variable.objective)
+            .zip(assignment)
+            .filter(|&(_, value)| *value)
+            .map(|(variable, _)| variable.objective)
             .sum()
     }
 
-    pub fn witness_is_feasible(&self) -> bool {
+    /// Whether `assignment` satisfies every public row and every decomposition
+    /// chain equality the solver keeps behind it.
+    pub fn is_feasible(&self, assignment: &[bool]) -> bool {
         self.rows.iter().all(|row| {
             let lhs: i64 = row
                 .terms
                 .iter()
-                .filter(|(var, _)| self.variables[*var as usize].witness_value)
+                .filter(|(var, _)| assignment[*var as usize])
                 .map(|(_, coefficient)| *coefficient)
                 .sum();
             let public_row_holds = if row.equality {
@@ -391,9 +494,9 @@ impl ModelState {
                     .windows(2)
                     .zip(&decomposition.excess_vars)
                     .all(|(order, &excess)| {
-                        let left = i64::from(self.variables[order[0] as usize].witness_value)
-                            - i64::from(self.variables[excess as usize].witness_value);
-                        let right = i64::from(self.variables[order[1] as usize].witness_value);
+                        let left = i64::from(assignment[order[0] as usize])
+                            - i64::from(assignment[excess as usize]);
+                        let right = i64::from(assignment[order[1] as usize]);
                         left == right
                     })
             });

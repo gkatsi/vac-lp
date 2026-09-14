@@ -169,12 +169,14 @@ The fuzzer maintains a model independent of the solver. At minimum it stores:
 - the incumbent upper bound;
 - solver configuration relevant to semantics;
 - the number and location of solve checkpoints;
-- a feasible incumbent witness whenever an upper bound is supplied; and
+- the planted witness, an assignment the generator keeps satisfying the model;
+- the incumbent, when a cutoff was justified by a solution handed to the solver;
+  and
 - enough history to construct alternative solver histories ending at the same
   caller-visible model.
 
 The model is updated only after an action succeeds. It supplies action
-preconditions, expected returned IDs, incumbent-witness checks, proof-model
+preconditions, expected returned IDs, witness and incumbent checks, proof-model
 construction, alternative history construction, and dependency information for
 minimization.
 
@@ -187,11 +189,11 @@ small models. Long sequences can be introduced as corpus coverage improves.
 
 | Action | Preconditions | State effect |
 |---|---|---|
-| `AddVariable(c)` | No retained fixing makes variable addition unsupported; extend any incumbent witness | Append a Boolean variable with objective coefficient `c` |
-| `AddConstraint(terms, rhs, equality)` | Every referenced variable exists; preserve any incumbent witness | Append a public row |
-| `ModifyConstraint(id, ...)` | `id` denotes a caller-modifiable public row; preserve any incumbent witness | Replace its terms, right-hand side, and relation |
+| `AddVariable(c)` | No retained fixing makes variable addition unsupported; extend the witness and any incumbent | Append a Boolean variable with objective coefficient `c` |
+| `AddConstraint(terms, rhs, equality)` | Every referenced variable exists; preserve the witness | Append a public row |
+| `ModifyConstraint(id, ...)` | `id` denotes a caller-modifiable public row; preserve the witness | Replace its terms, right-hand side, and relation |
 | `DecomposeSlack(id, n)` | Row is an undecomposed inequality and `n` is large enough | Add the unary encoding variables and linking rows |
-| `SetUpperBound(value, witness)` | Witness is feasible with objective at most `value`; no previous upper bound, or `value` is no larger | Tighten the incumbent cutoff |
+| `SetUpperBound(value, incumbent)` | No previous upper bound, or `value` is no larger; with an incumbent, it satisfies the model and is worth exactly `value` | Tighten the cutoff, and retain the incumbent when one was supplied |
 | `SetPureLp(enabled)` | Supported at this point in the sequence | Change the reasoning mode |
 | `SetFoldMin(value)` | Always | Change the constraint-folding threshold |
 | `SetVerifyDual(enabled)` | Always | Enable or disable internal dual verification |
@@ -203,12 +205,21 @@ arbitrary calls and discarding most of them. This gives substantially more
 coverage of deep incremental behavior.
 
 For upper-bound campaigns, plant an assignment as variables are created and
-generate rows that it satisfies. Its objective gives a certified incumbent
-upper bound without solving the optimization problem. Once that bound is passed
-to the solver, restrict later additions and modifications to rows still
-satisfied by the planted assignment, unless the generator replaces it with
-another explicitly checked witness. Separate campaigns can freely generate
-infeasible models when they do not use upper-bound assumptions.
+generate rows that it satisfies. Its objective gives a feasible upper bound
+without solving the optimization problem. Once a bound is passed to the solver,
+restrict later additions and modifications to rows still satisfied by the
+planted assignment. Separate campaigns can freely generate infeasible models
+when they do not use upper-bound assumptions.
+
+A cutoff is generated in one of two lanes, and §5.2 says what each one buys:
+
+- **justified** — the cutoff equals the planted assignment's objective and that
+  assignment is handed along with it, so the proof derives the cutoff from a
+  logged solution and the whole proof is checked; or
+- **bare** — the cutoff is tighter than anything the program holds a solution
+  for, the shape a client takes while searching below its incumbent, so the
+  proof asserts it as an unchecked axiom and the harness's own witness oracles
+  are what stand behind it.
 
 ### 4.2 Initial action weights
 
@@ -373,24 +384,44 @@ still be retained for future proof-coverage work.
 
 #### Upper-bound assumptions
 
-Proofs involving reduced-cost fixing may contain the single permitted unchecked
-axiom `obj <= ub - 1`. The fuzzer must not treat a successful VeriPB run as an
-unconditional certificate unless this assumption is justified independently.
+A cutoff enters the proof one of two ways, and only one of them is checked.
 
-Every generated upper bound therefore carries a feasible incumbent assignment
-whose objective value is at most `ub`. The driver checks the assignment directly
-against the current caller-visible constraints using exact integer arithmetic.
-It also checks `ceil(L) <= ub`. Any integer solution violating the claimed lower
-bound then has objective at most `ceil(L) - 1 <= ub - 1`, so it lies within the
-unchecked search assumption covered by the VeriPB derivation. Loaded seed traces
-without a trusted feasible witness should not generate upper-bound actions in
-the proof-certified lane.
+**Justified.** The caller hands `set_upper_bound` a solution worth exactly the
+bound. The solver validates it once — it must satisfy every current row and its
+objective must equal the cutoff — then carries it, extending it over later
+columns the way it extends everything else, and the emitter logs it as VeriPB's
+`soli`. The checker propagates the assignment against the constraint database,
+cross-checks the value hint, and derives `Σ -obj_j x_j >= 1 - ub` itself, so the
+cutoff is a consequence of a solution the proof exhibits rather than an
+assumption. Nothing in such a proof is unchecked, and the conclusion is a
+verified `BOUNDS lb INF` with no `UNDER ASSERTIONS`.
 
-After an upper bound is installed, later variable additions and row additions
-or modifications in this lane must preserve a known incumbent witness. The
-independent model extends or rechecks the witness before allowing the action.
-Otherwise the subsequent unchecked axiom would no longer be justified, even if
-it was justified when first introduced.
+The equality is not a stylistic choice. `soli` derives its constraint from the
+logged solution's own cost, so a cutoff strictly below that cost is a different,
+stronger constraint than the one the rule produces; only `ub == cost(incumbent)`
+makes the logged solution justify the bound the solver installed. For the same
+reason the conclusion's lower bound is clamped to `ub` once a solution is
+logged: past the cutoff the solver's `δ_∅` is conditional, and `BOUNDS lb INF`
+with `lb > ub` contradicts the solution in the proof — which VeriPB catches.
+
+**Bare.** The caller supplies no solution, which is what a client searching
+strictly below its incumbent does: a binary or linear UNSAT→SAT search asks for
+a bound no solution it holds attains. The bound is then the single permitted
+unchecked axiom `obj <= ub - 1`, VeriPB reports `s UNDER ASSERTIONS`, and a
+successful run is not an unconditional certificate. Here the harness is the
+oracle: the planted assignment must still satisfy the model, and `ceil(L) <= ub`
+is required, so any integer solution violating the claimed lower bound has
+objective at most `ceil(L) - 1 <= ub - 1` and lies within the assumption the
+derivation covers.
+
+The emitter reports which of the two it wrote, and §5.2's axiom cross-check
+makes disagreeing with the proof a finding. A later model edit that breaks a
+logged solution is not silently downgraded to the bare lane: the `soli` stays,
+and the checker rejecting it is the bug being surfaced.
+
+Loaded seed traces plant no witness at all. They carry neither lane's
+justification, so they generate no upper-bound actions of their own; a cutoff
+they already contain replays as recorded, with the proof as the only oracle.
 
 No other unchecked VeriPB axioms are accepted.
 
@@ -455,7 +486,8 @@ execution; it does not create an expected result for the incremental execution.
 Validate each history independently:
 
 - VeriPB accepts its integer lower-bound proof;
-- any upper-bound assumption has a checked feasible incumbent witness;
+- a bare upper-bound assumption has a feasible planted witness behind it, and a
+  justified one a logged solution the checker accepts;
 - a pure-LP bound passes exact `BigRational` dual validation; and
 - replaying that exact history with the same binary is deterministic.
 
@@ -478,7 +510,7 @@ drivers, but validate each execution independently. For each backend check:
 - crash, assertion, and timeout behavior;
 - VeriPB proof acceptance;
 - exact pure-LP dual validity;
-- validity of incumbent witnesses; and
+- validity of planted witnesses and logged incumbents; and
 - deterministic replay within that fixed binary.
 
 `--both-backends` runs a campaign this way: every program goes through this
@@ -612,8 +644,8 @@ Each run should return one stable classification:
   unchecked axiom;
 - `DualInvalid`: the exact pure-LP dual is infeasible or reconstructs a
   different rational bound;
-- `InvalidIncumbent`: the assignment justifying an upper bound is infeasible or
-  has objective greater than the supplied bound;
+- `InvalidWitness`: the planted assignment a bare cutoff rests on no longer
+  satisfies the model;
 - `ApiMismatch`: returned IDs or inspected rows disagree with the model;
 - `ContractMismatch`: the solver and the model mirror disagree on whether an
   action violates a documented precondition (§5.7);
@@ -785,8 +817,8 @@ RUSTFLAGS="-Cpasses=sancov-module \
 campaign wraps silently where this one panics, and the first defect this target
 found was an unchecked subtraction that only a checked build reports.
 
-The target runs the cheap in-process oracles only: the model mirror, incumbent
-witnesses, the exact dual validator in pure-LP mode, and panics. The proof
+The target runs the cheap in-process oracles only: the model mirror, the
+planted witness, the exact dual validator in pure-LP mode, and panics. The proof
 checker is left out of this binary on purpose, and `fuzz/Cargo.toml` takes
 `vac-api-fuzz` with `default-features = false` to enforce it: everything
 cargo-fuzz compiles is instrumented, so a linked checker would report its own
@@ -857,9 +889,11 @@ the executor trusts, and each action contributes its `ActionKind` and the
 `(StateClass, ActionKind)` transition it took. The state class is deliberately
 coarse: it holds only the caller-visible features the action weights in
 `generate.rs` branch on — how many variables exist (none, one, several), whether
-any rows do, whether an upper bound is installed, whether pure-LP is engaged, and
-whether a solve has happened — so two models in one class offer the generator the
-same menu of legal actions. Both are sets, so a program observed twice, or the
+any rows do, whether a cutoff is installed and whether a logged solution
+justifies it, whether pure-LP is engaged, and whether a solve has happened — so
+two models in one class offer the generator the same menu of legal actions. The
+two cutoff lanes are separate classes because they are separate states: one
+certifies its bound inside the proof, the other leans on the harness. Both are sets, so a program observed twice, or the
 same actions reached by two histories, never inflate the totals.
 
 Every campaign prints a one-line summary — how many of the action kinds were
@@ -916,7 +950,7 @@ tools/api-fuzz/
   src/generate.rs                Weighted state-machine generator
   src/mutate.rs                  Structured seed mutations
   src/execute.rs                 Rust driver and normalized outcomes
-  src/oracle.rs                  VeriPB, incumbent, and exact dual checks
+  src/oracle.rs                  VeriPB and exact dual checks
   src/minimize.rs                Dependency-aware minimizer
   src/isolate.rs                 Child-process execution under a wall clock
   src/coverage.rs                Action and state-transition coverage of a campaign
@@ -941,8 +975,8 @@ the same action semantics.
 
 Stages 1 to 4 are complete in `tools/api-fuzz`; stage 5 has begun.
 
-- **Stage 1** — the model-aware generator, the model mirror, the incumbent
-  witness, and the per-program VeriPB check.
+- **Stage 1** — the model-aware generator, the model mirror, the planted
+  witness, and the per-solve VeriPB check.
 - **Stage 2** — the exact `BigRational` pure-LP dual validator; alternative
   histories (`derive.rs`), each validated independently; the determinism
   oracle; the repeated-solve bound check; and corpus import, through
@@ -974,7 +1008,7 @@ GitLab rather than in the repository.
 
 1. Create `tools/api-fuzz` with a deterministic, model-aware action generator
    and an NDJSON program format shared with API tracing.
-2. Execute generated programs through the Rust API, checking incumbent
+2. Execute generated programs through the Rust API, checking planted
    witnesses, solver results, exact pure-LP dual bounds, and VeriPB proofs at
    every supported solve checkpoint.
 3. Preserve every failure as a replayable trace, then add structured mutation
@@ -996,7 +1030,8 @@ the defect prevents the harness from making progress.
 - Generate small empty-model sequences with `add`, `modify`, `decompose`, upper
   bounds, and repeated solves.
 - Emit and check a VeriPB proof after every supported solve.
-- Generate upper bounds only with checked feasible incumbent witnesses.
+- Generate upper bounds in both lanes: justified by a logged solution the proof
+  checks, or bare and backed by the planted witness (§5.2).
 - Write every run as NDJSON before execution.
 - On failure, preserve the seed and trace without minimization.
 

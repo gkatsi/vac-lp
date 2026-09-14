@@ -131,6 +131,38 @@ impl Extent {
     }
 }
 
+/// Whether a cutoff is installed, and whether a logged solution justifies it.
+///
+/// The two bounded cases are different states of the machine, not one: under a
+/// justified cutoff the proof carries a checked `soli` and the harness's own
+/// witness oracles go quiet, while under a bare one the proof rests on an
+/// unchecked axiom and those oracles are all that stands behind the bound. An
+/// action emitted from one says nothing about the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Cutoff {
+    None,
+    Bare,
+    Justified,
+}
+
+impl Cutoff {
+    fn of(state: &ModelState) -> Self {
+        match (state.upper_bound, &state.incumbent) {
+            (None, _) => Cutoff::None,
+            (Some(_), None) => Cutoff::Bare,
+            (Some(_), Some(_)) => Cutoff::Justified,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Cutoff::None => "n",
+            Cutoff::Bare => "bare",
+            Cutoff::Justified => "soli",
+        }
+    }
+}
+
 /// A coarse equivalence class of the caller-visible model, holding just the
 /// features the action weights in `generate.rs` depend on. Two models in the
 /// same class offer the generator the same menu of legal actions.
@@ -138,7 +170,7 @@ impl Extent {
 pub struct StateClass {
     variables: Extent,
     has_rows: bool,
-    bounded: bool,
+    cutoff: Cutoff,
     pure_lp: bool,
     solved: bool,
 }
@@ -148,7 +180,7 @@ impl StateClass {
         Self {
             variables: Extent::of(state.variables.len()),
             has_rows: !state.rows.is_empty(),
-            bounded: state.upper_bound.is_some(),
+            cutoff: Cutoff::of(state),
             pure_lp: state.pure_lp,
             solved: state.solves != 0,
         }
@@ -163,7 +195,7 @@ impl fmt::Display for StateClass {
             "vars={} rows={} ub={} lp={} solved={}",
             self.variables.label(),
             flag(self.has_rows),
-            flag(self.bounded),
+            self.cutoff.label(),
             flag(self.pure_lp),
             flag(self.solved),
         )
@@ -287,6 +319,45 @@ mod tests {
             again.observe(&generate(seed, GenerateConfig::default()));
         }
         assert_eq!(coverage.transition_lines(), again.transition_lines());
+    }
+
+    /// A cutoff a logged solution justifies and a bare one are different
+    /// classes, so an action generated under each counts as two transitions.
+    /// They differ in what certifies the bound, which is the distinction the
+    /// campaign report would otherwise hide behind a single `ub=y`.
+    #[test]
+    fn the_two_cutoff_lanes_are_distinct_classes() {
+        let mut bare = ModelState::default();
+        let mut justified = ModelState::default();
+        for state in [&mut bare, &mut justified] {
+            state
+                .apply(&TraceRecord::AddVariable {
+                    objective: 1,
+                    result: 0,
+                    alias: None,
+                    witness: Some(true),
+                })
+                .unwrap();
+        }
+        bare.apply(&TraceRecord::SetUpperBound {
+            value: "4".to_owned(),
+            incumbent: None,
+        })
+        .unwrap();
+        justified
+            .apply(&TraceRecord::SetUpperBound {
+                value: "1".to_owned(),
+                incumbent: Some(vec![0]),
+            })
+            .unwrap();
+
+        let unbounded = StateClass::of(&ModelState::default());
+        let bare = StateClass::of(&bare);
+        let justified = StateClass::of(&justified);
+        assert_ne!(bare, justified);
+        assert_ne!(unbounded, bare);
+        assert!(format!("{bare}").contains("ub=bare"));
+        assert!(format!("{justified}").contains("ub=soli"));
     }
 
     /// The header and observations are not input actions and never count.

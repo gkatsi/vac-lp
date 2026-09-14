@@ -255,14 +255,14 @@ pub(crate) fn repair_actions(actions: &[TraceRecord]) -> Vec<TraceRecord> {
                 objective,
                 result,
                 alias,
-                incumbent,
+                witness,
             } => {
                 variables.insert(*result, next_var);
                 let action = TraceRecord::AddVariable {
                     objective: *objective,
                     result: next_var,
                     alias: alias.clone(),
-                    incumbent: *incumbent,
+                    witness: *witness,
                 };
                 next_var += 1;
                 Some(action)
@@ -324,6 +324,24 @@ pub(crate) fn repair_actions(actions: &[TraceRecord]) -> Vec<TraceRecord> {
                         excess_aliases: excess_aliases.clone(),
                     })
                 }
+            }
+            TraceRecord::SetUpperBound {
+                value,
+                incumbent: Some(incumbent),
+            } => {
+                // The incumbent names variables by ID, so it is renumbered with
+                // them. A shrink that dropped one of them leaves a solution the
+                // program no longer has: the cutoff keeps its value and reverts
+                // to an assumption, which the witness (now cheaper by the
+                // dropped variable) still beats.
+                let remapped: Option<Vec<u32>> = incumbent
+                    .iter()
+                    .map(|var| variables.get(var).copied())
+                    .collect();
+                Some(TraceRecord::SetUpperBound {
+                    value: value.clone(),
+                    incumbent: remapped,
+                })
             }
             TraceRecord::ModifyConstraint { .. } | TraceRecord::DecomposeSlack { .. } => None,
             TraceRecord::ObserveSolve { .. } | TraceRecord::Header { .. } => None,
@@ -401,13 +419,13 @@ mod tests {
                 objective: 1,
                 result: 0,
                 alias: None,
-                incumbent: false,
+                witness: Some(false),
             },
             TraceRecord::AddVariable {
                 objective: 2,
                 result: 1,
                 alias: None,
-                incumbent: false,
+                witness: Some(false),
             },
             TraceRecord::AddConstraint {
                 terms: vec![TraceTerm {
@@ -448,7 +466,7 @@ mod tests {
                 objective: 1,
                 result: 0,
                 alias: None,
-                incumbent: false,
+                witness: Some(false),
             },
             TraceRecord::Solve,
             TraceRecord::AddConstraint {

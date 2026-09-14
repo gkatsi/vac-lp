@@ -123,11 +123,20 @@ fn choose_action(rng: &mut dyn Choices, state: &ModelState, config: GenerateConf
     if !decomposable.is_empty() {
         choices.extend([3; 8]);
     }
+    let witness_objective = state.witness_objective().unwrap_or_default();
+    let cutoff_lane = !state.pure_lp && state.witness_is_feasible();
+    // Room left for a cutoff the witness still beats.
     let tightenable = state
         .upper_bound
-        .is_none_or(|bound| bound > state.witness_objective() + 1);
-    if tightenable && !state.pure_lp && state.witness_is_feasible() {
+        .is_none_or(|bound| bound > witness_objective + 1);
+    if cutoff_lane && tightenable {
         choices.extend([4; 8]);
+    }
+    // The witness itself as the cutoff, which is the only cutoff it justifies.
+    // Once installed it is terminal: nothing later moves the witness objective,
+    // so there is no second solution to name.
+    if cutoff_lane && state.incumbent.is_none() {
+        choices.extend([10; 6]);
     }
     choices.extend([5; 28]);
     if !state.pure_lp && state.can_enter_pure_lp() {
@@ -163,15 +172,18 @@ fn choose_action(rng: &mut dyn Choices, state: &ModelState, config: GenerateConf
             }
         }
         4 => {
-            // Tighten in monotone steps toward the incumbent objective so a
-            // program can install several successively stronger cutoffs.
-            let floor = state.witness_objective() + 1;
+            // Tighten in monotone steps toward the witness objective so a
+            // program can install several successively stronger cutoffs. None
+            // of them is justified by a solution, so the proof declares each as
+            // an assumption — the shape a binary search over the optimum has.
+            let floor = witness_objective + 1;
             let value = match state.upper_bound {
                 Some(bound) => floor.max(bound - 1 - rng.index((bound - floor) as usize) as i64),
                 None => floor + rng.index(4) as i64,
             };
             TraceRecord::SetUpperBound {
                 value: value.to_string(),
+                incumbent: None,
             }
         }
         5 => TraceRecord::Solve,
@@ -192,24 +204,46 @@ fn choose_action(rng: &mut dyn Choices, state: &ModelState, config: GenerateConf
         // derived fixing rows) after every EPT step and F∅IC pass, not only at
         // termination. The default is off, so `true` is the state-changing case.
         9 => TraceRecord::SetVerifyDualEachIteration { enabled: true },
+        // Name the witness as the solution the cutoff comes from. The proof
+        // then logs it and VeriPB derives `obj <= ub - 1` rather than taking it
+        // on trust, which is the shape a client with an incumbent has.
+        10 => TraceRecord::SetUpperBound {
+            value: witness_objective.to_string(),
+            incumbent: Some(witness_true_variables(state)),
+        },
         _ => unreachable!(),
     }
 }
 
+/// The variables the planted witness assigns 1, which is how a trace names it.
+fn witness_true_variables(state: &ModelState) -> Vec<u32> {
+    state
+        .witness
+        .iter()
+        .flatten()
+        .enumerate()
+        .filter(|&(_, value)| *value)
+        .map(|(var, _)| var as u32)
+        .collect()
+}
+
 fn add_variable(rng: &mut dyn Choices, state: &ModelState) -> TraceRecord {
     let objective = objective_coefficient(rng);
-    // Plant this variable's value in the incumbent assignment that upper
-    // bounds are checked against, keeping the incumbent below any cutoff that
-    // is already installed.
-    let incumbent = match state.upper_bound {
-        Some(cutoff) => rng.index(2) == 0 && state.witness_objective() + objective < cutoff,
-        None => rng.index(2) == 0,
+    // Plant this variable's value in the witness assignment the model is kept
+    // satisfiable around, leaving the witness below any cutoff already
+    // installed — and at it, unchanged, once a cutoff rests on the witness.
+    let witness = match (state.witness_objective(), state.upper_bound) {
+        (None, _) => None,
+        (Some(objective_so_far), Some(cutoff)) => {
+            Some(rng.index(2) == 0 && objective_so_far + objective < cutoff)
+        }
+        (Some(_), None) => Some(rng.index(2) == 0),
     };
     TraceRecord::AddVariable {
         objective,
         result: state.variables.len() as u32,
         alias: None,
-        incumbent,
+        witness,
     }
 }
 
@@ -311,22 +345,26 @@ fn random_terms(
 }
 
 /// Concentrate right-hand sides on feasibility and propagation boundaries
-/// while keeping the planted incumbent assignment satisfied.
+/// while keeping the planted witness assignment satisfied.
 fn right_hand_side(
     rng: &mut dyn Choices,
     state: &ModelState,
     terms: &[TraceTerm],
     equality: bool,
 ) -> i64 {
-    let witness: i64 = terms
+    let witness = state
+        .witness
+        .as_ref()
+        .expect("generated programs plant one");
+    let witness_activity: i64 = terms
         .iter()
         .filter_map(|term| match term.var {
-            IdRef::Id(var) if state.variables[var as usize].witness_value => Some(term.coefficient),
+            IdRef::Id(var) if witness[var as usize] => Some(term.coefficient),
             _ => None,
         })
         .sum();
     if equality {
-        return witness;
+        return witness_activity;
     }
     let lhs_min: i64 = terms
         .iter()
@@ -343,14 +381,14 @@ fn right_hand_side(
         lhs_max - 1,
         lhs_max,
         lhs_max + 1,
-        witness,
-        witness - 1,
-        witness - rng.range_i64(0, 3),
+        witness_activity,
+        witness_activity - 1,
+        witness_activity - rng.range_i64(0, 3),
     ]
     .into_iter()
     // An inequality row a x >= b is satisfied by the incumbent exactly when
     // b does not exceed its witness activity.
-    .filter(|candidate| *candidate <= witness)
+    .filter(|candidate| *candidate <= witness_activity)
     .collect();
     candidates[rng.index(candidates.len())]
 }

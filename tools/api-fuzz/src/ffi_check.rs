@@ -190,9 +190,16 @@ fn reference_run(program: &ApiProgram) -> Reference {
                     };
                 }
             }
-            TraceRecord::SetUpperBound { value } => {
+            TraceRecord::SetUpperBound { value, incumbent } => {
                 let bound = parse_rational(value).expect("encode rejects an unparseable bound");
-                if let Err(error) = solver.try_set_upper_bound(bound) {
+                let outcome = match incumbent {
+                    None => solver.try_set_upper_bound(bound),
+                    Some(incumbent) => {
+                        let incumbent: Vec<VarId> = incumbent.iter().copied().map(VarId).collect();
+                        solver.try_set_upper_bound_with_incumbent(bound, &incumbent)
+                    }
+                };
+                if let Err(error) = outcome {
                     return Reference {
                         signatures,
                         rejected: rejected(error),
@@ -396,9 +403,26 @@ fn encode(program: &ApiProgram) -> Option<String> {
                 let pubidx = resolve(constraint, &aliases)?;
                 let _ = writeln!(out, "dec {pubidx} {n}");
             }
-            TraceRecord::SetUpperBound { value } => {
+            TraceRecord::SetUpperBound { value, incumbent } => {
                 let bound = parse_rational(value)?;
-                let _ = writeln!(out, "ub {} {}", bound.numer(), bound.denom());
+                match incumbent {
+                    None => {
+                        let _ = writeln!(out, "ub {} {}", bound.numer(), bound.denom());
+                    }
+                    Some(incumbent) => {
+                        let _ = write!(
+                            out,
+                            "ubi {} {} {}",
+                            bound.numer(),
+                            bound.denom(),
+                            incumbent.len()
+                        );
+                        for var in incumbent {
+                            let _ = write!(out, " {var}");
+                        }
+                        let _ = writeln!(out);
+                    }
+                }
             }
             TraceRecord::SetCollectCertificate { enabled } => {
                 let _ = writeln!(out, "cert {}", u8::from(*enabled));
@@ -512,7 +536,7 @@ mod tests {
                 objective: 1,
                 result,
                 alias: None,
-                incumbent: false,
+                witness: None,
             });
         }
         program
@@ -536,6 +560,7 @@ mod tests {
         });
         program.push(TraceRecord::SetUpperBound {
             value: "3/2".to_owned(),
+            incumbent: None,
         });
         program.push(TraceRecord::Solve);
 
