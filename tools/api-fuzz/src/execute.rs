@@ -320,8 +320,9 @@ fn run_actions(
     // bound only accumulates. Across an edit no such claim holds.
     let mut previous_bound: Option<Rational> = None;
     let mut changed_since_solve = false;
-    // What this run saw at the last solve, kept so a recorded observation can
-    // be checked against it.
+    // What this run saw at the solve just executed, kept so a recorded
+    // observation can be checked against it. Any other action retires it: an
+    // observation describes the solve immediately before it, not the last one.
     let mut observed = None;
 
     for (action_index, action) in program.actions().iter().enumerate() {
@@ -453,6 +454,7 @@ fn run_actions(
             completed.push(observation);
         } else {
             changed_since_solve = true;
+            observed = None;
         }
     }
 
@@ -1284,6 +1286,43 @@ mod tests {
         .expect_err("the observation describes nothing");
         assert_eq!(failure.kind, "MalformedTrace");
         assert!(!is_finding(failure.kind), "a bad input is not a finding");
+    }
+
+    /// An observation describes the solve immediately before it. Separated from
+    /// that solve by another action it describes nothing, even when what it
+    /// records happens to match the earlier solve.
+    #[test]
+    fn an_observation_after_another_action_is_malformed() {
+        let mut program = ApiProgram::empty(u64::MAX);
+        program.push(TraceRecord::AddVariable {
+            objective: 3,
+            result: 0,
+            alias: None,
+            witness: Some(true),
+        });
+        program.push(TraceRecord::Solve);
+
+        let config = ExecuteConfig::new().without_proof();
+        let mut records = completed_trace(&program, &config).records().to_vec();
+        let at = records
+            .iter()
+            .position(|record| matches!(record, TraceRecord::ObserveSolve { .. }))
+            .expect("the run recorded what it saw");
+        records.insert(
+            at,
+            TraceRecord::AddVariable {
+                objective: 1,
+                result: 1,
+                alias: None,
+                witness: Some(false),
+            },
+        );
+        let displaced = ApiProgram::from_records(records).unwrap();
+
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let failure = execute(&displaced, trace.path(), &config)
+            .expect_err("the observation no longer follows its solve");
+        assert_eq!(failure.kind, "MalformedTrace");
     }
 
     /// The observations sibling is written as an indented document, which is the
