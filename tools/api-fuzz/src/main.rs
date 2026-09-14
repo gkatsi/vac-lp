@@ -144,10 +144,11 @@ fn main() {
 /// campaign.
 ///
 /// A directory is read for what it holds rather than for what it should hold: a
-/// committed corpus also carries observations, other formats, and programs
-/// whose preconditions no longer hold, and none of those is a reason to refuse
-/// to start. A named `--seed-trace` is a direct instruction, so a bad one is an
-/// error instead.
+/// committed corpus also carries other formats and programs whose preconditions
+/// no longer hold, and neither is a reason to refuse to start. Observations are
+/// no obstacle — a client capture seeds like anything else, and what it
+/// recorded is checked as it runs. A named `--seed-trace` is a direct
+/// instruction, so a bad one is an error instead.
 fn seed_corpus(options: &Options) -> Vec<ApiProgram> {
     let mut corpus = Vec::new();
     if let Some(path) = &options.seed_trace {
@@ -181,7 +182,7 @@ fn seed_corpus(options: &Options) -> Vec<ApiProgram> {
         if skipped == 0 {
             String::new()
         } else {
-            format!(" ({skipped} skipped as not action-only programs)")
+            format!(" ({skipped} skipped as not replayable programs)")
         }
     );
     corpus

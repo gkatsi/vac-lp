@@ -58,13 +58,13 @@ pub struct TraceTerm {
     pub coefficient: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceFixing {
     pub var: IdRef,
     pub value: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraceFixingEvent {
     pub var: IdRef,
     pub value: bool,

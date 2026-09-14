@@ -243,10 +243,18 @@ fn with_header(header: &TraceRecord, actions: Vec<TraceRecord>) -> ApiProgram {
 }
 
 /// Cascade missing dependencies and renumber variable results after deletions.
+///
+/// Rows are addressed by alias afterwards, never by id. Deleting an action
+/// shifts every later constraint id, and a solve allocates ids of its own for
+/// the unit rows its fixings derive, so an id a trace recorded is not an id the
+/// repaired program can predict. A row that arrives without an alias — which is
+/// how a client records one — is given one, and the references to it are
+/// rewritten to use it.
 pub(crate) fn repair_actions(actions: &[TraceRecord]) -> Vec<TraceRecord> {
     let mut repaired = Vec::new();
     let mut variables = HashMap::new();
     let mut constraints = HashSet::new();
+    let mut row_aliases: HashMap<u32, String> = HashMap::new();
     let mut next_var = 0u32;
 
     for action in actions {
@@ -272,17 +280,21 @@ pub(crate) fn repair_actions(actions: &[TraceRecord]) -> Vec<TraceRecord> {
                 rhs,
                 equality,
                 alias,
-                ..
+                result,
             } => remap_terms(terms, &variables).map(|terms| {
-                if let Some(alias) = alias {
-                    constraints.insert(alias.clone());
+                let alias = alias
+                    .clone()
+                    .unwrap_or_else(|| mint_alias(&constraints, repaired.len()));
+                constraints.insert(alias.clone());
+                if let Some(result) = result {
+                    row_aliases.insert(*result, alias.clone());
                 }
                 TraceRecord::AddConstraint {
                     terms,
                     rhs: *rhs,
                     equality: *equality,
                     result: None,
-                    alias: alias.clone(),
+                    alias: Some(alias),
                 }
             }),
             TraceRecord::ModifyConstraint {
@@ -290,14 +302,14 @@ pub(crate) fn repair_actions(actions: &[TraceRecord]) -> Vec<TraceRecord> {
                 terms,
                 rhs,
                 equality,
-            } if constraint_exists(constraint, &constraints) => {
+            } => repaired_row(constraint, &constraints, &row_aliases).and_then(|constraint| {
                 remap_terms(terms, &variables).map(|terms| TraceRecord::ModifyConstraint {
-                    constraint: constraint.clone(),
+                    constraint,
                     terms,
                     rhs: *rhs,
                     equality: *equality,
                 })
-            }
+            }),
             TraceRecord::DecomposeSlack {
                 constraint,
                 n,
@@ -305,26 +317,25 @@ pub(crate) fn repair_actions(actions: &[TraceRecord]) -> Vec<TraceRecord> {
                 excess_vars,
                 order_aliases,
                 excess_aliases,
-            } if constraint_exists(constraint, &constraints) => {
+            } => repaired_row(constraint, &constraints, &row_aliases).and_then(|constraint| {
                 let old_outputs: Vec<_> = order_vars.iter().chain(excess_vars).copied().collect();
                 let order: Vec<_> = (next_var..next_var + *n).collect();
                 let excess: Vec<_> = (next_var + *n..next_var + *n + n.saturating_sub(1)).collect();
                 let new_outputs: Vec<_> = order.iter().chain(&excess).copied().collect();
                 if old_outputs.len() != new_outputs.len() {
-                    None
-                } else {
-                    variables.extend(old_outputs.into_iter().zip(new_outputs));
-                    next_var += 2 * *n - 1;
-                    Some(TraceRecord::DecomposeSlack {
-                        constraint: constraint.clone(),
-                        n: *n,
-                        order_vars: order,
-                        excess_vars: excess,
-                        order_aliases: order_aliases.clone(),
-                        excess_aliases: excess_aliases.clone(),
-                    })
+                    return None;
                 }
-            }
+                variables.extend(old_outputs.into_iter().zip(new_outputs));
+                next_var += 2 * *n - 1;
+                Some(TraceRecord::DecomposeSlack {
+                    constraint,
+                    n: *n,
+                    order_vars: order,
+                    excess_vars: excess,
+                    order_aliases: order_aliases.clone(),
+                    excess_aliases: excess_aliases.clone(),
+                })
+            }),
             TraceRecord::SetUpperBound {
                 value,
                 incumbent: Some(incumbent),
@@ -343,7 +354,6 @@ pub(crate) fn repair_actions(actions: &[TraceRecord]) -> Vec<TraceRecord> {
                     incumbent: remapped,
                 })
             }
-            TraceRecord::ModifyConstraint { .. } | TraceRecord::DecomposeSlack { .. } => None,
             TraceRecord::ObserveSolve { .. } | TraceRecord::Header { .. } => None,
             other => Some(other.clone()),
         };
@@ -375,11 +385,29 @@ fn remap_terms(terms: &[TraceTerm], variables: &HashMap<u32, u32>) -> Option<Vec
         .collect()
 }
 
-fn constraint_exists(reference: &IdRef, aliases: &HashSet<String>) -> bool {
-    match reference {
-        IdRef::Alias(alias) => aliases.contains(alias),
-        IdRef::Id(_) => true,
+/// The alias the repaired program addresses a referenced row by, or `None` when
+/// the row it names is not in the program any more — which is how a deletion
+/// cascades to the actions that depended on it.
+fn repaired_row(
+    reference: &IdRef,
+    aliases: &HashSet<String>,
+    rows: &HashMap<u32, String>,
+) -> Option<IdRef> {
+    let alias = match reference {
+        IdRef::Alias(alias) => aliases.contains(alias).then(|| alias.clone())?,
+        IdRef::Id(id) => rows.get(id).cloned()?,
+    };
+    Some(IdRef::Alias(alias))
+}
+
+/// A name for a row the trace left unnamed, distinct from every name the
+/// program already uses.
+fn mint_alias(taken: &HashSet<String>, position: usize) -> String {
+    let mut candidate = format!("r{position}");
+    while taken.contains(&candidate) {
+        candidate.push('_');
     }
+    candidate
 }
 
 #[cfg(test)]

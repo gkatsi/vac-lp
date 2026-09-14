@@ -397,11 +397,10 @@ impl ModelState {
             | TraceRecord::SetTolerance { .. }
             | TraceRecord::SetVerifyDualEachIteration { .. }
             | TraceRecord::SetCollectCertificate { .. } => {}
-            TraceRecord::ObserveSolve { .. } => {
-                return Err(ModelError::new(
-                    "input programs do not contain observations",
-                ));
-            }
+            // An observation is not an action: it records what the run that
+            // captured the trace saw at the solve just executed, and it changes
+            // no model state. The executor checks it against what this run saw.
+            TraceRecord::ObserveSolve { .. } => {}
         }
         Ok(())
     }

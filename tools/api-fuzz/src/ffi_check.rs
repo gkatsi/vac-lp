@@ -128,7 +128,10 @@ fn reference_run(program: &ApiProgram) -> Reference {
     let mut command_index = 0usize;
 
     for action in program.actions() {
-        if is_stripped_mode(action) {
+        // Neither a mode the bridge hides nor an observation becomes a driver
+        // command, so neither advances the index the two runs count in
+        // lock-step. An observation is checked in-process by the executor.
+        if is_stripped_mode(action) || matches!(action, TraceRecord::ObserveSolve { .. }) {
             continue;
         }
         command_index += 1;
@@ -433,8 +436,11 @@ fn encode(program: &ApiProgram) -> Option<String> {
             // history. The reference run drops the identical actions, so the two
             // stay in lock-step.
             _ if is_stripped_mode(action) => {}
+            // Not an operation: no driver command, and no advance of the
+            // command index the reference run counts in lock-step.
+            TraceRecord::ObserveSolve { .. } => {}
             // Records with no place in an action-only comparable program.
-            TraceRecord::Header { .. } | TraceRecord::ObserveSolve { .. } => return None,
+            TraceRecord::Header { .. } => return None,
             TraceRecord::SetPureLp { .. }
             | TraceRecord::SetFoldMin { .. }
             | TraceRecord::SetTolerance { .. }

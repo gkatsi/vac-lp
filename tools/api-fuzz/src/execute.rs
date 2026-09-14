@@ -320,9 +320,31 @@ fn run_actions(
     // bound only accumulates. Across an edit no such claim holds.
     let mut previous_bound: Option<Rational> = None;
     let mut changed_since_solve = false;
+    // What this run saw at the last solve, kept so a recorded observation can
+    // be checked against it.
+    let mut observed = None;
 
     for (action_index, action) in program.actions().iter().enumerate() {
         let action_index = action_index + 1;
+        // An observation is not an action but an expectation about the solve
+        // just executed, which a captured trace carries and a generated program
+        // does not. It is not copied into `completed`: that already holds this
+        // run's own observation of the same solve.
+        if matches!(action, TraceRecord::ObserveSolve { .. }) {
+            let Some(observed) = observed.take() else {
+                return Err(ExecutionFailure::new(
+                    action_index,
+                    "MalformedTrace",
+                    "an observation without a preceding solve",
+                ));
+            };
+            match check_observation(action, &observed, action_index) {
+                Ok(()) => {}
+                Err(failure) if config.tolerates(failure.kind) => tolerated.push(failure),
+                Err(failure) => return Err(failure),
+            }
+            continue;
+        }
         // Run the model mirror and the real solver, then reconcile. The mirror
         // is the oracle: if it and the solver disagree on whether an action is
         // legal, the two contracts have drifted. Both are evaluated (not the
@@ -422,6 +444,7 @@ fn run_actions(
                 Err(failure) => return Err(failure),
             }
             changed_since_solve = false;
+            observed = Some(observation.clone());
             completed.push(observation);
         } else {
             changed_since_solve = true;
@@ -690,6 +713,81 @@ fn apply_solver_action(
         }
     }
     Ok(None)
+}
+
+/// Check what a captured trace recorded at a solve against what this run saw.
+///
+/// This is the `ReplayMismatch` oracle: the same actions, under the same
+/// binary, must reach the same place. It is the strongest oracle a client
+/// capture carries, since the harness has no witness for a trace it did not
+/// generate — but it is an oracle about *this* binary. VAC's fixpoint is not
+/// unique, so a solver change moves the trajectory and lands on a different
+/// fixpoint; a trace recorded by another build reports a mismatch here that
+/// says only that, and is settled by re-capturing.
+///
+/// Ticks are deliberately not compared. They are a work proxy stable only
+/// within one binary, which is exactly where `check_determinism` compares
+/// them; requiring them of a capture would make every recompile a finding.
+fn check_observation(
+    expected: &TraceRecord,
+    observed: &TraceRecord,
+    action_index: usize,
+) -> Result<(), ExecutionFailure> {
+    let (
+        TraceRecord::ObserveSolve {
+            result: want_result,
+            lower_bound: want_bound,
+            fixed: want_fixed,
+            events: want_events,
+            ..
+        },
+        TraceRecord::ObserveSolve {
+            result,
+            lower_bound,
+            fixed,
+            events,
+            ..
+        },
+    ) = (expected, observed)
+    else {
+        return Err(ExecutionFailure::new(
+            action_index,
+            "MalformedTrace",
+            "not an observation record",
+        ));
+    };
+    let mismatch = |what: &str, want: String, got: String| {
+        Err(ExecutionFailure::new(
+            action_index,
+            "ReplayMismatch",
+            format!("{what} changed: got {got}, the trace recorded {want}"),
+        ))
+    };
+    if result != want_result {
+        return mismatch(
+            "solve result",
+            format!("{want_result:?}"),
+            format!("{result:?}"),
+        );
+    }
+    if lower_bound != want_bound {
+        return mismatch("lower bound", want_bound.clone(), lower_bound.clone());
+    }
+    if fixed != want_fixed {
+        return mismatch(
+            "the fixings",
+            format!("{} ({want_fixed:?})", want_fixed.len()),
+            format!("{} ({fixed:?})", fixed.len()),
+        );
+    }
+    if events != want_events {
+        return mismatch(
+            "the fixing events",
+            format!("{} ({want_events:?})", want_events.len()),
+            format!("{} ({events:?})", events.len()),
+        );
+    }
+    Ok(())
 }
 
 fn observation(solver: &Solver, result: SolveResult) -> TraceRecord {
@@ -1063,6 +1161,122 @@ mod tests {
                 .any(|record| matches!(record, TraceRecord::ModifyConstraint { .. })),
             "the action that failed is not reported as having run"
         );
+    }
+
+    /// A trace that carries observations is an input program: the observations
+    /// are checked against what this run sees rather than refused. This is what
+    /// makes a client-recorded capture runnable, observations and all.
+    #[test]
+    fn a_trace_with_observations_replays_and_is_checked() {
+        let mut program = ApiProgram::empty(u64::MAX);
+        program.push(TraceRecord::AddVariable {
+            objective: 3,
+            result: 0,
+            alias: None,
+            witness: Some(true),
+        });
+        program.push(TraceRecord::AddConstraint {
+            terms: vec![term(0, 1)],
+            rhs: 1,
+            equality: false,
+            result: Some(0),
+            alias: None,
+        });
+        program.push(TraceRecord::Solve);
+
+        let config = ExecuteConfig::new().without_proof();
+        let observed = completed_trace(&program, &config);
+        assert!(
+            observed
+                .records()
+                .iter()
+                .any(|record| matches!(record, TraceRecord::ObserveSolve { .. })),
+            "the run recorded what it saw"
+        );
+
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let report = execute(&observed, trace.path(), &config).expect("its own observation holds");
+        assert_eq!(report.checkpoints.len(), 1);
+
+        // And the completed trace of that run is the same program again: this
+        // run's observation replaces the input's rather than being appended.
+        assert_eq!(
+            completed_trace(&observed, &config).records().len(),
+            observed.records().len()
+        );
+    }
+
+    /// An observation the run does not reproduce is the `ReplayMismatch` oracle,
+    /// the one a capture brings that the harness cannot supply for itself.
+    #[test]
+    fn a_wrong_observation_is_a_replay_mismatch() {
+        let mut program = ApiProgram::empty(u64::MAX);
+        program.push(TraceRecord::AddVariable {
+            objective: 3,
+            result: 0,
+            alias: None,
+            witness: Some(true),
+        });
+        program.push(TraceRecord::AddConstraint {
+            terms: vec![term(0, 1)],
+            rhs: 1,
+            equality: false,
+            result: Some(0),
+            alias: None,
+        });
+        program.push(TraceRecord::Solve);
+
+        let config = ExecuteConfig::new().without_proof();
+        let observed = completed_trace(&program, &config);
+        let mut records = observed.records().to_vec();
+        let Some(TraceRecord::ObserveSolve { lower_bound, .. }) = records
+            .iter_mut()
+            .find(|record| matches!(record, TraceRecord::ObserveSolve { .. }))
+        else {
+            panic!("the run recorded what it saw");
+        };
+        *lower_bound = "7".to_owned();
+        let doctored = ApiProgram::from_records(records).unwrap();
+
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let failure = execute(&doctored, trace.path(), &config).expect_err("the bound is not 7");
+        assert_eq!(failure.kind, "ReplayMismatch");
+        assert!(
+            failure.message.contains("lower bound changed"),
+            "{}",
+            failure.message
+        );
+    }
+
+    /// An observation with no solve to describe is a malformed input, not a
+    /// finding: nothing about the solver is in question.
+    #[test]
+    fn an_observation_without_a_solve_is_malformed() {
+        let mut program = ApiProgram::empty(u64::MAX);
+        program.push(TraceRecord::AddVariable {
+            objective: 3,
+            result: 0,
+            alias: None,
+            witness: Some(true),
+        });
+        program.push(TraceRecord::ObserveSolve {
+            result: vac_lp::api_trace::TraceSolveResult::VacConsistent,
+            lower_bound: "0".to_owned(),
+            fixed: Vec::new(),
+            events: Vec::new(),
+            ticks: None,
+        });
+        program.push(TraceRecord::Solve);
+
+        let trace = tempfile::NamedTempFile::new().unwrap();
+        let failure = execute(
+            &program,
+            trace.path(),
+            &ExecuteConfig::new().without_proof(),
+        )
+        .expect_err("the observation describes nothing");
+        assert_eq!(failure.kind, "MalformedTrace");
+        assert!(!is_finding(failure.kind), "a bad input is not a finding");
     }
 
     /// The observations sibling is written as an indented document, which is the

@@ -119,10 +119,9 @@ The implementation should separate five components:
 
 ### 3.1 `ApiProgram`
 
-`ApiProgram` is an in-memory sequence of input actions. It should use the same
-data types as `api_trace`, but it should not contain recorded observations while
-being generated or mutated. Observations are output produced by execution, not
-inputs to the fuzzer.
+`ApiProgram` is an in-memory sequence of input actions. It uses the same data
+types as `api_trace`. Generation and mutation produce actions only: an
+observation is output, not something the generator has any business writing.
 
 This distinction suggests splitting the present trace records conceptually into:
 
@@ -131,10 +130,22 @@ This distinction suggests splitting the present trace records conceptually into:
 - `Observation`: returned IDs, solve status, lower bound, fixings, events, and
   optional tick count.
 
-Committed regression traces can contain actions and observations. Fuzz inputs
-normally contain only setup and actions. A replay mode should choose whether to
-validate existing observations, ignore them, or replace them with newly observed
-values.
+Committed regression traces and client captures contain actions *and*
+observations, and a program that carries them is executed, not refused. Each
+observation is an expectation about the solve just executed: the executor
+compares the recorded status, bound, fixings and events against what this run
+saw and reports `ReplayMismatch` on a difference (§8). That is the strongest
+oracle a client capture brings, since the harness plants no witness in a trace
+it did not generate.
+
+Ticks are not compared. They are a work proxy that is stable only within one
+binary — which is exactly where `check_determinism` does compare them — so
+requiring them of a capture would make every recompile a finding.
+
+The recorded observation is not copied into the completed trace: that already
+carries this run's own, so a program round-trips through execution unchanged.
+Mutation, minimization and derivation all drop observations before transforming,
+because a program that reaches the model by another route was never observed.
 
 ### 3.2 Execution drivers
 
@@ -649,14 +660,20 @@ Each run should return one stable classification:
 - `ApiMismatch`: returned IDs or inspected rows disagree with the model;
 - `ContractMismatch`: the solver and the model mirror disagree on whether an
   action violates a documented precondition (§5.7);
-- `ReplayMismatch`: a recorded trace does not reproduce with the same binary;
+- `ReplayMismatch`: a recorded observation does not reproduce — the same
+  actions reached a different status, bound, fixing set or event order. Note
+  what this is an oracle *about*: VAC's fixpoint is not unique, so a solver
+  change moves the trajectory and lands somewhere else, and a capture taken
+  with another build reports a mismatch that says only that. Re-capture with
+  the current binary before reading one as a finding;
 - `Nondeterministic`: repeated identical runs disagree;
 - `PerformanceRegression`: a configured stable workload exceeds a separately
   defined threshold.
 
 Two classifications describe an *invalid input* rather than a solver defect and
-are therefore never findings: `MalformedTrace` (not a well-formed action-only
-program — e.g. a capture with solve observations) and `OffContract` (an action
+are therefore never findings: `MalformedTrace` (not a well-formed program — a
+header inside the action stream, an observation with no solve before it, a row
+reference naming nothing) and `OffContract` (an action
 the solver and the mirror agree violates a precondition, or a harness-only
 guard). The minimizer refuses to shrink either; the campaign loop treats one, if
 the generator ever emits it, as a generator bug rather than a solver finding.
@@ -980,7 +997,12 @@ Stages 1 to 4 are complete in `tools/api-fuzz`; stage 5 has begun.
 - **Stage 2** — the exact `BigRational` pure-LP dual validator; alternative
   histories (`derive.rs`), each validated independently; the determinism
   oracle; the repeated-solve bound check; and corpus import, through
-  `--seed-trace` for one trace and `--seed-dir` for a directory of them.
+  `--seed-trace` for one trace and `--seed-dir` for a directory of them. A
+  client-recorded capture imports like any other trace, observations included:
+  `--replay` runs it under every oracle, and seeding mutates it. Rows in such a
+  trace are addressed by id, which no shrunk or mutated program can predict, so
+  `repair_actions` gives every unnamed row an alias and rewrites the references
+  to it.
 - **Stage 3** — dependency-aware action deletion, numeric simplification,
   regenerated observations as indented JSON beside each fixture (§9.4), and
   automatic replay of every minimized failure against the other scalar backend

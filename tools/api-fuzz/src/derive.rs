@@ -54,7 +54,16 @@ const TRANSFORMS: &[(&str, Transform)] = &[
 /// harness, not a solver finding.
 pub fn derive(program: &ApiProgram) -> Vec<Derived> {
     let header = program.records()[0].clone();
-    let actions = program.actions().to_vec();
+    // A derivation reaches the same model by another route, so whatever a
+    // capture observed along the old one no longer describes it. Drop the
+    // observations before transforming rather than leaving each transformation
+    // to reason about records it does not act on.
+    let actions: Vec<_> = program
+        .actions()
+        .iter()
+        .filter(|record| !matches!(record, TraceRecord::ObserveSolve { .. }))
+        .cloned()
+        .collect();
     let base = repair_actions(&actions);
     let mut derived = Vec::new();
     for (name, transform) in TRANSFORMS {
