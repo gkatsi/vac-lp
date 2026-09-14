@@ -60,7 +60,10 @@ clippy:
 clippy-rational:
   stage: lint
   script:
-    - cargo clippy --workspace --all-targets --no-default-features --target-dir target/rational -- -D warnings
+    # As in test-rational: name the fuzzer's proof checker, which
+    # `--no-default-features` would otherwise drop from the lint.
+    - cargo clippy --workspace --all-targets --no-default-features --features vac-api-fuzz/checker
+      --target-dir target/rational -- -D warnings
 
 # ── Test ──────────────────────────────────────────────────────────────────────
 

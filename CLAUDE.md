@@ -23,13 +23,18 @@ too, so an innocuous-looking rational bench step is enough to replace
 ```bash
 cargo fmt --all                                                 # format
 cargo clippy --workspace --lib --bins --tests -- -D warnings   # lint, dyadic (zero warnings)
-cargo clippy --workspace --all-targets --no-default-features --target-dir target/rational -- -D warnings
+cargo clippy --workspace --all-targets --no-default-features --features vac-api-fuzz/checker --target-dir target/rational -- -D warnings
 cargo test --workspace                                          # all tests (dyadic)
-cargo test --workspace --no-default-features --target-dir target/rational
+cargo test --workspace --no-default-features --features vac-api-fuzz/checker --target-dir target/rational
 cargo build -p vac-lp --bin vac-lp                              # standalone binary (dyadic)
 cargo bench --no-default-features --target-dir target/rational --bench vac_bench -- --test
 ./scripts/regression.sh [--rational]                            # bound regression suite
 ```
+
+`--no-default-features` also turns off `vac-api-fuzz`'s default `checker`
+feature, the linked VeriPB that certifies the fuzzer's proofs. Without
+`--features vac-api-fuzz/checker` the rational lint and test quietly skip every
+proof-checking test in that crate, so ask for it by name.
 
 `regression.sh` builds the binary for the backend you ask for and pairs it with
 that backend's manifest; do not hand it a binary built elsewhere unless you also

@@ -32,9 +32,12 @@ pass "clippy"
 # target/release/vac-lp behind on every successful commit, and the next thing to
 # profile or benchmark that path silently measures the wrong backend.
 RATIONAL_TARGET=(--target-dir "$PWD/target/rational")
+# `--no-default-features` would also drop the fuzzer's linked proof checker, and
+# with it every proof-checking test in that crate, so it is named explicitly.
+RATIONAL_FEATURES=(--features vac-api-fuzz/checker)
 
 step "clippy (rational)"
-cargo clippy --workspace --all-targets --no-default-features "${RATIONAL_TARGET[@]}" \
+cargo clippy --workspace --all-targets --no-default-features "${RATIONAL_FEATURES[@]}" "${RATIONAL_TARGET[@]}" \
     -- -D warnings || fail "clippy (rational)"
 pass "clippy (rational)"
 
@@ -43,7 +46,7 @@ cargo test --workspace || fail "cargo test --workspace"
 pass "test"
 
 step "test (rational)"
-cargo test --workspace --no-default-features "${RATIONAL_TARGET[@]}" \
+cargo test --workspace --no-default-features "${RATIONAL_FEATURES[@]}" "${RATIONAL_TARGET[@]}" \
     || fail "cargo test --workspace --no-default-features"
 pass "test (rational)"
 
