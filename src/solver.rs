@@ -1213,11 +1213,13 @@ impl Solver {
             value: rational(&ub),
             incumbent: None,
         });
+        self.install_upper_bound(ub)?;
         // A cutoff supplied without a solution to justify it retires whatever
         // solution justified the last one: that one was worth at least this
-        // much, or this call would be a relaxation.
+        // much, or this call would be a relaxation. Only once the cutoff is
+        // installed, so a rejected call leaves the logged solution in place.
         self.incumbent = None;
-        self.install_upper_bound(ub)
+        Ok(())
     }
 
     /// Set the upper bound and name the solution it comes from: `incumbent`

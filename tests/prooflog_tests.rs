@@ -1244,6 +1244,29 @@ fn a_bare_upper_bound_retires_the_logged_solution() {
     assert!(!pbp.contains("soli"), "no solution is claimed:\n{pbp}");
 }
 
+/// A bare cutoff the solver rejects as a relaxation installs nothing, so it
+/// retires nothing either: the logged solution still justifies the cutoff in
+/// force, and the proof still derives it rather than asserting it.
+#[test]
+fn a_rejected_bare_upper_bound_keeps_the_logged_solution() {
+    let mut s = Solver::new();
+    let x0 = add_var(&mut s, 1);
+    let x1 = add_var(&mut s, 1);
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
+    s.try_set_upper_bound_with_incumbent(r(1), &[x0]).unwrap();
+    s.try_set_upper_bound(r(2))
+        .expect_err("a looser cutoff is a relaxation");
+    s.set_collect_certificate(true);
+    s.solve();
+
+    let (opb, pbp, used_axiom) = write_proof(&s);
+    assert!(!used_axiom, "the cutoff is still derived:\n{pbp}");
+    assert!(pbp.contains("soli"), "from the logged solution:\n{pbp}");
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the logged-solution proof:\n{pbp}");
+    }
+}
+
 /// Past the cutoff the solver's bound is conditional, and a logged solution
 /// makes that visible: `BOUNDS lb INF` with `lb > ub` is a claim the logged
 /// solution itself refutes, and VeriPB rejects it
