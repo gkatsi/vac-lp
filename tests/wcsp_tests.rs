@@ -3,7 +3,7 @@
 use vac_lp::lp_parser::{parse_lp, write_lp};
 use vac_lp::model::{ConstraintId, Model, VarId};
 use vac_lp::rational::Rational;
-use vac_lp::solver::{SolveResult, Solver};
+use vac_lp::solver::{MisuseError, SolveResult, Solver};
 use vac_lp::wcsp::{
     EncodeOptions, LocalPolytope, Wcsp, WcspError, encode_local_polytope, is_wcsp_path, parse_wcsp,
 };
@@ -328,7 +328,7 @@ fn local_polytope_bound_never_exceeds_the_optimum() {
         let text = random_wcsp(&mut rng);
         let (wcsp, _, _) = encode(&text);
         let optimum = brute_force_optimum(&wcsp);
-        for pure_lp in [false, true] {
+        for (pure_lp, tables) in [(false, false), (false, true), (true, false), (true, true)] {
             let (_, model, polytope) = encode(&text);
             // Without the root closure an infeasible LP has an unbounded dual,
             // and the pure-LP loop can climb it by finite steps indefinitely
@@ -342,16 +342,21 @@ fn local_polytope_bound_never_exceeds_the_optimum() {
             let mut solver = Solver::from_model_with_budget(model, budget);
             solver.set_pure_lp(pure_lp);
             solver.set_verify_dual_each_iteration(pure_lp);
+            if tables {
+                declare_tables(&mut solver, &polytope);
+            }
             let result = solver.solve();
             let bound = solver.lower_bound() + Rational::from(polytope.objective_offset);
             match (result, optimum) {
                 (SolveResult::Infeasible, None) => {}
                 (SolveResult::Infeasible, Some(opt)) => {
-                    panic!("case {case}: reported infeasible, optimum {opt}\n{text}")
+                    panic!(
+                        "case {case} (tables={tables}): reported infeasible, optimum {opt}\n{text}"
+                    )
                 }
                 (_, Some(opt)) => assert!(
                     bound <= Rational::from(opt),
-                    "case {case} (pure_lp={pure_lp}): bound {bound} above optimum {opt}\n{text}"
+                    "case {case} (pure_lp={pure_lp}, tables={tables}): bound {bound} above optimum {opt}\n{text}"
                 ),
                 (_, None) => {}
             }
@@ -359,4 +364,108 @@ fn local_polytope_bound_never_exceeds_the_optimum() {
         feasible += usize::from(optimum.is_some());
     }
     assert!(feasible > 100, "only {feasible} feasible instances");
+}
+
+// ── Table groups ────────────────────────────────────────────────────────────
+
+fn declare_tables(solver: &mut Solver, polytope: &LocalPolytope) {
+    for table in &polytope.tables {
+        solver
+            .declare_table_group(&table.marginal_rows)
+            .expect("the encoding's marginalization rows form a table");
+    }
+}
+
+const TWO_TABLES: &str = "two 2 2 2 10
+     2 2
+     2 0 1 0 1
+     0 0 3
+     2 0 1 0 1
+     1 1 4";
+
+#[test]
+fn table_declarations_are_validated() {
+    let (_, model, p) = encode(TWO_TABLES);
+    let mut solver = Solver::from_model_with_budget(model, u64::MAX);
+    let first = &p.tables[0].marginal_rows;
+    let second = &p.tables[1].marginal_rows;
+    let invalid = |result: Result<(), MisuseError>| {
+        matches!(result, Err(MisuseError::InvalidTableGroup { .. }))
+    };
+
+    assert!(invalid(solver.declare_table_group(&[])));
+    // A normalization row is not a marginalization row.
+    assert!(invalid(
+        solver.declare_table_group(&[vec![p.normalization_rows[0]]])
+    ));
+    // Positions of different cost functions do not share their tuples.
+    assert!(invalid(
+        solver.declare_table_group(&[first[0].clone(), second[1].clone()])
+    ));
+    // One position alone leaves each tuple indicator in a row outside the group.
+    assert!(invalid(solver.declare_table_group(&first[..1])));
+    assert!(matches!(
+        solver.declare_table_group(&[vec![vac_lp::model::ConstraintId(999)]]),
+        Err(MisuseError::UnknownConstraint { .. })
+    ));
+
+    solver.declare_table_group(first).unwrap();
+    // A row belongs to at most one group.
+    assert!(invalid(solver.declare_table_group(first)));
+    solver.declare_table_group(second).unwrap();
+    assert_eq!(solver.solve(), SolveResult::VACConsistent);
+}
+
+#[test]
+fn a_member_row_that_stops_marginalizing_dissolves_its_group() {
+    // The same edit with and without a declaration: once the edited row no
+    // longer fits the table, the group is propagated row by row, so the two
+    // solves take the same path.
+    let solve = |declare: bool| {
+        let (_, model, p) = encode(TWO_TABLES);
+        let mut solver = Solver::from_model_with_budget(model, u64::MAX);
+        if declare {
+            solver
+                .declare_table_group(&p.tables[0].marginal_rows)
+                .unwrap();
+        }
+        let row = p.tables[0].marginal_rows[0][0];
+        let x = p.value_vars[0][0];
+        let y = p.tables[0].tuple_vars[0];
+        solver
+            .modify_constraint(row, &[(y, 1), (x, -1)], -1, false)
+            .unwrap();
+        let result = solver.solve();
+        (result, solver.lower_bound(), solver.ticks_elapsed())
+    };
+    let (declared, plain) = (solve(true), solve(false));
+    assert_eq!(declared, plain);
+}
+
+#[test]
+fn the_root_closure_revisits_a_row_after_a_later_row_fixes_its_tuple() {
+    // One tuple `y` over value indicators `x0` (position 0) and `x3` (position
+    // 1), with `x3 = 1`. The row of `x3` forces `y` to 1 after the row of `x0`
+    // has been processed; that row must run again to force `x0`.
+    let mut solver = Solver::with_budget(u64::MAX);
+    let x: Vec<VarId> = [3, 0, 0, 0]
+        .iter()
+        .map(|&o| solver.add_variable(o).unwrap())
+        .collect();
+    solver.add_constraint(&[(x[3], 1)], 1, true).unwrap();
+    let y = solver.add_variable(0).unwrap();
+    let c1 = solver
+        .add_constraint(&[(y, 1), (x[0], -1)], 0, true)
+        .unwrap();
+    let c2 = solver.add_constraint(&[(x[1], -1)], 0, true).unwrap();
+    let c3 = solver.add_constraint(&[(x[2], -1)], 0, true).unwrap();
+    let c4 = solver
+        .add_constraint(&[(y, 1), (x[3], -1)], 0, true)
+        .unwrap();
+    solver
+        .declare_table_group(&[vec![c1, c2], vec![c3, c4]])
+        .unwrap();
+    assert_eq!(solver.solve(), SolveResult::VACConsistent);
+    assert_eq!(solver.crisp_closure()[x[0].0 as usize], Some(true));
+    assert_eq!(solver.lower_bound(), Rational::from(3));
 }

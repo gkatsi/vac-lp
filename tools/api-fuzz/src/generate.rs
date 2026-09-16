@@ -62,11 +62,12 @@ pub fn generate_with(choices: &mut dyn Choices, config: GenerateConfig) -> ApiPr
     while program.actions().len() < config.max_actions
         && (!choices.spent() || program.actions().len() < floor)
     {
-        let action = choose_action(choices, &state, config);
-        state
-            .apply(&action)
-            .expect("generator emitted invalid action");
-        program.push(action);
+        for action in choose_action(choices, &state, config) {
+            state
+                .apply(&action)
+                .expect("generator emitted invalid action");
+            program.push(action);
+        }
     }
     if !matches!(program.actions().last(), Some(TraceRecord::Solve)) {
         program.push(TraceRecord::Solve);
@@ -74,9 +75,14 @@ pub fn generate_with(choices: &mut dyn Choices, config: GenerateConfig) -> ApiPr
     program
 }
 
-fn choose_action(rng: &mut dyn Choices, state: &ModelState, config: GenerateConfig) -> TraceRecord {
+/// The next action, or the few actions of one table (see [`table_actions`]).
+fn choose_action(
+    rng: &mut dyn Choices,
+    state: &ModelState,
+    config: GenerateConfig,
+) -> Vec<TraceRecord> {
     if state.variables.len() < 2 {
-        return add_variable(rng, state);
+        return vec![add_variable(rng, state)];
     }
 
     // Growing the model after a solve has reduced-cost-fixed is a supported
@@ -145,8 +151,18 @@ fn choose_action(rng: &mut dyn Choices, state: &ModelState, config: GenerateConf
     choices.extend([7; 3]);
     choices.extend([8; 3]);
     choices.extend([9; 3]);
+    // A table needs at least two new tuple indicators. The incumbent lane is
+    // left out: the solver extends the incumbent over new columns with 0, and
+    // a table's marginalization rows can need a 1 there.
+    if state.incumbent.is_none() && state.variables.len() + 2 <= config.max_variables {
+        choices.extend([11; 6]);
+    }
 
-    match choices[rng.index(choices.len())] {
+    let choice = choices[rng.index(choices.len())];
+    if choice == 11 {
+        return table_actions(rng, state, config);
+    }
+    vec![match choice {
         0 => add_variable(rng, state),
         1 => add_constraint(rng, state, config),
         2 => {
@@ -212,7 +228,157 @@ fn choose_action(rng: &mut dyn Choices, state: &ModelState, config: GenerateConf
             incumbent: Some(witness_true_variables(state)),
         },
         _ => unreachable!(),
+    }]
+}
+
+/// The actions that add one cost function in the local polytope encoding and
+/// declare its marginalization rows as a table: tuple indicators for a random
+/// set of tuples over binary domains (arity 1 or 2), one marginalization row
+/// per scope position and value, and sometimes a normalization row per
+/// position. Value indicators are existing variables where the witness allows
+/// it — exactly one of a position's two true, and not already in this
+/// table — and new variables otherwise. The witness sets the tuple indicator
+/// of the tuple its value indicators select, so every row stays satisfied.
+fn table_actions(
+    rng: &mut dyn Choices,
+    state: &ModelState,
+    config: GenerateConfig,
+) -> Vec<TraceRecord> {
+    let witness = state
+        .witness
+        .as_ref()
+        .expect("generated programs plant one");
+    let excluded = if state.pure_lp {
+        state.excess_variables()
+    } else {
+        Default::default()
+    };
+    let room = config.max_variables - state.variables.len();
+    let arity = if room >= 4 { 1 + rng.index(2) } else { 1 };
+    let mut actions = Vec::new();
+    let mut next_var = state.variables.len() as u32;
+    let mut used: Vec<u32> = Vec::new();
+    // Under a cutoff, a variable the witness sets must not raise its objective.
+    let objective = |rng: &mut dyn Choices, set: bool| {
+        if set && state.upper_bound.is_some() {
+            0
+        } else {
+            objective_coefficient(rng)
+        }
+    };
+    // value_vars[k][a], and the witness value of each position.
+    let mut value_vars = Vec::new();
+    let mut witness_tuple = Vec::new();
+    for _ in 0..arity {
+        let candidates: Vec<u32> = (0..state.variables.len() as u32)
+            .filter(|var| !excluded.contains(var) && !used.contains(var))
+            .collect();
+        let reuse = candidates.len() >= 2 && rng.index(2) == 0;
+        let pair = reuse
+            .then(|| {
+                let a = candidates[rng.index(candidates.len())];
+                let b = candidates[rng.index(candidates.len())];
+                (a != b && witness[a as usize] != witness[b as usize]).then_some([a, b])
+            })
+            .flatten();
+        let (pair, value) = match pair {
+            Some(pair) => (pair, usize::from(witness[pair[1] as usize])),
+            // Two new value indicators, and room for the witness tuple.
+            None if (next_var as usize - state.variables.len()) + 3 <= room => {
+                let value = rng.index(2);
+                for a in 0..2 {
+                    let set = a == value;
+                    actions.push(TraceRecord::AddVariable {
+                        objective: objective(rng, set),
+                        result: next_var + a as u32,
+                        alias: None,
+                        witness: Some(set),
+                    });
+                }
+                next_var += 2;
+                ([next_var - 2, next_var - 1], value)
+            }
+            // No room for new value indicators.
+            None => return vec![TraceRecord::Solve],
+        };
+        used.extend(pair);
+        value_vars.push(pair);
+        witness_tuple.push(value);
     }
+    let mut rows = state.rows.len();
+    for pair in &value_vars {
+        if rng.index(2) == 0 {
+            actions.push(TraceRecord::AddConstraint {
+                terms: pair
+                    .iter()
+                    .map(|&var| TraceTerm {
+                        var: IdRef::Id(var),
+                        coefficient: 1,
+                    })
+                    .collect(),
+                rhs: 1,
+                equality: true,
+                result: None,
+                alias: Some(format!("c{rows}")),
+            });
+            rows += 1;
+        }
+    }
+    // Tuples in index order; the witness tuple always, the rest at random,
+    // within the variables left.
+    let free = config.max_variables - next_var as usize;
+    let witness_index = witness_tuple
+        .iter()
+        .fold(0, |index, &value| 2 * index + value);
+    let mut tuples = Vec::new();
+    for index in 0..1usize << arity {
+        if index == witness_index || (tuples.len() + 1 < free && rng.index(3) != 0) {
+            tuples.push(index);
+        }
+    }
+    let mut tuple_vars = Vec::new();
+    for &index in &tuples {
+        let set = index == witness_index;
+        actions.push(TraceRecord::AddVariable {
+            objective: objective(rng, set),
+            result: next_var,
+            alias: None,
+            witness: Some(set),
+        });
+        tuple_vars.push(next_var);
+        next_var += 1;
+    }
+    let mut positions = Vec::new();
+    for (k, pair) in value_vars.iter().enumerate() {
+        let mut position = Vec::new();
+        for (a, &value_var) in pair.iter().enumerate() {
+            let mut terms: Vec<TraceTerm> = tuples
+                .iter()
+                .zip(&tuple_vars)
+                .filter(|&(&index, _)| (index >> (arity - 1 - k)) & 1 == a)
+                .map(|(_, &var)| TraceTerm {
+                    var: IdRef::Id(var),
+                    coefficient: 1,
+                })
+                .collect();
+            terms.push(TraceTerm {
+                var: IdRef::Id(value_var),
+                coefficient: -1,
+            });
+            actions.push(TraceRecord::AddConstraint {
+                terms,
+                rhs: 0,
+                equality: true,
+                result: None,
+                alias: Some(format!("c{rows}")),
+            });
+            position.push(IdRef::Alias(format!("c{rows}")));
+            rows += 1;
+        }
+        positions.push(position);
+    }
+    actions.push(TraceRecord::DeclareTableGroup { positions });
+    actions
 }
 
 /// The variables the planted witness assigns 1, which is how a trace names it.

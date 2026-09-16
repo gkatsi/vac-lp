@@ -10,15 +10,16 @@ use crate::propagation::ConflictKind;
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
+use crate::table::TableGroups;
 use crate::ticks::{
     TickCounter,
     costs::{
         CA_BETA, CA_MARK_ALPHA, CA_RESET_ALPHA, CA_RHS_FINAL_ALPHA, CA_RHS_GATE_ALPHA,
         CA_SCORE_ALPHA, CA_SCORE_SORT_ALPHA, CA_SEED_ALPHA, CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA,
-        RESOLUTION_BETA,
+        RESOLUTION_BETA, TABLE_EXPLAIN_ALPHA,
     },
 };
-use crate::trail::{Reason, Trail};
+use crate::trail::{PropagationKind, Reason, Trail};
 
 const NO_INTRODUCER: u32 = u32::MAX;
 
@@ -669,12 +670,97 @@ pub(crate) struct ConflictContext<'a> {
     pub(crate) rc_fixed_set: &'a [Option<bool>],
     pub(crate) ticks: &'a mut TickCounter,
     pub(crate) var_names: &'a [String],
+    /// Declared tables, which explain the table propagations on the trail.
+    pub(crate) tables: &'a TableGroups,
 }
 
 /// Analyse the conflict at `conflict_c` and fill `dir` with the resulting
 /// direction. Internally resets `dir` before use.
 ///
 /// `kind` determines σ: `Overshoot` → σ = −1, otherwise σ = +1.
+/// What [`cancel_removed_tuples`] reads.
+#[derive(Clone, Copy)]
+struct TableCancelCtx<'a> {
+    tables: &'a TableGroups,
+    matrix: &'a ConstraintMatrix,
+    trail: &'a Trail,
+    rc: &'a ReducedCosts,
+}
+
+/// Work done by [`cancel_removed_tuples`], for the tick charges.
+#[derive(Default)]
+struct TableCancelWork {
+    /// Removing-row candidates examined.
+    examined: u64,
+    /// Matrix entries added to the direction.
+    entries: u64,
+}
+
+/// Cancel the tuples of member row `c` that `dir` still charges for. Each
+/// tuple indicator with a positive coefficient `d`, other than those the
+/// virtual base fixes to 0, gets `−d` times a row that removed it before trail
+/// entry `end` (see [`TableGroups::removing_row`]), which moves the charge onto
+/// that row's value indicator. The removing rows are marked as reasons, like a
+/// propagation reason for `pivot` when there is one.
+///
+/// Tuples are cancelled one at a time against the direction as it stands, as
+/// row-by-row resolution does: a tuple that an earlier removing row already
+/// cancelled needs no row of its own. Taking one removing row per tuple
+/// regardless would subtract a shared row once for every value it explains,
+/// and the surplus weight on its other tuples cuts the step.
+///
+/// `None` on arithmetic overflow, or if a tuple has no removing row.
+#[allow(clippy::too_many_arguments)]
+fn cancel_removed_tuples(
+    c: ConstraintId,
+    end: u32,
+    pivot: Option<VarId>,
+    ctx: TableCancelCtx<'_>,
+    dir: &mut Direction,
+    marked: &mut [u32],
+    mark_stamp: u32,
+    work: &mut TableCancelWork,
+) -> Option<()> {
+    let zero = ActiveScalar::zero();
+    for e in ctx.tables.member_entries(c) {
+        work.examined += 1;
+        let (y, virtual_zero) = ctx.tables.entry_tuple(e);
+        let d = dir.coeff[y.0 as usize];
+        if virtual_zero || d <= zero {
+            continue;
+        }
+        let Some(row) = ctx
+            .tables
+            .removing_row(e, end, ctx.trail, ctx.rc, &mut work.examined)
+        else {
+            debug_assert!(false, "tuple {} of C{} has no removing row", y.0, c.0);
+            return None;
+        };
+        let weight = -d;
+        for (k, a_k) in ctx.matrix.row(row) {
+            work.entries += 1;
+            let new_val = weight
+                .checked_mul_narrow(ActiveScalar::from(a_k))
+                .and_then(|term| dir.coeff[k.0 as usize].checked_add_narrow(term))?;
+            dir.set_coeff_with_source(k, new_val, Some(row));
+        }
+        dir.add_eq_weight(row, weight).ok()?;
+        dir.rhs = weight
+            .checked_mul_narrow(ActiveScalar::from(ctx.matrix.rhs(row)))
+            .and_then(|delta| dir.rhs.checked_add_narrow(delta))?;
+        mark_reason(
+            row,
+            true,
+            ctx.matrix,
+            ctx.trail,
+            marked,
+            mark_stamp,
+            pivot.map(|j| (j, end)),
+        );
+    }
+    Some(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_conflict(
     conflict_c: ConstraintId,
@@ -687,6 +773,7 @@ pub fn analyze_conflict(
     ticks: &mut TickCounter,
     var_names: &[String],
 ) -> ConflictAnalysisResult {
+    let tables = TableGroups::empty();
     let mut ctx = ConflictContext {
         matrix,
         trail,
@@ -696,6 +783,7 @@ pub fn analyze_conflict(
         rc_fixed_set: &[],
         ticks,
         var_names,
+        tables: &tables,
     };
     let mut buffers = ConflictBuffers::new(dir.coeff.len(), dir.slack_coeff.len());
     analyze_conflict_with_buffers(conflict_c, kind, &mut ctx, dir, &mut buffers)
@@ -718,6 +806,7 @@ pub(crate) fn analyze_conflict_with_buffers(
         rc_fixed_set,
         ticks,
         var_names,
+        tables,
     } = ctx;
     {
         crate::trace_scope!("ca_reset");
@@ -837,6 +926,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                 ConflictKind::Undershoot => "undershoot",
                 ConflictKind::Overshoot => "overshoot",
                 ConflictKind::LpDual => "LP-dual",
+                ConflictKind::TableSupport => "no support",
             },
             dir.rhs,
         );
@@ -962,6 +1052,45 @@ pub(crate) fn analyze_conflict_with_buffers(
             None,
         );
     }
+    if kind == ConflictKind::TableSupport {
+        // The row alone is not violated: its tuples are removed by other rows,
+        // whose value indicators are fixed to 0. Subtract those rows so the
+        // removed tuples cancel and the value indicators carry the violation.
+        crate::trace_scope!("ca_table_seed");
+        let end = trail.len() as u32;
+        let mut work = TableCancelWork::default();
+        if cancel_removed_tuples(
+            conflict_c,
+            end,
+            None,
+            TableCancelCtx {
+                tables,
+                matrix,
+                trail,
+                rc,
+            },
+            dir,
+            &mut buffers.marked,
+            mark_stamp,
+            &mut work,
+        )
+        .is_none()
+        {
+            return ConflictAnalysisResult::Abort;
+        }
+        charge_span!(
+            ticks,
+            TABLE_EXPLAIN_ALPHA * work.examined,
+            "ca_table_explain",
+            items = work.examined
+        );
+        charge_span!(
+            ticks,
+            CA_SEED_ALPHA * work.entries,
+            "ca_table_seed",
+            items = work.entries
+        );
+    }
     crate::debug_eprintln!(
         "[CA] reason: {}",
         buffers
@@ -1019,6 +1148,92 @@ pub(crate) fn analyze_conflict_with_buffers(
         match trail.reason(j) {
             Reason::Virtual => {
                 crate::debug_eprintln!("[CA] {}: keep virtual literal c_j={}", vname(j), c_j);
+            }
+            Reason::Propagated {
+                constraint: e_id,
+                kind: PropagationKind::TableSupport,
+                antecedent_end,
+            } => {
+                crate::trace_scope!("ca_resolve_table");
+                if buffers.marked[j.0 as usize] != mark_stamp {
+                    crate::debug_eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
+                    continue;
+                }
+                if e_id == conflict_c || rc.blocked_constraint(e_id) {
+                    crate::debug_eprintln!(
+                        "[CA] {}: skip (C{} conflict row or blocked)",
+                        vname(j),
+                        e_id.0
+                    );
+                    continue;
+                }
+                // The value indicator has coefficient −1 in its row, so
+                // λ = −c_j / (−1) = c_j.
+                let lambda = c_j;
+                crate::debug_eprintln!(
+                    "[CA] {}: resolve via table C{}, λ={}",
+                    vname(j),
+                    e_id.0,
+                    lambda
+                );
+                let mut work = TableCancelWork::default();
+                for (k, a_k) in matrix.row(e_id) {
+                    work.entries += 1;
+                    if k == j {
+                        continue;
+                    }
+                    let Some(new_val) = lambda
+                        .checked_mul_narrow(ActiveScalar::from(a_k))
+                        .and_then(|term| dir.coeff[k.0 as usize].checked_add_narrow(term))
+                    else {
+                        return ConflictAnalysisResult::Abort;
+                    };
+                    dir.set_coeff_with_source(k, new_val, Some(e_id));
+                }
+                dir.set_coeff_with_source(j, zero, None);
+                if dir.add_eq_weight(e_id, lambda).is_err() {
+                    return ConflictAnalysisResult::Abort;
+                }
+                let rhs = lambda
+                    .checked_mul_narrow(ActiveScalar::from(matrix.rhs(e_id)))
+                    .and_then(|delta| dir.rhs.checked_add_narrow(delta));
+                let Some(rhs) = rhs else {
+                    return ConflictAnalysisResult::Abort;
+                };
+                dir.rhs = rhs;
+                let cancelled = cancel_removed_tuples(
+                    e_id,
+                    antecedent_end,
+                    Some(j),
+                    TableCancelCtx {
+                        tables,
+                        matrix,
+                        trail,
+                        rc,
+                    },
+                    dir,
+                    &mut buffers.marked,
+                    mark_stamp,
+                    &mut work,
+                );
+                charge_span!(
+                    ticks,
+                    TABLE_EXPLAIN_ALPHA * work.examined,
+                    "ca_table_explain",
+                    items = work.examined
+                );
+                charge_span!(
+                    ticks,
+                    RESOLUTION_ALPHA * work.entries + RESOLUTION_BETA,
+                    "conflict_resolution",
+                    items = work.entries
+                );
+                if cancelled.is_none() {
+                    return ConflictAnalysisResult::Abort;
+                }
+                buffers.diagnostics.resolutions += 1;
+                resolution_progress = true;
+                crate::debug_eprintln!("[CA]   rhs: {}  dir: {}", dir.rhs, format_direction(dir));
             }
             Reason::Propagated {
                 constraint: e_id,

@@ -16,6 +16,7 @@
 //   con    <i64 rhs> <0|1 eq> <n> <v c>...         add_constraint (n terms)
 //   mod    <pubidx> <i64 rhs> <0|1 eq> <n> <v c>...  modify_constraint
 //   dec    <pubidx> <u32 n>                        decompose_slack
+//   tab    <k> <n_1>...<n_k> <pubidx>...           declare_table_group (k positions)
 //   ub     <i64 num> <i64 den>                     set_upper_bound
 //   ubi    <i64 num> <i64 den> <n> <v>...          set_upper_bound_with_incumbent
 //   solve                                          solve
@@ -215,6 +216,29 @@ int main(int argc, char** argv) {
                     if (pubidx >= public_ids.size())
                         throw std::runtime_error("dec references an unknown constraint");
                     solver->decompose_slack(public_ids[pubidx], n);
+                } else if (keyword == "tab") {
+                    size_t positions;
+                    if (!read(in, positions))
+                        throw std::runtime_error("malformed tab");
+                    std::vector<uint32_t> sizes(positions);
+                    size_t total = 0;
+                    for (auto& size : sizes) {
+                        if (!read(in, size))
+                            throw std::runtime_error("malformed tab sizes");
+                        total += size;
+                    }
+                    std::vector<uint32_t> rows(total);
+                    for (auto& row : rows) {
+                        size_t pubidx;
+                        if (!read(in, pubidx))
+                            throw std::runtime_error("malformed tab rows");
+                        if (pubidx >= public_ids.size())
+                            throw std::runtime_error("tab references an unknown constraint");
+                        row = public_ids[pubidx];
+                    }
+                    solver->declare_table_group(
+                        rust::Slice<const uint32_t>(rows.data(), rows.size()),
+                        rust::Slice<const uint32_t>(sizes.data(), sizes.size()));
                 } else if (keyword == "ub") {
                     int64_t num, den;
                     if (!read(in, num) || !read(in, den))

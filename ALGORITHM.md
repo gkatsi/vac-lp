@@ -403,6 +403,50 @@ exhausted; ordinary propagation then runs to its normal fixpoint. A conflict
 terminates replay immediately. Batches whose saved literals are already present
 require no propagator call and do not affect the unproductive-call count.
 
+### 7.4 Table Propagation
+
+A caller can declare that a set of rows is the local polytope encoding of one
+cost function (`Solver::declare_table_group`): for each scope position `k` and
+value `a`, a marginalization row `Σ_{t : t_k = a} y_t − x_{k,a} = 0` over tuple
+indicators `y_t` and a value indicator `x_{k,a}`, with every tuple indicator
+occurring in exactly one row per position and nowhere else. The declaration
+changes propagation only; the model, the duals and the proof still refer to the
+rows. It is checked again at every solve against the rows as they are then, and
+a group that no longer fits is propagated row by row.
+
+The member rows leave the working matrix, so the row queues never see them;
+the group is queued as a whole. Tuple indicators are ordinary variables on the
+root trail, where the group runs bound consistency on each member row. Above the
+root they never go on the trail. Their state comes from a base kept in step with
+the virtual seeds: fixed to 0 (at the root, or `rc1 ≥ θ`), fixed to 1
+(`rc0 ≥ θ`), or free. A tuple is *removed* when its base state is 0 or when a
+value indicator of one of its rows, not blocked, is fixed to 0 on the trail.
+Each row keeps a residual support, a tuple that is not removed. The group
+
+- fixes `x_{k,a}` to 0 when its row has no support left, and reports a conflict
+  if it is already 1;
+- fixes the value indicators of a tuple's rows to 1 when the base fixes the
+  tuple to 1, and reports a conflict if one is already 0.
+
+With the normalization rows `Σ_a x_{v,a} = 1`, this deduces what bound
+consistency on the marginalization rows deduces. Without them it deduces less:
+a row whose single remaining support forces a tuple to 1 has no trail variable
+to record it on.
+
+A support fixing has kind `TableSupport`. Conflict analysis resolves it with the
+member row, `λ = c_j` for the value indicator, and then cancels the row's tuples
+one at a time against the direction as it stands. A tuple indicator with a
+positive coefficient `d`, other than those the base fixes to 0, receives `−d`
+times a row that removed it before the propagation (the earliest such). The
+charge moves onto that row's value indicator, which is on the trail and is
+resolved in turn. Tuples cancelled by an earlier removing row need no row of
+their own, exactly as when each tuple is on the trail with its own reason.
+Picking one removing row per tuple regardless of the direction subtracts a
+shared row once for every value it explains; the surplus weight on its other
+tuples cuts the step to almost nothing (NOTEBOOK.md, "Table propagation for
+WCSP cost functions"). A `TableSupport` conflict is seeded the same way from its
+row.
+
 ## 8. Propagation Reasons and Chronology
 
 Each propagated assignment stores a lazy reason:

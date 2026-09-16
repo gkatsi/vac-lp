@@ -359,6 +359,16 @@ pub(crate) fn repair_actions(actions: &[TraceRecord]) -> Vec<TraceRecord> {
                     incumbent: remapped,
                 })
             }
+            // A declaration that lost one of its rows no longer names a table.
+            TraceRecord::DeclareTableGroup { positions } => positions
+                .iter()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| repaired_row(row, &constraints, &row_aliases))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|positions| TraceRecord::DeclareTableGroup { positions }),
             TraceRecord::ObserveSolve { .. } | TraceRecord::Header { .. } => None,
             other => Some(other.clone()),
         };

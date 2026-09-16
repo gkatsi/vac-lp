@@ -159,6 +159,10 @@ pub enum TraceRecord {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         excess_aliases: Vec<String>,
     },
+    /// A table declaration: the marginalization rows of each scope position.
+    DeclareTableGroup {
+        positions: Vec<Vec<IdRef>>,
+    },
     SetUpperBound {
         value: String,
         /// The solution that justifies the bound: the variables it assigns 1,
@@ -458,6 +462,19 @@ fn replay_record(
             expect_ids("excess variables", &actual_excess, excess_vars)?;
             insert_aliases(vars, order_aliases, &actual_order)?;
             insert_aliases(vars, excess_aliases, &actual_excess)?;
+        }
+        TraceRecord::DeclareTableGroup { positions } => {
+            let positions = positions
+                .iter()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| resolve_constraint(row, constraints))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            solver
+                .declare_table_group(&positions)
+                .map_err(ReplayError::new)?;
         }
         TraceRecord::SetUpperBound { value, incumbent } => {
             let bound = parse_rational(value)?;

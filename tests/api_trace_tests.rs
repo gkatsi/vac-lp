@@ -181,3 +181,55 @@ fn calls_are_flushed_before_they_return() {
     );
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn a_table_declaration_is_recorded_and_replayed() {
+    let path = std::env::temp_dir().join(format!("vac-lp-api-table-{}.ndjson", std::process::id()));
+    let mut solver = Solver::new();
+    solver.enable_api_trace(&path).unwrap();
+    // One binary cost function over two Boolean CSP variables, in the local
+    // polytope: value indicators x, tuple indicators y (cost on y[1][1]).
+    let x: Vec<Vec<_>> = (0..2)
+        .map(|_| (0..2).map(|_| solver.add_variable(0).unwrap()).collect())
+        .collect();
+    let y: Vec<Vec<_>> = (0..2)
+        .map(|a| {
+            (0..2)
+                .map(|b| solver.add_variable(i64::from(a == 1 && b == 1)).unwrap())
+                .collect()
+        })
+        .collect();
+    for v in &x {
+        solver
+            .add_constraint(&[(v[0], 1), (v[1], 1)], 1, true)
+            .unwrap();
+    }
+    let positions: Vec<Vec<_>> = (0..2)
+        .map(|k| {
+            (0..2)
+                .map(|a| {
+                    let tuples = if k == 0 {
+                        [y[a][0], y[a][1]]
+                    } else {
+                        [y[0][a], y[1][a]]
+                    };
+                    solver
+                        .add_constraint(&[(tuples[0], 1), (tuples[1], 1), (x[k][a], -1)], 0, true)
+                        .unwrap()
+                })
+                .collect()
+        })
+        .collect();
+    solver.declare_table_group(&positions).unwrap();
+    assert_eq!(solver.solve(), SolveResult::VACConsistent);
+    solver.finish_api_trace().unwrap();
+
+    let trace = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        trace.matches(r#""record":"declare_table_group""#).count(),
+        1
+    );
+    let summary = replay_file(&path).unwrap();
+    assert_eq!(summary.solves, 1);
+    fs::remove_file(path).unwrap();
+}

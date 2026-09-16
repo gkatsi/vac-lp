@@ -276,6 +276,56 @@ pub mod costs {
     /// `FIX_COLUMN_ALPHA`, so this is the pop itself: measured 10.72 ns per
     /// literal including an average column degree of 2.3, hence 8 net.
     pub const TRAIL_POP_ALPHA: u64 = 8;
+
+    // ── Table propagator (local polytope cost functions) ─────────────────────
+    //
+    // A table owns the marginalization rows of one cost function and replaces
+    // row-by-row propagation on them. Its work is indexed by *tuple entries* —
+    // a tuple indicator's occurrence in one marginalization row, `arity` per
+    // tuple — rather than by row or column. Build, validation, base patch and
+    // the tuple skips are fitted (NOTEBOOK.md, "Table propagation for WCSP cost
+    // functions"). The propagation constants sit in regions whose item counts
+    // move together, so only those regions' overall rates were checked.
+
+    /// Building the table index from the declared rows: α per row entry.
+    pub const TABLE_BUILD_ALPHA: u64 = 11;
+    /// Checking a declared group against the rows at the start of a solve: α per
+    /// row term, each a hash-set or hash-map operation.
+    pub const TABLE_VALIDATE_ALPHA: u64 = 16;
+    /// A tuple indicator passed over by the dense virtual-seed scan, which takes
+    /// no seed and reads no reduced cost.
+    pub const TABLE_SEED_SKIP_ALPHA: u64 = 2;
+    /// A tuple indicator in a projection's dirty list passed over by the
+    /// virtual-seed patch, reached through the scattered list.
+    pub const TABLE_SEED_PATCH_SKIP_ALPHA: u64 = 3;
+    /// Virtual base patch: α per dirty variable tested for being a tuple
+    /// indicator.
+    pub const TABLE_PATCH_SCAN_ALPHA: u64 = 5;
+    /// Virtual base rebuild: α per tuple entry. One reduced-cost read per tuple
+    /// (spread over its entries) and one sequential support/count update per
+    /// entry.
+    pub const TABLE_BASE_ALPHA: u64 = 3;
+    /// Virtual base patch after a projection: α per tuple entry of a dirty tuple
+    /// indicator, reached through the scattered dirty list.
+    pub const TABLE_PATCH_ALPHA: u64 = 8;
+    /// Pass start: α per marginalization row whose value indicator is tested
+    /// for a fixing.
+    pub const TABLE_PASS_ALPHA: u64 = 2;
+    /// Tuple removal: α per tuple entry visited while removing the tuples of a
+    /// value fixed to 0 — a scattered read of the other row's support.
+    pub const TABLE_KILL_ALPHA: u64 = 3;
+    /// Support search: α per tuple entry tested, each a trail lookup of the
+    /// value indicator the entry's row belongs to.
+    pub const TABLE_SUPPORT_ALPHA: u64 = 4;
+    /// Root closure: α per tuple entry of a marginalization row scanned for
+    /// bound consistency on the root trail.
+    pub const TABLE_ROOT_ALPHA: u64 = 3;
+    /// Explanation: α per tuple entry examined while choosing the rows that
+    /// explain a removed value.
+    pub const TABLE_EXPLAIN_ALPHA: u64 = 4;
+    /// Guided replay of a value fixed to 1: α per tuple entry of the reason row
+    /// scanned for a tuple fixed to 1.
+    pub const TABLE_REPLAY_ALPHA: u64 = 2;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

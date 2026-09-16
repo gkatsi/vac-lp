@@ -3243,3 +3243,231 @@ cases a 1M-tick budget. It has not been fixed. A fix would need to detect the
 repeated ascent (a Farkas certificate assembled across directions), or run a
 root feasibility check even in pure-LP mode. Retained: the test workaround
 only.
+
+## Table propagation for WCSP cost functions (2026-09-16)
+
+BOUND_QUALITY.md §3, proof of concept: `Solver::declare_table_group` marks the
+marginalization rows of one cost function in the local polytope, and one
+propagator handles the group in place of its rows (ALGORITHM.md §7.4). `vac-lp`
+declares every table of a `.wcsp` input; `--no-tables` turns this off.
+
+### First cut: explanations that ignored the direction
+
+The first explanation of a support fixing (`x_{k,a} = 0`: no tuple left in
+its row) subtracted, for every tuple of the row, one row that had removed it,
+chosen independently of the direction. Removing rows are shared: one
+`x_{k',b} = 0` removes all of its row's tuples, so it was subtracted once for
+each tuple, and the direction came out with coefficients down to −8 on
+unrelated tuples. The bound collapsed: `scen06` 0 (rows: 3.385), `scen08`
+0.0001 (rows: 32), `graph11` 2500 (rows: 2753). On `scen06` the first direction
+touched 23,000 variables with a step of 65/2^29, and θ then fell below the
+tolerance.
+
+Fix (retained): add `λ·row`, then cancel the tuples one at a time against the
+direction as it stands. A tuple with coefficient `d > 0` that the base does not
+fix to 0 receives `−d` times its earliest removing row, and that row's value
+indicator is marked for resolution. A tuple an earlier subtraction has already
+cancelled needs nothing. The result is the same combination as putting tuples on
+the trail with their own reasons.
+
+### Root closure skipped rows it had already visited
+
+Found by the API fuzzer as VeriPB rejections ("not syntactically implied"). The
+minimized case was a tuple `y` over `x0` and `x3`, with `x3 = 1`. The group's
+root pass processes the row of `x0` (nothing to do), then the row of `x3`,
+which forces `y = 1`. The row of `x0` was still flagged as scheduled, so it was
+not scheduled again, and `x0 = 1` was never deduced. When the same model had
+been solved before the declaration, the earlier row-based closure had already
+priced `x0` into δ_∅. The rebuilt closure left it out, the emitter treated
+`x0` as a free column, and the final `pol` came up short. Fix: clear the flag
+when a row is taken off the schedule. Guard:
+`the_root_closure_revisits_a_row_after_a_later_row_fixes_its_tuple`. None of
+the benchmark bounds below changed.
+
+### Wall-clock timings (dyadic, knapsack on)
+
+Sequential runs on a quiet machine, 600 s timeout. `time` is the solve alone,
+without parsing. Instances are from evalgm/CFN (SPOT5, CELAR). The binary
+includes the `begin_pass` change below.
+
+| instance | tables: bound, time, iterations | rows: bound, time, iterations |
+|---|---|---|
+| `404` | 67, 0.003 s, 37 | 67, 0.004 s, 36 |
+| `505` | 12118.5, 0.018 s, 73 | 12118.5, 0.037 s, 72 |
+| `CELAR6-SUB0/SUB2`, `CELAR7-SUB4` | 0, 0.069/0.063/0.088 s | 0, 0.065/0.100/0.123 s |
+| `graph05` | 221, 0.31 s, 6 | 221, 0.54 s, 24 |
+| `graph06` | 4123, 0.83 s, 18 | 4123, 1.13 s, 18 |
+| `scen06` | 3.2453, 0.90 s, 109 | 3.3847, 1.86 s, 105 |
+| `graph11` | 2829.80, 248.5 s, 9754 | 2753.13, 11.3 s, 164 |
+| `scen08` | 38.176, 38.7 s, 4509 | 32.000, 22.5 s, 435 |
+| `graph13` | 9359.78, 568 s, 25431 | 9252.83, 72.0 s, 945 |
+| `scen07` | 29231.44, 259.9 s, 15960 | 29311.97, 112.9 s, 3469 |
+
+RSS is the same in both modes (up to 1.8 GB on `graph13`).
+
+The totals compare runs that stop at different bounds. Time and iterations to
+the lower of the two final bounds:
+
+| instance | target | tables: 90% / 100% | rows: 90% / 100% |
+|---|---|---|---|
+| `graph11` | 2753.13 | 0.60 s / 3.62 s (140 it.) | 1.50 s / 10.90 s (148 it.) |
+| `graph13` | 9252.83 | 0.96 s / 12.96 s (638 it.) | 1.40 s / 71.2 s (934 it.) |
+| `scen08` | 32 | 2.73 s / 3.92 s (286 it.) | 11.8 s / 21.2 s (420 it.) |
+| `graph05` | 221 | — / 0.28 s | — / 0.52 s |
+| `graph06` | 4123 | — / 0.77 s | — / 1.05 s |
+| `scen06` | 3.2453 | 0.40 s / 0.88 s (106 it.) | 0.61 s / 0.73 s (24 it.) |
+| `scen07` | 29231.44 | 5.21 s / 240 s (14717 it.) | 3.78 s / 53.9 s (1505 it.) |
+
+Tables reach the common bound 1.4–5.5× sooner everywhere except `scen07`
+(4.5× slower) and the last steps of `scen06`. The long totals on `graph11`,
+`graph13` and `scen08` are tails: they come after the rows run has already
+stopped, at a bound the rows run never reaches. Each halving of θ buys about
+half the previous gain (`graph11`, tables: 2788 at 8 s, 2805 at 16 s, 2820 at
+32 s, 2827 at 64 s, 2829.4 at 128 s). The rows mode stops sooner because it
+discards directions and meets the stopping test earlier, not because it
+converges faster.
+
+### Why `scen07` is slower with tables: shorter steps
+
+Per θ level, tables take 2–3× more steps on `scen07`, and each step gains less.
+A temporary print at every step (removed; kept in the scratchpad as
+`stepstat-snippet.rs`) recorded `k`, `R` and the largest `|c_j|` of the
+direction. The first 25–40 s of each run:
+
+| instance | mode | steps | median k/θ | median max `|c_j|` | median (k/θ)·max `|c_j|` |
+|---|---|---|---|---|---|
+| `scen07` | tables | 2136 | 0.026 | 49 | 1.24 |
+| `scen07` | rows | 922 | 0.087 | 15 | 1.25 |
+| `graph13` | tables | 1625 | 0.178 | 8 (max 17971) | 1.30 |
+| `graph13` | rows | 489 | 0.340 | 4 (max 104) | 1.27 |
+| `scen06` | tables | 109 | 0.374 | 4 | 1.52 |
+| `scen06` | rows | 105 | 0.392 | 3 | 1.33 |
+
+`R` is 1 on every step, so the gain per step is `k`. In both modes `k ≈
+1.25·θ / max |c_j|`: the step is set by the largest coefficient. Table
+directions carry larger coefficients, 3× larger on `scen07`. The step is
+correspondingly shorter, and the number of steps per level grows by the same
+factor. On every `scen07` step the largest coefficient sits on a free tuple
+indicator, not on a value indicator.
+
+Cancelling a removed tuple subtracts its removing row `R_{k',b}`. That row puts
+`−d` on every other tuple with `t_{k'} = b`. When several values of the same
+variable are explained through the same `b`, those contributions add up on the
+shared tuples, up to the domain size (44 on CELAR). This is the effect the
+first cut had in excess. The present cancellation limits it but does not
+remove it. **Unconfirmed:** the row-by-row trail should build the same
+combination. Why it does not has not been isolated. Candidates are the order
+in which tuples are cancelled (at resolution time, before later resolutions add
+to the same tuple) and a different propagation order that yields deeper
+reasons.
+
+### Tick calibration
+
+The table propagator had charge points but no fit. `vac-calibrate` at a 500M
+tick budget on `problem.lp` plus 505, graph06, scen06, graph11, scen08 and
+scen07 found:
+
+- Declaration validation was charged nothing: a 7.7% coverage gap.
+- `table_build` ran at 3.3 ns/tick and `table_base_patch` at 10.8.
+- The virtual-seed regions ran at ~0.3 ns/tick. They charged a full evaluation
+  for tuple indicators that the seed pass only skips.
+
+Changes, with constants fitted per item and scaled by the machine's
+`problem.lp` rate:
+
+- New `TABLE_VALIDATE_ALPHA = 16` (per term scanned by `resolve_table_group`).
+- `TABLE_BUILD_ALPHA` 4 → 11.
+- `TABLE_PATCH_ALPHA` 6 → 8.
+- New `TABLE_PATCH_SCAN_ALPHA = 5` (dirty entries scanned).
+- New `TABLE_SEED_SKIP_ALPHA = 2` and `TABLE_SEED_PATCH_SKIP_ALPHA = 3`.
+  Tuple indicators skipped by the virtual seed rebuild and update are no
+  longer charged `VSEED_*_ALPHA`.
+
+The confirming run on a quiet machine gives per-instance ns/tick of problem.lp
+1.110, 505 1.598, graph06 1.036, scen06 1.046, graph11 1.147, scen08 1.286 and
+scen07 1.152, against a charged-region average of 0.931. No table region is
+flagged. `table_declarations` reads 1.137, `table_build` 1.183,
+`table_base_rebuild` 1.098, `table_base_patch` 1.154, `table_propagate` 1.269
+and replay 1.287.
+
+The 17.8% coverage gap (`solve` 8.3%, `solve/vac` 5.1%, `build_csc` 2.7%) is
+outside the tables and predates them. The propagation constants (`PASS`,
+`KILL`, `SUPPORT`) sit in collinear regions, where only the region rate was
+checked. The rows mode on the same corpus, before these changes, spread
+1.04–2.07 ns/tick with a 24.1% gap. That run may have overlapped other load,
+and it was not repeated.
+
+A calibration pass held every parsed trace in memory. Seven instances at a 3G
+tick budget reached 22.5 GB RSS and were killed by the OOM killer. Use a 500M
+budget and `systemd-run --user --scope -p MemoryMax=6G -p MemorySwapMax=0`.
+Peak RSS was then 2.5 GB with tables and 5.0 GB without.
+
+### `begin_pass` no longer scans every member row
+
+`begin_pass` rebuilt its lists of removed tuples by scanning every member row,
+O(member rows) per pass. It now walks the virtual seeds fixed to 0 above the
+root, then only the groups listed by `rebuild_base`/`patch_base`, and charges
+`TABLE_PASS_ALPHA` per seed and listed group. `reset_events` walks the group
+queue instead of all groups. The propagation order changed, deliberately:
+`404` takes 37 iterations instead of 38, and `505` stops at
+26024280588287/2^31 instead of 24237/2.
+
+### Against toulbar2
+
+`toulbar2 -A -bt=0` stops after preprocessing. It prints the VAC iterations,
+the preprocessing time and the initial lower bound. By default preprocessing
+also eliminates variables. That is how `CELAR7-SUB4` starts at 10000 while
+VAC alone gives 0 (`-e=0` gives 0 there too). The table below uses
+`-e=0 -dee=0`. `-C=1000000` scales costs by 10^6, which lets integer EPTs
+approximate fixed point; bounds are reported in original units. The vac-lp
+columns give the time and iterations until the bound rounds up to toulbar2's
+(costs are integers). They come from the timing runs above.
+
+| instance | tb2 `-A`: lb, time, it. | tb2 `-A -C 1e6`: lb, time, it. | tables → `-A` / `-C` | rows → `-A` / `-C` | final tables / rows |
+|---|---|---|---|---|---|
+| `404` | 66, 0.003 s, 39 | 66, 0.006 s, 240 | ≤0.003 s | ≤0.004 s | 67 / 67 |
+| `505` | 12116, 0.018 s, 65 | 12118, 0.029 s, 224 | 0.01 s | 0.03 s | 12118.5 / 12118.5 |
+| `graph05` | 221, 0.09 s, 146 | 221, 0.10 s, 321 | 0.26 s | 0.34 s | 221 / 221 |
+| `graph06` | 4123, 0.19 s, 179 | 4123, 0.21 s, 355 | 0.58 s | 0.95 s | 4123 / 4123 |
+| `scen06` | 0, 0.09 s, 151 | 2, 0.17 s, 446 | – / 0.26 s | – / 0.44 s | 3.25 / 3.38 |
+| `graph11` | 2684, 0.57 s, 194 | 2827, 13.2 s, 4867 | 1.45 s / 57.3 s | 4.14 s / never | 2829.8 / 2753.1 |
+| `scen08` | 11, 0.71 s, 227 | 38, 9.2 s, 3085 | 0.98 s / 10.9 s | 1.80 s / never | 38.18 / 32 |
+| `graph13` | 9176, 2.20 s, 487 | 9342, 30.1 s, 7092 | 5.60 s / 79.3 s | 27.0 s / never | 9359.8 / 9252.8 |
+| `scen07` | 28499, 2.30 s, 1431 | 28885, 10.1 s, 6446 | 24.3 s / 34.9 s | 17.2 s / 25.9 s | 29231.4 / 29312.0 |
+
+The CELAR6/7 subproblems stay at 0 in every configuration. toulbar2 is 2–10×
+faster to its own bound. With tables, vac-lp reaches the scaled toulbar2 bound
+in about the same time on `scen08` and within 2.6–4.4× on `graph11`, `graph13`
+and `scen07`. It ends above the scaled toulbar2 bound on every instance where
+they differ. toulbar2's iteration counts are not comparable to vac-lp's steps:
+a toulbar2 iteration is one pass of its VAC loop, including passes that only
+lower the threshold.
+
+### Caveats, corrected
+
+- *Knapsack and LP-dual reasoning do not see member rows.* This costs little
+  or nothing. A marginalization row is an equality with unit coefficients, so
+  knapsack fixing on it deduces what bound consistency deduces. The LP-dual
+  test on such a row, with `y` the least `rc1` over its tuples, amounts to the
+  table's support test. The one exception is the gain disjunct, which also
+  uses the row's `rc_slack`.
+- *O(member rows) per pass*: fixed above. What remains per pass is proportional
+  to the seeds fixed to 0 and the groups they touch. Propagation uses residual
+  supports, as in GAC with residues: removing a value visits the row's tuples,
+  and for each removed tuple checks the support of its other rows.
+- *Re-validation at every solve.* `modify_constraint` and `decompose_slack` can
+  change a declared row between solves. So each solve re-checks that each
+  group's rows still form the marginalization encoding: every tuple indicator
+  occurs once per scope position and nowhere else, with the right coefficients
+  and right-hand sides. It then rebuilds the index, at 16 ticks per term. A
+  group that fails the check is propagated row by row. Its rows stay recorded
+  as declared, so the group is used again if they come back into shape. A
+  cheaper alternative is to validate once and dissolve a group when one of its
+  rows is modified. It was not implemented.
+- The deductions match bound consistency on the rows only when normalization
+  rows are present. This is accepted.
+- The pure-LP infeasible non-termination above is the known VAC failure mode.
+
+Checked: the brute-force WCSP test with tables on and off in both LP modes,
+3000 isolated fuzz runs per backend (after the root-closure fix: 0 failures,
+including proof checks), and 1000 FFI cross-check runs (0 failures).

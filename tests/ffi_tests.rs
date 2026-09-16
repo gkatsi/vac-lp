@@ -367,6 +367,63 @@ fn decompose_slack_fails_when_n_too_small() {
     );
 }
 
+// ── declare_table_group ─────────────────────────────────────────────────────
+
+#[test]
+fn table_group_declaration_crosses_the_bridge() {
+    // One binary cost function over two Boolean CSP variables in the local
+    // polytope: x[k][a] value indicators, y[a][b] tuple indicators, cost on
+    // the tuples that disagree.
+    let build = || {
+        let mut solver = new_solver(&default_config());
+        let x: Vec<Vec<u32>> = (0..2)
+            .map(|_| (0..2).map(|_| solver.add_variable(0).unwrap()).collect())
+            .collect();
+        let y: Vec<Vec<u32>> = (0..2)
+            .map(|a| {
+                (0..2)
+                    .map(|b| solver.add_variable(i64::from(a != b)).unwrap())
+                    .collect()
+            })
+            .collect();
+        for v in &x {
+            solver.add_constraint(v, &[1, 1], 1, true).unwrap();
+        }
+        let mut rows = Vec::new();
+        for (k, values) in x.iter().enumerate() {
+            for (a, &value) in values.iter().enumerate() {
+                let tuples = if k == 0 {
+                    [y[a][0], y[a][1]]
+                } else {
+                    [y[0][a], y[1][a]]
+                };
+                rows.push(
+                    solver
+                        .add_constraint(&[tuples[0], tuples[1], value], &[1, 1, -1], 0, true)
+                        .unwrap(),
+                );
+            }
+        }
+        (solver, rows)
+    };
+
+    let (mut solver, rows) = build();
+    assert!(solver.declare_table_group(&rows, &[2, 1]).is_err());
+    assert!(solver.declare_table_group(&rows[..2], &[2]).is_err());
+    solver.declare_table_group(&rows, &[2, 2]).unwrap();
+    assert!(solver.declare_table_group(&rows, &[2, 2]).is_err());
+    let declared = solver.solve();
+
+    let (mut plain, _) = build();
+    let undeclared = plain.solve();
+    assert_eq!(declared.stop_reason, SolveStatus::VACConsistent);
+    assert_eq!(declared.stop_reason, undeclared.stop_reason);
+    assert_eq!(
+        (declared.lower_bound_num, declared.lower_bound_den),
+        (undeclared.lower_bound_num, undeclared.lower_bound_den)
+    );
+}
+
 // ── modify_constraint ────────────────────────────────────────────────────────
 
 #[test]

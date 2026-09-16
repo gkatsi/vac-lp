@@ -174,6 +174,20 @@ impl ConstraintMatrix {
     /// `ConstraintSlack` built from the folded matrix is numerically identical
     /// to the closure slack.
     pub fn fold_below_wall_into(&mut self, original: &ConstraintMatrix, crisp: &[Option<bool>]) {
+        self.fold_below_wall_masked_into(original, crisp, &[]);
+    }
+
+    /// [`fold_below_wall_into`](Self::fold_below_wall_into), additionally
+    /// emptying every row `i` with `removed[i]` (rows a dedicated propagator
+    /// owns): the row keeps its `ConstraintId` but has no entries and RHS 0, so
+    /// the row-by-row propagators and the slack ignore it. `removed` may be
+    /// shorter than the number of rows; missing entries read `false`.
+    pub fn fold_below_wall_masked_into(
+        &mut self,
+        original: &ConstraintMatrix,
+        crisp: &[Option<bool>],
+        removed: &[bool],
+    ) {
         self.row_start.clear();
         self.col_idx.clear();
         self.coeff.clear();
@@ -183,6 +197,12 @@ impl ConstraintMatrix {
         let nc = original.num_constraints();
         for i in 0..nc {
             let c = ConstraintId(i as u32);
+            if removed.get(i).copied().unwrap_or(false) {
+                self.row_start.push(self.col_idx.len() as u32);
+                self.rhs.push(0);
+                self.is_equality.push(original.is_equality(c));
+                continue;
+            }
             let mut rhs = original.rhs(c);
             for (j, a) in original.row(c) {
                 match crisp.get(j.0 as usize).copied().flatten() {

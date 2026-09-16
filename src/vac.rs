@@ -34,14 +34,16 @@ use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
+use crate::table::{TableGroups, TableIo};
 use crate::ticks::{
     TickCounter,
     costs::{
         BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA,
         F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, RC_FIX_COLUMN_ALPHA,
         RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
-        REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
-        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, TABLE_SEED_PATCH_SKIP_ALPHA,
+        TABLE_SEED_SKIP_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
+        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{PropQueue, PropagationKind, Reason, Trail};
@@ -808,6 +810,7 @@ fn rebuild_BC_closure(
     queue: &mut PropQueue,
     propagation_buffers: &mut PropagationBuffers,
     pure_lp: bool,
+    tables: &mut TableGroups,
 ) -> Option<(ConstraintId, ConflictKind)> {
     crate::trace_scope!("bc_closure_rebuild");
     // Charged before the pure-LP return below, which happens after the reset:
@@ -824,6 +827,7 @@ fn rebuild_BC_closure(
         trail.clear();
         slack.reset_to_empty();
         queue.clear();
+        tables.begin_root(false);
     }
 
     // Pure-LP mode: build no closure at all. Skipping bound-consistency propagation
@@ -857,11 +861,26 @@ fn rebuild_BC_closure(
             items = nc
         );
         for c_idx in 0..problem.matrix.num_constraints() {
-            queue.enqueue(ConstraintId(c_idx as u32));
+            let c_id = ConstraintId(c_idx as u32);
+            // A row a table owns is empty in the working matrix; the table
+            // propagates it below.
+            if !tables.is_owned(c_id) {
+                queue.enqueue(c_id);
+            }
         }
     }
+    tables.begin_root(true);
 
-    propagate_BC_to_fixpoint(problem, rc, ticks, trail, slack, queue, propagation_buffers)
+    propagate_BC_to_fixpoint(
+        problem,
+        rc,
+        ticks,
+        trail,
+        slack,
+        queue,
+        propagation_buffers,
+        tables,
+    )
 }
 
 /// Incrementally extend an existing BC closure (computed by
@@ -888,9 +907,11 @@ fn extend_BC_closure(
     slack: &mut ConstraintSlack,
     queue: &mut PropQueue,
     propagation_buffers: &mut PropagationBuffers,
+    tables: &mut TableGroups,
 ) -> Option<(ConstraintId, ConflictKind)> {
     crate::trace_scope!("bc_closure_extend");
     queue.clear();
+    tables.begin_root(false);
 
     for &(j, v) in new_fixings {
         match trail.value(j) {
@@ -908,6 +929,7 @@ fn extend_BC_closure(
                 for c_id in problem.var_index.constraints_of(j) {
                     queue.enqueue(c_id);
                 }
+                tables.notify_fix(j, v);
             }
             Some(existing) if existing == v => {
                 // Already forced to the same value by the existing closure; the
@@ -932,12 +954,24 @@ fn extend_BC_closure(
         }
     }
 
-    propagate_BC_to_fixpoint(problem, rc, ticks, trail, slack, queue, propagation_buffers)
+    propagate_BC_to_fixpoint(
+        problem,
+        rc,
+        ticks,
+        trail,
+        slack,
+        queue,
+        propagation_buffers,
+        tables,
+    )
 }
 
 /// Drain `queue`, propagating bound consistency over `trail`/`slack` to a
 /// fixpoint. Returns the first conflict encountered, if any.
+/// The rows the tables own are propagated by the tables, alternating with the
+/// row queue until both are empty.
 #[allow(non_snake_case)] // BC = bound consistency
+#[allow(clippy::too_many_arguments)]
 fn propagate_BC_to_fixpoint(
     problem: &Problem<'_>,
     rc: &ReducedCosts,
@@ -946,24 +980,40 @@ fn propagate_BC_to_fixpoint(
     slack: &mut ConstraintSlack,
     queue: &mut PropQueue,
     propagation_buffers: &mut PropagationBuffers,
+    tables: &mut TableGroups,
 ) -> Option<(ConstraintId, ConflictKind)> {
-    while let Some(c_id) = queue.dequeue() {
-        let mut ctx = PropagationContext {
-            problem,
+    loop {
+        while let Some(c_id) = queue.dequeue() {
+            let mut ctx = PropagationContext {
+                problem,
+                trail,
+                slack,
+                rc,
+                theta: None,
+                knapsack: true,
+                ticks,
+                tables: Some(tables),
+            };
+            match propagate_bounds_only_with_buffers(c_id, &mut ctx, propagation_buffers, queue) {
+                PropResult::Ok => {}
+                PropResult::Conflict { constraint, kind } => return Some((constraint, kind)),
+            }
+        }
+        if tables.is_idle() {
+            return None;
+        }
+        let mut io = TableIo {
             trail,
             slack,
+            var_index: problem.var_index,
+            queue,
             rc,
-            theta: None,
-            knapsack: true,
             ticks,
         };
-        match propagate_bounds_only_with_buffers(c_id, &mut ctx, propagation_buffers, queue) {
-            PropResult::Ok => {}
-            PropResult::Conflict { constraint, kind } => return Some((constraint, kind)),
+        if let Some(conflict) = tables.propagate(&mut io) {
+            return Some(conflict);
         }
     }
-
-    None
 }
 
 /// Bank the reduced cost of the BC-forced literals in `trail[from..]` into
@@ -1028,6 +1078,7 @@ fn replay_productive_propagators(
     bound_queue: &mut PropQueue,
     knapsack_queue: &mut PropQueue,
     stats: &mut VacStats,
+    tables: &mut TableGroups,
 ) -> Option<(ConstraintId, ConflictKind)> {
     crate::trace_scope!("replay");
     stats.replay_attempts += 1;
@@ -1083,6 +1134,7 @@ fn replay_productive_propagators(
                     theta: Some(theta),
                     knapsack: knapsack_propagation,
                     ticks,
+                    tables: Some(tables),
                 };
                 propagate_bounds_split_with_buffers(
                     c_id,
@@ -1107,8 +1159,28 @@ fn replay_productive_propagators(
                     theta: Some(theta),
                     knapsack: knapsack_propagation,
                     ticks,
+                    tables: Some(tables),
                 };
                 propagate_constraint_with_buffers(c_id, &mut ctx, buffers, bound_queue)
+            }
+            PropagationKind::TableSupport | PropagationKind::TableTuple => {
+                let mut io = TableIo {
+                    trail,
+                    slack,
+                    var_index: problem.var_index,
+                    queue: bound_queue,
+                    rc,
+                    ticks,
+                };
+                let conflict = if first.kind == PropagationKind::TableSupport {
+                    tables.replay_support(c_id, &mut io)
+                } else {
+                    tables.replay_tuple(c_id, &mut io)
+                };
+                match conflict {
+                    None => PropResult::Ok,
+                    Some((constraint, kind)) => PropResult::Conflict { constraint, kind },
+                }
             }
         };
         if let PropResult::Conflict { constraint, kind } = result {
@@ -1299,14 +1371,16 @@ impl RootClosureCache {
         pure_lp: bool,
         fold_min: usize,
         collect_bc: bool,
+        tables: &TableGroups,
     ) -> Self {
         let num_constraints = matrix.num_constraints();
         // Start with an identity fold (no crisp members): the folded matrix is a
         // structural copy of the original, so every slack built from it equals a
         // slack built from the original. The first refold happens once the
-        // closure lands (see `prepare_pass`).
+        // closure lands (see `prepare_pass`). Rows a table owns are emptied in
+        // every fold: the table propagates them.
         let mut folded_matrix = ConstraintMatrix::empty();
-        folded_matrix.fold_below_wall_into(matrix, &[]);
+        folded_matrix.fold_below_wall_masked_into(matrix, &[], tables.owned_rows());
         let folded_csc = build_csc(&folded_matrix, num_vars);
         Self {
             root_trail: Trail::new(num_vars),
@@ -1358,6 +1432,7 @@ impl RootClosureCache {
         ticks: &mut TickCounter,
         rc_fixed: &[(VarId, bool)],
         crisp_set: &mut [Option<bool>],
+        tables: &mut TableGroups,
     ) -> Result<usize, StopReason> {
         crate::trace_scope!("prepare_pass");
         // BC-closure propagation runs on the *folded* working matrix (of the
@@ -1392,6 +1467,7 @@ impl RootClosureCache {
                     &mut self.queue,
                     &mut self.propagation_buffers,
                     self.pure_lp,
+                    tables,
                 );
                 log_bc_forced(
                     &self.root_trail,
@@ -1412,6 +1488,7 @@ impl RootClosureCache {
                 &mut self.queue,
                 &mut self.propagation_buffers,
                 self.pure_lp,
+                tables,
             )
             .is_some();
             // Log BC facts forced by the seed prefix (dedup skips C(0), logged
@@ -1467,6 +1544,7 @@ impl RootClosureCache {
                 &mut self.root_slack,
                 &mut self.queue,
                 &mut self.propagation_buffers,
+                tables,
             )
             .is_some();
             self.rc_fixed_len = rc_fixed.len();
@@ -1559,8 +1637,11 @@ impl RootClosureCache {
                 "matrix_fold",
                 items = nnz
             );
-            self.folded_matrix
-                .fold_below_wall_into(problem.matrix, crisp_set);
+            self.folded_matrix.fold_below_wall_masked_into(
+                problem.matrix,
+                crisp_set,
+                tables.owned_rows(),
+            );
             build_csc_into(&mut self.folded_csc, &self.folded_matrix, nv);
             // Mark partially-crisp rows (lost ≥1 entry, still non-empty) so the
             // per-iteration enqueue scan can run on the *folded* matrix yet still
@@ -1608,17 +1689,18 @@ impl RootClosureCache {
         rc: &ReducedCosts,
         theta: ActiveScalar,
         ticks: &mut TickCounter,
+        tables: &mut TableGroups,
     ) {
         crate::trace_scope!("virtual_seeds");
         let rebuild = !self.vbase_valid
             || self.vbase_theta.as_ref() != Some(&theta)
             || self.vbase_rc_fixed_len != self.rc_fixed_len;
         if rebuild {
-            self.rebuild_virtual_base(rc, theta, ticks);
+            self.rebuild_virtual_base(rc, theta, ticks, tables);
         }
 
         #[cfg(debug_assertions)]
-        self.assert_seeds_match_scan(rc, &theta);
+        self.assert_seeds_match_scan(rc, &theta, tables);
 
         if rebuild {
             // Root/theta/fold changes invalidate the relationship between the
@@ -1717,6 +1799,7 @@ impl RootClosureCache {
         rc: &ReducedCosts,
         theta: ActiveScalar,
         ticks: &mut TickCounter,
+        tables: &mut TableGroups,
     ) {
         crate::trace_scope!("virtual_base_rebuild");
         self.virtual_changes.clear();
@@ -1730,20 +1813,36 @@ impl RootClosureCache {
         let mut seeded_columns: u64 = 0;
         for j_idx in 0..nv {
             let j = VarId(j_idx as u32);
-            if let Some(v) = virtual_seed_value(&self.root_trail, rc, theta, j) {
+            if let Some(v) = virtual_seed_value(&self.root_trail, rc, theta, j, tables) {
                 self.seed_value[j_idx] = if v { 1 } else { 2 };
                 seeded_columns += self.folded_csc.degree(j);
                 self.vbase_slack.on_fix(&self.folded_csc, j, v);
             }
         }
+        // Tuple indicators return before any reduced cost is read.
+        let tuples = tables.num_tuples() as u64;
+        let evaluated = nv as u64 - tuples;
         charge_span!(
             ticks,
             nc * SLACK_RESTORE_ALPHA
-                + nv as u64 * VSEED_EVAL_ALPHA
+                + evaluated * VSEED_EVAL_ALPHA
                 + seeded_columns * FIX_COLUMN_ALPHA,
             "virtual_base_rebuild",
-            items = nv as u64
+            items = evaluated
         );
+        if tuples > 0 {
+            charge_span!(
+                ticks,
+                tuples * TABLE_SEED_SKIP_ALPHA,
+                "virtual_base_skip_tuples",
+                items = tuples
+            );
+        }
+        // Tuple indicators take no virtual seed; the tables keep their virtual
+        // state instead, in lock-step with this base.
+        if !tables.is_empty() {
+            tables.rebuild_base(&self.root_trail, rc, theta, ticks);
+        }
         self.vbase_valid = true;
         self.vbase_theta = Some(theta);
         self.vbase_rc_fixed_len = self.rc_fixed_len;
@@ -1758,6 +1857,7 @@ impl RootClosureCache {
         theta: ActiveScalar,
         dirty: &[VarId],
         ticks: &mut TickCounter,
+        tables: &mut TableGroups,
     ) {
         crate::trace_scope!("virtual_base_update");
         // If the base is stale for any other reason, skip — the next
@@ -1770,8 +1870,12 @@ impl RootClosureCache {
             return;
         }
         let mut patched_columns: u64 = 0;
+        let mut skipped: u64 = 0;
         for &j in dirty {
-            let new = match virtual_seed_value(&self.root_trail, rc, theta, j) {
+            if tables.is_tuple(j) {
+                skipped += 1;
+            }
+            let new = match virtual_seed_value(&self.root_trail, rc, theta, j, tables) {
                 Some(true) => 1i8,
                 Some(false) => 2,
                 None => 0,
@@ -1791,13 +1895,22 @@ impl RootClosureCache {
             self.seed_value[j.0 as usize] = new;
             self.virtual_changes.push(j);
         }
-        let evaluated = dirty.len() as u64;
+        let evaluated = dirty.len() as u64 - skipped;
         charge_span!(
             ticks,
             evaluated * VSEED_PATCH_ALPHA + patched_columns * FIX_COLUMN_ALPHA,
             "virtual_base_update",
             items = evaluated
         );
+        if skipped > 0 {
+            charge_span!(
+                ticks,
+                skipped * TABLE_SEED_PATCH_SKIP_ALPHA,
+                "virtual_base_update_skip_tuples",
+                items = skipped
+            );
+        }
+        tables.patch_base(dirty, &self.root_trail, rc, theta, ticks);
     }
 
     /// Force a full seed-base rebuild on the next pass (used after an EPT abandon,
@@ -1830,11 +1943,16 @@ impl RootClosureCache {
     /// Debug-only: assert the incrementally-maintained seed set equals a fresh
     /// scan, catching any drift in `update_virtual_base_dirty`.
     #[cfg(debug_assertions)]
-    fn assert_seeds_match_scan(&self, rc: &ReducedCosts, theta: &ActiveScalar) {
+    fn assert_seeds_match_scan(
+        &self,
+        rc: &ReducedCosts,
+        theta: &ActiveScalar,
+        tables: &TableGroups,
+    ) {
         let nv = self.seed_value.len();
         for j_idx in 0..nv {
             let j = VarId(j_idx as u32);
-            let expect = match virtual_seed_value(&self.root_trail, rc, *theta, j) {
+            let expect = match virtual_seed_value(&self.root_trail, rc, *theta, j, tables) {
                 Some(true) => 1i8,
                 Some(false) => 2,
                 None => 0,
@@ -1876,14 +1994,17 @@ impl RootClosureCache {
 /// it to 1/0, or `None` to leave it unfixed. Mirrors the former inline scan:
 /// variables already fixed by the root closure are skipped, rounding-zero
 /// variables are skipped, otherwise `rc0 ≥ θ → 1`, else `rc1 ≥ θ → 0`.
+/// Tuple indicators of a table are skipped too: the table keeps their virtual
+/// state off the trail (`crate::table`), with the same decision rule.
 #[inline]
 fn virtual_seed_value(
     root_trail: &Trail,
     rc: &ReducedCosts,
     theta: ActiveScalar,
     j: VarId,
+    tables: &TableGroups,
 ) -> Option<bool> {
-    if root_trail.is_fixed(j) || rc.rounding_zero(j) {
+    if root_trail.is_fixed(j) || rc.rounding_zero(j) || tables.is_tuple(j) {
         return None;
     }
     if rc.rc0(j) >= theta {
@@ -3093,6 +3214,7 @@ pub fn vac(
         &mut VacStats::default(),
         &mut CertLog::new(verify_dual_each_iteration),
         None,
+        &mut crate::table::TableGroups::empty(),
     )
 }
 
@@ -3112,6 +3234,7 @@ pub fn vac_with_stats(
     stats: &mut VacStats,
     cert: &mut CertLog,
     out_crisp: Option<&mut Vec<Option<bool>>>,
+    tables: &mut TableGroups,
 ) -> StopReason {
     crate::trace_scope!("vac");
     let nc = problem.matrix.num_constraints();
@@ -3154,7 +3277,8 @@ pub fn vac_with_stats(
         cert.record(rc, nc, rc_fixed);
     }
 
-    let mut root_cache = RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled);
+    let mut root_cache =
+        RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, tables);
     let mut out_crisp = out_crisp;
     macro_rules! finish {
         ($reason:expr) => {{
@@ -3177,7 +3301,7 @@ pub fn vac_with_stats(
         }};
     }
     if let Err(reason) = root_cache
-        .prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set)
+        .prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set, tables)
         .map(|_| ())
     {
         // Conflict returns skip the tail that hands `bc_log` to the certificate
@@ -3269,7 +3393,8 @@ pub fn vac_with_stats(
             }
 
             let root_len =
-                match root_cache.prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set) {
+                match root_cache.prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set, tables)
+                {
                     Ok(root_len) => root_len,
                     Err(reason) => {
                         // See the pre-F∅IC conflict return above: hand the BC log to
@@ -3284,9 +3409,12 @@ pub fn vac_with_stats(
             // than resolving it.
 
             // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
-            root_cache.apply_virtual_seeds(rc, theta, ticks);
+            root_cache.apply_virtual_seeds(rc, theta, ticks, tables);
             let replay_start = root_cache.virtual_end;
             let (trail, slack, fmatrix, fcsc, is_partial_crisp) = root_cache.working();
+            if !tables.is_empty() {
+                tables.begin_pass(trail, root_len, ticks);
+            }
             // Propagation reads the folded matrix (crisp vars folded out); CA /
             // EPT / weaken / verify_dual below keep `problem` (the original).
             let folded_problem = Problem {
@@ -3371,13 +3499,16 @@ pub fn vac_with_stats(
                     &mut bound_queue,
                     &mut knapsack_queue,
                     stats,
+                    tables,
                 )
             } else {
                 None
             };
 
             let _propagation_scope = crate::trace::SpanGuard::new("propagation");
-            while conflict.is_none() && (!bound_queue.is_empty() || !knapsack_queue.is_empty()) {
+            while conflict.is_none()
+                && (!bound_queue.is_empty() || !tables.is_idle() || !knapsack_queue.is_empty())
+            {
                 if let Some(c_id) = bound_queue.dequeue() {
                     stats.ordinary_propagator_calls += 1;
                     let mut ctx = PropagationContext {
@@ -3388,6 +3519,7 @@ pub fn vac_with_stats(
                         theta: Some(theta),
                         knapsack: knapsack_propagation,
                         ticks,
+                        tables: Some(tables),
                     };
                     match propagate_bounds_split_with_buffers(
                         c_id,
@@ -3402,6 +3534,20 @@ pub fn vac_with_stats(
                             break;
                         }
                     }
+                } else if !tables.is_idle() {
+                    stats.ordinary_propagator_calls += 1;
+                    let mut io = TableIo {
+                        trail,
+                        slack,
+                        var_index: fcsc,
+                        queue: &mut bound_queue,
+                        rc,
+                        ticks,
+                    };
+                    if let Some(found) = tables.propagate(&mut io) {
+                        conflict = Some(found);
+                        break;
+                    }
                 } else if let Some(c_id) = knapsack_queue.dequeue() {
                     stats.ordinary_propagator_calls += 1;
                     let mut ctx = PropagationContext {
@@ -3412,6 +3558,7 @@ pub fn vac_with_stats(
                         theta: Some(theta),
                         knapsack: knapsack_propagation,
                         ticks,
+                        tables: Some(tables),
                     };
                     match propagate_knapsack_split_with_buffers(
                         c_id,
@@ -3456,6 +3603,7 @@ pub fn vac_with_stats(
                 rc_fixed_set: &crisp_set,
                 ticks,
                 var_names: problem.var_names,
+                tables,
             };
             let ca_result = analyze_conflict_with_buffers(
                 conflict_c,
@@ -3742,7 +3890,7 @@ pub fn vac_with_stats(
                 "replay_collect",
                 items = replay.len() as u64
             );
-            root_cache.update_virtual_base_dirty(rc, theta, dir.dirty_vars(), ticks);
+            root_cache.update_virtual_base_dirty(rc, theta, dir.dirty_vars(), ticks, tables);
         }
 
         on_event(VacEvent::Theta {
@@ -4422,6 +4570,7 @@ mod replay_tests {
                 &mut bound_queue,
                 &mut knapsack_queue,
                 &mut stats,
+                &mut crate::table::TableGroups::empty(),
             ),
             None
         );
@@ -4444,6 +4593,7 @@ mod replay_tests {
             rc: &rc,
             theta: Some(r(1)),
             ticks: &mut direct_ticks,
+            tables: None,
         };
         assert!(matches!(
             propagate_bounds_split_with_buffers(
@@ -4517,6 +4667,7 @@ mod replay_tests {
                 &mut bound_queue,
                 &mut knapsack_queue,
                 &mut stats,
+                &mut crate::table::TableGroups::empty(),
             ),
             None
         );
@@ -4577,6 +4728,7 @@ mod replay_tests {
                 &mut bound_queue,
                 &mut knapsack_queue,
                 &mut stats,
+                &mut crate::table::TableGroups::empty(),
             ),
             None
         );

@@ -15,6 +15,7 @@ pub mod reduced_costs;
 pub mod scalar;
 pub mod solver;
 pub mod sparse;
+pub mod table;
 pub mod ticks;
 pub mod trace;
 pub mod trail;

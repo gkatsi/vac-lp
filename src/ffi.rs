@@ -149,6 +149,17 @@ pub mod bridge {
             is_equality: bool,
         ) -> Result<()>;
 
+        /// Declare the marginalization rows of one cost function as a table,
+        /// propagated as a group. `rows` lists the rows scope position by scope
+        /// position; `position_sizes[k]` is how many belong to position `k`.
+        /// Throws on API misuse (rows that do not form a table, or a row that
+        /// already belongs to one).
+        fn declare_table_group(
+            self: &mut Solver,
+            rows: &[u32],
+            position_sizes: &[u32],
+        ) -> Result<()>;
+
         /// Run the VAC algorithm from the current dual state.
         fn solve(self: &mut Solver) -> SolveResult;
 
@@ -373,6 +384,32 @@ impl Solver {
             .collect();
         self.inner
             .modify_constraint(ConstraintId(constraint), &terms, rhs, is_equality)?;
+        Ok(())
+    }
+
+    pub fn declare_table_group(
+        &mut self,
+        rows: &[u32],
+        position_sizes: &[u32],
+    ) -> Result<(), FfiError> {
+        self.mark_loaded_setup_used();
+        let total: u64 = position_sizes.iter().map(|&n| u64::from(n)).sum();
+        if total != rows.len() as u64 {
+            return Err(FfiError(format!(
+                "declare_table_group: position sizes sum to {total}, but {} rows were given",
+                rows.len()
+            )));
+        }
+        let mut rest = rows;
+        let positions: Vec<Vec<ConstraintId>> = position_sizes
+            .iter()
+            .map(|&n| {
+                let (position, tail) = rest.split_at(n as usize);
+                rest = tail;
+                position.iter().map(|&c| ConstraintId(c)).collect()
+            })
+            .collect();
+        self.inner.declare_table_group(&positions)?;
         Ok(())
     }
 

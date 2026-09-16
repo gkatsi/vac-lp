@@ -23,6 +23,14 @@ pub enum Reason {
 pub enum PropagationKind {
     Bound,
     Knapsack,
+    /// A table (cost function) removed a value that has no support left: every
+    /// tuple of the reason row is removed. The reason is the row *plus* one
+    /// marginalization row per tuple removed by a value fixed to 0, and conflict
+    /// analysis rebuilds it at the cutoff (`crate::table`).
+    TableSupport,
+    /// A table forced a value to 1 because a tuple of the reason row is fixed to
+    /// 1 by the virtual phase. The reason is the row alone.
+    TableTuple,
 }
 
 /// Chronological assignment stack.

@@ -24,9 +24,11 @@ use crate::rational::{Rational, checked_add_wide, checked_mul_wide, floor_toward
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
+use crate::table::TableGroups;
 use crate::ticks::TickCounter;
 use crate::ticks::costs::{
-    WARM_START_FALLBACK_ALPHA, WARM_START_ROW_ALPHA, WARM_START_SIGN_ALPHA, WARM_START_VAR_ALPHA,
+    TABLE_VALIDATE_ALPHA, WARM_START_FALLBACK_ALPHA, WARM_START_ROW_ALPHA, WARM_START_SIGN_ALPHA,
+    WARM_START_VAR_ALPHA,
 };
 use crate::vac::{
     CertLog, DEFAULT_FOLD_MIN, DEFAULT_TOLERANCE, InfeasibilitySource, ProofEmitError, ProofGoal,
@@ -150,6 +152,13 @@ pub enum MisuseError {
         objective: i64,
         upper_bound: Rational,
     },
+    /// [`Solver::declare_table_group`] was given rows that are not the
+    /// marginalization rows of one cost function. `constraint` is the offending
+    /// public row, when a single row is at fault.
+    InvalidTableGroup {
+        constraint: Option<ConstraintId>,
+        reason: &'static str,
+    },
 }
 
 impl std::fmt::Display for MisuseError {
@@ -216,6 +225,14 @@ impl std::fmt::Display for MisuseError {
                 "API misuse: the incumbent supplied with the upper bound is worth {objective}, \
                  not the bound {upper_bound} it is meant to justify"
             ),
+            MisuseError::InvalidTableGroup { constraint, reason } => match constraint {
+                Some(c) => write!(
+                    f,
+                    "API misuse: invalid table group at constraint {}: {reason}",
+                    c.0
+                ),
+                None => write!(f, "API misuse: invalid table group: {reason}"),
+            },
         }
     }
 }
@@ -600,6 +617,17 @@ pub struct Solver {
     /// Nesting depth for public operations implemented through other public
     /// operations. Only the outer operation belongs in the API trace.
     api_trace_suppression_depth: usize,
+    /// Declared tables ([`declare_table_group`](Self::declare_table_group)):
+    /// per cost function, the public marginalization rows of each scope
+    /// position. Validated again against the current rows at every solve.
+    table_groups: Vec<Vec<Vec<ConstraintId>>>,
+    /// Public rows named by a table declaration.
+    table_declared_rows: HashSet<ConstraintId>,
+    /// Number of matrix rows each variable occurs in.
+    var_degree: Vec<u32>,
+    /// Whether declared tables are propagated as tables (see
+    /// [`set_table_propagation`](Self::set_table_propagation)).
+    table_propagation: bool,
 }
 
 impl Solver {
@@ -648,6 +676,10 @@ impl Solver {
             last_infeasibility_source: None,
             api_trace: None,
             api_trace_suppression_depth: 0,
+            table_groups: Vec::new(),
+            table_declared_rows: HashSet::new(),
+            var_degree: Vec::new(),
+            table_propagation: true,
         }
     }
 
@@ -701,6 +733,14 @@ impl Solver {
             public_model.push(c_id);
         }
         let num_internal = constraints.len();
+        let mut var_degree = vec![0u32; obj.len()];
+        for cd in &constraints {
+            for &(var, coefficient) in &cd.terms {
+                if coefficient != 0 {
+                    var_degree[var.0 as usize] += 1;
+                }
+            }
+        }
         Self {
             obj: obj.clone(),
             constraints,
@@ -739,6 +779,10 @@ impl Solver {
             last_infeasibility_source: None,
             api_trace: None,
             api_trace_suppression_depth: 0,
+            table_groups: Vec::new(),
+            table_declared_rows: HashSet::new(),
+            var_degree,
+            table_propagation: true,
         }
     }
 
@@ -839,6 +883,7 @@ impl Solver {
         self.rc
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
         self.rc.push_variable(obj_coeff);
+        self.var_degree.push(0);
         self.unit_row_for_var.push([None; 2]);
         self.warm_start_dirty = true;
         self.csc_dirty = true;
@@ -917,11 +962,192 @@ impl Solver {
             decomposition: None,
         });
         self.matrix.push_row(terms, rhs, is_equality);
+        for &(var, coefficient) in terms {
+            if coefficient != 0 {
+                self.var_degree[var.0 as usize] += 1;
+            }
+        }
         self.rc.push_constraint();
         self.public_to_internal_constraint[id.0 as usize] = Some(internal_id);
         self.public_model_constraints.push(id);
         self.csc_dirty = true;
         self.model_edited_since_solve = true;
+    }
+
+    /// Declare the marginalization rows of one cost function in the local
+    /// polytope encoding, so the solver propagates them as a table.
+    ///
+    /// `marginal_rows[k]` lists the rows of scope position `k`, each of the form
+    /// `Σ_{t : t_k = a} y_t − x_{k,a} = 0`: an equality with right-hand side 0,
+    /// one value indicator `x_{k,a}` with coefficient −1 and the tuple
+    /// indicators `y_t` with coefficient +1. Every position must partition the
+    /// same set of tuple indicators, the value indicators of the group must be
+    /// distinct, and a tuple indicator must occur in no other row. A position
+    /// may omit values; a value with no tuple (`−x = 0`) may be listed and stays
+    /// an ordinary row.
+    ///
+    /// The declaration changes how the rows are propagated, never the model:
+    /// the bound, the duals and the proof log still refer to the rows. A later
+    /// [`modify_constraint`](Self::modify_constraint) or
+    /// [`decompose_slack`](Self::decompose_slack) that breaks these conditions
+    /// makes the solver propagate the group row by row again.
+    ///
+    /// # Errors
+    /// [`MisuseError::UnknownConstraint`] for an unknown row, or
+    /// [`MisuseError::InvalidTableGroup`] when the rows do not form a table or a
+    /// row was already declared.
+    pub fn declare_table_group(
+        &mut self,
+        marginal_rows: &[Vec<ConstraintId>],
+    ) -> Result<(), MisuseError> {
+        for rows in marginal_rows {
+            for &c in rows {
+                if c.0 as usize >= self.public_to_internal_constraint.len() {
+                    return Err(MisuseError::UnknownConstraint { constraint: c });
+                }
+                if self.table_declared_rows.contains(&c) {
+                    return Err(MisuseError::InvalidTableGroup {
+                        constraint: Some(c),
+                        reason: "the row already belongs to a table group",
+                    });
+                }
+            }
+        }
+        let degree = |var: VarId| self.var_degree[var.0 as usize] as u64;
+        self.resolve_table_group(marginal_rows, &degree, &mut Vec::new(), &mut 0)?;
+        self.record_api_call(TraceRecord::DeclareTableGroup {
+            positions: marginal_rows
+                .iter()
+                .map(|rows| rows.iter().map(|&c| IdRef::from(c)).collect())
+                .collect(),
+        });
+        for rows in marginal_rows {
+            self.table_declared_rows.extend(rows.iter().copied());
+        }
+        self.table_groups.push(marginal_rows.to_vec());
+        Ok(())
+    }
+
+    /// Whether declared tables are propagated as tables (the default) or row by
+    /// row. Measurement switch; not written to the API trace.
+    pub fn set_table_propagation(&mut self, enabled: bool) {
+        self.table_propagation = enabled;
+    }
+
+    /// Check a table declaration against the current rows and translate it to
+    /// internal row IDs. `degree(y)` counts the matrix rows of `y`. `owned`
+    /// (indexed by internal row) marks rows claimed by earlier groups; the
+    /// group's rows are marked on success.
+    fn resolve_table_group(
+        &self,
+        marginal_rows: &[Vec<ConstraintId>],
+        degree: &dyn Fn(VarId) -> u64,
+        owned: &mut Vec<bool>,
+        scanned: &mut u64,
+    ) -> Result<Vec<Vec<ConstraintId>>, MisuseError> {
+        let invalid = |constraint: Option<ConstraintId>, reason: &'static str| {
+            MisuseError::InvalidTableGroup { constraint, reason }
+        };
+        if marginal_rows.is_empty() {
+            return Err(invalid(
+                None,
+                "a table group needs at least one scope position",
+            ));
+        }
+        let arity = marginal_rows.len() as u64;
+        owned.resize(self.constraints.len(), false);
+        let mut internal = Vec::with_capacity(marginal_rows.len());
+        let mut in_group = HashSet::new();
+        let mut value_vars = HashSet::new();
+        // Tuple indicator -> the last position it was seen in.
+        let mut tuples: std::collections::HashMap<VarId, usize> = std::collections::HashMap::new();
+        for (k, rows) in marginal_rows.iter().enumerate() {
+            let mut position = Vec::with_capacity(rows.len());
+            let mut seen_here = 0usize;
+            for &c in rows {
+                let Some(Some(ic)) = self.public_to_internal_constraint.get(c.0 as usize) else {
+                    return Err(invalid(Some(c), "not a model row"));
+                };
+                let ic = *ic;
+                let cd = &self.constraints[ic.0 as usize];
+                if cd.decomposition.is_some() {
+                    return Err(invalid(Some(c), "the row is decomposed"));
+                }
+                if owned[ic.0 as usize] || !in_group.insert(ic) {
+                    return Err(invalid(Some(c), "the row is listed twice"));
+                }
+                if !cd.is_equality || cd.rhs != 0 {
+                    return Err(invalid(Some(c), "not an equality with right-hand side 0"));
+                }
+                let mut value_var = None;
+                *scanned += cd.terms.len() as u64;
+                for &(var, coefficient) in &cd.terms {
+                    match coefficient {
+                        0 => {}
+                        -1 if value_var.is_none() => value_var = Some(var),
+                        1 => {
+                            if degree(var) != arity {
+                                return Err(invalid(
+                                    Some(c),
+                                    "a tuple indicator occurs in a row outside the table",
+                                ));
+                            }
+                            if k == 0 {
+                                if tuples.insert(var, 0).is_some() {
+                                    return Err(invalid(
+                                        Some(c),
+                                        "a tuple occurs twice in a position",
+                                    ));
+                                }
+                            } else {
+                                match tuples.get_mut(&var) {
+                                    Some(last) if *last + 1 == k => *last = k,
+                                    Some(_) => {
+                                        return Err(invalid(
+                                            Some(c),
+                                            "a tuple occurs twice in a position",
+                                        ));
+                                    }
+                                    None => {
+                                        return Err(invalid(
+                                            Some(c),
+                                            "the positions do not share one tuple set",
+                                        ));
+                                    }
+                                }
+                            }
+                            seen_here += 1;
+                        }
+                        _ => {
+                            return Err(invalid(
+                                Some(c),
+                                "not a marginalization row (coefficients must be one −1 and +1s)",
+                            ));
+                        }
+                    }
+                }
+                let Some(value_var) = value_var else {
+                    return Err(invalid(Some(c), "the row has no value indicator"));
+                };
+                if !value_vars.insert(value_var) {
+                    return Err(invalid(
+                        Some(c),
+                        "a value indicator occurs twice in the group",
+                    ));
+                }
+                position.push(ic);
+            }
+            if seen_here != tuples.len() {
+                return Err(invalid(None, "the positions do not share one tuple set"));
+            }
+            internal.push(position);
+        }
+        for rows in &internal {
+            for &ic in rows {
+                owned[ic.0 as usize] = true;
+            }
+        }
+        Ok(internal)
     }
 
     /// Run VAC from the current state. Resets the tick counter.
@@ -949,6 +1175,30 @@ impl Solver {
         }
         let var_index = build_csc(&self.matrix, self.obj.len());
         self.csc_dirty = false;
+        let mut tables = if self.table_propagation && !self.table_groups.is_empty() {
+            crate::trace_scope!("table_declarations");
+            let degree = |var: VarId| var_index.degree(var);
+            let mut owned = Vec::new();
+            let mut scanned = 0u64;
+            // A group the rows no longer support is propagated row by row.
+            let groups: Vec<_> = self
+                .table_groups
+                .iter()
+                .filter_map(|group| {
+                    self.resolve_table_group(group, &degree, &mut owned, &mut scanned)
+                        .ok()
+                })
+                .collect();
+            charge_span!(
+                ticks,
+                TABLE_VALIDATE_ALPHA * scanned,
+                "table_validate",
+                items = scanned
+            );
+            TableGroups::build(&self.matrix, self.obj.len(), &groups, &mut ticks)
+        } else {
+            TableGroups::empty()
+        };
         // From here on the bound and duals describe the model as it stands now.
         self.model_edited_since_solve = false;
         // Reported bounds are on the original objective; `δ_∅` bounds the
@@ -1028,6 +1278,7 @@ impl Solver {
             &mut vac_stats,
             &mut cert,
             Some(&mut self.bc_closure),
+            &mut tables,
         );
         let blocked_vars_at_stop = self.rc.num_rounding_zero_vars();
         let blocked_constraints_at_stop = self.rc.num_blocked_constraints();
@@ -2079,8 +2330,14 @@ impl Solver {
     /// Rebuild the CSR from `self.constraints` (used after modify/decompose).
     fn rebuild_matrix(&mut self) {
         self.matrix = ConstraintMatrix::empty();
+        self.var_degree.iter_mut().for_each(|degree| *degree = 0);
         for cd in &self.constraints {
             self.matrix.push_row(&cd.terms, cd.rhs, cd.is_equality);
+            for &(var, coefficient) in &cd.terms {
+                if coefficient != 0 {
+                    self.var_degree[var.0 as usize] += 1;
+                }
+            }
         }
         self.csc_dirty = true;
         self.model_edited_since_solve = true;

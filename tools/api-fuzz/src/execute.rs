@@ -687,6 +687,17 @@ fn apply_solver_action(
                 ));
             }
         }
+        TraceRecord::DeclareTableGroup { positions } => {
+            let positions = positions
+                .iter()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| resolve_constraint(row, action_index, constraint_aliases))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            solver.declare_table_group(&positions).map_err(misuse)?;
+        }
         TraceRecord::SetUpperBound { value, incumbent } => {
             let bound = parse_rational(value, action_index)?;
             match incumbent {

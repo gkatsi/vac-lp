@@ -184,6 +184,25 @@ fn reference_run(program: &ApiProgram) -> Reference {
                     };
                 }
             }
+            TraceRecord::DeclareTableGroup { positions } => {
+                let positions: Vec<Vec<ConstraintId>> = positions
+                    .iter()
+                    .map(|position| {
+                        position
+                            .iter()
+                            .map(|row| {
+                                public_ids[resolve(row, &aliases).expect("encode resolved it")]
+                            })
+                            .collect()
+                    })
+                    .collect();
+                if let Err(error) = solver.declare_table_group(&positions) {
+                    return Reference {
+                        signatures,
+                        rejected: rejected(error),
+                    };
+                }
+            }
             TraceRecord::DecomposeSlack { constraint, n, .. } => {
                 let id = public_ids[resolve(constraint, &aliases).expect("encode resolved it")];
                 if let Err(error) = solver.decompose_slack(id, *n) {
@@ -441,6 +460,16 @@ fn encode(program: &ApiProgram) -> Option<String> {
             TraceRecord::ObserveSolve { .. } => {}
             // Records with no place in an action-only comparable program.
             TraceRecord::Header { .. } => return None,
+            TraceRecord::DeclareTableGroup { positions } => {
+                let _ = write!(out, "tab {}", positions.len());
+                for position in positions {
+                    let _ = write!(out, " {}", position.len());
+                }
+                for row in positions.iter().flatten() {
+                    let _ = write!(out, " {}", resolve(row, &aliases)?);
+                }
+                let _ = writeln!(out);
+            }
             TraceRecord::SetPureLp { .. }
             | TraceRecord::SetFoldMin { .. }
             | TraceRecord::SetTolerance { .. }

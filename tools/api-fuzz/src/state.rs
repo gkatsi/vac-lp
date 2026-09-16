@@ -59,6 +59,8 @@ pub struct ModelState {
     /// way the solver extends it over columns introduced after the call.
     pub incumbent: Option<Vec<bool>>,
     constraint_aliases: HashMap<String, usize>,
+    /// Rows named by an accepted table declaration.
+    table_rows: HashSet<usize>,
 }
 
 impl Default for ModelState {
@@ -74,6 +76,7 @@ impl Default for ModelState {
             witness: Some(Vec::new()),
             incumbent: None,
             constraint_aliases: HashMap::new(),
+            table_rows: HashSet::new(),
         }
     }
 }
@@ -323,6 +326,18 @@ impl ModelState {
                     );
                 }
             }
+            TraceRecord::DeclareTableGroup { positions } => {
+                let positions = positions
+                    .iter()
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|row| self.resolve_constraint(row))
+                            .collect::<Result<Vec<_>, _>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                self.check_table_group(&positions)?;
+                self.table_rows.extend(positions.into_iter().flatten());
+            }
             TraceRecord::SetUpperBound { value, incumbent } => {
                 let value = value
                     .parse::<i64>()
@@ -519,6 +534,106 @@ impl ModelState {
             resolved.push((var, term.coefficient));
         }
         Ok(resolved)
+    }
+
+    /// Mirror of `Solver::declare_table_group`: every position is a list of
+    /// marginalization rows `Σ y_t − x = 0` over one shared set of tuple
+    /// indicators, each of which occurs in exactly one row per position and in
+    /// no row outside the group.
+    fn check_table_group(&self, positions: &[Vec<usize>]) -> Result<(), ModelError> {
+        let invalid =
+            |reason: &str| Err(ModelError::mirror(format!("invalid table group: {reason}")));
+        for &id in positions.iter().flatten() {
+            if id >= self.rows.len() {
+                return Err(ModelError::mirror("unknown constraint ID"));
+            }
+            if self.table_rows.contains(&id) {
+                return invalid("the row already belongs to a table group");
+            }
+        }
+        if positions.is_empty() {
+            return invalid("no scope position");
+        }
+        let arity = positions.len();
+        let degree = self.variable_degrees();
+        let mut in_group = HashSet::new();
+        let mut value_vars = HashSet::new();
+        let mut tuples: HashMap<u32, usize> = HashMap::new();
+        for (k, rows) in positions.iter().enumerate() {
+            let mut seen_here = 0;
+            for &id in rows {
+                let row = &self.rows[id];
+                if row.is_ignored_box() {
+                    return invalid("not a model row");
+                }
+                if row.decomposition.is_some() {
+                    return invalid("the row is decomposed");
+                }
+                if !in_group.insert(id) {
+                    return invalid("the row is listed twice");
+                }
+                if !row.equality || row.rhs != 0 {
+                    return invalid("not an equality with right-hand side 0");
+                }
+                let mut value_var = None;
+                for &(var, coefficient) in &row.terms {
+                    match coefficient {
+                        0 => {}
+                        -1 if value_var.is_none() => value_var = Some(var),
+                        1 => {
+                            if degree[var as usize] != arity {
+                                return invalid("a tuple indicator occurs outside the table");
+                            }
+                            match tuples.get_mut(&var) {
+                                None if k == 0 => {
+                                    tuples.insert(var, 0);
+                                }
+                                Some(last) if k > 0 && *last + 1 == k => *last = k,
+                                None => return invalid("the positions do not share one tuple set"),
+                                Some(_) => return invalid("a tuple occurs twice in a position"),
+                            }
+                            seen_here += 1;
+                        }
+                        _ => return invalid("not a marginalization row"),
+                    }
+                }
+                let Some(value_var) = value_var else {
+                    return invalid("the row has no value indicator");
+                };
+                if !value_vars.insert(value_var) {
+                    return invalid("a value indicator occurs twice in the group");
+                }
+            }
+            if seen_here != tuples.len() {
+                return invalid("the positions do not share one tuple set");
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of solver matrix rows each variable occurs in: the public rows
+    /// that enter the matrix, and the chain equalities behind each decomposition.
+    fn variable_degrees(&self) -> Vec<usize> {
+        let mut degree = vec![0; self.variables.len()];
+        for row in self.rows.iter().filter(|row| !row.is_ignored_box()) {
+            for &(var, coefficient) in &row.terms {
+                if coefficient != 0 {
+                    degree[var as usize] += 1;
+                }
+            }
+            if let Some(decomposition) = &row.decomposition {
+                for (order, &excess) in decomposition
+                    .order_vars
+                    .windows(2)
+                    .zip(&decomposition.excess_vars)
+                {
+                    degree[order[0] as usize] += 1;
+                    degree[order[1] as usize] += 1;
+                    degree[excess as usize] += 1;
+                }
+            }
+        }
+        degree
     }
 
     fn resolve_constraint(&self, reference: &IdRef) -> Result<usize, ModelError> {

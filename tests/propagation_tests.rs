@@ -649,6 +649,7 @@ fn knapsack_step_off_leaves_the_lp_dual_conflict_undetected() {
         theta: None,
         knapsack: false,
         ticks: &mut t,
+        tables: None,
     };
 
     let res = propagate_constraint_with_buffers(c, &mut ctx, &mut buffers, &mut queue);
@@ -965,6 +966,7 @@ fn knapsack_offers(
             theta,
             knapsack: true,
             ticks: &mut t,
+            tables: None,
         };
         let res = propagate_bounds_split_with_buffers(
             c,
@@ -986,6 +988,7 @@ fn knapsack_offers(
                 theta,
                 knapsack: true,
                 ticks: &mut t,
+                tables: None,
             };
             let res = propagate_knapsack_split_with_buffers(
                 c,

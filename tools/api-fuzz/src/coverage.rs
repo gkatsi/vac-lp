@@ -33,6 +33,7 @@ pub enum ActionKind {
     AddConstraint,
     ModifyConstraint,
     DecomposeSlack,
+    DeclareTableGroup,
     SetUpperBound,
     SetPureLp,
     SetFoldMin,
@@ -46,11 +47,12 @@ impl ActionKind {
     /// Every action a program can carry, in a stable order. The denominator of
     /// action coverage, so a kind the generator never emits shows up as a gap
     /// rather than being silently absent.
-    pub const ALL: [ActionKind; 11] = [
+    pub const ALL: [ActionKind; 12] = [
         ActionKind::AddVariable,
         ActionKind::AddConstraint,
         ActionKind::ModifyConstraint,
         ActionKind::DecomposeSlack,
+        ActionKind::DeclareTableGroup,
         ActionKind::SetUpperBound,
         ActionKind::SetPureLp,
         ActionKind::SetFoldMin,
@@ -66,6 +68,7 @@ impl ActionKind {
             ActionKind::AddConstraint => "AddConstraint",
             ActionKind::ModifyConstraint => "ModifyConstraint",
             ActionKind::DecomposeSlack => "DecomposeSlack",
+            ActionKind::DeclareTableGroup => "DeclareTableGroup",
             ActionKind::SetUpperBound => "SetUpperBound",
             ActionKind::SetPureLp => "SetPureLp",
             ActionKind::SetFoldMin => "SetFoldMin",
@@ -85,6 +88,7 @@ impl ActionKind {
             TraceRecord::AddConstraint { .. } => ActionKind::AddConstraint,
             TraceRecord::ModifyConstraint { .. } => ActionKind::ModifyConstraint,
             TraceRecord::DecomposeSlack { .. } => ActionKind::DecomposeSlack,
+            TraceRecord::DeclareTableGroup { .. } => ActionKind::DeclareTableGroup,
             TraceRecord::SetUpperBound { .. } => ActionKind::SetUpperBound,
             TraceRecord::SetPureLp { .. } => ActionKind::SetPureLp,
             TraceRecord::SetFoldMin { .. } => ActionKind::SetFoldMin,

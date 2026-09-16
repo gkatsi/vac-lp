@@ -13,6 +13,7 @@
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
 //!   --no-knapsack          Propagate bound consistency only (no knapsack LP step)
+//!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
 //!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
@@ -154,6 +155,7 @@ fn main() {
     let mut verify_dual_each_iteration = false;
     let mut pure_lp = false;
     let mut knapsack_propagation = true;
+    let mut table_propagation = true;
     let mut fold_min: Option<usize> = None;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
@@ -224,6 +226,9 @@ fn main() {
             }
             "--no-knapsack" => {
                 knapsack_propagation = false;
+            }
+            "--no-tables" => {
+                table_propagation = false;
             }
             "--fold-min" => {
                 i += 1;
@@ -352,6 +357,9 @@ fn main() {
             eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
             eprintln!(
                 "  --no-knapsack         Propagate bound consistency only (no knapsack LP step)"
+            );
+            eprintln!(
+                "  --no-tables           Propagate a .wcsp file's marginalization rows row by row"
             );
             eprintln!(
                 "  --pure-lp             Solve the raw LP relaxation: no rc-fixing, no BC-forcing"
@@ -509,6 +517,15 @@ fn main() {
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
     solver.set_pure_lp(pure_lp);
     solver.set_knapsack_propagation(knapsack_propagation);
+    solver.set_table_propagation(table_propagation);
+    if let Some(p) = &polytope {
+        for table in &p.tables {
+            if let Err(e) = solver.declare_table_group(&table.marginal_rows) {
+                eprintln!("error: cost function {}: {e}", table.function);
+                process::exit(1);
+            }
+        }
+    }
     if let Some(fm) = fold_min {
         solver.set_fold_min(fm);
     }
@@ -541,6 +558,7 @@ fn main() {
     }
 
     let mut iter_num = 0u64;
+    let solve_start = std::time::Instant::now();
     let result = if verbose {
         solver.solve_verbose(|info| {
             iter_num += 1;
@@ -553,7 +571,7 @@ fn main() {
             let theta_dec = format_rational_decimal(&info.theta);
             eprintln!(
                 "{phase} {:4}  bound={:<12} ({})  theta={:<12} ({})  \
-                 Δbound={:<12}  ticks={:>10}  Δticks={:>10}  fixed={:>6}",
+                 Δbound={:<12}  ticks={:>10}  Δticks={:>10}  fixed={:>6}  time={:.3}s",
                 iter_num,
                 info.bound,
                 bound_dec,
@@ -563,6 +581,7 @@ fn main() {
                 info.ticks,
                 info.ticks_delta,
                 info.num_fixed_literals,
+                solve_start.elapsed().as_secs_f64(),
             );
         })
     } else {
