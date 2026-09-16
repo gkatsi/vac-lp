@@ -1,0 +1,362 @@
+//! The `.wcsp` reader and the local polytope encoding.
+
+use vac_lp::lp_parser::{parse_lp, write_lp};
+use vac_lp::model::{ConstraintId, Model, VarId};
+use vac_lp::rational::Rational;
+use vac_lp::solver::{SolveResult, Solver};
+use vac_lp::wcsp::{
+    EncodeOptions, LocalPolytope, Wcsp, WcspError, encode_local_polytope, is_wcsp_path, parse_wcsp,
+};
+
+fn encode(text: &str) -> (Wcsp, Model, LocalPolytope) {
+    let wcsp = parse_wcsp(text).expect("parses");
+    let (model, polytope) =
+        encode_local_polytope(&wcsp, EncodeOptions::default()).expect("encodes");
+    (wcsp, model, polytope)
+}
+
+fn row(model: &Model, c: ConstraintId) -> (Vec<(VarId, i64)>, i64, bool) {
+    let mut terms: Vec<_> = model.matrix.row(c).collect();
+    terms.sort();
+    (terms, model.matrix.rhs(c), model.matrix.is_equality(c))
+}
+
+// ── Reader ──────────────────────────────────────────────────────────────────
+
+#[test]
+fn parses_header_domains_and_tuples() {
+    let wcsp = parse_wcsp(
+        "tiny 2 3 2 10
+         2 3
+         1 1 5 1
+         2 3
+         2 0 1 0 2
+         0 0 4
+         1 2 7",
+    )
+    .unwrap();
+    assert_eq!(wcsp.name, "tiny");
+    assert_eq!(wcsp.domain_sizes, vec![2, 3]);
+    assert_eq!(wcsp.top, 10);
+    assert_eq!(wcsp.functions.len(), 2);
+    let unary = &wcsp.functions[0];
+    assert_eq!(unary.scope, vec![1]);
+    assert_eq!(unary.default_cost, 5);
+    assert_eq!(unary.listed_tuple(0), (&[2u32][..], 3));
+    let binary = &wcsp.functions[1];
+    assert_eq!(binary.scope, vec![0, 1]);
+    assert_eq!(binary.num_listed_tuples(), 2);
+    assert_eq!(binary.listed_tuple(1), (&[1u32, 2][..], 7));
+}
+
+#[test]
+fn shared_cost_functions_are_reused_by_occurrence_number() {
+    let wcsp = parse_wcsp(
+        "alldiff 3 2 3 1
+         2 2 2
+         -2 0 1 0 2
+         0 0 1
+         1 1 1
+         2 0 2 0 -1
+         2 1 2 0 -1",
+    )
+    .unwrap();
+    for f in &wcsp.functions {
+        assert_eq!(f.tuple_costs, vec![1, 1]);
+        assert_eq!(f.tuple_values, vec![0, 0, 1, 1]);
+    }
+    assert_eq!(wcsp.functions[2].scope, vec![1, 2]);
+}
+
+#[test]
+fn upper_bound_beyond_i64_saturates() {
+    let wcsp = parse_wcsp("big 1 1 0 99999999999999999999999\n1").unwrap();
+    assert_eq!(wcsp.top, i64::MAX);
+}
+
+#[test]
+fn rejects_what_it_does_not_support() {
+    let intension = parse_wcsp("p 2 5 1 10\n5 5\n2 0 1 -1 >= 0 3");
+    assert!(matches!(intension, Err(WcspError::Unsupported(_))));
+    let interval = parse_wcsp("p 1 5 0 10\n-5");
+    assert!(matches!(interval, Err(WcspError::Unsupported(_))));
+    let repeated = parse_wcsp("p 1 2 1 10\n2\n2 0 0 0 0");
+    assert!(matches!(repeated, Err(WcspError::Unsupported(_))));
+    let out_of_domain = parse_wcsp("p 1 2 1 10\n2\n1 0 0 1\n2 1");
+    assert!(matches!(out_of_domain, Err(WcspError::Invalid(_))));
+    let undefined_shared = parse_wcsp("p 2 2 1 10\n2 2\n2 0 1 0 -1");
+    assert!(matches!(undefined_shared, Err(WcspError::Invalid(_))));
+    let truncated = parse_wcsp("p 2 2 1 10\n2 2\n2 0 1 0 1\n0 0");
+    assert!(matches!(truncated, Err(WcspError::UnexpectedEof { .. })));
+    let negative_cost = parse_wcsp("p 1 2 1 10\n2\n1 0 0 1\n1 -3");
+    assert!(matches!(negative_cost, Err(WcspError::InvalidToken { .. })));
+}
+
+#[test]
+fn recognizes_wcsp_paths() {
+    assert!(is_wcsp_path("dir/a.wcsp"));
+    assert!(is_wcsp_path("a.WCSP.xz"));
+    assert!(is_wcsp_path("a.wcsp.gz"));
+    assert!(!is_wcsp_path("a.lp.xz"));
+    assert!(!is_wcsp_path("wcsp.lp"));
+}
+
+// ── Encoding ────────────────────────────────────────────────────────────────
+
+#[test]
+fn encodes_the_local_polytope() {
+    let (_, model, p) = encode(
+        "tiny 2 3 3 10
+         2 3
+         0 4 0
+         1 1 5 1
+         2 3
+         2 0 1 0 2
+         0 0 4
+         1 2 7",
+    );
+    assert_eq!(p.objective_offset, 4);
+    // Value indicators carry the unary costs.
+    let x = &p.value_vars;
+    assert_eq!(model.obj[x[0][0].0 as usize], 0);
+    assert_eq!(model.obj[x[1][0].0 as usize], 5);
+    assert_eq!(model.obj[x[1][2].0 as usize], 3);
+    for (v, &c) in p.normalization_rows.iter().enumerate() {
+        let terms: Vec<_> = x[v].iter().map(|&j| (j, 1)).collect();
+        assert_eq!(row(&model, c), (terms, 1, true));
+    }
+    // The binary function has the full 2 × 3 table.
+    let table = &p.tables[0];
+    assert_eq!(table.tuple_vars.len(), 6);
+    let costs: Vec<i64> = table
+        .tuple_vars
+        .iter()
+        .map(|y| model.obj[y.0 as usize])
+        .collect();
+    assert_eq!(costs, vec![4, 0, 0, 0, 0, 7]);
+    // Marginalization row for position 1, value 2: y_(0,2) + y_(1,2) − x_{1,2} = 0.
+    let (terms, rhs, eq) = row(&model, table.marginal_rows[1][2]);
+    let mut expected = vec![
+        (table.tuple_vars[2], 1),
+        (table.tuple_vars[5], 1),
+        (x[1][2], -1),
+    ];
+    expected.sort();
+    assert_eq!((terms, rhs, eq), (expected, 0, true));
+    assert!(p.forbidden_value_rows.is_empty());
+}
+
+#[test]
+fn forbidden_costs_omit_tuples_and_forbid_values() {
+    let (_, model, p) = encode(
+        "hard 2 2 2 5
+         2 2
+         1 0 0 1
+         1 9
+         2 0 1 5 2
+         0 1 2
+         1 0 0",
+    );
+    // Default cost at `top`: only the two listed tuples exist, in lexicographic order.
+    let table = &p.tables[0];
+    assert_eq!(table.tuple_values, vec![0, 1, 1, 0]);
+    // Value (1, 1) has no allowed tuple at position 1: the row reduces to −x = 0.
+    let (terms, _, _) = row(&model, table.marginal_rows[1][0]);
+    assert_eq!(terms.len(), 2);
+    // x_{0,1} has unary cost 9 ≥ top: kept, cost-free, and forbidden by a unit row.
+    let x01 = p.value_vars[0][1];
+    assert_eq!(model.obj[x01.0 as usize], 0);
+    assert_eq!(p.forbidden_value_rows.len(), 1);
+    assert_eq!(
+        row(&model, p.forbidden_value_rows[0]),
+        (vec![(x01, -1)], 0, false)
+    );
+}
+
+#[test]
+fn caps_the_table_size() {
+    let wcsp = parse_wcsp("wide 3 10 1 100\n10 10 10\n3 0 1 2 1 0").unwrap();
+    let capped = encode_local_polytope(
+        &wcsp,
+        EncodeOptions {
+            max_tuples_per_function: 999,
+        },
+    );
+    assert!(matches!(
+        capped,
+        Err(WcspError::TooManyTuples { tuples: 1000, .. })
+    ));
+}
+
+#[test]
+fn lp_round_trip_preserves_the_model() {
+    let (_, model, _) = encode(
+        "tiny 3 3 3 10
+         2 3 2
+         1 1 5 1
+         2 3
+         2 0 1 0 2
+         0 0 4
+         1 2 7
+         3 0 1 2 1 0",
+    );
+    let mut text = Vec::new();
+    write_lp(&model, &["round trip".to_string()], &mut text).unwrap();
+    let (parsed, _) = parse_lp(std::str::from_utf8(&text).unwrap()).unwrap();
+    let solve = |m: Model| {
+        let mut solver = Solver::from_model_with_budget(m, u64::MAX);
+        solver.set_pure_lp(true);
+        assert_eq!(solver.solve(), SolveResult::VACConsistent);
+        solver.lower_bound()
+    };
+    assert_eq!(parsed.num_vars, model.num_vars);
+    assert_eq!(solve(parsed), solve(model));
+}
+
+// ── Bound validity against brute force ──────────────────────────────────────
+
+/// xorshift64*, so the instances do not depend on an external generator.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// A random weighted CSP in `.wcsp` text, mixing arities 0 to 3, full and
+/// sparse tables, soft and forbidden costs.
+fn random_wcsp(rng: &mut Rng) -> String {
+    let n = 2 + rng.below(3) as usize;
+    let domains: Vec<u64> = (0..n).map(|_| 1 + rng.below(3)).collect();
+    let top = 8 + rng.below(8);
+    let num_functions = 1 + rng.below(5) as usize;
+    let mut out = format!(
+        "random {n} 3 {num_functions} {top}\n{}\n",
+        domains
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let cost = |rng: &mut Rng| {
+        if rng.below(6) == 0 { top } else { rng.below(5) }
+    };
+    for _ in 0..num_functions {
+        let arity = (rng.below(4) as usize).min(n);
+        let mut scope: Vec<usize> = (0..n).collect();
+        for i in 0..arity {
+            let j = i + rng.below((n - i) as u64) as usize;
+            scope.swap(i, j);
+        }
+        scope.truncate(arity);
+        let default = if rng.below(4) == 0 { top } else { cost(rng) };
+        let size: u64 = scope.iter().map(|&v| domains[v]).product();
+        let listed: Vec<u64> = (0..size).filter(|_| rng.below(2) == 0).collect();
+        out.push_str(&format!(
+            "{arity} {} {default} {}\n",
+            scope
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(" "),
+            if arity == 0 { 0 } else { listed.len() }
+        ));
+        if arity == 0 {
+            continue;
+        }
+        for mut index in listed {
+            let mut tuple = vec![0; arity];
+            for k in (0..arity).rev() {
+                tuple[k] = index % domains[scope[k]];
+                index /= domains[scope[k]];
+            }
+            let values: Vec<String> = tuple.iter().map(u64::to_string).collect();
+            out.push_str(&format!("{} {}\n", values.join(" "), cost(rng)));
+        }
+    }
+    out
+}
+
+/// Minimum cost below `top` over all assignments, or `None` if every
+/// assignment is forbidden.
+fn brute_force_optimum(wcsp: &Wcsp) -> Option<i64> {
+    let n = wcsp.domain_sizes.len();
+    let mut assignment = vec![0u32; n];
+    let mut best: Option<i64> = None;
+    loop {
+        let mut total: i64 = 0;
+        for f in &wcsp.functions {
+            let tuple: Vec<u32> = f.scope.iter().map(|&v| assignment[v as usize]).collect();
+            let cost = (0..f.num_listed_tuples())
+                .rev()
+                .map(|i| f.listed_tuple(i))
+                .find(|(t, _)| *t == tuple.as_slice())
+                .map_or(f.default_cost, |(_, c)| c);
+            total = total.saturating_add(cost);
+        }
+        if total < wcsp.top {
+            best = Some(best.map_or(total, |b| b.min(total)));
+        }
+        let mut v = 0;
+        loop {
+            if v == n {
+                return best;
+            }
+            assignment[v] += 1;
+            if assignment[v] < wcsp.domain_sizes[v] {
+                break;
+            }
+            assignment[v] = 0;
+            v += 1;
+        }
+    }
+}
+
+#[test]
+fn local_polytope_bound_never_exceeds_the_optimum() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut feasible = 0;
+    for case in 0..400 {
+        let text = random_wcsp(&mut rng);
+        let (wcsp, _, _) = encode(&text);
+        let optimum = brute_force_optimum(&wcsp);
+        for pure_lp in [false, true] {
+            let (_, model, polytope) = encode(&text);
+            // Without the root closure an infeasible LP has an unbounded dual,
+            // and the pure-LP loop can climb it by finite steps indefinitely
+            // (NOTEBOOK.md, "Pure-LP mode does not terminate on an infeasible
+            // LP"). Every bound is valid there, so a budget suffices.
+            let budget = if optimum.is_some() {
+                u64::MAX
+            } else {
+                1_000_000
+            };
+            let mut solver = Solver::from_model_with_budget(model, budget);
+            solver.set_pure_lp(pure_lp);
+            solver.set_verify_dual_each_iteration(pure_lp);
+            let result = solver.solve();
+            let bound = solver.lower_bound() + Rational::from(polytope.objective_offset);
+            match (result, optimum) {
+                (SolveResult::Infeasible, None) => {}
+                (SolveResult::Infeasible, Some(opt)) => {
+                    panic!("case {case}: reported infeasible, optimum {opt}\n{text}")
+                }
+                (_, Some(opt)) => assert!(
+                    bound <= Rational::from(opt),
+                    "case {case} (pure_lp={pure_lp}): bound {bound} above optimum {opt}\n{text}"
+                ),
+                (_, None) => {}
+            }
+        }
+        feasible += usize::from(optimum.is_some());
+    }
+    assert!(feasible > 100, "only {feasible} feasible instances");
+}

@@ -1,11 +1,13 @@
 //! Standalone VAC-LP solver binary (§9).
 //!
-//! Usage: vac-lp [OPTIONS] <input.{lp,mps}[.gz|.xz]>
+//! Usage: vac-lp [OPTIONS] <input.{lp,mps,wcsp}[.gz|.xz]>
 //!
 //! The input file is decompressed transparently when its extension is `.gz`
 //! (gzip) or `.xz` (LZMA2); any other extension is read verbatim. The problem
 //! format is chosen from the (de-compressed) extension: `.mps` selects the MPS
-//! reader, everything else the LP reader.
+//! reader, `.wcsp` the weighted CSP reader (solved as its local polytope, with
+//! the arity-0 costs added to the reported bound), everything else the LP
+//! reader.
 //!
 //! Options:
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
@@ -23,15 +25,20 @@
 //!   --print-non01-vars     Print the names of variables with normalized bounds
 //!   --clamp                Add missing bounds and restrict wider bounds to [0,1]
 //!   --refine-max-exp <N>   Dyadic finest-step exponent cap E (default: 30)
+//!   --write-lp <path>      Write the model being solved in .lp format, then solve
+//!   --wcsp-ub              Use a .wcsp file's upper bound for reduced-cost fixing
 
 use std::collections::BTreeSet;
 use std::env;
 use std::process;
 
 use vac_lp::debug::set_debug_output_enabled;
-use vac_lp::lp_parser::{detect_input_format, parse_cli_input, read_lp_file};
+use vac_lp::lp_parser::{
+    ParseWarnings, detect_input_format, parse_cli_input, read_lp_file, write_lp,
+};
 use vac_lp::rational::Rational;
 use vac_lp::solver::{IterPhase, SolveResult, SolveStats, Solver};
+use vac_lp::wcsp::{EncodeOptions, encode_local_polytope, is_wcsp_path, parse_wcsp};
 
 fn format_rational_decimal(r: &Rational) -> String {
     const SCALE: i128 = 1_000_000;
@@ -156,6 +163,8 @@ fn main() {
     let mut prooflog = false;
     let mut proof_opb: Option<String> = None;
     let mut proof_pbp: Option<String> = None;
+    let mut write_lp_path: Option<String> = None;
+    let mut wcsp_ub = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -279,6 +288,17 @@ fn main() {
             "--prooflog" => {
                 prooflog = true;
             }
+            "--write-lp" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --write-lp requires a path");
+                    process::exit(1);
+                }
+                write_lp_path = Some(args[i].clone());
+            }
+            "--wcsp-ub" => {
+                wcsp_ub = true;
+            }
             "--proof-opb" => {
                 i += 1;
                 if i >= args.len() {
@@ -326,7 +346,7 @@ fn main() {
     let input_path = match input_file {
         Some(p) => p,
         None => {
-            eprintln!("Usage: vac-lp [OPTIONS] <input.{{lp,mps}}[.gz|.xz]>");
+            eprintln!("Usage: vac-lp [OPTIONS] <input.{{lp,mps,wcsp}}[.gz|.xz]>");
             eprintln!("Options:");
             eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
             eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
@@ -360,6 +380,12 @@ fn main() {
             eprintln!("                        the lower bound, certifying rc-fixings)");
             eprintln!("  --proof-opb <path>    Override the .opb output path (implies --prooflog)");
             eprintln!("  --proof-pbp <path>    Override the .pbp output path (implies --prooflog)");
+            eprintln!(
+                "  --write-lp <path>     Write the model being solved in .lp format, then solve"
+            );
+            eprintln!(
+                "  --wcsp-ub             Use a .wcsp file's upper bound for reduced-cost fixing"
+            );
             process::exit(1);
         }
     };
@@ -376,14 +402,62 @@ fn main() {
         }
     };
 
-    let format = detect_input_format(&input_path);
-    let (model, lp_warnings) = match parse_cli_input(&content, format, clamp) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("parse error: {}", e);
-            process::exit(1);
+    let (model, lp_warnings, polytope) = if is_wcsp_path(&input_path) {
+        let encoded = parse_wcsp(&content).and_then(|wcsp| {
+            encode_local_polytope(&wcsp, EncodeOptions::default())
+                .map(|(model, polytope)| (model, polytope, wcsp))
+        });
+        match encoded {
+            Ok((model, polytope, wcsp)) => {
+                if !quiet && matches!(output_format, OutputFormat::Text) {
+                    println!(
+                        "WCSP: name={} vars={} cost_functions={} value_indicators={} \
+                         tuple_indicators={} offset={} top={}",
+                        wcsp.name,
+                        wcsp.domain_sizes.len(),
+                        wcsp.functions.len(),
+                        polytope.value_vars.iter().map(Vec::len).sum::<usize>(),
+                        polytope.num_tuple_vars(),
+                        polytope.objective_offset,
+                        polytope.top,
+                    );
+                }
+                (model, ParseWarnings::default(), Some(polytope))
+            }
+            Err(e) => {
+                eprintln!("parse error: {}", e);
+                process::exit(1);
+            }
+        }
+    } else {
+        let format = detect_input_format(&input_path);
+        match parse_cli_input(&content, format, clamp) {
+            Ok((model, warnings)) => (model, warnings, None),
+            Err(e) => {
+                eprintln!("parse error: {}", e);
+                process::exit(1);
+            }
         }
     };
+    // The bound the solver reports is for the model's objective; a weighted
+    // CSP's arity-0 costs sit outside it.
+    let objective_offset = Rational::from(polytope.as_ref().map_or(0, |p| p.objective_offset));
+
+    if let Some(path) = &write_lp_path {
+        let comment: Vec<String> = polytope
+            .iter()
+            .map(|p| format!("objective offset: {}", p.objective_offset))
+            .collect();
+        let written = std::fs::File::create(path).and_then(|file| {
+            let mut out = std::io::BufWriter::new(file);
+            write_lp(&model, &comment, &mut out)?;
+            std::io::Write::flush(&mut out)
+        });
+        if let Err(e) = written {
+            eprintln!("error: cannot write {}: {}", path, e);
+            process::exit(1);
+        }
+    }
 
     // The parsed model and warnings own their data; the raw file text is not
     // needed during the solve. Release it now so it does not sit resident
@@ -437,6 +511,17 @@ fn main() {
     solver.set_knapsack_propagation(knapsack_propagation);
     if let Some(fm) = fold_min {
         solver.set_fold_min(fm);
+    }
+    if wcsp_ub && upper_bound.is_none() {
+        match &polytope {
+            // Every solution costs less than `top`, so the model's objective
+            // stays below `top - offset`.
+            Some(p) => upper_bound = Some(Rational::from(p.top) - objective_offset),
+            None => {
+                eprintln!("error: --wcsp-ub needs a .wcsp input");
+                process::exit(1);
+            }
+        }
     }
     if let Some(ub) = upper_bound {
         solver.set_upper_bound(ub);
@@ -531,7 +616,7 @@ fn main() {
         SolveResult::InvalidModel => "invalid-model",
     };
 
-    let bound = solver.lower_bound();
+    let bound = solver.lower_bound() + objective_offset;
     let ticks = solver.ticks_elapsed();
     let stats = solver.stats();
 

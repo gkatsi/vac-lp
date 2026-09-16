@@ -19,3 +19,4 @@ pub mod ticks;
 pub mod trace;
 pub mod trail;
 pub mod vac;
+pub mod wcsp;

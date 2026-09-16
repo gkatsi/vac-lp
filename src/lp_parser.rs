@@ -1523,3 +1523,83 @@ fn parse_terms(
 
     Ok(terms)
 }
+
+// ── LP writer ───────────────────────────────────────────────────────────────
+
+/// Write `model` in CPLEX `.lp` format, readable by [`parse_lp`] and by
+/// external LP solvers.
+///
+/// The unit box is written as a `Bounds` section; the rows asserting it that
+/// [`ModelBuilder::build`] adds are left out. `comment` lines, if any, go at
+/// the top as `\` comments.
+pub fn write_lp(model: &Model, comment: &[String], out: &mut impl io::Write) -> io::Result<()> {
+    use crate::model::{ConstraintId, VarId};
+
+    let name = |j: usize| -> String {
+        model
+            .var_names
+            .get(j)
+            .cloned()
+            .unwrap_or_else(|| format!("x{j}"))
+    };
+    let write_terms = |out: &mut dyn io::Write, terms: &mut dyn Iterator<Item = (VarId, i64)>| {
+        let mut first = true;
+        for (j, c) in terms {
+            if c == 0 {
+                continue;
+            }
+            let sign = if c < 0 { "-" } else { "+" };
+            if first && c > 0 {
+                write!(out, " {} {}", c, name(j.0 as usize))?;
+            } else {
+                write!(out, " {} {} {}", sign, c.unsigned_abs(), name(j.0 as usize))?;
+            }
+            first = false;
+        }
+        if first {
+            write!(out, " 0 {}", name(0))?;
+        }
+        Ok::<(), io::Error>(())
+    };
+
+    for line in comment {
+        writeln!(out, "\\ {line}")?;
+    }
+    writeln!(out, "Minimize")?;
+    write!(out, " obj:")?;
+    if model.num_vars == 0 {
+        writeln!(out)?;
+    } else {
+        write_terms(
+            out,
+            &mut model
+                .obj
+                .iter()
+                .enumerate()
+                .map(|(j, &c)| (VarId(j as u32), c)),
+        )?;
+        writeln!(out)?;
+    }
+    writeln!(out, "Subject To")?;
+    for i in 0..model.num_constraints {
+        let c_id = ConstraintId(i as u32);
+        let rhs = model.matrix.rhs(c_id);
+        let eq = model.matrix.is_equality(c_id);
+        let mut row = model.matrix.row(c_id).filter(|&(_, c)| c != 0);
+        if !eq
+            && let Some((_, c)) = row.next()
+            && row.next().is_none()
+            && matches!((c, rhs), (1, 0) | (-1, -1))
+        {
+            continue;
+        }
+        write!(out, " c{i}:")?;
+        write_terms(out, &mut model.matrix.row(c_id))?;
+        writeln!(out, " {} {}", if eq { "=" } else { ">=" }, rhs)?;
+    }
+    writeln!(out, "Bounds")?;
+    for j in 0..model.num_vars {
+        writeln!(out, " 0 <= {} <= 1", name(j))?;
+    }
+    writeln!(out, "End")
+}

@@ -3193,3 +3193,53 @@ Rational regression manifests were re-derived, and the Rational
 `ept-overflow.lp` fixture was re-pinned from 21,884 to 22,897. Both backend
 test/lint suites pass, and VeriPB certified all four default regression bounds
 plus the distinct Rational `problem` bound.
+
+## WCSP input through the local polytope: a baseline before group propagators (2026-09-16)
+
+`src/wcsp.rs` reads toulbar2's `.wcsp` format (extensional cost functions of
+any arity, shared functions; intension and global cost functions are rejected)
+and encodes it as Schlesinger's LP, the local polytope: value indicators with
+normalization rows, tuple indicators carrying the cost, and one marginalization
+equality per (scope position, value). A cost at or above the header's `top`
+omits the tuple indicator; a forbidden unary value becomes a unit row. On this
+LP the solver computes VAC in the WCSP sense, so the group propagators planned
+in BOUND_QUALITY.md §3 can change speed but not the ceiling. These are the
+numbers the propagator will be measured against. The solver is unchanged.
+
+Bounds and ticks are deterministic; the wall times were taken with a test
+suite running alongside and only show order of magnitude.
+
+| instance | tuple indicators | bound | LP optimum | toulbar2 `-A` | ticks (knapsack / BC only) |
+|---|---:|---:|---:|---:|---:|
+| `example` | 1,575 | 23.2448 | 24.25 (HiGHS) | 22 | 10.0M / 8.8M |
+| `404` | 3,343 | 67 | 67 | 66 | 5.29M / 5.14M |
+| `505` | 27,760 | 12118.5 | — | — | 69.8M / 64.3M |
+| `GEOM40_6` | 2,808 | 0 | — | — | 0.49M / 0.34M |
+| `CELAR6-SUB0_r` | 93,744 | 0 | 0 (HiGHS) | 0 | 67.7M / 42.6M |
+| `scen06` | 2,036,776 | 0.2198 | — | — | 44.2G / 43.3G |
+
+Two observations. The knapsack step never changed a bound, which fits the
+structure: every row is a unit-coefficient equality. And `scen06` spends 44G
+ticks (about a minute) on two million tuple indicators; this is the kind of
+workload the group propagator is meant to shorten, since each marginalization
+row there has hundreds of terms.
+
+### Pure-LP mode does not terminate on an infeasible LP
+
+The brute-force test of the encoding (random WCSPs, bound ≤ optimum) appeared
+to hang. The input was a WCSP with no feasible assignment, so its local polytope
+is empty. With the root closure on, bound propagation refutes it at the root
+(`Stop reason: infeasible`). Under `--pure-lp` there is no root closure, the
+dual is unbounded, and the loop climbs it by finite steps: +1.5 per iteration,
+7118 after 4745 iterations, with no end. Every bound it reports is valid (the
+optimum is +∞), but the run stops only when the budget does. Infeasibility is
+recognized only when a single direction has no finite step cap (§10 of
+ALGORITHM.md). Here each direction is capped by a reduced cost that the next
+direction replenishes, so the ray is never recognized.
+
+This is not new: the `main` binary at `a4f3b50f` behaves the same on both
+backends, starting from the written `.lp` file. The test now gives infeasible
+cases a 1M-tick budget. It has not been fixed. A fix would need to detect the
+repeated ascent (a Farkas certificate assembled across directions), or run a
+root feasibility check even in pure-LP mode. Retained: the test workaround
+only.
