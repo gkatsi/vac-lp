@@ -3694,3 +3694,25 @@ or hit the limit.
 instances. Tuple indicators on the trail make that 2–4× worse. The F∅IC
 restores `scen07` but stops below the scaled bound on `scen08` and `graph13`,
 and is the only variant that reaches toulbar2's bound on `28`.
+
+### Where tuple indicators on the trail cost time on `graph11`
+
+`perf record` (DWARF call graphs, 499 Hz) of 60 s of `graph11` on one core,
+line-table builds of `ec36e949` and `626761de`. The first ran 2549 VAC
+iterations (23.5 ms each), the second 980 (61 ms each). Self time per
+iteration:
+
+| where | `ec36e949` | `626761de` |
+|---|---:|---:|
+| table propagation (`propagate`/`tuple_alive` before, `remove_row_tuples` after) | 10.4 ms | 29 ms |
+| VAC loop, mostly copying trail entries above the seeds into the replay list | 0.6 ms | 6.2 ms |
+| conflict analysis, mostly the trail scan reading `dir.coeff[j]` | 0.3 ms | 5.7 ms |
+| EPT precheck | 2.3 ms | 3.0 ms |
+
+Inside `remove_row_tuples`, about half the samples are the scan of the row's
+tuples: four chained loads per tuple (entry → tuple → variable → trail
+position → literal) on arrays sized by the two million tuple indicators, and
+most of those tuples are already 0. The other half is the support check for
+each tuple just removed (its entries, and whether another row used it as its
+support). All three costs grow with the number of tuple entries on the trail,
+which is why `graph06` showed 1.12× and `graph11` 2.6×.
