@@ -10,74 +10,76 @@
 //! per scope position `k` and value `a`, where `x_{v_k,a}` is the value
 //! indicator. A [`TableGroups`] owns the marginalization rows of the declared
 //! cost functions (a *group* per cost function) and propagates them as a
-//! table instead of row by row.
+//! table instead of row by row, as a [`GroupPropagator`].
 //!
 //! **Root closure.** On the root trail the group propagates bound consistency
 //! on each member row, to the row's own fixpoint, with reason the row itself.
 //! Tuple indicators are ordinary trail variables there.
 //!
-//! **Virtual phase.** Above the root, tuple indicators never go on the trail.
-//! Their virtual state — fixed to 0 or 1 by the root closure or by the virtual
-//! phase (`rc ≥ θ`), or free — is kept in a base that is rebuilt and patched in
-//! lock-step with the virtual seed base of the VAC loop. A tuple is *removed*
-//! when its virtual state is 0 or when a value indicator of one of its rows is
-//! fixed to 0 on the working trail. The propagator maintains a residual support
-//! (a tuple not removed) for each row and
+//! **Working propagation.** Above the root, every variable of a group is an
+//! ordinary trail variable, and virtual seeds fix tuple indicators like any
+//! other variable (`rc0 ≥ θ` → 1, `rc1 ≥ θ` → 0). A tuple is *removed* when its
+//! indicator is fixed to 0. Each row keeps a residual support, an entry whose
+//! tuple is not removed, found by a circular search from the previous one. The
+//! group
 //!
+//! - fixes the tuples of a row to 0 when its value indicator is fixed to 0
+//!   ([`RULE_REMOVE`]; reason: the row);
 //! - fixes a value indicator to 0 when its row has no support left
-//!   ([`PropagationKind::TableSupport`]; reason: the row plus, for each tuple,
-//!   a row whose value fixed to 0 removed it — see
-//!   [`TableGroups::removing_row`]);
-//! - fixes a value indicator to 1 when a tuple of its row is fixed to 1 by the
-//!   virtual phase ([`PropagationKind::TableTuple`]; reason: the row).
+//!   ([`RULE_SUPPORT`], explained; reason: the row plus, for each tuple
+//!   removed above the root, the reason row of its removal, so that the tuples
+//!   cancel);
+//! - fixes a value indicator to 1 when a tuple of its row is fixed to 1
+//!   ([`RULE_TUPLE`]; reason: the row).
 //!
 //! Together with the normalization rows `Σ_a x_{v,a} = 1`, these rules deduce
-//! everything bound consistency on the marginalization rows deduces.
+//! every value indicator that bound consistency on the marginalization rows
+//! deduces. A tuple indicator that a row's last support would force to 1 is left
+//! free: the value indicators it would force follow from the normalization rows.
+//!
+//! **Base.** The virtual seeds change only for the variables an EPT step
+//! touches, so the group keeps, in step with them, each row's support over the
+//! seeds alone, the rows with none, the tuples seeded to 1 and the rows whose
+//! value indicator is seeded to 0. A pass starts from these lists rather than
+//! from the seeds.
 //!
 //! The member rows are removed from the working matrix that the row-by-row
-//! propagators read, so they never enter the row queues. Conflict analysis and
-//! EPT still read the original matrix: every reason is a combination of
-//! original rows.
+//! propagators read, so they never enter the row queues, and tuple indicators
+//! have no column there. Conflict analysis and EPT still read the original
+//! matrix: every reason is a combination of original rows.
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::constraint_slack::ConstraintSlack;
+use crate::conflict::ReasonRows;
+use crate::group::{GroupIo, GroupPropagator, SEED_ONE, SEED_ZERO};
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
 use crate::reduced_costs::ReducedCosts;
-use crate::scalar::ActiveScalar;
-use crate::sparse::{ConstraintMatrix, VariableIndex};
+use crate::scalar::{ActiveScalar, Scalar};
+use crate::sparse::ConstraintMatrix;
 use crate::ticks::{
     TickCounter,
     costs::{
-        FIX_COLUMN_ALPHA, TABLE_BASE_ALPHA, TABLE_BUILD_ALPHA, TABLE_KILL_ALPHA, TABLE_PASS_ALPHA,
-        TABLE_PATCH_ALPHA, TABLE_PATCH_SCAN_ALPHA, TABLE_REPLAY_ALPHA, TABLE_ROOT_ALPHA,
-        TABLE_SUPPORT_ALPHA,
+        TABLE_BASE_ALPHA, TABLE_BUILD_ALPHA, TABLE_EXPLAIN_ALPHA, TABLE_KILL_ALPHA,
+        TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA, TABLE_REPLAY_ALPHA,
+        TABLE_ROOT_ALPHA, TABLE_SUPPORT_ALPHA,
     },
 };
-use crate::trail::{PropQueue, PropagationKind, Trail};
+use crate::trail::{PropagationKind, Reason, Trail};
 
 const NONE: u32 = u32::MAX;
 
-/// Virtual state of a tuple: free.
-const FREE: u8 = 0;
-/// Virtual state of a tuple: fixed to 0 by the root closure or the virtual phase.
-const ZERO: u8 = 1;
-/// Virtual state of a tuple: fixed to 1 by the virtual phase.
-const ONE: u8 = 2;
+/// Rule tag: the tuples of a row whose value indicator is 0 are fixed to 0.
+pub const RULE_REMOVE: u8 = 0;
+/// Rule tag: a value with no support left is fixed to 0.
+pub const RULE_SUPPORT: u8 = 1;
+/// Rule tag: a value with a tuple fixed to 1 is fixed to 1.
+pub const RULE_TUPLE: u8 = 2;
 
-/// The working state a table propagator reads and writes.
-pub struct TableIo<'a> {
-    pub trail: &'a mut Trail,
-    /// Slack of the working matrix, kept in sync with `trail`.
-    pub slack: &'a mut ConstraintSlack,
-    /// Column index of the working matrix: the rows re-enqueued when a value
-    /// indicator is fixed.
-    pub var_index: &'a VariableIndex,
-    pub queue: &'a mut PropQueue,
-    pub rc: &'a ReducedCosts,
-    pub ticks: &'a mut TickCounter,
-}
+const REMOVE: PropagationKind = PropagationKind::Group { rule: RULE_REMOVE };
+const SUPPORT: PropagationKind = PropagationKind::GroupExplained { rule: RULE_SUPPORT };
+const TUPLE: PropagationKind = PropagationKind::Group { rule: RULE_TUPLE };
+const NO_SUPPORT: ConflictKind = ConflictKind::GroupExplained { rule: RULE_SUPPORT };
 
 /// The declared tables of a model, their virtual base and their propagation
 /// events. Rows, entries and tuples are numbered globally across groups.
@@ -111,21 +113,21 @@ pub struct TableGroups {
     value_row_start: Vec<u32>,
     value_rows: Vec<u32>,
 
-    // ── Virtual base ─────────────────────────────────────────────────────────
-    tuple_state: Vec<u8>,
-    /// Number of tuples of each row whose virtual state is not 0.
-    row_alive: Vec<u32>,
-    /// Residual support of each row: an entry whose tuple's virtual state is not
-    /// 0, or `NONE` when `row_alive` is 0.
+    // ── Base ─────────────────────────────────────────────────────────────────
+    /// Residual support of each row: an entry whose tuple is not removed, or
+    /// `NONE` when the root closure and the seeds remove every tuple of the row.
     support: Vec<u32>,
-    /// Rows with no tuple left in the virtual base, per group. Filtered lazily.
+    /// Rows with no tuple left over the seeds, per group. Filtered lazily.
     zero_rows: Vec<Vec<u32>>,
     in_zero: Vec<bool>,
-    /// Tuples fixed to 1 by the virtual phase, per group. Filtered lazily.
+    /// Tuples seeded to 1, per group. Filtered lazily.
     one_tuples: Vec<Vec<u32>>,
     in_one: Vec<bool>,
-    /// Groups whose `zero_rows` or `one_tuples` may be non-empty, so a pass
-    /// visits these rather than every group.
+    /// Rows whose value indicator is seeded to 0, per group. Filtered lazily.
+    seed_rows: Vec<Vec<u32>>,
+    in_seed: Vec<bool>,
+    /// Groups whose lists may be non-empty, so a pass visits these rather than
+    /// every group.
     listed_groups: Vec<u32>,
     group_listed: Vec<bool>,
 
@@ -142,29 +144,6 @@ pub struct TableGroups {
     row_pending: Vec<bool>,
     /// Whether the group still has to act on its virtual base in this pass.
     pass_start: Vec<bool>,
-}
-
-/// Virtual state of tuple indicator `y`. Must agree with the virtual seed
-/// decision of the VAC loop (`vac::virtual_seed_value`), except that a tuple
-/// the root closure fixes to 1 counts as free: its rows' value indicators are
-/// fixed to 1 on the root trail already.
-#[inline]
-fn virtual_state(root_trail: &Trail, rc: &ReducedCosts, theta: ActiveScalar, y: VarId) -> u8 {
-    match root_trail.value(y) {
-        Some(false) => ZERO,
-        Some(true) => FREE,
-        None => {
-            if rc.rounding_zero(y) {
-                FREE
-            } else if rc.rc0(y) >= theta {
-                ONE
-            } else if rc.rc1(y) >= theta {
-                ZERO
-            } else {
-                FREE
-            }
-        }
-    }
 }
 
 impl TableGroups {
@@ -294,13 +273,13 @@ impl TableGroups {
 
         let num_groups = s.num_groups();
         let num_tuples = s.tuple_var.len();
-        s.tuple_state = vec![FREE; num_tuples];
-        s.row_alive = vec![0; num_rows];
         s.support = vec![NONE; num_rows];
         s.zero_rows = vec![Vec::new(); num_groups];
         s.in_zero = vec![false; num_rows];
         s.one_tuples = vec![Vec::new(); num_groups];
         s.in_one = vec![false; num_tuples];
+        s.seed_rows = vec![Vec::new(); num_groups];
+        s.in_seed = vec![false; num_rows];
         s.group_listed = vec![false; num_groups];
         s.group_queued = vec![false; num_groups];
         s.pending = vec![Vec::new(); num_groups];
@@ -333,7 +312,7 @@ impl TableGroups {
     }
 
     /// Per-constraint membership mask (empty when no table is declared).
-    pub fn owned_rows(&self) -> &[bool] {
+    fn owned_rows(&self) -> &[bool] {
         &self.owned
     }
 
@@ -399,7 +378,7 @@ impl TableGroups {
     /// working propagation only a value indicator fixed to 0 is an event: it
     /// removes the tuples of its rows.
     #[inline]
-    pub fn notify_fix(&mut self, j: VarId, value: bool) {
+    fn notify_fix(&mut self, j: VarId, value: bool) {
         let idx = j.0 as usize;
         if self.root_mode {
             if let Some(&t) = self.tuple_of_var.get(idx)
@@ -443,7 +422,7 @@ impl TableGroups {
     /// Start a root closure pass. With `all`, every member row is scheduled
     /// (the closure is rebuilt from scratch); otherwise only rows touched by
     /// later [`notify_fix`](Self::notify_fix) calls are.
-    pub fn begin_root(&mut self, all: bool) {
+    fn begin_root(&mut self, all: bool) {
         self.reset_events();
         self.root_mode = true;
         if all {
@@ -453,42 +432,44 @@ impl TableGroups {
         }
     }
 
-    /// Start a working propagation pass on `trail`, whose first `root_len`
-    /// entries are the root closure. Schedules the rows whose value indicator
-    /// the virtual phase fixed to 0, and the groups whose virtual base has a row
-    /// without tuples or a tuple fixed to 1.
-    pub fn begin_pass(&mut self, trail: &Trail, root_len: usize, ticks: &mut TickCounter) {
+    /// Start a working propagation pass on `trail`, which holds the root
+    /// closure and the virtual seeds. Schedules the groups whose base lists a
+    /// row without tuples, a tuple seeded to 1 or a value indicator seeded to 0.
+    fn begin_pass(&mut self, trail: &Trail, ticks: &mut TickCounter) {
         crate::trace_scope!("table_begin_pass");
         self.reset_events();
         self.root_mode = false;
-        // Above the root the trail holds only the virtual seeds.
-        let seeds = trail.len().saturating_sub(root_len) as u64;
-        for (x, value) in trail.entries_from(root_len) {
-            if !value {
-                self.notify_fix(x, false);
-            }
-        }
         let mut listed: u64 = 0;
         let mut i = 0;
         while i < self.listed_groups.len() {
             let g = self.listed_groups[i] as usize;
-            let row_alive = &self.row_alive;
+            listed += (self.zero_rows[g].len() + self.one_tuples[g].len() + self.seed_rows[g].len())
+                as u64;
+            let support = &self.support;
             let in_zero = &mut self.in_zero;
-            listed += self.zero_rows[g].len() as u64;
             self.zero_rows[g].retain(|&r| {
-                let keep = row_alive[r as usize] == 0;
+                let keep = support[r as usize] == NONE;
                 in_zero[r as usize] = keep;
                 keep
             });
-            let tuple_state = &self.tuple_state;
+            let tuple_var = &self.tuple_var;
             let in_one = &mut self.in_one;
-            listed += self.one_tuples[g].len() as u64;
             self.one_tuples[g].retain(|&t| {
-                let keep = tuple_state[t as usize] == ONE;
+                let keep = trail.value(tuple_var[t as usize]) == Some(true);
                 in_one[t as usize] = keep;
                 keep
             });
-            if !self.zero_rows[g].is_empty() || !self.one_tuples[g].is_empty() {
+            let row_value_var = &self.row_value_var;
+            let in_seed = &mut self.in_seed;
+            self.seed_rows[g].retain(|&r| {
+                let keep = trail.value(row_value_var[r as usize]) == Some(false);
+                in_seed[r as usize] = keep;
+                keep
+            });
+            if !self.zero_rows[g].is_empty()
+                || !self.one_tuples[g].is_empty()
+                || !self.seed_rows[g].is_empty()
+            {
                 self.pass_start[g] = true;
                 self.enqueue_group(g as u32);
                 i += 1;
@@ -497,25 +478,24 @@ impl TableGroups {
                 self.listed_groups.swap_remove(i);
             }
         }
-        let items = seeds + listed;
         charge_span!(
             ticks,
-            TABLE_PASS_ALPHA * items,
+            TABLE_PASS_ALPHA * listed,
             "table_begin_pass",
-            items = items
+            items = listed
         );
     }
 
     /// Whether no group has work scheduled.
     #[inline]
-    pub fn is_idle(&self) -> bool {
+    fn is_idle(&self) -> bool {
         self.queue_head >= self.group_queue.len()
     }
 
     /// Process the scheduled work of the next group: bound consistency on its
     /// rows in root mode, table propagation otherwise. Returns the first
     /// conflict found.
-    pub fn propagate(&mut self, io: &mut TableIo<'_>) -> Option<(ConstraintId, ConflictKind)> {
+    fn propagate(&mut self, io: &mut GroupIo<'_>) -> Option<(ConstraintId, ConflictKind)> {
         crate::trace_scope!("table_propagate");
         if self.queue_head >= self.group_queue.len() {
             return None;
@@ -544,7 +524,7 @@ impl TableGroups {
 
     fn force(
         &mut self,
-        io: &mut TableIo<'_>,
+        io: &mut GroupIo<'_>,
         j: VarId,
         value: bool,
         r: u32,
@@ -553,34 +533,13 @@ impl TableGroups {
     ) {
         let c = self.row_constraint[r as usize];
         crate::debug_eprintln!("[TABLE] C{} ({:?}) → x{}={}", c.0, kind, j.0, value as u8);
-        io.trail.push_propagated(j, value, c, kind, antecedent_end);
-        // The same two column walks as a row propagator's fixing: slack patch,
-        // then re-enqueue.
-        let degree = io.var_index.degree(j);
-        charge_span!(
-            io.ticks,
-            2 * FIX_COLUMN_ALPHA * degree,
-            "fix_column_update",
-            items = 2 * degree
-        );
-        io.slack.on_fix(io.var_index, j, value);
-        for other in io.var_index.constraints_of(j) {
-            io.queue.enqueue(other);
-        }
+        io.push(j, value, c, kind, antecedent_end);
         self.notify_fix(j, value);
-    }
-
-    #[inline]
-    fn trail_end(trail: &Trail) -> u32 {
-        trail
-            .len()
-            .try_into()
-            .expect("trail length must fit in the reason representation")
     }
 
     // ── Root closure ─────────────────────────────────────────────────────────
 
-    fn root_group(&mut self, g: u32, io: &mut TableIo<'_>) -> Option<(ConstraintId, ConflictKind)> {
+    fn root_group(&mut self, g: u32, io: &mut GroupIo<'_>) -> Option<(ConstraintId, ConflictKind)> {
         let mut cursor = 0;
         while cursor < self.pending[g as usize].len() {
             let r = self.pending[g as usize][cursor];
@@ -597,7 +556,7 @@ impl TableGroups {
 
     /// Bound consistency on member row `r`, `Σ y_t − x = 0`, to the row's
     /// fixpoint.
-    fn root_row(&mut self, r: u32, io: &mut TableIo<'_>) -> Option<(ConstraintId, ConflictKind)> {
+    fn root_row(&mut self, r: u32, io: &mut GroupIo<'_>) -> Option<(ConstraintId, ConflictKind)> {
         let c = self.row_constraint[r as usize];
         if io.rc.blocked_constraint(c) {
             return None;
@@ -620,7 +579,7 @@ impl TableGroups {
         }
         let n = entries.len() as u64;
         charge_span!(io.ticks, TABLE_ROOT_ALPHA * n, "table_root_row", items = n);
-        let end = Self::trail_end(io.trail);
+        let end = io.trail_end();
         let overshoot = Some((c, ConflictKind::Overshoot));
         let zero_free = match io.trail.value(x) {
             Some(true) => {
@@ -672,20 +631,55 @@ impl TableGroups {
         None
     }
 
-    // ── Virtual base ─────────────────────────────────────────────────────────
+    // ── Base ─────────────────────────────────────────────────────────────────
 
-    /// Rebuild the virtual base for threshold `theta` over the root trail.
-    pub fn rebuild_base(
-        &mut self,
+    /// Whether tuple `t` is removed by the root closure or the seeds.
+    #[inline]
+    fn base_removed(&self, t: u32, root_trail: &Trail, seeds: &[i8]) -> bool {
+        let y = self.tuple_var[t as usize];
+        seeds[y.0 as usize] == SEED_ZERO || root_trail.value(y) == Some(false)
+    }
+
+    /// A support of row `r` over the root closure and the seeds, searched
+    /// circularly from entry `from` (from the first entry when `from` is `NONE`).
+    fn find_base_support(
+        &self,
+        r: u32,
+        from: u32,
         root_trail: &Trail,
-        rc: &ReducedCosts,
-        theta: ActiveScalar,
-        ticks: &mut TickCounter,
-    ) {
-        crate::trace_scope!("table_base_rebuild");
-        for t in 0..self.num_tuples() {
-            self.tuple_state[t] = virtual_state(root_trail, rc, theta, self.tuple_var[t]);
+        seeds: &[i8],
+        visited: &mut u64,
+    ) -> u32 {
+        let range = self.row_entries(r);
+        let (start, n) = (range.start, range.len());
+        let offset = if from == NONE {
+            n - 1
+        } else {
+            from as usize - start
+        };
+        for step in 1..=n {
+            *visited += 1;
+            let e = start + (offset + step) % n;
+            if !self.base_removed(self.entry_tuple[e], root_trail, seeds) {
+                return e as u32;
+            }
         }
+        NONE
+    }
+
+    fn list_zero_row(&mut self, r: u32, root_trail: &Trail) {
+        let ri = r as usize;
+        if !self.in_zero[ri] && root_trail.value(self.row_value_var[ri]) != Some(false) {
+            self.in_zero[ri] = true;
+            self.zero_rows[self.row_group[ri] as usize].push(r);
+            self.list_group(self.row_group[ri]);
+        }
+    }
+
+    /// Rebuild the base over the root closure and the virtual seeds `seeds`
+    /// (indexed by variable, [`SEED_ONE`]/[`SEED_ZERO`]/0).
+    fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
+        crate::trace_scope!("table_base_rebuild");
         for &g in &self.listed_groups {
             let g = g as usize;
             self.group_listed[g] = false;
@@ -697,124 +691,110 @@ impl TableGroups {
                 self.in_one[t as usize] = false;
             }
             self.one_tuples[g].clear();
+            for &r in &self.seed_rows[g] {
+                self.in_seed[r as usize] = false;
+            }
+            self.seed_rows[g].clear();
         }
         self.listed_groups.clear();
+        let mut visited: u64 = 0;
         for r in 0..self.num_rows() as u32 {
-            let mut alive = 0u32;
-            let mut first = NONE;
-            for e in self.row_entries(r) {
-                if self.tuple_state[self.entry_tuple[e] as usize] != ZERO {
-                    alive += 1;
-                    if first == NONE {
-                        first = e as u32;
-                    }
+            let ri = r as usize;
+            let current = self.support[ri];
+            if current != NONE
+                && !self.base_removed(self.entry_tuple[current as usize], root_trail, seeds)
+            {
+                visited += 1;
+            } else {
+                // The search tests `current` last.
+                let found = self.find_base_support(r, current, root_trail, seeds, &mut visited);
+                self.support[ri] = found;
+                if found == NONE {
+                    self.list_zero_row(r, root_trail);
                 }
             }
-            let ri = r as usize;
-            self.row_alive[ri] = alive;
-            let current = self.support[ri];
-            if current == NONE
-                || self.tuple_state[self.entry_tuple[current as usize] as usize] == ZERO
-            {
-                self.support[ri] = first;
-            }
-            if alive == 0 && root_trail.value(self.row_value_var[ri]) != Some(false) {
-                self.in_zero[ri] = true;
-                self.zero_rows[self.row_group[ri] as usize].push(r);
+            if seeds[self.row_value_var[ri].0 as usize] == SEED_ZERO {
+                self.in_seed[ri] = true;
+                self.seed_rows[self.row_group[ri] as usize].push(r);
                 self.list_group(self.row_group[ri]);
             }
         }
         for t in 0..self.num_tuples() {
-            if self.tuple_state[t] == ONE {
+            if seeds[self.tuple_var[t].0 as usize] == SEED_ONE {
                 self.in_one[t] = true;
                 self.one_tuples[self.tuple_group[t] as usize].push(t as u32);
                 self.list_group(self.tuple_group[t]);
             }
         }
-        let entries = self.entry_tuple.len() as u64;
+        let items = visited + self.num_tuples() as u64;
         charge_span!(
             ticks,
-            TABLE_BASE_ALPHA * entries,
+            TABLE_BASE_ALPHA * items,
             "table_base_rebuild",
-            items = entries
+            items = items
         );
     }
 
-    /// Patch the virtual base for the variables a projection changed.
-    pub fn patch_base(
+    /// Patch the base for variables whose seed changed, given as
+    /// `(variable, previous seed)`; `seeds` holds the new seeds.
+    fn patch_base(
         &mut self,
-        dirty: &[VarId],
+        changes: &[(VarId, i8)],
         root_trail: &Trail,
-        rc: &ReducedCosts,
-        theta: ActiveScalar,
+        seeds: &[i8],
         ticks: &mut TickCounter,
     ) {
-        if self.is_empty() {
+        if self.is_empty() || changes.is_empty() {
             return;
         }
         crate::trace_scope!("table_base_patch");
-        charge_span!(
-            ticks,
-            TABLE_PATCH_SCAN_ALPHA * dirty.len() as u64,
-            "table_base_patch_scan",
-            items = dirty.len() as u64
-        );
         let mut touched: u64 = 0;
-        for &j in dirty {
-            let Some(&t) = self.tuple_of_var.get(j.0 as usize) else {
-                continue;
-            };
-            if t == NONE {
-                continue;
-            }
-            let new = virtual_state(root_trail, rc, theta, j);
-            let old = self.tuple_state[t as usize];
-            if new == old {
-                continue;
-            }
-            self.tuple_state[t as usize] = new;
-            for i in self.tuple_entry_range(t) {
-                touched += 1;
-                let e = self.tuple_entries[i];
-                let r = self.entry_row[e as usize] as usize;
-                if old == ZERO {
-                    self.row_alive[r] += 1;
-                    if self.support[r] == NONE {
-                        self.support[r] = e;
+        for &(j, old) in changes {
+            let idx = j.0 as usize;
+            let new = seeds[idx];
+            let t = self.tuple_of_var[idx];
+            if t != NONE {
+                if new == SEED_ZERO {
+                    for i in self.tuple_entry_range(t) {
+                        touched += 1;
+                        let e = self.tuple_entries[i];
+                        let r = self.entry_row[e as usize];
+                        if self.support[r as usize] != e {
+                            continue;
+                        }
+                        let found = self.find_base_support(r, e, root_trail, seeds, &mut touched);
+                        self.support[r as usize] = found;
+                        if found == NONE {
+                            self.list_zero_row(r, root_trail);
+                        }
                     }
-                } else if new == ZERO {
-                    self.row_alive[r] -= 1;
-                    if self.row_alive[r] == 0 {
-                        self.support[r] = NONE;
-                        if !self.in_zero[r]
-                            && root_trail.value(self.row_value_var[r]) != Some(false)
-                        {
-                            self.in_zero[r] = true;
-                            self.zero_rows[self.row_group[r] as usize].push(r as u32);
-                            self.list_group(self.row_group[r]);
+                } else if old == SEED_ZERO {
+                    for i in self.tuple_entry_range(t) {
+                        touched += 1;
+                        let e = self.tuple_entries[i];
+                        let r = self.entry_row[e as usize] as usize;
+                        if self.support[r] == NONE {
+                            self.support[r] = e;
                         }
-                    } else if self.support[r] == e {
-                        let range = self.row_entries(r as u32);
-                        let (start, n) = (range.start, range.len());
-                        let offset = e as usize - start;
-                        let mut found = NONE;
-                        for step in 1..n {
-                            touched += 1;
-                            let e2 = start + (offset + step) % n;
-                            if self.tuple_state[self.entry_tuple[e2] as usize] != ZERO {
-                                found = e2 as u32;
-                                break;
-                            }
-                        }
-                        debug_assert_ne!(found, NONE, "row_alive > 0 but no tuple left");
-                        self.support[r] = found;
                     }
                 }
-            }
-            if new == ONE && !self.in_one[t as usize] {
-                self.in_one[t as usize] = true;
-                self.one_tuples[self.tuple_group[t as usize] as usize].push(t);
-                self.list_group(self.tuple_group[t as usize]);
+                if new == SEED_ONE && !self.in_one[t as usize] {
+                    self.in_one[t as usize] = true;
+                    self.one_tuples[self.tuple_group[t as usize] as usize].push(t);
+                    self.list_group(self.tuple_group[t as usize]);
+                }
+            } else if new == SEED_ZERO && idx + 1 < self.value_row_start.len() {
+                let rows =
+                    self.value_row_start[idx] as usize..self.value_row_start[idx + 1] as usize;
+                for i in rows {
+                    touched += 1;
+                    let r = self.value_rows[i];
+                    if !self.in_seed[r as usize] {
+                        self.in_seed[r as usize] = true;
+                        self.seed_rows[self.row_group[r as usize] as usize].push(r);
+                        self.list_group(self.row_group[r as usize]);
+                    }
+                }
             }
         }
         charge_span!(
@@ -827,37 +807,17 @@ impl TableGroups {
 
     // ── Working propagation ──────────────────────────────────────────────────
 
-    /// Whether tuple `t`, not fixed to 0 in the virtual base, is not removed by
-    /// a value indicator fixed to 0 in one of its unblocked rows.
-    #[inline]
-    fn tuple_alive(&self, t: u32, trail: &Trail, rc: &ReducedCosts, tested: &mut u64) -> bool {
-        for i in self.tuple_entry_range(t) {
-            *tested += 1;
-            let r = self.entry_row[self.tuple_entries[i] as usize];
-            if trail.value(self.row_value_var[r as usize]) == Some(false) && !self.blocked(rc, r) {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// A support of row `r` other than entry `from`, searched circularly from
-    /// `from`.
-    fn find_support(
-        &self,
-        r: u32,
-        from: u32,
-        trail: &Trail,
-        rc: &ReducedCosts,
-        tested: &mut u64,
-    ) -> u32 {
+    /// A support of row `r` other than entry `from`: an entry whose tuple
+    /// indicator is not fixed to 0, searched circularly from `from`.
+    fn find_support(&self, r: u32, from: u32, trail: &Trail, tested: &mut u64) -> u32 {
         let range = self.row_entries(r);
         let (start, n) = (range.start, range.len());
         let offset = from as usize - start;
         for step in 1..n {
+            *tested += 1;
             let e = start + (offset + step) % n;
-            let t = self.entry_tuple[e];
-            if self.tuple_state[t as usize] != ZERO && self.tuple_alive(t, trail, rc, tested) {
+            let y = self.tuple_var[self.entry_tuple[e] as usize];
+            if trail.value(y) != Some(false) {
                 return e as u32;
             }
         }
@@ -867,26 +827,35 @@ impl TableGroups {
     fn working_group(
         &mut self,
         g: u32,
-        io: &mut TableIo<'_>,
+        io: &mut GroupIo<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         let gi = g as usize;
         if self.pass_start[gi] {
             self.pass_start[gi] = false;
+            let listed = (self.zero_rows[gi].len()
+                + self.one_tuples[gi].len()
+                + self.seed_rows[gi].len()) as u64;
+            charge_span!(
+                io.ticks,
+                TABLE_PASS_ALPHA * listed,
+                "table_pass_start",
+                items = listed
+            );
             let mut i = 0;
             while i < self.zero_rows[gi].len() {
                 let r = self.zero_rows[gi][i];
                 i += 1;
-                if self.row_alive[r as usize] != 0 || self.blocked(io.rc, r) {
+                if self.blocked(io.rc, r) {
                     continue;
                 }
                 let x = self.row_value_var[r as usize];
                 match io.trail.value(x) {
                     None => {
-                        let end = Self::trail_end(io.trail);
-                        self.force(io, x, false, r, PropagationKind::TableSupport, end);
+                        let end = io.trail_end();
+                        self.force(io, x, false, r, SUPPORT, end);
                     }
                     Some(true) => {
-                        return Some((self.row_constraint[r as usize], ConflictKind::TableSupport));
+                        return Some((self.row_constraint[r as usize], NO_SUPPORT));
                     }
                     Some(false) => {}
                 }
@@ -895,9 +864,6 @@ impl TableGroups {
             while i < self.one_tuples[gi].len() {
                 let t = self.one_tuples[gi][i];
                 i += 1;
-                if self.tuple_state[t as usize] != ONE {
-                    continue;
-                }
                 for k in self.tuple_entry_range(t) {
                     let r = self.entry_row[self.tuple_entries[k] as usize];
                     if self.blocked(io.rc, r) {
@@ -906,8 +872,8 @@ impl TableGroups {
                     let x = self.row_value_var[r as usize];
                     match io.trail.value(x) {
                         None => {
-                            let end = Self::trail_end(io.trail);
-                            self.force(io, x, true, r, PropagationKind::TableTuple, end);
+                            let end = io.trail_end();
+                            self.force(io, x, true, r, TUPLE, end);
                         }
                         Some(false) => {
                             return Some((
@@ -919,13 +885,14 @@ impl TableGroups {
                     }
                 }
             }
-            let listed = (self.zero_rows[gi].len() + self.one_tuples[gi].len()) as u64;
-            charge_span!(
-                io.ticks,
-                TABLE_PASS_ALPHA * listed,
-                "table_pass_start",
-                items = listed
-            );
+            let mut i = 0;
+            while i < self.seed_rows[gi].len() {
+                let r = self.seed_rows[gi][i];
+                i += 1;
+                if let Some(conflict) = self.remove_row_tuples(r, io) {
+                    return Some(conflict);
+                }
+            }
         }
 
         let mut cursor = 0;
@@ -939,40 +906,61 @@ impl TableGroups {
         None
     }
 
-    /// Row `r`'s value indicator is fixed to 0: its tuples are removed. Every
-    /// row that used one of them as its support looks for another, and a row
-    /// without one loses its value.
+    /// Row `r`'s value indicator is fixed to 0: its free tuples are fixed to 0.
+    /// Every row that used one of them as its support looks for another, and a
+    /// row without one loses its value.
     fn remove_row_tuples(
         &mut self,
         r: u32,
-        io: &mut TableIo<'_>,
+        io: &mut GroupIo<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         if self.blocked(io.rc, r) {
             return None;
         }
         debug_assert_eq!(io.trail.value(self.row_value_var[r as usize]), Some(false));
-        let mut visited: u64 = 0;
-        let mut tested: u64 = 0;
+        let c = self.row_constraint[r as usize];
+        let start = io.trail.len();
+        let end = io.trail_end();
+        let entries = self.row_entries(r);
+        let scanned = entries.len() as u64;
+        let mut removed: u64 = 0;
         let mut conflict = None;
-        'entries: for e in self.row_entries(r) {
-            visited += 1;
-            let t = self.entry_tuple[e];
-            match self.tuple_state[t as usize] {
-                ZERO => continue,
-                ONE => {
-                    conflict = Some((self.row_constraint[r as usize], ConflictKind::Overshoot));
+        for e in entries {
+            let y = self.tuple_var[self.entry_tuple[e] as usize];
+            match io.trail.value(y) {
+                Some(false) => {}
+                Some(true) => {
+                    conflict = Some((c, ConflictKind::Overshoot));
                     break;
                 }
-                _ => {}
+                None => {
+                    // A tuple indicator has no column in the working matrix:
+                    // no slack to patch and no row to enqueue.
+                    io.trail.push_propagated(y, false, c, REMOVE, end);
+                    removed += 1;
+                }
             }
+        }
+        charge_span!(
+            io.ticks,
+            TABLE_REMOVE_ALPHA * scanned,
+            "table_remove_tuples",
+            items = scanned
+        );
+        if conflict.is_some() || removed == 0 {
+            return conflict;
+        }
+
+        // The tuples just removed are the trail entries pushed above.
+        let mut visited: u64 = 0;
+        let mut tested: u64 = 0;
+        'entries: for p in start..start + removed as usize {
+            let t = self.tuple_of_var[io.trail.var_at(p).0 as usize];
             for i in self.tuple_entry_range(t) {
                 let e2 = self.tuple_entries[i];
-                if e2 as usize == e {
-                    continue;
-                }
                 visited += 1;
                 let r2 = self.entry_row[e2 as usize];
-                if self.support[r2 as usize] != e2 || self.blocked(io.rc, r2) {
+                if r2 == r || self.support[r2 as usize] != e2 || self.blocked(io.rc, r2) {
                     continue;
                 }
                 let x2 = self.row_value_var[r2 as usize];
@@ -980,19 +968,18 @@ impl TableGroups {
                 if v2 == Some(false) {
                     continue;
                 }
-                let found = self.find_support(r2, e2, io.trail, io.rc, &mut tested);
+                let found = self.find_support(r2, e2, io.trail, &mut tested);
                 if found != NONE {
                     self.support[r2 as usize] = found;
                     continue;
                 }
                 match v2 {
                     None => {
-                        let end = Self::trail_end(io.trail);
-                        self.force(io, x2, false, r2, PropagationKind::TableSupport, end);
+                        let end = io.trail_end();
+                        self.force(io, x2, false, r2, SUPPORT, end);
                     }
                     _ => {
-                        conflict =
-                            Some((self.row_constraint[r2 as usize], ConflictKind::TableSupport));
+                        conflict = Some((self.row_constraint[r2 as usize], NO_SUPPORT));
                         break 'entries;
                     }
                 }
@@ -1001,7 +988,7 @@ impl TableGroups {
         charge_span!(
             io.ticks,
             TABLE_KILL_ALPHA * visited,
-            "table_remove_tuples",
+            "table_check_supports",
             items = visited
         );
         charge_span!(
@@ -1015,11 +1002,25 @@ impl TableGroups {
 
     // ── Guided replay ────────────────────────────────────────────────────────
 
-    /// Re-run a [`PropagationKind::TableSupport`] propagation on row `c`.
-    pub fn replay_support(
+    /// Re-run a [`REMOVE`] propagation on row `c`.
+    fn replay_remove(
         &mut self,
         c: ConstraintId,
-        io: &mut TableIo<'_>,
+        io: &mut GroupIo<'_>,
+    ) -> Option<(ConstraintId, ConflictKind)> {
+        let r = self.row_of_constraint[c.0 as usize];
+        debug_assert_ne!(r, NONE);
+        if io.trail.value(self.row_value_var[r as usize]) != Some(false) {
+            return None;
+        }
+        self.remove_row_tuples(r, io)
+    }
+
+    /// Re-run a [`SUPPORT`] propagation on row `c`.
+    fn replay_support(
+        &mut self,
+        c: ConstraintId,
+        io: &mut GroupIo<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         let r = self.row_of_constraint[c.0 as usize];
         debug_assert_ne!(r, NONE);
@@ -1034,13 +1035,12 @@ impl TableGroups {
         let mut tested: u64 = 0;
         let current = self.support[r as usize];
         let supported = current != NONE && {
-            let t = self.entry_tuple[current as usize];
-            if self.tuple_state[t as usize] != ZERO
-                && self.tuple_alive(t, io.trail, io.rc, &mut tested)
-            {
+            tested += 1;
+            let y = self.tuple_var[self.entry_tuple[current as usize] as usize];
+            if io.trail.value(y) != Some(false) {
                 true
             } else {
-                let found = self.find_support(r, current, io.trail, io.rc, &mut tested);
+                let found = self.find_support(r, current, io.trail, &mut tested);
                 if found != NONE {
                     self.support[r as usize] = found;
                 }
@@ -1058,19 +1058,19 @@ impl TableGroups {
         }
         match v {
             None => {
-                let end = Self::trail_end(io.trail);
-                self.force(io, x, false, r, PropagationKind::TableSupport, end);
+                let end = io.trail_end();
+                self.force(io, x, false, r, SUPPORT, end);
                 None
             }
-            _ => Some((c, ConflictKind::TableSupport)),
+            _ => Some((c, NO_SUPPORT)),
         }
     }
 
-    /// Re-run a [`PropagationKind::TableTuple`] propagation on row `c`.
-    pub fn replay_tuple(
+    /// Re-run a [`TUPLE`] propagation on row `c`.
+    fn replay_tuple(
         &mut self,
         c: ConstraintId,
-        io: &mut TableIo<'_>,
+        io: &mut GroupIo<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         let r = self.row_of_constraint[c.0 as usize];
         debug_assert_ne!(r, NONE);
@@ -1092,14 +1092,14 @@ impl TableGroups {
         );
         let has_one = entries
             .into_iter()
-            .any(|e| self.tuple_state[self.entry_tuple[e] as usize] == ONE);
+            .any(|e| io.trail.value(self.tuple_var[self.entry_tuple[e] as usize]) == Some(true));
         if !has_one {
             return None;
         }
         match v {
             None => {
-                let end = Self::trail_end(io.trail);
-                self.force(io, x, true, r, PropagationKind::TableTuple, end);
+                let end = io.trail_end();
+                self.force(io, x, true, r, TUPLE, end);
                 None
             }
             _ => Some((c, ConflictKind::Overshoot)),
@@ -1108,53 +1108,138 @@ impl TableGroups {
 
     // ── Explanations ─────────────────────────────────────────────────────────
 
-    /// The tuple entries of member row `c`, empty when `c` is not a member row.
-    pub fn member_entries(&self, c: ConstraintId) -> std::ops::Range<usize> {
-        match self.row_of_constraint.get(c.0 as usize) {
-            Some(&r) if r != NONE => self.row_entries(r),
-            _ => 0..0,
-        }
-    }
-
-    /// The tuple indicator of entry `e`, and whether the virtual base fixes it
-    /// to 0 (a virtual literal, which an explanation keeps rather than cancels).
-    pub fn entry_tuple(&self, e: usize) -> (VarId, bool) {
-        let t = self.entry_tuple[e] as usize;
-        (self.tuple_var[t], self.tuple_state[t] == ZERO)
-    }
-
-    /// A row that removes the tuple of entry `e` on the first `end` entries of
-    /// `trail`: another row of the tuple, not blocked, whose value indicator is
-    /// fixed to 0 there — the earliest such. `None` if there is none.
-    pub fn removing_row(
+    /// Cancel the tuples of member row `c` that the direction still charges
+    /// for. Each tuple indicator with a positive coefficient `d` that the table
+    /// fixed to 0 gets `−d` times the reason row of that fixing, which moves the
+    /// charge onto that row's value indicator. Tuple indicators fixed by a
+    /// virtual seed or below the wall are kept.
+    ///
+    /// Tuples are cancelled one at a time against the direction as it stands, as
+    /// row-by-row resolution does: a tuple that an earlier reason row already
+    /// cancelled needs no row of its own. Taking one reason row per tuple
+    /// regardless would subtract a shared row once for every value it explains,
+    /// and the surplus weight on its other tuples cuts the step.
+    fn explain_support(
         &self,
-        e: usize,
+        c: ConstraintId,
         end: u32,
-        trail: &Trail,
-        rc: &ReducedCosts,
-        examined: &mut u64,
-    ) -> Option<ConstraintId> {
-        let t = self.entry_tuple[e];
-        let mut best: Option<(usize, u32)> = None;
-        for i in self.tuple_entry_range(t) {
-            let e2 = self.tuple_entries[i];
-            if e2 as usize == e {
+        reason: &mut ReasonRows<'_>,
+    ) -> Option<()> {
+        let r = self.row_of_constraint[c.0 as usize];
+        debug_assert_ne!(r, NONE);
+        let zero = <ActiveScalar as Scalar>::zero();
+        let entries = self.row_entries(r);
+        let examined = entries.len() as u64;
+        charge_span!(
+            reason.ticks(),
+            TABLE_EXPLAIN_ALPHA * examined,
+            "table_explain",
+            items = examined
+        );
+        for e in entries {
+            let y = self.tuple_var[self.entry_tuple[e] as usize];
+            let d = reason.coeff(y);
+            if d <= zero {
                 continue;
             }
-            *examined += 1;
-            let r2 = self.entry_row[e2 as usize];
-            let x2 = self.row_value_var[r2 as usize];
-            if trail.value(x2) != Some(false) {
+            let trail = reason.trail();
+            let position = trail.position(y);
+            debug_assert!(
+                trail.value(y) == Some(false) && position.is_some_and(|p| p < end as usize),
+                "tuple {} of C{} is not removed before the cutoff",
+                y.0,
+                c.0
+            );
+            let position = position?;
+            if position < reason.wall() || position >= end as usize {
                 continue;
             }
-            let position = trail.position(x2).expect("fixed variable is on the trail");
-            if position < end as usize
-                && best.is_none_or(|(p, _)| position < p)
-                && !self.blocked(rc, r2)
-            {
-                best = Some((position, r2));
-            }
+            let row = match trail.reason(y) {
+                Reason::Virtual => continue,
+                Reason::Propagated {
+                    constraint,
+                    kind: REMOVE,
+                    ..
+                } => constraint,
+                Reason::Propagated { .. } => {
+                    debug_assert!(false, "tuple {} fixed above the wall by a row", y.0);
+                    return None;
+                }
+            };
+            reason.add_row(row, -d, true)?;
         }
-        best.map(|(_, r2)| self.row_constraint[r2 as usize])
+        Some(())
+    }
+}
+
+impl GroupPropagator for TableGroups {
+    fn owned_rows(&self) -> &[bool] {
+        TableGroups::owned_rows(self)
+    }
+
+    fn notify_fix(&mut self, j: VarId, value: bool) {
+        TableGroups::notify_fix(self, j, value)
+    }
+
+    fn begin_root(&mut self, all: bool) {
+        TableGroups::begin_root(self, all)
+    }
+
+    fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
+        TableGroups::rebuild_base(self, root_trail, seeds, ticks)
+    }
+
+    fn patch_base(
+        &mut self,
+        changes: &[(VarId, i8)],
+        root_trail: &Trail,
+        seeds: &[i8],
+        ticks: &mut TickCounter,
+    ) {
+        TableGroups::patch_base(self, changes, root_trail, seeds, ticks)
+    }
+
+    fn begin_pass(&mut self, trail: &Trail, ticks: &mut TickCounter) {
+        TableGroups::begin_pass(self, trail, ticks)
+    }
+
+    fn is_idle(&self) -> bool {
+        TableGroups::is_idle(self)
+    }
+
+    fn propagate(&mut self, io: &mut GroupIo<'_>) -> Option<(ConstraintId, ConflictKind)> {
+        TableGroups::propagate(self, io)
+    }
+
+    fn replay(
+        &mut self,
+        c: ConstraintId,
+        rule: u8,
+        io: &mut GroupIo<'_>,
+    ) -> Option<(ConstraintId, ConflictKind)> {
+        match rule {
+            RULE_REMOVE => self.replay_remove(c, io),
+            RULE_SUPPORT => self.replay_support(c, io),
+            _ => self.replay_tuple(c, io),
+        }
+    }
+
+    /// The row, weighted to cancel the pivot, then the rows that removed its
+    /// tuples ([`explain_support`](TableGroups::explain_support)).
+    fn explain(
+        &self,
+        c: ConstraintId,
+        rule: u8,
+        pivot: Option<(VarId, ActiveScalar)>,
+        end: u32,
+        reason: &mut ReasonRows<'_>,
+    ) -> Option<()> {
+        debug_assert_eq!(rule, RULE_SUPPORT);
+        if let Some((_, c_j)) = pivot {
+            // The value indicator has coefficient −1 in its row, so the row's
+            // weight is c_j.
+            reason.add_row(c, c_j, false)?;
+        }
+        self.explain_support(c, end, reason)
     }
 }

@@ -18,6 +18,7 @@ use crate::api_trace::{
 };
 use crate::charge_span;
 use crate::dyadic::is_dyadic;
+use crate::group::GroupPropagators;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
 use crate::rational::{Rational, checked_add_wide, checked_mul_wide, floor_toward_zero};
@@ -1175,7 +1176,8 @@ impl Solver {
         }
         let var_index = build_csc(&self.matrix, self.obj.len());
         self.csc_dirty = false;
-        let mut tables = if self.table_propagation && !self.table_groups.is_empty() {
+        let mut propagators = GroupPropagators::empty();
+        if self.table_propagation && !self.table_groups.is_empty() {
             crate::trace_scope!("table_declarations");
             let degree = |var: VarId| var_index.degree(var);
             let mut owned = Vec::new();
@@ -1195,10 +1197,11 @@ impl Solver {
                 "table_validate",
                 items = scanned
             );
-            TableGroups::build(&self.matrix, self.obj.len(), &groups, &mut ticks)
-        } else {
-            TableGroups::empty()
-        };
+            let tables = TableGroups::build(&self.matrix, self.obj.len(), &groups, &mut ticks);
+            if !tables.is_empty() {
+                propagators.push(Box::new(tables));
+            }
+        }
         // From here on the bound and duals describe the model as it stands now.
         self.model_edited_since_solve = false;
         // Reported bounds are on the original objective; `δ_∅` bounds the
@@ -1278,7 +1281,7 @@ impl Solver {
             &mut vac_stats,
             &mut cert,
             Some(&mut self.bc_closure),
-            &mut tables,
+            &mut propagators,
         );
         let blocked_vars_at_stop = self.rc.num_rounding_zero_vars();
         let blocked_constraints_at_stop = self.rc.num_blocked_constraints();

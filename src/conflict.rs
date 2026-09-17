@@ -5,18 +5,18 @@
 
 #[allow(unused_imports)]
 use crate::charge_span;
+use crate::group::GroupPropagators;
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
-use crate::table::TableGroups;
 use crate::ticks::{
     TickCounter,
     costs::{
         CA_BETA, CA_MARK_ALPHA, CA_RESET_ALPHA, CA_RHS_FINAL_ALPHA, CA_RHS_GATE_ALPHA,
         CA_SCORE_ALPHA, CA_SCORE_SORT_ALPHA, CA_SEED_ALPHA, CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA,
-        RESOLUTION_BETA, TABLE_EXPLAIN_ALPHA,
+        RESOLUTION_BETA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -670,95 +670,85 @@ pub(crate) struct ConflictContext<'a> {
     pub(crate) rc_fixed_set: &'a [Option<bool>],
     pub(crate) ticks: &'a mut TickCounter,
     pub(crate) var_names: &'a [String],
-    /// Declared tables, which explain the table propagations on the trail.
-    pub(crate) tables: &'a TableGroups,
+    /// Group propagators, which explain their propagations on the trail.
+    pub(crate) groups: &'a GroupPropagators,
 }
 
 /// Analyse the conflict at `conflict_c` and fill `dir` with the resulting
 /// direction. Internally resets `dir` before use.
 ///
 /// `kind` determines σ: `Overshoot` → σ = −1, otherwise σ = +1.
-/// What [`cancel_removed_tuples`] reads.
-#[derive(Clone, Copy)]
-struct TableCancelCtx<'a> {
-    tables: &'a TableGroups,
+/// The rows a group propagator adds to a direction to explain a propagation
+/// or a conflict ([`crate::group::GroupPropagator::explain`]).
+pub struct ReasonRows<'a> {
     matrix: &'a ConstraintMatrix,
     trail: &'a Trail,
-    rc: &'a ReducedCosts,
-}
-
-/// Work done by [`cancel_removed_tuples`], for the tick charges.
-#[derive(Default)]
-struct TableCancelWork {
-    /// Removing-row candidates examined.
-    examined: u64,
+    wall: usize,
+    dir: &'a mut Direction,
+    marked: &'a mut [u32],
+    mark_stamp: u32,
+    /// The propagated variable and its reason cutoff, when explaining a
+    /// propagation.
+    pivot: Option<(VarId, u32)>,
+    ticks: &'a mut TickCounter,
     /// Matrix entries added to the direction.
     entries: u64,
 }
 
-/// Cancel the tuples of member row `c` that `dir` still charges for. Each
-/// tuple indicator with a positive coefficient `d`, other than those the
-/// virtual base fixes to 0, gets `−d` times a row that removed it before trail
-/// entry `end` (see [`TableGroups::removing_row`]), which moves the charge onto
-/// that row's value indicator. The removing rows are marked as reasons, like a
-/// propagation reason for `pivot` when there is one.
-///
-/// Tuples are cancelled one at a time against the direction as it stands, as
-/// row-by-row resolution does: a tuple that an earlier removing row already
-/// cancelled needs no row of its own. Taking one removing row per tuple
-/// regardless would subtract a shared row once for every value it explains,
-/// and the surplus weight on its other tuples cuts the step.
-///
-/// `None` on arithmetic overflow, or if a tuple has no removing row.
-#[allow(clippy::too_many_arguments)]
-fn cancel_removed_tuples(
-    c: ConstraintId,
-    end: u32,
-    pivot: Option<VarId>,
-    ctx: TableCancelCtx<'_>,
-    dir: &mut Direction,
-    marked: &mut [u32],
-    mark_stamp: u32,
-    work: &mut TableCancelWork,
-) -> Option<()> {
-    let zero = ActiveScalar::zero();
-    for e in ctx.tables.member_entries(c) {
-        work.examined += 1;
-        let (y, virtual_zero) = ctx.tables.entry_tuple(e);
-        let d = dir.coeff[y.0 as usize];
-        if virtual_zero || d <= zero {
-            continue;
-        }
-        let Some(row) = ctx
-            .tables
-            .removing_row(e, end, ctx.trail, ctx.rc, &mut work.examined)
-        else {
-            debug_assert!(false, "tuple {} of C{} has no removing row", y.0, c.0);
-            return None;
-        };
-        let weight = -d;
-        for (k, a_k) in ctx.matrix.row(row) {
-            work.entries += 1;
+impl ReasonRows<'_> {
+    /// The trail being analysed.
+    pub fn trail(&self) -> &Trail {
+        self.trail
+    }
+
+    /// Trail position of the wall: literals below it are never resolved.
+    pub fn wall(&self) -> usize {
+        self.wall
+    }
+
+    /// The direction's coefficient of `j`.
+    pub fn coeff(&self, j: VarId) -> ActiveScalar {
+        self.dir.coeff(j)
+    }
+
+    /// The tick counter, for the propagator's own work.
+    pub fn ticks(&mut self) -> &mut TickCounter {
+        self.ticks
+    }
+
+    /// Add `weight` times row `c` to the direction. With `mark`, the row's
+    /// fixed variables join the reason, as for a row that propagated the pivot
+    /// (or that conflicts, when there is none). `None` on arithmetic overflow.
+    pub fn add_row(&mut self, c: ConstraintId, weight: ActiveScalar, mark: bool) -> Option<()> {
+        let dir = &mut *self.dir;
+        for (k, a_k) in self.matrix.row(c) {
+            self.entries += 1;
             let new_val = weight
                 .checked_mul_narrow(ActiveScalar::from(a_k))
                 .and_then(|term| dir.coeff[k.0 as usize].checked_add_narrow(term))?;
-            dir.set_coeff_with_source(k, new_val, Some(row));
+            dir.set_coeff_with_source(k, new_val, Some(c));
         }
-        dir.add_eq_weight(row, weight).ok()?;
+        if self.matrix.is_equality(c) {
+            dir.add_eq_weight(c, weight).ok()?;
+        } else {
+            dir.add_slack_coeff(c, -weight).ok()?;
+        }
         dir.rhs = weight
-            .checked_mul_narrow(ActiveScalar::from(ctx.matrix.rhs(row)))
+            .checked_mul_narrow(ActiveScalar::from(self.matrix.rhs(c)))
             .and_then(|delta| dir.rhs.checked_add_narrow(delta))?;
-        mark_reason(
-            row,
-            true,
-            ctx.matrix,
-            ctx.trail,
-            marked,
-            mark_stamp,
-            pivot.map(|j| (j, end)),
-        );
+        if mark {
+            mark_reason(
+                c,
+                weight < ActiveScalar::zero(),
+                self.matrix,
+                self.trail,
+                self.marked,
+                self.mark_stamp,
+                self.pivot,
+            );
+        }
+        Some(())
     }
-    Some(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -773,7 +763,7 @@ pub fn analyze_conflict(
     ticks: &mut TickCounter,
     var_names: &[String],
 ) -> ConflictAnalysisResult {
-    let tables = TableGroups::empty();
+    let groups = GroupPropagators::empty();
     let mut ctx = ConflictContext {
         matrix,
         trail,
@@ -783,7 +773,7 @@ pub fn analyze_conflict(
         rc_fixed_set: &[],
         ticks,
         var_names,
-        tables: &tables,
+        groups: &groups,
     };
     let mut buffers = ConflictBuffers::new(dir.coeff.len(), dir.slack_coeff.len());
     analyze_conflict_with_buffers(conflict_c, kind, &mut ctx, dir, &mut buffers)
@@ -806,7 +796,7 @@ pub(crate) fn analyze_conflict_with_buffers(
         rc_fixed_set,
         ticks,
         var_names,
-        tables,
+        groups,
     } = ctx;
     {
         crate::trace_scope!("ca_reset");
@@ -926,7 +916,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                 ConflictKind::Undershoot => "undershoot",
                 ConflictKind::Overshoot => "overshoot",
                 ConflictKind::LpDual => "LP-dual",
-                ConflictKind::TableSupport => "no support",
+                ConflictKind::GroupExplained { .. } => "group",
             },
             dir.rhs,
         );
@@ -1052,44 +1042,33 @@ pub(crate) fn analyze_conflict_with_buffers(
             None,
         );
     }
-    if kind == ConflictKind::TableSupport {
-        // The row alone is not violated: its tuples are removed by other rows,
-        // whose value indicators are fixed to 0. Subtract those rows so the
-        // removed tuples cancel and the value indicators carry the violation.
-        crate::trace_scope!("ca_table_seed");
-        let end = trail.len() as u32;
-        let mut work = TableCancelWork::default();
-        if cancel_removed_tuples(
-            conflict_c,
-            end,
-            None,
-            TableCancelCtx {
-                tables,
-                matrix,
-                trail,
-                rc,
-            },
-            dir,
-            &mut buffers.marked,
+    if let ConflictKind::GroupExplained { rule } = kind {
+        // The row alone need not be violated: the propagator adds the rows that
+        // make up the rest of the violated combination.
+        crate::trace_scope!("ca_group_seed");
+        let mut reason = ReasonRows {
+            matrix,
+            trail,
+            wall: *wall,
+            dir: &mut *dir,
+            marked: &mut buffers.marked,
             mark_stamp,
-            &mut work,
-        )
-        .is_none()
-        {
+            pivot: None,
+            ticks,
+            entries: 0,
+        };
+        let end = trail.len() as u32;
+        let explained = groups.explain(conflict_c, rule, None, end, &mut reason);
+        let entries = reason.entries;
+        charge_span!(
+            ticks,
+            CA_SEED_ALPHA * entries,
+            "ca_group_seed",
+            items = entries
+        );
+        if explained.is_none() {
             return ConflictAnalysisResult::Abort;
         }
-        charge_span!(
-            ticks,
-            TABLE_EXPLAIN_ALPHA * work.examined,
-            "ca_table_explain",
-            items = work.examined
-        );
-        charge_span!(
-            ticks,
-            CA_SEED_ALPHA * work.entries,
-            "ca_table_seed",
-            items = work.entries
-        );
     }
     crate::debug_eprintln!(
         "[CA] reason: {}",
@@ -1151,10 +1130,10 @@ pub(crate) fn analyze_conflict_with_buffers(
             }
             Reason::Propagated {
                 constraint: e_id,
-                kind: PropagationKind::TableSupport,
+                kind: PropagationKind::GroupExplained { rule },
                 antecedent_end,
             } => {
-                crate::trace_scope!("ca_resolve_table");
+                crate::trace_scope!("ca_resolve_group");
                 if buffers.marked[j.0 as usize] != mark_stamp {
                     crate::debug_eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
                     continue;
@@ -1167,70 +1146,31 @@ pub(crate) fn analyze_conflict_with_buffers(
                     );
                     continue;
                 }
-                // The value indicator has coefficient −1 in its row, so
-                // λ = −c_j / (−1) = c_j.
-                let lambda = c_j;
-                crate::debug_eprintln!(
-                    "[CA] {}: resolve via table C{}, λ={}",
-                    vname(j),
-                    e_id.0,
-                    lambda
+                crate::debug_eprintln!("[CA] {}: resolve via group C{}", vname(j), e_id.0);
+                let mut reason = ReasonRows {
+                    matrix,
+                    trail,
+                    wall: *wall,
+                    dir: &mut *dir,
+                    marked: &mut buffers.marked,
+                    mark_stamp,
+                    pivot: Some((j, antecedent_end)),
+                    ticks,
+                    entries: 0,
+                };
+                let explained =
+                    groups.explain(e_id, rule, Some((j, c_j)), antecedent_end, &mut reason);
+                let entries = reason.entries;
+                charge_span!(
+                    ticks,
+                    RESOLUTION_ALPHA * entries + RESOLUTION_BETA,
+                    "conflict_resolution",
+                    items = entries
                 );
-                let mut work = TableCancelWork::default();
-                for (k, a_k) in matrix.row(e_id) {
-                    work.entries += 1;
-                    if k == j {
-                        continue;
-                    }
-                    let Some(new_val) = lambda
-                        .checked_mul_narrow(ActiveScalar::from(a_k))
-                        .and_then(|term| dir.coeff[k.0 as usize].checked_add_narrow(term))
-                    else {
-                        return ConflictAnalysisResult::Abort;
-                    };
-                    dir.set_coeff_with_source(k, new_val, Some(e_id));
+                if explained.is_none() {
+                    return ConflictAnalysisResult::Abort;
                 }
                 dir.set_coeff_with_source(j, zero, None);
-                if dir.add_eq_weight(e_id, lambda).is_err() {
-                    return ConflictAnalysisResult::Abort;
-                }
-                let rhs = lambda
-                    .checked_mul_narrow(ActiveScalar::from(matrix.rhs(e_id)))
-                    .and_then(|delta| dir.rhs.checked_add_narrow(delta));
-                let Some(rhs) = rhs else {
-                    return ConflictAnalysisResult::Abort;
-                };
-                dir.rhs = rhs;
-                let cancelled = cancel_removed_tuples(
-                    e_id,
-                    antecedent_end,
-                    Some(j),
-                    TableCancelCtx {
-                        tables,
-                        matrix,
-                        trail,
-                        rc,
-                    },
-                    dir,
-                    &mut buffers.marked,
-                    mark_stamp,
-                    &mut work,
-                );
-                charge_span!(
-                    ticks,
-                    TABLE_EXPLAIN_ALPHA * work.examined,
-                    "ca_table_explain",
-                    items = work.examined
-                );
-                charge_span!(
-                    ticks,
-                    RESOLUTION_ALPHA * work.entries + RESOLUTION_BETA,
-                    "conflict_resolution",
-                    items = work.entries
-                );
-                if cancelled.is_none() {
-                    return ConflictAnalysisResult::Abort;
-                }
                 buffers.diagnostics.resolutions += 1;
                 resolution_progress = true;
                 crate::debug_eprintln!("[CA]   rhs: {}  dir: {}", dir.rhs, format_direction(dir));

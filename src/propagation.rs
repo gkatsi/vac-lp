@@ -31,10 +31,10 @@ pub enum ConflictKind {
     Overshoot,
     /// y_c > rc_slack: the LP dual multiplier needs updating (σ = +1).
     LpDual,
-    /// A table found a value fixed to 1 with no tuple left (σ = +1). The row is
-    /// the value's marginalization row; conflict analysis adds the rows that
-    /// removed its tuples (`crate::table`).
-    TableSupport,
+    /// A group propagator found its row violated in combination with other
+    /// rows (σ = +1). Conflict analysis seeds the row and asks the propagator
+    /// for the rest ([`crate::group::GroupPropagator::explain`]).
+    GroupExplained { rule: u8 },
 }
 
 impl ConflictKind {
@@ -136,8 +136,8 @@ pub struct PropagationContext<'a> {
     /// away — the conflict is deferred, not dropped.
     pub knapsack: bool,
     pub ticks: &'a mut TickCounter,
-    /// Tables to notify of every fixing, when the model declares any.
-    pub tables: Option<&'a mut crate::table::TableGroups>,
+    /// Group propagators to notify of every fixing, when the model has any.
+    pub groups: Option<&'a mut crate::group::GroupPropagators>,
 }
 
 struct PreparedPropagation {
@@ -450,7 +450,7 @@ fn apply_forcings(
     enqueue_constraint: &mut impl FnMut(ConstraintId),
     buffers: &mut PropagationBuffers,
     vname: &impl Fn(crate::model::VarId) -> String,
-    mut tables: Option<&mut crate::table::TableGroups>,
+    mut groups: Option<&mut crate::group::GroupPropagators>,
 ) -> PropResult {
     let antecedent_end = trail
         .len()
@@ -521,8 +521,8 @@ fn apply_forcings(
                 enqueue_constraint(other_c);
             }
         }
-        if let Some(tables) = tables.as_deref_mut() {
-            tables.notify_fix(j, val);
+        if let Some(groups) = groups.as_deref_mut() {
+            groups.notify_fix(j, val);
         }
     }
 
@@ -556,7 +556,7 @@ pub fn propagate_constraint(
         theta,
         knapsack: true,
         ticks,
-        tables: None,
+        groups: None,
     };
     propagate_constraint_with_buffers(c_id, &mut ctx, &mut buffers, queue)
 }
@@ -656,7 +656,7 @@ fn propagate_constraint_with_enqueuer(
         enqueue_constraint,
         buffers,
         &vname,
-        ctx.tables.as_deref_mut(),
+        ctx.groups.as_deref_mut(),
     )
 }
 
@@ -686,7 +686,7 @@ pub fn propagate_bounds_only(
         theta: None,
         knapsack: true,
         ticks,
-        tables: None,
+        groups: None,
     };
     propagate_bounds_only_with_buffers(c_id, &mut ctx, &mut buffers, queue)
 }
@@ -739,7 +739,7 @@ fn propagate_bounds_only_with_enqueuer<const WITHIN_ROW_FIXPOINT: bool>(
         enqueue_constraint,
         buffers,
         &vname,
-        ctx.tables.as_deref_mut(),
+        ctx.groups.as_deref_mut(),
     )
 }
 
@@ -863,7 +863,7 @@ pub fn propagate_knapsack_split_with_buffers(
         &mut enqueue,
         buffers,
         &vname,
-        ctx.tables.as_deref_mut(),
+        ctx.groups.as_deref_mut(),
     )
 }
 

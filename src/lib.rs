@@ -5,6 +5,7 @@ pub mod debug;
 pub mod dyadic;
 pub mod ept;
 pub mod ffi;
+pub mod group;
 pub mod knapsack;
 pub mod lp_parser;
 pub mod model;

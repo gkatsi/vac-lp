@@ -115,7 +115,5 @@ fn cost_constants_nonzero() {
     assert!(costs::TABLE_EXPLAIN_ALPHA > 0);
     assert!(costs::TABLE_REPLAY_ALPHA > 0);
     assert!(costs::TABLE_VALIDATE_ALPHA > 0);
-    assert!(costs::TABLE_SEED_SKIP_ALPHA > 0);
-    assert!(costs::TABLE_SEED_PATCH_SKIP_ALPHA > 0);
-    assert!(costs::TABLE_PATCH_SCAN_ALPHA > 0);
+    assert!(costs::TABLE_REMOVE_ALPHA > 0);
 }

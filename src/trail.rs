@@ -23,14 +23,17 @@ pub enum Reason {
 pub enum PropagationKind {
     Bound,
     Knapsack,
-    /// A table (cost function) removed a value that has no support left: every
-    /// tuple of the reason row is removed. The reason is the row *plus* one
-    /// marginalization row per tuple removed by a value fixed to 0, and conflict
-    /// analysis rebuilds it at the cutoff (`crate::table`).
-    TableSupport,
-    /// A table forced a value to 1 because a tuple of the reason row is fixed to
-    /// 1 by the virtual phase. The reason is the row alone.
-    TableTuple,
+    /// A group propagator ([`crate::group`]) fixed the variable. The reason is
+    /// the row; `rule` is the propagator's own tag, handed back on replay.
+    Group {
+        rule: u8,
+    },
+    /// A group propagator fixed the variable for a reason that is a
+    /// combination of rows: the row named on the trail plus rows the
+    /// propagator supplies through [`crate::group::GroupPropagator::explain`].
+    GroupExplained {
+        rule: u8,
+    },
 }
 
 /// Chronological assignment stack.
@@ -249,6 +252,12 @@ impl Trail {
     pub fn entries_from(&self, start: usize) -> impl Iterator<Item = (VarId, bool)> + '_ {
         let start = start.min(self.literals.len());
         self.literals[start..].iter().map(|&lit| Self::decode(lit))
+    }
+
+    /// The variable at trail position `i`.
+    #[inline]
+    pub fn var_at(&self, i: usize) -> VarId {
+        Self::decode(self.literals[i]).0
     }
 
     /// Number of assignments currently on the trail.

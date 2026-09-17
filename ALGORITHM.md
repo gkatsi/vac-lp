@@ -403,7 +403,39 @@ exhausted; ordinary propagation then runs to its normal fixpoint. A conflict
 terminates replay immediately. Batches whose saved literals are already present
 require no propagator call and do not affect the unproductive-call count.
 
-### 7.4 Table Propagation
+### 7.4 Group Propagators
+
+A *group propagator* (`crate::group::GroupPropagator`) owns a set of rows and
+propagates them in place of the row-by-row propagators. The owned rows leave
+the working matrix, so the row queues never see them; conflict analysis and EPT
+still read the original matrix, so every explanation is a combination of
+original rows. The VAC loop knows only the interface:
+
+- every fixing on the trail being propagated is reported to every group
+  propagator, whichever propagator made it;
+- on the root trail a group propagator runs bound consistency on its rows
+  (kind `Bound`, reason: the row);
+- it may keep a base in step with the virtual seeds, rebuilt when θ or the root
+  closure changes and patched for the variables whose seed an EPT step changed;
+- above the root it runs when scheduled, alternating with the row queues until
+  both are empty;
+- guided replay hands a recorded propagation back to its owner with the rule
+  tag it recorded.
+
+A propagation above the root has kind `Group { rule }` or
+`GroupExplained { rule }`, where `rule` is the propagator's own tag. For
+`Group`, the reason is the row named on the trail, resolved like any bound
+propagation. For `GroupExplained`, and for a `GroupExplained` conflict, the
+propagator supplies the explanation as a combination of rows, since it knows the
+combination and conflict analysis would otherwise have to rediscover it one
+resolution at a time. Conflict analysis hands it the direction as it stands,
+the pivot and its coefficient, and the reason cutoff; the propagator adds
+multiples of rows (optionally marking their fixed variables as part of the
+reason) until the pivot cancels, using only literals fixed before the cutoff.
+For a conflict, conflict analysis first seeds the direction with the conflicting
+row at `σ = +1` and the propagator adds the rest.
+
+### 7.5 Table Propagation
 
 A caller can declare that a set of rows is the local polytope encoding of one
 cost function (`Solver::declare_table_group`): for each scope position `k` and
@@ -412,40 +444,47 @@ indicators `y_t` and a value indicator `x_{k,a}`, with every tuple indicator
 occurring in exactly one row per position and nowhere else. The declaration
 changes propagation only; the model, the duals and the proof still refer to the
 rows. It is checked again at every solve against the rows as they are then, and
-a group that no longer fits is propagated row by row.
+a group that no longer fits is propagated row by row. The declared tables form
+one group propagator.
 
-The member rows leave the working matrix, so the row queues never see them;
-the group is queued as a whole. Tuple indicators are ordinary variables on the
-root trail, where the group runs bound consistency on each member row. Above the
-root they never go on the trail. Their state comes from a base kept in step with
-the virtual seeds: fixed to 0 (at the root, or `rc1 ≥ θ`), fixed to 1
-(`rc0 ≥ θ`), or free. A tuple is *removed* when its base state is 0 or when a
-value indicator of one of its rows, not blocked, is fixed to 0 on the trail.
-Each row keeps a residual support, a tuple that is not removed. The group
+On the root trail the table runs bound consistency on each member row. Above
+the root, tuple indicators are ordinary trail variables and take virtual seeds
+like any other variable; they have no column in the working matrix. A tuple is
+*removed* when its indicator is fixed to 0. Each row keeps a residual support, a
+tuple that is not removed, and looks for a new one circularly from the old one
+when that tuple is removed. The table
 
-- fixes `x_{k,a}` to 0 when its row has no support left, and reports a conflict
-  if it is already 1;
-- fixes the value indicators of a tuple's rows to 1 when the base fixes the
-  tuple to 1, and reports a conflict if one is already 0.
+- fixes the free tuple indicators of a row to 0 when its value indicator is
+  fixed to 0 (rule `REMOVE`, reason: the row), and reports a conflict if one is
+  already 1;
+- fixes `x_{k,a}` to 0 when its row has no support left (rule `SUPPORT`,
+  explained), and reports an explained conflict if it is already 1;
+- fixes the value indicators of a tuple's rows to 1 when the tuple is seeded to
+  1 (rule `TUPLE`, reason: the row), and reports a conflict if one is already 0.
 
-With the normalization rows `Σ_a x_{v,a} = 1`, this deduces what bound
-consistency on the marginalization rows deduces. Without them it deduces less:
-a row whose single remaining support forces a tuple to 1 has no trail variable
-to record it on.
+A tuple is never fixed to 1 above the root. With the normalization rows
+`Σ_a x_{v,a} = 1`, the value indicators fixed are those bound consistency on
+the marginalization rows fixes; the tuple indicator that a row's last support
+would force to 1 is left free. Without the normalization rows the table
+deduces less.
 
-A support fixing has kind `TableSupport`. Conflict analysis resolves it with the
-member row, `λ = c_j` for the value indicator, and then cancels the row's tuples
-one at a time against the direction as it stands. A tuple indicator with a
-positive coefficient `d`, other than those the base fixes to 0, receives `−d`
-times a row that removed it before the propagation (the earliest such). The
-charge moves onto that row's value indicator, which is on the trail and is
-resolved in turn. Tuples cancelled by an earlier removing row need no row of
-their own, exactly as when each tuple is on the trail with its own reason.
-Picking one removing row per tuple regardless of the direction subtracts a
-shared row once for every value it explains; the surplus weight on its other
-tuples cuts the step to almost nothing (NOTEBOOK.md, "Table propagation for
-WCSP cost functions"). A `TableSupport` conflict is seeded the same way from its
-row.
+The seeds change only for the variables an EPT step touches. The table keeps,
+in step with them, each row's support over the root closure and the seeds, the
+rows with no support, the tuples seeded to 1 and the rows whose value indicator
+is seeded to 0. A pass starts from these lists. No count of supports is kept.
+
+A support fixing is explained by the member row with weight `c_j` for the value
+indicator (whose coefficient is −1), followed by its tuples, cancelled one at a
+time against the direction as it stands: a tuple indicator with a positive
+coefficient `d` that the table fixed to 0 receives `−d` times the reason row of
+that fixing, and that row is marked. The charge moves onto that row's value
+indicator, which is on the trail and is resolved in turn. Tuples fixed by a seed
+or below the wall are kept. A tuple an earlier reason row already cancelled
+needs no row of its own, exactly as in row-by-row resolution. Subtracting one
+row per tuple regardless of the direction subtracts a shared row once for every
+value it explains; the surplus weight on its other tuples cuts the step to
+almost nothing (NOTEBOOK.md, "Table propagation for WCSP cost functions"). A
+support conflict is explained the same way, without the pivot row.
 
 ## 8. Propagation Reasons and Chronology
 

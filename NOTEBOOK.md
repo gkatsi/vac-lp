@@ -3248,7 +3248,7 @@ only.
 
 BOUND_QUALITY.md §3, proof of concept: `Solver::declare_table_group` marks the
 marginalization rows of one cost function in the local polytope, and one
-propagator handles the group in place of its rows (ALGORITHM.md §7.4). `vac-lp`
+propagator handles the group in place of its rows (ALGORITHM.md §7.5). `vac-lp`
 declares every table of a `.wcsp` input; `--no-tables` turns this off.
 
 ### First cut: explanations that ignored the direction
@@ -3471,3 +3471,78 @@ lower the threshold.
 Checked: the brute-force WCSP test with tables on and off in both LP modes,
 3000 isolated fuzz runs per backend (after the root-closure fix: 0 failures,
 including proof checks), and 1000 FFI cross-check runs (0 failures).
+
+### Tuple indicators on the trail, no support counts (2026-09-17)
+
+The first version kept tuple indicators off the working trail. Each tuple had a
+state derived from the seeds and the value indicators, and each row counted its
+live tuples, updated on every removal. Now tuple indicators are ordinary trail
+variables. Removing a value fixes its row's free tuples to 0 (reason: the row),
+and a row with no live tuple left is found by a circular search from its last
+support, as in GAC with residues. No count is kept, so a removal writes only
+the trail and the supports it disturbs. It wastes at most one scan of a row per
+removal, where counts pay a write per tuple per row on every removal. The
+support explanation is still the combination of rows the table computes
+(ALGORITHM.md §7.5). It now reads each tuple's reason off the trail, where it
+used to search for a row that had removed the tuple.
+
+The trajectory changes. Removed tuples are now on the trail, so the CA marks
+and the order of trail entries differ. The bounds are unchanged on `404`,
+`505`, `graph05` and `graph06` (`graph06` ends 2^−30 lower).
+
+| instance | before: bound, it., time | after: bound, it., time |
+|---|---|---|
+| `404` | 67, 37, 0.003 s | 67, 38, 0.003 s |
+| `505` | 12118.5, 73, 0.016 s | 12118.5, 75, 0.019 s |
+| `graph05` | 221, 6, 0.286 s | 221, 6, 0.318 s |
+| `graph06` | 4123, 18, 0.806 s | 4123 − 2^−30, 18, 0.957 s |
+| `scen06` | 3.2453, 109, 0.824 s | 3.3281, 207, 2.04 s |
+
+On `graph06`, P-core cycles go from 5.62 G to 6.27 G (1.12×). The table's own
+work is about the same. The extra comes from the longer trail: truncation,
+guided replay and the CA trail scan all walk the tuple entries now.
+`remove_row_tuples` is 24.7% of the cycles, and `virtual_seed_value` is 6.2%
+because it now evaluates tuple indicators too. The per-item constants
+`TABLE_*_ALPHA` are not recalibrated for the new shapes.
+
+Large-instance timings are pending. A first batch (`graph11`, `scen08`,
+`graph13`, `scen07`) ran on a busy machine (a video call, and builds running
+beside the second binary). It was stopped after `graph11`: the old binary took
+249 s and the new one hit the 300 s timeout, which says nothing under that
+load. Re-measure on a quiet machine.
+
+Checked: `--verify-dual` in a debug build on `404`, `505` and `CELAR6-SUB0`,
+3000 isolated fuzz runs per backend and 1000 FFI runs, 0 failures.
+
+### A propagator interface (2026-09-17)
+
+The table code is now behind a trait, `group::GroupPropagator`. The VAC loop,
+guided replay and conflict analysis name no table type. What they see:
+
+- **Ownership.** A merged ownership mask empties the owned rows of the working
+  matrix.
+- **Events.** `notify_fix` receives every fixing. After a propagator's call, the
+  container tells the other propagators about the fixings it made.
+- **Root closure.** `begin_root` starts one.
+- **Base.** `rebuild_base`/`patch_base` keep state in step with the virtual
+  seeds.
+- **Propagation.** `begin_pass`, `is_idle` and `propagate` run the working
+  propagation.
+- **Replay.** `replay(c, rule)` re-runs a recorded propagation.
+- **Explanation.** `explain` supplies explanations as rows. Two trail kinds
+  replace the three table kinds: `Group { rule }`, whose reason is the row and
+  which the CA resolves like a bound propagation, and `GroupExplained { rule }`.
+  For `GroupExplained`, the CA hands the owner a `conflict::ReasonRows`, which
+  offers `add_row(c, weight, mark)` over the direction as it stands, plus the
+  pivot and its coefficient. The conflict kind `GroupExplained { rule }` works
+  the same way, after the CA seeds the conflicting row.
+
+Tables use rules `REMOVE`/`TUPLE` (plain) and `SUPPORT` (explained). A learned-row
+propagator (BOUND_QUALITY.md §4) would be one more implementation. Its knapsack
+propagations on owned rows have to use the `Group` kinds, because owned rows are
+empty in the working matrix.
+
+The change is bit-identical to the version before it: bound and tick count
+match on `404`, `505`, `1401`, `28`, `29`, `CELAR6-SUB0/SUB1` and `graph05`. The
+propagators are called through `Box<dyn>`, which costs one indirect call per
+fixing when a model has group propagators, and none without.
