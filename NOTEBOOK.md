@@ -3671,3 +3671,26 @@ the same change had cost only 1.12× cycles. The F∅IC changes where the loop
 ends, not its per-iteration cost: it reaches `ec36e949`'s final bound on
 `graph11` at 281 s, never on `scen08` or `graph13`. On `scen07` it reaches
 29077 (`626761de`'s bound at 600 s) at 33 s, against 42 s for `ec36e949`. Not yet profiled.
+
+Time for vac-lp to reach toulbar2's bound, from the same logs (costs are
+integers, so a bound above b − 1 counts as b). Each cell is time to the `-A`
+bound / time to the `-A -C 1e6` bound; "never" means the run stopped below it
+or hit the limit.
+
+| instance | tb2 bound `-A` / `-C` | tb2 time | `ec36e949` | `626761de` | `f85d1e17` |
+|---|---|---|---|---|---|
+| `graph11` | 2684 / 2827 | 0.57 s / 13 s | 1.4 s / 54 s | 2.3 s / 222 s | 3.3 s / 199 s |
+| `scen08` | 11 / 38 | 0.71 s / 9.2 s | 0.9 s / 9.6 s | 1.3 s / never | 1.7 s / never |
+| `graph13` | 9176 / 9342 | 2.2 s / 30 s | 5.4 s / 79 s | 14 s / 152 s | 23 s / never |
+| `scen07` | 28499 / 28885 | 2.3 s / 10 s | 21 s / 31 s | 58 s / 112 s | 17 s / 32 s |
+| `scen06` | 0 / 2 | 0.09 s / 0.17 s | – / 0.22 s | – / 0.23 s | – / 0.29 s |
+| `graph05` | 221 | 0.09 s | 0.24 s | 0.25 s | 0.32 s |
+| `graph06` | 4123 | 0.19 s | 0.56 s | 0.62 s | 1.0 s |
+| `505` | 12116 / 12118 | 0.018 s / 0.029 s | 0.015 s / 0.015 s | 0.016 s / 0.017 s | 0.018 s / 0.019 s |
+| `28` | 104066 / 104067 | 0.10 s / 0.17 s | never | never | 0.022 s / 0.022 s |
+| `1401` | 165552 / 165553 | 0.41 s / 0.81 s | never | never | never |
+
+`ec36e949` is within 1–4× of toulbar2 to the scaled bound on the large
+instances. Tuple indicators on the trail make that 2–4× worse. The F∅IC
+restores `scen07` but stops below the scaled bound on `scen08` and `graph13`,
+and is the only variant that reaches toulbar2's bound on `28`.
