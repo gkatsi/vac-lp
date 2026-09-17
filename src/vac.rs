@@ -38,10 +38,10 @@ use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
 use crate::ticks::{
     TickCounter,
     costs::{
-        BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA,
-        F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, RC_FIX_COLUMN_ALPHA,
-        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
-        REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
+        BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, DUAL_STEP_ALPHA, ENQUEUE_ROW_ALPHA,
+        ENQUEUE_SCAN_ALPHA, F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA,
+        RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA,
+        REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
         VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
@@ -3302,7 +3302,47 @@ pub fn vac_with_stats(
     // of its working rows.
     bank_closure_forcings(&root_cache.root_trail, 0, rc);
 
-    // F∅IC preprocessing.
+    // F∅IC preprocessing: one pass of the group propagators, then the rows.
+    if !groups.is_empty() {
+        crate::trace_scope!("group_foic");
+        let mut steps = DualSteps {
+            matrix: problem.matrix,
+            var_index: problem.var_index,
+            rc,
+            ticks,
+            upper_bound,
+            crisp_set: &crisp_set,
+            rc_fixed_set: &mut rc_fixed_set,
+            rc_fixed,
+            cert,
+            applied: 0,
+        };
+        groups.tighten(&mut steps);
+        if steps.applied > 0 {
+            if let Some(ub) = upper_bound {
+                rc_fix_scan(
+                    nv,
+                    rc,
+                    ub,
+                    &crisp_set,
+                    &mut RcFixSink {
+                        set: &mut rc_fixed_set,
+                        list: rc_fixed,
+                    },
+                    ticks,
+                );
+                cert.record(rc, problem.matrix.num_constraints(), rc_fixed);
+            }
+            if verify_dual_each_iteration {
+                verify_dual(problem.matrix, problem.obj, rc, "group F∅IC");
+            }
+            on_event(VacEvent::Foic {
+                bound: to_r(rc.delta_zero()),
+                ticks: ticks.elapsed(),
+                num_fixed: rc_fixed.len(),
+            });
+        }
+    }
     foic_with_stats(
         problem.matrix,
         problem.obj,
@@ -4069,6 +4109,84 @@ pub fn foic_with_stats(
             num_fixed: rc_fixed.len(),
         });
         stats.foic_passes += 1;
+    }
+}
+
+/// Single-row multiplier steps on the dual, offered to group propagators for
+/// their F∅IC pass ([`crate::group::GroupPropagator::tighten`]).
+///
+/// A step adds `k` to the multiplier of one row, with the same checks as a
+/// row's F∅IC step: it is refused, leaving the dual unchanged, when an update
+/// is not representable or when it would lower `δ_∅`. The reduced-cost fixing
+/// and the certificate follow each step.
+pub struct DualSteps<'a> {
+    pub(crate) matrix: &'a ConstraintMatrix,
+    pub(crate) var_index: &'a VariableIndex,
+    pub(crate) rc: &'a mut ReducedCosts,
+    pub(crate) ticks: &'a mut TickCounter,
+    pub(crate) upper_bound: Option<Rational>,
+    pub(crate) crisp_set: &'a [Option<bool>],
+    pub(crate) rc_fixed_set: &'a mut [Option<bool>],
+    pub(crate) rc_fixed: &'a mut Vec<(VarId, bool)>,
+    pub(crate) cert: &'a mut CertLog,
+    /// Steps applied so far.
+    pub(crate) applied: u64,
+}
+
+impl DualSteps<'_> {
+    pub fn matrix(&self) -> &ConstraintMatrix {
+        self.matrix
+    }
+
+    pub fn var_index(&self) -> &VariableIndex {
+        self.var_index
+    }
+
+    pub fn rc(&self) -> &ReducedCosts {
+        self.rc
+    }
+
+    /// The value of `j` in the root closure, if it is fixed there. Such a
+    /// variable is a constant of every row: a step leaves its reduced cost as it
+    /// is.
+    #[inline]
+    pub fn crisp(&self, j: VarId) -> Option<bool> {
+        self.crisp_set.get(j.0 as usize).copied().flatten()
+    }
+
+    pub fn ticks(&mut self) -> &mut TickCounter {
+        self.ticks
+    }
+
+    /// Add `k` to the multiplier of row `c`. Returns whether the step was
+    /// applied.
+    pub fn step(&mut self, c: ConstraintId, k: ActiveScalar) -> bool {
+        if self.rc.blocked_constraint(c) {
+            return false;
+        }
+        let entries = self.matrix.row_len(c) as u64;
+        charge_span!(
+            self.ticks,
+            DUAL_STEP_ALPHA * entries,
+            "dual_step",
+            items = entries
+        );
+        let applied = apply_constraint_ept(
+            c,
+            self.matrix,
+            to_r(k),
+            self.rc,
+            self.upper_bound,
+            self.crisp_set,
+            self.rc_fixed_set,
+            self.rc_fixed,
+        );
+        if applied {
+            self.applied += 1;
+            self.cert
+                .record(self.rc, self.matrix.num_constraints(), self.rc_fixed);
+        }
+        applied
     }
 }
 

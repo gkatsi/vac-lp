@@ -60,12 +60,13 @@ use crate::sparse::ConstraintMatrix;
 use crate::ticks::{
     TickCounter,
     costs::{
-        TABLE_BASE_ALPHA, TABLE_BUILD_ALPHA, TABLE_EXPLAIN_ALPHA, TABLE_KILL_ALPHA,
-        TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA, TABLE_REPLAY_ALPHA,
-        TABLE_ROOT_ALPHA, TABLE_SUPPORT_ALPHA,
+        TABLE_BASE_ALPHA, TABLE_BUILD_ALPHA, TABLE_EXPLAIN_ALPHA, TABLE_FOIC_ALPHA,
+        TABLE_KILL_ALPHA, TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA,
+        TABLE_REPLAY_ALPHA, TABLE_ROOT_ALPHA, TABLE_SUPPORT_ALPHA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
+use crate::vac::DualSteps;
 
 const NONE: u32 = u32::MAX;
 
@@ -86,9 +87,18 @@ const NO_SUPPORT: ConflictKind = ConflictKind::GroupExplained { rule: RULE_SUPPO
 #[derive(Default)]
 pub struct TableGroups {
     // ── Structure ────────────────────────────────────────────────────────────
-    /// `group_row_start[g]..group_row_start[g+1]`: the member rows of group `g`.
+    /// `group_row_start[g]..group_row_start[g+1]`: the member rows of group `g`,
+    /// in scope position order.
     group_row_start: Vec<u32>,
+    /// `group_tuple_start[g]..group_tuple_start[g+1]`: the tuples of group `g`.
+    group_tuple_start: Vec<u32>,
+    /// The scope position whose value indicators have the largest variable
+    /// index, per group: F∅IC moves the group's costs onto it.
+    group_target: Vec<u32>,
+    /// The groups in increasing order of their target's variable index.
+    foic_order: Vec<u32>,
     row_constraint: Vec<ConstraintId>,
+    row_position: Vec<u32>,
     row_value_var: Vec<VarId>,
     row_group: Vec<u32>,
     /// `row_entry_start[r]..row_entry_start[r+1]`: the entries of row `r`, one
@@ -144,6 +154,15 @@ pub struct TableGroups {
     row_pending: Vec<bool>,
     /// Whether the group still has to act on its virtual base in this pass.
     pass_start: Vec<bool>,
+
+    // ── F∅IC scratch ─────────────────────────────────────────────────────────
+    /// Per tuple: the cost left on its indicator, `−rc_signed(y_t)`.
+    foic_tuple_cost: Vec<ActiveScalar>,
+    /// Per tuple: the value-indicator costs of the positions not yet extended.
+    foic_rest: Vec<ActiveScalar>,
+    /// Per row of a target position: the cost to project onto its value
+    /// indicator.
+    foic_project: Vec<Option<ActiveScalar>>,
 }
 
 impl TableGroups {
@@ -151,6 +170,7 @@ impl TableGroups {
     pub fn empty() -> Self {
         Self {
             group_row_start: vec![0],
+            group_tuple_start: vec![0],
             row_entry_start: vec![0],
             tuple_entry_start: vec![0],
             ..Self::default()
@@ -238,6 +258,7 @@ impl TableGroups {
                         }
                     }
                     s.row_constraint.push(c);
+                    s.row_position.push(k as u32);
                     s.row_value_var
                         .push(value_var.expect("marginalization row has a value indicator"));
                     s.row_group.push(g);
@@ -253,7 +274,19 @@ impl TableGroups {
                 "a position does not partition the tuples"
             );
             s.group_row_start.push(s.row_constraint.len() as u32);
+            s.group_tuple_start.push(s.tuple_var.len() as u32);
+            let rows = s.group_row_start[g as usize] as usize..s.row_constraint.len();
+            let target = rows
+                .max_by_key(|&r| s.row_value_var[r])
+                .map_or(0, |r| s.row_position[r]);
+            s.group_target.push(target);
         }
+        s.foic_order = (0..s.num_groups() as u32).collect();
+        s.foic_order.sort_by_key(|&g| {
+            let rows =
+                s.group_row_start[g as usize] as usize..s.group_row_start[g as usize + 1] as usize;
+            rows.map(|r| s.row_value_var[r]).max()
+        });
 
         let num_rows = s.row_constraint.len();
         s.value_row_start = vec![0; num_vars + 1];
@@ -285,6 +318,9 @@ impl TableGroups {
         s.pending = vec![Vec::new(); num_groups];
         s.row_pending = vec![false; num_rows];
         s.pass_start = vec![false; num_groups];
+        s.foic_tuple_cost = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
+        s.foic_rest = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
+        s.foic_project = vec![None; num_rows];
 
         charge_span!(
             ticks,
@@ -1172,6 +1208,210 @@ impl TableGroups {
     }
 }
 
+// ── F∅IC ─────────────────────────────────────────────────────────────────────
+
+impl TableGroups {
+    /// The cost a value indicator can give up: its `rc1`, or nothing when the
+    /// root closure fixed it.
+    fn foic_value_cost(steps: &DualSteps<'_>, x: VarId) -> ActiveScalar {
+        if steps.crisp(x).is_some() {
+            <ActiveScalar as Scalar>::zero()
+        } else {
+            steps.rc().rc1(x)
+        }
+    }
+
+    /// The normalization row `Σ_a x_{v,a} = 1` of the variable at position `k`
+    /// of group `g`: an equality with right-hand side 1 and unit coefficients
+    /// over every value indicator of the position (and possibly values with no
+    /// member row).
+    fn normalization_row(&self, steps: &DualSteps<'_>, g: u32, k: u32) -> Option<ConstraintId> {
+        let rows = self.group_row_start[g as usize] as usize
+            ..self.group_row_start[g as usize + 1] as usize;
+        let mut position_rows = rows.filter(|&r| self.row_position[r] == k);
+        let first = position_rows.next()?;
+        let values = 1 + position_rows.count();
+        let matrix = steps.matrix();
+        let in_position = |j: VarId| {
+            let idx = j.0 as usize;
+            idx + 1 < self.value_row_start.len()
+                && self.value_rows
+                    [self.value_row_start[idx] as usize..self.value_row_start[idx + 1] as usize]
+                    .iter()
+                    .any(|&r| self.row_group[r as usize] == g && self.row_position[r as usize] == k)
+        };
+        steps
+            .var_index()
+            .constraints_of(self.row_value_var[first])
+            .find(|&c| {
+                matrix.is_equality(c)
+                    && matrix.rhs(c) == 1
+                    && !self.is_owned(c)
+                    && matrix.row(c).all(|(_, a)| a == 1)
+                    && matrix.row(c).filter(|&(j, _)| in_position(j)).count() == values
+            })
+    }
+
+    /// Move the `rc0` of the value indicators at position `k` of group `g` onto
+    /// the `rc1` of the other values: `−q` on the normalization row, with `q`
+    /// the largest such `rc0`. This loses no bound (every value with `rc0 > 0`
+    /// gives it up in full, and at most one value is 1), and it lets the table
+    /// extend those costs.
+    fn move_zero_costs(&self, steps: &mut DualSteps<'_>, g: u32, k: u32) {
+        let rows = self.group_row_start[g as usize] as usize
+            ..self.group_row_start[g as usize + 1] as usize;
+        let zero = <ActiveScalar as Scalar>::zero();
+        let mut q = zero;
+        for r in rows.filter(|&r| self.row_position[r] == k) {
+            let x = self.row_value_var[r];
+            if steps.crisp(x).is_none() {
+                q = q.max(steps.rc().rc0(x));
+            }
+        }
+        if q <= zero {
+            return;
+        }
+        let Some(c) = self.normalization_row(steps, g, k) else {
+            return;
+        };
+        // Values without a member row are on the row too.
+        for (j, _) in steps.matrix().row(c) {
+            if steps.crisp(j).is_none() {
+                q = q.max(steps.rc().rc0(j));
+            }
+        }
+        steps.step(c, -q);
+    }
+
+    /// One pass of F∅IC over group `g`. Its cost is moved onto the value
+    /// indicators of the target position `τ`: for each value `a`, the least
+    /// cost of a tuple with `t_τ = a`, counting its indicator's cost and the
+    /// `rc1` of its other value indicators. Each other position in turn extends
+    /// from its value indicators into the tuples just what they need to reach
+    /// that least cost, given what the later positions can still supply; then
+    /// the cost is projected onto `x_{τ,a}`. The unary projection into the
+    /// bound is left to the rows' F∅IC.
+    ///
+    /// Returns `None` when a step is refused or the arithmetic does not fit;
+    /// the steps already applied leave the bound where it was.
+    fn tighten_group(&mut self, steps: &mut DualSteps<'_>, g: u32) -> Option<()> {
+        let zero = <ActiveScalar as Scalar>::zero();
+        let gi = g as usize;
+        let target = self.group_target[gi];
+        let rows = self.group_row_start[gi] as usize..self.group_row_start[gi + 1] as usize;
+        let tuples = self.group_tuple_start[gi] as usize..self.group_tuple_start[gi + 1] as usize;
+        let Some(first_tuple) = tuples.clone().next() else {
+            return Some(());
+        };
+        let arity = self.tuple_entry_range(first_tuple as u32).len() as u32;
+        let entries = (tuples.len() as u64) * arity as u64;
+        charge_span!(
+            steps.ticks(),
+            TABLE_FOIC_ALPHA * entries,
+            "table_foic",
+            items = entries
+        );
+
+        for k in (0..arity).filter(|&k| k != target) {
+            self.move_zero_costs(steps, g, k);
+        }
+
+        let live = |steps: &DualSteps<'_>, t: usize| steps.crisp(self.tuple_var[t]) != Some(false);
+        for r in rows.clone() {
+            self.foic_project[r] = None;
+        }
+        for t in tuples.clone() {
+            if !live(steps, t) {
+                continue;
+            }
+            let y = self.tuple_var[t];
+            let cost = if steps.crisp(y).is_some() {
+                zero
+            } else {
+                -steps.rc().rc_signed(y)
+            };
+            let mut rest = zero;
+            let slots = self.tuple_entry_range(t as u32);
+            for (k, slot) in slots.clone().enumerate() {
+                if k as u32 == target {
+                    continue;
+                }
+                let r = self.entry_row[self.tuple_entries[slot] as usize];
+                let x = self.row_value_var[r as usize];
+                rest = rest.checked_add_narrow(Self::foic_value_cost(steps, x))?;
+            }
+            self.foic_tuple_cost[t] = cost;
+            self.foic_rest[t] = rest;
+            let r =
+                self.entry_row[self.tuple_entries[slots.start + target as usize] as usize] as usize;
+            let total = cost.checked_add_narrow(rest)?;
+            self.foic_project[r] = Some(self.foic_project[r].map_or(total, |p| p.min(total)));
+        }
+        let mut any = false;
+        for r in rows.clone() {
+            if self.row_position[r] == target {
+                let p = self.foic_project[r].unwrap_or(zero).max(zero);
+                self.foic_project[r] = Some(p);
+                any |= p > zero;
+            }
+        }
+        if !any {
+            return Some(());
+        }
+
+        // Extend, one position at a time. Invariant, for every live tuple:
+        // cost + (rc1 of this position's value) + rest ≥ project.
+        for k in (0..arity).filter(|&k| k != target) {
+            for t in tuples.clone() {
+                if !live(steps, t) {
+                    continue;
+                }
+                let slot = self.tuple_entry_start[t] as usize + k as usize;
+                let x =
+                    self.row_value_var[self.entry_row[self.tuple_entries[slot] as usize] as usize];
+                self.foic_rest[t] =
+                    self.foic_rest[t].checked_add_narrow(-Self::foic_value_cost(steps, x))?;
+            }
+            for r in rows.clone().filter(|&r| self.row_position[r] == k) {
+                let mut need = zero;
+                for e in self.row_entries(r as u32) {
+                    let t = self.entry_tuple[e] as usize;
+                    if !live(steps, t) {
+                        continue;
+                    }
+                    let slot = self.tuple_entry_start[t] as usize + target as usize;
+                    let project = self.foic_project
+                        [self.entry_row[self.tuple_entries[slot] as usize] as usize]
+                        .expect("target rows are priced");
+                    let gap = project
+                        .checked_add_narrow(-self.foic_tuple_cost[t])?
+                        .checked_add_narrow(-self.foic_rest[t])?;
+                    need = need.max(gap);
+                }
+                let extend = need.min(Self::foic_value_cost(steps, self.row_value_var[r]));
+                if extend <= zero {
+                    continue;
+                }
+                if !steps.step(self.row_constraint[r], -extend) {
+                    return None;
+                }
+                for e in self.row_entries(r as u32) {
+                    let t = self.entry_tuple[e] as usize;
+                    self.foic_tuple_cost[t] = self.foic_tuple_cost[t].checked_add_narrow(extend)?;
+                }
+            }
+        }
+
+        for r in rows.filter(|&r| self.row_position[r] == target) {
+            let project = self.foic_project[r].expect("target rows are priced");
+            if project > zero && !steps.step(self.row_constraint[r], project) {
+                return None;
+            }
+        }
+        Some(())
+    }
+}
+
 impl GroupPropagator for TableGroups {
     fn owned_rows(&self) -> &[bool] {
         TableGroups::owned_rows(self)
@@ -1221,6 +1461,19 @@ impl GroupPropagator for TableGroups {
             RULE_REMOVE => self.replay_remove(c, io),
             RULE_SUPPORT => self.replay_support(c, io),
             _ => self.replay_tuple(c, io),
+        }
+    }
+
+    /// Table F∅IC, one pass over the groups in increasing order of their target
+    /// variable, so each group moves its cost toward a later variable.
+    fn tighten(&mut self, steps: &mut DualSteps<'_>) {
+        crate::trace_scope!("table_foic");
+        for i in 0..self.foic_order.len() {
+            if steps.ticks().budget_exceeded() {
+                return;
+            }
+            let g = self.foic_order[i];
+            let _ = self.tighten_group(steps, g);
         }
     }
 

@@ -3546,3 +3546,76 @@ The change is bit-identical to the version before it: bound and tick count
 match on `404`, `505`, `1401`, `28`, `29`, `CELAR6-SUB0/SUB1` and `graph05`. The
 propagators are called through `Box<dyn>`, which costs one indirect call per
 fixing when a model has group propagators, and none without.
+
+### Table F∅IC (2026-09-17)
+
+Before this change, the row F∅IC left every WCSP instance at bound 0 (or
+nearly). Each marginalization row has right-hand side 0, so the row knapsack
+gains nothing on it. The unary projection on the normalization rows finds
+nothing either, because the costs are on the tuple indicators. Table F∅IC
+(ALGORITHM.md §7.5) is one directional pass per cost function:
+
+- compute the least cost of each value of the target (the scope variable with
+  the largest index);
+- extend from the other positions' value indicators only what that least cost
+  needs;
+- project onto the target.
+
+The steps go through `vac::DualSteps`, the checked single-row multiplier step
+of the row F∅IC, offered to group propagators through
+`GroupPropagator::tighten`. The rows' F∅IC then projects the unary costs into
+the bound. The pass runs once and is not iterated.
+
+Bound after all preprocessing (table pass, then rows), against toulbar2's
+initial lower bound (`-bt=0 -e=0 -dee=0`, `-k=3` FDAC, `-k=4` EDAC):
+
+| instance | rows only | table F∅IC | tb2 FDAC | tb2 EDAC |
+|---|---|---|---|---|
+| `404` | 0 | 62 | 65 | 65 |
+| `505` | 0 | 8124 | 11115 | 12114 |
+| `1401` | 0 | 140055 | 138060 | 158061 |
+| `28` | 0 | 102065 | 103065 | 101065 |
+| `29` | 0 | 6032 | 7034 | 7035 |
+| `graph05` | 0 | 220 | 220 | 220 |
+| `graph06` | 0 | 4111 | 4111 | 4111 |
+| `scen06` | 0 | 0 | 0 | 0 |
+| `graph11` | 0 | 2553 | 2556 | 2558 |
+| `scen08` | 0 | 5 | 4 | 5 |
+| `graph13` | 0 | 8688 | 8704 | 8713 |
+| `scen07` | 0 | 10000 | 9798 | 10000 |
+| `CELAR6-SUB2`, `CELAR7-SUB4` | 0 | 0 | 0 | 0 |
+
+The "rows only" column is the previous commit, whose F∅IC made no improving
+pass. The bounds of a single directional pass land between FDAC and EDAC; the
+SPOT5 instances `505` and `29` stay furthest below EDAC. On `graph11`/`graph13`
+the first VAC step used to jump from 0 to 1000; now the loop starts at the
+preprocessing bound.
+
+The VAC fixpoint changes too (dyadic, default settings):
+
+| instance | before: bound, it., ticks | after: bound, it., ticks |
+|---|---|---|
+| `404` | 67, 38, 1.87 M | 67, 9, 2.04 M |
+| `505` | 12118.5, 75, 23.5 M | 12118.33, 29, 30.6 M |
+| `1401` | 146646.6, 158, 421 M | 161219.7, 28, 247 M |
+| `28` | 94057.2, 114, 63.7 M | 104567.5, 5, 23.2 M |
+| `29` | 7038.5, 35, 2.39 M | 7038.5, 9, 1.86 M |
+| `graph05` | 221, 6, 354 M | 221, 5, 540 M |
+| `graph06` | 4123, 18, 1.17 G | 4123, 29, 2.02 G |
+| `scen06` | 3.3281, 207, 2.80 G | 2.8973, 150, 2.53 G |
+
+VAC is a local fixpoint, and the starting dual picks which one: `1401` ends
+10% higher and `28` 11% higher, `scen06` 13% lower, `505` 1/6 lower. `graph05`
+and `graph06` spend more ticks to reach the same bound. The pass itself is
+cheap: 0.36 M ticks on `404`, 17.6 M on `1401`. Wall-clock timings are owed,
+like those of the previous entries.
+
+The `rc0` move onto the other values (via the normalization row) never fires
+on these first solves, where no value indicator has `rc0 > 0` yet. It matters
+for a warm start. `TABLE_FOIC_ALPHA` and `DUAL_STEP_ALPHA` are uncalibrated.
+
+Checked: `--pure-lp --verify-dual` in a debug build on `404`, `29`, `28`, `505`
+and `1401` (exact dual identity after every iteration); the brute-force WCSP
+bound test; a new test that one pass reaches the optimum 3 on a two-function
+instance where the rows alone give 0; and 3000 isolated fuzz runs per backend
+plus 1000 FFI runs, 0 failures.

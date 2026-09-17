@@ -45,6 +45,7 @@ use crate::scalar::ActiveScalar;
 use crate::sparse::VariableIndex;
 use crate::ticks::TickCounter;
 use crate::trail::{PropQueue, Trail};
+use crate::vac::DualSteps;
 
 /// Virtual seed encoding shared with the VAC loop: fixed to 1.
 pub const SEED_ONE: i8 = 1;
@@ -150,6 +151,10 @@ pub trait GroupPropagator {
         io: &mut GroupIo<'_>,
     ) -> Option<(ConstraintId, ConflictKind)>;
 
+    /// One pass of dual improvement over the owned rows before the VAC loop,
+    /// made of single-row multiplier steps. The row-by-row F∅IC runs after it.
+    fn tighten(&mut self, _steps: &mut DualSteps<'_>) {}
+
     /// Explain a `GroupExplained { rule }` propagation of `pivot` (with its
     /// coefficient in the direction) on row `c`, or the conflict on `c` when
     /// `pivot` is `None`, using literals fixed before trail entry `end`.
@@ -254,6 +259,12 @@ impl GroupPropagators {
         }
         for group in &mut self.groups {
             group.patch_base(changes, root_trail, seeds, ticks);
+        }
+    }
+
+    pub fn tighten(&mut self, steps: &mut DualSteps<'_>) {
+        for group in &mut self.groups {
+            group.tighten(steps);
         }
     }
 

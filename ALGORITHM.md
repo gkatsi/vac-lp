@@ -251,8 +251,9 @@ each column by its Boolean domain directly.
 
 ### 6.2 F∅IC Preprocessing
 
-Before the VAC loop, the solver applies single-constraint dual improvements in
-the style of F∅IC:
+Before the VAC loop, each group propagator makes one pass of its own dual
+improvements (§7.4; for tables, §7.5). The solver then applies single-constraint
+dual improvements in the style of F∅IC:
 
 - constraints are examined independently in `ConstraintId` order
 - the corresponding continuous knapsack relaxation is solved
@@ -420,7 +421,12 @@ original rows. The VAC loop knows only the interface:
 - above the root it runs when scheduled, alternating with the row queues until
   both are empty;
 - guided replay hands a recorded propagation back to its owner with the rule
-  tag it recorded.
+  tag it recorded;
+- before the row-by-row F∅IC it may make one pass of dual improvements over its
+  rows, as a sequence of single-row multiplier steps. Each step is checked like
+  a row's F∅IC step: it is refused, leaving the dual unchanged, when an update
+  is not representable or when it would lower the bound. Reduced-cost fixing
+  follows each step.
 
 A propagation above the root has kind `Group { rule }` or
 `GroupExplained { rule }`, where `rule` is the propagator's own tag. For
@@ -485,6 +491,32 @@ row per tuple regardless of the direction subtracts a shared row once for every
 value it explains; the surplus weight on its other tuples cuts the step to
 almost nothing (NOTEBOOK.md, "Table propagation for WCSP cost functions"). A
 support conflict is explained the same way, without the pivot row.
+
+**F∅IC.** Before the row-by-row F∅IC, the table makes one pass over its cost
+functions. Each cost function has a *target*: the scope position whose value
+indicators have the largest variable index. Cost functions are processed in
+increasing order of their target, so cost moves toward later variables. For a
+cost function with target `τ`, write `c(x) = rc1(x)` for a value indicator (0 if
+the root closure fixed it) and `c(y_t) = −rc_signed(y_t)` for a tuple indicator.
+Tuples whose indicator the root closure fixed to 0 are ignored.
+
+1. For each value `a` of the target,
+   `p(a) = max(0, min_{t : t_τ = a} [c(y_t) + Σ_{k ≠ τ} c(x_{k,t_k})])`.
+2. For each other position `k` in order, and each value `b`, extend
+   `E = min(c(x_{k,b}), max(0, max_{t : t_k = b} [p(t_τ) − c(y_t) − R_k(t)]))`
+   from `x_{k,b}` into its tuples: multiplier `−E` on `R_{k,b}`. `R_k(t)` is the
+   sum of `c(x)` over the positions after `k`, excluding `τ`. This keeps
+   `c(y_t) + R(t) ≥ p(t_τ)` for every tuple, and extends no more than needed.
+3. Project `p(a)` onto `x_{τ,a}`: multiplier `+p(a)` on `R_{τ,a}`.
+
+The unary projection into the bound, through the normalization rows, is left to
+the row-by-row F∅IC that follows. Before step 1, an `rc0` on the value
+indicators of a non-target position is moved onto the `rc1` of the other values:
+multiplier `−q` on the normalization row, with `q` the largest `rc0` on it. This
+loses no bound, since at most one value is 1. A refused step ends the pass on
+that cost function; the steps already taken leave the bound where it was. The
+pass is not repeated. Iterating directional moves on non-binary cost functions,
+as in EDAC, need not converge.
 
 ## 8. Propagation Reasons and Chronology
 

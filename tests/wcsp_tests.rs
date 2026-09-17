@@ -3,7 +3,7 @@
 use vac_lp::lp_parser::{parse_lp, write_lp};
 use vac_lp::model::{ConstraintId, Model, VarId};
 use vac_lp::rational::Rational;
-use vac_lp::solver::{MisuseError, SolveResult, Solver};
+use vac_lp::solver::{IterPhase, MisuseError, SolveResult, Solver};
 use vac_lp::wcsp::{
     EncodeOptions, LocalPolytope, Wcsp, WcspError, encode_local_polytope, is_wcsp_path, parse_wcsp,
 };
@@ -468,4 +468,42 @@ fn the_root_closure_revisits_a_row_after_a_later_row_fixes_its_tuple() {
     assert_eq!(solver.solve(), SolveResult::VACConsistent);
     assert_eq!(solver.crisp_closure()[x[0].0 as usize], Some(true));
     assert_eq!(solver.lower_bound(), Rational::from(3));
+}
+
+/// The bound after preprocessing, before the VAC loop: the last F∅IC event.
+fn foic_bound(text: &str, tables: bool) -> Rational {
+    let (_, model, polytope) = encode(text);
+    let mut solver = Solver::from_model_with_budget(model, u64::MAX);
+    solver.set_pure_lp(true);
+    solver.set_verify_dual_each_iteration(true);
+    if tables {
+        declare_tables(&mut solver, &polytope);
+    }
+    let mut bound = Rational::from(0);
+    let mut in_foic = true;
+    solver.solve_verbose(|info| {
+        if in_foic && matches!(info.phase, IterPhase::Foic) {
+            bound = info.bound;
+        } else {
+            in_foic = false;
+        }
+    });
+    bound + Rational::from(polytope.objective_offset)
+}
+
+#[test]
+fn table_foic_moves_the_least_tuple_cost_into_the_bound() {
+    // One binary cost function whose tuples all cost at least 2, and a
+    // ternary one whose least tuple costs 1 once the binary costs are moved.
+    let text = "foic 3 2 2 10
+     2 2 2
+     2 0 1 4 4
+     0 0 2
+     0 1 3
+     1 0 5
+     1 1 2
+     3 0 1 2 1 1
+     1 1 1 7";
+    assert_eq!(foic_bound(text, true), Rational::from(3));
+    assert_eq!(foic_bound(text, false), Rational::from(0));
 }
