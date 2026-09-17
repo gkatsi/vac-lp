@@ -3608,7 +3608,7 @@ VAC is a local fixpoint, and the starting dual picks which one: `1401` ends
 10% higher and `28` 11% higher, `scen06` 13% lower, `505` 1/6 lower. `graph05`
 and `graph06` spend more ticks to reach the same bound. The pass itself is
 cheap: 0.36 M ticks on `404`, 17.6 M on `1401`. Wall-clock timings are owed,
-like those of the previous entries.
+like those of the previous entries (see the timings entry below).
 
 The `rc0` move onto the other values (via the normalization row) never fires
 on these first solves, where no value indicator has `rc0 > 0` yet. It matters
@@ -3619,3 +3619,55 @@ and `1401` (exact dual identity after every iteration); the brute-force WCSP
 bound test; a new test that one pass reaches the optimum 3 on a two-function
 instance where the rows alone give 0; and 3000 isolated fuzz runs per backend
 plus 1000 FFI runs, 0 failures.
+
+### Wall-clock timings of the last three commits, with HiGHS and toulbar2 (2026-09-17)
+
+Sequential runs pinned to one performance core (`taskset -c 2`), 600 s limit,
+dyadic backend. The machine ran a video call during the HiGHS half, so read
+the times as orders of magnitude. vac-lp and toulbar2 times exclude parsing;
+HiGHS's is its reported run time. `ec36e949` is table propagation with
+support counts, `626761de` puts tuple indicators on the trail behind the
+propagator interface, `f85d1e17` adds the table F∅IC.
+
+HiGHS 1.14 solved the LP that `--write-lp` writes (the same local polytope,
+hard tuples omitted), default options with `--parallel off`. On a time-out
+the column gives the dual simplex objective when it stopped, not the LP
+optimum. toulbar2 is `-A -bt=0 -e=0 -dee=0`, and `-C=1000000` for the second
+column.
+
+| instance | HiGHS: LP opt, time | tb2 `-A` | tb2 `-A -C 1e6` | `ec36e949` | `626761de` | `f85d1e17` |
+|---|---|---|---|---|---|---|
+| `404` | 67, 0.04 s | 66, 0.003 s | 66, 0.006 s | 67, 0.003 s | 67, 0.003 s | 67, 0.003 s |
+| `505` | 12118.5, 0.85 s | 12116, 0.018 s | 12118, 0.029 s | 12118.5, 0.017 s | 12118.5, 0.018 s | 12118.33, 0.023 s |
+| `29` | 7038.5, 0.04 s | 7035, 0.003 s | 7038, 0.005 s | 7038.5, 0.002 s | 7038.5, 0.003 s | 7038.5, 0.002 s |
+| `28` | 105067.5, 1.5 s | 104066, 0.10 s | 104067, 0.17 s | 101380, 0.037 s | 94057.2, 0.062 s | 104567.5, 0.027 s |
+| `1401` | 165553, 131 s | 165552, 0.41 s | 165553, 0.81 s | 142769.7, 0.22 s | 146646.6, 0.29 s | 161219.7, 0.17 s |
+| `CELAR6-SUB0` | 0, 16 s | 0, 0.016 s | 0, 0.020 s | 0, 0.034 s | 0, 0.034 s | 0, 0.040 s |
+| `CELAR6-SUB2` | 0, 26 s | 0, 0.028 s | 0, 0.033 s | 0, 0.063 s | 0, 0.065 s | 0, 0.074 s |
+| `CELAR7-SUB4` | 0, 95 s | 0, 0.039 s | 0, 0.048 s | 0, 0.084 s | 0, 0.084 s | 0, 0.107 s |
+| `graph05` | 221, 13 s | 221, 0.094 s | 221, 0.099 s | 221, 0.28 s | 221, 0.31 s | 221, 0.49 s |
+| `graph06` | 4123, 188 s | 4123, 0.19 s | 4123, 0.21 s | 4123, 0.80 s | 4123, 0.95 s | 4123, 1.56 s |
+| `scen06` | 3.5, 583 s | 0, 0.094 s | 2, 0.17 s | 3.245, 0.82 s | 3.328, 1.99 s | 2.897, 1.91 s |
+| `graph11` | ≥2820, time-out | 2684, 0.57 s | 2827, 13 s | 2829.8, 222 s | 2830.1, time-out | 2833.4, time-out |
+| `scen08` | ≥5.0, time-out | 11, 0.71 s | 38, 9.2 s | 38.18, 35 s | 31.02, 29 s | 29.62, 75 s |
+| `graph13` | ≥9182, time-out | 9176, 2.2 s | 9342, 30 s | 9359.8, 553 s | 9372.6, time-out | 9332.9, time-out |
+| `scen07` | ≥10927, time-out | 28499, 2.3 s | 28885, 10 s | 29231.4, 258 s | 29077.0, time-out | 30114.5, time-out |
+
+Orders of magnitude:
+
+- HiGHS is 10–1000× slower than either VAC solver wherever it finishes, and
+  on the four large CELAR instances it is still far below the VAC bounds after
+  600 s (`scen07`: 10927 against 28499–30115).
+- toulbar2 `-A` is the fastest everywhere. On the small instances vac-lp is
+  within 1–10× of it with a bound at least as high, except `1401` and `28`,
+  where toulbar2 ends at the LP optimum and vac-lp stops below.
+- On the large instances vac-lp takes minutes where toulbar2 `-C 1e6` takes
+  10–30 s, for a bound up to 4% higher.
+
+Per iteration, putting tuple indicators on the trail is the regression:
+`graph11` goes from 22.6 ms to 59 ms per VAC iteration (9798 → 10168
+iterations in 222 s → 600 s), `graph13` and `scen07` about 3×. On `graph06`
+the same change had cost only 1.12× cycles. The F∅IC changes where the loop
+ends, not its per-iteration cost: it reaches `ec36e949`'s final bound on
+`graph11` at 281 s, never on `scen08` or `graph13`. On `scen07` it reaches
+29077 (`626761de`'s bound at 600 s) at 33 s, against 42 s for `ec36e949`. Not yet profiled.
