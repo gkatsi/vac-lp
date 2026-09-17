@@ -3716,3 +3716,34 @@ most of those tuples are already 0. The other half is the support check for
 each tuple just removed (its entries, and whether another row used it as its
 support). All three costs grow with the number of tuple entries on the trail,
 which is why `graph06` showed 1.12× and `graph11` 2.6×.
+
+### Pedigree: the ternary tables (2026-09-17)
+
+No instance in the local CFN corpus has a cost function of arity above 3.
+Ternary tables occur only in SPOT5 (domains of 4, at most 64 tuples) and
+Pedigree (nearly every cost function ternary, domains up to 28, tables up to
+21952 tuples on `moissac2`). A baseline on the ten Pedigree instances, one
+core, quiet machine. Each cell is the bound and the time: vac-lp's `Time`,
+toulbar2's preprocessing time, HiGHS's run time.
+
+| instance | HiGHS | tb2 -A | tb2 -A -C 1e6 | `ec36e949` | `f85d1e17` |
+|---|---|---|---|---|---|
+| `moissac1` | 0, 0.03 s | 0, 0.007 s | 0, 0.010 s | 0, 0.006 s | 0, 0.004 s |
+| `moissac4` | 0, 0.03 s | 0, 0.006 s | 0, 0.010 s | 0, 0.001 s | 0, 0.001 s |
+| `moissac3` | 0, 0.10 s | 0, 0.011 s | 0, 0.017 s | 0, 0.003 s | 0, 0.004 s |
+| `moissac2` | 0, 3.5 s | 0, 0.72 s | 0, 0.75 s | 0, 0.094 s | 0, 0.14 s |
+| `langladeM7` | 23, 1.1 s | 23, 0.088 s | 23, 0.19 s | 23, 0.045 s | 23, 0.076 s |
+| `langladeM2` | 90.5, 4.8 s | 86, 0.31 s | 86, 0.40 s | 90.5, 0.24 s | 90.5, 0.35 s |
+| `langladeM4` | 48, 4.0 s | 42, 0.26 s | 42, 0.33 s | 48, 0.27 s | 48, 0.40 s |
+| `langladeM9` | 24, 10.9 s | 22, 0.66 s | 22, 0.77 s | 24, 0.26 s | 24, 0.44 s |
+| `langlade3` | 39, 6.6 s | 34, 0.70 s | 34, 0.78 s | 39, 0.37 s | 39, 0.66 s |
+| `berrichon1` | time limit | 23, 2.7 s | 23, 3.7 s | 23, 1.05 s | 23, 1.19 s |
+
+- Every vac-lp run reaches the LP optimum where HiGHS has one, and ends at or
+  above toulbar2's bound, in about the same time as toulbar2. These instances
+  are easy for both: the difficulty seen on CELAR does not show up.
+- `f85d1e17` (tuple indicators on the trail, table F∅IC) is 1.1–1.8× slower
+  than `ec36e949`, with fewer iterations (45 against 94 on `langladeM2`).
+- Loading dominates the larger instances: `berrichon1` takes 3.4 s of wall
+  time and 1.75 GB (2.29 million variables, almost all tuple indicators),
+  against 218 MB for toulbar2.
