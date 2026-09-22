@@ -4196,8 +4196,9 @@ Every build reaches the same bound on every instance.
 
 - **Against the old table (`0e99e781`).** Where the VAC loop runs, the current
   code is 2–9% faster. Where it does not run (moissac, 0 iterations), it is
-  2–3% slower. Those runs are loading and preprocessing only, and the
-  difference there is layout at solve time: the watch index and the queue.
+  2–3% slower. Those runs are loading and preprocessing only. The likely
+  cause is the setup the layer adds per solve (the watch index and the
+  queue), but that was not profiled.
 - **Against the first propagator (`ec36e949`).** On the langlade instances the
   current code is still 14–25% slower, although it needs fewer iterations on
   all of them but langlade3. That build is the one that never wrote
