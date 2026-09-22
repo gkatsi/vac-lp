@@ -10,12 +10,15 @@
 \ (re-introducing x0), alternating with opposite-sign multipliers forever:
 \ the direction grew unboundedly while the rhs never moved, and solve() hung.
 \
-\ The fix scopes the fixpoint scan to the root BC closure (whose literals CA
-\ folds as crisp facts rather than resolving); working-trail propagation keeps
-\ the entry-state scan, whose cascades complete through the knapsack step —
-\ the reason shapes CA is built to consume. This instance must converge
-\ (bound 5/3, LP optimum) in bounded time; a hang here means a fixpoint-style
-\ scan leaked back into a conflict-analysis-reason path.
+\ The cause was a reason that used a literal forced after it: x2 was resolved
+\ through the equality as though x0 were its premise, although x0 was forced
+\ after x2. Conflict analysis has since been made chronological (resolution
+\ marks only literals fixed before a reason's call), which rules this out, as
+\ it does in ordinary pseudo-Boolean conflict analysis. The fixpoint scan is
+\ still confined to the root BC closure, whose literals conflict analysis
+\ folds rather than resolving: above the root a cascade forcing has no reason
+\ before its call's cutoff. This instance must converge (bound 5/3, LP
+\ optimum) in bounded time.
 \
 \ Bound checked by tests/integration_tests.rs
 \ (regression_test_instances_match_expected_bounds).
