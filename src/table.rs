@@ -54,7 +54,7 @@ use crate::conflict::ReasonRows;
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
 use crate::propagation::GROUP_LEVEL;
-use crate::propagator::{Io, PropagatorKind, SEED_ONE, SEED_ZERO};
+use crate::propagator::{Io, PropagatorKind, Registry, SEED_ONE, SEED_ZERO, Watch, WatchIndex};
 use crate::queue::{PropId, PropQueue};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
@@ -72,6 +72,9 @@ use crate::trail::{PropagationKind, Reason, Trail};
 use crate::vac::DualSteps;
 
 const NONE: u32 = u32::MAX;
+/// Payload of a table's watch on its group of tuple indicators, where a
+/// value-indicator watch carries its member row.
+const TUPLE_WATCH: u32 = u32::MAX;
 
 /// Rule tag: the tuples of a row whose value indicator is 0 are fixed to 0.
 pub const RULE_REMOVE: u8 = 0;
@@ -420,34 +423,72 @@ impl TableGroups {
         }
     }
 
-    /// Record that `j` was fixed to `value` on the trail being propagated.
+    /// Deliver the fixing of `j` to `value` to this family's `watches` on `j`
+    /// or on its group.
     ///
     /// In root mode every fixing of a member variable schedules its rows. In the
     /// working propagation only a value indicator fixed to 0 is an event: it
     /// removes the tuples of its rows.
     #[inline]
-    fn notify_fix(&mut self, j: VarId, value: bool, queue: &mut PropQueue) {
-        let idx = j.0 as usize;
-        if self.root_mode {
-            if let Some(&t) = self.tuple_of_var.get(idx)
-                && t != NONE
-            {
-                for i in self.tuple_entry_range(t) {
-                    let r = self.entry_row[self.tuple_entries[i] as usize];
-                    self.mark_pending(r, queue);
+    fn notify(&mut self, j: VarId, value: bool, watches: &[Watch], queue: &mut PropQueue) {
+        for w in watches {
+            if w.data == TUPLE_WATCH {
+                // A tuple indicator: its rows are the entries of its tuple.
+                if self.root_mode {
+                    let t = self.tuple_of_var[j.0 as usize];
+                    for i in self.tuple_entry_range(t) {
+                        let r = self.entry_row[self.tuple_entries[i] as usize];
+                        self.mark_pending(r, queue);
+                    }
                 }
-                return;
+            } else if self.root_mode || !value {
+                self.mark_pending(w.data, queue);
             }
-        } else if value {
-            return;
         }
-        if idx + 1 < self.value_row_start.len() {
-            let start = self.value_row_start[idx] as usize;
-            let end = self.value_row_start[idx + 1] as usize;
-            for i in start..end {
-                let r = self.value_rows[i];
-                self.mark_pending(r, queue);
-            }
+    }
+
+    /// Deliver a fixing this family made to its own watches.
+    #[inline]
+    fn notify_own(&mut self, j: VarId, value: bool, watches: &WatchIndex, queue: &mut PropQueue) {
+        let own = self.first_prop..self.first_prop + self.num_groups() as u32;
+        self.notify(
+            j,
+            value,
+            WatchIndex::run(watches.on_var(j), own.clone()),
+            queue,
+        );
+        self.notify(
+            j,
+            value,
+            WatchIndex::run(watches.on_group_of(j), own),
+            queue,
+        );
+    }
+
+    /// A watch on each member row's value indicator, with the row as payload,
+    /// in row order; one group per cost function over its tuple indicators.
+    fn register(&self, reg: &mut Registry) {
+        for (r, &x) in self.row_value_var.iter().enumerate() {
+            let prop = PropId(self.first_prop + self.row_group[r]);
+            reg.watch(
+                x,
+                Watch {
+                    prop,
+                    data: r as u32,
+                },
+            );
+        }
+        for g in 0..self.num_groups() {
+            let tuples = self.group_tuple_start[g] as usize..self.group_tuple_start[g + 1] as usize;
+            let group = reg.group(tuples.map(|t| self.tuple_var[t]));
+            let prop = PropId(self.first_prop + g as u32);
+            reg.watch_group(
+                group,
+                Watch {
+                    prop,
+                    data: TUPLE_WATCH,
+                },
+            );
         }
     }
 
@@ -563,7 +604,7 @@ impl TableGroups {
         let c = self.row_constraint[r as usize];
         crate::debug_eprintln!("[TABLE] C{} ({:?}) → x{}={}", c.0, kind, j.0, value as u8);
         io.push(j, value, c, kind, antecedent_end);
-        self.notify_fix(j, value, io.queue);
+        self.notify_own(j, value, io.watches, io.queue);
     }
 
     // ── Root closure ─────────────────────────────────────────────────────────
@@ -1415,8 +1456,12 @@ impl PropagatorKind for TableGroups {
         self.first_prop = first;
     }
 
-    fn notify_fix(&mut self, j: VarId, value: bool, queue: &mut PropQueue) {
-        TableGroups::notify_fix(self, j, value, queue)
+    fn register(&self, reg: &mut Registry) {
+        TableGroups::register(self, reg)
+    }
+
+    fn notify(&mut self, j: VarId, value: bool, watches: &[Watch], queue: &mut PropQueue) {
+        TableGroups::notify(self, j, value, watches, queue)
     }
 
     fn begin_root(&mut self, all: bool, queue: &mut PropQueue) {

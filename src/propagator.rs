@@ -21,8 +21,11 @@
 //! The contract, in the order the VAC loop uses it:
 //!
 //! - **Events.** Every fixing of a variable on the trail being propagated is
-//!   reported through [`notify_fix`](PropagatorKind::notify_fix), whichever
-//!   propagator made it, with the queue to schedule instances on.
+//!   delivered through [`notify`](PropagatorKind::notify) to the instances
+//!   that [registered](PropagatorKind::register) a watch on the variable or on
+//!   its group, whichever propagator made it, with the queue to schedule
+//!   instances on. A family delivers the fixings it makes to itself, through
+//!   the index in its [`Io`]; the engine delivers them to the others.
 //! - **Root closure.** [`begin_root`](PropagatorKind::begin_root) starts bound
 //!   consistency on the root trail; `all` asks for every owned row to be
 //!   scheduled. Propagations there have kind
@@ -76,12 +79,15 @@ pub struct Io<'a> {
     pub queue: &'a mut PropQueue,
     pub rc: &'a ReducedCosts,
     pub ticks: &'a mut TickCounter,
+    /// Who watches what, for a family delivering its own fixings to itself.
+    pub watches: &'a WatchIndex,
 }
 
 impl Io<'_> {
     /// Fix `j` to `value` on the trail as a propagation of row `c`, patch the
     /// working slack and enqueue bound consistency on the rows containing `j`.
-    /// The caller notifies the families.
+    /// The caller delivers the fixing to its own family's watches; the engine
+    /// delivers it to the other families when the call returns.
     pub fn push(
         &mut self,
         j: VarId,
@@ -132,8 +138,15 @@ pub trait PropagatorKind {
     /// per solve, before anything is enqueued.
     fn set_first_prop(&mut self, first: u32);
 
-    /// `j` was fixed to `value` on the trail being propagated.
-    fn notify_fix(&mut self, j: VarId, value: bool, queue: &mut PropQueue);
+    /// Register the family's watches: on variables, and on groups of
+    /// variables it declares. Called once per solve, after
+    /// [`set_first_prop`](Self::set_first_prop).
+    fn register(&self, reg: &mut Registry);
+
+    /// `j` was fixed to `value` on the trail being propagated. `watches` is
+    /// this family's run of the watches on `j`, or on `j`'s group; the family
+    /// decides which of its instances to enqueue, and at which level.
+    fn notify(&mut self, j: VarId, value: bool, watches: &[Watch], queue: &mut PropQueue);
 
     /// Start a root closure pass: discard scheduled work, and with `all`
     /// schedule every owned row.
@@ -187,18 +200,191 @@ pub trait PropagatorKind {
     ) -> Option<()>;
 }
 
+// ── Watch index ──────────────────────────────────────────────────────────────
+
+/// A registration: the instance a fixing wakes, and a payload its family
+/// chooses (for a table, the member row). Stored as-is in the index, so a
+/// family is handed its registrations as a slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Watch {
+    pub prop: PropId,
+    pub data: u32,
+}
+
+const NO_GROUP: u32 = u32::MAX;
+
+/// Which instances each fixing wakes, for every family but the linear rows
+/// (which use the column index of their matrix). Two indexes over variables:
+///
+/// - the **variable watches**, a CSC of [`Watch`]es per variable;
+/// - the **group watches**: a variable may belong to one *group* (for a table,
+///   the tuple indicators of one cost function), and a fixing of it wakes the
+///   watchers of its group. A constraint over many variables of one group
+///   registers once on the group rather than once per variable.
+///
+/// Each list is sorted by family, so a fixing is delivered in one call per
+/// (list, family) run. Built once per solve, after the PropIds are laid out.
+#[derive(Default)]
+pub struct WatchIndex {
+    var_start: Vec<u32>,
+    var_watches: Vec<Watch>,
+    group_of_var: Vec<u32>,
+    group_start: Vec<u32>,
+    group_watches: Vec<Watch>,
+}
+
+impl WatchIndex {
+    /// The watches on `j`.
+    #[inline]
+    pub fn on_var(&self, j: VarId) -> &[Watch] {
+        let idx = j.0 as usize;
+        match self.var_start.get(idx + 1) {
+            Some(&end) => &self.var_watches[self.var_start[idx] as usize..end as usize],
+            None => &[],
+        }
+    }
+
+    /// The watches on the group of `j`, if it belongs to one.
+    #[inline]
+    pub fn on_group_of(&self, j: VarId) -> &[Watch] {
+        match self.group_of_var.get(j.0 as usize) {
+            Some(&g) if g != NO_GROUP => {
+                let g = g as usize;
+                &self.group_watches[self.group_start[g] as usize..self.group_start[g + 1] as usize]
+            }
+            _ => &[],
+        }
+    }
+
+    /// The run of `list` whose instances are in `props`: a family's own
+    /// registrations, found without knowing where the other families' are.
+    #[inline]
+    pub fn run(list: &[Watch], props: std::ops::Range<u32>) -> &[Watch] {
+        let start = list
+            .iter()
+            .position(|w| props.contains(&w.prop.0))
+            .unwrap_or(list.len());
+        let len = list[start..]
+            .iter()
+            .position(|w| !props.contains(&w.prop.0))
+            .unwrap_or(list.len() - start);
+        &list[start..start + len]
+    }
+}
+
+/// Collects the registrations of every family at layout.
+#[derive(Default)]
+pub struct Registry {
+    num_vars: usize,
+    vars: Vec<(u32, Watch)>,
+    group_of_var: Vec<u32>,
+    num_groups: u32,
+    groups: Vec<(u32, Watch)>,
+}
+
+/// A group of variables declared through [`Registry::group`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupId(u32);
+
+impl Registry {
+    fn begin(&mut self, num_vars: usize) {
+        self.num_vars = num_vars;
+        self.vars.clear();
+        self.groups.clear();
+        self.group_of_var.clear();
+        self.group_of_var.resize(num_vars, NO_GROUP);
+        self.num_groups = 0;
+    }
+
+    /// Wake `w.prop` on every fixing of `j`.
+    pub fn watch(&mut self, j: VarId, w: Watch) {
+        self.vars.push((j.0, w));
+    }
+
+    /// Declare a group of variables. A variable belongs to at most one group.
+    pub fn group(&mut self, vars: impl IntoIterator<Item = VarId>) -> GroupId {
+        let g = self.num_groups;
+        self.num_groups += 1;
+        for j in vars {
+            let slot = &mut self.group_of_var[j.0 as usize];
+            assert_eq!(*slot, NO_GROUP, "x{} is in two watch groups", j.0);
+            *slot = g;
+        }
+        GroupId(g)
+    }
+
+    /// Wake `w.prop` on every fixing of a variable of `group`.
+    pub fn watch_group(&mut self, group: GroupId, w: Watch) {
+        self.groups.push((group.0, w));
+    }
+
+    /// Bucket the registrations into `index`, stably: families register in
+    /// PropId order, so each list comes out sorted by family, and within a
+    /// family in registration order.
+    fn finish(&mut self, index: &mut WatchIndex) {
+        fn bucket(n: usize, items: &[(u32, Watch)], start: &mut Vec<u32>, out: &mut Vec<Watch>) {
+            start.clear();
+            start.resize(n + 1, 0);
+            for &(k, _) in items {
+                start[k as usize + 1] += 1;
+            }
+            for k in 0..n {
+                start[k + 1] += start[k];
+            }
+            out.clear();
+            out.resize(
+                items.len(),
+                Watch {
+                    prop: PropId(0),
+                    data: 0,
+                },
+            );
+            let mut fill: Vec<u32> = start[..n].to_vec();
+            for &(k, w) in items {
+                out[fill[k as usize] as usize] = w;
+                fill[k as usize] += 1;
+            }
+        }
+        bucket(
+            self.num_vars,
+            &self.vars,
+            &mut index.var_start,
+            &mut index.var_watches,
+        );
+        bucket(
+            self.num_groups as usize,
+            &self.groups,
+            &mut index.group_start,
+            &mut index.group_watches,
+        );
+        std::mem::swap(&mut index.group_of_var, &mut self.group_of_var);
+    }
+}
+
 const NO_OWNER: u8 = u8::MAX;
 
-/// The families of propagators of a model, other than the linear rows, and
-/// the layout of every instance's PropId.
+/// The families of propagators of a model, other than the linear rows, the
+/// layout of every instance's PropId, and the watch index that delivers
+/// fixings to them.
 #[derive(Default)]
 pub struct Propagators {
+    families: Families,
+    index: WatchIndex,
+    registry: Registry,
+}
+
+/// The families themselves, apart from the watch index so that a running
+/// family can read the index through its [`Io`].
+#[derive(Default)]
+pub struct Families {
     kinds: Vec<Box<dyn PropagatorKind>>,
     /// First PropId of each family, increasing. The linear rows' instances are
     /// `0..rows_end`.
     first: Vec<u32>,
     rows_end: u32,
     num_props: usize,
+    /// The family of each instance from `rows_end` on.
+    kind: Vec<u8>,
     /// Whether each constraint is owned by some family.
     owned: Vec<bool>,
     /// The family owning each constraint, or `NO_OWNER`.
@@ -213,97 +399,104 @@ impl Propagators {
 
     /// Add a family. Its rows must not be owned by another one.
     pub fn push(&mut self, kind: Box<dyn PropagatorKind>) {
-        let index = self.kinds.len();
+        let f = &mut self.families;
+        let index = f.kinds.len();
         assert!(index < NO_OWNER as usize, "too many propagator families");
         let mask = kind.owned_rows();
-        if self.owned.len() < mask.len() {
-            self.owned.resize(mask.len(), false);
-            self.owner.resize(mask.len(), NO_OWNER);
+        if f.owned.len() < mask.len() {
+            f.owned.resize(mask.len(), false);
+            f.owner.resize(mask.len(), NO_OWNER);
         }
         for (c, &owned) in mask.iter().enumerate() {
             if owned {
-                assert!(!self.owned[c], "row C{c} owned by two propagator families");
-                self.owned[c] = true;
-                self.owner[c] = index as u8;
+                assert!(!f.owned[c], "row C{c} owned by two propagator families");
+                f.owned[c] = true;
+                f.owner[c] = index as u8;
             }
         }
-        self.kinds.push(kind);
-        self.first.push(0);
+        f.kinds.push(kind);
+        f.first.push(0);
     }
 
     pub fn is_empty(&self) -> bool {
-        self.kinds.is_empty()
+        self.families.kinds.is_empty()
     }
 
-    /// Lay out the PropIds of `num_rows` linear rows, then of each family.
-    /// Once per solve, before any queue is built.
-    pub fn layout(&mut self, num_rows: usize) {
+    /// Lay out the PropIds of `num_rows` linear rows, then of each family, and
+    /// build the watch index over `num_vars` variables. Once per solve, before
+    /// any queue is built.
+    pub fn layout(&mut self, num_rows: usize, num_vars: usize) {
+        let f = &mut self.families;
         let mut next = u32::try_from(ROW_PROPS * num_rows).expect("PropIds must fit in u32");
-        self.rows_end = next;
-        for (kind, first) in self.kinds.iter_mut().zip(&mut self.first) {
+        f.rows_end = next;
+        f.kind.clear();
+        for (k, (kind, first)) in f.kinds.iter_mut().zip(&mut f.first).enumerate() {
             *first = next;
             kind.set_first_prop(next);
+            let n = kind.num_props();
+            f.kind.extend(std::iter::repeat_n(k as u8, n));
             next = next
-                .checked_add(u32::try_from(kind.num_props()).expect("PropIds must fit in u32"))
+                .checked_add(u32::try_from(n).expect("PropIds must fit in u32"))
                 .expect("PropIds must fit in u32");
         }
-        self.num_props = next as usize;
+        f.num_props = next as usize;
+
+        self.registry.begin(num_vars);
+        for kind in &f.kinds {
+            kind.register(&mut self.registry);
+        }
+        self.registry.finish(&mut self.index);
     }
 
     /// A queue over every instance laid out by [`layout`](Self::layout).
     pub fn new_queue(&self) -> PropQueue {
-        PropQueue::new(self.num_props, NUM_LEVELS)
+        PropQueue::new(self.families.num_props, NUM_LEVELS)
     }
 
     /// Whether `p` is a linear row's instance.
     #[inline]
     pub fn is_row_prop(&self, p: PropId) -> bool {
-        p.0 < self.rows_end
+        p.0 < self.families.rows_end
     }
 
-    /// The family of a non-row instance.
+    /// The families, and the watch index to build their [`Io`] with.
     #[inline]
-    fn family_of(&self, p: PropId) -> usize {
-        debug_assert!(!self.is_row_prop(p));
-        self.first
-            .iter()
-            .rposition(|&f| f <= p.0)
-            .expect("a laid-out PropId")
+    pub fn split(&mut self) -> (&mut Families, &WatchIndex) {
+        (&mut self.families, &self.index)
     }
 
     /// Per-constraint ownership mask (may be shorter than the number of
     /// constraints, or empty).
     pub fn owned_rows(&self) -> &[bool] {
-        &self.owned
+        &self.families.owned
     }
 
     #[inline]
     pub fn is_owned(&self, c: ConstraintId) -> bool {
-        self.owned.get(c.0 as usize).copied().unwrap_or(false)
+        self.families
+            .owned
+            .get(c.0 as usize)
+            .copied()
+            .unwrap_or(false)
     }
 
-    fn owner_index(&self, c: ConstraintId) -> usize {
-        let index = self.owner[c.0 as usize];
-        debug_assert_ne!(index, NO_OWNER, "C{} has no propagator family", c.0);
-        index as usize
-    }
-
-    /// `j` was fixed to `value` by a row propagator (or a seed).
+    /// `j` was fixed to `value` by a linear row (or a seed): wake its watchers.
     #[inline]
     pub fn notify_fix(&mut self, j: VarId, value: bool, queue: &mut PropQueue) {
-        for kind in &mut self.kinds {
-            kind.notify_fix(j, value, queue);
+        if self.is_empty() {
+            return;
         }
+        self.families.deliver(&self.index, j, value, queue, None);
     }
 
     pub fn begin_root(&mut self, all: bool, queue: &mut PropQueue) {
-        for kind in &mut self.kinds {
+        for kind in &mut self.families.kinds {
             kind.begin_root(all, queue);
         }
     }
 
     pub fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
-        for kind in &mut self.kinds {
+        for kind in &mut self.families.kinds {
             kind.rebuild_base(root_trail, seeds, ticks);
         }
     }
@@ -318,20 +511,71 @@ impl Propagators {
         if changes.is_empty() {
             return;
         }
-        for kind in &mut self.kinds {
+        for kind in &mut self.families.kinds {
             kind.patch_base(changes, root_trail, seeds, ticks);
         }
     }
 
     pub fn dac(&mut self, steps: &mut DualSteps<'_>) {
-        for kind in &mut self.kinds {
+        for kind in &mut self.families.kinds {
             kind.dac(steps);
         }
     }
 
     pub fn begin_pass(&mut self, trail: &Trail, ticks: &mut TickCounter, queue: &mut PropQueue) {
-        for kind in &mut self.kinds {
+        for kind in &mut self.families.kinds {
             kind.begin_pass(trail, ticks, queue);
+        }
+    }
+
+    pub fn explain(
+        &self,
+        c: ConstraintId,
+        rule: u8,
+        pivot: Option<(VarId, ActiveScalar)>,
+        end: u32,
+        reason: &mut ReasonRows<'_>,
+    ) -> Option<()> {
+        let f = &self.families;
+        f.kinds[f.owner_index(c)].explain(c, rule, pivot, end, reason)
+    }
+}
+
+impl Families {
+    fn owner_index(&self, c: ConstraintId) -> usize {
+        let index = self.owner[c.0 as usize];
+        debug_assert_ne!(index, NO_OWNER, "C{} has no propagator family", c.0);
+        index as usize
+    }
+
+    #[inline]
+    fn family_of(&self, p: PropId) -> usize {
+        self.kind[(p.0 - self.rows_end) as usize] as usize
+    }
+
+    /// Hand each family its runs of the watches on `j` and on `j`'s group,
+    /// except family `skip`.
+    fn deliver(
+        &mut self,
+        index: &WatchIndex,
+        j: VarId,
+        value: bool,
+        queue: &mut PropQueue,
+        skip: Option<usize>,
+    ) {
+        for list in [index.on_var(j), index.on_group_of(j)] {
+            let mut i = 0;
+            while i < list.len() {
+                let k = self.family_of(list[i].prop);
+                let mut end = i + 1;
+                while end < list.len() && self.family_of(list[end].prop) == k {
+                    end += 1;
+                }
+                if skip != Some(k) {
+                    self.kinds[k].notify(j, value, &list[i..end], queue);
+                }
+                i = end;
+            }
         }
     }
 
@@ -348,8 +592,8 @@ impl Propagators {
         conflict
     }
 
-    /// A family is notified of its own fixings as it makes them; tell the
-    /// others about the trail entries from `start` on.
+    /// A family delivers its own fixings to itself as it makes them; deliver
+    /// the trail entries from `start` on to the others.
     fn notify_others(&mut self, index: usize, io: &mut Io<'_>, start: usize) {
         if self.kinds.len() < 2 {
             return;
@@ -357,11 +601,7 @@ impl Propagators {
         for p in start..io.trail.len() {
             let j = io.trail.var_at(p);
             let value = io.trail.value(j).expect("a trail entry is fixed");
-            for (other, kind) in self.kinds.iter_mut().enumerate() {
-                if other != index {
-                    kind.notify_fix(j, value, io.queue);
-                }
-            }
+            self.deliver(io.watches, j, value, io.queue, Some(index));
         }
     }
 
@@ -377,15 +617,45 @@ impl Propagators {
         self.notify_others(index, io, start);
         conflict
     }
+}
 
-    pub fn explain(
-        &self,
-        c: ConstraintId,
-        rule: u8,
-        pivot: Option<(VarId, ActiveScalar)>,
-        end: u32,
-        reason: &mut ReasonRows<'_>,
-    ) -> Option<()> {
-        self.kinds[self.owner_index(c)].explain(c, rule, pivot, end, reason)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(prop: u32, data: u32) -> Watch {
+        Watch {
+            prop: PropId(prop),
+            data,
+        }
+    }
+
+    #[test]
+    fn the_index_keeps_family_runs_in_registration_order() {
+        let mut reg = Registry::default();
+        reg.begin(4);
+        // Family A (props 10..12), then family B (props 20..22).
+        reg.watch(VarId(2), w(11, 7));
+        reg.watch(VarId(0), w(10, 1));
+        reg.watch(VarId(2), w(10, 3));
+        let a = reg.group([VarId(1), VarId(3)]);
+        reg.watch_group(a, w(10, 9));
+        reg.watch(VarId(2), w(21, 5));
+        reg.watch_group(a, w(20, 4));
+        let mut index = WatchIndex::default();
+        reg.finish(&mut index);
+
+        assert_eq!(index.on_var(VarId(2)), &[w(11, 7), w(10, 3), w(21, 5)]);
+        assert_eq!(index.on_var(VarId(1)), &[]);
+        assert_eq!(index.on_group_of(VarId(3)), &[w(10, 9), w(20, 4)]);
+        assert_eq!(index.on_group_of(VarId(0)), &[]);
+        // Out of range: a variable added after the layout has no watches.
+        assert_eq!(index.on_var(VarId(9)), &[]);
+        assert_eq!(index.on_group_of(VarId(9)), &[]);
+
+        let list = index.on_var(VarId(2));
+        assert_eq!(WatchIndex::run(list, 10..12), &[w(11, 7), w(10, 3)]);
+        assert_eq!(WatchIndex::run(list, 20..22), &[w(21, 5)]);
+        assert_eq!(WatchIndex::run(list, 30..32), &[]);
     }
 }

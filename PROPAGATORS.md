@@ -1087,3 +1087,25 @@ Fifth round:
   closure was `enqueue_bc`, and passes it to `notify_fix`.
 - The VAC loop and the root closure are one `dequeue` loop each; the queue is
   cleared before `begin_pass`, which now enqueues. `dequeue_below` is gone.
+
+**Step 4** (bit-identical: the same twelve WCSP instances).
+
+- `WatchIndex` in `src/propagator.rs`: a CSC of `Watch { prop, data }` per
+  variable, and group watches (`group_of_var` plus a CSC per group). Families
+  fill it through a `Registry` at `layout`, which is now
+  `layout(num_rows, num_vars)`; registering in family order makes every list
+  sorted by family, so delivery is one `notify` per (list, family) run, found
+  through a byte per non-row PropId (`Families::kind`).
+- `PropagatorKind::notify_fix` is replaced by `register` and
+  `notify(j, value, watches, queue)`. The table registers a watch on each
+  member row's value indicator with the row as payload, and one group per
+  cost function over its tuple indicators with the payload `TUPLE_WATCH`; its
+  `notify` is the old `notify_fix` driven by the slice.
+- A family delivers its own fixings to itself as it makes them, so the
+  running family needs the index while the engine holds it mutably. The
+  engine splits into `Families` and the index (`Propagators::split`), and
+  `Io` carries `watches`; a family finds its run with `WatchIndex::run`.
+- `value_rows` stays in the table: the seed patch and the DAC normalization
+  row read it. The index duplicates it at 8 bytes per member row.
+- No `EventMask`/`interest` yet: there is one event kind until the rc event
+  of step 7, and the table filters by value and mode inside `notify`.

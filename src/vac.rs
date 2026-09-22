@@ -984,6 +984,7 @@ fn propagate_BC_to_fixpoint(
 ) -> Option<(ConstraintId, ConflictKind)> {
     while let Some(p) = queue.dequeue() {
         if !groups.is_row_prop(p) {
+            let (families, watches) = groups.split();
             let mut io = Io {
                 trail,
                 slack,
@@ -991,8 +992,9 @@ fn propagate_BC_to_fixpoint(
                 queue,
                 rc,
                 ticks,
+                watches,
             };
-            if let Some(conflict) = groups.propagate(p, &mut io) {
+            if let Some(conflict) = families.propagate(p, &mut io) {
                 return Some(conflict);
             }
             continue;
@@ -1158,6 +1160,7 @@ fn replay_productive_propagators(
                 propagate_constraint_with_buffers(c_id, &mut ctx, buffers, queue)
             }
             PropagationKind::Group { rule } | PropagationKind::GroupExplained { rule } => {
+                let (families, watches) = groups.split();
                 let mut io = Io {
                     trail,
                     slack,
@@ -1165,8 +1168,9 @@ fn replay_productive_propagators(
                     queue,
                     rc,
                     ticks,
+                    watches,
                 };
-                match groups.replay(c_id, rule, &mut io) {
+                match families.replay(c_id, rule, &mut io) {
                     None => PropResult::Ok,
                     Some((constraint, kind)) => PropResult::Conflict { constraint, kind },
                 }
@@ -3243,7 +3247,7 @@ pub fn vac_with_stats(
         cert.record(rc, nc, rc_fixed);
     }
 
-    groups.layout(nc);
+    groups.layout(nc, nv);
     let mut root_cache =
         RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups);
     let mut out_crisp = out_crisp;
@@ -3516,6 +3520,7 @@ pub fn vac_with_stats(
                 let Some(p) = queue.dequeue() else { break };
                 stats.ordinary_propagator_calls += 1;
                 if !groups.is_row_prop(p) {
+                    let (families, watches) = groups.split();
                     let mut io = Io {
                         trail,
                         slack,
@@ -3523,8 +3528,9 @@ pub fn vac_with_stats(
                         queue: &mut queue,
                         rc,
                         ticks,
+                        watches,
                     };
-                    conflict = groups.propagate(p, &mut io);
+                    conflict = families.propagate(p, &mut io);
                     continue;
                 }
                 let (c_id, knapsack) = row_prop(p);
