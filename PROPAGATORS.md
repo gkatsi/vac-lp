@@ -1208,3 +1208,22 @@ bound, one DAC pass followed by F∅IC is already the joint fixpoint, so waking
 DAC on reduced-cost events would only add overhead. In step 7c, DAC reruns
 only for the groups over variables that bound consistency fixes. See
 NOTEBOOK.md, "Does DAC gain from a second round after F∅IC?".
+
+**Step 7c**: the root closure and F∅IC to a joint fixpoint, with an upper
+bound. See NOTEBOOK.md, "Bound consistency and F∅IC to a joint fixpoint".
+
+- Not one queue with bound consistency at a cheaper level, as §2 planned.
+  After each F∅IC drain, if F∅IC's steps fixed new columns by reduced cost,
+  `prepare_pass` extends the closure with them. It already prices the forced
+  literals, logs them for the certificate under the new fixed prefix, and
+  refolds geometrically. Every new closure literal schedules F∅IC on the rows
+  over its column, and the drain resumes (`foic_with_stats` with
+  `schedule_all = false`). This is the alternation BC → F∅IC → BC … of §2,
+  closed. The proof log's prefix-tagged BC log needs no change, and the
+  proof-log tests pass.
+- DAC is not rerun. On the instances tested no round forced a literal in a
+  table's scope, since no round ran on a table instance at all.
+- `root_closure_rounds` counts the extensions (`SolveStats`, JSON).
+- Inert on everything measured. On the regression corpus's upper-bound rows,
+  one round runs on five rows and applies no step. On all 268 loadable CFN
+  instances with `--wcsp-ub`, no round runs.

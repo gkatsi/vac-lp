@@ -4049,3 +4049,32 @@ reaches the joint fixpoint of the two. Scheduling DAC on rc events would only
 add overhead there. What could still wake DAC is a change to the root closure
 during F∅IC, which is step 7c (bound consistency on the same queue, with an
 upper bound).
+
+### Bound consistency and F∅IC to a joint fixpoint (2026-09-22)
+
+Step 7c (PROPAGATORS.md §2, "F∅IC and BC at the root, with an upper bound").
+Before this, the root closure was built once before F∅IC. The reduced-cost
+fixings that F∅IC's steps made reached the closure only at the first
+`prepare_pass` of the threshold loop, and the literals that extension forced
+never came back to F∅IC. Now, after F∅IC drains, the closure is extended with
+any new fixings. F∅IC then resumes on the rows over the new closure literals,
+and the two alternate until F∅IC fixes nothing new. The new counter
+`root_closure_rounds` reports how many extensions ran.
+
+It changes nothing measured:
+
+- **Regression corpus, upper-bound rows** (dyadic): identical bounds, stop
+  reasons and iteration counts. One round runs on `very-long-running` (29600,
+  40000) and on `problem` (148000, 150000, 200000), and its F∅IC applies no
+  step. None runs on `af-synthesis` or `kemeny`. Both backends' regression
+  suites pass unchanged.
+- **CFN with the file's upper bound** (`--wcsp-ub`, tick budget 3·10⁹, all 268
+  instances that load, 4 GB cap): identical bounds and iterations, and
+  `root_closure_rounds` is 0 on every one. With the header bound, F∅IC fixes no
+  column that the entry scan had not already fixed.
+
+The loop costs nothing when it does not run. It is kept because it closes the
+gap the old ordering left open: an F∅IC fixing whose forced consequences would
+change a knapsack. No test so far exercises it with effect. A tight upper bound
+(the optimum) on the PB corpus would be the next place to look, but the corpus
+records no optima.

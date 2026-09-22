@@ -393,6 +393,9 @@ pub struct FixingEvent {
 pub struct SolveStats {
     /// Number of improving F∅IC passes.
     pub foic_passes: u64,
+    /// Times the root closure was extended with the reduced-cost fixings F∅IC
+    /// made, and F∅IC resumed on the rows over the new closure literals.
+    pub root_closure_rounds: u64,
     /// Number of completed VAC theta-level iterations.
     pub theta_levels: u64,
     /// Number of conflict analyses attempted inside VAC.
@@ -1359,6 +1362,7 @@ impl Solver {
 
         self.last_stats = SolveStats {
             foic_passes: vac_stats.foic_passes,
+            root_closure_rounds: vac_stats.root_closure_rounds,
             theta_levels: vac_stats.theta_levels,
             conflict_analyses: vac_stats.conflict_analyses,
             ept_steps: vac_stats.ept_steps,

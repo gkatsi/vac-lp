@@ -271,6 +271,12 @@ the sweep over all rows. After each round that raised the bound, the
 reduced-cost fixing test runs over every column, since a higher bound can make a
 column fixable without its own reduced cost changing.
 
+With an upper bound, the columns F∅IC fixes by reduced cost extend the root
+bound-consistency closure (§7.1), and the literals it forces are priced as the
+initial closure's are. Each new closure literal is a constant of every row
+containing it, so F∅IC resumes on those rows. The alternation repeats until
+F∅IC fixes no new column.
+
 This is the zero-context strengthening phase before multi-constraint VAC
 starts.
 

@@ -105,6 +105,9 @@ pub enum StopReason {
 pub struct VacStats {
     /// Number of improving F∅IC passes.
     pub foic_passes: u64,
+    /// Times the root closure was extended with the reduced-cost fixings F∅IC
+    /// made, and F∅IC resumed on the rows over the new closure literals.
+    pub root_closure_rounds: u64,
     /// Number of completed VAC theta-level iterations.
     pub theta_levels: u64,
     /// Number of theta levels that ended the loop by gaining no more than the
@@ -3375,10 +3378,62 @@ pub fn vac_with_stats(
         verify_dual_each_iteration,
         pure_lp,
         &mut queue,
+        true,
         tolerance,
         stats,
         cert,
     );
+
+    // Close the loop between F∅IC and bound consistency at the root. F∅IC's
+    // steps raise the bound and so fix more columns by reduced cost; the
+    // closure extended with those fixings forces more literals, each of which
+    // removes a column from the knapsack of every row it sits in. Repeat until
+    // F∅IC fixes nothing new.
+    while !ticks.budget_exceeded() && rc_fixed.len() != root_cache.rc_fixed_len {
+        let prev_root_len = root_cache.root_len;
+        if let Err(reason) =
+            root_cache.prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set, groups)
+        {
+            finish!(reason);
+        }
+        if verify_dual_each_iteration {
+            verify_dual(problem.matrix, problem.obj, rc, "root closure");
+        }
+        let mut visited = 0u64;
+        for (j, _) in root_cache.root_trail.entries_from(prev_root_len) {
+            for c in problem.var_index.constraints_of(j) {
+                visited += 1;
+                enqueue_foic(&mut queue, c);
+            }
+        }
+        charge_span!(
+            ticks,
+            F0IC_WAKE_ALPHA * visited,
+            "f0ic_wake",
+            items = visited
+        );
+        stats.root_closure_rounds += 1;
+        foic_with_stats(
+            problem.matrix,
+            problem.var_index,
+            problem.obj,
+            rc,
+            ticks,
+            on_event,
+            upper_bound,
+            nv,
+            &crisp_set,
+            &mut rc_fixed_set,
+            rc_fixed,
+            verify_dual_each_iteration,
+            pure_lp,
+            &mut queue,
+            false,
+            tolerance,
+            stats,
+            cert,
+        );
+    }
     if ticks.budget_exceeded() {
         finish!(StopReason::BudgetExhausted);
     }
@@ -4062,16 +4117,19 @@ pub fn foic(
         // here (it requires pure-LP). `vac_with_stats` drives the real check.
         false,
         &mut queue,
+        true,
         DEFAULT_TOLERANCE,
         &mut VacStats::default(),
         &mut CertLog::new(false),
     );
 }
 
-/// F∅IC to its fixpoint on `queue`, which must hold no row F∅IC instance.
+/// F∅IC to its fixpoint on `queue`. With `schedule_all`, every row is
+/// scheduled first, in index order, and `queue` must hold no row F∅IC instance;
+/// otherwise the rows already on `queue` are the first round.
 ///
-/// A round is the rows scheduled when the previous one ended; the first is
-/// every row in index order, which makes it one sweep over the matrix. A row's
+/// A round is the rows scheduled when the previous one ended; with
+/// `schedule_all` the first is one sweep over the matrix. A row's
 /// step depends only on the reduced costs of its columns, its own multiplier
 /// and the root closure, so a step can only enable steps on rows sharing a
 /// column with it. The step is maximal — the row's own knapsack admits no
@@ -4099,6 +4157,7 @@ pub fn foic_with_stats(
     verify_dual_each_iteration: bool,
     _pure_lp: bool,
     queue: &mut PropQueue,
+    schedule_all: bool,
     tolerance: Rational,
     stats: &mut VacStats,
     cert: &mut CertLog,
@@ -4107,8 +4166,10 @@ pub fn foic_with_stats(
     if ticks.budget_exceeded() {
         return;
     }
-    for idx in 0..matrix.num_constraints() {
-        enqueue_foic(queue, ConstraintId(idx as u32));
+    if schedule_all {
+        for idx in 0..matrix.num_constraints() {
+            enqueue_foic(queue, ConstraintId(idx as u32));
+        }
     }
     let mut round_left = queue.len();
     let mut improved = false;

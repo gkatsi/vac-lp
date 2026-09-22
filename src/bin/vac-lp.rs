@@ -828,6 +828,8 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.candidates.unresolved,
             ctx.stats.candidates.neither,
         ),
+        format!("\"foic_passes\":{}", ctx.stats.foic_passes),
+        format!("\"root_closure_rounds\":{}", ctx.stats.root_closure_rounds),
         format!("\"replay_attempts\":{}", ctx.stats.replay_attempts),
         format!("\"replay_calls\":{}", ctx.stats.replay_calls),
         format!(
