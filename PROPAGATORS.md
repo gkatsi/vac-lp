@@ -1248,3 +1248,225 @@ bound. See NOTEBOOK.md, "Bound consistency and F∅IC to a joint fixpoint".
   `TABLE_BIN_EXPLAIN_ALPHA`, uncalibrated.
 - Cycles fall 1–48% on CELAR and SPOT5 at the same bounds. Every
   budget-limited CELAR bound rises.
+
+## 12. Explanations as covering problems, and reason payloads
+
+Agreed after step 8; not yet implemented. Two changes:
+
+- **§12.1:** reasons that carry a family's own annotation, with no central list
+  of rules.
+- **§12.2–12.6:** explanations built as a weighted covering of the pivot row's
+  tuples. This one mechanism serves binary tables, larger tables and
+  alldifferent.
+
+### 12.1 Reason payloads
+
+A trail reason is `Propagated { constraint, kind, antecedent_end }`. A family's
+fixing has kind `Group { rule: u8 }` or `GroupExplained { rule: u8 }`. `rule`
+is already the family's own tag, returned to it by `replay` and `explain`. So
+adding a family adds no variant, but a `u8` and a row are all the family can
+record. That suffices for a table, whose explanation can be recomputed from the
+row and the trail. It does not for alldifferent, whose explanation depends on
+a Hall set or on the matching at the time of the fixing. Recomputing those at
+analysis time costs more and need not give the same set.
+
+The change:
+
+- `Group` and `GroupExplained` merge into one kind, `Family { rule: u8,
+  data: u32 }`. Whether the row alone implies the fixing is the family's
+  business, answered by `explain`, and is not encoded centrally.
+- `data` is opaque to the engine. A family that needs more than the row appends
+  an annotation to an arena it owns (rows, a Hall set, anything) and stores the
+  index. A family that needs nothing leaves it unused.
+- The arena lives for one pass and is cleared in O(1) at `begin_pass`, like the
+  other generation-cleared state (§4). Replay makes the fixing again and
+  records a new annotation.
+- Cost: `reason[j]` grows from about 12 to about 16 bytes per variable, plus
+  one append per annotated fixing. No boxing.
+
+### 12.2 What an explanation must do
+
+Conflict analysis resolves a pivot `x_{k,a}`, fixed to 0 because the row `R_{k,a}`
+has no live tuple left:
+
+    R_{k,a}:  Σ_{t : t_k = a} y_t − x_{k,a} = 0
+
+The direction holds `x_{k,a}` with a coefficient `c > 0`. The explanation first
+adds `c · R_{k,a}`, which cancels the pivot and puts `+c` on every tuple of the
+row. Call `d_t` the coefficient of `y_t` after that (it is `c` plus whatever `y_t`
+had before). The rows added next must leave no positive coefficient on a tuple
+that is not itself a fact the analysis may keep. The facts it may keep are:
+
+- a tuple dead by a seed or by the root closure (`y_t` = 0 on the trail below
+  the pass's propagation, or behind the wall);
+- a value indicator fixed to 0 before the pivot's cutoff, which the analysis
+  keeps or resolves in turn.
+
+Every other tuple of `R_{k,a}` is dead only because some other position `j` of
+it has its value removed: `x_{j,t_j} = 0`, fixed above the wall, before the
+cutoff, through an unblocked row. Call that set of removed values the tuple's
+**killers**:
+
+    K(t) = { (j, t_j) : j ≠ k, x_{j,t_j} = 0 before the cutoff, above the wall,
+                        row (j, t_j) not blocked }
+
+Every such tuple has at least one killer. Otherwise it was live, and `x_{k,a}`
+would not have been removed.
+
+Subtracting `w · R_{j,b}` moves `w` of charge from the tuples of `R_{j,b}` onto
+`x_{j,b}`. The row contains `−x_{j,b}`, so `x_{j,b}` gains `+w`, and every tuple
+with `t_j = b` loses `w`. The explanation is a choice of killer rows `S` and
+weights `w_r ≥ 0` such that every tuple that needs cancelling is covered:
+
+    for each tuple t of R_{k,a} with d_t > 0 that is not dead by seed or root:
+        Σ_{r ∈ S, r ∈ K(t)} w_r  ≥  d_t
+
+This is a weighted covering problem. For weights all equal it is a hitting set,
+which for arity 3 (two killers per tuple at most) is vertex cover.
+
+### 12.3 What to minimize
+
+Two things cost, and both come from over-covering:
+
+- **Surplus.** A tuple covered with more than `d_t` ends at a negative
+  coefficient. So do the tuples of each chosen row outside `R_{k,a}`, those
+  with `t_k ≠ a`: they receive `−w_r` whatever the choice. That part belongs to
+  the resolution itself, and resolving `x_{j,b}` through its own reason puts it
+  back. The surplus *inside* `R_{k,a}` is waste. ALGORITHM.md §7.5 and
+  NOTEBOOK.md ("Table propagation for WCSP cost functions") record the cost:
+  surplus weight on tuples cut the step to almost nothing.
+- **Rows.** Each row in `S` charges one more value indicator `x_{j,b}`. The
+  analysis then resolves that literal through its own reason, or keeps it in
+  the conflict. Fewer rows mean a shorter analysis and a smaller combination.
+
+### 12.4 A worked example
+
+A ternary cost function over `(u, v, w)`. The pivot is `x_{u,a}`, with
+`v ∈ {0,1,2}` and `w ∈ {0,1,2}`. Write the tuples of `R_{u,a}` by their
+`(v, w)` values: `00, 01, …, 22`. Four removals, in trail order, and then the
+pivot:
+
+| trail position | fixing |
+|---:|---|
+| 3 | `x_{v,0} = 0` |
+| 5 | `x_{w,0} = 0` |
+| 6 | `x_{w,1} = 0` |
+| 8 | `x_{v,1} = 0` |
+| 9 | `x_{u,a} = 0`, no live tuple left |
+
+Tuples `02` and `22` are dead by their seeds (`rc1 ≥ θ`). Take `c = 1` and no
+earlier charge on the tuples, so `d_t = 1` for each. The killers:
+
+| tuple | killers `K(t)` | first killer on the trail |
+|---|---|---|
+| 00 | v0, w0 | v0 (3) |
+| 01 | v0, w1 | v0 (3) |
+| 02 | — (seed) | — |
+| 10 | w0, v1 | w0 (5) |
+| 11 | w1, v1 | w1 (6) |
+| 12 | v1 | v1 (8) |
+| 20 | w0 | w0 (5) |
+| 21 | w1 | w1 (6) |
+| 22 | — (seed) | — |
+
+Each killer row covers these tuples of `R_{u,a}`:
+
+    R_{v,0} ∋ 00, 01, 02      R_{w,0} ∋ 00, 10, 20
+    R_{v,1} ∋ 10, 11, 12      R_{w,1} ∋ 01, 11, 21
+
+**Today's explanation (`explain_support`).** A tuple removed on the trail
+records the row that removed it, and that is the row of its first killer. The
+function walks the tuples in row order and cancels each one still positive with
+its recorded row, reading coefficients as the direction stands:
+
+| step | tuple | coefficient before | row subtracted | effect inside `R_{u,a}` |
+|---:|---|---:|---|---|
+| 1 | 00 | 1 | `R_{v,0}` | 00, 01, 02 → 0 |
+| 2 | 01 | 0 | — | already cancelled |
+| 3 | 10 | 1 | `R_{w,0}` | 10, 20 → 0; 00 → −1 |
+| 4 | 11 | 1 | `R_{w,1}` | 11, 21 → 0; 01 → −1 |
+| 5 | 12 | 1 | `R_{v,1}` | 12 → 0; 10, 11 → −1 |
+| 6 | 20, 21 | 0 | — | already cancelled |
+
+The result uses four rows, charges `x_{v,0}`, `x_{w,0}`, `x_{w,1}` and
+`x_{v,1}`, and leaves a surplus of −1 on `00`, `01`, `10` and `11`.
+
+**The minimum cover.** Tuples `12`, `20` and `21` have one killer each, so `v1`,
+`w0` and `w1` are forced. Those three rows already cover `00` (by `w0`) and `01`
+(by `w1`), so `v0` is not needed:
+
+    S = { R_{w,0}, R_{w,1}, R_{v,1} },  each with weight 1
+
+| tuple | 00 | 01 | 10 | 11 | 12 | 20 | 21 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| covered by | w0 | w1 | w0, v1 | w1, v1 | v1 | w0 | w1 |
+| final coefficient | 0 | 0 | −1 | −1 | 0 | 0 | 0 |
+
+The result uses three rows. `x_{v,0}` is not charged, so the analysis never
+resolves it. The surplus is −1 on `10` and `11` only. That surplus is
+unavoidable: `v1` and `w0` are both forced and both cover `10`.
+
+**The unweighted 2-approximation** (for an uncovered tuple, add all its
+killers) walks in row order. `00` is uncovered, so it adds `v0` and `w0`. `11`
+is uncovered, so it adds `w1` and `v1`. That is four rows, the same set as
+today's. The order matters more than the approximation bound here.
+
+### 12.5 A greedy that finds it
+
+The heuristic that finds the minimum above, with weights:
+
+1. **Forced rows first.** For each tuple with one killer, raise that row's
+   weight to at least the tuple's `d_t`.
+2. **Then the rest, against the direction as it stands.** Walk the remaining
+   tuples. A tuple whose coefficient is already ≤ 0 is covered. Otherwise add
+   its remaining coefficient to one of its killers:
+   - prefer a row already in `S`;
+   - otherwise take the killer that covers the most tuples still positive.
+3. Tuples dead by seed or root are never covered. They stay in the combination
+   as literals the analysis keeps, as today.
+
+The weights come out of the walk: a row's weight is the largest remaining
+coefficient it was asked to cancel. Step 1 before step 2 is what beats the
+first-killer rule in the example. On a sparse instance each killer covers one
+or two tuples of the row, and the walk is linear in the row.
+
+**Today's behaviour, reproduced.** For every tuple, take its earliest killer
+(by trail position) as its only candidate, and cancel in row order. That is
+exactly what `explain_support` does now, without the tuples on the trail. It is
+the baseline for measuring the heuristic.
+
+An exact minimum is a small integer program per explanation. It is worth
+running offline once, to see how far the greedy is from it, but not in the
+solver.
+
+### 12.6 Special cases
+
+- **Arity 2 (the binary propagator, step 8).** A tuple `(a,b)` of `R_{u,a}` has
+  one killer, `(v,b)`, and `R_{v,b}` contains one tuple of `R_{u,a}`. Every row
+  is forced and nothing can be over-covered, so `BIN_SUPPORT` is the covering
+  explanation with no choice left.
+- **Arity r.** A tuple has up to `r − 1` killers. The walk is unchanged.
+  Liveness above the root is derived from `r − 1` value indicators per tuple
+  (end of §6.2), and the tuples need not be on the trail at all.
+- **Tuples on the trail** (a group that another constraint observes). The
+  covering is computed the same way, from the value indicators. The trail's
+  record of which row removed a tuple is then just one candidate, the one the
+  earliest-killer rule picks.
+- **alldifferent.** No single row implies the fixing. The explanation is the
+  combination of the normalization rows of a Hall set and the value rows of its
+  values, and only the propagator knows the Hall set. It is recorded in the
+  arena of §12.1 when the propagator fixes the variable, and read back in
+  `explain`.
+
+### 12.7 Order of work
+
+1. The covering explanation for the general table, with tuples still on the
+   trail. Compare the earliest-killer rule (bit-identical to today) against the
+   greedy of §12.5, on Pedigree and SPOT5: bounds, iterations and cycles. This
+   measures explanation quality alone.
+2. Derive liveness at arity 3, which removes the trail cost measured on
+   Pedigree (NOTEBOOK.md, "Ternary tables: the refactored layer against the old
+   table"). Materialize the zeros only for the groups another constraint
+   observes.
+3. Reason payloads (§12.1). They are independent of steps 1 and 2, and needed
+   before alldifferent.
