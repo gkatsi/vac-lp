@@ -7,8 +7,8 @@
 \ Historically the within-equality cascade (x0=0 => x2=1) was missed by BC --
 \ the forcing scan read only the row's entry state -- so the conflict surfaced
 \ via an elementary-projection step (an LP/Farkas argument RUP cannot replay)
-\ and write_prooflog DECLINED with ProofLogError::Infeasible. The within-row
-\ forcing fixpoint now reaches the cascade at the first closure build: the
+\ and write_prooflog DECLINED with ProofLogError::Infeasible. Bound
+\ consistency to each row's fixpoint now reaches the cascade at the first closure build: the
 \ conflict is a bound-consistency conflict, write_prooflog emits a rup
 \ refutation (veripb-verified), and the stale delta_zero reported alongside
 \ Infeasible is 0 (detection happens before F0IC banks anything; it was 3).

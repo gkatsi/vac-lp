@@ -25,9 +25,10 @@ use crate::ept::{
 use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{
-    ConflictKind, PropResult, PropagationBuffers, PropagationContext, bc_prop, enqueue_bc,
-    knapsack_prop, propagate_bounds_only_with_buffers, propagate_bounds_split_with_buffers,
-    propagate_constraint_with_buffers, propagate_knapsack_split_with_buffers, row_prop,
+    ConflictKind, PropResult, PropagationBuffers, PropagationContext, RowPart, Side, bc_prop,
+    cancel_bc, enqueue_bc, knapsack_prop, propagate_bounds_side,
+    propagate_bounds_split_with_buffers, propagate_constraint_with_buffers,
+    propagate_knapsack_split_with_buffers, row_prop,
 };
 use crate::propagator::{Io, Propagators, SEED_ONE, SEED_ZERO};
 use crate::queue::PropQueue;
@@ -999,8 +1000,10 @@ fn propagate_BC_to_fixpoint(
             }
             continue;
         }
-        let (c_id, knapsack) = row_prop(p);
-        debug_assert!(!knapsack, "the root closure runs bound consistency only");
+        let (c_id, part) = row_prop(p);
+        let RowPart::Bound(side) = part else {
+            unreachable!("the root closure runs bound consistency only");
+        };
         let mut ctx = PropagationContext {
             problem,
             trail,
@@ -1011,7 +1014,7 @@ fn propagate_BC_to_fixpoint(
             ticks,
             groups: Some(groups),
         };
-        match propagate_bounds_only_with_buffers(c_id, &mut ctx, propagation_buffers, queue) {
+        match propagate_bounds_side(c_id, side, &mut ctx, propagation_buffers, queue) {
             PropResult::Ok => {}
             PropResult::Conflict { constraint, kind } => return Some((constraint, kind)),
         }
@@ -1028,7 +1031,7 @@ fn propagate_BC_to_fixpoint(
 /// its forced value is paid unconditionally — the same integer-lift bank the
 /// priced path applies when a forcing is discovered through a virtual-phase
 /// conflict. Without this, a variable the closure captures directly (now that
-/// bound consistency reaches its within-row fixpoint) would never have its
+/// bound consistency reaches each row's fixpoint) would never have its
 /// cost banked, and the bound would stall at the LP relaxation. rc-fixed seeds
 /// are skipped: they are fixed by `obj < ub`, not a constraint, and keep their
 /// bound contribution in their own rc.
@@ -1128,7 +1131,9 @@ fn replay_productive_propagators(
         stats.replay_calls += 1;
         let result = match first.kind {
             PropagationKind::Bound => {
-                queue.cancel(bc_prop(c_id));
+                // The batch came from one side; which one is not recorded, so
+                // both run, each as its own call.
+                cancel_bc(queue, c_id);
                 let mut ctx = PropagationContext {
                     problem,
                     trail,
@@ -1139,14 +1144,21 @@ fn replay_productive_propagators(
                     ticks,
                     groups: Some(groups),
                 };
-                propagate_bounds_split_with_buffers(c_id, &mut ctx, buffers, queue)
+                let result =
+                    propagate_bounds_split_with_buffers(c_id, Side::Ge, &mut ctx, buffers, queue);
+                if result == PropResult::Ok && problem.matrix.is_equality(c_id) {
+                    queue.cancel(bc_prop(c_id, Side::Le));
+                    propagate_bounds_split_with_buffers(c_id, Side::Le, &mut ctx, buffers, queue)
+                } else {
+                    result
+                }
             }
             PropagationKind::Knapsack => {
                 // The optimized split knapsack propagator assumes the complete
                 // bound queue is empty. Guided replay deliberately runs useful
                 // calls early, so use the combined propagator, which establishes
                 // this row's bound consistency before solving its knapsack LP.
-                queue.cancel(bc_prop(c_id));
+                cancel_bc(queue, c_id);
                 queue.cancel(knapsack_prop(c_id));
                 let mut ctx = PropagationContext {
                     problem,
@@ -3534,7 +3546,7 @@ pub fn vac_with_stats(
                     conflict = families.propagate(p, &mut io);
                     continue;
                 }
-                let (c_id, knapsack) = row_prop(p);
+                let (c_id, part) = row_prop(p);
                 let mut ctx = PropagationContext {
                     problem: &folded_problem,
                     trail,
@@ -3545,20 +3557,20 @@ pub fn vac_with_stats(
                     ticks,
                     groups: Some(groups),
                 };
-                let result = if knapsack {
-                    propagate_knapsack_split_with_buffers(
+                let result = match part {
+                    RowPart::Knapsack => propagate_knapsack_split_with_buffers(
                         c_id,
                         &mut ctx,
                         &mut propagation_buffers,
                         &mut queue,
-                    )
-                } else {
-                    propagate_bounds_split_with_buffers(
+                    ),
+                    RowPart::Bound(side) => propagate_bounds_split_with_buffers(
                         c_id,
+                        side,
                         &mut ctx,
                         &mut propagation_buffers,
                         &mut queue,
-                    )
+                    ),
                 };
                 if let PropResult::Conflict { constraint, kind } = result {
                     conflict = Some((constraint, kind));
@@ -4663,6 +4675,7 @@ mod replay_tests {
         assert!(matches!(
             propagate_bounds_split_with_buffers(
                 c,
+                crate::propagation::Side::Ge,
                 &mut ctx,
                 &mut direct_buffers,
                 &mut direct_queue,
@@ -4801,7 +4814,8 @@ mod replay_tests {
         assert_eq!(
             queue.dequeue(),
             Some(bc_prop(
-                replay[REPLAY_UNPRODUCTIVE_LIMIT as usize].constraint
+                replay[REPLAY_UNPRODUCTIVE_LIMIT as usize].constraint,
+                crate::propagation::Side::Ge
             ))
         );
     }

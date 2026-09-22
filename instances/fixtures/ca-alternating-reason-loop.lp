@@ -14,11 +14,11 @@
 \ through the equality as though x0 were its premise, although x0 was forced
 \ after x2. Conflict analysis has since been made chronological (resolution
 \ marks only literals fixed before a reason's call), which rules this out, as
-\ it does in ordinary pseudo-Boolean conflict analysis. The fixpoint scan is
-\ still confined to the root BC closure, whose literals conflict analysis
-\ folds rather than resolving: above the root a cascade forcing has no reason
-\ before its call's cutoff. This instance must converge (bound 5/3, LP
-\ optimum) in bounded time.
+\ it does in ordinary pseudo-Boolean conflict analysis. The within-row scan is
+\ gone: each side of an equality is now its own propagator call, so x2 = 0
+\ (from the <= side) and x0 = 0 (from the >= side, run afterwards) each have
+\ a cutoff past their own premises. This instance must converge (bound 5/3,
+\ LP optimum) in bounded time.
 \
 \ Bound checked by tests/integration_tests.rs
 \ (regression_test_instances_match_expected_bounds).

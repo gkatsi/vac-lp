@@ -174,21 +174,23 @@ impl ConstraintSlack {
         self.lhs_min[c.0 as usize]
     }
 
-    /// `true` if the forcing scan for `c` is provably redundant (no unfixed
-    /// variable can be forced), so it can be skipped.
-    ///
-    /// For an inequality, every forcing test reduces to `|a_j| > lhs_max −
-    /// residual`, so no forcing is possible once `lhs_max − max_abs ≥ residual`.
-    /// Equality rows have additional min-side forcings; we stay conservative and
-    /// never skip them.
+    /// `true` if the scan of the `≥` side of `c` is provably redundant: no
+    /// unfixed variable is forced by `Σ a_j x_j ≥ residual`. Every such test
+    /// reduces to `|a_j| > lhs_max − residual`, so none fires once
+    /// `lhs_max − max_abs ≥ residual`.
     #[inline]
-    pub fn forcing_scan_redundant(&self, c: ConstraintId, is_eq: bool) -> bool {
-        if is_eq {
-            // Equality forcings depend on both sides; never skip for now.
-            return false;
-        }
+    pub fn max_side_redundant(&self, c: ConstraintId) -> bool {
         let i = c.0 as usize;
         self.lhs_max[i] - self.max_abs[i] >= self.residual[i]
+    }
+
+    /// `true` if the scan of the `≤` side of equality `c` is provably
+    /// redundant: every test reduces to `|a_j| > residual − lhs_min`, so none
+    /// fires once `lhs_min + max_abs ≤ residual`.
+    #[inline]
+    pub fn min_side_redundant(&self, c: ConstraintId) -> bool {
+        let i = c.0 as usize;
+        self.lhs_min[i] + self.max_abs[i] <= self.residual[i]
     }
 
     /// Reset every constraint to the empty-trail base state, O(num_constraints).

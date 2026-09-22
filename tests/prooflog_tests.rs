@@ -162,8 +162,8 @@ fn prooflog_within_equality_cascade_infeasibility_emits_refutation() {
     // (LP_opt = 3/2). The within-equality cascade (x0=0 ⇒ x2=1) used to be
     // missed by BC — the forcing scan read only the row's entry state — so the
     // conflict surfaced via an elementary-projection step and write_prooflog
-    // DECLINED (a Farkas/LP argument RUP cannot replay). The within-row forcing
-    // fixpoint now reaches the cascade, the conflict is detected by bound
+    // DECLINED (a Farkas/LP argument RUP cannot replay). Running each side of
+    // the equality to its fixpoint reaches the cascade, the conflict is detected by bound
     // consistency, and a `rup` refutation is emitted.
     let mut s = Solver::new();
     let x0 = add_var(&mut s, 3);
@@ -471,8 +471,8 @@ fn prooflog_integer_bound_folds_multiple_bc_forced_vars() {
 #[test]
 fn prooflog_integer_bound_folds_var_forced_to_one() {
     // `min x0+x1  s.t.  x0-2x1=-1`; the only feasible point is x0=x1=1. Bound
-    // consistency forces x1=1 (x1=0 would force x0=-1), and the within-row
-    // forcing fixpoint then forces x0=1 from the updated row state, so the
+    // consistency forces x1=1 (x1=0 would force x0=-1), and the other side of
+    // the row then forces x0=1 from the updated row state, so the
     // closure banks both objective coefficients: bound 2 = IP_opt (LP_opt = 0;
     // before the fixpoint only x1 was reached and the bound was 1). The final
     // bound `pol` prices the converged dual over the rows reduced by the closure

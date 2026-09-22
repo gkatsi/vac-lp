@@ -1153,3 +1153,27 @@ instances, NOTEBOOK.md "One table algorithm at the root and above it").
   variable.
 - The `vac-calibrate` check §7 asked for after this step: in the band; no
   constant re-priced.
+
+**Step 6** (not bit-identical; NOTEBOOK.md "Bound consistency split into its
+two sides").
+
+- `ROW_PROPS = 3`: `bc_prop(c, Side::Ge) = 3c`, `bc_prop(c, Side::Le) = 3c+1`,
+  `knapsack_prop(c) = 3c+2`; `row_prop` returns `(c, RowPart)`. `enqueue_bc`
+  enqueues the `≥` side; `cancel_bc` cancels both.
+- `propagate_bounds_side(c, side)` is one idempotent scan of one side. The `≥`
+  side of an equality enqueues its `≤` side after it runs; a `≤` side that
+  forced something enqueues the `≥` side. An inequality has only its `≥` side.
+- `bound_consistency::<SIDES>` with `SCAN_GE`, `SCAN_LE`, `SCAN_BOTH`; the
+  combined knapsack step keeps its entry-state scan of both sides.
+  `forcing_scan_fixpoint` and `WITHIN_ROW_FIXPOINT` are gone.
+- `forcing_scan_redundant` becomes `max_side_redundant` and
+  `min_side_redundant`, one per side.
+- The root closure dequeues sides like any other instance. Replay of a `Bound`
+  batch runs `≥` then, for an equality, `≤`: the trail does not record which
+  side made the batch.
+- `ca-alternating-reason-loop.lp` converges as before (5/3), now with each
+  forcing's reason from its own call.
+- Bounds move on the regression corpus, in both directions; re-pinned. The
+  moved rows are VeriPB-certified except the three `problem` upper-bound rows,
+  whose proofs exceed 12 GB. `ept-overflow.lp` (rational fixture) 22651 →
+  45857/2.

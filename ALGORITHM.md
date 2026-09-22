@@ -326,6 +326,19 @@ The solver first substitutes trail-fixed variables into the row and computes:
 For inequalities this detects undershoot. For equalities it also detects
 overshoot.
 
+Each side of a row is its own propagator. One side of a row over 0/1
+variables reaches its fixpoint in one scan: a forcing on the `>=` side puts the
+variable at the value that achieves the maximum left-hand side, which leaves
+every other forcing test unchanged, and symmetrically for `<=`. What remains
+between the sides of an equality is alternation — a `>=` forcing raises the
+minimum left-hand side that the `<=` side tests — and the queue carries it: the
+`>=` side of an equality enqueues its `<=` side after it runs, and a `<=` side
+that forced something enqueues the `>=` side. Each call records its own trail
+position as the cutoff of its reasons, so a variable one side forces from a
+fixing made by the other side has a reason that conflict analysis can resolve
+against (fixture `ca-alternating-reason-loop.lp`). The combined step of §7.2
+scans both sides from the row's entry state.
+
 ### 7.2 LP-Based Propagation
 
 If simple bound propagation does not finish the row, the solver solves the

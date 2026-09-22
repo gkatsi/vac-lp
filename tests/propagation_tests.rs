@@ -1,7 +1,7 @@
 use vac_lp::constraint_slack::ConstraintSlack;
 use vac_lp::model::{ConstraintId, ModelBuilder, Problem, VarId};
 use vac_lp::propagation::{
-    ConflictKind, PropResult, PropagationBuffers, PropagationContext, knapsack_prop,
+    ConflictKind, PropResult, PropagationBuffers, PropagationContext, Side, knapsack_prop,
     propagate_bounds_split_with_buffers, propagate_constraint, propagate_constraint_with_buffers,
     propagate_knapsack_split_with_buffers, row_prop, row_queue,
 };
@@ -827,16 +827,16 @@ fn lp_rc_forcing_active_when_y_c_exceeds_theta() {
     assert_eq!(trail.value(x[1]), Some(false));
 }
 
-// ── Within-row forcing fixpoint ───────────────────────────────────────────────
+// ── A row's bound-consistency fixpoint ────────────────────────────────────────
 
 #[test]
 fn equality_within_row_cascade_reaches_fixpoint() {
     // -2·x0 - x2 = -1 (i.e. 2·x0 + x2 = 1): the max side forces x0 = 0 (taking
     // x0 = 1 overshoots to -2 < -1), and *after folding that in* the min side
     // forces x2 = 1. The second forcing only appears once the row state is
-    // updated, so it needs the within-row fixpoint: with the old entry-state
-    // scan, x2 was missed until the constraint was re-propagated (which
-    // `apply_forcings` never queues — it excludes the forcing row itself).
+    // updated: the `≤` side, run as its own call after the `≥` side, finds it.
+    // With one entry-state scan of both sides, x2 was missed until the row was
+    // propagated again.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
     let c = b
@@ -967,7 +967,8 @@ fn knapsack_offers(
             ticks: &mut t,
             groups: None,
         };
-        let res = propagate_bounds_split_with_buffers(c, &mut ctx, &mut buffers, &mut queue);
+        let res =
+            propagate_bounds_split_with_buffers(c, Side::Ge, &mut ctx, &mut buffers, &mut queue);
         assert!(matches!(res, PropResult::Ok), "bound pass: {res:?}");
         let this_round = queue.contains(knapsack_prop(c));
         queue.cancel(knapsack_prop(c));

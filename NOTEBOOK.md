@@ -3866,3 +3866,85 @@ are unchanged by the fix. A fixed *value* indicator still goes through
 `notify_own` while its group runs, and must: the variable is shared by every
 cost function over it, and skipping the lookup there loses the other groups'
 events (the root-closure check caught it at once).
+
+### Bound consistency split into its two sides (2026-09-22)
+
+Step 6 of the propagator layer (PROPAGATORS.md §5.1). Bound consistency on a
+row was one call: at the root it looped over both sides of an equality until
+neither forced anything (`forcing_scan_fixpoint`, the `WITHIN_ROW_FIXPOINT`
+const generic); above the root it scanned both sides once from the row's entry
+state and left the other side's consequences to the knapsack step. Now each side
+is its own propagator instance (`bc_prop(c, Side::Ge)`, `bc_prop(c, Side::Le)`),
+at both levels. One side of a row over 0/1 variables reaches its fixpoint in one
+scan, since a forcing puts its variable at the value that achieves the extreme
+the side tests; the alternation between the sides of an equality is carried by
+the queue — the `≥` side enqueues the `≤` side after it runs, and a `≤` side
+that forced something enqueues the `≥` side. Each call records its own trail
+position as the cutoff of its reasons, so a forcing that depends on the other
+side's forcing gets a reason conflict analysis can resolve against
+(`ca-alternating-reason-loop.lp` converges as before). The per-row redundancy
+test is split to match (`max_side_redundant`, `min_side_redundant`).
+
+Above the root the split reaches each equality's bound-consistency fixpoint where
+the entry-state scan did not, so it forces more and the directions change. Not
+bit-identical; everything re-pinned.
+
+**Twelve CFN instances** (dyadic, tick budget 3·10⁹): the same bounds and
+iteration counts as step 5 on all twelve, ticks within ±0.2%; propagator calls
+rise 2–49% (an equality is two calls now; `langlade3` 62.8k → 93.5k).
+Cycles (`perf stat -r 3` under `taskset`, σ ≤ 2.4%): `1401` 1.47G → 1.36G
+(−8%), `graph05_r` 4.19G → 4.30G (+2.5%, inside σ), `scen06_r` 7.83G → 7.77G
+(−1%), `langlade3` 4.45G → 4.58G (+3%). No tick constant re-priced: ticks moved
+by under 0.2%, and the extra calls are cheap single-side scans.
+
+**PB25 and MaxSAT 2024** (923 instances, tick budget 3·10⁸, six-way parallel):
+812 identical; 100 at the same bound with ticks −13% to +28%; 10 higher
+(`PB07-11_22` 6321 → 6897, `PB07-5_10` 3618 → 3911, `PB06-data6_3` 16618 →
+16795, the SMTI and Charlotte instances by under 1%); 1 lower (`PB07-8_16`
+5077 → 4780).
+
+**Regression corpus**: every row that reaches bound-consistency forcing moved.
+
+| row | dyadic step 5 → 6 | rational step 5 → 6 |
+|---|---|---|
+| very-long-running | 29599.5 → **30566** | 29599.67 → **29855** |
+| kemeny-00043 | 425.458 → 417 | 425.458 → 417 |
+| problem | 147918.75 → **147921** | 147087.5 → **147579.5** |
+| very-long-running, ub 29600 | infeasible | infeasible |
+| very-long-running, ub 40000 | 29615.625 → 29527.875 | 29615.625 → 29527.875 |
+| kemeny-00043, ub 426 | 424.792 → 417 | 424.792 → 417 |
+| problem, ub 148000 | 147925.14 → 147898.51 | 147908.43 → 147892.78 |
+| problem, ub 150000 | 147934.94 → 147919.36 | 147914.61 → 147901.21 |
+| problem, ub 200000 | 147932.72 → 147897.65 | 147895.69 → 147889.40 |
+| af-synthesis (both rows) | unchanged | unchanged |
+
+The rows without an upper bound now go past the LP optimum through
+bound-consistency forcing. On `very-long-running` the dyadic bound is 30566,
+the integer optimum (HiGHS, gap 0), and VeriPB certifies it (`--prooflog`,
+`VERIFIED BOUNDS 30566 <= obj`); the verbose trace shows no fixing at all, so
+all of it comes from forcings found above the root. `kemeny` goes the other
+way: it stops after 7 threshold levels rather than 12, at 417. A bound below
+the optimum says only that the number is valid, not that the reasoning behind
+it is; the moved rows are certified by VeriPB below. The fixture `ept-overflow.lp` (rational only) goes from 22651 to
+22928.5 against an integer and LP optimum of 22956.
+
+The fixpoint the loop reaches is not unique, so a change in the order of
+inference alone moves a bound either way. What the split must not do is lose a
+deduction, and it does not: each side tests exactly what the entry-state scan
+tested, and the closure at each threshold contains the old one.
+
+VeriPB certification of the moved dyadic rows (`--proof-opb`/`--proof-pbp`):
+| row | certified |
+|---|---|
+| very-long-running | 30566 ≤ obj |
+| kemeny-00043 | 417 ≤ obj |
+| problem | 147921 ≤ obj |
+| very-long-running, ub 29600 | 29600 ≤ obj (infeasible under the upper bound) |
+| very-long-running, ub 40000 | 29528 ≤ obj |
+| kemeny-00043, ub 426 | 417 ≤ obj |
+| problem, ub 148000 / 150000 / 200000 | **not certified**: each proof exceeds 12 GB |
+
+The upper-bound rows take the upper bound as an unchecked assumption, which is
+how the proof log treats it. The `problem` upper-bound proofs were cut off at a
+12 GB file-size limit (the disk had 34 GB free, and VeriPB maps the file, so it
+cannot read from a pipe); those three rows remain uncertified.

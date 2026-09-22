@@ -268,7 +268,7 @@ fn regression_test_instances_match_expected_bounds() {
         (
             "dual_feasibility_violation-2.lp",
             SolveResult::VACConsistent,
-            // The complete within-row BC fixpoint chains C1→C2→C0→C4 and the
+            // Bound consistency to each row's fixpoint chains C1→C2→C0→C4 and the
             // closure banks the forced t6_39_11_16=1 (obj 1619), which is the
             // exact optimum (LP = IP = 1619); the bound was 0 before.
             r(1619),
@@ -308,7 +308,7 @@ fn regression_test_instances_match_expected_bounds() {
         ),
         // Re-pinned: dropping conflict-analysis weakening changed this
         // trajectory (22897 before). Still a valid, dual-certified bound.
-        ("ept-overflow.lp", SolveResult::VACConsistent, r(22651)),
+        ("ept-overflow.lp", SolveResult::VACConsistent, rat(45857, 2)),
         (
             "foic-nonimproving-equality-step.lp",
             SolveResult::VACConsistent,
@@ -339,7 +339,7 @@ fn regression_test_instances_match_expected_bounds() {
         (
             "prooflog-infeasible-parity.lp",
             SolveResult::Infeasible,
-            // The within-row BC fixpoint now finds the conflict at the very
+            // Bound consistency to each row's fixpoint finds the conflict at the very
             // first closure build, before F∅IC banks anything, so the stale
             // δ_∅ reported alongside Infeasible is 0 (it was 3 when the
             // conflict was only reached later via elementary projection).

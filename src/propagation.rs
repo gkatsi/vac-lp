@@ -57,9 +57,10 @@ pub enum PropResult {
 
 // ── PropIds of the linear rows ───────────────────────────────────────────────
 
-/// Instances per linear row. Row `c`'s are adjacent: its bound consistency at
-/// `ROW_PROPS · c`, its knapsack fixing after it.
-pub const ROW_PROPS: usize = 2;
+/// Instances per linear row. Row `c`'s are adjacent: bound consistency on its
+/// `≥` side at `ROW_PROPS · c`, on its `≤` side (equalities only) after it,
+/// then its knapsack fixing.
+pub const ROW_PROPS: usize = 3;
 /// Queue level of bound consistency: the cheapest.
 pub const BC_LEVEL: usize = 0;
 /// Queue level of the group propagators.
@@ -70,31 +71,61 @@ pub const KNAPSACK_LEVEL: usize = 2;
 /// Levels of a propagation queue.
 pub const NUM_LEVELS: usize = 3;
 
-/// The bound-consistency instance of row `c`.
+/// One side of a row `Σ a_j x_j ⋈ b`. An inequality has only its `≥` side; an
+/// equality has both. Each side's bound consistency is one pass: a forcing sets
+/// a variable to the value that attains the side's extreme, which leaves that
+/// side's margin unchanged, so no other test of the same side moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// `Σ a_j x_j ≥ b`, tested against the largest left-hand side.
+    Ge,
+    /// `Σ a_j x_j ≤ b`, tested against the smallest left-hand side.
+    Le,
+}
+
+/// What a linear-row instance runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowPart {
+    Bound(Side),
+    Knapsack,
+}
+
+/// The bound-consistency instance of side `side` of row `c`.
 #[inline]
-pub fn bc_prop(c: ConstraintId) -> PropId {
-    PropId(ROW_PROPS as u32 * c.0)
+pub fn bc_prop(c: ConstraintId, side: Side) -> PropId {
+    PropId(ROW_PROPS as u32 * c.0 + side as u32)
 }
 
 /// The knapsack-fixing instance of row `c`.
 #[inline]
 pub fn knapsack_prop(c: ConstraintId) -> PropId {
-    PropId(ROW_PROPS as u32 * c.0 + 1)
+    PropId(ROW_PROPS as u32 * c.0 + 2)
 }
 
-/// The row of a linear-row instance, and whether it is the knapsack one.
+/// The row of a linear-row instance, and which of its instances it is.
 #[inline]
-pub fn row_prop(p: PropId) -> (ConstraintId, bool) {
-    (
-        ConstraintId(p.0 / ROW_PROPS as u32),
-        p.0 % ROW_PROPS as u32 == 1,
-    )
+pub fn row_prop(p: PropId) -> (ConstraintId, RowPart) {
+    let part = match p.0 % ROW_PROPS as u32 {
+        0 => RowPart::Bound(Side::Ge),
+        1 => RowPart::Bound(Side::Le),
+        _ => RowPart::Knapsack,
+    };
+    (ConstraintId(p.0 / ROW_PROPS as u32), part)
 }
 
-/// Schedule bound consistency on row `c`.
+/// Schedule bound consistency on row `c` after one of its variables is fixed.
+/// Only the `≥` side is enqueued: on an equality it schedules its `≤` side when
+/// it runs, which keeps this hot path free of a matrix lookup.
 #[inline]
 pub fn enqueue_bc(queue: &mut PropQueue, c: ConstraintId) {
-    queue.enqueue(bc_prop(c), BC_LEVEL);
+    queue.enqueue(bc_prop(c, Side::Ge), BC_LEVEL);
+}
+
+/// Unschedule every bound-consistency instance of row `c`.
+#[inline]
+pub fn cancel_bc(queue: &mut PropQueue, c: ConstraintId) {
+    queue.cancel(bc_prop(c, Side::Ge));
+    queue.cancel(bc_prop(c, Side::Le));
 }
 
 /// Schedule knapsack fixing on row `c`.
@@ -632,7 +663,7 @@ fn propagate_constraint_inner(
         return PropResult::Ok;
     }
 
-    let prepared = match bound_consistency::<false>(
+    let prepared = match bound_consistency::<SCAN_BOTH>(
         c_id,
         ctx.problem,
         ctx.trail,
@@ -710,13 +741,10 @@ fn propagate_constraint_inner(
     )
 }
 
-/// Propagate only the bound-consistency part of a constraint.
-///
-/// This runs steps 1 and 2 of propagation, but skips the LP reduced-cost
-/// deductions and LP-dual conflict checks from step 3. The forcing scan runs
-/// to the row's own fixpoint (`forcing_scan_fixpoint`), so one call yields
-/// every bound-consistency inference the row supports — this is the complete
-/// propagator the root BC closure is built with.
+/// Propagate only the bound-consistency part of a constraint, to the row's
+/// fixpoint: its sides alternate until neither forces anything, each as its
+/// own call (and reason cutoff). The LP reduced-cost deductions and LP-dual
+/// conflict check of step 3 are skipped.
 pub fn propagate_bounds_only(
     c_id: ConstraintId,
     problem: &Problem<'_>,
@@ -738,20 +766,38 @@ pub fn propagate_bounds_only(
         ticks,
         groups: None,
     };
-    propagate_bounds_only_with_buffers(c_id, &mut ctx, &mut buffers, queue)
+    let is_eq = problem.matrix.is_equality(c_id);
+    let mut side = Side::Ge;
+    let mut quiet = 0;
+    while quiet < if is_eq { 2 } else { 1 } {
+        let before = ctx.trail.len();
+        let result = propagate_bounds_side(c_id, side, &mut ctx, &mut buffers, queue);
+        if result != PropResult::Ok {
+            return result;
+        }
+        quiet = if ctx.trail.len() == before {
+            quiet + 1
+        } else {
+            1
+        };
+        if is_eq {
+            side = match side {
+                Side::Ge => Side::Le,
+                Side::Le => Side::Ge,
+            };
+        }
+    }
+    cancel_bc(queue, c_id);
+    PropResult::Ok
 }
 
-pub fn propagate_bounds_only_with_buffers(
+/// Bound consistency on side `side` of row `c_id`: one pass, whose forcings
+/// all follow from the literals fixed before the call. The `≥` side of an
+/// equality schedules its `≤` side, and a forcing by the `≤` side schedules
+/// the `≥` side: each side's forcings move the other's margin.
+pub fn propagate_bounds_side(
     c_id: ConstraintId,
-    ctx: &mut PropagationContext<'_>,
-    buffers: &mut PropagationBuffers,
-    queue: &mut PropQueue,
-) -> PropResult {
-    propagate_bounds_only_inner::<true>(c_id, ctx, buffers, queue)
-}
-
-fn propagate_bounds_only_inner<const WITHIN_ROW_FIXPOINT: bool>(
-    c_id: ConstraintId,
+    side: Side,
     ctx: &mut PropagationContext<'_>,
     buffers: &mut PropagationBuffers,
     queue: &mut PropQueue,
@@ -761,15 +807,26 @@ fn propagate_bounds_only_inner<const WITHIN_ROW_FIXPOINT: bool>(
         return PropResult::Ok;
     }
 
-    match bound_consistency::<WITHIN_ROW_FIXPOINT>(
-        c_id,
-        ctx.problem,
-        ctx.trail,
-        ctx.slack,
-        ctx.ticks,
-        buffers,
-    ) {
-        Ok(_) => {}
+    let result = match side {
+        Side::Ge => bound_consistency::<SCAN_GE>(
+            c_id,
+            ctx.problem,
+            ctx.trail,
+            ctx.slack,
+            ctx.ticks,
+            buffers,
+        ),
+        Side::Le => bound_consistency::<SCAN_LE>(
+            c_id,
+            ctx.problem,
+            ctx.trail,
+            ctx.slack,
+            ctx.ticks,
+            buffers,
+        ),
+    };
+    let prepared = match result {
+        Ok(prepared) => prepared,
         Err(result) => return result,
     };
     let vname = |j: crate::model::VarId| -> String {
@@ -779,7 +836,8 @@ fn propagate_bounds_only_inner<const WITHIN_ROW_FIXPOINT: bool>(
             .cloned()
             .unwrap_or_else(|| format!("x{}", j.0))
     };
-    apply_forcings(
+    let before = ctx.trail.len();
+    let result = apply_forcings(
         c_id,
         ctx.problem,
         ctx.trail,
@@ -789,18 +847,27 @@ fn propagate_bounds_only_inner<const WITHIN_ROW_FIXPOINT: bool>(
         buffers,
         &vname,
         ctx.groups.as_deref_mut(),
-    )
+    );
+    if result == PropResult::Ok && prepared.is_eq {
+        match side {
+            Side::Ge => queue.enqueue(bc_prop(c_id, Side::Le), BC_LEVEL),
+            Side::Le if ctx.trail.len() > before => enqueue_bc(queue, c_id),
+            Side::Le => {}
+        }
+    }
+    result
 }
 
+/// Bound consistency on one side of row `c_id`, then an offer of the row to
+/// the knapsack level.
 pub fn propagate_bounds_split_with_buffers(
     c_id: ConstraintId,
+    side: Side,
     ctx: &mut PropagationContext<'_>,
     buffers: &mut PropagationBuffers,
     queue: &mut PropQueue,
 ) -> PropResult {
-    // Entry-state scan (not the fixpoint): these forcings land on the working
-    // trail as conflict-analysis reasons — see `forcing_scan_fixpoint`.
-    let result = propagate_bounds_only_inner::<false>(c_id, ctx, buffers, queue);
+    let result = propagate_bounds_side(c_id, side, ctx, buffers, queue);
     if ctx.knapsack
         && matches!(result, PropResult::Ok)
         && !knapsack_enqueue_is_pointless(c_id, ctx, &buffers.knapsack_watch)
@@ -988,25 +1055,31 @@ fn check_bound_feasibility(
     Ok(())
 }
 
+/// Which sides of a row [`bound_consistency`] scans.
+const SCAN_GE: u8 = 1;
+const SCAN_LE: u8 = 2;
+/// Both sides from the entry state, in one pass: the knapsack propagator's
+/// bound-consistency step.
+const SCAN_BOTH: u8 = SCAN_GE | SCAN_LE;
+
 /// Steps 1-2: feasibility test followed by the bound-consistency forcing scan.
 ///
 /// Checks feasibility (`check_bound_feasibility`), then collects the variables
-/// the row forces into `buffers.forcings` (tagged `false` = bound consistency,
-/// as opposed to `true` = LP reduced cost from the knapsack step). The forcing
-/// scan is skipped entirely when the slack proves no variable can be forced
-/// (`lhs_max − max_abs ≥ residual` for inequalities), and only charged when it
-/// actually runs. Returns the residual and `is_eq` for the caller's subsequent
-/// knapsack step.
+/// the scanned sides of the row force into `buffers.forcings` (tagged `false`
+/// = bound consistency, as opposed to `true` = LP reduced cost from the
+/// knapsack step). A side's scan is skipped when the slack proves it forces
+/// nothing, and only charged when it runs. The `≤` side is scanned on
+/// equalities only. Returns the residual and `is_eq` for the caller's
+/// subsequent knapsack step.
 ///
-/// `WITHIN_ROW_FIXPOINT` selects the scan (see `forcing_scan_fixpoint` for why
-/// both exist): `true` runs the row to its own forcing fixpoint and detects
-/// cascade infeasibility — required for the root BC closure to be complete;
-/// `false` runs the historical single entry-state pass — used wherever the
-/// forcings become conflict-analysis reasons, since a cascade forcing has no
-/// reason on the trail before the call. A const generic (not a runtime
-/// flag) so the dominant `false` instantiation compiles to exactly the
-/// pre-fixpoint hot path.
-fn bound_consistency<const WITHIN_ROW_FIXPOINT: bool>(
+/// Every test reads the row's margins as they were when the call started, so
+/// every forcing follows from literals fixed before the call, which is the
+/// reason conflict analysis resolves through. One side is complete in one
+/// pass (see [`Side`]); the cascade between the sides of an equality is left
+/// to the queue, which runs each side as its own call with its own cutoff.
+/// `SIDES` is a const generic so each instantiation compiles to its own
+/// straight-line scan.
+fn bound_consistency<const SIDES: u8>(
     c_id: ConstraintId,
     problem: &Problem<'_>,
     trail: &Trail,
@@ -1030,47 +1103,32 @@ fn bound_consistency<const WITHIN_ROW_FIXPOINT: bool>(
     // Collect forcings before applying (avoids borrow split on trail).
     buffers.forcings.clear();
 
-    if !slack.forcing_scan_redundant(c_id, is_eq) {
-        if WITHIN_ROW_FIXPOINT {
-            forcing_scan_fixpoint(
-                c_id,
-                matrix,
-                trail,
-                ticks,
-                buffers,
-                is_eq,
-                (residual, lhs_max, lhs_min),
-            )?;
-        } else {
-            // Entry-state scan: every test reads the margins as they were when
-            // the call started. On an equality this can miss a within-row
-            // cascade (a min-side forcing enables a max-side one and vice
-            // versa); the driver's knapsack step picks those up, and — unlike
-            // the fixpoint scan — every forcing it makes follows from
-            // literals fixed before the call, which is the reason that
-            // conflict analysis resolves through.
-            let nnz = matrix.row_len(c_id) as u64;
-            charge_span!(
-                ticks,
-                PROP_ALPHA * nnz,
-                "constraint_prop_forcing",
-                items = nnz
-            );
-            for (j, a_j) in matrix.row(c_id) {
-                if trail.is_fixed(j) {
-                    continue;
-                }
+    let ge = SIDES & SCAN_GE != 0 && !slack.max_side_redundant(c_id);
+    let le = SIDES & SCAN_LE != 0 && is_eq && !slack.min_side_redundant(c_id);
+    if ge || le {
+        let nnz = matrix.row_len(c_id) as u64;
+        charge_span!(
+            ticks,
+            PROP_ALPHA * nnz,
+            "constraint_prop_forcing",
+            items = nnz
+        );
+        for (j, a_j) in matrix.row(c_id) {
+            if trail.is_fixed(j) {
+                continue;
+            }
+            if ge {
                 if a_j > 0 && lhs_max - a_j < residual {
                     buffers.forcings.push((j, true, false));
                 } else if a_j < 0 && lhs_max + a_j < residual {
                     buffers.forcings.push((j, false, false));
                 }
-                if is_eq {
-                    if a_j > 0 && lhs_min + a_j > residual {
-                        buffers.forcings.push((j, false, false));
-                    } else if a_j < 0 && lhs_min - a_j > residual {
-                        buffers.forcings.push((j, true, false));
-                    }
+            }
+            if le {
+                if a_j > 0 && lhs_min + a_j > residual {
+                    buffers.forcings.push((j, false, false));
+                } else if a_j < 0 && lhs_min - a_j > residual {
+                    buffers.forcings.push((j, true, false));
                 }
             }
         }
@@ -1080,108 +1138,4 @@ fn bound_consistency<const WITHIN_ROW_FIXPOINT: bool>(
         residual: ActiveScalar::from(residual),
         is_eq,
     })
-}
-
-/// The within-row forcing fixpoint: scan against local copies of the row
-/// scalars, updated as each forcing is collected, so a single call produces
-/// *all* of the row's bound-consistency inferences.
-///
-/// A max-side forcing leaves `lhs_max − residual` unchanged, so an inequality
-/// cannot cascade and one pass is complete. On an equality each side's forcing
-/// shrinks the *other* side's margin, so a variable examined earlier in the
-/// pass may become forced by a later one: rescan until a pass collects nothing
-/// new. Because the margins move, the cascade can also expose infeasibility
-/// (or force one variable from both sides) mid-scan; both are detected here —
-/// with the entry-state scan those conflicts were silently applied to the
-/// trail and had to be rediscovered elsewhere (elementary projection), which
-/// `--prooflog` cannot replay as a `rup` refutation.
-///
-/// Used for the root BC closure, whose literals conflict analysis folds as
-/// crisp facts rather than resolving. It is not used where forcings become
-/// conflict-analysis reasons. Every forcing of one call shares that call's
-/// reason cutoff (the trail length when it started), and a cascade forcing
-/// depends on a literal forced later in the same call. Resolution never
-/// marks literals fixed after the cutoff, so it cannot use that premise, and
-/// the reason no longer implies the forcing. Before conflict analysis was made
-/// chronological, the same shape made it loop: fixture
-/// `ca-alternating-reason-loop.lp`. Running each side of an equality as a
-/// separate call would give each forcing its own cutoff.
-#[allow(clippy::too_many_arguments)]
-fn forcing_scan_fixpoint(
-    c_id: ConstraintId,
-    matrix: &crate::sparse::ConstraintMatrix,
-    trail: &Trail,
-    ticks: &mut TickCounter,
-    buffers: &mut PropagationBuffers,
-    is_eq: bool,
-    (mut residual, mut lhs_max, mut lhs_min): (i64, i64, i64),
-) -> Result<(), PropResult> {
-    buffers.begin_forcing_generation();
-    let nnz = matrix.row_len(c_id) as u64;
-    loop {
-        charge_span!(
-            ticks,
-            PROP_ALPHA * nnz,
-            "constraint_prop_forcing",
-            items = nnz
-        );
-        let pass_start = buffers.forcings.len();
-        for (j, a_j) in matrix.row(c_id) {
-            // The seen-set is consulted only once something was collected, so
-            // the (dominant) no-forcing scan does not pay for hashing.
-            if trail.is_fixed(j) || (!buffers.forcings.is_empty() && buffers.forcing(j).is_some()) {
-                continue;
-            }
-            let force_max = if a_j > 0 {
-                lhs_max - a_j < residual
-            } else {
-                lhs_max + a_j < residual
-            };
-            let force_min = is_eq
-                && if a_j > 0 {
-                    lhs_min + a_j > residual
-                } else {
-                    lhs_min - a_j > residual
-                };
-            let val = match (force_max, force_min) {
-                (false, false) => continue,
-                // Both sides force j, to opposite values: infeasible.
-                (true, true) => {
-                    return Err(PropResult::Conflict {
-                        constraint: c_id,
-                        kind: ConflictKind::Undershoot,
-                    });
-                }
-                (true, false) => a_j > 0,
-                (false, true) => a_j < 0,
-            };
-            buffers.forcings.push((j, val, false));
-            buffers.record_forcing(j, val, false);
-            if a_j > 0 {
-                lhs_max -= a_j;
-            } else {
-                lhs_min -= a_j;
-            }
-            if val {
-                residual -= a_j;
-            }
-            // A min-side forcing shrinks the max-side margin (and vice versa),
-            // so the cascade itself can expose infeasibility.
-            if lhs_max < residual {
-                return Err(PropResult::Conflict {
-                    constraint: c_id,
-                    kind: ConflictKind::Undershoot,
-                });
-            }
-            if is_eq && lhs_min > residual {
-                return Err(PropResult::Conflict {
-                    constraint: c_id,
-                    kind: ConflictKind::Overshoot,
-                });
-            }
-        }
-        if !is_eq || buffers.forcings.len() == pass_start {
-            return Ok(());
-        }
-    }
 }
