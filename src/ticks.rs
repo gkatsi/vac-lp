@@ -324,13 +324,16 @@ pub mod costs {
     /// as a candidate row (its value indicator, position and row), plus the
     /// greedy's pass over the candidates. Uncalibrated.
     pub const TABLE_COVER_ALPHA: u64 = 5;
-    /// Binary support sweep: α per member row visited, a lookup of its value
-    /// indicator and, for its residual support, of the tuple indicator and of
-    /// the other position's value indicator. Uncalibrated.
-    pub const TABLE_BIN_SWEEP_ALPHA: u64 = 4;
-    /// Binary support search: α per tuple entry tested, a lookup of its tuple
-    /// indicator and of the other position's value indicator. Uncalibrated.
-    pub const TABLE_BIN_SUPPORT_ALPHA: u64 = 5;
+    /// Support sweep with derived liveness: α per member row visited, a
+    /// lookup of its value indicator and, for its residual support, of the
+    /// tuple indicator and of one other position's value indicator.
+    /// Uncalibrated.
+    pub const TABLE_DERIVED_SWEEP_ALPHA: u64 = 4;
+    /// Support search with derived liveness: α per other position looked up
+    /// (one per tuple entry tested at arity 2), with the tuple indicator.
+    /// Also prices the residual support's positions beyond the first.
+    /// Uncalibrated.
+    pub const TABLE_DERIVED_SUPPORT_ALPHA: u64 = 5;
     /// Binary explanation: α per tuple of a row examined for cancellation
     /// against the row of the other position's removed value. Uncalibrated.
     pub const TABLE_BIN_EXPLAIN_ALPHA: u64 = 5;

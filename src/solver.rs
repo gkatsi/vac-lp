@@ -25,7 +25,7 @@ use crate::rational::{Rational, checked_add_wide, checked_mul_wide, floor_toward
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
-use crate::table::{TableExplanation, TableGroups};
+use crate::table::{TableExplanation, TableGroups, TableOptions};
 use crate::ticks::TickCounter;
 use crate::ticks::costs::{
     TABLE_VALIDATE_ALPHA, WARM_START_FALLBACK_ALPHA, WARM_START_ROW_ALPHA, WARM_START_SIGN_ALPHA,
@@ -632,12 +632,11 @@ pub struct Solver {
     /// Whether declared tables are propagated as tables (see
     /// [`set_table_propagation`](Self::set_table_propagation)).
     table_propagation: bool,
-    /// Whether tables of arity 2 are propagated as binary cost functions
-    /// (see [`set_binary_tables`](Self::set_binary_tables)).
-    binary_tables: bool,
-    /// How tables explain a value removed for lack of support (see
+    /// How declared tables are propagated above the root (see
+    /// [`set_binary_tables`](Self::set_binary_tables),
+    /// [`set_derived_tables`](Self::set_derived_tables) and
     /// [`set_table_explanation`](Self::set_table_explanation)).
-    table_explanation: TableExplanation,
+    table_options: TableOptions,
 }
 
 impl Solver {
@@ -690,8 +689,7 @@ impl Solver {
             table_declared_rows: HashSet::new(),
             var_degree: Vec::new(),
             table_propagation: true,
-            binary_tables: true,
-            table_explanation: TableExplanation::default(),
+            table_options: TableOptions::default(),
         }
     }
 
@@ -795,8 +793,7 @@ impl Solver {
             table_declared_rows: HashSet::new(),
             var_degree,
             table_propagation: true,
-            binary_tables: true,
-            table_explanation: TableExplanation::default(),
+            table_options: TableOptions::default(),
         }
     }
 
@@ -1055,7 +1052,15 @@ impl Solver {
     /// general table algorithm. Measurement switch; not written to the API
     /// trace.
     pub fn set_binary_tables(&mut self, enabled: bool) {
-        self.binary_tables = enabled;
+        self.table_options.binary = enabled;
+    }
+
+    /// Whether tables of arity 3 and more derive the liveness of their tuples
+    /// from their value indicators above the root, which fixes no tuple
+    /// indicator to 0, or fix their tuples to 0 (the default). Measurement
+    /// switch; not written to the API trace.
+    pub fn set_derived_tables(&mut self, enabled: bool) {
+        self.table_options.derived = enabled;
     }
 
     /// How tables explain a value removed for lack of support: through the row
@@ -1063,7 +1068,7 @@ impl Solver {
     /// removed value that kills a tuple. Measurement switch; not written to the
     /// API trace.
     pub fn set_table_explanation(&mut self, explanation: TableExplanation) {
-        self.table_explanation = explanation;
+        self.table_options.explanation = explanation;
     }
 
     /// Check a table declaration against the current rows and translate it to
@@ -1282,8 +1287,7 @@ impl Solver {
                 &self.matrix,
                 self.obj.len(),
                 &groups,
-                self.binary_tables,
-                self.table_explanation,
+                self.table_options,
                 &mut ticks,
             );
             if !tables.is_empty() {

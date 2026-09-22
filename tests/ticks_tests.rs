@@ -115,8 +115,8 @@ fn cost_constants_nonzero() {
     assert!(costs::TABLE_TUPLE_ALPHA > 0);
     assert!(costs::TABLE_EXPLAIN_ALPHA > 0);
     assert!(costs::TABLE_COVER_ALPHA > 0);
-    assert!(costs::TABLE_BIN_SWEEP_ALPHA > 0);
-    assert!(costs::TABLE_BIN_SUPPORT_ALPHA > 0);
+    assert!(costs::TABLE_DERIVED_SWEEP_ALPHA > 0);
+    assert!(costs::TABLE_DERIVED_SUPPORT_ALPHA > 0);
     assert!(costs::TABLE_BIN_EXPLAIN_ALPHA > 0);
     assert!(costs::TABLE_REPLAY_ALPHA > 0);
     assert!(costs::TABLE_VALIDATE_ALPHA > 0);

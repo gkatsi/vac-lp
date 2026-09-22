@@ -42,6 +42,15 @@
 //! consistency on the marginalization rows deduces; a debug build checks it
 //! after every root closure.
 //!
+//! **Derived liveness.** Above the root, a group may instead skip step 2 and
+//! read a tuple's liveness from its values at the other positions
+//! ([`RULE_DERIVED_SUPPORT`]; see [`TableGroups::live`]), so it fixes no tuple
+//! to 0 there. Groups of arity 2 do by default, larger ones on request
+//! ([`TableOptions`]). The explanation of a value removed for lack of support
+//! is then chosen among the removed values of the other positions, the
+//! covering problem of PROPAGATORS.md §12, which [`TableExplanation::Cover`]
+//! also applies to tuples on the trail.
+//!
 //! **Base.** The virtual seeds change only for the variables an EPT step
 //! touches, so the group keeps, in step with them, each row's support over the
 //! seeds alone, the rows with none, the tuples seeded to 1 and the rows whose
@@ -68,10 +77,10 @@ use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{
-        TABLE_BASE_ALPHA, TABLE_BIN_EXPLAIN_ALPHA, TABLE_BIN_SUPPORT_ALPHA, TABLE_BIN_SWEEP_ALPHA,
-        TABLE_BUILD_ALPHA, TABLE_COVER_ALPHA, TABLE_DAC_ALPHA, TABLE_EXPLAIN_ALPHA,
-        TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA, TABLE_REPLAY_ALPHA,
-        TABLE_SUPPORT_ALPHA, TABLE_SWEEP_ALPHA, TABLE_TUPLE_ALPHA,
+        TABLE_BASE_ALPHA, TABLE_BIN_EXPLAIN_ALPHA, TABLE_BUILD_ALPHA, TABLE_COVER_ALPHA,
+        TABLE_DAC_ALPHA, TABLE_DERIVED_SUPPORT_ALPHA, TABLE_DERIVED_SWEEP_ALPHA,
+        TABLE_EXPLAIN_ALPHA, TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA,
+        TABLE_REPLAY_ALPHA, TABLE_SUPPORT_ALPHA, TABLE_SWEEP_ALPHA, TABLE_TUPLE_ALPHA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -92,10 +101,10 @@ pub const RULE_SUPPORT: u8 = 1;
 pub const RULE_TUPLE: u8 = 2;
 /// Rule tag: the one tuple left in a row whose value is 1 is fixed to 1.
 pub const RULE_TUPLE_FIXED: u8 = 3;
-/// Rule tag: a value of a binary cost function with no support left is fixed
-/// to 0, its tuples being dead by a seed, the root closure or a removed value
-/// of the other position.
-pub const RULE_BIN_SUPPORT: u8 = 4;
+/// Rule tag: above the root, a value with no live tuple left is fixed to 0,
+/// its tuples being dead by a seed, the root closure or a removed value of
+/// another position (see [`TableGroups::live`]).
+pub const RULE_DERIVED_SUPPORT: u8 = 4;
 
 const REMOVE: PropagationKind = PropagationKind::Group { rule: RULE_REMOVE };
 const SUPPORT: PropagationKind = PropagationKind::GroupExplained { rule: RULE_SUPPORT };
@@ -104,24 +113,46 @@ const TUPLE_FIXED: PropagationKind = PropagationKind::Group {
     rule: RULE_TUPLE_FIXED,
 };
 const NO_SUPPORT: ConflictKind = ConflictKind::GroupExplained { rule: RULE_SUPPORT };
-const BIN_SUPPORT: PropagationKind = PropagationKind::GroupExplained {
-    rule: RULE_BIN_SUPPORT,
+const DERIVED_SUPPORT: PropagationKind = PropagationKind::GroupExplained {
+    rule: RULE_DERIVED_SUPPORT,
 };
-const BIN_NO_SUPPORT: ConflictKind = ConflictKind::GroupExplained {
-    rule: RULE_BIN_SUPPORT,
+const DERIVED_NO_SUPPORT: ConflictKind = ConflictKind::GroupExplained {
+    rule: RULE_DERIVED_SUPPORT,
 };
 
 /// How a table explains a value it removed for lack of support.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TableExplanation {
-    /// Each tuple still charged is cancelled through the row that removed it,
-    /// in row order against the direction as it stands.
+    /// Each tuple still charged is cancelled through the row that removed it
+    /// (for a tuple whose liveness is derived, the row of its value removed
+    /// first), in row order against the direction as it stands.
     #[default]
     Removal,
     /// The tuples still charged are cancelled by a weighted cover chosen among
     /// all the removed values that kill them: rows forced by a tuple with one
     /// candidate first, then the rest greedily (PROPAGATORS.md §12.5).
     Cover,
+}
+
+/// How declared tables are propagated above the root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableOptions {
+    /// Tables of arity 2 derive the liveness of their tuples from their value
+    /// indicators rather than fixing them to 0.
+    pub binary: bool,
+    /// So do tables of arity 3 and more.
+    pub derived: bool,
+    pub explanation: TableExplanation,
+}
+
+impl Default for TableOptions {
+    fn default() -> Self {
+        Self {
+            binary: true,
+            derived: false,
+            explanation: TableExplanation::default(),
+        }
+    }
 }
 
 /// The declared tables of a model, their virtual base and their propagation
@@ -164,11 +195,13 @@ pub struct TableGroups {
     /// indicator is `j`.
     value_row_start: Vec<u32>,
     value_rows: Vec<u32>,
-    /// Whether each group is propagated as a binary cost function above the
-    /// root (see [`TableGroups::bin_live`]).
-    group_binary: Vec<bool>,
-    /// Per entry of a binary group: the tuple indicator, and the row of the
-    /// tuple's value at the other position (`NONE` for other groups).
+    /// Whether each group derives the liveness of its tuples from its value
+    /// indicators above the root rather than fixing them to 0 (see
+    /// [`TableGroups::live`]).
+    group_derived: Vec<bool>,
+    /// Per entry: the tuple indicator, and, for a group of arity 2 that derives
+    /// liveness, the row of the tuple's value at the other position (`NONE`
+    /// otherwise).
     entry_var: Vec<VarId>,
     entry_other_row: Vec<u32>,
 
@@ -252,16 +285,15 @@ impl TableGroups {
     /// indicators occur in no other row; no row belongs to two groups.
     ///
     /// A row with no tuple (`−x = 0`) is left to the row-by-row propagators, and
-    /// a cost function with no tuple declares no group. With `binary`, cost
-    /// functions of arity 2 are propagated as binary cost functions above the
-    /// root; this relies on no other constraint reading their tuple indicators,
-    /// which the declaration guarantees.
+    /// a cost function with no tuple declares no group. `options` says which
+    /// groups derive the liveness of their tuples above the root; this relies
+    /// on no other constraint reading their tuple indicators, which the
+    /// declaration guarantees.
     pub fn build(
         matrix: &ConstraintMatrix,
         num_vars: usize,
         groups: &[Vec<Vec<ConstraintId>>],
-        binary: bool,
-        explanation: TableExplanation,
+        options: TableOptions,
         ticks: &mut TickCounter,
     ) -> Self {
         crate::trace_scope!("table_build");
@@ -350,7 +382,11 @@ impl TableGroups {
                 .max_by_key(|&r| s.row_value_var[r])
                 .map_or(0, |r| s.row_position[r]);
             s.group_target.push(target);
-            s.group_binary.push(binary && arity == 2);
+            s.group_derived.push(if arity == 2 {
+                options.binary
+            } else {
+                options.derived
+            });
         }
         s.dac_order = (0..s.num_groups() as u32).collect();
         s.dac_order.sort_by_key(|&g| {
@@ -382,7 +418,7 @@ impl TableGroups {
             .collect();
         s.entry_other_row = vec![NONE; s.entry_tuple.len()];
         for g in 0..s.num_groups() as u32 {
-            if !s.group_binary[g as usize] {
+            if !s.group_derived[g as usize] || s.group_arity(g) != 2 {
                 continue;
             }
             for t in s.group_tuples(g) {
@@ -413,7 +449,7 @@ impl TableGroups {
         s.dac_tuple_cost = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
         s.dac_rest = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
         s.dac_project = vec![None; num_rows];
-        s.explanation = explanation;
+        s.explanation = options.explanation;
         s.cover_weight = vec![<ActiveScalar as Scalar>::zero(); num_rows];
         s.cover_count = vec![0; num_rows];
 
@@ -474,6 +510,13 @@ impl TableGroups {
         self.row_entry_start[r as usize] as usize..self.row_entry_start[r as usize + 1] as usize
     }
 
+    /// The arity of group `g`.
+    #[inline]
+    fn group_arity(&self, g: u32) -> usize {
+        self.tuple_entry_range(self.group_tuple_start[g as usize])
+            .len()
+    }
+
     #[inline]
     fn tuple_entry_range(&self, t: u32) -> std::ops::Range<usize> {
         self.tuple_entry_start[t as usize] as usize..self.tuple_entry_start[t as usize + 1] as usize
@@ -509,8 +552,8 @@ impl TableGroups {
     ///
     /// - a tuple fixed to 1 is recorded, and a tuple fixed to 0 wakes the group
     ///   for its support sweep;
-    /// - a value indicator fixed to 0 is recorded (above the root, a binary
-    ///   group only wakes: its sweep reads the value);
+    /// - a value indicator fixed to 0 is recorded (above the root, a group that
+    ///   derives liveness only wakes: its sweep reads the value);
     /// - a value indicator fixed to 1 wakes the group in the root closure only,
     ///   where it may leave a single tuple to fix to 1.
     #[inline]
@@ -528,7 +571,7 @@ impl TableGroups {
                 }
             } else if !value {
                 self.enqueue_group(g, queue);
-                if self.root_mode || !self.group_binary[g as usize] {
+                if self.root_mode || !self.group_derived[g as usize] {
                     self.pending[g as usize].push(w.data);
                 }
             } else if self.root_mode {
@@ -697,8 +740,8 @@ impl TableGroups {
 
     fn run_group(&mut self, g: u32, io: &mut Io<'_>) -> Result<(), (ConstraintId, ConflictKind)> {
         let gi = g as usize;
-        if self.group_binary[gi] && !self.root_mode {
-            return self.run_binary(g, io);
+        if self.group_derived[gi] && !self.root_mode {
+            return self.run_derived(g, io);
         }
         let full = self.pass_start.contains(gi);
         if full {
@@ -1157,31 +1200,49 @@ impl TableGroups {
         NONE
     }
 
-    // ── Binary cost functions ────────────────────────────────────────────────
+    // ── Derived liveness ─────────────────────────────────────────────────────
     //
-    // Above the root, a cost function of arity 2 fixes no tuple indicator to 0.
-    // A tuple removed only because a value of the other position is 0 is a
-    // function of that value, so the group reads the value instead of a trail
-    // literal it would have had to write first. Tuple indicators fixed to 0 on
-    // the trail are then exactly those of the seeds and the root closure.
+    // Above the root, a group that derives liveness fixes no tuple indicator to
+    // 0. A tuple removed only because a value of another position is 0 is a
+    // function of those values, so the group reads the values instead of a
+    // trail literal it would have had to write first. Tuple indicators fixed
+    // to 0 on the trail are then exactly those of the seeds and the root
+    // closure.
 
-    /// Whether the tuple of entry `e` of a binary group is live as seen from
-    /// the entry's row: its indicator is not 0 (by a seed or the root closure),
-    /// and the value at the other position is not 0, or is 0 through a blocked
-    /// row, which removes no tuple.
+    /// Whether the tuple of entry `e` is live as seen from the entry's row: its
+    /// indicator is not 0 (by a seed or the root closure), and the value at
+    /// every other position is not 0, or is 0 through a blocked row, which
+    /// removes no tuple. Adds to `looked` the positions examined, at least 1.
     #[inline]
-    fn bin_live(&self, e: usize, trail: &Trail, rc: &ReducedCosts) -> bool {
+    fn live(&self, e: usize, trail: &Trail, rc: &ReducedCosts, looked: &mut u64) -> bool {
         if trail.value(self.entry_var[e]) == Some(false) {
+            *looked += 1;
             return false;
         }
         let other = self.entry_other_row[e];
-        trail.value(self.row_value_var[other as usize]) != Some(false) || self.blocked(rc, other)
+        if other != NONE {
+            *looked += 1;
+            return trail.value(self.row_value_var[other as usize]) != Some(false)
+                || self.blocked(rc, other);
+        }
+        let own = self.entry_row[e];
+        let mut examined = 0;
+        let live = self
+            .tuple_entry_range(self.entry_tuple[e])
+            .map(|i| self.entry_row[self.tuple_entries[i] as usize])
+            .filter(|&r| r != own)
+            .all(|r| {
+                examined += 1;
+                trail.value(self.row_value_var[r as usize]) != Some(false) || self.blocked(rc, r)
+            });
+        *looked += examined.max(1);
+        live
     }
 
-    /// A live entry of row `r` of a binary group, searched circularly from
-    /// entry `from`, which is known dead, or from the first entry when `from` is
-    /// `NONE`.
-    fn find_bin_support(
+    /// A live entry of row `r`, searched circularly from entry `from`, which is
+    /// known dead, or from the first entry when `from` is `NONE`. Adds to
+    /// `tested` the positions examined.
+    fn find_live_support(
         &self,
         r: u32,
         from: u32,
@@ -1197,20 +1258,22 @@ impl TableGroups {
             (from as usize - start, n - 1)
         };
         for step in 1..=steps {
-            *tested += 1;
             let e = start + (offset + step) % n;
-            if self.bin_live(e, trail, rc) {
+            if self.live(e, trail, rc, tested) {
                 return e as u32;
             }
         }
         NONE
     }
 
-    /// Run binary group `g` above the root: the tuples at 1 fix their values,
-    /// then one sweep fixes to 0 every value with no live tuple left. A value
-    /// is removed only when every tuple of it is already dead, so no value of
-    /// the other position loses a live tuple, and one run is the fixpoint.
-    fn run_binary(&mut self, g: u32, io: &mut Io<'_>) -> Result<(), (ConstraintId, ConflictKind)> {
+    /// Run group `g`, which derives liveness, above the root: the tuples at 1
+    /// fix their values, then one sweep fixes to 0 every value with no live
+    /// tuple left. A value is removed only when every tuple of it is already
+    /// dead, so no value of another position loses a live tuple, and one run is
+    /// the fixpoint. Unlike [`run_group`](Self::run_group), no tuple is fixed
+    /// to 1 when it is the only one left: its values are then the only ones
+    /// left at their positions, and the normalization rows fix them.
+    fn run_derived(&mut self, g: u32, io: &mut Io<'_>) -> Result<(), (ConstraintId, ConflictKind)> {
         let gi = g as usize;
         if self.pass_start.contains(gi) {
             self.pass_start.remove(gi);
@@ -1229,7 +1292,11 @@ impl TableGroups {
         }
         for i in 0..self.pending[gi].len() {
             let entry = self.pending[gi][i];
-            debug_assert_ne!(entry & TUPLE_BIT, 0, "a binary group records no row");
+            debug_assert_ne!(
+                entry & TUPLE_BIT,
+                0,
+                "a group deriving liveness records no row"
+            );
             self.fix_tuple_values(entry & !TUPLE_BIT, io)?;
         }
 
@@ -1245,37 +1312,44 @@ impl TableGroups {
                 continue;
             }
             let s = self.support[ri];
-            if s != NONE && self.bin_live(s as usize, io.trail, io.rc) {
-                continue;
+            if s != NONE {
+                // The sweep's price covers the first position; later ones are
+                // priced as a search.
+                let mut looked = 0;
+                let live = self.live(s as usize, io.trail, io.rc, &mut looked);
+                tested += looked - 1;
+                if live {
+                    continue;
+                }
             }
-            let s = self.find_bin_support(r, s, io.trail, io.rc, &mut tested);
+            let s = self.find_live_support(r, s, io.trail, io.rc, &mut tested);
             if s != NONE {
                 self.support[ri] = s;
             } else if v.is_none() {
                 let end = io.trail_end();
-                self.force(io, x, false, r, BIN_SUPPORT, end);
+                self.force(io, x, false, r, DERIVED_SUPPORT, end);
             } else {
-                result = Err((self.row_constraint[ri], BIN_NO_SUPPORT));
+                result = Err((self.row_constraint[ri], DERIVED_NO_SUPPORT));
                 break;
             }
         }
         charge_span!(
             io.ticks,
-            TABLE_BIN_SWEEP_ALPHA * visited,
-            "table_bin_sweep",
+            TABLE_DERIVED_SWEEP_ALPHA * visited,
+            "table_derived_sweep",
             items = visited
         );
         charge_span!(
             io.ticks,
-            TABLE_BIN_SUPPORT_ALPHA * tested,
-            "table_bin_support_search",
+            TABLE_DERIVED_SUPPORT_ALPHA * tested,
+            "table_derived_support_search",
             items = tested
         );
         result
     }
 
-    /// Re-run a [`BIN_SUPPORT`] propagation on row `c`.
-    fn replay_bin_support(
+    /// Re-run a [`DERIVED_SUPPORT`] propagation on row `c`.
+    fn replay_derived_support(
         &mut self,
         c: ConstraintId,
         io: &mut Io<'_>,
@@ -1290,18 +1364,18 @@ impl TableGroups {
         if v == Some(false) {
             return None;
         }
-        let mut tested: u64 = 1;
         let mut s = self.support[r as usize];
-        if s == NONE || !self.bin_live(s as usize, io.trail, io.rc) {
-            s = self.find_bin_support(r, s, io.trail, io.rc, &mut tested);
+        let mut tested = u64::from(s == NONE);
+        if s == NONE || !self.live(s as usize, io.trail, io.rc, &mut tested) {
+            s = self.find_live_support(r, s, io.trail, io.rc, &mut tested);
             if s != NONE {
                 self.support[r as usize] = s;
             }
         }
         charge_span!(
             io.ticks,
-            TABLE_BIN_SUPPORT_ALPHA * tested,
-            "table_bin_support_search",
+            TABLE_DERIVED_SUPPORT_ALPHA * tested,
+            "table_derived_support_search",
             items = tested
         );
         if s != NONE {
@@ -1310,14 +1384,14 @@ impl TableGroups {
         match v {
             None => {
                 let end = io.trail_end();
-                self.force(io, x, false, r, BIN_SUPPORT, end);
+                self.force(io, x, false, r, DERIVED_SUPPORT, end);
                 None
             }
-            _ => Some((c, BIN_NO_SUPPORT)),
+            _ => Some((c, DERIVED_NO_SUPPORT)),
         }
     }
 
-    /// Cancel the tuples of member row `c` of a binary group that the direction
+    /// Cancel the tuples of member row `c` of a group of arity 2 that the direction
     /// still charges for, as [`explain_support`](Self::explain_support) does.
     /// A tuple dead by a seed or the root closure stays. Any other has its value
     /// at the other position fixed to 0 before the cutoff through an unblocked
@@ -1384,7 +1458,7 @@ impl TableGroups {
         let r = self.row_of_constraint[c.0 as usize];
         debug_assert_ne!(r, NONE);
         if io.trail.value(self.row_value_var[r as usize]) != Some(false)
-            || self.group_binary[self.row_group[r as usize] as usize] && !self.root_mode
+            || self.group_derived[self.row_group[r as usize] as usize] && !self.root_mode
         {
             return None;
         }
@@ -1588,11 +1662,14 @@ impl TableGroups {
 
     /// Cancel the tuples of member row `c` that the direction still charges
     /// for with a weighted cover (PROPAGATORS.md §12.2–12.5). The candidates of
-    /// a tuple removed above the wall are the rows of its values at the other
-    /// positions that are 0 before the cutoff, above the wall and through an
-    /// unblocked row: subtracting `w` times such a row moves `w` of the charge
-    /// of each of its tuples onto its value indicator. Tuples dead by a seed or
-    /// below the wall are kept, as in [`explain_support`](Self::explain_support).
+    /// a tuple removed above the wall, or dead by its values when its liveness
+    /// is derived, are the rows of its values at the other positions that are
+    /// 0 before the cutoff, above the wall and through an unblocked row:
+    /// subtracting `w` times such a row moves `w` of the charge of each of its
+    /// tuples onto its value indicator. Tuples dead by a seed or below the wall
+    /// are kept, as in [`explain_support`](Self::explain_support). With
+    /// [`TableExplanation::Removal`] a tuple's only candidate is its value
+    /// removed first.
     ///
     /// A row that is some tuple's only candidate is chosen first, with the
     /// largest charge it must cancel. The other tuples are then walked in row
@@ -1621,6 +1698,7 @@ impl TableGroups {
         self.cover_candidates.clear();
 
         let (wall, cutoff) = (reason.wall(), end as usize);
+        let earliest = self.explanation == TableExplanation::Removal;
         let entries = self.row_entries(r);
         let examined = entries.len() as u64;
         let mut looked_up: u64 = 0;
@@ -1632,28 +1710,34 @@ impl TableGroups {
                 continue;
             }
             let trail = reason.trail();
-            let position = trail.position(y);
-            debug_assert!(
-                trail.value(y) == Some(false) && position.is_some_and(|p| p < cutoff),
-                "tuple {} of C{} is not removed before the cutoff",
-                y.0,
-                c.0
-            );
-            let position = position?;
-            if position < wall || position >= cutoff {
-                continue;
-            }
-            let removed_by = match trail.reason(y) {
-                Reason::Virtual => continue,
-                Reason::Propagated {
-                    constraint,
-                    kind: REMOVE,
-                    ..
-                } => self.row_of_constraint[constraint.0 as usize],
-                Reason::Propagated { .. } => {
-                    debug_assert!(false, "tuple {} fixed above the wall by a row", y.0);
-                    return None;
+            // The row that fixed the tuple to 0, or `NONE` when its liveness
+            // is derived and it is dead by its values alone.
+            let removed_by = if trail.value(y).is_some() {
+                let position = trail.position(y);
+                debug_assert!(
+                    trail.value(y) == Some(false) && position.is_some_and(|p| p < cutoff),
+                    "tuple {} of C{} is not removed before the cutoff",
+                    y.0,
+                    c.0
+                );
+                let position = position?;
+                if position < wall || position >= cutoff {
+                    continue;
                 }
+                match trail.reason(y) {
+                    Reason::Virtual => continue,
+                    Reason::Propagated {
+                        constraint,
+                        kind: REMOVE,
+                        ..
+                    } => self.row_of_constraint[constraint.0 as usize],
+                    Reason::Propagated { .. } => {
+                        debug_assert!(false, "tuple {} fixed above the wall by a row", y.0);
+                        return None;
+                    }
+                }
+            } else {
+                NONE
             };
             let first = self.cover_candidates.len();
             for slot in self.tuple_entry_range(t) {
@@ -1670,9 +1754,22 @@ impl TableGroups {
                     self.cover_candidates.push(other);
                 }
             }
+            if earliest && self.cover_candidates.len() > first + 1 {
+                let row = self.cover_candidates[first..]
+                    .iter()
+                    .copied()
+                    .min_by_key(|&row| trail.position(self.row_value_var[row as usize]))
+                    .expect("more than one candidate");
+                self.cover_candidates.truncate(first);
+                self.cover_candidates.push(row);
+            }
             if self.cover_candidates.len() == first {
                 // The row that removed the tuple is always a valid combination,
                 // even when its value no longer qualifies as a candidate.
+                debug_assert_ne!(removed_by, NONE, "tuple {} of C{} is live", y.0, c.0);
+                if removed_by == NONE {
+                    return None;
+                }
                 self.cover_candidates.push(removed_by);
             }
             for i in first..self.cover_candidates.len() {
@@ -2036,7 +2133,7 @@ impl PropagatorKind for TableGroups {
             RULE_REMOVE => self.replay_remove(c, io),
             RULE_SUPPORT => self.replay_support(c, io),
             RULE_TUPLE => self.replay_tuple(c, io),
-            RULE_BIN_SUPPORT => self.replay_bin_support(c, io),
+            RULE_DERIVED_SUPPORT => self.replay_derived_support(c, io),
             _ => self.replay_tuple_fixed(c, io),
         }
     }
@@ -2056,7 +2153,8 @@ impl PropagatorKind for TableGroups {
 
     /// The row, weighted to cancel the pivot, then the rows that removed its
     /// tuples ([`explain_support`](TableGroups::explain_support),
-    /// [`explain_bin_support`](TableGroups::explain_bin_support)).
+    /// [`explain_bin_support`](TableGroups::explain_bin_support),
+    /// [`explain_cover`](TableGroups::explain_cover)).
     fn explain(
         &mut self,
         c: ConstraintId,
@@ -2065,18 +2163,18 @@ impl PropagatorKind for TableGroups {
         end: u32,
         reason: &mut ReasonRows<'_>,
     ) -> Option<()> {
-        debug_assert!(rule == RULE_SUPPORT || rule == RULE_BIN_SUPPORT);
+        debug_assert!(rule == RULE_SUPPORT || rule == RULE_DERIVED_SUPPORT);
         if let Some((_, c_j)) = pivot {
             // The value indicator has coefficient −1 in its row, so the row's
             // weight is c_j.
             reason.add_row(c, c_j, false)?;
         }
-        if rule == RULE_BIN_SUPPORT {
-            self.explain_bin_support(c, end, reason)
-        } else if self.explanation == TableExplanation::Cover {
-            self.explain_cover(c, end, reason)
-        } else {
-            self.explain_support(c, end, reason)
+        let r = self.row_of_constraint[c.0 as usize];
+        let arity = self.group_arity(self.row_group[r as usize]);
+        match (rule, self.explanation) {
+            (RULE_DERIVED_SUPPORT, _) if arity == 2 => self.explain_bin_support(c, end, reason),
+            (RULE_SUPPORT, TableExplanation::Removal) => self.explain_support(c, end, reason),
+            _ => self.explain_cover(c, end, reason),
         }
     }
 }

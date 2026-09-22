@@ -329,15 +329,19 @@ fn local_polytope_bound_never_exceeds_the_optimum() {
         let text = random_wcsp(&mut rng);
         let (wcsp, _, _) = encode(&text);
         let optimum = brute_force_optimum(&wcsp);
-        for (pure_lp, tables, binary, explanation) in [
-            (false, false, true, TableExplanation::Removal),
-            (false, true, true, TableExplanation::Removal),
-            (false, true, false, TableExplanation::Removal),
-            (false, true, true, TableExplanation::Cover),
-            (false, true, false, TableExplanation::Cover),
-            (true, false, true, TableExplanation::Removal),
-            (true, true, true, TableExplanation::Removal),
-            (true, true, false, TableExplanation::Removal),
+        use TableExplanation::{Cover, Removal};
+        for (pure_lp, tables, binary, derived, explanation) in [
+            (false, false, true, false, Removal),
+            (false, true, true, false, Removal),
+            (false, true, false, false, Removal),
+            (false, true, true, false, Cover),
+            (false, true, false, false, Cover),
+            (false, true, true, true, Removal),
+            (false, true, true, true, Cover),
+            (true, false, true, false, Removal),
+            (true, true, true, false, Removal),
+            (true, true, false, false, Removal),
+            (true, true, true, true, Cover),
         ] {
             let (_, model, polytope) = encode(&text);
             // Without the root closure an infeasible LP has an unbounded dual,
@@ -354,6 +358,7 @@ fn local_polytope_bound_never_exceeds_the_optimum() {
             solver.set_verify_dual_each_iteration(pure_lp);
             solver.set_binary_tables(binary);
             solver.set_table_explanation(explanation);
+            solver.set_derived_tables(derived);
             if tables {
                 declare_tables(&mut solver, &polytope);
             }
@@ -368,7 +373,7 @@ fn local_polytope_bound_never_exceeds_the_optimum() {
                 }
                 (_, Some(opt)) => assert!(
                     bound <= Rational::from(opt),
-                    "case {case} (pure_lp={pure_lp}, tables={tables}, binary={binary}, {explanation:?}): bound {bound} above optimum {opt}\n{text}"
+                    "case {case} (pure_lp={pure_lp}, tables={tables}, binary={binary}, derived={derived}, {explanation:?}): bound {bound} above optimum {opt}\n{text}"
                 ),
                 (_, None) => {}
             }
