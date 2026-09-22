@@ -4165,3 +4165,45 @@ had shown up on the PB and MaxSAT instances certified before.
 
 Still dense: the reduced-cost path builds a `PolBuilder::new(nv)` per fixing.
 It runs only with an upper bound, and nothing measured has hit it yet.
+
+### Ternary tables: the refactored layer against the old table (2026-09-22)
+
+The ten Pedigree instances are almost entirely ternary, so step 8 leaves them on
+the general table algorithm. Three builds were compared:
+
+- `ec36e949`, the first table propagator: tuple indicators off the trail, no DAC.
+- `0e99e781`, the table before the propagator layer: tuples on the trail,
+  removal row by row, DAC.
+- The current branch.
+
+All runs are dyadic with tick budget 3·10⁹. Cycles are from
+`perf stat -e cycles -r 3` under `taskset -c 3`, with load below 1 (σ ≤ 2%).
+
+| instance | iterations (ec36 / 0e99 / now) | cycles `ec36e949` | cycles `0e99e781` | cycles now | now vs `0e99e781` | now vs `ec36e949` |
+|---|---|---:|---:|---:|---:|---:|
+| moissac1 | 0 / 0 / 0 | 15.7M | 16.4M | 16.7M | +1.8% | +6.3% |
+| moissac4 | 0 / 0 / 0 | 14.9M | 15.9M | 16.3M | +2.8% | +9.5% |
+| moissac3 | 0 / 0 / 0 | 47.2M | 52.6M | 54.3M | +3.4% | +15.0% |
+| moissac2 | 0 / 0 / 0 | 2.13G | 2.22G | 2.28G | +2.3% | +6.9% |
+| langladeM7 | 23 / 14 / 14 | 401M | 522M | 485M | −7.2% | +20.9% |
+| langladeM2 | 94 / 45 / 51 | 1.82G | 2.27G | 2.07G | −8.7% | +13.7% |
+| langladeM4 | 59 / 49 / 53 | 1.91G | 2.61G | 2.38G | −8.7% | +24.9% |
+| langladeM9 | 26 / 17 / 18 | 3.10G | 3.82G | 3.55G | −6.9% | +14.7% |
+| langlade3 | 43 / 33 / 46 | 3.51G | 4.37G | 4.28G | −2.0% | +22.1% |
+| berrichon1 | 26 / 23 / 24 | 10.07G | 9.93G | 9.73G | −2.0% | −3.3% |
+
+Every build reaches the same bound on every instance.
+
+- **Against the old table (`0e99e781`).** Where the VAC loop runs, the current
+  code is 2–9% faster. Where it does not run (moissac, 0 iterations), it is
+  2–3% slower. Those runs are loading and preprocessing only, and the
+  difference there is layout at solve time: the watch index and the queue.
+- **Against the first propagator (`ec36e949`).** On the langlade instances the
+  current code is still 14–25% slower, although it needs fewer iterations on
+  all of them but langlade3. That build is the one that never wrote
+  tuple indicators to the trail. The cost that step 8 removed for binary tables
+  is still paid here: step 2's row scans, and trail entries that replay and
+  conflict analysis walk. berrichon1 is the exception at −3%.
+
+This is the measurement §6.2 left open for arity 3. Deriving liveness from
+r − 1 value indicators would remove that cost here as well.
