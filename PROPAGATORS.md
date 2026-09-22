@@ -285,14 +285,13 @@ Things to settle before this lands:
   (`CertLog::record`) and BC-forced literals as an ordered log tagged by
   rc-fixed prefix (`log_bc_forced`). The interleaved order is still an
   alternation of the two, so the format should survive, but the fuzzer decides.
-- **Does the step stay maximal?** That a row F∅IC instance is idempotent —
-  that re-solving a row straight after its own EPT gives k ≤ 0 — is plausible
-  (the step is the row's dual-ascent optimum) but unverified, and
-  `coarsen_step_toward_zero` can leave a residue below the representable
-  granularity. A `debug_assert` that re-solves the row after each accepted
-  step, run over the regression corpus once, settles it. The same experiment,
-  with DAC steps woken by rc events, measures how many steps the tolerance
-  admits.
+- **The step is maximal** (measured, 2026-09-22). Re-solving the row's
+  knapsack straight after each accepted step gave k ≤ 0 on every step, on both
+  backends: the regression corpus (all rows, with and without an upper bound)
+  and the 923 PB25 and MaxSAT 2024 instances at a tick budget of 10⁸ (120,609
+  dyadic steps, 119,759 rational, not one with a residue, above the tolerance
+  or below it). `coarsen_step_toward_zero` never left one. A row F∅IC instance
+  therefore does not reschedule itself.
 
 ### Blocked constraints
 
@@ -1177,3 +1176,27 @@ two sides").
   moved rows are VeriPB-certified except the three `problem` upper-bound rows,
   whose proofs exceed 12 GB. `ept-overflow.lp` (rational fixture) 22651 →
   45857/2.
+
+**Step 7a**: row F∅IC on the queue. Bit-identical in bounds on the regression
+corpus and CFN; see NOTEBOOK.md, "Row F∅IC on the propagation queue".
+
+- `ROW_PROPS = 4`: `foic_prop(c) = 4c+3`, `RowPart::Foic`, `FOIC_LEVEL = 3`,
+  `NUM_LEVELS = 4`. `enqueue_foic` schedules a row, and `PropQueue::len`
+  counts what is queued.
+- `foic_with_stats` drains the queue that the θ loop uses afterwards, which it
+  receives together with the column index and the tolerance. `foic_pass` is
+  now `foic_row`, one row's step. The public `foic` builds its own queue and
+  column index and uses `DEFAULT_TOLERANCE`.
+- Rounds replace sweeps. The first round is every row in index order. Each
+  later round is the set of rows scheduled when the previous round ended.
+  `rc_fix_scan`, `verify_dual`, `VacEvent::Foic` and `stats.foic_passes` run
+  after each improving round. The budget is checked between rounds, as it was
+  between sweeps.
+- A step gaining more than the tolerance schedules the rows that share a
+  non-fixed column with it, except itself. `F0IC_WAKE_ALPHA` is charged per
+  column entry visited and is uncalibrated.
+- Cycles fall 0.4–5.1% on the eight instances measured.
+- On PB/MaxSAT, runs that converge under both binaries can move either way.
+  The cause is order alone: later rounds run in the order rows were woken, not
+  index order. A sweep emulation that solves only the woken rows reproduces
+  step 6 exactly. The moved bounds that went up are VeriPB-certified (NOTEBOOK).

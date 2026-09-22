@@ -191,6 +191,11 @@ impl PropQueue {
         self.queued == 0
     }
 
+    /// The number of instances in the queue.
+    pub fn len(&self) -> usize {
+        self.queued
+    }
+
     /// Drain the queue and reset all flags, in O(1) per level.
     ///
     /// Retiring the generation invalidates every stamp and stale count at once,

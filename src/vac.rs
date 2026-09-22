@@ -26,9 +26,9 @@ use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers}
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{
     ConflictKind, PropResult, PropagationBuffers, PropagationContext, RowPart, Side, bc_prop,
-    cancel_bc, enqueue_bc, knapsack_prop, propagate_bounds_side,
+    cancel_bc, enqueue_bc, enqueue_foic, knapsack_prop, propagate_bounds_side,
     propagate_bounds_split_with_buffers, propagate_constraint_with_buffers,
-    propagate_knapsack_split_with_buffers, row_prop,
+    propagate_knapsack_split_with_buffers, row_prop, row_queue,
 };
 use crate::propagator::{Io, Propagators, SEED_ONE, SEED_ZERO};
 use crate::queue::PropQueue;
@@ -41,10 +41,10 @@ use crate::ticks::{
     TickCounter,
     costs::{
         BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, DUAL_STEP_ALPHA, ENQUEUE_ROW_ALPHA,
-        ENQUEUE_SCAN_ALPHA, F0IC_CONSTRAINT_BETA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA,
-        RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA,
-        REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
-        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        ENQUEUE_SCAN_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA,
+        FOLD_BETA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA,
+        REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA,
+        TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -3356,8 +3356,13 @@ pub fn vac_with_stats(
             });
         }
     }
+    // The caller's convergence tolerance, floored at zero: a negative one would
+    // mean "never stop", which no schedule below is written to survive.
+    let tolerance = tolerance.max(rzero());
+    let mut queue = groups.new_queue();
     foic_with_stats(
         problem.matrix,
+        problem.var_index,
         problem.obj,
         rc,
         ticks,
@@ -3369,6 +3374,8 @@ pub fn vac_with_stats(
         rc_fixed,
         verify_dual_each_iteration,
         pure_lp,
+        &mut queue,
+        tolerance,
         stats,
         cert,
     );
@@ -3380,10 +3387,6 @@ pub fn vac_with_stats(
     // (§3.4). Seeded *after* FOIC, which has already mutated `rc`/`rc_fixed_set`.
     let mut rc_fix_scan_state = upper_bound.map(|_| RcFixScan::new(nv, rc, &rc_fixed_set));
 
-    // The caller's convergence tolerance, floored at zero: a negative one would
-    // mean "never stop", which no schedule below is written to survive.
-    let tolerance = tolerance.max(rzero());
-
     // Auto-select initial theta: max rc side over all vars.
     let mut theta = initial_theta(nv, rc);
 
@@ -3392,7 +3395,6 @@ pub fn vac_with_stats(
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
-    let mut queue = groups.new_queue();
     let mut replay = Vec::<ReplayEntry>::new();
     let mut replay_pending = false;
 
@@ -3571,6 +3573,7 @@ pub fn vac_with_stats(
                         &mut propagation_buffers,
                         &mut queue,
                     ),
+                    RowPart::Foic => unreachable!("F∅IC runs at the root only"),
                 };
                 if let PropResult::Conflict { constraint, kind } = result {
                     conflict = Some((constraint, kind));
@@ -4011,11 +4014,12 @@ fn initial_theta(nv: usize, rc: &ReducedCosts) -> ActiveScalar {
 
 /// Run F∅IC preprocessing until convergence or budget exhausted.
 ///
-/// For each constraint C (in order), solve the knapsack LP over all variables
-/// with current reduced costs. If the knapsack dual multiplier y_c exceeds
-/// rc_slack[C], apply an EPT with step k = y_c - rc_slack[C].
-/// Repeat until no constraint improves.
-/// Emits [`VacEvent::Foic`] after each improving pass.
+/// For each constraint C, solve the knapsack LP over all variables with current
+/// reduced costs. If the knapsack dual multiplier y_c exceeds rc_slack[C], apply
+/// an EPT with step k = y_c - rc_slack[C]. Rows are scheduled on a queue: every
+/// row once, in index order, and then each row that shares a column with a row
+/// whose step raised the bound by more than the tolerance. Emits
+/// [`VacEvent::Foic`] after each improving round.
 #[allow(clippy::too_many_arguments)]
 pub fn foic(
     matrix: &ConstraintMatrix,
@@ -4032,8 +4036,18 @@ pub fn foic(
     // Standalone FOIC has no BC closure; an all-`None` crisp context means the
     // rc-fixing scans behave exactly as before (one allocation, not a hot path).
     let crisp_set: Vec<Option<bool>> = vec![None; nv];
+    // The column index spans every column the rows use, whatever `nv` says.
+    let num_cols = (0..matrix.num_constraints())
+        .flat_map(|i| matrix.row(ConstraintId(i as u32)))
+        .map(|(j, _)| j.0 as usize + 1)
+        .max()
+        .unwrap_or(0)
+        .max(nv);
+    let var_index = build_csc(matrix, num_cols);
+    let mut queue = row_queue(matrix.num_constraints());
     foic_with_stats(
         matrix,
+        &var_index,
         obj,
         rc,
         ticks,
@@ -4047,14 +4061,32 @@ pub fn foic(
         // Public `foic` has no pure-LP plumbing; per-pass verification is a no-op
         // here (it requires pure-LP). `vac_with_stats` drives the real check.
         false,
+        &mut queue,
+        DEFAULT_TOLERANCE,
         &mut VacStats::default(),
         &mut CertLog::new(false),
     );
 }
 
+/// F∅IC to its fixpoint on `queue`, which must hold no row F∅IC instance.
+///
+/// A round is the rows scheduled when the previous one ended; the first is
+/// every row in index order, which makes it one sweep over the matrix. A row's
+/// step depends only on the reduced costs of its columns, its own multiplier
+/// and the root closure, so a step can only enable steps on rows sharing a
+/// column with it. The step is maximal — the row's own knapsack admits no
+/// further step afterwards — so the row does not reschedule itself. A step that
+/// raises the bound by no more than `tolerance` schedules nothing: what it
+/// would enable is finer than the caller asked for.
+///
+/// After each improving round the reduced-cost fixing scan runs over every
+/// column, since a higher bound can make a column fixable without its own
+/// reduced cost changing; then the dual is verified and a [`VacEvent::Foic`]
+/// is emitted. The budget is checked between rounds.
 #[allow(clippy::too_many_arguments)]
 pub fn foic_with_stats(
     matrix: &ConstraintMatrix,
+    var_index: &VariableIndex,
     obj: &[i64],
     rc: &mut ReducedCosts,
     ticks: &mut TickCounter,
@@ -4066,38 +4098,106 @@ pub fn foic_with_stats(
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
     _pure_lp: bool,
+    queue: &mut PropQueue,
+    tolerance: Rational,
     stats: &mut VacStats,
     cert: &mut CertLog,
 ) {
-    loop {
-        if ticks.budget_exceeded() {
-            return;
-        }
-        let improved = foic_pass(
+    crate::trace_scope!("foic_pass");
+    if ticks.budget_exceeded() {
+        return;
+    }
+    for idx in 0..matrix.num_constraints() {
+        enqueue_foic(queue, ConstraintId(idx as u32));
+    }
+    let mut round_left = queue.len();
+    let mut improved = false;
+    let mut vars = Vec::new();
+    let mut knapsack_buffers = KnapsackBuffers::default();
+
+    while let Some(p) = queue.dequeue() {
+        let (c_id, part) = row_prop(p);
+        debug_assert_eq!(part, RowPart::Foic, "only F∅IC is scheduled here");
+        let entry = rc.delta_zero();
+        if foic_row(
+            c_id,
             matrix,
-            obj,
             rc,
             ticks,
             upper_bound,
-            nv,
             crisp_set,
             rc_fixed_set,
             rc_fixed,
-            cert,
-        );
-        if !improved {
+            &mut vars,
+            &mut knapsack_buffers,
+        ) {
+            improved = true;
+            // `rc` is a consistent dual here: this constraint's δ_∅/slacks are
+            // committed and any fixings made inside used exactly these values.
+            cert.record(rc, matrix.num_constraints(), rc_fixed);
+            // An unrepresentable gain counts as real progress, as in
+            // `step_gain_is_negligible`.
+            let moved = checked_add_wide(to_r(rc.delta_zero()), -to_r(entry))
+                .is_none_or(|gain| gain > tolerance);
+            if moved {
+                let mut visited = 0u64;
+                for (j, _) in matrix.row(c_id) {
+                    if crisp_set.get(j.0 as usize).copied().flatten().is_some() {
+                        continue;
+                    }
+                    for c2 in var_index.constraints_of(j) {
+                        visited += 1;
+                        if c2 != c_id {
+                            enqueue_foic(queue, c2);
+                        }
+                    }
+                }
+                charge_span!(
+                    ticks,
+                    F0IC_WAKE_ALPHA * visited,
+                    "f0ic_wake",
+                    items = visited
+                );
+            }
+        }
+
+        round_left -= 1;
+        if round_left > 0 {
+            continue;
+        }
+        if improved {
+            // Full scan catches variables made fixable by δ_∅ increases that
+            // did not involve their own reduced cost changing.
+            if let Some(ub) = upper_bound {
+                rc_fix_scan(
+                    nv,
+                    rc,
+                    ub,
+                    crisp_set,
+                    &mut RcFixSink {
+                        set: rc_fixed_set,
+                        list: rc_fixed,
+                    },
+                    ticks,
+                );
+                cert.record(rc, matrix.num_constraints(), rc_fixed);
+            }
+            // Per-round verification over the complete certificate ledger.
+            if verify_dual_each_iteration {
+                verify_dual(matrix, obj, rc, "FOIC pass");
+            }
+            on_event(VacEvent::Foic {
+                bound: to_r(rc.delta_zero()),
+                ticks: ticks.elapsed(),
+                num_fixed: rc_fixed.len(),
+            });
+            stats.foic_passes += 1;
+            improved = false;
+        }
+        if ticks.budget_exceeded() {
             return;
         }
-        // Per-pass verification over the complete certificate ledger.
-        if verify_dual_each_iteration {
-            verify_dual(matrix, obj, rc, "FOIC pass");
-        }
-        on_event(VacEvent::Foic {
-            bound: to_r(rc.delta_zero()),
-            ticks: ticks.elapsed(),
-            num_fixed: rc_fixed.len(),
-        });
-        stats.foic_passes += 1;
+        round_left = queue.len();
     }
 }
 
@@ -4179,119 +4279,79 @@ impl DualSteps<'_> {
     }
 }
 
-/// Single pass over all constraints. Returns `true` if any constraint improved.
+/// F∅IC on row `c_id`: the maximal step on its multiplier. Returns whether a
+/// step was applied.
 #[allow(clippy::too_many_arguments)]
-fn foic_pass(
+fn foic_row(
+    c_id: ConstraintId,
     matrix: &ConstraintMatrix,
-    _obj: &[i64],
     rc: &mut ReducedCosts,
     ticks: &mut TickCounter,
     upper_bound: Option<Rational>,
-    nv: usize,
     crisp_set: &[Option<bool>],
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
-    cert: &mut CertLog,
+    vars: &mut Vec<KnapsackVar>,
+    knapsack_buffers: &mut KnapsackBuffers,
 ) -> bool {
-    crate::trace_scope!("foic_pass");
-    let zero = rzero();
-    let mut improved = false;
-    let mut vars = Vec::new();
-    let mut knapsack_buffers = KnapsackBuffers::default();
+    // A row whose step was rejected as not representable stays blocked
+    // until the next theta decrease. Rebuilding its knapsack would only
+    // reach the same rejection.
+    if rc.blocked_constraint(c_id) {
+        return false;
+    }
 
-    for idx in 0..matrix.num_constraints() {
-        let c_id = ConstraintId(idx as u32);
+    charge_span!(ticks, F0IC_CONSTRAINT_BETA, "f0ic_constraint");
 
-        // A row whose step was rejected as not representable stays blocked
-        // until the next theta decrease. Rebuilding its knapsack would only
-        // reach the same rejection.
-        if rc.blocked_constraint(c_id) {
-            continue;
-        }
-
-        charge_span!(ticks, F0IC_CONSTRAINT_BETA, "f0ic_constraint");
-
-        // Build knapsack variables from this constraint row, excluding RC-fixed
-        // variables. Fixed variables contribute a_j·v_j to the LHS as a
-        // constant, so we subtract that from the residual instead.
-        let mut residual = ActiveScalar::from(matrix.rhs(c_id));
-        vars.clear();
-        for (j, a_j) in matrix.row(c_id) {
-            if let Some(v) = crisp_set.get(j.0 as usize).copied().flatten() {
-                residual -= ActiveScalar::from(a_j) * ActiveScalar::from(v as i64);
-            } else {
-                vars.push(KnapsackVar {
-                    id: j,
-                    a_j,
-                    c_j: rc.knapsack_cost(j),
-                });
-            }
-        }
-
-        // rc_slack for inequality (as a ceiling), None for equality.
-        let rc_slack_opt = if matrix.is_equality(c_id) {
-            None
+    // Build knapsack variables from this constraint row, excluding RC-fixed
+    // variables. Fixed variables contribute a_j·v_j to the LHS as a
+    // constant, so we subtract that from the residual instead.
+    let mut residual = ActiveScalar::from(matrix.rhs(c_id));
+    vars.clear();
+    for (j, a_j) in matrix.row(c_id) {
+        if let Some(v) = crisp_set.get(j.0 as usize).copied().flatten() {
+            residual -= ActiveScalar::from(a_j) * ActiveScalar::from(v as i64);
         } else {
-            Some(rc.rc_slack(c_id))
-        };
-
-        let y_c = solve_knapsack_with_buffers(
-            &vars,
-            rc_slack_opt,
-            residual,
-            ticks,
-            &mut knapsack_buffers,
-        );
-
-        let k = match checked_add_wide(to_r(y_c), -to_r(rc.rc_slack(c_id))) {
-            Some(v) => v,
-            None => continue, // overflow in y_c - rc_slack; skip this constraint
-        };
-        // Coarsen to a backend-representable step (identity for Rational), so the
-        // constraint EPT keeps every updated reduced cost representable.
-        let k = ActiveScalar::coarsen_step_toward_zero(k);
-        if k <= zero {
-            continue;
-        }
-
-        // Apply EPT for this constraint (returns false and flags vars on overflow).
-        // δ_∅ is updated before variables inside, so targeted per-variable
-        // checks are valid immediately after each variable is committed.
-        if apply_constraint_ept(
-            c_id,
-            matrix,
-            k,
-            rc,
-            upper_bound,
-            crisp_set,
-            rc_fixed_set,
-            rc_fixed,
-        ) {
-            improved = true;
-            // `rc` is a consistent dual here: this constraint's δ_∅/slacks are
-            // committed and any fixings made inside used exactly these values.
-            cert.record(rc, matrix.num_constraints(), rc_fixed);
+            vars.push(KnapsackVar {
+                id: j,
+                a_j,
+                c_j: rc.knapsack_cost(j),
+            });
         }
     }
 
-    // Full scan catches variables made fixable by δ_∅ increases that did not
-    // involve their own reduced cost changing.
-    if improved && let Some(ub) = upper_bound {
-        rc_fix_scan(
-            nv,
-            rc,
-            ub,
-            crisp_set,
-            &mut RcFixSink {
-                set: rc_fixed_set,
-                list: rc_fixed,
-            },
-            ticks,
-        );
-        cert.record(rc, matrix.num_constraints(), rc_fixed);
+    // rc_slack for inequality (as a ceiling), None for equality.
+    let rc_slack_opt = if matrix.is_equality(c_id) {
+        None
+    } else {
+        Some(rc.rc_slack(c_id))
+    };
+
+    let y_c = solve_knapsack_with_buffers(vars, rc_slack_opt, residual, ticks, knapsack_buffers);
+
+    let Some(k) = checked_add_wide(to_r(y_c), -to_r(rc.rc_slack(c_id))) else {
+        return false; // overflow in y_c - rc_slack; skip this constraint
+    };
+    // Coarsen to a backend-representable step (identity for Rational), so the
+    // constraint EPT keeps every updated reduced cost representable.
+    let k = ActiveScalar::coarsen_step_toward_zero(k);
+    if k <= rzero() {
+        return false;
     }
 
-    improved
+    // Apply EPT for this constraint (returns false and flags vars on overflow).
+    // δ_∅ is updated before variables inside, so targeted per-variable
+    // checks are valid immediately after each variable is committed.
+    apply_constraint_ept(
+        c_id,
+        matrix,
+        k,
+        rc,
+        upper_bound,
+        crisp_set,
+        rc_fixed_set,
+        rc_fixed,
+    )
 }
 
 /// Apply a direct EPT for step size `k` along constraint `c_id`.
@@ -4823,7 +4883,9 @@ mod replay_tests {
 
 #[cfg(all(test, not(feature = "dyadic")))]
 mod tests {
-    use super::{CertLog, foic_pass};
+    use super::foic_row;
+    use crate::knapsack::KnapsackBuffers;
+    use crate::model::ConstraintId;
     use crate::model::ModelBuilder;
     use crate::rational::r;
     use crate::reduced_costs::ReducedCosts;
@@ -4842,18 +4904,20 @@ mod tests {
         let mut rc_fixed_set = vec![None; model.num_vars];
         let crisp_set = vec![Some(true), None];
 
-        let improved = foic_pass(
-            &model.matrix,
-            &model.obj,
-            &mut rc,
-            &mut TickCounter::unlimited(),
-            None,
-            model.num_vars,
-            &crisp_set,
-            &mut rc_fixed_set,
-            &mut Vec::new(),
-            &mut CertLog::new(false),
-        );
+        let improved = (0..model.matrix.num_constraints()).any(|i| {
+            foic_row(
+                ConstraintId(i as u32),
+                &model.matrix,
+                &mut rc,
+                &mut TickCounter::unlimited(),
+                None,
+                &crisp_set,
+                &mut rc_fixed_set,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut KnapsackBuffers::default(),
+            )
+        });
 
         assert!(!improved);
         assert_eq!(rc.rc1(fixed), r(5));

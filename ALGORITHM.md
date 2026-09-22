@@ -255,10 +255,21 @@ Before the VAC loop, each group propagator makes one pass of its own dual
 improvements (§7.4; for tables, directional arc consistency, §7.5). The solver then applies single-constraint
 dual improvements in the style of F∅IC:
 
-- constraints are examined independently in `ConstraintId` order
-- the corresponding continuous knapsack relaxation is solved
+- each constraint's continuous knapsack relaxation is solved
 - when an improving EPT exists, the dual is updated and the lower bound rises
-- full passes repeat until a pass produces no improvement
+- each row is an instance on the propagation queue, at a level above every
+  propagating family; every row is scheduled once, in `ConstraintId` order
+- a step that raises the bound by more than the tolerance (§6.4) schedules the
+  rows sharing a column with its row; the phase ends when the queue is empty
+
+A row's step depends only on the reduced costs of its columns, its own
+multiplier and the root closure, so no other row can enable it. Reduced-cost
+fixing does not either: it changes no reduced cost. The step is maximal — the
+row's knapsack admits no further step afterwards — so a row does not schedule
+itself. A round is the rows scheduled when the previous one ended; the first is
+the sweep over all rows. After each round that raised the bound, the
+reduced-cost fixing test runs over every column, since a higher bound can make a
+column fixable without its own reduced cost changing.
 
 This is the zero-context strengthening phase before multi-constraint VAC
 starts.

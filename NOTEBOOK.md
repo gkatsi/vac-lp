@@ -3948,3 +3948,77 @@ The upper-bound rows take the upper bound as an unchecked assumption, which is
 how the proof log treats it. The `problem` upper-bound proofs were cut off at a
 12 GB file-size limit (the disk had 34 GB free, and VeriPB maps the file, so it
 cannot read from a pipe); those three rows remain uncertified.
+
+### Row F∅IC on the propagation queue (2026-09-22)
+
+Step 7a of the propagator layer (PROPAGATORS.md §2, "F∅IC today"). F∅IC swept
+every row in index order and repeated the sweep until one gained nothing. Each
+row is now an instance on the propagation queue (`foic_prop(c) = 4c+3`,
+`FOIC_LEVEL`, above every propagating family). Every row is scheduled once in
+index order, so the first round is the old first sweep. After that, a step that
+raises the bound by more than the tolerance schedules the rows that share a
+non-fixed column with it (`F0IC_WAKE_ALPHA` per column entry visited,
+uncalibrated). A row's step depends only on its columns' reduced costs, its own
+multiplier and the root closure, and reduced-cost fixing changes none of these,
+so the queue reaches the sweep's fixpoint up to order and the tolerance rule. A
+round is the set of rows scheduled when the previous round ended. After each
+improving round, the full reduced-cost fixing scan, the dual check and the
+`Foic` event run as they did after each sweep.
+
+**Step maximality**, checked before the change: re-solving the row's knapsack
+straight after each accepted step gave k ≤ 0 on every step, on both backends,
+on the regression corpus and on all 923 PB25/MaxSAT 2024 instances at a tick
+budget of 10⁸. That is 120,609 dyadic and 119,759 rational steps with no
+residue at all. So a row never reschedules itself.
+
+**Regression corpus**, dyadic: every row has the same bound, stop reason and
+iteration count as step 6. **Twelve CFN instances**: the same bounds,
+iterations, propagator and replay calls. Only the tick totals move, and they
+are not a speed measurement: the wake charge is new and uncalibrated.
+
+**Cycles** (`perf stat -r 5` under `taskset`, load < 1, σ ≤ 1.8%), step 6 → 7a:
+
+| instance | cycles |
+|---|---|
+| kemeny-00043 | 36.85G → 34.96G (−5.1%) |
+| very-long-running | 163.9M → 162.2M (−1.0%) |
+| problem | 6.296G → 6.251G (−0.7%) |
+| problem, ub 200000 | 11.007G → 10.964G (−0.4%) |
+| SPOT5 `1401` | 1.308G → 1.277G (−2.4%) |
+| CELAR `graph05_r` | 4.066G → 3.890G (−4.3%) |
+| CELAR `scen06_r` | 8.099G → 7.824G (−3.4%) |
+| Pedigree `langlade3` | 4.464G → 4.311G (−3.4%) |
+
+The saving has not been profiled. The likely source is the knapsacks the sweep
+solved again on rows that no step had touched.
+
+**PB25 and MaxSAT 2024** (923 instances, tick budget 3·10⁸, six-way parallel):
+587 identical; 284 at the same bound with different ticks; 35 higher; 17 lower.
+Most of the moved bounds are budget-limited runs, where the new tick totals
+move the cutoff. A few runs converge under both binaries and still move:
+eight of the nine PB06 `domset_v500` instances move, both ways (for example
+`_13` 98.62 → 94.81, `_21` 95.86 → 96.84), `PB11-n3div36` goes 314.54 → 314.17,
+and `PB15eval-edgecross14-019` goes −122 → −127. Two SMTI instances now
+converge where they were cut off (`SMTI_25000_10_0.75_2` 2 → 4,
+`SMTI_25000_5_0.75_3` 424 → 436).
+
+Three throwaway variants separate the causes:
+
+- **No tolerance gate** (every applied step schedules its neighbours): the
+  same bounds as 7a on all of them. The tolerance rule is not the cause.
+- **Each round sorted by row index**: `n3div36` and `edgecross` return to
+  step 6 exactly; `domset` still differs.
+- **A sweep in index order that solves only the rows marked by a
+  wake**: exactly step 6 on all nine `domset` instances. A marked row ahead of
+  the cursor runs in the same pass, as in the sweep, whereas the queue defers
+  it to the next round.
+
+So every converged move comes from the order within later rounds. The
+locality argument and step maximality hold: solving only the scheduled rows
+loses no step. The FIFO order is kept deliberately, since step 7c puts BC on
+the same queue, and the fixpoint is not unique.
+
+VeriPB (`--proof-opb`/`--proof-pbp`, dyadic 7a) verifies the 7a bound on every
+converged instance whose bound moved: `domset` `_18` 96, `_20` 97, `_21` 97,
+`_13` 95; `SMTI_25000_10_0.75_2` 4; `SMTI_25000_5_0.75_3` 436;
+`edgecross14-019` −127; `n3div36` 315 (each `VERIFIED BOUNDS … <= obj`).

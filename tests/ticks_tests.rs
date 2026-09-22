@@ -71,6 +71,7 @@ fn cost_constants_nonzero() {
     assert!(costs::RESOLUTION_BETA > 0);
     assert!(costs::EPT_ALPHA > 0);
     assert!(costs::F0IC_CONSTRAINT_BETA > 0);
+    assert!(costs::F0IC_WAKE_ALPHA > 0);
     assert!(costs::VAC_ITERATION > 0);
     assert!(costs::REPLAY_COLLECT_ALPHA > 0);
     assert!(costs::CA_TRAIL_SCAN_ALPHA > 0);

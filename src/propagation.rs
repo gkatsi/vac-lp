@@ -59,8 +59,8 @@ pub enum PropResult {
 
 /// Instances per linear row. Row `c`'s are adjacent: bound consistency on its
 /// `≥` side at `ROW_PROPS · c`, on its `≤` side (equalities only) after it,
-/// then its knapsack fixing.
-pub const ROW_PROPS: usize = 3;
+/// then its knapsack fixing, then its F∅IC.
+pub const ROW_PROPS: usize = 4;
 /// Queue level of bound consistency: the cheapest.
 pub const BC_LEVEL: usize = 0;
 /// Queue level of the group propagators.
@@ -68,8 +68,10 @@ pub const GROUP_LEVEL: usize = 1;
 /// Queue level of knapsack fixing, which runs once bound consistency and the
 /// groups are at their fixpoint.
 pub const KNAPSACK_LEVEL: usize = 2;
+/// Queue level of F∅IC, the dual steps of the rows at the root: the dearest.
+pub const FOIC_LEVEL: usize = 3;
 /// Levels of a propagation queue.
-pub const NUM_LEVELS: usize = 3;
+pub const NUM_LEVELS: usize = 4;
 
 /// One side of a row `Σ a_j x_j ⋈ b`. An inequality has only its `≥` side; an
 /// equality has both. Each side's bound consistency is one pass: a forcing sets
@@ -88,6 +90,7 @@ pub enum Side {
 pub enum RowPart {
     Bound(Side),
     Knapsack,
+    Foic,
 }
 
 /// The bound-consistency instance of side `side` of row `c`.
@@ -102,13 +105,20 @@ pub fn knapsack_prop(c: ConstraintId) -> PropId {
     PropId(ROW_PROPS as u32 * c.0 + 2)
 }
 
+/// The F∅IC instance of row `c`.
+#[inline]
+pub fn foic_prop(c: ConstraintId) -> PropId {
+    PropId(ROW_PROPS as u32 * c.0 + 3)
+}
+
 /// The row of a linear-row instance, and which of its instances it is.
 #[inline]
 pub fn row_prop(p: PropId) -> (ConstraintId, RowPart) {
     let part = match p.0 % ROW_PROPS as u32 {
         0 => RowPart::Bound(Side::Ge),
         1 => RowPart::Bound(Side::Le),
-        _ => RowPart::Knapsack,
+        2 => RowPart::Knapsack,
+        _ => RowPart::Foic,
     };
     (ConstraintId(p.0 / ROW_PROPS as u32), part)
 }
@@ -132,6 +142,12 @@ pub fn cancel_bc(queue: &mut PropQueue, c: ConstraintId) {
 #[inline]
 pub fn enqueue_knapsack(queue: &mut PropQueue, c: ConstraintId) {
     queue.enqueue(knapsack_prop(c), KNAPSACK_LEVEL);
+}
+
+/// Schedule F∅IC on row `c`.
+#[inline]
+pub fn enqueue_foic(queue: &mut PropQueue, c: ConstraintId) {
+    queue.enqueue(foic_prop(c), FOIC_LEVEL);
 }
 
 /// A queue over the instances of `num_rows` linear rows.

@@ -53,6 +53,9 @@ pub mod costs {
     pub const EPT_ALPHA: u64 = 19;
     /// F∅IC: per-constraint overhead during preprocessing
     pub const F0IC_CONSTRAINT_BETA: u64 = 44;
+    /// F∅IC: α per column entry visited to schedule the rows that share a
+    /// column with a row whose step moved the bound. Uncalibrated.
+    pub const F0IC_WAKE_ALPHA: u64 = 2;
     /// VAC iteration fixed overhead
     pub const VAC_ITERATION: u64 = 100;
     /// Constraint fold behind the wall: α·nnz + β. Charged once per (geometric)
