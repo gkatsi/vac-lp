@@ -1227,3 +1227,24 @@ bound. See NOTEBOOK.md, "Bound consistency and F∅IC to a joint fixpoint".
 - Inert on everything measured. On the regression corpus's upper-bound rows,
   one round runs on five rows and applies no step. On all 268 loadable CFN
   instances with `--wcsp-ub`, no round runs.
+
+**Step 8**: the binary propagator (§6.2). Not bit-identical. See NOTEBOOK.md,
+"A binary propagator for arity-2 tables".
+
+- `TableGroups::build` takes `binary`, and `group_binary` marks the groups of
+  arity 2. The switch is `Solver::set_binary_tables` (`--no-binary-tables`),
+  per model rather than per function. The declaration guarantees that no other
+  constraint reads a group's tuple indicators, so no group needs its derived
+  zeros materialized yet.
+- Per entry: `entry_var` (the tuple indicator) and `entry_other_row` (the row of
+  the tuple's value at the other position). The residue stays an entry of row
+  `(u,a)`, which indexes the other value in one load.
+- `run_binary` above the root does step 1, then one sweep with `bin_live`.
+  There is no step 2 or §6.1, and `notify` records no row for a binary group.
+  The rule is `RULE_BIN_SUPPORT` (conflict: `GroupExplained`), with
+  `replay_bin_support` and `explain_bin_support`. `replay_remove` does nothing
+  on a binary group above the root.
+- Ticks: `TABLE_BIN_SWEEP_ALPHA`, `TABLE_BIN_SUPPORT_ALPHA` and
+  `TABLE_BIN_EXPLAIN_ALPHA`, uncalibrated.
+- Cycles fall 1–48% on CELAR and SPOT5 at the same bounds. Every
+  budget-limited CELAR bound rises.

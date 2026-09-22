@@ -320,6 +320,16 @@ pub mod costs {
     /// Explanation: α per tuple indicator of a row examined for cancellation
     /// against the reason of its removal.
     pub const TABLE_EXPLAIN_ALPHA: u64 = 4;
+    /// Binary support sweep: α per member row visited, a lookup of its value
+    /// indicator and, for its residual support, of the tuple indicator and of
+    /// the other position's value indicator. Uncalibrated.
+    pub const TABLE_BIN_SWEEP_ALPHA: u64 = 4;
+    /// Binary support search: α per tuple entry tested, a lookup of its tuple
+    /// indicator and of the other position's value indicator. Uncalibrated.
+    pub const TABLE_BIN_SUPPORT_ALPHA: u64 = 5;
+    /// Binary explanation: α per tuple of a row examined for cancellation
+    /// against the row of the other position's removed value. Uncalibrated.
+    pub const TABLE_BIN_EXPLAIN_ALPHA: u64 = 5;
     /// Guided replay of a value or a tuple fixed to 1: α per tuple entry of the
     /// reason row scanned for a tuple fixed to 1, or for the one tuple left.
     pub const TABLE_REPLAY_ALPHA: u64 = 2;

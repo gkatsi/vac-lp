@@ -632,6 +632,9 @@ pub struct Solver {
     /// Whether declared tables are propagated as tables (see
     /// [`set_table_propagation`](Self::set_table_propagation)).
     table_propagation: bool,
+    /// Whether tables of arity 2 are propagated as binary cost functions
+    /// (see [`set_binary_tables`](Self::set_binary_tables)).
+    binary_tables: bool,
 }
 
 impl Solver {
@@ -684,6 +687,7 @@ impl Solver {
             table_declared_rows: HashSet::new(),
             var_degree: Vec::new(),
             table_propagation: true,
+            binary_tables: true,
         }
     }
 
@@ -787,6 +791,7 @@ impl Solver {
             table_declared_rows: HashSet::new(),
             var_degree,
             table_propagation: true,
+            binary_tables: true,
         }
     }
 
@@ -1040,6 +1045,14 @@ impl Solver {
         self.table_propagation = enabled;
     }
 
+    /// Whether tables of arity 2 are propagated as binary cost functions above
+    /// the root (the default), which fix no tuple indicator to 0, or by the
+    /// general table algorithm. Measurement switch; not written to the API
+    /// trace.
+    pub fn set_binary_tables(&mut self, enabled: bool) {
+        self.binary_tables = enabled;
+    }
+
     /// Check a table declaration against the current rows and translate it to
     /// internal row IDs. `degree(y)` counts the matrix rows of `y`. `owned`
     /// (indexed by internal row) marks rows claimed by earlier groups; the
@@ -1252,7 +1265,13 @@ impl Solver {
                 "table_validate",
                 items = scanned
             );
-            let tables = TableGroups::build(&self.matrix, self.obj.len(), &groups, &mut ticks);
+            let tables = TableGroups::build(
+                &self.matrix,
+                self.obj.len(),
+                &groups,
+                self.binary_tables,
+                &mut ticks,
+            );
             if !tables.is_empty() {
                 propagators.push(Box::new(tables));
             }

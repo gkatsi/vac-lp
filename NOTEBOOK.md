@@ -4078,3 +4078,67 @@ gap the old ordering left open: an F∅IC fixing whose forced consequences would
 change a knapsack. No test so far exercises it with effect. A tight upper bound
 (the optimum) on the PB corpus would be the next place to look, but the corpus
 records no optima.
+
+### A binary propagator for arity-2 tables (2026-09-22)
+
+Step 8 (PROPAGATORS.md §6.2). Above the root, a cost function of arity 2 no
+longer writes a tuple indicator to the trail when a value of its scope is
+removed. Its sweep treats the tuple `(a,b)` as live for the row of `(u,a)` when
+`y_ab` is not 0 on the trail (a seed or the root closure) and `x_{v,b}` is not
+0, or is 0 through a blocked row. A pruned value's explanation adds the row of
+each dead value `(v,b)` where the general table added the row that removed
+`y_ab`. That is the same row, so the combination is the same. §6.1 (fix the one
+tuple left) is not run. The root closure keeps the general algorithm.
+`--no-binary-tables` selects the general algorithm for binary tables, for
+measurement.
+
+Bounds, tick budget 3·10⁹, all 36 CELAR and SPOT5 instances, step 7c against
+step 8 (dyadic, 4 GB cap):
+
+- **Converged runs, 32 instances:** the same bound on all but `scen06`, which
+  goes from 3.004240 to 3.003590. That is a different fixpoint, reached in 110
+  VAC iterations instead of 165. The trajectory changes on graph05 (22 → 10
+  iterations), graph06 (33 → 12), 1401, 408, 412, 414 and 503–509. The order of
+  fixings changes because §6.1's deductions now arrive through the
+  normalization rows, and the explanations change with it. No other cause was
+  looked for.
+- **Budget-limited runs, the four other CELAR instances:** every bound is higher
+  at the same tick budget. graph11 goes from 2670.5 to 2737.2, graph13 from
+  8878.3 to 9060.0, scen07 from 24915.9 to 27417.8, and scen08 from 17.08 to
+  25.44. They run 134–244 VAC iterations instead of 30–73. The binary constants
+  are uncalibrated, so this does not mean the solver is faster. It means the
+  tick budget buys more iterations.
+
+Cycles (`perf stat -e cycles -r 3`, `taskset -c 3`, load average below 1, both
+runs reaching the same bound except scen06):
+
+| instance | step 7c | step 8 | change |
+|---|---:|---:|---:|
+| scen06 | 8.22·10⁹ | 4.25·10⁹ | −48.3% |
+| graph06 | 8.31·10⁹ | 5.00·10⁹ | −39.8% |
+| graph05 | 3.89·10⁹ | 2.57·10⁹ | −33.9% |
+| 1401 | 1.28·10⁹ | 1.14·10⁹ | −10.8% |
+| 505 | 170·10⁶ | 154·10⁶ | −9.8% |
+| 1407 | 2.86·10⁹ | 2.76·10⁹ | −3.5% |
+| CELAR6-SUB4 | 828·10⁶ | 819·10⁶ | −1.1% |
+| 509 | 1.075·10⁹ | 1.066·10⁹ | −0.8% |
+
+On graph05, graph06 and scen06, part of the gain comes from needing fewer
+iterations, not from cheaper ones. SPOT5 is the mixed case (ternary functions
+stay on the general path), and its gain is smaller. Retained.
+
+`vac-calibrate` on graph05, 1401 and 505 puts the three instances at 0.97,
+1.25 and 1.18 ns/tick. It flags none of the new regions
+(`table_bin_sweep`, `table_bin_support_search`, `table_bin_explain`), so no
+constant is re-priced.
+
+VeriPB (`--proof-opb`/`--proof-pbp`, then `veripb`) verifies every bound that
+moved or took a different trajectory among those checked: SPOT5 503, 408, 505
+and 412; CELAR scen06 (4), graph05 (221), and the budget-limited graph11
+(2738), graph13 (9061), scen07 (27418) and scen08 (26). The CELAR proofs were
+only checkable after the emitter fix in the next entry.
+
+Tests: `local_polytope_bound_never_exceeds_the_optimum` now also runs the
+general algorithm on binary tables (`set_binary_tables(false)`), with and
+without the pure-LP per-iteration dual check. The regression corpus has no
+tables and is unchanged.

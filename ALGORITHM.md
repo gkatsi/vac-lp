@@ -535,6 +535,28 @@ value it explains; the surplus weight on its other tuples cuts the step to
 almost nothing (NOTEBOOK.md, "Table propagation for WCSP cost functions"). A
 support conflict is explained the same way, without the pivot row.
 
+**Binary cost functions.** Above the root, a cost function of arity 2 skips
+step 2 and step 4 and fixes no tuple indicator to 0. A tuple `(a,b)` removed
+only because `x_{v,b}` is 0 is a function of that value, so the row of `(u,a)`
+reads the value instead of a trail literal. The tuple `(a,b)` is *live* for the
+row of `(u,a)` when `y_ab` is not 0 on the trail and either `x_{v,b}` is not 0
+or the row of `(v,b)` is blocked. On the trail, `y_ab = 0` then comes only from
+a seed or the root closure. The sweep of step 3 looks for a live tuple instead
+of one not removed, and a value with none left is fixed to 0 by rule
+`BIN_SUPPORT`. A value is removed only when all its tuples are dead, so one run
+is still the fixpoint, and a value indicator fixed to 0 only wakes the cost
+function. The explanation is the one above, with each tuple's removing row
+identified by its dead value, not read off the trail. A tuple with a positive
+coefficient `d` whose indicator is 0 on the trail stays. Any other has
+`x_{v,b} = 0` before the cutoff, through an unblocked row. If that fixing is
+above the wall, the row of `(v,b)` gets `−d` and is marked. Step 4's deduction
+is not lost when no row is blocked: once the normalization rows remove the
+other values of `u`, every other value of `v` has no live tuple, and the
+normalization row of `v` fixes `x_{v,b}` to 1. The path relies on no other constraint
+reading the tuple indicators, which the declaration guarantees.
+`Solver::set_binary_tables(false)` (`--no-binary-tables`) propagates binary
+cost functions with the general algorithm, for measurement.
+
 **Directional arc consistency (DAC).** Before the row-by-row F∅IC, the table
 makes one DAC pass over its cost functions. Each cost function has a *target*: the scope position whose value
 indicators have the largest variable index. Cost functions are processed in

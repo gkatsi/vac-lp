@@ -14,6 +14,7 @@
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
 //!   --no-knapsack          Propagate bound consistency only (no knapsack LP step)
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
+//!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
 //!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
@@ -156,6 +157,7 @@ fn main() {
     let mut pure_lp = false;
     let mut knapsack_propagation = true;
     let mut table_propagation = true;
+    let mut binary_tables = true;
     let mut fold_min: Option<usize> = None;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
@@ -229,6 +231,9 @@ fn main() {
             }
             "--no-tables" => {
                 table_propagation = false;
+            }
+            "--no-binary-tables" => {
+                binary_tables = false;
             }
             "--fold-min" => {
                 i += 1;
@@ -360,6 +365,9 @@ fn main() {
             );
             eprintln!(
                 "  --no-tables           Propagate a .wcsp file's marginalization rows row by row"
+            );
+            eprintln!(
+                "  --no-binary-tables    Propagate binary tables with the general table algorithm"
             );
             eprintln!(
                 "  --pure-lp             Solve the raw LP relaxation: no rc-fixing, no BC-forcing"
@@ -518,6 +526,7 @@ fn main() {
     solver.set_pure_lp(pure_lp);
     solver.set_knapsack_propagation(knapsack_propagation);
     solver.set_table_propagation(table_propagation);
+    solver.set_binary_tables(binary_tables);
     if let Some(p) = &polytope {
         for table in &p.tables {
             if let Err(e) = solver.declare_table_group(&table.marginal_rows) {

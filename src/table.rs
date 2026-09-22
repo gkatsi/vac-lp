@@ -68,9 +68,10 @@ use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{
-        TABLE_BASE_ALPHA, TABLE_BUILD_ALPHA, TABLE_DAC_ALPHA, TABLE_EXPLAIN_ALPHA,
-        TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA, TABLE_REPLAY_ALPHA,
-        TABLE_SUPPORT_ALPHA, TABLE_SWEEP_ALPHA, TABLE_TUPLE_ALPHA,
+        TABLE_BASE_ALPHA, TABLE_BIN_EXPLAIN_ALPHA, TABLE_BIN_SUPPORT_ALPHA, TABLE_BIN_SWEEP_ALPHA,
+        TABLE_BUILD_ALPHA, TABLE_DAC_ALPHA, TABLE_EXPLAIN_ALPHA, TABLE_PASS_ALPHA,
+        TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA, TABLE_REPLAY_ALPHA, TABLE_SUPPORT_ALPHA,
+        TABLE_SWEEP_ALPHA, TABLE_TUPLE_ALPHA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -91,6 +92,10 @@ pub const RULE_SUPPORT: u8 = 1;
 pub const RULE_TUPLE: u8 = 2;
 /// Rule tag: the one tuple left in a row whose value is 1 is fixed to 1.
 pub const RULE_TUPLE_FIXED: u8 = 3;
+/// Rule tag: a value of a binary cost function with no support left is fixed
+/// to 0, its tuples being dead by a seed, the root closure or a removed value
+/// of the other position.
+pub const RULE_BIN_SUPPORT: u8 = 4;
 
 const REMOVE: PropagationKind = PropagationKind::Group { rule: RULE_REMOVE };
 const SUPPORT: PropagationKind = PropagationKind::GroupExplained { rule: RULE_SUPPORT };
@@ -99,6 +104,12 @@ const TUPLE_FIXED: PropagationKind = PropagationKind::Group {
     rule: RULE_TUPLE_FIXED,
 };
 const NO_SUPPORT: ConflictKind = ConflictKind::GroupExplained { rule: RULE_SUPPORT };
+const BIN_SUPPORT: PropagationKind = PropagationKind::GroupExplained {
+    rule: RULE_BIN_SUPPORT,
+};
+const BIN_NO_SUPPORT: ConflictKind = ConflictKind::GroupExplained {
+    rule: RULE_BIN_SUPPORT,
+};
 
 /// The declared tables of a model, their virtual base and their propagation
 /// events. Rows, entries and tuples are numbered globally across groups.
@@ -140,6 +151,13 @@ pub struct TableGroups {
     /// indicator is `j`.
     value_row_start: Vec<u32>,
     value_rows: Vec<u32>,
+    /// Whether each group is propagated as a binary cost function above the
+    /// root (see [`TableGroups::bin_live`]).
+    group_binary: Vec<bool>,
+    /// Per entry of a binary group: the tuple indicator, and the row of the
+    /// tuple's value at the other position (`NONE` for other groups).
+    entry_var: Vec<VarId>,
+    entry_other_row: Vec<u32>,
 
     // ── Base ─────────────────────────────────────────────────────────────────
     /// Residual support of each row: an entry whose tuple is not removed, or
@@ -206,11 +224,15 @@ impl TableGroups {
     /// indicators occur in no other row; no row belongs to two groups.
     ///
     /// A row with no tuple (`−x = 0`) is left to the row-by-row propagators, and
-    /// a cost function with no tuple declares no group.
+    /// a cost function with no tuple declares no group. With `binary`, cost
+    /// functions of arity 2 are propagated as binary cost functions above the
+    /// root; this relies on no other constraint reading their tuple indicators,
+    /// which the declaration guarantees.
     pub fn build(
         matrix: &ConstraintMatrix,
         num_vars: usize,
         groups: &[Vec<Vec<ConstraintId>>],
+        binary: bool,
         ticks: &mut TickCounter,
     ) -> Self {
         crate::trace_scope!("table_build");
@@ -299,6 +321,7 @@ impl TableGroups {
                 .max_by_key(|&r| s.row_value_var[r])
                 .map_or(0, |r| s.row_position[r]);
             s.group_target.push(target);
+            s.group_binary.push(binary && arity == 2);
         }
         s.dac_order = (0..s.num_groups() as u32).collect();
         s.dac_order.sort_by_key(|&g| {
@@ -321,6 +344,27 @@ impl TableGroups {
             let slot = &mut fill[x.0 as usize];
             s.value_rows[*slot as usize] = r as u32;
             *slot += 1;
+        }
+
+        s.entry_var = s
+            .entry_tuple
+            .iter()
+            .map(|&t| s.tuple_var[t as usize])
+            .collect();
+        s.entry_other_row = vec![NONE; s.entry_tuple.len()];
+        for g in 0..s.num_groups() as u32 {
+            if !s.group_binary[g as usize] {
+                continue;
+            }
+            for t in s.group_tuples(g) {
+                let slots = s.tuple_entry_range(t as u32);
+                let (e0, e1) = (
+                    s.tuple_entries[slots.start] as usize,
+                    s.tuple_entries[slots.start + 1] as usize,
+                );
+                s.entry_other_row[e0] = s.entry_row[e1];
+                s.entry_other_row[e1] = s.entry_row[e0];
+            }
         }
 
         let num_groups = s.num_groups();
@@ -433,7 +477,8 @@ impl TableGroups {
     ///
     /// - a tuple fixed to 1 is recorded, and a tuple fixed to 0 wakes the group
     ///   for its support sweep;
-    /// - a value indicator fixed to 0 is recorded;
+    /// - a value indicator fixed to 0 is recorded (above the root, a binary
+    ///   group only wakes: its sweep reads the value);
     /// - a value indicator fixed to 1 wakes the group in the root closure only,
     ///   where it may leave a single tuple to fix to 1.
     #[inline]
@@ -451,7 +496,9 @@ impl TableGroups {
                 }
             } else if !value {
                 self.enqueue_group(g, queue);
-                self.pending[g as usize].push(w.data);
+                if self.root_mode || !self.group_binary[g as usize] {
+                    self.pending[g as usize].push(w.data);
+                }
             } else if self.root_mode {
                 self.enqueue_group(g, queue);
             }
@@ -618,6 +665,9 @@ impl TableGroups {
 
     fn run_group(&mut self, g: u32, io: &mut Io<'_>) -> Result<(), (ConstraintId, ConflictKind)> {
         let gi = g as usize;
+        if self.group_binary[gi] && !self.root_mode {
+            return self.run_binary(g, io);
+        }
         let full = self.pass_start.contains(gi);
         if full {
             self.pass_start.remove(gi);
@@ -1075,6 +1125,219 @@ impl TableGroups {
         NONE
     }
 
+    // ── Binary cost functions ────────────────────────────────────────────────
+    //
+    // Above the root, a cost function of arity 2 fixes no tuple indicator to 0.
+    // A tuple removed only because a value of the other position is 0 is a
+    // function of that value, so the group reads the value instead of a trail
+    // literal it would have had to write first. Tuple indicators fixed to 0 on
+    // the trail are then exactly those of the seeds and the root closure.
+
+    /// Whether the tuple of entry `e` of a binary group is live as seen from
+    /// the entry's row: its indicator is not 0 (by a seed or the root closure),
+    /// and the value at the other position is not 0, or is 0 through a blocked
+    /// row, which removes no tuple.
+    #[inline]
+    fn bin_live(&self, e: usize, trail: &Trail, rc: &ReducedCosts) -> bool {
+        if trail.value(self.entry_var[e]) == Some(false) {
+            return false;
+        }
+        let other = self.entry_other_row[e];
+        trail.value(self.row_value_var[other as usize]) != Some(false) || self.blocked(rc, other)
+    }
+
+    /// A live entry of row `r` of a binary group, searched circularly from
+    /// entry `from`, which is known dead, or from the first entry when `from` is
+    /// `NONE`.
+    fn find_bin_support(
+        &self,
+        r: u32,
+        from: u32,
+        trail: &Trail,
+        rc: &ReducedCosts,
+        tested: &mut u64,
+    ) -> u32 {
+        let range = self.row_entries(r);
+        let (start, n) = (range.start, range.len());
+        let (offset, steps) = if from == NONE {
+            (n - 1, n)
+        } else {
+            (from as usize - start, n - 1)
+        };
+        for step in 1..=steps {
+            *tested += 1;
+            let e = start + (offset + step) % n;
+            if self.bin_live(e, trail, rc) {
+                return e as u32;
+            }
+        }
+        NONE
+    }
+
+    /// Run binary group `g` above the root: the tuples at 1 fix their values,
+    /// then one sweep fixes to 0 every value with no live tuple left. A value
+    /// is removed only when every tuple of it is already dead, so no value of
+    /// the other position loses a live tuple, and one run is the fixpoint.
+    fn run_binary(&mut self, g: u32, io: &mut Io<'_>) -> Result<(), (ConstraintId, ConflictKind)> {
+        let gi = g as usize;
+        if self.pass_start.contains(gi) {
+            self.pass_start.remove(gi);
+            let scanned = (self.zero_rows[gi].len()
+                + self.one_tuples[gi].len()
+                + self.seed_rows[gi].len()) as u64;
+            charge_span!(
+                io.ticks,
+                TABLE_PASS_ALPHA * scanned,
+                "table_pass_start",
+                items = scanned
+            );
+            for i in 0..self.one_tuples[gi].len() {
+                self.fix_tuple_values(self.one_tuples[gi][i], io)?;
+            }
+        }
+        for i in 0..self.pending[gi].len() {
+            let entry = self.pending[gi][i];
+            debug_assert_ne!(entry & TUPLE_BIT, 0, "a binary group records no row");
+            self.fix_tuple_values(entry & !TUPLE_BIT, io)?;
+        }
+
+        let rows = self.group_rows(g);
+        let visited = rows.len() as u64;
+        let mut tested: u64 = 0;
+        let mut result = Ok(());
+        for r in rows.map(|r| r as u32) {
+            let ri = r as usize;
+            let x = self.row_value_var[ri];
+            let v = io.trail.value(x);
+            if v == Some(false) || self.blocked(io.rc, r) {
+                continue;
+            }
+            let s = self.support[ri];
+            if s != NONE && self.bin_live(s as usize, io.trail, io.rc) {
+                continue;
+            }
+            let s = self.find_bin_support(r, s, io.trail, io.rc, &mut tested);
+            if s != NONE {
+                self.support[ri] = s;
+            } else if v.is_none() {
+                let end = io.trail_end();
+                self.force(io, x, false, r, BIN_SUPPORT, end);
+            } else {
+                result = Err((self.row_constraint[ri], BIN_NO_SUPPORT));
+                break;
+            }
+        }
+        charge_span!(
+            io.ticks,
+            TABLE_BIN_SWEEP_ALPHA * visited,
+            "table_bin_sweep",
+            items = visited
+        );
+        charge_span!(
+            io.ticks,
+            TABLE_BIN_SUPPORT_ALPHA * tested,
+            "table_bin_support_search",
+            items = tested
+        );
+        result
+    }
+
+    /// Re-run a [`BIN_SUPPORT`] propagation on row `c`.
+    fn replay_bin_support(
+        &mut self,
+        c: ConstraintId,
+        io: &mut Io<'_>,
+    ) -> Option<(ConstraintId, ConflictKind)> {
+        let r = self.row_of_constraint[c.0 as usize];
+        debug_assert_ne!(r, NONE);
+        if self.blocked(io.rc, r) {
+            return None;
+        }
+        let x = self.row_value_var[r as usize];
+        let v = io.trail.value(x);
+        if v == Some(false) {
+            return None;
+        }
+        let mut tested: u64 = 1;
+        let mut s = self.support[r as usize];
+        if s == NONE || !self.bin_live(s as usize, io.trail, io.rc) {
+            s = self.find_bin_support(r, s, io.trail, io.rc, &mut tested);
+            if s != NONE {
+                self.support[r as usize] = s;
+            }
+        }
+        charge_span!(
+            io.ticks,
+            TABLE_BIN_SUPPORT_ALPHA * tested,
+            "table_bin_support_search",
+            items = tested
+        );
+        if s != NONE {
+            return None;
+        }
+        match v {
+            None => {
+                let end = io.trail_end();
+                self.force(io, x, false, r, BIN_SUPPORT, end);
+                None
+            }
+            _ => Some((c, BIN_NO_SUPPORT)),
+        }
+    }
+
+    /// Cancel the tuples of member row `c` of a binary group that the direction
+    /// still charges for, as [`explain_support`](Self::explain_support) does.
+    /// A tuple dead by a seed or the root closure stays. Any other has its value
+    /// at the other position fixed to 0 before the cutoff through an unblocked
+    /// row (else the value of `c` had a support); that row, with weight `−d`,
+    /// moves the charge onto the removed value. A value fixed below the wall
+    /// contributes no row, as a tuple removed there would not.
+    fn explain_bin_support(
+        &self,
+        c: ConstraintId,
+        end: u32,
+        reason: &mut ReasonRows<'_>,
+    ) -> Option<()> {
+        let r = self.row_of_constraint[c.0 as usize];
+        debug_assert_ne!(r, NONE);
+        let zero = <ActiveScalar as Scalar>::zero();
+        let entries = self.row_entries(r);
+        let examined = entries.len() as u64;
+        charge_span!(
+            reason.ticks(),
+            TABLE_BIN_EXPLAIN_ALPHA * examined,
+            "table_bin_explain",
+            items = examined
+        );
+        for e in entries {
+            let y = self.entry_var[e];
+            let d = reason.coeff(y);
+            if d <= zero {
+                continue;
+            }
+            let trail = reason.trail();
+            if trail.value(y) == Some(false) {
+                continue;
+            }
+            let other = self.entry_other_row[e];
+            let x = self.row_value_var[other as usize];
+            let position = trail.position(x);
+            debug_assert!(
+                trail.value(x) == Some(false) && position.is_some_and(|p| p < end as usize),
+                "the value of tuple {} of C{} at the other position is not removed before \
+                 the cutoff",
+                y.0,
+                c.0
+            );
+            let position = position?;
+            if position < reason.wall() || position >= end as usize {
+                continue;
+            }
+            reason.add_row(self.row_constraint[other as usize], -d, true)?;
+        }
+        Some(())
+    }
+
     // ── Guided replay ────────────────────────────────────────────────────────
     //
     // A replayed fixing is not made by a running group, so it wakes the group
@@ -1088,7 +1351,9 @@ impl TableGroups {
     ) -> Option<(ConstraintId, ConflictKind)> {
         let r = self.row_of_constraint[c.0 as usize];
         debug_assert_ne!(r, NONE);
-        if io.trail.value(self.row_value_var[r as usize]) != Some(false) {
+        if io.trail.value(self.row_value_var[r as usize]) != Some(false)
+            || self.group_binary[self.row_group[r as usize] as usize] && !self.root_mode
+        {
             return None;
         }
         // The removed tuples wake the group for its sweep.
@@ -1561,6 +1826,7 @@ impl PropagatorKind for TableGroups {
             RULE_REMOVE => self.replay_remove(c, io),
             RULE_SUPPORT => self.replay_support(c, io),
             RULE_TUPLE => self.replay_tuple(c, io),
+            RULE_BIN_SUPPORT => self.replay_bin_support(c, io),
             _ => self.replay_tuple_fixed(c, io),
         }
     }
@@ -1579,7 +1845,8 @@ impl PropagatorKind for TableGroups {
     }
 
     /// The row, weighted to cancel the pivot, then the rows that removed its
-    /// tuples ([`explain_support`](TableGroups::explain_support)).
+    /// tuples ([`explain_support`](TableGroups::explain_support),
+    /// [`explain_bin_support`](TableGroups::explain_bin_support)).
     fn explain(
         &self,
         c: ConstraintId,
@@ -1588,12 +1855,16 @@ impl PropagatorKind for TableGroups {
         end: u32,
         reason: &mut ReasonRows<'_>,
     ) -> Option<()> {
-        debug_assert_eq!(rule, RULE_SUPPORT);
+        debug_assert!(rule == RULE_SUPPORT || rule == RULE_BIN_SUPPORT);
         if let Some((_, c_j)) = pivot {
             // The value indicator has coefficient −1 in its row, so the row's
             // weight is c_j.
             reason.add_row(c, c_j, false)?;
         }
-        self.explain_support(c, end, reason)
+        if rule == RULE_BIN_SUPPORT {
+            self.explain_bin_support(c, end, reason)
+        } else {
+            self.explain_support(c, end, reason)
+        }
     }
 }

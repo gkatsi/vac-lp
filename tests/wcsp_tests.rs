@@ -328,7 +328,14 @@ fn local_polytope_bound_never_exceeds_the_optimum() {
         let text = random_wcsp(&mut rng);
         let (wcsp, _, _) = encode(&text);
         let optimum = brute_force_optimum(&wcsp);
-        for (pure_lp, tables) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (pure_lp, tables, binary) in [
+            (false, false, true),
+            (false, true, true),
+            (false, true, false),
+            (true, false, true),
+            (true, true, true),
+            (true, true, false),
+        ] {
             let (_, model, polytope) = encode(&text);
             // Without the root closure an infeasible LP has an unbounded dual,
             // and the pure-LP loop can climb it by finite steps indefinitely
@@ -342,6 +349,7 @@ fn local_polytope_bound_never_exceeds_the_optimum() {
             let mut solver = Solver::from_model_with_budget(model, budget);
             solver.set_pure_lp(pure_lp);
             solver.set_verify_dual_each_iteration(pure_lp);
+            solver.set_binary_tables(binary);
             if tables {
                 declare_tables(&mut solver, &polytope);
             }
@@ -351,12 +359,12 @@ fn local_polytope_bound_never_exceeds_the_optimum() {
                 (SolveResult::Infeasible, None) => {}
                 (SolveResult::Infeasible, Some(opt)) => {
                     panic!(
-                        "case {case} (tables={tables}): reported infeasible, optimum {opt}\n{text}"
+                        "case {case} (tables={tables}, binary={binary}): reported infeasible, optimum {opt}\n{text}"
                     )
                 }
                 (_, Some(opt)) => assert!(
                     bound <= Rational::from(opt),
-                    "case {case} (pure_lp={pure_lp}, tables={tables}): bound {bound} above optimum {opt}\n{text}"
+                    "case {case} (pure_lp={pure_lp}, tables={tables}, binary={binary}): bound {bound} above optimum {opt}\n{text}"
                 ),
                 (_, None) => {}
             }
