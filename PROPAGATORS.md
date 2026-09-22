@@ -1200,3 +1200,11 @@ corpus and CFN; see NOTEBOOK.md, "Row F∅IC on the propagation queue".
   The cause is order alone: later rounds run in the order rows were woken, not
   index order. A sweep emulation that solves only the woken rows reproduces
   step 6 exactly. The moved bounds that went up are VeriPB-certified (NOTEBOOK).
+
+**Step 7b: dropped.** Before DAC went on the queue, a throwaway build ran DAC
+and F∅IC alternately after F∅IC's fixpoint. On the 268 CFN instances that
+load, the second DAC pass applied zero steps. At the root without an upper
+bound, one DAC pass followed by F∅IC is already the joint fixpoint, so waking
+DAC on reduced-cost events would only add overhead. In step 7c, DAC reruns
+only for the groups over variables that bound consistency fixes. See
+NOTEBOOK.md, "Does DAC gain from a second round after F∅IC?".

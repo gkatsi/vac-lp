@@ -4022,3 +4022,30 @@ VeriPB (`--proof-opb`/`--proof-pbp`, dyadic 7a) verifies the 7a bound on every
 converged instance whose bound moved: `domset` `_18` 96, `_20` 97, `_21` 97,
 `_13` 95; `SMTI_25000_10_0.75_2` 4; `SMTI_25000_5_0.75_3` 436;
 `edgecross14-019` −127; `n3div36` 315 (each `VERIFIED BOUNDS … <= obj`).
+
+### Does DAC gain from a second round after F∅IC? (2026-09-22)
+
+This was the question to answer before putting DAC on the queue (step 7b). A
+throwaway build ran DAC and F∅IC alternately after the first F∅IC fixpoint.
+Each round was a full DAC pass followed by F∅IC to its fixpoint, stopping when
+DAC applied no step or the bound gained no more than the tolerance. Run on the
+`evalgm` CFN corpus, dyadic, with a tick budget of 3·10⁹ and no upper bound.
+
+On all 268 instances that reached the loop, the second DAC pass applied **zero
+steps**, not merely steps below the tolerance. The bound gain was 0 on every
+one. The other 13 instances, all of `Warehouse`, cannot be loaded. The first
+run, six at a time without a memory cap, grew to about 10 GB of virtual memory
+per process and set off the OOM killer. A rerun two at a time, capped at 4 GB
+of address space per process (`ulimit -v`), hit the cap on all 13 within 26 s,
+before preprocessing. The cause is size, not a leak: each file lists about two
+tuples per binary cost function and gives the rest a default cost, but the
+tables are expanded in full. `capa` has 100,000 binary functions over domains
+of up to 100 values (20.1 M tuples), `capmp1` 40,000 over 200 (16.0 M), and
+`capmq1` 90,000 over 300 (54.1 M). Warehouse needs a table representation
+that does not give every tuple an indicator variable.
+
+So at the root without an upper bound, one DAC pass followed by F∅IC already
+reaches the joint fixpoint of the two. Scheduling DAC on rc events would only
+add overhead there. What could still wake DAC is a change to the root closure
+during F∅IC, which is step 7c (bound consistency on the same queue, with an
+upper bound).
