@@ -157,6 +157,8 @@ terminology specific to this codebase, unless necessary to express yourself.
   use they should be cleared and reused rather than dropped and recreated. In particular,
   propagation, conflict analysis, EPT, and knapsack code should treat fresh `Vec` / `HashMap`
   allocation in the steady state as a performance bug.
+- To clear a per-item flag or buffer in bulk, use `StampSet` (`src/stamp.rs`) rather than a
+  `Vec<bool>` and a list of what to reset.
 - Prefer solver APIs that group state into a small number of structs, ideally along the lines of
   `Problem`, `State`, `Buffers`, and `Stats`, rather than long argument lists. Keeping function
   signatures compact helps both readability and `clippy`, even if it takes some care to borrow

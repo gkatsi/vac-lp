@@ -319,11 +319,11 @@ pub mod costs {
     /// Guided replay of a value fixed to 1: α per tuple entry of the reason row
     /// scanned for a tuple fixed to 1.
     pub const TABLE_REPLAY_ALPHA: u64 = 2;
-    /// Table F∅IC: α per tuple entry visited while computing the costs to
+    /// Table DAC: α per tuple entry visited while computing the costs to
     /// project and the extensions that make room for them. Uncalibrated.
-    pub const TABLE_FOIC_ALPHA: u64 = 4;
+    pub const TABLE_DAC_ALPHA: u64 = 4;
     /// A single-row multiplier step requested by a group propagator during
-    /// F∅IC: α per row entry checked and updated in wide arithmetic.
+    /// DAC: α per row entry checked and updated in wide arithmetic.
     /// Uncalibrated.
     pub const DUAL_STEP_ALPHA: u64 = 20;
 }

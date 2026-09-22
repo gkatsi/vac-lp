@@ -249,9 +249,9 @@ fn regression_test_instances_match_expected_bounds() {
             r(3),
         ),
         (
-            // Must converge in bounded time: a hang here means a fixpoint-style
-            // forcing scan leaked into a conflict-analysis-reason path (see the
-            // fixture header).
+            // Must converge in bounded time: a hang here means conflict
+            // analysis resolved through a literal forced after its reason
+            // (see the fixture header).
             "ca-alternating-reason-loop.lp",
             SolveResult::VACConsistent,
             rat(5, 3),

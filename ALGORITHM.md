@@ -252,7 +252,7 @@ each column by its Boolean domain directly.
 ### 6.2 F∅IC Preprocessing
 
 Before the VAC loop, each group propagator makes one pass of its own dual
-improvements (§7.4; for tables, §7.5). The solver then applies single-constraint
+improvements (§7.4; for tables, directional arc consistency, §7.5). The solver then applies single-constraint
 dual improvements in the style of F∅IC:
 
 - constraints are examined independently in `ConstraintId` order
@@ -492,8 +492,8 @@ value it explains; the surplus weight on its other tuples cuts the step to
 almost nothing (NOTEBOOK.md, "Table propagation for WCSP cost functions"). A
 support conflict is explained the same way, without the pivot row.
 
-**F∅IC.** Before the row-by-row F∅IC, the table makes one pass over its cost
-functions. Each cost function has a *target*: the scope position whose value
+**Directional arc consistency (DAC).** Before the row-by-row F∅IC, the table
+makes one DAC pass over its cost functions. Each cost function has a *target*: the scope position whose value
 indicators have the largest variable index. Cost functions are processed in
 increasing order of their target, so cost moves toward later variables. For a
 cost function with target `τ`, write `c(x) = rc1(x)` for a value indicator (0 if

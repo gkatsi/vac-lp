@@ -116,6 +116,6 @@ fn cost_constants_nonzero() {
     assert!(costs::TABLE_REPLAY_ALPHA > 0);
     assert!(costs::TABLE_VALIDATE_ALPHA > 0);
     assert!(costs::TABLE_REMOVE_ALPHA > 0);
-    assert!(costs::TABLE_FOIC_ALPHA > 0);
+    assert!(costs::TABLE_DAC_ALPHA > 0);
     assert!(costs::DUAL_STEP_ALPHA > 0);
 }

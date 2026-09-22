@@ -10,7 +10,7 @@
 //! per scope position `k` and value `a`, where `x_{v_k,a}` is the value
 //! indicator. A [`TableGroups`] owns the marginalization rows of the declared
 //! cost functions (a *group* per cost function) and propagates them as a
-//! table instead of row by row, as a [`GroupPropagator`].
+//! table instead of row by row, as a [`PropagatorKind`].
 //!
 //! **Root closure.** On the root trail the group propagates bound consistency
 //! on each member row, to the row's own fixpoint, with reason the row itself.
@@ -51,16 +51,19 @@
 #[allow(unused_imports)]
 use crate::charge_span;
 use crate::conflict::ReasonRows;
-use crate::group::{GroupIo, GroupPropagator, SEED_ONE, SEED_ZERO};
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
+use crate::propagation::GROUP_LEVEL;
+use crate::propagator::{Io, PropagatorKind, SEED_ONE, SEED_ZERO};
+use crate::queue::{PropId, PropQueue};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
+use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{
-        TABLE_BASE_ALPHA, TABLE_BUILD_ALPHA, TABLE_EXPLAIN_ALPHA, TABLE_FOIC_ALPHA,
+        TABLE_BASE_ALPHA, TABLE_BUILD_ALPHA, TABLE_DAC_ALPHA, TABLE_EXPLAIN_ALPHA,
         TABLE_KILL_ALPHA, TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA,
         TABLE_REPLAY_ALPHA, TABLE_ROOT_ALPHA, TABLE_SUPPORT_ALPHA,
     },
@@ -93,10 +96,10 @@ pub struct TableGroups {
     /// `group_tuple_start[g]..group_tuple_start[g+1]`: the tuples of group `g`.
     group_tuple_start: Vec<u32>,
     /// The scope position whose value indicators have the largest variable
-    /// index, per group: F∅IC moves the group's costs onto it.
+    /// index, per group: DAC moves the group's costs onto it.
     group_target: Vec<u32>,
     /// The groups in increasing order of their target's variable index.
-    foic_order: Vec<u32>,
+    dac_order: Vec<u32>,
     row_constraint: Vec<ConstraintId>,
     row_position: Vec<u32>,
     row_value_var: Vec<VarId>,
@@ -145,24 +148,29 @@ pub struct TableGroups {
     /// Root closure (bound consistency on the member rows) rather than the
     /// working propagation.
     root_mode: bool,
-    group_queue: Vec<u32>,
-    queue_head: usize,
-    group_queued: Vec<bool>,
+    /// PropId of group 0; group `g` is instance `first_prop + g`.
+    first_prop: u32,
+    /// The group being run, or `NONE`. It is not enqueued again while it runs:
+    /// its own events land in its `pending` list, which it is walking.
+    running: u32,
     /// Rows to process, per group: in root mode rows with a newly fixed
-    /// variable, otherwise rows whose value indicator is fixed to 0.
+    /// variable, otherwise rows whose value indicator is fixed to 0. A list is
+    /// valid only for the groups in `pending_valid`, and is emptied lazily when
+    /// its group first gets work in a pass.
     pending: Vec<Vec<u32>>,
-    row_pending: Vec<bool>,
-    /// Whether the group still has to act on its virtual base in this pass.
-    pass_start: Vec<bool>,
+    pending_valid: StampSet<u32>,
+    row_pending: StampSet<u32>,
+    /// The groups that still have to act on their virtual base in this pass.
+    pass_start: StampSet<u32>,
 
-    // ── F∅IC scratch ─────────────────────────────────────────────────────────
+    // ── DAC scratch ──────────────────────────────────────────────────────────
     /// Per tuple: the cost left on its indicator, `−rc_signed(y_t)`.
-    foic_tuple_cost: Vec<ActiveScalar>,
+    dac_tuple_cost: Vec<ActiveScalar>,
     /// Per tuple: the value-indicator costs of the positions not yet extended.
-    foic_rest: Vec<ActiveScalar>,
+    dac_rest: Vec<ActiveScalar>,
     /// Per row of a target position: the cost to project onto its value
     /// indicator.
-    foic_project: Vec<Option<ActiveScalar>>,
+    dac_project: Vec<Option<ActiveScalar>>,
 }
 
 impl TableGroups {
@@ -173,6 +181,7 @@ impl TableGroups {
             group_tuple_start: vec![0],
             row_entry_start: vec![0],
             tuple_entry_start: vec![0],
+            running: NONE,
             ..Self::default()
         }
     }
@@ -281,8 +290,8 @@ impl TableGroups {
                 .map_or(0, |r| s.row_position[r]);
             s.group_target.push(target);
         }
-        s.foic_order = (0..s.num_groups() as u32).collect();
-        s.foic_order.sort_by_key(|&g| {
+        s.dac_order = (0..s.num_groups() as u32).collect();
+        s.dac_order.sort_by_key(|&g| {
             let rows =
                 s.group_row_start[g as usize] as usize..s.group_row_start[g as usize + 1] as usize;
             rows.map(|r| s.row_value_var[r]).max()
@@ -314,13 +323,13 @@ impl TableGroups {
         s.seed_rows = vec![Vec::new(); num_groups];
         s.in_seed = vec![false; num_rows];
         s.group_listed = vec![false; num_groups];
-        s.group_queued = vec![false; num_groups];
         s.pending = vec![Vec::new(); num_groups];
-        s.row_pending = vec![false; num_rows];
-        s.pass_start = vec![false; num_groups];
-        s.foic_tuple_cost = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
-        s.foic_rest = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
-        s.foic_project = vec![None; num_rows];
+        s.pending_valid = StampSet::new(num_groups);
+        s.row_pending = StampSet::new(num_rows);
+        s.pass_start = StampSet::new(num_groups);
+        s.dac_tuple_cost = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
+        s.dac_rest = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
+        s.dac_project = vec![None; num_rows];
 
         charge_span!(
             ticks,
@@ -382,21 +391,24 @@ impl TableGroups {
     // ── Events ───────────────────────────────────────────────────────────────
 
     #[inline]
-    fn mark_pending(&mut self, r: u32) {
-        if self.row_pending[r as usize] {
+    fn mark_pending(&mut self, r: u32, queue: &mut PropQueue) {
+        if !self.row_pending.insert(r as usize) {
             return;
         }
-        self.row_pending[r as usize] = true;
         let g = self.row_group[r as usize];
+        self.enqueue_group(g, queue);
         self.pending[g as usize].push(r);
-        self.enqueue_group(g);
     }
 
+    /// Schedule group `g`, unless it is the one running, and make its pending
+    /// list valid for this pass.
     #[inline]
-    fn enqueue_group(&mut self, g: u32) {
-        if !self.group_queued[g as usize] {
-            self.group_queued[g as usize] = true;
-            self.group_queue.push(g);
+    fn enqueue_group(&mut self, g: u32, queue: &mut PropQueue) {
+        if self.pending_valid.insert(g as usize) {
+            self.pending[g as usize].clear();
+        }
+        if g != self.running {
+            queue.enqueue(PropId(self.first_prop + g), GROUP_LEVEL);
         }
     }
 
@@ -414,7 +426,7 @@ impl TableGroups {
     /// working propagation only a value indicator fixed to 0 is an event: it
     /// removes the tuples of its rows.
     #[inline]
-    fn notify_fix(&mut self, j: VarId, value: bool) {
+    fn notify_fix(&mut self, j: VarId, value: bool, queue: &mut PropQueue) {
         let idx = j.0 as usize;
         if self.root_mode {
             if let Some(&t) = self.tuple_of_var.get(idx)
@@ -422,7 +434,7 @@ impl TableGroups {
             {
                 for i in self.tuple_entry_range(t) {
                     let r = self.entry_row[self.tuple_entries[i] as usize];
-                    self.mark_pending(r);
+                    self.mark_pending(r, queue);
                 }
                 return;
             }
@@ -434,36 +446,29 @@ impl TableGroups {
             let end = self.value_row_start[idx + 1] as usize;
             for i in start..end {
                 let r = self.value_rows[i];
-                self.mark_pending(r);
+                self.mark_pending(r, queue);
             }
         }
     }
 
-    /// Every group with scheduled work is in `group_queue`, including those
-    /// already processed when a conflict stopped the pass.
+    /// Forget the work scheduled in the previous pass, in O(1). Its queue
+    /// entries were discarded with the queue.
     fn reset_events(&mut self) {
-        for &g in &self.group_queue {
-            let g = g as usize;
-            for &r in &self.pending[g] {
-                self.row_pending[r as usize] = false;
-            }
-            self.pending[g].clear();
-            self.group_queued[g] = false;
-            self.pass_start[g] = false;
-        }
-        self.group_queue.clear();
-        self.queue_head = 0;
+        self.running = NONE;
+        self.pending_valid.clear();
+        self.row_pending.clear();
+        self.pass_start.clear();
     }
 
     /// Start a root closure pass. With `all`, every member row is scheduled
     /// (the closure is rebuilt from scratch); otherwise only rows touched by
     /// later [`notify_fix`](Self::notify_fix) calls are.
-    fn begin_root(&mut self, all: bool) {
+    fn begin_root(&mut self, all: bool, queue: &mut PropQueue) {
         self.reset_events();
         self.root_mode = true;
         if all {
             for r in 0..self.num_rows() as u32 {
-                self.mark_pending(r);
+                self.mark_pending(r, queue);
             }
         }
     }
@@ -471,7 +476,7 @@ impl TableGroups {
     /// Start a working propagation pass on `trail`, which holds the root
     /// closure and the virtual seeds. Schedules the groups whose base lists a
     /// row without tuples, a tuple seeded to 1 or a value indicator seeded to 0.
-    fn begin_pass(&mut self, trail: &Trail, ticks: &mut TickCounter) {
+    fn begin_pass(&mut self, trail: &Trail, ticks: &mut TickCounter, queue: &mut PropQueue) {
         crate::trace_scope!("table_begin_pass");
         self.reset_events();
         self.root_mode = false;
@@ -506,8 +511,8 @@ impl TableGroups {
                 || !self.one_tuples[g].is_empty()
                 || !self.seed_rows[g].is_empty()
             {
-                self.pass_start[g] = true;
-                self.enqueue_group(g as u32);
+                self.pass_start.insert(g);
+                self.enqueue_group(g as u32, queue);
                 i += 1;
             } else {
                 self.group_listed[g] = false;
@@ -522,45 +527,33 @@ impl TableGroups {
         );
     }
 
-    /// Whether no group has work scheduled.
-    #[inline]
-    fn is_idle(&self) -> bool {
-        self.queue_head >= self.group_queue.len()
-    }
-
-    /// Process the scheduled work of the next group: bound consistency on its
-    /// rows in root mode, table propagation otherwise. Returns the first
+    /// Process the scheduled work of group instance `p`: bound consistency on
+    /// its rows in root mode, table propagation otherwise. Returns the first
     /// conflict found.
-    fn propagate(&mut self, io: &mut GroupIo<'_>) -> Option<(ConstraintId, ConflictKind)> {
+    fn propagate(&mut self, p: PropId, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
         crate::trace_scope!("table_propagate");
-        if self.queue_head >= self.group_queue.len() {
-            return None;
-        }
-        let g = self.group_queue[self.queue_head];
-        self.queue_head += 1;
+        let g = p.0 - self.first_prop;
+        debug_assert!(self.pending_valid.contains(g as usize));
+        self.running = g;
         let conflict = if self.root_mode {
             self.root_group(g, io)
         } else {
             self.working_group(g, io)
         };
+        self.running = NONE;
         if conflict.is_some() {
             return conflict;
         }
         for &r in &self.pending[g as usize] {
-            self.row_pending[r as usize] = false;
+            self.row_pending.remove(r as usize);
         }
         self.pending[g as usize].clear();
-        self.group_queued[g as usize] = false;
-        if self.queue_head >= self.group_queue.len() {
-            self.group_queue.clear();
-            self.queue_head = 0;
-        }
         None
     }
 
     fn force(
         &mut self,
-        io: &mut GroupIo<'_>,
+        io: &mut Io<'_>,
         j: VarId,
         value: bool,
         r: u32,
@@ -570,19 +563,19 @@ impl TableGroups {
         let c = self.row_constraint[r as usize];
         crate::debug_eprintln!("[TABLE] C{} ({:?}) → x{}={}", c.0, kind, j.0, value as u8);
         io.push(j, value, c, kind, antecedent_end);
-        self.notify_fix(j, value);
+        self.notify_fix(j, value, io.queue);
     }
 
     // ── Root closure ─────────────────────────────────────────────────────────
 
-    fn root_group(&mut self, g: u32, io: &mut GroupIo<'_>) -> Option<(ConstraintId, ConflictKind)> {
+    fn root_group(&mut self, g: u32, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
         let mut cursor = 0;
         while cursor < self.pending[g as usize].len() {
             let r = self.pending[g as usize][cursor];
             cursor += 1;
             // Off the schedule before it runs, so a fixing made by a later row
             // of this group schedules it again.
-            self.row_pending[r as usize] = false;
+            self.row_pending.remove(r as usize);
             if let Some(conflict) = self.root_row(r, io) {
                 return Some(conflict);
             }
@@ -592,7 +585,7 @@ impl TableGroups {
 
     /// Bound consistency on member row `r`, `Σ y_t − x = 0`, to the row's
     /// fixpoint.
-    fn root_row(&mut self, r: u32, io: &mut GroupIo<'_>) -> Option<(ConstraintId, ConflictKind)> {
+    fn root_row(&mut self, r: u32, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
         let c = self.row_constraint[r as usize];
         if io.rc.blocked_constraint(c) {
             return None;
@@ -860,14 +853,10 @@ impl TableGroups {
         NONE
     }
 
-    fn working_group(
-        &mut self,
-        g: u32,
-        io: &mut GroupIo<'_>,
-    ) -> Option<(ConstraintId, ConflictKind)> {
+    fn working_group(&mut self, g: u32, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
         let gi = g as usize;
-        if self.pass_start[gi] {
-            self.pass_start[gi] = false;
+        if self.pass_start.contains(gi) {
+            self.pass_start.remove(gi);
             let listed = (self.zero_rows[gi].len()
                 + self.one_tuples[gi].len()
                 + self.seed_rows[gi].len()) as u64;
@@ -948,7 +937,7 @@ impl TableGroups {
     fn remove_row_tuples(
         &mut self,
         r: u32,
-        io: &mut GroupIo<'_>,
+        io: &mut Io<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         if self.blocked(io.rc, r) {
             return None;
@@ -1042,7 +1031,7 @@ impl TableGroups {
     fn replay_remove(
         &mut self,
         c: ConstraintId,
-        io: &mut GroupIo<'_>,
+        io: &mut Io<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         let r = self.row_of_constraint[c.0 as usize];
         debug_assert_ne!(r, NONE);
@@ -1056,7 +1045,7 @@ impl TableGroups {
     fn replay_support(
         &mut self,
         c: ConstraintId,
-        io: &mut GroupIo<'_>,
+        io: &mut Io<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         let r = self.row_of_constraint[c.0 as usize];
         debug_assert_ne!(r, NONE);
@@ -1106,7 +1095,7 @@ impl TableGroups {
     fn replay_tuple(
         &mut self,
         c: ConstraintId,
-        io: &mut GroupIo<'_>,
+        io: &mut Io<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         let r = self.row_of_constraint[c.0 as usize];
         debug_assert_ne!(r, NONE);
@@ -1208,12 +1197,12 @@ impl TableGroups {
     }
 }
 
-// ── F∅IC ─────────────────────────────────────────────────────────────────────
+// ── DAC ──────────────────────────────────────────────────────────────────────
 
 impl TableGroups {
     /// The cost a value indicator can give up: its `rc1`, or nothing when the
     /// root closure fixed it.
-    fn foic_value_cost(steps: &DualSteps<'_>, x: VarId) -> ActiveScalar {
+    fn dac_value_cost(steps: &DualSteps<'_>, x: VarId) -> ActiveScalar {
         if steps.crisp(x).is_some() {
             <ActiveScalar as Scalar>::zero()
         } else {
@@ -1283,18 +1272,18 @@ impl TableGroups {
         steps.step(c, -q);
     }
 
-    /// One pass of F∅IC over group `g`. Its cost is moved onto the value
-    /// indicators of the target position `τ`: for each value `a`, the least
-    /// cost of a tuple with `t_τ = a`, counting its indicator's cost and the
-    /// `rc1` of its other value indicators. Each other position in turn extends
-    /// from its value indicators into the tuples just what they need to reach
-    /// that least cost, given what the later positions can still supply; then
-    /// the cost is projected onto `x_{τ,a}`. The unary projection into the
-    /// bound is left to the rows' F∅IC.
+    /// One pass of directional arc consistency (DAC) over group `g`. Its cost
+    /// is moved onto the value indicators of the target position `τ`: for each
+    /// value `a`, the least cost of a tuple with `t_τ = a`, counting its
+    /// indicator's cost and the `rc1` of its other value indicators. Each other
+    /// position in turn extends from its value indicators into the tuples just
+    /// what they need to reach that least cost, given what the later positions
+    /// can still supply; then the cost is projected onto `x_{τ,a}`. The unary
+    /// projection into the bound is left to the rows' F∅IC.
     ///
     /// Returns `None` when a step is refused or the arithmetic does not fit;
     /// the steps already applied leave the bound where it was.
-    fn tighten_group(&mut self, steps: &mut DualSteps<'_>, g: u32) -> Option<()> {
+    fn dac_group(&mut self, steps: &mut DualSteps<'_>, g: u32) -> Option<()> {
         let zero = <ActiveScalar as Scalar>::zero();
         let gi = g as usize;
         let target = self.group_target[gi];
@@ -1307,8 +1296,8 @@ impl TableGroups {
         let entries = (tuples.len() as u64) * arity as u64;
         charge_span!(
             steps.ticks(),
-            TABLE_FOIC_ALPHA * entries,
-            "table_foic",
+            TABLE_DAC_ALPHA * entries,
+            "table_dac",
             items = entries
         );
 
@@ -1318,7 +1307,7 @@ impl TableGroups {
 
         let live = |steps: &DualSteps<'_>, t: usize| steps.crisp(self.tuple_var[t]) != Some(false);
         for r in rows.clone() {
-            self.foic_project[r] = None;
+            self.dac_project[r] = None;
         }
         for t in tuples.clone() {
             if !live(steps, t) {
@@ -1338,20 +1327,20 @@ impl TableGroups {
                 }
                 let r = self.entry_row[self.tuple_entries[slot] as usize];
                 let x = self.row_value_var[r as usize];
-                rest = rest.checked_add_narrow(Self::foic_value_cost(steps, x))?;
+                rest = rest.checked_add_narrow(Self::dac_value_cost(steps, x))?;
             }
-            self.foic_tuple_cost[t] = cost;
-            self.foic_rest[t] = rest;
+            self.dac_tuple_cost[t] = cost;
+            self.dac_rest[t] = rest;
             let r =
                 self.entry_row[self.tuple_entries[slots.start + target as usize] as usize] as usize;
             let total = cost.checked_add_narrow(rest)?;
-            self.foic_project[r] = Some(self.foic_project[r].map_or(total, |p| p.min(total)));
+            self.dac_project[r] = Some(self.dac_project[r].map_or(total, |p| p.min(total)));
         }
         let mut any = false;
         for r in rows.clone() {
             if self.row_position[r] == target {
-                let p = self.foic_project[r].unwrap_or(zero).max(zero);
-                self.foic_project[r] = Some(p);
+                let p = self.dac_project[r].unwrap_or(zero).max(zero);
+                self.dac_project[r] = Some(p);
                 any |= p > zero;
             }
         }
@@ -1369,8 +1358,8 @@ impl TableGroups {
                 let slot = self.tuple_entry_start[t] as usize + k as usize;
                 let x =
                     self.row_value_var[self.entry_row[self.tuple_entries[slot] as usize] as usize];
-                self.foic_rest[t] =
-                    self.foic_rest[t].checked_add_narrow(-Self::foic_value_cost(steps, x))?;
+                self.dac_rest[t] =
+                    self.dac_rest[t].checked_add_narrow(-Self::dac_value_cost(steps, x))?;
             }
             for r in rows.clone().filter(|&r| self.row_position[r] == k) {
                 let mut need = zero;
@@ -1380,15 +1369,15 @@ impl TableGroups {
                         continue;
                     }
                     let slot = self.tuple_entry_start[t] as usize + target as usize;
-                    let project = self.foic_project
+                    let project = self.dac_project
                         [self.entry_row[self.tuple_entries[slot] as usize] as usize]
                         .expect("target rows are priced");
                     let gap = project
-                        .checked_add_narrow(-self.foic_tuple_cost[t])?
-                        .checked_add_narrow(-self.foic_rest[t])?;
+                        .checked_add_narrow(-self.dac_tuple_cost[t])?
+                        .checked_add_narrow(-self.dac_rest[t])?;
                     need = need.max(gap);
                 }
-                let extend = need.min(Self::foic_value_cost(steps, self.row_value_var[r]));
+                let extend = need.min(Self::dac_value_cost(steps, self.row_value_var[r]));
                 if extend <= zero {
                     continue;
                 }
@@ -1397,13 +1386,13 @@ impl TableGroups {
                 }
                 for e in self.row_entries(r as u32) {
                     let t = self.entry_tuple[e] as usize;
-                    self.foic_tuple_cost[t] = self.foic_tuple_cost[t].checked_add_narrow(extend)?;
+                    self.dac_tuple_cost[t] = self.dac_tuple_cost[t].checked_add_narrow(extend)?;
                 }
             }
         }
 
         for r in rows.filter(|&r| self.row_position[r] == target) {
-            let project = self.foic_project[r].expect("target rows are priced");
+            let project = self.dac_project[r].expect("target rows are priced");
             if project > zero && !steps.step(self.row_constraint[r], project) {
                 return None;
             }
@@ -1412,17 +1401,26 @@ impl TableGroups {
     }
 }
 
-impl GroupPropagator for TableGroups {
+impl PropagatorKind for TableGroups {
     fn owned_rows(&self) -> &[bool] {
         TableGroups::owned_rows(self)
     }
 
-    fn notify_fix(&mut self, j: VarId, value: bool) {
-        TableGroups::notify_fix(self, j, value)
+    /// One instance per group.
+    fn num_props(&self) -> usize {
+        self.num_groups()
     }
 
-    fn begin_root(&mut self, all: bool) {
-        TableGroups::begin_root(self, all)
+    fn set_first_prop(&mut self, first: u32) {
+        self.first_prop = first;
+    }
+
+    fn notify_fix(&mut self, j: VarId, value: bool, queue: &mut PropQueue) {
+        TableGroups::notify_fix(self, j, value, queue)
+    }
+
+    fn begin_root(&mut self, all: bool, queue: &mut PropQueue) {
+        TableGroups::begin_root(self, all, queue)
     }
 
     fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
@@ -1439,23 +1437,19 @@ impl GroupPropagator for TableGroups {
         TableGroups::patch_base(self, changes, root_trail, seeds, ticks)
     }
 
-    fn begin_pass(&mut self, trail: &Trail, ticks: &mut TickCounter) {
-        TableGroups::begin_pass(self, trail, ticks)
+    fn begin_pass(&mut self, trail: &Trail, ticks: &mut TickCounter, queue: &mut PropQueue) {
+        TableGroups::begin_pass(self, trail, ticks, queue)
     }
 
-    fn is_idle(&self) -> bool {
-        TableGroups::is_idle(self)
-    }
-
-    fn propagate(&mut self, io: &mut GroupIo<'_>) -> Option<(ConstraintId, ConflictKind)> {
-        TableGroups::propagate(self, io)
+    fn propagate(&mut self, p: PropId, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
+        TableGroups::propagate(self, p, io)
     }
 
     fn replay(
         &mut self,
         c: ConstraintId,
         rule: u8,
-        io: &mut GroupIo<'_>,
+        io: &mut Io<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         match rule {
             RULE_REMOVE => self.replay_remove(c, io),
@@ -1464,16 +1458,16 @@ impl GroupPropagator for TableGroups {
         }
     }
 
-    /// Table F∅IC, one pass over the groups in increasing order of their target
+    /// DAC, one pass over the groups in increasing order of their target
     /// variable, so each group moves its cost toward a later variable.
-    fn tighten(&mut self, steps: &mut DualSteps<'_>) {
-        crate::trace_scope!("table_foic");
-        for i in 0..self.foic_order.len() {
+    fn dac(&mut self, steps: &mut DualSteps<'_>) {
+        crate::trace_scope!("table_dac");
+        for i in 0..self.dac_order.len() {
             if steps.ticks().budget_exceeded() {
                 return;
             }
-            let g = self.foic_order[i];
-            let _ = self.tighten_group(steps, g);
+            let g = self.dac_order[i];
+            let _ = self.dac_group(steps, g);
         }
     }
 

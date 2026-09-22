@@ -18,9 +18,9 @@ use crate::api_trace::{
 };
 use crate::charge_span;
 use crate::dyadic::is_dyadic;
-use crate::group::GroupPropagators;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
+use crate::propagator::Propagators;
 use crate::rational::{Rational, checked_add_wide, checked_mul_wide, floor_toward_zero};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
@@ -1176,7 +1176,7 @@ impl Solver {
         }
         let var_index = build_csc(&self.matrix, self.obj.len());
         self.csc_dirty = false;
-        let mut propagators = GroupPropagators::empty();
+        let mut propagators = Propagators::empty();
         if self.table_propagation && !self.table_groups.is_empty() {
             crate::trace_scope!("table_declarations");
             let degree = |var: VarId| var_index.degree(var);

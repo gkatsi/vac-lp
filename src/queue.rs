@@ -1,0 +1,315 @@
+//! The propagation queue: one FIFO per priority level.
+
+use crate::stamp::StampSet;
+
+/// A propagator instance: one filtering algorithm on one constraint. PropIds
+/// are laid out afresh at every solve and never stored across one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PropId(pub u32);
+
+/// The number of priority levels a queue can have.
+pub const MAX_LEVELS: usize = 64;
+
+/// One FIFO. The pending occurrences live in a reusable `Vec` consumed by a
+/// monotonically advancing `head` cursor, so the backing capacity is kept
+/// across the clear-fill-drain cycle of each pass.
+#[derive(Default)]
+struct Level {
+    fifo: Vec<PropId>,
+    head: usize,
+}
+
+/// Propagation queue with deduplication and priority levels.
+///
+/// Each instance is enqueued at a level its family chooses; `dequeue` takes
+/// from the lowest non-empty level, found from a bitmask rather than by
+/// scanning, and FIFO within it. So an instance enqueued at a cheaper level
+/// runs before everything pending at a dearer one, and a dearer level runs
+/// only once every cheaper one has reached its fixpoint. An instance must
+/// always be enqueued at the same level.
+pub struct PropQueue {
+    levels: Vec<Level>,
+    /// Bit `l` is set iff `levels[l]` may hold an entry.
+    nonempty: u64,
+    /// Queue membership. A generation-stamped set rather than a flag is what
+    /// makes `clear` O(1); the array is the same byte per instance the flag
+    /// was.
+    member: StampSet<u8>,
+    /// Stale occurrence count in the low 24 bits, tagged in the top 8 with the
+    /// generation of `member` it belongs to, which is never 0. A word left
+    /// behind by an earlier generation reads as zero, so it retires with the
+    /// stamps and costs `dequeue` the same single load an untagged count did.
+    stale: Vec<u32>,
+    queued: usize,
+}
+
+/// Low bits of a `stale` word: the count. 16.7 M cancellations of one
+/// instance between two clears, against a `u32`'s 4.3 G — a bound the
+/// `assert` below still checks rather than assumes.
+const STALE_COUNT_MASK: u32 = 0x00ff_ffff;
+const STALE_GEN_SHIFT: u32 = 24;
+
+impl PropQueue {
+    /// A queue over instances `0..num_props` with `num_levels` levels.
+    pub fn new(num_props: usize, num_levels: usize) -> Self {
+        assert!(
+            (1..=MAX_LEVELS).contains(&num_levels),
+            "a propagation queue has 1 to {MAX_LEVELS} levels"
+        );
+        Self {
+            levels: (0..num_levels).map(|_| Level::default()).collect(),
+            nonempty: 0,
+            member: StampSet::new(num_props),
+            stale: vec![0; num_props],
+            queued: 0,
+        }
+    }
+
+    /// Stale occurrences recorded for `index` in the current generation.
+    #[inline]
+    fn stale_count(&self, index: usize) -> u32 {
+        let word = self.stale[index];
+        if (word >> STALE_GEN_SHIFT) as u8 == self.member.current() {
+            word & STALE_COUNT_MASK
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn set_stale_count(&mut self, index: usize, count: u32) {
+        self.stale[index] = ((self.member.current() as u32) << STALE_GEN_SHIFT) | count;
+    }
+
+    /// Enqueue `p` at `level`. No-op if already in the queue.
+    #[inline]
+    pub fn enqueue(&mut self, p: PropId, level: usize) {
+        if self.member.insert(p.0 as usize) {
+            self.queued += 1;
+            self.levels[level].fifo.push(p);
+            self.nonempty |= 1 << level;
+        }
+    }
+
+    /// Whether `p` is in the queue.
+    #[inline]
+    pub fn contains(&self, p: PropId) -> bool {
+        self.member.contains(p.0 as usize)
+    }
+
+    /// Remove a scheduled instance in O(1). Its occurrence is left in its FIFO
+    /// and counted as stale. Re-enqueues append after every stale occurrence,
+    /// so dequeue can skip the stale count before accepting the newest
+    /// occurrence without storing a generation in every queue entry.
+    pub fn cancel(&mut self, p: PropId) {
+        let index = p.0 as usize;
+        if self.member.contains(index) {
+            self.member.remove(index);
+            let count = self.stale_count(index) + 1;
+            assert!(
+                count <= STALE_COUNT_MASK,
+                "propagation queue stale count overflow"
+            );
+            self.set_stale_count(index, count);
+            self.queued -= 1;
+        }
+    }
+
+    /// Dequeue the next instance of the lowest non-empty level, or `None` if
+    /// the queue is empty. Clears its membership so it can be re-enqueued.
+    #[inline]
+    pub fn dequeue(&mut self) -> Option<PropId> {
+        while self.nonempty != 0 {
+            let l = self.nonempty.trailing_zeros() as usize;
+            if let Some(p) = self.pop_level(l) {
+                return Some(p);
+            }
+            let level = &mut self.levels[l];
+            level.fifo.clear();
+            level.head = 0;
+            self.nonempty &= !(1 << l);
+        }
+        None
+    }
+
+    /// The next live occurrence of level `l`, skipping stale ones.
+    #[inline]
+    fn pop_level(&mut self, l: usize) -> Option<PropId> {
+        while self.levels[l].head < self.levels[l].fifo.len() {
+            let p = self.levels[l].fifo[self.levels[l].head];
+            self.levels[l].head += 1;
+            let index = p.0 as usize;
+            let stale = self.stale_count(index);
+            if stale > 0 {
+                self.set_stale_count(index, stale - 1);
+                continue;
+            }
+            debug_assert!(self.member.contains(index));
+            self.member.remove(index);
+            self.queued -= 1;
+            return Some(p);
+        }
+        None
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queued == 0
+    }
+
+    /// Drain the queue and reset all flags, in O(1) per level.
+    ///
+    /// Retiring the generation invalidates every stamp and stale count at once,
+    /// so nothing per instance is touched. Only the wrap needs the arrays
+    /// zeroed, and it arrives once per 255 clears: an amortised 5/255 of a byte
+    /// per instance per clear, far below what any cost constant could express,
+    /// which is why this carries no charge point (`TICKS.md`, "Charge for work
+    /// actually performed").
+    pub fn clear(&mut self) {
+        for level in &mut self.levels {
+            level.fifo.clear();
+            level.head = 0;
+        }
+        self.nonempty = 0;
+        self.queued = 0;
+        if self.member.clear() {
+            self.stale.fill(0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(i: u32) -> PropId {
+        PropId(i)
+    }
+
+    #[test]
+    fn prop_queue_dequeues_in_fifo_order_and_deduplicates() {
+        let mut q = PropQueue::new(4, 1);
+        q.enqueue(p(2), 0);
+        q.enqueue(p(0), 0);
+        q.enqueue(p(2), 0); // duplicate: no second occurrence
+        q.enqueue(p(3), 0);
+
+        assert_eq!(q.dequeue(), Some(p(2)));
+        assert_eq!(q.dequeue(), Some(p(0)));
+        assert_eq!(q.dequeue(), Some(p(3)));
+        assert_eq!(q.dequeue(), None);
+        assert!(q.is_empty());
+
+        // Dequeue cleared the flags, so the same ids may be scheduled again.
+        q.enqueue(p(0), 0);
+        assert_eq!(q.dequeue(), Some(p(0)));
+    }
+
+    #[test]
+    fn a_cheaper_level_preempts_a_dearer_one() {
+        let mut q = PropQueue::new(6, 3);
+        q.enqueue(p(0), 2);
+        q.enqueue(p(1), 0);
+        q.enqueue(p(2), 1);
+        q.enqueue(p(3), 0);
+        assert_eq!(q.dequeue(), Some(p(1)));
+        // Enqueued at a cheaper level while level 0 still has work: it waits
+        // only for level 0.
+        q.enqueue(p(4), 1);
+        assert_eq!(q.dequeue(), Some(p(3)));
+        assert_eq!(q.dequeue(), Some(p(2)));
+        q.enqueue(p(5), 0);
+        assert_eq!(q.dequeue(), Some(p(5)));
+        assert_eq!(q.dequeue(), Some(p(4)));
+        assert_eq!(q.dequeue(), Some(p(0)));
+        assert_eq!(q.dequeue(), None);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn prop_queue_cancel_skips_stale_occurrence_and_keeps_reenqueue() {
+        let mut q = PropQueue::new(4, 1);
+        q.enqueue(p(1), 0);
+        q.enqueue(p(2), 0);
+        // Cancel 1: its occurrence stays in the vector, counted as stale.
+        q.cancel(p(1));
+        assert!(!q.is_empty()); // 2 is still pending
+        // Re-enqueue 1: appended after the stale occurrence.
+        q.enqueue(p(1), 0);
+
+        // 2 comes first; the stale occurrence of 1 is skipped, then its live one.
+        assert_eq!(q.dequeue(), Some(p(2)));
+        assert_eq!(q.dequeue(), Some(p(1)));
+        assert_eq!(q.dequeue(), None);
+    }
+
+    #[test]
+    fn prop_queue_clear_after_partial_drain_resets_pending_suffix() {
+        let mut q = PropQueue::new(4, 2);
+        q.enqueue(p(0), 0);
+        q.enqueue(p(1), 0);
+        q.cancel(p(2)); // no-op: never enqueued
+        q.enqueue(p(2), 1);
+        q.enqueue(p(3), 0);
+
+        // Drain part of the queue, advancing the cursor past 0 and 1.
+        assert_eq!(q.dequeue(), Some(p(0)));
+        assert_eq!(q.dequeue(), Some(p(1)));
+
+        // Clear must reset the surviving suffix (2, 3) so they can be re-scheduled.
+        q.clear();
+        assert!(q.is_empty());
+        assert_eq!(q.dequeue(), None);
+
+        q.enqueue(p(3), 0);
+        q.enqueue(p(2), 1);
+        assert_eq!(q.dequeue(), Some(p(3)));
+        assert_eq!(q.dequeue(), Some(p(2)));
+        assert_eq!(q.dequeue(), None);
+    }
+
+    #[test]
+    fn clear_retires_a_stale_count_rather_than_leaving_it_to_skip_a_later_entry() {
+        // A generation that retired only membership would leave this count
+        // behind, and the re-enqueued 1 below would be skipped as a stale
+        // occurrence and silently never propagated.
+        let mut q = PropQueue::new(4, 1);
+        q.enqueue(p(1), 0);
+        q.cancel(p(1));
+
+        q.clear();
+
+        q.enqueue(p(1), 0);
+        assert_eq!(q.dequeue(), Some(p(1)));
+        assert_eq!(q.dequeue(), None);
+    }
+
+    #[test]
+    fn the_generation_wrap_resets_both_arrays() {
+        // The generation is a `u8` and cycles, so the wrap has to zero what it
+        // has been abandoning. What survives a clear is precisely the state the
+        // clear does *not* walk: a stamp still set because its instance was
+        // never dequeued, and a stale count still tagged with that generation.
+        // Both are left behind here deliberately — a round that drains the queue
+        // leaves nothing for the wrap to mishandle and tests nothing.
+        let mut q = PropQueue::new(4, 1);
+        q.enqueue(p(2), 0);
+        q.enqueue(p(3), 0);
+        q.cancel(p(3));
+        q.clear();
+
+        // Cycle the generation the whole way back to the value those two were
+        // written under, so a missing reset makes them read as current again.
+        for _ in 0..(u8::MAX as usize - 1) {
+            q.clear();
+        }
+
+        // Without the wrap's reset, 2's stamp reads as membership and its
+        // enqueue is dropped, and 3's stale count reads as one occurrence to
+        // skip — so both instances go silently unscheduled.
+        q.enqueue(p(2), 0);
+        q.enqueue(p(3), 0);
+        assert_eq!(q.dequeue(), Some(p(2)));
+        assert_eq!(q.dequeue(), Some(p(3)));
+        assert_eq!(q.dequeue(), None);
+    }
+}

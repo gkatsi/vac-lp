@@ -1,5 +1,6 @@
 use vac_lp::model::{ConstraintId, VarId};
-use vac_lp::trail::{PropQueue, PropagationKind, Reason, Trail};
+use vac_lp::queue::{PropId, PropQueue};
+use vac_lp::trail::{PropagationKind, Reason, Trail};
 
 // ── Trail: literal encoding ───────────────────────────────────────────────────
 
@@ -141,85 +142,85 @@ fn clear_then_reuse() {
 
 #[test]
 fn enqueue_dequeue_order() {
-    let mut q = PropQueue::new(4);
-    q.enqueue(ConstraintId(2));
-    q.enqueue(ConstraintId(0));
-    assert_eq!(q.dequeue(), Some(ConstraintId(2)));
-    assert_eq!(q.dequeue(), Some(ConstraintId(0)));
+    let mut q = PropQueue::new(4, 1);
+    q.enqueue(PropId(2), 0);
+    q.enqueue(PropId(0), 0);
+    assert_eq!(q.dequeue(), Some(PropId(2)));
+    assert_eq!(q.dequeue(), Some(PropId(0)));
 }
 
 #[test]
 fn dequeue_empty() {
-    let mut q = PropQueue::new(4);
+    let mut q = PropQueue::new(4, 1);
     assert_eq!(q.dequeue(), None);
 }
 
 #[test]
 fn enqueue_dedup() {
-    let mut q = PropQueue::new(4);
-    q.enqueue(ConstraintId(1));
-    q.enqueue(ConstraintId(1)); // duplicate — ignored
-    q.enqueue(ConstraintId(2));
-    assert_eq!(q.dequeue(), Some(ConstraintId(1)));
-    assert_eq!(q.dequeue(), Some(ConstraintId(2)));
+    let mut q = PropQueue::new(4, 1);
+    q.enqueue(PropId(1), 0);
+    q.enqueue(PropId(1), 0); // duplicate — ignored
+    q.enqueue(PropId(2), 0);
+    assert_eq!(q.dequeue(), Some(PropId(1)));
+    assert_eq!(q.dequeue(), Some(PropId(2)));
     assert_eq!(q.dequeue(), None);
 }
 
 #[test]
 fn enqueue_after_dequeue_allows_reenqueue() {
     // Once dequeued, the constraint can be re-enqueued.
-    let mut q = PropQueue::new(4);
-    q.enqueue(ConstraintId(0));
+    let mut q = PropQueue::new(4, 1);
+    q.enqueue(PropId(0), 0);
     q.dequeue();
-    q.enqueue(ConstraintId(0)); // should be accepted again
-    assert_eq!(q.dequeue(), Some(ConstraintId(0)));
+    q.enqueue(PropId(0), 0); // should be accepted again
+    assert_eq!(q.dequeue(), Some(PropId(0)));
 }
 
 #[test]
 fn cancel_skips_scheduled_constraint() {
-    let mut q = PropQueue::new(3);
-    q.enqueue(ConstraintId(0));
-    q.enqueue(ConstraintId(1));
-    q.cancel(ConstraintId(0));
+    let mut q = PropQueue::new(3, 1);
+    q.enqueue(PropId(0), 0);
+    q.enqueue(PropId(1), 0);
+    q.cancel(PropId(0));
 
-    assert_eq!(q.dequeue(), Some(ConstraintId(1)));
+    assert_eq!(q.dequeue(), Some(PropId(1)));
     assert_eq!(q.dequeue(), None);
 }
 
 #[test]
 fn reenqueue_after_cancel_survives_stale_entry() {
-    let mut q = PropQueue::new(2);
-    q.enqueue(ConstraintId(0));
-    q.cancel(ConstraintId(0));
-    q.enqueue(ConstraintId(0));
+    let mut q = PropQueue::new(2, 1);
+    q.enqueue(PropId(0), 0);
+    q.cancel(PropId(0));
+    q.enqueue(PropId(0), 0);
 
-    assert_eq!(q.dequeue(), Some(ConstraintId(0)));
+    assert_eq!(q.dequeue(), Some(PropId(0)));
     assert_eq!(q.dequeue(), None);
 }
 
 #[test]
 fn repeated_cancel_and_reenqueue_skips_every_stale_occurrence() {
-    let mut q = PropQueue::new(1);
-    q.enqueue(ConstraintId(0));
-    q.cancel(ConstraintId(0));
-    q.enqueue(ConstraintId(0));
-    q.cancel(ConstraintId(0));
-    q.enqueue(ConstraintId(0));
+    let mut q = PropQueue::new(1, 1);
+    q.enqueue(PropId(0), 0);
+    q.cancel(PropId(0));
+    q.enqueue(PropId(0), 0);
+    q.cancel(PropId(0));
+    q.enqueue(PropId(0), 0);
 
-    assert_eq!(q.dequeue(), Some(ConstraintId(0)));
+    assert_eq!(q.dequeue(), Some(PropId(0)));
     assert_eq!(q.dequeue(), None);
 }
 
 #[test]
 fn is_empty_initially() {
-    let q = PropQueue::new(4);
+    let q = PropQueue::new(4, 1);
     assert!(q.is_empty());
 }
 
 #[test]
 fn not_empty_after_enqueue() {
-    let mut q = PropQueue::new(4);
-    q.enqueue(ConstraintId(0));
+    let mut q = PropQueue::new(4, 1);
+    q.enqueue(PropId(0), 0);
     assert!(!q.is_empty());
 }
 
@@ -246,12 +247,12 @@ fn iter_rev_empty_trail_yields_nothing() {
 
 #[test]
 fn clear_empties_queue() {
-    let mut q = PropQueue::new(4);
-    q.enqueue(ConstraintId(0));
-    q.enqueue(ConstraintId(1));
+    let mut q = PropQueue::new(4, 1);
+    q.enqueue(PropId(0), 0);
+    q.enqueue(PropId(1), 0);
     q.clear();
     assert!(q.is_empty());
     // After clear, same constraints can be re-enqueued.
-    q.enqueue(ConstraintId(0));
-    assert_eq!(q.dequeue(), Some(ConstraintId(0)));
+    q.enqueue(PropId(0), 0);
+    assert_eq!(q.dequeue(), Some(PropId(0)));
 }

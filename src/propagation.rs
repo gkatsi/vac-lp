@@ -11,14 +11,16 @@ use crate::model::{ConstraintId, Problem};
 // `Scalar` supplies the trait methods on the `Rational` backend; on the dyadic
 // backend the same calls resolve to inherent `Dyadic` methods, so the trait
 // import looks unused there.
+use crate::queue::{PropId, PropQueue};
 use crate::reduced_costs::ReducedCosts;
 #[allow(unused_imports)]
 use crate::scalar::{ActiveScalar, Scalar};
+use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{FIX_COLUMN_ALPHA, KNAPSACK_INERT_ALPHA, PROP_ALPHA, PROP_BETA},
 };
-use crate::trail::{PropQueue, PropagationKind, Trail};
+use crate::trail::{PropagationKind, Trail};
 use std::fmt::Write;
 
 /// Outcome of propagating one constraint.
@@ -33,7 +35,7 @@ pub enum ConflictKind {
     LpDual,
     /// A group propagator found its row violated in combination with other
     /// rows (σ = +1). Conflict analysis seeds the row and asks the propagator
-    /// for the rest ([`crate::group::GroupPropagator::explain`]).
+    /// for the rest ([`crate::propagator::PropagatorKind::explain`]).
     GroupExplained { rule: u8 },
 }
 
@@ -53,12 +55,65 @@ pub enum PropResult {
     },
 }
 
+// ── PropIds of the linear rows ───────────────────────────────────────────────
+
+/// Instances per linear row. Row `c`'s are adjacent: its bound consistency at
+/// `ROW_PROPS · c`, its knapsack fixing after it.
+pub const ROW_PROPS: usize = 2;
+/// Queue level of bound consistency: the cheapest.
+pub const BC_LEVEL: usize = 0;
+/// Queue level of the group propagators.
+pub const GROUP_LEVEL: usize = 1;
+/// Queue level of knapsack fixing, which runs once bound consistency and the
+/// groups are at their fixpoint.
+pub const KNAPSACK_LEVEL: usize = 2;
+/// Levels of a propagation queue.
+pub const NUM_LEVELS: usize = 3;
+
+/// The bound-consistency instance of row `c`.
+#[inline]
+pub fn bc_prop(c: ConstraintId) -> PropId {
+    PropId(ROW_PROPS as u32 * c.0)
+}
+
+/// The knapsack-fixing instance of row `c`.
+#[inline]
+pub fn knapsack_prop(c: ConstraintId) -> PropId {
+    PropId(ROW_PROPS as u32 * c.0 + 1)
+}
+
+/// The row of a linear-row instance, and whether it is the knapsack one.
+#[inline]
+pub fn row_prop(p: PropId) -> (ConstraintId, bool) {
+    (
+        ConstraintId(p.0 / ROW_PROPS as u32),
+        p.0 % ROW_PROPS as u32 == 1,
+    )
+}
+
+/// Schedule bound consistency on row `c`.
+#[inline]
+pub fn enqueue_bc(queue: &mut PropQueue, c: ConstraintId) {
+    queue.enqueue(bc_prop(c), BC_LEVEL);
+}
+
+/// Schedule knapsack fixing on row `c`.
+#[inline]
+pub fn enqueue_knapsack(queue: &mut PropQueue, c: ConstraintId) {
+    queue.enqueue(knapsack_prop(c), KNAPSACK_LEVEL);
+}
+
+/// A queue over the instances of `num_rows` linear rows.
+pub fn row_queue(num_rows: usize) -> PropQueue {
+    PropQueue::new(ROW_PROPS * num_rows, NUM_LEVELS)
+}
+
 pub struct PropagationBuffers {
     knapsack_vars: Vec<KnapsackVar>,
     forcings: Vec<(crate::model::VarId, bool, bool)>,
-    forcing_stamp: Vec<u32>,
+    /// Variables forced in the current scan; `forcing_data` is valid for them.
+    forcing_seen: StampSet<u32>,
     forcing_data: Vec<(bool, bool)>,
-    forcing_generation: u32,
     ordered_forcings: Vec<(crate::model::VarId, bool, bool)>,
     constraint_str: String,
     debug_output: bool,
@@ -81,9 +136,8 @@ impl Default for PropagationBuffers {
         Self {
             knapsack_vars: Vec::new(),
             forcings: Vec::new(),
-            forcing_stamp: Vec::new(),
+            forcing_seen: StampSet::default(),
             forcing_data: Vec::new(),
-            forcing_generation: 0,
             ordered_forcings: Vec::new(),
             constraint_str: String::new(),
             debug_output: crate::debug::debug_output_enabled(),
@@ -95,28 +149,25 @@ impl Default for PropagationBuffers {
 
 impl PropagationBuffers {
     fn begin_forcing_generation(&mut self) {
-        self.forcing_generation = self.forcing_generation.wrapping_add(1);
-        if self.forcing_generation == 0 {
-            self.forcing_stamp.fill(0);
-            self.forcing_generation = 1;
-        }
+        self.forcing_seen.clear();
     }
 
     #[inline]
     fn forcing(&self, j: crate::model::VarId) -> Option<(bool, bool)> {
         let index = j.0 as usize;
-        (self.forcing_stamp.get(index) == Some(&self.forcing_generation))
+        self.forcing_seen
+            .contains_checked(index)
             .then(|| self.forcing_data[index])
     }
 
     #[inline]
     fn record_forcing(&mut self, j: crate::model::VarId, val: bool, is_lp: bool) {
         let index = j.0 as usize;
-        if self.forcing_stamp.len() <= index {
-            self.forcing_stamp.resize(index + 1, 0);
+        if self.forcing_seen.len() <= index {
+            self.forcing_seen.resize(index + 1);
             self.forcing_data.resize(index + 1, (false, false));
         }
-        self.forcing_stamp[index] = self.forcing_generation;
+        self.forcing_seen.insert(index);
         self.forcing_data[index] = (val, is_lp);
     }
 }
@@ -137,7 +188,7 @@ pub struct PropagationContext<'a> {
     pub knapsack: bool,
     pub ticks: &'a mut TickCounter,
     /// Group propagators to notify of every fixing, when the model has any.
-    pub groups: Option<&'a mut crate::group::GroupPropagators>,
+    pub groups: Option<&'a mut crate::propagator::Propagators>,
 }
 
 struct PreparedPropagation {
@@ -349,8 +400,8 @@ fn watch_covers(
 
 /// Decide at *enqueue* time that a row cannot deduce anything at dequeue.
 ///
-/// The driver drains `bound_queue` to a fixpoint before touching
-/// `knapsack_queue`, so a row's state when it is enqueued is not its state when
+/// The driver drains the BC level to a fixpoint before touching the
+/// knapsack level, so a row's state when it is enqueued is not its state when
 /// it is dequeued and the two tests are not interchangeable in general. They are
 /// here, for one reason: within a propagation pass `ReducedCosts` is immutable
 /// (the context holds it by shared reference) and `theta` is fixed, so the only
@@ -447,10 +498,10 @@ fn apply_forcings(
     trail: &mut Trail,
     slack: &mut crate::constraint_slack::ConstraintSlack,
     ticks: &mut TickCounter,
-    enqueue_constraint: &mut impl FnMut(ConstraintId),
+    queue: &mut PropQueue,
     buffers: &mut PropagationBuffers,
     vname: &impl Fn(crate::model::VarId) -> String,
-    mut groups: Option<&mut crate::group::GroupPropagators>,
+    mut groups: Option<&mut crate::propagator::Propagators>,
 ) -> PropResult {
     let antecedent_end = trail
         .len()
@@ -518,11 +569,11 @@ fn apply_forcings(
 
         for other_c in problem.var_index.constraints_of(j) {
             if other_c != c_id {
-                enqueue_constraint(other_c);
+                enqueue_bc(queue, other_c);
             }
         }
         if let Some(groups) = groups.as_deref_mut() {
-            groups.notify_fix(j, val);
+            groups.notify_fix(j, val, queue);
         }
     }
 
@@ -567,15 +618,14 @@ pub fn propagate_constraint_with_buffers(
     buffers: &mut PropagationBuffers,
     queue: &mut PropQueue,
 ) -> PropResult {
-    let mut enqueue = |other_c| queue.enqueue(other_c);
-    propagate_constraint_with_enqueuer(c_id, ctx, buffers, &mut enqueue)
+    propagate_constraint_inner(c_id, ctx, buffers, queue)
 }
 
-fn propagate_constraint_with_enqueuer(
+fn propagate_constraint_inner(
     c_id: ConstraintId,
     ctx: &mut PropagationContext<'_>,
     buffers: &mut PropagationBuffers,
-    enqueue_constraint: &mut impl FnMut(ConstraintId),
+    queue: &mut PropQueue,
 ) -> PropResult {
     if ctx.rc.blocked_constraint(c_id) {
         buffers.forcings.clear();
@@ -653,7 +703,7 @@ fn propagate_constraint_with_enqueuer(
         ctx.trail,
         ctx.slack,
         ctx.ticks,
-        enqueue_constraint,
+        queue,
         buffers,
         &vname,
         ctx.groups.as_deref_mut(),
@@ -697,15 +747,14 @@ pub fn propagate_bounds_only_with_buffers(
     buffers: &mut PropagationBuffers,
     queue: &mut PropQueue,
 ) -> PropResult {
-    let mut enqueue = |other_c| queue.enqueue(other_c);
-    propagate_bounds_only_with_enqueuer::<true>(c_id, ctx, buffers, &mut enqueue)
+    propagate_bounds_only_inner::<true>(c_id, ctx, buffers, queue)
 }
 
-fn propagate_bounds_only_with_enqueuer<const WITHIN_ROW_FIXPOINT: bool>(
+fn propagate_bounds_only_inner<const WITHIN_ROW_FIXPOINT: bool>(
     c_id: ConstraintId,
     ctx: &mut PropagationContext<'_>,
     buffers: &mut PropagationBuffers,
-    enqueue_constraint: &mut impl FnMut(ConstraintId),
+    queue: &mut PropQueue,
 ) -> PropResult {
     if ctx.rc.blocked_constraint(c_id) {
         buffers.forcings.clear();
@@ -736,7 +785,7 @@ fn propagate_bounds_only_with_enqueuer<const WITHIN_ROW_FIXPOINT: bool>(
         ctx.trail,
         ctx.slack,
         ctx.ticks,
-        enqueue_constraint,
+        queue,
         buffers,
         &vname,
         ctx.groups.as_deref_mut(),
@@ -747,18 +796,16 @@ pub fn propagate_bounds_split_with_buffers(
     c_id: ConstraintId,
     ctx: &mut PropagationContext<'_>,
     buffers: &mut PropagationBuffers,
-    bound_queue: &mut PropQueue,
-    knapsack_queue: &mut PropQueue,
+    queue: &mut PropQueue,
 ) -> PropResult {
-    let mut enqueue = |other_c| bound_queue.enqueue(other_c);
     // Entry-state scan (not the fixpoint): these forcings land on the working
     // trail as conflict-analysis reasons — see `forcing_scan_fixpoint`.
-    let result = propagate_bounds_only_with_enqueuer::<false>(c_id, ctx, buffers, &mut enqueue);
+    let result = propagate_bounds_only_inner::<false>(c_id, ctx, buffers, queue);
     if ctx.knapsack
         && matches!(result, PropResult::Ok)
         && !knapsack_enqueue_is_pointless(c_id, ctx, &buffers.knapsack_watch)
     {
-        knapsack_queue.enqueue(c_id);
+        enqueue_knapsack(queue, c_id);
     }
     result
 }
@@ -767,8 +814,7 @@ pub fn propagate_knapsack_split_with_buffers(
     c_id: ConstraintId,
     ctx: &mut PropagationContext<'_>,
     buffers: &mut PropagationBuffers,
-    bound_queue: &mut PropQueue,
-    _knapsack_queue: &mut PropQueue,
+    queue: &mut PropQueue,
 ) -> PropResult {
     if ctx.rc.blocked_constraint(c_id) {
         buffers.forcings.clear();
@@ -787,7 +833,7 @@ pub fn propagate_knapsack_split_with_buffers(
         return PropResult::Ok;
     }
 
-    // The driver (vac.rs) drains `bound_queue` to empty before dequeuing any
+    // The driver (vac.rs) drains the BC level to empty before dequeuing any
     // knapsack item, so the whole problem is at a bound-consistency fixpoint
     // whenever this runs: `c_id` is already bound-consistent and its feasibility
     // test cannot fail here. We therefore skip the bound pass entirely and read
@@ -853,14 +899,13 @@ pub fn propagate_knapsack_split_with_buffers(
             .cloned()
             .unwrap_or_else(|| format!("x{}", j.0))
     };
-    let mut enqueue = |other_c| bound_queue.enqueue(other_c);
     apply_forcings(
         c_id,
         ctx.problem,
         ctx.trail,
         ctx.slack,
         ctx.ticks,
-        &mut enqueue,
+        queue,
         buffers,
         &vname,
         ctx.groups.as_deref_mut(),
@@ -956,8 +1001,9 @@ fn check_bound_feasibility(
 /// `WITHIN_ROW_FIXPOINT` selects the scan (see `forcing_scan_fixpoint` for why
 /// both exist): `true` runs the row to its own forcing fixpoint and detects
 /// cascade infeasibility — required for the root BC closure to be complete;
-/// `false` runs the historical single entry-state pass — required wherever the
-/// forcings become conflict-analysis reasons. A const generic (not a runtime
+/// `false` runs the historical single entry-state pass — used wherever the
+/// forcings become conflict-analysis reasons, since a cascade forcing has no
+/// reason on the trail before the call. A const generic (not a runtime
 /// flag) so the dominant `false` instantiation compiles to exactly the
 /// pre-fixpoint hot path.
 fn bound_consistency<const WITHIN_ROW_FIXPOINT: bool>(
@@ -1000,10 +1046,9 @@ fn bound_consistency<const WITHIN_ROW_FIXPOINT: bool>(
             // the call started. On an equality this can miss a within-row
             // cascade (a min-side forcing enables a max-side one and vice
             // versa); the driver's knapsack step picks those up, and — unlike
-            // the fixpoint scan — it never forces two variables of one row
-            // from opposite sides in a single call, a reason shape conflict
-            // analysis cannot resolve (it alternates between the two
-            // literals without progress).
+            // the fixpoint scan — every forcing it makes follows from
+            // literals fixed before the call, which is the reason that
+            // conflict analysis resolves through.
             let nnz = matrix.row_len(c_id) as u64;
             charge_span!(
                 ticks,
@@ -1052,10 +1097,15 @@ fn bound_consistency<const WITHIN_ROW_FIXPOINT: bool>(
 /// `--prooflog` cannot replay as a `rup` refutation.
 ///
 /// Used for the root BC closure, whose literals conflict analysis folds as
-/// crisp facts rather than resolving. It must NOT be used where forcings
-/// become CA reasons: an equality forcing two variables from opposite sides
-/// gives both literals the same reason row with opposing signs, and CA's
-/// resolution alternates between them without making progress.
+/// crisp facts rather than resolving. It is not used where forcings become
+/// conflict-analysis reasons. Every forcing of one call shares that call's
+/// reason cutoff (the trail length when it started), and a cascade forcing
+/// depends on a literal forced later in the same call. Resolution never
+/// marks literals fixed after the cutoff, so it cannot use that premise, and
+/// the reason no longer implies the forcing. Before conflict analysis was made
+/// chronological, the same shape made it loop: fixture
+/// `ca-alternating-reason-loop.lp`. Running each side of an equality as a
+/// separate call would give each forcing its own cutoff.
 #[allow(clippy::too_many_arguments)]
 fn forcing_scan_fixpoint(
     c_id: ConstraintId,

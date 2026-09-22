@@ -22,14 +22,15 @@ use crate::ept::{
     EptBuffers, apply_ept_with_buffers, apply_prepared_headroom_capped_effects,
     compute_step_size_with_buffers, prepare_headroom_capped_effects, rounding_offenders,
 };
-use crate::group::{GroupIo, GroupPropagators, SEED_ONE, SEED_ZERO};
 use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{
-    ConflictKind, PropResult, PropagationBuffers, PropagationContext,
-    propagate_bounds_only_with_buffers, propagate_bounds_split_with_buffers,
-    propagate_constraint_with_buffers, propagate_knapsack_split_with_buffers,
+    ConflictKind, PropResult, PropagationBuffers, PropagationContext, bc_prop, enqueue_bc,
+    knapsack_prop, propagate_bounds_only_with_buffers, propagate_bounds_split_with_buffers,
+    propagate_constraint_with_buffers, propagate_knapsack_split_with_buffers, row_prop,
 };
+use crate::propagator::{Io, Propagators, SEED_ONE, SEED_ZERO};
+use crate::queue::PropQueue;
 use crate::rational::Rational;
 use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
 use crate::reduced_costs::ReducedCosts;
@@ -45,7 +46,7 @@ use crate::ticks::{
         VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
-use crate::trail::{PropQueue, PropagationKind, Reason, Trail};
+use crate::trail::{PropagationKind, Reason, Trail};
 
 /// Progress event emitted by [`vac`] and [`foic`].
 pub enum VacEvent {
@@ -809,7 +810,7 @@ fn rebuild_BC_closure(
     queue: &mut PropQueue,
     propagation_buffers: &mut PropagationBuffers,
     pure_lp: bool,
-    groups: &mut GroupPropagators,
+    groups: &mut Propagators,
 ) -> Option<(ConstraintId, ConflictKind)> {
     crate::trace_scope!("bc_closure_rebuild");
     // Charged before the pure-LP return below, which happens after the reset:
@@ -826,7 +827,7 @@ fn rebuild_BC_closure(
         trail.clear();
         slack.reset_to_empty();
         queue.clear();
-        groups.begin_root(false);
+        groups.begin_root(false, queue);
     }
 
     // Pure-LP mode: build no closure at all. Skipping bound-consistency propagation
@@ -864,11 +865,11 @@ fn rebuild_BC_closure(
             // A row a group propagator owns is empty in the working matrix; its
             // propagator handles it below.
             if !groups.is_owned(c_id) {
-                queue.enqueue(c_id);
+                enqueue_bc(queue, c_id);
             }
         }
     }
-    groups.begin_root(true);
+    groups.begin_root(true, queue);
 
     propagate_BC_to_fixpoint(
         problem,
@@ -906,11 +907,11 @@ fn extend_BC_closure(
     slack: &mut ConstraintSlack,
     queue: &mut PropQueue,
     propagation_buffers: &mut PropagationBuffers,
-    groups: &mut GroupPropagators,
+    groups: &mut Propagators,
 ) -> Option<(ConstraintId, ConflictKind)> {
     crate::trace_scope!("bc_closure_extend");
     queue.clear();
-    groups.begin_root(false);
+    groups.begin_root(false, queue);
 
     for &(j, v) in new_fixings {
         match trail.value(j) {
@@ -926,9 +927,9 @@ fn extend_BC_closure(
                 );
                 slack.on_fix(problem.var_index, j, v);
                 for c_id in problem.var_index.constraints_of(j) {
-                    queue.enqueue(c_id);
+                    enqueue_bc(queue, c_id);
                 }
-                groups.notify_fix(j, v);
+                groups.notify_fix(j, v, queue);
             }
             Some(existing) if existing == v => {
                 // Already forced to the same value by the existing closure; the
@@ -967,8 +968,8 @@ fn extend_BC_closure(
 
 /// Drain `queue`, propagating bound consistency over `trail`/`slack` to a
 /// fixpoint. Returns the first conflict encountered, if any.
-/// The rows the group propagators own are propagated by them, alternating with
-/// the row queue until both are empty.
+/// The rows the other families own are propagated by them, at their levels of
+/// the queue.
 #[allow(non_snake_case)] // BC = bound consistency
 #[allow(clippy::too_many_arguments)]
 fn propagate_BC_to_fixpoint(
@@ -979,40 +980,41 @@ fn propagate_BC_to_fixpoint(
     slack: &mut ConstraintSlack,
     queue: &mut PropQueue,
     propagation_buffers: &mut PropagationBuffers,
-    groups: &mut GroupPropagators,
+    groups: &mut Propagators,
 ) -> Option<(ConstraintId, ConflictKind)> {
-    loop {
-        while let Some(c_id) = queue.dequeue() {
-            let mut ctx = PropagationContext {
-                problem,
+    while let Some(p) = queue.dequeue() {
+        if !groups.is_row_prop(p) {
+            let mut io = Io {
                 trail,
                 slack,
+                var_index: problem.var_index,
+                queue,
                 rc,
-                theta: None,
-                knapsack: true,
                 ticks,
-                groups: Some(groups),
             };
-            match propagate_bounds_only_with_buffers(c_id, &mut ctx, propagation_buffers, queue) {
-                PropResult::Ok => {}
-                PropResult::Conflict { constraint, kind } => return Some((constraint, kind)),
+            if let Some(conflict) = groups.propagate(p, &mut io) {
+                return Some(conflict);
             }
+            continue;
         }
-        if groups.is_idle() {
-            return None;
-        }
-        let mut io = GroupIo {
+        let (c_id, knapsack) = row_prop(p);
+        debug_assert!(!knapsack, "the root closure runs bound consistency only");
+        let mut ctx = PropagationContext {
+            problem,
             trail,
             slack,
-            var_index: problem.var_index,
-            queue,
             rc,
+            theta: None,
+            knapsack: true,
             ticks,
+            groups: Some(groups),
         };
-        if let Some(conflict) = groups.propagate(&mut io) {
-            return Some(conflict);
+        match propagate_bounds_only_with_buffers(c_id, &mut ctx, propagation_buffers, queue) {
+            PropResult::Ok => {}
+            PropResult::Conflict { constraint, kind } => return Some((constraint, kind)),
         }
     }
+    None
 }
 
 /// Bank the reduced cost of the BC-forced literals in `trail[from..]` into
@@ -1074,10 +1076,9 @@ fn replay_productive_propagators(
     knapsack_propagation: bool,
     ticks: &mut TickCounter,
     buffers: &mut PropagationBuffers,
-    bound_queue: &mut PropQueue,
-    knapsack_queue: &mut PropQueue,
+    queue: &mut PropQueue,
     stats: &mut VacStats,
-    groups: &mut GroupPropagators,
+    groups: &mut Propagators,
 ) -> Option<(ConstraintId, ConflictKind)> {
     crate::trace_scope!("replay");
     stats.replay_attempts += 1;
@@ -1124,7 +1125,7 @@ fn replay_productive_propagators(
         stats.replay_calls += 1;
         let result = match first.kind {
             PropagationKind::Bound => {
-                bound_queue.cancel(c_id);
+                queue.cancel(bc_prop(c_id));
                 let mut ctx = PropagationContext {
                     problem,
                     trail,
@@ -1135,21 +1136,15 @@ fn replay_productive_propagators(
                     ticks,
                     groups: Some(groups),
                 };
-                propagate_bounds_split_with_buffers(
-                    c_id,
-                    &mut ctx,
-                    buffers,
-                    bound_queue,
-                    knapsack_queue,
-                )
+                propagate_bounds_split_with_buffers(c_id, &mut ctx, buffers, queue)
             }
             PropagationKind::Knapsack => {
                 // The optimized split knapsack propagator assumes the complete
                 // bound queue is empty. Guided replay deliberately runs useful
                 // calls early, so use the combined propagator, which establishes
                 // this row's bound consistency before solving its knapsack LP.
-                bound_queue.cancel(c_id);
-                knapsack_queue.cancel(c_id);
+                queue.cancel(bc_prop(c_id));
+                queue.cancel(knapsack_prop(c_id));
                 let mut ctx = PropagationContext {
                     problem,
                     trail,
@@ -1160,14 +1155,14 @@ fn replay_productive_propagators(
                     ticks,
                     groups: Some(groups),
                 };
-                propagate_constraint_with_buffers(c_id, &mut ctx, buffers, bound_queue)
+                propagate_constraint_with_buffers(c_id, &mut ctx, buffers, queue)
             }
             PropagationKind::Group { rule } | PropagationKind::GroupExplained { rule } => {
-                let mut io = GroupIo {
+                let mut io = Io {
                     trail,
                     slack,
                     var_index: problem.var_index,
-                    queue: bound_queue,
+                    queue,
                     rc,
                     ticks,
                 };
@@ -1368,9 +1363,8 @@ impl RootClosureCache {
         pure_lp: bool,
         fold_min: usize,
         collect_bc: bool,
-        groups: &GroupPropagators,
+        groups: &Propagators,
     ) -> Self {
-        let num_constraints = matrix.num_constraints();
         // Start with an identity fold (no crisp members): the folded matrix is a
         // structural copy of the original, so every slack built from it equals a
         // slack built from the original. The first refold happens once the
@@ -1384,7 +1378,7 @@ impl RootClosureCache {
             trail: Trail::new(num_vars),
             root_slack: ConstraintSlack::new(&folded_matrix),
             slack: ConstraintSlack::new(&folded_matrix),
-            queue: PropQueue::new(num_constraints),
+            queue: groups.new_queue(),
             propagation_buffers: PropagationBuffers::default(),
             valid: false,
             rc_fixed_len: 0,
@@ -1402,7 +1396,7 @@ impl RootClosureCache {
             folded_matrix,
             folded_csc,
             folded_len: 0,
-            is_partial_crisp: vec![false; num_constraints],
+            is_partial_crisp: vec![false; matrix.num_constraints()],
             fold_min,
             collect_bc,
             bc_log: Vec::new(),
@@ -1430,7 +1424,7 @@ impl RootClosureCache {
         ticks: &mut TickCounter,
         rc_fixed: &[(VarId, bool)],
         crisp_set: &mut [Option<bool>],
-        groups: &mut GroupPropagators,
+        groups: &mut Propagators,
     ) -> Result<usize, StopReason> {
         crate::trace_scope!("prepare_pass");
         // BC-closure propagation runs on the *folded* working matrix (of the
@@ -1687,7 +1681,7 @@ impl RootClosureCache {
         rc: &ReducedCosts,
         theta: ActiveScalar,
         ticks: &mut TickCounter,
-        groups: &mut GroupPropagators,
+        groups: &mut Propagators,
     ) {
         crate::trace_scope!("virtual_seeds");
         let rebuild = !self.vbase_valid
@@ -1797,7 +1791,7 @@ impl RootClosureCache {
         rc: &ReducedCosts,
         theta: ActiveScalar,
         ticks: &mut TickCounter,
-        groups: &mut GroupPropagators,
+        groups: &mut Propagators,
     ) {
         crate::trace_scope!("virtual_base_rebuild");
         self.virtual_changes.clear();
@@ -1842,7 +1836,7 @@ impl RootClosureCache {
         theta: ActiveScalar,
         dirty: &[VarId],
         ticks: &mut TickCounter,
-        groups: &mut GroupPropagators,
+        groups: &mut Propagators,
     ) {
         crate::trace_scope!("virtual_base_update");
         // If the base is stale for any other reason, skip — the next
@@ -3186,7 +3180,7 @@ pub fn vac(
         &mut VacStats::default(),
         &mut CertLog::new(verify_dual_each_iteration),
         None,
-        &mut GroupPropagators::empty(),
+        &mut Propagators::empty(),
     )
 }
 
@@ -3206,7 +3200,7 @@ pub fn vac_with_stats(
     stats: &mut VacStats,
     cert: &mut CertLog,
     out_crisp: Option<&mut Vec<Option<bool>>>,
-    groups: &mut GroupPropagators,
+    groups: &mut Propagators,
 ) -> StopReason {
     crate::trace_scope!("vac");
     let nc = problem.matrix.num_constraints();
@@ -3249,6 +3243,7 @@ pub fn vac_with_stats(
         cert.record(rc, nc, rc_fixed);
     }
 
+    groups.layout(nc);
     let mut root_cache =
         RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups);
     let mut out_crisp = out_crisp;
@@ -3302,9 +3297,10 @@ pub fn vac_with_stats(
     // of its working rows.
     bank_closure_forcings(&root_cache.root_trail, 0, rc);
 
-    // F∅IC preprocessing: one pass of the group propagators, then the rows.
+    // Preprocessing: one DAC pass of the group propagators, then the rows'
+    // F∅IC.
     if !groups.is_empty() {
-        crate::trace_scope!("group_foic");
+        crate::trace_scope!("group_dac");
         let mut steps = DualSteps {
             matrix: problem.matrix,
             var_index: problem.var_index,
@@ -3317,7 +3313,7 @@ pub fn vac_with_stats(
             cert,
             applied: 0,
         };
-        groups.tighten(&mut steps);
+        groups.dac(&mut steps);
         if steps.applied > 0 {
             if let Some(ub) = upper_bound {
                 rc_fix_scan(
@@ -3334,7 +3330,7 @@ pub fn vac_with_stats(
                 cert.record(rc, problem.matrix.num_constraints(), rc_fixed);
             }
             if verify_dual_each_iteration {
-                verify_dual(problem.matrix, problem.obj, rc, "group F∅IC");
+                verify_dual(problem.matrix, problem.obj, rc, "group DAC");
             }
             on_event(VacEvent::Foic {
                 bound: to_r(rc.delta_zero()),
@@ -3379,8 +3375,7 @@ pub fn vac_with_stats(
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
-    let mut bound_queue = PropQueue::new(nc);
-    let mut knapsack_queue = PropQueue::new(nc);
+    let mut queue = groups.new_queue();
     let mut replay = Vec::<ReplayEntry>::new();
     let mut replay_pending = false;
 
@@ -3424,8 +3419,16 @@ pub fn vac_with_stats(
             root_cache.apply_virtual_seeds(rc, theta, ticks, groups);
             let replay_start = root_cache.virtual_end;
             let (trail, slack, fmatrix, fcsc, is_partial_crisp) = root_cache.working();
+            // The queue is drained empty when propagation reaches a fixpoint,
+            // but a conflict breaks out of the loop below with whatever it had
+            // left — up to one occurrence per instance. Retiring a generation
+            // resets that in O(1); see `PropQueue::clear`.
+            {
+                crate::trace_scope!("queue_clear");
+                queue.clear();
+            }
             if !groups.is_empty() {
-                groups.begin_pass(trail, ticks);
+                groups.begin_pass(trail, ticks, &mut queue);
             }
             // Propagation reads the folded matrix (crisp vars folded out); CA /
             // EPT / weaken / verify_dual below keep `problem` (the original).
@@ -3435,16 +3438,6 @@ pub fn vac_with_stats(
                 obj: problem.obj,
                 var_names: problem.var_names,
             };
-            // Both queues are drained empty when propagation reaches a
-            // fixpoint, but a conflict breaks out of the loop below with
-            // whatever it had left — up to one occurrence per constraint.
-            // Retiring a generation resets that in O(1); see `PropQueue::clear`.
-            {
-                crate::trace_scope!("queue_clear");
-                bound_queue.clear();
-                knapsack_queue.clear();
-            }
-
             // Enqueue seed scan on the FOLDED matrix. A constraint needs
             // propagation this iteration iff it has an unfixed var that a forcing
             // could touch. Two cases, in ascending `ConstraintId` order to match
@@ -3483,7 +3476,7 @@ pub fn vac_with_stats(
                         found
                     };
                     if enqueue {
-                        bound_queue.enqueue(c_id);
+                        enqueue_bc(&mut queue, c_id);
                     }
                 }
                 let scanned = is_partial_crisp.len() as u64;
@@ -3508,8 +3501,7 @@ pub fn vac_with_stats(
                     knapsack_propagation,
                     ticks,
                     &mut propagation_buffers,
-                    &mut bound_queue,
-                    &mut knapsack_queue,
+                    &mut queue,
                     stats,
                     groups,
                 )
@@ -3518,73 +3510,51 @@ pub fn vac_with_stats(
             };
 
             let _propagation_scope = crate::trace::SpanGuard::new("propagation");
-            while conflict.is_none()
-                && (!bound_queue.is_empty() || !groups.is_idle() || !knapsack_queue.is_empty())
-            {
-                if let Some(c_id) = bound_queue.dequeue() {
-                    stats.ordinary_propagator_calls += 1;
-                    let mut ctx = PropagationContext {
-                        problem: &folded_problem,
-                        trail,
-                        slack,
-                        rc,
-                        theta: Some(theta),
-                        knapsack: knapsack_propagation,
-                        ticks,
-                        groups: Some(groups),
-                    };
-                    match propagate_bounds_split_with_buffers(
-                        c_id,
-                        &mut ctx,
-                        &mut propagation_buffers,
-                        &mut bound_queue,
-                        &mut knapsack_queue,
-                    ) {
-                        PropResult::Ok => {}
-                        PropResult::Conflict { constraint, kind } => {
-                            conflict = Some((constraint, kind));
-                            break;
-                        }
-                    }
-                } else if !groups.is_idle() {
-                    stats.ordinary_propagator_calls += 1;
-                    let mut io = GroupIo {
+            // Bound consistency, then the tables, then knapsack fixing: the
+            // levels of the queue.
+            while conflict.is_none() {
+                let Some(p) = queue.dequeue() else { break };
+                stats.ordinary_propagator_calls += 1;
+                if !groups.is_row_prop(p) {
+                    let mut io = Io {
                         trail,
                         slack,
                         var_index: fcsc,
-                        queue: &mut bound_queue,
+                        queue: &mut queue,
                         rc,
                         ticks,
                     };
-                    if let Some(found) = groups.propagate(&mut io) {
-                        conflict = Some(found);
-                        break;
-                    }
-                } else if let Some(c_id) = knapsack_queue.dequeue() {
-                    stats.ordinary_propagator_calls += 1;
-                    let mut ctx = PropagationContext {
-                        problem: &folded_problem,
-                        trail,
-                        slack,
-                        rc,
-                        theta: Some(theta),
-                        knapsack: knapsack_propagation,
-                        ticks,
-                        groups: Some(groups),
-                    };
-                    match propagate_knapsack_split_with_buffers(
+                    conflict = groups.propagate(p, &mut io);
+                    continue;
+                }
+                let (c_id, knapsack) = row_prop(p);
+                let mut ctx = PropagationContext {
+                    problem: &folded_problem,
+                    trail,
+                    slack,
+                    rc,
+                    theta: Some(theta),
+                    knapsack: knapsack_propagation,
+                    ticks,
+                    groups: Some(groups),
+                };
+                let result = if knapsack {
+                    propagate_knapsack_split_with_buffers(
                         c_id,
                         &mut ctx,
                         &mut propagation_buffers,
-                        &mut bound_queue,
-                        &mut knapsack_queue,
-                    ) {
-                        PropResult::Ok => {}
-                        PropResult::Conflict { constraint, kind } => {
-                            conflict = Some((constraint, kind));
-                            break;
-                        }
-                    }
+                        &mut queue,
+                    )
+                } else {
+                    propagate_bounds_split_with_buffers(
+                        c_id,
+                        &mut ctx,
+                        &mut propagation_buffers,
+                        &mut queue,
+                    )
+                };
+                if let PropResult::Conflict { constraint, kind } = result {
+                    conflict = Some((constraint, kind));
                 }
             }
 
@@ -4113,7 +4083,7 @@ pub fn foic_with_stats(
 }
 
 /// Single-row multiplier steps on the dual, offered to group propagators for
-/// their F∅IC pass ([`crate::group::GroupPropagator::tighten`]).
+/// their DAC pass ([`crate::propagator::PropagatorKind::dac`]).
 ///
 /// A step adds `k` to the multiplier of one row, with the same checks as a
 /// row's F∅IC step: it is refused, leaving the dual unchanged, when an update
@@ -4608,13 +4578,14 @@ mod replay_tests {
     use crate::constraint_slack::ConstraintSlack;
     use crate::model::{ModelBuilder, Problem};
     use crate::propagation::{
-        PropagationBuffers, PropagationContext, propagate_bounds_split_with_buffers,
+        PropagationBuffers, PropagationContext, bc_prop, enqueue_bc,
+        propagate_bounds_split_with_buffers, row_queue,
     };
     use crate::reduced_costs::ReducedCosts;
     use crate::scalar::a as r;
     use crate::ticks::TickCounter;
     use crate::ticks::costs::{REPLAY_ALPHA, REPLAY_BETA};
-    use crate::trail::{PropQueue, PropagationKind, Trail};
+    use crate::trail::{PropagationKind, Trail};
 
     #[test]
     fn replay_calls_a_multi_pruning_propagator_once_and_keeps_extra_work() {
@@ -4640,12 +4611,11 @@ mod replay_tests {
 
         let mut trail = Trail::new(model.num_vars);
         let mut slack = ConstraintSlack::new(&model.matrix);
-        let mut bound_queue = PropQueue::new(model.matrix.num_constraints());
-        let mut knapsack_queue = PropQueue::new(model.matrix.num_constraints());
+        let mut queue = row_queue(model.matrix.num_constraints());
         let mut buffers = PropagationBuffers::default();
         let mut ticks = TickCounter::unlimited();
         let mut stats = VacStats::default();
-        bound_queue.enqueue(c);
+        enqueue_bc(&mut queue, c);
         assert_eq!(
             replay_productive_propagators(
                 &replay,
@@ -4657,10 +4627,9 @@ mod replay_tests {
                 true,
                 &mut ticks,
                 &mut buffers,
-                &mut bound_queue,
-                &mut knapsack_queue,
+                &mut queue,
                 &mut stats,
-                &mut crate::group::GroupPropagators::empty(),
+                &mut crate::propagator::Propagators::empty(),
             ),
             None
         );
@@ -4671,8 +4640,7 @@ mod replay_tests {
 
         let mut direct_trail = Trail::new(model.num_vars);
         let mut direct_slack = ConstraintSlack::new(&model.matrix);
-        let mut direct_bound_queue = PropQueue::new(model.matrix.num_constraints());
-        let mut direct_knapsack_queue = PropQueue::new(model.matrix.num_constraints());
+        let mut direct_queue = row_queue(model.matrix.num_constraints());
         let mut direct_buffers = PropagationBuffers::default();
         let mut direct_ticks = TickCounter::unlimited();
         let mut ctx = PropagationContext {
@@ -4690,8 +4658,7 @@ mod replay_tests {
                 c,
                 &mut ctx,
                 &mut direct_buffers,
-                &mut direct_bound_queue,
-                &mut direct_knapsack_queue,
+                &mut direct_queue,
             ),
             crate::propagation::PropResult::Ok
         ));
@@ -4735,13 +4702,12 @@ mod replay_tests {
 
         let mut trail = Trail::new(model.num_vars);
         let mut slack = ConstraintSlack::new(&model.matrix);
-        let mut bound_queue = PropQueue::new(model.matrix.num_constraints());
-        let mut knapsack_queue = PropQueue::new(model.matrix.num_constraints());
+        let mut queue = row_queue(model.matrix.num_constraints());
         let mut buffers = PropagationBuffers::default();
         let mut ticks = TickCounter::unlimited();
         let mut stats = VacStats::default();
-        bound_queue.enqueue(changed);
-        bound_queue.enqueue(still_productive);
+        enqueue_bc(&mut queue, changed);
+        enqueue_bc(&mut queue, still_productive);
 
         assert_eq!(
             replay_productive_propagators(
@@ -4754,10 +4720,9 @@ mod replay_tests {
                 true,
                 &mut ticks,
                 &mut buffers,
-                &mut bound_queue,
-                &mut knapsack_queue,
+                &mut queue,
                 &mut stats,
-                &mut crate::group::GroupPropagators::empty(),
+                &mut crate::propagator::Propagators::empty(),
             ),
             None
         );
@@ -4795,10 +4760,9 @@ mod replay_tests {
         let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
         let mut trail = Trail::new(model.num_vars);
         let mut slack = ConstraintSlack::new(&model.matrix);
-        let mut bound_queue = PropQueue::new(model.matrix.num_constraints());
-        let mut knapsack_queue = PropQueue::new(model.matrix.num_constraints());
+        let mut queue = row_queue(model.matrix.num_constraints());
         for entry in &replay {
-            bound_queue.enqueue(entry.constraint);
+            enqueue_bc(&mut queue, entry.constraint);
         }
         let mut buffers = PropagationBuffers::default();
         let mut ticks = TickCounter::unlimited();
@@ -4815,10 +4779,9 @@ mod replay_tests {
                 true,
                 &mut ticks,
                 &mut buffers,
-                &mut bound_queue,
-                &mut knapsack_queue,
+                &mut queue,
                 &mut stats,
-                &mut crate::group::GroupPropagators::empty(),
+                &mut crate::propagator::Propagators::empty(),
             ),
             None
         );
@@ -4829,8 +4792,10 @@ mod replay_tests {
             REPLAY_UNPRODUCTIVE_LIMIT
         );
         assert_eq!(
-            bound_queue.dequeue(),
-            Some(replay[REPLAY_UNPRODUCTIVE_LIMIT as usize].constraint)
+            queue.dequeue(),
+            Some(bc_prop(
+                replay[REPLAY_UNPRODUCTIVE_LIMIT as usize].constraint
+            ))
         );
     }
 }

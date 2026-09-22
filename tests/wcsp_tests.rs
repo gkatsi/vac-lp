@@ -492,7 +492,7 @@ fn foic_bound(text: &str, tables: bool) -> Rational {
 }
 
 #[test]
-fn table_foic_moves_the_least_tuple_cost_into_the_bound() {
+fn table_dac_moves_the_least_tuple_cost_into_the_bound() {
     // One binary cost function whose tuples all cost at least 2, and a
     // ternary one whose least tuple costs 1 once the binary costs are moved.
     let text = "foic 3 2 2 10

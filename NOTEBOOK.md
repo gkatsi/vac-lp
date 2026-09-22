@@ -3549,6 +3549,10 @@ fixing when a model has group propagators, and none without.
 
 ### Table F∅IC (2026-09-17)
 
+(The pass is directional arc consistency, not F∅IC, and the code has since
+been renamed to say so: `TableGroups::dac`, `TABLE_DAC_ALPHA`, trace region
+`table_dac`.)
+
 Before this change, the row F∅IC left every WCSP instance at bound 0 (or
 nearly). Each marginalization row has right-hand side 0, so the row knapsack
 gains nothing on it. The unary projection on the normalization rows finds

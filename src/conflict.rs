@@ -5,12 +5,13 @@
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::group::GroupPropagators;
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
+use crate::propagator::Propagators;
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
+use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{
@@ -319,8 +320,7 @@ fn mark_reason(
     overshoot: bool,
     matrix: &ConstraintMatrix,
     trail: &Trail,
-    marked: &mut [u32],
-    mark_stamp: u32,
+    marked: &mut StampSet<u32>,
     propagation: Option<(VarId, u32)>,
 ) {
     for (j, a_j) in matrix.row(c_id) {
@@ -345,7 +345,7 @@ fn mark_reason(
             a_j.max(0) - a_j * val
         };
         if damage > 0 {
-            marked[j.0 as usize] = mark_stamp;
+            marked.insert(j.0 as usize);
         }
     }
 }
@@ -440,8 +440,9 @@ pub(crate) struct ConflictBuffers {
     /// direction.
     snapshot: Direction,
     candidate_breakpoints: Vec<(f64, f64)>,
-    marked: Vec<u32>,
-    mark_generation: u32,
+    /// The clausal reason: variables whose fixing contributed to the conflict
+    /// or to a propagation resolved through. Cleared per analysis.
+    marked: StampSet<u32>,
     e_row: Vec<(VarId, i64)>,
     diagnostics: ConflictDiagnostics,
 }
@@ -498,8 +499,7 @@ impl ConflictBuffers {
         Self {
             snapshot: Direction::new(num_vars, num_constraints),
             candidate_breakpoints: Vec::new(),
-            marked: vec![0; num_vars],
-            mark_generation: 0,
+            marked: StampSet::new(num_vars),
             e_row: Vec::new(),
             diagnostics: ConflictDiagnostics::default(),
         }
@@ -640,19 +640,8 @@ impl ConflictBuffers {
 
     fn prepare_for_conflict(&mut self, _matrix: &ConstraintMatrix, nv: usize) {
         if self.marked.len() != nv {
-            self.marked.resize(nv, 0);
-            self.mark_generation = 0;
+            self.marked.resize(nv);
         }
-    }
-
-    fn next_mark_stamp(&mut self) -> u32 {
-        if self.mark_generation == u32::MAX {
-            self.marked.fill(0);
-            self.mark_generation = 1;
-        } else {
-            self.mark_generation += 1;
-        }
-        self.mark_generation
     }
 }
 
@@ -671,7 +660,7 @@ pub(crate) struct ConflictContext<'a> {
     pub(crate) ticks: &'a mut TickCounter,
     pub(crate) var_names: &'a [String],
     /// Group propagators, which explain their propagations on the trail.
-    pub(crate) groups: &'a GroupPropagators,
+    pub(crate) groups: &'a Propagators,
 }
 
 /// Analyse the conflict at `conflict_c` and fill `dir` with the resulting
@@ -679,14 +668,13 @@ pub(crate) struct ConflictContext<'a> {
 ///
 /// `kind` determines σ: `Overshoot` → σ = −1, otherwise σ = +1.
 /// The rows a group propagator adds to a direction to explain a propagation
-/// or a conflict ([`crate::group::GroupPropagator::explain`]).
+/// or a conflict ([`crate::propagator::PropagatorKind::explain`]).
 pub struct ReasonRows<'a> {
     matrix: &'a ConstraintMatrix,
     trail: &'a Trail,
     wall: usize,
     dir: &'a mut Direction,
-    marked: &'a mut [u32],
-    mark_stamp: u32,
+    marked: &'a mut StampSet<u32>,
     /// The propagated variable and its reason cutoff, when explaining a
     /// propagation.
     pivot: Option<(VarId, u32)>,
@@ -743,7 +731,6 @@ impl ReasonRows<'_> {
                 self.matrix,
                 self.trail,
                 self.marked,
-                self.mark_stamp,
                 self.pivot,
             );
         }
@@ -763,7 +750,7 @@ pub fn analyze_conflict(
     ticks: &mut TickCounter,
     var_names: &[String],
 ) -> ConflictAnalysisResult {
-    let groups = GroupPropagators::empty();
+    let groups = Propagators::empty();
     let mut ctx = ConflictContext {
         matrix,
         trail,
@@ -1020,7 +1007,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     // ── Single-pass chronological resolution ────────────────────────────────
     let nv = dir.coeff.len();
     buffers.prepare_for_conflict(matrix, nv);
-    let mark_stamp = buffers.next_mark_stamp();
+    buffers.marked.clear();
     // The per-resolution `mark_reason` calls inside the loop below re-read the
     // explaining row that `RESOLUTION_ALPHA` already prices; this one marks the
     // conflicting row once per analysis and is priced here.
@@ -1038,7 +1025,6 @@ pub(crate) fn analyze_conflict_with_buffers(
             matrix,
             trail,
             &mut buffers.marked,
-            mark_stamp,
             None,
         );
     }
@@ -1052,7 +1038,6 @@ pub(crate) fn analyze_conflict_with_buffers(
             wall: *wall,
             dir: &mut *dir,
             marked: &mut buffers.marked,
-            mark_stamp,
             pivot: None,
             ticks,
             entries: 0,
@@ -1075,9 +1060,7 @@ pub(crate) fn analyze_conflict_with_buffers(
         buffers
             .marked
             .iter()
-            .enumerate()
-            .filter(|&(_, &m)| m == mark_stamp)
-            .map(|(i, _)| vname(VarId(i as u32)))
+            .map(|i| vname(VarId(i as u32)))
             .collect::<Vec<_>>()
             .join(", ")
     );
@@ -1134,7 +1117,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                 antecedent_end,
             } => {
                 crate::trace_scope!("ca_resolve_group");
-                if buffers.marked[j.0 as usize] != mark_stamp {
+                if !buffers.marked.contains(j.0 as usize) {
                     crate::debug_eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
                     continue;
                 }
@@ -1153,7 +1136,6 @@ pub(crate) fn analyze_conflict_with_buffers(
                     wall: *wall,
                     dir: &mut *dir,
                     marked: &mut buffers.marked,
-                    mark_stamp,
                     pivot: Some((j, antecedent_end)),
                     ticks,
                     entries: 0,
@@ -1193,7 +1175,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                 // This prevents resolution from pulling in zero-breakpoint
                 // variables through equality constraints that don't contribute
                 // to the conflict.
-                if buffers.marked[j.0 as usize] != mark_stamp {
+                if !buffers.marked.contains(j.0 as usize) {
                     crate::debug_eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
                     continue;
                 }
@@ -1269,7 +1251,6 @@ pub(crate) fn analyze_conflict_with_buffers(
                     matrix,
                     trail,
                     &mut buffers.marked,
-                    mark_stamp,
                     Some((j, antecedent_end)),
                 );
 
