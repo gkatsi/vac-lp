@@ -1056,9 +1056,9 @@ impl Solver {
     }
 
     /// Whether tables of arity 3 and more derive the liveness of their tuples
-    /// from their value indicators above the root, which fixes no tuple
-    /// indicator to 0, or fix their tuples to 0 (the default). Measurement
-    /// switch; not written to the API trace.
+    /// from their value indicators above the root (the default), which fixes
+    /// no tuple indicator to 0, or fix their tuples to 0. Measurement switch;
+    /// not written to the API trace.
     pub fn set_derived_tables(&mut self, enabled: bool) {
         self.table_options.derived = enabled;
     }

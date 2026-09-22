@@ -16,7 +16,7 @@
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
-//!   --derived-tables       Derive tuple liveness from values in tables of arity >= 3
+//!   --no-derived-tables    Fix tuples to 0 above the root in tables of arity >= 3
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
 //!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
@@ -162,7 +162,7 @@ fn main() {
     let mut table_propagation = true;
     let mut binary_tables = true;
     let mut table_explanation = TableExplanation::default();
-    let mut derived_tables = false;
+    let mut derived_tables = true;
     let mut fold_min: Option<usize> = None;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
@@ -243,8 +243,8 @@ fn main() {
             "--table-cover" => {
                 table_explanation = TableExplanation::Cover;
             }
-            "--derived-tables" => {
-                derived_tables = true;
+            "--no-derived-tables" => {
+                derived_tables = false;
             }
             "--fold-min" => {
                 i += 1;
@@ -384,7 +384,7 @@ fn main() {
                 "  --table-cover         Explain a table's removed value by a cover of its tuples"
             );
             eprintln!(
-                "  --derived-tables      Derive tuple liveness from values in tables of arity >= 3"
+                "  --no-derived-tables   Fix tuples to 0 above the root in tables of arity >= 3"
             );
             eprintln!(
                 "  --pure-lp             Solve the raw LP relaxation: no rc-fixing, no BC-forcing"

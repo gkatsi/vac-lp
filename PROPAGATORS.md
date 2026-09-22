@@ -1251,7 +1251,10 @@ bound. See NOTEBOOK.md, "Bound consistency and F∅IC to a joint fixpoint".
 
 ## 12. Explanations as covering problems, and reason payloads
 
-Agreed after step 8; not yet implemented. Two changes:
+Agreed after step 8. Implemented with the steps of §12.7, measured in
+NOTEBOOK.md ("Covering explanations, derived liveness at every arity, reason
+payloads"). The cover is an option (`--table-cover`); derived liveness at every
+arity is the default. Two changes:
 
 - **§12.1:** reasons that carry a family's own annotation, with no central list
   of rules.

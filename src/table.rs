@@ -45,8 +45,7 @@
 //! **Derived liveness.** Above the root, a group may instead skip step 2 and
 //! read a tuple's liveness from its values at the other positions
 //! ([`RULE_DERIVED_SUPPORT`]; see [`TableGroups::live`]), so it fixes no tuple
-//! to 0 there. Groups of arity 2 do by default, larger ones on request
-//! ([`TableOptions`]). The explanation of a value removed for lack of support
+//! to 0 there, by default at every arity ([`TableOptions`]). The explanation of a value removed for lack of support
 //! is then chosen among the removed values of the other positions, the
 //! covering problem of PROPAGATORS.md §12, which [`TableExplanation::Cover`]
 //! also applies to tuples on the trail.
@@ -166,7 +165,7 @@ impl Default for TableOptions {
     fn default() -> Self {
         Self {
             binary: true,
-            derived: false,
+            derived: true,
             explanation: TableExplanation::default(),
         }
     }

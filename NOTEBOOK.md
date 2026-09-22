@@ -4208,3 +4208,73 @@ Every build reaches the same bound on every instance.
 
 This is the measurement §6.2 left open for arity 3. Deriving liveness from
 r − 1 value indicators would remove that cost here as well.
+
+### Covering explanations, derived liveness at every arity, reason payloads (2026-09-22)
+
+PROPAGATORS.md §12.7, all three steps. Dyadic, tick budget 3·10⁹. Cycles are
+from `perf stat -e cycles -r 3` under `taskset -c 3` with load below 1
+(σ ≤ 3%). Bounds come from a 3-way parallel sweep over Pedigree (10), SPOT5
+(20), CVPR/GeomSurf-3 and -7 (300 each) and MRF/Linkage (22).
+
+**Step 1: the covering explanation (`--table-cover`), tuples on the trail.**
+The explanation of a value removed for lack of support chooses its rows among
+all the removed values that kill each charged tuple. Rows that are some tuple's
+only candidate come first. The remaining tuples add what is left of their
+charge to a candidate already chosen, or else to the candidate shared by the
+most tuples. The baseline is the row that removed each tuple (`Removal`),
+which is today's `explain_support`, unchanged. Counters from an instrumented
+build (not committed), per explanation:
+
+| family | rows, removal → cover | tuples left negative, removal → cover |
+|---|---|---|
+| Pedigree (langlade3) | 2.13 → 2.01 | 1.42 → 0.73 |
+| GeomSurf-3 | 1.59 → 1.49 | 0.47 → 0.38 |
+| GeomSurf-7 | 1.60 → 1.55 | 0.74 → 0.84 |
+| Linkage | 1.33 → 1.34 | 0.78 → 0.78 |
+
+SPOT5 never explains a table removal (0 explanations), so it cannot measure
+this. Its tables fire at the root only. On GeomSurf-7, preferring a row that
+is already chosen raises its weight and adds surplus on its other tuples. The
+greedy trades literals for surplus there, and loses.
+
+Bounds: identical on Pedigree, SPOT5 and GeomSurf-3. Different on 9 of 300
+GeomSurf-7 instances (4 higher, 5 lower) and 7 of 22 Linkage (2 higher, 5
+lower). Different fixpoints, not errors (VeriPB below). Pedigree cycles,
+removal → cover: langlade3 −12.2%, langladeM2 −5.1%, langladeM9 −2.1%,
+langladeM7 +0.2%, berrichon1 0%, langladeM4 +3.7%; −2.8% in total, following
+the iteration counts. **Kept as an option, not the default.**
+
+**Step 2: derived liveness at every arity.** The binary propagator's
+liveness test generalizes: a tuple is live when its indicator is not 0 and the
+value at every other position is not 0 (or is 0 through a blocked row). Above
+the root no tuple is fixed to 0, and a removal is explained by the cover over
+the value rows (with `Removal`, each tuple's earliest-removed value). Arity 2
+keeps its one-lookup path and is bit-identical. Bounds against tuples on the
+trail: identical on Pedigree, SPOT5 and GeomSurf-3. On GeomSurf-7, 8 higher and
+1 lower of 300. On Linkage, 3 higher and 3 lower of 22. Pedigree cycles:
+
+| instance | trail, removal | derived, removal | derived, cover |
+|---|---:|---:|---:|
+| langladeM7 | 497M | 450M (−9.4%) | 437M (−12.2%) |
+| langladeM2 | 2.05G | 1.68G (−18.0%) | 1.62G (−21.2%) |
+| langladeM4 | 2.36G | 1.98G (−16.0%) | 1.98G (−16.1%) |
+| langladeM9 | 3.51G | 3.21G (−8.7%) | 3.19G (−9.1%) |
+| langlade3 | 4.33G | 3.70G (−14.5%) | 3.52G (−18.7%) |
+| berrichon1 | 9.73G | 9.08G (−6.6%) | 9.09G (−6.6%) |
+
+This recovers the gap to `ec36e949` recorded in the previous entry. **Made the
+default** (`--no-derived-tables` restores tuples on the trail). The default
+therefore changes trajectories on tables of arity ≥ 3; the regression corpus
+has no WCSP instance, so no fixture moves. VeriPB verifies derived + removal
+and derived + cover on langlade3, langladeM2, langladeM9, berrichon1,
+SPOT5/408, Linkage/pedigree44 and pedigree23. Trail + cover is verified on
+langlade3, langladeM2, langladeM9, langladeM7 and berrichon1. (pedigree23 has an
+objective offset of 72. The printed bound includes it; the OPB objective does
+not, so VeriPB certifies 2183 for a printed 2254.32.)
+
+**Step 3: reason payloads.** `Group` and `GroupExplained` are merged into
+`Family { rule, data }`. The family answers `explained(rule)` for conflict
+analysis, and gets `data` back in `explain`. Tables write 0. `Reason` grows
+from 12 to 16 bytes. Bit-identical: same bounds, iterations and ticks. Cycles
+at tick budget 10⁹: CELAR scen06 −0.8%, graph11 −1.0%, SPOT5/1407 −0.3%,
+langladeM2 +1.8%, langlade3 +1.7%. Neutral within noise.
