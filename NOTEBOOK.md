@@ -3747,3 +3747,53 @@ toulbar2's preprocessing time, HiGHS's run time.
 - Loading dominates the larger instances: `berrichon1` takes 3.4 s of wall
   time and 1.75 GB (2.29 million variables, almost all tuple indicators),
   against 218 MB for toulbar2.
+
+### The `evalgm` corpus, by arity (2026-09-21)
+
+`evalgm/` (gitignored symlink, ~3000 WCSPs; published results at
+<https://web-genobioinfo.toulouse.inrae.fr/~degivry/evalgm/>) parsed
+instance by instance for the cost-function arity histogram —
+`scripts/wcsp_arity.py`, 3008 `.wcsp`/`.wcsp.xz` files, no parse errors.
+This supersedes "No instance in the local CFN corpus has a cost function of
+arity above 3" in the previous section: the local corpus, not WCSP generally.
+
+| | instances |
+|---|---:|
+| total | 3008 |
+| unary/binary only | 1970 |
+| some ternary | 1038 |
+| ternary and nothing above | 630 |
+| some arity ≥ 4 | 408 |
+
+Where the ternary cost functions are, and what each family is good for:
+
+| family | n | nvar | d | binary | ternary | note |
+|---|---:|---:|---:|---:|---:|---|
+| `CVPR/GeomSurf-3` | 300 | 29–1133 | 3 | 62–3251 | 2–538 | |
+| `CVPR/GeomSurf-7` | 300 | 29–1133 | 7 | 62–3251 | 2–538 | same graphs, d = 7 |
+| `CFN/SPOT5` | 20 | 311–1057 | 4 | ≤ 14854 | ≤ 5875 | binary-heavy *and* ternary |
+| `CFN/Pedigree` | 10 | 225–10017 | 3–28 | ≤ 154 | ≤ 8704 | the current baseline |
+| `WPMS/*` | 265 | ≤ 215k | 2 | ≤ 781k | ≤ 391k | also arity ≥ 4; very large |
+| `MRF/Linkage` | 22 | ~917 | — | — | ≤ 225 | also arity ≥ 4 |
+
+Three things this buys over Pedigree alone, for the propagator work:
+
+- **`GeomSurf-3` vs `GeomSurf-7` is a domain-size sweep on identical
+  structure**: 300 matched pairs, same variables and same scopes, d = 3 against
+  d = 7. The support sweep costs Θ(Σ_k d_k) per call and a removal costs
+  Θ(d^{r−1}) entries, so the pair separates the two terms directly. (The `.wcsp`
+  files are uncompressed and dense: 0.7 MB at d = 3, 6.8 MB at d = 7.)
+- **SPOT5 is the mixed-arity case Pedigree is not.** Pedigree is nearly
+  binary-free (154 binary against 8704 ternary on `berrichon1`); SPOT5/1407 is
+  14854 binary against 5875 ternary at d = 4. That is the instance shape where a
+  specialized binary propagator beside the generic table propagator would show
+  up, and where the priority buckets have something to order.
+- **Arity ≥ 4 exists and is not rare** — 408 instances, all in `WPMS/*`,
+  `MRF/Linkage`, `CP/*`. Nothing in the table propagator or the encoder depends
+  on arity; the limit is table size (one tuple indicator per non-hard tuple,
+  capped at `max_tuples_per_function` = 10⁷).
+- **`WPMS/*` is skipped.** These are MaxSAT instances written as tables: a
+  clause of length r becomes 2^r tuple indicators where the MaxSAT LP has one
+  row. MaxSAT is already covered, in its natural encoding, by `maxsat-2024-lp/`.
+  That also drops the two very large ternary instances (`TimeTabling`, 128k
+  variables; `Haplotyping/ped2.G.recomb5-0.20-11`, 1.13M cost functions).
