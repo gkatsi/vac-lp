@@ -909,7 +909,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                 ConflictKind::Undershoot => "undershoot",
                 ConflictKind::Overshoot => "overshoot",
                 ConflictKind::LpDual => "LP-dual",
-                ConflictKind::GroupExplained { .. } => "group",
+                ConflictKind::Family { .. } => "family",
             },
             dir.rhs,
         );
@@ -1034,7 +1034,7 @@ pub(crate) fn analyze_conflict_with_buffers(
             None,
         );
     }
-    if let ConflictKind::GroupExplained { rule } = kind {
+    if let ConflictKind::Family { rule, data } = kind {
         // The row alone need not be violated: the propagator adds the rows that
         // make up the rest of the violated combination.
         crate::trace_scope!("ca_group_seed");
@@ -1050,7 +1050,7 @@ pub(crate) fn analyze_conflict_with_buffers(
             entries: 0,
         };
         let end = trail.len() as u32;
-        let explained = groups.explain(conflict_c, rule, None, end, &mut reason);
+        let explained = groups.explain(conflict_c, rule, data, None, end, &mut reason);
         let entries = reason.entries;
         charge_span!(
             ticks,
@@ -1120,9 +1120,9 @@ pub(crate) fn analyze_conflict_with_buffers(
             }
             Reason::Propagated {
                 constraint: e_id,
-                kind: PropagationKind::GroupExplained { rule },
+                kind: PropagationKind::Family { rule, data },
                 antecedent_end,
-            } => {
+            } if groups.explained(e_id, rule) => {
                 crate::trace_scope!("ca_resolve_group");
                 if !buffers.marked.contains(j.0 as usize) {
                     crate::debug_eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
@@ -1148,8 +1148,14 @@ pub(crate) fn analyze_conflict_with_buffers(
                     ticks,
                     entries: 0,
                 };
-                let explained =
-                    groups.explain(e_id, rule, Some((j, c_j)), antecedent_end, &mut reason);
+                let explained = groups.explain(
+                    e_id,
+                    rule,
+                    data,
+                    Some((j, c_j)),
+                    antecedent_end,
+                    &mut reason,
+                );
                 let entries = reason.entries;
                 charge_span!(
                     ticks,

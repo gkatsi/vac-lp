@@ -1175,7 +1175,7 @@ fn replay_productive_propagators(
                 };
                 propagate_constraint_with_buffers(c_id, &mut ctx, buffers, queue)
             }
-            PropagationKind::Group { rule } | PropagationKind::GroupExplained { rule } => {
+            PropagationKind::Family { rule, .. } => {
                 let (families, watches) = groups.split();
                 let mut io = Io {
                     trail,

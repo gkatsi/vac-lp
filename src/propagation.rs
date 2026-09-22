@@ -33,10 +33,12 @@ pub enum ConflictKind {
     Overshoot,
     /// y_c > rc_slack: the LP dual multiplier needs updating (σ = +1).
     LpDual,
-    /// A group propagator found its row violated in combination with other
-    /// rows (σ = +1). Conflict analysis seeds the row and asks the propagator
-    /// for the rest ([`crate::propagator::PropagatorKind::explain`]).
-    GroupExplained { rule: u8 },
+    /// A propagator family found its row violated in combination with other
+    /// rows (σ = +1). Conflict analysis seeds the row and asks the family for
+    /// the rest ([`crate::propagator::PropagatorKind::explain`]), handing back
+    /// the family's tag and annotation as for
+    /// [`PropagationKind::Family`](crate::trail::PropagationKind::Family).
+    Family { rule: u8, data: u32 },
 }
 
 impl ConflictKind {

@@ -39,13 +39,16 @@
 //!   runs once the working trail holds the root closure and the seeds, and
 //!   enqueues what needs running; then each dequeued instance is
 //!   [run](PropagatorKind::propagate). Propagations have kind
-//!   `Group { rule }` (reason: the row named on the trail) or
-//!   `GroupExplained { rule }` (reason: a combination of rows the family
-//!   supplies through [`explain`](PropagatorKind::explain)). `rule` is the
-//!   family's own tag, handed back on replay and explanation.
+//!   `Family { rule, data }`. `rule` is the family's own tag, handed back on
+//!   replay and explanation; `data` is an annotation the family may record
+//!   (an index into state it owns, valid for the pass), handed back on
+//!   explanation. The reason is the row named on the trail, or, when the
+//!   family says the rule is [explained](PropagatorKind::explained), a
+//!   combination of rows it supplies through
+//!   [`explain`](PropagatorKind::explain).
 //! - **Guided replay.** [`replay`](PropagatorKind::replay) re-runs a recorded
 //!   propagation on its row under the current state.
-//! - **Explanation.** A `GroupExplained` propagation or conflict is explained by
+//! - **Explanation.** An explained propagation, or a `Family` conflict, is explained by
 //!   rows added to the direction as it stands, using only literals fixed before
 //!   the cutoff. For a propagation, the rows must cancel the pivot. For a
 //!   conflict, conflict analysis has already added the conflict row with
@@ -195,14 +198,22 @@ pub trait PropagatorKind {
     /// F∅IC runs after it.
     fn dac(&mut self, _steps: &mut DualSteps<'_>) {}
 
-    /// Explain a `GroupExplained { rule }` propagation of `pivot` (with its
-    /// coefficient in the direction) on row `c`, or the conflict on `c` when
-    /// `pivot` is `None`, using literals fixed before trail entry `end`.
-    /// `None` when no explanation can be built (overflow).
+    /// Whether a propagation by `rule` needs [`explain`](Self::explain): its
+    /// row alone does not imply it. Otherwise conflict analysis resolves it
+    /// through the row, as a bound-consistency propagation.
+    fn explained(&self, rule: u8) -> bool;
+
+    /// Explain an [explained](Self::explained) propagation `Family { rule,
+    /// data }` of `pivot` (with its coefficient in the direction) on row `c`,
+    /// or the conflict on `c` when `pivot` is `None`, using literals fixed
+    /// before trail entry `end`. `None` when no explanation can be built
+    /// (overflow).
+    #[allow(clippy::too_many_arguments)]
     fn explain(
         &mut self,
         c: ConstraintId,
         rule: u8,
+        data: u32,
         pivot: Option<(VarId, ActiveScalar)>,
         end: u32,
         reason: &mut ReasonRows<'_>,
@@ -546,17 +557,25 @@ impl Propagators {
         }
     }
 
+    /// Whether the owner of row `c` explains its propagations by `rule`.
+    pub fn explained(&self, c: ConstraintId, rule: u8) -> bool {
+        let f = &self.families;
+        f.kinds[f.owner_index(c)].explained(rule)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn explain(
         &mut self,
         c: ConstraintId,
         rule: u8,
+        data: u32,
         pivot: Option<(VarId, ActiveScalar)>,
         end: u32,
         reason: &mut ReasonRows<'_>,
     ) -> Option<()> {
         let f = &mut self.families;
         let owner = f.owner_index(c);
-        f.kinds[owner].explain(c, rule, pivot, end, reason)
+        f.kinds[owner].explain(c, rule, data, pivot, end, reason)
     }
 }
 

@@ -106,18 +106,35 @@ pub const RULE_TUPLE_FIXED: u8 = 3;
 /// another position (see [`TableGroups::live`]).
 pub const RULE_DERIVED_SUPPORT: u8 = 4;
 
-const REMOVE: PropagationKind = PropagationKind::Group { rule: RULE_REMOVE };
-const SUPPORT: PropagationKind = PropagationKind::GroupExplained { rule: RULE_SUPPORT };
-const TUPLE: PropagationKind = PropagationKind::Group { rule: RULE_TUPLE };
-const TUPLE_FIXED: PropagationKind = PropagationKind::Group {
+// A table records no annotation: its explanations are recomputed from the row
+// and the trail.
+const REMOVE: PropagationKind = PropagationKind::Family {
+    rule: RULE_REMOVE,
+    data: 0,
+};
+const SUPPORT: PropagationKind = PropagationKind::Family {
+    rule: RULE_SUPPORT,
+    data: 0,
+};
+const TUPLE: PropagationKind = PropagationKind::Family {
+    rule: RULE_TUPLE,
+    data: 0,
+};
+const TUPLE_FIXED: PropagationKind = PropagationKind::Family {
     rule: RULE_TUPLE_FIXED,
+    data: 0,
 };
-const NO_SUPPORT: ConflictKind = ConflictKind::GroupExplained { rule: RULE_SUPPORT };
-const DERIVED_SUPPORT: PropagationKind = PropagationKind::GroupExplained {
-    rule: RULE_DERIVED_SUPPORT,
+const NO_SUPPORT: ConflictKind = ConflictKind::Family {
+    rule: RULE_SUPPORT,
+    data: 0,
 };
-const DERIVED_NO_SUPPORT: ConflictKind = ConflictKind::GroupExplained {
+const DERIVED_SUPPORT: PropagationKind = PropagationKind::Family {
     rule: RULE_DERIVED_SUPPORT,
+    data: 0,
+};
+const DERIVED_NO_SUPPORT: ConflictKind = ConflictKind::Family {
+    rule: RULE_DERIVED_SUPPORT,
+    data: 0,
 };
 
 /// How a table explains a value it removed for lack of support.
@@ -2155,10 +2172,16 @@ impl PropagatorKind for TableGroups {
     /// tuples ([`explain_support`](TableGroups::explain_support),
     /// [`explain_bin_support`](TableGroups::explain_bin_support),
     /// [`explain_cover`](TableGroups::explain_cover)).
+    /// A value removed for lack of support: its row alone does not imply it.
+    fn explained(&self, rule: u8) -> bool {
+        rule == RULE_SUPPORT || rule == RULE_DERIVED_SUPPORT
+    }
+
     fn explain(
         &mut self,
         c: ConstraintId,
         rule: u8,
+        _data: u32,
         pivot: Option<(VarId, ActiveScalar)>,
         end: u32,
         reason: &mut ReasonRows<'_>,

@@ -23,16 +23,15 @@ pub enum Reason {
 pub enum PropagationKind {
     Bound,
     Knapsack,
-    /// A group propagator ([`crate::propagator`]) fixed the variable. The reason is
-    /// the row; `rule` is the propagator's own tag, handed back on replay.
-    Group {
+    /// A propagator family ([`crate::propagator`]) fixed the variable. `rule`
+    /// and `data` are the family's own: a tag for the rule it applied, handed
+    /// back on replay, and an annotation it may record, handed back with the
+    /// tag on explanation. The family says whether the row named on the trail
+    /// is the whole reason, or only part of a combination of rows it supplies
+    /// ([`crate::propagator::PropagatorKind::explained`]).
+    Family {
         rule: u8,
-    },
-    /// A group propagator fixed the variable for a reason that is a
-    /// combination of rows: the row named on the trail plus rows the
-    /// propagator supplies through [`crate::propagator::PropagatorKind::explain`].
-    GroupExplained {
-        rule: u8,
+        data: u32,
     },
 }
 
