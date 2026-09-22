@@ -41,7 +41,11 @@ pub struct PropQueue {
     /// stamps and costs `dequeue` the same single load an untagged count did.
     stale: Vec<u32>,
     queued: usize,
+    /// The idempotent instance being run, or `NO_RUN`.
+    running: u32,
 }
+
+const NO_RUN: u32 = u32::MAX;
 
 /// Low bits of a `stale` word: the count. 16.7 M cancellations of one
 /// instance between two clears, against a `u32`'s 4.3 G — a bound the
@@ -62,6 +66,7 @@ impl PropQueue {
             member: StampSet::new(num_props),
             stale: vec![0; num_props],
             queued: 0,
+            running: NO_RUN,
         }
     }
 
@@ -152,6 +157,36 @@ impl PropQueue {
         None
     }
 
+    /// Start running idempotent instance `p`, which has just been dequeued:
+    /// until [`end_run`](Self::end_run), enqueuing it is a no-op, since its
+    /// own inferences create no work for it. Its family asks
+    /// [`is_running`](Self::is_running) to drop the events it would store for
+    /// it too.
+    ///
+    /// Membership is what `enqueue` tests, so marking `p` a member costs the
+    /// suppression nothing on the enqueue path; `queued` is not counted.
+    #[inline]
+    pub fn begin_run(&mut self, p: PropId) {
+        debug_assert_eq!(self.running, NO_RUN, "one instance runs at a time");
+        let fresh = self.member.insert(p.0 as usize);
+        debug_assert!(fresh, "a running instance is not in the queue");
+        self.running = p.0;
+    }
+
+    /// Stop running `p`: it can be enqueued again.
+    #[inline]
+    pub fn end_run(&mut self, p: PropId) {
+        debug_assert_eq!(self.running, p.0);
+        self.member.remove(p.0 as usize);
+        self.running = NO_RUN;
+    }
+
+    /// Whether `p` is the idempotent instance being run.
+    #[inline]
+    pub fn is_running(&self, p: PropId) -> bool {
+        self.running == p.0
+    }
+
     pub fn is_empty(&self) -> bool {
         self.queued == 0
     }
@@ -171,6 +206,7 @@ impl PropQueue {
         }
         self.nonempty = 0;
         self.queued = 0;
+        debug_assert_eq!(self.running, NO_RUN, "cleared while an instance runs");
         if self.member.clear() {
             self.stale.fill(0);
         }
@@ -223,6 +259,23 @@ mod tests {
         assert_eq!(q.dequeue(), Some(p(0)));
         assert_eq!(q.dequeue(), None);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn a_running_instance_is_not_enqueued_again() {
+        let mut q = PropQueue::new(3, 1);
+        q.enqueue(p(1), 0);
+        assert_eq!(q.dequeue(), Some(p(1)));
+        q.begin_run(p(1));
+        assert!(q.is_running(p(1)) && !q.is_running(p(2)));
+        q.enqueue(p(1), 0); // its own event: dropped
+        q.enqueue(p(2), 0);
+        q.end_run(p(1));
+        assert_eq!(q.dequeue(), Some(p(2)));
+        assert_eq!(q.dequeue(), None);
+        assert!(q.is_empty());
+        q.enqueue(p(1), 0); // after the run, as usual
+        assert_eq!(q.dequeue(), Some(p(1)));
     }
 
     #[test]

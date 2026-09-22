@@ -453,26 +453,39 @@ rows. It is checked again at every solve against the rows as they are then, and
 a group that no longer fits is propagated row by row. The declared tables form
 one group propagator.
 
-On the root trail the table runs bound consistency on each member row. Above
-the root, tuple indicators are ordinary trail variables and take virtual seeds
-like any other variable; they have no column in the working matrix. A tuple is
-*removed* when its indicator is fixed to 0. Each row keeps a residual support, a
-tuple that is not removed, and looks for a new one circularly from the old one
-when that tuple is removed. The table
+The table propagates each cost function as one instance, with the same
+algorithm on the root trail and above it. Tuple indicators are ordinary trail
+variables and take virtual seeds like any other variable; they have no column
+in the working matrix. A tuple is *removed* when its indicator is fixed to 0.
+Each row keeps a residual support, a tuple that is not removed. A run of a cost
+function takes the tuples fixed to 1 and the value indicators fixed to 0 since
+it last ran (at the start of a pass, its seeded lists; in a full root closure,
+the whole trail), and
 
-- fixes the free tuple indicators of a row to 0 when its value indicator is
-  fixed to 0 (rule `REMOVE`, reason: the row), and reports a conflict if one is
-  already 1;
-- fixes `x_{k,a}` to 0 when its row has no support left (rule `SUPPORT`,
-  explained), and reports an explained conflict if it is already 1;
-- fixes the value indicators of a tuple's rows to 1 when the tuple is seeded to
-  1 (rule `TUPLE`, reason: the row), and reports a conflict if one is already 0.
+1. fixes the value indicators of a tuple at 1 to 1 (rule `TUPLE`, reason: the
+   row), and reports a conflict if one is already 0;
+2. fixes the free tuple indicators of a row to 0 when its value indicator is 0
+   (rule `REMOVE`, reason: the row), and reports a conflict if one is already
+   1;
+3. sweeps every row whose value is not 0, looking for a new support circularly
+   from the old one when that tuple is removed, and fixes `x_{k,a}` to 0 when
+   its row has none left (rule `SUPPORT`, explained), or reports an explained
+   conflict if it is already 1;
+4. when every value left has the same support `t` and no row is blocked, `t`
+   is the only tuple left: if a row of `t` has its value at 1, fixes `y_t` to 1
+   (rule `TUPLE_FIXED`, reason: that row, whose other tuples are all 0) and
+   applies step 1 to it.
 
-A tuple is never fixed to 1 above the root. With the normalization rows
-`Σ_a x_{v,a} = 1`, the value indicators fixed are those bound consistency on
-the marginalization rows fixes; the tuple indicator that a row's last support
-would force to 1 is left free. Without the normalization rows the table
-deduces less.
+A value is removed in step 3 only when all its tuples are already removed, so a
+run removes no tuple another row relies on, and one run is the cost function's
+fixpoint: the run ignores its own fixings. In the root closure every fixing is
+recorded as bound consistency on its reason row, and a value with no support at
+1 is an undershoot of its row. A cost function whose positions lack the
+normalization rows `Σ_a x_{v,a} = 1` is propagated row by row: with them, the
+table deduces everything bound consistency on the marginalization rows deduces,
+and a debug build checks this after every root closure. Above the root, step 4
+changes no value (the normalization rows force them all); it names the one
+tuple left.
 
 The seeds change only for the variables an EPT step touches. The table keeps,
 in step with them, each row's support over the root closure and the seeds, the

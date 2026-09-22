@@ -173,6 +173,15 @@ pub trait PropagatorKind {
     /// Run instance `p`. Returns the first conflict found.
     fn propagate(&mut self, p: PropId, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)>;
 
+    /// Whether instance `p` is idempotent: its own inferences create no new
+    /// work for itself. The engine then suppresses its self-events while it
+    /// runs ([`PropQueue::begin_run`]); a family should not store them either.
+    fn idempotent(&self, p: PropId) -> bool;
+
+    /// Debug builds: check that the root closure on `trail` is closed under
+    /// bound consistency on every owned row that is not blocked.
+    fn check_root_closure(&self, _trail: &Trail, _rc: &ReducedCosts) {}
+
     /// Re-run a recorded propagation of kind `rule` on owned row `c`.
     fn replay(
         &mut self,
@@ -528,6 +537,15 @@ impl Propagators {
         }
     }
 
+    /// Debug builds: check every family's root closure on `trail`.
+    pub fn check_root_closure(&self, trail: &Trail, rc: &ReducedCosts) {
+        if cfg!(debug_assertions) {
+            for kind in &self.families.kinds {
+                kind.check_root_closure(trail, rc);
+            }
+        }
+    }
+
     pub fn explain(
         &self,
         c: ConstraintId,
@@ -587,7 +605,14 @@ impl Families {
     ) -> Option<(ConstraintId, ConflictKind)> {
         let index = self.family_of(p);
         let start = io.trail.len();
+        let idempotent = self.kinds[index].idempotent(p);
+        if idempotent {
+            io.queue.begin_run(p);
+        }
         let conflict = self.kinds[index].propagate(p, io);
+        if idempotent {
+            io.queue.end_run(p);
+        }
         self.notify_others(index, io, start);
         conflict
     }

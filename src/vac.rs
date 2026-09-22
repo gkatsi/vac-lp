@@ -1016,6 +1016,7 @@ fn propagate_BC_to_fixpoint(
             PropResult::Conflict { constraint, kind } => return Some((constraint, kind)),
         }
     }
+    groups.check_root_closure(trail, rc);
     None
 }
 

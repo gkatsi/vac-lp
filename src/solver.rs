@@ -991,7 +991,9 @@ impl Solver {
     /// the bound, the duals and the proof log still refer to the rows. A later
     /// [`modify_constraint`](Self::modify_constraint) or
     /// [`decompose_slack`](Self::decompose_slack) that breaks these conditions
-    /// makes the solver propagate the group row by row again.
+    /// makes the solver propagate the group row by row again. So does a
+    /// position without a normalization row `Σ_a x_{k,a} = 1` over all its
+    /// value indicators, which is checked at each solve rather than here.
     ///
     /// # Errors
     /// [`MisuseError::UnknownConstraint`] for an unknown row, or
@@ -1151,6 +1153,46 @@ impl Solver {
         Ok(internal)
     }
 
+    /// Whether every position of a resolved table group has a normalization
+    /// row `Σ_a x_{v,a} = 1`: an equality with right-hand side 1 and unit
+    /// coefficients over every value indicator of the position (and possibly
+    /// values with no member row). The table propagator is as strong as bound
+    /// consistency on its rows only together with these rows, so a group
+    /// without them is propagated row by row.
+    fn has_normalization_rows(
+        &self,
+        positions: &[Vec<ConstraintId>],
+        var_index: &crate::sparse::VariableIndex,
+        scanned: &mut u64,
+    ) -> bool {
+        let value_var = |c: ConstraintId| {
+            self.matrix
+                .row(c)
+                .find(|&(_, a)| a == -1)
+                .map(|(j, _)| j)
+                .expect("a marginalization row has a value indicator")
+        };
+        positions.iter().all(|rows| {
+            let Some(&first) = rows.first() else {
+                return true;
+            };
+            let values: HashSet<VarId> = rows.iter().map(|&c| value_var(c)).collect();
+            *scanned += rows.len() as u64;
+            var_index.constraints_of(value_var(first)).any(|c| {
+                *scanned += self.matrix.row_len(c) as u64;
+                self.matrix.is_equality(c)
+                    && self.matrix.rhs(c) == 1
+                    && self.matrix.row(c).all(|(_, a)| a == 1)
+                    && self
+                        .matrix
+                        .row(c)
+                        .filter(|(j, _)| values.contains(j))
+                        .count()
+                        == values.len()
+            })
+        })
+    }
+
     /// Run VAC from the current state. Resets the tick counter.
     pub fn solve(&mut self) -> SolveResult {
         self.solve_impl(&mut |_| {})
@@ -1182,13 +1224,23 @@ impl Solver {
             let degree = |var: VarId| var_index.degree(var);
             let mut owned = Vec::new();
             let mut scanned = 0u64;
-            // A group the rows no longer support is propagated row by row.
+            // A group the rows no longer support, or without normalization
+            // rows, is propagated row by row.
             let groups: Vec<_> = self
                 .table_groups
                 .iter()
                 .filter_map(|group| {
-                    self.resolve_table_group(group, &degree, &mut owned, &mut scanned)
-                        .ok()
+                    let resolved = self
+                        .resolve_table_group(group, &degree, &mut owned, &mut scanned)
+                        .ok()?;
+                    if !self.has_normalization_rows(&resolved, &var_index, &mut scanned) {
+                        // Leave the rows to the row propagators.
+                        for &ic in resolved.iter().flatten() {
+                            owned[ic.0 as usize] = false;
+                        }
+                        return None;
+                    }
+                    Some(resolved)
                 })
                 .collect();
             charge_span!(

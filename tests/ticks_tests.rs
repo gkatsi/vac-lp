@@ -109,9 +109,9 @@ fn cost_constants_nonzero() {
     assert!(costs::TABLE_BASE_ALPHA > 0);
     assert!(costs::TABLE_PATCH_ALPHA > 0);
     assert!(costs::TABLE_PASS_ALPHA > 0);
-    assert!(costs::TABLE_KILL_ALPHA > 0);
+    assert!(costs::TABLE_SWEEP_ALPHA > 0);
     assert!(costs::TABLE_SUPPORT_ALPHA > 0);
-    assert!(costs::TABLE_ROOT_ALPHA > 0);
+    assert!(costs::TABLE_TUPLE_ALPHA > 0);
     assert!(costs::TABLE_EXPLAIN_ALPHA > 0);
     assert!(costs::TABLE_REPLAY_ALPHA > 0);
     assert!(costs::TABLE_VALIDATE_ALPHA > 0);

@@ -443,16 +443,23 @@ fn a_member_row_that_stops_marginalizing_dissolves_its_group() {
 }
 
 #[test]
-fn the_root_closure_revisits_a_row_after_a_later_row_fixes_its_tuple() {
+fn the_root_closure_fixes_the_only_tuple_left_and_its_values() {
     // One tuple `y` over value indicators `x0` (position 0) and `x3` (position
-    // 1), with `x3 = 1`. The row of `x3` forces `y` to 1 after the row of `x0`
-    // has been processed; that row must run again to force `x0`.
+    // 1), with `x3 = 1`. `y` is the only tuple left, and the row of `x3` fixes
+    // it to 1; `y` then fixes `x0`, whose row the sweep has already passed.
     let mut solver = Solver::with_budget(u64::MAX);
     let x: Vec<VarId> = [3, 0, 0, 0]
         .iter()
         .map(|&o| solver.add_variable(o).unwrap())
         .collect();
     solver.add_constraint(&[(x[3], 1)], 1, true).unwrap();
+    // Normalization rows: without them the group is propagated row by row.
+    solver
+        .add_constraint(&[(x[0], 1), (x[1], 1)], 1, true)
+        .unwrap();
+    solver
+        .add_constraint(&[(x[2], 1), (x[3], 1)], 1, true)
+        .unwrap();
     let y = solver.add_variable(0).unwrap();
     let c1 = solver
         .add_constraint(&[(y, 1), (x[0], -1)], 0, true)

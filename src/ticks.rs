@@ -299,25 +299,26 @@ pub mod costs {
     /// changed (and per entry its support search tests), and per row of a value
     /// indicator seeded to 0.
     pub const TABLE_PATCH_ALPHA: u64 = 8;
-    /// Pass start: α per listed row or tuple filtered and acted on.
+    /// Pass start: α per listed row or tuple filtered and acted on, and in a
+    /// full root closure per tuple and row of a group scanned for a fixing.
     pub const TABLE_PASS_ALPHA: u64 = 2;
     /// Tuple removal: α per tuple entry of a row whose value indicator is fixed
     /// to 0, a trail lookup and, for a free tuple, a trail push.
     pub const TABLE_REMOVE_ALPHA: u64 = 3;
-    /// Support check after a removal: α per tuple entry visited, a scattered
-    /// read of the other row's support.
-    pub const TABLE_KILL_ALPHA: u64 = 3;
+    /// Support sweep: α per member row visited, a lookup of its value
+    /// indicator and of its support's tuple indicator. Uncalibrated.
+    pub const TABLE_SWEEP_ALPHA: u64 = 3;
+    /// A tuple fixed to 1: α per scope position, a trail lookup of the value
+    /// indicator and, when it is free, a trail push. Uncalibrated.
+    pub const TABLE_TUPLE_ALPHA: u64 = 3;
     /// Support search: α per tuple entry tested, a trail lookup of its tuple
     /// indicator.
     pub const TABLE_SUPPORT_ALPHA: u64 = 4;
-    /// Root closure: α per tuple entry of a marginalization row scanned for
-    /// bound consistency on the root trail.
-    pub const TABLE_ROOT_ALPHA: u64 = 3;
     /// Explanation: α per tuple indicator of a row examined for cancellation
     /// against the reason of its removal.
     pub const TABLE_EXPLAIN_ALPHA: u64 = 4;
-    /// Guided replay of a value fixed to 1: α per tuple entry of the reason row
-    /// scanned for a tuple fixed to 1.
+    /// Guided replay of a value or a tuple fixed to 1: α per tuple entry of the
+    /// reason row scanned for a tuple fixed to 1, or for the one tuple left.
     pub const TABLE_REPLAY_ALPHA: u64 = 2;
     /// Table DAC: α per tuple entry visited while computing the costs to
     /// project and the extensions that make room for them. Uncalibrated.

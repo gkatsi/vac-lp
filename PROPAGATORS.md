@@ -1109,3 +1109,47 @@ Fifth round:
   row read it. The index duplicates it at 8 bytes per member row.
 - No `EventMask`/`interest` yet: there is one event kind until the rc event
   of step 7, and the table filters by value and mode inside `notify`.
+
+**Step 5** (not bit-identical; bounds equal or higher on all twelve WCSP
+instances, NOTEBOOK.md "One table algorithm at the root and above it").
+
+- `PropQueue::begin_run`/`end_run`/`is_running`: an idempotent instance is
+  marked queued while it runs, so its own `enqueue` is a no-op; the engine
+  wraps `propagate` in them when `PropagatorKind::idempotent(p)`. The table
+  also drops its own events in `notify` (`queue.is_running(w.prop)`), so its
+  delta does not grow while it walks it.
+- The table's `propagate` is §6 steps 1–4 at both levels; `root_group`,
+  `root_row`, `working_group`, `remove_row_tuples`, the `running` field and
+  `row_pending` are gone. The delta is one list per group, rows plain and
+  tuples tagged with `TUPLE_BIT`; a replayed fixing is not suppressed, so it
+  lands in the delta and wakes the group. In the root closure the fixings are
+  `Bound` and a support conflict is an `Undershoot` of its row.
+- `notify` events: tuple at 1 → delta; tuple at 0 → wake only (the sweep
+  reads it); value at 0 → delta; value at 1 → wake, root closure only.
+- A full root closure (`begin_root(true)`) marks every group `pass_start` and
+  reads its tuples at 1 and values at 0 off the trail.
+- `RULE_TUPLE_FIXED` with `replay_tuple_fixed`. §6.1's reason is checked by a
+  `debug_assert` (the reason row's other tuples are 0).
+- A group without a normalization row per position is propagated row by row,
+  checked at solve time only (`Solver::has_normalization_rows`), so the
+  declaration API and the fuzzer's mirror are unchanged.
+  `the_root_closure_revisits_a_row_…` had none; it gains them and is renamed
+  `the_root_closure_fixes_the_only_tuple_left_and_its_values`.
+- `PropagatorKind::check_root_closure`: in debug builds, after a root closure
+  with no conflict, no unblocked member row admits a bound-consistency
+  deduction. This is §9's "delete `root_row` once the closure check agrees";
+  the check stays as the permanent debug assertion.
+- Ticks: `TABLE_KILL_ALPHA` and `TABLE_ROOT_ALPHA` are gone;
+  `TABLE_SWEEP_ALPHA` (per row swept) and `TABLE_TUPLE_ALPHA` (per value of a
+  tuple at 1) are new and uncalibrated; the full root pass charges
+  `TABLE_PASS_ALPHA` per tuple and row scanned.
+- `zero_rows` stays as the pass-start wake list, as §6 planned; it is not
+  consulted otherwise.
+- A removed tuple is pushed straight onto the trail, not through `Io::push`
+  and `notify_own`: it has no column, and its one watcher is the running
+  group. Through the generic path the working propagation ran at 5.9 ns/tick
+  (average 1.38); pushed directly, 1.6 against 1.17. A fixed value indicator
+  keeps `notify_own` during the run: it wakes the other groups over the same
+  variable.
+- The `vac-calibrate` check §7 asked for after this step: in the band; no
+  constant re-priced.

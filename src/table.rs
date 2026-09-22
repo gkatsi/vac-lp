@@ -12,30 +12,35 @@
 //! cost functions (a *group* per cost function) and propagates them as a
 //! table instead of row by row, as a [`PropagatorKind`].
 //!
-//! **Root closure.** On the root trail the group propagates bound consistency
-//! on each member row, to the row's own fixpoint, with reason the row itself.
-//! Tuple indicators are ordinary trail variables there.
+//! **Propagation.** One instance per group, with the same algorithm on the
+//! root trail and above it. Every variable of a group is an ordinary trail
+//! variable, and virtual seeds fix tuple indicators like any other variable
+//! (`rc0 ≥ θ` → 1, `rc1 ≥ θ` → 0). A tuple is *removed* when its indicator is
+//! fixed to 0. Each row keeps a residual support, an entry whose tuple is not
+//! removed, found by a circular search from the previous one. A run of a
+//! group takes its delta (the tuples fixed to 1 and the value indicators fixed
+//! to 0 since it last ran, plus the seeded lists at the start of a pass, or the
+//! whole trail in a full root closure) and
 //!
-//! **Working propagation.** Above the root, every variable of a group is an
-//! ordinary trail variable, and virtual seeds fix tuple indicators like any
-//! other variable (`rc0 ≥ θ` → 1, `rc1 ≥ θ` → 0). A tuple is *removed* when its
-//! indicator is fixed to 0. Each row keeps a residual support, an entry whose
-//! tuple is not removed, found by a circular search from the previous one. The
-//! group
+//! 1. fixes the values of a tuple at 1 to 1 ([`RULE_TUPLE`]; reason: the row);
+//! 2. fixes the tuples of a row to 0 when its value indicator is 0
+//!    ([`RULE_REMOVE`]; reason: the row);
+//! 3. sweeps every row, and fixes a value indicator to 0 when its row has no
+//!    support left ([`RULE_SUPPORT`], explained; reason: the row plus, for each
+//!    tuple removed above the root, the reason row of its removal, so that the
+//!    tuples cancel);
+//! 4. when every value left has the same support, which is then the only
+//!    tuple left, fixes it to 1 through a row whose value is 1
+//!    ([`RULE_TUPLE_FIXED`]; reason: that row, whose other tuples are 0), and
+//!    applies step 1 to it.
 //!
-//! - fixes the tuples of a row to 0 when its value indicator is fixed to 0
-//!   ([`RULE_REMOVE`]; reason: the row);
-//! - fixes a value indicator to 0 when its row has no support left
-//!   ([`RULE_SUPPORT`], explained; reason: the row plus, for each tuple
-//!   removed above the root, the reason row of its removal, so that the tuples
-//!   cancel);
-//! - fixes a value indicator to 1 when a tuple of its row is fixed to 1
-//!   ([`RULE_TUPLE`]; reason: the row).
-//!
-//! Together with the normalization rows `Σ_a x_{v,a} = 1`, these rules deduce
-//! every value indicator that bound consistency on the marginalization rows
-//! deduces. A tuple indicator that a row's last support would force to 1 is left
-//! free: the value indicators it would force follow from the normalization rows.
+//! Step 3 removes a value only when all its tuples are already removed, so one
+//! run is the group's fixpoint, and the group ignores its own fixings while it
+//! runs. In the root closure every fixing is recorded as bound consistency on
+//! its reason row. Together with the normalization rows `Σ_a x_{v,a} = 1`,
+//! which the solver requires of a group, these rules deduce everything bound
+//! consistency on the marginalization rows deduces; a debug build checks it
+//! after every root closure.
 //!
 //! **Base.** The virtual seeds change only for the variables an EPT step
 //! touches, so the group keeps, in step with them, each row's support over the
@@ -64,8 +69,8 @@ use crate::ticks::{
     TickCounter,
     costs::{
         TABLE_BASE_ALPHA, TABLE_BUILD_ALPHA, TABLE_DAC_ALPHA, TABLE_EXPLAIN_ALPHA,
-        TABLE_KILL_ALPHA, TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA,
-        TABLE_REPLAY_ALPHA, TABLE_ROOT_ALPHA, TABLE_SUPPORT_ALPHA,
+        TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA, TABLE_REPLAY_ALPHA,
+        TABLE_SUPPORT_ALPHA, TABLE_SWEEP_ALPHA, TABLE_TUPLE_ALPHA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -75,6 +80,8 @@ const NONE: u32 = u32::MAX;
 /// Payload of a table's watch on its group of tuple indicators, where a
 /// value-indicator watch carries its member row.
 const TUPLE_WATCH: u32 = u32::MAX;
+/// Tags a tuple in a pending list, whose other entries are rows.
+const TUPLE_BIT: u32 = 1 << 31;
 
 /// Rule tag: the tuples of a row whose value indicator is 0 are fixed to 0.
 pub const RULE_REMOVE: u8 = 0;
@@ -82,10 +89,15 @@ pub const RULE_REMOVE: u8 = 0;
 pub const RULE_SUPPORT: u8 = 1;
 /// Rule tag: a value with a tuple fixed to 1 is fixed to 1.
 pub const RULE_TUPLE: u8 = 2;
+/// Rule tag: the one tuple left in a row whose value is 1 is fixed to 1.
+pub const RULE_TUPLE_FIXED: u8 = 3;
 
 const REMOVE: PropagationKind = PropagationKind::Group { rule: RULE_REMOVE };
 const SUPPORT: PropagationKind = PropagationKind::GroupExplained { rule: RULE_SUPPORT };
 const TUPLE: PropagationKind = PropagationKind::Group { rule: RULE_TUPLE };
+const TUPLE_FIXED: PropagationKind = PropagationKind::Group {
+    rule: RULE_TUPLE_FIXED,
+};
 const NO_SUPPORT: ConflictKind = ConflictKind::GroupExplained { rule: RULE_SUPPORT };
 
 /// The declared tables of a model, their virtual base and their propagation
@@ -148,22 +160,18 @@ pub struct TableGroups {
     group_listed: Vec<bool>,
 
     // ── Events ───────────────────────────────────────────────────────────────
-    /// Root closure (bound consistency on the member rows) rather than the
-    /// working propagation.
+    /// Root closure rather than the working propagation.
     root_mode: bool,
     /// PropId of group 0; group `g` is instance `first_prop + g`.
     first_prop: u32,
-    /// The group being run, or `NONE`. It is not enqueued again while it runs:
-    /// its own events land in its `pending` list, which it is walking.
-    running: u32,
-    /// Rows to process, per group: in root mode rows with a newly fixed
-    /// variable, otherwise rows whose value indicator is fixed to 0. A list is
-    /// valid only for the groups in `pending_valid`, and is emptied lazily when
-    /// its group first gets work in a pass.
+    /// The delta of each group since it last ran: the rows whose value
+    /// indicator was fixed to 0, and the tuples fixed to 1 (tagged with
+    /// `TUPLE_BIT`). A list is valid only for the groups in `pending_valid`,
+    /// and is emptied lazily when its group first gets work in a pass.
     pending: Vec<Vec<u32>>,
     pending_valid: StampSet<u32>,
-    row_pending: StampSet<u32>,
-    /// The groups that still have to act on their virtual base in this pass.
+    /// The groups whose next run starts from their virtual base (in the root
+    /// closure, from the whole trail).
     pass_start: StampSet<u32>,
 
     // ── DAC scratch ──────────────────────────────────────────────────────────
@@ -184,7 +192,6 @@ impl TableGroups {
             group_tuple_start: vec![0],
             row_entry_start: vec![0],
             tuple_entry_start: vec![0],
-            running: NONE,
             ..Self::default()
         }
     }
@@ -318,6 +325,7 @@ impl TableGroups {
 
         let num_groups = s.num_groups();
         let num_tuples = s.tuple_var.len();
+        assert!(num_tuples < TUPLE_BIT as usize, "too many tuples");
         s.support = vec![NONE; num_rows];
         s.zero_rows = vec![Vec::new(); num_groups];
         s.in_zero = vec![false; num_rows];
@@ -328,7 +336,6 @@ impl TableGroups {
         s.group_listed = vec![false; num_groups];
         s.pending = vec![Vec::new(); num_groups];
         s.pending_valid = StampSet::new(num_groups);
-        s.row_pending = StampSet::new(num_rows);
         s.pass_start = StampSet::new(num_groups);
         s.dac_tuple_cost = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
         s.dac_rest = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
@@ -377,6 +384,16 @@ impl TableGroups {
     }
 
     #[inline]
+    fn group_rows(&self, g: u32) -> std::ops::Range<usize> {
+        self.group_row_start[g as usize] as usize..self.group_row_start[g as usize + 1] as usize
+    }
+
+    #[inline]
+    fn group_tuples(&self, g: u32) -> std::ops::Range<usize> {
+        self.group_tuple_start[g as usize] as usize..self.group_tuple_start[g as usize + 1] as usize
+    }
+
+    #[inline]
     fn row_entries(&self, r: u32) -> std::ops::Range<usize> {
         self.row_entry_start[r as usize] as usize..self.row_entry_start[r as usize + 1] as usize
     }
@@ -394,28 +411,6 @@ impl TableGroups {
     // ── Events ───────────────────────────────────────────────────────────────
 
     #[inline]
-    fn mark_pending(&mut self, r: u32, queue: &mut PropQueue) {
-        if !self.row_pending.insert(r as usize) {
-            return;
-        }
-        let g = self.row_group[r as usize];
-        self.enqueue_group(g, queue);
-        self.pending[g as usize].push(r);
-    }
-
-    /// Schedule group `g`, unless it is the one running, and make its pending
-    /// list valid for this pass.
-    #[inline]
-    fn enqueue_group(&mut self, g: u32, queue: &mut PropQueue) {
-        if self.pending_valid.insert(g as usize) {
-            self.pending[g as usize].clear();
-        }
-        if g != self.running {
-            queue.enqueue(PropId(self.first_prop + g), GROUP_LEVEL);
-        }
-    }
-
-    #[inline]
     fn list_group(&mut self, g: u32) {
         if !self.group_listed[g as usize] {
             self.group_listed[g as usize] = true;
@@ -423,26 +418,42 @@ impl TableGroups {
         }
     }
 
+    /// Schedule group `g` and make its pending list valid for this pass.
+    #[inline]
+    fn enqueue_group(&mut self, g: u32, queue: &mut PropQueue) {
+        if self.pending_valid.insert(g as usize) {
+            self.pending[g as usize].clear();
+        }
+        queue.enqueue(PropId(self.first_prop + g), GROUP_LEVEL);
+    }
+
     /// Deliver the fixing of `j` to `value` to this family's `watches` on `j`
-    /// or on its group.
+    /// or on its group. A group ignores its own fixings while it runs, since
+    /// one run reaches its fixpoint. Otherwise
     ///
-    /// In root mode every fixing of a member variable schedules its rows. In the
-    /// working propagation only a value indicator fixed to 0 is an event: it
-    /// removes the tuples of its rows.
+    /// - a tuple fixed to 1 is recorded, and a tuple fixed to 0 wakes the group
+    ///   for its support sweep;
+    /// - a value indicator fixed to 0 is recorded;
+    /// - a value indicator fixed to 1 wakes the group in the root closure only,
+    ///   where it may leave a single tuple to fix to 1.
     #[inline]
     fn notify(&mut self, j: VarId, value: bool, watches: &[Watch], queue: &mut PropQueue) {
         for w in watches {
+            if queue.is_running(w.prop) {
+                continue;
+            }
+            let g = w.prop.0 - self.first_prop;
             if w.data == TUPLE_WATCH {
-                // A tuple indicator: its rows are the entries of its tuple.
-                if self.root_mode {
+                self.enqueue_group(g, queue);
+                if value {
                     let t = self.tuple_of_var[j.0 as usize];
-                    for i in self.tuple_entry_range(t) {
-                        let r = self.entry_row[self.tuple_entries[i] as usize];
-                        self.mark_pending(r, queue);
-                    }
+                    self.pending[g as usize].push(t | TUPLE_BIT);
                 }
-            } else if self.root_mode || !value {
-                self.mark_pending(w.data, queue);
+            } else if !value {
+                self.enqueue_group(g, queue);
+                self.pending[g as usize].push(w.data);
+            } else if self.root_mode {
+                self.enqueue_group(g, queue);
             }
         }
     }
@@ -479,8 +490,7 @@ impl TableGroups {
             );
         }
         for g in 0..self.num_groups() {
-            let tuples = self.group_tuple_start[g] as usize..self.group_tuple_start[g + 1] as usize;
-            let group = reg.group(tuples.map(|t| self.tuple_var[t]));
+            let group = reg.group(self.group_tuples(g as u32).map(|t| self.tuple_var[t]));
             let prop = PropId(self.first_prop + g as u32);
             reg.watch_group(
                 group,
@@ -495,21 +505,20 @@ impl TableGroups {
     /// Forget the work scheduled in the previous pass, in O(1). Its queue
     /// entries were discarded with the queue.
     fn reset_events(&mut self) {
-        self.running = NONE;
         self.pending_valid.clear();
-        self.row_pending.clear();
         self.pass_start.clear();
     }
 
-    /// Start a root closure pass. With `all`, every member row is scheduled
-    /// (the closure is rebuilt from scratch); otherwise only rows touched by
-    /// later [`notify_fix`](Self::notify_fix) calls are.
+    /// Start a root closure pass. With `all`, every group is scheduled for a
+    /// full pass over the trail (the closure is rebuilt from scratch);
+    /// otherwise only groups woken by later fixings are, with those fixings.
     fn begin_root(&mut self, all: bool, queue: &mut PropQueue) {
         self.reset_events();
         self.root_mode = true;
         if all {
-            for r in 0..self.num_rows() as u32 {
-                self.mark_pending(r, queue);
+            for g in 0..self.num_groups() as u32 {
+                self.pass_start.insert(g as usize);
+                self.enqueue_group(g, queue);
             }
         }
     }
@@ -568,28 +577,26 @@ impl TableGroups {
         );
     }
 
-    /// Process the scheduled work of group instance `p`: bound consistency on
-    /// its rows in root mode, table propagation otherwise. Returns the first
-    /// conflict found.
+    /// Run group instance `p` once, which reaches the group's fixpoint (see the
+    /// module documentation). Returns the first conflict found.
     fn propagate(&mut self, p: PropId, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
         crate::trace_scope!("table_propagate");
         let g = p.0 - self.first_prop;
         debug_assert!(self.pending_valid.contains(g as usize));
-        self.running = g;
-        let conflict = if self.root_mode {
-            self.root_group(g, io)
-        } else {
-            self.working_group(g, io)
-        };
-        self.running = NONE;
-        if conflict.is_some() {
-            return conflict;
-        }
-        for &r in &self.pending[g as usize] {
-            self.row_pending.remove(r as usize);
-        }
+        let result = self.run_group(g, io);
         self.pending[g as usize].clear();
-        None
+        result.err()
+    }
+
+    /// The kind of a fixing made under `rule`: in the root closure every
+    /// fixing is bound consistency on its reason row.
+    #[inline]
+    fn kind(&self, kind: PropagationKind) -> PropagationKind {
+        if self.root_mode {
+            PropagationKind::Bound
+        } else {
+            kind
+        }
     }
 
     fn force(
@@ -602,103 +609,272 @@ impl TableGroups {
         antecedent_end: u32,
     ) {
         let c = self.row_constraint[r as usize];
+        let kind = self.kind(kind);
         crate::debug_eprintln!("[TABLE] C{} ({:?}) → x{}={}", c.0, kind, j.0, value as u8);
         io.push(j, value, c, kind, antecedent_end);
+        // A value indicator is shared by every group over its variable.
         self.notify_own(j, value, io.watches, io.queue);
     }
 
-    // ── Root closure ─────────────────────────────────────────────────────────
+    fn run_group(&mut self, g: u32, io: &mut Io<'_>) -> Result<(), (ConstraintId, ConflictKind)> {
+        let gi = g as usize;
+        let full = self.pass_start.contains(gi);
+        if full {
+            self.pass_start.remove(gi);
+            let scanned = if self.root_mode {
+                (self.group_tuples(g).len() + self.group_rows(g).len()) as u64
+            } else {
+                (self.zero_rows[gi].len() + self.one_tuples[gi].len() + self.seed_rows[gi].len())
+                    as u64
+            };
+            charge_span!(
+                io.ticks,
+                TABLE_PASS_ALPHA * scanned,
+                "table_pass_start",
+                items = scanned
+            );
+        }
 
-    fn root_group(&mut self, g: u32, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
-        let mut cursor = 0;
-        while cursor < self.pending[g as usize].len() {
-            let r = self.pending[g as usize][cursor];
-            cursor += 1;
-            // Off the schedule before it runs, so a fixing made by a later row
-            // of this group schedules it again.
-            self.row_pending.remove(r as usize);
-            if let Some(conflict) = self.root_row(r, io) {
-                return Some(conflict);
+        // 1. Tuples at 1 fix their values to 1: on a full pass the tuples
+        //    seeded to 1 (in the root closure, every tuple at 1), then those
+        //    fixed since the group last ran. First, because a tuple at 1 can
+        //    meet a value at 0 at pass start.
+        if full {
+            if self.root_mode {
+                for t in self.group_tuples(g) {
+                    if io.trail.value(self.tuple_var[t]) == Some(true) {
+                        self.fix_tuple_values(t as u32, io)?;
+                    }
+                }
+            } else {
+                for i in 0..self.one_tuples[gi].len() {
+                    self.fix_tuple_values(self.one_tuples[gi][i], io)?;
+                }
             }
         }
-        None
+        for i in 0..self.pending[gi].len() {
+            let entry = self.pending[gi][i];
+            if entry & TUPLE_BIT != 0 {
+                self.fix_tuple_values(entry & !TUPLE_BIT, io)?;
+            }
+        }
+
+        // 2. Values at 0 remove their tuples: on a full pass the values seeded
+        //    to 0 (in the root closure, every value at 0), then those fixed
+        //    since the group last ran.
+        if full {
+            if self.root_mode {
+                for r in self.group_rows(g) {
+                    if io.trail.value(self.row_value_var[r]) == Some(false) {
+                        self.remove_tuples(r as u32, io)?;
+                    }
+                }
+            } else {
+                for i in 0..self.seed_rows[gi].len() {
+                    self.remove_tuples(self.seed_rows[gi][i], io)?;
+                }
+            }
+        }
+        for i in 0..self.pending[gi].len() {
+            let entry = self.pending[gi][i];
+            if entry & TUPLE_BIT == 0 {
+                self.remove_tuples(entry, io)?;
+            }
+        }
+
+        // 3. One sweep over the rows: a value with no tuple left is fixed to 0.
+        //    `single` stays true while every value left has the same support.
+        let rows = self.group_rows(g);
+        let visited = rows.len() as u64;
+        let mut tested: u64 = 0;
+        let mut single = true;
+        let mut last = NONE;
+        let mut result = Ok(());
+        for r in rows.map(|r| r as u32) {
+            if self.blocked(io.rc, r) {
+                // A blocked row removes no tuple, so a tuple left may not be
+                // the only one.
+                single = false;
+                continue;
+            }
+            let ri = r as usize;
+            let x = self.row_value_var[ri];
+            let v = io.trail.value(x);
+            if v == Some(false) {
+                continue;
+            }
+            let mut s = self.support[ri];
+            if s == NONE
+                || io
+                    .trail
+                    .value(self.tuple_var[self.entry_tuple[s as usize] as usize])
+                    == Some(false)
+            {
+                s = self.find_support(r, s, io.trail, &mut tested);
+                if s == NONE {
+                    if v.is_none() {
+                        let end = io.trail_end();
+                        self.force(io, x, false, r, SUPPORT, end);
+                        continue;
+                    }
+                    let kind = if self.root_mode {
+                        ConflictKind::Undershoot
+                    } else {
+                        NO_SUPPORT
+                    };
+                    result = Err((self.row_constraint[ri], kind));
+                    break;
+                }
+                self.support[ri] = s;
+            }
+            let t = self.entry_tuple[s as usize];
+            if last != NONE && t != last {
+                single = false;
+            }
+            last = t;
+        }
+        charge_span!(
+            io.ticks,
+            TABLE_SWEEP_ALPHA * visited,
+            "table_sweep",
+            items = visited
+        );
+        charge_span!(
+            io.ticks,
+            TABLE_SUPPORT_ALPHA * tested,
+            "table_support_search",
+            items = tested
+        );
+        result?;
+
+        // 4. A tuple that supports every value left is the only tuple left: fix
+        //    it to 1 through a row whose value is already 1, then its values.
+        if single && last != NONE && io.trail.value(self.tuple_var[last as usize]).is_none() {
+            let reason = self
+                .tuple_entry_range(last)
+                .map(|i| self.entry_row[self.tuple_entries[i] as usize])
+                .find(|&r| io.trail.value(self.row_value_var[r as usize]) == Some(true));
+            if let Some(r) = reason {
+                debug_assert!(
+                    self.row_entries(r)
+                        .filter(|&e| self.entry_tuple[e] != last)
+                        .all(
+                            |e| io.trail.value(self.tuple_var[self.entry_tuple[e] as usize])
+                                == Some(false)
+                        ),
+                    "a tuple of C{} other than the last is not removed",
+                    self.row_constraint[r as usize].0
+                );
+                let end = io.trail_end();
+                self.force(io, self.tuple_var[last as usize], true, r, TUPLE_FIXED, end);
+                self.fix_tuple_values(last, io)?;
+            }
+        }
+        Ok(())
     }
 
-    /// Bound consistency on member row `r`, `Σ y_t − x = 0`, to the row's
-    /// fixpoint.
-    fn root_row(&mut self, r: u32, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
-        let c = self.row_constraint[r as usize];
-        if io.rc.blocked_constraint(c) {
-            return None;
+    /// Tuple `t` is fixed to 1: fix each of its values to 1.
+    fn fix_tuple_values(
+        &mut self,
+        t: u32,
+        io: &mut Io<'_>,
+    ) -> Result<(), (ConstraintId, ConflictKind)> {
+        let entries = self.tuple_entry_range(t);
+        let n = entries.len() as u64;
+        charge_span!(
+            io.ticks,
+            TABLE_TUPLE_ALPHA * n,
+            "table_tuple_values",
+            items = n
+        );
+        let end = io.trail_end();
+        for i in entries {
+            let r = self.entry_row[self.tuple_entries[i] as usize];
+            if self.blocked(io.rc, r) {
+                continue;
+            }
+            let x = self.row_value_var[r as usize];
+            match io.trail.value(x) {
+                None => self.force(io, x, true, r, TUPLE, end),
+                Some(false) => {
+                    return Err((self.row_constraint[r as usize], ConflictKind::Overshoot));
+                }
+                Some(true) => {}
+            }
         }
-        let x = self.row_value_var[r as usize];
+        Ok(())
+    }
+
+    /// Row `r`'s value indicator is fixed to 0: fix its free tuples to 0. A
+    /// blocked row removes nothing.
+    fn remove_tuples(
+        &mut self,
+        r: u32,
+        io: &mut Io<'_>,
+    ) -> Result<(), (ConstraintId, ConflictKind)> {
+        if self.blocked(io.rc, r) {
+            return Ok(());
+        }
+        debug_assert_eq!(io.trail.value(self.row_value_var[r as usize]), Some(false));
         let entries = self.row_entries(r);
-        let mut ones = 0u32;
-        let mut free = 0u32;
-        let mut last_free = None;
-        for e in entries.clone() {
+        let n = entries.len() as u64;
+        charge_span!(
+            io.ticks,
+            TABLE_REMOVE_ALPHA * n,
+            "table_remove_tuples",
+            items = n
+        );
+        let end = io.trail_end();
+        for e in entries {
             let y = self.tuple_var[self.entry_tuple[e] as usize];
             match io.trail.value(y) {
-                Some(true) => ones += 1,
                 Some(false) => {}
+                Some(true) => {
+                    return Err((self.row_constraint[r as usize], ConflictKind::Overshoot));
+                }
                 None => {
-                    free += 1;
-                    last_free = Some(y);
+                    // A tuple indicator has no column in the working matrix
+                    // (no slack to patch, no row to enqueue), and the group
+                    // is the only one watching it.
+                    debug_assert_eq!(io.var_index.degree(y), 0);
+                    let kind = self.kind(REMOVE);
+                    io.trail
+                        .push_propagated(y, false, self.row_constraint[r as usize], kind, end);
                 }
             }
         }
-        let n = entries.len() as u64;
-        charge_span!(io.ticks, TABLE_ROOT_ALPHA * n, "table_root_row", items = n);
-        let end = io.trail_end();
-        let overshoot = Some((c, ConflictKind::Overshoot));
-        let zero_free = match io.trail.value(x) {
-            Some(true) => {
-                if ones > 1 {
-                    return overshoot;
-                }
-                if ones == 0 {
-                    if free == 0 {
-                        return Some((c, ConflictKind::Undershoot));
-                    }
-                    if free == 1 {
-                        let y = last_free.expect("one free tuple");
-                        self.force(io, y, true, r, PropagationKind::Bound, end);
-                    }
-                    false
-                } else {
-                    true
+        Ok(())
+    }
+
+    /// Debug check after a root closure without conflict: bound consistency on
+    /// any unblocked member row deduces nothing more.
+    fn check_root_closure(&self, trail: &Trail, rc: &ReducedCosts) {
+        for r in 0..self.num_rows() as u32 {
+            if self.blocked(rc, r) {
+                continue;
+            }
+            let (mut ones, mut free) = (0, 0);
+            for e in self.row_entries(r) {
+                match trail.value(self.tuple_var[self.entry_tuple[e] as usize]) {
+                    Some(true) => ones += 1,
+                    Some(false) => {}
+                    None => free += 1,
                 }
             }
-            Some(false) => {
-                if ones > 0 {
-                    return overshoot;
-                }
-                true
-            }
-            None => {
-                if ones > 1 {
-                    return overshoot;
-                }
-                if ones == 1 {
-                    self.force(io, x, true, r, PropagationKind::Bound, end);
-                    true
-                } else {
-                    if free == 0 {
-                        self.force(io, x, false, r, PropagationKind::Bound, end);
-                    }
-                    false
-                }
-            }
-        };
-        if zero_free && free > 0 {
-            for e in entries {
-                let y = self.tuple_var[self.entry_tuple[e] as usize];
-                if !io.trail.is_fixed(y) {
-                    self.force(io, y, false, r, PropagationKind::Bound, end);
-                }
-            }
+            let x = trail.value(self.row_value_var[r as usize]);
+            let closed = ones <= 1
+                && match x {
+                    Some(true) => ones == 1 && free == 0 || ones == 0 && free >= 2,
+                    Some(false) => ones == 0 && free == 0,
+                    None => ones == 0 && free > 0,
+                };
+            assert!(
+                closed,
+                "the root closure leaves a deduction on C{}: value {x:?}, {ones} tuples at 1, \
+                 {free} free",
+                self.row_constraint[r as usize].0
+            );
         }
-        None
     }
 
     // ── Base ─────────────────────────────────────────────────────────────────
@@ -875,15 +1051,20 @@ impl TableGroups {
         );
     }
 
-    // ── Working propagation ──────────────────────────────────────────────────
+    // ── Supports ─────────────────────────────────────────────────────────────
 
-    /// A support of row `r` other than entry `from`: an entry whose tuple
-    /// indicator is not fixed to 0, searched circularly from `from`.
+    /// A support of row `r`: an entry whose tuple indicator is not fixed to 0,
+    /// searched circularly from entry `from`, which is known removed, or from
+    /// the first entry when `from` is `NONE`.
     fn find_support(&self, r: u32, from: u32, trail: &Trail, tested: &mut u64) -> u32 {
         let range = self.row_entries(r);
         let (start, n) = (range.start, range.len());
-        let offset = from as usize - start;
-        for step in 1..n {
+        let (offset, steps) = if from == NONE {
+            (n - 1, n)
+        } else {
+            (from as usize - start, n - 1)
+        };
+        for step in 1..=steps {
             *tested += 1;
             let e = start + (offset + step) % n;
             let y = self.tuple_var[self.entry_tuple[e] as usize];
@@ -894,179 +1075,10 @@ impl TableGroups {
         NONE
     }
 
-    fn working_group(&mut self, g: u32, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
-        let gi = g as usize;
-        if self.pass_start.contains(gi) {
-            self.pass_start.remove(gi);
-            let listed = (self.zero_rows[gi].len()
-                + self.one_tuples[gi].len()
-                + self.seed_rows[gi].len()) as u64;
-            charge_span!(
-                io.ticks,
-                TABLE_PASS_ALPHA * listed,
-                "table_pass_start",
-                items = listed
-            );
-            let mut i = 0;
-            while i < self.zero_rows[gi].len() {
-                let r = self.zero_rows[gi][i];
-                i += 1;
-                if self.blocked(io.rc, r) {
-                    continue;
-                }
-                let x = self.row_value_var[r as usize];
-                match io.trail.value(x) {
-                    None => {
-                        let end = io.trail_end();
-                        self.force(io, x, false, r, SUPPORT, end);
-                    }
-                    Some(true) => {
-                        return Some((self.row_constraint[r as usize], NO_SUPPORT));
-                    }
-                    Some(false) => {}
-                }
-            }
-            let mut i = 0;
-            while i < self.one_tuples[gi].len() {
-                let t = self.one_tuples[gi][i];
-                i += 1;
-                for k in self.tuple_entry_range(t) {
-                    let r = self.entry_row[self.tuple_entries[k] as usize];
-                    if self.blocked(io.rc, r) {
-                        continue;
-                    }
-                    let x = self.row_value_var[r as usize];
-                    match io.trail.value(x) {
-                        None => {
-                            let end = io.trail_end();
-                            self.force(io, x, true, r, TUPLE, end);
-                        }
-                        Some(false) => {
-                            return Some((
-                                self.row_constraint[r as usize],
-                                ConflictKind::Overshoot,
-                            ));
-                        }
-                        Some(true) => {}
-                    }
-                }
-            }
-            let mut i = 0;
-            while i < self.seed_rows[gi].len() {
-                let r = self.seed_rows[gi][i];
-                i += 1;
-                if let Some(conflict) = self.remove_row_tuples(r, io) {
-                    return Some(conflict);
-                }
-            }
-        }
-
-        let mut cursor = 0;
-        while cursor < self.pending[gi].len() {
-            let r = self.pending[gi][cursor];
-            cursor += 1;
-            if let Some(conflict) = self.remove_row_tuples(r, io) {
-                return Some(conflict);
-            }
-        }
-        None
-    }
-
-    /// Row `r`'s value indicator is fixed to 0: its free tuples are fixed to 0.
-    /// Every row that used one of them as its support looks for another, and a
-    /// row without one loses its value.
-    fn remove_row_tuples(
-        &mut self,
-        r: u32,
-        io: &mut Io<'_>,
-    ) -> Option<(ConstraintId, ConflictKind)> {
-        if self.blocked(io.rc, r) {
-            return None;
-        }
-        debug_assert_eq!(io.trail.value(self.row_value_var[r as usize]), Some(false));
-        let c = self.row_constraint[r as usize];
-        let start = io.trail.len();
-        let end = io.trail_end();
-        let entries = self.row_entries(r);
-        let scanned = entries.len() as u64;
-        let mut removed: u64 = 0;
-        let mut conflict = None;
-        for e in entries {
-            let y = self.tuple_var[self.entry_tuple[e] as usize];
-            match io.trail.value(y) {
-                Some(false) => {}
-                Some(true) => {
-                    conflict = Some((c, ConflictKind::Overshoot));
-                    break;
-                }
-                None => {
-                    // A tuple indicator has no column in the working matrix:
-                    // no slack to patch and no row to enqueue.
-                    io.trail.push_propagated(y, false, c, REMOVE, end);
-                    removed += 1;
-                }
-            }
-        }
-        charge_span!(
-            io.ticks,
-            TABLE_REMOVE_ALPHA * scanned,
-            "table_remove_tuples",
-            items = scanned
-        );
-        if conflict.is_some() || removed == 0 {
-            return conflict;
-        }
-
-        // The tuples just removed are the trail entries pushed above.
-        let mut visited: u64 = 0;
-        let mut tested: u64 = 0;
-        'entries: for p in start..start + removed as usize {
-            let t = self.tuple_of_var[io.trail.var_at(p).0 as usize];
-            for i in self.tuple_entry_range(t) {
-                let e2 = self.tuple_entries[i];
-                visited += 1;
-                let r2 = self.entry_row[e2 as usize];
-                if r2 == r || self.support[r2 as usize] != e2 || self.blocked(io.rc, r2) {
-                    continue;
-                }
-                let x2 = self.row_value_var[r2 as usize];
-                let v2 = io.trail.value(x2);
-                if v2 == Some(false) {
-                    continue;
-                }
-                let found = self.find_support(r2, e2, io.trail, &mut tested);
-                if found != NONE {
-                    self.support[r2 as usize] = found;
-                    continue;
-                }
-                match v2 {
-                    None => {
-                        let end = io.trail_end();
-                        self.force(io, x2, false, r2, SUPPORT, end);
-                    }
-                    _ => {
-                        conflict = Some((self.row_constraint[r2 as usize], NO_SUPPORT));
-                        break 'entries;
-                    }
-                }
-            }
-        }
-        charge_span!(
-            io.ticks,
-            TABLE_KILL_ALPHA * visited,
-            "table_check_supports",
-            items = visited
-        );
-        charge_span!(
-            io.ticks,
-            TABLE_SUPPORT_ALPHA * tested,
-            "table_support_search",
-            items = tested
-        );
-        conflict
-    }
-
     // ── Guided replay ────────────────────────────────────────────────────────
+    //
+    // A replayed fixing is not made by a running group, so it wakes the group
+    // like any other event: the group's next run takes it from there.
 
     /// Re-run a [`REMOVE`] propagation on row `c`.
     fn replay_remove(
@@ -1079,7 +1091,9 @@ impl TableGroups {
         if io.trail.value(self.row_value_var[r as usize]) != Some(false) {
             return None;
         }
-        self.remove_row_tuples(r, io)
+        // The removed tuples wake the group for its sweep.
+        self.enqueue_group(self.row_group[r as usize], io.queue);
+        self.remove_tuples(r, io).err()
     }
 
     /// Re-run a [`SUPPORT`] propagation on row `c`.
@@ -1098,28 +1112,26 @@ impl TableGroups {
         if v == Some(false) {
             return None;
         }
-        let mut tested: u64 = 0;
-        let current = self.support[r as usize];
-        let supported = current != NONE && {
-            tested += 1;
-            let y = self.tuple_var[self.entry_tuple[current as usize] as usize];
-            if io.trail.value(y) != Some(false) {
-                true
-            } else {
-                let found = self.find_support(r, current, io.trail, &mut tested);
-                if found != NONE {
-                    self.support[r as usize] = found;
-                }
-                found != NONE
+        let mut tested: u64 = 1;
+        let mut s = self.support[r as usize];
+        if s == NONE
+            || io
+                .trail
+                .value(self.tuple_var[self.entry_tuple[s as usize] as usize])
+                == Some(false)
+        {
+            s = self.find_support(r, s, io.trail, &mut tested);
+            if s != NONE {
+                self.support[r as usize] = s;
             }
-        };
+        }
         charge_span!(
             io.ticks,
             TABLE_SUPPORT_ALPHA * tested,
             "table_support_search",
             items = tested
         );
-        if supported {
+        if s != NONE {
             return None;
         }
         match v {
@@ -1169,6 +1181,46 @@ impl TableGroups {
                 None
             }
             _ => Some((c, ConflictKind::Overshoot)),
+        }
+    }
+
+    /// Re-run a [`TUPLE_FIXED`] propagation on row `c`: its value is 1 and one
+    /// tuple is left.
+    fn replay_tuple_fixed(
+        &mut self,
+        c: ConstraintId,
+        io: &mut Io<'_>,
+    ) -> Option<(ConstraintId, ConflictKind)> {
+        let r = self.row_of_constraint[c.0 as usize];
+        debug_assert_ne!(r, NONE);
+        if self.blocked(io.rc, r) || io.trail.value(self.row_value_var[r as usize]) != Some(true) {
+            return None;
+        }
+        let entries = self.row_entries(r);
+        let n = entries.len() as u64;
+        charge_span!(
+            io.ticks,
+            TABLE_REPLAY_ALPHA * n,
+            "table_replay_tuple",
+            items = n
+        );
+        let mut left = None;
+        for e in entries {
+            let y = self.tuple_var[self.entry_tuple[e] as usize];
+            match io.trail.value(y) {
+                Some(false) => {}
+                Some(true) => return None,
+                None if left.is_none() => left = Some(y),
+                None => return None,
+            }
+        }
+        match left {
+            Some(y) => {
+                let end = io.trail_end();
+                self.force(io, y, true, r, TUPLE_FIXED, end);
+                None
+            }
+            None => Some((c, ConflictKind::Undershoot)),
         }
     }
 
@@ -1486,8 +1538,17 @@ impl PropagatorKind for TableGroups {
         TableGroups::begin_pass(self, trail, ticks, queue)
     }
 
+    /// One run of a group reaches its fixpoint.
+    fn idempotent(&self, _p: PropId) -> bool {
+        true
+    }
+
     fn propagate(&mut self, p: PropId, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
         TableGroups::propagate(self, p, io)
+    }
+
+    fn check_root_closure(&self, trail: &Trail, rc: &ReducedCosts) {
+        TableGroups::check_root_closure(self, trail, rc)
     }
 
     fn replay(
@@ -1499,7 +1560,8 @@ impl PropagatorKind for TableGroups {
         match rule {
             RULE_REMOVE => self.replay_remove(c, io),
             RULE_SUPPORT => self.replay_support(c, io),
-            _ => self.replay_tuple(c, io),
+            RULE_TUPLE => self.replay_tuple(c, io),
+            _ => self.replay_tuple_fixed(c, io),
         }
     }
 

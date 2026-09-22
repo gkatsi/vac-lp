@@ -3801,3 +3801,68 @@ Three things this buys over Pedigree alone, for the propagator work:
   row. MaxSAT is already covered, in its natural encoding, by `maxsat-2024-lp/`.
   That also drops the two very large ternary instances (`TimeTabling`, 128k
   variables; `Haplotyping/ped2.G.recomb5-0.20-11`, 1.13M cost functions).
+
+### One table algorithm at the root and above it (2026-09-22)
+
+Step 5 of the propagator layer (PROPAGATORS.md §5, §6, §6.1). The root closure
+used to run bound consistency row by row on the member rows (`root_row`); above
+the root, a group reacted to removed values only (`remove_row_tuples`). Both
+are replaced by one run per cost function, at both levels:
+
+1. tuples at 1 fix their values to 1;
+2. values at 0 remove their tuples;
+3. one sweep over the rows: a value with no support left is removed;
+4. when every value left has the same support, that tuple is the only one left,
+   and it is fixed to 1 through a row whose value is already 1
+   (`RULE_TUPLE_FIXED`), then taken through step 1.
+
+A run is the cost function's fixpoint, so the queue suppresses its own events
+while it runs (`PropQueue::begin_run`). At the root every fixing is recorded as
+bound consistency on its reason row. The run is as strong as bound consistency
+on the marginalization rows only together with the normalization rows, so a
+group whose positions lack them is now propagated row by row (checked at
+solve time, `Solver::has_normalization_rows`); a debug build asserts, after
+every root closure without conflict, that no unblocked member row admits a
+further bound-consistency deduction. The whole test suite, the WCSP tests
+included, runs with that assertion.
+
+Twelve CFN instances, dyadic, tick budget 3·10⁹. Cycles are `perf stat -r 3`
+under `taskset` (σ ≤ 1.3%), on the four instances that take measurable time:
+
+| instance | bound (4 → 5) | ticks step 4 | ticks step 5 | iterations | cycles 4 → 5 |
+|---|---|---:|---:|---|---|
+| SPOT5/404 | 67 | 2.04M | 2.16M | 9 → 9 | |
+| SPOT5/505 | 12118.333 → **12118.5** | 30.6M | 36.9M | 29 → 37 | |
+| SPOT5/28 | 104567.5 | 23.2M | 24.2M | 5 → 5 | |
+| SPOT5/29 | 7038.5 | 1.86M | 2.09M | 9 → 10 | |
+| SPOT5/1401 | 161219.667 | 247M | 261M | 28 → 32 | 1.33G → 1.32G (−1%) |
+| CELAR6-SUB0_r | 0 | 41.4M | 40.2M | 0 | |
+| CELAR7-SUB4_r | 0 | 114M | 111M | 0 | |
+| graph05_r | 221 | 540M | 935M | 5 → 22 | 3.05G → 4.05G (+33%) |
+| scen06_r | 2.897 → **3.004** | 2531M | 2452M | 150 → 165 | 9.20G → 7.87G (−14%) |
+| langlade3 | 39 | 951M | 1057M | 33 → 46 | 4.44G → 4.44G (0%) |
+| moissac3 | 0 | 4.09M | 4.02M | 0 | |
+| cat_paths_60_100_0000 | 42560.5 | 2.01M | 2.17M | 13 → 13 | |
+
+Not bit-identical, as expected: the order of inference changes, and step 4 is
+new. No bound is lower; two are higher. Where the iteration count is unchanged
+the tick totals move by a few percent either way. Where ticks rise, the cause
+is the trajectory, not the propagator. On `graph05_r` the first eighteen
+events are the same steps at 6% fewer ticks (361M against 384M), then step 5
+takes a smaller step along a different direction at θ = 195/512 and closes on
+221 in twenty small steps where step 4 took two. Its passes that find nothing
+are cheaper (3.8M against 5.2M ticks on the short ones).
+
+The first build pushed each removed tuple through the generic fixing path
+(`Io::push`: a column walk and slack patch, then the watch lookup of
+`notify_own`), all for a variable with no column whose only watcher is the
+running group, which drops the event. None of it is charged: `vac-calibrate`
+put the working `table_propagate` at 5.9 ns/tick against a 1.38 average,
+dispersed 2.2–8.8 across traces. Pushing removed tuples straight onto the
+trail, as step 4 did, takes its self time from 523 ms to 144 ms on the
+calibration set, at 1.6 ns/tick against 1.17 — inside the band, so the new
+constants (`TABLE_SWEEP_ALPHA`, `TABLE_TUPLE_ALPHA`) stay uncalibrated. Ticks
+are unchanged by the fix. A fixed *value* indicator still goes through
+`notify_own` while its group runs, and must: the variable is shared by every
+cost function over it, and skipping the lookup there loses the other groups'
+events (the root-closure check caught it at once).
