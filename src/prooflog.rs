@@ -171,6 +171,15 @@ impl PolBuilder {
         }
     }
 
+    /// Empty the builder for reuse, given every variable it may have touched.
+    pub(crate) fn reset(&mut self, touched: impl IntoIterator<Item = usize>) {
+        for j in touched {
+            self.coeffs[j] = BigInt::zero();
+        }
+        self.rhs = BigInt::zero();
+        self.tokens.clear();
+    }
+
     /// Current accumulated coefficient of variable `j`.
     pub(crate) fn coeff(&self, j: usize) -> &BigInt {
         &self.coeffs[j]
@@ -217,10 +226,26 @@ impl PolBuilder {
     /// as VeriPB's `d` rule will check it.
     pub(crate) fn finish(&mut self, divide_by: Option<&BigInt>) -> String {
         assert!(!self.tokens.is_empty(), "empty pol derivation");
-        let mut prog = self.tokens.join(" ");
-        for _ in 1..self.tokens.len() {
+        // Sum the terms as a balanced tree. VeriPB adds two constraints in time
+        // linear in their size, so a chain `t1 … tn + … +` builds one growing
+        // sum and costs quadratic time in the number of terms. As a chain, the
+        // final bound of a CELAR instance had not been checked after 40
+        // minutes; one of 415k rows checks in 1.3 s as a balanced sum.
+        fn render(tokens: &[String], prog: &mut String) {
+            if let [only] = tokens {
+                if !prog.is_empty() {
+                    prog.push(' ');
+                }
+                prog.push_str(only);
+                return;
+            }
+            let (left, right) = tokens.split_at(tokens.len() / 2);
+            render(left, prog);
+            render(right, prog);
             prog.push_str(" +");
         }
+        let mut prog = String::new();
+        render(&self.tokens, &mut prog);
         if let Some(d) = divide_by {
             assert!(d.is_positive(), "pol division by non-positive value");
             prog.push_str(&format!(" {d} d"));

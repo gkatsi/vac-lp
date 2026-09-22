@@ -2451,17 +2451,24 @@ type ReducedRow = (usize, Vec<(usize, num_bigint::BigInt)>, num_bigint::BigInt);
 /// The proof only *logs* each reduction; VeriPB checks it.
 fn reduce_row(
     w: &mut crate::prooflog::PbpWriter<'_>,
-    nv: usize,
+    pb: &mut crate::prooflog::PolBuilder,
     orig_id: usize,
     token: &str,
     coeffs: &[(usize, num_bigint::BigInt)],
     rhs: &num_bigint::BigInt,
     assign: &[Option<(bool, usize)>],
 ) -> std::io::Result<ReducedRow> {
-    use crate::prooflog::{PolBuilder, Term};
+    use crate::prooflog::Term;
     use num_bigint::BigInt;
     use num_traits::{One, Zero};
-    let mut pb = PolBuilder::new(nv);
+    // Work on the row's own columns only: the fold touches no other column,
+    // and a pass over every column per row is quadratic on a large model.
+    if !coeffs
+        .iter()
+        .any(|(k, c)| !c.is_zero() && assign[*k].is_some())
+    {
+        return Ok((orig_id, coeffs.to_vec(), rhs.clone()));
+    }
     pb.add(
         &Term {
             token: token.to_string(),
@@ -2470,23 +2477,24 @@ fn reduce_row(
         },
         &BigInt::one(),
     );
-    let mut reduced = false;
-    for (k, entry) in assign.iter().enumerate() {
-        if let Some((v, uid)) = *entry {
+    // In increasing column order, with each column once, as a pass over all
+    // columns would visit them.
+    let mut columns: Vec<usize> = coeffs.iter().map(|&(k, _)| k).collect();
+    columns.sort_unstable();
+    columns.dedup();
+    for &k in &columns {
+        if let Some((v, uid)) = assign[k] {
             let a = pb.coeff(k).clone();
             if !a.is_zero() {
-                prooflog_fold_var(&mut pb, k, v, uid, &a);
-                reduced = true;
+                prooflog_fold_var(pb, k, v, uid, &a);
             }
         }
     }
-    if !reduced {
-        return Ok((orig_id, coeffs.to_vec(), rhs.clone()));
-    }
     let prog = pb.finish(None);
     let id = w.pol(&prog)?;
-    let rc: Vec<(usize, BigInt)> = (0..nv)
-        .filter_map(|k| {
+    let rc: Vec<(usize, BigInt)> = columns
+        .iter()
+        .filter_map(|&k| {
             let c = pb.coeff(k);
             if c.is_zero() {
                 None
@@ -2495,7 +2503,9 @@ fn reduce_row(
             }
         })
         .collect();
-    Ok((id, rc, pb.rhs().clone()))
+    let reduced_rhs = pb.rhs().clone();
+    pb.reset(columns);
+    Ok((id, rc, reduced_rhs))
 }
 
 /// Reduce a cached row *further* by any newly-fixed literal, in place. The row
@@ -2509,12 +2519,12 @@ fn reduce_row(
 /// the row already reduced by the crisp closure, with no reconstruction.
 fn reduce_cached(
     w: &mut crate::prooflog::PbpWriter<'_>,
-    nv: usize,
+    pb: &mut crate::prooflog::PolBuilder,
     rr: &mut ReducedRow,
     assign: &[Option<(bool, usize)>],
 ) -> std::io::Result<()> {
     let token = format!("{}", rr.0);
-    *rr = reduce_row(w, nv, rr.0, &token, &rr.1, &rr.2, assign)?;
+    *rr = reduce_row(w, pb, rr.0, &token, &rr.1, &rr.2, assign)?;
     Ok(())
 }
 
@@ -2714,6 +2724,8 @@ pub fn emit_prooflog(
     // The cutoff constraint's reduced form (map entry): its pbp id, coeffs, rhs,
     // reduced by the crisp prefix as the group `pol`s consume it.
     let mut red_ub: Option<ReducedRow> = None;
+    // Scratch for `reduce_cached`, emptied after each row it reduces.
+    let mut reduce_scratch = crate::prooflog::PolBuilder::new(nv);
     if let Some(ubv) = ub {
         if *ubv.denom() != 1 {
             return Err(ProofEmitError::FractionalUpperBound(ubv));
@@ -2821,15 +2833,20 @@ pub fn emit_prooflog(
                 continue;
             }
             if m[i].is_positive() {
-                reduce_cached(&mut w, nv, &mut red_ge[i], &crisp)?;
+                reduce_cached(&mut w, &mut reduce_scratch, &mut red_ge[i], &crisp)?;
             } else {
                 let le = red_le[i]
                     .as_mut()
                     .expect("negative multiplier needs a `<=` row");
-                reduce_cached(&mut w, nv, le, &crisp)?;
+                reduce_cached(&mut w, &mut reduce_scratch, le, &crisp)?;
             }
         }
-        reduce_cached(&mut w, nv, red_ub.as_mut().unwrap(), &crisp)?;
+        reduce_cached(
+            &mut w,
+            &mut reduce_scratch,
+            red_ub.as_mut().unwrap(),
+            &crisp,
+        )?;
 
         for &(j, v) in group.fixings() {
             let ji = j.0 as usize;
@@ -2924,12 +2941,12 @@ pub fn emit_prooflog(
                             continue;
                         }
                         if m[i].is_positive() {
-                            reduce_cached(&mut w, nv, &mut red_ge[i], &crisp)?;
+                            reduce_cached(&mut w, &mut reduce_scratch, &mut red_ge[i], &crisp)?;
                         } else {
                             let le = red_le[i]
                                 .as_mut()
                                 .expect("negative Farkas multiplier needs a `<=` row");
-                            reduce_cached(&mut w, nv, le, &crisp)?;
+                            reduce_cached(&mut w, &mut reduce_scratch, le, &crisp)?;
                         }
                     }
                     let mut b = PolBuilder::new(nv);
@@ -3025,12 +3042,12 @@ pub fn emit_prooflog(
             continue;
         }
         if m[i].is_positive() {
-            reduce_cached(&mut w, nv, &mut red_ge[i], &crisp)?;
+            reduce_cached(&mut w, &mut reduce_scratch, &mut red_ge[i], &crisp)?;
         } else {
             let le = red_le[i]
                 .as_mut()
                 .expect("negative multiplier needs a `<=` row");
-            reduce_cached(&mut w, nv, le, &crisp)?;
+            reduce_cached(&mut w, &mut reduce_scratch, le, &crisp)?;
         }
     }
     let mut b = PolBuilder::new(nv);

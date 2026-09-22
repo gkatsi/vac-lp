@@ -4142,3 +4142,26 @@ Tests: `local_polytope_bound_never_exceeds_the_optimum` now also runs the
 general algorithm on binary tables (`set_binary_tables(false)`), with and
 without the pure-LP per-iteration dual check. The regression corpus has no
 tables and is unchanged.
+
+### Two quadratic costs in the proof log (2026-09-22)
+
+Certifying step 8 on CELAR exposed two costs that grow quadratically. Neither
+had shown up on the PB and MaxSAT instances certified before.
+
+- **Emitter.** `reduce_row` rewrites a row with the fixed columns substituted.
+  Each call built a `PolBuilder` with one `BigInt` per column, looped over the
+  whole assignment, and collected the result over every column. That is rows ×
+  columns, and on a local polytope every tuple is a column. On scen08 (tick
+  budget 3·10⁹), writing the proof took about 18 minutes against 5 s for the
+  solve. Now `reduce_row` reuses one scratch builder, emptied after each row,
+  and visits only the row's columns in increasing order. The proof text is
+  unchanged (byte-identical on graph05), and scen08's proof is written in 7.9 s.
+- **Checker.** The final bound's `pol` pushed every scaled row and then added
+  them with a chain of `+`. VeriPB adds two constraints in time linear in their
+  size, so the chain builds one growing sum and costs time quadratic in the
+  number of terms. scen08's proof was still being checked after 41 minutes.
+  `PolBuilder::finish` now sums the terms as a balanced tree. scen06 (415,721
+  rows in the final bound) checks in 1.3 s, and scen08 in 4.9 s.
+
+Still dense: the reduced-cost path builds a `PolBuilder::new(nv)` per fixing.
+It runs only with an upper bound, and nothing measured has hit it yet.
