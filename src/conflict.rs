@@ -660,7 +660,7 @@ pub(crate) struct ConflictContext<'a> {
     pub(crate) ticks: &'a mut TickCounter,
     pub(crate) var_names: &'a [String],
     /// Group propagators, which explain their propagations on the trail.
-    pub(crate) groups: &'a Propagators,
+    pub(crate) groups: &'a mut Propagators,
 }
 
 /// Analyse the conflict at `conflict_c` and fill `dir` with the resulting
@@ -672,6 +672,7 @@ pub(crate) struct ConflictContext<'a> {
 pub struct ReasonRows<'a> {
     matrix: &'a ConstraintMatrix,
     trail: &'a Trail,
+    rc: &'a ReducedCosts,
     wall: usize,
     dir: &'a mut Direction,
     marked: &'a mut StampSet<u32>,
@@ -687,6 +688,11 @@ impl ReasonRows<'_> {
     /// The trail being analysed.
     pub fn trail(&self) -> &Trail {
         self.trail
+    }
+
+    /// The dual state, for the rows conflict analysis must not use.
+    pub fn rc(&self) -> &ReducedCosts {
+        self.rc
     }
 
     /// Trail position of the wall: literals below it are never resolved.
@@ -750,7 +756,7 @@ pub fn analyze_conflict(
     ticks: &mut TickCounter,
     var_names: &[String],
 ) -> ConflictAnalysisResult {
-    let groups = Propagators::empty();
+    let mut groups = Propagators::empty();
     let mut ctx = ConflictContext {
         matrix,
         trail,
@@ -760,7 +766,7 @@ pub fn analyze_conflict(
         rc_fixed_set: &[],
         ticks,
         var_names,
-        groups: &groups,
+        groups: &mut groups,
     };
     let mut buffers = ConflictBuffers::new(dir.coeff.len(), dir.slack_coeff.len());
     analyze_conflict_with_buffers(conflict_c, kind, &mut ctx, dir, &mut buffers)
@@ -1035,6 +1041,7 @@ pub(crate) fn analyze_conflict_with_buffers(
         let mut reason = ReasonRows {
             matrix,
             trail,
+            rc,
             wall: *wall,
             dir: &mut *dir,
             marked: &mut buffers.marked,
@@ -1133,6 +1140,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                 let mut reason = ReasonRows {
                     matrix,
                     trail,
+                    rc,
                     wall: *wall,
                     dir: &mut *dir,
                     marked: &mut buffers.marked,

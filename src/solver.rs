@@ -25,7 +25,7 @@ use crate::rational::{Rational, checked_add_wide, checked_mul_wide, floor_toward
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
-use crate::table::TableGroups;
+use crate::table::{TableExplanation, TableGroups};
 use crate::ticks::TickCounter;
 use crate::ticks::costs::{
     TABLE_VALIDATE_ALPHA, WARM_START_FALLBACK_ALPHA, WARM_START_ROW_ALPHA, WARM_START_SIGN_ALPHA,
@@ -635,6 +635,9 @@ pub struct Solver {
     /// Whether tables of arity 2 are propagated as binary cost functions
     /// (see [`set_binary_tables`](Self::set_binary_tables)).
     binary_tables: bool,
+    /// How tables explain a value removed for lack of support (see
+    /// [`set_table_explanation`](Self::set_table_explanation)).
+    table_explanation: TableExplanation,
 }
 
 impl Solver {
@@ -688,6 +691,7 @@ impl Solver {
             var_degree: Vec::new(),
             table_propagation: true,
             binary_tables: true,
+            table_explanation: TableExplanation::default(),
         }
     }
 
@@ -792,6 +796,7 @@ impl Solver {
             var_degree,
             table_propagation: true,
             binary_tables: true,
+            table_explanation: TableExplanation::default(),
         }
     }
 
@@ -1053,6 +1058,14 @@ impl Solver {
         self.binary_tables = enabled;
     }
 
+    /// How tables explain a value removed for lack of support: through the row
+    /// that removed each tuple (the default), or by a cover chosen among every
+    /// removed value that kills a tuple. Measurement switch; not written to the
+    /// API trace.
+    pub fn set_table_explanation(&mut self, explanation: TableExplanation) {
+        self.table_explanation = explanation;
+    }
+
     /// Check a table declaration against the current rows and translate it to
     /// internal row IDs. `degree(y)` counts the matrix rows of `y`. `owned`
     /// (indexed by internal row) marks rows claimed by earlier groups; the
@@ -1270,6 +1283,7 @@ impl Solver {
                 self.obj.len(),
                 &groups,
                 self.binary_tables,
+                self.table_explanation,
                 &mut ticks,
             );
             if !tables.is_empty() {

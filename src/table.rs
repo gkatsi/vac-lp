@@ -69,9 +69,9 @@ use crate::ticks::{
     TickCounter,
     costs::{
         TABLE_BASE_ALPHA, TABLE_BIN_EXPLAIN_ALPHA, TABLE_BIN_SUPPORT_ALPHA, TABLE_BIN_SWEEP_ALPHA,
-        TABLE_BUILD_ALPHA, TABLE_DAC_ALPHA, TABLE_EXPLAIN_ALPHA, TABLE_PASS_ALPHA,
-        TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA, TABLE_REPLAY_ALPHA, TABLE_SUPPORT_ALPHA,
-        TABLE_SWEEP_ALPHA, TABLE_TUPLE_ALPHA,
+        TABLE_BUILD_ALPHA, TABLE_COVER_ALPHA, TABLE_DAC_ALPHA, TABLE_EXPLAIN_ALPHA,
+        TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA, TABLE_REPLAY_ALPHA,
+        TABLE_SUPPORT_ALPHA, TABLE_SWEEP_ALPHA, TABLE_TUPLE_ALPHA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -110,6 +110,19 @@ const BIN_SUPPORT: PropagationKind = PropagationKind::GroupExplained {
 const BIN_NO_SUPPORT: ConflictKind = ConflictKind::GroupExplained {
     rule: RULE_BIN_SUPPORT,
 };
+
+/// How a table explains a value it removed for lack of support.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TableExplanation {
+    /// Each tuple still charged is cancelled through the row that removed it,
+    /// in row order against the direction as it stands.
+    #[default]
+    Removal,
+    /// The tuples still charged are cancelled by a weighted cover chosen among
+    /// all the removed values that kill them: rows forced by a tuple with one
+    /// candidate first, then the rest greedily (PROPAGATORS.md §12.5).
+    Cover,
+}
 
 /// The declared tables of a model, their virtual base and their propagation
 /// events. Rows, entries and tuples are numbered globally across groups.
@@ -200,6 +213,21 @@ pub struct TableGroups {
     /// Per row of a target position: the cost to project onto its value
     /// indicator.
     dac_project: Vec<Option<ActiveScalar>>,
+
+    // ── Explanation ──────────────────────────────────────────────────────────
+    explanation: TableExplanation,
+    /// Per row: its weight in the cover being built (zero when not chosen).
+    cover_weight: Vec<ActiveScalar>,
+    /// Per row: how many tuples to cancel it is a candidate for.
+    cover_count: Vec<u32>,
+    /// The rows with a nonzero count, to reset.
+    cover_touched: Vec<u32>,
+    /// The rows chosen, in the order chosen.
+    cover_rows: Vec<u32>,
+    /// The tuples to cancel: coefficient, and the end of their candidate rows
+    /// in `cover_candidates`.
+    cover_tuples: Vec<(ActiveScalar, u32)>,
+    cover_candidates: Vec<u32>,
 }
 
 impl TableGroups {
@@ -233,6 +261,7 @@ impl TableGroups {
         num_vars: usize,
         groups: &[Vec<Vec<ConstraintId>>],
         binary: bool,
+        explanation: TableExplanation,
         ticks: &mut TickCounter,
     ) -> Self {
         crate::trace_scope!("table_build");
@@ -384,6 +413,9 @@ impl TableGroups {
         s.dac_tuple_cost = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
         s.dac_rest = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
         s.dac_project = vec![None; num_rows];
+        s.explanation = explanation;
+        s.cover_weight = vec![<ActiveScalar as Scalar>::zero(); num_rows];
+        s.cover_count = vec![0; num_rows];
 
         charge_span!(
             ticks,
@@ -1553,6 +1585,184 @@ impl TableGroups {
         }
         Some(())
     }
+
+    /// Cancel the tuples of member row `c` that the direction still charges
+    /// for with a weighted cover (PROPAGATORS.md §12.2–12.5). The candidates of
+    /// a tuple removed above the wall are the rows of its values at the other
+    /// positions that are 0 before the cutoff, above the wall and through an
+    /// unblocked row: subtracting `w` times such a row moves `w` of the charge
+    /// of each of its tuples onto its value indicator. Tuples dead by a seed or
+    /// below the wall are kept, as in [`explain_support`](Self::explain_support).
+    ///
+    /// A row that is some tuple's only candidate is chosen first, with the
+    /// largest charge it must cancel. The other tuples are then walked in row
+    /// order: one still charged after the rows chosen so far adds what is left
+    /// to a candidate already chosen, or else to the candidate shared by the
+    /// most tuples to cancel (the earliest removed on a tie). Every tuple ends
+    /// at or below zero; those below zero are the cover's surplus.
+    fn explain_cover(
+        &mut self,
+        c: ConstraintId,
+        end: u32,
+        reason: &mut ReasonRows<'_>,
+    ) -> Option<()> {
+        let r = self.row_of_constraint[c.0 as usize];
+        debug_assert_ne!(r, NONE);
+        let zero = <ActiveScalar as Scalar>::zero();
+        for &row in &self.cover_rows {
+            self.cover_weight[row as usize] = zero;
+        }
+        for &row in &self.cover_touched {
+            self.cover_count[row as usize] = 0;
+        }
+        self.cover_rows.clear();
+        self.cover_touched.clear();
+        self.cover_tuples.clear();
+        self.cover_candidates.clear();
+
+        let (wall, cutoff) = (reason.wall(), end as usize);
+        let entries = self.row_entries(r);
+        let examined = entries.len() as u64;
+        let mut looked_up: u64 = 0;
+        for e in entries {
+            let t = self.entry_tuple[e];
+            let y = self.tuple_var[t as usize];
+            let d = reason.coeff(y);
+            if d <= zero {
+                continue;
+            }
+            let trail = reason.trail();
+            let position = trail.position(y);
+            debug_assert!(
+                trail.value(y) == Some(false) && position.is_some_and(|p| p < cutoff),
+                "tuple {} of C{} is not removed before the cutoff",
+                y.0,
+                c.0
+            );
+            let position = position?;
+            if position < wall || position >= cutoff {
+                continue;
+            }
+            let removed_by = match trail.reason(y) {
+                Reason::Virtual => continue,
+                Reason::Propagated {
+                    constraint,
+                    kind: REMOVE,
+                    ..
+                } => self.row_of_constraint[constraint.0 as usize],
+                Reason::Propagated { .. } => {
+                    debug_assert!(false, "tuple {} fixed above the wall by a row", y.0);
+                    return None;
+                }
+            };
+            let first = self.cover_candidates.len();
+            for slot in self.tuple_entry_range(t) {
+                let other = self.entry_row[self.tuple_entries[slot] as usize];
+                if other == r {
+                    continue;
+                }
+                looked_up += 1;
+                let x = self.row_value_var[other as usize];
+                let killed = trail.value(x) == Some(false)
+                    && trail.position(x).is_some_and(|p| p >= wall && p < cutoff)
+                    && !self.blocked(reason.rc(), other);
+                if killed {
+                    self.cover_candidates.push(other);
+                }
+            }
+            if self.cover_candidates.len() == first {
+                // The row that removed the tuple is always a valid combination,
+                // even when its value no longer qualifies as a candidate.
+                self.cover_candidates.push(removed_by);
+            }
+            for i in first..self.cover_candidates.len() {
+                let row = self.cover_candidates[i] as usize;
+                if self.cover_count[row] == 0 {
+                    self.cover_touched.push(row as u32);
+                }
+                self.cover_count[row] += 1;
+            }
+            self.cover_tuples
+                .push((d, self.cover_candidates.len() as u32));
+        }
+
+        // Rows that are some tuple's only candidate.
+        let mut start = 0;
+        for i in 0..self.cover_tuples.len() {
+            let (d, stop) = self.cover_tuples[i];
+            if stop - start == 1 {
+                let row = self.cover_candidates[start as usize];
+                let w = &mut self.cover_weight[row as usize];
+                if w.is_zero() {
+                    self.cover_rows.push(row);
+                }
+                if d > *w {
+                    *w = d;
+                }
+            }
+            start = stop;
+        }
+
+        // The rest, against the cover so far.
+        let trail = reason.trail();
+        let mut start = 0;
+        for i in 0..self.cover_tuples.len() {
+            let (d, stop) = self.cover_tuples[i];
+            let candidates = start as usize..stop as usize;
+            start = stop;
+            if candidates.len() == 1 {
+                continue;
+            }
+            let mut left = d;
+            for &row in &self.cover_candidates[candidates.clone()] {
+                left = left.checked_sub(self.cover_weight[row as usize])?;
+            }
+            if left <= zero {
+                continue;
+            }
+            let chosen = self.cover_candidates[candidates.clone()]
+                .iter()
+                .copied()
+                .find(|&row| !self.cover_weight[row as usize].is_zero());
+            let row = chosen.unwrap_or_else(|| {
+                let removal = |row: u32| trail.position(self.row_value_var[row as usize]);
+                self.cover_candidates[candidates]
+                    .iter()
+                    .copied()
+                    .min_by_key(|&row| {
+                        (
+                            std::cmp::Reverse(self.cover_count[row as usize]),
+                            removal(row),
+                        )
+                    })
+                    .expect("a tuple to cancel has a candidate")
+            });
+            let w = &mut self.cover_weight[row as usize];
+            if w.is_zero() {
+                self.cover_rows.push(row);
+            }
+            *w = w.checked_add(left)?;
+        }
+
+        charge_span!(
+            reason.ticks(),
+            TABLE_EXPLAIN_ALPHA * examined,
+            "table_explain",
+            items = examined
+        );
+        charge_span!(
+            reason.ticks(),
+            TABLE_COVER_ALPHA * looked_up,
+            "table_cover",
+            items = looked_up
+        );
+        for i in 0..self.cover_rows.len() {
+            let row = self.cover_rows[i];
+            let w = self.cover_weight[row as usize];
+            reason.add_row(self.row_constraint[row as usize], -w, true)?;
+        }
+        Some(())
+    }
 }
 
 // ── DAC ──────────────────────────────────────────────────────────────────────
@@ -1848,7 +2058,7 @@ impl PropagatorKind for TableGroups {
     /// tuples ([`explain_support`](TableGroups::explain_support),
     /// [`explain_bin_support`](TableGroups::explain_bin_support)).
     fn explain(
-        &self,
+        &mut self,
         c: ConstraintId,
         rule: u8,
         pivot: Option<(VarId, ActiveScalar)>,
@@ -1863,6 +2073,8 @@ impl PropagatorKind for TableGroups {
         }
         if rule == RULE_BIN_SUPPORT {
             self.explain_bin_support(c, end, reason)
+        } else if self.explanation == TableExplanation::Cover {
+            self.explain_cover(c, end, reason)
         } else {
             self.explain_support(c, end, reason)
         }

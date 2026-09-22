@@ -320,6 +320,10 @@ pub mod costs {
     /// Explanation: α per tuple indicator of a row examined for cancellation
     /// against the reason of its removal.
     pub const TABLE_EXPLAIN_ALPHA: u64 = 4;
+    /// Covering explanation: α per scope position of a charged tuple looked up
+    /// as a candidate row (its value indicator, position and row), plus the
+    /// greedy's pass over the candidates. Uncalibrated.
+    pub const TABLE_COVER_ALPHA: u64 = 5;
     /// Binary support sweep: α per member row visited, a lookup of its value
     /// indicator and, for its residual support, of the tuple indicator and of
     /// the other position's value indicator. Uncalibrated.

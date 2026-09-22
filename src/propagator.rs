@@ -200,7 +200,7 @@ pub trait PropagatorKind {
     /// `pivot` is `None`, using literals fixed before trail entry `end`.
     /// `None` when no explanation can be built (overflow).
     fn explain(
-        &self,
+        &mut self,
         c: ConstraintId,
         rule: u8,
         pivot: Option<(VarId, ActiveScalar)>,
@@ -547,15 +547,16 @@ impl Propagators {
     }
 
     pub fn explain(
-        &self,
+        &mut self,
         c: ConstraintId,
         rule: u8,
         pivot: Option<(VarId, ActiveScalar)>,
         end: u32,
         reason: &mut ReasonRows<'_>,
     ) -> Option<()> {
-        let f = &self.families;
-        f.kinds[f.owner_index(c)].explain(c, rule, pivot, end, reason)
+        let f = &mut self.families;
+        let owner = f.owner_index(c);
+        f.kinds[owner].explain(c, rule, pivot, end, reason)
     }
 }
 

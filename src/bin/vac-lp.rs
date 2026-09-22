@@ -15,6 +15,7 @@
 //!   --no-knapsack          Propagate bound consistency only (no knapsack LP step)
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
+//!   --table-cover          Explain a table's removed value by a cover of its tuples
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
 //!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
@@ -40,6 +41,7 @@ use vac_lp::lp_parser::{
 };
 use vac_lp::rational::Rational;
 use vac_lp::solver::{IterPhase, SolveResult, SolveStats, Solver};
+use vac_lp::table::TableExplanation;
 use vac_lp::wcsp::{EncodeOptions, encode_local_polytope, is_wcsp_path, parse_wcsp};
 
 fn format_rational_decimal(r: &Rational) -> String {
@@ -158,6 +160,7 @@ fn main() {
     let mut knapsack_propagation = true;
     let mut table_propagation = true;
     let mut binary_tables = true;
+    let mut table_explanation = TableExplanation::default();
     let mut fold_min: Option<usize> = None;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
@@ -234,6 +237,9 @@ fn main() {
             }
             "--no-binary-tables" => {
                 binary_tables = false;
+            }
+            "--table-cover" => {
+                table_explanation = TableExplanation::Cover;
             }
             "--fold-min" => {
                 i += 1;
@@ -368,6 +374,9 @@ fn main() {
             );
             eprintln!(
                 "  --no-binary-tables    Propagate binary tables with the general table algorithm"
+            );
+            eprintln!(
+                "  --table-cover         Explain a table's removed value by a cover of its tuples"
             );
             eprintln!(
                 "  --pure-lp             Solve the raw LP relaxation: no rc-fixing, no BC-forcing"
@@ -527,6 +536,7 @@ fn main() {
     solver.set_knapsack_propagation(knapsack_propagation);
     solver.set_table_propagation(table_propagation);
     solver.set_binary_tables(binary_tables);
+    solver.set_table_explanation(table_explanation);
     if let Some(p) = &polytope {
         for table in &p.tables {
             if let Err(e) = solver.declare_table_group(&table.marginal_rows) {
