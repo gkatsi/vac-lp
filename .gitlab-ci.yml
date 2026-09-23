@@ -78,6 +78,11 @@ test:
     - rustup component add rustfmt clippy
     - !reference [.veripb, script]
   script:
+    # Build the C++/FFI api driver first. `target/` is cached per branch, so
+    # without this the driver test runs whichever driver an earlier pipeline's
+    # binary-smoke left there, and reports every tick change since as a bridge
+    # mismatch.
+    - ./scripts/build_ffi_api_driver.sh
     - cargo test --workspace
 
 # Same suite under the exact `Ratio<i64>` reference (oracle) backend.
@@ -90,6 +95,8 @@ test-rational:
   script:
     # `--no-default-features` selects the backend, and would also drop the
     # fuzzer's linked proof checker, so that feature is asked for by name.
+    # The api driver is rebuilt for the same reason as in `test`.
+    - CARGO_FEATURE_ARGS=--no-default-features ./scripts/build_ffi_api_driver.sh
     - cargo test --workspace --no-default-features --features vac-api-fuzz/checker
       --target-dir target/rational
 
