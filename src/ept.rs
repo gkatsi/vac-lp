@@ -44,6 +44,164 @@ fn checked_ratio_add(a: Rational, b: Rational) -> Option<Rational> {
     CheckedAdd::checked_add(&a, &b).or_else(|| checked_add_wide(a, b))
 }
 
+/// The breakpoint sweep's running slope: native while its sums fit the
+/// backend, exact `Ratio<i64>` (with the i128 fallback of
+/// [`checked_ratio_add`]) from the first sum that does not. Once widened it stays
+/// wide, so a direction is given up only where the `Ratio` sum fails too.
+#[derive(Clone, Copy, Debug)]
+enum Slope {
+    Native(ActiveScalar),
+    Wide(Rational),
+}
+
+impl Slope {
+    #[inline]
+    fn add(self, x: ActiveScalar) -> Option<Self> {
+        match self {
+            Slope::Native(s) => match s.checked_add(x) {
+                Some(sum) => Some(Slope::Native(sum)),
+                None => checked_ratio_add(to_r(s), to_r(x)).map(Slope::Wide),
+            },
+            Slope::Wide(s) => checked_ratio_add(s, to_r(x)).map(Slope::Wide),
+        }
+    }
+
+    #[inline]
+    fn is_positive(self) -> bool {
+        match self {
+            Slope::Native(s) => s > azero(),
+            Slope::Wide(s) => s > rzero(),
+        }
+    }
+}
+
+/// Distance, in units in the last place, beyond which two approximate steps
+/// decide their order (see [`sort_breakpoints`]).
+const BREAKPOINT_APPROX_ULPS: u64 = 16;
+
+/// An `f64` as a `u64` that orders as the `f64` does (negative values reversed
+/// below the positive ones), so that consecutive values differ by one.
+#[inline]
+fn f64_order_key(x: f64) -> u64 {
+    let bits = x.to_bits();
+    if bits >> 63 == 1 {
+        !bits
+    } else {
+        bits | 1 << 63
+    }
+}
+
+type Breakpoint = (<ActiveScalar as Scalar>::Quotient, ActiveScalar);
+
+/// Where the breakpoint sweep ends: at a step, or with no improving step, or
+/// with the slope still positive and nothing to bound the step.
+#[derive(Debug, PartialEq)]
+enum SweepEnd {
+    Step(<ActiveScalar as Scalar>::Quotient),
+    Discard,
+    Infeasible,
+}
+
+/// Find the optimal step along a direction: the breakpoint at which the slope,
+/// falling from `slope` by each breakpoint's delta in order of step, first stops
+/// being positive, unless the hard cap comes first.
+///
+/// Comparing two steps exactly is a cross-multiplication, too costly to sort
+/// `n` breakpoints with. Each step's approximation, though, lies within about
+/// `3·2^-53` of it relatively (`Scalar::quotient_approx`), which is at most
+/// three units in the last place (`ulp`) of the approximation. So two
+/// approximations more than [`BREAKPOINT_APPROX_ULPS`] apart (a margin that
+/// also covers a step whose approximation straddles a binade) order their exact
+/// steps the same way. The breakpoints are sorted by their approximations
+/// alone, as integer keys, which is cheap and lets the sort partition without
+/// branching on the comparison.
+///
+/// That order can differ from the exact one only within a *run*: a maximal
+/// sequence whose neighbouring keys lie within the margin. The sweep needs the
+/// exact order only around the breakpoint where it stops, since the slope after
+/// a run does not depend on the order of its deltas. A run that leaves the
+/// slope positive, with the hard cap not below any of its steps, is taken
+/// whole; only the run in which the sweep stops is sorted exactly and swept one
+/// breakpoint at a time. The result is the one an exact sort would give.
+fn sweep_breakpoints(
+    breakpoints: &[Breakpoint],
+    order: &mut Vec<(u64, u32)>,
+    hard_cap: Option<<ActiveScalar as Scalar>::Quotient>,
+    mut slope: Slope,
+) -> SweepEnd {
+    let zero_q = azero()
+        .quotient(<ActiveScalar as Scalar>::one())
+        .expect("zero over one is a quotient");
+    order.clear();
+    order.extend(
+        breakpoints
+            .iter()
+            .enumerate()
+            .map(|(i, &(k, _))| (f64_order_key(ActiveScalar::quotient_approx(k)), i as u32)),
+    );
+    order.sort_unstable_by_key(|&(key, _)| key);
+
+    let mut start = 0;
+    while start < order.len() {
+        let mut end = start + 1;
+        while end < order.len()
+            && order[end].0 <= order[end - 1].0.saturating_add(BREAKPOINT_APPROX_ULPS)
+        {
+            end += 1;
+        }
+        let run = &mut order[start..end];
+        if run.len() > 1 {
+            let cap_inside = hard_cap
+                .is_some_and(|cap| run.iter().any(|&(_, i)| cap < breakpoints[i as usize].0));
+            let after = if cap_inside {
+                None
+            } else {
+                run.iter()
+                    .try_fold(slope, |s, &(_, i)| s.add(breakpoints[i as usize].1))
+            };
+            if let Some(after) = after.filter(|s| s.is_positive()) {
+                slope = after;
+                start = end;
+                continue;
+            }
+            run.sort_unstable_by(|&(_, i), &(_, j)| {
+                breakpoints[i as usize].0.cmp(&breakpoints[j as usize].0)
+            });
+        }
+        for &(_, i) in run.iter() {
+            let (k_t, delta) = breakpoints[i as usize];
+            // Hard cap takes priority over the next breakpoint.
+            if let Some(cap) = hard_cap
+                && cap < k_t
+            {
+                return SweepEnd::Step(cap);
+            }
+            // A slope that is not representable cannot be tested against zero,
+            // so the sweep cannot say where the optimum lies. The slope was
+            // positive up to this breakpoint, so stepping to it would still be
+            // feasible and improving, but rather than carry a second partial
+            // exit for a case with no known instance, give the direction up.
+            let Some(next_slope) = slope.add(delta) else {
+                return SweepEnd::Discard;
+            };
+            slope = next_slope;
+            if !slope.is_positive() {
+                return if k_t > zero_q {
+                    SweepEnd::Step(k_t)
+                } else {
+                    SweepEnd::Discard
+                };
+            }
+        }
+        start = end;
+    }
+    // Slope still positive after all breakpoints.
+    match hard_cap {
+        Some(cap) if cap > zero_q => SweepEnd::Step(cap),
+        _ => SweepEnd::Infeasible,
+    }
+}
+
 /// `Rational` zero, disambiguated from `Scalar::zero` (both traits are in scope
 /// because `Scalar` is implemented for `Rational`).
 #[inline]
@@ -60,7 +218,9 @@ fn azero() -> ActiveScalar {
 
 #[derive(Default)]
 pub struct EptBuffers {
-    breakpoints: Vec<(Rational, Rational)>,
+    breakpoints: Vec<Breakpoint>,
+    /// The sweep order of `breakpoints`: each one's approximate-step key and index.
+    order: Vec<(u64, u32)>,
     var_updates: Vec<(VarId, ActiveScalar)>,
     unit_updates: Vec<(VarId, ActiveScalar)>,
     rounding_offenders: Vec<VarId>,
@@ -713,14 +873,16 @@ pub fn compute_step_size_with_buffers(
 
     // ── Step 1: Compute hard_cap from d_i > 0 slacks ──────────────────────
 
-    let mut hard_cap: Option<Rational> = None;
+    // Steps are exact quotients of backend values, compared by value and
+    // divided only for the step the sweep chooses (`Scalar::Quotient`).
+    let mut hard_cap: Option<<ActiveScalar as Scalar>::Quotient> = None;
     for &i in dir.dirty_slacks() {
-        let d_i = to_r(dir.slack_coeff(i));
-        if d_i > zero {
-            // A cap that cannot be represented cannot bound `k`, and a step
-            // taken past an unknown cap would drive the slack negative. Give
-            // the direction up instead.
-            let Some(cap) = rc.rc_slack(i).checked_ratio(dir.slack_coeff(i)) else {
+        let d_i = dir.slack_coeff(i);
+        if d_i > azero() {
+            // A cap that cannot be formed cannot bound `k`, and a step taken
+            // past an unknown cap would drive the slack negative. Give the
+            // direction up instead.
+            let Some(cap) = rc.rc_slack(i).quotient(d_i) else {
                 return EptStepResult::Discard;
             };
             hard_cap = Some(match hard_cap {
@@ -732,11 +894,11 @@ pub fn compute_step_size_with_buffers(
 
     // ── Step 2: Zero hard_cap is a solver bug ────────────────────────────
 
-    if hard_cap == Some(zero) {
+    if hard_cap.is_some_and(|cap| ActiveScalar::quotient_signum(cap) == 0) {
         let offenders: Vec<_> = dir
             .dirty_slacks()
             .iter()
-            .filter(|&&i| to_r(dir.slack_coeff(i)) > zero && to_r(rc.rc_slack(i)) == zero)
+            .filter(|&&i| dir.slack_coeff(i) > azero() && rc.rc_slack(i).is_zero())
             .map(|&i| format!("C{}:d={}", i.0, dir.slack_coeff(i)))
             .collect();
         panic!(
@@ -750,7 +912,7 @@ pub fn compute_step_size_with_buffers(
     let n_nonzero = dir
         .dirty_vars()
         .iter()
-        .filter(|&&j| to_r(dir.coeff(j)) != zero)
+        .filter(|&&j| !dir.coeff(j).is_zero())
         .count() as u64;
 
     let Some(rhs) = effective_rhs(dir, rc_fixed_set) else {
@@ -775,32 +937,27 @@ pub fn compute_step_size_with_buffers(
         "ept_breakpoint_scan",
         items = n_nonzero
     );
-    // The breakpoint sweep is intrinsically rational (breakpoints are step
-    // ratios `rc/c_j` — division is not closed in `Dyadic`), so it runs in exact
-    // `Rational`. `effective_rhs` is now native; lift it once for the slope.
-    let rhs = to_r(rhs);
     buffers.breakpoints.clear();
-    let mut slope = rhs; // initial slope = effective R (starts with zero c_j<0 contribution)
+    let mut slope = Slope::Native(rhs); // initial slope = effective R (starts with zero c_j<0 contribution)
 
     for &j in dir.dirty_vars() {
-        let c_j = to_r(dir.coeff(j));
-        if c_j == zero {
+        let c_j = dir.coeff(j);
+        if c_j.is_zero() {
             continue;
         }
         // RC-fixed: infinite reduced cost in the forbidden direction → no breakpoint.
         if rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
             continue;
         }
-        // Every breakpoint carries a slope delta, so one that cannot be
-        // represented cannot simply be left out: the sweep would then believe
-        // the slope stays favourable past the point where this variable's
-        // reduced cost runs out, and overshoot into negative reduced costs.
-        // Give the direction up instead. Where the true breakpoint lies below
-        // the smallest step the backend can represent, that is not merely
-        // conservative but exact — no positive step is feasible.
-        if c_j > zero {
+        // Every breakpoint carries a slope delta, so one that cannot be formed
+        // cannot simply be left out: the sweep would then believe the slope
+        // stays favourable past the point where this variable's reduced cost
+        // runs out, and overshoot into negative reduced costs. Give the
+        // direction up instead. (Only the `Rational` backend, which divides
+        // here, can fail.)
+        if c_j > azero() {
             // Breakpoint where rc1(j) is exhausted.
-            let Some(k_val) = rc.rc1(j).checked_ratio(dir.coeff(j)) else {
+            let Some(k_val) = rc.rc1(j).quotient(c_j) else {
                 return EptStepResult::Discard;
             };
             buffers.breakpoints.push((k_val, -c_j));
@@ -808,11 +965,11 @@ pub fn compute_step_size_with_buffers(
             // c_j < 0: gain |c_j| per unit of k until rc0(j) is exhausted.
             let abs_c = -c_j;
             // Initial slope includes the gain from this direction term.
-            let Some(next_slope) = checked_ratio_add(slope, abs_c) else {
+            let Some(next_slope) = slope.add(abs_c) else {
                 return EptStepResult::Discard;
             };
             slope = next_slope;
-            let Some(k_val) = rc.rc0(j).checked_ratio(-dir.coeff(j)) else {
+            let Some(k_val) = rc.rc0(j).quotient(abs_c) else {
                 return EptStepResult::Discard;
             };
             buffers.breakpoints.push((k_val, -abs_c));
@@ -828,105 +985,28 @@ pub fn compute_step_size_with_buffers(
     // zero is enough to cause on its own. Give the direction up, the same
     // answer `apply_constraint_ept` gives a projection whose net increment
     // comes out negative.
-    if slope <= zero {
+    if !slope.is_positive() {
         return EptStepResult::Discard;
     }
 
-    // Order breakpoints by their step ratio `k = numer/denom`. `Ratio<i64>`'s
-    // own `Ord` avoids overflow with a continued-fraction recursion, which is
-    // costly and dominates this sweep on projection-heavy inputs. Each ratio is
-    // stored normalized with a positive denominator, so an exact cross-product
-    // in `i128` (an `i64 × i64` product never overflows) yields the identical
-    // total order at a fraction of the cost.
-    buffers.breakpoints.sort_unstable_by(|(a, _), (b, _)| {
-        let lhs = *a.numer() as i128 * *b.denom() as i128;
-        let rhs = *b.numer() as i128 * *a.denom() as i128;
-        lhs.cmp(&rhs)
-    });
-
-    // Debug: show slope profile for large steps
-    {
-        let big = Rational::from(1_000_000i64);
-        if buffers.breakpoints.last().is_some_and(|(k, _)| *k > big) {
-            let n_pos = buffers
-                .breakpoints
-                .iter()
-                .filter(|(_, d)| *d < zero)
-                .count();
-            let n_neg = buffers
-                .breakpoints
-                .iter()
-                .filter(|(_, d)| *d > zero)
-                .count();
-            let small_pos = buffers
-                .breakpoints
-                .iter()
-                .filter(|&&(k, d)| d < zero && k < big)
-                .count();
-            crate::debug_eprintln!(
-                "[STEP] rhs={} slope_init={} n_pos={} n_neg={} small_pos_breakpoints={}",
-                rhs,
-                slope,
-                n_pos,
-                n_neg,
-                small_pos,
-            );
-            // Show first 10 breakpoints
-            for (i, (k_t, d)) in buffers.breakpoints.iter().enumerate().take(10) {
-                crate::debug_eprintln!("[STEP]   bp[{}] k={} delta={}", i, k_t, d);
-            }
-            if buffers.breakpoints.len() > 10 {
-                crate::debug_eprintln!("[STEP]   ... {} more", buffers.breakpoints.len() - 10);
-                // Show last 3
-                for (i, (k_t, d)) in buffers
-                    .breakpoints
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .take(3)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                {
-                    crate::debug_eprintln!("[STEP]   bp[{}] k={} delta={}", i, k_t, d);
-                }
-            }
-        }
-    }
+    crate::debug_eprintln!(
+        "[STEP] rhs={} slope_init={:?} breakpoints={}",
+        rhs,
+        slope,
+        buffers.breakpoints.len(),
+    );
 
     // ── Step 4: Sweep ─────────────────────────────────────────────────────
 
-    let structural_result = 'sweep: {
-        for (k_t, delta) in &buffers.breakpoints {
-            // Hard cap takes priority over the next breakpoint.
-            if let Some(cap) = hard_cap
-                && cap < *k_t
-            {
-                break 'sweep EptStepResult::Step(cap);
-            }
-            // A slope that is not representable cannot be tested against zero,
-            // so the sweep cannot say where the optimum lies. The slope was
-            // positive up to this breakpoint, so stepping to it would still be
-            // feasible and improving, but rather than carry a second partial
-            // exit for a case with no known instance, give the direction up.
-            let Some(next_slope) = checked_ratio_add(slope, *delta) else {
-                break 'sweep EptStepResult::Discard;
-            };
-            slope = next_slope;
-            if slope <= zero {
-                break 'sweep if *k_t > zero {
-                    EptStepResult::Step(*k_t)
-                } else {
-                    EptStepResult::Discard
-                };
-            }
-        }
-        // Slope still positive after all breakpoints.
-        match hard_cap {
-            Some(cap) if cap > zero => EptStepResult::Step(cap),
-            _ => EptStepResult::Infeasible,
-        }
-    };
+    let structural_result =
+        match sweep_breakpoints(&buffers.breakpoints, &mut buffers.order, hard_cap, slope) {
+            SweepEnd::Step(k) => match ActiveScalar::quotient_to_rational(k) {
+                Some(k) => EptStepResult::Step(k),
+                None => EptStepResult::Discard,
+            },
+            SweepEnd::Discard => EptStepResult::Discard,
+            SweepEnd::Infeasible => EptStepResult::Infeasible,
+        };
 
     match structural_result {
         EptStepResult::Step(target_k) => {
@@ -1115,11 +1195,12 @@ pub fn prepare_headroom_capped_effects(
         } else {
             rc.rc0(j).checked_ratio(-dir.coeff(j))
         };
-        // These are the breakpoints the sweep already computed, from the same
-        // reduced costs — this runs before the step is applied — so the sweep
-        // would have discarded the direction had one been non-representable.
-        // Should that ever cease to hold, suppress the variable, which is the
-        // established response to a representability failure (§5.2).
+        // These are the breakpoints the sweep already ordered, from the same
+        // reduced costs — this runs before the step is applied. The sweep
+        // divides only the step it chooses, so on the dyadic backend another
+        // breakpoint's quotient may not fit `Ratio<i64>`: suppress such a
+        // variable, the established response to a representability failure
+        // (§5.2).
         let crossed = match breakpoint {
             Some(breakpoint) => applied_k < breakpoint && breakpoint <= target_k,
             None => true,
@@ -1214,5 +1295,98 @@ mod tests {
 
         let rc = crate::reduced_costs::ReducedCosts::new(&[], 1);
         let _ = compute_step_size(&dir, &rc, &mut ticks(), &[]);
+    }
+}
+
+#[cfg(test)]
+mod sweep_breakpoints_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn quotient(num: i64, den: i64) -> <ActiveScalar as Scalar>::Quotient {
+        ActiveScalar::from_int(num)
+            .quotient(ActiveScalar::from_int(den))
+            .unwrap()
+    }
+
+    /// The sweep over breakpoints sorted by the exact comparison alone.
+    fn exact_sweep(
+        breakpoints: &[Breakpoint],
+        hard_cap: Option<(i64, i64)>,
+        slope: i64,
+    ) -> SweepEnd {
+        let mut sorted = breakpoints.to_vec();
+        sorted.sort_by_key(|&(k, _)| k);
+        let hard_cap = hard_cap.map(|(n, d)| quotient(n, d));
+        let zero_q = quotient(0, 1);
+        let mut slope = ActiveScalar::from_int(slope);
+        for (k_t, delta) in sorted {
+            if let Some(cap) = hard_cap
+                && cap < k_t
+            {
+                return SweepEnd::Step(cap);
+            }
+            slope += delta;
+            if slope <= azero() {
+                return if k_t > zero_q {
+                    SweepEnd::Step(k_t)
+                } else {
+                    SweepEnd::Discard
+                };
+            }
+        }
+        match hard_cap {
+            Some(cap) if cap > zero_q => SweepEnd::Step(cap),
+            _ => SweepEnd::Infeasible,
+        }
+    }
+
+    /// Breakpoints `(num, den)` with delta `-den`, as the sweep builds them.
+    fn check(steps: &[(i64, i64)], hard_cap: Option<(i64, i64)>, slope: i64) {
+        let breakpoints: Vec<Breakpoint> = steps
+            .iter()
+            .map(|&(n, d)| (quotient(n, d), -ActiveScalar::from_int(d)))
+            .collect();
+        let mut order = Vec::new();
+        let got = sweep_breakpoints(
+            &breakpoints,
+            &mut order,
+            hard_cap.map(|(n, d)| quotient(n, d)),
+            Slope::Native(ActiveScalar::from_int(slope)),
+        );
+        assert_eq!(got, exact_sweep(&breakpoints, hard_cap, slope));
+    }
+
+    /// 1/3 and (2^50 ± 1)/(3·2^50) differ by one part in 2^50: their
+    /// approximations fall within a few ulps of each other, so only the exact
+    /// comparison can order them.
+    const NEAR: i64 = 1 << 50;
+    const THREE_SCALED: i64 = 3 << 50;
+
+    #[test]
+    fn the_sweep_stops_exactly_inside_a_run_of_near_equal_steps() {
+        // Listed in descending exact order; the slope runs out at the second
+        // smallest step, (2^50 - 1)/(3·2^50) < 1/3 < (2^50 + 1)/(3·2^50).
+        let steps = [
+            (NEAR + 1, THREE_SCALED),
+            (1, 3),
+            (NEAR - 1, THREE_SCALED),
+            (0, 1),
+        ];
+        check(&steps, None, THREE_SCALED + 3);
+        // The same run taken whole, and a hard cap landing inside it.
+        check(&steps, None, 10 * THREE_SCALED);
+        check(&steps, Some((1, 3)), 10 * THREE_SCALED);
+    }
+
+    proptest! {
+        #[test]
+        fn the_sweep_matches_an_exact_sort(
+            steps in prop::collection::vec((0i64..=40, 1i64..=40), 0..60),
+            cap in prop::option::of((0i64..=40, 1i64..=40)),
+            slope in 1i64..=400,
+        ) {
+            check(&steps, cap, slope);
+        }
     }
 }

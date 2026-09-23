@@ -7,8 +7,9 @@
 //! also the non-dyadic-quotient case, which is the cost the backend study cares
 //! about. None of this rounds.
 
+use num_bigint::BigInt;
 use proptest::prelude::*;
-use vac_lp::dyadic::Dyadic;
+use vac_lp::dyadic::{Dyadic, DyadicQuotient, cmp_products};
 use vac_lp::rational::{
     Rational, checked_add_wide, checked_div_wide, checked_mul_wide, floor_toward_zero,
 };
@@ -19,6 +20,19 @@ use vac_lp::scalar::Scalar;
 /// oracle comparison is always well-defined.
 fn dyadic_strategy() -> impl Strategy<Value = Dyadic> {
     (-2000i64..=2000, -12i16..=12).prop_map(|(base, exp)| Dyadic::new(base, exp).unwrap())
+}
+
+/// Values across the whole representable range: full-width significands and
+/// the extremes of the exponent, where an aligned product no longer fits `i128`.
+fn wide_dyadic_strategy() -> impl Strategy<Value = Dyadic> {
+    (any::<i64>(), -62i16..=62)
+        .prop_filter_map("fits Ratio<i64>", |(base, exp)| Dyadic::new(base, exp))
+}
+
+/// `a·b` as an exact big integer scaled by `2^-shift`.
+fn big_product(a: Dyadic, b: Dyadic, shift: i32) -> BigInt {
+    let m = BigInt::from(a.base()) * BigInt::from(b.base());
+    m << (a.exp() as i32 + b.exp() as i32 - shift) as usize
 }
 
 fn is_canonical(d: Dyadic) -> bool {
@@ -120,6 +134,36 @@ proptest! {
                 prop_assert!(b.is_zero() || checked_div_wide(ar, br).is_none());
             }
         }
+    }
+
+    #[test]
+    fn cmp_products_matches_big_integers(
+        a in wide_dyadic_strategy(),
+        b in wide_dyadic_strategy(),
+        c in wide_dyadic_strategy(),
+        d in wide_dyadic_strategy(),
+    ) {
+        let shift = (a.exp() as i32 + b.exp() as i32).min(c.exp() as i32 + d.exp() as i32);
+        prop_assert_eq!(
+            cmp_products(a, b, c, d),
+            big_product(a, b, shift).cmp(&big_product(c, d, shift))
+        );
+    }
+
+    #[test]
+    fn quotient_order_matches_oracle(
+        a in dyadic_strategy(),
+        b in dyadic_strategy(),
+        c in dyadic_strategy(),
+        d in dyadic_strategy(),
+    ) {
+        let (Some(p), Some(q)) = (DyadicQuotient::new(a, b), DyadicQuotient::new(c, d)) else {
+            return Ok(());
+        };
+        let pr = checked_div_wide(a.to_rational().unwrap(), b.to_rational().unwrap()).unwrap();
+        let qr = checked_div_wide(c.to_rational().unwrap(), d.to_rational().unwrap()).unwrap();
+        prop_assert_eq!(p.cmp(&q), pr.cmp(&qr));
+        prop_assert_eq!(p.to_rational(), Some(pr));
     }
 
     #[test]
@@ -398,5 +442,27 @@ fn report_synthetic_blocking_rates() {
     assert!(
         nondyadic_quotients > N / 10,
         "division should frequently produce non-dyadic (blocked) results; got {nondyadic_quotients}/{N}"
+    );
+}
+
+#[test]
+fn cmp_products_orders_values_that_align_outside_i128() {
+    // Equal leading-bit positions with a 120-bit exponent gap: aligning these
+    // naively would shift a 126-bit product past `u128`.
+    let big = Dyadic::new(i64::MAX, 0).unwrap();
+    let one = Dyadic::from_int(1);
+    let tiny = Dyadic::new(1, -60).unwrap();
+    assert_eq!(
+        cmp_products(big, big, tiny, one),
+        std::cmp::Ordering::Greater
+    );
+    assert_eq!(cmp_products(tiny, tiny, big, one), std::cmp::Ordering::Less);
+    assert_eq!(cmp_products(-big, big, tiny, one), std::cmp::Ordering::Less);
+    let three = Dyadic::from_int(3);
+    let half = Dyadic::new(1, -1).unwrap();
+    let six = Dyadic::from_int(6);
+    assert_eq!(
+        cmp_products(three, one, six, half),
+        std::cmp::Ordering::Equal
     );
 }

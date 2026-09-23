@@ -14,7 +14,7 @@
 //! Both `Ratio<i64>` and `Dyadic` implement `Scalar`, so differential tests can
 //! treat the rational backend as an exact oracle for the dyadic one.
 
-use crate::dyadic::Dyadic;
+use crate::dyadic::{Dyadic, DyadicQuotient};
 use crate::rational::{
     Rational, checked_add, checked_add_int, checked_add_wide, checked_div, checked_div_int,
     checked_div_wide, checked_mul, checked_mul_int, checked_mul_wide, checked_sub_wide,
@@ -107,6 +107,23 @@ pub trait Scalar:
     /// `Dyadic` implementation reduces via an i64 gcd of the two significands
     /// rather than `Ratio<i64>`'s i128 gcd.
     fn checked_ratio(self, denom: Self) -> Option<Rational>;
+
+    /// An exact quotient of two backend values, ordered by value: what the
+    /// breakpoint sweep sorts and compares, and divides only for the step it
+    /// chooses.
+    type Quotient: Copy + Ord + std::fmt::Debug;
+    /// `self / denom` for `denom > 0`, or `None` when it cannot be formed. The
+    /// `Rational` implementation divides (the narrow `checked_ratio`); the
+    /// `Dyadic` one keeps the pair, so it fails only on a non-positive `denom`.
+    fn quotient(self, denom: Self) -> Option<Self::Quotient>;
+    /// The quotient's value, or `None` when it does not fit `Ratio<i64>`.
+    fn quotient_to_rational(q: Self::Quotient) -> Option<Rational>;
+    /// Sign of the quotient: -1, 0 or 1.
+    fn quotient_signum(q: Self::Quotient) -> i32;
+    /// An `f64` within `3·2^-53` of the quotient, relatively (see
+    /// `ept::cmp_breakpoints` for the order it filters).
+    fn quotient_approx(q: Self::Quotient) -> f64;
+
     fn checked_add_int(self, k: i64) -> Option<Self>;
     fn checked_mul_int(self, k: i64) -> Option<Self>;
     fn checked_div_int(self, k: i64) -> Option<Self>;
@@ -209,6 +226,24 @@ impl Scalar for Rational {
         // The narrow `Ratio<i64>` checked division — identical to the sweep's
         // historical breakpoint division on this backend.
         num_traits::CheckedDiv::checked_div(&self, &denom)
+    }
+    type Quotient = RationalQuotient;
+    #[inline]
+    fn quotient(self, denom: Self) -> Option<RationalQuotient> {
+        self.checked_ratio(denom).map(RationalQuotient)
+    }
+    #[inline]
+    fn quotient_to_rational(q: RationalQuotient) -> Option<Rational> {
+        Some(q.0)
+    }
+    #[inline]
+    fn quotient_signum(q: RationalQuotient) -> i32 {
+        Scalar::signum(q.0)
+    }
+    #[inline]
+    fn quotient_approx(q: RationalQuotient) -> f64 {
+        // Each part rounds once on conversion and the division once more.
+        *q.0.numer() as f64 / *q.0.denom() as f64
     }
     #[inline]
     fn checked_add_int(self, k: i64) -> Option<Self> {
@@ -320,6 +355,23 @@ impl Scalar for Dyadic {
     fn checked_ratio(self, denom: Self) -> Option<Rational> {
         Dyadic::checked_ratio(self, denom)
     }
+    type Quotient = DyadicQuotient;
+    #[inline]
+    fn quotient(self, denom: Self) -> Option<DyadicQuotient> {
+        DyadicQuotient::new(self, denom)
+    }
+    #[inline]
+    fn quotient_to_rational(q: DyadicQuotient) -> Option<Rational> {
+        q.to_rational()
+    }
+    #[inline]
+    fn quotient_signum(q: DyadicQuotient) -> i32 {
+        q.signum()
+    }
+    #[inline]
+    fn quotient_approx(q: DyadicQuotient) -> f64 {
+        q.approx()
+    }
     #[inline]
     fn checked_add_int(self, k: i64) -> Option<Self> {
         Dyadic::checked_add_int(self, k)
@@ -343,6 +395,30 @@ impl Scalar for Dyadic {
     #[inline]
     fn checked_div_narrow(self, rhs: Self) -> Option<Self> {
         Dyadic::checked_div(self, rhs)
+    }
+}
+
+/// A `Ratio<i64>` quotient ordered by an `i128` cross-product. `Ratio`'s own
+/// `Ord` avoids overflow with a continued-fraction recursion, which is costly
+/// and dominated the breakpoint sort; the ratio is normalized with a positive
+/// denominator, so the cross-product (an `i64 × i64` product never overflows
+/// `i128`) gives the same order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RationalQuotient(Rational);
+
+impl Ord for RationalQuotient {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let lhs = *self.0.numer() as i128 * *other.0.denom() as i128;
+        let rhs = *other.0.numer() as i128 * *self.0.denom() as i128;
+        lhs.cmp(&rhs)
+    }
+}
+
+impl PartialOrd for RationalQuotient {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 

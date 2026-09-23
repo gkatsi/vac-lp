@@ -135,9 +135,12 @@ The scalar backend is selected at compile time:
 Neither backend uses floating-point arithmetic or silently rounds scalar
 operations. A dyadic operation fails when its exact result is not dyadic; a
 rational operation fails when the bounded numerator or denominator cannot
-represent the result. Breakpoint and candidate step calculations use exact
-`Ratio<i64>` values. Before applying a step, the dyadic backend may round the
-positive step downward to a representable dyadic value, preserving feasibility.
+represent the result. The one use of floating point is to *order* breakpoints
+(§10.1), and only where the order it gives is provably the exact one. Step
+breakpoints are kept as exact quotients of backend values and divided only for
+the step the sweep chooses, which becomes an exact `Ratio<i64>`. Before applying
+a step, the dyadic backend may round the positive step downward to a
+representable dyadic value, preserving feasibility (§10.2).
 
 The implemented policy is:
 
@@ -153,10 +156,12 @@ The implemented policy is:
   routinely escapes a backend, so every quotient is taken through checked
   arithmetic and every caller has a defined answer for a quotient the backend
   cannot represent
-- the breakpoint sweep divides values lifted into `Ratio<i64>`, where the
-  denominators multiply, so a quotient of two representable operands need not
-  be representable. A breakpoint carries a slope delta and so cannot be left
-  out of the sweep; the direction is discarded instead
+- a breakpoint carries a slope delta and so cannot be left out of the sweep.
+  The dyadic backend keeps each breakpoint as an undivided pair, which always
+  exists; the `Ratio<i64>` backend divides, and a quotient of two representable
+  operands need not be representable, so there a breakpoint that cannot be
+  formed discards the direction. On either backend a chosen step whose exact
+  value escapes `Ratio<i64>` discards the direction
 - the gain function is concave — every breakpoint delta is negative — so the
   sweep reads the optimum off the last breakpoint at which the slope was still
   positive. That is the optimum only if the slope started positive: a direction
@@ -166,9 +171,10 @@ The implemented policy is:
   relying on that
 - the sweep's running slope accumulates one sum per direction term, so it is the
   one quantity that reaches the representable limit by accumulation rather than
-  from a single extreme operand. Its additions are checked too, over i128
-  intermediates so that a sum which reduces back into range is kept; a sum that
-  genuinely escapes `Ratio<i64>` discards the direction
+  from a single extreme operand. It is summed in the backend while the sums fit,
+  and from the first sum that does not, in `Ratio<i64>` over i128 intermediates
+  so that a sum which reduces back into range is kept; a sum that genuinely
+  escapes `Ratio<i64>` discards the direction
 
 There is no floating-point-style underflow notion. The relevant failure modes
 are integer overflow and backend representability.
@@ -885,7 +891,47 @@ The step-size logic can return:
 - discard, if the best step is effectively zero
 - infeasible, if the direction remains improving without any finite cap
 
-### 10.1 Candidate Scoring
+### 10.1 Ordering the Breakpoints
+
+The sweep needs the breakpoints in order of step, but only up to the one where
+it stops. On the dyadic backend a step `rc/|c_j|` is rarely dyadic, so it is
+kept as the pair `(rc, |c_j|)`. Two pairs are compared exactly by
+cross-multiplication: each product of two `i64` significands is exact in
+`i128`, and two products are ordered by the positions of their leading bits,
+or, when those agree, by aligning exponents, a shift that then fits `u128`.
+The comparison never overflows.
+
+Sorting `n` breakpoints on that comparison is too costly, so each breakpoint
+also has an `f64` approximation of its step. Rounding the significand and then
+the division puts the approximation within about `3 * 2^-53` of the step,
+relatively, which is at most three units in the last place (ulps). The sweep:
+
+1. sorts the breakpoints by their approximations alone, read as integers, so
+   that consecutive `f64` values differ by one;
+2. splits that order into *runs*: maximal sequences whose neighbouring keys lie
+   within 16 ulps of each other. Keys in different runs are further apart than
+   the approximation error can explain, so they are already in exact order;
+3. takes a run whole when the slope after it is still positive and the slack
+   hard cap is not below any of its steps, since the slope after a run does not
+   depend on the order of its deltas. Only the run in which the sweep stops is
+   sorted with the exact comparison and swept one breakpoint at a time.
+
+The result is the step an exact sort would give. A run of two or more is
+usually a set of equal steps. On the `Ratio<i64>` backend the breakpoints are
+divided when formed, as before, and the same procedure applies.
+
+### 10.2 The Finest Representable Step
+
+On the dyadic backend the exact optimum `k*` is usually not dyadic. The applied
+step is the finest `floor(k* * 2^p) / 2^p` whose update the precheck accepts,
+with `p` capped at an absolute exponent `E` (default 30,
+`--refine-max-exp`). The cap bounds every dual value's significand at
+`value * 2^E`, because dyadic denominators combine by `max` and not by product;
+without it, fine steps exhaust the significand and the loop stops at a weak
+bound. Acceptance is monotone in `p`, so the precheck tries `p = E` first, which
+almost always fits, and binary-searches below `E` only when it does not.
+
+### 10.3 Candidate Scoring
 
 Conflict analysis compares candidates with the actual step-size computation,
 including both signs of variable coefficients, current fixed-variable bounds,
@@ -898,7 +944,7 @@ candidate. A discarded or nonpositive step is not a candidate. This score is
 used only to choose a direction; the selected direction's step is recomputed in
 the main VAC loop, where backend coarsening is also considered.
 
-### 10.2 Zero-Step Slack Hard Caps
+### 10.4 Zero-Step Slack Hard Caps
 
 If an inequality slack imposes a hard cap `k <= rc_slack / d` with:
 

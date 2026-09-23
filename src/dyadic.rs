@@ -446,6 +446,101 @@ fn cmp_abs(a: Dyadic, b: Dyadic) -> Ordering {
     }
 }
 
+/// Exact comparison of the products `a·b` and `c·d`, which never overflows.
+///
+/// Each product of two `i64` significands is exact in `i128` (at most 126
+/// magnitude bits), with its exponent the sum of the two. Two such values whose
+/// leading bits sit at different positions are ordered by those positions; when
+/// the positions agree, aligning the exponents shifts the one with the larger
+/// exponent left by the difference of the bit lengths, and it lands at the other
+/// value's bit length, so the shift fits `u128`.
+pub fn cmp_products(a: Dyadic, b: Dyadic, c: Dyadic, d: Dyadic) -> Ordering {
+    let l = a.base as i128 * b.base as i128;
+    let r = c.base as i128 * d.base as i128;
+    let (sl, sr) = (l.signum(), r.signum());
+    if sl != sr {
+        return sl.cmp(&sr);
+    }
+    if sl == 0 {
+        return Ordering::Equal;
+    }
+    let le = a.exp as i32 + b.exp as i32;
+    let re = c.exp as i32 + d.exp as i32;
+    let (lm, rm) = (l.unsigned_abs(), r.unsigned_abs());
+    let lpos = (u128::BITS - lm.leading_zeros()) as i32 + le;
+    let rpos = (u128::BITS - rm.leading_zeros()) as i32 + re;
+    let mag = if lpos != rpos {
+        lpos.cmp(&rpos)
+    } else if le >= re {
+        (lm << (le - re) as u32).cmp(&rm)
+    } else {
+        lm.cmp(&(rm << (re - le) as u32))
+    };
+    if sl > 0 { mag } else { mag.reverse() }
+}
+
+/// The exact quotient `num/den` of two dyadic values, kept undivided (`den > 0`).
+///
+/// A quotient of dyadic values is rarely dyadic, and reducing it to a
+/// `Ratio<i64>` costs a gcd and can fail. Kept as a pair, it is ordered exactly
+/// by cross-multiplication ([`cmp_products`]) and divided only where its value
+/// is needed.
+#[derive(Clone, Copy, Debug)]
+pub struct DyadicQuotient {
+    num: Dyadic,
+    den: Dyadic,
+}
+
+impl DyadicQuotient {
+    /// `num/den`, or `None` unless `den > 0`.
+    #[inline]
+    pub fn new(num: Dyadic, den: Dyadic) -> Option<Self> {
+        (den.base > 0).then_some(Self { num, den })
+    }
+
+    #[inline]
+    pub fn signum(self) -> i32 {
+        self.num.base.signum() as i32
+    }
+
+    /// The quotient as a reduced `Ratio<i64>`, or `None` when it does not fit.
+    #[inline]
+    pub fn to_rational(self) -> Option<Rational> {
+        self.num.checked_ratio(self.den)
+    }
+
+    /// An approximation within `3·2^-53` of the quotient, relatively: `to_f64`
+    /// rounds once (the significand; the power of two is exact for a canonical
+    /// exponent) and the division once more.
+    #[inline]
+    pub fn approx(self) -> f64 {
+        self.num.to_f64() / self.den.to_f64()
+    }
+}
+
+impl Ord for DyadicQuotient {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp_products(self.num, other.den, other.num, self.den)
+    }
+}
+
+impl PartialOrd for DyadicQuotient {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for DyadicQuotient {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for DyadicQuotient {}
+
 #[inline]
 fn checked_shl_u128(m: u128, s: u32) -> Option<u128> {
     if s == 0 || m == 0 {

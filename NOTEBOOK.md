@@ -4460,3 +4460,40 @@ because fewer prechecks run.
 To reach the same trajectory point (single pinned runs, same line of `--verb`),
 scen07_r took 33.5 s against 39.3 s (1.17×), and graph11_r 34.3 s against 38.8 s
 (1.13×). Retained.
+
+#### The breakpoint sweep without `Ratio<i64>` (2026-09-23)
+
+On the CFN tables, the profile of the step-size sweep showed the running slope,
+accumulated in `Ratio<i64>` (its adds and gcd reductions), at about 10% of the
+run and the breakpoint sort at about 4%. Every breakpoint `rc/|c_j|` was divided
+into a `Ratio` as it was formed.
+
+The dyadic backend now keeps each breakpoint as the undivided pair
+(`Scalar::Quotient`, `DyadicQuotient`), sums the slope natively (widening to
+`Ratio` only from a sum that does not fit), and divides only the step the sweep
+chooses. Pairs are compared exactly by cross-multiplication in `i128`
+(`dyadic::cmp_products`, which cannot overflow). The `Ratio<i64>` backend still
+divides when a breakpoint is formed, so the oracle is unchanged. The ordering
+went through four versions, timed to the same trajectory point, alternating
+pinned runs, scen07_r and graph11_r:
+
+| ordering | sort share | against the previous commit |
+|---|---:|---|
+| exact comparison in the sort | 14% | scen07 about 8% slower |
+| `f64` filter inside the comparator, exact when close | about 10% | — |
+| sort by `f64` key, then an exact insertion pass | 2.3% | 1.05–1.08× |
+| sort by `f64` key, sweep runs of close keys whole | 2.3% | **1.07–1.10×** |
+
+The comparator-based filters lost because a branching comparator defeats the
+standard sort's branch-free partition, and because each sorted element held two
+dyadic pairs (56 bytes). Sorting 16-byte `(key, index)` pairs by an integer key
+fixed both. The last step came from the observation that the sweep needs exact
+order only where it stops: the slope after a run of close keys does not depend
+on the order within it (ALGORITHM.md §10.1). A shortcut returning `Equal` for
+identical pairs made no measurable difference and was dropped.
+
+The trajectory is identical to the exact sort on all five instances and on both
+regression suites; tick counts are unchanged, since the charges are the same.
+The LP instances (problem.lp with `--upper-bound 200000`, af) are unchanged in
+time. Retained. What is left of the sort (about 2%) could go to a weighted
+selection of the stopping breakpoint, which needs no sort at all.
