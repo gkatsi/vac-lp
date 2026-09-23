@@ -4494,6 +4494,82 @@ identical pairs made no measurable difference and was dropped.
 
 The trajectory is identical to the exact sort on all five instances and on both
 regression suites; tick counts are unchanged, since the charges are the same.
+It is not identical to the previous commit everywhere: on `scen08_r` the old
+code discards iteration 458 (13 discarded iterations against 12), where one of
+its `Ratio<i64>` divisions or slope sums overflowed, and the new sweep takes a
+step there. The final bound moves from 31.44 to 34.13 (below).
 The LP instances (problem.lp with `--upper-bound 200000`, af) are unchanged in
 time. Retained. What is left of the sort (about 2%) could go to a weighted
 selection of the stopping breakpoint, which needs no sort at all.
+
+### toulbar2 after the step-size changes; protein design; scen08's fixpoint (2026-09-23)
+
+Time for vac-lp (8a491b16, dyadic) to reach toulbar2's VAC bound (`-A -bt=0
+-e=0 -dee=0`), pinned to one core, 120 s limit, with "old" the binary before
+the two step-size changes above (53fc9e00). Costs are integers, so a bound
+above b − 1 counts as b. Each tb2 cell is the bound and the preprocessing time.
+
+| instance | tb2 `-C 1` | old / cur | tb2 `-C 1e6` | old / cur | final bound old / cur |
+|---|---|---|---|---|---|
+| graph05 | 221, 0.10 s | 0.25 / 0.25 | 221, 0.10 s | 0.25 / 0.25 | 221 / 221 |
+| graph06 | 4123, 0.20 s | 0.62 / 0.61 | 4123, 0.22 s | 0.62 / 0.61 | 4123 / 4123 |
+| scen06 | 0, 0.09 s | 0.10 / 0.10 | 2, 0.18 s | 0.26 / 0.26 | 3.0036 / 3.0036 |
+| graph11 | 2684, 0.59 s | 2.04 / 1.84 | 2827, 13.5 s | 57.6 / 48.3 | 2833.0 / 2833.7 (limit) |
+| scen08 | 11, 0.77 s | 1.17 / 1.12 | 38, 10.5 s | never / never | 31.44 / 34.13 |
+| graph13 | 9176, 2.27 s | 7.8 / 7.1 | 9342, 29.9 s | never / never | 9329.4 / 9331.6 (limit) |
+| scen07 | 28499, 2.10 s | 9.4 / 8.1 | 28885, 9.5 s | 12.3 / 10.7 | 29784.9 / 29787.3 |
+| SPOT5 1407 | 165673, 0.84 s | never | 165676, 2.0 s | never | 162675.5 / 162675.5 |
+| langlade3 | 34, 0.76 s | 0.35 / 0.35 | 34, 0.89 s | 0.35 / 0.35 | 39 / 39 |
+
+Against unscaled toulbar2, vac-lp is now 2.6–3.8× slower on the CELAR graph
+and scen instances (it was up to 10× in "Time to toulbar2's bound"), even on
+scen06, faster on langlade3. Against the scaled run it is 1.12× on scen07 and
+3.6× on graph11. graph13 is still climbing at the limit (9274 at 30 s, 9332 at
+118 s; 9338.6 at 300 s), so "never" there is time, not a lower fixpoint.
+
+**Protein design** (`evalgm/CFN/ProteinDesign`, binary tables over large
+domains), same setup with a 300 s limit, taken while builds ran on the other
+cores:
+
+| instance | tb2 `-C 1` | cur | tb2 `-C 1e6` | cur | final bound, time |
+|---|---|---|---|---|---|
+| 2TRX.11p.8aa | 178435, 0.036 s | 0.090 | 178440, 0.042 s | 0.103 | 178440.0, 0.15 s |
+| 1PGB.11p.9aa | 125303, 0.042 s | 0.127 | 125306, 0.044 s | 0.144 | 125306.0, 0.23 s |
+| 1HZ5.12p.9aa | 150598, 0.041 s | 0.171 | 150598, 0.047 s | 0.171 | 150600.7, 0.28 s |
+| 1UBI.13p.9aa | 159226, 0.061 s | 0.429 | 159237, 0.096 s | 0.456 | 159262.5, 1.5 s |
+| 2PCY.18p.8aa | 307613, 0.092 s | 0.338 | 307639, 0.110 s | 0.491 | 307640.1, 0.89 s |
+| 1PGB.11p.19aa | 285033, 0.71 s | 3.31 | 285016, 0.81 s | 3.15 | 285218.1, 10.5 s |
+| 1HZ5.12p.19aa | 342252, 0.84 s | 5.43 | 342275, 1.04 s | 5.61 | 342401.9, 19.9 s |
+| 1CM1.17p.19aa | 743645, 1.39 s | 5.85 | 743645, 2.06 s | 5.85 | 743645.0, 8.1 s |
+| 1UBI.13p.19aa | 372956, 1.35 s | 28.8 | 372962, 1.80 s | 29.1 | 373263.0, 118 s |
+| 2DHC.14p.19aa | 1408772, 3.27 s | 38.9 | 1408805, 3.39 s | 39.7 | 1408898.9, 109 s |
+
+vac-lp converges on all ten, at or above toulbar2's scaled bound, but reaching
+toulbar2's bound takes 2.5–7× as long on the small ones and 12–21× on 1UBI and
+2DHC with 19 amino acids. There an iteration takes about 40 ms and a direction
+has about 68000 variables (1UBI: 188 M direction variables over 2756
+iterations); the domains are large, so almost every direction carries tuple
+indicators by the thousand. Not yet profiled.
+
+**scen08's lower fixpoint.** Final bound on every code-changing commit from
+ec36e949 (all converged, `VAC-consistent`):
+
+| commit | bound | iterations |
+|---|---:|---:|
+| ec36e949 tables | 38.18 | 4509 |
+| 626761de tuple indicators on the trail | 31.02 | 1924 |
+| f85d1e17 … 261b6df1 | 29.62 | 3196 |
+| 0f95ddc9 … 98d68576 | 31.94 | 2867 |
+| a43ce3e1 … 8939f4e6 | 31.44 | 3458 |
+| 8a491b16 | 34.13 | 3401 |
+
+The drop is 626761de, the half of that commit that changes the trajectory
+(its commit message says the trait half is bit-identical). The other CELAR
+instances did not drop there (NOTEBOOK "Record wall-clock timings": graph13 and
+scen06 end higher at 626761de), and each later commit moves scen08 up or down
+by a few units, so this reads as the loop landing in different VAC fixpoints
+rather than as weaker propagation. It is not the stopping rule: without the
+per-step tolerance stop 8a491b16 converges at 34.147 after 6942 iterations
+(76 s), against 34.132. Whether ec36e949's 38.18 fixpoint is reachable again
+by some choice of direction is open.
+
