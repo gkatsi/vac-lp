@@ -573,6 +573,8 @@ fn main() {
     }
     if prooflog {
         solver.set_collect_certificate(true);
+        // The proof certifies the bound this binary prints, offset included.
+        solver.set_objective_offset(polytope.as_ref().map_or(0, |p| p.objective_offset));
     }
 
     if let Some(ref p) = trace_path {

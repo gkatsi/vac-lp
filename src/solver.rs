@@ -522,6 +522,9 @@ pub struct Solver {
     /// [`vac::DEFAULT_FOLD_MIN`]; exposed for tuning and the fold differential
     /// test via [`set_fold_min`](Self::set_fold_min).
     fold_min: usize,
+    /// Constant added to the objective in the proof log only
+    /// ([`set_objective_offset`](Self::set_objective_offset)).
+    objective_offset: i64,
     /// Convergence tolerance: the loop stops once theta falls to it, or once a
     /// whole theta level gains no more bound than it. Defaults to
     /// [`vac::DEFAULT_TOLERANCE`]; see [`set_tolerance`](Self::set_tolerance).
@@ -659,6 +662,7 @@ impl Solver {
             pure_lp: false,
             knapsack_propagation: true,
             fold_min: DEFAULT_FOLD_MIN,
+            objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
             collect_certificate: false,
             certificate_complete: false,
@@ -763,6 +767,7 @@ impl Solver {
             pure_lp: false,
             knapsack_propagation: true,
             fold_min: DEFAULT_FOLD_MIN,
+            objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
             collect_certificate: false,
             certificate_complete: false,
@@ -1846,6 +1851,17 @@ impl Solver {
         &self.certificate
     }
 
+    /// A constant the caller keeps outside the model's objective, such as a
+    /// weighted CSP's arity-0 cost. [`write_prooflog`](Self::write_prooflog)
+    /// writes it as the OPB objective's constant term and adds it to the bound
+    /// the conclusion states, so the certified bound is the one the caller
+    /// reports. Nothing else uses it: [`lower_bound`](Self::lower_bound) and
+    /// the upper bound stay in the model's objective. Not written to the API
+    /// trace.
+    pub fn set_objective_offset(&mut self, offset: i64) {
+        self.objective_offset = offset;
+    }
+
     /// Write an OPB 0/1 ILP (`opb`) and a VeriPB proof (`pbp`) of the lower
     /// bound the solver currently reports, certifying every reduced-cost fixing
     /// behind it.
@@ -1926,6 +1942,7 @@ impl Solver {
             return Ok(emit_prooflog(
                 &problem,
                 &self.obj,
+                self.objective_offset,
                 &effective_obj,
                 self.upper_bound,
                 self.incumbent.as_deref(),
@@ -1955,6 +1972,7 @@ impl Solver {
         let summary = emit_prooflog(
             &problem,
             &self.obj,
+            self.objective_offset,
             &effective_obj,
             self.upper_bound,
             self.incumbent.as_deref(),

@@ -95,8 +95,14 @@ pub(crate) fn opb_rows(matrix: &ConstraintMatrix) -> OpbRows {
 /// Write the LP as an OPB 0/1 ILP. Variables `VarId(j)` map to `x{j+1}`;
 /// constraints are emitted in `ConstraintId` order. An inequality emits its
 /// single `>=` row; an equality emits its `>=` row immediately followed by the
-/// `<=` row written as `Σ −a_ij x_j >= −b_i`, matching [`opb_rows`].
-pub fn write_opb(w: &mut dyn Write, obj: &[i64], matrix: &ConstraintMatrix) -> io::Result<()> {
+/// `<=` row written as `Σ −a_ij x_j >= −b_i`, matching [`opb_rows`]. A nonzero
+/// `offset` is written as the objective's constant term.
+pub fn write_opb(
+    w: &mut dyn Write,
+    obj: &[i64],
+    offset: i64,
+    matrix: &ConstraintMatrix,
+) -> io::Result<()> {
     let nv = obj.len();
     let nc = matrix.num_constraints();
     let total = opb_rows(matrix).total;
@@ -106,6 +112,9 @@ pub fn write_opb(w: &mut dyn Write, obj: &[i64], matrix: &ConstraintMatrix) -> i
         if c != 0 {
             write!(w, " {:+} x{}", c, j + 1)?;
         }
+    }
+    if offset != 0 {
+        write!(w, " {:+}", offset)?;
     }
     writeln!(w, " ;")?;
     for i in 0..nc {

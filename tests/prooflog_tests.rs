@@ -119,6 +119,27 @@ fn prooflog_no_upper_bound_emits_final_bound_only() {
     }
 }
 
+/// A constant kept outside the model's objective (a weighted CSP's arity-0
+/// cost) goes into the OPB objective and the conclusion, so the certified bound
+/// is the one the caller reports; the derivation itself does not change. With
+/// an upper bound, the axiom stays in the model's objective.
+#[test]
+fn prooflog_objective_offset_is_certified_with_the_bound() {
+    for ub in [None, Some(4)] {
+        let mut s = build_cover(ub);
+        s.set_objective_offset(72);
+        let (opb, pbp, _) = write_proof(&s);
+        assert!(opb.contains("min: +10 x1 +1 x2 +1 x3 +1 x4 +72 ;"));
+        assert!(pbp.contains("conclusion BOUNDS 75 INF"), "ub {ub:?}");
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(
+                ok,
+                "veripb must verify the bound with its offset (ub {ub:?})"
+            );
+        }
+    }
+}
+
 /// A model with no variables and no rows bounds the empty objective by 0, and
 /// the dual reconstruction has nothing to combine. The conclusion is still
 /// checked against the constraint database, which here is empty, so the trivial

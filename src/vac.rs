@@ -2312,7 +2312,8 @@ pub struct ProofSummary {
     /// proof (`soli`), which VeriPB checks. Exclusive with
     /// `used_unchecked_axiom`; both are false when no cutoff was set.
     pub logged_solution: bool,
-    /// The lower bound asserted in the conclusion, `ceil(δ_∅)`. For an
+    /// The lower bound asserted in the conclusion, `ceil(δ_∅)` plus the
+    /// objective offset. For an
     /// infeasibility refutation this is the ub the closure conflict rests on (the
     /// conclusion is `BOUNDS ub INF`), or `0` when the conclusion is `INF INF`
     /// (unconditional infeasibility, no ub axiom).
@@ -2594,7 +2595,10 @@ impl From<io::Error> for ProofEmitError {
 /// scope first, and must ensure the converged dual reconstructs the bound (no
 /// rounding-zero loss).
 ///
-/// `obj` is the original objective (for the OPB and the conclusion); `eff_obj`
+/// `obj` is the original objective (for the OPB and the conclusion), and
+/// `objective_offset` a constant added to it: it is written as the OPB
+/// objective's constant term and added to every bound the conclusion states,
+/// and nothing else sees it. `eff_obj`
 /// is the solver's internal objective the dual is consistent with — they differ
 /// when the upper-bound ceiling clamps a coefficient (`eff_obj_k <= obj_k`). The
 /// gap is bridged with `(obj_k - eff_obj_k)·(x_k >= 0)` axioms so the bound,
@@ -2608,6 +2612,7 @@ impl From<io::Error> for ProofEmitError {
 pub fn emit_prooflog(
     problem: &Problem<'_>,
     obj: &[i64],
+    objective_offset: i64,
     eff_obj: &[i64],
     ub: Option<Rational>,
     incumbent: Option<&[bool]>,
@@ -2633,7 +2638,7 @@ pub fn emit_prooflog(
     );
 
     // ---- OPB: the LP as a 0/1 ILP ----
-    write_opb(opb, obj, matrix)?;
+    write_opb(opb, obj, objective_offset, matrix)?;
 
     // Row layout: each inequality is one `>=` row; each equality is a `>=` row
     // plus a `<=` row (`Σ −a x >= −b`). A `pol` selects the row whose
@@ -2998,8 +3003,9 @@ pub fn emit_prooflog(
             // infeasibility, optimum +∞. `used_axiom ⇔ ub.is_some()`.
             let lb = match ub {
                 Some(u) => {
-                    w.raw(&format!("conclusion BOUNDS {} INF;", u.numer()))?;
-                    BigInt::from(*u.numer())
+                    let lb = BigInt::from(*u.numer()) + objective_offset;
+                    w.raw(&format!("conclusion BOUNDS {lb} INF;"))?;
+                    lb
                 }
                 None => {
                     w.raw("conclusion BOUNDS INF INF;")?;
@@ -3168,7 +3174,7 @@ pub fn emit_prooflog(
     let lb = match ub.filter(|_| logged_solution) {
         Some(u) if reported > BigInt::from(*u.numer()) => BigInt::from(*u.numer()),
         _ => reported,
-    };
+    } + objective_offset;
     // `δ_∅` may collapse to 0 (all multipliers zero), leaving nothing to combine.
     // The claim `obj >= 0` is still vacuously true, but the conclusion is checked
     // against the constraint database, which for a model with no rows is empty, so

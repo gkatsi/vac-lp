@@ -72,6 +72,12 @@ bound, and VeriPB will report unchecked assumptions. Do not add other unchecked
 The emitted `.opb` is the original LP treated as a 0/1 ILP: `min: obj`, with
 constraints in OPB `>=` form and variables named `x1`, `x2`, ...
 
+A constant the caller keeps outside the model's objective
+(`Solver::set_objective_offset`, set by `vac-lp` to a `.wcsp` file's arity-0
+cost) is written as the objective's constant term and added to the bound in
+the conclusion. VeriPB accounts for it itself, so the derivations stay in the
+model's objective, and so does the upper-bound axiom.
+
 The `.pbp` mirrors the data the VAC solver actually produced:
 
 1. If an upper bound is present, emit `obj <= ub - 1` as the single allowed

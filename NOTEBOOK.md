@@ -4272,8 +4272,10 @@ has no WCSP instance, so no fixture moves. VeriPB verifies derived + removal
 and derived + cover on langlade3, langladeM2, langladeM9, berrichon1,
 SPOT5/408, Linkage/pedigree44 and pedigree23. Trail + cover is verified on
 langlade3, langladeM2, langladeM9, langladeM7 and berrichon1. (pedigree23 has an
-objective offset of 72. The printed bound includes it; the OPB objective does
-not, so VeriPB certifies 2183 for a printed 2254.32.)
+objective offset of 72. The printed bound included it and the OPB objective did
+not, so VeriPB certified 2183 for a printed 2254.32. The offset is now the OPB
+objective's constant term, and VeriPB certifies 2255, with and without
+`--wcsp-ub`.)
 
 **Step 3: reason payloads.** `Group` and `GroupExplained` are merged into
 `Family { rule, data }`. The family answers `explained(rule)` for conflict
