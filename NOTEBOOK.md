@@ -4573,3 +4573,48 @@ per-step tolerance stop 8a491b16 converges at 34.147 after 6942 iterations
 (76 s), against 34.132. Whether ec36e949's 38.18 fixpoint is reachable again
 by some choice of direction is open.
 
+
+#### Profiles: graph13 and 1UBI.13p.19aa against toulbar2 (2026-09-23)
+
+Same builds and method as "Where the time goes on CFN tables" (frame pointers,
+one pinned core, quiet machine). vac-lp ran 60 s, toulbar2 to completion.
+
+**graph13_r.** toulbar2 `-A` reaches 9176 in 2.3 s, `-A -C 1e6` 9342 in 31 s
+(7092 iterations, about 4.4 ms each). As on graph11, 80% is pass 1 and
+`VACBinaryConstraint::revise` alone is 55% self. vac-lp reaches 9176 at 6.7 s
+and 9300 at 46 s (2574 iterations, about 19 ms each). Inclusive:
+
+| | graph13_r |
+|---|---:|
+| conflict analysis | 37% |
+|  of which the trail walk above the wall (coefficient test and literal decode per entry) | about 28% |
+| table replay | 25% |
+|  of which `TableGroups::live` | 24% |
+| table propagation | 13% |
+| step size (prechecks 7%) | 11% |
+
+Three quarters of an iteration go to walking the trail and re-deriving tuple
+liveness from it. Nearly every trail entry is a tuple indicator with a zero
+coefficient in the direction, and `live` reads trail values tuple by tuple.
+Both costs scale with the trail length, which tuple indicators set, not with
+the direction.
+
+**1UBI.13p.19aa.** toulbar2 without `-A` (EDAC only) reaches 371615 in 0.92 s,
+of which about 0.4 s is decompression and parsing; `-A` adds 1341 in 0.4 s
+more (372956 at 1.33 s). VAC is 5% of the `-A` profile; `findFullSupport`
+under DAC and EAC is most of the rest. vac-lp's DAC and F∅IC give 367567 at
+1.0 s, EDAC's 371615 takes 196 VAC iterations (6.7 s), and toulbar2's VAC
+bound 577 iterations (17.3 s, 13×). About a third of the gap is VAC iterations
+doing what EDAC does in one pass. An iteration costs about 26 ms:
+
+| | 1UBI.13p.19aa |
+|---|---:|
+| conflict analysis (candidate scoring 11%) | 37% |
+| step size | 32% |
+|  of which prechecks | 28% |
+| `apply_ept` | 10% |
+| table replay, explain, propagate | about 15% |
+
+Directions carry about 68000 variables here, and every precheck is a pass over
+all of them with random reads of reduced costs and coefficients, so a step
+costs about three passes before the one that applies it.
