@@ -224,6 +224,15 @@ upper bounds within `[0,1]`. `--clamp` explicitly opts into adding missing
 bounds or restricting wider domains to `[0,1]`; the solver then computes a bound
 for the resulting 0/1 problem.
 
+A `.wcsp` file (toulbar2's weighted CSP format, extensional cost functions of
+any arity) is read as its local polytope: value and tuple indicators,
+normalization and marginalization rows. Each cost function is then propagated
+by the table propagator rather than row by row (ALGORITHM.md §7.5).
+`--wcsp-ub` uses the file's upper bound for reduced-cost fixing, `--no-tables`
+propagates the rows one by one, and `--no-derived-tables`,
+`--no-binary-tables` and `--table-cover` select table variants for
+measurement.
+
 ```
 $ ./target/debug/vac-lp --clamp instances/fixtures/worked_example.lp
 Lower bound: 1

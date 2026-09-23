@@ -3804,7 +3804,7 @@ Three things this buys over Pedigree alone, for the propagator work:
 
 ### One table algorithm at the root and above it (2026-09-22)
 
-Step 5 of the propagator layer (PROPAGATORS.md §5, §6, §6.1). The root closure
+Step 5 of the propagator layer (ALGORITHM.md §7.5). The root closure
 used to run bound consistency row by row on the member rows (`root_row`); above
 the root, a group reacted to removed values only (`remove_row_tuples`). Both
 are replaced by one run per cost function, at both levels:
@@ -3869,7 +3869,7 @@ events (the root-closure check caught it at once).
 
 ### Bound consistency split into its two sides (2026-09-22)
 
-Step 6 of the propagator layer (PROPAGATORS.md §5.1). Bound consistency on a
+Step 6 of the propagator layer (ALGORITHM.md §7.1). Bound consistency on a
 row was one call: at the root it looped over both sides of an equality until
 neither forced anything (`forcing_scan_fixpoint`, the `WITHIN_ROW_FIXPOINT`
 const generic); above the root it scanned both sides once from the row's entry
@@ -3951,7 +3951,7 @@ cannot read from a pipe); those three rows remain uncertified.
 
 ### Row F∅IC on the propagation queue (2026-09-22)
 
-Step 7a of the propagator layer (PROPAGATORS.md §2, "F∅IC today"). F∅IC swept
+Step 7a of the propagator layer (ALGORITHM.md §6.2). F∅IC swept
 every row in index order and repeated the sweep until one gained nothing. Each
 row is now an instance on the propagation queue (`foic_prop(c) = 4c+3`,
 `FOIC_LEVEL`, above every propagating family). Every row is scheduled once in
@@ -4052,7 +4052,7 @@ upper bound).
 
 ### Bound consistency and F∅IC to a joint fixpoint (2026-09-22)
 
-Step 7c (PROPAGATORS.md §2, "F∅IC and BC at the root, with an upper bound").
+Step 7c of the propagator layer (ALGORITHM.md §6.2).
 Before this, the root closure was built once before F∅IC. The reduced-cost
 fixings that F∅IC's steps made reached the closure only at the first
 `prepare_pass` of the threshold loop, and the literals that extension forced
@@ -4081,13 +4081,13 @@ records no optima.
 
 ### A binary propagator for arity-2 tables (2026-09-22)
 
-Step 8 (PROPAGATORS.md §6.2). Above the root, a cost function of arity 2 no
+Step 8 of the propagator layer (ALGORITHM.md §7.5, derived liveness). Above the root, a cost function of arity 2 no
 longer writes a tuple indicator to the trail when a value of its scope is
 removed. Its sweep treats the tuple `(a,b)` as live for the row of `(u,a)` when
 `y_ab` is not 0 on the trail (a seed or the root closure) and `x_{v,b}` is not
 0, or is 0 through a blocked row. A pruned value's explanation adds the row of
 each dead value `(v,b)` where the general table added the row that removed
-`y_ab`. That is the same row, so the combination is the same. §6.1 (fix the one
+`y_ab`. That is the same row, so the combination is the same. Step 4 (fix the one
 tuple left) is not run. The root closure keeps the general algorithm.
 `--no-binary-tables` selects the general algorithm for binary tables, for
 measurement.
@@ -4099,7 +4099,7 @@ step 8 (dyadic, 4 GB cap):
   goes from 3.004240 to 3.003590. That is a different fixpoint, reached in 110
   VAC iterations instead of 165. The trajectory changes on graph05 (22 → 10
   iterations), graph06 (33 → 12), 1401, 408, 412, 414 and 503–509. The order of
-  fixings changes because §6.1's deductions now arrive through the
+  fixings changes because step 4's deductions now arrive through the
   normalization rows, and the explanations change with it. No other cause was
   looked for.
 - **Budget-limited runs, the four other CELAR instances:** every bound is higher
@@ -4206,12 +4206,12 @@ Every build reaches the same bound on every instance.
   is still paid here: step 2's row scans, and trail entries that replay and
   conflict analysis walk. berrichon1 is the exception at −3%.
 
-This is the measurement §6.2 left open for arity 3. Deriving liveness from
+This is the measurement the binary propagator left open for arity 3. Deriving liveness from
 r − 1 value indicators would remove that cost here as well.
 
 ### Covering explanations, derived liveness at every arity, reason payloads (2026-09-22)
 
-PROPAGATORS.md §12.7, all three steps. Dyadic, tick budget 3·10⁹. Cycles are
+The last three steps of the propagator layer (ALGORITHM.md §7.4–7.5). Dyadic, tick budget 3·10⁹. Cycles are
 from `perf stat -e cycles -r 3` under `taskset -c 3` with load below 1
 (σ ≤ 3%). Bounds come from a 3-way parallel sweep over Pedigree (10), SPOT5
 (20), CVPR/GeomSurf-3 and -7 (300 each) and MRF/Linkage (22).
@@ -4262,7 +4262,10 @@ trail: identical on Pedigree, SPOT5 and GeomSurf-3. On GeomSurf-7, 8 higher and
 | langlade3 | 4.33G | 3.70G (−14.5%) | 3.52G (−18.7%) |
 | berrichon1 | 9.73G | 9.08G (−6.6%) | 9.09G (−6.6%) |
 
-This recovers the gap to `ec36e949` recorded in the previous entry. **Made the
+Against `ec36e949`'s cycles in the previous entry, which were measured in
+another session, derived + removal is between −10% (berrichon1) and +12%
+(langladeM7); the previous entry had the current code 14–25% slower on the
+langlade instances. So most of that gap is closed, not all. **Made the
 default** (`--no-derived-tables` restores tuples on the trail). The default
 therefore changes trajectories on tables of arity ≥ 3; the regression corpus
 has no WCSP instance, so no fixture moves. VeriPB verifies derived + removal
@@ -4278,3 +4281,100 @@ analysis, and gets `data` back in `explain`. Tables write 0. `Reason` grows
 from 12 to 16 bytes. Bit-identical: same bounds, iterations and ticks. Cycles
 at tick budget 10⁹: CELAR scen06 −0.8%, graph11 −1.0%, SPOT5/1407 −0.3%,
 langladeM2 +1.8%, langlade3 +1.7%. Neutral within noise.
+
+### The propagator layer: what the design settled, and what it left out (2026-09-23)
+
+The design document for the propagator layer (BOUND_QUALITY.md §3) is retired.
+ALGORITHM.md §7.4–7.5 describes what was built, and the entries above record
+each step's measurements. What is kept here is the reasoning that the code
+does not show.
+
+**Why the layer was rebuilt.** The first table propagator was one object that
+owned every cost function (8858 on `berrichon1`) behind an interface that asked
+every propagator about every fixing. So it carried its own queue, its own
+variable-to-row index and its own per-function event lists. A second family
+(alldifferent, flow) would have repeated all three. The layer inverts this: the
+engine owns scheduling, and a family owns only its algorithm and its state.
+The three queues of the old propagation loop (rows, groups, knapsack, an `if`
+chain) became the levels of one queue.
+
+**The steps, and whether each changed trajectories.**
+
+| step | change | trajectory |
+|---|---|---|
+| 1 | `StampSet`; the table pass renamed DAC | bit-identical |
+| 2 | one queue with priority levels | bit-identical |
+| 3 | families and dispatch | bit-identical |
+| 4 | watch index and group watches | bit-identical |
+| 5 | one table algorithm at the root and above it, idempotence | changed |
+| 6 | bound consistency split into two sides | changed |
+| 7a | row F∅IC on the queue | order within later rounds only |
+| 7b | DAC on the queue | dropped: a second pass never applied a step |
+| 7c | root closure and F∅IC to a joint fixpoint | inert on everything measured |
+| 8 | binary propagator | changed |
+| 9–11 | covering explanation, derived liveness at every arity, reason payloads | changed (9: option only; 11: bit-identical) |
+
+**Decisions that went against an earlier draft.**
+
+- *The engine does not own event storage.* A draft had one engine-owned
+  intrusive-chain arena for every family's delta. A family's `notify` decides
+  what to store instead, and the table kept `Vec<Vec<u32>>` with a lazy
+  generation clear. The headers cost about 213 KB on `berrichon1` (0.01% of its
+  1.75 GB), and each delta element triggers a row scan of up to 784 entries, so
+  the pushes are about 1% of the work they schedule. With derived liveness,
+  above the root only the root closure and `--no-derived-tables` use the delta
+  at all.
+- *No per-instance flags.* Interest, priority and idempotence are answered by
+  the family, per algorithm, so adding a family adds no per-instance byte. The
+  engine stores a kind byte, a queue stamp and a stale count per instance.
+- *No per-mode algorithm.* The root once ran bound consistency row by row on
+  the member rows, and above the root a different support algorithm. With the
+  normalization rows present, the support algorithm plus "one tuple left ⇒ fix
+  it to 1" deduces everything row-by-row bound consistency does, case by case,
+  and a debug assertion checks it after every root closure.
+- *DAC, not F∅IC proper, for tables.* F∅IC proper would extend only up to the
+  least projected cost and move it straight into the bound. DAC is stronger,
+  because what it leaves on the target's values is cost a later function over
+  the same variable can use.
+- *The self-event rule is the idempotence flag.* Dropping a propagator's own
+  events is sound exactly when it is idempotent. The linear rows' ad hoc
+  "skip my own row" and the table's re-notification of its own removals both
+  became this rule.
+- *Each side of a row is its own propagator.* This removed the within-row
+  fixpoint loop. The alternating-reason fixture was the hazard, and it is ruled
+  out by chronological reasons (each call records its own cutoff), not by the
+  split.
+
+**The covering explanation, worked.** A ternary function over `(u,v,w)` with
+domains `{0,1,2}` for `v` and `w`. The pivot is `x_{u,a}`. The trail removes
+`v0` (position 3), `w0` (5), `w1` (6) and `v1` (8), then `x_{u,a}` (9). Tuples
+`02` and `22` are dead by their seeds, and every other tuple has charge 1.
+Tuples `12`, `20` and `21` have one killer each, `v1`, `w0` and `w1`, and
+those three rows also cover `00` and `01`. The minimum cover is those three
+rows, with surplus −1 on `10` and `11` (both unavoidable). The earliest-killer
+rule, walking tuples in row order, takes `v0` for `00`, `w0` for `10`, `w1` for
+`11` and `v1` for `12`: four rows, surplus −1 on `00`, `01`, `10` and `11`. On
+real instances the difference is a few percent of rows, and on GeomSurf-7
+(domain 7) the greedy's preference for an already chosen row raises that row's
+weight and increases surplus (entry above). A better greedy would weigh the
+surplus a row adds against the literal it saves. Not tried. Nor was the exact
+minimum, a small integer program per explanation, run offline to see how far
+either rule is from it.
+
+**Left out, and what would need it.**
+
+- *Reason annotations.* `Family { rule, data }` carries a `u32` that tables set
+  to 0. The per-pass arena that alldifferent would index with it (a Hall set
+  recorded at the time of the fixing) is not built.
+- *Materializing derived zeros.* Derived liveness assumes no other constraint
+  reads a table's tuple indicators, which the declaration guarantees. A
+  constraint over tuple indicators would need the table to write the zeros it
+  derives for the tuples that constraint watches, through the group watches
+  that already exist.
+- *Tables without a tuple per entry.* CFN Warehouse (13 instances) lists about
+  two tuples per binary function and gives the rest a default cost; expanded,
+  one tuple indicator per tuple, it needs 16–54 M indicators and does not load
+  under a 4 GB cap (entry "Does DAC gain from a second round after F∅IC?").
+- *Tick constants.* `TABLE_DERIVED_*` and `TABLE_COVER_ALPHA` are
+  uncalibrated, and `vac-calibrate` has not been run at arity 3. The arity-2
+  constants were checked in the band on graph05, 1401 and 505.

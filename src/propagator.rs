@@ -1,5 +1,5 @@
 //! Families of propagators, and the dispatch that schedules them
-//! (PROPAGATORS.md).
+//! (ALGORITHM.md §7.4).
 //!
 //! A propagator *instance* ([`PropId`]) is one filtering algorithm on one
 //! constraint; a *family* ([`PropagatorKind`]) owns the state of all its

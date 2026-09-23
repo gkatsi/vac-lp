@@ -62,6 +62,19 @@ is column-shaped; leaving that unpriced put one instance's root closure 25× off
 A site that walks a column twice charges `2 · degree · α`: price a single pass,
 so one constant keeps meaning one kind of work.
 
+**A new propagator family** (ALGORITHM.md §7.4) charges inside its own regions:
+one `trace_scope!` per phase of its algorithm (for tables: `table_propagate`,
+the support sweeps and searches, the explanations, replay, DAC, the base
+rebuild and patch), each with its own constant and an `items =` count of the
+work that phase does. What the engine does for a family is not charged per
+family. Enqueue, dequeue and the queue's clear are O(1). Delivering a fixing to
+the watches on a variable costs a load per watch and is not charged: a family
+whose `notify` does real work charges it there. A fixing made through the
+shared path (`Io::push`) pays the two column walks every fixing pays
+(`FIX_COLUMN_ALPHA`). A family that bypasses that path for its own variables, as
+the table does for tuple indicators, which have no column, must not also pay
+for it.
+
 ## Rules
 
 ### Charge for work actually performed
@@ -235,6 +248,14 @@ invisible to every check the tool runs**: `charge_span!` emits its trace event
 regardless, so coverage counts the region as charged and reports no gap. Before
 re-scaling a constant to close a rate an order off the others, check that the
 charges reach the solve's counter at all (*Item 7: the three re-fits*).
+
+The same reading came out of the table propagator the other way round. Its
+working `table_propagate` read 5.9 ns/tick against a 1.38 average because every
+removed tuple went through the generic fixing path, a column walk and a watch
+lookup for a variable with no column and one watcher, and none of that was
+charged. Pushing removed tuples straight onto the trail brought it to 1.6
+against 1.17 without touching a constant (*One table algorithm at the root and
+above it*). **Before re-pricing, ask whether the work should exist.**
 
 ### A merged rate belongs to whichever instance holds the region's mass
 

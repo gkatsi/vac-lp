@@ -251,9 +251,10 @@ each column by its Boolean domain directly.
 
 ### 6.2 F∅IC Preprocessing
 
-Before the VAC loop, each group propagator makes one pass of its own dual
-improvements (§7.4; for tables, directional arc consistency, §7.5). The solver then applies single-constraint
-dual improvements in the style of F∅IC:
+Before the VAC loop, each propagator family that owns rows makes one pass of
+its own dual improvements (§7.4; for tables, directional arc consistency,
+§7.5). The solver then applies single-constraint dual improvements in the style
+of F∅IC:
 
 - each constraint's continuous knapsack relaxation is solved
 - when an improving EPT exists, the dual is updated and the lower bound rises
@@ -434,42 +435,102 @@ exhausted; ordinary propagation then runs to its normal fixpoint. A conflict
 terminates replay immediately. Batches whose saved literals are already present
 require no propagator call and do not affect the unproductive-call count.
 
-### 7.4 Group Propagators
+### 7.4 Propagators and the Queue
 
-A *group propagator* (`crate::group::GroupPropagator`) owns a set of rows and
+A propagator *instance* (`PropId`) is one filtering algorithm on one
+constraint. A *family* (`propagator::PropagatorKind`) owns the state of all its
+instances in its own arrays and runs them. A constraint can have several
+instances:
+
+| constraint | instances |
+|---|---|
+| linear row | bound consistency on its `>=` side and on its `<=` side (§7.1), knapsack fixing (§7.2), F∅IC step (§6.2) |
+| cost function (§7.5) | support propagation, at the root and above it |
+
+The engine holds one box per family, so dispatch costs one virtual call per
+invocation, not per fixing. The linear rows are the exception: they make most
+of the calls, so the propagation loops dispatch them directly by PropId range
+and never through a box. PropIds are laid out afresh at every solve, one
+contiguous block per family, the rows first (`ROW_PROPS = 4` per row: `4c` and
+`4c+1` the two sides, `4c+2` knapsack fixing, `4c+3` F∅IC). The trail, replay
+and explanations name `(ConstraintId, rule)`, never a PropId, so adding or
+modifying constraints between solves needs nothing from this layer. `rule` is
+namespaced per family, and dispatch goes by the family that owns the
+constraint.
+
+**The queue** (`queue::PropQueue`) has one FIFO per priority level, up to 64
+levels, and a bitmask of non-empty levels. `dequeue` takes from the lowest
+non-empty level. An instance is always enqueued at the level its family chooses
+for it: bound consistency at 0, cost functions at 1, knapsack fixing at 2, F∅IC
+at 3. A cheaper level therefore reaches its fixpoint before anything dearer
+runs, and an instance enqueued at a cheaper level preempts the rest of the
+current one. Membership is a generation-stamped set, so clearing the queue is
+O(1), and `cancel` (used by guided replay) is O(1) through a stale count per
+instance.
+
+**Events.** A family registers watches when the PropIds are laid out: a
+`(PropId, payload)` pair on a variable, stored in a per-solve CSC over
+variables (`WatchIndex`) and sorted by family, so one fixing becomes one
+`notify` call per family run. A variable that belongs to a group (the tuple
+indicators of a cost function) also reaches the instances watching the group.
+Every fixing is delivered, whichever propagator made it. A family delivers its
+own fixings to itself as it makes them, and the engine delivers them to the
+others. The family decides what to store (a delta, or nothing) and what to
+enqueue. Linear rows do not use the index. Above the root they are woken
+through the folded working matrix, which already carries the coefficient.
+
+**Idempotence.** A propagator is *idempotent* when running it again right
+after it ran deduces nothing new. For an idempotent instance the queue marks
+it running, so its own enqueues and its own events are dropped. One side of a
+row is idempotent: a forcing puts its variable at the value that achieves the
+extreme the side tests, so no other forcing test on that side moves. A cost
+function's run is idempotent (§7.5). Knapsack fixing is not declared
+idempotent.
+
+**Owned rows.** A family other than the linear rows owns a set of rows and
 propagates them in place of the row-by-row propagators. The owned rows leave
-the working matrix, so the row queues never see them; conflict analysis and EPT
-still read the original matrix, so every explanation is a combination of
-original rows. The VAC loop knows only the interface:
+the working matrix, so the linear rows' instances never see them. Conflict
+analysis and EPT still read the original matrix, so every explanation is a
+combination of original rows. The contract, in the order the VAC loop uses it:
 
-- every fixing on the trail being propagated is reported to every group
-  propagator, whichever propagator made it;
-- on the root trail a group propagator runs bound consistency on its rows
-  (kind `Bound`, reason: the row);
-- it may keep a base in step with the virtual seeds, rebuilt when θ or the root
-  closure changes and patched for the variables whose seed an EPT step changed;
-- above the root it runs when scheduled, alternating with the row queues until
-  both are empty;
-- guided replay hands a recorded propagation back to its owner with the rule
-  tag it recorded;
-- before the row-by-row F∅IC it may make one pass of dual improvements over its
-  rows, as a sequence of single-row multiplier steps. Each step is checked like
-  a row's F∅IC step: it is refused, leaving the dual unchanged, when an update
-  is not representable or when it would lower the bound. Reduced-cost fixing
-  follows each step.
+- **Root closure.** A family runs its instances on the root trail as part of
+  the closure. There every fixing has kind `Bound` with an owned row as the
+  reason, since the root closure is recorded, priced and logged for the proof
+  as bound consistency on rows.
+- **Base.** A family may keep state in step with the virtual seeds. It is
+  rebuilt when θ or the root closure changes, and patched for the variables
+  whose seed an EPT step changed.
+- **Propagation above the root.** At the start of a pass the family enqueues
+  what needs running, and then its instances run as they are dequeued. A
+  propagation has kind `Family { rule, data }`. `rule` is the family's own tag.
+  `data` is an annotation the family may record, for example an index into
+  state it keeps for the pass. It is handed back when the propagation is
+  explained.
+- **Guided replay** hands a recorded propagation back to its family, with the
+  rule it recorded.
+- **Explanation.** The family says, per rule, whether the row named on the
+  trail implies the fixing alone (`explained(rule)` false). If it does,
+  conflict analysis resolves it like a bound propagation. Otherwise the family
+  supplies the combination of rows itself, since it knows it and conflict
+  analysis would otherwise rediscover it one resolution at a time. Conflict
+  analysis hands it the direction as it stands, the pivot and its coefficient,
+  the reason cutoff and `data`. The family adds multiples of rows (optionally
+  marking their fixed variables as part of the reason) until the pivot
+  cancels, using only literals fixed before the cutoff. For a `Family`
+  conflict, conflict analysis first adds the conflicting row with `σ = +1`,
+  and the family adds the rest.
+- **Dual steps before F∅IC.** A family may make one pass of dual improvements
+  over its rows, as a sequence of single-row multiplier steps. Each step is
+  checked like a row's F∅IC step: it is refused, leaving the dual unchanged,
+  when an update is not representable or would lower the bound. Reduced-cost
+  fixing follows each step.
 
-A propagation above the root has kind `Group { rule }` or
-`GroupExplained { rule }`, where `rule` is the propagator's own tag. For
-`Group`, the reason is the row named on the trail, resolved like any bound
-propagation. For `GroupExplained`, and for a `GroupExplained` conflict, the
-propagator supplies the explanation as a combination of rows, since it knows the
-combination and conflict analysis would otherwise have to rediscover it one
-resolution at a time. Conflict analysis hands it the direction as it stands,
-the pivot and its coefficient, and the reason cutoff; the propagator adds
-multiples of rows (optionally marking their fixed variables as part of the
-reason) until the pivot cancels, using only literals fixed before the cutoff.
-For a conflict, conflict analysis first seeds the direction with the conflicting
-row at `σ = +1` and the propagator adds the rest.
+**Blocked constraints.** A row whose use in a direction would make a
+multiplier, a reduced cost or the bound unrepresentable is blocked until θ
+decreases (§5.1). Blocking is per row, for every family: a blocked row
+propagates nothing and is not resolved through, and a family checks the flag
+wherever it uses a row, including inside `propagate` for an instance already
+queued when its row became blocked.
 
 ### 7.5 Table Propagation
 
@@ -481,7 +542,7 @@ occurring in exactly one row per position and nowhere else. The declaration
 changes propagation only; the model, the duals and the proof still refer to the
 rows. It is checked again at every solve against the rows as they are then, and
 a group that no longer fits is propagated row by row. The declared tables form
-one group propagator.
+one propagator family (§7.4), with one instance per cost function.
 
 The table propagates each cost function as one instance, with the same
 algorithm on the root trail and above it. Tuple indicators are ordinary trail
@@ -523,39 +584,63 @@ rows with no support, the tuples seeded to 1 and the rows whose value indicator
 is seeded to 0. A pass starts from these lists. No count of supports is kept.
 
 A support fixing is explained by the member row with weight `c_j` for the value
-indicator (whose coefficient is −1), followed by its tuples, cancelled one at a
-time against the direction as it stands: a tuple indicator with a positive
-coefficient `d` that the table fixed to 0 receives `−d` times the reason row of
-that fixing, and that row is marked. The charge moves onto that row's value
-indicator, which is on the trail and is resolved in turn. Tuples fixed by a seed
-or below the wall are kept. A tuple an earlier reason row already cancelled
-needs no row of its own, exactly as in row-by-row resolution. Subtracting one
-row per tuple regardless of the direction subtracts a shared row once for every
-value it explains; the surplus weight on its other tuples cuts the step to
-almost nothing (NOTEBOOK.md, "Table propagation for WCSP cost functions"). A
-support conflict is explained the same way, without the pivot row.
+indicator (whose coefficient is −1), followed by rows that cancel its tuples
+against the direction as it stands. After the member row, a tuple `t` of the
+row has some coefficient `d_t`. Tuples fixed to 0 by a seed or below the wall
+are facts the analysis keeps. Every other tuple with `d_t > 0` is dead because
+some other position `j` of it has its value removed: `x_{j,t_j} = 0` before the
+cutoff, above the wall, through an unblocked row. Call these values the tuple's
+*killers*. Subtracting `w` times the row of a killer `(j,b)` moves `w` of
+charge from every tuple with `t_j = b` onto `x_{j,b}`, which is marked and
+resolved in turn. The explanation is therefore a weighted cover: rows among the
+killers, with weights, such that each tuple still positive is cancelled. Two
+rules choose it (`Solver::set_table_explanation`):
 
-**Binary cost functions.** Above the root, a cost function of arity 2 skips
-step 2 and step 4 and fixes no tuple indicator to 0. A tuple `(a,b)` removed
-only because `x_{v,b}` is 0 is a function of that value, so the row of `(u,a)`
-reads the value instead of a trail literal. The tuple `(a,b)` is *live* for the
-row of `(u,a)` when `y_ab` is not 0 on the trail and either `x_{v,b}` is not 0
-or the row of `(v,b)` is blocked. On the trail, `y_ab = 0` then comes only from
-a seed or the root closure. The sweep of step 3 looks for a live tuple instead
-of one not removed, and a value with none left is fixed to 0 by rule
-`BIN_SUPPORT`. A value is removed only when all its tuples are dead, so one run
-is still the fixpoint, and a value indicator fixed to 0 only wakes the cost
-function. The explanation is the one above, with each tuple's removing row
-identified by its dead value, not read off the trail. A tuple with a positive
-coefficient `d` whose indicator is 0 on the trail stays. Any other has
-`x_{v,b} = 0` before the cutoff, through an unblocked row. If that fixing is
-above the wall, the row of `(v,b)` gets `−d` and is marked. Step 4's deduction
-is not lost when no row is blocked: once the normalization rows remove the
-other values of `u`, every other value of `v` has no live tuple, and the
-normalization row of `v` fixes `x_{v,b}` to 1. The path relies on no other constraint
-reading the tuple indicators, which the declaration guarantees.
-`Solver::set_binary_tables(false)` (`--no-binary-tables`) propagates binary
-cost functions with the general algorithm, for measurement.
+- **Removal** (default). Each tuple has one candidate, its earliest-removed
+  killer, which is the row that would have removed it on the trail. Tuples are
+  cancelled one at a time in row order. A tuple that an earlier row already
+  cancelled needs nothing, exactly as in row-by-row resolution.
+- **Cover** (`--table-cover`). Rows that are some tuple's only candidate come
+  first, at the largest charge they must cancel. Then, in row order, a tuple
+  still positive adds its remaining charge to a candidate already chosen, or
+  else to the candidate that kills the most tuples still positive (ties broken
+  by trail position).
+
+Surplus is what both rules try to avoid. A tuple cancelled with more than its
+charge ends with a negative coefficient, and surplus weight on tuples cuts the
+step: subtracting one row per tuple regardless of the direction subtracts a
+shared row once for every value it explains, and took the step to almost
+nothing (NOTEBOOK.md, "Table propagation for WCSP cost functions"). At arity 2
+a tuple has one killer, so both rules give the same combination, and it is the
+one VAC's second phase computes on a binary WCSP (Cooper et al., "Soft arc
+consistency revisited", 2010): a removed value records the variable that
+killed it, and the charge requested from each killer is what `R_{j,b}`'s
+weight carries here. Removal is the extension of that bookkeeping to larger
+arity, with a tuple's killer taken to be the first of its values removed. A support
+conflict is explained the same way, without the pivot row. Cover uses a few
+percent fewer rows per explanation, but its bounds and times are mixed
+(NOTEBOOK.md, "Covering explanations, derived liveness at every arity, reason
+payloads"), so it is not the default.
+
+**Derived liveness.** Above the root, the table fixes no tuple indicator to 0.
+A tuple removed because a value of its scope was removed is a function of the
+value indicators, so the sweep of step 3 reads them instead of a trail literal.
+A tuple is *live* for the row of `(k,a)` when its indicator is not 0 on the
+trail and, at every other position `j`, `x_{j,t_j}` is not 0 or the row of
+`(j,t_j)` is blocked. On the trail, a tuple at 0 then comes only from a seed or
+the root closure. Step 2 and step 4 are skipped, and a value indicator fixed to
+0 only wakes the cost function. A value with no live tuple left is fixed to 0
+by rule `DERIVED_SUPPORT`. A value is removed only when all its tuples are
+dead, so one run is still the fixpoint. Step 4's deduction is not lost when no
+row is blocked: once the normalization rows leave one value at each position
+but the last, every other value of the last position has no live tuple, and its
+normalization row fixes the remaining value to 1. The path relies on no other
+constraint reading the tuple indicators, which the declaration guarantees. At
+arity 2 the liveness test is one lookup, of the value at the other position.
+`Solver::set_derived_tables(false)` (`--no-derived-tables`) puts removed tuples
+on the trail again for arity 3 and above, and
+`Solver::set_binary_tables(false)` (`--no-binary-tables`) does the same for
+arity 2, for measurement.
 
 **Directional arc consistency (DAC).** Before the row-by-row F∅IC, the table
 makes one DAC pass over its cost functions. Each cost function has a *target*: the scope position whose value
@@ -580,7 +665,9 @@ indicators of a non-target position is moved onto the `rc1` of the other values:
 multiplier `−q` on the normalization row, with `q` the largest `rc0` on it. This
 loses no bound, since at most one value is 1. A refused step ends the pass on
 that cost function; the steps already taken leave the bound where it was. The
-pass is not repeated. Iterating directional moves on non-binary cost functions,
+pass is not repeated: on every CFN instance tested, a second DAC pass after the
+row-by-row F∅IC applied no step (NOTEBOOK.md, "Does DAC gain from a second
+round after F∅IC?"). Iterating directional moves on non-binary cost functions,
 as in EDAC, need not converge.
 
 ## 8. Propagation Reasons and Chronology

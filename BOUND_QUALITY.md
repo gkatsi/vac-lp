@@ -319,6 +319,17 @@ bound moves. That prices the cut families on this corpus before any design.
 
 ## 3. Direction 3: propagators for structured row groups
 
+**Status (2026-09-23).** The propagator layer and species 2 (WCSP cost
+functions) are implemented: ALGORITHM.md §7.4 describes the layer (families,
+the priority queue, watches, idempotence, reasons that a family explains
+itself), §7.5 the table propagator, and NOTEBOOK.md records the measurements
+from "WCSP input through the local polytope" onward. Two design points below
+came out differently from how they were first written, and are marked where
+they stand. Species 1 (flows, alldifferent) is not started. Its explanation is
+a combination of the normalization rows of a Hall set and the rows of its
+values, known only to the propagator when it fixes a variable; the `data`
+field of a family's reason exists to record it.
+
 ### 3.1 What a group propagator is, in this solver's terms
 
 Conflict analysis produces a set of duals: multipliers over rows whose
@@ -379,7 +390,10 @@ propagator calls in order (§7.3). A group is one propagator in that queue.
 ### 3.3 Design points
 
 - **Explain only, or also move duals?** Explain only, at first: all dual
-  motion through the global analysis and projection step. The natural second
+  motion through the global analysis and projection step. (Built: tables
+  also make one directional arc consistency pass of single-row dual steps
+  before F∅IC, which is what lifts the preprocessing bound from 0 on WCSP
+  inputs; ALGORITHM.md §7.5.) The natural second
   step is a single-group projection — solve the group's LP exactly under the
   current reduced costs (min-cost flow, message passing) and bank its optimum
   — which is F∅IC (§6.2) over a structure instead of a row, and where the
@@ -397,8 +411,10 @@ propagator calls in order (§7.3). A group is one propagator in that queue.
   scan need a group to expose cheaply which of its variables moved. Rows of a
   group with fixed variables folded out use the existing row-reduction map.
 - **Annotation API and invalidation.** Structure is declared on constraint
-  IDs; `modify_constraint` or `decompose_slack` on a member row dissolves the
-  group (its rows fall back to ordinary propagation). Detection, when it
+  IDs. (Built differently: instead of dissolving a group when a member row is
+  modified, every solve re-checks each declared group against its rows as they
+  are and propagates a group that no longer fits row by row, so the group comes
+  back if the rows do.) Detection, when it
   comes, is a presolve pass that produces the same annotations.
 
 ### 3.4 Measure before building
