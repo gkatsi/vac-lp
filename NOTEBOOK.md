@@ -4444,3 +4444,19 @@ it is no alternative. Directions for a real speed-up: fewer, larger steps per
 analysis, as toulbar2 applies every EPT of one pass-2 walk at once; a precheck
 cheaper than a full pass over the direction; and a native dyadic breakpoint sweep
 instead of `Ratio<i64>`.
+
+#### Try the exponent cap before binary-searching the step precision (2026-09-23)
+
+`refine_step_toward` binary-searched p in [p_lo, E] for the finest candidate
+`floor(k·2^p)/2^p` whose precheck passes. Instrumented on scen07_r and graph11_r,
+all 1200 calls fit at the cap p = E = 30, so each spent about 5 full prechecks
+climbing to an answer the first probe at the cap would have given. The cap is now
+probed first, and the search runs below it only when the cap does not fit. Because
+fitting is monotone in p (9453cc1b), the chosen step is the same, and the
+trajectory is identical: bound by bound on scen07_r, graph11_r, graph06_r, 1407
+and langlade3, and all 11 regression entries pass. Only the tick totals move,
+because fewer prechecks run.
+
+To reach the same trajectory point (single pinned runs, same line of `--verb`),
+scen07_r took 33.5 s against 39.3 s (1.17×), and graph11_r 34.3 s against 38.8 s
+(1.13×). Retained.

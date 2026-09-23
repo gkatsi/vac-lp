@@ -652,18 +652,30 @@ fn refine_step_toward(
     // `Ok`. The ceiling is the absolute cap, but never below `p_lo` (a tiny
     // target may need denominator > 2^E just to be positive — then the coarsest
     // step is the only option and the cap cannot be honoured).
-    let mut low_p = p_lo; // known good (≈ `lo`)
-    let mut high_p = p_lo.max(max_exp.min(62));
-    while low_p < high_p {
-        let mid = low_p + (high_p - low_p).div_ceil(2);
-        let ok = round_pow2(mid).is_some_and(|cand| {
+    let mut fits = |p: u32| {
+        round_pow2(p).is_some_and(|cand| {
             cand > zero
                 && matches!(
                     precheck_ept_with_buffers(dir, cand, rc, rc_fixed_set, buffers),
                     EptPrecheckResult::Ok { .. }
                 )
-        });
-        if ok {
+        })
+    };
+    let mut low_p = p_lo; // known good (≈ `lo`)
+    let mut high_p = p_lo.max(max_exp.min(62));
+    // The ceiling almost always fits (every step on the CELAR instances did), and
+    // by monotonicity the search would then return it anyway: try it first, so
+    // the common case costs one precheck rather than one per halving.
+    if low_p < high_p {
+        if fits(high_p) {
+            low_p = high_p;
+        } else {
+            high_p -= 1;
+        }
+    }
+    while low_p < high_p {
+        let mid = low_p + (high_p - low_p).div_ceil(2);
+        if fits(mid) {
             low_p = mid;
         } else {
             high_p = mid - 1;
