@@ -4380,3 +4380,67 @@ either rule is from it.
 - *Tick constants.* `TABLE_DERIVED_*` and `TABLE_COVER_ALPHA` are
   uncalibrated, and `vac-calibrate` has not been run at arity 3. The arity-2
   constants were checked in the band on graph05, 1401 and 505.
+
+### Where the time goes on CFN tables: vac-lp against toulbar2 (2026-09-23)
+
+toulbar2 19be2468 (built RelWithDebInfo with frame pointers) ran `-A -bt=0 -e=0
+-dee=0`, and vac-lp ran on the dyadic backend. Both were pinned to one core and
+sampled with `perf record --call-graph fp`. The wall times below are for
+preprocessing. The machine showed about 80% iowait, which traced to i915 page-flip
+waits rather than disk or swap.
+
+| instance | toulbar2 `-C 1` | toulbar2 `-C 1e6` | vac-lp (time to toulbar2's bound, final) |
+|---|---|---|---|
+| graph06_r | 4123, 0.21 s | 4123, 0.23 s | 4123, 0.75 s |
+| graph11_r | 2684, 0.58 s | 2827, 13.5 s | 2684 at 3.1 s, 2827 at 83 s; 2834.35 at 275 s |
+| scen07_r | 28499, 2.24 s | 28885, 10.2 s | 28499 at 9.6 s, 28885 at 12.7 s; 29788.17 at 260 s |
+| langlade3 | 34, 0.76 s | 34, 0.88 s | 39, 0.53 s |
+| SPOT5/1407 | 165673, 0.85 s | 165676, 2.03 s | 162675.5, 0.33 s |
+
+**toulbar2** (graph11, scen07 at `-C 1e6`): pass 1, the instrumented hard AC, is
+66–69% inclusive, and `VACBinaryConstraint::revise` alone is 45–48% self, scanning
+the d×d cost matrix. Pass 2 (killer counters) is 5–6% and pass 3 (the EPTs) is
+about 2%. Soft AC re-propagation afterwards is 15–18%. VAC covers binary cost
+functions only (`c->isBinary()`), which fits its weaker bounds on langlade3 and
+1407. `INCREMENTALVAC` carries the pass-1 closure over when a θ level ends with no
+conflict.
+
+**vac-lp**, inclusive:
+
+| | graph11_r | scen07_r |
+|---|---:|---:|
+| step size (`compute_step_size`) | 31% | 40% |
+|  of which `refine_step_toward` (dyadic finest-step search) | 14% | 18% |
+|  of which Rational breakpoint sweep and sort | ~9% | ~12% |
+| all prechecks (nearly all under step size) | 21% | 26% |
+| conflict analysis | 30% | 27% |
+|  of which table `explain` | 5% | 5% |
+| table `replay` | 16% | 7% |
+| table `propagate` | 11% | 10% |
+| `apply_ept` | 4% | 5% |
+| parse + encode | <1% | 1.4% |
+
+The two solvers are close to mirror images. toulbar2 spends about 70% in
+propagation and about 8% producing and applying the dual step. vac-lp spends about
+60% on conflict analysis and step size, and about 25% on table propagation, replay
+and liveness. `TableGroups::live` alone is 12–17% self. The table layer is not
+where the gap is. The gap is the per-step cost, about 15 ms on scen07, times the
+number of steps: about 800 EPTs to reach 28885.
+
+`refine_step_toward` binary-searches the precision of a step whose optimum is
+non-dyadic (WCSP directions routinely give sevenths and thirds). Each probe is a
+full precheck, so a step costs several prechecks. Capping the exponent reached the
+same bounds in about the same time (scen07, 60 s):
+
+| `--refine-max-exp` | 28885 at | steps | 29500 at |
+|---:|---:|---:|---:|
+| 30 (default) | 12.7 s | 805 | 30.1 s |
+| 10 | 11.4 s | 767 | 26.8 s |
+| 0 (coarsest) | 12.7 s | 1010 | 37.4 s |
+
+The cap moves the time by 10–20%, not a factor. On the Rational oracle, 58% of
+steps are non-dyadic, and the run blocks on denominators at 25639 after 30 s, so
+it is no alternative. Directions for a real speed-up: fewer, larger steps per
+analysis, as toulbar2 applies every EPT of one pass-2 walk at once; a precheck
+cheaper than a full pass over the direction; and a native dyadic breakpoint sweep
+instead of `Ratio<i64>`.
