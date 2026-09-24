@@ -297,10 +297,10 @@ impl Dyadic {
         }
     }
 
-    /// Approximate value as `f64` (for display / diagnostics only).
+    /// The value as an `f64`, rounded once (see [`Self::scaled`]).
     #[inline]
     pub fn to_f64(self) -> f64 {
-        (self.base as f64) * (self.exp as f64).exp2()
+        self.scaled(self.base as f64)
     }
 
     /// `base · 2^exp` with `base` and the scaling handled separately, so the
