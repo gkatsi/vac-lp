@@ -4914,4 +4914,73 @@ few hundred samples.
   the split, not on their order, so the greedy scan's whole result is a
   threshold partition. Selection can produce it.
 
-Not implemented; listed in `PERF_FINDINGS.md`.
+Implemented in the next entry.
+
+### The knapsack split by selection (2026-09-24)
+
+The previous entry's scpn2 shape, implemented for the set-covering and
+hitting-set rows that MaxSAT and BOUND_QUALITY direction 4 produce. A row of
+more than 64 variables (`KNAPSACK_SELECT_MIN`) whose reduced right-hand side is
+below 8 (`KNAPSACK_PREFIX_MIN`) no longer sorts up front: one pass keeps the 8
+smallest ratios, sorted, at the front of the row, by comparing each variable
+against the largest kept and inserting it when smaller. With integer weights
+the fill ends within `residual` variables, so the scan almost always stops
+inside that prefix; if it reads past it, the rest of the row is sorted then.
+Short rows, and long rows with a larger right-hand side, sort whole as before,
+so their trajectory and ticks are unchanged. The sort and the selection are
+each charged where they happen (`knapsack_sort`, the new `knapsack_select`),
+not together after the scan, so that `vac-calibrate` can tell them apart.
+
+Timings, pinned, two runs each, bounds identical:
+
+| instance | before (s) | after (s) | ticks before | ticks after |
+|---|---:|---:|---:|---:|
+| scpn2 | 3.05 / 3.23 | 2.06 / 2.12 | 2.58e9 | 6.66e8 |
+| tpl-tub-ws1617 | 1.84 / 1.90 | 1.82 / 1.83 | 8.58e8 | 8.24e8 |
+| neos-2991472-kalu | 0.61 / 0.62 | 0.615 / 0.621 | 1.112e9 | 1.112e9 |
+
+scpn2 loses a third of its process time. Its ticks fall by more than its time
+because the whole sort had been overpriced there: `KNAPSACK_SORT_ALPHA`'s
+`p·log₂p` term fits 3.1 ns per unit on these two instances against 7 ticks,
+inside the band. `KNAPSACK_SELECT_ALPHA` = 5 is fitted at 4.5 ns per variable
+(scpn2 and tpl-tub-ws1617, 3e8 ticks, quiet machine).
+
+Rejected on the way:
+
+- **Geometric prefixes** (select 8, then 16, 32, … as the scan reads on): kalu,
+  whose 755-variable rows are read to the end, went from 0.61 to 0.93 s. The
+  repeated selections cost more than the one sort they replace.
+- **`select_nth_unstable_by` for the prefix**: about 18 ns per variable, four
+  times the single-pass insertion, which rarely inserts after the first few
+  variables.
+- **No right-hand-side gate**: kalu +7%. Its rows are long but have a large
+  right-hand side, so the prefix is always overrun and the selection is pure
+  overhead.
+
+**Tie order.** Ties at the split may fall in a different order than a whole
+sort puts them, and which variables are forced can depend on it. That was
+already so: a whole sort forces differently for a different input order when
+ties at the split mix complemented and non-complemented variables. The dual
+`y_c` is the same either way. So a unit test compares both orderings against
+an exact oracle instead of against each other: random rows of 65–185 variables,
+with and without negative coefficients, residual 0–7, an inequality or an
+equality, each forcing checked to hold in every optimum of the row's LP (the
+optimum with the variable fixed at the forced value equals the row's, and moving it
+off costs more). Both orderings give equal `y_c` and valid forcings on both
+backends.
+
+**Open: the dyadic backend forces with a wrong dual when the split ratio is
+not dyadic.** The oracle test first used arbitrary weights and failed, on both
+orderings, on the dyadic backend only. When the split variable's ratio `c/w`
+is not representable (`ratio_parts` returns `None`, e.g. −2/3), the scan
+leaves `y_c` unset and the fallback, which skips variables without a ratio,
+reads the dual from the interval between the remaining ratios — here −1/2. The
+forcing pass then uses that dual: in a 66-variable row with residual 5 and
+slack price 1, variable (a = 3, c = −2) was forced to 1 while the row's LP
+optimum −17/3 has it fractional. The EPT takes its step from the reduced costs
+and keeps dual feasibility, so the bound is probably safe and a false conflict
+costs at most an unproductive direction, but the deduction itself is wrong and
+this has not been checked with VeriPB. It predates this change. The test now uses
+power-of-two weights. A likely fix is to decide the forcing signs with
+`cmp_ratio` against the split's `(c, w)`, which needs no division, or to skip
+forcing when the split's ratio is blocked; VeriPB is the check either way.

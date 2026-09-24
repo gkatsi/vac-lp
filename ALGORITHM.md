@@ -399,6 +399,20 @@ threshold fails bound consistency once theta has fallen far enough to fix its
 cheap literals away — but the deferral changes where the loop converges, in
 both directions.
 
+The greedy fill reads the row in order of ratio but stops at the split, and
+what it decides — which literals lie below the split, the dual read off the
+interval between the chosen and unchosen ratios — does not depend on the order
+of those it passed. A row of more than 64 literals whose reduced right-hand side
+is below 8 (with integer weights, the fill ends within that many literals)
+therefore has only its 8 smallest ratios selected and sorted, and the rest is
+sorted only if the scan reads past them. A set-covering row stops after one or
+two literals, so it costs a selection instead of a sort. Ties at the split may
+fall in a different order than a whole sort would put them; which literals are
+forced can depend on that order, as it already did on the row's input order.
+Against an exact oracle every order's forcings hold in every optimum of the
+row's LP, so long as the split ratio is representable (NOTEBOOK.md, "The
+knapsack split by selection").
+
 A sort-free pre-pass skips the whole step for a row that cannot deduce
 anything. The greedy fill takes items in ratio order, so when the free literals
 that cost nothing already cover the reduced right-hand side it never reaches a

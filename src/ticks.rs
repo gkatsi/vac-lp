@@ -15,8 +15,14 @@
 /// low R² is missing a term. Constants are relative to each other; scaling them
 /// all by a common factor only changes what a budget number buys.
 pub mod costs {
-    /// Knapsack sort: α per n·log₂(n) comparison-unit, n = free variables.
+    /// Knapsack sort: α per p·log₂(p) comparison-unit, p = the variables
+    /// sorted: the whole row when it is short, else each prefix the scan
+    /// reached.
     pub const KNAPSACK_SORT_ALPHA: u64 = 7;
+    /// Knapsack selection: α per variable of a long row compared against the
+    /// prefix of smallest ratios, n = the row's length less the prefix's.
+    /// 4.5 ns per variable on scpn2.
+    pub const KNAPSACK_SELECT_ALPHA: u64 = 5;
     /// The two passes the knapsack makes over every variable on every call —
     /// the sign transform on the way in, the reduced-cost pricing loop on the
     /// way out. One constant covers both deliberately: they run the same

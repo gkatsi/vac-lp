@@ -60,6 +60,7 @@ fn reset_clears_elapsed() {
 #[allow(clippy::assertions_on_constants)]
 fn cost_constants_nonzero() {
     assert!(costs::KNAPSACK_SORT_ALPHA > 0);
+    assert!(costs::KNAPSACK_SELECT_ALPHA > 0);
     assert!(costs::KNAPSACK_LINEAR_ALPHA > 0);
     assert!(costs::KNAPSACK_SCAN_ALPHA > 0);
     assert!(costs::KNAPSACK_FALLBACK_ALPHA > 0);

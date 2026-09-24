@@ -157,23 +157,6 @@ dyadic sense too — a sum that fits in magnitude can still fail to be
 representable — so derive it from the backend's actual failure conditions, not
 from `f64` magnitudes alone.
 
-## 8. Find the knapsack split by selection, not a sort
-
-The knapsack step sorts each row by ratio and then scans only to the split. On
-long rows that stop early the sort is the cost: on MIPLIB `scpn2` (set
-covering, ~2,500 unit-weight variables per row, the scan stopping after two)
-the sort is 37% of the solve and the knapsack step 53%; on `tpl-tub-ws1617` the
-sort is 8% (`NOTEBOOK.md`, "The knapsack's sort on the slow corpus instances").
-Everything the greedy scan decides — the chosen set, phase B's slack test, the
-fallback's interval between the largest chosen and smallest unchosen ratio — is
-a threshold partition by ratio, so weighted selection on the weights (as the
-EPT sweep does, ALGORITHM.md §10.1) finds it in linear time. A cheaper first
-cut covers the scpn2 shape alone: when the smallest-ratio variables already
-fill the requirement, two minima in one pass decide the row. Ties at the split
-may resolve differently from `sort_unstable`, so expect a different, equally
-valid trajectory and re-pin. On short rows (the other fifteen instances
-measured, 1–13 variables) keep the sort; gate on `n`.
-
 ## Recommended next experiment
 
 Item 4 — the largest single upper-bound cost, but it now buys bandwidth rather

@@ -24,9 +24,16 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
     costs::{
-        KNAPSACK_FALLBACK_ALPHA, KNAPSACK_LINEAR_ALPHA, KNAPSACK_SCAN_ALPHA, KNAPSACK_SORT_ALPHA,
+        KNAPSACK_FALLBACK_ALPHA, KNAPSACK_LINEAR_ALPHA, KNAPSACK_SCAN_ALPHA, KNAPSACK_SELECT_ALPHA,
+        KNAPSACK_SORT_ALPHA,
     },
 };
+
+/// Rows longer than this are ordered a prefix at a time rather than sorted
+/// whole (see [`solve_positive_knapsack`]).
+const KNAPSACK_SELECT_MIN: usize = 64;
+/// The prefix of smallest ratios a long row orders before the rest.
+const KNAPSACK_PREFIX_MIN: usize = 8;
 
 pub struct KnapsackVar {
     pub id: VarId,
@@ -99,6 +106,19 @@ pub fn solve_knapsack_with_buffers(
     ticks: &mut TickCounter,
     buffers: &mut KnapsackBuffers,
 ) -> ActiveScalar {
+    solve_knapsack_ordered(vars, rc_slack, residual, ticks, buffers, true)
+}
+
+/// [`solve_knapsack_with_buffers`], with the prefix ordering of long rows
+/// allowed or not (tests compare the two).
+fn solve_knapsack_ordered(
+    vars: &[KnapsackVar],
+    rc_slack: Option<ActiveScalar>,
+    residual: ActiveScalar,
+    ticks: &mut TickCounter,
+    buffers: &mut KnapsackBuffers,
+    allow_prefix: bool,
+) -> ActiveScalar {
     buffers.forced.clear();
 
     buffers.transformed.clear();
@@ -140,6 +160,7 @@ pub fn solve_knapsack_with_buffers(
         transformed_residual,
         &mut buffers.forced,
         ticks,
+        allow_prefix,
     )
 }
 
@@ -149,25 +170,20 @@ fn solve_positive_knapsack(
     residual: ActiveScalar,
     forced: &mut Vec<(VarId, bool)>,
     ticks: &mut TickCounter,
+    allow_prefix: bool,
 ) -> ActiveScalar {
     debug_assert!(vars.iter().all(|v| v.w_j >= 0));
     let has_complements = vars.iter().any(|v| v.complemented);
 
     // Four passes over the variables happen between here and the return, and
-    // they do not share a shape: the sort is n·log n, two are unconditionally
-    // linear, one stops early, and one runs only on a branch. Charging them
-    // under a single name is what made the old `knapsack_sort` constant fit no
-    // instance but the one it was fitted on. The charges are placed where the
-    // work is known to have happened — the sort and the linear passes are
-    // certain from here, the other two are charged after they run.
+    // they do not share a shape: the ordering, two unconditionally linear
+    // passes, the scan, which stops early, and the fallback, which runs only on
+    // a branch. Charging them under a single name is what made the old
+    // `knapsack_sort` constant fit no instance but the one it was fitted on.
+    // The charges are placed where the work is known to have happened — the
+    // linear passes are certain from here, the others are charged after they
+    // run (the ordering, in `extend` below, as each step of it completes).
     let n = vars.len() as u64;
-    let sort_items = n * (u64::BITS as u64 - n.leading_zeros() as u64);
-    charge_span!(
-        ticks,
-        KNAPSACK_SORT_ALPHA * sort_items,
-        "knapsack_sort",
-        items = sort_items
-    );
     charge_span!(
         ticks,
         KNAPSACK_LINEAR_ALPHA * n,
@@ -177,15 +193,69 @@ fn solve_positive_knapsack(
 
     // Order by ratio. When both ratios are representable (always on `Rational`,
     // and the dyadic-friendly case otherwise) compare the precomputed values
-    // directly — gcd-free, identical to the pre-refactor sort. Only when a ratio
-    // blocked (dyadic, non-dyadic quotient) fall back to the division-free
-    // cross-multiplication, which orders the blocked variable correctly instead
-    // of dumping it last.
-    vars.sort_unstable_by(|a, b| match (a.ratio, b.ratio) {
+    // directly — gcd-free. Only when a ratio blocked (dyadic, non-dyadic
+    // quotient) fall back to the division-free cross-multiplication, which
+    // orders the blocked variable correctly instead of dumping it last.
+    let by_ratio = |a: &TransformedVar, b: &TransformedVar| match (a.ratio, b.ratio) {
         (Some(ra), Some(rb)) => ra.cmp(&rb),
         _ => cmp_ratio(a.c_j, a.w_j, b.c_j, b.w_j),
-    });
+    };
 
+    // The scan reads the variables in order of ratio, but only up to where it
+    // stops, and everything after it depends on which variables lie below the
+    // stop, not on their order. A short row is sorted whole. A long one first
+    // has its few smallest ratios selected and sorted; only a scan that reads
+    // past them sorts the rest. A set-covering row stops after a variable or
+    // two, so it costs a selection rather than a sort. The weights are
+    // integers, so the scan fills the requirement within `residual`
+    // variables: a row whose requirement is not below the prefix's length is
+    // likely to read past it, and is sorted whole. (A selection per doubling
+    // of the prefix instead made one row the scan reads to its end half again
+    // slower.)
+    let select_prefix = allow_prefix
+        && vars.len() > KNAPSACK_SELECT_MIN
+        && residual < ActiveScalar::from(KNAPSACK_PREFIX_MIN as i64);
+    let mut sorted_upto = 0;
+    // Each ordering step is charged as it completes.
+    let mut extend = |vars: &mut [TransformedVar], from: usize| -> usize {
+        let len = vars.len();
+        if from == 0 && select_prefix {
+            // One pass keeps the smallest ratios, sorted, at the front: each
+            // variable is compared with the largest kept, and only a smaller
+            // one is inserted.
+            let k = KNAPSACK_PREFIX_MIN;
+            vars[..k].sort_unstable_by(by_ratio);
+            for j in k..len {
+                if by_ratio(&vars[j], &vars[k - 1]).is_lt() {
+                    vars.swap(j, k - 1);
+                    let mut i = k - 1;
+                    while i > 0 && by_ratio(&vars[i], &vars[i - 1]).is_lt() {
+                        vars.swap(i, i - 1);
+                        i -= 1;
+                    }
+                }
+            }
+            let selected = (len - k) as u64;
+            charge_span!(
+                ticks,
+                KNAPSACK_SELECT_ALPHA * selected,
+                "knapsack_select",
+                items = selected
+            );
+            return k;
+        }
+        let prefix = &mut vars[from..];
+        let p = prefix.len() as u64;
+        let sort_items = p * (u64::BITS as u64 - p.leading_zeros() as u64);
+        prefix.sort_unstable_by(by_ratio);
+        charge_span!(
+            ticks,
+            KNAPSACK_SORT_ALPHA * sort_items,
+            "knapsack_sort",
+            items = sort_items
+        );
+        len
+    };
     let zero = ActiveScalar::zero();
     let mut remaining = residual;
     let mut y_c: Option<ActiveScalar> = None;
@@ -209,7 +279,11 @@ fn solve_positive_knapsack(
     // After exact fill (remaining = 0) with an inequality, the scan
     // continues into Phase B so that cheap-enough variables are not missed.
     let mut scanned: u64 = 0;
-    'scan: for (i, v) in vars.iter_mut().enumerate() {
+    'scan: for i in 0..vars.len() {
+        if i == sorted_upto {
+            sorted_upto = extend(vars, sorted_upto);
+        }
+        let v = &mut vars[i];
         scanned += 1;
         let contribution = ActiveScalar::from(v.w_j);
 
@@ -574,5 +648,181 @@ mod tests {
             ratio_plus_slack_cmp_zero(rat(-5, 1), 0, rat(-100, 1)),
             Some(Ordering::Greater)
         );
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    //! A long row ordered a prefix at a time against the row sorted whole:
+    //! the same dual price, and forcings that an exact oracle confirms. The
+    //! forcings themselves need not agree — which variables are forced can
+    //! depend on the order of ties at the split, as it already did with the
+    //! input order under a whole sort.
+    use super::*;
+    use crate::rational::{Rational, r, rat};
+
+    /// A deterministic pseudo-random sequence (a 64-bit LCG).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % bound
+        }
+    }
+
+    /// The optimum of `min Σ c_j x_j + p·s` subject to `Σ a_j x_j − s = R`,
+    /// `0 ≤ x ≤ 1`, `s ≥ 0` (no `s` when `p` is `None`), with `x_fix` fixed
+    /// at `t`; `None` when infeasible. Exact, by the greedy over the
+    /// complemented row.
+    fn lp_opt(
+        row: &[(i64, i64)],
+        p: Option<i64>,
+        residual: i64,
+        fix: Option<(usize, Rational)>,
+    ) -> Option<Rational> {
+        let mut need = r(residual);
+        let mut cost = r(0);
+        let mut items: Vec<(Rational, Rational)> = Vec::new();
+        for (j, &(a, c)) in row.iter().enumerate() {
+            if let Some((k, t)) = fix
+                && k == j
+            {
+                need -= r(a) * t;
+                cost += r(c) * t;
+                continue;
+            }
+            if a < 0 {
+                // x = 1 − x', so a·x = |a|·x' − |a| and c·x = c − c·x'.
+                need += r(-a);
+                cost += r(c);
+                items.push((r(-a), r(-c)));
+            } else {
+                items.push((r(a), r(c)));
+            }
+        }
+        items.sort_by_key(|x| x.1 / x.0);
+        let mut filled = r(0);
+        for &(w, c) in &items {
+            let take = if filled < need {
+                let t = ((need - filled) / w).min(r(1));
+                match p {
+                    // Past the requirement, a unit more costs c + p·w.
+                    Some(p) if t < r(1) && c + r(p) * w < r(0) => r(1),
+                    _ => t,
+                }
+            } else {
+                match p {
+                    Some(p) if c + r(p) * w < r(0) => r(1),
+                    _ => r(0),
+                }
+            };
+            cost += c * take;
+            filled += w * take;
+        }
+        match p {
+            None if filled != need => None,
+            None => Some(cost),
+            Some(_) if filled < need => None,
+            Some(p) => Some(cost + r(p) * (filled - need)),
+        }
+    }
+
+    /// Whether every optimum has `x_j = value`: the optimum with `x_j` fixed
+    /// there is the optimum, and fixing it a little inside its bounds costs
+    /// more. The weights and requirement are integers, so the optimum is linear
+    /// in `x_j` between multiples of `1/|a_j|`, and `1/1000` lies inside the
+    /// first piece. (A tie at the split leaves `x_j` free along an edge of
+    /// optima, which the step inside detects.)
+    fn forcing_holds(
+        row: &[(i64, i64)],
+        p: Option<i64>,
+        residual: i64,
+        j: usize,
+        value: bool,
+    ) -> bool {
+        let Some(opt) = lp_opt(row, p, residual, None) else {
+            return true;
+        };
+        let (at, inside) = if value {
+            (r(1), r(1) - rat(1, 1000))
+        } else {
+            (r(0), rat(1, 1000))
+        };
+        let at_bound = lp_opt(row, p, residual, Some((j, at)));
+        let off_bound = lp_opt(row, p, residual, Some((j, inside)));
+        at_bound == Some(opt) && off_bound.is_none_or(|v| v > opt)
+    }
+
+    fn solve(
+        vars: &[KnapsackVar],
+        rc_slack: Option<ActiveScalar>,
+        residual: i64,
+        allow_prefix: bool,
+    ) -> (ActiveScalar, Vec<(VarId, bool)>) {
+        let mut buffers = KnapsackBuffers::default();
+        let y_c = solve_knapsack_ordered(
+            vars,
+            rc_slack,
+            ActiveScalar::from(residual),
+            &mut TickCounter::unlimited(),
+            &mut buffers,
+            allow_prefix,
+        );
+        (y_c, buffers.forced().to_vec())
+    }
+
+    #[test]
+    fn prefix_ordering_prices_as_a_whole_sort_and_forces_soundly() {
+        let mut rng = Lcg(0x5eed);
+        for case in 0..60 {
+            let n = 65 + rng.next(120) as usize;
+            // Few distinct costs, so ties at the split are common.
+            let cost_range = 1 + rng.next(20);
+            let unit = rng.next(2) == 0;
+            let with_negatives = rng.next(4) == 0;
+            let row: Vec<(i64, i64)> = (0..n)
+                .map(|_| {
+                    // Powers of two, so every ratio is dyadic: on the dyadic
+                    // backend a split ratio that is not is read from the
+                    // interval instead, a separate matter from ordering.
+                    let mut a = if unit { 1 } else { 1 << rng.next(3) };
+                    if with_negatives && rng.next(8) == 0 {
+                        a = -a;
+                    }
+                    (a, rng.next(cost_range) as i64 - 2)
+                })
+                .collect();
+            let vars: Vec<KnapsackVar> = row
+                .iter()
+                .enumerate()
+                .map(|(j, &(a_j, c))| KnapsackVar {
+                    id: VarId(j as u32),
+                    a_j,
+                    c_j: ActiveScalar::from(c),
+                })
+                .collect();
+            let residual = rng.next(8) as i64;
+            let p = match rng.next(3) {
+                0 => None,
+                _ => Some(rng.next(4) as i64),
+            };
+            let rc_slack = p.map(ActiveScalar::from);
+            let (y_whole, forced_whole) = solve(&vars, rc_slack, residual, false);
+            let (y_prefix, forced_prefix) = solve(&vars, rc_slack, residual, true);
+            assert_eq!(y_prefix, y_whole, "case {case}: dual price");
+            for (label, forced) in [("whole", &forced_whole), ("prefix", &forced_prefix)] {
+                for &(j, value) in forced {
+                    assert!(
+                        forcing_holds(&row, p, residual, j.0 as usize, value),
+                        "case {case}: {label} forces x{}={} unsoundly (n={n} residual={residual} p={p:?})",
+                        j.0,
+                        value as u8,
+                    );
+                }
+            }
+        }
     }
 }
