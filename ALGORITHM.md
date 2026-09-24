@@ -932,7 +932,10 @@ with `p` capped at an absolute exponent `E` (default 30,
 `value * 2^E`, because dyadic denominators combine by `max` and not by product;
 without it, fine steps exhaust the significand and the loop stops at a weak
 bound. Acceptance is monotone in `p`, so the precheck tries `p = E` first, which
-almost always fits, and binary-searches below `E` only when it does not.
+almost always fits, and binary-searches below `E` only when it does not. That
+first candidate is prechecked before the coarsest step, which then needs no
+precheck of its own. A precheck that passes leaves its updates buffered, and the
+step is applied by writing them, without a second pass over the direction.
 
 ### 10.3 Candidate Scoring
 

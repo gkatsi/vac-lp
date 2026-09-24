@@ -4654,3 +4654,26 @@ against the previous commit:
 | 1UBI.13p.19aa | 1215, 1215 | 1317, 1313 | 1.08× |
 
 Retained.
+
+#### One precheck per step instead of three (2026-09-24)
+
+A step prechecked its direction three times: the coarsest dyadic step, then the
+finest one (`p = E` in `refine_step_toward`, which almost always fits), then the
+chosen step again inside `apply_ept_with_buffers` before writing it. Now the
+finest candidate is prechecked first (a finer step that fits implies the
+coarser one does), and a passed precheck arms the buffers with its step; apply
+writes the buffered updates when asked for that step, and a debug build
+recomputes and compares them. Apply's tick charge also stopped counting the
+direction through `Ratio` conversions. The trajectory, ticks included, is
+unchanged. User-mode cycles to a fixed tick budget (about 1200 iterations),
+pinned, three alternating runs:
+
+| instance | before | after | |
+|---|---:|---:|---:|
+| graph13_r | 55.3 G | 50.6 G | 1.09× |
+| scen07_r | 45.4 G | 39.5 G | 1.15× |
+| 1UBI.13p.19aa | 108.6 G | 87.5 G | 1.24× |
+
+Retained. The remaining pass could go to a sufficient O(1) test that every
+update fits, with apply computing the updates itself and the full precheck as
+the fallback.

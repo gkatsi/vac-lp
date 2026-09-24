@@ -229,6 +229,11 @@ pub struct EptBuffers {
     overflow_constraints: Vec<ConstraintId>,
     capped_vars: Vec<VarId>,
     capped_constraints: Vec<ConstraintId>,
+    /// The step whose updates the buffers hold, with its new bound, when the
+    /// last precheck passed. Any precheck clears it first, so it names the step
+    /// of the updates actually in the buffers; `apply_ept_with_buffers` writes
+    /// them without a second pass when it is asked for that step.
+    armed: Option<(Rational, ActiveScalar)>,
 }
 
 /// Outcome of step-size computation.
@@ -335,6 +340,7 @@ fn precheck_ept_with_buffers(
     let rc_limit = ActiveScalar::from(i64::MAX / 4);
     let neg_rc_limit = -rc_limit;
 
+    buffers.armed = None;
     buffers.rounding_offenders.clear();
     buffers.overflow_constraints.clear();
     buffers.var_updates.clear();
@@ -352,6 +358,7 @@ fn precheck_ept_with_buffers(
     // coarsened step and all search probes have power-of-two denominators, so it
     // does not arise in practice) is reported as a non-variable overflow,
     // prompting the caller to reduce the step.
+    let step = k;
     let Some(k) = ActiveScalar::from_rational(k) else {
         return EptPrecheckResult::NonVariableOverflow;
     };
@@ -499,6 +506,7 @@ fn precheck_ept_with_buffers(
         return EptPrecheckResult::NonVariableOverflow;
     }
 
+    buffers.armed = Some((step, new_delta_zero));
     EptPrecheckResult::Ok { new_delta_zero }
 }
 
@@ -753,15 +761,59 @@ pub fn refine_max_exp() -> u32 {
 /// search is sound. Any step `≤ exact_upper` is valid (`δ_∅ ≤ LP_opt` holds — we
 /// move no further than the structural optimum), so a finer step only tightens
 /// the per-iteration progress.
+/// `floor(exact · 2^p) / 2^p`, or `None` if the numerator escapes i64.
+fn round_pow2(exact: Rational, p: u32) -> Option<Rational> {
+    let d = 1i128 << p;
+    let q = (i128::from(*exact.numer()) * d) / i128::from(*exact.denom());
+    Some(Rational::new(
+        i64::try_from(q).ok()?,
+        i64::try_from(d).ok()?,
+    ))
+}
+
+/// The coarsest precision at which [`round_pow2`] gives a positive step.
+fn coarsest_positive_precision(exact: Rational) -> u32 {
+    let zero = rzero();
+    let mut p = 0u32;
+    while p < 62 && round_pow2(exact, p).is_none_or(|c| c <= zero) {
+        p += 1;
+    }
+    p
+}
+
+/// The first candidate [`refine_step_toward`] prechecks: the exact step when
+/// the backend represents it, else the step at the exponent ceiling. `None`
+/// when nothing finer than `lo` would be tried. Almost every step takes this
+/// candidate, so the step-size computation prechecks it before `lo`, which
+/// saves a pass when it fits: a finer step that fits implies the coarser one
+/// does (precheck success is monotone in the step).
+fn finest_step_candidate(lo: Rational, exact_upper: Rational) -> Option<Rational> {
+    if ActiveScalar::from_rational(exact_upper).is_some() {
+        return (exact_upper != lo).then_some(exact_upper);
+    }
+    let p_lo = coarsest_positive_precision(exact_upper);
+    let high_p = p_lo.max(refine_max_exp().min(62));
+    if p_lo < high_p {
+        round_pow2(exact_upper, high_p).filter(|c| *c > rzero())
+    } else {
+        None
+    }
+}
+
+/// `first_failed` says the caller already prechecked
+/// [`finest_step_candidate`] and it failed, so it is not tried again.
 fn refine_step_toward(
     dir: &Direction,
     lo: Rational,
     exact_upper: Rational,
+    first_failed: bool,
     rc: &ReducedCosts,
     rc_fixed_set: &[Option<bool>],
     buffers: &mut EptBuffers,
 ) -> Rational {
     let zero = rzero();
+    // Whether the first candidate of the search below is still to be tried.
+    let mut try_ceiling = true;
 
     // Exact step already representable in the active backend.
     if ActiveScalar::from_rational(exact_upper).is_some() {
@@ -773,29 +825,22 @@ fn refine_step_toward(
         }
         // Dyadic-representable optimum coarser than `exact_upper`: take it
         // outright if it still prechecks, else fall back to the search below.
-        if matches!(
-            precheck_ept_with_buffers(dir, exact_upper, rc, rc_fixed_set, buffers),
-            EptPrecheckResult::Ok { .. }
-        ) {
+        if !first_failed
+            && matches!(
+                precheck_ept_with_buffers(dir, exact_upper, rc, rc_fixed_set, buffers),
+                EptPrecheckResult::Ok { .. }
+            )
+        {
             return exact_upper;
         }
+    } else if first_failed {
+        try_ceiling = false;
     }
 
-    // `floor(exact_upper · 2^p) / 2^p`, or `None` if the numerator escapes i64.
-    let round_pow2 = |p: u32| -> Option<Rational> {
-        let d = 1i128 << p;
-        let q = (i128::from(*exact_upper.numer()) * d) / i128::from(*exact_upper.denom());
-        Some(Rational::new(
-            i64::try_from(q).ok()?,
-            i64::try_from(d).ok()?,
-        ))
-    };
+    let round_pow2 = |p: u32| round_pow2(exact_upper, p);
 
     // Coarsest precision yielding a positive step (the precision of `lo`).
-    let mut p_lo = 0u32;
-    while p_lo < 62 && round_pow2(p_lo).is_none_or(|c| c <= zero) {
-        p_lo += 1;
-    }
+    let p_lo = coarsest_positive_precision(exact_upper);
 
     // Finest-then-back-off: take the finest step, but never below an *absolute*
     // exponent ceiling. Because dyadic denominators don't compound (sum has
@@ -827,7 +872,7 @@ fn refine_step_toward(
     // by monotonicity the search would then return it anyway: try it first, so
     // the common case costs one precheck rather than one per halving.
     if low_p < high_p {
-        if fits(high_p) {
+        if try_ceiling && fits(high_p) {
             low_p = high_p;
         } else {
             high_p -= 1;
@@ -1037,6 +1082,21 @@ pub fn compute_step_size_with_buffers(
                 return EptStepResult::Discard;
             }
 
+            // Not headroom-bound: try the finest step first. When it fits, the
+            // coarse step needs no precheck of its own.
+            let mut first_failed = false;
+            if applied_upper == coarse_target_k
+                && let Some(fine) = finest_step_candidate(applied_upper, exact_target_k)
+            {
+                if matches!(
+                    precheck_ept_with_buffers(dir, fine, rc, rc_fixed_set, buffers),
+                    EptPrecheckResult::Ok { .. }
+                ) {
+                    return EptStepResult::Step(fine);
+                }
+                first_failed = true;
+            }
+
             match precheck_ept_with_buffers(dir, applied_upper, rc, rc_fixed_set, buffers) {
                 EptPrecheckResult::Ok { .. } => {
                     if applied_upper < coarse_target_k {
@@ -1054,6 +1114,7 @@ pub fn compute_step_size_with_buffers(
                             dir,
                             applied_upper,
                             exact_target_k,
+                            first_failed,
                             rc,
                             rc_fixed_set,
                             buffers,
@@ -1111,7 +1172,6 @@ pub fn apply_ept_with_buffers(
     buffers: &mut EptBuffers,
 ) -> bool {
     crate::trace_scope!("ept_apply_step");
-    let zero = rzero();
 
     for &j in dir.dirty_vars() {
         if let Some(value) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
@@ -1129,14 +1189,40 @@ pub fn apply_ept_with_buffers(
         }};
     }
 
-    // Charge for every dirty variable; fixed variables update their unit-row
-    // ledger instead of being skipped.
+    // Charge for every variable with a non-zero coefficient; fixed variables
+    // update their unit-row ledger instead of being skipped. A passed precheck
+    // has left exactly one update per such variable.
+    let charge = |ticks: &mut TickCounter, n_dirty: u64| {
+        charge_span!(ticks, EPT_ALPHA * n_dirty, "ept_apply", items = n_dirty);
+    };
+
+    // The step-size computation usually prechecked this very step last, from
+    // the same reduced costs, and left its updates in the buffers.
+    if let Some((armed_k, new_delta_zero)) = buffers.armed.take()
+        && armed_k == k
+    {
+        charge(ticks, buffers.var_updates.len() as u64);
+        #[cfg(debug_assertions)]
+        {
+            let mut fresh = EptBuffers::default();
+            let again = precheck_ept_with_buffers(dir, k, rc, rc_fixed_set, &mut fresh);
+            debug_assert_eq!(again, EptPrecheckResult::Ok { new_delta_zero });
+            debug_assert_eq!(fresh.var_updates, buffers.var_updates);
+            debug_assert_eq!(fresh.unit_updates, buffers.unit_updates);
+            debug_assert_eq!(fresh.slack_updates, buffers.slack_updates);
+            debug_assert_eq!(fresh.eq_updates, buffers.eq_updates);
+        }
+        write_prechecked(rc, buffers, new_delta_zero);
+        return true;
+    }
+
+    let azero = azero();
     let n_dirty = dir
         .dirty_vars()
         .iter()
-        .filter(|&&j| to_r(dir.coeff(j)) != zero)
+        .filter(|&&j| dir.coeff(j) != azero)
         .count() as u64;
-    charge_span!(ticks, EPT_ALPHA * n_dirty, "ept_apply", items = n_dirty);
+    charge(ticks, n_dirty);
 
     let precheck = precheck_ept_with_buffers(dir, k, rc, rc_fixed_set, buffers);
     let new_delta_zero = match precheck {
@@ -1150,11 +1236,15 @@ pub fn apply_ept_with_buffers(
         EptPrecheckResult::NonVariableOverflow => overflow!(),
     };
 
-    // ── All checks passed — apply using pre-computed values ────────────
-    // We set values directly rather than using `+=` / `add_delta_zero`
-    // because Ratio<i64> arithmetic can overflow internally even when the
-    // reduced result fits in i64.
+    buffers.armed = None;
+    write_prechecked(rc, buffers, new_delta_zero);
+    true
+}
 
+/// Write the updates a passed precheck left in `buffers`. Values are set
+/// directly rather than with `+=` / `add_delta_zero` because `Ratio<i64>`
+/// arithmetic can overflow internally even when the reduced result fits in i64.
+fn write_prechecked(rc: &mut ReducedCosts, buffers: &EptBuffers, new_delta_zero: ActiveScalar) {
     for &(j, new_s) in &buffers.var_updates {
         rc.set_signed(j, new_s);
     }
@@ -1168,8 +1258,6 @@ pub fn apply_ept_with_buffers(
     for &(i, new_eq) in &buffers.eq_updates {
         rc.set_rc_slack(i, new_eq);
     }
-
-    true
 }
 
 pub fn prepare_headroom_capped_effects(
