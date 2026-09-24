@@ -132,6 +132,31 @@ The other work these items tracked is done — coverage (old items 6 and 6b), th
 rate check (old item 7), and the charge-point splits — and is recorded in
 `NOTEBOOK.md` under its 2026-09-08 entries.
 
+## 7. Decide step probes from magnitudes gathered once
+
+Every candidate step the representable-step search tries (the coarsening, the
+same-denominator bisection, `refine_step_toward`) is a full precheck: one pass
+over the direction's variables and dirty slacks, checking each `s_j + k·c_j`
+and each slack update for overflow and representability. It is 12.4 ns per
+entry after the gathered list (`NOTEBOOK.md`, "One gathered list per
+candidate"), and on CFN the largest single cost of the step computation.
+
+Most probes are far from any limit, so a conservative bound would decide them
+without the pass: gather once, alongside the reduced costs, the largest `|s_j|`
+and `|c_j|` (and, for the dyadic backend, the widest significand and the
+exponent range), and accept a probe `k` outright when
+`max|s| + k·max|c|` and the matching slack and `δ_∅` sums sit below the limits
+with room for the exponent `k` brings. Only a probe the bound cannot clear runs
+the exact pass. The accepted step still needs its updates computed, so one
+full pass remains per step; the saving is the probes before it.
+
+Measure first how many prechecks each applied step makes (`buffers.prechecked`
+counts entries) on CFN and PB instances: if the search mostly accepts its first
+candidate, there is nothing to save. The bound must be conservative in the
+dyadic sense too — a sum that fits in magnitude can still fail to be
+representable — so derive it from the backend's actual failure conditions, not
+from `f64` magnitudes alone.
+
 ## Recommended next experiment
 
 Item 4 — the largest single upper-bound cost, but it now buys bandwidth rather
