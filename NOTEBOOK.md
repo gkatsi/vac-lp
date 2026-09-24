@@ -4939,6 +4939,11 @@ Timings, pinned, two runs each, bounds identical:
 | tpl-tub-ws1617 | 1.84 / 1.90 | 1.82 / 1.83 | 8.58e8 | 8.24e8 |
 | neos-2991472-kalu | 0.61 / 0.62 | 0.615 / 0.621 | 1.112e9 | 1.112e9 |
 
+A bound sweep over the 512 corpus instances with a row longer than 64 and a
+recorded wall time under a minute (102 MaxSAT 2024, 162 PB25, 248 MIPLIB 2017;
+3-way, 6 GB cap) gave identical bounds and stop reasons on 511; the 512th,
+neos-5100895-inster, produced no bound on either binary within 300 s.
+
 scpn2 loses a third of its process time. Its ticks fall by more than its time
 because the whole sort had been overpriced there: `KNAPSACK_SORT_ALPHA`'s
 `p·log₂p` term fits 3.1 ns per unit on these two instances against 7 ticks,
