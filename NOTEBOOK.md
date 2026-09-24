@@ -4852,3 +4852,66 @@ on domset) runs it enough to fit.
 replay of §7.3 off. On graph11, graph13 and scen07 replay cuts propagation
 time per iteration by 11–25%, and on those three and 1UBI.13p.19aa the bound
 reached in the same time is higher with replay. It stays on.
+
+### The knapsack's sort on the slow corpus instances (2026-09-24)
+
+Asked whether the step computation's two ideas — select rather than sort, and
+stop at the first breakpoint — carry over to the knapsack step of propagation
+(§7.2), which sorts every row by ratio before its greedy scan. Measured on the
+slowest instances of each corpus by process wall time (the corpus guide
+artifact): six PB25, five MaxSAT 2024 and six MIPLIB 2017, each run once under
+`perf record` (pinned, `-F 999`) and once under a build counting, per knapsack
+call, the row length `n` and the number of variables the scan reads before it
+stops.
+
+| instance | solve (s) | process (s) | sort, % of solve | knapsack, % of solve | mean `n` | mean scanned |
+|---|---:|---:|---:|---:|---:|---:|
+| PB25 dobutsu-shogi | 0.55 | 6.9 | 2.4 | 12.0 | 2.8 | 1.8 |
+| PB25 FoolSolitaire c24 | 0.41 | 3.8 | 1.0 | 10.7 | 4.4 | 3.4 |
+| PB12 NG.dot luby | 0.39 | 2.3 | 3.1 | 18.3 | 5.7 | 3.1 |
+| PB24 SMTI 25000 | 0.41 | 4.3 | 2.2 | 14.8 | 13.3 | 1.8 |
+| PB06 simp-nonunif 02 | 0.45 | 2.3 | 0.0 | 10.1 | 1.0 | 0.9 |
+| PB06 wnq mw99_5 | 0.94 | 1.7 | 2.4 | 9.5 | 2.0 | 2.0 |
+| switchingactivity 80 | 0.68 | 5.0 | 0.5 | 11.5 | 1.7 | 1.6 |
+| relational-inference rc-3 | 51.3 | 55.2 | 0.0 | 0.0 | 2.0 | 1.1 |
+| haplotyping ped2 | 2.17 | 6.3 | 0.0 | 4.2 | 1.0 | 0.9 |
+| correlation-clustering Vowel | 0.86 | 4.9 | 0.7 | 12.5 | 3.0 | 2.6 |
+| CSG140-140-46 | 1.40 | 3.4 | 0.1 | 6.8 | 3.0 | 3.0 |
+| a2864-99blp | 1.12 | 16.3 | 0.7 | 1.9 | 62.5 | 62.5 |
+| **scpn2** | 3.65 | 18.3 | **37.1** | **53.1** | **2477** | **2.0** |
+| rwth-timetable | 27.7 | 37.4 | 0.5 | 2.9 | 10.8 | 9.7 |
+| tpl-tub-ws1617 | 2.04 | 11.5 | 8.4 | 24.6 | 7.2 | 4.0 |
+| neos-2991472-kalu | 0.66 | 6.5 | 4.1 | 24.8 | 755 | 753 |
+| graph40-80-1rand | 0.46 | 5.4 | 1.2 | 13.0 | 3.4 | 2.5 |
+
+"Knapsack" is every symbol of the step: the sort, `solve_knapsack_with_buffers`,
+and `fill_knapsack_vars`, `knapsack_solve_is_skippable` and the split
+propagation in `propagation.rs`. Solve time is the solver's own; the rest of the
+process is parsing and model construction, which dominates everywhere but
+relational-inference and rwth-timetable. Shares of a sub-second solve rest on a
+few hundred samples.
+
+- **The sort is small except on long rows.** Rows average 1–13 variables on
+  fifteen of seventeen instances, and there the sort is at most 3% of the solve.
+  The rest of the step, 5–20%, is per-call work on short rows — the gather, a
+  division per variable for its ratio, the forcing pass — which is the call
+  volume the rejected knapsack-ordering experiments already pointed at.
+- **scpn2 is the exception, and the first-breakpoint shape exactly.** Set
+  covering with rows of about 2,500 unit-weight variables and a right-hand side
+  of one: the scan stops after two variables, having sorted 2,477. The sort is
+  37% of the solve; the whole step 53%. The dual it needs is the smallest ratio
+  and, for the interval the fallback reconstructs, the next one — two minima,
+  found in one pass. tpl-tub-ws1617 (8%) has the same shape more mildly.
+- **kalu sorts long rows it then reads to the end** (755 variables, 753
+  scanned), so there a stop-early shortcut saves nothing and only selection's
+  linear bound could help, on 4%.
+- **The first-item test on its own buys nothing measurable**: where the scan
+  stops at the first variable most often (simp-nonunif 74%, relational-inference
+  90%), rows have one or two variables.
+- 97–100% of calls end in the fallback — an inequality row filled exactly,
+  whose dual is then read from the interval between the chosen and unchosen
+  ratios. That reconstruction depends on which variables are below and above
+  the split, not on their order, so the greedy scan's whole result is a
+  threshold partition. Selection can produce it.
+
+Not implemented; listed in `PERF_FINDINGS.md`.
