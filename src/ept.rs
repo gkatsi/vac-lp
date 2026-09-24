@@ -55,6 +55,15 @@ enum Slope {
 }
 
 impl Slope {
+    /// The slope as an `f64`, for decisions that are checked exactly later.
+    #[inline]
+    fn approx(self) -> f64 {
+        match self {
+            Slope::Native(s) => s.to_f64(),
+            Slope::Wide(s) => Scalar::to_f64(s),
+        }
+    }
+
     #[inline]
     fn add(self, x: ActiveScalar) -> Option<Self> {
         match self {
@@ -76,13 +85,13 @@ impl Slope {
 }
 
 /// Distance, in units in the last place, beyond which two approximate steps
-/// decide their order (see [`sort_breakpoints`]).
+/// decide their order (see [`sweep_breakpoints`]).
 const BREAKPOINT_APPROX_ULPS: u64 = 16;
 
 /// An `f64` as a `u64` that orders as the `f64` does (negative values reversed
 /// below the positive ones), so that consecutive values differ by one.
 #[inline]
-fn f64_order_key(x: f64) -> u64 {
+pub(crate) fn f64_order_key(x: f64) -> u64 {
     let bits = x.to_bits();
     if bits >> 63 == 1 {
         !bits
@@ -91,7 +100,21 @@ fn f64_order_key(x: f64) -> u64 {
     }
 }
 
+/// The inverse of [`f64_order_key`].
+#[inline]
+pub(crate) fn f64_from_order_key(key: u64) -> f64 {
+    f64::from_bits(if key >> 63 == 1 {
+        key & !(1 << 63)
+    } else {
+        !key
+    })
+}
+
 type Breakpoint = (<ActiveScalar as Scalar>::Quotient, ActiveScalar);
+
+/// A breakpoint as the sweep orders it: its approximate step's key, its
+/// approximate slope delta, and its index.
+type SweepEntry = (u64, f32, u32);
 
 /// Where the breakpoint sweep ends: at a step, or with no improving step, or
 /// with the slope still positive and nothing to bound the step.
@@ -102,45 +125,193 @@ enum SweepEnd {
     Infeasible,
 }
 
+/// Below this many breakpoints the sweep sorts them; above it, it selects.
+pub(crate) const SWEEP_SELECT_MIN: usize = 32;
+
 /// Find the optimal step along a direction: the breakpoint at which the slope,
 /// falling from `slope` by each breakpoint's delta in order of step, first stops
 /// being positive, unless the hard cap comes first.
 ///
-/// Comparing two steps exactly is a cross-multiplication, too costly to sort
+/// Comparing two steps exactly is a cross-multiplication, too costly to order
 /// `n` breakpoints with. Each step's approximation, though, lies within about
 /// `3·2^-53` of it relatively (`Scalar::quotient_approx`), which is at most
 /// three units in the last place (`ulp`) of the approximation. So two
 /// approximations more than [`BREAKPOINT_APPROX_ULPS`] apart (a margin that
 /// also covers a step whose approximation straddles a binade) order their exact
-/// steps the same way. The breakpoints are sorted by their approximations
-/// alone, as integer keys, which is cheap and lets the sort partition without
-/// branching on the comparison.
+/// steps the same way. The breakpoints are keyed by their approximations, as
+/// integers.
 ///
-/// That order can differ from the exact one only within a *run*: a maximal
-/// sequence whose neighbouring keys lie within the margin. The sweep needs the
-/// exact order only around the breakpoint where it stops, since the slope after
-/// a run does not depend on the order of its deltas. A run that leaves the
-/// slope positive, with the hard cap not below any of its steps, is taken
-/// whole; only the run in which the sweep stops is sorted exactly and swept one
-/// breakpoint at a time. The result is the one an exact sort would give.
+/// The sweep does not need the breakpoints in order, only the one where it
+/// stops, and the slope before a breakpoint depends on which breakpoints come
+/// earlier, not on their order. So it finds the stop by weighted selection, as
+/// the linear-time algorithm for the continuous knapsack does: split the
+/// breakpoints at the median key, sum the deltas of the lower half, and keep the
+/// half the stop lies on — the lower one if the slope runs out there or the hard
+/// cap falls below the upper one, else the upper one, with the lower half's
+/// deltas folded into the slope. Expected time is linear. It stops once few
+/// breakpoints remain (see [`sweep_window`]).
+///
+/// The selection sums approximate deltas: an exact sum per half would cost as
+/// many exact additions as there are breakpoints, where the sorted sweep needs
+/// only those before the stop. The slope before the window is then summed
+/// exactly, and if an approximate decision proves wrong — the exact slope has
+/// already run out, or the window ends with the slope still positive — the sweep
+/// sorts everything instead.
 fn sweep_breakpoints(
     breakpoints: &[Breakpoint],
-    order: &mut Vec<(u64, u32)>,
+    order: &mut Vec<SweepEntry>,
     hard_cap: Option<<ActiveScalar as Scalar>::Quotient>,
-    mut slope: Slope,
+    slope: Slope,
 ) -> SweepEnd {
+    order.clear();
+    order.extend(breakpoints.iter().enumerate().map(|(i, &(k, delta))| {
+        (
+            f64_order_key(ActiveScalar::quotient_approx(k)),
+            delta.to_f64() as f32,
+            i as u32,
+        )
+    }));
+    let initial = slope;
+    let cap_key = hard_cap.map(|cap| f64_order_key(ActiveScalar::quotient_approx(cap)));
+
+    let (mut lo, mut hi) = (0, order.len());
+    let mut approx_slope = slope.approx();
+    // Whether the selection has set aside breakpoints because the cap's key is
+    // below theirs.
+    let mut cap_below_rest = false;
+    while hi - lo > SWEEP_SELECT_MIN {
+        let part = &mut order[lo..hi];
+        let m = part.len() / 2;
+        let (_, &mut (pivot, _, _), _) = part.select_nth_unstable_by_key(m, |e| e.0);
+        let after = approx_slope + part[..=m].iter().map(|e| e.1 as f64).sum::<f64>();
+        if cap_key.is_some_and(|c| c < pivot) {
+            cap_below_rest = true;
+            hi = lo + m + 1;
+        } else if after <= 0.0 {
+            hi = lo + m + 1;
+        } else {
+            approx_slope = after;
+            lo += m + 1;
+        }
+    }
+
+    // Selection decided on approximate keys, so the exact order can differ
+    // from it across the window's edges: widen the window by every breakpoint,
+    // on either side, whose key lies within the margin of one inside it, or of
+    // the cap's when the cap belongs to the window. Outside that, the exact
+    // order agrees with the keys.
+    let n = order.len();
+    let window = &order[lo..hi];
+    let mut range = window
+        .iter()
+        .map(|e| e.0)
+        .min()
+        .zip(window.iter().map(|e| e.0).max());
+    let cap_in_window = cap_key.filter(|&c| {
+        cap_below_rest
+            || range.is_some_and(|(_, high)| c <= high.saturating_add(BREAKPOINT_APPROX_ULPS))
+    });
+    if let Some(c) = cap_in_window {
+        range = Some(range.map_or((c, c), |(low, high)| (low.min(c), high.max(c))));
+    }
+    if let Some((mut low, mut high)) = range {
+        loop {
+            let mut grew = false;
+            let mut p = 0;
+            while p < lo {
+                if order[p].0.saturating_add(BREAKPOINT_APPROX_ULPS) >= low {
+                    lo -= 1;
+                    order.swap(p, lo);
+                    low = low.min(order[lo].0);
+                    grew = true;
+                } else {
+                    p += 1;
+                }
+            }
+            let mut p = hi;
+            while p < n {
+                if order[p].0 <= high.saturating_add(BREAKPOINT_APPROX_ULPS) {
+                    order.swap(p, hi);
+                    high = high.max(order[hi].0);
+                    hi += 1;
+                    grew = true;
+                }
+                p += 1;
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+
+    // Every breakpoint below the window comes before the stop, and the slope
+    // falls at each, so it is positive before the window if it is positive
+    // after them all.
+    let before = order[..lo]
+        .iter()
+        .try_fold(slope, |s, &(_, _, i)| s.add(breakpoints[i as usize].1));
+    let Some(slope) = before.filter(|s| s.is_positive()) else {
+        return sweep_sorted(breakpoints, order, hard_cap, initial);
+    };
+    let window = &mut order[lo..hi];
+    window.sort_unstable_by_key(|e| e.0);
+    match sweep_window(breakpoints, window, hard_cap, slope) {
+        Ok(end) => end,
+        // Breakpoints left above the window are there because the selection
+        // placed the stop inside it, or the cap below them.
+        Err(_) if hi < n => match hard_cap.filter(|_| cap_in_window.is_some()) {
+            Some(cap) => SweepEnd::Step(cap),
+            None => sweep_sorted(breakpoints, order, hard_cap, initial),
+        },
+        Err(_) => sweep_tail(hard_cap),
+    }
+}
+
+/// The breakpoint sweep over every breakpoint, sorted: the fallback when the
+/// selection cannot sum a side's deltas.
+fn sweep_sorted(
+    breakpoints: &[Breakpoint],
+    order: &mut [SweepEntry],
+    hard_cap: Option<<ActiveScalar as Scalar>::Quotient>,
+    slope: Slope,
+) -> SweepEnd {
+    order.sort_unstable_by_key(|e| e.0);
+    match sweep_window(breakpoints, order, hard_cap, slope) {
+        Ok(end) => end,
+        Err(_) => sweep_tail(hard_cap),
+    }
+}
+
+/// Where the sweep ends when the slope is still positive after every
+/// breakpoint: at the hard cap, if there is one.
+fn sweep_tail(hard_cap: Option<<ActiveScalar as Scalar>::Quotient>) -> SweepEnd {
     let zero_q = azero()
         .quotient(<ActiveScalar as Scalar>::one())
         .expect("zero over one is a quotient");
-    order.clear();
-    order.extend(
-        breakpoints
-            .iter()
-            .enumerate()
-            .map(|(i, &(k, _))| (f64_order_key(ActiveScalar::quotient_approx(k)), i as u32)),
-    );
-    order.sort_unstable_by_key(|&(key, _)| key);
+    match hard_cap {
+        Some(cap) if cap > zero_q => SweepEnd::Step(cap),
+        _ => SweepEnd::Infeasible,
+    }
+}
 
+/// The sweep proper, over breakpoints sorted by key: `Ok` where it ends, or
+/// `Err` with the slope if it is still positive after the last of them.
+///
+/// The key order can differ from the exact one only within a *run*: a maximal
+/// sequence whose neighbouring keys lie within the margin. The slope after a
+/// run does not depend on the order of its deltas, so a run that leaves the
+/// slope positive, with the hard cap not below any of its steps, is taken
+/// whole; only the run in which the sweep stops is sorted exactly and swept one
+/// breakpoint at a time. The result is the one an exact sort would give.
+fn sweep_window(
+    breakpoints: &[Breakpoint],
+    order: &mut [SweepEntry],
+    hard_cap: Option<<ActiveScalar as Scalar>::Quotient>,
+    mut slope: Slope,
+) -> Result<SweepEnd, Slope> {
+    let zero_q = azero()
+        .quotient(<ActiveScalar as Scalar>::one())
+        .expect("zero over one is a quotient");
     let mut start = 0;
     while start < order.len() {
         let mut end = start + 1;
@@ -152,29 +323,29 @@ fn sweep_breakpoints(
         let run = &mut order[start..end];
         if run.len() > 1 {
             let cap_inside = hard_cap
-                .is_some_and(|cap| run.iter().any(|&(_, i)| cap < breakpoints[i as usize].0));
+                .is_some_and(|cap| run.iter().any(|&(_, _, i)| cap < breakpoints[i as usize].0));
             let after = if cap_inside {
                 None
             } else {
                 run.iter()
-                    .try_fold(slope, |s, &(_, i)| s.add(breakpoints[i as usize].1))
+                    .try_fold(slope, |s, &(_, _, i)| s.add(breakpoints[i as usize].1))
             };
             if let Some(after) = after.filter(|s| s.is_positive()) {
                 slope = after;
                 start = end;
                 continue;
             }
-            run.sort_unstable_by(|&(_, i), &(_, j)| {
+            run.sort_unstable_by(|&(_, _, i), &(_, _, j)| {
                 breakpoints[i as usize].0.cmp(&breakpoints[j as usize].0)
             });
         }
-        for &(_, i) in run.iter() {
+        for &(_, _, i) in run.iter() {
             let (k_t, delta) = breakpoints[i as usize];
             // Hard cap takes priority over the next breakpoint.
             if let Some(cap) = hard_cap
                 && cap < k_t
             {
-                return SweepEnd::Step(cap);
+                return Ok(SweepEnd::Step(cap));
             }
             // A slope that is not representable cannot be tested against zero,
             // so the sweep cannot say where the optimum lies. The slope was
@@ -182,24 +353,20 @@ fn sweep_breakpoints(
             // feasible and improving, but rather than carry a second partial
             // exit for a case with no known instance, give the direction up.
             let Some(next_slope) = slope.add(delta) else {
-                return SweepEnd::Discard;
+                return Ok(SweepEnd::Discard);
             };
             slope = next_slope;
             if !slope.is_positive() {
-                return if k_t > zero_q {
+                return Ok(if k_t > zero_q {
                     SweepEnd::Step(k_t)
                 } else {
                     SweepEnd::Discard
-                };
+                });
             }
         }
         start = end;
     }
-    // Slope still positive after all breakpoints.
-    match hard_cap {
-        Some(cap) if cap > zero_q => SweepEnd::Step(cap),
-        _ => SweepEnd::Infeasible,
-    }
+    Err(slope)
 }
 
 /// `Rational` zero, disambiguated from `Scalar::zero` (both traits are in scope
@@ -220,7 +387,7 @@ fn azero() -> ActiveScalar {
 pub struct EptBuffers {
     breakpoints: Vec<Breakpoint>,
     /// The sweep order of `breakpoints`: each one's approximate-step key and index.
-    order: Vec<(u64, u32)>,
+    order: Vec<SweepEntry>,
     var_updates: Vec<(VarId, ActiveScalar)>,
     unit_updates: Vec<(VarId, ActiveScalar)>,
     rounding_offenders: Vec<VarId>,
@@ -1475,6 +1642,24 @@ mod sweep_breakpoints_tests {
             slope in 1i64..=400,
         ) {
             check(&steps, cap, slope);
+        }
+
+        /// Enough breakpoints for the sweep to select rather than sort, with
+        /// many equal keys and runs of near-equal ones straddling the pivots.
+        #[test]
+        fn the_selecting_sweep_matches_an_exact_sort(
+            coarse in prop::collection::vec((0i64..=12, 1i64..=6), 0..400),
+            near in prop::collection::vec((0i64..=4, -2i64..=2), 0..40),
+            cap in prop::option::of((0i64..=12, 1i64..=6)),
+            cap_near in prop::option::of((0i64..=4, -2i64..=2)),
+            slope in 1i64..=2000,
+        ) {
+            // A near step is (2^50·a + e)/(3·2^50): within a few ulps of a/3.
+            let near_step = |(a, e): (i64, i64)| (NEAR * a + e, THREE_SCALED);
+            let mut steps = coarse;
+            steps.extend(near.into_iter().map(near_step));
+            let cap = cap_near.map(near_step).or(cap);
+            check(&steps, cap, slope * (1 << 20));
         }
     }
 }

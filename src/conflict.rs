@@ -5,6 +5,7 @@
 
 #[allow(unused_imports)]
 use crate::charge_span;
+use crate::ept::{SWEEP_SELECT_MIN, f64_from_order_key, f64_order_key};
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
 use crate::propagator::Propagators;
@@ -378,11 +379,15 @@ fn effective_rhs_fixed(dir: &Direction, fixed_set: &[Option<bool>]) -> Option<Ac
 /// floating-point breakpoint sweep. This is used only to choose which candidate
 /// conflict direction receives the exact step-size computation in the caller;
 /// it never changes or certifies dual state.
+///
+/// The step is found as the exact sweep finds it (`ept::sweep_breakpoints`),
+/// by weighted selection over the breakpoints rather than a sort, without the
+/// exact comparisons: an approximate order is all a proxy needs.
 fn candidate_proxy_score(
     dir: &Direction,
     rc: &ReducedCosts,
     rc_fixed_set: &[Option<bool>],
-    breakpoints: &mut Vec<(f64, f64)>,
+    breakpoints: &mut Vec<(u64, f64)>,
 ) -> Option<f64> {
     let rhs = effective_rhs_fixed(dir, rc_fixed_set)?.to_f64();
 
@@ -398,24 +403,50 @@ fn candidate_proxy_score(
         return None;
     }
 
+    // Each breakpoint is its step's order key (`ept::f64_order_key`, which
+    // orders as the step does) and its slope delta.
     breakpoints.clear();
     let mut slope = rhs;
+    let mut steps = |step: f64, delta: f64| breakpoints.push((f64_order_key(step), delta));
     for &j in dir.dirty_vars() {
         let c_j = dir.coeff(j).to_f64();
         if c_j == 0.0 || rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
             continue;
         }
         if c_j > 0.0 {
-            breakpoints.push((rc.rc1(j).to_f64() / c_j, -c_j));
+            steps(rc.rc1(j).to_f64() / c_j, -c_j);
         } else {
             let abs_c = -c_j;
             slope += abs_c;
-            breakpoints.push((rc.rc0(j).to_f64() / abs_c, -abs_c));
+            steps(rc.rc0(j).to_f64() / abs_c, -abs_c);
         }
     }
-    breakpoints.sort_unstable_by(|left, right| left.0.total_cmp(&right.0));
+    let step_of = |key: u64| f64_from_order_key(key);
+    let cap_key = hard_cap.map(f64_order_key);
+    let sum = |part: &[(u64, f64)]| part.iter().map(|&(_, d)| d).sum::<f64>();
 
-    for &(step, slope_delta) in breakpoints.iter() {
+    let (mut lo, mut hi) = (0, breakpoints.len());
+    let mut cap_below_rest = false;
+    while hi - lo > SWEEP_SELECT_MIN {
+        let part = &mut breakpoints[lo..hi];
+        let m = part.len() / 2;
+        let (_, &mut (pivot, _), _) = part.select_nth_unstable_by_key(m, |&(key, _)| key);
+        let after = slope + sum(&part[..=m]);
+        let cap_below = cap_key.is_some_and(|c| c < pivot);
+        cap_below_rest |= cap_below;
+        if cap_below || after <= 0.0 {
+            hi = lo + m + 1;
+        } else {
+            slope = after;
+            lo += m + 1;
+        }
+    }
+    let n = breakpoints.len();
+    let window = &mut breakpoints[lo..hi];
+    window.sort_unstable_by_key(|&(key, _)| key);
+
+    for &(key, slope_delta) in window.iter() {
+        let step = step_of(key);
         if let Some(cap) = hard_cap
             && cap < step
         {
@@ -427,6 +458,19 @@ fn candidate_proxy_score(
         }
     }
 
+    if hi < n {
+        // Breakpoints left above the window mean the selection placed the stop
+        // in it: at the cap, or where the slope runs out, which the sum over
+        // the window put there and the sweep, rounding in another order, did
+        // not quite.
+        return match hard_cap.filter(|_| cap_below_rest) {
+            Some(cap) => (cap > 0.0).then_some(rhs * cap),
+            None => window
+                .last()
+                .map(|&(key, _)| step_of(key))
+                .and_then(|step| (step > 0.0).then_some(rhs * step)),
+        };
+    }
     match hard_cap {
         Some(cap) if cap > 0.0 => Some(rhs * cap),
         _ => Some(f64::INFINITY),
@@ -439,7 +483,7 @@ pub(crate) struct ConflictBuffers {
     /// candidate, so that selection can swap the winner back into the working
     /// direction.
     snapshot: Direction,
-    candidate_breakpoints: Vec<(f64, f64)>,
+    candidate_breakpoints: Vec<(u64, f64)>,
     /// The clausal reason: variables whose fixing contributed to the conflict
     /// or to a propagation resolved through. Cleared per analysis.
     marked: StampSet<u32>,
