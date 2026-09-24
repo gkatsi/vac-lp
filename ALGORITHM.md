@@ -910,6 +910,16 @@ The step-size logic can return:
 
 ### 10.1 Ordering the Breakpoints
 
+The breakpoint build finds the first positive breakpoint and the sum of the
+deltas of every breakpoint at the same step, exactly, and folds the deltas of
+breakpoints at zero into the slope. The slope is positive up to the first
+breakpoint, so the step is at least there, unless the hard cap comes first. If
+the slope is no longer positive past it, the step is the first breakpoint and no
+sweep runs. On the weighted CSP instances measured this was every step; on
+pseudo-Boolean ones such as PB06 domset about half the steps go past the first
+breakpoint (NOTEBOOK.md, "Stopping at the first breakpoint"). Otherwise only the breakpoints above the first
+are swept, starting from the slope past it.
+
 The sweep needs the breakpoints in order of step, but only up to the one where
 it stops. On the dyadic backend a step `rc/|c_j|` is rarely dyadic, so it is
 kept as the pair `(rc, |c_j|)`. Two pairs are compared exactly by

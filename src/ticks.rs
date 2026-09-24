@@ -32,11 +32,18 @@ pub mod costs {
     /// loop against its true trip count rather than up front against n.
     pub const KNAPSACK_SCAN_ALPHA: u64 = 2;
     /// EPT breakpoints: α per breakpoint, n = direction entries with a
-    /// non-zero coefficient, for building them and selecting the one where
-    /// the sweep stops (both linear in n). Conflict analysis pays it once per
-    /// candidate it scores; the selected candidate's step is not computed
-    /// again. 33.7 ns per breakpoint on 1UBI.13p.19aa and scen07.
-    pub const EPT_BREAKPOINT_ALPHA: u64 = 30;
+    /// non-zero coefficient, for building them and finding the first.
+    /// Conflict analysis pays it once per candidate it scores; the selected
+    /// candidate's step is not computed again. 21.6 ns per breakpoint on
+    /// 1UBI.13p.19aa and scen07.
+    pub const EPT_BREAKPOINT_ALPHA: u64 = 20;
+    /// EPT sweep: α per breakpoint past the first, n = those breakpoints, for
+    /// selecting the one where the slope runs out. Paid only by a direction
+    /// whose slope is still positive past its first breakpoint. Not fitted:
+    /// the difference between the build-and-sweep constant it was split from
+    /// (33.7 ns) and the build's fit, since no instance measured sweeps
+    /// enough to time it.
+    pub const EPT_SWEEP_ALPHA: u64 = 12;
     /// Dual reconstruction from the feasibility interval: one further pass
     /// over every variable, run only when the greedy scan did not pin the
     /// dual itself.

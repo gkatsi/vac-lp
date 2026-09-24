@@ -14,7 +14,7 @@ use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
-    costs::{EPT_ALPHA, EPT_BREAKPOINT_ALPHA, EPT_PRECHECK_ALPHA},
+    costs::{EPT_ALPHA, EPT_BREAKPOINT_ALPHA, EPT_PRECHECK_ALPHA, EPT_SWEEP_ALPHA},
 };
 
 /// Lift a stored `ActiveScalar` dual value into exact `Rational` for the
@@ -72,6 +72,21 @@ impl Slope {
                 None => checked_ratio_add(to_r(s), to_r(x)).map(Slope::Wide),
             },
             Slope::Wide(s) => checked_ratio_add(s, to_r(x)).map(Slope::Wide),
+        }
+    }
+
+    /// The sum of two slopes.
+    #[inline]
+    fn plus(self, other: Slope) -> Option<Self> {
+        match other {
+            Slope::Native(x) => self.add(x),
+            Slope::Wide(x) => {
+                let s = match self {
+                    Slope::Native(s) => to_r(s),
+                    Slope::Wide(s) => s,
+                };
+                checked_ratio_add(s, x).map(Slope::Wide)
+            }
         }
     }
 
@@ -1248,10 +1263,8 @@ pub(crate) fn structural_step(
     };
 
     // Charged past the discard arm, which returns before a single breakpoint
-    // is collected. Building the breakpoints and selecting the stop among
-    // them are both linear in their number, so one constant prices the two:
-    // with the same item count, a fit could not tell two apart. (The sort the
-    // selection replaced was not linear, and carried a constant of its own.)
+    // is collected. The sweep, which runs only past the first breakpoint, is
+    // charged apart.
     charge_span!(
         ticks,
         EPT_BREAKPOINT_ALPHA * n_nonzero,
@@ -1259,7 +1272,12 @@ pub(crate) fn structural_step(
         items = n_nonzero
     );
     sweep.breakpoints.clear();
-    let mut slope = Slope::Native(rhs); // initial slope = effective R (starts with zero c_j<0 contribution)
+    // The slope just past k = 0: effective R, plus |c_j| for every c_j < 0,
+    // less the deltas of the breakpoints at zero.
+    let mut slope = Slope::Native(rhs);
+    // The first positive breakpoint, and the sum of the deltas of every
+    // breakpoint at the same step.
+    let mut first: Option<(<ActiveScalar as Scalar>::Quotient, Slope)> = None;
 
     for v in &mut vars.vars {
         let s = rc.rc_signed(v.j);
@@ -1275,45 +1293,54 @@ pub(crate) fn structural_step(
         // runs out, and overshoot into negative reduced costs. Give the
         // direction up instead. (Only the `Rational` backend, which divides
         // here, can fail.)
-        if c_j > azero() {
+        let (budget, abs_c) = if c_j > azero() {
             // Breakpoint where rc1(j) is exhausted.
-            let rc1 = if s < azero() { -s } else { azero() };
-            let Some(k_val) = rc1.quotient(c_j) else {
-                return SweepEnd::Discard;
-            };
-            sweep.breakpoints.push((k_val, -c_j));
+            (if s < azero() { -s } else { azero() }, c_j)
         } else {
             // c_j < 0: gain |c_j| per unit of k until rc0(j) is exhausted.
             let abs_c = -c_j;
-            // Initial slope includes the gain from this direction term.
             let Some(next_slope) = slope.add(abs_c) else {
                 return SweepEnd::Discard;
             };
             slope = next_slope;
-            let rc0 = if s > azero() { s } else { azero() };
-            let Some(k_val) = rc0.quotient(abs_c) else {
+            (if s > azero() { s } else { azero() }, abs_c)
+        };
+        let delta = -abs_c;
+        if budget == azero() {
+            let Some(next_slope) = slope.add(delta) else {
                 return SweepEnd::Discard;
             };
-            sweep.breakpoints.push((k_val, -abs_c));
+            slope = next_slope;
+            continue;
         }
+        let Some(k_val) = budget.quotient(abs_c) else {
+            return SweepEnd::Discard;
+        };
+        sweep.breakpoints.push((k_val, delta));
+        first = match first {
+            Some((k, _)) if k_val > k => first,
+            Some((k, tie)) if k_val == k => match tie.add(delta) {
+                Some(tie) => Some((k, tie)),
+                None => return SweepEnd::Discard,
+            },
+            _ => Some((k_val, Slope::Native(delta))),
+        };
     }
     vars.costs = true;
 
     // Every breakpoint delta is negative, so the gain function is concave and
-    // its slope only ever falls. The sweep below therefore reads "the last
-    // breakpoint at which the slope was still positive" as the optimum, which
-    // is only the optimum if the slope was positive to begin with. A direction
-    // whose slope is already non-positive at k = 0 has its optimum *at* k = 0:
-    // every positive step lowers δ_∅ by k·|slope|, which an aggregate rhs below
-    // zero is enough to cause on its own. Give the direction up, the same
-    // answer `apply_constraint_ept` gives a projection whose net increment
-    // comes out negative.
+    // its slope only ever falls: the optimum is the last breakpoint at which
+    // the slope is still positive. A direction whose slope is not positive
+    // just past k = 0 has its optimum *at* k = 0: every positive step lowers
+    // δ_∅, which an aggregate rhs below zero is enough to cause on its own.
+    // Give the direction up, the same answer `apply_constraint_ept` gives a
+    // projection whose net increment comes out negative.
     if !slope.is_positive() {
         return SweepEnd::Discard;
     }
 
     crate::debug_eprintln!(
-        "[STEP] rhs={} slope_init={:?} breakpoints={}",
+        "[STEP] rhs={} slope_past_zero={:?} breakpoints={}",
         rhs,
         slope,
         sweep.breakpoints.len(),
@@ -1321,6 +1348,34 @@ pub(crate) fn structural_step(
 
     // ── Step 4: Sweep ─────────────────────────────────────────────────────
 
+    // The slope stays positive up to the first breakpoint, so the step is at
+    // least there, unless the hard cap comes first. It is often exactly there
+    // (always, for a direction whose right-hand side is a single unit of a
+    // coefficient that divides the others), and then no sweep is needed.
+    // Otherwise only the breakpoints past the first can decide it.
+    let Some((first, tie)) = first else {
+        return sweep_tail(hard_cap);
+    };
+    if let Some(cap) = hard_cap
+        && cap < first
+    {
+        return SweepEnd::Step(cap);
+    }
+    let Some(slope) = slope.plus(tie) else {
+        return SweepEnd::Discard;
+    };
+    if !slope.is_positive() {
+        return SweepEnd::Step(first);
+    }
+    sweep.breakpoints.retain(|&(k, _)| k > first);
+    crate::trace_scope!("ept_sweep");
+    let n_sweep = sweep.breakpoints.len() as u64;
+    charge_span!(
+        ticks,
+        EPT_SWEEP_ALPHA * n_sweep,
+        "ept_sweep",
+        items = n_sweep
+    );
     sweep_breakpoints(&sweep.breakpoints, &mut sweep.order, hard_cap, slope)
 }
 

@@ -4809,3 +4809,46 @@ to 7.5 ns per entry, since it now also writes the list; `CA_RHS_GATE_ALPHA`
 4 → 7. `CA_RHS_FINAL_ALPHA` is gone with the walk it priced. Afterwards the
 gate, structural step, step size and apply regions read 0.83–1.19 ns/tick
 against an average of 1.13.
+
+### Stopping at the first breakpoint; replay on and off (2026-09-24)
+
+toulbar2's VAC takes as its step the smallest `cost/k` over the killers it
+walks back through, which is the first breakpoint of its direction. vac-lp
+sweeps every breakpoint for the optimum. An instrumented build counted how
+often the optimum lies past the first positive breakpoint: never, on graph11,
+scen07, 1UBI.13p.19aa, kemeny, problem.lp and af-synthesis; on PB06 domset in
+50–63% of the steps, where the first breakpoint gains 0.55–0.65 of the
+optimum's increase. So on the weighted CSP instances the first breakpoint is
+the optimum, and toulbar2's step is optimal for its directions. Where it is
+not, the difference is real: `min x1 + 3x2 + 5x3` subject to
+`x1 + x2 + x3 ≥ 2` gains 2 at the first breakpoint and 4 at the optimum.
+
+The breakpoint build now finds the first positive breakpoint and the delta
+sum of its ties exactly, and folds breakpoints at zero into the slope. If the
+slope is not positive past the first breakpoint, the step is there (or at the
+hard cap below it) and no sweep runs; otherwise only the breakpoints above the
+first are swept (ALGORITHM.md §10.1). The result is the one the full sweep
+gives. A breakpoint minimum over the fixed literals alone would not do: a
+propagated literal's breakpoint can come first.
+
+Wall time to the same step (pinned, two runs each, step sequences identical;
+PB06 domset_13 also identical, too short to time):
+
+| instance | ratio |
+|---|---:|
+| graph13_r | 0.97, 0.98 |
+| 1UBI.13p.19aa | 0.95, 0.90 |
+| scen07_r | 0.94, 0.98 |
+
+Retained. Both regression suites unchanged.
+
+Ticks: `EPT_BREAKPOINT_ALPHA` now prices the build alone, 21.6 ns per
+breakpoint (30 → 20). The sweep has its own region and constant,
+`EPT_SWEEP_ALPHA`, per breakpoint past the first. It is 12, the difference
+from the constant it was split from, since no instance measured (58 sweeps
+on domset) runs it enough to fit.
+
+**Replay on and off.** `--no-replay` (`Solver::set_replay`) turns the guided
+replay of §7.3 off. On graph11, graph13 and scen07 replay cuts propagation
+time per iteration by 11–25%, and on those three and 1UBI.13p.19aa the bound
+reached in the same time is higher with replay. It stays on.
