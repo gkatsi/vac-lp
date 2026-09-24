@@ -4637,3 +4637,20 @@ The trajectory is otherwise unchanged (both regression suites pass, and the
 | 1UBI.13p.19aa | 1087 | 1288 | 1.18× |
 
 Retained.
+
+#### A dense value array on the trail (2026-09-24)
+
+`Trail::value` read `position[j]` and then the literal at that position, two
+dependent loads, and table support checks make one call per tuple (most of
+`TableGroups::live`, 24% of graph13). `Trail` now also keeps one byte per
+variable (unassigned, false, true), maintained by every mutator; `value` and
+`is_fixed` read it alone. A debug build checks it against `position`. The
+trajectory is unchanged. Iterations in 30 s, pinned, two alternating runs each,
+against the previous commit:
+
+| instance | before | after | |
+|---|---:|---:|---:|
+| graph13_r | 2227, 2207 | 2533, 2549 | 1.14–1.16× |
+| 1UBI.13p.19aa | 1215, 1215 | 1317, 1313 | 1.08× |
+
+Retained.

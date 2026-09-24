@@ -48,8 +48,22 @@ pub struct Trail {
     /// `position[j]` = index in `literals` where VarId(j) was pushed,
     /// or NOT_ON_TRAIL if not yet fixed.
     position: Vec<u32>,
+    /// `assigned[j]` = the value of VarId(j) as `UNASSIGNED`, `FALSE` or `TRUE`.
+    /// It repeats what `position` and `literals` say, so that reading a value
+    /// is one byte from a dense array rather than two dependent loads; table
+    /// support checks read one per tuple.
+    assigned: Vec<u8>,
     /// `reason[j]` = why VarId(j) was fixed (valid only if on trail).
     reason: Vec<Reason>,
+}
+
+const UNASSIGNED: u8 = 0;
+const FALSE: u8 = 1;
+const TRUE: u8 = 2;
+
+#[inline]
+fn assigned_byte(value: bool) -> u8 {
+    if value { TRUE } else { FALSE }
 }
 
 impl Trail {
@@ -57,6 +71,7 @@ impl Trail {
         Self {
             literals: Vec::new(),
             position: vec![NOT_ON_TRAIL; num_vars],
+            assigned: vec![UNASSIGNED; num_vars],
             reason: vec![Reason::Virtual; num_vars],
         }
     }
@@ -86,6 +101,7 @@ impl Trail {
     pub fn push_virtual(&mut self, var: VarId, value: bool) {
         let pos = self.literals.len() as u32;
         self.position[var.0 as usize] = pos;
+        self.assigned[var.0 as usize] = assigned_byte(value);
         self.reason[var.0 as usize] = Reason::Virtual;
         self.literals.push(Self::encode(var, value));
     }
@@ -101,6 +117,7 @@ impl Trail {
     ) {
         let pos = self.literals.len() as u32;
         self.position[var.0 as usize] = pos;
+        self.assigned[var.0 as usize] = assigned_byte(value);
         self.reason[var.0 as usize] = Reason::Propagated {
             constraint,
             kind,
@@ -126,8 +143,9 @@ impl Trail {
         self.truncate(0);
         self.literals.extend_from_slice(&other.literals);
         for (idx, &lit) in other.literals.iter().enumerate() {
-            let (j, _) = Self::decode(lit);
+            let (j, value) = Self::decode(lit);
             self.position[j.0 as usize] = idx as u32;
+            self.assigned[j.0 as usize] = assigned_byte(value);
             self.reason[j.0 as usize] = other.reason[j.0 as usize].clone();
         }
     }
@@ -138,6 +156,7 @@ impl Trail {
         for &lit in &self.literals[len..] {
             let (j, _) = Self::decode(lit);
             self.position[j.0 as usize] = NOT_ON_TRAIL;
+            self.assigned[j.0 as usize] = UNASSIGNED;
         }
         self.literals.truncate(len);
     }
@@ -146,6 +165,7 @@ impl Trail {
     pub(crate) fn pop(&mut self) -> Option<(VarId, bool)> {
         let (j, value) = Self::decode(self.literals.pop()?);
         self.position[j.0 as usize] = NOT_ON_TRAIL;
+        self.assigned[j.0 as usize] = UNASSIGNED;
         Some((j, value))
     }
 
@@ -154,6 +174,7 @@ impl Trail {
         let pos = self.position(var).expect("virtual assignment is on trail");
         debug_assert!(matches!(self.reason(var), Reason::Virtual));
         self.literals[pos] = Self::encode(var, value);
+        self.assigned[var.0 as usize] = assigned_byte(value);
     }
 
     /// Remove a virtual assignment by moving the last virtual entry into its
@@ -175,6 +196,7 @@ impl Trail {
 
         self.literals.swap_remove(pos);
         self.position[var.0 as usize] = NOT_ON_TRAIL;
+        self.assigned[var.0 as usize] = UNASSIGNED;
         if pos < self.literals.len() {
             let (moved, _) = Self::decode(self.literals[pos]);
             self.position[moved.0 as usize] = pos as u32;
@@ -183,18 +205,22 @@ impl Trail {
 
     // ── Query ─────────────────────────────────────────────────────────────
 
+    #[inline]
     pub fn is_fixed(&self, var: VarId) -> bool {
-        self.position[var.0 as usize] != NOT_ON_TRAIL
+        self.assigned[var.0 as usize] != UNASSIGNED
     }
 
     /// Return the fixed value of `var`, or `None` if not fixed.
+    #[inline]
     pub fn value(&self, var: VarId) -> Option<bool> {
-        let pos = self.position[var.0 as usize];
-        if pos == NOT_ON_TRAIL {
-            return None;
+        debug_assert_eq!(
+            self.assigned[var.0 as usize] == UNASSIGNED,
+            self.position[var.0 as usize] == NOT_ON_TRAIL
+        );
+        match self.assigned[var.0 as usize] {
+            UNASSIGNED => None,
+            v => Some(v == TRUE),
         }
-        let (_, val) = Self::decode(self.literals[pos as usize]);
-        Some(val)
     }
 
     /// Return the reason `var` was fixed (valid only if `is_fixed`).
@@ -313,6 +339,23 @@ mod tests {
         assert_eq!(trail.pop(), None);
     }
 
+    #[test]
+    fn reset_from_copies_values_and_clears_the_old_ones() {
+        let mut source = Trail::new(4);
+        source.push_virtual(VarId(0), false);
+        source.push_propagated(VarId(2), true, ConstraintId(0), PropagationKind::Bound, 1);
+        let mut trail = Trail::new(4);
+        trail.push_virtual(VarId(1), true);
+        trail.push_virtual(VarId(2), false);
+
+        trail.reset_from(&source);
+
+        assert_eq!(trail.value(VarId(0)), Some(false));
+        assert_eq!(trail.value(VarId(1)), None);
+        assert_eq!(trail.value(VarId(2)), Some(true));
+        assert_eq!(trail.value(VarId(3)), None);
+    }
+
     /// `clear` resets only the variables actually on the trail, which is correct
     /// exactly while `position[j] != NOT_ON_TRAIL` implies `j` is on it. The
     /// previous dense fill masked any path that broke that invariant; this
@@ -339,6 +382,9 @@ mod tests {
                 "variable {j} still fixed after clear"
             );
             assert_eq!(trail.position(VarId(j)), None);
+        }
+        for j in 0..6u32 {
+            assert_eq!(trail.value(VarId(j)), None);
         }
         // The trail is reusable: a fresh push lands at position 0.
         trail.push_virtual(VarId(5), true);
