@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::ept::{SweepBuffers, SweepEnd, structural_step};
+use crate::ept::{DirectionVars, EptBuffers, SweepBuffers, SweepEnd, structural_step};
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
 use crate::propagator::Propagators;
@@ -16,8 +16,8 @@ use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{
-        CA_BETA, CA_MARK_ALPHA, CA_RESET_ALPHA, CA_RHS_FINAL_ALPHA, CA_RHS_GATE_ALPHA,
-        CA_SEED_ALPHA, CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA, RESOLUTION_BETA,
+        CA_BETA, CA_MARK_ALPHA, CA_RESET_ALPHA, CA_RHS_GATE_ALPHA, CA_SEED_ALPHA,
+        CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA, RESOLUTION_BETA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -359,21 +359,6 @@ fn damages_current_direction(trail: &Trail, j: VarId, c_j: ActiveScalar) -> bool
     }
 }
 
-fn effective_rhs_fixed(dir: &Direction, fixed_set: &[Option<bool>]) -> Option<ActiveScalar> {
-    let mut rhs = dir.rhs;
-    for &j in dir.dirty_vars() {
-        let c_j = dir.coeff(j);
-        if c_j == ActiveScalar::zero() {
-            continue;
-        }
-        let Some(v) = fixed_set.get(j.0 as usize).copied().flatten() else {
-            continue;
-        };
-        rhs = rhs.checked_add_narrow(-c_j * ActiveScalar::from(v as i64))?;
-    }
-    Some(rhs)
-}
-
 /// A candidate's score and its structural step.
 type Scored = (f64, SweepEnd);
 
@@ -383,6 +368,10 @@ pub(crate) struct ConflictBuffers {
     /// candidate, so that selection can swap the winner back into the working
     /// direction.
     snapshot: Direction,
+    /// The candidate being scored, gathered, and the first candidate's while
+    /// the resolution loop builds the second (kept with `snapshot`).
+    vars: DirectionVars,
+    snapshot_vars: DirectionVars,
     /// The breakpoints of the candidate being scored.
     sweep: SweepBuffers,
     /// The structural step of the candidate the last analysis selected, which
@@ -446,6 +435,8 @@ impl ConflictBuffers {
     pub(crate) fn new(num_vars: usize, num_constraints: usize) -> Self {
         Self {
             snapshot: Direction::new(num_vars, num_constraints),
+            vars: DirectionVars::default(),
+            snapshot_vars: DirectionVars::default(),
             sweep: SweepBuffers::default(),
             selected_step: None,
             marked: StampSet::new(num_vars),
@@ -459,10 +450,13 @@ impl ConflictBuffers {
     }
 
     /// The structural step of the candidate the last analysis selected, if it
-    /// has not been taken yet. It holds for the selected direction against the
-    /// reduced costs the analysis ran on.
-    pub(crate) fn take_selected_step(&mut self) -> Option<SweepEnd> {
-        self.selected_step.take()
+    /// has not been taken yet, handing the gathered direction to `ept` with it.
+    /// Both hold for the selected direction against the reduced costs the
+    /// analysis ran on.
+    pub(crate) fn take_selected_step(&mut self, ept: &mut EptBuffers) -> Option<SweepEnd> {
+        let step = self.selected_step.take()?;
+        std::mem::swap(&mut self.vars, ept.direction_vars_mut());
+        Some(step)
     }
 
     /// Score a candidate aggregation, or `None` if it is not a direction.
@@ -485,13 +479,10 @@ impl ConflictBuffers {
         ticks: &mut TickCounter,
     ) -> Option<Scored> {
         crate::trace_scope!("ca_score_candidate");
-        // The gate below is one `effective_rhs_fixed` walk over the direction's
-        // variables and nothing more, scoped separately so the region keeps one
-        // charge point. It is charged apart from the step because a candidate
-        // the gate rejects returns here, and the walk is the same code as
-        // `ca_final_rhs` but costs twice as much per entry — that one runs on
-        // variables the resolution loop has just touched, this one on a
-        // candidate's colder list — so the two carry separate constants.
+        // The gate below is one pass over the direction's variables, gathering
+        // them for the structural step and the prechecks, and nothing more,
+        // scoped separately so the region keeps one charge point. It is charged
+        // apart from the step because a candidate the gate rejects returns here.
         let effective_rhs = {
             crate::trace_scope!("ca_score_rhs_check");
             let folded = dir.dirty_vars().len() as u64;
@@ -501,11 +492,11 @@ impl ConflictBuffers {
                 "ca_score_rhs",
                 items = folded
             );
-            effective_rhs_fixed(dir, rc_fixed_set)
+            self.vars.gather(dir, rc_fixed_set)
         };
         let rhs = effective_rhs.filter(|&r| r > ActiveScalar::zero())?;
         // The structural step charges for itself.
-        let step = structural_step(dir, rc, ticks, rc_fixed_set, &mut self.sweep);
+        let step = structural_step(dir, rc, ticks, &mut self.vars, &mut self.sweep);
         let score = match step {
             SweepEnd::Step(k) => rhs.to_f64() * ActiveScalar::quotient_approx(k),
             SweepEnd::Infeasible => f64::INFINITY,
@@ -554,6 +545,7 @@ impl ConflictBuffers {
                     counts.unresolved += 1;
                 }
                 std::mem::swap(dir, &mut self.snapshot);
+                std::mem::swap(&mut self.vars, &mut self.snapshot_vars);
                 Some(first)
             }
             (Some(first), Some(second)) => {
@@ -565,6 +557,7 @@ impl ConflictBuffers {
                     // First wins; swap it into `dir`.
                     counts.both_pre += 1;
                     std::mem::swap(dir, &mut self.snapshot);
+                    std::mem::swap(&mut self.vars, &mut self.snapshot_vars);
                     Some(first)
                 }
             }
@@ -1019,6 +1012,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     if score_first.is_some() {
         crate::trace_scope!("ca_snapshot");
         buffers.snapshot.copy_from_active(dir);
+        std::mem::swap(&mut buffers.vars, &mut buffers.snapshot_vars);
     }
 
     let _ = theta;
@@ -1332,18 +1326,14 @@ pub(crate) fn analyze_conflict_with_buffers(
     // folded in. Those facts are not resolved into `dir.rhs` (the wall sits
     // above them, so CA folds rather than resolves them), so the raw `dir.rhs`
     // understates the true RHS; comparing it to zero would wrongly abort an
-    // otherwise valid direction. `score_candidate` scores with the same
-    // effective RHS.
-    let effective_rhs = {
-        crate::trace_scope!("ca_final_rhs_check");
-        charge_span!(
-            ticks,
-            CA_RHS_FINAL_ALPHA * dir.dirty_vars().len() as u64,
-            "ca_final_rhs",
-            items = dir.dirty_vars().len() as u64
-        );
-        effective_rhs_fixed(dir, rc_fixed_set)
-    };
+    // otherwise valid direction. Every candidate that can end up in `dir` has
+    // been scored, which computed this effective RHS when it gathered it.
+    let effective_rhs = buffers.vars.rhs();
+    #[cfg(debug_assertions)]
+    {
+        let mut fresh = DirectionVars::default();
+        debug_assert_eq!(fresh.gather(dir, rc_fixed_set), effective_rhs);
+    }
     if effective_rhs.is_none_or(|r| r <= zero) {
         crate::debug_eprintln!("[CA] abort: effective R <= 0 (raw rhs={})", dir.rhs);
         return ConflictAnalysisResult::Abort;
@@ -1372,7 +1362,7 @@ pub(crate) fn analyze_conflict_with_buffers(
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, effective_rhs_fixed};
+    use super::Direction;
     use crate::model::{ConstraintId, VarId};
     use crate::reduced_costs::ReducedCosts;
     use crate::scalar::a as r;
@@ -1462,7 +1452,8 @@ mod tests {
         // With the variable fixed to 1, the fold subtracts −c_j·v = 1 once.
         // A duplicate entry would subtract it twice, giving 2.
         dir.rhs = r(0);
-        assert_eq!(effective_rhs_fixed(&dir, &[Some(true)]), Some(r(1)));
+        let mut vars = crate::ept::DirectionVars::default();
+        assert_eq!(vars.gather(&dir, &[Some(true)]), Some(r(1)));
     }
 
     #[test]

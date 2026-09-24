@@ -877,6 +877,15 @@ where the sum ranges over variables whose current bound has already fixed them
 to `v_j`. So reduced-cost-fixed literals remain in the symbolic direction, but
 their contribution is treated as constant in the restricted problem.
 
+The pass that computes `R_eff` also gathers the direction's variables with
+non-zero coefficients, with their fixed values, into one contiguous list; the
+breakpoint build reads each one's reduced cost into it. Everything after that —
+the breakpoints, every precheck of a candidate step, the bound increment — reads
+the list and the stored `R_eff` rather than the dense coefficient, reduced-cost
+and fixing arrays. Conflict analysis gathers each candidate when it tests
+`R_eff > 0`, and hands the selected one's list to the step computation with its
+structural step, so `R_eff` is computed once per candidate.
+
 Breakpoints use the signed interpretation directly:
 
 - if `c_j > 0`, the breakpoint is `rc1(j) / c_j`

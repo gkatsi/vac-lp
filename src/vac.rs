@@ -3712,7 +3712,7 @@ pub fn vac_with_stats(
 
             // Conflict analysis computed the selected direction's structural
             // step when it scored the candidates, against the same reduced costs.
-            let selected_result = match conflict_buffers.take_selected_step() {
+            let selected_result = match conflict_buffers.take_selected_step(&mut ept_buffers) {
                 Some(step) => {
                     step_size_from_structural(&dir, rc, ticks, &crisp_set, &mut ept_buffers, step)
                 }

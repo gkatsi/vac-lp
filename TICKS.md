@@ -147,8 +147,9 @@ as it existed (*The rate check's first findings*).
 **Two sites running identical code can want different constants.** The same call
 measures 5.51 ns reached by a sequential `0..nv` scan and 14.4 ns reached through
 a scattered dirty list (`VSEED_EVAL_ALPHA` against `VSEED_PATCH_ALPHA`), and
-`effective_rhs_fixed` costs 2.0 ns per entry after the resolution loop has warmed
-its variables against 3.9 ns from a colder candidate list. Locality is a kind of
+the effective-RHS fold cost 2.0 ns per entry after the resolution loop had warmed
+its variables against 3.9 ns from a colder candidate list (before the second
+site was removed: the value is now computed once per candidate). Locality is a kind of
 work. **The tell is equal time per call at different item counts** — that is a
 per-item rate that changed, not a fixed cost, and adding a `BETA` will not fit it
 (*Reading a low R²*).

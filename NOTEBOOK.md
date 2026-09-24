@@ -4768,3 +4768,44 @@ Left over: the building and selecting still costs 34 ns per breakpoint, and the
 precheck 33 ns per entry. Conflict analysis also folds the effective RHS a third
 time (`ca_final_rhs_check`) after scoring has established it is positive for
 the winner.
+
+### One gathered list per candidate, and the effective RHS computed once (2026-09-24)
+
+The profile after the entry above (1UBI.13p.19aa, cycles): the precheck 17.6%,
+41% of it on two loads, the direction's coefficient and the reduced cost, both
+from dense arrays indexed by variable through the direction's dirty list; the
+structural step 6.8%; and the effective RHS folded four times per selected
+candidate — the conflict-analysis gate, its final `R ≤ 0` check, the structural
+step and the end of every precheck — for 7.3% together, half of it on the
+coefficient load.
+
+The gate's pass now gathers the variables with a non-zero coefficient into one
+contiguous list of `(j, c_j, s_j, fixed)` and stores `R_eff` with it
+(`ept::DirectionVars`). The breakpoint build reads the reduced costs into the
+list as it goes — only for candidates that pass the gate, which on 1UBI and
+scen07 is never the first — and the prechecks, the final check and the bound
+increment read the list and the stored value. Conflict analysis keeps two
+lists, swapped with the candidate snapshot, and hands the winner's to the step
+computation with its structural step. Paths without conflict analysis gather
+their own. Debug builds check that the handed-over list matches a fresh gather.
+
+Wall time to the same step (pinned, two runs each, step sequences identical):
+
+| instance | before | after | |
+|---|---:|---:|---:|
+| graph13_r | 38.5 s | 35.3 s | −8% |
+| 1UBI.13p.19aa | 30.3 s | 24.6 s | −19% |
+| scen07_r | 39.3 s | 37.9 s | −4% |
+
+Retained. On the rational backend the gate now folds with the i128 `_wide`
+operations the step computation always used, rather than `Ratio<i64>`'s own
+`checked_add`, which can overflow on an intermediate whose reduced result fits;
+a candidate the old gate rejected on such an overflow can now be scored.
+Neither regression suite moved.
+
+Ticks: the precheck fell from 32.6 to 12.4 ns per entry and is now counted over
+non-zero variables only; `EPT_PRECHECK_ALPHA` 29 → 12. The gate rose from 3.95
+to 7.5 ns per entry, since it now also writes the list; `CA_RHS_GATE_ALPHA`
+4 → 7. `CA_RHS_FINAL_ALPHA` is gone with the walk it priced. Afterwards the
+gate, structural step, step size and apply regions read 0.83–1.19 ns/tick
+against an average of 1.13.

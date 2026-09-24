@@ -80,7 +80,6 @@ fn cost_constants_nonzero() {
     assert!(costs::BC_REBUILD_RESET_ALPHA > 0);
     assert!(costs::BC_REBUILD_ENQUEUE_ALPHA > 0);
     assert!(costs::CA_SEED_ALPHA > 0);
-    assert!(costs::CA_RHS_FINAL_ALPHA > 0);
     assert!(costs::CA_RHS_GATE_ALPHA > 0);
     assert!(costs::WARM_START_ROW_ALPHA > 0);
     assert!(costs::WARM_START_VAR_ALPHA > 0);

@@ -51,11 +51,13 @@ pub mod costs {
     /// updates a precheck left in the buffers, 4.4 ns each on 1UBI.13p.19aa
     /// and scen07; the precheck is priced apart.
     pub const EPT_ALPHA: u64 = 4;
-    /// EPT precheck: α per direction entry (variables and slacks) whose update
-    /// a precheck computes. The step computation runs one or several, and the
-    /// application one more when the step it is given was not the last one
-    /// prechecked. 32.6 ns per entry on 1UBI.13p.19aa and scen07.
-    pub const EPT_PRECHECK_ALPHA: u64 = 29;
+    /// EPT precheck: α per direction entry (variables with a non-zero
+    /// coefficient, and slacks) whose update a precheck computes. The step
+    /// computation runs one or several, and the application one more when the
+    /// step it is given was not the last one prechecked. 12.4 ns per entry on
+    /// 1UBI.13p.19aa and scen07, reading the direction gathered into one list
+    /// (32.6 ns when it read the dense arrays).
+    pub const EPT_PRECHECK_ALPHA: u64 = 12;
     /// F∅IC: per-constraint overhead during preprocessing
     pub const F0IC_CONSTRAINT_BETA: u64 = 44;
     /// F∅IC: α per column entry visited to schedule the rows that share a
@@ -107,20 +109,12 @@ pub mod costs {
     /// variable-indexed array too large for L2 plus a dirty-list push, against
     /// marking's single stamp: 21.7 ns measured against the marking's 12.7.
     pub const CA_SEED_ALPHA: u64 = 22;
-    /// Effective-RHS fold: α per direction variable folded. The identical walk
-    /// runs at two sites and costs 2× as much at one of them, so it is priced
-    /// by two constants rather than one.
-    ///
-    /// The final `R ≤ 0` check follows the resolution loop, which has just
-    /// touched every variable it folds: 3766 entries per call in 7.53 µs, or
-    /// 2.00 ns each. The gate `score_candidate` applies before building any
-    /// breakpoints walks a candidate's colder list: 1905 entries per call in
-    /// 7.52 µs, or 3.95 ns each. Equal time per call at half the entries is a
-    /// per-item rate that changed, not a fixed cost — a `BETA` here would be
-    /// fitted against a call-count variation that does not exist. Same shape as
-    /// `VSEED_EVAL_ALPHA` against `VSEED_PATCH_ALPHA`.
-    pub const CA_RHS_FINAL_ALPHA: u64 = 2;
-    pub const CA_RHS_GATE_ALPHA: u64 = 4;
+    /// Effective-RHS fold: α per direction variable. The gate `score_candidate`
+    /// applies before building any breakpoints walks a candidate's list,
+    /// folding the fixed variables into the RHS and gathering the others for
+    /// the step computation: 7.5 ns per entry on 1UBI.13p.19aa and scen07. The
+    /// final `R ≤ 0` check reuses the value the gate computed.
+    pub const CA_RHS_GATE_ALPHA: u64 = 7;
 
     // ── Column-indexed work ──────────────────────────────────────────────────
     //

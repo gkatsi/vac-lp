@@ -385,6 +385,9 @@ pub(crate) struct SweepBuffers {
 
 #[derive(Default)]
 pub struct EptBuffers {
+    /// The direction whose step is being computed, gathered. The prechecks
+    /// read it rather than the direction.
+    vars: DirectionVars,
     sweep: SweepBuffers,
     var_updates: Vec<(VarId, ActiveScalar)>,
     unit_updates: Vec<(VarId, ActiveScalar)>,
@@ -409,6 +412,12 @@ impl EptBuffers {
     /// charges once the prechecks it ran are done.
     fn take_prechecked(&mut self) -> u64 {
         std::mem::take(&mut self.prechecked)
+    }
+
+    /// The gathered direction, for conflict analysis to hand over the one it
+    /// selected (see [`step_size_from_structural`]).
+    pub(crate) fn direction_vars_mut(&mut self) -> &mut DirectionVars {
+        &mut self.vars
     }
 }
 
@@ -441,24 +450,113 @@ enum EptPrecheckResult {
     NonVariableOverflow,
 }
 
-/// Effective right-hand side `R = dir.rhs − Σ_{j rc-fixed} c_j·v_j`, computed
-/// natively in the active backend (pure `+,−,×` — no division — so it is closed
-/// in `Dyadic`). For the `Rational` backend the trait `checked_*` ops are the
-/// `_wide` i128 ops, so this is bit-identical to the previous lifted form.
-fn effective_rhs(dir: &Direction, rc_fixed_set: &[Option<bool>]) -> Option<ActiveScalar> {
-    let zero = azero();
-    let mut rhs = dir.rhs;
-    for &j in dir.dirty_vars() {
-        let c_j = dir.coeff(j);
-        if c_j == zero {
-            continue;
-        }
-        if let Some(v) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
-            let term = c_j.checked_mul_int(v as i64)?;
-            rhs = rhs.checked_sub(term)?;
-        }
+/// A variable with a non-zero coefficient in a direction, with what every pass
+/// over the direction reads about it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DirectionVar {
+    j: VarId,
+    c: ActiveScalar,
+    /// The signed reduced cost; filled by the structural step (or by
+    /// [`DirectionVars::fill_costs`]), not by the gather.
+    s: ActiveScalar,
+    fixed: Option<bool>,
+}
+
+/// A direction's variables with non-zero coefficients, gathered once into one
+/// contiguous list, with its effective right-hand side.
+///
+/// The direction keeps its coefficients in dense arrays indexed by variable,
+/// and so do the reduced costs and the crisp set: a pass over a direction of a
+/// few thousand variables is a few thousand scattered loads per array. The
+/// breakpoint build, and every precheck of a candidate step, used to make that
+/// pass again. They read this list instead.
+#[derive(Default)]
+pub(crate) struct DirectionVars {
+    vars: Vec<DirectionVar>,
+    /// `R = dir.rhs − Σ_{j fixed} c_j·v_j`, or `None` if it overflows (the
+    /// list is then incomplete, and nothing reads it).
+    rhs: Option<ActiveScalar>,
+    /// Whether `s` holds the reduced costs.
+    costs: bool,
+}
+
+impl DirectionVars {
+    /// Gather `dir`'s variables with non-zero coefficients, returning its
+    /// effective right-hand side. Computed natively in the active backend (pure
+    /// `+,−` — closed in `Dyadic`; on `Rational` these are the i128 `_wide`
+    /// ops).
+    pub(crate) fn gather(
+        &mut self,
+        dir: &Direction,
+        rc_fixed_set: &[Option<bool>],
+    ) -> Option<ActiveScalar> {
+        self.vars.clear();
+        self.costs = false;
+        self.rhs = self.gather_inner(dir, rc_fixed_set);
+        self.rhs
     }
-    Some(rhs)
+
+    fn gather_inner(
+        &mut self,
+        dir: &Direction,
+        rc_fixed_set: &[Option<bool>],
+    ) -> Option<ActiveScalar> {
+        let mut rhs = dir.rhs;
+        for &j in dir.dirty_vars() {
+            let c = dir.coeff(j);
+            if c.is_zero() {
+                continue;
+            }
+            let fixed = rc_fixed_set.get(j.0 as usize).copied().flatten();
+            if fixed == Some(true) {
+                rhs = rhs.checked_sub(c)?;
+            }
+            self.vars.push(DirectionVar {
+                j,
+                c,
+                s: azero(),
+                fixed,
+            });
+        }
+        Some(rhs)
+    }
+
+    /// The effective right-hand side of the gathered direction.
+    pub(crate) fn rhs(&self) -> Option<ActiveScalar> {
+        self.rhs
+    }
+
+    /// Read the reduced costs of the gathered variables.
+    fn fill_costs(&mut self, rc: &ReducedCosts) {
+        for v in &mut self.vars {
+            v.s = rc.rc_signed(v.j);
+        }
+        self.costs = true;
+    }
+
+    /// Gather `dir` and read its reduced costs.
+    fn gather_with_costs(
+        &mut self,
+        dir: &Direction,
+        rc: &ReducedCosts,
+        rc_fixed_set: &[Option<bool>],
+    ) {
+        self.gather(dir, rc_fixed_set);
+        self.fill_costs(rc);
+    }
+
+    /// Whether the list is what a fresh gather of `dir` against `rc` gives.
+    #[cfg(debug_assertions)]
+    fn is_current(
+        &self,
+        dir: &Direction,
+        rc: &ReducedCosts,
+        rc_fixed_set: &[Option<bool>],
+    ) -> bool {
+        let mut fresh = DirectionVars::default();
+        fresh.gather_with_costs(dir, rc, rc_fixed_set);
+        fresh.rhs == self.rhs && fresh.vars == self.vars
+    }
 }
 
 fn headroom_cap_for_linear(a: Rational, b: Rational, limit: Rational) -> Option<Rational> {
@@ -505,19 +603,24 @@ fn slack_eq_headroom_cap(dir: &Direction, rc: &ReducedCosts, limit: Rational) ->
     cap
 }
 
+/// Check a step along `dir`, whose variables `buffers.vars` holds gathered with
+/// their reduced costs, leaving its updates in `buffers`.
 fn precheck_ept_with_buffers(
     dir: &Direction,
     k: Rational,
     rc: &ReducedCosts,
-    rc_fixed_set: &[Option<bool>],
     buffers: &mut EptBuffers,
 ) -> EptPrecheckResult {
     let zero = azero();
     let rc_limit = ActiveScalar::from(i64::MAX / 4);
     let neg_rc_limit = -rc_limit;
 
+    debug_assert!(
+        buffers.vars.costs,
+        "precheck of a direction gathered without its reduced costs"
+    );
     buffers.armed = None;
-    buffers.prechecked += (dir.dirty_vars().len() + dir.dirty_slacks().len()) as u64;
+    buffers.prechecked += (buffers.vars.vars.len() + dir.dirty_slacks().len()) as u64;
     buffers.rounding_offenders.clear();
     buffers.overflow_constraints.clear();
     buffers.var_updates.clear();
@@ -542,19 +645,19 @@ fn precheck_ept_with_buffers(
 
     let mut dz_increment = zero;
 
-    for &j in dir.dirty_vars() {
-        let c_j = dir.coeff(j);
-        if c_j == zero {
-            continue;
-        }
-
+    for &DirectionVar {
+        j,
+        c: c_j,
+        s,
+        fixed,
+    } in &buffers.vars.vars
+    {
         let Some(k_cj) = k.checked_mul(c_j) else {
             buffers.rounding_offenders.push(j);
             continue;
         };
 
-        let s = rc.rc_signed(j);
-        if let Some(value) = rc_fixed_set.get(j.0 as usize).copied().flatten() {
+        if let Some(value) = fixed {
             let Some(raw_s) = s.checked_add(k_cj) else {
                 buffers.rounding_offenders.push(j);
                 continue;
@@ -661,9 +764,8 @@ fn precheck_ept_with_buffers(
         return EptPrecheckResult::NonVariableOverflow;
     }
 
-    let rhs = match effective_rhs(dir, rc_fixed_set) {
-        Some(v) => v,
-        None => return EptPrecheckResult::NonVariableOverflow,
+    let Some(rhs) = buffers.vars.rhs else {
+        return EptPrecheckResult::NonVariableOverflow;
     };
 
     if rhs != zero {
@@ -691,7 +793,6 @@ fn search_representable_step_with_same_denominator(
     dir: &Direction,
     upper_k: Rational,
     rc: &ReducedCosts,
-    rc_fixed_set: &[Option<bool>],
     buffers: &mut EptBuffers,
 ) -> Option<Rational> {
     let numer = *upper_k.numer();
@@ -706,7 +807,7 @@ fn search_representable_step_with_same_denominator(
     while low + 1 < high {
         let mid = low + (high - low + 1) / 2;
         let probe = Rational::new(mid, denom);
-        match precheck_ept_with_buffers(dir, probe, rc, rc_fixed_set, buffers) {
+        match precheck_ept_with_buffers(dir, probe, rc, buffers) {
             EptPrecheckResult::Ok { .. } => low = mid,
             EptPrecheckResult::VariableOverflow | EptPrecheckResult::NonVariableOverflow => {
                 high = mid - 1;
@@ -717,7 +818,7 @@ fn search_representable_step_with_same_denominator(
     if high > low {
         let probe = Rational::new(high, denom);
         if matches!(
-            precheck_ept_with_buffers(dir, probe, rc, rc_fixed_set, buffers),
+            precheck_ept_with_buffers(dir, probe, rc, buffers),
             EptPrecheckResult::Ok { .. }
         ) {
             low = high;
@@ -820,16 +921,14 @@ fn search_representable_step(
     // it doesn't apply or the candidate fails the magnitude prechecks.
     if let Some(cand) = analytic_representable_candidate(dir, upper_k, rc_fixed_set)
         && matches!(
-            precheck_ept_with_buffers(dir, cand, rc, rc_fixed_set, buffers),
+            precheck_ept_with_buffers(dir, cand, rc, buffers),
             EptPrecheckResult::Ok { .. }
         )
     {
         return Some(cand);
     }
 
-    if let Some(k) =
-        search_representable_step_with_same_denominator(dir, upper_k, rc, rc_fixed_set, buffers)
-    {
+    if let Some(k) = search_representable_step_with_same_denominator(dir, upper_k, rc, buffers) {
         return Some(k);
     }
 
@@ -854,7 +953,7 @@ fn search_representable_step(
         while low + 1 < high {
             let mid = low + (high - low + 1) / 2;
             let probe = Rational::new(mid, scaled_den_i64);
-            match precheck_ept_with_buffers(dir, probe, rc, rc_fixed_set, buffers) {
+            match precheck_ept_with_buffers(dir, probe, rc, buffers) {
                 EptPrecheckResult::Ok { .. } => low = mid,
                 EptPrecheckResult::VariableOverflow | EptPrecheckResult::NonVariableOverflow => {
                     high = mid - 1;
@@ -865,7 +964,7 @@ fn search_representable_step(
         if high > low {
             let probe = Rational::new(high, scaled_den_i64);
             if matches!(
-                precheck_ept_with_buffers(dir, probe, rc, rc_fixed_set, buffers),
+                precheck_ept_with_buffers(dir, probe, rc, buffers),
                 EptPrecheckResult::Ok { .. }
             ) {
                 low = high;
@@ -985,7 +1084,6 @@ fn refine_step_toward(
     exact_upper: Rational,
     first_failed: bool,
     rc: &ReducedCosts,
-    rc_fixed_set: &[Option<bool>],
     buffers: &mut EptBuffers,
 ) -> Rational {
     let zero = rzero();
@@ -1004,7 +1102,7 @@ fn refine_step_toward(
         // outright if it still prechecks, else fall back to the search below.
         if !first_failed
             && matches!(
-                precheck_ept_with_buffers(dir, exact_upper, rc, rc_fixed_set, buffers),
+                precheck_ept_with_buffers(dir, exact_upper, rc, buffers),
                 EptPrecheckResult::Ok { .. }
             )
         {
@@ -1038,7 +1136,7 @@ fn refine_step_toward(
         round_pow2(p).is_some_and(|cand| {
             cand > zero
                 && matches!(
-                    precheck_ept_with_buffers(dir, cand, rc, rc_fixed_set, buffers),
+                    precheck_ept_with_buffers(dir, cand, rc, buffers),
                     EptPrecheckResult::Ok { .. }
                 )
         })
@@ -1089,7 +1187,8 @@ pub fn compute_step_size_with_buffers(
     rc_fixed_set: &[Option<bool>],
     buffers: &mut EptBuffers,
 ) -> EptStepResult {
-    let end = structural_step(dir, rc, ticks, rc_fixed_set, &mut buffers.sweep);
+    buffers.vars.gather(dir, rc_fixed_set);
+    let end = structural_step(dir, rc, ticks, &mut buffers.vars, &mut buffers.sweep);
     step_size_from_structural(dir, rc, ticks, rc_fixed_set, buffers, end)
 }
 
@@ -1100,11 +1199,14 @@ pub fn compute_step_size_with_buffers(
 /// Conflict analysis computes it for each candidate direction it scores, and
 /// hands the winner's to the step computation rather than have it computed
 /// twice.
+///
+/// `vars` is `dir` gathered; the build reads each variable's reduced cost into
+/// it, for the prechecks to come.
 pub(crate) fn structural_step(
     dir: &Direction,
     rc: &ReducedCosts,
     ticks: &mut TickCounter,
-    rc_fixed_set: &[Option<bool>],
+    vars: &mut DirectionVars,
     sweep: &mut SweepBuffers,
 ) -> SweepEnd {
     crate::trace_scope!("ept_structural_step");
@@ -1138,9 +1240,10 @@ pub(crate) fn structural_step(
 
     // ── Step 3: Collect breakpoints and compute initial slope ─────────────
 
-    let n_nonzero = dir.nonzero_vars() as u64;
+    let n_nonzero = vars.vars.len() as u64;
+    debug_assert_eq!(vars.vars.len(), dir.nonzero_vars());
 
-    let Some(rhs) = effective_rhs(dir, rc_fixed_set) else {
+    let Some(rhs) = vars.rhs else {
         return SweepEnd::Discard;
     };
 
@@ -1158,15 +1261,14 @@ pub(crate) fn structural_step(
     sweep.breakpoints.clear();
     let mut slope = Slope::Native(rhs); // initial slope = effective R (starts with zero c_j<0 contribution)
 
-    for &j in dir.dirty_vars() {
-        let c_j = dir.coeff(j);
-        if c_j.is_zero() {
-            continue;
-        }
+    for v in &mut vars.vars {
+        let s = rc.rc_signed(v.j);
+        v.s = s;
         // RC-fixed: infinite reduced cost in the forbidden direction → no breakpoint.
-        if rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
+        if v.fixed.is_some() {
             continue;
         }
+        let c_j = v.c;
         // Every breakpoint carries a slope delta, so one that cannot be formed
         // cannot simply be left out: the sweep would then believe the slope
         // stays favourable past the point where this variable's reduced cost
@@ -1175,7 +1277,8 @@ pub(crate) fn structural_step(
         // here, can fail.)
         if c_j > azero() {
             // Breakpoint where rc1(j) is exhausted.
-            let Some(k_val) = rc.rc1(j).quotient(c_j) else {
+            let rc1 = if s < azero() { -s } else { azero() };
+            let Some(k_val) = rc1.quotient(c_j) else {
                 return SweepEnd::Discard;
             };
             sweep.breakpoints.push((k_val, -c_j));
@@ -1187,12 +1290,14 @@ pub(crate) fn structural_step(
                 return SweepEnd::Discard;
             };
             slope = next_slope;
-            let Some(k_val) = rc.rc0(j).quotient(abs_c) else {
+            let rc0 = if s > azero() { s } else { azero() };
+            let Some(k_val) = rc0.quotient(abs_c) else {
                 return SweepEnd::Discard;
             };
             sweep.breakpoints.push((k_val, -abs_c));
         }
     }
+    vars.costs = true;
 
     // Every breakpoint delta is negative, so the gain function is concave and
     // its slope only ever falls. The sweep below therefore reads "the last
@@ -1230,6 +1335,12 @@ pub(crate) fn step_size_from_structural(
     end: SweepEnd,
 ) -> EptStepResult {
     crate::trace_scope!("ept_step_size");
+    // The prechecks read the gathered direction, which the structural step
+    // completed if it reached a step.
+    #[cfg(debug_assertions)]
+    if matches!(end, SweepEnd::Step(_)) {
+        debug_assert!(buffers.vars.is_current(dir, rc, rc_fixed_set));
+    }
     buffers.prechecked = 0;
     let result = representable_step(dir, rc, rc_fixed_set, buffers, end);
     // Charged after the fact: how many prechecks run (one, or a search of
@@ -1311,7 +1422,7 @@ fn representable_step(
                 && let Some(fine) = finest_step_candidate(applied_upper, exact_target_k)
             {
                 if matches!(
-                    precheck_ept_with_buffers(dir, fine, rc, rc_fixed_set, buffers),
+                    precheck_ept_with_buffers(dir, fine, rc, buffers),
                     EptPrecheckResult::Ok { .. }
                 ) {
                     return EptStepResult::Step(fine);
@@ -1319,7 +1430,7 @@ fn representable_step(
                 first_failed = true;
             }
 
-            match precheck_ept_with_buffers(dir, applied_upper, rc, rc_fixed_set, buffers) {
+            match precheck_ept_with_buffers(dir, applied_upper, rc, buffers) {
                 EptPrecheckResult::Ok { .. } => {
                     if applied_upper < coarse_target_k {
                         // Headroom-bound: keep the coarse step (unchanged).
@@ -1338,7 +1449,6 @@ fn representable_step(
                             exact_target_k,
                             first_failed,
                             rc,
-                            rc_fixed_set,
                             buffers,
                         );
                         EptStepResult::Step(applied_k)
@@ -1427,7 +1537,8 @@ pub fn apply_ept_with_buffers(
         #[cfg(debug_assertions)]
         {
             let mut fresh = EptBuffers::default();
-            let again = precheck_ept_with_buffers(dir, k, rc, rc_fixed_set, &mut fresh);
+            fresh.vars.gather_with_costs(dir, rc, rc_fixed_set);
+            let again = precheck_ept_with_buffers(dir, k, rc, &mut fresh);
             debug_assert_eq!(again, EptPrecheckResult::Ok { new_delta_zero });
             debug_assert_eq!(fresh.var_updates, buffers.var_updates);
             debug_assert_eq!(fresh.unit_updates, buffers.unit_updates);
@@ -1438,16 +1549,12 @@ pub fn apply_ept_with_buffers(
         return true;
     }
 
-    let azero = azero();
-    let n_dirty = dir
-        .dirty_vars()
-        .iter()
-        .filter(|&&j| dir.coeff(j) != azero)
-        .count() as u64;
+    buffers.vars.gather_with_costs(dir, rc, rc_fixed_set);
+    let n_dirty = buffers.vars.vars.len() as u64;
     charge(ticks, n_dirty);
 
     buffers.prechecked = 0;
-    let precheck = precheck_ept_with_buffers(dir, k, rc, rc_fixed_set, buffers);
+    let precheck = precheck_ept_with_buffers(dir, k, rc, buffers);
     let prechecked = buffers.take_prechecked();
     charge_span!(
         ticks,
@@ -1549,8 +1656,9 @@ pub fn prepare_headroom_capped_effects(
             buffers.capped_constraints.push(i);
         }
     }
+    buffers.vars.gather_with_costs(dir, rc, rc_fixed_set);
     if matches!(
-        precheck_ept_with_buffers(dir, target_k, rc, rc_fixed_set, buffers),
+        precheck_ept_with_buffers(dir, target_k, rc, buffers),
         EptPrecheckResult::NonVariableOverflow
     ) {
         buffers
