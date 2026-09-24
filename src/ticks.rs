@@ -31,14 +31,12 @@ pub mod costs {
     /// split variable, typically far short of n, so this is charged after the
     /// loop against its true trip count rather than up front against n.
     pub const KNAPSACK_SCAN_ALPHA: u64 = 2;
-    /// EPT breakpoint sweep: α per n·log₂(n) sort-unit, β per breakpoint for
-    /// the collect and sweep passes; n = direction entries with a non-zero
-    /// coefficient. This shared the knapsack's constants and its charge-point
-    /// name until the fit was asked to separate them: it is a different piece
-    /// of work, sorting exact `Rational` step ratios where the knapsack sorts
-    /// native keys, and the two do not agree on a price.
-    pub const EPT_BREAKPOINT_SORT_ALPHA: u64 = 7;
-    pub const EPT_BREAKPOINT_ALPHA: u64 = 7;
+    /// EPT breakpoints: α per breakpoint, n = direction entries with a
+    /// non-zero coefficient, for building them and selecting the one where
+    /// the sweep stops (both linear in n). Conflict analysis pays it once per
+    /// candidate it scores; the selected candidate's step is not computed
+    /// again. 33.7 ns per breakpoint on 1UBI.13p.19aa and scen07.
+    pub const EPT_BREAKPOINT_ALPHA: u64 = 30;
     /// Dual reconstruction from the feasibility interval: one further pass
     /// over every variable, run only when the greedy scan did not pin the
     /// dual itself.
@@ -49,8 +47,15 @@ pub mod costs {
     /// Resolution step: α·nnz + β  (nnz = non-zeros in explaining constraint)
     pub const RESOLUTION_ALPHA: u64 = 21;
     pub const RESOLUTION_BETA: u64 = 34;
-    /// EPT application: α·n  (n = dirty variables in direction)
-    pub const EPT_ALPHA: u64 = 19;
+    /// EPT application: α·n  (n = dirty variables in direction). Writing the
+    /// updates a precheck left in the buffers, 4.4 ns each on 1UBI.13p.19aa
+    /// and scen07; the precheck is priced apart.
+    pub const EPT_ALPHA: u64 = 4;
+    /// EPT precheck: α per direction entry (variables and slacks) whose update
+    /// a precheck computes. The step computation runs one or several, and the
+    /// application one more when the step it is given was not the last one
+    /// prechecked. 32.6 ns per entry on 1UBI.13p.19aa and scen07.
+    pub const EPT_PRECHECK_ALPHA: u64 = 29;
     /// F∅IC: per-constraint overhead during preprocessing
     pub const F0IC_CONSTRAINT_BETA: u64 = 44;
     /// F∅IC: α per column entry visited to schedule the rows that share a
@@ -102,10 +107,6 @@ pub mod costs {
     /// variable-indexed array too large for L2 plus a dirty-list push, against
     /// marking's single stamp: 21.7 ns measured against the marking's 12.7.
     pub const CA_SEED_ALPHA: u64 = 22;
-    /// Candidate scoring: α per direction entry scanned (variables and slacks)
-    /// plus a sort of the breakpoints, σ·b·log₂(b) over the b breakpoints built.
-    pub const CA_SCORE_ALPHA: u64 = 2;
-    pub const CA_SCORE_SORT_ALPHA: u64 = 2;
     /// Effective-RHS fold: α per direction variable folded. The identical walk
     /// runs at two sites and costs 2× as much at one of them, so it is priced
     /// by two constants rather than one.

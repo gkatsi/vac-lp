@@ -4709,3 +4709,62 @@ half), the same work as toulbar2's `revise`. On 1UBI, candidate scoring
 (`candidate_proxy_score`) builds and sorts its own f64 breakpoint list, 5.5%
 in the sort alone, and the chosen direction's breakpoints are then built and
 sorted again by the exact sweep.
+
+### The breakpoint sweep by selection, and one structural step per candidate (2026-09-24)
+
+Three changes, following the re-profile above. Cycles are `perf stat -e
+cycles:u`, pinned to one core, median of three, at the tick budgets the
+previous entries used (graph13_r 12.8·10⁹, 1UBI.13p.19aa 23.8·10⁹, scen07_r
+12.8·10⁹). The first two are bit-identical to the binary before them, step for
+step.
+
+| ×10⁹ cycles | graph13_r | scen07_r | 1UBI.13p.19aa |
+|---|---:|---:|---:|
+| before (acf062f3) | 47.93 | 37.77 | 82.13 |
+| `Dyadic::to_f64` without `exp2` | 46.59 (−2.8%) | 35.54 (−5.9%) | 77.08 (−6.1%) |
+| selection alone | 47.56 (−0.8%) | 36.57 (−3.2%) | 77.70 (−5.4%) |
+| both (bb0f641b + 0e12a118) | 45.54 (−5.0%) | 34.11 (−9.7%) | 73.66 (−10.3%) |
+
+- **`Dyadic::to_f64`** multiplied by `exp2(exp)`, a libm call that the profile
+  showed as `scalbn` at 4% on 1UBI. It now builds the power of two from its
+  exponent field, as `abs_upper_f64` already did. Retained.
+- **Weighted selection instead of a sort** (the linear-time continuous
+  knapsack), in both breakpoint sweeps. Three attempts:
+  1. A hand-written three-way partition with exact dyadic sums per half was
+     *slower* than the sort, 26% of 1UBI's cycles in scoring and step size
+     against 22%. The partition branches on every element where pdqsort's does
+     not, and summing every half exactly costs as many dyadic additions as
+     there are breakpoints, where the sorted sweep adds only up to the stop.
+  2. `select_nth_unstable` as the partition: the partitions fell to 3% (from
+     8% in the sorts), but the exact sums still gave back 3.8%.
+  3. Decisions on `f32` deltas, one exact sum over the prefix, and a fallback
+     to the full sort if an approximate decision proves wrong. Retained.
+  A proptest with up to 440 breakpoints, many equal and near-equal keys, checks
+  the result against an exact sort.
+- **One structural step per candidate.** Conflict analysis scored candidates
+  with an `f64` copy of the sweep and the step computation then rebuilt and
+  swept the winner's breakpoints exactly. Scoring now runs the exact structural
+  step (`ept::structural_step`) and the selected candidate's result goes to
+  the step computation (`step_size_from_structural`). The score is exact now,
+  so a close choice between two candidates could go the other way; on these
+  instances only one candidate is ever a direction (`both=0`), and the step
+  sequences are identical. Wall time to the same step (two runs each):
+  scen07_r 39.0 → 35.8 s (−8%), 1UBI 36.2 → 33.6 s (−7%), graph13_r unchanged
+  (±1.5%). Retained.
+
+Ticks: the n·log n sort charges (`EPT_BREAKPOINT_SORT_ALPHA`,
+`CA_SCORE_SORT_ALPHA`) and `CA_SCORE_ALPHA` are gone. `EPT_BREAKPOINT_ALPHA`
+now prices building and selecting, linear in n, at 30 (33.7 ns measured). The
+precheck had no charge of its own and had been priced, silently, by the sort
+charge in the same region; once that went it showed as a 1.1 s gap. It now has
+`EPT_PRECHECK_ALPHA` = 29 (32.6 ns per entry), charged after the step
+computation's prechecks and on apply's own precheck. `EPT_ALPHA` fell from 19
+to 4 (4.4 ns): since apply writes buffered updates (f166e11c) it had read
+0.18 ns/tick. After the change the three regions read 0.93–1.11 ns/tick against
+an average of 1.15. The trajectory is unchanged; only where a tick budget stops
+moves. The regression suites pass on both backends.
+
+Left over: the building and selecting still costs 34 ns per breakpoint, and the
+precheck 33 ns per entry. Conflict analysis also folds the effective RHS a third
+time (`ca_final_rhs_check`) after scoring has established it is positive for
+the winner.

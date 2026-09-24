@@ -14,7 +14,7 @@ use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
-    costs::{EPT_ALPHA, EPT_BREAKPOINT_ALPHA, EPT_BREAKPOINT_SORT_ALPHA},
+    costs::{EPT_ALPHA, EPT_BREAKPOINT_ALPHA, EPT_PRECHECK_ALPHA},
 };
 
 /// Lift a stored `ActiveScalar` dual value into exact `Rational` for the
@@ -91,23 +91,13 @@ const BREAKPOINT_APPROX_ULPS: u64 = 16;
 /// An `f64` as a `u64` that orders as the `f64` does (negative values reversed
 /// below the positive ones), so that consecutive values differ by one.
 #[inline]
-pub(crate) fn f64_order_key(x: f64) -> u64 {
+fn f64_order_key(x: f64) -> u64 {
     let bits = x.to_bits();
     if bits >> 63 == 1 {
         !bits
     } else {
         bits | 1 << 63
     }
-}
-
-/// The inverse of [`f64_order_key`].
-#[inline]
-pub(crate) fn f64_from_order_key(key: u64) -> f64 {
-    f64::from_bits(if key >> 63 == 1 {
-        key & !(1 << 63)
-    } else {
-        !key
-    })
 }
 
 type Breakpoint = (<ActiveScalar as Scalar>::Quotient, ActiveScalar);
@@ -118,15 +108,17 @@ type SweepEntry = (u64, f32, u32);
 
 /// Where the breakpoint sweep ends: at a step, or with no improving step, or
 /// with the slope still positive and nothing to bound the step.
-#[derive(Debug, PartialEq)]
-enum SweepEnd {
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub(crate) enum SweepEnd {
     Step(<ActiveScalar as Scalar>::Quotient),
     Discard,
     Infeasible,
+    /// A slack whose reduced cost is zero bounds the step at zero.
+    ZeroCap,
 }
 
 /// Below this many breakpoints the sweep sorts them; above it, it selects.
-pub(crate) const SWEEP_SELECT_MIN: usize = 32;
+const SWEEP_SELECT_MIN: usize = 32;
 
 /// Find the optimal step along a direction: the breakpoint at which the slope,
 /// falling from `slope` by each breakpoint's delta in order of step, first stops
@@ -383,11 +375,17 @@ fn azero() -> ActiveScalar {
     <ActiveScalar as Scalar>::zero()
 }
 
+/// The breakpoints of one structural step, and the order the sweep puts them in.
 #[derive(Default)]
-pub struct EptBuffers {
+pub(crate) struct SweepBuffers {
     breakpoints: Vec<Breakpoint>,
     /// The sweep order of `breakpoints`: each one's approximate-step key and index.
     order: Vec<SweepEntry>,
+}
+
+#[derive(Default)]
+pub struct EptBuffers {
+    sweep: SweepBuffers,
     var_updates: Vec<(VarId, ActiveScalar)>,
     unit_updates: Vec<(VarId, ActiveScalar)>,
     rounding_offenders: Vec<VarId>,
@@ -401,6 +399,17 @@ pub struct EptBuffers {
     /// of the updates actually in the buffers; `apply_ept_with_buffers` writes
     /// them without a second pass when it is asked for that step.
     armed: Option<(Rational, ActiveScalar)>,
+    /// Direction entries prechecked since the counter was last taken, for the
+    /// caller to charge (see [`EptBuffers::take_prechecked`]).
+    prechecked: u64,
+}
+
+impl EptBuffers {
+    /// Direction entries prechecked since the last call, which the caller
+    /// charges once the prechecks it ran are done.
+    fn take_prechecked(&mut self) -> u64 {
+        std::mem::take(&mut self.prechecked)
+    }
 }
 
 /// Outcome of step-size computation.
@@ -508,6 +517,7 @@ fn precheck_ept_with_buffers(
     let neg_rc_limit = -rc_limit;
 
     buffers.armed = None;
+    buffers.prechecked += (dir.dirty_vars().len() + dir.dirty_slacks().len()) as u64;
     buffers.rounding_offenders.clear();
     buffers.overflow_constraints.clear();
     buffers.var_updates.clear();
@@ -1079,9 +1089,25 @@ pub fn compute_step_size_with_buffers(
     rc_fixed_set: &[Option<bool>],
     buffers: &mut EptBuffers,
 ) -> EptStepResult {
-    crate::trace_scope!("ept_step_size");
-    let zero = rzero();
-    let rc_limit = Rational::from(i64::MAX / 4);
+    let end = structural_step(dir, rc, ticks, rc_fixed_set, &mut buffers.sweep);
+    step_size_from_structural(dir, rc, ticks, rc_fixed_set, buffers, end)
+}
+
+/// The structural step along a direction: the step that maximizes the gain
+/// with every reduced cost kept non-negative, before it is made representable
+/// and checked against the arithmetic (see [`step_size_from_structural`]).
+///
+/// Conflict analysis computes it for each candidate direction it scores, and
+/// hands the winner's to the step computation rather than have it computed
+/// twice.
+pub(crate) fn structural_step(
+    dir: &Direction,
+    rc: &ReducedCosts,
+    ticks: &mut TickCounter,
+    rc_fixed_set: &[Option<bool>],
+    sweep: &mut SweepBuffers,
+) -> SweepEnd {
+    crate::trace_scope!("ept_structural_step");
 
     // ── Step 1: Compute hard_cap from d_i > 0 slacks ──────────────────────
 
@@ -1095,7 +1121,7 @@ pub fn compute_step_size_with_buffers(
             // past an unknown cap would drive the slack negative. Give the
             // direction up instead.
             let Some(cap) = rc.rc_slack(i).quotient(d_i) else {
-                return EptStepResult::Discard;
+                return SweepEnd::Discard;
             };
             hard_cap = Some(match hard_cap {
                 None => cap,
@@ -1107,49 +1133,29 @@ pub fn compute_step_size_with_buffers(
     // ── Step 2: Zero hard_cap is a solver bug ────────────────────────────
 
     if hard_cap.is_some_and(|cap| ActiveScalar::quotient_signum(cap) == 0) {
-        let offenders: Vec<_> = dir
-            .dirty_slacks()
-            .iter()
-            .filter(|&&i| dir.slack_coeff(i) > azero() && rc.rc_slack(i).is_zero())
-            .map(|&i| format!("C{}:d={}", i.0, dir.slack_coeff(i)))
-            .collect();
-        panic!(
-            "compute_step_size: slack bottleneck forces k=0 (bug): {}",
-            offenders.join(", ")
-        );
+        return SweepEnd::ZeroCap;
     }
 
     // ── Step 3: Collect breakpoints and compute initial slope ─────────────
 
-    let n_nonzero = dir
-        .dirty_vars()
-        .iter()
-        .filter(|&&j| !dir.coeff(j).is_zero())
-        .count() as u64;
+    let n_nonzero = dir.nonzero_vars() as u64;
 
     let Some(rhs) = effective_rhs(dir, rc_fixed_set) else {
-        return EptStepResult::Discard;
+        return SweepEnd::Discard;
     };
 
     // Charged past the discard arm, which returns before a single breakpoint
-    // is collected. The sort and the two linear passes over the breakpoints
-    // are separate shapes and carry separate constants: sharing one made the
-    // fitted cost a blend whose weight was set by the calibration instance's
-    // own ratio of n to log n.
-    let sort_items = n_nonzero * (u64::BITS - n_nonzero.leading_zeros()) as u64;
-    charge_span!(
-        ticks,
-        EPT_BREAKPOINT_SORT_ALPHA * sort_items,
-        "ept_breakpoint_sort",
-        items = sort_items
-    );
+    // is collected. Building the breakpoints and selecting the stop among
+    // them are both linear in their number, so one constant prices the two:
+    // with the same item count, a fit could not tell two apart. (The sort the
+    // selection replaced was not linear, and carried a constant of its own.)
     charge_span!(
         ticks,
         EPT_BREAKPOINT_ALPHA * n_nonzero,
-        "ept_breakpoint_scan",
+        "ept_breakpoints",
         items = n_nonzero
     );
-    buffers.breakpoints.clear();
+    sweep.breakpoints.clear();
     let mut slope = Slope::Native(rhs); // initial slope = effective R (starts with zero c_j<0 contribution)
 
     for &j in dir.dirty_vars() {
@@ -1170,21 +1176,21 @@ pub fn compute_step_size_with_buffers(
         if c_j > azero() {
             // Breakpoint where rc1(j) is exhausted.
             let Some(k_val) = rc.rc1(j).quotient(c_j) else {
-                return EptStepResult::Discard;
+                return SweepEnd::Discard;
             };
-            buffers.breakpoints.push((k_val, -c_j));
+            sweep.breakpoints.push((k_val, -c_j));
         } else {
             // c_j < 0: gain |c_j| per unit of k until rc0(j) is exhausted.
             let abs_c = -c_j;
             // Initial slope includes the gain from this direction term.
             let Some(next_slope) = slope.add(abs_c) else {
-                return EptStepResult::Discard;
+                return SweepEnd::Discard;
             };
             slope = next_slope;
             let Some(k_val) = rc.rc0(j).quotient(abs_c) else {
-                return EptStepResult::Discard;
+                return SweepEnd::Discard;
             };
-            buffers.breakpoints.push((k_val, -abs_c));
+            sweep.breakpoints.push((k_val, -abs_c));
         }
     }
 
@@ -1198,27 +1204,76 @@ pub fn compute_step_size_with_buffers(
     // answer `apply_constraint_ept` gives a projection whose net increment
     // comes out negative.
     if !slope.is_positive() {
-        return EptStepResult::Discard;
+        return SweepEnd::Discard;
     }
 
     crate::debug_eprintln!(
         "[STEP] rhs={} slope_init={:?} breakpoints={}",
         rhs,
         slope,
-        buffers.breakpoints.len(),
+        sweep.breakpoints.len(),
     );
 
     // ── Step 4: Sweep ─────────────────────────────────────────────────────
 
-    let structural_result =
-        match sweep_breakpoints(&buffers.breakpoints, &mut buffers.order, hard_cap, slope) {
-            SweepEnd::Step(k) => match ActiveScalar::quotient_to_rational(k) {
-                Some(k) => EptStepResult::Step(k),
-                None => EptStepResult::Discard,
-            },
-            SweepEnd::Discard => EptStepResult::Discard,
-            SweepEnd::Infeasible => EptStepResult::Infeasible,
-        };
+    sweep_breakpoints(&sweep.breakpoints, &mut sweep.order, hard_cap, slope)
+}
+
+/// The step to apply along a direction whose structural step is `end`: made
+/// representable, bounded by arithmetic headroom, and prechecked.
+pub(crate) fn step_size_from_structural(
+    dir: &Direction,
+    rc: &ReducedCosts,
+    ticks: &mut TickCounter,
+    rc_fixed_set: &[Option<bool>],
+    buffers: &mut EptBuffers,
+    end: SweepEnd,
+) -> EptStepResult {
+    crate::trace_scope!("ept_step_size");
+    buffers.prechecked = 0;
+    let result = representable_step(dir, rc, rc_fixed_set, buffers, end);
+    // Charged after the fact: how many prechecks run (one, or a search of
+    // several) is known only once they have.
+    let prechecked = buffers.take_prechecked();
+    charge_span!(
+        ticks,
+        EPT_PRECHECK_ALPHA * prechecked,
+        "ept_precheck",
+        items = prechecked
+    );
+    result
+}
+
+fn representable_step(
+    dir: &Direction,
+    rc: &ReducedCosts,
+    rc_fixed_set: &[Option<bool>],
+    buffers: &mut EptBuffers,
+    end: SweepEnd,
+) -> EptStepResult {
+    let zero = rzero();
+    let rc_limit = Rational::from(i64::MAX / 4);
+    let structural_result = match end {
+        // A zero hard cap is a solver bug on the direction the analysis chose.
+        SweepEnd::ZeroCap => {
+            let offenders: Vec<_> = dir
+                .dirty_slacks()
+                .iter()
+                .filter(|&&i| dir.slack_coeff(i) > azero() && rc.rc_slack(i).is_zero())
+                .map(|&i| format!("C{}:d={}", i.0, dir.slack_coeff(i)))
+                .collect();
+            panic!(
+                "compute_step_size: slack bottleneck forces k=0 (bug): {}",
+                offenders.join(", ")
+            );
+        }
+        SweepEnd::Step(k) => match ActiveScalar::quotient_to_rational(k) {
+            Some(k) => EptStepResult::Step(k),
+            None => EptStepResult::Discard,
+        },
+        SweepEnd::Discard => EptStepResult::Discard,
+        SweepEnd::Infeasible => EptStepResult::Infeasible,
+    };
 
     match structural_result {
         EptStepResult::Step(target_k) => {
@@ -1391,7 +1446,15 @@ pub fn apply_ept_with_buffers(
         .count() as u64;
     charge(ticks, n_dirty);
 
+    buffers.prechecked = 0;
     let precheck = precheck_ept_with_buffers(dir, k, rc, rc_fixed_set, buffers);
+    let prechecked = buffers.take_prechecked();
+    charge_span!(
+        ticks,
+        EPT_PRECHECK_ALPHA * prechecked,
+        "ept_precheck",
+        items = prechecked
+    );
     let new_delta_zero = match precheck {
         EptPrecheckResult::Ok { new_delta_zero } => new_delta_zero,
         EptPrecheckResult::VariableOverflow => {

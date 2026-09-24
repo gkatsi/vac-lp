@@ -904,24 +904,35 @@ cross-multiplication: each product of two `i64` significands is exact in
 or, when those agree, by aligning exponents, a shift that then fits `u128`.
 The comparison never overflows.
 
-Sorting `n` breakpoints on that comparison is too costly, so each breakpoint
+Ordering `n` breakpoints on that comparison is too costly, so each breakpoint
 also has an `f64` approximation of its step. Rounding the significand and then
 the division puts the approximation within about `3 * 2^-53` of the step,
-relatively, which is at most three units in the last place (ulps). The sweep:
+relatively, which is at most three units in the last place (ulps). Keys (the
+approximations read as integers, so that consecutive `f64` values differ by
+one) more than 16 ulps apart are in exact order. The sweep:
 
-1. sorts the breakpoints by their approximations alone, read as integers, so
-   that consecutive `f64` values differ by one;
-2. splits that order into *runs*: maximal sequences whose neighbouring keys lie
-   within 16 ulps of each other. Keys in different runs are further apart than
-   the approximation error can explain, so they are already in exact order;
-3. takes a run whole when the slope after it is still positive and the slack
-   hard cap is not below any of its steps, since the slope after a run does not
-   depend on the order of its deltas. Only the run in which the sweep stops is
-   sorted with the exact comparison and swept one breakpoint at a time.
+1. finds the stop by weighted selection, as the linear-time continuous
+   knapsack algorithm does: it splits the breakpoints at the median key, sums
+   the lower half's slope deltas, and keeps the half the stop lies in (the
+   lower one if the slope runs out there or the hard cap lies below the upper
+   one), until 32 or fewer remain. These decisions use `f32` approximations of
+   the deltas;
+2. widens that window by every breakpoint whose key lies within 16 ulps of one
+   inside it, or of the hard cap's, repeating until nothing is added. Outside
+   the window the key order is the exact order;
+3. sums the slope before the window exactly. If it is no longer positive, or
+   the window ends with the slope positive and breakpoints left above it, an
+   approximate decision was wrong, and the sweep sorts every breakpoint instead;
+4. sorts the window by key and splits it into *runs*, maximal sequences whose
+   neighbouring keys lie within 16 ulps. It takes a run whole when the slope
+   after it is still positive and the hard cap is not below any of its steps,
+   since the slope after a run does not depend on the order of its deltas. Only
+   the run in which the sweep stops is sorted exactly and swept one breakpoint
+   at a time.
 
-The result is the step an exact sort would give. A run of two or more is
-usually a set of equal steps. On the `Ratio<i64>` backend the breakpoints are
-divided when formed, as before, and the same procedure applies.
+The result is the step an exact sort would give, in expected linear time. A run
+of two or more is usually a set of equal steps. On the `Ratio<i64>` backend the
+breakpoints are divided when formed, as before, and the same procedure applies.
 
 ### 10.2 The Finest Representable Step
 
@@ -947,8 +958,9 @@ and inequality-slack hard caps. For a finite positive step `k`, the score is
 
 A direction reported as improving without a finite cap is treated as the best
 candidate. A discarded or nonpositive step is not a candidate. This score is
-used only to choose a direction; the selected direction's step is recomputed in
-the main VAC loop, where backend coarsening is also considered.
+used only to choose a direction. `k` is the exact structural step of §10–10.1,
+and the selected direction's is handed to the main VAC loop rather than computed
+again; the loop makes it representable (§10.2) and prechecks it.
 
 ### 10.4 Zero-Step Slack Hard Caps
 

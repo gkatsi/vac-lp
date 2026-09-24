@@ -21,6 +21,7 @@ use crate::ept::EptStepResult;
 use crate::ept::{
     EptBuffers, apply_ept_with_buffers, apply_prepared_headroom_capped_effects,
     compute_step_size_with_buffers, prepare_headroom_capped_effects, rounding_offenders,
+    step_size_from_structural,
 };
 use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers};
 use crate::model::{ConstraintId, Problem, VarId};
@@ -3709,8 +3710,16 @@ pub fn vac_with_stats(
                 break;
             }
 
-            let selected_result =
-                compute_step_size_with_buffers(&dir, rc, ticks, &crisp_set, &mut ept_buffers);
+            // Conflict analysis computed the selected direction's structural
+            // step when it scored the candidates, against the same reduced costs.
+            let selected_result = match conflict_buffers.take_selected_step() {
+                Some(step) => {
+                    step_size_from_structural(&dir, rc, ticks, &crisp_set, &mut ept_buffers, step)
+                }
+                None => {
+                    compute_step_size_with_buffers(&dir, rc, ticks, &crisp_set, &mut ept_buffers)
+                }
+            };
 
             // ── Phase 4: Compute step size ─────────────────────────────────
             match selected_result {

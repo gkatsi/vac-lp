@@ -5,7 +5,7 @@
 
 #[allow(unused_imports)]
 use crate::charge_span;
-use crate::ept::{SWEEP_SELECT_MIN, f64_from_order_key, f64_order_key};
+use crate::ept::{SweepBuffers, SweepEnd, structural_step};
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
 use crate::propagator::Propagators;
@@ -17,8 +17,7 @@ use crate::ticks::{
     TickCounter,
     costs::{
         CA_BETA, CA_MARK_ALPHA, CA_RESET_ALPHA, CA_RHS_FINAL_ALPHA, CA_RHS_GATE_ALPHA,
-        CA_SCORE_ALPHA, CA_SCORE_SORT_ALPHA, CA_SEED_ALPHA, CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA,
-        RESOLUTION_BETA,
+        CA_SEED_ALPHA, CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA, RESOLUTION_BETA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -375,107 +374,8 @@ fn effective_rhs_fixed(dir: &Direction, fixed_set: &[Option<bool>]) -> Option<Ac
     Some(rhs)
 }
 
-/// Approximate the exact candidate gain `effective_rhs * step` with a native
-/// floating-point breakpoint sweep. This is used only to choose which candidate
-/// conflict direction receives the exact step-size computation in the caller;
-/// it never changes or certifies dual state.
-///
-/// The step is found as the exact sweep finds it (`ept::sweep_breakpoints`),
-/// by weighted selection over the breakpoints rather than a sort, without the
-/// exact comparisons: an approximate order is all a proxy needs.
-fn candidate_proxy_score(
-    dir: &Direction,
-    rc: &ReducedCosts,
-    rc_fixed_set: &[Option<bool>],
-    breakpoints: &mut Vec<(u64, f64)>,
-) -> Option<f64> {
-    let rhs = effective_rhs_fixed(dir, rc_fixed_set)?.to_f64();
-
-    let mut hard_cap: Option<f64> = None;
-    for &i in dir.dirty_slacks() {
-        let d_i = dir.slack_coeff(i).to_f64();
-        if d_i > 0.0 {
-            let cap = rc.rc_slack(i).to_f64() / d_i;
-            hard_cap = Some(hard_cap.map_or(cap, |previous| previous.min(cap)));
-        }
-    }
-    if hard_cap == Some(0.0) {
-        return None;
-    }
-
-    // Each breakpoint is its step's order key (`ept::f64_order_key`, which
-    // orders as the step does) and its slope delta.
-    breakpoints.clear();
-    let mut slope = rhs;
-    let mut steps = |step: f64, delta: f64| breakpoints.push((f64_order_key(step), delta));
-    for &j in dir.dirty_vars() {
-        let c_j = dir.coeff(j).to_f64();
-        if c_j == 0.0 || rc_fixed_set.get(j.0 as usize).copied().flatten().is_some() {
-            continue;
-        }
-        if c_j > 0.0 {
-            steps(rc.rc1(j).to_f64() / c_j, -c_j);
-        } else {
-            let abs_c = -c_j;
-            slope += abs_c;
-            steps(rc.rc0(j).to_f64() / abs_c, -abs_c);
-        }
-    }
-    let step_of = |key: u64| f64_from_order_key(key);
-    let cap_key = hard_cap.map(f64_order_key);
-    let sum = |part: &[(u64, f64)]| part.iter().map(|&(_, d)| d).sum::<f64>();
-
-    let (mut lo, mut hi) = (0, breakpoints.len());
-    let mut cap_below_rest = false;
-    while hi - lo > SWEEP_SELECT_MIN {
-        let part = &mut breakpoints[lo..hi];
-        let m = part.len() / 2;
-        let (_, &mut (pivot, _), _) = part.select_nth_unstable_by_key(m, |&(key, _)| key);
-        let after = slope + sum(&part[..=m]);
-        let cap_below = cap_key.is_some_and(|c| c < pivot);
-        cap_below_rest |= cap_below;
-        if cap_below || after <= 0.0 {
-            hi = lo + m + 1;
-        } else {
-            slope = after;
-            lo += m + 1;
-        }
-    }
-    let n = breakpoints.len();
-    let window = &mut breakpoints[lo..hi];
-    window.sort_unstable_by_key(|&(key, _)| key);
-
-    for &(key, slope_delta) in window.iter() {
-        let step = step_of(key);
-        if let Some(cap) = hard_cap
-            && cap < step
-        {
-            return (cap > 0.0).then_some(rhs * cap);
-        }
-        slope += slope_delta;
-        if slope <= 0.0 {
-            return (step > 0.0).then_some(rhs * step);
-        }
-    }
-
-    if hi < n {
-        // Breakpoints left above the window mean the selection placed the stop
-        // in it: at the cap, or where the slope runs out, which the sum over
-        // the window put there and the sweep, rounding in another order, did
-        // not quite.
-        return match hard_cap.filter(|_| cap_below_rest) {
-            Some(cap) => (cap > 0.0).then_some(rhs * cap),
-            None => window
-                .last()
-                .map(|&(key, _)| step_of(key))
-                .and_then(|step| (step > 0.0).then_some(rhs * step)),
-        };
-    }
-    match hard_cap {
-        Some(cap) if cap > 0.0 => Some(rhs * cap),
-        _ => Some(f64::INFINITY),
-    }
-}
+/// A candidate's score and its structural step.
+type Scored = (f64, SweepEnd);
 
 pub(crate) struct ConflictBuffers {
     /// Preserves the first candidate (the pre-resolution direction) across the
@@ -483,7 +383,11 @@ pub(crate) struct ConflictBuffers {
     /// candidate, so that selection can swap the winner back into the working
     /// direction.
     snapshot: Direction,
-    candidate_breakpoints: Vec<(u64, f64)>,
+    /// The breakpoints of the candidate being scored.
+    sweep: SweepBuffers,
+    /// The structural step of the candidate the last analysis selected, which
+    /// the step computation takes rather than computing it again.
+    selected_step: Option<SweepEnd>,
     /// The clausal reason: variables whose fixing contributed to the conflict
     /// or to a propagation resolved through. Cleared per analysis.
     marked: StampSet<u32>,
@@ -542,7 +446,8 @@ impl ConflictBuffers {
     pub(crate) fn new(num_vars: usize, num_constraints: usize) -> Self {
         Self {
             snapshot: Direction::new(num_vars, num_constraints),
-            candidate_breakpoints: Vec::new(),
+            sweep: SweepBuffers::default(),
+            selected_step: None,
             marked: StampSet::new(num_vars),
             e_row: Vec::new(),
             diagnostics: ConflictDiagnostics::default(),
@@ -551,6 +456,13 @@ impl ConflictBuffers {
 
     pub(crate) fn diagnostics(&self) -> ConflictDiagnostics {
         self.diagnostics
+    }
+
+    /// The structural step of the candidate the last analysis selected, if it
+    /// has not been taken yet. It holds for the selected direction against the
+    /// reduced costs the analysis ran on.
+    pub(crate) fn take_selected_step(&mut self) -> Option<SweepEnd> {
+        self.selected_step.take()
     }
 
     /// Score a candidate aggregation, or `None` if it is not a direction.
@@ -562,21 +474,23 @@ impl ConflictBuffers {
     /// satisfied — `Σ c_j x_j ≥ R` with `R ≤ 0` and every `c_j ≥ 0` is true of
     /// every point in the box. Such an aggregation is not a direction, so it
     /// scores `None`: every positive step along it lowers δ_∅.
+    ///
+    /// The score is the gain `R · k` of the candidate's structural step `k`,
+    /// returned with the step so that the winner's need not be computed again.
     fn score_candidate(
         &mut self,
         dir: &Direction,
         rc: &ReducedCosts,
         rc_fixed_set: &[Option<bool>],
         ticks: &mut TickCounter,
-    ) -> Option<f64> {
+    ) -> Option<Scored> {
         crate::trace_scope!("ca_score_candidate");
         // The gate below is one `effective_rhs_fixed` walk over the direction's
         // variables and nothing more, scoped separately so the region keeps one
-        // charge point. It is charged apart from the proxy because a candidate
-        // the gate rejects returns here: the breakpoint build and its sort never
-        // run, and charging for them prices work not done. The walk is the same
-        // code as `ca_final_rhs` but costs twice as much per entry — that one
-        // runs on variables the resolution loop has just touched, this one on a
+        // charge point. It is charged apart from the step because a candidate
+        // the gate rejects returns here, and the walk is the same code as
+        // `ca_final_rhs` but costs twice as much per entry — that one runs on
+        // variables the resolution loop has just touched, this one on a
         // candidate's colder list — so the two carry separate constants.
         let effective_rhs = {
             crate::trace_scope!("ca_score_rhs_check");
@@ -589,40 +503,15 @@ impl ConflictBuffers {
             );
             effective_rhs_fixed(dir, rc_fixed_set)
         };
-        if effective_rhs.is_none_or(|r| r <= ActiveScalar::zero()) {
-            return None;
-        }
-        // Past the gate the proxy walks the dirty lists again — its own
-        // effective-RHS fold, the slack pass, and the breakpoint build — and
-        // sorts one breakpoint per contributing variable. None of this is
-        // proportional to any single reason row, so it is priced against the
-        // direction's own size rather than folded into `RESOLUTION_*`.
-        let scanned = (dir.dirty_vars().len() + dir.dirty_slacks().len()) as u64;
-        let breakpoints = dir.nonzero_vars() as u64;
-        let log2b = if breakpoints > 0 {
-            (u64::BITS - breakpoints.leading_zeros()) as u64
-        } else {
-            0
+        let rhs = effective_rhs.filter(|&r| r > ActiveScalar::zero())?;
+        // The structural step charges for itself.
+        let step = structural_step(dir, rc, ticks, rc_fixed_set, &mut self.sweep);
+        let score = match step {
+            SweepEnd::Step(k) => rhs.to_f64() * ActiveScalar::quotient_approx(k),
+            SweepEnd::Infeasible => f64::INFINITY,
+            SweepEnd::Discard | SweepEnd::ZeroCap => return None,
         };
-        charge_span!(
-            ticks,
-            CA_SCORE_ALPHA * scanned,
-            "ca_score_scan",
-            items = scanned
-        );
-        // The walk is linear in the direction's support and the sort is not,
-        // so they are charged apart. Under one name the fit sees a single item
-        // count and returns a blend of the two costs, weighted by whichever
-        // ratio of support to breakpoints the calibration instance happened to
-        // have — a number that then holds on no other instance.
-        let sort_items = breakpoints * log2b;
-        charge_span!(
-            ticks,
-            CA_SCORE_SORT_ALPHA * sort_items,
-            "ca_score_sort",
-            items = sort_items
-        );
-        candidate_proxy_score(dir, rc, rc_fixed_set, &mut self.candidate_breakpoints)
+        Some((score, step))
     }
 
     /// Place the winning candidate in `dir` and the runner-up in `snapshot`,
@@ -637,10 +526,10 @@ impl ConflictBuffers {
     fn select_candidate(
         &mut self,
         dir: &mut Direction,
-        score_first: Option<f64>,
-        score_second: Option<f64>,
+        score_first: Option<Scored>,
+        score_second: Option<Scored>,
         resolved: bool,
-    ) -> Option<f64> {
+    ) -> Option<Scored> {
         let counts = &mut self.diagnostics.candidates;
         match (score_first, score_second) {
             (None, None) => {
@@ -668,7 +557,7 @@ impl ConflictBuffers {
                 Some(first)
             }
             (Some(first), Some(second)) => {
-                if second > first {
+                if second.0 > first.0 {
                     // Second wins and already occupies `dir`.
                     counts.both_resolvent += 1;
                     Some(second)
@@ -856,6 +745,7 @@ pub(crate) fn analyze_conflict_with_buffers(
             items = previous_support
         );
         dir.reset();
+        buffers.selected_step = None;
     }
 
     let vname = |j: VarId| -> String {
@@ -1433,7 +1323,9 @@ pub(crate) fn analyze_conflict_with_buffers(
     } else {
         None
     };
-    let best_score = buffers.select_candidate(dir, score_first, score_second, resolution_progress);
+    let best = buffers.select_candidate(dir, score_first, score_second, resolution_progress);
+    buffers.selected_step = best.map(|(_, step)| step);
+    let best_score = best.map(|(score, _)| score);
 
     // Defensive check: discard direction if R ≤ 0. Use the *effective* RHS —
     // the raw `dir.rhs` with every crisp closure fact (rc-fixed and BC-forced)
@@ -1480,7 +1372,7 @@ pub(crate) fn analyze_conflict_with_buffers(
 
 #[cfg(test)]
 mod tests {
-    use super::{Direction, candidate_proxy_score, effective_rhs_fixed};
+    use super::{Direction, effective_rhs_fixed};
     use crate::model::{ConstraintId, VarId};
     use crate::reduced_costs::ReducedCosts;
     use crate::scalar::a as r;
@@ -1574,23 +1466,20 @@ mod tests {
     }
 
     #[test]
-    fn candidate_proxy_scores_structural_gain() {
+    fn a_candidate_scores_its_structural_gain() {
         let rc = ReducedCosts::new(&[2], 0);
-        let mut breakpoints = Vec::new();
+        let mut buffers = super::ConflictBuffers::new(1, 0);
+        let mut ticks = super::TickCounter::unlimited();
 
         let mut dir = Direction::new(1, 0);
         dir.rhs = r(1);
         dir.set_coeff_with_source(VarId(0), r(1), None);
-        assert_eq!(
-            candidate_proxy_score(&dir, &rc, &[None], &mut breakpoints),
-            Some(2.0)
-        );
+        let scored = buffers.score_candidate(&dir, &rc, &[None], &mut ticks);
+        assert_eq!(scored.map(|(score, _)| score), Some(2.0));
 
         dir.set_coeff_with_source(VarId(0), r(2), None);
-        assert_eq!(
-            candidate_proxy_score(&dir, &rc, &[None], &mut breakpoints),
-            Some(1.0)
-        );
+        let scored = buffers.score_candidate(&dir, &rc, &[None], &mut ticks);
+        assert_eq!(scored.map(|(score, _)| score), Some(1.0));
     }
 
     #[test]

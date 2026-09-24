@@ -63,7 +63,6 @@ fn cost_constants_nonzero() {
     assert!(costs::KNAPSACK_LINEAR_ALPHA > 0);
     assert!(costs::KNAPSACK_SCAN_ALPHA > 0);
     assert!(costs::KNAPSACK_FALLBACK_ALPHA > 0);
-    assert!(costs::EPT_BREAKPOINT_SORT_ALPHA > 0);
     assert!(costs::EPT_BREAKPOINT_ALPHA > 0);
     assert!(costs::PROP_ALPHA > 0);
     assert!(costs::PROP_BETA > 0);
@@ -78,8 +77,6 @@ fn cost_constants_nonzero() {
     assert!(costs::CA_RESET_ALPHA > 0);
     assert!(costs::CA_BETA > 0);
     assert!(costs::CA_MARK_ALPHA > 0);
-    assert!(costs::CA_SCORE_ALPHA > 0);
-    assert!(costs::CA_SCORE_SORT_ALPHA > 0);
     assert!(costs::BC_REBUILD_RESET_ALPHA > 0);
     assert!(costs::BC_REBUILD_ENQUEUE_ALPHA > 0);
     assert!(costs::CA_SEED_ALPHA > 0);
