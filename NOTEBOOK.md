@@ -4618,3 +4618,22 @@ doing what EDAC does in one pass. An iteration costs about 26 ms:
 Directions carry about 68000 variables here, and every precheck is a pass over
 all of them with random reads of reduced costs and coefficients, so a step
 costs about three passes before the one that applies it.
+
+#### Stop the conflict-analysis walk at the seeds (2026-09-24)
+
+Binary tables write no tuple indicator above the root, but a tuple indicator
+whose reduced cost reaches θ is still a virtual seed, and the seeds are one
+trail segment `[wall, virtual_end)` laid down before propagation. Conflict
+analysis walked it entry by entry only to keep each seed as it is. The walk now
+stops at `virtual_end` (`ConflictContext::seeds_end`; a debug build asserts the
+segment holds only seeds), as it already stopped at the root closure.
+`CA_TRAIL_SCAN_ALPHA` is charged for the entries walked, so tick counts drop.
+The trajectory is otherwise unchanged (both regression suites pass, and the
+`--verb` lines match to the cut-off). Iterations in 30 s, pinned:
+
+| instance | before | after | |
+|---|---:|---:|---:|
+| graph13_r | 1662 | 2284 | 1.37× |
+| 1UBI.13p.19aa | 1087 | 1288 | 1.18× |
+
+Retained.

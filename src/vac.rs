@@ -3682,6 +3682,7 @@ pub fn vac_with_stats(
                 rc,
                 theta,
                 wall: root_len,
+                seeds_end: replay_start,
                 rc_fixed_set: &crisp_set,
                 ticks,
                 var_names: problem.var_names,

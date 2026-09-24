@@ -656,6 +656,11 @@ pub(crate) struct ConflictContext<'a> {
     /// resolution stay as constants, folded into the effective RHS exactly as
     /// before.
     pub(crate) wall: usize,
+    /// End of the virtual seed segment `[wall, seeds_end)`, which the pass lays
+    /// down before propagating. Its literals are terminal: analysis keeps them
+    /// and resolves none, so the walk stops here rather than at the wall. A
+    /// value at or below `wall` means no segment.
+    pub(crate) seeds_end: usize,
     pub(crate) rc_fixed_set: &'a [Option<bool>],
     pub(crate) ticks: &'a mut TickCounter,
     pub(crate) var_names: &'a [String],
@@ -763,6 +768,7 @@ pub fn analyze_conflict(
         rc,
         theta,
         wall: 0,
+        seeds_end: 0,
         rc_fixed_set: &[],
         ticks,
         var_names,
@@ -786,6 +792,7 @@ pub(crate) fn analyze_conflict_with_buffers(
         rc,
         theta,
         wall,
+        seeds_end,
         rc_fixed_set,
         ticks,
         var_names,
@@ -1083,7 +1090,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     let _ = theta;
     let mut resolution_progress = false;
     let _resolution_scope = crate::trace::SpanGuard::new("ca_resolution_loop");
-    // The walk below visits every trail entry above the wall and resolves only
+    // The walk below visits every trail entry above the seeds and resolves only
     // those with a non-zero coefficient, so the scan is a cost in its own right
     // that `RESOLUTION_*` (priced per resolution, against the explaining row)
     // cannot express. Charged once here rather than per entry: the loop can
@@ -1091,13 +1098,30 @@ pub(crate) fn analyze_conflict_with_buffers(
     // charge, and a per-entry charge would add a call on the hottest path in
     // the analysis. Charging the whole walk up front over-charges only on the
     // rare abort, which is the safe direction for a budget.
+    //
+    // The walk stops at the end of the seed segment, not at the wall: a seed is
+    // kept as it is (the `Reason::Virtual` arm below), so visiting one does
+    // nothing, and seeds are most of the trail when every tuple indicator whose
+    // reduced cost reaches theta is one.
+    let walk_from = (*wall).max(*seeds_end);
+    #[cfg(debug_assertions)]
+    for j in trail
+        .iter_rev_above(*wall)
+        .skip(trail.len().saturating_sub(walk_from))
+    {
+        debug_assert!(
+            matches!(trail.reason(j), Reason::Virtual),
+            "non-seed literal inside the seed segment"
+        );
+    }
+    let walked = trail.len().saturating_sub(walk_from) as u64;
     charge_span!(
         ticks,
-        CA_TRAIL_SCAN_ALPHA * (trail.len().saturating_sub(*wall)) as u64,
+        CA_TRAIL_SCAN_ALPHA * walked,
         "ca_trail_scan",
-        items = trail.len().saturating_sub(*wall) as u64
+        items = walked
     );
-    for j in trail.iter_rev_above(*wall) {
+    for j in trail.iter_rev_above(walk_from) {
         let c_j = dir.coeff[j.0 as usize];
         if c_j == zero {
             continue;

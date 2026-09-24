@@ -723,7 +723,10 @@ equality weights, and the row RHS.
 
 The root closure is a trail prefix below a conflict-analysis wall. Its
 assignments are treated as fixed facts and folded into the effective RHS;
-conflict analysis traverses only the trail suffix above the wall.
+conflict analysis traverses only the trail suffix above the wall. The virtual
+seeds come next, as one segment laid down before propagation; they are terminal
+(step 5), so the walk stops at the end of that segment rather than at the wall.
+Seeds are most of the trail when many tuple indicators reach theta.
 
 The implemented traversal is:
 
