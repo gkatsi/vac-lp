@@ -4677,3 +4677,35 @@ pinned, three alternating runs:
 Retained. The remaining pass could go to a sufficient O(1) test that every
 update fits, with apply computing the updates itself and the full precheck as
 the fallback.
+
+#### Re-profile after the three changes (2026-09-24)
+
+Same method as "Profiles: graph13 and 1UBI.13p.19aa against toulbar2", 60 s.
+Time to toulbar2's bounds (toulbar2 `-A`: graph13 9176 at 2.3 s, 1UBI 372956 at
+1.33 s):
+
+| | before | after |
+|---|---:|---:|
+| graph13_r to 9176 | 6.7 s | 4.3 s |
+| graph13_r at 60 s | 9306.8 | 9329.8 (still below toulbar2's scaled 9342) |
+| 1UBI to EDAC's 371615 | 6.7 s | 4.8 s |
+| 1UBI to 372956 | 17.3 s | 11.2 s |
+
+Inclusive shares now:
+
+| | graph13_r | 1UBI.13p.19aa |
+|---|---:|---:|
+| conflict analysis | 17% (was 37%) | 33% |
+|  of which candidate scoring | 8% | 17% |
+| step size | 17% | 40% |
+|  of which precheck | 6% | 21% |
+|  of which breakpoint sweep (sort 5%) | 5% | 10% |
+| table replay | 33% | 6% |
+|  of which `TableGroups::live` | 25% | – |
+| table propagation | 16% | – |
+
+graph13 is now mostly table support checks (replay and propagation, about
+half), the same work as toulbar2's `revise`. On 1UBI, candidate scoring
+(`candidate_proxy_score`) builds and sorts its own f64 breakpoint list, 5.5%
+in the sort alone, and the chosen direction's breakpoints are then built and
+sorted again by the exact sweep.
