@@ -441,6 +441,11 @@ exhausted; ordinary propagation then runs to its normal fixpoint. A conflict
 terminates replay immediately. Batches whose saved literals are already present
 require no propagator call and do not affect the unproductive-call count.
 
+`--no-replay` (`Solver::set_replay`) turns replay off, for measurement: each
+iteration then propagates from the queues alone. The fixpoint of each
+propagation is the same, but the order it is reached in, and so the conflict
+found and the trajectory, can differ.
+
 ### 7.4 Propagators and the Queue
 
 A propagator *instance* (`PropId`) is one filtering algorithm on one

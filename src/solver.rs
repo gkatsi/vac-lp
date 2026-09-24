@@ -33,7 +33,8 @@ use crate::ticks::costs::{
 };
 use crate::vac::{
     CertLog, DEFAULT_FOLD_MIN, DEFAULT_TOLERANCE, InfeasibilitySource, ProofEmitError, ProofGoal,
-    ProofSummary, RcFixGroup, StopReason, VacEvent, VacStats, emit_prooflog, vac_with_stats,
+    ProofSummary, PropagationOptions, RcFixGroup, StopReason, VacEvent, VacStats, emit_prooflog,
+    vac_with_stats,
 };
 
 /// Why [`Solver::write_prooflog`] could not produce a proof log.
@@ -517,6 +518,9 @@ pub struct Solver {
     /// consistency as the only propagator; deductions are deferred to smaller
     /// theta rather than lost.
     knapsack_propagation: bool,
+    /// Whether propagation replays the previous iteration's productive
+    /// propagator calls first (§7.3).
+    replay: bool,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
     /// [`vac::DEFAULT_FOLD_MIN`]; exposed for tuning and the fold differential
@@ -661,6 +665,7 @@ impl Solver {
             verify_dual_each_iteration: false,
             pure_lp: false,
             knapsack_propagation: true,
+            replay: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -766,6 +771,7 @@ impl Solver {
             verify_dual_each_iteration: false,
             pure_lp: false,
             knapsack_propagation: true,
+            replay: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -1372,7 +1378,10 @@ impl Solver {
             &mut rc_fixed,
             self.verify_dual_each_iteration,
             self.pure_lp,
-            self.knapsack_propagation,
+            PropagationOptions {
+                knapsack: self.knapsack_propagation,
+                replay: self.replay,
+            },
             self.fold_min,
             self.tolerance,
             &mut vac_stats,
@@ -1688,6 +1697,18 @@ impl Solver {
     /// not emit this one.
     pub fn set_knapsack_propagation(&mut self, enabled: bool) {
         self.knapsack_propagation = enabled;
+    }
+
+    /// Enable or disable guided replay (enabled by default). Replay reruns the
+    /// propagator calls that were productive in the previous iteration before
+    /// ordinary queue-driven propagation; with it off, each iteration
+    /// propagates from the queues alone. The fixpoint is the same, but the
+    /// order it is reached in, and so the conflict found, can differ.
+    ///
+    /// Measurement switch, not part of the replayable API surface, for the
+    /// same reason as [`set_knapsack_propagation`](Self::set_knapsack_propagation).
+    pub fn set_replay(&mut self, enabled: bool) {
+        self.replay = enabled;
     }
 
     /// Enable or disable pure-LP mode: solve the raw LP relaxation with no

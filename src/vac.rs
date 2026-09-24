@@ -3218,7 +3218,7 @@ pub fn vac(
         rc_fixed,
         verify_dual_each_iteration,
         false,
-        true,
+        PropagationOptions::default(),
         DEFAULT_FOLD_MIN,
         DEFAULT_TOLERANCE,
         &mut VacStats::default(),
@@ -3226,6 +3226,25 @@ pub fn vac(
         None,
         &mut Propagators::empty(),
     )
+}
+
+/// Which optional propagation steps the main loop runs. Both are on by
+/// default; turning one off is a measurement switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PropagationOptions {
+    /// The knapsack step of propagation (§7.2).
+    pub knapsack: bool,
+    /// Guided replay of the previous iteration's productive propagator calls.
+    pub replay: bool,
+}
+
+impl Default for PropagationOptions {
+    fn default() -> Self {
+        Self {
+            knapsack: true,
+            replay: true,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3238,7 +3257,7 @@ pub fn vac_with_stats(
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
     pure_lp: bool,
-    knapsack_propagation: bool,
+    propagation: PropagationOptions,
     fold_min: usize,
     tolerance: Rational,
     stats: &mut VacStats,
@@ -3247,6 +3266,7 @@ pub fn vac_with_stats(
     groups: &mut Propagators,
 ) -> StopReason {
     crate::trace_scope!("vac");
+    let knapsack_propagation = propagation.knapsack;
     let nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
 
@@ -3957,7 +3977,14 @@ pub fn vac_with_stats(
             // step changed `rc` only for `dir.dirty_vars()`, so patch the virtual
             // seed base for those variables (§2.1).
             replay.clear();
-            for (j, value) in trail.entries_from(replay_start) {
+            // Without replay the trace stays empty, and propagation starts from
+            // the queues alone.
+            let replay_from = if propagation.replay {
+                replay_start
+            } else {
+                trail.len()
+            };
+            for (j, value) in trail.entries_from(replay_from) {
                 let Reason::Propagated {
                     constraint,
                     kind,

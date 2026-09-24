@@ -13,6 +13,7 @@
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
 //!   --no-knapsack          Propagate bound consistency only (no knapsack LP step)
+//!   --no-replay            Do not replay the previous iteration's productive propagations
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
@@ -159,6 +160,7 @@ fn main() {
     let mut verify_dual_each_iteration = false;
     let mut pure_lp = false;
     let mut knapsack_propagation = true;
+    let mut replay = true;
     let mut table_propagation = true;
     let mut binary_tables = true;
     let mut table_explanation = TableExplanation::default();
@@ -233,6 +235,9 @@ fn main() {
             }
             "--no-knapsack" => {
                 knapsack_propagation = false;
+            }
+            "--no-replay" => {
+                replay = false;
             }
             "--no-tables" => {
                 table_propagation = false;
@@ -373,6 +378,9 @@ fn main() {
             eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
             eprintln!(
                 "  --no-knapsack         Propagate bound consistency only (no knapsack LP step)"
+            );
+            eprintln!(
+                "  --no-replay           Do not replay the previous iteration's productive propagations"
             );
             eprintln!(
                 "  --no-tables           Propagate a .wcsp file's marginalization rows row by row"
@@ -542,6 +550,7 @@ fn main() {
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
     solver.set_pure_lp(pure_lp);
     solver.set_knapsack_propagation(knapsack_propagation);
+    solver.set_replay(replay);
     solver.set_table_propagation(table_propagation);
     solver.set_binary_tables(binary_tables);
     solver.set_table_explanation(table_explanation);
