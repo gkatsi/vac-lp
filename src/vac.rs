@@ -2856,10 +2856,13 @@ pub fn emit_prooflog(
 
         for &(j, v) in group.fixings() {
             let ji = j.0 as usize;
-            // Already derived as a BC `rup` unit (the variable is both BC-forced
-            // and rc-fixed): the literal is in the database, so skip the redundant
-            // reduced-cost `pol`.
-            if bc_unit_id[ji].is_some() {
+            // Already derived as a BC `rup` unit with the same value (the
+            // variable is both BC-forced and rc-fixed): the literal is in the
+            // database, so skip the redundant reduced-cost `pol`. A BC unit with
+            // the *opposite* value is a conflict between the two (a later solve's
+            // row forcing the literal an earlier rc-fixing ruled out), and the
+            // fixing's `pol` is what the refutation needs, so it is still emitted.
+            if bc_unit_id[ji].is_some() && crisp[ji].map(|(value, _)| value) == Some(v) {
                 continue;
             }
             // `Σ m_i · reduced_row_i + D · reduced_ub`, then floor the remaining
@@ -3324,9 +3327,16 @@ pub fn vac_with_stats(
             // treats every BC-forced variable as free, and folds the trivial
             // `x_k >= 0` axiom in place of the derived unit that banked the
             // bound.
+            // A stop between an rc-fixing and the next `prepare_pass` (the budget
+            // check after F∅IC) leaves those fixings out of `crisp_set`; they
+            // are fixed all the same, and their columns are gone from the dual
+            // the proof prices, so export them with the closure.
             if let Some(out) = out_crisp.as_deref_mut() {
                 out.clear();
                 out.extend_from_slice(&crisp_set);
+                for &(j, v) in rc_fixed.iter() {
+                    out[j.0 as usize].get_or_insert(v);
+                }
             }
             return $reason;
         }};

@@ -42,7 +42,7 @@ pub const fn other_backend() -> &'static str {
     }
 }
 pub use generate::{Choices, GenerateConfig, generate, generate_from_bytes, generate_with};
-pub use isolate::{DEFAULT_TIMEOUT, Isolated, replay_command, run_isolated};
+pub use isolate::{DEFAULT_TIMEOUT, Isolated, read_verdict, replay_command, run_isolated};
 pub use minimize::{MinimizeError, Reproducer, minimize_failure, minimize_failure_with};
 pub use mutate::mutate;
 #[cfg(feature = "checker")]

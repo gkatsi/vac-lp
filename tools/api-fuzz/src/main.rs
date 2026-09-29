@@ -788,6 +788,19 @@ fn write_observations(program: &ApiProgram, fixture: &Path, options: &Options) {
         .unwrap_or_else(|error| fail(&format!("{}: {error}", path.display())));
 }
 
+/// `message` with its line breaks folded into spaces. A verdict is read as the
+/// last line of the child's output, and a multi-line message (VeriPB's errors
+/// carry a "Caused by:" paragraph) would leave only its tail there, so the parent
+/// could not read the verdict at all.
+fn one_line(message: &str) -> String {
+    message
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Execute one trace and report what it did, in a single line another process
 /// can parse. This is how a binary built against one backend asks a binary
 /// built against the other what a trace does there.
@@ -798,14 +811,24 @@ fn replay(path: &Path, options: &Options) -> ! {
     let report = match execute(&program, &probe, &config) {
         Ok(report) => report,
         Err(failure) => {
-            println!("{}: fail {}: {}", backend(), failure.kind, failure.message);
+            println!(
+                "{}: fail {}: {}",
+                backend(),
+                failure.kind,
+                one_line(&failure.message)
+            );
             std::process::exit(1)
         }
     };
     // A program that passed owes one more property, and a caller that ran this
     // in a child cannot check it for itself.
     if let Err(failure) = check_determinism(&program, &config) {
-        println!("{}: fail {}: {}", backend(), failure.kind, failure.message);
+        println!(
+            "{}: fail {}: {}",
+            backend(),
+            failure.kind,
+            one_line(&failure.message)
+        );
         std::process::exit(1)
     }
     // The counts are how an isolating parent reports what was checked on its
@@ -991,6 +1014,19 @@ mod tests {
             summarize_replay("", "Crash"),
             format!("{other} reported nothing")
         );
+    }
+
+    /// A multi-line failure message still ends in a line the isolating parent
+    /// reads as a failure, not as unreadable output.
+    #[test]
+    fn a_multi_line_failure_is_one_verdict_line() {
+        let message = "Checking error at <memory>:9\n\nCaused by:\n\tnot implied by RUP";
+        let line = format!("dyadic: fail ProofRejected: {}", one_line(message));
+        assert_eq!(line.lines().count(), 1);
+        assert!(matches!(
+            vac_api_fuzz::read_verdict(&line, Some(1), None),
+            Isolated::Failed { ref kind, .. } if kind == "ProofRejected"
+        ));
     }
 
     #[test]
