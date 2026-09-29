@@ -92,6 +92,25 @@ pub fn checked_mul_int(a: Rational, k: i64) -> Option<Rational> {
     ))
 }
 
+/// Exact order of `a·k` and `b·l`, which never overflows.
+///
+/// Each side is `p/q` with `p = numer·k` exact in `i128` and `q > 0`. Their
+/// floors decide unless equal; then the remainders, both below their `i64`
+/// denominators, are ordered by an `i128` cross-product.
+pub fn cmp_scaled(a: Rational, k: i64, b: Rational, l: i64) -> std::cmp::Ordering {
+    let (p1, q1) = (
+        i128::from(*a.numer()) * i128::from(k),
+        i128::from(*a.denom()),
+    );
+    let (p2, q2) = (
+        i128::from(*b.numer()) * i128::from(l),
+        i128::from(*b.denom()),
+    );
+    p1.div_euclid(q1)
+        .cmp(&p2.div_euclid(q2))
+        .then_with(|| (p1.rem_euclid(q1) * q2).cmp(&(p2.rem_euclid(q2) * q1)))
+}
+
 /// `a / k` for non-zero integer `k`, with cross-cancellation before widening
 /// the denominator.
 pub fn checked_div_int(a: Rational, k: i64) -> Option<Rational> {

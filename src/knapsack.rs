@@ -848,26 +848,17 @@ fn ratio_parts(c_j: ActiveScalar, w_j: i64) -> Option<ActiveScalar> {
 /// Since the weights are non-negative, `c_a/w_a ⋚ c_b/w_b ⟺ c_a·w_b ⋚ c_b·w_a`,
 /// and cross-multiplication is multiply-only — closed on the dyadic backend,
 /// whereas the division `c/w` blocks there for non-dyadic quotients. A zero
-/// weight denotes `+∞` (a zero-coefficient variable), ordered last. The i64
-/// cross-product can overflow the backend; that case (never reached on the
-/// `Rational` instances, which widen through i128) falls back to comparing the
-/// materialized ratios with non-representable values ordered last — exactly the
-/// pre-refactor `ratio == None` behaviour.
+/// weight denotes `+∞` (a zero-coefficient variable), ordered last. The
+/// products are compared exactly however large the weights, so the order stays
+/// total: a comparison that gave up on overflow would call some pairs equal
+/// that others order, which is not transitive.
 fn cmp_ratio(c_a: ActiveScalar, w_a: i64, c_b: ActiveScalar, w_b: i64) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (w_a == 0, w_b == 0) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Greater,
         (false, true) => Ordering::Less,
-        (false, false) => match (c_a.checked_mul_int(w_b), c_b.checked_mul_int(w_a)) {
-            (Some(l), Some(r)) => l.cmp(&r),
-            _ => match (ratio_parts(c_a, w_a), ratio_parts(c_b, w_b)) {
-                (Some(a), Some(b)) => a.cmp(&b),
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (None, None) => Ordering::Equal,
-            },
-        },
+        (false, false) => c_a.cmp_scaled(w_b, c_b, w_a),
     }
 }
 
@@ -926,6 +917,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cmp_scaled_is_exact_past_i64() {
+        use crate::rational::cmp_scaled;
+        let big = rat(i64::MAX - 1, 3);
+        let below = rat(i64::MAX - 2, 3);
+        assert_eq!(cmp_scaled(big, 5, big, 5), Ordering::Equal);
+        assert_eq!(cmp_scaled(below, 5, big, 5), Ordering::Less);
+        assert_eq!(
+            cmp_scaled(big, i64::MAX, big, i64::MAX - 1),
+            Ordering::Greater
+        );
+        assert_eq!(cmp_scaled(-big, i64::MAX, big, 1), Ordering::Less);
+        assert_eq!(cmp_scaled(rat(-1, 3), 3, rat(-1, 1), 1), Ordering::Equal);
+        assert_eq!(cmp_scaled(rat(-2, 7), 7, rat(-5, 3), 1), Ordering::Less);
     }
 
     #[test]
@@ -1087,6 +1094,39 @@ mod selection_tests {
             allow_selection,
         );
         (y_c, buffers.forced().to_vec())
+    }
+
+    /// Weights near 2^42, as in a learned constraint: some cross-products of
+    /// these three overflow `i64`. A comparison that called those pairs equal
+    /// ordered the other pair strictly, so the sort panicked on the
+    /// intransitive order.
+    #[test]
+    fn ratios_of_large_weights_are_ordered_totally() {
+        let frac = |n: i64, d: i64| {
+            ActiveScalar::from(n)
+                .checked_div(ActiveScalar::from(d))
+                .unwrap()
+        };
+        let var = |w_j: i64, c_j: ActiveScalar| TransformedVar {
+            id: VarId(0),
+            w_j,
+            c_j,
+            complemented: false,
+            ratio: ratio_parts(c_j, w_j),
+            chosen: false,
+            key: 0,
+        };
+        let a = var(2_095_583_348_287, frac(59, 64));
+        let b = var(5_190_847_796_931, frac(-1_050_056_169, 1 << 32));
+        let c = var(3_566_837_045_587, frac(237, 256));
+        assert!(by_ratio(&b, &c).is_lt());
+        assert!(by_ratio(&c, &a).is_lt());
+        assert!(by_ratio(&b, &a).is_lt());
+        let mut row = vec![
+            a, b, c, a, c, b, a, b, c, c, a, b, b, a, c, a, c, b, a, b, c,
+        ];
+        row.sort_unstable_by(by_ratio);
+        assert!(row.windows(2).all(|p| by_ratio(&p[0], &p[1]).is_le()));
     }
 
     #[test]

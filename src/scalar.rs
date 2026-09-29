@@ -126,6 +126,9 @@ pub trait Scalar:
 
     fn checked_add_int(self, k: i64) -> Option<Self>;
     fn checked_mul_int(self, k: i64) -> Option<Self>;
+    /// Exact order of the products `self·k` and `other·l`, which never
+    /// overflows.
+    fn cmp_scaled(self, k: i64, other: Self, l: i64) -> std::cmp::Ordering;
     fn checked_div_int(self, k: i64) -> Option<Self>;
 
     /// Narrow checked arithmetic: for `Rational` these use the component-wise
@@ -254,6 +257,10 @@ impl Scalar for Rational {
         checked_mul_int(self, k)
     }
     #[inline]
+    fn cmp_scaled(self, k: i64, other: Self, l: i64) -> std::cmp::Ordering {
+        crate::rational::cmp_scaled(self, k, other, l)
+    }
+    #[inline]
     fn checked_div_int(self, k: i64) -> Option<Self> {
         checked_div_int(self, k)
     }
@@ -379,6 +386,10 @@ impl Scalar for Dyadic {
     #[inline]
     fn checked_mul_int(self, k: i64) -> Option<Self> {
         Dyadic::checked_mul_int(self, k)
+    }
+    #[inline]
+    fn cmp_scaled(self, k: i64, other: Self, l: i64) -> std::cmp::Ordering {
+        crate::dyadic::cmp_products(self, Dyadic::from_int(k), other, Dyadic::from_int(l))
     }
     #[inline]
     fn checked_div_int(self, k: i64) -> Option<Self> {
