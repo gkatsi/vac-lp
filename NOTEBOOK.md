@@ -5121,3 +5121,66 @@ variable partitioned, read by the margin pass, or checked by the all-equal
 pass; `vac-calibrate` on pb-fit2d, n3div36, supportcase19 and KE_610_007 reads
 5.4 ns per variable, 1.08 ns/tick against an average of 0.97. The exactly
 sorted window keeps `knapsack_sort`.
+
+### Where PB solve time goes, and RoundingSat's LPs (2026-09-29)
+
+**PB25 corpus (413 `OPT-LIN` instances).** Solving is a third of the wall time
+(84 s of 253 s at 3-way parallelism; parsing and decompression take the rest),
+and 85 instances solve in over 0.1 s. 135 of the 222 that RoundingSat also
+reaches take no VAC iteration: F∅IC and the root propagation already reach the
+fixpoint. The trace regions of the 53 instances above 0.3 s (`vac-calibrate`,
+self time as a share of `solve`):
+
+| region | weighted | median |
+|---|---:|---:|
+| propagation loop (`propagation`, `replay`, `restart`, `enqueue_scan`, BC closure) | 70.8% | 70.8% |
+| F∅IC (`foic_pass`) | 19.6% | 20.5% |
+| conflict analysis | 0.5% | 0.0% |
+| EPT step | 0.1% | 0.0% |
+| other | 9.0% | 7.8% |
+
+Inside it, a perf classification of the 85 slower instances (leaf-first, by
+function) puts 13% of solve time in the knapsack, 27% in the bound scans and in
+applying their fixings, and 16% in the row activity bounds kept on fixing and
+undoing. The perf split undercounts the loop itself, which is inlined into
+`vac_with_stats` without frames. Families differ: pebbling, cudf and the `j*`
+scheduling instances spend 85–96% in the loop, with the knapsack at 2–15%; the
+`mul_*_shg` multipliers spend 70–80% in F∅IC, most of it knapsack.
+
+**RoundingSat's LPs.** RoundingSat (commit d4edbf7, in `../../roundingsat`) was
+patched to write the LP just before each SoPlex call, with the bounds the
+trail sets, at calls 0, 1, 4, 16, …, 1024 (`RS_DUMP_LP=<prefix>`,
+`build-dump/`). It ran with its default LP configuration (LP on, Gomory and
+learned-constraint cuts) for 30 s on 369 of the instances; 1335 LPs were
+converted to integer LP files. The root LP is the corpus LP plus two
+objective-bound rows. The later ones add learned constraints and cuts
+(pebbling r22: 1.9k → 11k rows) and fix many variables. vac-lp solves them
+fast: median 11 ms for the root, 5 ms at call 1 or later and 3 ms from call
+256, with a 90th percentile of 58 ms. On the 101 later LPs above 20 ms, F∅IC is
+the largest region (45% weighted), then the BC closure rebuild (14%), the
+propagation loop (12%) and `build_csc` (7%). By ticks, F∅IC is 47% knapsack
+solves, 35% per-row work and 18% waking rows.
+
+Two cautions. SoPlex's LP writer is very slow on large LPs; four instances
+(composed pebbling, dobutsu) stalled for minutes inside it and were killed.
+RoundingSat's `total solve time` excludes part of the search (on
+`matrix_5x3_9` its propagation time exceeds it), so rates use CPU time.
+
+**Rates.** VAC iterations per second of solve time against RoundingSat's
+conflicts per CPU second, over the 222 instances where both are non-zero:
+
+| | p10 | p25 | p50 | p75 | p90 |
+|---|---:|---:|---:|---:|---:|
+| VAC iterations/s | 15 | 59 | 455 | 5.8k | 14.8k |
+| RoundingSat conflicts/s | 57 | 163 | 437 | 1.4k | 3.6k |
+| ratio | 0.06 | 0.25 | 0.87 | 5.5 | 18 |
+
+The ratio spans 0.014 to 513 (a standard deviation of 0.94 in log10) and is
+consistent within a family: frb 0.05, bnn 0.06, wnq 0.15, maxcut 0.16, `j*`
+0.2; domset 8.9, linearized pebbling 10.6, factor 13.6, `s*` 20.
+
+**A crash found on these LPs.** A learned constraint with weights near 2^42 made
+the knapsack's ratio order intransitive: some cross-products overflowed and
+were called equal while others ordered, and the sort panicked. Fixed by exact
+comparison (`Scalar::cmp_scaled`, bb327a11); VeriPB verifies both backends'
+bounds on the dump that crashed.
