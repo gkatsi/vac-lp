@@ -5184,3 +5184,25 @@ the knapsack's ratio order intransitive: some cross-products overflowed and
 were called equal while others ordered, and the sort panicked. Fixed by exact
 comparison (`Scalar::cmp_scaled`, bb327a11); VeriPB verifies both backends'
 bounds on the dump that crashed.
+
+**Against SCIP and SoPlex (2026-09-30).** The same dumps, each solved cold by
+SCIP 10.0.3 (presolve and LP), SoPlex 8.0.3 alone (SCIP's LP solver and
+RoundingSat's) and vac-lp, one after another in the same job, 3 jobs at a time.
+On the 946 LPs that all three solve (313 root, 633 later):
+
+| | p50 | p90 | p99 | total |
+|---|---:|---:|---:|---:|
+| vac-lp | 4 ms | 65 ms | 1.5 s | 57 s |
+| SoPlex | 40 ms | 3.3 s | 45 s | 1973 s |
+| SCIP | 80 ms | 7.9 s | 55 s | 2814 s |
+
+Where either takes 50 ms or more, vac-lp is faster than SoPlex on 95% of them
+(median time ratio 0.05) and than SCIP on 99% (0.02). The two measure
+different things: vac-lp stops at a VAC fixpoint, which equals the LP optimum
+on 40% of these LPs, with a median relative gap of 3.4% (pebbling r22 at call
+1: 1779 against 5742). No bound exceeds the optimum. A quarter of the dumps
+(251) are infeasible, cut off by the objective-bound row, and vac-lp proves only
+8 of them infeasible; the rest end with a finite bound. RoundingSat uses the LP
+mainly for these Farkas certificates. RoundingSat also warm-starts SoPlex from
+the previous basis and caps its pivots, so the cold SoPlex times overstate what
+a call costs it.
