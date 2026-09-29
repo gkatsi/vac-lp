@@ -410,8 +410,17 @@ two literals, so it costs a selection instead of a sort. Ties at the split may
 fall in a different order than a whole sort would put them; which literals are
 forced can depend on that order, as it already did on the row's input order.
 Against an exact oracle every order's forcings hold in every optimum of the
-row's LP, so long as the split ratio is representable (NOTEBOOK.md, "The
-knapsack split by selection").
+row's LP (NOTEBOOK.md, "The knapsack split by selection").
+
+The dual is kept as an exact fraction `c/w` of the split literal's cost and
+weight, and prices are compared by cross-multiplication wherever the quotient
+is not representable, so a split ratio that is not dyadic (`−2/3`) is still the
+exact dual: the forcings take their signs from `c_k·w − c·w_k`, not from a
+rounded value. Only the dual the step returns is materialized, rounded down to
+the nearest dyadic when it is not one. Every reader takes it from below — a
+conflict needs it above the slack price, a forcing needs it above theta, and
+F∅IC steps the multiplier up to it — so the rounding can lose a deduction but
+never claims one that is not there.
 
 A sort-free pre-pass skips the whole step for a row that cannot deduce
 anything. The greedy fill takes items in ratio order, so when the free literals

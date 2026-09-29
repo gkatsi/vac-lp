@@ -258,10 +258,10 @@ fn solve_positive_knapsack(
     };
     let zero = ActiveScalar::zero();
     let mut remaining = residual;
-    let mut y_c: Option<ActiveScalar> = None;
+    let mut y_c: Option<Price> = None;
     let mut split_idx: Option<usize> = None;
     let mut phase_b_used = false;
-    let mut exact_fill_ratio: Option<ActiveScalar> = None;
+    let mut exact_fill_ratio: Option<Price> = None;
     let mut exact_fill_complemented = false;
 
     // ── Greedy scan ────────────────────────────────────────────────────────
@@ -302,8 +302,8 @@ fn solve_positive_knapsack(
                         continue 'scan;
                     }
                 }
-                // Split variable: the dual equals its ratio — materialize here.
-                y_c = v.ratio;
+                // Split variable: the dual equals its ratio.
+                y_c = Some(Price::of(v));
                 split_idx = Some(i);
                 break 'scan;
             }
@@ -313,7 +313,7 @@ fn solve_positive_knapsack(
                 match rc_slack {
                     None => {
                         // Equality: exact fill is the split.
-                        y_c = v.ratio;
+                        y_c = Some(Price::of(v));
                         split_idx = Some(i);
                         break 'scan;
                     }
@@ -321,7 +321,7 @@ fn solve_positive_knapsack(
                         // Inequality: remember the exact-fill ratio and
                         // continue to Phase B — there may be variables
                         // cheap enough to include via slack.
-                        exact_fill_ratio = v.ratio;
+                        exact_fill_ratio = Some(Price::of(v));
                         exact_fill_complemented = v.complemented;
                     }
                 }
@@ -349,7 +349,7 @@ fn solve_positive_knapsack(
                         // Otherwise the exact-fill solution from Phase A is
                         // optimal and y_c comes from its interval.
                         if phase_b_used || (remaining < zero && exact_fill_ratio.is_none()) {
-                            y_c = Some(-sp);
+                            y_c = Some(Price::value(-sp));
                         }
                         // When Phase A exact-filled but Phase B added nothing,
                         // the dual lies in an interval; fall through to the
@@ -370,14 +370,14 @@ fn solve_positive_knapsack(
 
     // ── Determine y_c ──────────────────────────────────────────────────────
     let used_fallback = y_c.is_none();
-    let mut exact_fill_force_split: Option<ActiveScalar> = None;
+    let mut exact_fill_force_split: Option<Price> = None;
     let y_c = y_c.unwrap_or_else(|| {
         // When Phase B added variables or remaining was negative from the
         // start (without exact fill), the slack is active and the dual is −rc_slack.
         if (phase_b_used || (remaining < zero && exact_fill_ratio.is_none()))
             && let Some(sp) = rc_slack
         {
-            return -sp;
+            return Price::value(-sp);
         }
 
         // Reconstruct y_c from the dual-feasibility interval.
@@ -390,11 +390,11 @@ fn solve_positive_knapsack(
         // was artificially restricted by the Phase B skip.
         let exact_fill_inactive_slack =
             exact_fill_ratio.is_some() && remaining == zero && !phase_b_used;
-        let mut lower: Option<ActiveScalar> = None;
-        let mut upper: Option<ActiveScalar> = if exact_fill_inactive_slack {
+        let mut lower: Option<Price> = None;
+        let mut upper: Option<Price> = if exact_fill_inactive_slack {
             None
         } else {
-            rc_slack
+            rc_slack.map(Price::value)
         };
 
         // The exact-fill ratio (if from a non-complemented variable) is the
@@ -406,12 +406,10 @@ fn solve_positive_knapsack(
         }
 
         for v in vars.iter() {
-            let Some(r_i) = v.ratio else {
-                continue;
-            };
             if v.complemented {
                 continue;
             }
+            let r_i = Price::of(v);
             if v.chosen {
                 lower = Some(match lower {
                     Some(prev) => prev.max(r_i),
@@ -419,8 +417,8 @@ fn solve_positive_knapsack(
                 });
             } else if exact_fill_inactive_slack {
                 let phase_b_neutral_or_better = rc_slack
-                    .and_then(|sp| r_i.checked_add(sp))
-                    .is_some_and(|sum| sum <= zero);
+                    .and_then(|sp| ratio_plus_slack_cmp_zero(v.c_j, v.w_j, sp))
+                    .is_some_and(|ord| ord.is_le());
                 if phase_b_neutral_or_better {
                     upper = Some(match upper {
                         Some(prev) => prev.min(r_i),
@@ -437,11 +435,11 @@ fn solve_positive_knapsack(
 
         if exact_fill_inactive_slack {
             exact_fill_force_split = exact_fill_ratio.or(lower);
-            return upper.or(lower).unwrap_or(zero);
+            return upper.or(lower).unwrap_or(Price::value(zero));
         }
 
         match (upper, lower) {
-            (Some(u), Some(l)) if l > u => {
+            (Some(u), Some(l)) if l.cmp(&u).is_gt() => {
                 // Degenerate interval: the chosen variables' lower bound
                 // exceeds the upper bound (e.g. from rc_slack). The true
                 // dual is at least `lower`; report it so propagation can
@@ -450,7 +448,7 @@ fn solve_positive_knapsack(
             }
             (Some(u), _) => u,
             (None, Some(l)) => l,
-            (None, None) => zero,
+            (None, None) => Price::value(zero),
         }
     });
 
@@ -488,37 +486,120 @@ fn solve_positive_knapsack(
             continue;
         }
         let y_forcing = if let Some(split) = exact_fill_force_split {
-            let Some(r_i) = v.ratio else {
-                continue;
-            };
             let phase_b_neutral = rc_slack
-                .and_then(|sp| r_i.checked_add(sp))
-                .is_some_and(|sum| sum == zero);
-            if r_i == split || phase_b_neutral {
+                .and_then(|sp| ratio_plus_slack_cmp_zero(v.c_j, v.w_j, sp))
+                .is_some_and(|ord| ord.is_eq());
+            if Price::of(v).cmp(&split).is_eq() || phase_b_neutral {
                 continue;
             }
             split
         } else if single_complemented_var && used_fallback && v.complemented {
-            rc_slack.map_or_else(|| v.ratio.unwrap_or(y_c), |sp| -sp)
+            rc_slack.map_or_else(|| Price::of(v), |sp| Price::value(-sp))
         } else {
             y_c
         };
-        let y_a = match y_forcing.checked_mul(ActiveScalar::from(v.w_j)) {
-            Some(v) => v,
-            None => continue,
-        };
-        let rc_k = match v.c_j.checked_add(-y_a) {
-            Some(v) => v,
-            None => continue,
-        };
-        if rc_k > zero {
-            forced.push((v.id, v.complemented));
-        } else if rc_k < zero {
-            forced.push((v.id, !v.complemented));
+        match y_forcing.reduced_cost_sign(v.c_j, v.w_j) {
+            Some(std::cmp::Ordering::Greater) => forced.push((v.id, v.complemented)),
+            Some(std::cmp::Ordering::Less) => forced.push((v.id, !v.complemented)),
+            _ => {}
         }
     }
 
-    y_c
+    // The price is exact; the value returned may not be (a non-dyadic ratio
+    // on the dyadic backend). It is rounded down: every caller reads `y_c`
+    // conservatively from below — an LP-dual conflict needs `y_c` above the
+    // row's multiplier, F∅IC steps the multiplier up to it, and a forcing
+    // needs it above θ — so a smaller value can miss one of these but never
+    // claims one that is not there. Only an overflow of the rounding itself
+    // falls back to the multiplier, which claims nothing at all.
+    y_c.floor_value()
+        .unwrap_or_else(|| rc_slack.unwrap_or(zero))
+}
+
+/// A dual price held exactly as the fraction `num / den` (`den >= 0`), where
+/// `den = 0` stands for `+∞` as in [`ratio_parts`], with its value when that
+/// is representable. A variable's ratio `c/w` need not be on the dyadic
+/// backend; prices without a value are compared by cross-multiplication, so a
+/// non-dyadic price is still exact, and only the value returned is rounded.
+#[derive(Clone, Copy, Debug)]
+struct Price {
+    num: ActiveScalar,
+    den: i64,
+    value: Option<ActiveScalar>,
+}
+
+impl Price {
+    fn of(v: &TransformedVar) -> Self {
+        Self {
+            num: v.c_j,
+            den: v.w_j,
+            value: v.ratio,
+        }
+    }
+
+    fn value(y: ActiveScalar) -> Self {
+        Self {
+            num: y,
+            den: 1,
+            value: Some(y),
+        }
+    }
+
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.value, other.value) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            _ => cmp_ratio(self.num, self.den, other.num, other.den),
+        }
+    }
+
+    fn max(self, other: Self) -> Self {
+        if other.cmp(&self).is_gt() {
+            other
+        } else {
+            self
+        }
+    }
+
+    fn min(self, other: Self) -> Self {
+        if other.cmp(&self).is_lt() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Sign of the reduced cost `c - price·w` of a variable of cost `c` and
+    /// weight `w`, or `None` when it cannot be decided exactly (an infinite
+    /// price, or an overflow).
+    fn reduced_cost_sign(&self, c: ActiveScalar, w: i64) -> Option<std::cmp::Ordering> {
+        if let Some(y) = self.value {
+            let rc = c.checked_add(-y.checked_mul(ActiveScalar::from(w))?)?;
+            return Some(rc.cmp(&ActiveScalar::zero()));
+        }
+        if self.den == 0 {
+            return None;
+        }
+        // `c - (num/den)·w` has the sign of `c·den - num·w`, as `den > 0`.
+        let lhs = c.checked_mul_int(self.den)?;
+        let rhs = self.num.checked_mul_int(w)?;
+        Some(lhs.cmp(&rhs))
+    }
+
+    /// The price, or the largest backend value below it when it is not
+    /// representable. `None` only when neither fits.
+    fn floor_value(&self) -> Option<ActiveScalar> {
+        if let Some(exact) = self.value {
+            return Some(exact);
+        }
+        let q = self.num.checked_ratio(ActiveScalar::from(self.den))?;
+        let (n, d) = (i128::from(*q.numer()), i128::from(*q.denom()));
+        // The finest power-of-two denominator whose floor fits.
+        (0..=62u32).rev().find_map(|p| {
+            let scaled = (n * (1i128 << p)).div_euclid(d);
+            let base = i64::try_from(scaled).ok()?;
+            ActiveScalar::try_from_ratio(base, 1i64 << p)
+        })
+    }
 }
 
 #[inline]
@@ -785,10 +866,8 @@ mod prefix_tests {
             let with_negatives = rng.next(4) == 0;
             let row: Vec<(i64, i64)> = (0..n)
                 .map(|_| {
-                    // Powers of two, so every ratio is dyadic: on the dyadic
-                    // backend a split ratio that is not is read from the
-                    // interval instead, a separate matter from ordering.
-                    let mut a = if unit { 1 } else { 1 << rng.next(3) };
+                    // Weights up to 5, so a split ratio is often not dyadic.
+                    let mut a = if unit { 1 } else { 1 + rng.next(5) as i64 };
                     if with_negatives && rng.next(8) == 0 {
                         a = -a;
                     }

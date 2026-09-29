@@ -4988,4 +4988,55 @@ costs at most an unproductive direction, but the deduction itself is wrong and
 this has not been checked with VeriPB. It predates this change. The test now uses
 power-of-two weights. A likely fix is to decide the forcing signs with
 `cmp_ratio` against the split's `(c, w)`, which needs no division, or to skip
-forcing when the split's ratio is blocked; VeriPB is the check either way.
+forcing when the split's ratio is blocked; VeriPB is the check either way. Fixed in "The knapsack's dual as an exact fraction" below.
+
+### The knapsack's dual as an exact fraction (2026-09-29)
+
+The open finding above, checked and fixed. **VeriPB first.** A counting build
+found the blocked split followed by forcings on 17 PB25 instances (PB06 domset
+up to 2781 times in 3·10⁷ ticks, mitre, n3div36, the PB15 `hw` family) and
+nowhere in MaxSAT 2024 or the regression corpus, whose weights are mostly 1.
+Five of them, proof-logged at that budget, all verified: the wrong forcings
+feed only θ-gated propagation inside a pass (the root closure runs bound
+consistency alone), so the worst they do is a conflict that conflict analysis
+turns into a direction, and the step is taken from the reduced costs.
+
+**The fix.** The scan now keeps its dual as the fraction `(c, w)` of the split
+literal (`Price` in `knapsack.rs`), with the materialized value alongside when
+it exists: a price with a value compares and prices exactly as before, and
+only a blocked one goes through cross-multiplication. The fallback interval
+and the forcing pass read these prices, so a non-dyadic split is the exact
+dual, and a forcing's sign is that of `c_k·w − c·w_k`. The returned `y_c` is
+rounded down to the finest dyadic when it is not one; every reader takes it
+from below (ALGORITHM.md §7.2). Rounding up instead gave identical results on
+the four instances tried — at `2^-62` the difference is gone in F∅IC's step
+coarsening. The oracle test is back to weights 1–5; it fails on the old code.
+
+**Bounds.** On the 33 PB25 instances with any blocked split, the dyadic bound
+moved on all 33; the rational oracle is identical on 32 and differs by 24
+ticks (same bound) on one, where a ratio overflowed and is now compared
+exactly. Against the oracle, the new dyadic bound is closer on the knapsack
+and scheduling families (knapPI_14 −14.3M → −541k against −540k; BA_RDC4
+fibo −2.83M → −359k against −358k; NG −4.26M → −297k against −296k) and on
+lp4l (985 → 1609 against 1695). mitre moved −25478 → 2438 (oracle −9573) and
+domset_13 95 → 100 (oracle 90), above the LP bound by bound-consistency
+forcing; both verified by VeriPB, with n3div36, lp4l, opm2-z9-s14, knapPI_3_50
+and hw32. It fell on the PB15 `hw` family (hw128-vm90p 114.4 → 106.1, oracle
+114.4) and on two domset instances. MIPLIB 2017 at 5·10⁷ ticks and 90 s (415
+of 1065 finish on both): 388 identical, 6 same bound with different ticks, 17
+up (f2gap801600 26549 → 52079, cap6000 −13.0M → −2.96M, mitre, mik, opm2), 4
+down (f2gap201600 −0.9%; n3div36 −18% and tpl-tub-ss16/ws1617 −0.7…−1.4%, all
+three budget-limited). f2gap801600, cap6000, mod010 and mik-250-20-75-1
+verified. Cycles on scpn2 and kalu (no blocked split): unchanged.
+
+**Why hw fell: F∅IC's step, not the knapsack.** hw32 runs one VAC iteration,
+so its bound is F∅IC's, and F∅IC reads only `y_c`. The old code read `y_c`
+from the next ratio up, an overshoot; F∅IC then rounds `k = y_c − rc_slack`
+down to the *coarsest* power of two below it (`coarsen_step_toward_zero`),
+losing up to half the step, and the overshoot happened to compensate. With the
+step rounded to `2^-30` instead (§10.2's finest-step policy, which F∅IC does
+not use), hw32 and hw128 return exactly to the oracle's 26.9 and 114.4,
+knapPI_3_50 reaches the oracle's −2255.24 (from −10997), mitre rises to 6157,
+and domset_17 falls to 92.6 (oracle 92.1). Not retained here: it is a separate
+change to the step policy and wants its own sweep (BOUND_QUALITY.md §7).
+
