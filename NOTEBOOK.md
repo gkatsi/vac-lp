@@ -5040,3 +5040,84 @@ knapPI_3_50 reaches the oracle's −2255.24 (from −10997), mitre rises to 6157
 and domset_17 falls to 92.6 (oracle 92.1). Not retained here: it is a separate
 change to the step policy and wants its own sweep (BOUND_QUALITY.md §7).
 
+
+### The knapsack split by weighted selection (2026-09-29)
+
+The prefix selection above covers long rows with a right-hand side below 8. A
+long row with a larger one was still sorted whole, although the greedy fill's
+result depends only on which variables lie below the split. The breakpoint
+sweep solves the same problem — the point where a running sum, taken in order
+of a ratio, crosses a threshold — by weighted selection (§10.1), so the
+knapsack now uses the same algorithm, with two changes that the sizes and the
+data forced.
+
+**Where it applies.** A statistics build over PB25, MaxSAT 2024 and MIPLIB 2017
+(60 s each, 6 GB cap) found 246 instances, all PB25 and MIPLIB, with rows of
+more than 64 variables and a residual of at least 8: 282k calls over 76M
+row-variables. Of these, the sweep's algorithm as ported left 23% unsorted
+below the window and 17% above it, but sorted the other 60%, because ties are
+everywhere: on kalu, a2864-99blp, splice1k1i and k1mushroom every row has a
+single ratio, and the 16-ulp margin that makes the approximate order exact
+pulled the whole row back into the window.
+
+**Variants**, solve time (`time_secs`, pinned, median of five) relative to the
+whole sort, bounds identical:
+
+| instance | whole sort (s) | sweep's algorithm | exact 3-way | + all-equal check | retained |
+|---|---:|---:|---:|---:|---:|
+| pb-fit2d | 1.37–1.44 | −45% | −40% | −44% | −43% |
+| PB11 n3div36 | 0.16 | −42% | −33% | −42% | −42% |
+| PB24 KE_680_004 | 0.08 | −39% | −33% | −31% | −40% |
+| PB24 KE_610_007 | 0.08 | −36% | −33% | −39% | −39% |
+| PB25 bnn … norm_1 | 0.06 | −29% | −17% | −30% | −31% |
+| supportcase19 | 2.9–3.2 | −22% | −18% | −19% | −21% |
+| tpl-tub-ss16 | 1.9–2.0 | −5% | −12% | −1% | −12% |
+| tpl-tub-ws1617 | 2.1–2.2 | +4% | 0% | +7% | −4% |
+| PB25 bnn … norm_inf | 0.03 | +24% | 0% | 0% | 0% |
+| splice1k1i | 0.10 | +23% | 0% | +1% | −1% |
+| datt256 | 0.17 | +9% | −3% | +1% | +1% |
+| neos-5052403-cygnet | 0.31 | +6% | −3% | +4% | 0% |
+| neos-2991472-kalu | 0.64–0.66 | +30% | 0% | +8% | +2% |
+
+The columns come from three sessions of the same binaries; between sessions
+the tpl-tub rows move by up to ten points (the exact partition read −1% and
+−12% on tpl-tub-ss16), the others by about three.
+
+- **The sweep's algorithm as it stands** (approximate `f64` keys, exact integer
+  weight sums, 16-ulp widening, the window sorted exactly) wins where ratios are
+  many and the fill lands inside the row, and loses up to 30% where they are
+  all equal: it computes a key per variable and partitions the row, then
+  sorts all of it anyway.
+- **An exact three-way partition** (less / equal / greater than a median-of-
+  three pivot's exact ratio) handles ties by construction — a row of one ratio
+  goes to the equal part in one pass, and when the fill ends among the equal
+  variables they are a tie order and need no sort — but its exact comparisons
+  cost a third of the gain on the rows with many ratios.
+- **The sweep's algorithm with an all-equal check** in the key pass fixes the
+  single-ratio rows but still pays the key pass's division per variable on
+  kalu, and a window swollen by a long run of equal ratios at the split
+  (tpl-tub, cygnet, two values per row) is still sorted.
+- **Retained:** one exact pass first, which returns at once for a row of one
+  ratio and otherwise stops at the first different ratio; then the sweep's
+  algorithm; and a window left longer than 64 by the widening is finished by
+  the exact three-way partition instead of a sort. The two costs the sweep
+  avoids by approximating — exact sums and exact comparisons — are cheap here:
+  the weights are integers, and a row's ratios are usually precomputed values.
+
+Rows with a right-hand side below 8 keep the prefix pass: at 4.5 ns per variable
+it beats any partitioning on scpn2 (the sweep's algorithm there was 37% more
+ticks and no faster).
+
+A bound sweep over 396 instances, the 246 and 150 others with long rows,
+120 s each, against the whole sort: 395 identical in bound and stop reason. The
+one that moved, PB12 NG.dot_luby_0null0mast…K192, falls from −3352 to −8196
+(LP optimum −3183.8, HiGHS); VeriPB verifies −8196. It is a tie order: the whole
+sort reaches −8196 too when each row is reversed before it is sorted, and the
+new ordering reaches −3352 on reversed rows. The Rational backend gives the
+same two values.
+
+Ticks: `knapsack_partition` (`KNAPSACK_PARTITION_ALPHA` = 5) is charged per
+variable partitioned, read by the margin pass, or checked by the all-equal
+pass; `vac-calibrate` on pb-fit2d, n3div36, supportcase19 and KE_610_007 reads
+5.4 ns per variable, 1.08 ns/tick against an average of 0.97. The exactly
+sorted window keeps `knapsack_sort`.

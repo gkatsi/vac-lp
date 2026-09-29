@@ -406,11 +406,29 @@ of those it passed. A row of more than 64 literals whose reduced right-hand side
 is below 8 (with integer weights, the fill ends within that many literals)
 therefore has only its 8 smallest ratios selected and sorted, and the rest is
 sorted only if the scan reads past them. A set-covering row stops after one or
-two literals, so it costs a selection instead of a sort. Ties at the split may
-fall in a different order than a whole sort would put them; which literals are
-forced can depend on that order, as it already did on the row's input order.
-Against an exact oracle every order's forcings hold in every optimum of the
-row's LP (NOTEBOOK.md, "The knapsack split by selection").
+two literals, so it costs a selection instead of a sort.
+
+A longer row with a larger right-hand side is ordered by weighted selection, the
+linear-time continuous knapsack algorithm the breakpoint sweep uses (§10.1): it
+splits the literals at the median of `f64` approximations of their ratios, sums
+the lower half's weights, and keeps the half in which the fill reaches the
+right-hand side, until 32 or fewer remain. The weights are integers, so the sums
+are exact and only the order is approximate; the window is widened, as in the
+sweep, by every literal within 16 ulps of one inside it, and then sorted
+exactly. The literals below the window are all taken whole, and those above it
+lie past the split, so neither needs a sort unless the scan reads on. Two cases
+the sweep's steps rarely present are common in rows: a row whose ratios are all
+equal is already in order and is detected by one exact pass before any
+partitioning; and a split inside a long run of equal ratios widens the window
+over the whole run, so a window of more than 64 is finished by a three-way
+partition on exact ratios instead, which stops once the fill lands among the
+literals equal to the pivot.
+
+Ties at the split may fall in a different order than a whole sort would put
+them; which literals are forced can depend on that order, as it already did on
+the row's input order. Against an exact oracle every order's forcings hold in
+every optimum of the row's LP (NOTEBOOK.md, "The knapsack split by selection",
+"The knapsack split by weighted selection").
 
 The dual is kept as an exact fraction `c/w` of the split literal's cost and
 weight, and prices are compared by cross-multiplication wherever the quotient

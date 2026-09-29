@@ -15,6 +15,7 @@
 
 #[allow(unused_imports)]
 use crate::charge_span;
+use crate::ept::{BREAKPOINT_APPROX_ULPS, f64_order_key};
 use crate::model::VarId;
 // `Scalar` supplies the trait methods on the `Rational` backend; on the dyadic
 // backend the same calls resolve to inherent `Dyadic` methods, so the trait
@@ -24,16 +25,20 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
     costs::{
-        KNAPSACK_FALLBACK_ALPHA, KNAPSACK_LINEAR_ALPHA, KNAPSACK_SCAN_ALPHA, KNAPSACK_SELECT_ALPHA,
-        KNAPSACK_SORT_ALPHA,
+        KNAPSACK_FALLBACK_ALPHA, KNAPSACK_LINEAR_ALPHA, KNAPSACK_PARTITION_ALPHA,
+        KNAPSACK_SCAN_ALPHA, KNAPSACK_SELECT_ALPHA, KNAPSACK_SORT_ALPHA,
     },
 };
 
-/// Rows longer than this are ordered a prefix at a time rather than sorted
-/// whole (see [`solve_positive_knapsack`]).
+/// Rows longer than this are ordered by selection — a prefix at a time, or by
+/// weighted selection — rather than sorted whole (see
+/// [`solve_positive_knapsack`]).
 const KNAPSACK_SELECT_MIN: usize = 64;
 /// The prefix of smallest ratios a long row orders before the rest.
 const KNAPSACK_PREFIX_MIN: usize = 8;
+/// Weighted selection stops partitioning once this many variables remain, and
+/// sorts them.
+const KNAPSACK_WINDOW_MAX: usize = 32;
 
 pub struct KnapsackVar {
     pub id: VarId,
@@ -66,6 +71,7 @@ impl KnapsackBuffers {
     }
 }
 
+#[derive(Clone, Copy)]
 struct TransformedVar {
     id: VarId,
     w_j: i64,
@@ -79,6 +85,8 @@ struct TransformedVar {
     /// variable as it did before.
     ratio: Option<ActiveScalar>,
     chosen: bool,
+    /// The ratio's approximate order key, set only by [`select_split`].
+    key: u64,
 }
 
 pub fn solve_knapsack(
@@ -109,7 +117,7 @@ pub fn solve_knapsack_with_buffers(
     solve_knapsack_ordered(vars, rc_slack, residual, ticks, buffers, true)
 }
 
-/// [`solve_knapsack_with_buffers`], with the prefix ordering of long rows
+/// [`solve_knapsack_with_buffers`], with the ordering of long rows by selection
 /// allowed or not (tests compare the two).
 fn solve_knapsack_ordered(
     vars: &[KnapsackVar],
@@ -117,7 +125,7 @@ fn solve_knapsack_ordered(
     residual: ActiveScalar,
     ticks: &mut TickCounter,
     buffers: &mut KnapsackBuffers,
-    allow_prefix: bool,
+    allow_selection: bool,
 ) -> ActiveScalar {
     buffers.forced.clear();
 
@@ -141,6 +149,7 @@ fn solve_knapsack_ordered(
                 complemented: true,
                 ratio: ratio_parts(-v.c_j, w_j),
                 chosen: false,
+                key: 0,
             });
         } else {
             buffers.transformed.push(TransformedVar {
@@ -150,6 +159,7 @@ fn solve_knapsack_ordered(
                 complemented: false,
                 ratio: ratio_parts(v.c_j, v.a_j),
                 chosen: false,
+                key: 0,
             });
         }
     }
@@ -160,7 +170,7 @@ fn solve_knapsack_ordered(
         transformed_residual,
         &mut buffers.forced,
         ticks,
-        allow_prefix,
+        allow_selection,
     )
 }
 
@@ -170,7 +180,7 @@ fn solve_positive_knapsack(
     residual: ActiveScalar,
     forced: &mut Vec<(VarId, bool)>,
     ticks: &mut TickCounter,
-    allow_prefix: bool,
+    allow_selection: bool,
 ) -> ActiveScalar {
     debug_assert!(vars.iter().all(|v| v.w_j >= 0));
     let has_complements = vars.iter().any(|v| v.complemented);
@@ -191,16 +201,6 @@ fn solve_positive_knapsack(
         items = n
     );
 
-    // Order by ratio. When both ratios are representable (always on `Rational`,
-    // and the dyadic-friendly case otherwise) compare the precomputed values
-    // directly — gcd-free. Only when a ratio blocked (dyadic, non-dyadic
-    // quotient) fall back to the division-free cross-multiplication, which
-    // orders the blocked variable correctly instead of dumping it last.
-    let by_ratio = |a: &TransformedVar, b: &TransformedVar| match (a.ratio, b.ratio) {
-        (Some(ra), Some(rb)) => ra.cmp(&rb),
-        _ => cmp_ratio(a.c_j, a.w_j, b.c_j, b.w_j),
-    };
-
     // The scan reads the variables in order of ratio, but only up to where it
     // stops, and everything after it depends on which variables lie below the
     // stop, not on their order. A short row is sorted whole. A long one first
@@ -209,12 +209,13 @@ fn solve_positive_knapsack(
     // two, so it costs a selection rather than a sort. The weights are
     // integers, so the scan fills the requirement within `residual`
     // variables: a row whose requirement is not below the prefix's length is
-    // likely to read past it, and is sorted whole. (A selection per doubling
-    // of the prefix instead made one row the scan reads to its end half again
-    // slower.)
-    let select_prefix = allow_prefix
-        && vars.len() > KNAPSACK_SELECT_MIN
-        && residual < ActiveScalar::from(KNAPSACK_PREFIX_MIN as i64);
+    // likely to read past it. It is ordered by weighted selection instead
+    // ([`select_split`]), which leaves unsorted the variables the fill takes
+    // whole and those beyond the split. (A selection per doubling of the prefix
+    // instead made one row the scan reads to its end half again slower.)
+    let long = allow_selection && vars.len() > KNAPSACK_SELECT_MIN;
+    let select_prefix = long && residual < ActiveScalar::from(KNAPSACK_PREFIX_MIN as i64);
+    let select_weighted = long && !select_prefix;
     let mut sorted_upto = 0;
     // Each ordering step is charged as it completes.
     let mut extend = |vars: &mut [TransformedVar], from: usize| -> usize {
@@ -243,6 +244,26 @@ fn solve_positive_knapsack(
                 items = selected
             );
             return k;
+        }
+        if from == 0
+            && select_weighted
+            && let Some(split) = select_split(vars, residual)
+        {
+            charge_span!(
+                ticks,
+                KNAPSACK_PARTITION_ALPHA * split.partitioned,
+                "knapsack_partition",
+                items = split.partitioned
+            );
+            let w = split.sorted as u64;
+            let sort_items = w * (u64::BITS as u64 - w.leading_zeros() as u64);
+            charge_span!(
+                ticks,
+                KNAPSACK_SORT_ALPHA * sort_items,
+                "knapsack_sort",
+                items = sort_items
+            );
+            return split.end;
         }
         let prefix = &mut vars[from..];
         let p = prefix.len() as u64;
@@ -602,6 +623,217 @@ impl Price {
     }
 }
 
+/// Where [`select_split`] leaves a row: the scan may read `vars[..end]` in
+/// place, the rest must be sorted before it is read.
+struct Split {
+    end: usize,
+    /// Variables the partitioning and the window's margin passed over.
+    partitioned: u64,
+    /// Variables sorted exactly.
+    sorted: usize,
+}
+
+/// Order two variables by ratio exactly. When both ratios are representable
+/// (always on `Rational`, and the dyadic-friendly case otherwise) compare the
+/// precomputed values directly — gcd-free. Only when a ratio blocked (dyadic,
+/// non-dyadic quotient) fall back to the division-free cross-multiplication,
+/// which orders the blocked variable correctly instead of dumping it last.
+fn by_ratio(a: &TransformedVar, b: &TransformedVar) -> std::cmp::Ordering {
+    match (a.ratio, b.ratio) {
+        (Some(ra), Some(rb)) => ra.cmp(&rb),
+        _ => cmp_ratio(a.c_j, a.w_j, b.c_j, b.w_j),
+    }
+}
+
+/// Whether the weight `sum` reaches `residual`, or `None` if it does not fit
+/// an `i64`.
+fn fills(sum: i128, residual: ActiveScalar) -> Option<bool> {
+    i64::try_from(sum)
+        .ok()
+        .map(|s| ActiveScalar::from(s) >= residual)
+}
+
+/// Order a long row for the greedy scan by weighted selection, the linear-time
+/// continuous knapsack algorithm the breakpoint sweep also uses
+/// (`ept::sweep_breakpoints`): split the variables at the median of their
+/// approximate ratios, sum the lower half's weights, and keep the half the
+/// fill ends in, until [`KNAPSACK_WINDOW_MAX`] or fewer remain. Needs
+/// `residual > 0`.
+///
+/// Afterwards the variables before the window have ratios below every other's
+/// and weights summing to less than `residual`, so the scan takes each of them
+/// whole, in any order, and they need no sort. The window holds, in order, the
+/// variable at which the weight taken in order of ratio first reaches
+/// `residual`, when any does. Returns `None` when a weight sum does not fit an
+/// `i64`; the caller then sorts the row.
+///
+/// The weights are integers, so every decision is exact but the order the
+/// approximate ratios give. Two approximations more than
+/// [`BREAKPOINT_APPROX_ULPS`] apart order their exact ratios the same way (each
+/// is within a few units in the last place), so the window is widened by every
+/// variable whose key lies within that margin of one inside it; outside it the
+/// key order is the exact order.
+///
+/// Unlike the sweep's steps, a row's ratios are often equal: a row whose
+/// ratios all are is in order as it stands, and is returned at once; and one
+/// whose split falls in a long run of equal ratios widens its window over the
+/// whole run, which [`select_split_exact`] then finishes rather than a sort.
+fn select_split(vars: &mut [TransformedVar], residual: ActiveScalar) -> Option<Split> {
+    let n = vars.len();
+    let first = vars[0];
+    if vars.iter().all(|v| by_ratio(v, &first).is_eq()) {
+        return Some(Split {
+            end: n,
+            partitioned: n as u64,
+            sorted: 0,
+        });
+    }
+    for v in vars.iter_mut() {
+        v.key = if v.w_j == 0 {
+            u64::MAX
+        } else {
+            f64_order_key(v.c_j.to_f64() / v.w_j as f64)
+        };
+    }
+    let (mut lo, mut hi) = (0, n);
+    let mut below: i128 = 0;
+    let mut partitioned = 0;
+    while hi - lo > KNAPSACK_WINDOW_MAX {
+        let part = &mut vars[lo..hi];
+        partitioned += part.len() as u64;
+        let m = part.len() / 2;
+        part.select_nth_unstable_by_key(m, |v| v.key);
+        let after = below + part[..=m].iter().map(|v| v.w_j as i128).sum::<i128>();
+        if fills(after, residual)? {
+            hi = lo + m + 1;
+        } else {
+            below = after;
+            lo += m + 1;
+        }
+    }
+
+    // Widen the window until no variable outside it lies within the margin of
+    // one inside it. Moving a variable from below into the window only lowers
+    // the weight below.
+    let window = &vars[lo..hi];
+    let mut low = window.iter().map(|v| v.key).min()?;
+    let mut high = window.iter().map(|v| v.key).max()?;
+    loop {
+        let mut grew = false;
+        let mut p = 0;
+        while p < lo {
+            if vars[p].key.saturating_add(BREAKPOINT_APPROX_ULPS) >= low {
+                lo -= 1;
+                vars.swap(p, lo);
+                low = low.min(vars[lo].key);
+                grew = true;
+            } else {
+                p += 1;
+            }
+        }
+        let mut p = hi;
+        while p < n {
+            if vars[p].key <= high.saturating_add(BREAKPOINT_APPROX_ULPS) {
+                vars.swap(p, hi);
+                high = high.max(vars[hi].key);
+                hi += 1;
+                grew = true;
+            }
+            p += 1;
+        }
+        if !grew {
+            break;
+        }
+    }
+    partitioned += (n - (hi - lo)) as u64;
+    if hi - lo > 2 * KNAPSACK_WINDOW_MAX {
+        let below: i128 = vars[..lo].iter().map(|v| v.w_j as i128).sum();
+        let rest = residual.checked_sub(ActiveScalar::from(i64::try_from(below).ok()?))?;
+        let split = select_split_exact(&mut vars[lo..hi], rest)?;
+        return Some(Split {
+            end: lo + split.end,
+            partitioned: partitioned + split.partitioned,
+            sorted: split.sorted,
+        });
+    }
+    vars[lo..hi].sort_unstable_by(by_ratio);
+    Some(Split {
+        end: hi,
+        partitioned,
+        sorted: hi - lo,
+    })
+}
+
+/// Weighted selection on exact ratios, for a window of many equal or
+/// near-equal ones: a three-way partition around a pivot's ratio, keeping the
+/// part the fill ends in. When the fill ends among the variables equal to the
+/// pivot, their order is a tie order and they need no sort. Needs
+/// `residual > 0`; returns as [`select_split`] does.
+fn select_split_exact(vars: &mut [TransformedVar], residual: ActiveScalar) -> Option<Split> {
+    let (mut lo, mut hi) = (0, vars.len());
+    let mut below: i128 = 0;
+    let mut partitioned = 0;
+    while hi - lo > KNAPSACK_WINDOW_MAX {
+        partitioned += (hi - lo) as u64;
+        // The median of three as the pivot.
+        let (a, b, c) = (lo, lo + (hi - lo) / 2, hi - 1);
+        let pivot = vars[if by_ratio(&vars[a], &vars[b]).is_lt() {
+            if by_ratio(&vars[b], &vars[c]).is_lt() {
+                b
+            } else if by_ratio(&vars[a], &vars[c]).is_lt() {
+                c
+            } else {
+                a
+            }
+        } else if by_ratio(&vars[a], &vars[c]).is_lt() {
+            a
+        } else if by_ratio(&vars[b], &vars[c]).is_lt() {
+            c
+        } else {
+            b
+        }];
+        // [lo, lt) below the pivot, [lt, i) equal to it, [gt, hi) above it.
+        let (mut lt, mut i, mut gt) = (lo, lo, hi);
+        let (mut sum_lt, mut sum_eq): (i128, i128) = (0, 0);
+        while i < gt {
+            match by_ratio(&vars[i], &pivot) {
+                std::cmp::Ordering::Less => {
+                    sum_lt += vars[i].w_j as i128;
+                    vars.swap(lt, i);
+                    lt += 1;
+                    i += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    sum_eq += vars[i].w_j as i128;
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    gt -= 1;
+                    vars.swap(i, gt);
+                }
+            }
+        }
+        if fills(below + sum_lt, residual)? {
+            hi = lt;
+        } else if fills(below + sum_lt + sum_eq, residual)? {
+            return Some(Split {
+                end: gt,
+                partitioned,
+                sorted: 0,
+            });
+        } else {
+            below += sum_lt + sum_eq;
+            lo = gt;
+        }
+    }
+    vars[lo..hi].sort_unstable_by(by_ratio);
+    Some(Split {
+        end: hi,
+        partitioned,
+        sorted: hi - lo,
+    })
+}
+
 #[inline]
 fn ratio_parts(c_j: ActiveScalar, w_j: i64) -> Option<ActiveScalar> {
     if w_j == 0 {
@@ -733,8 +965,10 @@ mod tests {
 }
 
 #[cfg(test)]
-mod prefix_tests {
-    //! A long row ordered a prefix at a time against the row sorted whole:
+mod selection_tests {
+    //! A long row ordered by selection — a prefix at a time for a small
+    //! right-hand side, by weighted selection otherwise — against the row
+    //! sorted whole:
     //! the same dual price, and forcings that an exact oracle confirms. The
     //! forcings themselves need not agree — which variables are forced can
     //! depend on the order of ties at the split, as it already did with the
@@ -841,7 +1075,7 @@ mod prefix_tests {
         vars: &[KnapsackVar],
         rc_slack: Option<ActiveScalar>,
         residual: i64,
-        allow_prefix: bool,
+        allow_selection: bool,
     ) -> (ActiveScalar, Vec<(VarId, bool)>) {
         let mut buffers = KnapsackBuffers::default();
         let y_c = solve_knapsack_ordered(
@@ -850,15 +1084,15 @@ mod prefix_tests {
             ActiveScalar::from(residual),
             &mut TickCounter::unlimited(),
             &mut buffers,
-            allow_prefix,
+            allow_selection,
         );
         (y_c, buffers.forced().to_vec())
     }
 
     #[test]
-    fn prefix_ordering_prices_as_a_whole_sort_and_forces_soundly() {
+    fn selection_prices_as_a_whole_sort_and_forces_soundly() {
         let mut rng = Lcg(0x5eed);
-        for case in 0..60 {
+        for case in 0..240 {
             let n = 65 + rng.next(120) as usize;
             // Few distinct costs, so ties at the split are common.
             let cost_range = 1 + rng.next(20);
@@ -883,16 +1117,22 @@ mod prefix_tests {
                     c_j: ActiveScalar::from(c),
                 })
                 .collect();
-            let residual = rng.next(8) as i64;
+            // Below 8 the prefix orders the row; above it, weighted selection,
+            // with the fill anywhere in the row or past its end.
+            let residual = if rng.next(2) == 0 {
+                rng.next(8) as i64
+            } else {
+                rng.next(3 * n as u64) as i64
+            };
             let p = match rng.next(3) {
                 0 => None,
                 _ => Some(rng.next(4) as i64),
             };
             let rc_slack = p.map(ActiveScalar::from);
             let (y_whole, forced_whole) = solve(&vars, rc_slack, residual, false);
-            let (y_prefix, forced_prefix) = solve(&vars, rc_slack, residual, true);
-            assert_eq!(y_prefix, y_whole, "case {case}: dual price");
-            for (label, forced) in [("whole", &forced_whole), ("prefix", &forced_prefix)] {
+            let (y_selected, forced_selected) = solve(&vars, rc_slack, residual, true);
+            assert_eq!(y_selected, y_whole, "case {case}: dual price");
+            for (label, forced) in [("whole", &forced_whole), ("selected", &forced_selected)] {
                 for &(j, value) in forced {
                     assert!(
                         forcing_holds(&row, p, residual, j.0 as usize, value),

@@ -101,12 +101,12 @@ impl Slope {
 
 /// Distance, in units in the last place, beyond which two approximate steps
 /// decide their order (see [`sweep_breakpoints`]).
-const BREAKPOINT_APPROX_ULPS: u64 = 16;
+pub(crate) const BREAKPOINT_APPROX_ULPS: u64 = 16;
 
 /// An `f64` as a `u64` that orders as the `f64` does (negative values reversed
 /// below the positive ones), so that consecutive values differ by one.
 #[inline]
-fn f64_order_key(x: f64) -> u64 {
+pub(crate) fn f64_order_key(x: f64) -> u64 {
     let bits = x.to_bits();
     if bits >> 63 == 1 {
         !bits

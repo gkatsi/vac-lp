@@ -23,6 +23,12 @@ pub mod costs {
     /// prefix of smallest ratios, n = the row's length less the prefix's.
     /// 4.5 ns per variable on scpn2.
     pub const KNAPSACK_SELECT_ALPHA: u64 = 5;
+    /// Knapsack weighted selection: α per variable passed over, n = the part's
+    /// length summed over the partitioning rounds, plus the variables outside
+    /// the window that the margin pass reads (or the row's length, for a row
+    /// found to have one ratio). 5.4 ns per variable on pb-fit2d, n3div36,
+    /// supportcase19 and KE_610_007.
+    pub const KNAPSACK_PARTITION_ALPHA: u64 = 5;
     /// The two passes the knapsack makes over every variable on every call —
     /// the sign transform on the way in, the reduced-cost pricing loop on the
     /// way out. One constant covers both deliberately: they run the same
