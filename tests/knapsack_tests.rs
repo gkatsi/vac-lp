@@ -350,30 +350,31 @@ fn soplex_exact_forced_values(
 
 #[test]
 fn empty_vars_residual_zero() {
-    // No variables, residual=0. y_c=0, no forcings.
+    // No variables, residual=0. step=0, no forcings.
     let res = solve_knapsack(&[], Some(r(0)), r(0), &mut ticks());
-    assert_eq!(res.y_c, r(0));
+    assert_eq!(res.step, r(0));
     assert!(res.forced.is_empty());
 }
 
 #[test]
 fn single_var_is_split_not_forced() {
     // a=1, c=1, rc_slack=2, residual=1
-    // ratio c/a = 1 < rc_slack=2 → x0 is the split variable.
-    // y_c = ratio at split = 1.
-    // rc_knapsack(x0) = 1 - 1*1 = 0 → at split, not forced.
+    // x0 is the split and fills the row exactly, with nothing after it: the
+    // optimal steps are [1, ∞), and the step returned is 1. The row needs x0,
+    // so it is forced to 1 (its reduced cost is negative past the split).
     let res = solve_knapsack(&[var(0, 1, r(1))], Some(r(2)), r(1), &mut ticks());
-    assert_eq!(res.y_c, r(1));
-    assert!(res.forced.is_empty());
+    assert_eq!(res.step, r(1));
+    assert_eq!(res.forced, vec![(VarId(0), true)]);
 }
 
 #[test]
 fn single_var_above_slack_forced_to_zero() {
     // a=1, c=3, rc_slack=2, residual=0.
-    // remaining=0 → slack boundary. y_c=2.
-    // rc_knapsack(x0) = 3 - 2*1 = 1 > 0 → forced to 0.
+    // The row is satisfied at no cost: the optimal steps are [-2, 3], which
+    // hold 0, so the current multiplier is optimal and the step is 0.
+    // At -2, rc_knapsack(x0) = 3 + 2 > 0 → forced to 0.
     let res = solve_knapsack(&[var(0, 1, r(3))], Some(r(2)), r(0), &mut ticks());
-    assert_eq!(res.y_c, r(2));
+    assert_eq!(res.step, r(0));
     assert_eq!(res.forced, vec![(VarId(0), false)]);
 }
 
@@ -381,10 +382,10 @@ fn single_var_above_slack_forced_to_zero() {
 fn single_var_required_is_split() {
     // a=1, c=3, rc_slack=2, residual=1.
     // lhs_max=1=residual: x0 is the only way to fill; it is the split variable.
-    // y_c=3, rc_knapsack=0 → not forced.
+    // The optimal steps are [3, ∞): step 3, and x0 is forced to 1.
     let res = solve_knapsack(&[var(0, 1, r(3))], Some(r(2)), r(1), &mut ticks());
-    assert_eq!(res.y_c, r(3));
-    assert!(res.forced.is_empty());
+    assert_eq!(res.step, r(3));
+    assert_eq!(res.forced, vec![(VarId(0), true)]);
 }
 
 // ── Multi-variable examples ───────────────────────────────────────────────────
@@ -393,27 +394,25 @@ fn single_var_required_is_split() {
 fn two_vars_one_forced() {
     // a=[1,1], c=[1,3], rc_slack=2, residual=1
     // Sorted by ratio: x0 (ratio=1) < x1 (ratio=3).
-    // x0 ratio 1 < rc_slack 2 → set x0=1. Residual satisfied.
-    // y_c = ratio at split = 1.
-    // rc_knapsack(x0) = 1 - 1*1 = 0  (not forced either way — at split)
-    // rc_knapsack(x1) = 3 - 1*1 = 2 > 0 → forced to 0.
+    // x0 fills the row exactly, so the optimal steps are [1, 3]; step 1.
+    // At 3, rc_knapsack(x0) = 1 - 3 < 0 → forced to 1.
+    // At 1, rc_knapsack(x1) = 3 - 1 > 0 → forced to 0.
     let res = solve_knapsack(
         &[var(0, 1, r(1)), var(1, 1, r(3))],
         Some(r(2)),
         r(1),
         &mut ticks(),
     );
-    assert_eq!(res.y_c, r(1));
-    // x1 forced to 0, x0 is split (rc_knapsack=0, not forced)
+    assert_eq!(res.step, r(1));
     assert!(res.forced.contains(&(VarId(1), false)));
-    assert!(!res.forced.iter().any(|&(id, _)| id == VarId(0)));
+    assert!(res.forced.contains(&(VarId(0), true)));
 }
 
 #[test]
 fn all_vars_below_slack_price_forced_to_one() {
     // a=[1,1,1], c=[1,1,1], rc_slack=2, residual=2
     // All ratios = 1 < rc_slack = 2. Greedily set all to 1: fills 3 > 2.
-    // Split at some variable; y_c = 1.
+    // Split at some variable; step 1.
     // After filling 2, split variable has rc_knapsack = 0.
     let res = solve_knapsack(
         &[var(0, 1, r(1)), var(1, 1, r(1)), var(2, 1, r(1))],
@@ -421,13 +420,13 @@ fn all_vars_below_slack_price_forced_to_one() {
         r(2),
         &mut ticks(),
     );
-    assert_eq!(res.y_c, r(1));
+    assert_eq!(res.step, r(1));
 }
 
 #[test]
 fn slack_absorbs_all() {
     // a=[1,1], c=[3,4], rc_slack=2, residual=0.
-    // remaining=0 → slack boundary. y_c=2.
+    // Satisfied at no cost: the optimal steps are [-2, 3]; step 0.
     // Both forced to 0.
     let res = solve_knapsack(
         &[var(0, 1, r(3)), var(1, 1, r(4))],
@@ -435,7 +434,7 @@ fn slack_absorbs_all() {
         r(0),
         &mut ticks(),
     );
-    assert_eq!(res.y_c, r(2));
+    assert_eq!(res.step, r(0));
     assert!(res.forced.contains(&(VarId(0), false)));
     assert!(res.forced.contains(&(VarId(1), false)));
 }
@@ -443,10 +442,11 @@ fn slack_absorbs_all() {
 // ── Equality constraint (rc_slack = None = +∞) ───────────────────────────────
 
 #[test]
-fn equality_y_c_positive() {
+fn equality_step_positive() {
     // Equality: no slack. a=[1,1], c=[1,3], residual=1.
     // Sorted by ratio: x0(1), x1(3). No slack boundary.
-    // Set x0=1 → fills 1 = residual. Split at x0, y_c = 1.
+    // Set x0=1 → fills 1 = residual. Split at x0; the optimal steps are
+    // [1, 3], step 1.
     // rc_knapsack(x1) = 3 - 1*1 = 2 > 0 → forced to 0.
     let res = solve_knapsack(
         &[var(0, 1, r(1)), var(1, 1, r(3))],
@@ -454,45 +454,45 @@ fn equality_y_c_positive() {
         r(1),
         &mut ticks(),
     );
-    assert_eq!(res.y_c, r(1));
+    assert_eq!(res.step, r(1));
     assert!(res.forced.contains(&(VarId(1), false)));
 }
 
 #[test]
-fn equality_y_c_negative() {
+fn equality_step_negative() {
     // Equality: no slack. a=[1,1], c=[-1,-1], residual=1.
     // c/a ratio = -1 for both. No slack boundary.
     // Both have negative cost → always prefer to set to 1.
     // Setting both to 1 gives LHS=2 > residual=1. Need fractional.
-    // y_c = -1 (split variable ratio). Both rc_knapsack = -1 - (-1)*1 = 0.
-    // Actually with residual=1, we need exactly 1 unit.
-    // After filling residual with one variable (x0=1), remaining = 0.
-    // y_c = c_j/a_j at split = -1. x1: rc_knapsack = -1 - (-1)*1 = 0 → not forced.
+    // The tied split takes weight 2 > residual, so the only optimal step is
+    // the split ratio, -1: lowering the multiplier by 1 gains. Neither
+    // variable is forced (both rc_knapsack = 0).
     let res = solve_knapsack(
         &[var(0, 1, r(-1)), var(1, 1, r(-1))],
         None,
         r(1),
         &mut ticks(),
     );
-    assert_eq!(res.y_c, r(-1));
+    assert_eq!(res.step, r(-1));
 }
 
 #[test]
-fn equality_y_c_negative_forces_one() {
+fn equality_zero_step_forces_one() {
     // Equality: a=[1,1], c=[-2, 1], residual=1.
     // Ratios: x0=-2, x1=1. Sorted: x0(-2) < x1(1).
-    // No slack. Set x0=1 → fills 1 = residual. y_c = -2.
-    // rc_knapsack(x1) = 1 - (-2)*1 = 3 > 0 → forced to 0.
-    // rc_knapsack(x0) = -2 - (-2)*1 = 0 → split, not forced.
+    // No slack. Set x0=1 → fills 1 = residual exactly, so the optimal steps
+    // are [-2, 1]. They hold 0: step 0.
+    // At -2, rc_knapsack(x1) = 1 + 2 > 0 → forced to 0.
+    // At 1, rc_knapsack(x0) = -2 - 1 < 0 → forced to 1.
     let res = solve_knapsack(
         &[var(0, 1, r(-2)), var(1, 1, r(1))],
         None,
         r(1),
         &mut ticks(),
     );
-    assert_eq!(res.y_c, r(-2));
+    assert_eq!(res.step, r(0));
     assert!(res.forced.contains(&(VarId(1), false)));
-    assert!(!res.forced.iter().any(|&(id, _)| id == VarId(0)));
+    assert!(res.forced.contains(&(VarId(0), true)));
 }
 
 // ── Fractional rational costs ─────────────────────────────────────────────────
@@ -509,7 +509,7 @@ fn fractional_rc_slack() {
         r(1),
         &mut ticks(),
     );
-    assert_eq!(res.y_c, rat(1, 2));
+    assert_eq!(res.step, rat(1, 2));
     assert!(res.forced.contains(&(VarId(1), false)));
 }
 
@@ -559,7 +559,7 @@ fn mixed_sign_zero_balance_uses_zero_dual_price() {
         r(0),
         &mut ticks(),
     );
-    assert_eq!(res.y_c, r(0));
+    assert_eq!(res.step, r(0));
     assert!(res.forced.is_empty());
 }
 
@@ -574,7 +574,7 @@ fn mixed_sign_active_slack_keeps_slack_dual_price() {
         r(-2),
         &mut ticks(),
     );
-    assert_eq!(res.y_c, r(0));
+    assert_eq!(res.step, r(0));
     assert_eq!(res.forced, vec![(VarId(1), true)]);
 }
 
@@ -596,7 +596,7 @@ fn mixed_sign_fractional_split_uses_fractional_ratio() {
         r(1),
         &mut ticks(),
     );
-    assert_eq!(res.y_c, rat(1, 2));
+    assert_eq!(res.step, rat(1, 2));
     assert_eq!(res.forced, vec![(VarId(0), false)]);
 }
 
@@ -627,7 +627,7 @@ fn complemented_fractional_equality_returns_split_without_forcing() {
     // variable is fractional. solve_knapsack must return the split price and
     // must not force the variable.
     let res = solve_knapsack(&[var(0, -3, r(-3))], None, r(-2), &mut ticks());
-    assert_eq!(res.y_c, r(1));
+    assert_eq!(res.step, r(1));
     assert!(res.forced.is_empty());
 }
 
@@ -639,7 +639,7 @@ fn complemented_fractional_inequality_returns_split_without_forcing() {
     // The unique LP optimum is x=2/3, s=0. The complemented variable is the
     // split variable and must not be forced to a bound.
     let res = solve_knapsack(&[var(0, -3, r(-3))], Some(r(0)), r(-2), &mut ticks());
-    assert_eq!(res.y_c, r(1));
+    assert_eq!(res.step, r(1));
     assert!(res.forced.is_empty());
 }
 
@@ -779,7 +779,7 @@ fn complemented_split_still_forces_non_complemented_var_when_sound() {
         res.forced.contains(&(VarId(1), false)),
         "expected x1=0 forcing, got {:?} with y_c={:?}",
         res.forced,
-        res.y_c
+        res.step
     );
     assert_forcings_match_all_optima(&[var(0, -3, r(-5)), var(1, 1, r(2))], Some(r(0)), r(-2));
 }
@@ -801,7 +801,7 @@ fn complemented_exact_fill_still_forces_non_complemented_var_when_sound() {
         res.forced.contains(&(VarId(1), false)),
         "expected x1=0 forcing, got {:?} with y_c={:?}",
         res.forced,
-        res.y_c
+        res.step
     );
     assert_forcings_match_all_optima(&[var(0, -3, r(-5)), var(1, 1, r(2))], Some(r(0)), r(0));
 }
@@ -936,7 +936,7 @@ fn debug_sweep_isolate() {
                                         idx,
                                         forced_val as u8,
                                         optima,
-                                        res.y_c
+                                        res.step
                                     );
                                 }
                             }
@@ -1062,7 +1062,7 @@ fn result_independent_of_input_order() {
     let v2 = vec![var(2, 1, r(2)), var(0, 1, r(1)), var(1, 1, r(3))];
     let r1 = solve_knapsack(&v1, Some(r(4)), r(1), &mut ticks());
     let r2 = solve_knapsack(&v2, Some(r(4)), r(1), &mut ticks());
-    assert_eq!(r1.y_c, r2.y_c);
+    assert_eq!(r1.step, r2.step);
     let mut f1: Vec<_> = r1.forced.clone();
     let mut f2: Vec<_> = r2.forced.clone();
     f1.sort();
@@ -1085,6 +1085,6 @@ fn worked_example_initial_propagation() {
         r(1),
         &mut ticks(),
     );
-    assert_eq!(res.y_c, r(0));
+    assert_eq!(res.step, r(0));
     assert!(res.forced.is_empty());
 }

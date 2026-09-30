@@ -5,8 +5,12 @@
 //!   s.t. Σ a_j x_j  -  s  =  residual,   0 ≤ x_j ≤ 1,   s ≥ 0
 //!
 //! For equality constraints, `rc_slack = None` (no slack variable).
-//! The dual multiplier `y_c` equals the ratio at the split variable,
-//! or `rc_slack` when the optimum sits on the active slack boundary.
+//!
+//! The costs `c_j` are net of every multiplier, the row's own included, so the
+//! LP's dual is a *change* `t` to the row's multiplier, bounded below by
+//! `−rc_slack` for an inequality. Its optimal values form an interval; the
+//! solver returns the point of it nearest zero, and forces every variable that
+//! takes the same value in all optimal solutions of the row.
 //!
 //! Mixed-sign rows are handled by a local change of variables. Every negative
 //! coefficient `-a x` is rewritten as `a xbar - a` with `xbar = 1 - x`. This
@@ -25,7 +29,7 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
     costs::{
-        KNAPSACK_FALLBACK_ALPHA, KNAPSACK_LINEAR_ALPHA, KNAPSACK_PARTITION_ALPHA,
+        KNAPSACK_INTERVAL_ALPHA, KNAPSACK_LINEAR_ALPHA, KNAPSACK_PARTITION_ALPHA,
         KNAPSACK_SCAN_ALPHA, KNAPSACK_SELECT_ALPHA, KNAPSACK_SORT_ALPHA,
     },
 };
@@ -47,7 +51,8 @@ pub struct KnapsackVar {
 }
 
 pub struct KnapsackResult {
-    pub y_c: ActiveScalar,
+    /// The least change to the row's multiplier that attains its optimum.
+    pub step: ActiveScalar,
     /// `true` = force to 1 (rc_knapsack < 0); `false` = force to 0 (rc_knapsack > 0).
     pub forced: Vec<(VarId, bool)>,
 }
@@ -84,7 +89,6 @@ struct TransformedVar {
     /// cross-multiplication helpers, so a `None` here no longer mis-sorts the
     /// variable as it did before.
     ratio: Option<ActiveScalar>,
-    chosen: bool,
     /// The ratio's approximate order key, set only by [`select_split`].
     key: u64,
 }
@@ -96,16 +100,19 @@ pub fn solve_knapsack(
     ticks: &mut TickCounter,
 ) -> KnapsackResult {
     let mut buffers = KnapsackBuffers::default();
-    let y_c = solve_knapsack_with_buffers(vars, rc_slack, residual, ticks, &mut buffers);
+    let step = solve_knapsack_with_buffers(vars, rc_slack, residual, ticks, &mut buffers);
     KnapsackResult {
-        y_c,
+        step,
         forced: buffers.forced,
     }
 }
 
 /// Allocation-free knapsack solve for the propagation hot path.
 ///
-/// Returns the dual multiplier `y_c`; forcings are written into
+/// Returns the least change to the row's multiplier that attains the optimum
+/// of the row's LP (positive: raising it gains bound; negative: lowering it
+/// does; zero: the current multiplier is optimal for the row, or the row is
+/// infeasible). Forcings are written into
 /// `buffers.forced` (cleared on entry), readable via [`KnapsackBuffers::forced`].
 pub fn solve_knapsack_with_buffers(
     vars: &[KnapsackVar],
@@ -135,11 +142,11 @@ fn solve_knapsack_ordered(
     for v in vars {
         if v.a_j < 0 {
             let Some(w_j) = v.a_j.checked_neg() else {
-                return rc_slack.unwrap_or_else(ActiveScalar::zero);
+                return ActiveScalar::zero();
             };
             let Some(next_residual) = transformed_residual.checked_add(ActiveScalar::from(w_j))
             else {
-                return rc_slack.unwrap_or_else(ActiveScalar::zero);
+                return ActiveScalar::zero();
             };
             transformed_residual = next_residual;
             buffers.transformed.push(TransformedVar {
@@ -148,7 +155,6 @@ fn solve_knapsack_ordered(
                 c_j: -v.c_j,
                 complemented: true,
                 ratio: ratio_parts(-v.c_j, w_j),
-                chosen: false,
                 key: 0,
             });
         } else {
@@ -158,7 +164,6 @@ fn solve_knapsack_ordered(
                 c_j: v.c_j,
                 complemented: false,
                 ratio: ratio_parts(v.c_j, v.a_j),
-                chosen: false,
                 key: 0,
             });
         }
@@ -183,12 +188,11 @@ fn solve_positive_knapsack(
     allow_selection: bool,
 ) -> ActiveScalar {
     debug_assert!(vars.iter().all(|v| v.w_j >= 0));
-    let has_complements = vars.iter().any(|v| v.complemented);
 
-    // Four passes over the variables happen between here and the return, and
+    // Five passes over the variables happen between here and the return, and
     // they do not share a shape: the ordering, two unconditionally linear
-    // passes, the scan, which stops early, and the fallback, which runs only on
-    // a branch. Charging them under a single name is what made the old
+    // passes (the change of variables and the forcings), the scan, which stops
+    // early, and the interval pass, which runs whenever the row is feasible. Charging them under a single name is what made the old
     // `knapsack_sort` constant fit no instance but the one it was fitted on.
     // The charges are placed where the work is known to have happened — the
     // linear passes are certain from here, the others are charged after they
@@ -278,263 +282,168 @@ fn solve_positive_knapsack(
         len
     };
     let zero = ActiveScalar::zero();
-    let mut remaining = residual;
-    let mut y_c: Option<Price> = None;
-    let mut split_idx: Option<usize> = None;
-    let mut phase_b_used = false;
-    let mut exact_fill_ratio: Option<Price> = None;
-    let mut exact_fill_complemented = false;
+    forced.clear();
 
-    // ── Greedy scan ────────────────────────────────────────────────────────
+    // ── The dual ───────────────────────────────────────────────────────────
     //
-    // Phase A (remaining > 0): fill by increasing ratio until the knapsack
-    // is full. The variable whose weight exceeds the remaining capacity is
-    // the split variable.
+    // The LP dual of the row is `max_t g(t)`, where
+    //   g(t) = t·R − Σ_j max(0, t·w_j − c_j),
+    // over `t ≥ −rc_slack` for an inequality (the multiplier stays
+    // non-negative) and over all `t` for an equality. `t` is the change to the
+    // row's multiplier: the costs `c_j` already carry the current one. `g` is
+    // concave and piecewise linear with breakpoints at the ratios `c_j/w_j`,
+    // and its right slope at `t` is `R − Σ_{c_j/w_j ≤ t} w_j`. The maximizers
+    // form an interval `[lo, hi]`, found by the greedy fill:
     //
-    // Phase B (remaining ≤ 0, inequality only): the constraint is satisfied
-    // and slack absorbs the excess. A variable is still worth adding if its
-    // cost savings exceed the additional slack penalty:
-    //   c_j + rc_slack · w_j < 0   ⟺   ratio_j < −rc_slack.
-    // At the boundary the dual equals −rc_slack.
+    // - `lo` is the split ratio, the smallest at which the weight taken in
+    //   order of ratio reaches `R` (`−∞` when `R ≤ 0`);
+    // - `hi` is the split ratio again when the weight up to and including its
+    //   ties exceeds `R`, and the next larger ratio when it meets `R` exactly
+    //   (`+∞` when there is none; `−∞` when `R < 0`, `min ratio` when `R = 0`);
+    // - an inequality raises both to `−rc_slack` if they lie below it.
     //
-    // After exact fill (remaining = 0) with an inequality, the scan
-    // continues into Phase B so that cheap-enough variables are not missed.
-    let mut scanned: u64 = 0;
-    'scan: for i in 0..vars.len() {
-        if i == sorted_upto {
-            sorted_upto = extend(vars, sorted_upto);
-        }
-        let v = &mut vars[i];
-        scanned += 1;
-        let contribution = ActiveScalar::from(v.w_j);
+    // When the weight never reaches `R` the row is infeasible and `g` has no
+    // maximum; that cannot happen at a bound-consistency fixpoint, and the
+    // solver then claims nothing.
 
-        if remaining > zero {
-            // Phase A: fill the knapsack.
-            if contribution > remaining {
-                if let Some(sp) = rc_slack {
-                    // Beneficial iff ratio + rc_slack ≤ 0, tested without
-                    // materializing the division.
-                    let beneficial_via_slack =
-                        ratio_plus_slack_cmp_zero(v.c_j, v.w_j, sp).is_some_and(|ord| ord.is_le());
-                    if beneficial_via_slack {
-                        v.chosen = true;
-                        remaining -= contribution;
-                        phase_b_used = true;
-                        continue 'scan;
-                    }
-                }
-                // Split variable: the dual equals its ratio.
-                y_c = Some(Price::of(v));
-                split_idx = Some(i);
-                break 'scan;
+    // The split, by the greedy scan in order of ratio.
+    let mut split: Option<Price> = None;
+    if residual > zero {
+        let mut remaining = residual;
+        let mut scanned: u64 = 0;
+        for i in 0..vars.len() {
+            if i == sorted_upto {
+                sorted_upto = extend(vars, sorted_upto);
             }
-            v.chosen = true;
-            remaining -= contribution;
-            if remaining == zero {
-                match rc_slack {
-                    None => {
-                        // Equality: exact fill is the split.
-                        y_c = Some(Price::of(v));
-                        split_idx = Some(i);
-                        break 'scan;
-                    }
-                    Some(_) => {
-                        // Inequality: remember the exact-fill ratio and
-                        // continue to Phase B — there may be variables
-                        // cheap enough to include via slack.
-                        exact_fill_ratio = Some(Price::of(v));
-                        exact_fill_complemented = v.complemented;
-                    }
-                }
-            }
-        } else {
-            // Phase B: remaining ≤ 0, slack absorbs excess.
-            match rc_slack {
-                None => break 'scan,
-                Some(sp) => {
-                    if v.complemented {
-                        continue;
-                    }
-                    // Beneficial iff ratio + rc_slack < 0, tested without
-                    // materializing the division.
-                    let beneficial =
-                        ratio_plus_slack_cmp_zero(v.c_j, v.w_j, sp).is_some_and(|ord| ord.is_lt());
-                    if beneficial {
-                        v.chosen = true;
-                        remaining -= contribution;
-                        phase_b_used = true;
-                    } else {
-                        // Phase B boundary: only set y_c = −rc_slack when
-                        // Phase B actually changed the solution (added vars
-                        // or remaining was already negative from the start).
-                        // Otherwise the exact-fill solution from Phase A is
-                        // optimal and y_c comes from its interval.
-                        if phase_b_used || (remaining < zero && exact_fill_ratio.is_none()) {
-                            y_c = Some(Price::value(-sp));
-                        }
-                        // When Phase A exact-filled but Phase B added nothing,
-                        // the dual lies in an interval; fall through to the
-                        // interval computation in the fallback.
-                        break 'scan;
-                    }
-                }
+            scanned += 1;
+            remaining -= ActiveScalar::from(vars[i].w_j);
+            if remaining <= zero {
+                split = Some(Price::of(&vars[i]));
+                break;
             }
         }
-    }
-
-    charge_span!(
-        ticks,
-        KNAPSACK_SCAN_ALPHA * scanned,
-        "knapsack_scan",
-        items = scanned
-    );
-
-    // ── Determine y_c ──────────────────────────────────────────────────────
-    let used_fallback = y_c.is_none();
-    let mut exact_fill_force_split: Option<Price> = None;
-    let y_c = y_c.unwrap_or_else(|| {
-        // When Phase B added variables or remaining was negative from the
-        // start (without exact fill), the slack is active and the dual is −rc_slack.
-        if (phase_b_used || (remaining < zero && exact_fill_ratio.is_none()))
-            && let Some(sp) = rc_slack
-        {
-            return Price::value(-sp);
-        }
-
-        // Reconstruct y_c from the dual-feasibility interval.
-        //
-        // Lower bounds on y: chosen variable ratios (y ≥ ratio for chosen),
-        //   exact_fill_ratio if from a non-complemented variable.
-        // Upper bounds on y: unchosen variable ratios, rc_slack.
-        //   rc_slack caps y_c to avoid false LpDual conflicts.
-        // Complemented variables are excluded — their chosen/unchosen status
-        // was artificially restricted by the Phase B skip.
-        let exact_fill_inactive_slack =
-            exact_fill_ratio.is_some() && remaining == zero && !phase_b_used;
-        let mut lower: Option<Price> = None;
-        let mut upper: Option<Price> = if exact_fill_inactive_slack {
-            None
-        } else {
-            rc_slack.map(Price::value)
-        };
-
-        // The exact-fill ratio (if from a non-complemented variable) is the
-        // ratio of the last fully-included variable and provides a lower bound.
-        if let Some(efr) = exact_fill_ratio
-            && !exact_fill_complemented
-        {
-            lower = Some(efr);
-        }
-
-        for v in vars.iter() {
-            if v.complemented {
-                continue;
-            }
-            let r_i = Price::of(v);
-            if v.chosen {
-                lower = Some(match lower {
-                    Some(prev) => prev.max(r_i),
-                    None => r_i,
-                });
-            } else if exact_fill_inactive_slack {
-                let phase_b_neutral_or_better = rc_slack
-                    .and_then(|sp| ratio_plus_slack_cmp_zero(v.c_j, v.w_j, sp))
-                    .is_some_and(|ord| ord.is_le());
-                if phase_b_neutral_or_better {
-                    upper = Some(match upper {
-                        Some(prev) => prev.min(r_i),
-                        None => r_i,
-                    });
-                }
-            } else {
-                upper = Some(match upper {
-                    Some(prev) => prev.min(r_i),
-                    None => r_i,
-                });
-            }
-        }
-
-        if exact_fill_inactive_slack {
-            exact_fill_force_split = exact_fill_ratio.or(lower);
-            return upper.or(lower).unwrap_or(Price::value(zero));
-        }
-
-        match (upper, lower) {
-            (Some(u), Some(l)) if l.cmp(&u).is_gt() => {
-                // Degenerate interval: the chosen variables' lower bound
-                // exceeds the upper bound (e.g. from rc_slack). The true
-                // dual is at least `lower`; report it so propagation can
-                // detect the LpDual conflict.
-                l
-            }
-            (Some(u), _) => u,
-            (None, Some(l)) => l,
-            (None, None) => Price::value(zero),
-        }
-    });
-
-    if used_fallback {
         charge_span!(
             ticks,
-            KNAPSACK_FALLBACK_ALPHA * n,
-            "knapsack_fallback",
-            items = n
+            KNAPSACK_SCAN_ALPHA * scanned,
+            "knapsack_scan",
+            items = scanned
         );
+        if split.is_none() {
+            return zero;
+        }
     }
 
-    // Fallback / Phase-B / complemented-split prices do not in general pin the
-    // reduced-cost sign of complemented literals. Keep the old conservative
-    // rule there, but still allow the degenerate single-variable complemented
-    // case, which has no ambiguity. Also suppress complemented forcing from a
-    // non-complemented split when fully taking that split variable and paying
-    // slack is equally good.
-    let complemented_count = vars.iter().filter(|v| v.complemented).count();
-    let single_complemented_var = vars.len() == 1 && complemented_count == 1;
-    let non_complemented_split_has_slack_alternative = split_idx
-        .filter(|&i| !vars[i].complemented)
-        .zip(rc_slack)
-        .and_then(|(i, sp)| ratio_plus_slack_cmp_zero(vars[i].c_j, vars[i].w_j, sp))
-        .is_some_and(|ord| ord.is_le());
-    let suppress_complement_forcing = has_complements
-        && (non_complemented_split_has_slack_alternative
-            || ((used_fallback
-                || phase_b_used
-                || split_idx.is_some_and(|i| vars[i].complemented))
-                && !single_complemented_var));
-    forced.clear();
-    for v in vars.iter() {
-        if suppress_complement_forcing && v.complemented {
-            continue;
-        }
-        let y_forcing = if let Some(split) = exact_fill_force_split {
-            let phase_b_neutral = rc_slack
-                .and_then(|sp| ratio_plus_slack_cmp_zero(v.c_j, v.w_j, sp))
-                .is_some_and(|ord| ord.is_eq());
-            if Price::of(v).cmp(&split).is_eq() || phase_b_neutral {
-                continue;
+    // The rest of the interval needs the weight tied at the split and the
+    // next ratio above it, which the ordering does not provide past the scan:
+    // one pass over the row.
+    charge_span!(
+        ticks,
+        KNAPSACK_INTERVAL_ALPHA * n,
+        "knapsack_interval",
+        items = n
+    );
+    let (lo, hi) = if let Some(s) = split {
+        let mut up_to_split: i128 = 0;
+        let mut next: Option<Price> = None;
+        for v in vars.iter() {
+            let r = Price::of(v);
+            if r.cmp(&s).is_le() {
+                up_to_split += v.w_j as i128;
+            } else {
+                next = Some(next.map_or(r, |nx| nx.min(r)));
             }
-            split
-        } else if single_complemented_var && used_fallback && v.complemented {
-            rc_slack.map_or_else(|| Price::of(v), |sp| Price::value(-sp))
+        }
+        let exact = i64::try_from(up_to_split)
+            .ok()
+            .is_some_and(|w| ActiveScalar::from(w) == residual);
+        let hi = if exact {
+            next.map_or(End::PosInf, End::At)
         } else {
-            y_c
+            End::At(s)
         };
-        match y_forcing.reduced_cost_sign(v.c_j, v.w_j) {
-            Some(std::cmp::Ordering::Greater) => forced.push((v.id, v.complemented)),
-            Some(std::cmp::Ordering::Less) => forced.push((v.id, !v.complemented)),
-            _ => {}
+        (End::At(s), hi)
+    } else if residual == zero {
+        let min = vars.iter().map(Price::of).reduce(Price::min);
+        (End::NegInf, min.map_or(End::PosInf, End::At))
+    } else {
+        (End::NegInf, End::NegInf)
+    };
+    let (lo, hi) = match rc_slack {
+        Some(sp) => {
+            let floor = Price::value(-sp);
+            (lo.max_price(floor), hi.max_price(floor))
+        }
+        // An equality with `R < 0` is infeasible.
+        None if hi == End::NegInf => return zero,
+        None => (lo, hi),
+    };
+
+    // Every optimal solution of the row sets `x_j = 1` when some optimal dual
+    // prices it below its ratio, `c_j − t·w_j < 0` for a `t` in the interval,
+    // and `x_j = 0` when some prices it above (strict complementarity).
+    // Testing the two ends covers the interval: no ratio lies strictly inside.
+    for v in vars.iter() {
+        let to_one = match hi {
+            End::PosInf => v.w_j > 0 || v.c_j < zero,
+            End::At(t) => t.reduced_cost_sign(v.c_j, v.w_j).is_some_and(|o| o.is_lt()),
+            End::NegInf => false,
+        };
+        let to_zero = match lo {
+            End::NegInf => v.w_j > 0 || v.c_j > zero,
+            End::At(t) => t.reduced_cost_sign(v.c_j, v.w_j).is_some_and(|o| o.is_gt()),
+            End::PosInf => false,
+        };
+        debug_assert!(!(to_one && to_zero));
+        if to_one {
+            forced.push((v.id, !v.complemented));
+        } else if to_zero {
+            forced.push((v.id, v.complemented));
         }
     }
 
-    // The price is exact; the value returned may not be (a non-dyadic ratio
-    // on the dyadic backend). It is rounded down: every caller reads `y_c`
-    // conservatively from below — an LP-dual conflict needs `y_c` above the
-    // row's multiplier, F∅IC steps the multiplier up to it, and a forcing
-    // needs it above θ — so a smaller value can miss one of these but never
-    // claims one that is not there. Only an overflow of the rounding itself
-    // falls back to the multiplier, which claims nothing at all.
-    y_c.floor_value()
-        .unwrap_or_else(|| rc_slack.unwrap_or(zero))
+    // The step returned is the point of the interval nearest zero: the least
+    // change to the multiplier that attains the row's optimum. It may not be
+    // representable (a non-dyadic ratio on the dyadic backend), and is then
+    // rounded toward zero: every caller reads it conservatively — a positive
+    // step as a gain, a negative one as a gain from lowering — so a smaller
+    // magnitude can miss one of these but never claims one that is not there.
+    // An overflow of the rounding claims nothing at all.
+    match (lo, hi) {
+        (End::At(l), _) if l.cmp(&Price::value(zero)).is_gt() => l.floor_value().unwrap_or(zero),
+        (_, End::At(h)) if h.cmp(&Price::value(zero)).is_lt() => {
+            h.neg().floor_value().map_or(zero, |v| -v)
+        }
+        _ => zero,
+    }
+}
+
+/// An end of the interval of optimal dual steps.
+#[derive(Clone, Copy, Debug)]
+enum End {
+    NegInf,
+    At(Price),
+    PosInf,
+}
+
+impl PartialEq for End {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (End::NegInf, End::NegInf) | (End::PosInf, End::PosInf) => true,
+            (End::At(a), End::At(b)) => a.cmp(b).is_eq(),
+            _ => false,
+        }
+    }
+}
+
+impl End {
+    /// `max(self, p)`.
+    fn max_price(self, p: Price) -> Self {
+        match self {
+            End::NegInf => End::At(p),
+            End::At(a) => End::At(a.max(p)),
+            End::PosInf => End::PosInf,
+        }
+    }
 }
 
 /// A dual price held exactly as the fraction `num / den` (`den >= 0`), where
@@ -555,6 +464,14 @@ impl Price {
             num: v.c_j,
             den: v.w_j,
             value: v.ratio,
+        }
+    }
+
+    fn neg(self) -> Self {
+        Self {
+            num: -self.num,
+            den: self.den,
+            value: self.value.map(|v| -v),
         }
     }
 
@@ -862,31 +779,12 @@ fn cmp_ratio(c_a: ActiveScalar, w_a: i64, c_b: ActiveScalar, w_b: i64) -> std::c
     }
 }
 
-/// Sign of `c/w + sp` (the "ratio plus slack" test) **without dividing**.
-///
-/// For `w > 0`, `c/w + sp ⋚ 0 ⟺ c + sp·w ⋚ 0`. A zero weight denotes `+∞`, so
-/// the sum is positive (`Greater`). Returns `None` on overflow, which the
-/// callers treat as "not beneficial" — matching the old
-/// `ratio.checked_add(sp).is_some_and(..)`.
-fn ratio_plus_slack_cmp_zero(
-    c: ActiveScalar,
-    w: i64,
-    sp: ActiveScalar,
-) -> Option<std::cmp::Ordering> {
-    if w == 0 {
-        return Some(std::cmp::Ordering::Greater);
-    }
-    let sum = c.checked_add(sp.checked_mul_int(w)?)?;
-    Some(sum.cmp(&ActiveScalar::zero()))
-}
-
 #[cfg(all(test, not(feature = "dyadic")))]
 mod tests {
     //! Equivalence of the division-free helpers with the materialized ratio.
     //!
     //! On the `Rational` backend `ratio_parts` never blocks, so it is an exact
-    //! oracle for the cross-multiplication used by `cmp_ratio` /
-    //! `ratio_plus_slack_cmp_zero`. These assert the two agree, locking in the
+    //! oracle for the cross-multiplication used by `cmp_ratio`. These assert the two agree, locking in the
     //! property the dyadic backend relies on (where the oracle would block).
     use super::*;
     use crate::rational::rat;
@@ -942,33 +840,6 @@ mod tests {
         assert_eq!(cmp_ratio(rat(999, 1), 1, rat(1, 1), 0), Ordering::Less);
         assert_eq!(cmp_ratio(rat(1, 1), 0, rat(5, 1), 0), Ordering::Equal);
     }
-
-    #[test]
-    fn ratio_plus_slack_sign_matches_materialized() {
-        let cs = [rat(2, 1), rat(-3, 1), rat(5, 2), rat(-1, 4)];
-        let ws = [1_i64, 2, 3];
-        let sps = [rat(0, 1), rat(1, 2), rat(-1, 1), rat(2, 3)];
-        for &c in &cs {
-            for &w in &ws {
-                for &sp in &sps {
-                    let got = ratio_plus_slack_cmp_zero(c, w, sp).unwrap();
-                    // Oracle: (c/w + sp) compared to 0.
-                    let materialized = ratio_parts(c, w).unwrap() + sp;
-                    let want = materialized.cmp(&ActiveScalar::zero());
-                    assert_eq!(got, want, "ratio_plus_slack({c}/{w} + {sp})");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn ratio_plus_slack_zero_weight_is_positive() {
-        // +∞ + sp > 0 for any finite sp.
-        assert_eq!(
-            ratio_plus_slack_cmp_zero(rat(-5, 1), 0, rat(-100, 1)),
-            Some(Ordering::Greater)
-        );
-    }
 }
 
 #[cfg(test)]
@@ -982,6 +853,7 @@ mod selection_tests {
     //! input order under a whole sort.
     use super::*;
     use crate::rational::{Rational, r, rat};
+    use num_traits::Signed;
 
     /// A deterministic pseudo-random sequence (a 64-bit LCG).
     struct Lcg(u64);
@@ -1113,7 +985,6 @@ mod selection_tests {
             c_j,
             complemented: false,
             ratio: ratio_parts(c_j, w_j),
-            chosen: false,
             key: 0,
         };
         let a = var(2_095_583_348_287, frac(59, 64));
@@ -1179,6 +1050,141 @@ mod selection_tests {
                         "case {case}: {label} forces x{}={} unsoundly (n={n} residual={residual} p={p:?})",
                         j.0,
                         value as u8,
+                    );
+                }
+            }
+        }
+    }
+
+    /// The interval of optimal steps `t` of the row's dual,
+    /// `max g(t) = t·R − Σ max(0, t·w_j − c_j)` over the complemented row, by
+    /// evaluating `g` at every breakpoint; `None` when `g` has no maximum (the
+    /// row is infeasible). An end is `None` when it is infinite.
+    fn dual_interval(
+        row: &[(i64, i64)],
+        p: Option<i64>,
+        residual: i64,
+    ) -> Option<(Option<Rational>, Option<Rational>)> {
+        let mut need = r(residual);
+        let items: Vec<(Rational, Rational)> = row
+            .iter()
+            .map(|&(a, c)| {
+                if a < 0 {
+                    need += r(-a);
+                    (r(-a), r(-c))
+                } else {
+                    (r(a), r(c))
+                }
+            })
+            .collect();
+        let total: Rational = items.iter().map(|x| x.0).sum();
+        let g = |t: Rational| {
+            items
+                .iter()
+                .fold(t * need, |acc, &(w, c)| acc - (t * w - c).max(r(0)))
+        };
+        // Slopes past the last breakpoint and before the first.
+        let right = need - total;
+        if right > r(0) || (p.is_none() && need < r(0)) {
+            return None;
+        }
+        let mut cands: Vec<Rational> = items.iter().map(|&(w, c)| c / w).collect();
+        if let Some(p) = p {
+            cands.push(r(-p));
+            cands.retain(|&t| t >= r(-p));
+        }
+        if cands.is_empty() {
+            // An equality with no variables and `R = 0`: every step is optimal.
+            return Some((None, None));
+        }
+        let best = cands.iter().map(|&t| g(t)).max().unwrap();
+        let argmax: Vec<Rational> = cands.into_iter().filter(|&t| g(t) == best).collect();
+        let lo = argmax.iter().copied().min().unwrap();
+        let hi = argmax.iter().copied().max().unwrap();
+        let lo = if p.is_none() && need == r(0) {
+            None
+        } else {
+            Some(lo)
+        };
+        let hi = if right == r(0) { None } else { Some(hi) };
+        Some((lo, hi))
+    }
+
+    /// The solver's step is the point of the optimal interval nearest zero,
+    /// independent of the order of the row, and it forces exactly the
+    /// variables that take one value in every optimum.
+    #[test]
+    fn step_is_nearest_optimal_and_forcings_are_exact() {
+        let mut rng = Lcg(0xd0a1);
+        for case in 0..20_000 {
+            let n = 1 + rng.next(6) as usize;
+            let row: Vec<(i64, i64)> = (0..n)
+                .map(|_| {
+                    let a = 1 + rng.next(4) as i64;
+                    let a = if rng.next(3) == 0 { -a } else { a };
+                    (a, rng.next(9) as i64 - 4)
+                })
+                .collect();
+            let neg: i64 = row.iter().filter(|x| x.0 < 0).map(|x| -x.0).sum();
+            let pos: i64 = row.iter().filter(|x| x.0 > 0).map(|x| x.0).sum();
+            let residual = rng.next((pos + neg + 3) as u64) as i64 - neg - 1;
+            let p = match rng.next(3) {
+                0 => None,
+                _ => Some(rng.next(4) as i64),
+            };
+            let vars_of = |row: &[(i64, i64)], ids: &[u32]| -> Vec<KnapsackVar> {
+                row.iter()
+                    .zip(ids)
+                    .map(|(&(a_j, c), &id)| KnapsackVar {
+                        id: VarId(id),
+                        a_j,
+                        c_j: ActiveScalar::from(c),
+                    })
+                    .collect()
+            };
+            let ids: Vec<u32> = (0..n as u32).collect();
+            let rc_slack = p.map(ActiveScalar::from);
+            let (step, forced) = solve(&vars_of(&row, &ids), rc_slack, residual, false);
+            let rev_row: Vec<(i64, i64)> = row.iter().rev().copied().collect();
+            let rev_ids: Vec<u32> = ids.iter().rev().copied().collect();
+            let (rev_step, _) = solve(&vars_of(&rev_row, &rev_ids), rc_slack, residual, false);
+            let ctx = format!("case {case}: row={row:?} p={p:?} R={residual}");
+            assert_eq!(step, rev_step, "{ctx}: order-dependent step");
+
+            let step = step.to_rational().unwrap();
+            let Some((lo, hi)) = dual_interval(&row, p, residual) else {
+                assert_eq!(step, r(0), "{ctx}: infeasible row claims a step");
+                assert!(forced.is_empty(), "{ctx}: infeasible row forces");
+                continue;
+            };
+            let want = match (lo, hi) {
+                (Some(l), _) if l > r(0) => l,
+                (_, Some(h)) if h < r(0) => h,
+                _ => r(0),
+            };
+            if cfg!(feature = "dyadic") {
+                // Rounded toward zero when the ratio is not dyadic. (In floating
+                // point: the rounded step's denominator is near 2^62.)
+                let f = |x: Rational| *x.numer() as f64 / *x.denom() as f64;
+                assert!(step.abs() <= want.abs(), "{ctx}: {step} vs {want}");
+                assert!(
+                    step == r(0) || (step > r(0)) == (want > r(0)),
+                    "{ctx}: {step} vs {want}"
+                );
+                assert!((f(want) - f(step)).abs() < 1e-12, "{ctx}: {step} vs {want}");
+            } else {
+                assert_eq!(step, want, "{ctx}: interval [{lo:?}, {hi:?}]");
+            }
+
+            for j in 0..n {
+                let got = forced.iter().find(|f| f.0 == VarId(j as u32)).map(|f| f.1);
+                for value in [false, true] {
+                    let holds = forcing_holds(&row, p, residual, j, value);
+                    assert_eq!(
+                        got == Some(value),
+                        holds,
+                        "{ctx}: x{j}={} forced={got:?} holds={holds} [{lo:?}, {hi:?}]",
+                        value as u8
                     );
                 }
             }

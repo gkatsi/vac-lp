@@ -2715,7 +2715,7 @@ impl Solver {
                 ActiveScalar::from(self.matrix.rhs(i)),
                 ticks,
             );
-            if self.rc.rc_slack(i) > kr.y_c {
+            if kr.step < ActiveScalar::from(0) {
                 return None;
             }
         }

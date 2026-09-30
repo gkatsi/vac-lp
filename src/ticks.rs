@@ -56,10 +56,10 @@ pub mod costs {
     /// (33.7 ns) and the build's fit, since no instance measured sweeps
     /// enough to time it.
     pub const EPT_SWEEP_ALPHA: u64 = 12;
-    /// Dual reconstruction from the feasibility interval: one further pass
-    /// over every variable, run only when the greedy scan did not pin the
-    /// dual itself.
-    pub const KNAPSACK_FALLBACK_ALPHA: u64 = 2;
+    /// The interval of optimal dual steps: one pass over every variable,
+    /// after the greedy scan, for the weight tied at the split and the next
+    /// ratio above it.
+    pub const KNAPSACK_INTERVAL_ALPHA: u64 = 2;
     /// Constraint propagation: α·nnz per forcing scan, β per propagator call.
     pub const PROP_ALPHA: u64 = 3;
     pub const PROP_BETA: u64 = 8;

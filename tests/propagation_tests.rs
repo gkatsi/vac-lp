@@ -372,10 +372,9 @@ fn knapsack_forces_expensive_var_to_zero() {
 #[test]
 fn knapsack_forces_cheap_var_to_one() {
     // C: x0 + x1 ≥ 1 (inequality). All free. c_0 = 0, c_1 = 3. rc_slack[C] = 2.
-    // Knapsack: sort by ratio: x0(0), x1(3). residual=1.
-    // Phase A: x0 ratio 0 < rc_slack 2. contribution=1 >= remaining=1 → split at x0. y_c = 0.
-    // rc_knapsack(x0) = 0 - 0*1 = 0 → split, not forced.
-    // rc_knapsack(x1) = 3 - 0*1 = 3 > 0 → forced 0.
+    // x0 fills the row exactly, so the optimal steps are the interval [0, 3]:
+    // at 3, rc_knapsack(x0) = 0 - 3 < 0 → forced 1; at 0,
+    // rc_knapsack(x1) = 3 > 0 → forced 0. The only optimum is x0 = 1, x1 = 0.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(3)];
     let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
@@ -402,8 +401,8 @@ fn knapsack_forces_cheap_var_to_one() {
         &mut t,
     );
     assert!(matches!(res, PropResult::Ok));
-    assert_eq!(trail.value(x[0]), None); // split variable, not forced
-    assert_eq!(trail.value(x[1]), Some(false)); // rc_knapsack > 0 → forced 0
+    assert_eq!(trail.value(x[0]), Some(true));
+    assert_eq!(trail.value(x[1]), Some(false));
 }
 
 #[test]
@@ -785,22 +784,64 @@ fn lp_rc_forcing_suppressed_when_y_c_within_theta() {
 // Uses non-dyadic rc values (1/10), so it only runs on the Rational backend.
 #[cfg(not(feature = "dyadic"))]
 #[test]
-fn lp_rc_forcing_active_when_y_c_exceeds_theta() {
-    // Same costs but theta = None (no gate) and inequality with rc_slack >= y_c
-    // so no LP-dual conflict fires, only forcings.
-    //
-    // x1 + x2 >= 1 (inequality). rc_slack = 1 (>= y_c = 1/10).
-    // Knapsack: y_c = 1/10. rc_knapsack(x2) = 1/2 - 1/10 = 2/5 > 0 → force x2=0.
+fn lp_dual_conflict_fires_below_the_current_multiplier() {
+    // x1 + x2 >= 1 (inequality), multiplier already 1, knapsack costs 1/10 and
+    // 1/2 (net of that multiplier). Raising it by a further 1/10 gains 1/10:
+    // the knapsack's dual is that *change*, so the row is a conflict whatever
+    // the multiplier it starts from. (Comparing the change with the multiplier
+    // itself, as the solver once did, hid it.)
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap(); // inequality
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
-    rc.set_signed(x[0], rat(-1, 10)); // rc1(x1) = 1/10, knapsack_cost = 1/10
-    rc.set_signed(x[1], rat(-1, 2)); // rc1(x2) = 1/2, knapsack_cost = 1/2
-    rc.set_rc_slack(c, r(1)); // rc_slack = 1 >= y_c, so no LP-dual conflict
+    rc.set_signed(x[0], rat(-1, 10));
+    rc.set_signed(x[1], rat(-1, 2));
+    rc.set_rc_slack(c, r(1));
+    let mut queue = row_queue(model.matrix.num_constraints());
+    let mut t = ticks();
+
+    let res = propagate_constraint(
+        c,
+        &Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            var_names: &[],
+            obj: &model.obj,
+        },
+        &mut trail,
+        &rc,
+        None,
+        &mut queue,
+        &mut t,
+    );
+    assert!(matches!(
+        res,
+        PropResult::Conflict {
+            kind: ConflictKind::LpDual,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn lp_rc_forcing_active_without_theta_gate() {
+    // x1 + x2 >= 1 (inequality), rc_slack = 2. Knapsack costs 0 and 1: x1
+    // fills the row at no cost, so the optimal changes to the multiplier are
+    // [0, 1] and the step is 0 — no conflict. With no theta gate the forcings
+    // apply: at 1 x1 is priced below its ratio (forced 1), at 0 x2 above it
+    // (forced 0).
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    rc.set_signed(x[1], r(-1));
+    rc.set_rc_slack(c, r(2));
     let mut queue = row_queue(model.matrix.num_constraints());
     let mut t = ticks();
 
@@ -819,11 +860,7 @@ fn lp_rc_forcing_active_when_y_c_exceeds_theta() {
         &mut t,
     );
     assert!(matches!(res, PropResult::Ok));
-    // x2 SHOULD be forced to 0 (rc_knapsack > 0).
-    assert!(
-        trail.is_fixed(x[1]),
-        "x2 should be forced when theta gate is off"
-    );
+    assert_eq!(trail.value(x[0]), Some(true));
     assert_eq!(trail.value(x[1]), Some(false));
 }
 

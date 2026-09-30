@@ -366,20 +366,25 @@ scans both sides from the row's entry state.
 ### 7.2 LP-Based Propagation
 
 If simple bound propagation does not finish the row, the solver solves the
-single-row knapsack relaxation induced by the current trail:
-
-- inequality rows use the row slack price
-- equality rows behave like an infinite slack price
+single-row knapsack relaxation induced by the current trail. Its item costs are
+the reduced costs, which are net of every multiplier including the row's own,
+so its LP dual is a *change* `t` to the row's multiplier `p`: free for an
+equality, `t >= -p` for an inequality (the slack's reduced cost is `p`). The
+optimal changes form an interval `[lo, hi]` — `lo` the ratio of the split item,
+`hi` the next ratio when the fill is exact and the split ratio otherwise — and
+the solver returns the point of it nearest zero.
 
 This can produce:
 
-- more forced literals
-- an LP-dual conflict, meaning the row multiplier should increase beyond the
-  current slack price
+- more forced literals: `x = 1` in every optimum iff `c - hi*w < 0`, and `x = 0`
+  iff `c - lo*w > 0` (strict complementarity), so the forcings are exactly the
+  literals every optimum of the row's LP fixes, whatever the order of ties
+- an LP-dual conflict, meaning the row multiplier should increase: a positive
+  step
 
 Inside a theta level the two outcomes are gated separately, because they carry
 different obligations. A forcing is integer reasoning that lands on the trail
-as a conflict-analysis reason, and is admitted only when the knapsack dual
+as a conflict-analysis reason, and is admitted only when the knapsack's step
 exceeds theta. A conflict only raises a multiplier, which is dual ascent and
 cannot take the bound past the LP optimum, so it is admitted whenever the row
 banks a threshold's worth of bound: the dual is a price *per unit of coverage*,
@@ -425,29 +430,27 @@ partition on exact ratios instead, which stops once the fill lands among the
 literals equal to the pivot.
 
 Ties at the split may fall in a different order than a whole sort would put
-them; which literals are forced can depend on that order, as it already did on
-the row's input order. Against an exact oracle every order's forcings hold in
-every optimum of the row's LP (NOTEBOOK.md, "The knapsack split by selection",
-"The knapsack split by weighted selection").
+them. Neither the interval `[lo, hi]` nor the forcings read from it depend on
+that order: a linear pass after the split sums the weight up to it, ties
+included, and finds the next ratio (NOTEBOOK.md, "The Farkas oracle LP at the
+fixpoint, and the knapsack's dual as a step").
 
 The dual is kept as an exact fraction `c/w` of the split literal's cost and
 weight, and prices are compared by cross-multiplication wherever the quotient
 is not representable, so a split ratio that is not dyadic (`−2/3`) is still the
 exact dual: the forcings take their signs from `c_k·w − c·w_k`, not from a
-rounded value. Only the dual the step returns is materialized, rounded down to
-the nearest dyadic when it is not one. Every reader takes it from below — a
-conflict needs it above the slack price, a forcing needs it above theta, and
-F∅IC steps the multiplier up to it — so the rounding can lose a deduction but
-never claims one that is not there.
+rounded value. Only the step returned is materialized, rounded toward zero to
+a dyadic when it is not one. Every reader takes it from below — a conflict needs
+it positive, a forcing needs it above theta, and F∅IC steps the multiplier by it
+when it is positive — so the rounding can lose a deduction but never claims one
+that is not there.
 
 A sort-free pre-pass skips the whole step for a row that cannot deduce
 anything. The greedy fill takes items in ratio order, so when the free literals
 that cost nothing already cover the reduced right-hand side it never reaches a
 positively
-priced item and the dual comes out no larger than the slack price: the conflict
-test cannot fire, and neither can the forcing gate as long as the slack price
-is itself no larger than theta. Equality rows are excluded, since the slack
-price does not cap their dual.
+priced item: the split ratio, and so the step, is at most zero, and neither the
+conflict test nor the forcing gate can fire. Equality rows are excluded.
 
 The same condition is also tested *before* a row joins the knapsack queue, in
 O(1) and without reading the row. Bound consistency maintains the row's reduced

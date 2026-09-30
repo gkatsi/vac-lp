@@ -4458,11 +4458,8 @@ fn foic_row(
         Some(rc.rc_slack(c_id))
     };
 
-    let y_c = solve_knapsack_with_buffers(vars, rc_slack_opt, residual, ticks, knapsack_buffers);
-
-    let Some(k) = checked_add_wide(to_r(y_c), -to_r(rc.rc_slack(c_id))) else {
-        return false; // overflow in y_c - rc_slack; skip this constraint
-    };
+    let step = solve_knapsack_with_buffers(vars, rc_slack_opt, residual, ticks, knapsack_buffers);
+    let k = to_r(step);
     // Coarsen to a backend-representable step (identity for Rational), so the
     // constraint EPT keeps every updated reduced cost representable.
     let k = ActiveScalar::coarsen_step_toward_zero(k);

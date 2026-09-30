@@ -31,7 +31,7 @@ pub enum ConflictKind {
     Undershoot,
     /// LHS_min > residual, equality only: the constraint is over-satisfied (σ = −1).
     Overshoot,
-    /// y_c > rc_slack: the LP dual multiplier needs updating (σ = +1).
+    /// The row's knapsack LP gains from raising its multiplier (σ = +1).
     LpDual,
     /// A propagator family found its row violated in combination with other
     /// rows (σ = +1). Conflict analysis seeds the row and asks the family for
@@ -247,13 +247,14 @@ struct PreparedPropagation {
 
 /// Whether an LP-dual conflict on a row is worth raising at threshold `theta`.
 ///
-/// `y_c` is a price *per unit of coverage*, not a bound. Raising the row's
-/// multiplier from `rc_slack` to `y_c` is an elementary projection of step
-/// `y_c - rc_slack` on a row whose reduced right-hand side is `residual`, so
-/// the bound it banks is the product of the two. Testing the price alone hides
-/// every row whose price is sub-threshold and whose right-hand side is large:
-/// `x_1 + ... + x_10 >= 9` with each `rc1(x_i) = theta/2` banks `4.5*theta` at a
-/// price of `theta/2`, and stays invisible until theta has halved past the
+/// `step` is the change to the row's multiplier that its knapsack LP finds
+/// optimal; only a raise is a conflict. It is a price *per unit of coverage*,
+/// not a bound: raising the multiplier by `step` is an elementary projection on
+/// a row whose reduced right-hand side is `residual`, and the bound it gains is
+/// at most the product of the two. Testing the price alone hides every row
+/// whose price is sub-threshold and whose right-hand side is large:
+/// `x_1 + ... + x_10 >= 9` with each `rc1(x_i) = theta/2` gains `4.5*theta` at
+/// a price of `theta/2`, and stays invisible until theta has halved past the
 /// price — the more the row is worth, the longer it waits.
 ///
 /// The price test survives as a disjunct so nothing that fires today stops
@@ -261,34 +262,33 @@ struct PreparedPropagation {
 /// one: they are already satisfied, and conflict analysis derives `R <= 0`
 /// from them and aborts.
 fn lp_dual_conflict_active(
-    y_c: ActiveScalar,
-    rc_slack: ActiveScalar,
+    step: ActiveScalar,
     residual: ActiveScalar,
     theta: Option<ActiveScalar>,
 ) -> bool {
+    if step <= ActiveScalar::zero() {
+        return false;
+    }
     let Some(th) = theta else {
         return true;
     };
-    if y_c > th {
+    if step > th {
         return true;
     }
     if residual <= ActiveScalar::zero() {
         return false;
     }
-    y_c.checked_sub(rc_slack)
-        .and_then(|step| step.checked_mul(residual))
-        .is_some_and(|gain| gain >= th)
+    step.checked_mul(residual).is_some_and(|gain| gain >= th)
 }
 
 /// A sort-free test for a knapsack solve that cannot deduce anything.
 ///
 /// The greedy fill takes items in ratio order, so if the free literals that
 /// cost nothing already cover the row's reduced right-hand side it never
-/// reaches a positively priced item, and every path out of the solver then
-/// leaves `y_c <= rc_slack`.
-/// The LP-dual conflict test `y_c > rc_slack` fails, and when `rc_slack` is
-/// itself no larger than the threshold so does the forcing gate `y_c > theta`:
-/// the gather, the sort and the scan are pure overhead.
+/// reaches a positively priced item: the split ratio is at most zero, and so
+/// is the step the solver returns. The LP-dual conflict test `step > 0` fails,
+/// and so does the forcing gate `step > theta`: the gather, the sort and the
+/// scan are pure overhead.
 ///
 /// Costs are read in the solver's transformed frame — a negative coefficient
 /// becomes a positive weight carrying the complemented literal's cost and
@@ -707,7 +707,7 @@ fn propagate_constraint_inner(
         } else {
             Some(ctx.rc.rc_slack(c_id))
         };
-        let y_c = solve_knapsack_with_buffers(
+        let step = solve_knapsack_with_buffers(
             &buffers.knapsack_vars,
             slack_price,
             prepared.residual,
@@ -721,11 +721,8 @@ fn propagate_constraint_inner(
         // bound. A forcing is integer reasoning that lands on the trail as a
         // conflict-analysis reason, and its justification is the price
         // exceeding the threshold; it keeps the narrower gate.
-        let rc_slack_c = ctx.rc.rc_slack(c_id);
-        let lp_active = ctx.theta.is_none_or(|th| y_c > th);
-        if y_c > rc_slack_c
-            && lp_dual_conflict_active(y_c, rc_slack_c, prepared.residual, ctx.theta)
-        {
+        let lp_active = ctx.theta.is_none_or(|th| step > th);
+        if lp_dual_conflict_active(step, prepared.residual, ctx.theta) {
             return PropResult::Conflict {
                 constraint: c_id,
                 kind: ConflictKind::LpDual,
@@ -947,7 +944,7 @@ pub fn propagate_knapsack_split_with_buffers(
     } else {
         Some(ctx.rc.rc_slack(c_id))
     };
-    let y_c = solve_knapsack_with_buffers(
+    let step = solve_knapsack_with_buffers(
         &buffers.knapsack_vars,
         slack_price,
         residual,
@@ -961,9 +958,8 @@ pub fn propagate_knapsack_split_with_buffers(
     // integer reasoning that lands on the trail as a conflict-analysis reason,
     // and its justification is the price exceeding the threshold; it keeps the
     // narrower gate.
-    let rc_slack_c = ctx.rc.rc_slack(c_id);
-    let lp_active = ctx.theta.is_none_or(|th| y_c > th);
-    if y_c > rc_slack_c && lp_dual_conflict_active(y_c, rc_slack_c, residual, ctx.theta) {
+    let lp_active = ctx.theta.is_none_or(|th| step > th);
+    if lp_dual_conflict_active(step, residual, ctx.theta) {
         return PropResult::Conflict {
             constraint: c_id,
             kind: ConflictKind::LpDual,

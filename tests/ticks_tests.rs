@@ -63,7 +63,7 @@ fn cost_constants_nonzero() {
     assert!(costs::KNAPSACK_SELECT_ALPHA > 0);
     assert!(costs::KNAPSACK_LINEAR_ALPHA > 0);
     assert!(costs::KNAPSACK_SCAN_ALPHA > 0);
-    assert!(costs::KNAPSACK_FALLBACK_ALPHA > 0);
+    assert!(costs::KNAPSACK_INTERVAL_ALPHA > 0);
     assert!(costs::EPT_BREAKPOINT_ALPHA > 0);
     assert!(costs::EPT_SWEEP_ALPHA > 0);
     assert!(costs::PROP_ALPHA > 0);
