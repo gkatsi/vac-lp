@@ -152,6 +152,57 @@ uses multipliers.
    the right object (the dual is a dual of the reduced LP — see `VERIPB.md`,
    "Integer Bounds and Folding"). Nothing new, but worth stating in the code.
 
+### 1.5 Related work: leaving a coordinate-ascent fixpoint
+
+Dual block-coordinate ascent for MAP inference (TRW-S, MPLP, max-sum
+diffusion) has the same failure as VAC: it stops at points that are not
+LP-optimal. The literature offers these remedies.
+
+- **Switch to ε-descent at the fixpoint.** Schwing, Hazan, Pollefeys &
+  Urtasun, *Globally Convergent Dual MAP LP Relaxation Solvers using
+  Fenchel-Young Margins*, NIPS 2012. Coordinate ascent runs until its gain
+  falls below a threshold, then the solver switches permanently to steepest
+  ε-descent. The direction is the minimum-norm point of an approximated
+  ε-subdifferential, found by a QP. Their ε plays the role of our θ. They
+  report that coordinate ascent stalls on about 20% of spin-glass instances.
+- **Constraint propagation over the reals.** Dlask & Werner, *Bounding Linear
+  Programs by Constraint Propagation: Application to Max-SAT*, CP 2020. This
+  is VAC with a threshold δ that is divided by 10 at each fixpoint, and it
+  propagates over the reals rather than to integer bound consistency. They
+  note that with δ = 0 the method can converge to a point that is not VAC.
+  Results on 1855 MaxSAT-2018 instances: 802 exact, gap below 1e-6 on 1644,
+  and 3.3× faster than Gurobi.
+- **Relative-interior rule.** Werner, Průša & Dlask, *Relative Interior Rule
+  in Block-Coordinate Descent*, CVPR 2020. If each block update picks a point
+  in the relative interior of the block's optimal set, then every fixpoint
+  satisfies a local-consistency condition. VAC's termination test is already
+  a consistency test, so the rule matters here only for pure block steps such
+  as F∅IC.
+- **Smoothing.** Savchynskyy, Schmidt, Kappes & Schnörr, *Efficient MRF
+  Energy Minimization via Adaptive Diminishing Smoothing*, UAI 2012. The
+  non-smooth dual is replaced by an entropy-smoothed dual, which gradient
+  methods can optimize. The smoothing is reduced adaptively, and the method
+  converges to the LP optimum.
+- **Bundle methods.** Kappes, Savchynskyy & Schnörr, *A Bundle Approach to
+  Efficient MAP-Inference by Lagrangian Relaxation*, CVPR 2012. A cutting-plane
+  model of the non-smooth dual with a proximal term; the minimum-norm
+  subproblem is Schwing's QP in another guise.
+- **ADMM.** Meshi & Globerson, *An Alternating Direction Method for Dual MAP
+  LP Relaxation*, ECML-PKDD 2011, and Martins et al., AD³ (ICML 2011 /
+  JMLR 2015). These converge globally but approach the optimum slowly and give
+  no certified intermediate bound unless the dual is repaired.
+- **Frank-Wolfe.** Schwing, Hazan, Pollefeys & Urtasun, ICML 2014:
+  Frank-Wolfe on a smoothed dual, with a block-coordinate variant.
+- **Surveys.** Tourani, Shekhovtsov, Rother & Savchynskyy, *Taxonomy of Dual
+  Block-Coordinate Ascent Methods for Discrete Energy Minimization*,
+  AISTATS 2020, and MPLP++ (ECCV 2018).
+- **First-order LP.** PDLP (Applegate et al., NeurIPS 2021) is restarted PDHG.
+  It needs a well-specified primal-dual pair to start from, and we found no
+  published warm-start results. Deferred: see the discussion of 2026-09.
+- **Learned updates.** DOGE-Train (Abbas & Swoboda, CVPR 2022) learns
+  non-parametric updates that preserve dual feasibility. It is a different
+  research direction.
+
 Effort: a Farkas-oracle finisher on HiGHS is weeks (FFI, subproblem
 extraction with incremental bound updates, ray-to-direction adapter, tests). An
 in-house exact dual simplex is months and would be slower than the oracle.

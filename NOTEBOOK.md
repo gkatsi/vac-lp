@@ -5206,3 +5206,121 @@ on 40% of these LPs, with a median relative gap of 3.4% (pebbling r22 at call
 mainly for these Farkas certificates. RoundingSat also warm-starts SoPlex from
 the previous basis and caps its pivots, so the cold SoPlex times overstate what
 a call costs it.
+
+### The Farkas oracle LP at the fixpoint, and the knapsack's dual as a step (2026-09-30)
+
+**The oracle LP.** `vac-lp --write-oracle-lp <file>` writes the feasibility LP
+of BOUND_QUALITY.md §1.3 at the final state, with θ set by `--oracle-theta`
+(default 0). Columns with a positive reduced cost, and the crisp closure, are
+fixed and substituted out. Rows with a multiplier above θ become equalities
+(`tight_rows`). The objective is empty. Rows that the fixed columns alone
+violate are counted (`violated_rows`, and `over_satisfied_rows` when a tight
+row is over-satisfied) and either written with a `+ 0 x0` marker or dropped
+(`--oracle-drop-violated`). `--write-dual` writes the multipliers and reduced
+costs.
+
+The sweep used the 179 RoundingSat dumps where SoPlex and SCIP each take at
+least 1 s and vac-lp is at least 5× faster. The binary was the one before the
+fix below. HiGHS 1.14 and SoPlex 8.0.3 solved the oracle cold, 120 s limit:
+
+| oracle outcome | n | SoPlex p50 / p90 / max | HiGHS p50 / p90 | SoPlex time / original LP's, p50 / p90 |
+|---|---:|---|---|---|
+| infeasible | 117 | 0.09 / 2.15 / 58.6 s | 0.04 / 0.65 s | 0.3% / 13% |
+| feasible | 54 | 1.5 / 18 s | 1.3 / 37 s | 31% / 104% |
+| SoPlex timeout | 8 | | | |
+
+The free support is large (2k–400k columns). Forty-three LPs had rows that the
+fixed columns violated outright (maxcut 8k–61k per LP, opm2 7k–21k,
+ss97 4.5k). Such a row is a conflict that VAC should have seen, and it led to
+the bug below.
+
+**The knapsack's dual is a step, and the callers read it as a total.** The row
+knapsack prices its variables at `knapsack_cost`, which is net of every
+multiplier, the row's own included. Its LP dual is therefore a *change* `t` to
+the row's multiplier `p`, with `t ≥ −p`. Since the first F∅IC commit (a203c407)
+the callers had read it as the new total:
+
+- F∅IC stepped by `y_c − p`;
+- propagation raised an LP-dual conflict only when `y_c > p`.
+
+A row whose multiplier was already positive therefore never saw a second raise
+unless it was worth more than the first. Separately, the exact-fill fallback
+returned a value that depended on the order of tied ratios, because it skipped
+complemented variables.
+
+It had gone unseen for three reasons. The first F∅IC pass has `p = 0`, where
+change and total coincide. Later misses need other rows to raise a row's costs.
+Bound propagation at the θ level catches many of those anyway.
+
+**The fix (both backends).** The knapsack now computes the exact interval
+`[lo, hi]` of optimal steps. `lo` is the split ratio. `hi` is the next ratio
+above it when the fill is exact, and the split ratio otherwise. For an
+inequality, both are raised to `−p`. The knapsack returns the point of the
+interval nearest zero: the least change that attains the row's optimum.
+
+It forces `x' = 1` when `c − hi·w < 0` and `x' = 0` when `c − lo·w > 0`.
+By strict complementarity these are exactly the variables that take one value
+in every optimum, so the forcings are sound and maximal. The Phase-B complement
+skip, the fallback and the forcing-suppression rules are gone.
+
+The callers changed as follows:
+
+- F∅IC steps by the returned value;
+- a conflict needs a positive step, with the same θ gates as before;
+- the warm-start check rejects a negative step.
+
+`knapsack_fallback` became `knapsack_interval` (`KNAPSACK_INTERVAL_ALPHA`),
+because the pass now always runs; it had run on 97.9% of calls anyway.
+
+The property test `step_is_nearest_optimal_and_forcings_are_exact` checks the
+step and the forcings against a breakpoint oracle and `forcing_holds` on
+20,000 random rows, and requires the step not to depend on the input order.
+The old code fails it on the first case.
+
+**Effect.** The regression corpus is bit-identical on both backends, so no
+manifest was re-pinned. The fixed test expectations were updated:
+`tests/knapsack_tests.rs`, and in `tests/propagation_tests.rs` the old
+`lp_rc_forcing_active_when_y_c_exceeds_theta` pinned the bug itself and became
+`lp_dual_conflict_fires_below_the_current_multiplier`. A 5000-instance VeriPB
+fuzz run found no failures.
+
+On the 179 dumps, 44 bounds rise and none falls. The total solve time is
+unchanged (51.4 s against 52.6 s, run 2-way parallel). Against the LP optimum:
+
+| instance | old | new | LP optimum |
+|---|---:|---:|---:|
+| maxcut 6-partite n=87 | −3153 | −2241 | ≈ −2170 |
+| ss97-2 | −1645 | 834 | 910 |
+| BA_RDC4 unif cod3 | −14.67M | −222k | −57.9k |
+| KE_610_007 | −9.57M | −84.7k | −26.9k |
+| opm2-z9-s14 | −147.1k | −128.2k | −31.5k |
+| PB06-30:70:0.5 | −519 | −456 | 8.1 |
+
+Oracle LPs with violated rows fell from 43 to 21. In all but 4 of the remaining
+LPs, and in all but one row of each of those 4, the violated rows are tight
+rows that the fixed columns *over*-satisfy. Lowering such a row's multiplier
+gains bound, and VAC never lowers a multiplier on an inequality row: its θ-level
+system propagates only the `≥` side of each row. The oracle LP is that
+system with each positively priced row made tight.
+
+**Simplex iterations on the fixed binary's oracle LPs** (all 179; violated
+rows dropped; 120 s limit; SoPlex needs 2.1k–91k, median 17k, on the original
+LPs):
+
+| HiGHS status | n | presolve | HiGHS iters (med, range) | ÷ original | SoPlex iters (med) | ÷ original |
+|---|---:|---:|---|---:|---:|---:|
+| infeasible | 133 | 106 | 1.6k, 29–35k | 0.10 | 3.6k | 0.21 |
+| feasible | 38 | 0 | 4.8k, 151–87k | 0.61 | 7.2k | 0.86 |
+| time limit | 8 | 0 | 46k, 21k–188k | 1.47 | — | — |
+
+(Medians over LPs needing pivots; ratios are per LP against SoPlex on the
+original.) SoPlex agrees on status wherever both finish; it timed out on 9 LPs,
+HiGHS on 8, and they differ in which: 3 PB09 LPs time out in SoPlex and take
+HiGHS 1.0k–3.3k, while g100x100 call 4 and a domset LP time out in HiGHS and
+SoPlex finishes. The 8 HiGHS timeouts are mostly PB24 SMTI and Init root LPs.
+
+Presolve deciding infeasibility means bound propagation over the reals, with
+tight rows as equalities, already finds the contradiction. So most of what the
+oracle adds is the `≤` side of positively priced rows. A feasible oracle LP
+costs a cold phase 1 about as much as the whole LP; the dual we hold does not
+help a solver that starts from the slack basis.

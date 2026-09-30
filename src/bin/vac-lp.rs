@@ -71,6 +71,205 @@ fn format_rational_decimal(r: &Rational) -> String {
     format!("{}{}.{:06}", if neg { "-" } else { "" }, int_part, frac)
 }
 
+#[derive(Default)]
+struct OracleLpStats {
+    free_vars: usize,
+    fixed_vars: usize,
+    rows: usize,
+    tight_rows: usize,
+    eq_rows: usize,
+    dropped_rows: usize,
+    violated_rows: usize,
+    /// Violated rows whose fixed columns over-satisfy them (tight rows only):
+    /// lowering the multiplier gains.
+    over_satisfied_rows: usize,
+    nonzeros: usize,
+}
+
+/// Whether a public row only restates the `[0, 1]` box (`x >= 0`, `-x >= -1`).
+fn is_box_row(solver: &Solver, c: vac_lp::model::ConstraintId) -> bool {
+    let (rhs, eq) = solver.constraint_metadata(c);
+    if eq || solver.constraint_num_terms(c) != 1 {
+        return false;
+    }
+    let (_, a) = solver.constraint_term(c, 0);
+    matches!((a, rhs), (1, 0) | (-1, -1))
+}
+
+/// Write the feasibility LP that decides whether the current dual is optimal
+/// for the LP reduced by the crisp closure.
+///
+/// A column with a reduced cost above `theta` is fixed at its cheap value, a
+/// column in the crisp closure at its closure value, and the rest are free in
+/// `[0, 1]`. An inequality whose multiplier exceeds `theta` is written as an
+/// equality (its slack has a positive reduced cost). At `theta = 0` a feasible
+/// point satisfies complementary slackness with the current dual, so the dual
+/// is optimal; infeasibility gives a Farkas ray over the rows, which is an
+/// improving direction. Rows are named `c<public id>`, columns `x<index>`, and
+/// fixed columns are substituted out.
+fn write_oracle_lp(
+    solver: &Solver,
+    theta: &Rational,
+    drop_violated: bool,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<OracleLpStats> {
+    use vac_lp::model::VarId;
+
+    let mut st = OracleLpStats::default();
+    let nv = solver.num_variables();
+    let closure = solver.crisp_closure();
+    let fixed: Vec<Option<bool>> = (0..nv)
+        .map(|j| {
+            let v = VarId(j as u32);
+            if let Some(Some(b)) = closure.get(j) {
+                Some(*b)
+            } else if solver.reduced_cost(v, false) > *theta {
+                Some(true)
+            } else if solver.reduced_cost(v, true) > *theta {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .collect();
+    st.fixed_vars = fixed.iter().filter(|f| f.is_some()).count();
+    st.free_vars = nv - st.fixed_vars;
+
+    writeln!(
+        out,
+        "\\ oracle LP: theta={} bound={}",
+        theta,
+        solver.lower_bound()
+    )?;
+    writeln!(out, "Minimize")?;
+    writeln!(out, " obj:")?;
+    writeln!(out, "Subject To")?;
+    let mut line = String::new();
+    for index in 0..solver.num_constraints() {
+        let c = solver.constraint_id(index);
+        if is_box_row(solver, c) {
+            continue;
+        }
+        let (rhs, eq) = solver.constraint_metadata(c);
+        let tight = !eq && solver.dual_multiplier(c) > *theta;
+        let mut residual = rhs as i128;
+        let mut lo = 0i128;
+        let mut hi = 0i128;
+        line.clear();
+        let mut terms = 0usize;
+        for t in 0..solver.constraint_num_terms(c) {
+            let (v, a) = solver.constraint_term(c, t);
+            if a == 0 {
+                continue;
+            }
+            match fixed[v.0 as usize] {
+                Some(true) => residual -= a as i128,
+                Some(false) => {}
+                None => {
+                    use std::fmt::Write;
+                    let _ = write!(
+                        line,
+                        " {} {} x{}",
+                        if a < 0 { "-" } else { "+" },
+                        a.unsigned_abs(),
+                        v.0
+                    );
+                    if a > 0 {
+                        hi += a as i128;
+                    } else {
+                        lo += a as i128;
+                    }
+                    terms += 1;
+                }
+            }
+        }
+        // Rows the free columns cannot violate constrain nothing.
+        let satisfied = if eq || tight {
+            lo == residual && hi == residual
+        } else {
+            lo >= residual
+        };
+        let violated = if eq || tight {
+            residual < lo || residual > hi
+        } else {
+            hi < residual
+        };
+        if violated {
+            st.violated_rows += 1;
+            if residual < lo {
+                st.over_satisfied_rows += 1;
+            }
+            if drop_violated {
+                continue;
+            }
+        }
+        if terms == 0 || (satisfied && !violated) {
+            if !violated {
+                st.dropped_rows += 1;
+                continue;
+            }
+            line.push_str(" + 0 x0");
+        }
+        st.rows += 1;
+        st.nonzeros += terms;
+        if eq {
+            st.eq_rows += 1;
+        } else if tight {
+            st.tight_rows += 1;
+        }
+        writeln!(
+            out,
+            " c{}:{} {} {}",
+            c.0,
+            line,
+            if eq || tight { "=" } else { ">=" },
+            residual
+        )?;
+    }
+    writeln!(out, "Bounds")?;
+    for (j, f) in fixed.iter().enumerate() {
+        if f.is_none() {
+            writeln!(out, " 0 <= x{j} <= 1")?;
+        }
+    }
+    writeln!(out, "End")?;
+    Ok(st)
+}
+
+/// Write the final dual: one `c<public id> <multiplier>` line per row (box
+/// rows omitted), then `x<index> <rc0> <rc1> <fixed>` per column, where
+/// `fixed` is `-`, `0` or `1` from the crisp closure.
+fn write_dual(solver: &Solver, out: &mut impl std::io::Write) -> std::io::Result<()> {
+    use vac_lp::model::VarId;
+
+    writeln!(out, "bound {}", solver.lower_bound())?;
+    for index in 0..solver.num_constraints() {
+        let c = solver.constraint_id(index);
+        if is_box_row(solver, c) {
+            continue;
+        }
+        writeln!(out, "c{} {}", c.0, solver.dual_multiplier(c))?;
+    }
+    let closure = solver.crisp_closure();
+    for j in 0..solver.num_variables() {
+        let v = VarId(j as u32);
+        let f = match closure.get(j) {
+            Some(Some(true)) => "1",
+            Some(Some(false)) => "0",
+            _ => "-",
+        };
+        writeln!(
+            out,
+            "x{} {} {} {}",
+            j,
+            solver.reduced_cost(v, false),
+            solver.reduced_cost(v, true),
+            f
+        )?;
+    }
+    Ok(())
+}
+
 fn emit_proof_files(
     solver: &Solver,
     opb_path: &str,
@@ -176,6 +375,10 @@ fn main() {
     let mut proof_pbp: Option<String> = None;
     let mut write_lp_path: Option<String> = None;
     let mut wcsp_ub = false;
+    let mut oracle_lp_path: Option<String> = None;
+    let mut oracle_theta = Rational::from(0);
+    let mut dual_path: Option<String> = None;
+    let mut oracle_drop_violated = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -325,6 +528,35 @@ fn main() {
             "--wcsp-ub" => {
                 wcsp_ub = true;
             }
+            "--write-oracle-lp" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --write-oracle-lp requires a path");
+                    process::exit(1);
+                }
+                oracle_lp_path = Some(args[i].clone());
+            }
+            "--oracle-theta" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<Rational>().ok()) {
+                    Some(t) if t >= Rational::from(0) => oracle_theta = t,
+                    _ => {
+                        eprintln!("error: --oracle-theta requires a nonnegative rational");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--oracle-drop-violated" => {
+                oracle_drop_violated = true;
+            }
+            "--write-dual" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --write-dual requires a path");
+                    process::exit(1);
+                }
+                dual_path = Some(args[i].clone());
+            }
             "--proof-opb" => {
                 i += 1;
                 if i >= args.len() {
@@ -426,6 +658,14 @@ fn main() {
             );
             eprintln!(
                 "  --wcsp-ub             Use a .wcsp file's upper bound for reduced-cost fixing"
+            );
+            eprintln!("  --write-oracle-lp <path>  After solving, write the feasibility LP whose");
+            eprintln!("                        infeasibility would give an improving direction");
+            eprintln!(
+                "  --oracle-theta <q>    Reduced costs and multipliers above q are nonzero (default 0)"
+            );
+            eprintln!(
+                "  --write-dual <path>   After solving, write row multipliers and reduced costs"
             );
             process::exit(1);
         }
@@ -664,6 +904,45 @@ fn main() {
                 eprintln!("prooflog: error: {e}");
                 process::exit(1);
             }
+        }
+    }
+
+    if let Some(path) = &oracle_lp_path {
+        let written = std::fs::File::create(path).and_then(|file| {
+            let mut out = std::io::BufWriter::new(file);
+            let stats = write_oracle_lp(&solver, &oracle_theta, oracle_drop_violated, &mut out)?;
+            std::io::Write::flush(&mut out)?;
+            Ok(stats)
+        });
+        match written {
+            Ok(st) => eprintln!(
+                "oracle-lp: free_vars={} fixed_vars={} rows={} tight_rows={} \
+                 eq_rows={} dropped_rows={} violated_rows={} over_satisfied_rows={} nonzeros={}",
+                st.free_vars,
+                st.fixed_vars,
+                st.rows,
+                st.tight_rows,
+                st.eq_rows,
+                st.dropped_rows,
+                st.violated_rows,
+                st.over_satisfied_rows,
+                st.nonzeros
+            ),
+            Err(e) => {
+                eprintln!("error: cannot write {}: {}", path, e);
+                process::exit(1);
+            }
+        }
+    }
+    if let Some(path) = &dual_path {
+        let written = std::fs::File::create(path).and_then(|file| {
+            let mut out = std::io::BufWriter::new(file);
+            write_dual(&solver, &mut out)?;
+            std::io::Write::flush(&mut out)
+        });
+        if let Err(e) = written {
+            eprintln!("error: cannot write {}: {}", path, e);
+            process::exit(1);
         }
     }
 
