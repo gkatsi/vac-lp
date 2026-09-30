@@ -491,6 +491,10 @@ pub(crate) struct DirectionVars {
     /// `R = dir.rhs − Σ_{j fixed} c_j·v_j`, or `None` if it overflows (the
     /// list is then incomplete, and nothing reads it).
     rhs: Option<ActiveScalar>,
+    /// `R + Σ_{j free, c_j < 0} |c_j|`: how far the aggregation `Σ c_j x_j ≥ R`
+    /// is from holding at every point of the box, and the slope of the gain
+    /// just past `k = 0` before the breakpoints at zero. `None` if it overflows.
+    margin: Option<ActiveScalar>,
     /// Whether `s` holds the reduced costs.
     costs: bool,
 }
@@ -508,6 +512,12 @@ impl DirectionVars {
         self.vars.clear();
         self.costs = false;
         self.rhs = self.gather_inner(dir, rc_fixed_set);
+        self.margin = self.rhs.and_then(|rhs| {
+            self.vars
+                .iter()
+                .filter(|v| v.fixed.is_none() && v.c < azero())
+                .try_fold(rhs, |m, v| m.checked_sub(v.c))
+        });
         self.rhs
     }
 
@@ -536,9 +546,9 @@ impl DirectionVars {
         Some(rhs)
     }
 
-    /// The effective right-hand side of the gathered direction.
-    pub(crate) fn rhs(&self) -> Option<ActiveScalar> {
-        self.rhs
+    /// The gathered direction's box margin (see the field).
+    pub(crate) fn margin(&self) -> Option<ActiveScalar> {
+        self.margin
     }
 
     /// Read the reduced costs of the gathered variables.

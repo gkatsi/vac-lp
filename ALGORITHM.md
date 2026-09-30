@@ -419,8 +419,8 @@ every row whose price is below theta and whose reduced right-hand side is
 large — a row
 reduced to `x_1 + ... + x_10 >= 9` whose literals each cost `theta/2` banks
 `4.5*theta` at a price of `theta/2`. Rows whose reduced right-hand side is not
-positive are excluded from the product test; conflict analysis derives `R <= 0`
-from them.
+positive are excluded from the product test; conflict analysis derives a non-positive
+margin from them.
 
 The step can be switched off entirely (`Solver::set_knapsack_propagation`,
 `--no-knapsack`), leaving bound consistency as the only propagator. No
@@ -883,12 +883,13 @@ conflict row. The solver therefore evaluates both:
 - the initial conflict direction
 - the direction after the single reverse traversal
 
-A candidate must first *be* a direction: its effective RHS must be above zero,
-which says the crisp closure already violates the aggregation. Resolution does
+A candidate must first *be* a direction: its margin (§9.4) must be above zero,
+which says some point of the box, with the crisp closure folded in, violates
+the aggregation. Resolution does
 not preserve that. Cancelling a variable against the reason that propagated it
 spends whatever slack the reason was carrying, and the resolvent can come out
-satisfied by every point of the box — `sum_j c_j x_j >= R` with `R <= 0` and all
-`c_j >= 0` is implied but vacuous. This is ordinary pseudo-Boolean conflict
+satisfied by every point of the box — `sum_j c_j x_j >= R` with margin `<= 0`
+is implied but vacuous. This is ordinary pseudo-Boolean conflict
 analysis behaviour, not an arithmetic fault, and such a resolvent is rejected
 rather than scored: no step along it can gain bound, and every positive step
 loses some. Rejecting it early also keeps a vacuous resolvent from outscoring a
@@ -903,21 +904,32 @@ literals. Fixed literals are interpreted later through the effective RHS.
 
 ### 9.4 Rejecting a Vacuous Direction Is a Stopping Condition, Not Always Optimality
 
-When *every* candidate from a conflict has `R <= 0`, the analysis yields no
+A candidate `sum_j c_j x_j >= R` (with the crisp closure folded into `R`) is a
+direction only if some point of the box violates it, that is, if its *margin*
+`R + sum_{j free, c_j < 0} |c_j|` is positive. The margin is also the slope of
+the EPT gain just past `k = 0`, before the breakpoints at zero (§10). The test
+is on the margin and not on `R`: a conflict oriented with `sigma = -1` (an
+equality's overshoot, or an inequality's `<=` side) puts negative coefficients
+on the variables virtually fixed at 1, and `R` can then be negative for a
+perfectly good direction. `x + y + z >= 2` with all three fixed at 1 by their
+costs and no excess allowed gives `-x - y - z >= -2`: `R = -2`, margin 1. Until
+2026-09-30 the test was `R > 0`, and it threw such directions away.
+
+When *every* candidate from a conflict has margin `<= 0`, the analysis yields no
 direction and the theta level is treated as blocked (as if the conflict had not
 arisen). For a single conflict this is sound and, in the common case, correct:
-`R` is the Farkas value `y^T b` of the reconstructed non-negative combination, so
-`R <= 0` means the wipeout does not certify infeasibility of the LP relaxation
-being priced against — the crisp system is LP-feasible at those bounds, and there
-is genuinely no improving direction. This is the ordinary VAC trade of optimality
-for simplicity.
+the margin is the Farkas value of the reconstructed non-negative combination
+against the box, so a margin `<= 0` means the wipeout does not certify
+infeasibility of the LP relaxation being priced against — the crisp system is
+LP-feasible at those bounds, and there is genuinely no improving direction. This
+is the ordinary VAC trade of optimality for simplicity.
 
 There is one case where it can leave a real bound on the table. `R` is driven
 negative only when resolution spends more slack than the running violation
 carries, and that slack is bounded by the *coefficient* the pivot variable is
 cancelled against — not by whether the reason is hard or soft (a hard pruning is
 just an infinite-cost tuple). So a reason with a large coefficient can overshoot a
-legitimate wipeout into `R <= 0`. If, at the same theta level, a *second,
+legitimate wipeout into a non-positive margin. If, at the same theta level, a *second,
 independent* conflict admits a positive direction, the solver can stop on the
 negative one before reaching it, because conflict analysis re-derives the same
 negative conflict from all non-blocked rows on every pass.
@@ -927,13 +939,14 @@ it once a positive direction is found, or suppressing that reason only for the
 offending pivot) are **intentionally postponed**. Two reasons: VAC deliberately
 trades optimality for simplicity and runtime, and the immediate target is MaxSAT,
 whose clauses and cardinality constraints have unit or small coefficients — the
-rounding gap is ~0, `R` stays positive, and the case does not arise. The trigger
+rounding gap is ~0, the margin stays positive, and the case does not arise. The trigger
 for revisiting this is a **large-coefficient** constraint (a PB row with big
 weights, or an encoding that introduces one) co-occurring with an independent
 second conflict at the same theta. `instances/incremental-fixtures/ept-negative-slope-step-lowers-bound.ndjson`
-is a single-conflict instance of the underlying `R <= 0` reconstruction.
+is a single-conflict instance of the underlying non-positive reconstruction.
 
-The inequality `<=` sides of §7.1 are the exception to treating `R <= 0` as a
+The inequality `<=` sides of §7.1 are the exception to treating a non-positive
+margin as a
 blocked level. They read the slack as an integer, so a conflict through one can
 be an integrality conflict with no LP counterpart, and blocking the level would
 repeat it at every lower `theta` (the allowance only shrinks) until the schedule

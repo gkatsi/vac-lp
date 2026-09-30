@@ -471,15 +471,19 @@ impl ConflictBuffers {
 
     /// Score a candidate aggregation, or `None` if it is not a direction.
     ///
-    /// A candidate is an aggregation that the crisp closure already violates,
-    /// which is what an effective RHS above zero says. Resolution does not
+    /// A candidate is an aggregation `Σ c_j x_j ≥ R` that some point of the box
+    /// violates once the crisp closure is folded in: `R` exceeds the least
+    /// left-hand side, `Σ_{c_j < 0} c_j` over the free variables, which is what
+    /// a positive margin `R + Σ_{c_j < 0} |c_j|` says. Resolution does not
     /// preserve that: cancelling a variable against a reason that propagated it
     /// with slack to spare spends the slack, and the resolvent can come out
-    /// satisfied — `Σ c_j x_j ≥ R` with `R ≤ 0` and every `c_j ≥ 0` is true of
-    /// every point in the box. Such an aggregation is not a direction, so it
-    /// scores `None`: every positive step along it lowers δ_∅.
+    /// true of every point in the box. Such an aggregation is not a direction,
+    /// so it scores `None`: every positive step along it lowers δ_∅. The margin
+    /// and not `R` is the test: a conflict on a `≤` side puts negative
+    /// coefficients on the variables virtually fixed at 1, and its `R` is then
+    /// negative however good the direction.
     ///
-    /// The score is the gain `R · k` of the candidate's structural step `k`,
+    /// The score is `margin · k` for the candidate's structural step `k`,
     /// returned with the step so that the winner's need not be computed again.
     fn score_candidate(
         &mut self,
@@ -502,13 +506,14 @@ impl ConflictBuffers {
                 "ca_score_rhs",
                 items = folded
             );
-            self.vars.gather(dir, rc_fixed_set)
+            self.vars.gather(dir, rc_fixed_set);
+            self.vars.margin()
         };
-        let rhs = effective_rhs.filter(|&r| r > ActiveScalar::zero())?;
+        let margin = effective_rhs.filter(|&m| m > ActiveScalar::zero())?;
         // The structural step charges for itself.
         let step = structural_step(dir, rc, ticks, &mut self.vars, &mut self.sweep);
         let score = match step {
-            SweepEnd::Step(k) => rhs.to_f64() * ActiveScalar::quotient_approx(k),
+            SweepEnd::Step(k) => margin.to_f64() * ActiveScalar::quotient_approx(k),
             SweepEnd::Infeasible => f64::INFINITY,
             SweepEnd::Discard | SweepEnd::ZeroCap => return None,
         };
@@ -1337,21 +1342,23 @@ pub(crate) fn analyze_conflict_with_buffers(
     buffers.selected_step = best.map(|(_, step)| step);
     let best_score = best.map(|(score, _)| score);
 
-    // Defensive check: discard direction if R ≤ 0. Use the *effective* RHS —
-    // the raw `dir.rhs` with every crisp closure fact (rc-fixed and BC-forced)
-    // folded in. Those facts are not resolved into `dir.rhs` (the wall sits
-    // above them, so CA folds rather than resolves them), so the raw `dir.rhs`
-    // understates the true RHS; comparing it to zero would wrongly abort an
-    // otherwise valid direction. Every candidate that can end up in `dir` has
-    // been scored, which computed this effective RHS when it gathered it.
-    let effective_rhs = buffers.vars.rhs();
+    // Defensive check: discard the direction if its margin is not positive
+    // (see `score_candidate`). Use the *effective* RHS — the raw `dir.rhs`
+    // with every crisp closure fact (rc-fixed and BC-forced) folded in. Those
+    // facts are not resolved into `dir.rhs` (the wall sits above them, so CA
+    // folds rather than resolves them), so the raw `dir.rhs` understates the
+    // true RHS; comparing it to zero would wrongly abort an otherwise valid
+    // direction. Every candidate that can end up in `dir` has been scored,
+    // which computed the margin when it gathered it.
+    let margin = buffers.vars.margin();
     #[cfg(debug_assertions)]
     {
         let mut fresh = DirectionVars::default();
-        debug_assert_eq!(fresh.gather(dir, rc_fixed_set), effective_rhs);
+        fresh.gather(dir, rc_fixed_set);
+        debug_assert_eq!(fresh.margin(), margin);
     }
-    if effective_rhs.is_none_or(|r| r <= zero) {
-        crate::debug_eprintln!("[CA] abort: effective R <= 0 (raw rhs={})", dir.rhs);
+    if margin.is_none_or(|m| m <= zero) {
+        crate::debug_eprintln!("[CA] abort: margin <= 0 (raw rhs={})", dir.rhs);
         return ConflictAnalysisResult::Abort;
     }
 

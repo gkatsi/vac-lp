@@ -159,33 +159,29 @@ fn resolution_against_inequality() {
     assert_eq!(dir.eq_weight(c1), r(0));
 }
 
-// ── R ≤ 0 defensive check → Abort ────────────────────────────────────────────
+// ── Margin ≤ 0 defensive check → Abort ──────────────────────────────────────
 
 #[test]
-fn abort_when_rhs_nonpositive() {
-    // Craft a case where resolution drives R to 0.
-    // C_conflict (inequality): x1 >= 1. Trail: x1=0 (propagated by E0).
-    // E0 (equality): x0 + x1 = 0 (rhs=0). x0=1 (virtual literal).
-    // rc[x1] = 0 everywhere. θ=1.
+fn a_negative_rhs_with_a_positive_margin_is_still_a_direction() {
+    // C_conflict (inequality): x1 >= 1. E0 (equality): x0 + x1 = 1. x0 = 1 is
+    // a virtual literal (rc0 = 2 >= theta = 1), which E0 turns into x1 = 0.
     //
-    // Direction from C_conflict: c_1=1, d_C=-1, R=1.
-    // x1: rc[x1][1]=0<θ. Propagated by E0.
-    //   λ = -1/a_{E0,x1} = -1/1 = -1.
-    //   c_0 += -1×1=-1. c_1=0. eq_weight[E0] += -1. R += -1×0 = 0. R stays 1.
-    // Hmm, R stays 1. Let me use E0 with rhs=1:
-    // E0: x0+x1=1. x0=1 (virtual literal). λ=-1. R += -1×1 = -1 → R=0. Abort!
+    // Resolving x1 against E0 (lambda = -1) leaves -x0 >= 0: R = 0, but the
+    // aggregation says x0 <= 0 against the virtual x0 = 1. The LP agrees —
+    // x1 >= 1 and x0 + x1 = 1 force x0 = 0 — so the direction is real: its
+    // margin R + |c_0| is 1, and a step moves x0's rc0 into the bound.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
-    let e0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true).unwrap(); // equality, rhs=1
-    let c_conflict = b.add_constraint(&[(x[1], 1)], 1, false).unwrap(); // x1 >= 1
+    let e0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true).unwrap();
+    let c_conflict = b.add_constraint(&[(x[1], 1)], 1, false).unwrap();
     let model = b.build();
 
     let mut trail = Trail::new(2);
-    trail.push_virtual(x[0], true); // virtual literal
-    trail.push_propagated(x[1], false, e0, PropagationKind::Bound, 1); // x1=0 propagated by e0
+    trail.push_virtual(x[0], true);
+    trail.push_propagated(x[1], false, e0, PropagationKind::Bound, 1);
 
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
-    rc.set_signed(x[0], r(2)); // rc0=2 >= θ=1 → virtual literal fixes x0=1
+    rc.set_signed(x[0], r(2));
     let theta = r(1);
 
     let mut dir = Direction::new(2, model.matrix.num_constraints());
@@ -201,8 +197,48 @@ fn abort_when_rhs_nonpositive() {
         &[],
     );
 
-    // After resolution: R = 1 + (-1×1) = 0 → Abort.
-    // But we check R<=0 after the loop (or detect R=0 and abort).
+    assert!(matches!(result, ConflictAnalysisResult::Ok));
+    assert_eq!(dir.rhs, r(0));
+    assert_eq!(dir.coeff(x[0]), r(-1));
+    assert_eq!(dir.coeff(x[1]), r(0));
+}
+
+#[test]
+fn abort_when_the_margin_is_nonpositive() {
+    // C_conflict: 2 x1 >= 1. E0: -2 x1 - x0 >= -2, i.e. 2 x1 + x0 <= 2. The
+    // virtual x0 = 1 leaves 2 x1 <= 1, which bound consistency rounds to
+    // x1 = 0 — integer reasoning: the LP allows x1 = 1/2, which satisfies
+    // both rows. Resolving x1 (lambda = 1) leaves -x0 >= -1, true at every
+    // point of the box: margin -1 + 1 = 0, so there is no direction.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let e0 = b
+        .add_constraint(&[(x[0], -1), (x[1], -2)], -2, false)
+        .unwrap();
+    let c_conflict = b.add_constraint(&[(x[1], 2)], 1, false).unwrap();
+    let model = b.build();
+
+    let mut trail = Trail::new(2);
+    trail.push_virtual(x[0], true);
+    trail.push_propagated(x[1], false, e0, PropagationKind::Bound, 1);
+
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    rc.set_signed(x[0], r(2));
+    let theta = r(1);
+
+    let mut dir = Direction::new(2, model.matrix.num_constraints());
+    let result = analyze_conflict(
+        c_conflict,
+        ConflictKind::Undershoot,
+        &model.matrix,
+        &trail,
+        &rc,
+        theta,
+        &mut dir,
+        &mut ticks(),
+        &[],
+    );
+
     assert!(matches!(result, ConflictAnalysisResult::Abort));
 }
 
