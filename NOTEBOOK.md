@@ -5426,3 +5426,72 @@ call plus 18–19 ns per row (R² 0.96 on matrix_5x3_2), so it gained
 10. After the change both regions read 1.0–2.0 ns/tick against averages of
 0.84–2.84. The one outlier is the KE_450 rebuild, at 2.75 against 0.84: it is
 0.07 ms in total and dominated by per-call overhead.
+
+### A direction's margin, not its right-hand side (2026-09-30, 5bc99fae)
+
+Conflict analysis rejected a candidate `sum c_j x_j >= R` when `R <= 0`. A
+conflict on a `≤` side resolves with `σ = −1` and puts negative coefficients on
+the variables virtually fixed at 1, so `R` can be negative for a real
+direction: `x + y + z >= 2` with all three fixed at 1 and no excess allowed
+gives `-x - y - z >= -2`, `R = −2`. The test is now the margin
+`R + Σ_{free, c_j<0} |c_j|` (ALGORITHM.md §9.4). PB06-30:30:0.5 −168 → −5.71
+(LP 5); kemeny's regression bound 417 → 3373/8 on both backends. VeriPB
+prooflog fuzz (seeds 7, 11, 13 × 3000) and the API fuzzer (seeds 5, 6) are
+clean.
+
+### The Farkas oracle after the `≤` side (2026-09-30)
+
+The oracle LPs were rerun with the `≤` side and the margin fix. The question
+was whether the LPs HiGHS refutes in presolve would drop to near zero. They do
+not. Of the 179 LPs, 95 are refuted in presolve, where the previous run had
+106. 5 LPs went from presolve-infeasible to feasible (the dual is optimal for
+the oracle system) and 6 from presolve to simplex; no LP moved the other way.
+The detailed classification below was made on the first 140 LPs (74 presolve
+refutations); the remaining 21 are 16 tolerance stops (PB24 maxcut, domset,
+opm2) and 5 fixpoints (PB24 KE and Init), so over all 95 the split is 45
+tolerance stops, 48 fixpoints and 2 with no step.
+
+**Speed.** An infeasible oracle LP costs HiGHS a median of 0.07 s (p90 0.98),
+0.005 of its time on the original LP, and VAC a median 0.28 s. A feasible one
+costs 0.80 of the original LP's time; the dual we hold does not help a cold
+phase 1.
+
+**Why presolve still refutes them.** Classifying the first 74 by how VAC stopped:
+
+| stop | n | what refutes the oracle |
+|---|---:|---|
+| per-step tolerance stop, mid-level | 28 | plain propagation — VAC is not at a fixpoint |
+| theta schedule exhausted (fixpoint) | 43 | see below |
+| no improving step at all | 2 | g100x100: F∅IC only; aggregator needed |
+
+The 28 tolerance stops (f1000, f20c10b, …) end at theta ≈ 2⁻¹⁹ with steps
+gaining ~10⁻⁹ each; f1000 stops at 631.7 against an LP optimum of 665.7. Their
+IIS at theta 2⁻²⁰ is a 5-row unit-propagation chain through rows priced at
+~7.5·10⁻⁴. The issue there is step size collapse, not missing inference.
+
+For the 43 fixpoints, HiGHS was rerun on each oracle LP with presolve rules
+switched off:
+
+- **14 need the aggregator (rule 12)**, basic rules alone do not refute: the
+  PB06-30:30/30:70 family and PB06-mps-v2 cores. Minimal infeasible subsystems
+  are 3–4 rows and involve no fixed variable at all: `x_a = 1`, a tight
+  `Σ_12 x = 3` containing `x_a`, and `Σ_5 x >= 3` over a subset of the same
+  row; or a tight `Σ_68 x = 1` whose support is partitioned by two `≥ 1` rows.
+  Each is a linear combination of two or three rows with every coefficient
+  cancelling. No single row propagates anything, so no conflict arises.
+- **29 fall to the basic rules** (rules 0–5 cannot be switched off: singleton
+  rows and columns, dominated columns, implied bounds): PB09 (19), PB10
+  j-series (7), PB06-30:30:0.95:98 (2). PB09's IIS is 66 rows of AND
+  linearisations `x_c = x_a + x_b − 1`. With a zero objective, dominated-column
+  reductions are feasibility reasoning over columns, which row propagation
+  does not do. Two PB10 LPs (j1202, j12042) are instead the `≤`-side retry: at
+  every level below theta 75 a `≤`-side conflict yields a direction whose EPT
+  step is 0 (free columns with `c_j < 0` and zero reduced cost), the level
+  reruns without `≤` sides, and nothing conflicts.
+
+**Tried and dropped: row thresholds in the theta schedule.** The next theta
+comes from variable reduced costs only, so a row priced below theta never gets
+its `≤` side at allowance 0 once the variables run out. Adding the multiples of
+each row's multiplier as candidates gave 3 extra levels on PB06-30:30 and
+30:70, and on j12042 cost 0.49 → 0.83 s. No bound moved on the four
+fixpoint samples, so it was reverted.
