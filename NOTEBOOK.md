@@ -5341,8 +5341,7 @@ being fixed at `rc ≥ θ`. The side is omitted when `u` reaches the row's span
 The allowances live in `RootClosureCache` beside the virtual seeds. They are
 rebuilt with them (`le_allowance_rebuild`) and patched for a step's dirty
 slacks (`le_allowance_patch`), and a debug check compares them with a fresh
-computation. The two new cost constants (`LE_ALLOWANCE_EVAL_ALPHA = 6`,
-`LE_ALLOWANCE_PATCH_ALPHA = 14`) are not yet calibrated. Bound consistency tests the
+computation. Its tick charges were calibrated after the fact (below). Bound consistency tests the
 `≤` side as it tests an equality's. Conflict analysis orients an overshoot
 conflict, and a reason that a `≤` side forced, with `σ = −1`. The row's slack
 coefficient is then positive and caps the step at `p / |λ|`, which is how the
@@ -5413,3 +5412,17 @@ takes 7 → 398 iterations, 0.8 → 52 s, for 10 → 10.33, and hexgrid domset t
 0 → 8983 iterations. A tick or
 iteration budget is the natural limit, and whether the tail is worth running
 is a separate question.
+
+**Calibration.** The rebuild was first charged at 6 ticks per row. On six
+instances (Charlotte, m100_300, KE_450, matrix_5x3_2, hexgrid domset,
+problem.lp; tick budget 3·10⁸) it ran at 0.36–0.71 ns/tick where the instance
+averages were 1.2–2.8, up to 4.6× over-priced, and at 1.7 on KE_450, whose rows
+are mostly priced. The rebuild does two kinds of work: a scan that returns at
+once for an unpriced row, and the evaluation of `ceil(θ/p)` for a priced one.
+It now charges `LE_ALLOWANCE_SCAN_ALPHA = 2` per row plus
+`LE_ALLOWANCE_EVAL_ALPHA = 4` per priced row. The patch fitted 217–1419 ns per
+call plus 18–19 ns per row (R² 0.96 on matrix_5x3_2), so it gained
+`LE_ALLOWANCE_PATCH_BETA = 100` and `LE_ALLOWANCE_PATCH_ALPHA` went from 14 to
+10. After the change both regions read 1.0–2.0 ns/tick against averages of
+0.84–2.84. The one outlier is the KE_450 rebuild, at 2.75 against 0.84: it is
+0.07 ms in total and dominated by per-call overhead.

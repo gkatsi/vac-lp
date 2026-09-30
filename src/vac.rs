@@ -43,10 +43,10 @@ use crate::ticks::{
     costs::{
         BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, DUAL_STEP_ALPHA, ENQUEUE_ROW_ALPHA,
         ENQUEUE_SCAN_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA,
-        FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA, RC_FIX_COLUMN_ALPHA,
-        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
-        REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
-        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA,
+        LE_ALLOWANCE_SCAN_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA,
+        RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA,
+        THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -1883,14 +1883,25 @@ impl RootClosureCache {
         {
             crate::trace_scope!("le_allowance_rebuild");
             let rows = self.le_span.len() as u64;
+            let mut priced = 0u64;
             for i in 0..self.le_allowance.len() {
-                self.le_allowance[i] = self.allowance_of(rc, theta, ConstraintId(i as u32));
+                let c = ConstraintId(i as u32);
+                if !self.le_suppressed && self.le_span[i] > 0 && rc.rc_slack(c) > azero() {
+                    priced += 1;
+                }
+                self.le_allowance[i] = self.allowance_of(rc, theta, c);
             }
             charge_span!(
                 ticks,
-                rows * LE_ALLOWANCE_EVAL_ALPHA,
-                "le_allowance_rebuild",
+                rows * LE_ALLOWANCE_SCAN_ALPHA,
+                "le_allowance_scan",
                 items = rows
+            );
+            charge_span!(
+                ticks,
+                priced * LE_ALLOWANCE_EVAL_ALPHA,
+                "le_allowance_eval",
+                items = priced
             );
         }
         self.vbase_valid = true;
@@ -1965,7 +1976,7 @@ impl RootClosureCache {
             let rows = dirty_rows.len() as u64;
             charge_span!(
                 ticks,
-                rows * LE_ALLOWANCE_PATCH_ALPHA,
+                rows * LE_ALLOWANCE_PATCH_ALPHA + LE_ALLOWANCE_PATCH_BETA,
                 "le_allowance_patch",
                 items = rows
             );
