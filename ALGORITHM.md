@@ -450,14 +450,16 @@ anything. The greedy fill takes items in ratio order, so when the free literals
 that cost nothing already cover the reduced right-hand side it never reaches a
 positively
 priced item: the split ratio, and so the step, is at most zero, and neither the
-conflict test nor the forcing gate can fire. Equality rows are excluded.
+conflict test nor the forcing gate can fire, whatever the row's multiplier and
+on equality rows as well. Outside a theta level the forcing gate is open, so the
+pre-pass does not apply there.
 
 The same condition is also tested *before* a row joins the knapsack queue, in
 O(1) and without reading the row. Bound consistency maintains the row's reduced
 right-hand side and the most negative contribution its unfixed literals can
 make, so their difference gives the coverage the row still requires; a row that
-requires none, or whose slack price already sits outside `[0, theta]`, or all of
-whose literals are fixed, cannot deduce and is not offered. Where coverage is
+requires none, or all of whose literals are fixed, cannot deduce and is not
+offered. Where coverage is
 still required the test consults a witness recorded by the pre-pass — the
 position of one free zero-cost literal whose weight alone covered the
 requirement — and re-checks in O(1) that it is still free, still zero-cost and

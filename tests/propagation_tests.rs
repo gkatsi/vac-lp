@@ -974,13 +974,25 @@ fn knapsack_offers(
     theta: Option<vac_lp::scalar::ActiveScalar>,
     rounds: &[&[(VarId, bool)]],
 ) -> Vec<bool> {
+    knapsack_offers_at(model, c, theta, r(0), rounds)
+}
+
+/// [`knapsack_offers`] with row `c`'s multiplier set to `multiplier`.
+fn knapsack_offers_at(
+    model: &vac_lp::model::Model,
+    c: ConstraintId,
+    theta: Option<vac_lp::scalar::ActiveScalar>,
+    multiplier: vac_lp::scalar::ActiveScalar,
+    rounds: &[&[(VarId, bool)]],
+) -> Vec<bool> {
     let problem = Problem {
         matrix: &model.matrix,
         var_index: &model.var_index,
         var_names: &[],
         obj: &model.obj,
     };
-    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    rc.set_rc_slack(c, multiplier);
     let mut trail = Trail::new(model.obj.len());
     let mut slack = ConstraintSlack::new(problem.matrix);
     let mut queue = row_queue(model.matrix.num_constraints());
@@ -1062,16 +1074,32 @@ fn costly_literals_leave_the_row_on_the_queue() {
 }
 
 #[test]
-fn an_equality_row_is_always_offered_to_the_knapsack_queue() {
-    // Equality rows price slack as infinite, so nothing caps their dual: the
-    // free-literal argument does not apply and the row is admitted anyway.
+fn a_free_literal_takes_an_equality_row_off_the_queue() {
+    // The knapsack's step on an equality is unbounded below, but a free
+    // literal covering the requirement still keeps it at most zero, and a step
+    // at most zero deduces nothing.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(0), b.add_variable(0)];
     let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true).unwrap();
     let model = b.build();
     assert_eq!(
         knapsack_offers(&model, c, Some(r(2)), &[&[], &[]]),
-        [true, true]
+        [true, false]
+    );
+}
+
+#[test]
+fn a_free_literal_takes_the_row_off_the_queue_above_theta() {
+    // The knapsack returns a change to the row's multiplier, so how large the
+    // multiplier already is does not matter: a multiplier of 4 above a theta
+    // of 2 still leaves the step at zero.
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0)];
+    let c = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, false).unwrap();
+    let model = b.build();
+    assert_eq!(
+        knapsack_offers_at(&model, c, Some(r(2)), r(4), &[&[], &[]]),
+        [true, false]
     );
 }
 

@@ -292,8 +292,8 @@ fn lp_dual_conflict_active(
 ///
 /// Costs are read in the solver's transformed frame — a negative coefficient
 /// becomes a positive weight carrying the complemented literal's cost and
-/// raises the requirement by that weight. Equality rows are excluded by the
-/// caller: they price slack as infinite, so `rc_slack` does not cap their dual.
+/// raises the requirement by that weight. The argument holds for equality rows
+/// too: their step is unbounded below, but a step at most zero deduces nothing.
 ///
 /// Returns `false` on any overflow; a skipped row must be provably inert.
 ///
@@ -368,25 +368,17 @@ fn knapsack_is_inert(
 /// Whether the knapsack step of §7.2 can be skipped outright for `c_id`.
 ///
 /// Only inside a theta level: with no threshold the forcing gate is open and a
-/// zero price still pins literals, so the solve has to run. Equality rows are
-/// excluded because `rc_slack` does not cap their dual.
+/// zero step still pins literals, so the solve has to run. Inside one, a row
+/// whose step is at most zero deduces nothing whatever its multiplier.
 fn knapsack_solve_is_skippable(
     c_id: ConstraintId,
     ctx: &mut PropagationContext<'_>,
-    is_eq: bool,
     watch: &mut Vec<u32>,
 ) -> bool {
     if !ctx.knapsack {
         return true;
     }
-    if is_eq {
-        return false;
-    }
-    let Some(th) = ctx.theta else {
-        return false;
-    };
-    let rc_slack = ctx.rc.rc_slack(c_id);
-    if rc_slack < ActiveScalar::zero() || rc_slack > th {
+    if ctx.theta.is_none() {
         return false;
     }
     let mut witness = NO_WATCH;
@@ -479,16 +471,7 @@ fn knapsack_enqueue_is_pointless(
     if ctx.slack.lhs_max(c_id) == 0 && ctx.slack.lhs_min(c_id) == 0 {
         return true;
     }
-    // Equality rows price slack as infinite, so nothing caps their dual and the
-    // dequeue side always solves them.
-    if ctx.problem.matrix.is_equality(c_id) {
-        return false;
-    }
-    let Some(th) = ctx.theta else {
-        return false;
-    };
-    let rc_slack = ctx.rc.rc_slack(c_id);
-    if rc_slack < ActiveScalar::zero() || rc_slack > th {
+    if ctx.theta.is_none() {
         return false;
     }
     // The requirement in the solver's transformed frame, in O(1):
@@ -693,7 +676,7 @@ fn propagate_constraint_inner(
         Err(result) => return result,
     };
 
-    if !knapsack_solve_is_skippable(c_id, ctx, prepared.is_eq, &mut buffers.knapsack_watch) {
+    if !knapsack_solve_is_skippable(c_id, ctx, &mut buffers.knapsack_watch) {
         fill_knapsack_vars(
             &mut buffers.knapsack_vars,
             ctx.problem.matrix,
@@ -922,7 +905,7 @@ pub fn propagate_knapsack_split_with_buffers(
     // the incrementally-maintained residual directly (O(1)); only the knapsack
     // LP step (step 3) remains.
     let is_eq = ctx.problem.matrix.is_equality(c_id);
-    if knapsack_solve_is_skippable(c_id, ctx, is_eq, &mut buffers.knapsack_watch) {
+    if knapsack_solve_is_skippable(c_id, ctx, &mut buffers.knapsack_watch) {
         buffers.forcings.clear();
         return PropResult::Ok;
     }
