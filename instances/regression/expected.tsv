@@ -25,7 +25,7 @@
 #
 # file	stop_reason	num	den	solver_args
 very-long-running.lp.xz	VAC-consistent	30566	1
-af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	714012224849	68719476736
+af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	370545623787	34359738368
 judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	417	1
 problem.lp.xz	VAC-consistent	147921	1
 #
@@ -54,9 +54,9 @@ problem.lp.xz	VAC-consistent	147921	1
 # still *proves* it: a change that weakens the bound enough to lose the proof
 # reports a bound here instead, and fails.
 #
-very-long-running.lp.xz	infeasible	59167	2	--upper-bound 29600
-very-long-running.lp.xz	VAC-consistent	236223	8	--upper-bound 40000
-af-synthesis-stb-50-200-5.lp.xz	infeasible	379351495	33554432	--upper-bound 12
+very-long-running.lp.xz	infeasible	59139	2	--upper-bound 29600
+very-long-running.lp.xz	VAC-consistent	30566	1	--upper-bound 40000
+af-synthesis-stb-50-200-5.lp.xz	infeasible	13889617455	1073741824	--upper-bound 12
 judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	417	1	--upper-bound 426
 problem.lp.xz	VAC-consistent	5203716324288063355	35184372088832	--upper-bound 148000
 problem.lp.xz	VAC-consistent	5204449676472639129	35184372088832	--upper-bound 150000

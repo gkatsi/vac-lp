@@ -209,6 +209,16 @@ pub mod costs {
     /// rebuild — same work, but reached through a scattered dirty list rather
     /// than in index order, so it is a separate constant rather than a blend.
     pub const VSEED_PATCH_ALPHA: u64 = 14;
+    /// `≤`-side allowance, dense rebuild: α per row passed to
+    /// `le_allowance_at` by the sequential scan over constraints, alongside the
+    /// seed rebuild. Not yet calibrated: set to `VSEED_EVAL_ALPHA`, the same
+    /// shape of scan with one scattered multiplier read and, for a positive
+    /// multiplier below theta, an exact comparison or two.
+    pub const LE_ALLOWANCE_EVAL_ALPHA: u64 = 6;
+    /// `≤`-side allowance, sparse patch: α per row in the step's dirty slack
+    /// list. Not yet calibrated: set to `VSEED_PATCH_ALPHA`, the same
+    /// evaluation reached through a scattered list.
+    pub const LE_ALLOWANCE_PATCH_ALPHA: u64 = 14;
     /// Virtual segment application: α per trail entry pushed, patched, or
     /// removed while installing the seed segment.
     pub const VSEED_APPLY_ALPHA: u64 = 2;

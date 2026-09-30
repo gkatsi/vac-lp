@@ -171,11 +171,11 @@ fn forcing_scan_gate_for_the_min_side_of_an_equality() {
     let (matrix, csc) = build(&entries, 2);
     let mut slack = ConstraintSlack::new(&matrix);
     // lhs_min + max_abs = 1 <= residual: nothing is forced to 0 yet.
-    assert!(slack.min_side_redundant(ConstraintId(0)));
+    assert!(slack.min_side_redundant(ConstraintId(0), 0));
 
     // Fix x0 = 1: residual drops to 0, so x1 is forced to 0.
     slack.on_fix(&csc, VarId(0), true);
-    assert!(!slack.min_side_redundant(ConstraintId(0)));
+    assert!(!slack.min_side_redundant(ConstraintId(0), 0));
 }
 
 #[test]

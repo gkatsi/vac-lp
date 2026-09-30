@@ -380,6 +380,10 @@ pub(crate) struct ConflictBuffers {
     /// The clausal reason: variables whose fixing contributed to the conflict
     /// or to a propagation resolved through. Cleared per analysis.
     marked: StampSet<u32>,
+    /// Whether the last analysis read an inequality's `≤` side (see
+    /// [`crate::propagation::PropagationContext::le_allowance`]): as the
+    /// conflict, or as the reason for a literal it resolved.
+    read_le_side: bool,
     e_row: Vec<(VarId, i64)>,
     diagnostics: ConflictDiagnostics,
 }
@@ -440,6 +444,7 @@ impl ConflictBuffers {
             sweep: SweepBuffers::default(),
             selected_step: None,
             marked: StampSet::new(num_vars),
+            read_le_side: false,
             e_row: Vec::new(),
             diagnostics: ConflictDiagnostics::default(),
         }
@@ -447,6 +452,11 @@ impl ConflictBuffers {
 
     pub(crate) fn diagnostics(&self) -> ConflictDiagnostics {
         self.diagnostics
+    }
+
+    /// Whether the last analysis read an inequality's `≤` side.
+    pub(crate) fn read_le_side(&self) -> bool {
+        self.read_le_side
     }
 
     /// The structural step of the candidate the last analysis selected, if it
@@ -948,6 +958,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     let nv = dir.coeff.len();
     buffers.prepare_for_conflict(matrix, nv);
     buffers.marked.clear();
+    buffers.read_le_side = kind.overshoot() && !matrix.is_equality(conflict_c);
     // The per-resolution `mark_reason` calls inside the loop below re-read the
     // explaining row that `RESOLUTION_ALPHA` already prices; this one marks the
     // conflicting row once per analysis and is priced here.
@@ -1125,8 +1136,8 @@ pub(crate) fn analyze_conflict_with_buffers(
             }
             Reason::Propagated {
                 constraint: e_id,
+                kind: prop_kind,
                 antecedent_end,
-                ..
             } => {
                 // Separated from the enclosing scan so the two costs can be
                 // priced independently: the walk visits every trail entry, this
@@ -1208,9 +1219,14 @@ pub(crate) fn analyze_conflict_with_buffers(
                 // Mark the clausal reason for this propagation: which other
                 // fixed variables contributed to forcing j?
                 // Undershoot forcing: (a_e_j > 0 && val=true) or (a_e_j < 0 && val=false)
-                // Overshoot forcing (equality only): the opposite sign case.
+                // Overshoot forcing: the opposite sign case, from the `≤` side
+                // of an equality, or of an inequality given one at this theta.
+                // A knapsack forcing on an inequality keeps the `≥` reading.
                 let val_j = trail.value(j).unwrap_or(false);
-                let prop_overshoot = matrix.is_equality(e_id) && ((a_e_j > 0) != val_j);
+                let prop_overshoot = (matrix.is_equality(e_id)
+                    || prop_kind == PropagationKind::Bound)
+                    && ((a_e_j > 0) != val_j);
+                buffers.read_le_side |= prop_overshoot && !matrix.is_equality(e_id);
                 mark_reason(
                     e_id,
                     prop_overshoot,

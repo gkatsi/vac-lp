@@ -184,13 +184,14 @@ impl ConstraintSlack {
         self.lhs_max[i] - self.max_abs[i] >= self.residual[i]
     }
 
-    /// `true` if the scan of the `≤` side of equality `c` is provably
-    /// redundant: every test reduces to `|a_j| > residual − lhs_min`, so none
-    /// fires once `lhs_min + max_abs ≤ residual`.
+    /// `true` if the scan of the `≤` side of `c`, `Σ a_j x_j ≤ rhs + allowance`,
+    /// is provably redundant: every test reduces to
+    /// `|a_j| > residual + allowance − lhs_min`, so none fires once
+    /// `lhs_min + max_abs ≤ residual + allowance`.
     #[inline]
-    pub fn min_side_redundant(&self, c: ConstraintId) -> bool {
+    pub fn min_side_redundant(&self, c: ConstraintId, allowance: i64) -> bool {
         let i = c.0 as usize;
-        self.lhs_min[i] + self.max_abs[i] <= self.residual[i]
+        self.lhs_min[i] + self.max_abs[i] <= self.residual[i].saturating_add(allowance)
     }
 
     /// Reset every constraint to the empty-trail base state, O(num_constraints).

@@ -1,9 +1,9 @@
 use vac_lp::constraint_slack::ConstraintSlack;
 use vac_lp::model::{ConstraintId, ModelBuilder, Problem, VarId};
 use vac_lp::propagation::{
-    ConflictKind, PropResult, PropagationBuffers, PropagationContext, Side, knapsack_prop,
-    propagate_bounds_split_with_buffers, propagate_constraint, propagate_constraint_with_buffers,
-    propagate_knapsack_split_with_buffers, row_prop, row_queue,
+    ConflictKind, NO_LE_SIDE, PropResult, PropagationBuffers, PropagationContext, Side,
+    knapsack_prop, propagate_bounds_split_with_buffers, propagate_constraint,
+    propagate_constraint_with_buffers, propagate_knapsack_split_with_buffers, row_prop, row_queue,
 };
 use vac_lp::reduced_costs::ReducedCosts;
 use vac_lp::scalar::a as r;
@@ -649,12 +649,105 @@ fn knapsack_step_off_leaves_the_lp_dual_conflict_undetected() {
         knapsack: false,
         ticks: &mut t,
         groups: None,
+        le_allowance: &[],
     };
 
     let res = propagate_constraint_with_buffers(c, &mut ctx, &mut buffers, &mut queue);
     assert!(matches!(res, PropResult::Ok), "got {res:?}");
     assert!(!trail.is_fixed(x[0]));
     assert!(!trail.is_fixed(x[1]));
+}
+
+// ── The `≤` side of an inequality ────────────────────────────────────────────
+
+/// Propagate one side of `x0 + x1 + x2 >= 1` with `x0 = 1` and the given
+/// `≤`-side allowance, returning the result and the trail.
+fn propagate_le_side_of_cover(allowance: i64, fix_x1: bool) -> (PropResult, Trail, [VarId; 3]) {
+    let mut b = ModelBuilder::new();
+    let x = [b.add_variable(0), b.add_variable(0), b.add_variable(0)];
+    let c = b
+        .add_constraint(&[(x[0], 1), (x[1], 1), (x[2], 1)], 1, false)
+        .unwrap();
+    let model = b.build();
+
+    let problem = Problem {
+        matrix: &model.matrix,
+        var_index: &model.var_index,
+        var_names: &[],
+        obj: &model.obj,
+    };
+    let mut trail = Trail::new(3);
+    trail.push_virtual(x[0], true);
+    if fix_x1 {
+        trail.push_virtual(x[1], true);
+    }
+    let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+    let mut slack = ConstraintSlack::new(problem.matrix);
+    slack.rebuild_from_trail(problem.var_index, &trail);
+    let mut queue = row_queue(model.matrix.num_constraints());
+    let mut buffers = PropagationBuffers::default();
+    let mut t = ticks();
+    let allowances = [allowance];
+    let mut ctx = PropagationContext {
+        problem: &problem,
+        trail: &mut trail,
+        slack: &mut slack,
+        rc: &rc,
+        theta: Some(r(1)),
+        knapsack: false,
+        ticks: &mut t,
+        groups: None,
+        le_allowance: &allowances,
+    };
+    let res = propagate_bounds_split_with_buffers(c, Side::Le, &mut ctx, &mut buffers, &mut queue);
+    (res, trail, x)
+}
+
+#[test]
+fn an_allowance_of_zero_forces_the_rest_of_a_satisfied_cover_to_zero() {
+    // `x0 = 1` already meets the right-hand side, and with no excess allowed
+    // the `≤` side `x0 + x1 + x2 <= 1` rules out every other literal.
+    let (res, trail, x) = propagate_le_side_of_cover(0, false);
+    assert!(matches!(res, PropResult::Ok), "got {res:?}");
+    assert_eq!(trail.value(x[1]), Some(false));
+    assert_eq!(trail.value(x[2]), Some(false));
+}
+
+#[test]
+fn an_allowance_of_one_leaves_room_for_a_second_literal() {
+    let (res, trail, x) = propagate_le_side_of_cover(1, false);
+    assert!(matches!(res, PropResult::Ok), "got {res:?}");
+    assert!(!trail.is_fixed(x[1]));
+    assert!(!trail.is_fixed(x[2]));
+}
+
+#[test]
+fn no_le_side_leaves_the_inequality_one_sided() {
+    let (res, trail, x) = propagate_le_side_of_cover(NO_LE_SIDE, true);
+    assert!(matches!(res, PropResult::Ok), "got {res:?}");
+    assert!(!trail.is_fixed(x[2]));
+}
+
+#[test]
+fn excess_beyond_the_allowance_is_an_overshoot() {
+    // `x0 = x1 = 1` exceeds the right-hand side by one unit, which an allowance
+    // of zero rules out.
+    let (res, _, _) = propagate_le_side_of_cover(0, true);
+    assert!(
+        matches!(
+            res,
+            PropResult::Conflict {
+                constraint: _,
+                kind: ConflictKind::Overshoot
+            }
+        ),
+        "got {res:?}"
+    );
+    // One unit of excess is within an allowance of one; the third literal
+    // is forced out instead.
+    let (res, trail, x) = propagate_le_side_of_cover(1, true);
+    assert!(matches!(res, PropResult::Ok), "got {res:?}");
+    assert_eq!(trail.value(x[2]), Some(false));
 }
 
 // ── Tick counter ─────────────────────────────────────────────────────────────
@@ -1015,6 +1108,7 @@ fn knapsack_offers_at(
             knapsack: true,
             ticks: &mut t,
             groups: None,
+            le_allowance: &[],
         };
         let res =
             propagate_bounds_split_with_buffers(c, Side::Ge, &mut ctx, &mut buffers, &mut queue);
@@ -1033,6 +1127,7 @@ fn knapsack_offers_at(
                 knapsack: true,
                 ticks: &mut t,
                 groups: None,
+                le_allowance: &[],
             };
             let res = propagate_knapsack_split_with_buffers(c, &mut ctx, &mut buffers, &mut queue);
             assert!(matches!(res, PropResult::Ok), "knapsack pass: {res:?}");

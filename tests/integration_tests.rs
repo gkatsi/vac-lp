@@ -114,10 +114,13 @@ fn chain4_lb_is_two() {
     assert_eq!(s.lower_bound(), r(2));
 }
 
-/// covering5.lp: 5-cycle. VAC/F0IC achieves lb = 2 (LP relaxation optimum
-/// is 5/2, but F0IC is incomplete and does not guarantee reaching LP bounds).
+/// covering5.lp: 5-cycle, whose LP relaxation optimum is 5/2. F∅IC stops at 2
+/// with every row priced at 1: each row is covered by its two literals, but
+/// the priced rows cover every literal twice. At theta = 1 a row priced at 1
+/// may not be over-satisfied, and conflict analysis lowers the multipliers to
+/// 1/2, reaching the LP optimum.
 #[test]
-fn covering5_lb_is_two() {
+fn covering5_reaches_the_lp_optimum() {
     let mut s = Solver::new();
     let xs = add_vars(&mut s, &[1, 1, 1, 1, 1]);
     add_ineq(&mut s, &[(xs[0], 1), (xs[1], 1)], 1);
@@ -126,7 +129,7 @@ fn covering5_lb_is_two() {
     add_ineq(&mut s, &[(xs[3], 1), (xs[4], 1)], 1);
     add_ineq(&mut s, &[(xs[4], 1), (xs[0], 1)], 1);
     assert_eq!(s.solve(), SolveResult::VACConsistent);
-    assert_eq!(s.lower_bound(), r(2));
+    assert_eq!(s.lower_bound(), Rational::new(5, 2));
 }
 
 // ── incrementality: lower bound never decreases across solve() calls ──────────
@@ -308,7 +311,7 @@ fn regression_test_instances_match_expected_bounds() {
         ),
         // Re-pinned: dropping conflict-analysis weakening changed this
         // trajectory (22897 before). Still a valid, dual-certified bound.
-        ("ept-overflow.lp", SolveResult::VACConsistent, rat(45857, 2)),
+        ("ept-overflow.lp", SolveResult::VACConsistent, r(22700)),
         (
             "foic-nonimproving-equality-step.lp",
             SolveResult::VACConsistent,
@@ -403,24 +406,27 @@ fn regression_test_instances_match_expected_bounds() {
         "update regression expectations for instances/fixtures/"
     );
 
+    // Every fixture runs before anything is reported, so one change of
+    // trajectory shows all the pins it moves at once.
+    let mut changed = Vec::new();
     for ((name, expected_result, expected_bound), path) in expected.iter().zip(&files) {
         let input = fs::read_to_string(path).unwrap();
         let model = parse_fixture_lp(&input);
         let mut s = Solver::from_model_with_budget(model, u64::MAX);
         let result = s.solve();
-        assert_eq!(
-            result,
-            *expected_result,
-            "fixture {} changed stop reason",
-            Path::new(name).display()
-        );
-        assert_eq!(
-            s.lower_bound(),
-            *expected_bound,
-            "fixture {} changed lower bound",
-            Path::new(name).display()
-        );
+        let bound = s.lower_bound();
+        if result != *expected_result || bound != *expected_bound {
+            changed.push(format!(
+                "{}: expected {expected_result:?} {expected_bound}, got {result:?} {bound}",
+                Path::new(name).display()
+            ));
+        }
     }
+    assert!(
+        changed.is_empty(),
+        "fixtures changed:\n{}",
+        changed.join("\n")
+    );
 }
 
 /// `dyadic-to-r-overflow.lp` (proof-log fuzz, seed 2 #7035) solves cleanly on the
@@ -438,7 +444,9 @@ fn dyadic_to_r_overflow_solves_on_rational() {
 /// The tolerance is a knob, and a coarser one must stop sooner for a weaker but
 /// still valid bound. Raising it to `2^-4` on the instance whose bound crawls
 /// toward `1/6` stops the crawl earlier and lands strictly lower, and lowering
-/// it below the default lets the crawl run further.
+/// it below the default lets the crawl run further. The crawl also needs the
+/// solver to recover from an integrality conflict on a row's `≤` side: at
+/// small theta `2 x2 + 2 x4 >= 1` reads as `2 x2 + 2 x4 = 1`.
 #[cfg(feature = "dyadic")]
 #[test]
 fn a_coarser_tolerance_stops_sooner_for_less_bound() {

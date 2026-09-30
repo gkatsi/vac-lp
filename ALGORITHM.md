@@ -70,6 +70,11 @@ analysis, and EPT computation. They are not Boolean variables:
 - a positive slack coefficient in a direction creates a hard cap on the EPT
   step size
 
+The slack's reduced cost is the row's multiplier `rc_slack[i]`. Inside a theta
+level the slack is therefore thresholded like any other variable (§7.1): each
+unit by which the row is over-satisfied costs `rc_slack[i]`, so a row priced
+at or above `theta / (u+1)` may be exceeded by at most `u` units.
+
 Optional slack decomposition introduces additional Boolean variables, but those
 are just ordinary Boolean variables in the same signed-coefficient framework as
 the original ones.
@@ -292,7 +297,8 @@ starts.
 For a fixed `theta`, the solver:
 
 1. starts from the current root closure
-2. virtually fixes variables whose active reduced cost is at least `theta`
+2. virtually fixes variables whose active reduced cost is at least `theta`,
+   and bounds each priced inequality's slack the same way (§7.1)
 3. propagates consequences; see Section 7
 4. if a conflict is found, extracts a direction; see Sections 8 and 9
 5. computes the best EPT step along that direction; see Section 10
@@ -349,6 +355,25 @@ The solver first substitutes trail-fixed variables into the row and computes:
 
 For inequalities this detects undershoot. For equalities it also detects
 overshoot.
+
+Inside a theta level an inequality `a x >= b` with multiplier `p > 0` also has
+a `<=` side, `a x <= b + u`, where `u` is the largest integer with `u * p <
+theta` (so `u = ceil(theta / p) - 1`; `u = 0` once `p >= theta`). Exceeding the
+right-hand side by `u + 1` units costs at least `theta`, and is ruled out as a
+value whose reduced cost reaches `theta` is. The side is omitted when it could
+not bind (`u` at least `sum_j max(a_j, 0) - b`), for rows a group propagator
+owns, and at the root. The allowances are recomputed with the virtual seeds and
+patched for the rows whose multiplier a step changed. The `<=` side runs like
+an equality's: it detects overshoot and forces, and the two sides enqueue each
+other. It is what lets the solver *lower* a multiplier: an overshoot conflict
+orients the row with `sigma = -1`, so its slack coefficient is positive and caps
+the step at `p / |lambda|`, which is how the step prices the multiplier down.
+The step itself is the ordinary LP step (§10), computed from `b`, not `b + u`.
+
+Because the slack is read as an integer, the `<=` side can produce a conflict
+the LP does not have: at `u = 0` the row `2x + 2y >= 1` becomes `2x + 2y = 1`,
+which no 0/1 point satisfies. Such a conflict yields no improving direction; see
+§9.4 for how the loop recovers.
 
 Each side of a row is its own propagator. One side of a row over 0/1
 variables reaches its fixpoint in one scan: a forcing on the `>=` side puts the
@@ -768,7 +793,10 @@ not for the current algebraic pivot.
 ## 9. Single-Pass Chronological Conflict Analysis
 
 Conflict analysis starts with the conflicting row, oriented by `sigma = +1`
-for undershoot and LP-dual conflicts and `sigma = -1` for equality overshoot.
+for undershoot and LP-dual conflicts and `sigma = -1` for overshoot of an
+equality or of an inequality's `<=` side (§7.1). A reason row is read the same
+way: a bound-consistency forcing that set a variable to the value lowering the
+row's left-hand side came from its `<=` side.
 It records signed variable coefficients, inequality-slack coefficients,
 equality weights, and the row RHS.
 
@@ -904,6 +932,16 @@ for revisiting this is a **large-coefficient** constraint (a PB row with big
 weights, or an encoding that introduces one) co-occurring with an independent
 second conflict at the same theta. `instances/incremental-fixtures/ept-negative-slope-step-lowers-bound.ndjson`
 is a single-conflict instance of the underlying `R <= 0` reconstruction.
+
+The inequality `<=` sides of §7.1 are the exception to treating `R <= 0` as a
+blocked level. They read the slack as an integer, so a conflict through one can
+be an integrality conflict with no LP counterpart, and blocking the level would
+repeat it at every lower `theta` (the allowance only shrinks) until the schedule
+runs out. So when an analysis that read a `<=` side yields no direction, or a
+zero step, the level is retried with every `<=` side off — the one-sided system
+— until `theta` next changes. Switching off only the sides that conflict read
+was tried: on PB instances with many tight rows it took one full propagation
+pass per row, and on the instances compared it did no better.
 
 ## 10. EPT Step Size
 

@@ -26,9 +26,9 @@ use crate::ept::{
 use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{
-    ConflictKind, PropResult, PropagationBuffers, PropagationContext, RowPart, Side, bc_prop,
-    cancel_bc, enqueue_bc, enqueue_foic, knapsack_prop, propagate_bounds_side,
-    propagate_bounds_split_with_buffers, propagate_constraint_with_buffers,
+    BC_LEVEL, ConflictKind, NO_LE_SIDE, PropResult, PropagationBuffers, PropagationContext,
+    RowPart, Side, bc_prop, cancel_bc, enqueue_bc, enqueue_foic, knapsack_prop,
+    propagate_bounds_side, propagate_bounds_split_with_buffers, propagate_constraint_with_buffers,
     propagate_knapsack_split_with_buffers, row_prop, row_queue,
 };
 use crate::propagator::{Io, Propagators, SEED_ONE, SEED_ZERO};
@@ -43,9 +43,10 @@ use crate::ticks::{
     costs::{
         BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, DUAL_STEP_ALPHA, ENQUEUE_ROW_ALPHA,
         ENQUEUE_SCAN_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA,
-        FOLD_BETA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA,
-        REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA,
-        TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA, RC_FIX_COLUMN_ALPHA,
+        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
+        REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
+        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -1017,6 +1018,7 @@ fn propagate_BC_to_fixpoint(
             knapsack: true,
             ticks,
             groups: Some(groups),
+            le_allowance: &[],
         };
         match propagate_bounds_side(c_id, side, &mut ctx, propagation_buffers, queue) {
             PropResult::Ok => {}
@@ -1083,6 +1085,7 @@ fn replay_productive_propagators(
     slack: &mut ConstraintSlack,
     rc: &ReducedCosts,
     theta: ActiveScalar,
+    le_allowance: &[i64],
     knapsack_propagation: bool,
     ticks: &mut TickCounter,
     buffers: &mut PropagationBuffers,
@@ -1147,10 +1150,14 @@ fn replay_productive_propagators(
                     knapsack: knapsack_propagation,
                     ticks,
                     groups: Some(groups),
+                    le_allowance,
                 };
                 let result =
                     propagate_bounds_split_with_buffers(c_id, Side::Ge, &mut ctx, buffers, queue);
-                if result == PropResult::Ok && problem.matrix.is_equality(c_id) {
+                if result == PropResult::Ok
+                    && crate::propagation::le_allowance(problem.matrix, le_allowance, c_id)
+                        .is_some()
+                {
                     queue.cancel(bc_prop(c_id, Side::Le));
                     propagate_bounds_split_with_buffers(c_id, Side::Le, &mut ctx, buffers, queue)
                 } else {
@@ -1173,6 +1180,7 @@ fn replay_productive_propagators(
                     knapsack: knapsack_propagation,
                     ticks,
                     groups: Some(groups),
+                    le_allowance,
                 };
                 propagate_constraint_with_buffers(c_id, &mut ctx, buffers, queue)
             }
@@ -1277,6 +1285,20 @@ struct RootClosureCache {
     vbase_theta: Option<ActiveScalar>,
     /// Root epoch (`rc_fixed_len`) the seed base was built for.
     vbase_rc_fixed_len: usize,
+    /// The slack counterpart of `seed_value`: how far each inequality row may
+    /// exceed its right-hand side at the current theta, or [`NO_LE_SIDE`]
+    /// (see [`PropagationContext::le_allowance`]). Rebuilt with the seed base
+    /// and patched for the rows whose multiplier a step changed.
+    le_allowance: Vec<i64>,
+    /// Static per row: the most an inequality row's left-hand side can exceed
+    /// its right-hand side, `sum_j max(a_j, 0) - b`. An allowance this large
+    /// leaves the `≤` side nothing to rule out. `i64::MIN` for rows that never
+    /// get a `≤` side: equalities, and rows a group propagator owns.
+    le_span: Vec<i64>,
+    /// Every `≤` side is switched off until theta next changes, because a
+    /// conflict through one yielded no improving direction (see the abort
+    /// handling in [`vac_with_stats`]).
+    le_suppressed: bool,
     /// Pure-LP mode: build no BC closure (see `rebuild_BC_closure`), so the solve
     /// runs on the raw LP relaxation with an empty crisp set and wall 0.
     pure_lp: bool,
@@ -1413,6 +1435,21 @@ impl RootClosureCache {
             vbase_valid: false,
             vbase_theta: None,
             vbase_rc_fixed_len: usize::MAX,
+            le_allowance: vec![NO_LE_SIDE; matrix.num_constraints()],
+            le_span: (0..matrix.num_constraints())
+                .map(|i| {
+                    let c = ConstraintId(i as u32);
+                    if matrix.is_equality(c) || groups.is_owned(c) {
+                        return i64::MIN;
+                    }
+                    matrix
+                        .row(c)
+                        .try_fold(0i64, |sum, (_, a)| sum.checked_add(a.max(0)))
+                        .and_then(|max| max.checked_sub(matrix.rhs(c)))
+                        .unwrap_or(i64::MIN)
+                })
+                .collect(),
+            le_suppressed: false,
             pure_lp,
             folded_matrix,
             folded_csc,
@@ -1843,6 +1880,19 @@ impl RootClosureCache {
         if !groups.is_empty() {
             groups.rebuild_base(&self.root_trail, &self.seed_value, ticks);
         }
+        {
+            crate::trace_scope!("le_allowance_rebuild");
+            let rows = self.le_span.len() as u64;
+            for i in 0..self.le_allowance.len() {
+                self.le_allowance[i] = self.allowance_of(rc, theta, ConstraintId(i as u32));
+            }
+            charge_span!(
+                ticks,
+                rows * LE_ALLOWANCE_EVAL_ALPHA,
+                "le_allowance_rebuild",
+                items = rows
+            );
+        }
         self.vbase_valid = true;
         self.vbase_theta = Some(theta);
         self.vbase_rc_fixed_len = self.rc_fixed_len;
@@ -1856,6 +1906,7 @@ impl RootClosureCache {
         rc: &ReducedCosts,
         theta: ActiveScalar,
         dirty: &[VarId],
+        dirty_rows: &[ConstraintId],
         ticks: &mut TickCounter,
         groups: &mut Propagators,
     ) {
@@ -1906,6 +1957,46 @@ impl RootClosureCache {
             &self.seed_value,
             ticks,
         );
+        {
+            crate::trace_scope!("le_allowance_patch");
+            for &c in dirty_rows {
+                self.le_allowance[c.0 as usize] = self.allowance_of(rc, theta, c);
+            }
+            let rows = dirty_rows.len() as u64;
+            charge_span!(
+                ticks,
+                rows * LE_ALLOWANCE_PATCH_ALPHA,
+                "le_allowance_patch",
+                items = rows
+            );
+        }
+    }
+
+    /// The `≤`-side allowance of row `c` at `theta`, or [`NO_LE_SIDE`] while
+    /// the `≤` sides are suppressed.
+    fn allowance_of(&self, rc: &ReducedCosts, theta: ActiveScalar, c: ConstraintId) -> i64 {
+        if self.le_suppressed {
+            return NO_LE_SIDE;
+        }
+        le_allowance_at(rc.rc_slack(c), theta, self.le_span[c.0 as usize])
+    }
+
+    /// Switch off every `≤` side until [`Self::clear_le_suppression`]. Returns
+    /// whether any side was still on.
+    fn suppress_le_sides(&mut self) -> bool {
+        self.le_suppressed = true;
+        let mut any = false;
+        for allowance in &mut self.le_allowance {
+            any |= *allowance != NO_LE_SIDE;
+            *allowance = NO_LE_SIDE;
+        }
+        any
+    }
+
+    /// Switch the `≤` sides back on. The allowances are recomputed by the
+    /// seed-base rebuild that the next theta triggers.
+    fn clear_le_suppression(&mut self) {
+        self.le_suppressed = false;
     }
 
     /// Force a full seed-base rebuild on the next pass (used after an EPT abandon,
@@ -1925,6 +2016,7 @@ impl RootClosureCache {
         &ConstraintMatrix,
         &VariableIndex,
         &[bool],
+        &[i64],
     ) {
         (
             &mut self.trail,
@@ -1932,6 +2024,7 @@ impl RootClosureCache {
             &self.folded_matrix,
             &self.folded_csc,
             &self.is_partial_crisp,
+            &self.le_allowance,
         )
     }
 
@@ -1950,6 +2043,14 @@ impl RootClosureCache {
             debug_assert_eq!(
                 self.seed_value[j_idx], expect,
                 "virtual seed drift at {j:?} (theta={theta})"
+            );
+        }
+        for (i, &allowance) in self.le_allowance.iter().enumerate() {
+            let c = ConstraintId(i as u32);
+            debug_assert_eq!(
+                allowance,
+                self.allowance_of(rc, *theta, c),
+                "le allowance drift at {c:?} (theta={theta})"
             );
         }
     }
@@ -2032,6 +2133,42 @@ fn virtual_seed_value(
 /// A difference the comparison arithmetic cannot express counts as real
 /// progress: this is a stopping rule for a converging bound, not another way
 /// for arithmetic to end a solve.
+/// The `≤`-side allowance of an inequality row with multiplier `p` at threshold
+/// `theta`: the largest `u` with `u * p < theta`. Each unit by which the row's
+/// left-hand side exceeds its right-hand side costs `p`, so `u + 1` units cost
+/// at least theta and are ruled out, as a value whose reduced cost reaches
+/// theta is. [`NO_LE_SIDE`] when nothing is ruled out: a zero multiplier, or an
+/// allowance of at least `span`, the most the row can be exceeded by. Also when
+/// the quotient cannot be formed, which only forgoes deductions.
+fn le_allowance_at(p: ActiveScalar, theta: ActiveScalar, span: i64) -> i64 {
+    use std::cmp::Ordering::Less;
+    if span <= 0 || p <= azero() {
+        return NO_LE_SIDE;
+    }
+    // `n = ceil(theta / p)`, the fewest units that cost at least theta.
+    let mut n: i64 = if p.cmp_scaled(1, theta, 1) != Less {
+        1
+    } else {
+        let Some(q) = theta.quotient(p) else {
+            return NO_LE_SIDE;
+        };
+        let approx = ActiveScalar::quotient_approx(q);
+        if approx.partial_cmp(&(span as f64 + 2.0)) != Some(Less) {
+            return NO_LE_SIDE;
+        }
+        // Within a few ulps; the exact comparisons below settle the rest.
+        (approx.ceil() as i64).max(1)
+    };
+    while n > 1 && p.cmp_scaled(n - 1, theta, 1) != Less {
+        n -= 1;
+    }
+    while p.cmp_scaled(n, theta, 1) == Less {
+        n += 1;
+    }
+    let u = n - 1;
+    if u >= span { NO_LE_SIDE } else { u }
+}
+
 fn step_gain_is_negligible(rc: &ReducedCosts, entry: Rational, tolerance: Rational) -> bool {
     checked_add_wide(to_r(rc.delta_zero()), -entry)
         .is_some_and(|gain| gain > rzero() && gain <= tolerance)
@@ -3546,7 +3683,8 @@ pub fn vac_with_stats(
             // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
             root_cache.apply_virtual_seeds(rc, theta, ticks, groups);
             let replay_start = root_cache.virtual_end;
-            let (trail, slack, fmatrix, fcsc, is_partial_crisp) = root_cache.working();
+            let (trail, slack, fmatrix, fcsc, is_partial_crisp, le_allowance) =
+                root_cache.working();
             // The queue is drained empty when propagation reaches a fixpoint,
             // but a conflict breaks out of the loop below with whatever it had
             // left — up to one occurrence per instance. Retiring a generation
@@ -3606,6 +3744,11 @@ pub fn vac_with_stats(
                     if enqueue {
                         enqueue_bc(&mut queue, c_id);
                     }
+                    // A `≤` side can be violated by the closure alone, which
+                    // no seed wakes, so every row that has one is scheduled.
+                    if le_allowance[c_idx] != NO_LE_SIDE {
+                        queue.enqueue(bc_prop(c_id, Side::Le), BC_LEVEL);
+                    }
                 }
                 let scanned = is_partial_crisp.len() as u64;
                 charge_span!(
@@ -3626,6 +3769,7 @@ pub fn vac_with_stats(
                     slack,
                     rc,
                     theta,
+                    le_allowance,
                     knapsack_propagation,
                     ticks,
                     &mut propagation_buffers,
@@ -3667,6 +3811,7 @@ pub fn vac_with_stats(
                     knapsack: knapsack_propagation,
                     ticks,
                     groups: Some(groups),
+                    le_allowance,
                 };
                 let result = match part {
                     RowPart::Knapsack => propagate_knapsack_split_with_buffers(
@@ -3733,6 +3878,16 @@ pub fn vac_with_stats(
             stats.conflict_direction_rows = diagnostics.selected_direction_rows;
             stats.candidates = diagnostics.candidates;
             if matches!(ca_result, ConflictAnalysisResult::Abort) {
+                // A `≤` side reads the row's slack as an integer, so a conflict
+                // through one can be an integrality conflict with no LP
+                // counterpart (`2x + 2y = 1`). Look again at this theta with
+                // every `≤` side off, as the one-sided system: switching off
+                // only the sides this conflict read can take a retry per row,
+                // each a full pass, and on the PB corpus bought no bound.
+                if conflict_buffers.read_le_side() && root_cache.suppress_le_sides() {
+                    crate::debug_eprintln!("[CA] abort: retry without the ≤ sides");
+                    continue;
+                }
                 // Arithmetic overflow or R<=0: this theta level cannot make
                 // progress through the current conflict. Treat it as blocked
                 // instead of retrying the same analysis indefinitely.
@@ -3808,6 +3963,11 @@ pub fn vac_with_stats(
                         slack_info.join(", "),
                     );
                     stats.discarded_directions += 1;
+                    // As for an abort above: the zero step may be an
+                    // integrality artefact of a `≤` side.
+                    if conflict_buffers.read_le_side() && root_cache.suppress_le_sides() {
+                        continue;
+                    }
                     consecutive_discards += 1;
                     assert!(
                         consecutive_discards <= 1,
@@ -4019,7 +4179,14 @@ pub fn vac_with_stats(
                 "replay_collect",
                 items = replay.len() as u64
             );
-            root_cache.update_virtual_base_dirty(rc, theta, dir.dirty_vars(), ticks, groups);
+            root_cache.update_virtual_base_dirty(
+                rc,
+                theta,
+                dir.dirty_vars(),
+                dir.dirty_slacks(),
+                ticks,
+                groups,
+            );
         }
 
         on_event(VacEvent::Theta {
@@ -4082,6 +4249,7 @@ pub fn vac_with_stats(
             };
             rc.reset_rounding_zero_flags();
             rc.reset_blocked_constraint_flags();
+            root_cache.clear_le_suppression();
         }
     }
 
@@ -4831,6 +4999,7 @@ mod replay_tests {
                 &mut slack,
                 &rc,
                 r(1),
+                &[],
                 true,
                 &mut ticks,
                 &mut buffers,
@@ -4859,6 +5028,7 @@ mod replay_tests {
             theta: Some(r(1)),
             ticks: &mut direct_ticks,
             groups: None,
+            le_allowance: &[],
         };
         assert!(matches!(
             propagate_bounds_split_with_buffers(
@@ -4925,6 +5095,7 @@ mod replay_tests {
                 &mut slack,
                 &rc,
                 r(1),
+                &[],
                 true,
                 &mut ticks,
                 &mut buffers,
@@ -4984,6 +5155,7 @@ mod replay_tests {
                 &mut slack,
                 &rc,
                 r(1),
+                &[],
                 true,
                 &mut ticks,
                 &mut buffers,
@@ -5006,6 +5178,36 @@ mod replay_tests {
                 crate::propagation::Side::Ge
             ))
         );
+    }
+}
+
+#[cfg(test)]
+mod le_allowance_tests {
+    use super::le_allowance_at;
+    use crate::propagation::NO_LE_SIDE;
+    use crate::scalar::{a, ar};
+
+    #[test]
+    fn le_allowance_is_the_most_excess_that_costs_under_theta() {
+        let theta = a(1);
+        // No multiplier: excess is free, nothing is ruled out.
+        assert_eq!(le_allowance_at(a(0), theta, 10), NO_LE_SIDE);
+        // A multiplier at or above theta rules out one unit already.
+        assert_eq!(le_allowance_at(a(1), theta, 10), 0);
+        assert_eq!(le_allowance_at(a(3), theta, 10), 0);
+        // theta / p = 8/3: two units cost 3/4, three cost 9/8.
+        assert_eq!(le_allowance_at(ar(3, 8), theta, 10), 2);
+        // theta / p = 4 exactly: four units reach theta, so three are allowed,
+        // one fewer than floor(theta / p).
+        assert_eq!(le_allowance_at(ar(1, 4), theta, 10), 3);
+        assert_eq!(le_allowance_at(ar(1, 2), a(2), 10), 3);
+        // An allowance the row cannot exceed leaves no `≤` side.
+        assert_eq!(le_allowance_at(ar(1, 4), theta, 4), 3);
+        assert_eq!(le_allowance_at(ar(1, 4), theta, 3), NO_LE_SIDE);
+        assert_eq!(le_allowance_at(a(1), theta, 0), NO_LE_SIDE);
+        // Far below theta the quotient is large, and the span rules it out
+        // before any unit is counted.
+        assert_eq!(le_allowance_at(ar(1, 1 << 40), theta, 10), NO_LE_SIDE);
     }
 }
 

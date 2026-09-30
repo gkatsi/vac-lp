@@ -5324,3 +5324,92 @@ tight rows as equalities, already finds the contradiction. So most of what the
 oracle adds is the `≤` side of positively priced rows. A feasible oracle LP
 costs a cold phase 1 about as much as the whole LP; the dual we hold does not
 help a solver that starts from the slack basis.
+
+### The `≤` side of a priced inequality (2026-09-30)
+
+**What.** The oracle study above found that most remaining violated rows are
+tight rows that the fixed columns over-satisfy, and that VAC cannot lower a
+multiplier because its θ-level system reads only the `≥` side of an
+inequality. The slack `s` of `a x − s = b` has reduced cost `p`, the row's
+multiplier. So it is thresholded like any variable: exceeding `b` by `u + 1`
+units costs at least θ once `(u + 1) p ≥ θ`. Each inequality with `p > 0`
+therefore gets a `≤` side `a x ≤ b + u`, `u = ceil(θ / p) − 1`. This is one
+less than `floor(θ / p)` when `θ / p` is an integer, which matches a variable
+being fixed at `rc ≥ θ`. The side is omitted when `u` reaches the row's span
+`Σ max(a, 0) − b`, for rows a group propagator owns, and at the root.
+
+The allowances live in `RootClosureCache` beside the virtual seeds. They are
+rebuilt with them (`le_allowance_rebuild`) and patched for a step's dirty
+slacks (`le_allowance_patch`), and a debug check compares them with a fresh
+computation. The two new cost constants (`LE_ALLOWANCE_EVAL_ALPHA = 6`,
+`LE_ALLOWANCE_PATCH_ALPHA = 14`) are not yet calibrated. Bound consistency tests the
+`≤` side as it tests an equality's. Conflict analysis orients an overshoot
+conflict, and a reason that a `≤` side forced, with `σ = −1`. The row's slack
+coefficient is then positive and caps the step at `p / |λ|`, which is how the
+multiplier comes down. The step is the ordinary LP step, computed from `b`.
+
+**Integrality conflicts.** The `≤` side reads the slack as an integer. At
+`u = 0` the row `2x2 + 2x4 ≥ 1` of `dyadic-to-r-overflow.lp` becomes `2x2 + 2x4 = 1`, which no 0/1
+point satisfies but `x4 = ½` does. The resulting conflict has `R = −1`, and
+conflict analysis aborts. The first version treated the abort as a blocked
+level. The allowance only shrinks as θ falls, so the same conflict came back at
+every level, and the solve ended early:
+
+- `a_coarser_tolerance_stops_sooner_for_less_bound` failed: at tolerance
+  `2^-40` the bound stopped where it stops at `2^-20`;
+- on PB25, 22 bounds fell, for example Charlotte-06-2_c24 3749 → 3054.
+
+The fix: when an analysis that read a `≤` side yields no direction or a zero
+step, retry the level with every `≤` side off until θ changes. Switching off
+only the sides that the conflict read was tried first and rejected. On maxcut
+5-partite n=90 (470k rows) it made 268 retries, each a full propagation pass,
+taking 9.4 s instead of 0.19 s, and the bound did not change. Capping it at
+k targeted retries before switching off every side gave Charlotte 4292.5 (k=0),
+4368 (k=1), 4090 (k=4) and 4102 (unlimited). The other instances checked were
+identical for every k.
+
+**Effect.** This is a deliberate trajectory change. It was checked as follows:
+
+- **Soundness.** Prooflog fuzz with VeriPB found no failures (seeds 7 and 11,
+  3000 instances each). The API fuzzer checked 24k programs and 222k proofs
+  with no failures. `dyadic_regression.sh` passes, including its exact
+  pure-LP dual checks.
+- **Regression corpus.** Every change raises the bound except `vlr --ub 29600`,
+  which still proves infeasibility, reported at 59139/2 instead of 59167/2.
+  Examples: dyadic af 10.39 → 10.78; dyadic `vlr --ub 40000` 29527.9 → 30566;
+  rational vlr 29855 → 30543; rational af ub 12 407/36 → 1811/140. Both
+  manifests are re-pinned.
+- **Fixtures.** covering5 now reaches its LP optimum, 5/2; the test is renamed
+  `covering5_reaches_the_lp_optimum`. ept-overflow.lp falls from 45857/2 to
+  22700 (LP 22956) on both backends and is re-pinned. That decrease is a
+  different fixpoint, not an abort.
+
+| corpus | up | down | same | total time, 3-way parallel |
+|---|---:|---:|---:|---|
+| RoundingSat dumps (179) | 50 | 0 | 129 | 31.9 → 204.7 s |
+| PB25 OPT-LIN (413) | 112 | 7 | 294 | 73.8 → 174.0 s |
+
+Dump examples:
+
+- KE_610 −84698 → −26985.4, its LP optimum;
+- KE_680 −89646 → −44485;
+- mul_8_3 17 → 28;
+- opm2-z7 −47937 → −35128.
+
+PB25 examples:
+
+- mul_8_9 16 → 32.0;
+- m100_300 6 → 12.4;
+- the KE family, about 3× closer to the LP optimum;
+- Charlotte 3749 → 4292.5.
+
+The 7 PB25 decreases are all different fixpoints with no abort, which the
+counters show. They are randf794d2 2975 → 2200 (LP 4575) and five layered-fan
+pebbling instances, for example r26 2860 → 2219 (LP 6695). The seventh,
+dobutsu-shogi, falls by 1.5.
+
+**Time.** The time goes on long runs of small improving steps: matrix_5x3_4
+takes 7 → 398 iterations, 0.8 → 52 s, for 10 → 10.33, and hexgrid domset takes
+0 → 8983 iterations. A tick or
+iteration budget is the natural limit, and whether the tail is worth running
+is a separate question.

@@ -238,11 +238,40 @@ pub struct PropagationContext<'a> {
     pub ticks: &'a mut TickCounter,
     /// Group propagators to notify of every fixing, when the model has any.
     pub groups: Option<&'a mut crate::propagator::Propagators>,
+    /// How far each inequality row may exceed its right-hand side, indexed by
+    /// `ConstraintId`: row `a x >= b` also propagates `a x <= b + u`, or has no
+    /// `≤` side when `u` is [`NO_LE_SIDE`] or the row is past the end. Inside a
+    /// theta level, `u + 1` units of slack cost at least theta at the row's
+    /// multiplier, and are ruled out as a variable whose reduced cost reaches
+    /// theta is. Empty outside one.
+    pub le_allowance: &'a [i64],
+}
+
+/// An inequality row with no `≤` side (see [`PropagationContext::le_allowance`]).
+pub const NO_LE_SIDE: i64 = i64::MAX;
+
+/// The allowance of row `c`'s `≤` side, or `None` when it has none: zero for an
+/// equality, [`PropagationContext::le_allowance`] for an inequality.
+#[inline]
+pub fn le_allowance(
+    matrix: &crate::sparse::ConstraintMatrix,
+    allowance: &[i64],
+    c: ConstraintId,
+) -> Option<i64> {
+    if matrix.is_equality(c) {
+        return Some(0);
+    }
+    match allowance.get(c.0 as usize) {
+        Some(&u) if u != NO_LE_SIDE => Some(u),
+        _ => None,
+    }
 }
 
 struct PreparedPropagation {
     residual: ActiveScalar,
     is_eq: bool,
+    /// Whether the row has a `≤` side.
+    two_sided: bool,
 }
 
 /// Whether an LP-dual conflict on a row is worth raising at threshold `theta`.
@@ -640,6 +669,7 @@ pub fn propagate_constraint(
         knapsack: true,
         ticks,
         groups: None,
+        le_allowance: &[],
     };
     propagate_constraint_with_buffers(c_id, &mut ctx, &mut buffers, queue)
 }
@@ -669,6 +699,7 @@ fn propagate_constraint_inner(
         ctx.problem,
         ctx.trail,
         ctx.slack,
+        ctx.le_allowance,
         ctx.ticks,
         buffers,
     ) {
@@ -763,6 +794,7 @@ pub fn propagate_bounds_only(
         knapsack: true,
         ticks,
         groups: None,
+        le_allowance: &[],
     };
     let is_eq = problem.matrix.is_equality(c_id);
     let mut side = Side::Ge;
@@ -811,6 +843,7 @@ pub fn propagate_bounds_side(
             ctx.problem,
             ctx.trail,
             ctx.slack,
+            ctx.le_allowance,
             ctx.ticks,
             buffers,
         ),
@@ -819,6 +852,7 @@ pub fn propagate_bounds_side(
             ctx.problem,
             ctx.trail,
             ctx.slack,
+            ctx.le_allowance,
             ctx.ticks,
             buffers,
         ),
@@ -846,7 +880,7 @@ pub fn propagate_bounds_side(
         &vname,
         ctx.groups.as_deref_mut(),
     );
-    if result == PropResult::Ok && prepared.is_eq {
+    if result == PropResult::Ok && prepared.two_sided {
         match side {
             Side::Ge => queue.enqueue(bc_prop(c_id, Side::Le), BC_LEVEL),
             Side::Le if ctx.trail.len() > before => enqueue_bc(queue, c_id),
@@ -1030,8 +1064,8 @@ fn build_constraint_debug_str(
 #[inline(always)]
 fn check_bound_feasibility(
     c_id: ConstraintId,
-    matrix: &crate::sparse::ConstraintMatrix,
     slack: &crate::constraint_slack::ConstraintSlack,
+    le_allowance: Option<i64>,
     ticks: &mut TickCounter,
 ) -> Result<(), PropResult> {
     charge_span!(ticks, PROP_BETA, "constraint_prop");
@@ -1043,7 +1077,7 @@ fn check_bound_feasibility(
             kind: ConflictKind::Undershoot,
         });
     }
-    if matrix.is_equality(c_id) && slack.lhs_min(c_id) > residual {
+    if le_allowance.is_some_and(|u| slack.lhs_min(c_id) > residual.saturating_add(u)) {
         return Err(PropResult::Conflict {
             constraint: c_id,
             kind: ConflictKind::Overshoot,
@@ -1066,8 +1100,8 @@ const SCAN_BOTH: u8 = SCAN_GE | SCAN_LE;
 /// = bound consistency, as opposed to `true` = LP reduced cost from the
 /// knapsack step). A side's scan is skipped when the slack proves it forces
 /// nothing, and only charged when it runs. The `≤` side is scanned on
-/// equalities only. Returns the residual and `is_eq` for the caller's
-/// subsequent knapsack step.
+/// equalities, and on inequalities that `le_allowance` gives one. Returns the
+/// residual and `is_eq` for the caller's subsequent knapsack step.
 ///
 /// Every test reads the row's margins as they were when the call started, so
 /// every forcing follows from literals fixed before the call, which is the
@@ -1081,17 +1115,19 @@ fn bound_consistency<const SIDES: u8>(
     problem: &Problem<'_>,
     trail: &Trail,
     slack: &crate::constraint_slack::ConstraintSlack,
+    allowance: &[i64],
     ticks: &mut TickCounter,
     buffers: &mut PropagationBuffers,
 ) -> Result<PreparedPropagation, PropResult> {
     let matrix = problem.matrix;
     let is_eq = matrix.is_equality(c_id);
+    let le_allow = le_allowance(matrix, allowance, c_id);
 
     if buffers.debug_output {
         build_constraint_debug_str(c_id, problem, trail, buffers);
     }
 
-    check_bound_feasibility(c_id, matrix, slack, ticks)?;
+    check_bound_feasibility(c_id, slack, le_allow, ticks)?;
 
     let residual = slack.residual(c_id);
     let lhs_max = slack.lhs_max(c_id);
@@ -1101,7 +1137,8 @@ fn bound_consistency<const SIDES: u8>(
     buffers.forcings.clear();
 
     let ge = SIDES & SCAN_GE != 0 && !slack.max_side_redundant(c_id);
-    let le = SIDES & SCAN_LE != 0 && is_eq && !slack.min_side_redundant(c_id);
+    let le_residual = le_allow.map_or(residual, |u| residual.saturating_add(u));
+    let le = SIDES & SCAN_LE != 0 && le_allow.is_some_and(|u| !slack.min_side_redundant(c_id, u));
     if ge || le {
         let nnz = matrix.row_len(c_id) as u64;
         charge_span!(
@@ -1122,9 +1159,9 @@ fn bound_consistency<const SIDES: u8>(
                 }
             }
             if le {
-                if a_j > 0 && lhs_min + a_j > residual {
+                if a_j > 0 && lhs_min + a_j > le_residual {
                     buffers.forcings.push((j, false, false));
-                } else if a_j < 0 && lhs_min - a_j > residual {
+                } else if a_j < 0 && lhs_min - a_j > le_residual {
                     buffers.forcings.push((j, true, false));
                 }
             }
@@ -1134,5 +1171,6 @@ fn bound_consistency<const SIDES: u8>(
     Ok(PreparedPropagation {
         residual: ActiveScalar::from(residual),
         is_eq,
+        two_sided: le_allow.is_some(),
     })
 }

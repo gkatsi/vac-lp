@@ -98,6 +98,8 @@ fn cost_constants_nonzero() {
     assert!(costs::REPLAY_BETA > 0);
     assert!(costs::SLACK_RESTORE_ALPHA > 0);
     assert!(costs::VSEED_EVAL_ALPHA > 0);
+    assert!(costs::LE_ALLOWANCE_EVAL_ALPHA > 0);
+    assert!(costs::LE_ALLOWANCE_PATCH_ALPHA > 0);
     assert!(costs::VSEED_PATCH_ALPHA > 0);
     assert!(costs::VSEED_APPLY_ALPHA > 0);
     assert!(costs::ENQUEUE_SCAN_ALPHA > 0);
