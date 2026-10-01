@@ -21,7 +21,9 @@ use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
 use crate::propagator::Propagators;
-use crate::rational::{Rational, checked_add_wide, checked_mul_wide, floor_toward_zero};
+use crate::rational::{
+    Rational, add_rounding_down, checked_add_wide, checked_mul_wide, floor_toward_zero,
+};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, build_csc};
@@ -1317,7 +1319,7 @@ impl Solver {
         // `ub' = ub − Σ min(obj,0)`, not the raw ub, or a negative objective
         // column over-fixes. For a non-negative objective `ub' = ub`.
         let objective_ceiling = self.objective_ceiling();
-        let mut prev_bound = to_r(self.rc.delta_zero()) + bound_offset;
+        let mut prev_bound = add_rounding_down(to_r(self.rc.delta_zero()), bound_offset);
         let mut prev_ticks = 0u64;
         let mut rc_fixed = self.fixed_literals.clone();
         let existing_rc_fixings = rc_fixed.len();
@@ -1357,7 +1359,7 @@ impl Solver {
                         num_fixed,
                     } => (IterPhase::Vac, bound, theta, t, num_fixed),
                 };
-                let bound = bound + bound_offset;
+                let bound = add_rounding_down(bound, bound_offset);
                 // Reporting must never end a solve. A difference these two
                 // cannot express is a fact about the observer's arithmetic, not
                 // about the bound, so report no delta and carry on.
@@ -2108,9 +2110,10 @@ impl Solver {
     /// bounds the *shifted* objective from below. We subtract the shift back
     /// out here (`objective_sum_negative()` is `Σ min(obj[j], 0) ≤ 0`) to
     /// report a valid lower bound on the original objective, which may be
-    /// negative.
+    /// negative. When the exact difference does not fit `Ratio<i64>` it is
+    /// rounded down, which keeps it a lower bound.
     pub fn lower_bound(&self) -> Rational {
-        to_r(self.rc.delta_zero()) + self.objective_sum_negative()
+        add_rounding_down(to_r(self.rc.delta_zero()), self.objective_sum_negative())
     }
 
     /// How the most recent solve established infeasibility, or `None` if it did

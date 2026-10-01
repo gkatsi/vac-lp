@@ -41,7 +41,7 @@ use vac_lp::debug::set_debug_output_enabled;
 use vac_lp::lp_parser::{
     ParseWarnings, detect_input_format, parse_cli_input, read_lp_file, write_lp,
 };
-use vac_lp::rational::Rational;
+use vac_lp::rational::{Rational, add_rounding_down};
 use vac_lp::solver::{IterPhase, SolveResult, SolveStats, Solver};
 use vac_lp::table::TableExplanation;
 use vac_lp::wcsp::{EncodeOptions, encode_local_polytope, is_wcsp_path, parse_wcsp};
@@ -953,7 +953,7 @@ fn main() {
         SolveResult::InvalidModel => "invalid-model",
     };
 
-    let bound = solver.lower_bound() + objective_offset;
+    let bound = add_rounding_down(solver.lower_bound(), objective_offset);
     let ticks = solver.ticks_elapsed();
     let stats = solver.stats();
 

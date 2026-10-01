@@ -163,6 +163,29 @@ pub fn checked_add_wide(a: Rational, b: Rational) -> Option<Rational> {
     ))
 }
 
+/// `a + b`, rounded down to the finest power-of-two denominator that fits
+/// `Ratio<i64>` when the exact sum does not. For reporting a lower bound: the
+/// rounded value is still one.
+///
+/// # Panics
+///
+/// If even the floor of the sum does not fit in `i64`.
+pub fn add_rounding_down(a: Rational, b: Rational) -> Rational {
+    if let Some(sum) = checked_add_wide(a, b) {
+        return sum;
+    }
+    let floor_at =
+        |x: Rational, den: i128| (i128::from(*x.numer()) * den).div_euclid(i128::from(*x.denom()));
+    (0..=62)
+        .rev()
+        .find_map(|k| {
+            let den = 1i128 << k;
+            let num = i64::try_from(floor_at(a, den) + floor_at(b, den)).ok()?;
+            Some(Rational::new(num, den as i64))
+        })
+        .expect("the floor of the sum fits in i64")
+}
+
 /// `a - b` using i128 intermediates (via [`checked_add_wide`] of the negation).
 ///
 /// Returns `None` when the fully-reduced result does not fit in `Ratio<i64>`.

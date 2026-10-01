@@ -1,6 +1,6 @@
 use vac_lp::rational::{
-    Overflow, Rational, checked_add, checked_add_int, checked_div, checked_div_int, checked_mul,
-    checked_mul_int, checked_sub, floor_toward_zero, r, rat,
+    Overflow, Rational, add_rounding_down, checked_add, checked_add_int, checked_div,
+    checked_div_int, checked_mul, checked_mul_int, checked_sub, floor_toward_zero, r, rat,
 };
 
 // ── Basic construction and normalization ─────────────────────────────────────
@@ -131,6 +131,25 @@ fn checked_div_int_cross_cancels() {
 #[test]
 fn checked_div_int_by_zero() {
     assert_eq!(checked_div_int(r(5), 0), None);
+}
+
+// ── add_rounding_down ────────────────────────────────────────────────────────
+
+#[test]
+fn add_rounding_down_is_exact_when_the_sum_fits() {
+    assert_eq!(add_rounding_down(rat(1, 3), r(-2)), rat(-5, 3));
+}
+
+/// A bound with a fine power-of-two denominator, shifted by a negative
+/// objective offset, can leave `i64`. The sum is rounded down, never wrapped:
+/// `330.44 − 1000` at denominator `2^54` once came out as `354.44`.
+#[test]
+fn add_rounding_down_coarsens_a_sum_that_does_not_fit() {
+    let den = 1i64 << 54;
+    let a = Rational::new(330 * den + 7, den);
+    let sum = add_rounding_down(a, r(-1000));
+    assert!(sum <= r(-670) + rat(1, 2) && sum > r(-670));
+    assert_eq!(sum, Rational::new(-670 * (den / 2) + 3, den / 2));
 }
 
 // ── floor_toward_zero ────────────────────────────────────────────────────────
