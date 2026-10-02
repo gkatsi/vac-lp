@@ -236,6 +236,109 @@ fn write_oracle_lp(
     Ok(st)
 }
 
+fn to_f64(r: &Rational) -> f64 {
+    *r.numer() as f64 / *r.denom() as f64
+}
+
+/// Write the LP reduced by the crisp closure, with its objective rewritten in
+/// terms of the current dual: every inequality `a x >= b` becomes
+/// `a x - s = b` with a slack `s >= 0` costing its multiplier `y`, and a free
+/// column costs `rc1 - rc0`. By dual feasibility this objective plus the
+/// constant `bound + Σ rc0` equals the original one on every feasible point,
+/// so the optimum is unchanged; the constant is written as the objective's
+/// offset. Coefficients are rounded to `f64`. Rows are named `c<public id>`,
+/// columns `x<index>` and slacks `s<public id>`. Returns the constant.
+fn write_reformulated_lp(solver: &Solver, out: &mut impl std::io::Write) -> std::io::Result<f64> {
+    use std::fmt::Write as _;
+    use vac_lp::model::VarId;
+
+    let nv = solver.num_variables();
+    let closure = solver.crisp_closure();
+    let fixed = |j: usize| closure.get(j).copied().flatten();
+    let mut constant = to_f64(&solver.lower_bound());
+    let mut obj = String::new();
+    for j in 0..nv {
+        if fixed(j).is_some() {
+            continue;
+        }
+        let v = VarId(j as u32);
+        let rc0 = to_f64(&solver.reduced_cost(v, false));
+        let rc1 = to_f64(&solver.reduced_cost(v, true));
+        constant += rc0;
+        let coeff = rc1 - rc0;
+        if coeff != 0.0 {
+            let _ = write!(
+                obj,
+                " {} {:e} x{j}",
+                if coeff < 0.0 { "-" } else { "+" },
+                coeff.abs()
+            );
+        }
+    }
+    let mut rows = String::new();
+    for index in 0..solver.num_constraints() {
+        let c = solver.constraint_id(index);
+        if is_box_row(solver, c) {
+            continue;
+        }
+        let (rhs, eq) = solver.constraint_metadata(c);
+        let mut residual = rhs as i128;
+        let mut line = String::new();
+        for t in 0..solver.constraint_num_terms(c) {
+            let (v, a) = solver.constraint_term(c, t);
+            match fixed(v.0 as usize) {
+                Some(true) => residual -= a as i128,
+                Some(false) => {}
+                None if a != 0 => {
+                    let _ = write!(
+                        line,
+                        " {} {} x{}",
+                        if a < 0 { "-" } else { "+" },
+                        a.unsigned_abs(),
+                        v.0
+                    );
+                }
+                None => {}
+            }
+        }
+        if !eq {
+            let _ = write!(line, " - s{}", c.0);
+            let y = to_f64(&solver.dual_multiplier(c));
+            if y != 0.0 {
+                let _ = write!(obj, " + {y:e} s{}", c.0);
+            }
+        } else if line.is_empty() {
+            if residual == 0 {
+                continue;
+            }
+            line.push_str(" 0 x0");
+        }
+        let _ = writeln!(rows, " c{}:{line} = {residual}", c.0);
+    }
+    writeln!(
+        out,
+        "\\ reformulated LP: bound={} constant={constant:e}",
+        solver.lower_bound()
+    )?;
+    writeln!(out, "Minimize")?;
+    writeln!(
+        out,
+        " obj:{obj} {} {:e}",
+        if constant < 0.0 { "-" } else { "+" },
+        constant.abs()
+    )?;
+    writeln!(out, "Subject To")?;
+    out.write_all(rows.as_bytes())?;
+    writeln!(out, "Bounds")?;
+    for j in 0..nv {
+        if fixed(j).is_none() {
+            writeln!(out, " 0 <= x{j} <= 1")?;
+        }
+    }
+    writeln!(out, "End")?;
+    Ok(constant)
+}
+
 /// Write the final dual: one `c<public id> <multiplier>` line per row (box
 /// rows omitted), then `x<index> <rc0> <rc1> <fixed>` per column, where
 /// `fixed` is `-`, `0` or `1` from the crisp closure.
@@ -379,6 +482,12 @@ fn main() {
     let mut oracle_theta = Rational::from(0);
     let mut dual_path: Option<String> = None;
     let mut oracle_drop_violated = false;
+    let mut reformulated_lp_path: Option<String> = None;
+    let mut tolerance: Option<Rational> = None;
+    let mut restart = vac_lp::vac::DEFAULT_RESTART;
+    let mut restart_min_gain: Option<Rational> = None;
+    let mut restart_budget: Option<u32> = None;
+    let mut restart_max_ratio: Option<Option<u32>> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -536,6 +645,56 @@ fn main() {
                 }
                 oracle_lp_path = Some(args[i].clone());
             }
+            "--write-reformulated-lp" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --write-reformulated-lp requires a path");
+                    process::exit(1);
+                }
+                reformulated_lp_path = Some(args[i].clone());
+            }
+            "--tolerance" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<Rational>().ok()) {
+                    Some(t) if t > Rational::from(0) => tolerance = Some(t),
+                    _ => {
+                        eprintln!("error: --tolerance requires a positive rational");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--no-restart" => restart = None,
+            "--restart-min-gain" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<Rational>().ok()) {
+                    Some(g) if g >= Rational::from(0) => restart_min_gain = Some(g),
+                    _ => {
+                        eprintln!("error: --restart-min-gain requires a non-negative rational");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--restart-budget" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<u32>().ok()) {
+                    Some(p) => restart_budget = Some(p),
+                    _ => {
+                        eprintln!("error: --restart-budget requires a percentage (integer)");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--restart-max-ratio" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<u32>().ok()) {
+                    Some(0) => restart_max_ratio = Some(None),
+                    Some(k) => restart_max_ratio = Some(Some(k)),
+                    _ => {
+                        eprintln!("error: --restart-max-ratio requires an integer (0 for no cap)");
+                        process::exit(1);
+                    }
+                }
+            }
             "--oracle-theta" => {
                 i += 1;
                 match args.get(i).and_then(|a| a.parse::<Rational>().ok()) {
@@ -663,6 +822,30 @@ fn main() {
             eprintln!("                        infeasibility would give an improving direction");
             eprintln!(
                 "  --oracle-theta <q>    Reduced costs and multipliers above q are nonzero (default 0)"
+            );
+            eprintln!("  --tolerance <q>       Convergence tolerance (default 2^-20)");
+            eprintln!("  --no-restart          Run the theta schedule once");
+            eprintln!(
+                "  --restart-min-gain <q>  Rerun the theta schedule from the top after a run"
+            );
+            eprintln!(
+                "                        that raised the bound by more than q (default: the tolerance)"
+            );
+            eprintln!(
+                "  --restart-budget <p>  Abandon a restarted run that has used p% of the ticks"
+            );
+            eprintln!(
+                "                        spent before it without raising the bound (default 30)"
+            );
+            eprintln!(
+                "  --restart-max-ratio <k>  End the restarts at k times the ticks of the first"
+            );
+            eprintln!("                        run (default 5, 0 for no cap)");
+            eprintln!(
+                "  --write-reformulated-lp <path>  After solving, write the LP with its objective"
+            );
+            eprintln!(
+                "                        rewritten by the dual: slack and reduced-cost terms"
             );
             eprintln!(
                 "  --write-dual <path>   After solving, write row multipliers and reduced costs"
@@ -820,6 +1003,17 @@ fn main() {
     if let Some(ub) = upper_bound {
         solver.set_upper_bound(ub);
     }
+    if let Some(t) = tolerance {
+        solver.set_tolerance(t);
+    }
+    if let Some(r) = restart.as_mut() {
+        r.min_gain = restart_min_gain.or(r.min_gain);
+        r.budget_percent = restart_budget.unwrap_or(r.budget_percent);
+        r.max_ratio = restart_max_ratio.unwrap_or(r.max_ratio);
+    }
+    if restart != vac_lp::vac::DEFAULT_RESTART {
+        solver.set_restart(restart);
+    }
     if prooflog {
         solver.set_collect_certificate(true);
         // The proof certifies the bound this binary prints, offset included.
@@ -934,6 +1128,21 @@ fn main() {
             }
         }
     }
+    if let Some(path) = &reformulated_lp_path {
+        let written = std::fs::File::create(path).and_then(|file| {
+            let mut out = std::io::BufWriter::new(file);
+            let constant = write_reformulated_lp(&solver, &mut out)?;
+            std::io::Write::flush(&mut out)?;
+            Ok(constant)
+        });
+        match written {
+            Ok(constant) => eprintln!("reformulated-lp: constant={constant:e}"),
+            Err(e) => {
+                eprintln!("error: cannot write {}: {}", path, e);
+                process::exit(1);
+            }
+        }
+    }
     if let Some(path) = &dual_path {
         let written = std::fs::File::create(path).and_then(|file| {
             let mut out = std::io::BufWriter::new(file);
@@ -970,6 +1179,12 @@ fn main() {
                 println!("Ticks: {}", ticks);
                 println!("Stop reason: {}", stop_str);
                 println!("#theta levels: {}", stats.theta_levels);
+                println!(
+                    "Restarts: {} ({} abandoned{})",
+                    stats.restarts,
+                    stats.abandoned_restarts,
+                    if stats.restart_capped { ", capped" } else { "" }
+                );
                 println!(
                     "VAC iterations: {} ({} successful, {} blocked, {} discarded)",
                     stats.conflict_analyses,
@@ -1113,6 +1328,9 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"ticks\":{}", ctx.ticks),
         format!("\"stop_reason\":\"{}\"", ctx.stop_str),
         format!("\"theta_levels\":{}", ctx.stats.theta_levels),
+        format!("\"restarts\":{}", ctx.stats.restarts),
+        format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
+        format!("\"restart_capped\":{}", ctx.stats.restart_capped),
         format!("\"vac_iterations\":{}", ctx.stats.conflict_analyses),
         format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),
         format!("\"time_secs\":{:.6}", ctx.stats.elapsed.as_secs_f64()),

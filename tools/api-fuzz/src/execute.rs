@@ -14,6 +14,7 @@ use vac_lp::rational::Rational;
 #[cfg(feature = "checker")]
 use vac_lp::solver::ProofLogError;
 use vac_lp::solver::{SolveResult, Solver};
+use vac_lp::vac::RestartOptions;
 
 #[cfg(feature = "checker")]
 use crate::oracle::verify_proof;
@@ -718,6 +719,22 @@ fn apply_solver_action(
         TraceRecord::SetTolerance { value } => {
             solver.set_tolerance(parse_rational(value, action_index)?);
         }
+        TraceRecord::SetRestart {
+            enabled,
+            min_gain,
+            budget_percent,
+            max_ratio,
+        } => solver.set_restart(match enabled {
+            true => Some(RestartOptions {
+                min_gain: min_gain
+                    .as_deref()
+                    .map(|g| parse_rational(g, action_index))
+                    .transpose()?,
+                budget_percent: *budget_percent,
+                max_ratio: *max_ratio,
+            }),
+            false => None,
+        }),
         TraceRecord::SetCollectCertificate { enabled } => {
             solver.set_collect_certificate(*enabled);
         }

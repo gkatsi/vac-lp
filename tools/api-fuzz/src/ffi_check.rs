@@ -10,7 +10,7 @@
 //! The comparison is limited to "operations whose contract requires equivalent
 //! caller-visible behavior under the same history": the bridge exposes the
 //! model-building and solve calls but not the semantics-changing modes
-//! (`set_pure_lp`, `set_fold_min`, `set_tolerance`, per-iteration dual
+//! (`set_pure_lp`, `set_fold_min`, `set_tolerance`, `set_restart`, per-iteration dual
 //! verification), so a program that uses any of those is not FFI-comparable and
 //! is skipped rather than compared under a different reasoning mode.
 //!
@@ -253,6 +253,7 @@ fn is_stripped_mode(action: &TraceRecord) -> bool {
         TraceRecord::SetPureLp { .. }
             | TraceRecord::SetFoldMin { .. }
             | TraceRecord::SetTolerance { .. }
+            | TraceRecord::SetRestart { .. }
             | TraceRecord::SetVerifyDualEachIteration { .. }
     )
 }
@@ -473,6 +474,7 @@ fn encode(program: &ApiProgram) -> Option<String> {
             TraceRecord::SetPureLp { .. }
             | TraceRecord::SetFoldMin { .. }
             | TraceRecord::SetTolerance { .. }
+            | TraceRecord::SetRestart { .. }
             | TraceRecord::SetVerifyDualEachIteration { .. } => unreachable!("stripped above"),
         }
     }
@@ -615,7 +617,7 @@ mod tests {
 
     #[test]
     fn mode_changing_actions_are_stripped_not_rejected() {
-        // The bridge has no pure-LP mode or tolerance control, so those actions
+        // The bridge has no pure-LP mode, tolerance or restart control, so those actions
         // are dropped and the remaining bridged operations are still compared.
         // The encoding contains no line for them, and the reference run drops
         // the identical actions, so the two stay aligned.

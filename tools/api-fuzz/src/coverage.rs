@@ -38,6 +38,7 @@ pub enum ActionKind {
     SetPureLp,
     SetFoldMin,
     SetTolerance,
+    SetRestart,
     SetVerifyDual,
     SetCollectCertificate,
     Solve,
@@ -47,7 +48,7 @@ impl ActionKind {
     /// Every action a program can carry, in a stable order. The denominator of
     /// action coverage, so a kind the generator never emits shows up as a gap
     /// rather than being silently absent.
-    pub const ALL: [ActionKind; 12] = [
+    pub const ALL: [ActionKind; 13] = [
         ActionKind::AddVariable,
         ActionKind::AddConstraint,
         ActionKind::ModifyConstraint,
@@ -57,6 +58,7 @@ impl ActionKind {
         ActionKind::SetPureLp,
         ActionKind::SetFoldMin,
         ActionKind::SetTolerance,
+        ActionKind::SetRestart,
         ActionKind::SetVerifyDual,
         ActionKind::SetCollectCertificate,
         ActionKind::Solve,
@@ -73,6 +75,7 @@ impl ActionKind {
             ActionKind::SetPureLp => "SetPureLp",
             ActionKind::SetFoldMin => "SetFoldMin",
             ActionKind::SetTolerance => "SetTolerance",
+            ActionKind::SetRestart => "SetRestart",
             ActionKind::SetVerifyDual => "SetVerifyDual",
             ActionKind::SetCollectCertificate => "SetCollectCertificate",
             ActionKind::Solve => "Solve",
@@ -93,6 +96,7 @@ impl ActionKind {
             TraceRecord::SetPureLp { .. } => ActionKind::SetPureLp,
             TraceRecord::SetFoldMin { .. } => ActionKind::SetFoldMin,
             TraceRecord::SetTolerance { .. } => ActionKind::SetTolerance,
+            TraceRecord::SetRestart { .. } => ActionKind::SetRestart,
             TraceRecord::SetVerifyDualEachIteration { .. } => ActionKind::SetVerifyDual,
             TraceRecord::SetCollectCertificate { .. } => ActionKind::SetCollectCertificate,
             TraceRecord::Solve => ActionKind::Solve,

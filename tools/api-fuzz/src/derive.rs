@@ -659,9 +659,9 @@ mod tests {
     /// bounds, or the two histories would not describe the same model.
     #[test]
     fn scaling_preserves_the_model() {
-        let program = generate(7, GenerateConfig::default());
+        let program = generate(10, GenerateConfig::default());
         let Some(scaled) = scale_rows(program.actions()) else {
-            panic!("seed 7 has a scalable row");
+            panic!("seed 10 has a scalable row");
         };
         let before = replay(program.actions()).expect("the generated program is valid");
         let after = replay(&scaled).expect("scaling preserves validity");

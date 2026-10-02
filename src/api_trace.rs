@@ -16,6 +16,7 @@ use crate::lp_parser::{detect_input_format, parse_cli_input, read_lp_file};
 use crate::model::{ConstraintId, VarId};
 use crate::rational::Rational;
 use crate::solver::{FixingKind, SolveResult, Solver};
+use crate::vac::RestartOptions;
 
 pub const FORMAT_NAME: &str = "vac-lp-api-trace";
 pub const FORMAT_VERSION: u32 = 1;
@@ -184,6 +185,17 @@ pub enum TraceRecord {
     /// Convergence tolerance, as a rational string (`"1/1048576"`).
     SetTolerance {
         value: String,
+    },
+    /// Restart policy of the theta schedule. With `enabled` false the other
+    /// fields are ignored; `min_gain` is a rational string, absent for the
+    /// convergence tolerance; `max_ratio` is absent for no cap.
+    SetRestart {
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_gain: Option<String>,
+        budget_percent: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_ratio: Option<u32>,
     },
     SetCollectCertificate {
         enabled: bool,
@@ -496,6 +508,19 @@ fn replay_record(
         TraceRecord::SetPureLp { enabled } => solver.set_pure_lp(*enabled),
         TraceRecord::SetFoldMin { value } => solver.set_fold_min(*value),
         TraceRecord::SetTolerance { value } => solver.set_tolerance(parse_rational(value)?),
+        TraceRecord::SetRestart {
+            enabled,
+            min_gain,
+            budget_percent,
+            max_ratio,
+        } => solver.set_restart(match enabled {
+            true => Some(RestartOptions {
+                min_gain: min_gain.as_deref().map(parse_rational).transpose()?,
+                budget_percent: *budget_percent,
+                max_ratio: *max_ratio,
+            }),
+            false => None,
+        }),
         TraceRecord::SetCollectCertificate { enabled } => {
             solver.set_collect_certificate(*enabled);
         }

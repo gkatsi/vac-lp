@@ -324,15 +324,16 @@ fn regression_test_instances_match_expected_bounds() {
         ),
         ("negative-objective.lp", SolveResult::VACConsistent, r(-3)),
         (
-            // Re-pinned twice: dropping conflict-analysis weakening changed
-            // this trajectory (3417968/1953125 before), then the convergence
-            // tolerance ended its tail (610351038212/152587890625 before).
-            // This bound converges on 4 from below through fifths, so the
-            // tolerance gives up the last 4.4e-6 of a bound that was never
-            // going to reach it. Same ceiling; still dual-certified.
+            // Re-pinned three times: dropping conflict-analysis weakening
+            // changed this trajectory (3417968/1953125 before), then the
+            // convergence tolerance ended its tail (610351038212/152587890625
+            // before), then restarting the theta schedule took it 4e-6 further
+            // (366210216604/91552734375 before). This bound converges on 4 from
+            // below through fifths, so the tolerance gives up the last few
+            // 1e-6 of a bound that was never going to reach it. Same ceiling.
             "non-blocked-abandoned-ept.lp",
             SolveResult::VACConsistent,
-            rat(366210216604, 91552734375),
+            rat(610350972676, 152587890625),
         ),
         (
             "prooflog-bc-forced-and-rc-fixed.lp",
@@ -482,19 +483,31 @@ fn a_coarser_tolerance_stops_sooner_for_less_bound() {
 /// which is what a caller consumes. What is bought is that the significand never
 /// runs out — the state where the next exact operation on `delta_zero` has
 /// nowhere to go.
+///
+/// A restart of the theta schedule reopens the walk, since the run before it
+/// gained far more than the tolerance; the restarted run gains `2^-35`, no more
+/// than the tolerance, so the walk ends two bits further on.
 #[cfg(feature = "dyadic")]
 #[test]
 fn dyadic_to_r_overflow_stops_at_the_tolerance() {
     let input = std::fs::read_to_string("instances/fixtures/dyadic-to-r-overflow.lp").unwrap();
-    let model = parse_fixture_lp(&input);
-    let mut s = Solver::from_model_with_budget(model, u64::MAX);
-    assert_eq!(s.solve(), SolveResult::VACConsistent);
-    assert_eq!(s.lower_bound(), Rational::new(1431655765, 1i64 << 33));
-    assert_eq!(
-        s.lower_bound().ceil().to_integer(),
-        1,
-        "the ceiling a caller consumes is unchanged"
-    );
+    for (restart, bound) in [
+        (None, Rational::new(1431655765, 1i64 << 33)),
+        (
+            vac_lp::vac::DEFAULT_RESTART,
+            Rational::new(5726623061, 1i64 << 35),
+        ),
+    ] {
+        let mut s = Solver::from_model_with_budget(parse_fixture_lp(&input), u64::MAX);
+        s.set_restart(restart);
+        assert_eq!(s.solve(), SolveResult::VACConsistent);
+        assert_eq!(s.lower_bound(), bound, "restart {restart:?}");
+        assert_eq!(
+            s.lower_bound().ceil().to_integer(),
+            1,
+            "the ceiling a caller consumes is unchanged"
+        );
+    }
 }
 
 /// Regression: `verify_dual`'s bound identity

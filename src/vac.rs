@@ -113,9 +113,15 @@ pub struct VacStats {
     /// Number of completed VAC theta-level iterations.
     pub theta_levels: u64,
     /// Number of theta levels that ended the loop by gaining no more than the
-    /// convergence tolerance. At most one per solve; zero means the loop ended
-    /// for one of the other reasons.
+    /// convergence tolerance. At most one per run of the theta schedule.
     pub tolerance_stops: u64,
+    /// Times the theta schedule was rerun from its initial level.
+    pub restarts: u64,
+    /// Restarted runs abandoned for using their tick budget without raising
+    /// the bound. At most one per solve.
+    pub abandoned_restarts: u64,
+    /// Whether the restarts ended at [`RestartOptions::max_ratio`].
+    pub restart_capped: bool,
     /// Number of conflict analyses attempted inside VAC.
     pub conflict_analyses: u64,
     /// Number of successful EPT steps applied.
@@ -1367,6 +1373,59 @@ pub const DEFAULT_FOLD_MIN: usize = 64;
 /// change what a caller sees unless it crosses an integer, and a level gaining
 /// that little is not about to cross one.
 pub const DEFAULT_TOLERANCE: Rational = Rational::new_raw(1, 1 << 20);
+
+/// Rerunning the theta schedule from its initial level once a run of it ends.
+///
+/// Lowering theta leaves the coarse levels behind, but the dual moves made at
+/// the fine levels can open new progress at the coarse ones. A restart runs the
+/// schedule again from the top, and repeats while each run raises the bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartOptions {
+    /// Restart only after a run that raised the bound by more than this.
+    /// `None` uses the convergence tolerance.
+    pub min_gain: Option<Rational>,
+    /// A restarted run that has used this percentage of the ticks spent
+    /// before it without raising the bound is abandoned, and the solve ends.
+    pub budget_percent: u32,
+    /// The solve ends once it has used this multiple of the ticks the first
+    /// run took, however much the restarts are still gaining. `None` lets
+    /// restarts continue while each run gains more than `min_gain`.
+    pub max_ratio: Option<u32>,
+}
+
+/// Default for [`RestartOptions::budget_percent`].
+pub const DEFAULT_RESTART_BUDGET_PERCENT: u32 = 30;
+
+/// Default for [`RestartOptions::max_ratio`].
+pub const DEFAULT_RESTART_MAX_RATIO: u32 = 5;
+
+/// Default restart policy: on, with the gain measured against the
+/// convergence tolerance, a 30% tick budget for each restarted run, and the
+/// whole solve capped at 5 times the ticks of the first run.
+pub const DEFAULT_RESTART: Option<RestartOptions> = Some(RestartOptions {
+    min_gain: None,
+    budget_percent: DEFAULT_RESTART_BUDGET_PERCENT,
+    max_ratio: Some(DEFAULT_RESTART_MAX_RATIO),
+});
+
+/// When the theta schedule ends: the convergence tolerance, and whether and
+/// how it is rerun from the top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduleOptions {
+    /// See [`DEFAULT_TOLERANCE`].
+    pub tolerance: Rational,
+    /// `None` runs the schedule once.
+    pub restart: Option<RestartOptions>,
+}
+
+impl Default for ScheduleOptions {
+    fn default() -> Self {
+        Self {
+            tolerance: DEFAULT_TOLERANCE,
+            restart: DEFAULT_RESTART,
+        }
+    }
+}
 
 /// Largest propagated suffix rolled back through variable incidences.
 ///
@@ -3371,7 +3430,7 @@ pub fn vac(
         false,
         PropagationOptions::default(),
         DEFAULT_FOLD_MIN,
-        DEFAULT_TOLERANCE,
+        ScheduleOptions::default(),
         &mut VacStats::default(),
         &mut CertLog::new(verify_dual_each_iteration),
         None,
@@ -3410,7 +3469,7 @@ pub fn vac_with_stats(
     pure_lp: bool,
     propagation: PropagationOptions,
     fold_min: usize,
-    tolerance: Rational,
+    schedule: ScheduleOptions,
     stats: &mut VacStats,
     cert: &mut CertLog,
     out_crisp: Option<&mut Vec<Option<bool>>>,
@@ -3563,7 +3622,8 @@ pub fn vac_with_stats(
     }
     // The caller's convergence tolerance, floored at zero: a negative one would
     // mean "never stop", which no schedule below is written to survive.
-    let tolerance = tolerance.max(rzero());
+    let tolerance = schedule.tolerance.max(rzero());
+    let restart = schedule.restart;
     let mut queue = groups.new_queue();
     foic_with_stats(
         problem.matrix,
@@ -3655,29 +3715,55 @@ pub fn vac_with_stats(
     let mut replay = Vec::<ReplayEntry>::new();
     let mut replay_pending = false;
 
-    while to_r(theta) >= tolerance {
-        crate::trace_scope!("theta_level");
-        if ticks.budget_exceeded() {
-            finish!(StopReason::BudgetExhausted);
-        }
-
-        // The bound this theta level starts from, to measure what it gained.
-        let level_entry_bound = to_r(rc.delta_zero());
-        let mut improved = false;
-        let mut theta_blocked = false;
-        let mut consecutive_discards: u32 = 0;
-
-        loop {
-            crate::trace_scope!("vac_pass");
-            // The bound this pass starts from, to measure what a step gained.
-            let step_entry_bound = to_r(rc.delta_zero());
+    // The bound the current run of the schedule started from; while a
+    // restarted run has not raised it, the tick count at which it is
+    // abandoned; and the tick count at which the restarts end regardless.
+    let mut run_entry = to_r(rc.delta_zero());
+    let mut abandon_at: Option<u64> = None;
+    let mut restart_cap: Option<u64> = None;
+    'run: loop {
+        'levels: while to_r(theta) >= tolerance {
+            crate::trace_scope!("theta_level");
             if ticks.budget_exceeded() {
                 finish!(StopReason::BudgetExhausted);
             }
 
-            let root_len =
-                match root_cache.prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set, groups)
+            // The bound this theta level starts from, to measure what it gained.
+            let level_entry_bound = to_r(rc.delta_zero());
+            let mut improved = false;
+            let mut theta_blocked = false;
+            let mut consecutive_discards: u32 = 0;
+
+            loop {
+                crate::trace_scope!("vac_pass");
+                // The bound this pass starts from, to measure what a step gained.
+                let step_entry_bound = to_r(rc.delta_zero());
+                if ticks.budget_exceeded() {
+                    finish!(StopReason::BudgetExhausted);
+                }
+                if let Some(t) = abandon_at
+                    && ticks.elapsed() > t
                 {
+                    if step_entry_bound > run_entry {
+                        abandon_at = None;
+                    } else {
+                        stats.abandoned_restarts += 1;
+                        break 'run;
+                    }
+                }
+                if restart_cap.is_some_and(|c| ticks.elapsed() > c) {
+                    stats.restart_capped = true;
+                    break 'run;
+                }
+
+                let root_len = match root_cache.prepare_pass(
+                    problem,
+                    rc,
+                    ticks,
+                    rc_fixed,
+                    &mut crisp_set,
+                    groups,
+                ) {
                     Ok(root_len) => root_len,
                     Err(reason) => {
                         // See the pre-F∅IC conflict return above: hand the BC log to
@@ -3686,582 +3772,623 @@ pub fn vac_with_stats(
                         finish!(reason);
                     }
                 };
-            // The whole crisp closure sits in `[0, root_len)`, so `root_len` is
-            // the CA wall: conflict analysis treats every closure literal as a
-            // fixed fact (folded into the effective RHS via `crisp_set`) rather
-            // than resolving it.
+                // The whole crisp closure sits in `[0, root_len)`, so `root_len` is
+                // the CA wall: conflict analysis treats every closure literal as a
+                // fixed fact (folded into the effective RHS via `crisp_set`) rather
+                // than resolving it.
 
-            // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
-            root_cache.apply_virtual_seeds(rc, theta, ticks, groups);
-            let replay_start = root_cache.virtual_end;
-            let (trail, slack, fmatrix, fcsc, is_partial_crisp, le_allowance) =
-                root_cache.working();
-            // The queue is drained empty when propagation reaches a fixpoint,
-            // but a conflict breaks out of the loop below with whatever it had
-            // left — up to one occurrence per instance. Retiring a generation
-            // resets that in O(1); see `PropQueue::clear`.
-            {
-                crate::trace_scope!("queue_clear");
-                queue.clear();
-            }
-            if !groups.is_empty() {
-                groups.begin_pass(trail, ticks, &mut queue);
-            }
-            // Propagation reads the folded matrix (crisp vars folded out); CA /
-            // EPT / weaken / verify_dual below keep `problem` (the original).
-            let folded_problem = Problem {
-                matrix: fmatrix,
-                var_index: fcsc,
-                obj: problem.obj,
-                var_names: problem.var_names,
-            };
-            // Enqueue seed scan on the FOLDED matrix. A constraint needs
-            // propagation this iteration iff it has an unfixed var that a forcing
-            // could touch. Two cases, in ascending `ConstraintId` order to match
-            // the pre-fold trajectory exactly:
-            //   • `is_partial_crisp[c]` — the row has permanent crisp fixings plus
-            //     surviving unfixed vars; its LP-rc forcing can fire from rc drift
-            //     even with no live seed, and the folded rows hide the crisp
-            //     entries, so mark it unconditionally.
-            //   • a folded entry is currently fixed (a virtual seed) — the
-            //     remaining rows-with-a-fixed-var the original scan would catch.
-            // Fully-crisp rows (empty folded row) are skipped: they can force
-            // nothing and the closure already proved them feasible — a
-            // bit-identical no-op the original scan wasted work on.
-            // `is_partial_crisp` has one entry per constraint, so iterating it
-            // visits every `ConstraintId` in ascending order (== `0..nc`).
-            {
-                crate::trace_scope!("enqueue_scan");
-                // The row probe short-circuits at the first fixed entry, so the
-                // entries it visits are counted rather than derived from row
-                // length: charging `nnz` here would price rows never read.
-                let mut probed: u64 = 0;
-                for (c_idx, &partial) in is_partial_crisp.iter().enumerate() {
-                    let c_id = ConstraintId(c_idx as u32);
-                    if rc.blocked_constraint(c_id) {
-                        continue;
-                    }
-                    let enqueue = partial || {
-                        let mut found = false;
-                        for (j, _) in fmatrix.row(c_id) {
-                            probed += 1;
-                            if trail.is_fixed(j) {
-                                found = true;
-                                break;
-                            }
-                        }
-                        found
-                    };
-                    if enqueue {
-                        enqueue_bc(&mut queue, c_id);
-                    }
-                    // A `≤` side can be violated by the closure alone, which
-                    // no seed wakes, so every row that has one is scheduled.
-                    if le_allowance[c_idx] != NO_LE_SIDE {
-                        queue.enqueue(bc_prop(c_id, Side::Le), BC_LEVEL);
-                    }
+                // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
+                root_cache.apply_virtual_seeds(rc, theta, ticks, groups);
+                let replay_start = root_cache.virtual_end;
+                let (trail, slack, fmatrix, fcsc, is_partial_crisp, le_allowance) =
+                    root_cache.working();
+                // The queue is drained empty when propagation reaches a fixpoint,
+                // but a conflict breaks out of the loop below with whatever it had
+                // left — up to one occurrence per instance. Retiring a generation
+                // resets that in O(1); see `PropQueue::clear`.
+                {
+                    crate::trace_scope!("queue_clear");
+                    queue.clear();
                 }
-                let scanned = is_partial_crisp.len() as u64;
-                charge_span!(
-                    ticks,
-                    scanned * ENQUEUE_SCAN_ALPHA + probed * ENQUEUE_ROW_ALPHA,
-                    "enqueue_scan",
-                    items = scanned
-                );
-            }
+                if !groups.is_empty() {
+                    groups.begin_pass(trail, ticks, &mut queue);
+                }
+                // Propagation reads the folded matrix (crisp vars folded out); CA /
+                // EPT / weaken / verify_dual below keep `problem` (the original).
+                let folded_problem = Problem {
+                    matrix: fmatrix,
+                    var_index: fcsc,
+                    obj: problem.obj,
+                    var_names: problem.var_names,
+                };
+                // Enqueue seed scan on the FOLDED matrix. A constraint needs
+                // propagation this iteration iff it has an unfixed var that a forcing
+                // could touch. Two cases, in ascending `ConstraintId` order to match
+                // the pre-fold trajectory exactly:
+                //   • `is_partial_crisp[c]` — the row has permanent crisp fixings plus
+                //     surviving unfixed vars; its LP-rc forcing can fire from rc drift
+                //     even with no live seed, and the folded rows hide the crisp
+                //     entries, so mark it unconditionally.
+                //   • a folded entry is currently fixed (a virtual seed) — the
+                //     remaining rows-with-a-fixed-var the original scan would catch.
+                // Fully-crisp rows (empty folded row) are skipped: they can force
+                // nothing and the closure already proved them feasible — a
+                // bit-identical no-op the original scan wasted work on.
+                // `is_partial_crisp` has one entry per constraint, so iterating it
+                // visits every `ConstraintId` in ascending order (== `0..nc`).
+                {
+                    crate::trace_scope!("enqueue_scan");
+                    // The row probe short-circuits at the first fixed entry, so the
+                    // entries it visits are counted rather than derived from row
+                    // length: charging `nnz` here would price rows never read.
+                    let mut probed: u64 = 0;
+                    for (c_idx, &partial) in is_partial_crisp.iter().enumerate() {
+                        let c_id = ConstraintId(c_idx as u32);
+                        if rc.blocked_constraint(c_id) {
+                            continue;
+                        }
+                        let enqueue = partial || {
+                            let mut found = false;
+                            for (j, _) in fmatrix.row(c_id) {
+                                probed += 1;
+                                if trail.is_fixed(j) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            found
+                        };
+                        if enqueue {
+                            enqueue_bc(&mut queue, c_id);
+                        }
+                        // A `≤` side can be violated by the closure alone, which
+                        // no seed wakes, so every row that has one is scheduled.
+                        if le_allowance[c_idx] != NO_LE_SIDE {
+                            queue.enqueue(bc_prop(c_id, Side::Le), BC_LEVEL);
+                        }
+                    }
+                    let scanned = is_partial_crisp.len() as u64;
+                    charge_span!(
+                        ticks,
+                        scanned * ENQUEUE_SCAN_ALPHA + probed * ENQUEUE_ROW_ALPHA,
+                        "enqueue_scan",
+                        items = scanned
+                    );
+                }
 
-            // ── Phase 2: Propagation ───────────────────────────────────────
-            let mut conflict = if replay_pending {
-                replay_pending = false;
-                replay_productive_propagators(
-                    &replay,
-                    &folded_problem,
-                    trail,
-                    slack,
-                    rc,
-                    theta,
-                    le_allowance,
-                    knapsack_propagation,
-                    ticks,
-                    &mut propagation_buffers,
-                    &mut queue,
-                    stats,
-                    groups,
-                )
-            } else {
-                None
-            };
-
-            let _propagation_scope = crate::trace::SpanGuard::new("propagation");
-            // Bound consistency, then the tables, then knapsack fixing: the
-            // levels of the queue.
-            while conflict.is_none() {
-                let Some(p) = queue.dequeue() else { break };
-                stats.ordinary_propagator_calls += 1;
-                if !groups.is_row_prop(p) {
-                    let (families, watches) = groups.split();
-                    let mut io = Io {
+                // ── Phase 2: Propagation ───────────────────────────────────────
+                let mut conflict = if replay_pending {
+                    replay_pending = false;
+                    replay_productive_propagators(
+                        &replay,
+                        &folded_problem,
                         trail,
                         slack,
-                        var_index: fcsc,
-                        queue: &mut queue,
                         rc,
+                        theta,
+                        le_allowance,
+                        knapsack_propagation,
                         ticks,
-                        watches,
-                    };
-                    conflict = families.propagate(p, &mut io);
-                    continue;
-                }
-                let (c_id, part) = row_prop(p);
-                let mut ctx = PropagationContext {
-                    problem: &folded_problem,
-                    trail,
-                    slack,
-                    rc,
-                    theta: Some(theta),
-                    knapsack: knapsack_propagation,
-                    ticks,
-                    groups: Some(groups),
-                    le_allowance,
-                };
-                let result = match part {
-                    RowPart::Knapsack => propagate_knapsack_split_with_buffers(
-                        c_id,
-                        &mut ctx,
                         &mut propagation_buffers,
                         &mut queue,
-                    ),
-                    RowPart::Bound(side) => propagate_bounds_split_with_buffers(
-                        c_id,
-                        side,
-                        &mut ctx,
-                        &mut propagation_buffers,
-                        &mut queue,
-                    ),
-                    RowPart::Foic => unreachable!("F∅IC runs at the root only"),
+                        stats,
+                        groups,
+                    )
+                } else {
+                    None
                 };
-                if let PropResult::Conflict { constraint, kind } = result {
-                    conflict = Some((constraint, kind));
-                }
-            }
 
-            drop(_propagation_scope);
-
-            // Shadow validation (§1.1): the incrementally-maintained slack must
-            // still match a fresh recomputation from the (folded) trail, conflict
-            // or not. Checked against the folded matrix, which the working slack
-            // is derived from.
-            #[cfg(debug_assertions)]
-            slack.assert_consistent(fmatrix, trail);
-
-            if conflict.is_none() {
-                // VAC-consistent at this theta level.
-                break;
-            }
-
-            let (conflict_c, kind) = conflict.unwrap();
-            stats.conflict_analyses += 1;
-
-            // ── Phase 3: Conflict analysis ─────────────────────────────────
-            let mut conflict_ctx = ConflictContext {
-                matrix: problem.matrix,
-                trail,
-                rc,
-                theta,
-                wall: root_len,
-                seeds_end: replay_start,
-                rc_fixed_set: &crisp_set,
-                ticks,
-                var_names: problem.var_names,
-                groups,
-            };
-            let ca_result = analyze_conflict_with_buffers(
-                conflict_c,
-                kind,
-                &mut conflict_ctx,
-                &mut dir,
-                &mut conflict_buffers,
-            );
-            let diagnostics = conflict_buffers.diagnostics();
-            stats.conflict_resolutions = diagnostics.resolutions;
-            stats.conflict_selected_directions = diagnostics.selected_directions;
-            stats.conflict_direction_vars = diagnostics.selected_direction_vars;
-            stats.conflict_direction_rows = diagnostics.selected_direction_rows;
-            stats.candidates = diagnostics.candidates;
-            if matches!(ca_result, ConflictAnalysisResult::Abort) {
-                // A `≤` side reads the row's slack as an integer, so a conflict
-                // through one can be an integrality conflict with no LP
-                // counterpart (`2x + 2y = 1`). Look again at this theta with
-                // every `≤` side off, as the one-sided system: switching off
-                // only the sides this conflict read can take a retry per row,
-                // each a full pass, and on the PB corpus bought no bound.
-                if conflict_buffers.read_le_side() && root_cache.suppress_le_sides() {
-                    crate::debug_eprintln!("[CA] abort: retry without the ≤ sides");
-                    continue;
-                }
-                // Arithmetic overflow or R<=0: this theta level cannot make
-                // progress through the current conflict. Treat it as blocked
-                // instead of retrying the same analysis indefinitely.
-                theta_blocked = true;
-                break;
-            }
-
-            // Conflict analysis computed the selected direction's structural
-            // step when it scored the candidates, against the same reduced costs.
-            let selected_result = match conflict_buffers.take_selected_step(&mut ept_buffers) {
-                Some(step) => {
-                    step_size_from_structural(&dir, rc, ticks, &crisp_set, &mut ept_buffers, step)
-                }
-                None => {
-                    compute_step_size_with_buffers(&dir, rc, ticks, &crisp_set, &mut ept_buffers)
-                }
-            };
-
-            // ── Phase 4: Compute step size ─────────────────────────────────
-            match selected_result {
-                EptStepResult::Infeasible => {
-                    crate::debug_eprintln!("[EPT] infeasible");
-                    // Capture the Farkas dual-ray before `finish!` discards the
-                    // direction: the emitter replays it as a single `pol`
-                    // contradiction (VeriPB checks it), rather than declining the
-                    // proof and masking any bug on this path.
-                    cert.record_farkas_ray(&dir, nc);
-                    finish!(StopReason::Infeasible(
-                        InfeasibilitySource::ElementaryProjection
-                    ));
-                }
-                EptStepResult::Discard => {
-                    // Variable zero-breakpoint discard. Nothing changes.
-                    let zero = rzero();
-                    let vn = |j: VarId| -> String {
-                        problem
-                            .var_names
-                            .get(j.0 as usize)
-                            .cloned()
-                            .unwrap_or_else(|| format!("x{}", j.0))
-                    };
-                    let bottleneck_vars: Vec<_> = dir
-                        .dirty_vars()
-                        .iter()
-                        .filter(|&&j| {
-                            (to_r(dir.coeff(j)) > zero && to_r(rc.rc1(j)) == zero)
-                                || (to_r(dir.coeff(j)) < zero && to_r(rc.rc0(j)) == zero)
-                        })
-                        .map(|&j| format!("{}(c={})", vn(j), dir.coeff(j)))
-                        .collect();
-                    let total_vars = dir
-                        .dirty_vars()
-                        .iter()
-                        .filter(|&&j| to_r(dir.coeff(j)) != zero)
-                        .count();
-                    let slack_info: Vec<_> = dir
-                        .dirty_slacks()
-                        .iter()
-                        .filter(|&&i| to_r(dir.slack_coeff(i)) > zero)
-                        .map(|&i| {
-                            format!(
-                                "C{}:d={} rc_slack={}",
-                                i.0,
-                                dir.slack_coeff(i),
-                                rc.rc_slack(i),
-                            )
-                        })
-                        .collect();
-                    crate::debug_eprintln!(
-                        "[EPT] discard (k=0)  vars={} bottleneck=[{}]  slacks: {}",
-                        total_vars,
-                        bottleneck_vars.join(", "),
-                        slack_info.join(", "),
-                    );
-                    stats.discarded_directions += 1;
-                    // As for an abort above: the zero step may be an
-                    // integrality artefact of a `≤` side.
-                    if conflict_buffers.read_le_side() && root_cache.suppress_le_sides() {
+                let _propagation_scope = crate::trace::SpanGuard::new("propagation");
+                // Bound consistency, then the tables, then knapsack fixing: the
+                // levels of the queue.
+                while conflict.is_none() {
+                    let Some(p) = queue.dequeue() else { break };
+                    stats.ordinary_propagator_calls += 1;
+                    if !groups.is_row_prop(p) {
+                        let (families, watches) = groups.split();
+                        let mut io = Io {
+                            trail,
+                            slack,
+                            var_index: fcsc,
+                            queue: &mut queue,
+                            rc,
+                            ticks,
+                            watches,
+                        };
+                        conflict = families.propagate(p, &mut io);
                         continue;
                     }
-                    consecutive_discards += 1;
-                    assert!(
-                        consecutive_discards <= 1,
-                        "BUG: consecutive k=0 discards at theta={theta} — \
-                         same direction produced twice with no progress. \
-                         vars={total_vars} slacks=[{}]",
-                        slack_info.join(", "),
-                    );
+                    let (c_id, part) = row_prop(p);
+                    let mut ctx = PropagationContext {
+                        problem: &folded_problem,
+                        trail,
+                        slack,
+                        rc,
+                        theta: Some(theta),
+                        knapsack: knapsack_propagation,
+                        ticks,
+                        groups: Some(groups),
+                        le_allowance,
+                    };
+                    let result = match part {
+                        RowPart::Knapsack => propagate_knapsack_split_with_buffers(
+                            c_id,
+                            &mut ctx,
+                            &mut propagation_buffers,
+                            &mut queue,
+                        ),
+                        RowPart::Bound(side) => propagate_bounds_split_with_buffers(
+                            c_id,
+                            side,
+                            &mut ctx,
+                            &mut propagation_buffers,
+                            &mut queue,
+                        ),
+                        RowPart::Foic => unreachable!("F∅IC runs at the root only"),
+                    };
+                    if let PropResult::Conflict { constraint, kind } = result {
+                        conflict = Some((constraint, kind));
+                    }
+                }
+
+                drop(_propagation_scope);
+
+                // Shadow validation (§1.1): the incrementally-maintained slack must
+                // still match a fresh recomputation from the (folded) trail, conflict
+                // or not. Checked against the folded matrix, which the working slack
+                // is derived from.
+                #[cfg(debug_assertions)]
+                slack.assert_consistent(fmatrix, trail);
+
+                if conflict.is_none() {
+                    // VAC-consistent at this theta level.
+                    break;
+                }
+
+                let (conflict_c, kind) = conflict.unwrap();
+                stats.conflict_analyses += 1;
+
+                // ── Phase 3: Conflict analysis ─────────────────────────────────
+                let mut conflict_ctx = ConflictContext {
+                    matrix: problem.matrix,
+                    trail,
+                    rc,
+                    theta,
+                    wall: root_len,
+                    seeds_end: replay_start,
+                    rc_fixed_set: &crisp_set,
+                    ticks,
+                    var_names: problem.var_names,
+                    groups,
+                };
+                let ca_result = analyze_conflict_with_buffers(
+                    conflict_c,
+                    kind,
+                    &mut conflict_ctx,
+                    &mut dir,
+                    &mut conflict_buffers,
+                );
+                let diagnostics = conflict_buffers.diagnostics();
+                stats.conflict_resolutions = diagnostics.resolutions;
+                stats.conflict_selected_directions = diagnostics.selected_directions;
+                stats.conflict_direction_vars = diagnostics.selected_direction_vars;
+                stats.conflict_direction_rows = diagnostics.selected_direction_rows;
+                stats.candidates = diagnostics.candidates;
+                if matches!(ca_result, ConflictAnalysisResult::Abort) {
+                    // A `≤` side reads the row's slack as an integer, so a conflict
+                    // through one can be an integrality conflict with no LP
+                    // counterpart (`2x + 2y = 1`). Look again at this theta with
+                    // every `≤` side off, as the one-sided system: switching off
+                    // only the sides this conflict read can take a retry per row,
+                    // each a full pass, and on the PB corpus bought no bound.
+                    if conflict_buffers.read_le_side() && root_cache.suppress_le_sides() {
+                        crate::debug_eprintln!("[CA] abort: retry without the ≤ sides");
+                        continue;
+                    }
+                    // Arithmetic overflow or R<=0: this theta level cannot make
+                    // progress through the current conflict. Treat it as blocked
+                    // instead of retrying the same analysis indefinitely.
                     theta_blocked = true;
                     break;
                 }
-                EptStepResult::Step(k) => {
-                    crate::debug_eprintln!("[EPT] step k={}", k);
-                    if !apply_ept_with_buffers(&dir, k, rc, ticks, &crisp_set, &mut ept_buffers) {
-                        crate::debug_eprintln!(
-                            "[EPT] abandoned: marked offending variables rounding_zero"
-                        );
-                        stats.blocked_epts += 1;
-                        let mut newly_blocked = false;
-                        let offenders = rounding_offenders(&ept_buffers).to_vec();
-                        for &j in &offenders {
-                            let Some(source) = dir.introduced_by(j) else {
-                                continue;
-                            };
-                            if !rc.blocked_constraint(source) {
-                                rc.set_blocked_constraint(source, true);
-                                newly_blocked = true;
-                            }
-                        }
-                        assert!(
-                            newly_blocked,
-                            "BUG: EPT abandon at theta={} on C{} ({:?}) for k={} did not newly block any introducing constraint; offenders={:?}",
-                            theta, conflict_c.0, kind, k, offenders
-                        );
-                        // The abandon path can mark rounding-zero outside the
-                        // step's dirty set; force a seed-base rebuild (§2.1).
-                        root_cache.invalidate_virtual_base();
-                        consecutive_discards = 0;
-                        continue;
-                    }
-                    stats.ept_steps += 1;
-                    if Dyadic::from_rational_exact(k).is_none() {
-                        stats.nondyadic_steps += 1;
-                    }
-                    if verify_dual_each_iteration {
-                        verify_dual(
-                            problem.matrix,
-                            problem.obj,
-                            rc,
-                            &format!("VAC step {} k={}", stats.ept_steps, k),
-                        );
-                    }
-                    improved = true;
-                    consecutive_discards = 0;
-                    if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
-                        scan.after_step(
-                            rc,
-                            ub,
-                            dir.dirty_vars(),
-                            &crisp_set,
-                            &mut RcFixSink {
-                                set: &mut rc_fixed_set,
-                                list: rc_fixed,
-                            },
-                            ticks,
-                        );
-                        cert.record(rc, nc, rc_fixed);
-                    }
-                    on_event(VacEvent::Step {
-                        bound: to_r(rc.delta_zero()),
-                        theta: to_r(theta),
-                        ticks: ticks.elapsed(),
-                        num_fixed: rc_fixed.len(),
-                    });
-                    if step_gain_is_negligible(rc, step_entry_bound, tolerance) {
-                        stats.tolerance_stops += 1;
-                        finish!(StopReason::VACConsistent);
-                    }
-                }
-                EptStepResult::HeadroomCappedStep {
-                    applied_k,
-                    headroom_cap,
-                    target_k,
-                } => {
-                    crate::debug_eprintln!(
-                        "[EPT] headroom-capped step k={} (headroom cap {}, target {})",
-                        applied_k,
-                        headroom_cap,
-                        target_k
-                    );
-                    prepare_headroom_capped_effects(
+
+                // Conflict analysis computed the selected direction's structural
+                // step when it scored the candidates, against the same reduced costs.
+                let selected_result = match conflict_buffers.take_selected_step(&mut ept_buffers) {
+                    Some(step) => step_size_from_structural(
                         &dir,
-                        applied_k,
-                        headroom_cap,
-                        target_k,
-                        rc,
-                        &crisp_set,
-                        &mut ept_buffers,
-                    );
-                    if !apply_ept_with_buffers(
-                        &dir,
-                        applied_k,
                         rc,
                         ticks,
                         &crisp_set,
                         &mut ept_buffers,
-                    ) {
+                        step,
+                    ),
+                    None => compute_step_size_with_buffers(
+                        &dir,
+                        rc,
+                        ticks,
+                        &crisp_set,
+                        &mut ept_buffers,
+                    ),
+                };
+
+                // ── Phase 4: Compute step size ─────────────────────────────────
+                match selected_result {
+                    EptStepResult::Infeasible => {
+                        crate::debug_eprintln!("[EPT] infeasible");
+                        // Capture the Farkas dual-ray before `finish!` discards the
+                        // direction: the emitter replays it as a single `pol`
+                        // contradiction (VeriPB checks it), rather than declining the
+                        // proof and masking any bug on this path.
+                        cert.record_farkas_ray(&dir, nc);
+                        finish!(StopReason::Infeasible(
+                            InfeasibilitySource::ElementaryProjection
+                        ));
+                    }
+                    EptStepResult::Discard => {
+                        // Variable zero-breakpoint discard. Nothing changes.
+                        let zero = rzero();
+                        let vn = |j: VarId| -> String {
+                            problem
+                                .var_names
+                                .get(j.0 as usize)
+                                .cloned()
+                                .unwrap_or_else(|| format!("x{}", j.0))
+                        };
+                        let bottleneck_vars: Vec<_> = dir
+                            .dirty_vars()
+                            .iter()
+                            .filter(|&&j| {
+                                (to_r(dir.coeff(j)) > zero && to_r(rc.rc1(j)) == zero)
+                                    || (to_r(dir.coeff(j)) < zero && to_r(rc.rc0(j)) == zero)
+                            })
+                            .map(|&j| format!("{}(c={})", vn(j), dir.coeff(j)))
+                            .collect();
+                        let total_vars = dir
+                            .dirty_vars()
+                            .iter()
+                            .filter(|&&j| to_r(dir.coeff(j)) != zero)
+                            .count();
+                        let slack_info: Vec<_> = dir
+                            .dirty_slacks()
+                            .iter()
+                            .filter(|&&i| to_r(dir.slack_coeff(i)) > zero)
+                            .map(|&i| {
+                                format!(
+                                    "C{}:d={} rc_slack={}",
+                                    i.0,
+                                    dir.slack_coeff(i),
+                                    rc.rc_slack(i),
+                                )
+                            })
+                            .collect();
                         crate::debug_eprintln!(
-                            "[EPT] abandoned after headroom cap: marked offending variables rounding_zero"
+                            "[EPT] discard (k=0)  vars={} bottleneck=[{}]  slacks: {}",
+                            total_vars,
+                            bottleneck_vars.join(", "),
+                            slack_info.join(", "),
                         );
-                        stats.blocked_epts += 1;
-                        let mut newly_blocked = false;
-                        let offenders = rounding_offenders(&ept_buffers).to_vec();
-                        for &j in &offenders {
-                            let Some(source) = dir.introduced_by(j) else {
-                                continue;
-                            };
-                            if !rc.blocked_constraint(source) {
-                                rc.set_blocked_constraint(source, true);
-                                newly_blocked = true;
-                            }
+                        stats.discarded_directions += 1;
+                        // As for an abort above: the zero step may be an
+                        // integrality artefact of a `≤` side.
+                        if conflict_buffers.read_le_side() && root_cache.suppress_le_sides() {
+                            continue;
                         }
+                        consecutive_discards += 1;
                         assert!(
-                            newly_blocked,
-                            "BUG: EPT abandon at theta={} on C{} ({:?}) for k={} did not newly block any introducing constraint; offenders={:?}",
-                            theta, conflict_c.0, kind, applied_k, offenders
+                            consecutive_discards <= 1,
+                            "BUG: consecutive k=0 discards at theta={theta} — \
+                         same direction produced twice with no progress. \
+                         vars={total_vars} slacks=[{}]",
+                            slack_info.join(", "),
                         );
-                        // The abandon path can mark rounding-zero outside the
-                        // step's dirty set; force a seed-base rebuild (§2.1).
-                        root_cache.invalidate_virtual_base();
+                        theta_blocked = true;
+                        break;
+                    }
+                    EptStepResult::Step(k) => {
+                        crate::debug_eprintln!("[EPT] step k={}", k);
+                        if !apply_ept_with_buffers(&dir, k, rc, ticks, &crisp_set, &mut ept_buffers)
+                        {
+                            crate::debug_eprintln!(
+                                "[EPT] abandoned: marked offending variables rounding_zero"
+                            );
+                            stats.blocked_epts += 1;
+                            let mut newly_blocked = false;
+                            let offenders = rounding_offenders(&ept_buffers).to_vec();
+                            for &j in &offenders {
+                                let Some(source) = dir.introduced_by(j) else {
+                                    continue;
+                                };
+                                if !rc.blocked_constraint(source) {
+                                    rc.set_blocked_constraint(source, true);
+                                    newly_blocked = true;
+                                }
+                            }
+                            assert!(
+                                newly_blocked,
+                                "BUG: EPT abandon at theta={} on C{} ({:?}) for k={} did not newly block any introducing constraint; offenders={:?}",
+                                theta, conflict_c.0, kind, k, offenders
+                            );
+                            // The abandon path can mark rounding-zero outside the
+                            // step's dirty set; force a seed-base rebuild (§2.1).
+                            root_cache.invalidate_virtual_base();
+                            consecutive_discards = 0;
+                            continue;
+                        }
+                        stats.ept_steps += 1;
+                        if Dyadic::from_rational_exact(k).is_none() {
+                            stats.nondyadic_steps += 1;
+                        }
+                        if verify_dual_each_iteration {
+                            verify_dual(
+                                problem.matrix,
+                                problem.obj,
+                                rc,
+                                &format!("VAC step {} k={}", stats.ept_steps, k),
+                            );
+                        }
+                        improved = true;
                         consecutive_discards = 0;
-                        continue;
+                        if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
+                            scan.after_step(
+                                rc,
+                                ub,
+                                dir.dirty_vars(),
+                                &crisp_set,
+                                &mut RcFixSink {
+                                    set: &mut rc_fixed_set,
+                                    list: rc_fixed,
+                                },
+                                ticks,
+                            );
+                            cert.record(rc, nc, rc_fixed);
+                        }
+                        on_event(VacEvent::Step {
+                            bound: to_r(rc.delta_zero()),
+                            theta: to_r(theta),
+                            ticks: ticks.elapsed(),
+                            num_fixed: rc_fixed.len(),
+                        });
+                        if step_gain_is_negligible(rc, step_entry_bound, tolerance) {
+                            stats.tolerance_stops += 1;
+                            if restart.is_some() {
+                                break 'levels;
+                            }
+                            finish!(StopReason::VACConsistent);
+                        }
                     }
-                    apply_prepared_headroom_capped_effects(rc, &ept_buffers);
-                    if Dyadic::from_rational_exact(applied_k).is_none() {
-                        stats.nondyadic_steps += 1;
-                    }
-                    stats.ept_steps += 1;
-                    if verify_dual_each_iteration {
-                        verify_dual(
-                            problem.matrix,
-                            problem.obj,
-                            rc,
-                            &format!(
-                                "VAC headroom-capped step {} k={}",
-                                stats.ept_steps, applied_k
-                            ),
+                    EptStepResult::HeadroomCappedStep {
+                        applied_k,
+                        headroom_cap,
+                        target_k,
+                    } => {
+                        crate::debug_eprintln!(
+                            "[EPT] headroom-capped step k={} (headroom cap {}, target {})",
+                            applied_k,
+                            headroom_cap,
+                            target_k
                         );
-                    }
-                    improved = true;
-                    consecutive_discards = 0;
-                    if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
-                        scan.after_step(
+                        prepare_headroom_capped_effects(
+                            &dir,
+                            applied_k,
+                            headroom_cap,
+                            target_k,
                             rc,
-                            ub,
-                            dir.dirty_vars(),
                             &crisp_set,
-                            &mut RcFixSink {
-                                set: &mut rc_fixed_set,
-                                list: rc_fixed,
-                            },
-                            ticks,
+                            &mut ept_buffers,
                         );
-                        cert.record(rc, nc, rc_fixed);
+                        if !apply_ept_with_buffers(
+                            &dir,
+                            applied_k,
+                            rc,
+                            ticks,
+                            &crisp_set,
+                            &mut ept_buffers,
+                        ) {
+                            crate::debug_eprintln!(
+                                "[EPT] abandoned after headroom cap: marked offending variables rounding_zero"
+                            );
+                            stats.blocked_epts += 1;
+                            let mut newly_blocked = false;
+                            let offenders = rounding_offenders(&ept_buffers).to_vec();
+                            for &j in &offenders {
+                                let Some(source) = dir.introduced_by(j) else {
+                                    continue;
+                                };
+                                if !rc.blocked_constraint(source) {
+                                    rc.set_blocked_constraint(source, true);
+                                    newly_blocked = true;
+                                }
+                            }
+                            assert!(
+                                newly_blocked,
+                                "BUG: EPT abandon at theta={} on C{} ({:?}) for k={} did not newly block any introducing constraint; offenders={:?}",
+                                theta, conflict_c.0, kind, applied_k, offenders
+                            );
+                            // The abandon path can mark rounding-zero outside the
+                            // step's dirty set; force a seed-base rebuild (§2.1).
+                            root_cache.invalidate_virtual_base();
+                            consecutive_discards = 0;
+                            continue;
+                        }
+                        apply_prepared_headroom_capped_effects(rc, &ept_buffers);
+                        if Dyadic::from_rational_exact(applied_k).is_none() {
+                            stats.nondyadic_steps += 1;
+                        }
+                        stats.ept_steps += 1;
+                        if verify_dual_each_iteration {
+                            verify_dual(
+                                problem.matrix,
+                                problem.obj,
+                                rc,
+                                &format!(
+                                    "VAC headroom-capped step {} k={}",
+                                    stats.ept_steps, applied_k
+                                ),
+                            );
+                        }
+                        improved = true;
+                        consecutive_discards = 0;
+                        if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
+                            scan.after_step(
+                                rc,
+                                ub,
+                                dir.dirty_vars(),
+                                &crisp_set,
+                                &mut RcFixSink {
+                                    set: &mut rc_fixed_set,
+                                    list: rc_fixed,
+                                },
+                                ticks,
+                            );
+                            cert.record(rc, nc, rc_fixed);
+                        }
+                        on_event(VacEvent::Step {
+                            bound: to_r(rc.delta_zero()),
+                            theta: to_r(theta),
+                            ticks: ticks.elapsed(),
+                            num_fixed: rc_fixed.len(),
+                        });
                     }
-                    on_event(VacEvent::Step {
-                        bound: to_r(rc.delta_zero()),
-                        theta: to_r(theta),
-                        ticks: ticks.elapsed(),
-                        num_fixed: rc_fixed.len(),
+                }
+
+                // Reaching here means a successful EPT step was applied this iteration
+                // (Discard/Abort/no-conflict break out; EPT-abandon continues). The
+                // step changed `rc` only for `dir.dirty_vars()`, so patch the virtual
+                // seed base for those variables (§2.1).
+                replay.clear();
+                // Without replay the trace stays empty, and propagation starts from
+                // the queues alone.
+                let replay_from = if propagation.replay {
+                    replay_start
+                } else {
+                    trail.len()
+                };
+                for (j, value) in trail.entries_from(replay_from) {
+                    let Reason::Propagated {
+                        constraint,
+                        kind,
+                        antecedent_end,
+                    } = trail.reason(j)
+                    else {
+                        debug_assert!(false, "only propagated entries occur above virtual_end");
+                        continue;
+                    };
+                    replay.push(ReplayEntry {
+                        var: j,
+                        value,
+                        constraint,
+                        kind,
+                        antecedent_end,
                     });
                 }
+                replay_pending = !replay.is_empty();
+                charge_span!(
+                    ticks,
+                    replay.len() as u64 * REPLAY_COLLECT_ALPHA,
+                    "replay_collect",
+                    items = replay.len() as u64
+                );
+                root_cache.update_virtual_base_dirty(
+                    rc,
+                    theta,
+                    dir.dirty_vars(),
+                    dir.dirty_slacks(),
+                    ticks,
+                    groups,
+                );
             }
 
-            // Reaching here means a successful EPT step was applied this iteration
-            // (Discard/Abort/no-conflict break out; EPT-abandon continues). The
-            // step changed `rc` only for `dir.dirty_vars()`, so patch the virtual
-            // seed base for those variables (§2.1).
-            replay.clear();
-            // Without replay the trace stays empty, and propagation starts from
-            // the queues alone.
-            let replay_from = if propagation.replay {
-                replay_start
-            } else {
-                trail.len()
-            };
-            for (j, value) in trail.entries_from(replay_from) {
-                let Reason::Propagated {
-                    constraint,
-                    kind,
-                    antecedent_end,
-                } = trail.reason(j)
-                else {
-                    debug_assert!(false, "only propagated entries occur above virtual_end");
-                    continue;
-                };
-                replay.push(ReplayEntry {
-                    var: j,
-                    value,
-                    constraint,
-                    kind,
-                    antecedent_end,
-                });
-            }
-            replay_pending = !replay.is_empty();
-            charge_span!(
-                ticks,
-                replay.len() as u64 * REPLAY_COLLECT_ALPHA,
-                "replay_collect",
-                items = replay.len() as u64
-            );
-            root_cache.update_virtual_base_dirty(
-                rc,
-                theta,
-                dir.dirty_vars(),
-                dir.dirty_slacks(),
-                ticks,
-                groups,
-            );
-        }
+            on_event(VacEvent::Theta {
+                bound: to_r(rc.delta_zero()),
+                theta: to_r(theta),
+                ticks: ticks.elapsed(),
+                num_fixed: rc_fixed.len(),
+            });
+            stats.theta_levels += 1;
 
-        on_event(VacEvent::Theta {
-            bound: to_r(rc.delta_zero()),
-            theta: to_r(theta),
-            ticks: ticks.elapsed(),
-            num_fixed: rc_fixed.len(),
-        });
-        stats.theta_levels += 1;
-
-        // Stop once a theta level gains something, but no more than the
-        // tolerance. What is left to win is finer than the caller asked to
-        // distinguish, and chasing it is how `delta_zero` walks toward values
-        // the backend cannot refine.
-        //
-        // A level that gains *nothing* is a different case and must not stop
-        // the loop: theta is simply still too coarse to fix anything, and the
-        // schedule's answer is to lower it and try again. Only a level that
-        // moved the bound a little says the bound is converging.
-        //
-        // An unrepresentable difference counts as real progress: the tolerance
-        // is a stopping rule for a converging bound, not another way for
-        // arithmetic to end a solve.
-        if step_gain_is_negligible(rc, level_entry_bound, tolerance) {
-            stats.tolerance_stops += 1;
-            break;
-        }
-
-        if !improved || theta_blocked {
-            crate::trace_scope!("theta_schedule");
-            // Next theta is the smaller of theta/2 and the largest rc strictly
-            // below theta. The halving ensures geometric convergence; the rc
-            // jump skips past regions where no variable would be newly fixed.
-            charge_span!(
-                ticks,
-                nv as u64 * THETA_SCAN_ALPHA,
-                "theta_scan",
-                items = nv as u64
-            );
-            let zero = azero();
-            let mut best_rc = zero;
-            for j_idx in 0..nv {
-                let j = crate::model::VarId(j_idx as u32);
-                let m = rc.rc0(j).max(rc.rc1(j));
-                if m > zero && m < theta && m > best_rc {
-                    best_rc = m;
-                }
-            }
-            if best_rc <= zero {
+            // Stop once a theta level gains something, but no more than the
+            // tolerance. What is left to win is finer than the caller asked to
+            // distinguish, and chasing it is how `delta_zero` walks toward values
+            // the backend cannot refine.
+            //
+            // A level that gains *nothing* is a different case and must not stop
+            // the loop: theta is simply still too coarse to fix anything, and the
+            // schedule's answer is to lower it and try again. Only a level that
+            // moved the bound a little says the bound is converging.
+            //
+            // An unrepresentable difference counts as real progress: the tolerance
+            // is a stopping rule for a converging bound, not another way for
+            // arithmetic to end a solve.
+            if step_gain_is_negligible(rc, level_entry_bound, tolerance) {
+                stats.tolerance_stops += 1;
                 break;
             }
-            // The halving is only the accelerator, and it is not always
-            // available: a backend value at the bottom of its representable
-            // range has no representable half. The rc jump alone still
-            // decreases theta strictly (`best_rc < theta` by construction), so
-            // fall back to it rather than treating the missing half as fatal.
-            theta = match theta.checked_div_int(2) {
-                Some(half_theta) => half_theta.min(best_rc),
-                None => best_rc,
-            };
-            rc.reset_rounding_zero_flags();
-            rc.reset_blocked_constraint_flags();
-            root_cache.clear_le_suppression();
+
+            if !improved || theta_blocked {
+                crate::trace_scope!("theta_schedule");
+                // Next theta is the smaller of theta/2 and the largest rc strictly
+                // below theta. The halving ensures geometric convergence; the rc
+                // jump skips past regions where no variable would be newly fixed.
+                charge_span!(
+                    ticks,
+                    nv as u64 * THETA_SCAN_ALPHA,
+                    "theta_scan",
+                    items = nv as u64
+                );
+                let zero = azero();
+                let mut best_rc = zero;
+                for j_idx in 0..nv {
+                    let j = crate::model::VarId(j_idx as u32);
+                    let m = rc.rc0(j).max(rc.rc1(j));
+                    if m > zero && m < theta && m > best_rc {
+                        best_rc = m;
+                    }
+                }
+                if best_rc <= zero {
+                    break;
+                }
+                // The halving is only the accelerator, and it is not always
+                // available: a backend value at the bottom of its representable
+                // range has no representable half. The rc jump alone still
+                // decreases theta strictly (`best_rc < theta` by construction), so
+                // fall back to it rather than treating the missing half as fatal.
+                theta = match theta.checked_div_int(2) {
+                    Some(half_theta) => half_theta.min(best_rc),
+                    None => best_rc,
+                };
+                rc.reset_rounding_zero_flags();
+                rc.reset_blocked_constraint_flags();
+                root_cache.clear_le_suppression();
+            }
         }
+        // The run has ended at its finest level. Rerun the schedule from the top
+        // if it raised the bound by more than the restart's minimum gain. As with
+        // the tolerance, an unrepresentable difference counts as progress.
+        if let Some(r) = restart {
+            let min_gain = r.min_gain.unwrap_or(tolerance);
+            if checked_add_wide(to_r(rc.delta_zero()), -run_entry).is_none_or(|g| g > min_gain) {
+                stats.restarts += 1;
+                run_entry = to_r(rc.delta_zero());
+                let spent = ticks.elapsed();
+                if stats.restarts == 1 {
+                    restart_cap = r.max_ratio.map(|k| spent.saturating_mul(u64::from(k)));
+                }
+                abandon_at = Some(
+                    spent.saturating_add(spent.saturating_mul(u64::from(r.budget_percent)) / 100),
+                );
+                theta = initial_theta(nv, rc);
+                rc.reset_rounding_zero_flags();
+                rc.reset_blocked_constraint_flags();
+                root_cache.clear_le_suppression();
+                // The seed base is rebuilt when theta changes, which a restart
+                // at the theta the run ended at would not do, leaving the `≤`
+                // sides of the suppression just cleared switched off.
+                root_cache.invalidate_virtual_base();
+                continue 'run;
+            }
+        }
+        break;
     }
 
     // Hand the interleaved BC-forced literal log to the certificate so both the

@@ -5495,3 +5495,133 @@ its `≤` side at allowance 0 once the variables run out. Adding the multiples o
 each row's multiplier as candidates gave 3 extra levels on PB06-30:30 and
 30:70, and on j12042 cost 0.49 → 0.83 s. No bound moved on the four
 fixpoint samples, so it was reverted.
+
+### Restarting the θ schedule after a run (2026-10-01; implemented 2026-10-02)
+
+When a run ends (tolerance stop or schedule exhausted) and gained at least a
+minimum, reset θ to its initial value, clear the rounding, blocked and `≤`-side
+flags, and run again (at the time env `VAC_RESTART=<min gain>`, a hack in `vac.rs`). Slurm
+job 2128928: PB25 (413), MaxSAT 2024 (510) and 128 WCSP (SPOT5, CELAR,
+Pedigree, Linkage, GeomSurf-3/7), `VAC_RESTART=1e-3`, 600 s per variant.
+One MaxSAT instance timed out in both variants.
+
+| corpus | n | bound up | down | same | ticks when same, p50 / p90 / max | ticks when up, p50 / p90 |
+|---|---:|---:|---:|---:|---|---|
+| PB25 | 413 | 72 | 0 | 341 | 1.00 / 1.25 / 1.88× | 1.19 / 2.92× |
+| MaxSAT 2024 | 509 | 48 | 0 | 461 | 1.04 / 1.41 / 1.79× | 1.14 / 1.42× |
+| WCSP | 128 | 7 | 0 | 121 | 1.35 / 1.45 / 1.64× | 1.15 / 6.91× |
+
+The gains are concentrated. On PB they are large: Charlotte-mini-24-2
+5712 → 14404, linearized pebbling +20–30% across the family, opm2-z7-s2
+−16662 → −13061, opm2-z9-s14 −39581 → −31730 (but 24 → 82 s), dobutsu
+368.5 → 396.5, domset +5%. Against the LP optimum (HiGHS, relaxation):
+Charlotte goes from 33% to 84% of 17111, pebbling `down_r10_c19_a4` from 57% to
+72% of 541.5, and opm2-z7-s2 closes 95% of its gap to −12880. On MaxSAT the median relative gain is 7e-8 and the
+largest 1.3%. On WCSP, only `scen08_r` moves noticeably (34.13 → 36.40, at
+6.9× the ticks).
+
+**On the RoundingSat dumps** (job 2132663, all 1360 LPs of
+`~/research/benchmarks/pb/rsdump-lp`, `--clamp`; one timed out in both
+variants): 165 bounds rise, 67 of them by more than 1e-3 relative (28 of 380
+root LPs, 39 of 979 later ones), and none falls. Tick costs match the corpus
+LPs: 1.00 / 1.25 / 1.88× when nothing is gained, 1.31× median when something
+is. The families are the same (domset, linearized pebbling, matrix, opm,
+Charlotte), plus `fir`. The five gains above 50% (fir06 and fir09 at call 256,
+fir06 at 64, opm2-z7-s2 at 4, KE_230_000 at 64) are all LPs HiGHS proves
+infeasible. The base run stops at a finite VAC fixpoint, while the restarted
+run climbs along the dual ray (fir06 call 256: 43194 → 2^31). It still does not
+report infeasibility. For a caller like RoundingSat, which uses these LPs mainly
+for Farkas certificates, a bound that diverges this way would serve as well,
+provided it passes the caller's cutoff.
+
+A restart that gains nothing is **not** free: it reruns the whole θ schedule
+once, which costs a median 4% more ticks but 41% at p90 and up to 88% (the
+`knapPI` family, `mpmcs`). It is cheap only when the first run itself gained
+less than the minimum and no restart happens (287 instances). A cheaper
+trigger is open: restart from a level below the initial θ, or only when the
+last level of the run still gained.
+
+**Abandoning a fruitless restart early does not pay.** Per-level `--verb` logs
+of 194 instances whose restart gained and 150 whose restart did not
+(`experiments/2026-10-directions/levels`, `VAC_RESTART=1e-3`) show where the
+gain comes from. In a restarted run, 411 of 565 gaining runs gain at the very
+first θ level, but the rest gain first at ordinal 7–19 (causal-discovery,
+linearized pebbling, `fir`, `lp4l`), and those late levels carry 29% of the
+mean gain. A fruitless restart, in turn, is short: 104 of its 132 runs reach
+a first level at all. Abandoning a restart run whose first L levels gain
+nothing:
+
+| L | fruitless: restart ticks saved | gainers: aggregate gain lost | gainers losing >5% |
+|---|---:|---:|---:|
+| 1 | 39% | 77% | 34/192 |
+| 2 | 35% | 77% | 33/192 |
+| 4 | 27% | 36% | 25/192 |
+| 6 | 19% | 0.4% | 19/192 |
+| 8 | 13% | 0% | — |
+
+"First couple of levels" loses most of the gain. Only L ≥ 6 keeps it, and it
+then saves a fifth of a fruitless restart, about 5% of the whole run at the
+median. Measuring the cutoff from the previous run's coarsest gaining level
+θ_top, rather than from the initial θ, is worse at every L (27.6% mean
+per-instance loss at θ_top, 7.3% at θ_top/2^6, for a fruitless-overhead median
+of 0.11–0.21 against 0.25).
+
+**A tick budget for the first gain works better.** Abandon a restart run, and
+stop restarting, once it has spent p × (ticks used before it started) without
+raising the bound (`levels/simT*.py`; the 109 instances where level-end ticks
+could not decide were rerun with per-step lines). Fruitless restart overhead
+saved, in units of the first run's ticks, against gaining instances that lose
+more than 5% of their restart gain:
+
+| p | fruitless saved p50 / p75 / p90 / max | gainers losing >5% |
+|---|---|---:|
+| 0.1 | 0.05 / 0.22 / 0.53 / 0.79 | 33/192 (fir, KE_230_000, domset, lp4l, n3div36, …) |
+| 0.2 | 0 / 0.12 / 0.43 / 0.69 | 13 (n3div36 2.6, dobutsu 28, hw128 2) |
+| 0.3 | 0 / 0.02 / 0.33 / 0.59 | 3 (knapPI ×2 at ~1e-8 relative, tcp_students_112_it_8 0.54) |
+| 0.5 | 0 / 0 / 0.13 / 0.39 | 3 (same) |
+
+At p = 0.3 essentially no gain is lost, and the expensive tail of fruitless
+restarts is cut by a third of a first run at p90. The median fruitless restart
+is already cheap, so nothing is saved there.
+
+**Gaining chains need a cap of their own.** The budget only ends restarts that
+gain nothing; a chain whose runs each gain a little continues until a run
+gains no more than the minimum. Among gaining instances of job 2128928 the
+total ticks were p50 1.17–1.31×, p99 17.5–28.5×, max 48.8× (KE_230_000
+lp-64) the first run's. On the oracle backend `problem.lp --upper-bound
+150000` restarted 45 times at 26× the ticks (230 s against 8.7 s) for +3.6.
+Capping total ticks at K × the first run (`levels/simCap.py`, 344 logs):
+
+| K | gainers losing >5% of restart gain | ticks saved |
+|---|---:|---:|
+| 1.5 | 56 | 18.1% |
+| 2 | 27 | 15.5% |
+| 3 | 16 | 11.6% |
+| 5 | 8 | 8.4% |
+| 10 | 2 | 5.5% |
+
+At K = 5 the losers are fir06/fir09 lp-256 and KE_230_000 (Farkas rays whose
+bound climbs without limit), BA_RDC4 fibo (−21%), lp4l lp-1 (−27%) and
+dobutsu (−11%).
+
+**Implemented** as `RestartOptions {min_gain, budget_percent, max_ratio}` in
+`ScheduleOptions`, `Solver::set_restart`, the `SetRestart` trace record and
+`--no-restart` / `--restart-min-gain q` / `--restart-budget p` /
+`--restart-max-ratio k` (0 = no cap). Defaults: on, min gain = the
+convergence tolerance, p = 30%, k = 5; provisional, to be revisited as the
+other schedule changes land. The cap is measured from the ticks at the end of
+the first run, F∅IC included, and stops mid-run like the simulation. On the
+oracle regression rows the cap fires on all three `problem.lp` upper-bound
+rows (5×) and keeps most of the gain: ub 150000 reaches 147904.46 against
+147904.85 uncapped and 147901.21 without restart. `very-long-running` reaches
+30566, the integer optimum, after 2 restarts (30543 without). The dyadic rows
+never reach the cap; all four `problem.lp` rows rose (147921 → 147923 without
+an upper bound). Both manifests re-pinned.
+
+**The sweeps above ran with a bug.** A restart at the θ the run ended on did
+not rebuild the propagation seed base (that happens on a θ change), so after
+the `≤`-side suppression was cleared the allowances stayed switched off for
+the first level of each restarted run. Release builds propagate less on that
+level; debug builds assert (`le allowance drift`). Fixed with
+`invalidate_virtual_base()` on restart. The measured gains are, if anything,
+slightly understated; a sweep at the implemented defaults is still owed.

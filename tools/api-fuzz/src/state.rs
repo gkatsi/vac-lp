@@ -410,6 +410,7 @@ impl ModelState {
             TraceRecord::Solve => self.solves += 1,
             TraceRecord::SetFoldMin { .. }
             | TraceRecord::SetTolerance { .. }
+            | TraceRecord::SetRestart { .. }
             | TraceRecord::SetVerifyDualEachIteration { .. }
             | TraceRecord::SetCollectCertificate { .. } => {}
             // An observation is not an action: it records what the run that

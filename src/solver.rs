@@ -34,9 +34,9 @@ use crate::ticks::costs::{
     WARM_START_VAR_ALPHA,
 };
 use crate::vac::{
-    CertLog, DEFAULT_FOLD_MIN, DEFAULT_TOLERANCE, InfeasibilitySource, ProofEmitError, ProofGoal,
-    ProofSummary, PropagationOptions, RcFixGroup, StopReason, VacEvent, VacStats, emit_prooflog,
-    vac_with_stats,
+    CertLog, DEFAULT_FOLD_MIN, DEFAULT_RESTART, DEFAULT_TOLERANCE, InfeasibilitySource,
+    ProofEmitError, ProofGoal, ProofSummary, PropagationOptions, RcFixGroup, RestartOptions,
+    ScheduleOptions, StopReason, VacEvent, VacStats, emit_prooflog, vac_with_stats,
 };
 
 /// Why [`Solver::write_prooflog`] could not produce a proof log.
@@ -401,6 +401,13 @@ pub struct SolveStats {
     pub root_closure_rounds: u64,
     /// Number of completed VAC theta-level iterations.
     pub theta_levels: u64,
+    /// Times the theta schedule was rerun from its initial level.
+    pub restarts: u64,
+    /// Restarted runs abandoned for using their tick budget without raising
+    /// the bound.
+    pub abandoned_restarts: u64,
+    /// Whether the restarts ended at [`RestartOptions::max_ratio`].
+    pub restart_capped: bool,
     /// Number of conflict analyses attempted inside VAC.
     pub conflict_analyses: u64,
     /// Number of successful EPT steps applied.
@@ -535,6 +542,9 @@ pub struct Solver {
     /// whole theta level gains no more bound than it. Defaults to
     /// [`vac::DEFAULT_TOLERANCE`]; see [`set_tolerance`](Self::set_tolerance).
     tolerance: Rational,
+    /// Whether and how the theta schedule is rerun from the top once it ends.
+    /// Defaults to [`vac::DEFAULT_RESTART`]; see [`set_restart`](Self::set_restart).
+    restart: Option<RestartOptions>,
     /// Whether to collect per-fixing dual certificates during `solve()` for
     /// export. Independent of `verify_dual_each_iteration`: collection is cheap
     /// (a multiplier snapshot per fixing event), the per-iteration verify is not.
@@ -671,6 +681,7 @@ impl Solver {
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
+            restart: DEFAULT_RESTART,
             collect_certificate: false,
             certificate_complete: false,
             certificate_gap: false,
@@ -777,6 +788,7 @@ impl Solver {
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
+            restart: DEFAULT_RESTART,
             collect_certificate: false,
             certificate_complete: false,
             certificate_gap: false,
@@ -823,6 +835,7 @@ impl Solver {
             || self.pure_lp
             || self.fold_min != DEFAULT_FOLD_MIN
             || self.tolerance != DEFAULT_TOLERANCE
+            || self.restart != DEFAULT_RESTART
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -1385,7 +1398,10 @@ impl Solver {
                 replay: self.replay,
             },
             self.fold_min,
-            self.tolerance,
+            ScheduleOptions {
+                tolerance: self.tolerance,
+                restart: self.restart,
+            },
             &mut vac_stats,
             &mut cert,
             Some(&mut self.bc_closure),
@@ -1417,6 +1433,9 @@ impl Solver {
             foic_passes: vac_stats.foic_passes,
             root_closure_rounds: vac_stats.root_closure_rounds,
             theta_levels: vac_stats.theta_levels,
+            restarts: vac_stats.restarts,
+            abandoned_restarts: vac_stats.abandoned_restarts,
+            restart_capped: vac_stats.restart_capped,
             conflict_analyses: vac_stats.conflict_analyses,
             ept_steps: vac_stats.ept_steps,
             blocked_epts: vac_stats.blocked_epts,
@@ -1754,6 +1773,35 @@ impl Solver {
     /// The convergence tolerance in force.
     pub fn tolerance(&self) -> Rational {
         self.tolerance
+    }
+
+    /// Set whether the theta schedule is rerun from its initial level once a
+    /// run of it ends; `None` runs it once.
+    ///
+    /// Lowering theta leaves the coarse levels behind, but the dual moves made
+    /// at the fine levels can open new progress at the coarse ones. With a
+    /// restart, a run that raised the bound by more than
+    /// [`RestartOptions::min_gain`] (by default the convergence tolerance) is
+    /// followed by another from the top. A restarted run that has used
+    /// [`RestartOptions::budget_percent`] of the ticks spent before it without
+    /// raising the bound ends the solve, and so does reaching
+    /// [`RestartOptions::max_ratio`] times the ticks of the first run.
+    ///
+    /// Defaults to [`DEFAULT_RESTART`]. The bound stays valid either way: a
+    /// restart only continues from the dual state the previous run left.
+    pub fn set_restart(&mut self, restart: Option<RestartOptions>) {
+        self.record_api_call(TraceRecord::SetRestart {
+            enabled: restart.is_some(),
+            min_gain: restart.and_then(|r| r.min_gain).map(|g| g.to_string()),
+            budget_percent: restart.map_or(0, |r| r.budget_percent),
+            max_ratio: restart.and_then(|r| r.max_ratio),
+        });
+        self.restart = restart;
+    }
+
+    /// The restart policy in force.
+    pub fn restart(&self) -> Option<RestartOptions> {
+        self.restart
     }
 
     /// Enable or disable collection of per-fixing dual certificates during

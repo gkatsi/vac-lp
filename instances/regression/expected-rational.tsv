@@ -15,16 +15,16 @@
 #                     one instance can be pinned under several configurations
 #
 # No tick budget is imposed: every row below converges in reasonable time
-# (longest ~22s). Add new instances by dropping the .lp.xz file here, tracking it
+# (longest ~60s). Add new instances by dropping the .lp.xz file here, tracking it
 # in .gitattributes, and appending a row. Re-derive expected values with:
-#   cargo build --release --no-default-features -p vac-lp --bin vac-lp
-#   target/release/vac-lp --clamp --output-format json [solver_args] <instance.lp>
+#   cargo build --release --no-default-features --target-dir target/rational -p vac-lp --bin vac-lp
+#   target/rational/release/vac-lp --clamp --output-format json [solver_args] <instance.lp>
 #
 # file	stop_reason	num	den	solver_args
-very-long-running.lp.xz	VAC-consistent	30543	1
+very-long-running.lp.xz	VAC-consistent	30566	1
 af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	199883166135508543	18534649573440000
 judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	3373	8
-problem.lp.xz	VAC-consistent	295159	2
+problem.lp.xz	VAC-consistent	147687	1
 #
 # ── Upper-bound rows ────────────────────────────────────────────────────────
 #
@@ -33,8 +33,8 @@ problem.lp.xz	VAC-consistent	295159	2
 # fixing and the Farkas path behind an `infeasible` verdict — neither of which
 # the rows above execute. The rows above are not pinned to the LP optimum:
 # bound-consistency forcing is integer reasoning, and on `very-long-running`
-# it takes the bound to 29855, above the LP optimum (the dyadic backend reaches
-# 30566, the integer optimum, VeriPB-certified). Reduced-cost fixing adds integer reasoning of its own
+# it takes the bound to 30566, the integer optimum, VeriPB-certified on the
+# dyadic backend. Reduced-cost fixing adds integer reasoning of its own
 # and changes the trajectory, so each row pins something no other row can.
 #
 # The bound is not monotone in the upper bound, which is why several values of
@@ -55,6 +55,6 @@ very-long-running.lp.xz	infeasible	59139	2	--upper-bound 29600
 very-long-running.lp.xz	VAC-consistent	30566	1	--upper-bound 40000
 af-synthesis-stb-50-200-5.lp.xz	infeasible	1811	140	--upper-bound 12
 judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	3373	8	--upper-bound 426
-problem.lp.xz	VAC-consistent	1062613174495042733	7185024000000	--upper-bound 148000
-problem.lp.xz	VAC-consistent	994662626379578329	6725182464000	--upper-bound 150000
-problem.lp.xz	VAC-consistent	2448204737991797647	16554295296000	--upper-bound 200000
+problem.lp.xz	VAC-consistent	6375801032869727611	43110144000000	--upper-bound 148000
+problem.lp.xz	VAC-consistent	51723591689695649	349709488128	--upper-bound 150000
+problem.lp.xz	VAC-consistent	1632187132678619003	11036196864000	--upper-bound 200000
