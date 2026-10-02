@@ -964,3 +964,19 @@ Decisions that are still open, or that the discussion so far has not touched:
   backtracking, the child's warm start from the parent's dual, and the
   policy for restarts. They are assumed easy and are not designed in this
   document.
+- **Nested-support row pairs.** At a VAC fixpoint, HiGHS's aggregator refutes
+  14 Farkas-oracle LPs (PB06-30, PB06-mps-v2) through a pair of rows whose
+  supports nest: a tight `Σ_{j∈S} x_j = b_S` and `Σ_{j∈T} x_j ≥ b_T` with
+  `T ⊂ S` imply `Σ_{j∈S∖T} x_j ≤ b_S − b_T`, which no single row propagates
+  (NOTEBOOK.md, "The Farkas oracle after the `≤` side"). Those pairs nest
+  structurally and can be found when the model is loaded. Fixings make more
+  pairs: once the variables of `T ∖ S` are fixed, `T` nests in `S` on the
+  free columns. The open question is the detection schedule. One option is to
+  precompute the pairs that are within `k` columns of nesting, keep a counter
+  of their unfixed difference, and report a pair when it reaches zero. Another
+  is to rescan at each root-closure rebuild. Measure how many pairs appear
+  only after fixing before building the dynamic version.
+- **Equivalence sweeping for rows.** SAT solvers detect equivalent literals
+  and gates by clausal equivalence sweeping. Whether it generalizes to
+  pseudo-Boolean or linear rows, as a way to find implied rows that no single
+  row propagates, is unexplored. Filed for later.
