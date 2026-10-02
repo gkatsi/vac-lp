@@ -1,0 +1,32 @@
+# Example config for scripts/slurm/deploy.sh. Copy it (e.g. to
+# ~/.config/vaclp-slurm.conf) and point at it with --config FILE or
+# VACLP_SLURM_CONFIG=FILE. Sourced by bash: use only trusted files.
+#
+# Any variable here can instead come from the environment as VACLP_<NAME>
+# (VACLP_REMOTE, VACLP_PARTITION, ...), which overrides this file; flags
+# override both.
+
+remote="user@cluster-login"
+remote_dir_base="/scratch/user/vaclp-runs"
+
+# partition="cpu"
+# account="project"
+# qos="normal"
+# max_concurrent_tasks="50"
+
+cpus_per_task="1"
+slurm_mem="8G"
+mem_limit_mb="7168"          # ulimit -v (or runsolver -M) per instance
+time_limit_seconds="1800"    # per instance
+# instances_per_task="10"    # pack short runs: fewer array tasks
+
+# Local runsolver to upload (wraps every instance), or one already there.
+# runsolver_source="/path/to/runsolver"
+# remote_runsolver="/scratch/user/bin/runsolver"
+
+# Experiment, usually given on the command line instead:
+# runner="scripts/slurm/runners/vac-restart.sh"
+# instance_list="lists/pb25.txt"
+# tools=("/path/to/extra-binary")
+# bundle_libs=1
+# runner_env=("VAC_RESTART=0")
