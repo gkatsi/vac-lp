@@ -375,14 +375,23 @@ pub mod costs {
     /// Uncalibrated.
     pub const DUAL_STEP_ALPHA: u64 = 20;
     /// Nested-support detection, indexing: α per row entry turned into a
-    /// literal of a closure-reduced support, and per row. Uncalibrated.
-    pub const NESTED_INDEX_ALPHA: u64 = 3;
-    /// Nested-support detection, search: α per signature compared or row
-    /// support entry tested for containment. Uncalibrated.
-    pub const NESTED_SEARCH_ALPHA: u64 = 2;
+    /// literal of a closure-reduced support, and per row. Calibrated on six
+    /// instances (NOTEBOOK.md, nested supports), as are the four below.
+    pub const NESTED_INDEX_ALPHA: u64 = 12;
+    /// Nested-support detection, search: α per literal of a queried row
+    /// looked up in its column, three binary searches that mostly miss the
+    /// cache.
+    pub const NESTED_LOOKUP_ALPHA: u64 = 24;
+    /// Nested-support detection, search: α per column entry read and its
+    /// signature compared. The reads stream.
+    pub const NESTED_SEARCH_ALPHA: u64 = 1;
+    /// Nested-support detection, search: α per support entry of a candidate
+    /// superset tested for membership in the queried row. From 0.5 to 5 ns
+    /// with the cache footprint of the rows tested.
+    pub const NESTED_CONTAIN_ALPHA: u64 = 2;
     /// Nested-support detection, chains: α per entry of a remainder updated
-    /// or emitted as a derived row. Uncalibrated.
-    pub const NESTED_CHAIN_ALPHA: u64 = 3;
+    /// or emitted as a derived row.
+    pub const NESTED_CHAIN_ALPHA: u64 = 2;
     /// Derived-row wake-ups: α per head enqueued by a fixing or a pass start,
     /// and per entry of the head index rebuilt. Uncalibrated.
     pub const NESTED_PASS_ALPHA: u64 = 1;

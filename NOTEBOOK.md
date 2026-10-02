@@ -5711,6 +5711,73 @@ SameQueensKnights and clique-coloring have 15 k–22 k and no exact pair. The
 PB06-30 aggregator family has few: 1–51 one-short pairs per instance. The
 mps-v2 cores have 15–331 one-short pairs alongside 23–1226 exact ones.
 
-Open: dynamic detection for pairs completed by fixings above the root
-(`--count-near-nesting` counts pairs one or two literals short at the root),
-and pricing the detection constants (`NESTED_*`, uncalibrated).
+**MaxSAT 2024 and WCSP** (sequential, on/off interleaved, 300 s). MaxSAT: 247
+of 510 instances have pairs; 9 bounds rise, 2 fall, 497 are unchanged, and two
+`RBAC_role_domino` time out both ways. The gains are spot5 1405.dir
+163644 → 164895.5, 1405.log/1407.log +252, tcp_students_112_it_14
+2800.5 → 2840, setcover rail516 145 → 148, upgradeability rand717_l2 +431.
+The falls are upgradeability rand196_l2 (−150) and tcp_students_98_it_11
+(−0.04). All 11 are VeriPB-verified. Ticks on/off are 1.02 / 1.20 / 1.64×
+(p50 / p90 / max), the worst being the decision-tree family (up to 453 k
+pairs, runs under a second). WCSP (128 instances): no instance has a pair and
+no bound moves; ticks are 1.00×.
+
+**Calibration** (`vac-calibrate` on rail516, mps-v2 core4284, BA_RDC4
+fibo_10null50, randf794d2, neos-544324, decision-tree australian-credit, each
+alone). Indexing was 3.9–5.0× underpriced on every instance with R² ≈ 1, a
+scale error: `NESTED_INDEX_ALPHA` 3 → 12. The search read 0.22 ns/tick on BA
+and 15 ns/tick on core4284 and rail516, a shape error: one constant priced
+three kinds of work. It is now three charge points:
+
+| charge point | items | α | cost |
+|---|---|---:|---|
+| `nested_lookup` | literals of a queried row | 24 | three binary searches into its column, mostly cache misses (~45 ns) |
+| `nested_search` | column entries read | 1 | signature compare, streaming |
+| `nested_contain` | superset support entries tested | 2 | 0.5 ns (BA, short rows over the query) to 5 ns (neos, 3600-literal rows) |
+
+The containment cost follows the cache footprint, which no constant expresses;
+2 splits the difference. Chains read about half the average rate:
+`NESTED_CHAIN_ALPHA` 3 → 2. Afterwards each nested region sits within
+0.8–1.6× of its instance's average ns/tick, except BA's search (0.13×,
+0.8 ms). The regression suite is bit-identical.
+
+**Which fixings complete the PB06-30 pairs.** These runs have no upper bound,
+so there is no reduced-cost fixing and the closure never grows
+(`root_closure_rounds` 0, one detection). The pairs are completed by the
+virtual fixings of a θ level, which a restart resets. So detecting again on a
+restart finds nothing new.
+
+**Near pairs** (`--near-nesting <m>`, ALGORITHM.md §7.6). Instead of detecting
+again under each level's fixings, keep the pairs `m` literals short at the
+root and leave the extra literals in the derived row. PB25, sequential:
+
+| m | up | down | ticks p50 / p90 (all) | ticks p50 / p90 (with near pairs) | wall p50 / p90 (> 1 s) |
+|---|---:|---:|---|---|---|
+| 1 | 17 | 4 | 1.00 / 1.08 | 1.01 / 1.12 | 0.99 / 1.04 |
+| 2 | 19 | 5 | 1.00 / 1.14 | 1.02 / 1.21 | 0.99 / 1.06 |
+
+| instance | exact | m = 1 | m = 2 |
+|---|---:|---:|---:|
+| PB06-30:70:4.5:0.95:98 | −70.33 | −53.08 | −52.58 |
+| PB06-30:70:4.5:0.95:100 | −72 | −70 | −69 |
+| PB06-10:10:4.5:0.5:100 | −5 | −5 | −3 |
+| mps-v2 core2586-950 | 786 | 804.5 | 797 |
+| mps-v2 core4872-1529 | 1257.5 | 1264.5 | 1272.5 |
+| mps-v2 core2536-691 | 553 | 554 | 558.5 |
+| max1024.r | 233.5 | 238.5 | 236.4 |
+| addm4.r | 153.5 | 155.5 | 156.5 |
+| alu4.b | 45.13 | 43.92 | 43.92 |
+| PB06-30:70:4.5:0.5:100 | −54 | −54 | −56 |
+
+aim, g9x3, hanoi5, f1000 and KE_610_007 gain under 2; cc and randf794d2 fall
+by about 1. In the first version a near member could displace an exact one
+from a head's chain. Chaining near pairs separately, so that they only add
+rows, left every fall in place: they are different VAC fixpoints, not lost
+rows. All 34 changed bounds (m = 1 and 2) are VeriPB-verified. The worst tick
+ratio, aim-200-2_0-yes1-2 at 7.4×, is VAC iterations driven by its gain.
+Near pairs stay off by default until the MaxSAT sweep is in.
+
+Open: gating near pairs by the cost of fixing their extra literals false (the
+θ at which a pair completes is the least such reduced cost), removing derived
+rows that no explanation uses at the end of a θ level, and detection under a
+level's virtual fixings within a tick budget.

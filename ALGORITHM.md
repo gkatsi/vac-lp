@@ -816,9 +816,21 @@ seeds that row with `σ = +1`, and the family adds the rest. An explanation that
 reads an inequality's `≤` side notes it, so a level whose conflicts yield no
 direction is retried with the `≤` sides off (§9.4).
 
+**Near pairs** (`DetectLimits::near_missing`, `--near-nesting <m>`, off by
+default). `T` is *m literals short* of nesting in `S` when all but `m` of its
+literals are in `S`, and the pair is kept when `T` has more than `2m`
+literals. Its `k` is set by the literals `T` shares with `S`. The `m` others
+stay in the remainder with coefficient `−k·a_ℓ`, so `S − k·T` is still a
+non-negative combination and a valid row. It propagates like a nested pair
+once those literals are fixed false, typically by the virtual fixings of a
+θ level. A pair whose extra literal is the complement of one of `S`'s is not
+chained. Each head keeps its chain over exact pairs, and a second chain over
+exact and near pairs is emitted only from the step that takes a near member,
+so near pairs add derived rows without displacing any.
+
 `Solver::set_nested_rows(None)` (`--no-nested-rows`) turns the family off.
 `--count-near-nesting` also counts the pairs one or two literals short of
-nesting, which fixings above the root could complete.
+nesting.
 
 ## 8. Propagation Reasons and Chronology
 

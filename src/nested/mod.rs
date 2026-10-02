@@ -68,6 +68,9 @@ pub struct NestedStats {
     /// [`DetectLimits::count_near`]).
     pub near_one: u64,
     pub near_two: u64,
+    /// Near pairs chained ([`DetectLimits::near_missing`]), summed over
+    /// detections.
+    pub near_pairs: u64,
     /// Variables the derived rows fixed, and conflicts they found.
     pub forcings: u64,
     pub conflicts: u64,
@@ -83,6 +86,7 @@ impl NestedStats {
         self.budget_exhausted |= other.budget_exhausted;
         self.near_one += other.near_one;
         self.near_two += other.near_two;
+        self.near_pairs += other.near_pairs;
         self.forcings += other.forcings;
         self.conflicts += other.conflicts;
     }

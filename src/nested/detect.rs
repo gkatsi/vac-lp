@@ -29,7 +29,10 @@ use crate::model::{ConstraintId, VarId};
 use crate::sparse::ConstraintMatrix;
 use crate::stamp::StampSet;
 use crate::ticks::TickCounter;
-use crate::ticks::costs::{NESTED_CHAIN_ALPHA, NESTED_INDEX_ALPHA, NESTED_SEARCH_ALPHA};
+use crate::ticks::costs::{
+    NESTED_CHAIN_ALPHA, NESTED_CONTAIN_ALPHA, NESTED_INDEX_ALPHA, NESTED_LOOKUP_ALPHA,
+    NESTED_SEARCH_ALPHA,
+};
 use crate::trail::Trail;
 use std::ops::Range;
 
@@ -48,6 +51,12 @@ pub struct DetectLimits {
     pub work_per_entry: u64,
     /// Also count the pairs one or two literals short of nesting.
     pub count_near: bool,
+    /// Also chain rows at most this many literals short of nesting in a
+    /// head; 0 builds exact nestings only. The literals left over stay in the
+    /// derived row.
+    pub near_missing: usize,
+    /// Near supersets recorded for one row.
+    pub max_near_supersets: usize,
     /// A growth of the root closure reruns detection only while detection
     /// has used at most this percentage of the solve's ticks. The first
     /// detection always runs.
@@ -62,6 +71,8 @@ impl Default for DetectLimits {
             max_supersets: 64,
             work_per_entry: 8,
             count_near: false,
+            near_missing: 0,
+            max_near_supersets: 8,
             redetect_percent: 1,
         }
     }
@@ -92,10 +103,12 @@ pub struct Detector {
     /// `T`'s literals, while it is the query.
     in_query: StampSet<u32>,
     seen: StampSet<u32>,
-    /// Nesting pairs `(S, T)`.
-    pairs: Vec<(u32, u32)>,
-    /// The remainder of a chain, by position in the head's support.
+    /// Nesting pairs `(S, near, T)`, `near` for a pair short of nesting.
+    pairs: Vec<(u32, bool, u32)>,
+    /// The remainder of a chain, by position in the head's support, then
+    /// the members' literals outside it (`extra`), in order of position.
     remainder: Vec<i64>,
+    extra: Vec<u32>,
     pos_of_lit: Vec<u32>,
     members: Vec<Weighted>,
     used: Vec<bool>,
@@ -157,7 +170,7 @@ impl Detector {
         stats.budget_exhausted |= !(searched && chained);
         out.finish();
         stats.detections += 1;
-        stats.pairs = self.pairs.len() as u64;
+        stats.pairs = self.pairs.iter().filter(|&&(_, near, _)| !near).count() as u64;
         stats.combinations = out.len() as u64;
         stats.heads = out.heads().len() as u64;
     }
@@ -269,19 +282,23 @@ impl Detector {
         self.pairs.clear();
         self.in_query.resize(2 * nv);
         self.seen.resize(nc);
+        // Literals of a queried row looked up in their columns, column entries
+        // read, and support entries tested for containment in `T`.
+        let mut lookups = 0u64;
         let mut work = 0u64;
+        let mut tested = 0u64;
         let mut complete = true;
         let mut rarest: Vec<(usize, u32, Range<usize>, Range<usize>)> = Vec::new();
         // A pair `m` literals short of nesting has one of `T`'s `m + 1`
         // rarest literals, and misses at most `m` signature bits.
-        let max_missing: usize = if limits.count_near { 2 } else { 0 };
+        let max_missing: usize = if limits.count_near { 2 } else { 0 }.max(limits.near_missing);
         for t in 0..nc {
             let len_t = self.support(t).len();
             // A row the closure satisfies requires nothing of a superset.
             if len_t < 2 || self.degree[t] <= 0 {
                 continue;
             }
-            if work > budget {
+            if work + lookups + tested > budget {
                 complete = false;
                 break;
             }
@@ -311,11 +328,12 @@ impl Detector {
                 let end = base + column.len();
                 rarest.push((same.len() + end - longer, l, same, longer..end));
             }
-            work += len_t as u64;
+            lookups += len_t as u64;
             rarest.sort_unstable_by_key(|&(count, l, _, _)| (count, l));
             rarest.truncate(max_missing + 1);
             self.seen.clear();
             let mut supersets = 0usize;
+            let mut near_supersets = 0usize;
             for (rank, (_, _, same, longer)) in rarest.iter().enumerate() {
                 let column = same.clone().chain(longer.clone());
                 work += (same.len() + longer.len()) as u64;
@@ -334,15 +352,31 @@ impl Detector {
                             matched += 1;
                         }
                     }
-                    work += self.support(s).len() as u64;
-                    match len_t - matched {
+                    tested += self.support(s).len() as u64;
+                    let missing = len_t - matched;
+                    match missing {
                         0 if rank == 0 && supersets < limits.max_supersets => {
-                            self.pairs.push((s as u32, t as u32));
+                            self.pairs.push((s as u32, false, t as u32));
                             supersets += 1;
                         }
+                        0 => {}
                         // Near pairs where most of `T` is in `S`.
-                        1 if limits.count_near && len_t > 2 => stats.near_one += 1,
-                        2 if limits.count_near && len_t > 4 => stats.near_two += 1,
+                        _ if len_t > 2 * missing => {
+                            if limits.count_near {
+                                match missing {
+                                    1 => stats.near_one += 1,
+                                    2 => stats.near_two += 1,
+                                    _ => {}
+                                }
+                            }
+                            if missing <= limits.near_missing
+                                && near_supersets < limits.max_near_supersets
+                            {
+                                self.pairs.push((s as u32, true, t as u32));
+                                near_supersets += 1;
+                                stats.near_pairs += 1;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -350,9 +384,21 @@ impl Detector {
         }
         crate::charge_span!(
             ticks,
+            NESTED_LOOKUP_ALPHA * lookups,
+            "nested_lookup",
+            items = lookups
+        );
+        crate::charge_span!(
+            ticks,
             NESTED_SEARCH_ALPHA * work,
             "nested_search",
             items = work
+        );
+        crate::charge_span!(
+            ticks,
+            NESTED_CONTAIN_ALPHA * tested,
+            "nested_contain",
+            items = tested
         );
         self.pairs.sort_unstable();
         complete
@@ -384,14 +430,27 @@ impl Detector {
             while end < pairs.len() && pairs[end].0 == s {
                 end += 1;
             }
+            // The exact pairs sort first. They are chained alone, then with the
+            // near pairs, whose chain is emitted once it takes one: a near
+            // member must not displace an exact one from the head's rows.
             candidates.clear();
             candidates.extend(
                 pairs[i..end]
                     .iter()
-                    .map(|&(_, t)| t)
+                    .map(|&(_, _, t)| t)
                     .take(limits.max_candidates),
             );
-            work += self.chain(matrix, s as usize, &candidates, limits, out);
+            let exact = pairs[i..end]
+                .iter()
+                .take_while(|&&(_, near, _)| !near)
+                .count();
+            let exact = exact.min(candidates.len());
+            if exact > 0 {
+                work += self.chain(matrix, s as usize, &candidates[..exact], None, limits, out);
+            }
+            if exact < candidates.len() {
+                work += self.chain(matrix, s as usize, &candidates, Some(exact), limits, out);
+            }
             i = end;
         }
         self.pairs = pairs;
@@ -405,13 +464,15 @@ impl Detector {
         complete
     }
 
-    /// The chain of head `s` over its nested rows `candidates`. Returns the
-    /// entries read.
+    /// The chain of head `s` over its nested rows `candidates`, emitting only
+    /// the prefixes that take a candidate from `first_near` on, if given.
+    /// Returns the entries read.
     fn chain(
         &mut self,
         matrix: &ConstraintMatrix,
         s: usize,
         candidates: &[u32],
+        first_near: Option<usize>,
         limits: &DetectLimits,
         out: &mut DerivedRows,
     ) -> u64 {
@@ -426,6 +487,33 @@ impl Detector {
         for (p, i) in support.clone().enumerate() {
             self.pos_of_lit[self.lits[i] as usize] = p as u32;
         }
+        self.extra.clear();
+        work += self.chain_members(matrix, s, candidates, first_near, limits, out);
+        // Leave `pos_of_lit` empty for the next head, whose test for a literal
+        // outside its support reads it.
+        for i in support {
+            self.pos_of_lit[self.lits[i] as usize] = u32::MAX;
+        }
+        for &l in &self.extra {
+            self.pos_of_lit[l as usize] = u32::MAX;
+        }
+        work
+    }
+
+    /// The members of head `s`'s chain, emitting every prefix. Returns the
+    /// entries read.
+    fn chain_members(
+        &mut self,
+        matrix: &ConstraintMatrix,
+        s: usize,
+        candidates: &[u32],
+        first_near: Option<usize>,
+        limits: &DetectLimits,
+        out: &mut DerivedRows,
+    ) -> u64 {
+        let mut work = 0u64;
+        let mut took_near = false;
+        let len_s = self.support(s).len();
         let row = |r: usize| ConstraintId(r as u32);
         let mut q: i64 = 1;
         self.members.clear();
@@ -439,16 +527,24 @@ impl Detector {
                     continue;
                 }
                 let t = t as usize;
+                // k is set by `T`'s literals in the head; those outside it
+                // stay in the remainder, unless the head has their complement.
                 let (mut num, mut den) = (i64::MAX, 1i64);
+                let mut clash = false;
                 for i in self.support(t) {
-                    let p = self.pos_of_lit[self.lits[i] as usize] as usize;
+                    let l = self.lits[i] as usize;
+                    let p = self.pos_of_lit[l] as usize;
+                    if p >= len_s {
+                        clash |= self.pos_of_lit[l ^ 1] != u32::MAX;
+                        continue;
+                    }
                     let (r, a) = (self.remainder[p], self.mags[i]);
                     if i128::from(r) * i128::from(den) < i128::from(num) * i128::from(a) {
                         (num, den) = (r, a);
                     }
                 }
                 work += self.support(t).len() as u64;
-                if num <= 0 {
+                if clash || num <= 0 || num == i64::MAX {
                     continue;
                 }
                 let b_t = self.degree[t];
@@ -471,6 +567,7 @@ impl Detector {
             }
             let Some((ci, num, den, _)) = best else { break };
             self.used[ci] = true;
+            took_near |= first_near.is_some_and(|f| ci >= f);
             let t = candidates[ci] as usize;
             let g = gcd(num, den);
             let (p, d) = (num / g, den / g);
@@ -492,7 +589,14 @@ impl Detector {
                 }
             }
             for i in self.support(t) {
-                let pos = self.pos_of_lit[self.lits[i] as usize] as usize;
+                let l = self.lits[i];
+                let mut pos = self.pos_of_lit[l as usize] as usize;
+                if pos >= self.remainder.len() {
+                    pos = self.remainder.len();
+                    self.pos_of_lit[l as usize] = pos as u32;
+                    self.remainder.push(0);
+                    self.extra.push(l);
+                }
                 match p.checked_mul(self.mags[i]) {
                     Some(v) => self.remainder[pos] -= v,
                     None => overflow = true,
@@ -518,8 +622,10 @@ impl Detector {
                 self.remainder.iter_mut().for_each(|r| *r /= g);
                 self.members.iter_mut().for_each(|m| m.weight /= g);
             }
-            work += support.len() as u64;
-            self.emit(matrix, s, q, out);
+            work += self.remainder.len() as u64;
+            if first_near.is_none() || took_near {
+                self.emit(matrix, s, q, out);
+            }
         }
         work
     }
@@ -534,14 +640,15 @@ impl Detector {
         let Ok(constant) = i64::try_from(constant) else {
             return;
         };
-        let support = self.support(s);
-        let entries = support
-            .clone()
+        // The remainder's literals: the head's support, then the extras.
+        let entries = self.lits[self.support(s)]
+            .iter()
+            .chain(&self.extra)
             .zip(&self.remainder)
-            .filter(|&(_, &r)| r != 0);
+            .filter(|&(_, &r)| r != 0)
+            .map(|(&l, &r)| (VarId(l / 2), if l & 1 == 1 { -r } else { r }));
         let (mut max, mut min) = (0i128, 0i128);
-        for (i, &r) in entries.clone() {
-            let e = if self.lits[i] & 1 == 1 { -r } else { r };
+        for (_, e) in entries.clone() {
             max += i128::from(e.max(0));
             min += i128::from(e.min(0));
         }
@@ -557,10 +664,7 @@ impl Detector {
                 equality: matrix.is_equality(head),
             },
             &self.members,
-            entries.map(|(i, &r)| {
-                let l = self.lits[i];
-                (VarId(l / 2), if l & 1 == 1 { -r } else { r })
-            }),
+            entries,
             constant,
         );
     }
@@ -577,6 +681,15 @@ mod tests {
         nv: usize,
         rows: &[(&[(u32, i64)], i64, bool)],
     ) -> Vec<(u32, Vec<(u32, i64)>, Vec<(u32, i64)>, i64)> {
+        derive_with(nv, rows, &DetectLimits::default())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn derive_with(
+        nv: usize,
+        rows: &[(&[(u32, i64)], i64, bool)],
+        limits: &DetectLimits,
+    ) -> Vec<(u32, Vec<(u32, i64)>, Vec<(u32, i64)>, i64)> {
         let mut matrix = ConstraintMatrix::empty();
         for &(terms, rhs, eq) in rows {
             let terms: Vec<_> = terms.iter().map(|&(j, a)| (VarId(j), a)).collect();
@@ -588,7 +701,7 @@ mod tests {
         detector.detect(
             &matrix,
             &Trail::new(nv),
-            &DetectLimits::default(),
+            limits,
             &mut TickCounter::new(u64::MAX),
             &mut out,
             &mut stats,
@@ -658,6 +771,41 @@ mod tests {
         assert_eq!(members, &vec![(1, 3)]);
         assert_eq!(entries, &vec![(2, 2)]);
         assert_eq!(*constant, 0);
+    }
+
+    #[test]
+    fn a_near_pair_keeps_its_extra_literal() {
+        // Σ_0..5 x = 3 and x0 + x1 + x6 ≥ 3, one literal short of nesting:
+        // S − T = x2 + x3 + x4 + x5 − x6 against 0.
+        let s: &[(u32, i64)] = &[(0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)];
+        let t: &[(u32, i64)] = &[(0, 1), (1, 1), (6, 1)];
+        let rows = [(s, 3, true), (t, 3, false)];
+        assert!(derive(7, &rows).is_empty());
+        let near = DetectLimits {
+            near_missing: 1,
+            ..DetectLimits::default()
+        };
+        assert_eq!(
+            derive_with(7, &rows, &near),
+            vec![(
+                0,
+                vec![(1, 1)],
+                vec![(2, 1), (3, 1), (4, 1), (5, 1), (6, -1)],
+                0
+            )]
+        );
+    }
+
+    #[test]
+    fn a_near_pair_with_a_complement_in_the_head_is_left_out() {
+        // T's extra literal ¬x3 is the complement of the head's x3.
+        let s: &[(u32, i64)] = &[(0, 1), (1, 1), (2, 1), (3, 1)];
+        let t: &[(u32, i64)] = &[(0, 1), (1, 1), (3, -1)];
+        let near = DetectLimits {
+            near_missing: 1,
+            ..DetectLimits::default()
+        };
+        assert!(derive_with(4, &[(s, 2, true), (t, 1, false)], &near).is_empty());
     }
 
     #[test]

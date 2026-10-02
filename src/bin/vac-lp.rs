@@ -20,6 +20,7 @@
 //!   --no-derived-tables    Fix tuples to 0 above the root in tables of arity >= 3
 //!   --no-nested-rows       Do not propagate rows derived from nested supports
 //!   --count-near-nesting   Also count row pairs one or two literals short of nesting
+//!   --near-nesting <m>     Also derive rows from pairs up to m literals short of nesting
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
 //!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
@@ -566,6 +567,16 @@ fn main() {
                     limits.count_near = true;
                 }
             }
+            "--near-nesting" => {
+                i += 1;
+                let Some(m) = args.get(i).and_then(|v| v.parse::<usize>().ok()) else {
+                    eprintln!("error: --near-nesting requires a count of literals");
+                    std::process::exit(1);
+                };
+                if let Some(limits) = nested_rows.as_mut() {
+                    limits.near_missing = m;
+                }
+            }
             "--no-binary-tables" => {
                 binary_tables = false;
             }
@@ -794,6 +805,9 @@ fn main() {
             eprintln!("  --no-nested-rows      Do not propagate rows derived from nested supports");
             eprintln!(
                 "  --count-near-nesting  Also count row pairs one or two literals short of nesting"
+            );
+            eprintln!(
+                "  --near-nesting <m>    Also derive rows from pairs up to m literals short of nesting"
             );
             eprintln!(
                 "  --table-cover         Explain a table's removed value by a cover of its tuples"
@@ -1214,8 +1228,11 @@ fn main() {
                     n.forcings,
                     n.conflicts
                 );
-                if n.near_one + n.near_two > 0 {
-                    println!("Near nesting: one={} two={}", n.near_one, n.near_two);
+                if n.near_one + n.near_two + n.near_pairs > 0 {
+                    println!(
+                        "Near nesting: one={} two={} chained={}",
+                        n.near_one, n.near_two, n.near_pairs
+                    );
                 }
                 println!(
                     "VAC iterations: {} ({} successful, {} blocked, {} discarded)",
@@ -1364,7 +1381,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),
         format!(
-            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"forcings\":{},\"conflicts\":{}}}",
+            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"forcings\":{},\"conflicts\":{}}}",
             ctx.stats.nested.pairs,
             ctx.stats.nested.combinations,
             ctx.stats.nested.heads,
@@ -1373,6 +1390,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.nested.budget_exhausted,
             ctx.stats.nested.near_one,
             ctx.stats.nested.near_two,
+            ctx.stats.nested.near_pairs,
             ctx.stats.nested.forcings,
             ctx.stats.nested.conflicts
         ),
