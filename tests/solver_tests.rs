@@ -1017,3 +1017,28 @@ fn valid_builder_calls_return_ok() {
     assert!(c.is_ok());
     assert!(s.modify_constraint(c.unwrap(), &[(x, 1)], 0, false).is_ok());
 }
+
+/// `Σ_{j<12} x_j = 3` with `x_0 + … + x_4 ≥ 3` nested in it imply
+/// `x_5 + … + x_11 ≤ 0`, which `x_10 + x_11 ≥ 1` contradicts. No single row
+/// propagates anything, so only the derived row refutes the model.
+#[test]
+fn a_row_derived_from_nested_supports_refutes_the_model() {
+    let solve = |nested: bool| {
+        let mut s = Solver::new();
+        let costs = [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1];
+        let xs: Vec<_> = costs.iter().map(|&c| s.add_variable(c).unwrap()).collect();
+        let all: Vec<_> = xs.iter().map(|&x| (x, 1)).collect();
+        s.add_constraint(&all, 3, true).unwrap();
+        s.add_constraint(&all[..5], 3, false).unwrap();
+        s.add_constraint(&all[10..], 1, false).unwrap();
+        if !nested {
+            s.set_nested_rows(None);
+        }
+        let result = s.solve();
+        (result, s.stats().nested)
+    };
+    let (result, stats) = solve(true);
+    assert_eq!(result, SolveResult::Infeasible);
+    assert_eq!((stats.pairs, stats.conflicts), (2, 1));
+    assert_eq!(solve(false).0, SolveResult::VACConsistent);
+}

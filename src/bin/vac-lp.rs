@@ -18,6 +18,8 @@
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
 //!   --no-derived-tables    Fix tuples to 0 above the root in tables of arity >= 3
+//!   --no-nested-rows       Do not propagate rows derived from nested supports
+//!   --count-near-nesting   Also count row pairs one or two literals short of nesting
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
 //!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
@@ -41,6 +43,7 @@ use vac_lp::debug::set_debug_output_enabled;
 use vac_lp::lp_parser::{
     ParseWarnings, detect_input_format, parse_cli_input, read_lp_file, write_lp,
 };
+use vac_lp::nested::DetectLimits;
 use vac_lp::rational::{Rational, add_rounding_down};
 use vac_lp::solver::{IterPhase, SolveResult, SolveStats, Solver};
 use vac_lp::table::TableExplanation;
@@ -464,6 +467,7 @@ fn main() {
     let mut knapsack_propagation = true;
     let mut replay = true;
     let mut table_propagation = true;
+    let mut nested_rows = Some(DetectLimits::default());
     let mut binary_tables = true;
     let mut table_explanation = TableExplanation::default();
     let mut derived_tables = true;
@@ -553,6 +557,14 @@ fn main() {
             }
             "--no-tables" => {
                 table_propagation = false;
+            }
+            "--no-nested-rows" => {
+                nested_rows = None;
+            }
+            "--count-near-nesting" => {
+                if let Some(limits) = nested_rows.as_mut() {
+                    limits.count_near = true;
+                }
             }
             "--no-binary-tables" => {
                 binary_tables = false;
@@ -779,6 +791,10 @@ fn main() {
             eprintln!(
                 "  --no-binary-tables    Propagate binary tables with the general table algorithm"
             );
+            eprintln!("  --no-nested-rows      Do not propagate rows derived from nested supports");
+            eprintln!(
+                "  --count-near-nesting  Also count row pairs one or two literals short of nesting"
+            );
             eprintln!(
                 "  --table-cover         Explain a table's removed value by a cover of its tuples"
             );
@@ -975,6 +991,7 @@ fn main() {
     solver.set_knapsack_propagation(knapsack_propagation);
     solver.set_replay(replay);
     solver.set_table_propagation(table_propagation);
+    solver.set_nested_rows(nested_rows);
     solver.set_binary_tables(binary_tables);
     solver.set_table_explanation(table_explanation);
     solver.set_derived_tables(derived_tables);
@@ -1185,6 +1202,21 @@ fn main() {
                     stats.abandoned_restarts,
                     if stats.restart_capped { ", capped" } else { "" }
                 );
+                let n = &stats.nested;
+                println!(
+                    "Nested rows: pairs={} rows={} heads={} detections={} (skipped {}){} forcings={} conflicts={}",
+                    n.pairs,
+                    n.combinations,
+                    n.heads,
+                    n.detections,
+                    n.skipped_detections,
+                    if n.budget_exhausted { " (budget)" } else { "" },
+                    n.forcings,
+                    n.conflicts
+                );
+                if n.near_one + n.near_two > 0 {
+                    println!("Near nesting: one={} two={}", n.near_one, n.near_two);
+                }
                 println!(
                     "VAC iterations: {} ({} successful, {} blocked, {} discarded)",
                     stats.conflict_analyses,
@@ -1331,6 +1363,19 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"restarts\":{}", ctx.stats.restarts),
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),
+        format!(
+            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"forcings\":{},\"conflicts\":{}}}",
+            ctx.stats.nested.pairs,
+            ctx.stats.nested.combinations,
+            ctx.stats.nested.heads,
+            ctx.stats.nested.detections,
+            ctx.stats.nested.skipped_detections,
+            ctx.stats.nested.budget_exhausted,
+            ctx.stats.nested.near_one,
+            ctx.stats.nested.near_two,
+            ctx.stats.nested.forcings,
+            ctx.stats.nested.conflicts
+        ),
         format!("\"vac_iterations\":{}", ctx.stats.conflict_analyses),
         format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),
         format!("\"time_secs\":{:.6}", ctx.stats.elapsed.as_secs_f64()),

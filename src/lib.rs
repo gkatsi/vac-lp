@@ -8,6 +8,7 @@ pub mod ffi;
 pub mod knapsack;
 pub mod lp_parser;
 pub mod model;
+pub mod nested;
 pub mod prooflog;
 pub mod propagation;
 pub mod propagator;

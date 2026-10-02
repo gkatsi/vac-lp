@@ -28,8 +28,10 @@ pub enum PropagationKind {
     /// back on replay, and an annotation it may record, handed back with the
     /// tag on explanation. The family says whether the row named on the trail
     /// is the whole reason, or only part of a combination of rows it supplies
-    /// ([`crate::propagator::PropagatorKind::explained`]).
+    /// ([`crate::propagator::PropagatorKind::explained`]). `family` is the
+    /// family's index, which the engine fills in.
     Family {
+        family: u8,
         rule: u8,
         data: u32,
     },

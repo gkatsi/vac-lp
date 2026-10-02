@@ -5625,3 +5625,92 @@ the first level of each restarted run. Release builds propagate less on that
 level; debug builds assert (`le allowance drift`). Fixed with
 `invalidate_virtual_base()` on restart. The measured gains are, if anything,
 slightly understated; a sweep at the implemented defaults is still owed.
+
+### Rows derived from nested supports (2026-10-02)
+
+Built the family of ALGORITHM.md §7.6 (`src/nested/`). When one row's literal
+support is contained in another's, the family propagates `Q·S − Σ P_i·T_i`
+above the root. It is on by default; `--no-nested-rows` turns it off.
+Detection runs over the closure-reduced supports, using signatures and literal
+columns sorted by (support size, signature).
+
+**PB25 sweep** (413 LPs, on against off, dyadic, 300 s; bounds only, since the
+sweep ran two at a time). 139 instances have at least one nesting pair. 24
+bounds rise, 1 falls and 388 are unchanged. VeriPB verifies all 25 bounds
+(`--prooflog`).
+
+| instance | off | on | pairs | forcings | conflicts |
+|---|---:|---:|---:|---:|---:|
+| PB06-mps-v2-20-10-core2536-691 | 533 | 553 | 1101 | 4533 | 6 |
+| PB06-mps-v2-20-10-core4284-1064 | 832 | 873 | 1226 | 4242 | 9 |
+| PB06-mps-v2-20-10-core4872-1529 | 1229.5 | 1257.5 | 668 | 5723 | 5 |
+| PB06-mps-v2-20-10-core2586-950 | 770.5 | 786 | 255 | 747 | 2 |
+| -BA_RDC4 fibo_10null50 | −342262.1 | −340076.8 | 5 | 1116 | 0 |
+| PB06-cc | 1549.08 | 1554.66 | 36 | 12 | 0 |
+| PB06-count.b | 21 | 23.5 | 49 | 41 | 0 |
+| PB06-max1024.r | 230.58 | 233.5 | 53 | 35 | 0 |
+| PB06-addm4.r | 151.5 | 153.5 | 258 | 108 | 0 |
+| PB06-alu4.b | 43.92 | 45.13 | 1152 | 92 | 0 |
+| PB10-randf794d2 | 2200.02 | 2201.06 | 25188 | 15 | 0 |
+| PB25-dobutsu-shogi-master | 393.5 | 394.5 | 236 | 0 | 0 |
+| PB06-30:30:4.5:0.95:100 | −30 | −29.5 | 1 | 0 | 3 |
+| PB06-30:70:4.5:0.5:100 | −54.5 | −54 | 27 | 50 | 0 |
+| PB24-KE_680_004 | −31277.18 | −31278.82 | 35 | 10 | 0 |
+
+The other 10 that rise gain under 0.1% (matrix, hw*-vm*, opm2, BA/NG). On the
+four `hw*-vm*p` instances the tolerance stop also comes 3–4× sooner. KE_680_004
+falls by 1.6 with fewer θ levels (57 against 66). Its VAC fixpoint differs, and
+the lower bound still verifies.
+
+The 14 aggregator cases of "The Farkas oracle after the `≤` side" are mostly
+*not* structural nesting. In PB06-30:30, only one pair of rows has the same
+support. The `Σ_12 = 3` / `Σ_5 ≥ 3` pairs there nest only once a θ level has
+fixed the variables of `T ∖ S`. They would need dynamic detection, the near-pair
+counter of BOUND_QUALITY.md. PB06-mps-v2's cores, by contrast, nest
+structurally and gain the most.
+
+**Cost.** Detection is a full pass over the matrix: indexing, a signature
+search and greedy chains. Each phase is capped at `work_per_entry = 8` row
+entries read per matrix entry. Three problems turned up and were fixed in turn:
+
+- **Re-detection on closure growth.** On the ub path of `problem.lp` (rational,
+  ub 148000) the closure grows 799 times, and rerunning detection each time
+  cost 8.5% more ticks for zero pairs. It also lifted the tick-relative restart
+  cap and moved the bound (42 → 47 restarts). Detection now reruns only while
+  it has used at most 1% of the solve's ticks (`redetect_percent`). That gives
+  133 detections, +0.8% ticks and the pinned bound. Derived rows built over a
+  smaller closure stay valid, because the scan reads the closure's fixings from
+  the trail.
+- **Same-size rows.** frb (94 k binary clauses) paid 2.4× the ticks for no
+  pairs. Each 2-literal query scanned every 2-literal row sharing its rarest
+  literal. A row of the same size contains `T` only with the same support, so
+  the columns are sorted by (size, signature). Same-size candidates are now
+  found by binary search on `T`'s signature, and only longer rows are scanned.
+  Same-size pairs are still needed: PB06-30:30's gain comes from two rows with
+  the same support and different coefficients.
+- **Chain work.** On neos-544324 (732 rows of ~3600 entries, 680 pairs) the
+  chains cost 5× the solve's ticks: each greedy step rescans all 32 candidates.
+  The search and the chains now get separate budgets. A shared budget starved
+  the chains on `-BA_RDC4 fibo_10null50`, which lost its gain.
+
+After these, the median tick ratio on/off is 1.05. The worst instance where
+detection gains nothing is 1.83× (neos-544324; market-split 1.7–1.8×,
+protfold 1.6×). The worst overall is 2.77× on `-BA_RDC4 fibo_10null50`, but
+there the extra ticks are VAC iterations (208 against 47) driven by 1116
+forcings that raise the bound. Regression suites: the dyadic suite is
+bit-identical. In the rational suite one row moves: `problem.lp` at ub 150000
+rises by 1e-4. `problem.lp` has no pairs, so the detection ticks alone shift
+the tick-relative restart cap. That row is re-pinned.
+
+**Near pairs at the root** (`--count-near-nesting`, PB25). A near pair is
+missing one or two of `T`'s literals from `S`, with most of `T` inside `S`.
+100 of 413 instances have exact pairs, 168 have pairs one literal short and 71
+two short. 98 have near pairs and no exact pair. The counts are concentrated:
+the cudf family has 64 k–384 k near-one pairs, while comppebvc,
+SameQueensKnights and clique-coloring have 15 k–22 k and no exact pair. The
+PB06-30 aggregator family has few: 1–51 one-short pairs per instance. The
+mps-v2 cores have 15–331 one-short pairs alongside 23–1226 exact ones.
+
+Open: dynamic detection for pairs completed by fixings above the root
+(`--count-near-nesting` counts pairs one or two literals short at the root),
+and pricing the detection constants (`NESTED_*`, uncalibrated).

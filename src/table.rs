@@ -106,32 +106,39 @@ pub const RULE_TUPLE_FIXED: u8 = 3;
 pub const RULE_DERIVED_SUPPORT: u8 = 4;
 
 // A table records no annotation: its explanations are recomputed from the row
-// and the trail.
+// and the trail. The engine fills in the family index.
 const REMOVE: PropagationKind = PropagationKind::Family {
+    family: 0,
     rule: RULE_REMOVE,
     data: 0,
 };
 const SUPPORT: PropagationKind = PropagationKind::Family {
+    family: 0,
     rule: RULE_SUPPORT,
     data: 0,
 };
 const TUPLE: PropagationKind = PropagationKind::Family {
+    family: 0,
     rule: RULE_TUPLE,
     data: 0,
 };
 const TUPLE_FIXED: PropagationKind = PropagationKind::Family {
+    family: 0,
     rule: RULE_TUPLE_FIXED,
     data: 0,
 };
 const NO_SUPPORT: ConflictKind = ConflictKind::Family {
+    family: 0,
     rule: RULE_SUPPORT,
     data: 0,
 };
 const DERIVED_SUPPORT: PropagationKind = PropagationKind::Family {
+    family: 0,
     rule: RULE_DERIVED_SUPPORT,
     data: 0,
 };
 const DERIVED_NO_SUPPORT: ConflictKind = ConflictKind::Family {
+    family: 0,
     rule: RULE_DERIVED_SUPPORT,
     data: 0,
 };
@@ -2143,6 +2150,7 @@ impl PropagatorKind for TableGroups {
         &mut self,
         c: ConstraintId,
         rule: u8,
+        _data: u32,
         io: &mut Io<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         match rule {

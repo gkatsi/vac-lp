@@ -20,6 +20,7 @@ use crate::charge_span;
 use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
+use crate::nested::{DetectLimits, NestedRows};
 use crate::propagator::Propagators;
 use crate::rational::{
     Rational, add_rounding_down, checked_add_wide, checked_mul_wide, floor_toward_zero,
@@ -408,6 +409,8 @@ pub struct SolveStats {
     pub abandoned_restarts: u64,
     /// Whether the restarts ended at [`RestartOptions::max_ratio`].
     pub restart_capped: bool,
+    /// Rows derived from nested supports (ALGORITHM.md §7.6).
+    pub nested: crate::nested::NestedStats,
     /// Number of conflict analyses attempted inside VAC.
     pub conflict_analyses: u64,
     /// Number of successful EPT steps applied.
@@ -656,6 +659,9 @@ pub struct Solver {
     /// [`set_derived_tables`](Self::set_derived_tables) and
     /// [`set_table_explanation`](Self::set_table_explanation)).
     table_options: TableOptions,
+    /// Whether rows derived from nested supports are propagated, and how they
+    /// are found (see [`set_nested_rows`](Self::set_nested_rows)).
+    nested_rows: Option<DetectLimits>,
 }
 
 impl Solver {
@@ -712,6 +718,7 @@ impl Solver {
             var_degree: Vec::new(),
             table_propagation: true,
             table_options: TableOptions::default(),
+            nested_rows: Some(DetectLimits::default()),
         }
     }
 
@@ -819,6 +826,7 @@ impl Solver {
             var_degree,
             table_propagation: true,
             table_options: TableOptions::default(),
+            nested_rows: Some(DetectLimits::default()),
         }
     }
 
@@ -1097,6 +1105,14 @@ impl Solver {
         self.table_options.explanation = explanation;
     }
 
+    /// Whether rows derived from pairs of rows with nested supports are
+    /// propagated above the root (ALGORITHM.md §7.6), and with what detection
+    /// limits; `None` turns them off. On by default. Measurement switch; not
+    /// written to the API trace.
+    pub fn set_nested_rows(&mut self, limits: Option<DetectLimits>) {
+        self.nested_rows = limits;
+    }
+
     /// Check a table declaration against the current rows and translate it to
     /// internal row IDs. `degree(y)` counts the matrix rows of `y`. `owned`
     /// (indexed by internal row) marks rows claimed by earlier groups; the
@@ -1320,6 +1336,16 @@ impl Solver {
                 propagators.push(Box::new(tables));
             }
         }
+        if let Some(limits) = self.nested_rows {
+            let mut owned = propagators.owned_rows().to_vec();
+            owned.resize(self.matrix.num_constraints(), false);
+            propagators.push(Box::new(NestedRows::new(
+                self.matrix.num_constraints(),
+                self.obj.len(),
+                &owned,
+                limits,
+            )));
+        }
         // From here on the bound and duals describe the model as it stands now.
         self.model_edited_since_solve = false;
         // Reported bounds are on the original objective; `δ_∅` bounds the
@@ -1436,6 +1462,7 @@ impl Solver {
             restarts: vac_stats.restarts,
             abandoned_restarts: vac_stats.abandoned_restarts,
             restart_capped: vac_stats.restart_capped,
+            nested: vac_stats.nested,
             conflict_analyses: vac_stats.conflict_analyses,
             ept_steps: vac_stats.ept_steps,
             blocked_epts: vac_stats.blocked_epts,

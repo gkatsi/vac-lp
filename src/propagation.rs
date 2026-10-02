@@ -38,7 +38,7 @@ pub enum ConflictKind {
     /// the rest ([`crate::propagator::PropagatorKind::explain`]), handing back
     /// the family's tag and annotation as for
     /// [`PropagationKind::Family`](crate::trail::PropagationKind::Family).
-    Family { rule: u8, data: u32 },
+    Family { family: u8, rule: u8, data: u32 },
 }
 
 impl ConflictKind {

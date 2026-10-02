@@ -528,6 +528,7 @@ instances:
 |---|---|
 | linear row | bound consistency on its `>=` side and on its `<=` side (§7.1), knapsack fixing (§7.2), F∅IC step (§6.2) |
 | cost function (§7.5) | support propagation, at the root and above it |
+| row heading derived rows (§7.6) | bound consistency on its derived rows, above the root |
 
 The engine holds one box per family, so dispatch costs one virtual call per
 invocation, not per fixing. The linear rows are the exception: they make most
@@ -558,7 +559,9 @@ indicators of a cost function) also reaches the instances watching the group.
 Every fixing is delivered, whichever propagator made it. A family delivers its
 own fixings to itself as it makes them, and the engine delivers them to the
 others. The family decides what to store (a delta, or nothing) and what to
-enqueue. Linear rows do not use the index. Above the root they are woken
+enqueue. A family that keeps its own index, because what it watches changes
+within a solve, asks to be notified of every fixing instead (§7.6). Linear
+rows do not use the index. Above the root they are woken
 through the folded working matrix, which already carries the coefficient.
 
 **Idempotence.** A propagator is *idempotent* when running it again right
@@ -751,6 +754,71 @@ pass is not repeated: on every CFN instance tested, a second DAC pass after the
 row-by-row F∅IC applied no step (NOTEBOOK.md, "Does DAC gain from a second
 round after F∅IC?"). Iterating directional moves on non-binary cost functions,
 as in EDAC, need not converge.
+
+### 7.6 Rows Derived from Nested Supports
+
+Write each row over the literals of the variables the root closure leaves free,
+`x_j` for a positive coefficient and `1 − x_j` for a negative one, so that it
+reads `Σ_ℓ a_ℓ ℓ ≥ B` with every `a_ℓ > 0`. Row `T` *nests* in row `S` when
+its literals are a subset of `S`'s. Then `S − k·T`, with `k` the largest
+rational for which every coefficient stays non-negative, cancels at least one
+literal of `T` out of `S`, and bound consistency on it can force what neither
+row forces alone. With `S` a tight `Σ_{j=1}^{12} x_j = 3` and `T` the row
+`Σ_{j=1}^{5} x_j ≥ 3`, `S − T` is `Σ_{j=6}^{12} x_j ≤ 0`. Each such combination
+is a *derived row*. They form one propagator family (§7.4) that owns no rows.
+
+**Detection** (`nested::detect`) runs once the root closure is known, and again
+whenever it grows. Each row's literal support gets a 128-bit signature, one
+hashed bit per literal. Each literal has a column of `(signature, row)` pairs
+sorted by signature. For a row `T`, the column of its rarest literal is
+scanned. A row whose signature lacks a bit of `T`'s is skipped, and the rest
+are checked exactly. The search stops at a work limit proportional to the
+number of matrix entries. Rows owned by another family are left out.
+
+**Chains.** For a head `S` with nested rows `T_1, …`, the remainder
+`R = Q·S − Σ_i P_i·T_i` starts at `S`. Each step subtracts the unused member
+with the largest `k·B_T`, where `k = p/d` is the largest multiple the remainder
+allows. It scales `R` and every weight by `d`, subtracts `p·T`, and divides by
+the gcd. Every prefix of the chain is a derived row. A partition
+`S = T_1 ⊔ T_2 ⊔ T_3` therefore yields `S − T_1`, `S − T_1 − T_2` and
+`S − T_1 − T_2 − T_3`. Weights and coefficients stay below `2^40`. A prefix whose
+two sides can never propagate is not kept.
+
+**Bounds.** Over the free variables a derived row reads
+`L ≤ Σ_j e_j x_j ≤ U`, with `K = Q·b'_S − Σ_i P_i·b'_{T_i}` (`b'` the
+right-hand side less the closure's contribution):
+
+- `U = K + Q·u_S`: `S` on its `≤` side, the `T_i` on their `≥` sides;
+- `L = K − Σ_i P_i·u_{T_i}`: `S` on its `≥` side, the `T_i` on their `≤` sides.
+
+`u_c` is row `c`'s `≤`-side allowance: 0 for an equality, the inequality
+allowance at the current θ (§7.1) for a priced inequality, and absent
+otherwise, in which case the side does not exist. A side also does not exist
+when one of its rows is blocked. So derived rows propagate only above the root,
+where the `≤` sides exist. At the root they are not run.
+
+**Propagation.** One instance per head runs bound consistency on each of the
+head's derived rows. The family keeps its own index from variables to heads,
+rebuilt with the rows, so it asks to be notified of every fixing. At the start
+of a pass it enqueues every head, since a derived row can propagate with
+nothing fixed. It is not idempotent: a forcing on one derived row moves the
+others. A forcing has kind `Family { rule, data }`, where the rule is the side
+and `data` is the index of the derived row, and its reason is the head. Replay
+checks that the index still names a derived row of that head.
+
+**Explanation.** Read as a `≥` row, the upper side weights `S` by `−Q` and each
+`T_i` by `+P_i`, and the lower side the reverse. A propagation of `x_j` scales
+the combination by `λ = −c_j/g_j`, where `g_j` is the combination's
+coefficient of `x_j`, so that the pivot cancels. Each row's fixed variables are
+marked as part of the reason on the side it is read. An upper-side conflict is
+reported on `T_1` and a lower-side conflict on `S`, so that conflict analysis
+seeds that row with `σ = +1`, and the family adds the rest. An explanation that
+reads an inequality's `≤` side notes it, so a level whose conflicts yield no
+direction is retried with the `≤` sides off (§9.4).
+
+`Solver::set_nested_rows(None)` (`--no-nested-rows`) turns the family off.
+`--count-near-nesting` also counts the pairs one or two literals short of
+nesting, which fixings above the root could complete.
 
 ## 8. Propagation Reasons and Chronology
 

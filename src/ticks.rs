@@ -374,6 +374,24 @@ pub mod costs {
     /// DAC: α per row entry checked and updated in wide arithmetic.
     /// Uncalibrated.
     pub const DUAL_STEP_ALPHA: u64 = 20;
+    /// Nested-support detection, indexing: α per row entry turned into a
+    /// literal of a closure-reduced support, and per row. Uncalibrated.
+    pub const NESTED_INDEX_ALPHA: u64 = 3;
+    /// Nested-support detection, search: α per signature compared or row
+    /// support entry tested for containment. Uncalibrated.
+    pub const NESTED_SEARCH_ALPHA: u64 = 2;
+    /// Nested-support detection, chains: α per entry of a remainder updated
+    /// or emitted as a derived row. Uncalibrated.
+    pub const NESTED_CHAIN_ALPHA: u64 = 3;
+    /// Derived-row wake-ups: α per head enqueued by a fixing or a pass start,
+    /// and per entry of the head index rebuilt. Uncalibrated.
+    pub const NESTED_PASS_ALPHA: u64 = 1;
+    /// Bound consistency on a derived row: α per entry, two trail lookups.
+    /// Uncalibrated.
+    pub const NESTED_SCAN_ALPHA: u64 = 3;
+    /// Explanation: α per row of a combination added to the direction (the
+    /// row entries themselves are priced by conflict analysis). Uncalibrated.
+    pub const NESTED_EXPLAIN_ALPHA: u64 = 2;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

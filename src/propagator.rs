@@ -42,12 +42,17 @@
 //!   `Family { rule, data }`. `rule` is the family's own tag, handed back on
 //!   replay and explanation; `data` is an annotation the family may record
 //!   (an index into state it owns, valid for the pass), handed back on
-//!   explanation. The reason is the row named on the trail, or, when the
+//!   replay and explanation. The engine records which family made a
+//!   propagation or conflict, and dispatches explanations and replays to it,
+//!   so a family need not own the rows it names. The reason is the row named on the trail, or, when the
 //!   family says the rule is [explained](PropagatorKind::explained), a
 //!   combination of rows it supplies through
 //!   [`explain`](PropagatorKind::explain).
 //! - **Guided replay.** [`replay`](PropagatorKind::replay) re-runs a recorded
 //!   propagation on its row under the current state.
+//! - **Root closure changes.** [`root_closure_changed`](PropagatorKind::root_closure_changed)
+//!   is called when the root closure is first built and whenever it grows,
+//!   before the next pass, for a family whose state depends on it.
 //! - **Explanation.** An explained propagation, or a `Family` conflict, is explained by
 //!   rows added to the direction as it stands, using only literals fixed before
 //!   the cutoff. For a propagation, the rows must cancel the pivot. For a
@@ -61,10 +66,11 @@ use crate::propagation::{ConflictKind, NUM_LEVELS, ROW_PROPS, enqueue_bc};
 use crate::queue::{PropId, PropQueue};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::ActiveScalar;
+use crate::sparse::ConstraintMatrix;
 use crate::sparse::VariableIndex;
 use crate::ticks::TickCounter;
 use crate::trail::Trail;
-use crate::vac::DualSteps;
+use crate::vac::{DualSteps, VacStats};
 
 /// Virtual seed encoding shared with the VAC loop: fixed to 1.
 pub const SEED_ONE: i8 = 1;
@@ -84,6 +90,14 @@ pub struct Io<'a> {
     pub ticks: &'a mut TickCounter,
     /// Who watches what, for a family delivering its own fixings to itself.
     pub watches: &'a WatchIndex,
+    /// How far each inequality row may exceed its right-hand side inside the
+    /// current theta level (see
+    /// [`PropagationContext::le_allowance`](crate::propagation::PropagationContext::le_allowance)).
+    /// Empty at the root.
+    pub le_allowance: &'a [i64],
+    /// Index of the running family, which [`push`](Self::push) records in a
+    /// `Family` propagation. Set by the engine.
+    pub family: u8,
 }
 
 impl Io<'_> {
@@ -100,6 +114,16 @@ impl Io<'_> {
         antecedent_end: u32,
     ) {
         use crate::ticks::costs::FIX_COLUMN_ALPHA;
+        let kind = match kind {
+            crate::trail::PropagationKind::Family { rule, data, .. } => {
+                crate::trail::PropagationKind::Family {
+                    family: self.family,
+                    rule,
+                    data,
+                }
+            }
+            kind => kind,
+        };
         self.trail
             .push_propagated(j, value, c, kind, antecedent_end);
         // The same two column walks as a row propagator's fixing: slack patch,
@@ -146,6 +170,26 @@ pub trait PropagatorKind {
     /// [`set_first_prop`](Self::set_first_prop).
     fn register(&self, reg: &mut Registry);
 
+    /// Whether every fixing is delivered to [`notify`](Self::notify), with no
+    /// watches, rather than through the watch index. For a family whose
+    /// interest in variables changes during the solve and keeps its own index.
+    fn notified_of_every_fixing(&self) -> bool {
+        false
+    }
+
+    /// The root closure was first built, or grew; `root_trail` holds it. Called
+    /// before the next pass.
+    fn root_closure_changed(
+        &mut self,
+        _matrix: &ConstraintMatrix,
+        _root_trail: &Trail,
+        _ticks: &mut TickCounter,
+    ) {
+    }
+
+    /// Add the family's counters to the solve's statistics.
+    fn report(&self, _stats: &mut VacStats) {}
+
     /// `j` was fixed to `value` on the trail being propagated. `watches` is
     /// this family's run of the watches on `j`, or on `j`'s group; the family
     /// decides which of its instances to enqueue, and at which level.
@@ -185,11 +229,12 @@ pub trait PropagatorKind {
     /// bound consistency on every owned row that is not blocked.
     fn check_root_closure(&self, _trail: &Trail, _rc: &ReducedCosts) {}
 
-    /// Re-run a recorded propagation of kind `rule` on owned row `c`.
+    /// Re-run a recorded propagation `Family { rule, data }` on row `c`.
     fn replay(
         &mut self,
         c: ConstraintId,
         rule: u8,
+        data: u32,
         io: &mut Io<'_>,
     ) -> Option<(ConstraintId, ConflictKind)>;
 
@@ -381,8 +426,6 @@ impl Registry {
     }
 }
 
-const NO_OWNER: u8 = u8::MAX;
-
 /// The families of propagators of a model, other than the linear rows, the
 /// layout of every instance's PropId, and the watch index that delivers
 /// fixings to them.
@@ -407,8 +450,9 @@ pub struct Families {
     kind: Vec<u8>,
     /// Whether each constraint is owned by some family.
     owned: Vec<bool>,
-    /// The family owning each constraint, or `NO_OWNER`.
-    owner: Vec<u8>,
+    /// The families notified of every fixing
+    /// ([`PropagatorKind::notified_of_every_fixing`]).
+    every_fixing: Vec<u8>,
 }
 
 impl Propagators {
@@ -421,18 +465,19 @@ impl Propagators {
     pub fn push(&mut self, kind: Box<dyn PropagatorKind>) {
         let f = &mut self.families;
         let index = f.kinds.len();
-        assert!(index < NO_OWNER as usize, "too many propagator families");
+        assert!(index < u8::MAX as usize, "too many propagator families");
         let mask = kind.owned_rows();
         if f.owned.len() < mask.len() {
             f.owned.resize(mask.len(), false);
-            f.owner.resize(mask.len(), NO_OWNER);
         }
         for (c, &owned) in mask.iter().enumerate() {
             if owned {
                 assert!(!f.owned[c], "row C{c} owned by two propagator families");
                 f.owned[c] = true;
-                f.owner[c] = index as u8;
             }
+        }
+        if kind.notified_of_every_fixing() {
+            f.every_fixing.push(index as u8);
         }
         f.kinds.push(kind);
         f.first.push(0);
@@ -557,42 +602,54 @@ impl Propagators {
         }
     }
 
-    /// Whether the owner of row `c` explains its propagations by `rule`.
-    pub fn explained(&self, c: ConstraintId, rule: u8) -> bool {
-        let f = &self.families;
-        f.kinds[f.owner_index(c)].explained(rule)
+    /// Whether `family` explains its propagations by `rule`.
+    pub fn explained(&self, family: u8, rule: u8) -> bool {
+        self.families.kinds[family as usize].explained(rule)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn explain(
         &mut self,
         c: ConstraintId,
+        family: u8,
         rule: u8,
         data: u32,
         pivot: Option<(VarId, ActiveScalar)>,
         end: u32,
         reason: &mut ReasonRows<'_>,
     ) -> Option<()> {
-        let f = &mut self.families;
-        let owner = f.owner_index(c);
-        f.kinds[owner].explain(c, rule, data, pivot, end, reason)
+        self.families.kinds[family as usize].explain(c, rule, data, pivot, end, reason)
+    }
+
+    /// The root closure was first built, or grew.
+    pub fn root_closure_changed(
+        &mut self,
+        matrix: &ConstraintMatrix,
+        root_trail: &Trail,
+        ticks: &mut TickCounter,
+    ) {
+        for kind in &mut self.families.kinds {
+            kind.root_closure_changed(matrix, root_trail, ticks);
+        }
+    }
+
+    /// Add every family's counters to `stats`.
+    pub fn report(&self, stats: &mut VacStats) {
+        for kind in &self.families.kinds {
+            kind.report(stats);
+        }
     }
 }
 
 impl Families {
-    fn owner_index(&self, c: ConstraintId) -> usize {
-        let index = self.owner[c.0 as usize];
-        debug_assert_ne!(index, NO_OWNER, "C{} has no propagator family", c.0);
-        index as usize
-    }
-
     #[inline]
     fn family_of(&self, p: PropId) -> usize {
         self.kind[(p.0 - self.rows_end) as usize] as usize
     }
 
     /// Hand each family its runs of the watches on `j` and on `j`'s group,
-    /// except family `skip`.
+    /// and the fixing alone to the families notified of every fixing, except
+    /// family `skip`.
     fn deliver(
         &mut self,
         index: &WatchIndex,
@@ -615,6 +672,29 @@ impl Families {
                 i = end;
             }
         }
+        for &k in &self.every_fixing {
+            if skip != Some(k as usize) {
+                self.kinds[k as usize].notify(j, value, &[], queue);
+            }
+        }
+    }
+
+    /// Record family `index` in a `Family` conflict it returned.
+    fn stamp(
+        index: usize,
+        conflict: Option<(ConstraintId, ConflictKind)>,
+    ) -> Option<(ConstraintId, ConflictKind)> {
+        conflict.map(|(c, kind)| match kind {
+            ConflictKind::Family { rule, data, .. } => (
+                c,
+                ConflictKind::Family {
+                    family: index as u8,
+                    rule,
+                    data,
+                },
+            ),
+            kind => (c, kind),
+        })
     }
 
     /// Run non-row instance `p`.
@@ -629,18 +709,19 @@ impl Families {
         if idempotent {
             io.queue.begin_run(p);
         }
+        io.family = index as u8;
         let conflict = self.kinds[index].propagate(p, io);
         if idempotent {
             io.queue.end_run(p);
         }
         self.notify_others(index, io, start);
-        conflict
+        Self::stamp(index, conflict)
     }
 
     /// A family delivers its own fixings to itself as it makes them; deliver
     /// the trail entries from `start` on to the others.
     fn notify_others(&mut self, index: usize, io: &mut Io<'_>, start: usize) {
-        if self.kinds.len() < 2 {
+        if self.kinds.len() < 2 && self.every_fixing.is_empty() {
             return;
         }
         for p in start..io.trail.len() {
@@ -650,17 +731,22 @@ impl Families {
         }
     }
 
+    /// Re-run a recorded propagation `Family { family, rule, data }` on row
+    /// `c`.
     pub fn replay(
         &mut self,
         c: ConstraintId,
+        family: u8,
         rule: u8,
+        data: u32,
         io: &mut Io<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
-        let index = self.owner_index(c);
+        let index = family as usize;
         let start = io.trail.len();
-        let conflict = self.kinds[index].replay(c, rule, io);
+        io.family = family;
+        let conflict = self.kinds[index].replay(c, rule, data, io);
         self.notify_others(index, io, start);
-        conflict
+        Self::stamp(index, conflict)
     }
 }
 

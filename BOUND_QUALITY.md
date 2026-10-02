@@ -964,7 +964,9 @@ Decisions that are still open, or that the discussion so far has not touched:
   backtracking, the child's warm start from the parent's dual, and the
   policy for restarts. They are assumed easy and are not designed in this
   document.
-- **Nested-support row pairs.** At a VAC fixpoint, HiGHS's aggregator refutes
+- **Nested-support row pairs** (structural pairs built, ALGORITHM.md §7.6;
+  NOTEBOOK.md, "Rows derived from nested supports"; the dynamic version below
+  is still open). At a VAC fixpoint, HiGHS's aggregator refutes
   14 Farkas-oracle LPs (PB06-30, PB06-mps-v2) through a pair of rows whose
   supports nest: a tight `Σ_{j∈S} x_j = b_S` and `Σ_{j∈T} x_j ≥ b_T` with
   `T ⊂ S` imply `Σ_{j∈S∖T} x_j ≤ b_S − b_T`, which no single row propagates

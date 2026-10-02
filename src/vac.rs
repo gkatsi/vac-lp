@@ -168,6 +168,8 @@ pub struct VacStats {
     pub replay_conflicts: u64,
     /// Propagator calls made by ordinary FIFO queue draining.
     pub ordinary_propagator_calls: u64,
+    /// Rows derived from nested supports (ALGORITHM.md §7.6).
+    pub nested: crate::nested::NestedStats,
 }
 
 /// Check a single variable for a reduced-cost fixing opportunity.
@@ -1005,6 +1007,8 @@ fn propagate_BC_to_fixpoint(
                 rc,
                 ticks,
                 watches,
+                le_allowance: &[],
+                family: 0,
             };
             if let Some(conflict) = families.propagate(p, &mut io) {
                 return Some(conflict);
@@ -1190,7 +1194,7 @@ fn replay_productive_propagators(
                 };
                 propagate_constraint_with_buffers(c_id, &mut ctx, buffers, queue)
             }
-            PropagationKind::Family { rule, .. } => {
+            PropagationKind::Family { family, rule, data } => {
                 let (families, watches) = groups.split();
                 let mut io = Io {
                     trail,
@@ -1200,8 +1204,10 @@ fn replay_productive_propagators(
                     rc,
                     ticks,
                     watches,
+                    le_allowance,
+                    family,
                 };
-                match families.replay(c_id, rule, &mut io) {
+                match families.replay(c_id, family, rule, data, &mut io) {
                     None => PropResult::Ok,
                     Some((constraint, kind)) => PropResult::Conflict { constraint, kind },
                 }
@@ -3523,6 +3529,7 @@ pub fn vac_with_stats(
     let mut out_crisp = out_crisp;
     macro_rules! finish {
         ($reason:expr) => {{
+            groups.report(stats);
             if cert.enabled {
                 cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
             }
@@ -3548,16 +3555,20 @@ pub fn vac_with_stats(
             return $reason;
         }};
     }
-    if let Err(reason) = root_cache
-        .prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set, groups)
-        .map(|_| ())
-    {
-        // Conflict returns skip the tail that hands `bc_log` to the certificate
-        // (below), so an Infeasible (BoundConsistency) proof would see an empty
-        // `bc_forced` and lose the root-closure literals its group `pol`s must
-        // fold. Transfer here too before bailing out.
-        finish!(reason);
-    }
+    // The root closure length the families last saw
+    // ([`Propagators::root_closure_changed`]); it only grows.
+    let mut closure_seen =
+        match root_cache.prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set, groups) {
+            Ok(root_len) => {
+                groups.root_closure_changed(problem.matrix, &root_cache.root_trail, ticks);
+                Some(root_len)
+            }
+            // Conflict returns skip the tail that hands `bc_log` to the certificate
+            // (below), so an Infeasible (BoundConsistency) proof would see an empty
+            // `bc_forced` and lose the root-closure literals its group `pol`s must
+            // fold. Transfer here too before bailing out.
+            Err(reason) => finish!(reason),
+        };
 
     // If the unconditional root closure fixes the complete assignment, its
     // reduced costs can be banked immediately and there is no residual search
@@ -3772,6 +3783,10 @@ pub fn vac_with_stats(
                         finish!(reason);
                     }
                 };
+                if closure_seen != Some(root_len) {
+                    groups.root_closure_changed(problem.matrix, &root_cache.root_trail, ticks);
+                    closure_seen = Some(root_len);
+                }
                 // The whole crisp closure sits in `[0, root_len)`, so `root_len` is
                 // the CA wall: conflict analysis treats every closure literal as a
                 // fixed fact (folded into the effective RHS via `crisp_set`) rather
@@ -3894,6 +3909,8 @@ pub fn vac_with_stats(
                             rc,
                             ticks,
                             watches,
+                            le_allowance,
+                            family: 0,
                         };
                         conflict = families.propagate(p, &mut io);
                         continue;
@@ -4426,6 +4443,7 @@ pub fn vac_with_stats(
         out.extend_from_slice(&crisp_set);
     }
 
+    groups.report(stats);
     StopReason::VACConsistent
 }
 

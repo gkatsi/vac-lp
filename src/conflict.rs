@@ -628,6 +628,8 @@ pub struct ReasonRows<'a> {
     ticks: &'a mut TickCounter,
     /// Matrix entries added to the direction.
     entries: u64,
+    /// Set when the explanation reads an inequality's `≤` side (§9.4).
+    read_le_side: &'a mut bool,
 }
 
 impl ReasonRows<'_> {
@@ -654,6 +656,13 @@ impl ReasonRows<'_> {
     /// The tick counter, for the propagator's own work.
     pub fn ticks(&mut self) -> &mut TickCounter {
         self.ticks
+    }
+
+    /// Record that the explanation read an inequality row's `≤` side, so a
+    /// conflict through it that yields no direction retries the theta level
+    /// with the `≤` sides off (ALGORITHM.md §9.4).
+    pub fn note_le_side(&mut self) {
+        *self.read_le_side = true;
     }
 
     /// Add `weight` times row `c` to the direction. With `mark`, the row's
@@ -984,7 +993,7 @@ pub(crate) fn analyze_conflict_with_buffers(
             None,
         );
     }
-    if let ConflictKind::Family { rule, data } = kind {
+    if let ConflictKind::Family { family, rule, data } = kind {
         // The row alone need not be violated: the propagator adds the rows that
         // make up the rest of the violated combination.
         crate::trace_scope!("ca_group_seed");
@@ -998,9 +1007,10 @@ pub(crate) fn analyze_conflict_with_buffers(
             pivot: None,
             ticks,
             entries: 0,
+            read_le_side: &mut buffers.read_le_side,
         };
         let end = trail.len() as u32;
-        let explained = groups.explain(conflict_c, rule, data, None, end, &mut reason);
+        let explained = groups.explain(conflict_c, family, rule, data, None, end, &mut reason);
         let entries = reason.entries;
         charge_span!(
             ticks,
@@ -1088,9 +1098,9 @@ pub(crate) fn analyze_conflict_with_buffers(
             }
             Reason::Propagated {
                 constraint: e_id,
-                kind: PropagationKind::Family { rule, data },
+                kind: PropagationKind::Family { family, rule, data },
                 antecedent_end,
-            } if groups.explained(e_id, rule) => {
+            } if groups.explained(family, rule) => {
                 crate::trace_scope!("ca_resolve_group");
                 if !buffers.marked.contains(j.0 as usize) {
                     crate::debug_eprintln!("[CA] {}: skip (not in clausal reason)", vname(j));
@@ -1115,9 +1125,11 @@ pub(crate) fn analyze_conflict_with_buffers(
                     pivot: Some((j, antecedent_end)),
                     ticks,
                     entries: 0,
+                    read_le_side: &mut buffers.read_le_side,
                 };
                 let explained = groups.explain(
                     e_id,
+                    family,
                     rule,
                     data,
                     Some((j, c_j)),
