@@ -101,6 +101,23 @@ time to learn:
   and 7) and MRF/Linkage (arity ≥ 4); `WPMS/*` is MaxSAT written as tables and
   is skipped (NOTEBOOK.md, "The `evalgm` corpus, by arity").
 
+### Cluster runs (Slurm)
+
+For sweeps too large to run locally, `scripts/slurm/deploy.sh` builds a static
+dyadic `vac-lp` (in `target/static`, so `target/release` is untouched),
+uploads it with a runner script and the listed instances, and submits a job
+array; `scripts/slurm/fetch.sh` brings back the finished outputs and can be
+rerun while the job is in progress. A resubmitted array skips instances that
+already finished. Site settings (login host, remote directory, partition)
+come from a config file passed with `--config` or from `VACLP_*` environment
+variables; see `slurm.conf.example`. Keep them out of the repository. Runners
+live in `scripts/slurm/runners/`. Each is called as `runner.sh INSTANCE OUTDIR`.
+`vac-grid.sh` runs one instance under every configuration line of a file
+uploaded with `--tool`, so give `--time-limit` = configurations × limit per
+configuration. `deploy.txt` in each run records the commit, whether the tree
+was dirty, and `vac-lp --version`; a dirty tree also ships its diff. Commit
+before a run that has to be reproducible.
+
 ## Algorithm terminology
 
 - **δ_∅** (`delta_zero`) — the global lower bound accumulated so far.
