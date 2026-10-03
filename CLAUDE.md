@@ -114,6 +114,8 @@ variables; see `slurm.conf.example`. Keep them out of the repository. Runners
 live in `scripts/slurm/runners/`. Each is called as `runner.sh INSTANCE OUTDIR`.
 `vac-veripb.sh` solves with `--prooflog` and checks the proof with a VeriPB
 binary uploaded with `--tool`, keeping the proof on node-local scratch.
+`vac-highs.sh` times HiGHS's dual simplex on the LP relaxation against vac-lp
+configurations on the same node.
 `vac-grid.sh` runs one instance under every configuration line of a file
 uploaded with `--tool`, so give `--time-limit` = configurations × limit per
 configuration. `deploy.txt` in each run records the commit, whether the tree
