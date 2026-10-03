@@ -112,6 +112,8 @@ already finished. Site settings (login host, remote directory, partition)
 come from a config file passed with `--config` or from `VACLP_*` environment
 variables; see `slurm.conf.example`. Keep them out of the repository. Runners
 live in `scripts/slurm/runners/`. Each is called as `runner.sh INSTANCE OUTDIR`.
+`vac-veripb.sh` solves with `--prooflog` and checks the proof with a VeriPB
+binary uploaded with `--tool`, keeping the proof on node-local scratch.
 `vac-grid.sh` runs one instance under every configuration line of a file
 uploaded with `--tool`, so give `--time-limit` = configurations × limit per
 configuration. `deploy.txt` in each run records the commit, whether the tree
