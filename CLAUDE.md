@@ -118,6 +118,13 @@ configuration. `deploy.txt` in each run records the commit, whether the tree
 was dirty, and `vac-lp --version`; a dirty tree also ships its diff. Commit
 before a run that has to be reproducible.
 
+Results do not stay on the cluster. Once a job has left the queue,
+`fetch.sh RUN.env --clean` brings the run home and deletes it remotely.
+Clusters cap the number of files as well as space, and a full quota makes the
+next job's writes fail in its first minute. So a runner writes a few files per
+instance, not one per configuration: `vac-grid.sh` appends every
+configuration's JSON to a single `results.tsv`.
+
 ## Algorithm terminology
 
 - **δ_∅** (`delta_zero`) — the global lower bound accumulated so far.

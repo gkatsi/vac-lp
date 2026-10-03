@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Parameter grid: vac-lp on INSTANCE once per line of the configuration file
-# GRID (uploaded with --tool; "<id> <TAB> <vac-lp flags>"), writing <id>.json
-# and <id>.err to OUTDIR and "<id> <exit status>" to status.txt.
+# GRID (uploaded with --tool; "<id> <TAB> <vac-lp flags>"). Appends one line
+# per configuration to OUTDIR/results.tsv: "<id>\t<exit status>\t<JSON>",
+# with the JSON empty when the run printed none (timeout, memory). A run's
+# stderr goes to OUTDIR/stderr.txt only when it is not empty: one file per
+# instance, however many configurations, since clusters cap file counts.
 #   runner.sh INSTANCE OUTDIR      (BIN_DIR, TIME_LIMIT from deploy.sh)
 # Each configuration gets CONFIG_LIMIT seconds (default: TIME_LIMIT split
 # evenly), so give deploy.sh --time-limit = configurations * CONFIG_LIMIT.
-# Extra vac-lp arguments for every run: VACLP_ARGS. A configuration that
-# already has a status line is skipped, so a rerun of OUTDIR resumes.
+# Extra vac-lp arguments for every run: VACLP_ARGS. A configuration already
+# in results.tsv is skipped, so a rerun of OUTDIR resumes.
 set -uo pipefail
 inst="$1" out="$2"
 grid="$BIN_DIR/$(basename "${GRID:?set GRID to the uploaded configuration file}")"
@@ -14,13 +17,17 @@ grid="$BIN_DIR/$(basename "${GRID:?set GRID to the uploaded configuration file}"
 read -r -a extra <<<"${VACLP_ARGS:-}"
 n=$(grep -c . "$grid")
 limit=${CONFIG_LIMIT:-$((${TIME_LIMIT:-1800} / n))}
+err="${TMPDIR:-/tmp}/vac-grid.$$.err"
+trap 'rm -f "$err"' EXIT
 
-"$BIN_DIR/vac-lp" --version >"$out/version.txt"
 while IFS=$'\t' read -r id flags; do
   [[ -z "$id" || "$id" == \#* ]] && continue
-  grep -q "^$id " "$out/status.txt" 2>/dev/null && continue
+  grep -q "^$id	" "$out/results.tsv" 2>/dev/null && continue
   read -r -a f <<<"$flags"
-  timeout "$limit" "$BIN_DIR/vac-lp" --output-format json "${f[@]}" "${extra[@]}" "$inst" \
-    >"$out/$id.json" 2>"$out/$id.err"
-  echo "$id $?" >>"$out/status.txt"
+  json=$(timeout "$limit" "$BIN_DIR/vac-lp" --output-format json "${f[@]}" "${extra[@]}" "$inst" 2>"$err" | tail -1)
+  status=${PIPESTATUS[0]}
+  if [[ -s "$err" ]]; then
+    { echo "== $id"; cat "$err"; } >>"$out/stderr.txt"
+  fi
+  printf '%s\t%s\t%s\n' "$id" "$status" "$json" >>"$out/results.tsv"
 done <"$grid"
