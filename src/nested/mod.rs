@@ -202,6 +202,9 @@ pub struct NestedRows {
     /// fixpoint.
     last_detect_bound: f64,
     last_detect_ticks: u64,
+    /// A detection at a fixpoint found no new row: the rest of the free
+    /// detections are forfeit.
+    free_forfeit: bool,
 }
 
 /// A combination's head and members with their weights, hashed. Two rows
@@ -288,6 +291,7 @@ impl NestedRows {
             first_fixpoint_ticks: 0,
             last_detect_bound: 0.0,
             last_detect_ticks: 0,
+            free_forfeit: false,
         }
     }
 
@@ -505,11 +509,12 @@ impl NestedRows {
                     .saturating_mul(self.first_fixpoint_ticks)
                     .saturating_mul(100),
             );
-        let free = self.stats.fixpoint_ticks
-            <= self
-                .limits
-                .fixpoint_free
-                .saturating_mul(self.first_fixpoint_ticks);
+        let free = !self.free_forfeit
+            && self.stats.fixpoint_ticks
+                <= self
+                    .limits
+                    .fixpoint_free
+                    .saturating_mul(self.first_fixpoint_ticks);
         if !free && self.stats.fixpoint_ticks.saturating_mul(100) > allowance {
             self.stats.fixpoint_skipped += 1;
             return;
@@ -602,6 +607,11 @@ impl NestedRows {
                     GROUP_LEVEL,
                 );
             }
+        }
+        // A detection that finds nothing new gives no reason to expect the
+        // next free one to; from here on, the progress test decides.
+        if self.gens[g].is_empty() {
+            self.free_forfeit = true;
         }
         let spent = io.ticks.elapsed() - start;
         if self.stats.fixpoint_detections == 1 {

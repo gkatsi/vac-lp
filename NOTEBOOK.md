@@ -6033,3 +6033,26 @@ vac-lp behind HiGHS on PB11-mul_8_*_shg (3-28 s -> 24-123 s against
 progress test does not stop it), on decision-tree-*-atleast (2-5 s ->
 7-14 s against 7-13 s, bound 0 throughout), correlation-clustering
 (21 -> 32 s against 18 s) and CSGNaive140 (59 -> 96 s against 92 s).
+
+**A detection that finds nothing forfeits the free ones.** On the
+decision-tree instances the progress test already skipped detection, but the
+free detections (4 x the first) ran before it applied: 2-5 detections of
+50-400 M ticks each, none finding a row, 70-90% of the solve. Now a detection
+that finds no new row ends the free allowance, and the progress test decides
+from the next fixpoint. p = 100, e = 5 against off, all 923:
+
+| | up | down | summed relative gain | ticks median / p90 / p99 / max |
+|---|---:|---:|---:|---|
+| before | 75 | 8 | 4.88 | 1.43 / 2.33 / 8.5 / 43 |
+| forfeit | 74 | 7 | 4.08 | 1.26 / 1.85 / 6.8 / 43 |
+
+Against HiGHS (presolve on) vac-lp is faster on 827 of 869 (was 813 of 871),
+median ratio 0.023 (was 0.037), p90 0.62 (0.66); decision-tree wall times
+halve or better. 15 bounds moved against the previous p = 100, e = 5. Up:
+n3div36 409.9 -> 486.25 (off 416.2), NG.dot_unif -73308 -> -72516 at 3x the
+ticks (54 s; HiGHS 129 s), g7x7 11.26 -> 11.33, KE_450. Down: the two
+MaxSATQueries heart instances (4 -> 3 and 3.33 -> 2, back to off; most of
+the drop in summed gain), domset_430 back to off, and small losses on KE_610,
+KE_680, KE_260, BA_RDC4 fibo, dalculus, 9symml. On the heart instances an
+empty free detection came before a productive one. VeriPB verifies the four
+new bounds.

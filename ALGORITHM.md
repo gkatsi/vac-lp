@@ -853,7 +853,9 @@ A detection has no work limit, so three rules decide whether it runs, where
 `D₁` is the cost of the first detection:
 
 - It always runs while all detections so far have cost at most
-  `fixpoint_free · D₁` (default 4).
+  `fixpoint_free · D₁` (default 4), unless one of them found no new row.
+  A detection that finds nothing gives no reason to expect the next one to
+  find more, so the rest of this allowance is forfeit.
 - Past that, it runs while all detections have cost at most `p`% of the
   solve's ticks plus `fixpoint_free · D₁`.
 - In addition it must pass a progress test (`fixpoint_progress`,

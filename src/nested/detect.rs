@@ -65,7 +65,7 @@ pub struct DetectLimits {
     /// one; 0 never detects there. A detection has no limit on its work.
     pub fixpoint_percent: u64,
     /// Detections at fixpoints allowed beyond the percentage, counted in
-    /// the cost of the first.
+    /// the cost of the first, until one of them finds no new row.
     pub fixpoint_free: u64,
     /// Past those, detect at a fixpoint only while the bound's relative gain
     /// since the last detection is at least this many thousandths of the

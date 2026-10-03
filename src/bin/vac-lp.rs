@@ -23,7 +23,8 @@
 //!   --near-nesting <m>     Also derive rows from pairs up to m literals short of nesting
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
 //!                          within p% of the ticks
-//!   --fixpoint-free <n>    ... plus n times the cost of the first such detection (default 4)
+//!   --fixpoint-free <n>    ... plus n times the cost of the first such detection, until one
+//!                          finds no new row (default 4)
 //!   --fixpoint-progress <n>  ... past those, only while the bound's relative gain since the
 //!                          last detection is n/1000 of the ticks' relative growth (default 5, 0 off)
 //!   --fixpoint-cap <n>     Reduce the rows found at fixpoints to the most active half past n (default 100, 0 never)
@@ -865,7 +866,7 @@ fn main() {
                 "  --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root, within p% of the ticks"
             );
             eprintln!(
-                "  --fixpoint-free <n>   ... plus n times the cost of the first such detection (default 4)"
+                "  --fixpoint-free <n>   ... plus n times the cost of the first such detection, until one finds no new row (default 4)"
             );
             eprintln!(
                 "  --fixpoint-progress <n> ... past those, only while the bound's relative gain since the last detection is n/1000 of the ticks' relative growth (default 5, 0 off)"
