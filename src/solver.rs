@@ -402,6 +402,9 @@ pub struct SolveStats {
     pub root_closure_rounds: u64,
     /// Number of completed VAC theta-level iterations.
     pub theta_levels: u64,
+    /// Theta levels that ended the loop by gaining no more than the
+    /// convergence tolerance.
+    pub tolerance_stops: u64,
     /// Times the theta schedule was rerun from its initial level.
     pub restarts: u64,
     /// Restarted runs abandoned for using their tick budget without raising
@@ -1459,6 +1462,7 @@ impl Solver {
             foic_passes: vac_stats.foic_passes,
             root_closure_rounds: vac_stats.root_closure_rounds,
             theta_levels: vac_stats.theta_levels,
+            tolerance_stops: vac_stats.tolerance_stops,
             restarts: vac_stats.restarts,
             abandoned_restarts: vac_stats.abandoned_restarts,
             restart_capped: vac_stats.restart_capped,

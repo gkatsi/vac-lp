@@ -229,9 +229,12 @@ fn write_oracle_lp(
         } else if tight {
             st.tight_rows += 1;
         }
+        // A tight inequality is named `t`, so that a reader can tell it from
+        // an equality of the model.
         writeln!(
             out,
-            " c{}:{} {} {}",
+            " {}{}:{} {} {}",
+            if tight { 't' } else { 'c' },
             c.0,
             line,
             if eq || tight { "=" } else { ">=" },
@@ -1470,6 +1473,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"ticks\":{}", ctx.ticks),
         format!("\"stop_reason\":\"{}\"", ctx.stop_str),
         format!("\"theta_levels\":{}", ctx.stats.theta_levels),
+        format!("\"tolerance_stops\":{}", ctx.stats.tolerance_stops),
         format!("\"restarts\":{}", ctx.stats.restarts),
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),

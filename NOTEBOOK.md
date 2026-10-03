@@ -6195,3 +6195,57 @@ there; detection still costs PB11-mul minutes, for bounds well above off
 (mul_8_11 36.3 → 41.6). Against HiGHS dual simplex (presolve on),
 vac p100-e5 is faster on 824 of 869 (median wall ratio 0.018), off on 833 of
 868.
+
+### Why the Farkas oracle is still infeasible (2026-10-03)
+
+The oracle LPs (`--write-oracle-lp`) were regenerated with the current binary
+on the 186 RoundingSat dumps (`experiments/2026-10-directions/farkas-causes`)
+and every infeasible one classified (`classify.py`): a row the fixings alone
+violate; 0/1 bound propagation refutes it; otherwise the IIS, found from a
+least-L1 Farkas certificate and a deletion filter, and reported as a global
+argument when that certificate has more than 300 rows. The oracle now names
+tight inequalities `t<id>`, and the JSON reports `tolerance_stops`.
+
+At θ = 0, 134 of 184 are infeasible; with detection at fixpoints on
+(p 100, e 5), 135. θ = 0 overstates the gap, since it fixes every column with
+a positive reduced cost, so the classes below are at `--oracle-theta 2^-20`
+(135 infeasible, detection off):
+
+| class | n | |
+|---|---:|---|
+| run ended on a tolerance stop | 47 | 21 violated rows, 20 propagation, 6 other: step collapse, not missing inference |
+| fixpoint, propagation refutes | 12 | PB10 j-series (9), PB09-6000 (2), Init (1) |
+| fixpoint, small core (≤ 8 rows) | 32 | |
+| fixpoint, core 9-300 rows | 21 | PB09 (16), KE_610, 2club, pebbling |
+| fixpoint, global (> 300 rows) | 21 | objective-cut rows, covering arguments |
+| unclassified | 2 | |
+
+**No core consists of model equalities.** Equality-only cores (7) are made
+entirely of tight inequalities of 2-5 literals. Elimination over the
+equalities of the model would refute none of these LPs, and elimination over
+tight rows only feeds the reasoning below.
+
+**The small cores**, by shape:
+
+- Exact nestings and chains: `Σ_S x = 1` with disjoint `≥ 1` subsets (PB06
+  mps-v2 core*, 8), or a nesting whose derived `Σ_{S∖T} x ≤ 0` fixes columns
+  that then fail a third row (PB06-30:30, PB11 mul_8_3, KE). With detection
+  on, the oracle at θ = 0 still keeps the mps-v2 chains: likely because their
+  head is a tight inequality with a small multiplier, whose `≤` side
+  (`b + ⌈θ/p⌉ − 1`) is not an equality at any level VAC reaches. Not checked
+  yet.
+- Literal equivalences: 24 of the 53 cores at fixpoints contain a two-literal
+  equality `x = y` or `x = 1 − y` (PB09 AND chains, KE, libgnokii, PB06-10).
+  Substituting them turns the rest into a nesting or a propagation conflict;
+  e.g. PB06-10 `x219 = x218` makes `c392 ≥ 3` nest in `t381 = 2`.
+- Near-nesting with one extra literal (PB06-30:70): `Σ_S x = 1`,
+  `Σ_T x ≥ 3`, `|T ∖ S| = 1`.
+- Combinations of 5-7 rows (rail507, neos, g100x100 overlapping covers,
+  circ8).
+
+**Propagation at a fixpoint.** On PB10 j3046 the oracle is refuted by `≥`-side
+propagation alone at every oracle θ up to 1, and the LP optimum (HiGHS
+45.615) is above VAC's 45, yet VAC ends at a fixpoint with no discarded
+direction. This is a solver-side gap, the same family as the j1202/j12042
+zero-step directions in *The Farkas oracle after the `≤` side*. Not
+investigated yet.
