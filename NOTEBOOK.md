@@ -6009,3 +6009,27 @@ small css-refactoring gains). A row unused when a reduction removes it may
 just not have been kept long enough to be used. Reverted; the count of rows
 removed unused stays as a statistic.
 
+
+**Chosen: p = 100, e = 5, cap 100, growth 15, free 4** (detection itself stays
+off by default; `--fixpoint-nesting 100` turns it on with these). After the
+revert (all 923 finished): p = 100, e = 5 moves 83 bounds, 75 up / 8 down,
+ticks median 1.43x / p90 2.33x / max 43x of off, summed relative gain 4.88
+(e = 10: 74 / 9). mod010 3750.0 -> 3794.0 at 1.3x the ticks, core2586
+786 -> 910.35, core4872 1257.5 -> 1460.44, setcover rail507 132 -> 169.13.
+VeriPB verifies all 83 moved bounds.
+
+**Against HiGHS dual simplex** (single thread, LP relaxation, same node,
+presolve on; wall time on shared nodes, so a sanity check only). HiGHS
+reaches the LP optimum on 871 of 923. vac-lp is faster on 824 of 870 with
+detection off and 813 of 871 at p = 100, e = 5. The ratio vac/HiGHS has
+median 0.029 -> 0.037, p90 0.48 -> 0.66, max 5.9 -> 6.1. vac-lp is at the
+LP optimum on about 480, above it on 2 and below it on about 390 (relative
+gap median about 3.3%, p90 about 0.5). Most instances where vac-lp is slower
+are slow with detection off too: judgment-aggregation / kemeny (13, up to
+4.7x), relational-inference rc-2/3 (6x), upgradeability (2-5x),
+PB07-matrix_5x3, css-refactoring github/youtube. Detection itself puts
+vac-lp behind HiGHS on PB11-mul_8_*_shg (3-28 s -> 24-123 s against
+10-57 s; the bound rises 36.3 -> 41.5 against an LP optimum of 44.7, so the
+progress test does not stop it), on decision-tree-*-atleast (2-5 s ->
+7-14 s against 7-13 s, bound 0 throughout), correlation-clustering
+(21 -> 32 s against 18 s) and CSGNaive140 (59 -> 96 s against 92 s).

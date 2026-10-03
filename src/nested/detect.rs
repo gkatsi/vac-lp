@@ -94,7 +94,7 @@ impl Default for DetectLimits {
             max_near_supersets: 8,
             fixpoint_percent: 0,
             fixpoint_free: 4,
-            fixpoint_progress: 10,
+            fixpoint_progress: 5,
             fixpoint_cap: 100,
             fixpoint_cap_growth: 15,
             redetect_percent: 1,

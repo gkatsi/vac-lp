@@ -830,6 +830,43 @@ so near pairs add derived rows without displacing any. They are searched in
 a second pass, and chained, on work budgets of their own, so that they never
 cost an exact pair.
 
+**Detection at fixpoints** (`DetectLimits::fixpoint_percent`,
+`--fixpoint-nesting <p>`, off by default). Above the root, a propagator of
+the family at the lowest priority runs exact detection once propagation
+reaches a fixpoint. It works on the rows read through the fixings on the
+trail, so a row can nest once some of its literals are fixed. Each derived
+row is stored as the full combination of model rows, which is valid without
+the fixings, so it can be kept after the pass. A combination already known is
+not added again. The rows found in a pass propagate like the root's from the
+next pass on, and are merged at its start into a store of kept rows.
+
+The store is reduced the way a SAT solver reduces its learnt clauses. Each
+applied direction credits every kept row that explained part of it with the
+multiplier mass the step moved through it: per model row, the smaller of its
+weight in the explanation and its coefficient in the direction. When a merge
+takes the store past its cap (`fixpoint_cap`, default 100), it keeps the new
+rows and the most active older ones, down to half the cap. It then halves
+every activity and raises the cap by `fixpoint_cap_growth` (default 15). A
+removed row can be found and added again.
+
+A detection has no work limit, so three rules decide whether it runs, where
+`D₁` is the cost of the first detection:
+
+- It always runs while all detections so far have cost at most
+  `fixpoint_free · D₁` (default 4).
+- Past that, it runs while all detections have cost at most `p`% of the
+  solve's ticks plus `fixpoint_free · D₁`.
+- In addition it must pass a progress test (`fixpoint_progress`,
+  `--fixpoint-progress <e>`, default 5). Let `δ_L` and `T_L` be the bound and
+  ticks at the last detection, and `δ` and `T` the current ones. Detection runs
+  only if `(δ − δ_L)/max(|δ|, 1) ≥ e/1000 · (T − T_L)/T`: the bound's relative
+  gain since the last detection, against the relative growth of the ticks.
+
+The share alone does not bound the cost. It counts all ticks so far, including
+the VAC work that the found rows set off, so once that work is large enough it
+pays for further detections. The progress test stops detection once the rows
+found stop moving the bound.
+
 `Solver::set_nested_rows(None)` (`--no-nested-rows`) turns the family off.
 `--count-near-nesting` also counts the pairs one or two literals short of
 nesting.
