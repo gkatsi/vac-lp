@@ -95,8 +95,10 @@ pub struct NestedStats {
     /// variables those rows fixed and the conflicts they found, the ticks
     /// the detections used, and the fixpoints left without a detection once
     /// a pass had [`MAX_GENS`] or the detections their share of the ticks.
-    /// Then the reductions of the kept rows, the rows they removed, and the
-    /// rows kept at the end.
+    /// Of those, the fixpoints skipped because the bound gained too little
+    /// since the last detection. Then the reductions of the kept rows, the
+    /// rows they removed, those of them no applied direction ever used (not
+    /// added again), and the rows kept at the end.
     pub fixpoint_detections: u64,
     pub fixpoint_productive: u64,
     pub fixpoint_rows: u64,
@@ -105,8 +107,10 @@ pub struct NestedStats {
     pub fixpoint_ticks: u64,
     pub fixpoint_capped: u64,
     pub fixpoint_skipped: u64,
+    pub fixpoint_stalled: u64,
     pub fixpoint_reductions: u64,
     pub fixpoint_removed: u64,
+    pub fixpoint_unused: u64,
     pub fixpoint_kept: u64,
 }
 
@@ -132,8 +136,10 @@ impl NestedStats {
         self.fixpoint_ticks += other.fixpoint_ticks;
         self.fixpoint_capped += other.fixpoint_capped;
         self.fixpoint_skipped += other.fixpoint_skipped;
+        self.fixpoint_stalled += other.fixpoint_stalled;
         self.fixpoint_reductions += other.fixpoint_reductions;
         self.fixpoint_removed += other.fixpoint_removed;
+        self.fixpoint_unused += other.fixpoint_unused;
         self.fixpoint_kept = other.fixpoint_kept;
     }
 }
@@ -168,6 +174,8 @@ pub struct NestedRows {
     base: Supports,
     root_keys: HashSet<u64>,
     found_keys: HashSet<u64>,
+    /// Keys of the rows a reduction removed unused: not added again.
+    unused_keys: HashSet<u64>,
     gens: Vec<DerivedRows>,
     gen_activity: Vec<Vec<f64>>,
     num_gens: usize,
@@ -192,6 +200,10 @@ pub struct NestedRows {
     kept_cap: u64,
     /// Ticks of the first detection at a fixpoint.
     first_fixpoint_ticks: u64,
+    /// The bound and the elapsed ticks at the end of the last detection at a
+    /// fixpoint.
+    last_detect_bound: f64,
+    last_detect_ticks: u64,
 }
 
 /// A combination's head and members with their weights, hashed. Two rows
@@ -255,6 +267,7 @@ impl NestedRows {
             base: Supports::default(),
             root_keys: HashSet::new(),
             found_keys: HashSet::new(),
+            unused_keys: HashSet::new(),
             gens: Vec::new(),
             gen_activity: Vec::new(),
             num_gens: 0,
@@ -276,6 +289,8 @@ impl NestedRows {
             explained_rows: Vec::new(),
             kept_cap: limits.fixpoint_cap,
             first_fixpoint_ticks: 0,
+            last_detect_bound: 0.0,
+            last_detect_ticks: 0,
         }
     }
 
@@ -392,6 +407,13 @@ impl NestedRows {
                     .total_cmp(&activity[a as usize])
                     .then(a.cmp(&b))
             });
+            for &k in &ranked[keep_old.min(ranked.len())..] {
+                if activity[k as usize] == 0.0 {
+                    self.unused_keys
+                        .insert(key(&self.kept, self.kept.get(k as usize)));
+                    self.stats.fixpoint_unused += 1;
+                }
+            }
             ranked.truncate(keep_old);
             ranked.sort_unstable();
             self.stats.fixpoint_reductions += 1;
@@ -489,9 +511,30 @@ impl NestedRows {
                     .saturating_mul(self.first_fixpoint_ticks)
                     .saturating_mul(100),
             );
-        if self.stats.fixpoint_ticks.saturating_mul(100) > allowance {
+        let free = self.stats.fixpoint_ticks
+            <= self
+                .limits
+                .fixpoint_free
+                .saturating_mul(self.first_fixpoint_ticks);
+        if !free && self.stats.fixpoint_ticks.saturating_mul(100) > allowance {
             self.stats.fixpoint_skipped += 1;
             return;
+        }
+        // Past the free detections, detect only while the bound has gained
+        // since the last detection at least `fixpoint_progress`/1000 of its
+        // average rate over the solve: the bound's relative gain against the
+        // ticks' relative growth. The rows found drive VAC work that the
+        // share of the ticks would otherwise count in their own favour.
+        let bound = io.rc.delta_zero().to_f64();
+        if !free && self.limits.fixpoint_progress > 0 {
+            let gained = bound - self.last_detect_bound;
+            let spent = start.saturating_sub(self.last_detect_ticks) as f64;
+            let rate = self.limits.fixpoint_progress as f64 / 1000.0;
+            if gained * (start as f64) < rate * bound.abs().max(1.0) * spent {
+                self.stats.fixpoint_skipped += 1;
+                self.stats.fixpoint_stalled += 1;
+                return;
+            }
         }
         let mut stats = NestedStats::default();
         self.detector.detect_reduced(
@@ -514,7 +557,10 @@ impl NestedRows {
         for k in 0..self.found.len() {
             let comb = self.found.get(k);
             let h = key(&self.found, comb);
-            if self.root_keys.contains(&h) || self.found_keys.contains(&h) {
+            if self.root_keys.contains(&h)
+                || self.found_keys.contains(&h)
+                || self.unused_keys.contains(&h)
+            {
                 continue;
             }
             if rows.len() > INDEX_MASK as usize {
@@ -571,6 +617,8 @@ impl NestedRows {
             self.first_fixpoint_ticks = spent;
         }
         self.stats.fixpoint_ticks += spent;
+        self.last_detect_bound = bound;
+        self.last_detect_ticks = io.ticks.elapsed();
     }
 
     /// Index the heads by the variables of their derived rows.

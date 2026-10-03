@@ -24,6 +24,8 @@
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
 //!                          within p% of the ticks
 //!   --fixpoint-free <n>    ... plus n times the cost of the first such detection (default 4)
+//!   --fixpoint-progress <n>  ... past those, only while the bound's relative gain since the
+//!                          last detection is n/1000 of the ticks' relative growth (default 10, 0 off)
 //!   --fixpoint-cap <n>     Reduce the rows found at fixpoints to the most active half past n (default 100, 0 never)
 //!   --fixpoint-cap-growth <n>  Raise that cap by n at each reduction (default 15)
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
@@ -602,6 +604,16 @@ fn main() {
                     limits.fixpoint_free = n;
                 }
             }
+            "--fixpoint-progress" => {
+                i += 1;
+                let Some(n) = args.get(i).and_then(|v| v.parse::<u64>().ok()) else {
+                    eprintln!("error: --fixpoint-progress requires thousandths");
+                    std::process::exit(1);
+                };
+                if let Some(limits) = nested_rows.as_mut() {
+                    limits.fixpoint_progress = n;
+                }
+            }
             "--fixpoint-cap" | "--fixpoint-cap-growth" => {
                 let flag = args[i].clone();
                 i += 1;
@@ -854,6 +866,9 @@ fn main() {
             );
             eprintln!(
                 "  --fixpoint-free <n>   ... plus n times the cost of the first such detection (default 4)"
+            );
+            eprintln!(
+                "  --fixpoint-progress <n> ... past those, only while the bound's relative gain since the last detection is n/1000 of the ticks' relative growth (default 10, 0 off)"
             );
             eprintln!(
                 "  --fixpoint-cap <n>    Reduce the rows found at fixpoints to the most active half past n (default 100, 0 never)"
@@ -1282,14 +1297,16 @@ fn main() {
                 );
                 if n.fixpoint_detections > 0 {
                     println!(
-                        "Fixpoint nesting: detections={} (productive {}, capped {}, skipped {}) rows={} (reductions {}, removed {}, kept {}) forcings={} conflicts={} ticks={}",
+                        "Fixpoint nesting: detections={} (productive {}, capped {}, skipped {}, stalled {}) rows={} (reductions {}, removed {}, unused {}, kept {}) forcings={} conflicts={} ticks={}",
                         n.fixpoint_detections,
                         n.fixpoint_productive,
                         n.fixpoint_capped,
                         n.fixpoint_skipped,
+                        n.fixpoint_stalled,
                         n.fixpoint_rows,
                         n.fixpoint_reductions,
                         n.fixpoint_removed,
+                        n.fixpoint_unused,
                         n.fixpoint_kept,
                         n.fixpoint_forcings,
                         n.fixpoint_conflicts,
@@ -1456,7 +1473,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),
         format!(
-            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{},\"fixpoint_detections\":{},\"fixpoint_productive\":{},\"fixpoint_capped\":{},\"fixpoint_skipped\":{},\"fixpoint_rows\":{},\"fixpoint_reductions\":{},\"fixpoint_removed\":{},\"fixpoint_kept\":{},\"fixpoint_forcings\":{},\"fixpoint_conflicts\":{},\"fixpoint_ticks\":{}}}",
+            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{},\"fixpoint_detections\":{},\"fixpoint_productive\":{},\"fixpoint_capped\":{},\"fixpoint_skipped\":{},\"fixpoint_stalled\":{},\"fixpoint_rows\":{},\"fixpoint_reductions\":{},\"fixpoint_removed\":{},\"fixpoint_unused\":{},\"fixpoint_kept\":{},\"fixpoint_forcings\":{},\"fixpoint_conflicts\":{},\"fixpoint_ticks\":{}}}",
             ctx.stats.nested.pairs,
             ctx.stats.nested.combinations,
             ctx.stats.nested.heads,
@@ -1473,9 +1490,11 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.nested.fixpoint_productive,
             ctx.stats.nested.fixpoint_capped,
             ctx.stats.nested.fixpoint_skipped,
+            ctx.stats.nested.fixpoint_stalled,
             ctx.stats.nested.fixpoint_rows,
             ctx.stats.nested.fixpoint_reductions,
             ctx.stats.nested.fixpoint_removed,
+            ctx.stats.nested.fixpoint_unused,
             ctx.stats.nested.fixpoint_kept,
             ctx.stats.nested.fixpoint_forcings,
             ctx.stats.nested.fixpoint_conflicts,

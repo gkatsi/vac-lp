@@ -5959,3 +5959,35 @@ rows VAC reaches a different, better fixpoint there (1294 → 1388–1458). Ever
 changed bound of p = 10, cap 100 and both p = 50 core4872 bounds are
 VeriPB-verified.
 
+**Full corpora, and the runaway at p = 50.** A cluster grid over PB25 + MaxSAT
+2024 (923 instances; p in {5, 10, 25, 50} x cap in {0, 25, ..., 2000}) found
+p matters and the cap barely does: about 70 up / 8 down at p = 5-10 (ticks
+median 1.4x, p90 2.4x) against 72 up / 14 down at p = 50 (1.65x, 3.1x, max
+400-1350x). The maximum is PB06-g100x100: 1700 at 6 M ticks with no VAC
+iteration becomes 1730-1740 at 2.3-7.3 G ticks (34 k iterations, 282 θ
+levels). Detection itself stayed at 7-11% of the ticks: the share is of all
+ticks so far, including the VAC work its own rows set off, so it never binds
+once that work exceeds D(1/p - 1) for a detection costing D (W >= D at
+p = 50, W >= 3D at p = 25). The cap does not help either: removed rows are
+found again (cap 25: 22 658 found, 22 043 removed).
+
+Two changes. (1) Past the free detections, a fixpoint detects only while the
+bound's relative gain since the last detection is at least e/1000 of the
+ticks' relative growth (`--fixpoint-progress e`, default 10): the marginal
+rate against the solve's average rate, which is scale-free and falls as the
+solve goes on (a fixed pre-detection rate cannot tell core2586's slow useful
+gains from g100x100's). (2) A reduction marks rows that no applied direction
+ever used (activity exactly 0) and does not add them again; rows with some
+activity can still be found again. Most rows found at fixpoints are of the
+first kind (core4872: 6171 of 7062). At p = 50, cap 100:
+
+| instance | e = 0 | e = 5 | e = 10 | e = 25 |
+|---|---|---|---|---|
+| g100x100 | 1714.3, 2.75 G | 1704.5, 15 M | same | same |
+| core2586 | 899.2, 853 M | 890.6, 337 M | 890.5, 337 M | 879.8, 204 M |
+| core4872 | 1440.6, 2.57 G | 1434.7, 1.36 G | 1420.5, 485 M | 1414.7, 313 M |
+| setcover rail507 | 169.07, 1.55 G | 167.76, 195 M | 167.76, 187 M | same |
+| neos-544324 | 8.33, 1.28 G | 8.20, 698 M | same | same |
+
+A full-corpus grid over p x e is the next measurement.
+

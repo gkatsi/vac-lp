@@ -67,6 +67,10 @@ pub struct DetectLimits {
     /// Detections at fixpoints allowed beyond the percentage, counted in
     /// the cost of the first.
     pub fixpoint_free: u64,
+    /// Past those, detect at a fixpoint only while the bound's relative gain
+    /// since the last detection is at least this many thousandths of the
+    /// ticks' relative growth over the same span; 0 does not check.
+    pub fixpoint_progress: u64,
     /// Rows found at fixpoints kept before a reduction to the most active
     /// half; 0 keeps them all. The cap grows by
     /// [`fixpoint_cap_growth`](Self::fixpoint_cap_growth) at each reduction.
@@ -90,6 +94,7 @@ impl Default for DetectLimits {
             max_near_supersets: 8,
             fixpoint_percent: 0,
             fixpoint_free: 4,
+            fixpoint_progress: 10,
             fixpoint_cap: 100,
             fixpoint_cap_growth: 15,
             redetect_percent: 1,
