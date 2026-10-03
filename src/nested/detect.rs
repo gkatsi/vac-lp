@@ -426,6 +426,9 @@ impl Detector {
         // Literals of a queried row looked up in their columns, column entries
         // read, and support entries tested for containment in `T`.
         let mut lookups = 0u64;
+        // Binary-search probes of those lookups: a lookup's cost follows the
+        // length of the column it searches.
+        let mut probes = 0u64;
         let mut work = 0u64;
         let mut tested = 0u64;
         let mut complete = true;
@@ -457,6 +460,7 @@ impl Detector {
             for &l in &self.lits[self.support(t)] {
                 let base = self.column(l).start;
                 let column = &self.col[self.column(l)];
+                probes += u64::from(usize::BITS - column.len().leading_zeros());
                 let longer = base + column.partition_point(|&(size, _, _)| size < min_size);
                 let same = if near {
                     longer..longer
@@ -525,9 +529,9 @@ impl Detector {
         if max_missing == 0 {
             crate::charge_span!(
                 ticks,
-                NESTED_LOOKUP_ALPHA * lookups,
+                NESTED_LOOKUP_ALPHA * probes,
                 "nested_lookup",
-                items = lookups
+                items = probes
             );
             crate::charge_span!(
                 ticks,

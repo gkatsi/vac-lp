@@ -378,10 +378,11 @@ pub mod costs {
     /// literal of a closure-reduced support, and per row. Calibrated on six
     /// instances (NOTEBOOK.md, nested supports), as are the four below.
     pub const NESTED_INDEX_ALPHA: u64 = 12;
-    /// Nested-support detection, search: α per literal of a queried row
-    /// looked up in its column, three binary searches that mostly miss the
-    /// cache.
-    pub const NESTED_LOOKUP_ALPHA: u64 = 24;
+    /// Nested-support detection, search: α per probe of the binary searches
+    /// that look a queried row's literals up in their columns, three per
+    /// literal, counted as `⌊log₂ len⌋ + 1` for a column of length `len`.
+    /// Mostly cache misses.
+    pub const NESTED_LOOKUP_ALPHA: u64 = 5;
     /// Nested-support detection, search: α per column entry read and its
     /// signature compared. The reads stream.
     pub const NESTED_SEARCH_ALPHA: u64 = 1;
@@ -408,6 +409,19 @@ pub mod costs {
     /// Near-pair chains: α per entry of a remainder updated or of a candidate
     /// read. As the exact chains; the two share a region, and so a fit.
     pub const NESTED_NEAR_CHAIN_ALPHA: u64 = 2;
+    /// Rows found at fixpoints, merged into the kept store: α per entry
+    /// copied. Streaming; its fit is not separated from the index in the
+    /// same region, which accounts for that region's time on its own.
+    pub const NESTED_MERGE_ALPHA: u64 = 1;
+    /// Head index of the rows found at fixpoints: α per (variable, head)
+    /// pair collected, sorted and deduplicated, ~34 ns.
+    pub const NESTED_INDEX_PAIR_ALPHA: u64 = 10;
+    /// Head index of the rows found at fixpoints: α per variable offset
+    /// cleared or summed, ~3 ns.
+    pub const NESTED_INDEX_VAR_ALPHA: u64 = 1;
+    /// Rows found at fixpoints: α per entry of a combination expanded over
+    /// the model rows and hashed against the known ones, ~11 ns.
+    pub const NESTED_FIXPOINT_ROW_ALPHA: u64 = 3;
     /// Derived-row wake-ups: α per head enqueued by a fixing or a pass start,
     /// and per entry of the head index rebuilt. Uncalibrated.
     pub const NESTED_PASS_ALPHA: u64 = 1;

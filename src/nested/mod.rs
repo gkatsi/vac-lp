@@ -36,7 +36,8 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
 use crate::ticks::TickCounter;
 use crate::ticks::costs::{
-    NESTED_CHAIN_ALPHA, NESTED_EXPLAIN_ALPHA, NESTED_PASS_ALPHA, NESTED_SCAN_ALPHA,
+    NESTED_EXPLAIN_ALPHA, NESTED_FIXPOINT_ROW_ALPHA, NESTED_INDEX_PAIR_ALPHA,
+    NESTED_INDEX_VAR_ALPHA, NESTED_MERGE_ALPHA, NESTED_PASS_ALPHA, NESTED_SCAN_ALPHA,
 };
 use crate::trail::{PropagationKind, Trail};
 use crate::vac::VacStats;
@@ -183,6 +184,8 @@ pub struct NestedRows {
     kept_activity: Vec<f64>,
     kept_var_start: Vec<u32>,
     kept_var_heads: Vec<u32>,
+    /// Scratch for [`index_by_var`].
+    index_pairs: Vec<(u32, u32)>,
     /// The rows of the last detection, read through the pass's fixings; the
     /// merge's buffers; the sum of a full row, by variable, and its support.
     found: DerivedRows,
@@ -224,10 +227,11 @@ fn index_by_var<'a>(
     rows: impl Iterator<Item = &'a DerivedRows>,
     start: &mut [u32],
     heads: &mut Vec<u32>,
+    pairs: &mut Vec<(u32, u32)>,
 ) -> u64 {
     let nv = start.len() - 1;
     start.iter_mut().for_each(|s| *s = 0);
-    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    pairs.clear();
     for rows in rows {
         for &c in rows.heads() {
             for k in rows.of_head(c) {
@@ -237,7 +241,7 @@ fn index_by_var<'a>(
     }
     pairs.sort_unstable();
     pairs.dedup();
-    for &(j, _) in &pairs {
+    for &(j, _) in pairs.iter() {
         start[j as usize + 1] += 1;
     }
     for j in 0..nv {
@@ -277,6 +281,7 @@ impl NestedRows {
             kept_activity: Vec::new(),
             kept_var_start: vec![0; num_vars + 1],
             kept_var_heads: Vec::new(),
+            index_pairs: Vec::new(),
             found: DerivedRows::empty(num_rows),
             merged: DerivedRows::empty(num_rows),
             order: Vec::new(),
@@ -395,6 +400,7 @@ impl NestedRows {
         if self.num_gens == 0 {
             return;
         }
+        crate::trace_scope!("nested_fixpoint_merge");
         let new: usize = self.gens[..self.num_gens].iter().map(|r| r.len()).sum();
         let total = (self.kept.len() + new) as u64;
         let reduce = self.limits.fixpoint_cap > 0 && total > self.kept_cap;
@@ -480,15 +486,17 @@ impl NestedRows {
             std::iter::once(&self.kept),
             &mut self.kept_var_start,
             &mut self.kept_var_heads,
+            &mut self.index_pairs,
         );
         self.stats.fixpoint_kept = self.kept.len() as u64;
-        let copied = self.kept.total_entries() as u64 + indexed;
+        let copied = self.kept.total_entries() as u64;
         crate::charge_span!(
             ticks,
-            NESTED_PASS_ALPHA * copied,
+            NESTED_MERGE_ALPHA * copied,
             "nested_fixpoint_merge",
             items = copied
         );
+        Self::charge_index(ticks, indexed, 2 * self.kept_var_start.len() as u64);
     }
 
     /// Detect at a fixpoint: the exact nestings of the rows read through the
@@ -553,6 +561,7 @@ impl NestedRows {
         let rows = &mut self.gens[g];
         rows.clear(self.num_rows);
         let mut read = 0u64;
+        let rows_scope = crate::trace::SpanGuard::new("nested_fixpoint_rows");
         for k in 0..self.found.len() {
             let comb = self.found.get(k);
             let h = key(&self.found, comb);
@@ -578,13 +587,15 @@ impl NestedRows {
         rows.finish();
         crate::charge_span!(
             io.ticks,
-            NESTED_CHAIN_ALPHA * read,
+            NESTED_FIXPOINT_ROW_ALPHA * read,
             "nested_fixpoint_rows",
             items = read
         );
+        drop(rows_scope);
         self.gen_activity[g].clear();
         self.gen_activity[g].resize(rows.len(), 0.0);
         if !rows.is_empty() {
+            crate::trace_scope!("nested_fixpoint_index");
             self.stats.fixpoint_productive += 1;
             self.stats.fixpoint_rows += rows.len() as u64;
             self.num_gens += 1;
@@ -592,14 +603,16 @@ impl NestedRows {
                 self.gens[..self.num_gens].iter(),
                 &mut self.gen_var_start,
                 &mut self.gen_var_heads,
+                &mut self.index_pairs,
             );
+            Self::charge_index(io.ticks, indexed, self.gen_var_start.len() as u64);
             let added = self.gens[g].heads();
-            let charged = indexed + added.len() as u64;
+            let enqueued = added.len() as u64;
             crate::charge_span!(
                 io.ticks,
-                NESTED_PASS_ALPHA * charged,
-                "nested_fixpoint_index",
-                items = charged
+                NESTED_PASS_ALPHA * enqueued,
+                "nested_fixpoint_enqueue",
+                items = enqueued
             );
             for &c in added {
                 io.queue.enqueue(
@@ -628,6 +641,24 @@ impl NestedRows {
             std::iter::once(&self.rows),
             &mut self.var_start,
             &mut self.var_heads,
+            &mut self.index_pairs,
+        );
+    }
+
+    /// Charge an [`index_by_var`] over the rows found at fixpoints: its
+    /// sorted (variable, head) pairs and its passes over `vars` offsets.
+    fn charge_index(ticks: &mut TickCounter, pairs: u64, vars: u64) {
+        crate::charge_span!(
+            ticks,
+            NESTED_INDEX_PAIR_ALPHA * pairs,
+            "nested_fixpoint_index_pairs",
+            items = pairs
+        );
+        crate::charge_span!(
+            ticks,
+            NESTED_INDEX_VAR_ALPHA * vars,
+            "nested_fixpoint_index_vars",
+            items = vars
         );
     }
 

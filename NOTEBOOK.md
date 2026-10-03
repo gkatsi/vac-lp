@@ -6127,3 +6127,71 @@ Four regions are flagged at 3G:
   (2.2–5.3×), so a constant, not a shape; 83 ms of 16.5 s.
 
 None moves the per-instance spread out of the band. Recorded, not re-priced.
+
+**What PB06-30 is missing (2026-10-03).** Detection at fixpoints is not
+budget-limited there: unbudgeted (`p` 100000, no progress test, free 10^6, no
+cap) it finds the same 4 / 27 / 11 rows and the same bounds on
+30:30:0.95:100, 30:70:0.5:100 and 30:70:0.95:98. The oracle LP at the final
+fixpoint (θ = 0, `--write-oracle-lp`) is still infeasible on both instances
+checked. Its irreducible infeasible subsets
+(`experiments/2026-10-directions/nested/pb06-30/iis.py`: Farkas support, then
+a deletion filter) are combinations of 4-6 unit-coefficient rows that no
+nesting describes:
+
+- 30:70:0.5:100 (4 equalities): `A: a+b+e+f = 1`, `B: a+b+g+e+h+i = 3`,
+  `C: j+f+k+l+m = 3`, `D: g+j+i+k+l+m = 3`. `A` is one literal short of
+  nesting in `B` and `C` one short in `D`, both by `f`; `B−A` and `D−C` are
+  `g+h+i−f = 2` and `g+i−f = 0`, and their difference is `h = 2`. Neither
+  derived row propagates alone; `f` fails at both values only through the
+  two together.
+- 30:30:0.95:100: an equality `S` (10 literals, = 3) with three `≥ 3` rows
+  each two or three literals short of nesting in it, plus an equality `= 2`
+  over the extras of one of them and a two-variable equality `x = y` linking
+  the extras of another. The sum is `T1+T2+T3 − E + (y − x) − S`, which
+  reads `u+v+w − (three of S's literals) ≥ 4` over 0/1 literals.
+
+Both are Gaussian-style eliminations over equalities, the presolve
+aggregator's work (*The Farkas oracle after the `≤` side*), not nesting:
+near pairs at `m ≤ 3` produce the pieces, but the conflict needs their
+combination or a further equality. Of the remedies (combining near-pair
+derived rows, probing at fixpoints, Gaussian elimination over the tight
+equalities on the free columns), elimination is the principled one; it is
+also the most expensive, so it would run less often than nesting detection.
+Not pursued yet.
+
+**Calibrating detection at fixpoints (2026-10-03).** `vac-calibrate` at 3G
+ticks on nine instances (PB06, PB11, set cover, decision tree, BA; p 100,
+e 5) found the fixpoint regions badly underpriced: the index build at
+~32 ns/tick and the merge into the kept store at ~17, against an average of
+3.3, and detection's binary-search lookups priced flat per lookup although
+they cost per probe. Changes:
+
+- the index build is two charge points, per (variable, row) pair
+  (`NESTED_INDEX_PAIR_ALPHA` 10) and per variable (`NESTED_INDEX_VAR_ALPHA`
+  1); the merge has its own region and constant (`NESTED_MERGE_ALPHA` 1); row
+  building at fixpoints has its own (`NESTED_FIXPOINT_ROW_ALPHA` 3), split
+  from the chain constant; enqueues are priced with `NESTED_PASS_ALPHA`;
+- `NESTED_LOOKUP_ALPHA` 24 → 5, now per probe (⌊log₂ len⌋ + 1); the budget
+  still counts lookups, so when detection runs is unchanged by this;
+- the index buffer is reused (`index_pairs`) instead of allocated per run.
+
+The fixpoint regions now read ~3-4 ns/tick against an average of 2.6-2.9, and
+the per-trace rate of detection's search is 0.77-1.03× the average except
+rail507 (2.33×, a few ms) and BA (0.16×). The spread of ns/tick across
+instances went 5.1× → 3.2× (rail507 1.13, mul_8_11 3.64, was 5.97): mul_8_11
+was the outlier, and rail507's low rate comes from regions outside detection.
+Left there, by *Stop when the budget is a good enough proxy*.
+
+Bounds: the dyadic regression is bit-identical; the rational one moves
+`problem.lp --upper-bound 150000` by +3.5e-5 (re-pinned). On the cluster
+(PB25 + MaxSAT 2024, 923 instances, run `vs-highs-calib`), off is unchanged;
+p100-e5 against off is 74 up / 7 down, ticks median 1.26×, p90 1.87× (was
+1.85×), the same as before calibration. Seven p100-e5 bounds moved, because
+detection is now priced differently inside the tick-limited schedule: three
+PB11-mul up slightly, BA and core4872 and rail582 down slightly. On PB11-mul the
+ticks went up 1.4-2× (mul_8_11 20.7G → 31.1G, wall 193 s → 216 s; mul_8_13
+8.0G → 14.4G but wall 104 s → 85 s): the same work is now priced higher
+there; detection still costs PB11-mul minutes, for bounds well above off
+(mul_8_11 36.3 → 41.6). Against HiGHS dual simplex (presolve on),
+vac p100-e5 is faster on 824 of 869 (median wall ratio 0.018), off on 833 of
+868.
