@@ -97,8 +97,8 @@ pub struct NestedStats {
     /// a pass had [`MAX_GENS`] or the detections their share of the ticks.
     /// Of those, the fixpoints skipped because the bound gained too little
     /// since the last detection. Then the reductions of the kept rows, the
-    /// rows they removed, those of them no applied direction ever used (not
-    /// added again), and the rows kept at the end.
+    /// rows they removed, those of them no applied direction ever used, and
+    /// the rows kept at the end.
     pub fixpoint_detections: u64,
     pub fixpoint_productive: u64,
     pub fixpoint_rows: u64,
@@ -174,8 +174,6 @@ pub struct NestedRows {
     base: Supports,
     root_keys: HashSet<u64>,
     found_keys: HashSet<u64>,
-    /// Keys of the rows a reduction removed unused: not added again.
-    unused_keys: HashSet<u64>,
     gens: Vec<DerivedRows>,
     gen_activity: Vec<Vec<f64>>,
     num_gens: usize,
@@ -267,7 +265,6 @@ impl NestedRows {
             base: Supports::default(),
             root_keys: HashSet::new(),
             found_keys: HashSet::new(),
-            unused_keys: HashSet::new(),
             gens: Vec::new(),
             gen_activity: Vec::new(),
             num_gens: 0,
@@ -407,13 +404,10 @@ impl NestedRows {
                     .total_cmp(&activity[a as usize])
                     .then(a.cmp(&b))
             });
-            for &k in &ranked[keep_old.min(ranked.len())..] {
-                if activity[k as usize] == 0.0 {
-                    self.unused_keys
-                        .insert(key(&self.kept, self.kept.get(k as usize)));
-                    self.stats.fixpoint_unused += 1;
-                }
-            }
+            self.stats.fixpoint_unused += ranked[keep_old.min(ranked.len())..]
+                .iter()
+                .filter(|&&k| activity[k as usize] == 0.0)
+                .count() as u64;
             ranked.truncate(keep_old);
             ranked.sort_unstable();
             self.stats.fixpoint_reductions += 1;
@@ -557,10 +551,7 @@ impl NestedRows {
         for k in 0..self.found.len() {
             let comb = self.found.get(k);
             let h = key(&self.found, comb);
-            if self.root_keys.contains(&h)
-                || self.found_keys.contains(&h)
-                || self.unused_keys.contains(&h)
-            {
+            if self.root_keys.contains(&h) || self.found_keys.contains(&h) {
                 continue;
             }
             if rows.len() > INDEX_MASK as usize {

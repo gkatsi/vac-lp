@@ -5989,5 +5989,23 @@ first kind (core4872: 6171 of 7062). At p = 50, cap 100:
 | setcover rail507 | 169.07, 1.55 G | 167.76, 195 M | 167.76, 187 M | same |
 | neos-544324 | 8.33, 1.28 G | 8.20, 698 M | same | same |
 
-A full-corpus grid over p x e is the next measurement.
+On the full corpora (904 of 923 instances finished; ticks relative to off):
+
+| p, e | up | down | ticks median / p90 / p99 / max | summed relative gain |
+|---|---:|---:|---|---:|
+| 10, 5 | 72 | 9 | 1.40 / 2.32 / 7.7 / 18.7 | 4.44 |
+| 50, 10 | 70 | 9 | 1.44 / 2.33 / 7.9 / 34 | 4.71 |
+| 100, 5 | 71 | 9 | 1.44 / 2.33 / 8.5 / 60 | 4.77 |
+| 100, 10 | 70 | 9 | 1.44 / 2.35 / 7.9 / 34 | 4.75 |
+| 50, 0 | 66 | 17 | 1.65 / 3.07 / 12.5 / 462 | 5.30 |
+| 100, 0 | 67 | 17 | 1.65 / 3.23 / 20.2 / 1365 | 5.82 |
+
+With e >= 5 the share of the ticks hardly matters any more: p = 100 costs what
+p = 10 does and gains about 7% more. Not adding unused rows again was a
+mistake: p = 10, e = 0 differs from the earlier p = 10, cap 100 only by it,
+and falls from 72 up / 9 down to 67 / 12 (core2586 862.8 -> 817.5, mod010
+3764.3 -> 3750.2, domset_430 2018.7 -> 1991.0, core2536 619 -> 613, and the
+small css-refactoring gains). A row unused when a reduction removes it may
+just not have been kept long enough to be used. Reverted; the count of rows
+removed unused stays as a statistic.
 
