@@ -1230,8 +1230,15 @@ fn main() {
                 );
                 if n.near_one + n.near_two + n.near_pairs > 0 {
                     println!(
-                        "Near nesting: one={} two={} chained={}",
-                        n.near_one, n.near_two, n.near_pairs
+                        "Near nesting: one={} two={} chained={}{}",
+                        n.near_one,
+                        n.near_two,
+                        n.near_pairs,
+                        if n.near_budget_exhausted {
+                            " (budget)"
+                        } else {
+                            ""
+                        }
                     );
                 }
                 println!(
@@ -1381,7 +1388,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),
         format!(
-            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"forcings\":{},\"conflicts\":{}}}",
+            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{}}}",
             ctx.stats.nested.pairs,
             ctx.stats.nested.combinations,
             ctx.stats.nested.heads,
@@ -1391,6 +1398,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.nested.near_one,
             ctx.stats.nested.near_two,
             ctx.stats.nested.near_pairs,
+            ctx.stats.nested.near_budget_exhausted,
             ctx.stats.nested.forcings,
             ctx.stats.nested.conflicts
         ),

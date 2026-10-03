@@ -5749,12 +5749,25 @@ restart finds nothing new.
 
 **Near pairs** (`--near-nesting <m>`, ALGORITHM.md §7.6). Instead of detecting
 again under each level's fixings, keep the pairs `m` literals short at the
-root and leave the extra literals in the derived row. PB25, sequential:
+root and leave the extra literals in the derived row.
 
-| m | up | down | ticks p50 / p90 (all) | ticks p50 / p90 (with near pairs) | wall p50 / p90 (> 1 s) |
-|---|---:|---:|---|---|---|
-| 1 | 17 | 4 | 1.00 / 1.08 | 1.01 / 1.12 | 0.99 / 1.04 |
-| 2 | 19 | 5 | 1.00 / 1.14 | 1.02 / 1.21 | 0.99 / 1.06 |
+The first version searched and chained near pairs on the exact pairs'
+budgets. The near search reads far more of each column, so on most instances
+it used the budget up before the exact search reached the rows that have
+exact pairs: spot5 1405.dir kept 0 of its 996 exact pairs and fell back to the
+no-nested bound, and alu4.b and randf794d2 lost bound the same way. (An
+earlier version of this entry put those two falls down to fixpoints; they
+were not.) Exact pairs are now searched and chained exactly as with near
+pairs off, and the near pairs get a second search pass and chain budget of
+their own; within a head, near pairs are chained after the exact chain, so
+they only add rows. Sequential sweeps:
+
+| corpus | m | up | down | ticks p50 / p90 | wall p50 / p90 (> 1 s) | near budget hit |
+|---|---:|---:|---:|---|---|---:|
+| PB25 (413) | 1 | 22 | 1 | 1.10 / 1.32 | 1.01 / 1.07 | 186 |
+| PB25 | 2 | 24 | 2 | 1.11 / 1.36 | 1.01 / 1.06 | 211 |
+| MaxSAT 2024 (508) | 1 | 7 | 1 | 1.07 / 1.18 | 1.02 / 1.07 | 388 |
+| MaxSAT 2024 | 2 | 10 | 0 | 1.06 / 1.18 | 1.02 / 1.06 | 430 |
 
 | instance | exact | m = 1 | m = 2 |
 |---|---:|---:|---:|
@@ -5766,16 +5779,22 @@ root and leave the extra literals in the derived row. PB25, sequential:
 | mps-v2 core2536-691 | 553 | 554 | 558.5 |
 | max1024.r | 233.5 | 238.5 | 236.4 |
 | addm4.r | 153.5 | 155.5 | 156.5 |
-| alu4.b | 45.13 | 43.92 | 43.92 |
+| planning mprime03c | 263.3 | 272.5 | 272.5 |
+| planning logistics01cc | 1515.4 | 1547.8 | 1547.8 |
+| setcover rail516 / rail507 | 148 / 132 | 151 / 132 | 153 / 135 |
+| mpe random-net-100-2 network-1 | 12588.2 | 12734 | 12734 |
 | PB06-30:70:4.5:0.5:100 | −54 | −54 | −56 |
+| PB06-cc | 1554.66 | 1553.78 | 1553.78 |
+| mps-v2 mod010 (MaxSAT) | 3749.97 | 3746.48 | 3757.46 |
 
-aim, g9x3, hanoi5, f1000 and KE_610_007 gain under 2; cc and randf794d2 fall
-by about 1. In the first version a near member could displace an exact one
-from a head's chain. Chaining near pairs separately, so that they only add
-rows, left every fall in place: they are different VAC fixpoints, not lost
-rows. All 34 changed bounds (m = 1 and 2) are VeriPB-verified. The worst tick
-ratio, aim-200-2_0-yes1-2 at 7.4×, is VAC iterations driven by its gain.
-Near pairs stay off by default until the MaxSAT sweep is in.
+The remaining falls (the last three rows) hit no budget; they are different
+VAC fixpoints. Every changed bound is VeriPB-verified. The worst PB25 tick
+ratio, aim-200-2_0-yes1-2 at 7.4×, is VAC iterations driven by its gain; the
+worst MaxSAT ones (1.4×) are instances solved in 1–3 ms, where the near
+search's fixed cost dominates. Ticks rise 6–10% at the median against 1–2% of
+wall time, which suggests the near search is overpriced: it does one binary
+search per literal where the lookup constant prices three. Near pairs stay off
+by default.
 
 Open: gating near pairs by the cost of fixing their extra literals false (the
 θ at which a pair completes is the least such reduced cost), removing derived

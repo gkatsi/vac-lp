@@ -826,7 +826,9 @@ once those literals are fixed false, typically by the virtual fixings of a
 θ level. A pair whose extra literal is the complement of one of `S`'s is not
 chained. Each head keeps its chain over exact pairs, and a second chain over
 exact and near pairs is emitted only from the step that takes a near member,
-so near pairs add derived rows without displacing any.
+so near pairs add derived rows without displacing any. They are searched in
+a second pass, and chained, on work budgets of their own, so that they never
+cost an exact pair.
 
 `Solver::set_nested_rows(None)` (`--no-nested-rows`) turns the family off.
 `--count-near-nesting` also counts the pairs one or two literals short of

@@ -164,10 +164,17 @@ impl Detector {
             .saturating_mul(matrix.nnz() as u64)
             .saturating_add(1 << 16);
         // The search and the chains each get the budget, so that a long
-        // search still leaves its pairs built.
-        let searched = self.search(nc, nv, limits, budget, ticks, stats);
-        let chained = self.build_chains(matrix, limits, budget, ticks, out);
+        // search still leaves its pairs built. Near pairs are searched and
+        // chained on budgets of their own, so they never cost an exact pair.
+        self.pairs.clear();
+        let searched = self.search(nc, nv, 0, limits, budget, ticks, stats);
+        let near_missing = if limits.count_near { 2 } else { 0 }.max(limits.near_missing);
+        let near_searched =
+            near_missing == 0 || self.search(nc, nv, near_missing, limits, budget, ticks, stats);
+        self.pairs.sort_unstable();
+        let (chained, near_chained) = self.build_chains(matrix, limits, budget, ticks, out);
         stats.budget_exhausted |= !(searched && chained);
+        stats.near_budget_exhausted |= !(near_searched && near_chained);
         out.finish();
         stats.detections += 1;
         stats.pairs = self.pairs.iter().filter(|&&(_, near, _)| !near).count() as u64;
@@ -267,19 +274,21 @@ impl Detector {
         self.start[r] as usize..self.start[r + 1] as usize
     }
 
-    /// Find the nesting pairs. Returns whether the search finished within
-    /// `budget`.
+    /// Add the nesting pairs to `pairs`: the exact ones with `max_missing`
+    /// 0, otherwise the pairs at most that many literals short. Returns
+    /// whether the search finished within `budget`.
+    #[allow(clippy::too_many_arguments)]
     fn search(
         &mut self,
         nc: usize,
         nv: usize,
+        max_missing: usize,
         limits: &DetectLimits,
         budget: u64,
         ticks: &mut TickCounter,
         stats: &mut NestedStats,
     ) -> bool {
         crate::trace_scope!("nested_search");
-        self.pairs.clear();
         self.in_query.resize(2 * nv);
         self.seen.resize(nc);
         // Literals of a queried row looked up in their columns, column entries
@@ -291,7 +300,6 @@ impl Detector {
         let mut rarest: Vec<(usize, u32, Range<usize>, Range<usize>)> = Vec::new();
         // A pair `m` literals short of nesting has one of `T`'s `m + 1`
         // rarest literals, and misses at most `m` signature bits.
-        let max_missing: usize = if limits.count_near { 2 } else { 0 }.max(limits.near_missing);
         for t in 0..nc {
             let len_t = self.support(t).len();
             // A row the closure satisfies requires nothing of a superset.
@@ -355,13 +363,13 @@ impl Detector {
                     tested += self.support(s).len() as u64;
                     let missing = len_t - matched;
                     match missing {
-                        0 if rank == 0 && supersets < limits.max_supersets => {
+                        0 if !near && rank == 0 && supersets < limits.max_supersets => {
                             self.pairs.push((s as u32, false, t as u32));
                             supersets += 1;
                         }
                         0 => {}
                         // Near pairs where most of `T` is in `S`.
-                        _ if len_t > 2 * missing => {
+                        _ if near && len_t > 2 * missing => {
                             if limits.count_near {
                                 match missing {
                                     1 => stats.near_one += 1,
@@ -400,12 +408,11 @@ impl Detector {
             "nested_contain",
             items = tested
         );
-        self.pairs.sort_unstable();
         complete
     }
 
-    /// Build every head's chain into `out`. Returns whether every head was
-    /// built within `budget`.
+    /// Build every head's chains into `out`. Returns whether every exact
+    /// chain, and every near chain, was built within `budget`.
     fn build_chains(
         &mut self,
         matrix: &ConstraintMatrix,
@@ -413,18 +420,14 @@ impl Detector {
         budget: u64,
         ticks: &mut TickCounter,
         out: &mut DerivedRows,
-    ) -> bool {
+    ) -> (bool, bool) {
         crate::trace_scope!("nested_chains");
-        let mut work = 0u64;
+        let (mut work, mut near_work) = (0u64, 0u64);
         let pairs = std::mem::take(&mut self.pairs);
         let mut candidates = std::mem::take(&mut self.candidates);
         let mut i = 0;
-        let mut complete = true;
+        let (mut complete, mut near_complete) = (true, true);
         while i < pairs.len() {
-            if work > budget {
-                complete = false;
-                break;
-            }
             let s = pairs[i].0;
             let mut end = i;
             while end < pairs.len() && pairs[end].0 == s {
@@ -445,23 +448,35 @@ impl Detector {
                 .take_while(|&&(_, near, _)| !near)
                 .count();
             let exact = exact.min(candidates.len());
+            // Each chain on its own budget, so that near pairs never cost an
+            // exact one its rows.
             if exact > 0 {
-                work += self.chain(matrix, s as usize, &candidates[..exact], None, limits, out);
+                if work > budget {
+                    complete = false;
+                } else {
+                    work += self.chain(matrix, s as usize, &candidates[..exact], None, limits, out);
+                }
             }
             if exact < candidates.len() {
-                work += self.chain(matrix, s as usize, &candidates, Some(exact), limits, out);
+                if near_work > budget {
+                    near_complete = false;
+                } else {
+                    near_work +=
+                        self.chain(matrix, s as usize, &candidates, Some(exact), limits, out);
+                }
             }
             i = end;
         }
         self.pairs = pairs;
         self.candidates = candidates;
+        let work = work + near_work;
         crate::charge_span!(
             ticks,
             NESTED_CHAIN_ALPHA * work,
             "nested_chains",
             items = work
         );
-        complete
+        (complete, near_complete)
     }
 
     /// The chain of head `s` over its nested rows `candidates`, emitting only

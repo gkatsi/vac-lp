@@ -61,8 +61,10 @@ pub struct NestedStats {
     /// Growths of the closure that did not rerun detection, for its tick
     /// share ([`DetectLimits::redetect_percent`]).
     pub skipped_detections: u64,
-    /// Whether some detection stopped at its work limit.
+    /// Whether some detection stopped at its work limit, for the exact
+    /// pairs and for the near pairs.
     pub budget_exhausted: bool,
+    pub near_budget_exhausted: bool,
     /// Pairs one and two literals short of nesting, with most of the nested
     /// row inside the other, summed over detections (only with
     /// [`DetectLimits::count_near`]).
@@ -84,6 +86,7 @@ impl NestedStats {
         self.combinations = other.combinations;
         self.heads = other.heads;
         self.budget_exhausted |= other.budget_exhausted;
+        self.near_budget_exhausted |= other.near_budget_exhausted;
         self.near_one += other.near_one;
         self.near_two += other.near_two;
         self.near_pairs += other.near_pairs;
