@@ -31,7 +31,8 @@ use crate::stamp::StampSet;
 use crate::ticks::TickCounter;
 use crate::ticks::costs::{
     NESTED_CHAIN_ALPHA, NESTED_CONTAIN_ALPHA, NESTED_INDEX_ALPHA, NESTED_LOOKUP_ALPHA,
-    NESTED_SEARCH_ALPHA,
+    NESTED_NEAR_CHAIN_ALPHA, NESTED_NEAR_CONTAIN_ALPHA, NESTED_NEAR_LOOKUP_ALPHA,
+    NESTED_NEAR_SEARCH_ALPHA, NESTED_SEARCH_ALPHA,
 };
 use crate::trail::Trail;
 use std::ops::Range;
@@ -57,6 +58,20 @@ pub struct DetectLimits {
     pub near_missing: usize,
     /// Near supersets recorded for one row.
     pub max_near_supersets: usize,
+    /// Also detect exact nestings at fixpoints above the root, on the rows
+    /// read through the fixings of the pass, while detection at fixpoints has
+    /// used at most this percentage of the solve's ticks plus
+    /// [`fixpoint_free`](Self::fixpoint_free) times the cost of the first
+    /// one; 0 never detects there. A detection has no limit on its work.
+    pub fixpoint_percent: u64,
+    /// Detections at fixpoints allowed beyond the percentage, counted in
+    /// the cost of the first.
+    pub fixpoint_free: u64,
+    /// Rows found at fixpoints kept before a reduction to the most active
+    /// half; 0 keeps them all. The cap grows by
+    /// [`fixpoint_cap_growth`](Self::fixpoint_cap_growth) at each reduction.
+    pub fixpoint_cap: u64,
+    pub fixpoint_cap_growth: u64,
     /// A growth of the root closure reruns detection only while detection
     /// has used at most this percentage of the solve's ticks. The first
     /// detection always runs.
@@ -73,6 +88,10 @@ impl Default for DetectLimits {
             count_near: false,
             near_missing: 0,
             max_near_supersets: 8,
+            fixpoint_percent: 0,
+            fixpoint_free: 4,
+            fixpoint_cap: 100,
+            fixpoint_cap_growth: 15,
             redetect_percent: 1,
         }
     }
@@ -80,7 +99,40 @@ impl Default for DetectLimits {
 
 /// Coefficients and weights stay below this, so that sums and products in the
 /// bounds and in conflict analysis do not overflow.
-const MAX_MAGNITUDE: i64 = 1 << 40;
+pub(super) const MAX_MAGNITUDE: i64 = 1 << 40;
+
+/// Rows read through a closure, as literals with magnitudes: row `r` is
+/// `lits[start[r]..start[r + 1]]` with right-hand side `rhs[r]`.
+#[derive(Debug, Default)]
+pub struct Supports {
+    start: Vec<u32>,
+    lits: Vec<u32>,
+    mags: Vec<i64>,
+    rhs: Vec<i64>,
+    equality: Vec<bool>,
+}
+
+impl Supports {
+    /// Entries over every row.
+    pub fn num_entries(&self) -> usize {
+        self.lits.len()
+    }
+
+    /// Row `r`'s entries `(j, a_j)`.
+    pub fn row(&self, r: ConstraintId) -> impl Iterator<Item = (VarId, i64)> + '_ {
+        let r = r.0 as usize;
+        let range = self.start[r] as usize..self.start[r + 1] as usize;
+        self.lits[range.clone()]
+            .iter()
+            .zip(&self.mags[range])
+            .map(|(&l, &m)| (VarId(l / 2), if l & 1 == 1 { -m } else { m }))
+    }
+
+    /// Row `r`'s right-hand side, less the closure's contribution.
+    pub fn rhs(&self, r: ConstraintId) -> i64 {
+        self.rhs[r.0 as usize]
+    }
+}
 
 /// The search over one model, with its reusable buffers.
 #[derive(Default)]
@@ -97,6 +149,7 @@ pub struct Detector {
     sig: Vec<u128>,
     degree: Vec<i64>,
     reduced_rhs: Vec<i64>,
+    equality: Vec<bool>,
     /// Literal columns of `(support size, signature, row)`, sorted.
     col_start: Vec<u32>,
     col: Vec<(u32, u128, u32)>,
@@ -156,23 +209,90 @@ impl Detector {
     ) {
         crate::trace_scope!("nested_detect");
         let nc = matrix.num_constraints();
-        let nv = self.num_vars;
         out.clear(nc);
-        self.index(matrix, root_trail, nv, ticks);
+        self.index(
+            nc,
+            |r| {
+                let c = ConstraintId(r as u32);
+                Some((matrix.row(c), matrix.rhs(c), matrix.is_equality(c)))
+            },
+            root_trail,
+            ticks,
+        );
         let budget = limits
             .work_per_entry
             .saturating_mul(matrix.nnz() as u64)
             .saturating_add(1 << 16);
+        self.detect_indexed(limits, budget, ticks, out, stats);
+    }
+
+    /// Copy the supports of the last [`detect`](Self::detect) into `base`:
+    /// the rows read through the root closure.
+    pub fn save_supports(&self, base: &mut Supports) {
+        base.start.clone_from(&self.start);
+        base.lits.clone_from(&self.lits);
+        base.mags.clone_from(&self.mags);
+        base.rhs.clone_from(&self.reduced_rhs);
+        base.equality.clone_from(&self.equality);
+    }
+
+    /// Rebuild `out` with the exact nestings of the rows in `base` read
+    /// through the fixings on `trail`, with no limit on the work.
+    pub fn detect_reduced(
+        &mut self,
+        base: &Supports,
+        trail: &Trail,
+        limits: &DetectLimits,
+        ticks: &mut TickCounter,
+        out: &mut DerivedRows,
+        stats: &mut NestedStats,
+    ) {
+        crate::trace_scope!("nested_fixpoint_detect");
+        let nc = base.rhs.len();
+        out.clear(nc);
+        self.index(
+            nc,
+            |r| {
+                let c = ConstraintId(r as u32);
+                Some((base.row(c), base.rhs(c), base.equality[r]))
+            },
+            trail,
+            ticks,
+        );
+        let limits = DetectLimits {
+            count_near: false,
+            near_missing: 0,
+            ..*limits
+        };
+        self.detect_indexed(&limits, u64::MAX, ticks, out, stats);
+    }
+
+    /// Search the indexed supports and build the chains into `out`.
+    fn detect_indexed(
+        &mut self,
+        limits: &DetectLimits,
+        budget: u64,
+        ticks: &mut TickCounter,
+        out: &mut DerivedRows,
+        stats: &mut NestedStats,
+    ) {
+        let nc = self.reduced_rhs.len();
+        let nv = self.num_vars;
         // The search and the chains each get the budget, so that a long
         // search still leaves its pairs built. Near pairs are searched and
         // chained on budgets of their own, so they never cost an exact pair.
         self.pairs.clear();
-        let searched = self.search(nc, nv, 0, limits, budget, ticks, stats);
+        let searched = {
+            crate::trace_scope!("nested_search");
+            self.search(nc, nv, 0, limits, budget, ticks, stats)
+        };
         let near_missing = if limits.count_near { 2 } else { 0 }.max(limits.near_missing);
-        let near_searched =
-            near_missing == 0 || self.search(nc, nv, near_missing, limits, budget, ticks, stats);
+        let near_searched = near_missing == 0 || {
+            crate::trace_scope!("nested_near_search");
+            self.search(nc, nv, near_missing, limits, budget, ticks, stats)
+        };
         self.pairs.sort_unstable();
-        let (chained, near_chained) = self.build_chains(matrix, limits, budget, ticks, out);
+        let (chained, near_chained) = self.build_chains(limits, budget, ticks, out);
         stats.budget_exhausted |= !(searched && chained);
         stats.near_budget_exhausted |= !(near_searched && near_chained);
         out.finish();
@@ -183,15 +303,16 @@ impl Detector {
     }
 
     /// The supports, their signatures and the literal columns.
-    fn index(
+    fn index<I: Iterator<Item = (VarId, i64)>>(
         &mut self,
-        matrix: &ConstraintMatrix,
-        root_trail: &Trail,
-        nv: usize,
+        nc: usize,
+        mut row: impl FnMut(usize) -> Option<(I, i64, bool)>,
+        trail: &Trail,
         ticks: &mut TickCounter,
     ) {
         crate::trace_scope!("nested_index");
-        let nc = matrix.num_constraints();
+        let nv = self.num_vars;
+        self.equality.clear();
         self.start.clear();
         self.lits.clear();
         self.mags.clear();
@@ -200,14 +321,20 @@ impl Detector {
         self.reduced_rhs.clear();
         self.start.push(0);
         for r in 0..nc {
-            let c = ConstraintId(r as u32);
             let mut fixed = 0i64;
             let mut negative = 0i64;
             let mut sig = 0u128;
-            let mut ok = !self.excluded.get(r).copied().unwrap_or(false);
-            if ok {
-                for (j, a) in matrix.row(c) {
-                    match root_trail.value(j) {
+            let source = if self.excluded.get(r).copied().unwrap_or(false) {
+                None
+            } else {
+                row(r)
+            };
+            let mut ok = source.is_some();
+            let (mut rhs, mut equality) = (0, false);
+            if let Some((entries, b, eq)) = source {
+                (rhs, equality) = (b, eq);
+                for (j, a) in entries {
+                    match trail.value(j) {
                         Some(true) => fixed = fixed.saturating_add(a),
                         Some(false) => {}
                         None => {
@@ -228,7 +355,8 @@ impl Detector {
                 self.mags.truncate(self.start[r] as usize);
                 sig = 0;
             }
-            let reduced = matrix.rhs(c).saturating_sub(fixed);
+            let reduced = rhs.saturating_sub(fixed);
+            self.equality.push(equality);
             self.start.push(self.lits.len() as u32);
             self.sig.push(sig);
             self.reduced_rhs.push(reduced);
@@ -288,7 +416,6 @@ impl Detector {
         ticks: &mut TickCounter,
         stats: &mut NestedStats,
     ) -> bool {
-        crate::trace_scope!("nested_search");
         self.in_query.resize(2 * nv);
         self.seen.resize(nc);
         // Literals of a queried row looked up in their columns, column entries
@@ -390,24 +517,45 @@ impl Detector {
                 }
             }
         }
-        crate::charge_span!(
-            ticks,
-            NESTED_LOOKUP_ALPHA * lookups,
-            "nested_lookup",
-            items = lookups
-        );
-        crate::charge_span!(
-            ticks,
-            NESTED_SEARCH_ALPHA * work,
-            "nested_search",
-            items = work
-        );
-        crate::charge_span!(
-            ticks,
-            NESTED_CONTAIN_ALPHA * tested,
-            "nested_contain",
-            items = tested
-        );
+        if max_missing == 0 {
+            crate::charge_span!(
+                ticks,
+                NESTED_LOOKUP_ALPHA * lookups,
+                "nested_lookup",
+                items = lookups
+            );
+            crate::charge_span!(
+                ticks,
+                NESTED_SEARCH_ALPHA * work,
+                "nested_search",
+                items = work
+            );
+            crate::charge_span!(
+                ticks,
+                NESTED_CONTAIN_ALPHA * tested,
+                "nested_contain",
+                items = tested
+            );
+        } else {
+            crate::charge_span!(
+                ticks,
+                NESTED_NEAR_LOOKUP_ALPHA * lookups,
+                "nested_near_lookup",
+                items = lookups
+            );
+            crate::charge_span!(
+                ticks,
+                NESTED_NEAR_SEARCH_ALPHA * work,
+                "nested_near_search",
+                items = work
+            );
+            crate::charge_span!(
+                ticks,
+                NESTED_NEAR_CONTAIN_ALPHA * tested,
+                "nested_near_contain",
+                items = tested
+            );
+        }
         complete
     }
 
@@ -415,7 +563,6 @@ impl Detector {
     /// chain, and every near chain, was built within `budget`.
     fn build_chains(
         &mut self,
-        matrix: &ConstraintMatrix,
         limits: &DetectLimits,
         budget: u64,
         ticks: &mut TickCounter,
@@ -454,28 +601,34 @@ impl Detector {
                 if work > budget {
                     complete = false;
                 } else {
-                    work += self.chain(matrix, s as usize, &candidates[..exact], None, limits, out);
+                    work += self.chain(s as usize, &candidates[..exact], None, limits, out);
                 }
             }
             if exact < candidates.len() {
                 if near_work > budget {
                     near_complete = false;
                 } else {
-                    near_work +=
-                        self.chain(matrix, s as usize, &candidates, Some(exact), limits, out);
+                    near_work += self.chain(s as usize, &candidates, Some(exact), limits, out);
                 }
             }
             i = end;
         }
         self.pairs = pairs;
         self.candidates = candidates;
-        let work = work + near_work;
         crate::charge_span!(
             ticks,
             NESTED_CHAIN_ALPHA * work,
             "nested_chains",
             items = work
         );
+        if near_work > 0 {
+            crate::charge_span!(
+                ticks,
+                NESTED_NEAR_CHAIN_ALPHA * near_work,
+                "nested_near_chains",
+                items = near_work
+            );
+        }
         (complete, near_complete)
     }
 
@@ -484,7 +637,6 @@ impl Detector {
     /// Returns the entries read.
     fn chain(
         &mut self,
-        matrix: &ConstraintMatrix,
         s: usize,
         candidates: &[u32],
         first_near: Option<usize>,
@@ -503,7 +655,7 @@ impl Detector {
             self.pos_of_lit[self.lits[i] as usize] = p as u32;
         }
         self.extra.clear();
-        work += self.chain_members(matrix, s, candidates, first_near, limits, out);
+        work += self.chain_members(s, candidates, first_near, limits, out);
         // Leave `pos_of_lit` empty for the next head, whose test for a literal
         // outside its support reads it.
         for i in support {
@@ -519,7 +671,6 @@ impl Detector {
     /// entries read.
     fn chain_members(
         &mut self,
-        matrix: &ConstraintMatrix,
         s: usize,
         candidates: &[u32],
         first_near: Option<usize>,
@@ -624,7 +775,7 @@ impl Detector {
             self.members.push(Weighted {
                 row: row(t),
                 weight: p,
-                equality: matrix.is_equality(row(t)),
+                equality: self.equality[t],
             });
             // Keep the weights coprime.
             let g = self
@@ -639,7 +790,7 @@ impl Detector {
             }
             work += self.remainder.len() as u64;
             if first_near.is_none() || took_near {
-                self.emit(matrix, s, q, out);
+                self.emit(s, q, out);
             }
         }
         work
@@ -647,7 +798,7 @@ impl Detector {
 
     /// Append the current prefix of head `s` to `out`, unless neither of its
     /// sides can ever propagate.
-    fn emit(&self, matrix: &ConstraintMatrix, s: usize, q: i64, out: &mut DerivedRows) {
+    fn emit(&self, s: usize, q: i64, out: &mut DerivedRows) {
         let mut constant = i128::from(q) * i128::from(self.reduced_rhs[s]);
         for m in &self.members {
             constant -= i128::from(m.weight) * i128::from(self.reduced_rhs[m.row.0 as usize]);
@@ -676,7 +827,7 @@ impl Detector {
             Weighted {
                 row: head,
                 weight: q,
-                equality: matrix.is_equality(head),
+                equality: self.equality[s],
             },
             &self.members,
             entries,
@@ -786,6 +937,41 @@ mod tests {
         assert_eq!(members, &vec![(1, 3)]);
         assert_eq!(entries, &vec![(2, 2)]);
         assert_eq!(*constant, 0);
+    }
+
+    #[test]
+    fn a_pair_nested_under_fixings_is_found_at_a_fixpoint() {
+        // Σ_0..5 x = 3 and x0 + x1 + x6 ≥ 2 do not nest, but with x6 fixed to
+        // 0 the second reads x0 + x1 ≥ 2: S − T = x2 + x3 + x4 + x5 against 1.
+        let s: &[(u32, i64)] = &[(0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)];
+        let t: &[(u32, i64)] = &[(0, 1), (1, 1), (6, 1)];
+        let mut matrix = ConstraintMatrix::empty();
+        for (terms, rhs, eq) in [(s, 3, true), (t, 2, false)] {
+            let terms: Vec<_> = terms.iter().map(|&(j, a)| (VarId(j), a)).collect();
+            matrix.push_row(&terms, rhs, eq);
+        }
+        let mut detector = Detector::new(7, vec![false; 2]);
+        let mut out = DerivedRows::empty(2);
+        let mut stats = NestedStats::default();
+        let mut ticks = TickCounter::new(u64::MAX);
+        let limits = DetectLimits::default();
+        let trail = Trail::new(7);
+        detector.detect(&matrix, &trail, &limits, &mut ticks, &mut out, &mut stats);
+        assert!(out.is_empty());
+        let mut base = Supports::default();
+        detector.save_supports(&mut base);
+        let mut trail = Trail::new(7);
+        trail.push_virtual(VarId(6), false);
+        detector.detect_reduced(&base, &trail, &limits, &mut ticks, &mut out, &mut stats);
+        assert_eq!(out.len(), 1);
+        let comb = out.get(0);
+        assert_eq!(comb.head.row, ConstraintId(0));
+        assert_eq!(out.members(comb)[0].row, ConstraintId(1));
+        assert_eq!(
+            out.entries(comb).map(|(j, e)| (j.0, e)).collect::<Vec<_>>(),
+            vec![(2, 1), (3, 1), (4, 1), (5, 1)]
+        );
+        assert_eq!(comb.constant, 1);
     }
 
     #[test]

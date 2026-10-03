@@ -70,10 +70,13 @@ pub const GROUP_LEVEL: usize = 1;
 /// Queue level of knapsack fixing, which runs once bound consistency and the
 /// groups are at their fixpoint.
 pub const KNAPSACK_LEVEL: usize = 2;
-/// Queue level of F∅IC, the dual steps of the rows at the root: the dearest.
+/// Queue level of F∅IC, the dual steps of the rows at the root.
 pub const FOIC_LEVEL: usize = 3;
+/// Queue level of the work that runs only at a fixpoint of everything else:
+/// the dearest.
+pub const FIXPOINT_LEVEL: usize = 4;
 /// Levels of a propagation queue.
-pub const NUM_LEVELS: usize = 4;
+pub const NUM_LEVELS: usize = 5;
 
 /// One side of a row `Σ a_j x_j ⋈ b`. An inequality has only its `≥` side; an
 /// equality has both. Each side's bound consistency is one pass: a forcing sets

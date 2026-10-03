@@ -392,6 +392,22 @@ pub mod costs {
     /// Nested-support detection, chains: α per entry of a remainder updated
     /// or emitted as a derived row.
     pub const NESTED_CHAIN_ALPHA: u64 = 2;
+    /// Near-pair search (`--near-nesting`): α per literal of a queried row
+    /// looked up in its column. One binary search where the exact search does
+    /// three, but the first pays the cache misses: 22–30 ns against 35–41.
+    /// Calibrated on eight instances (NOTEBOOK.md, nested supports), as is
+    /// the one below.
+    pub const NESTED_NEAR_LOOKUP_ALPHA: u64 = 16;
+    /// Near-pair search: α per column entry read and its signature compared.
+    /// Uncalibrated (at most 15% of the pass).
+    pub const NESTED_NEAR_SEARCH_ALPHA: u64 = 1;
+    /// Near-pair search: α per support entry of a candidate superset tested
+    /// for membership in the queried row, 0.5–2 ns. The near search tests
+    /// the short rows that an exact search's signature test discards.
+    pub const NESTED_NEAR_CONTAIN_ALPHA: u64 = 1;
+    /// Near-pair chains: α per entry of a remainder updated or of a candidate
+    /// read. As the exact chains; the two share a region, and so a fit.
+    pub const NESTED_NEAR_CHAIN_ALPHA: u64 = 2;
     /// Derived-row wake-ups: α per head enqueued by a fixing or a pass start,
     /// and per entry of the head index rebuilt. Uncalibrated.
     pub const NESTED_PASS_ALPHA: u64 = 1;

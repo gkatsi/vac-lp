@@ -27,26 +27,39 @@
 pub mod detect;
 pub mod rows;
 
-use crate::conflict::ReasonRows;
+use crate::conflict::{Direction, ReasonRows};
 use crate::model::{ConstraintId, VarId};
-use crate::propagation::{ConflictKind, GROUP_LEVEL};
+use crate::propagation::{ConflictKind, FIXPOINT_LEVEL, GROUP_LEVEL};
 use crate::propagator::{Io, PropagatorKind, Registry, Watch};
 use crate::queue::{PropId, PropQueue};
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
 use crate::ticks::TickCounter;
-use crate::ticks::costs::{NESTED_EXPLAIN_ALPHA, NESTED_PASS_ALPHA, NESTED_SCAN_ALPHA};
+use crate::ticks::costs::{
+    NESTED_CHAIN_ALPHA, NESTED_EXPLAIN_ALPHA, NESTED_PASS_ALPHA, NESTED_SCAN_ALPHA,
+};
 use crate::trail::{PropagationKind, Trail};
 use crate::vac::VacStats;
 pub use detect::DetectLimits;
-use detect::Detector;
+use detect::{Detector, Supports};
 use rows::{DerivedRows, Side};
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 
 /// Rule tag: forced by the upper bound of a derived row (the head on its `≤`
 /// side).
 const RULE_UPPER: u8 = 0;
 /// Rule tag: forced by the lower bound (the members on their `≤` sides).
 const RULE_LOWER: u8 = 1;
+
+/// `data` of a row found at a fixpoint: this bit, the generation (the
+/// detection of the pass that found it, or [`KEPT_GEN`] for the rows kept from
+/// earlier passes) and the index.
+const FIXPOINT_BIT: u32 = 1 << 31;
+const GEN_SHIFT: u32 = 24;
+const MAX_GENS: usize = 127;
+const KEPT_GEN: u32 = MAX_GENS as u32;
+const INDEX_MASK: u32 = (1 << GEN_SHIFT) - 1;
 
 /// Counters of the derived rows, reported with the solve.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -76,6 +89,25 @@ pub struct NestedStats {
     /// Variables the derived rows fixed, and conflicts they found.
     pub forcings: u64,
     pub conflicts: u64,
+    /// Detections at fixpoints above the root
+    /// ([`DetectLimits::fixpoint_percent`]),
+    /// those that found a row not known already, the rows they added, the
+    /// variables those rows fixed and the conflicts they found, the ticks
+    /// the detections used, and the fixpoints left without a detection once
+    /// a pass had [`MAX_GENS`] or the detections their share of the ticks.
+    /// Then the reductions of the kept rows, the rows they removed, and the
+    /// rows kept at the end.
+    pub fixpoint_detections: u64,
+    pub fixpoint_productive: u64,
+    pub fixpoint_rows: u64,
+    pub fixpoint_forcings: u64,
+    pub fixpoint_conflicts: u64,
+    pub fixpoint_ticks: u64,
+    pub fixpoint_capped: u64,
+    pub fixpoint_skipped: u64,
+    pub fixpoint_reductions: u64,
+    pub fixpoint_removed: u64,
+    pub fixpoint_kept: u64,
 }
 
 impl NestedStats {
@@ -92,6 +124,17 @@ impl NestedStats {
         self.near_pairs += other.near_pairs;
         self.forcings += other.forcings;
         self.conflicts += other.conflicts;
+        self.fixpoint_detections += other.fixpoint_detections;
+        self.fixpoint_productive += other.fixpoint_productive;
+        self.fixpoint_rows += other.fixpoint_rows;
+        self.fixpoint_forcings += other.fixpoint_forcings;
+        self.fixpoint_conflicts += other.fixpoint_conflicts;
+        self.fixpoint_ticks += other.fixpoint_ticks;
+        self.fixpoint_capped += other.fixpoint_capped;
+        self.fixpoint_skipped += other.fixpoint_skipped;
+        self.fixpoint_reductions += other.fixpoint_reductions;
+        self.fixpoint_removed += other.fixpoint_removed;
+        self.fixpoint_kept = other.fixpoint_kept;
     }
 }
 
@@ -113,6 +156,83 @@ pub struct NestedRows {
     /// Ticks spent in detection this solve.
     detect_ticks: u64,
     stats: NestedStats,
+    /// Detection at fixpoints ([`DetectLimits::fixpoint_percent`]): the rows
+    /// read through the root closure, the keys of the combinations found at
+    /// the root and since. Each detection of a pass adds a generation of rows,
+    /// over the variables the closure leaves free, so they stay valid after
+    /// the pass; the next pass merges them into `kept`. Each store has its
+    /// heads indexed by variable and its rows' activities: the multiplier
+    /// mass the EPT steps moved through their explanations.
+    /// Instances `num_rows..2·num_rows` run a head's rows found at fixpoints,
+    /// and instance `2·num_rows` detects.
+    base: Supports,
+    root_keys: HashSet<u64>,
+    found_keys: HashSet<u64>,
+    gens: Vec<DerivedRows>,
+    gen_activity: Vec<Vec<f64>>,
+    num_gens: usize,
+    gen_var_start: Vec<u32>,
+    gen_var_heads: Vec<u32>,
+    kept: DerivedRows,
+    kept_activity: Vec<f64>,
+    kept_var_start: Vec<u32>,
+    kept_var_heads: Vec<u32>,
+    /// The rows of the last detection, read through the pass's fixings; the
+    /// merge's buffers; the sum of a full row, by variable, and its support.
+    found: DerivedRows,
+    merged: DerivedRows,
+    order: Vec<(u32, u32, u32)>,
+    acc: Vec<i64>,
+    touched: Vec<VarId>,
+    /// The explanations by rows found at fixpoints in the pass's conflict
+    /// analysis: the row's `data`, a row of its combination and that row's
+    /// weight in the explanation.
+    explained_rows: Vec<(u32, ConstraintId, f64)>,
+    /// The size of `kept` that triggers a reduction.
+    kept_cap: u64,
+    /// Ticks of the first detection at a fixpoint.
+    first_fixpoint_ticks: u64,
+}
+
+/// A combination's head and members with their weights, hashed. Two rows
+/// with the same key are the same combination, whatever the closure.
+fn key(rows: &DerivedRows, comb: &rows::Combination) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (comb.head.row.0, comb.head.weight).hash(&mut h);
+    for m in rows.members(comb) {
+        (m.row.0, m.weight).hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Rebuild `start`/`heads` as an index of the heads of `rows` by their
+/// variables.
+fn index_by_var<'a>(
+    rows: impl Iterator<Item = &'a DerivedRows>,
+    start: &mut [u32],
+    heads: &mut Vec<u32>,
+) -> u64 {
+    let nv = start.len() - 1;
+    start.iter_mut().for_each(|s| *s = 0);
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    for rows in rows {
+        for &c in rows.heads() {
+            for k in rows.of_head(c) {
+                pairs.extend(rows.entries(rows.get(k)).map(|(j, _)| (j.0, c.0)));
+            }
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    for &(j, _) in &pairs {
+        start[j as usize + 1] += 1;
+    }
+    for j in 0..nv {
+        start[j + 1] += start[j];
+    }
+    heads.clear();
+    heads.extend(pairs.iter().map(|&(_, c)| c));
+    pairs.len() as u64
 }
 
 impl NestedRows {
@@ -132,66 +252,395 @@ impl NestedRows {
             notified: 0,
             detect_ticks: 0,
             stats: NestedStats::default(),
+            base: Supports::default(),
+            root_keys: HashSet::new(),
+            found_keys: HashSet::new(),
+            gens: Vec::new(),
+            gen_activity: Vec::new(),
+            num_gens: 0,
+            gen_var_start: vec![0; num_vars + 1],
+            gen_var_heads: Vec::new(),
+            kept: DerivedRows::empty(num_rows),
+            kept_activity: Vec::new(),
+            kept_var_start: vec![0; num_vars + 1],
+            kept_var_heads: Vec::new(),
+            found: DerivedRows::empty(num_rows),
+            merged: DerivedRows::empty(num_rows),
+            order: Vec::new(),
+            acc: if limits.fixpoint_percent > 0 {
+                vec![0; num_vars]
+            } else {
+                Vec::new()
+            },
+            touched: Vec::new(),
+            explained_rows: Vec::new(),
+            kept_cap: limits.fixpoint_cap,
+            first_fixpoint_ticks: 0,
         }
+    }
+
+    /// The generation and index that a fixpoint row's `data` names.
+    fn split_data(data: u32) -> (u32, usize) {
+        (
+            (data & !FIXPOINT_BIT) >> GEN_SHIFT,
+            (data & INDEX_MASK) as usize,
+        )
+    }
+
+    /// The derived rows that `data` names, and the index among them.
+    fn locate(&self, data: u32) -> Option<(&DerivedRows, usize)> {
+        if data & FIXPOINT_BIT == 0 {
+            let k = data as usize;
+            return (k < self.rows.len()).then_some((&self.rows, k));
+        }
+        let (g, k) = Self::split_data(data);
+        let rows = if g == KEPT_GEN {
+            &self.kept
+        } else {
+            self.gens[..self.num_gens].get(g as usize)?
+        };
+        (k < rows.len()).then_some((rows, k))
+    }
+
+    /// The activity of the fixpoint row `data` names.
+    fn activity_mut(&mut self, data: u32) -> Option<&mut f64> {
+        let (g, k) = Self::split_data(data);
+        if g == KEPT_GEN {
+            self.kept_activity.get_mut(k)
+        } else {
+            self.gen_activity
+                .get_mut(g as usize)
+                .and_then(|a| a.get_mut(k))
+        }
+    }
+
+    /// The full row of combination `comb` of `found`, over the variables the
+    /// closure leaves free, pushed to `rows`; `false` if it overflows.
+    fn push_full_row(
+        base: &Supports,
+        found: &DerivedRows,
+        comb: &rows::Combination,
+        acc: &mut [i64],
+        touched: &mut Vec<VarId>,
+        rows: &mut DerivedRows,
+    ) -> (bool, u64) {
+        touched.clear();
+        let mut constant = i128::from(comb.head.weight) * i128::from(base.rhs(comb.head.row));
+        let mut ok = true;
+        let mut read = 0u64;
+        let terms = std::iter::once((comb.head.row, comb.head.weight))
+            .chain(found.members(comb).iter().map(|m| (m.row, -m.weight)));
+        for (row, weight) in terms {
+            if row != comb.head.row {
+                constant -= i128::from(-weight) * i128::from(base.rhs(row));
+            }
+            for (j, a) in base.row(row) {
+                read += 1;
+                let slot = &mut acc[j.0 as usize];
+                if *slot == 0 {
+                    touched.push(j);
+                }
+                match a.checked_mul(weight).and_then(|v| slot.checked_add(v)) {
+                    Some(v) if v.abs() < detect::MAX_MAGNITUDE => *slot = v,
+                    _ => ok = false,
+                }
+            }
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        let constant = i64::try_from(constant)
+            .ok()
+            .filter(|c| c.abs() < detect::MAX_MAGNITUDE);
+        if ok && let Some(constant) = constant {
+            rows.push(
+                comb.head,
+                found.members(comb),
+                touched
+                    .iter()
+                    .map(|&j| (j, acc[j.0 as usize]))
+                    .filter(|&(_, e)| e != 0),
+                constant,
+            );
+        } else {
+            ok = false;
+        }
+        for &j in touched.iter() {
+            acc[j.0 as usize] = 0;
+        }
+        (ok, read)
+    }
+
+    /// Merge the rows found at fixpoints into `kept`. When that takes `kept`
+    /// past its cap, reduce it first, as a SAT solver reduces its learnt
+    /// clauses: keep the new rows and the most active of the others, down to
+    /// half the cap, halve the activities, and raise the cap. Only between
+    /// passes: it renumbers the rows.
+    fn merge_found(&mut self, ticks: &mut TickCounter) {
+        if self.num_gens == 0 {
+            return;
+        }
+        let new: usize = self.gens[..self.num_gens].iter().map(|r| r.len()).sum();
+        let total = (self.kept.len() + new) as u64;
+        let reduce = self.limits.fixpoint_cap > 0 && total > self.kept_cap;
+        self.order.clear();
+        if reduce {
+            let keep_old = ((self.kept_cap / 2) as usize).saturating_sub(new);
+            let mut ranked: Vec<u32> = (0..self.kept.len() as u32).collect();
+            let activity = &self.kept_activity;
+            ranked.sort_by(|&a, &b| {
+                activity[b as usize]
+                    .total_cmp(&activity[a as usize])
+                    .then(a.cmp(&b))
+            });
+            ranked.truncate(keep_old);
+            ranked.sort_unstable();
+            self.stats.fixpoint_reductions += 1;
+            self.stats.fixpoint_removed += (self.kept.len() - ranked.len()) as u64;
+            self.kept_cap = self
+                .kept_cap
+                .saturating_add(self.limits.fixpoint_cap_growth);
+            crate::charge_span!(
+                ticks,
+                NESTED_PASS_ALPHA * self.kept.len() as u64,
+                "nested_fixpoint_reduce",
+                items = self.kept.len() as u64
+            );
+            for k in ranked {
+                self.order
+                    .push((self.kept.get(k as usize).head.row.0, KEPT_GEN, k));
+            }
+        } else {
+            for k in 0..self.kept.len() {
+                self.order
+                    .push((self.kept.get(k).head.row.0, KEPT_GEN, k as u32));
+            }
+        }
+        for g in 0..self.num_gens {
+            for k in 0..self.gens[g].len() {
+                self.order
+                    .push((self.gens[g].get(k).head.row.0, g as u32, k as u32));
+            }
+        }
+        // By head, stably: the kept rows first, then the generations in order.
+        self.order.sort_by_key(|&(c, _, _)| c);
+        self.merged.clear(self.num_rows);
+        let mut activity = Vec::with_capacity(self.order.len());
+        let decay = if reduce { 0.5 } else { 1.0 };
+        for &(_, g, k) in &self.order {
+            let (rows, a) = if g == KEPT_GEN {
+                (&self.kept, self.kept_activity[k as usize])
+            } else {
+                (
+                    &self.gens[g as usize],
+                    self.gen_activity[g as usize][k as usize],
+                )
+            };
+            let comb = rows.get(k as usize);
+            self.merged.push(
+                comb.head,
+                rows.members(comb),
+                rows.entries(comb),
+                comb.constant,
+            );
+            activity.push(a * decay);
+        }
+        self.merged.finish();
+        std::mem::swap(&mut self.kept, &mut self.merged);
+        self.kept_activity = activity;
+        if reduce {
+            self.found_keys.clear();
+            for k in 0..self.kept.len() {
+                self.found_keys.insert(key(&self.kept, self.kept.get(k)));
+            }
+        }
+        self.num_gens = 0;
+        self.gen_var_start.iter_mut().for_each(|s| *s = 0);
+        self.gen_var_heads.clear();
+        let indexed = index_by_var(
+            std::iter::once(&self.kept),
+            &mut self.kept_var_start,
+            &mut self.kept_var_heads,
+        );
+        self.stats.fixpoint_kept = self.kept.len() as u64;
+        let copied = self.kept.total_entries() as u64 + indexed;
+        crate::charge_span!(
+            ticks,
+            NESTED_PASS_ALPHA * copied,
+            "nested_fixpoint_merge",
+            items = copied
+        );
+    }
+
+    /// Detect at a fixpoint: the exact nestings of the rows read through the
+    /// fixings on the trail, kept if not known already.
+    fn detect_at_fixpoint(&mut self, io: &mut Io<'_>) {
+        if self.num_gens >= MAX_GENS {
+            self.stats.fixpoint_capped += 1;
+            return;
+        }
+        let start = io.ticks.elapsed();
+        let allowance = self
+            .limits
+            .fixpoint_percent
+            .saturating_mul(start)
+            .saturating_add(
+                self.limits
+                    .fixpoint_free
+                    .saturating_mul(self.first_fixpoint_ticks)
+                    .saturating_mul(100),
+            );
+        if self.stats.fixpoint_ticks.saturating_mul(100) > allowance {
+            self.stats.fixpoint_skipped += 1;
+            return;
+        }
+        let mut stats = NestedStats::default();
+        self.detector.detect_reduced(
+            &self.base,
+            io.trail,
+            &self.limits,
+            io.ticks,
+            &mut self.found,
+            &mut stats,
+        );
+        self.stats.fixpoint_detections += 1;
+        let g = self.num_gens;
+        if self.gens.len() <= g {
+            self.gens.push(DerivedRows::default());
+            self.gen_activity.push(Vec::new());
+        }
+        let rows = &mut self.gens[g];
+        rows.clear(self.num_rows);
+        let mut read = 0u64;
+        for k in 0..self.found.len() {
+            let comb = self.found.get(k);
+            let h = key(&self.found, comb);
+            if self.root_keys.contains(&h) || self.found_keys.contains(&h) {
+                continue;
+            }
+            if rows.len() > INDEX_MASK as usize {
+                break;
+            }
+            let (pushed, n) = Self::push_full_row(
+                &self.base,
+                &self.found,
+                comb,
+                &mut self.acc,
+                &mut self.touched,
+                rows,
+            );
+            read += n;
+            if pushed {
+                self.found_keys.insert(h);
+            }
+        }
+        rows.finish();
+        crate::charge_span!(
+            io.ticks,
+            NESTED_CHAIN_ALPHA * read,
+            "nested_fixpoint_rows",
+            items = read
+        );
+        self.gen_activity[g].clear();
+        self.gen_activity[g].resize(rows.len(), 0.0);
+        if !rows.is_empty() {
+            self.stats.fixpoint_productive += 1;
+            self.stats.fixpoint_rows += rows.len() as u64;
+            self.num_gens += 1;
+            let indexed = index_by_var(
+                self.gens[..self.num_gens].iter(),
+                &mut self.gen_var_start,
+                &mut self.gen_var_heads,
+            );
+            let added = self.gens[g].heads();
+            let charged = indexed + added.len() as u64;
+            crate::charge_span!(
+                io.ticks,
+                NESTED_PASS_ALPHA * charged,
+                "nested_fixpoint_index",
+                items = charged
+            );
+            for &c in added {
+                io.queue.enqueue(
+                    PropId(self.first_prop + self.num_rows as u32 + c.0),
+                    GROUP_LEVEL,
+                );
+            }
+        }
+        let spent = io.ticks.elapsed() - start;
+        if self.stats.fixpoint_detections == 1 {
+            self.first_fixpoint_ticks = spent;
+        }
+        self.stats.fixpoint_ticks += spent;
     }
 
     /// Index the heads by the variables of their derived rows.
     fn index_heads(&mut self) {
-        let nv = self.var_start.len() - 1;
-        self.var_start.iter_mut().for_each(|s| *s = 0);
-        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(self.rows.total_entries());
-        for &c in self.rows.heads() {
-            for k in self.rows.of_head(c) {
-                pairs.extend(self.rows.entries(self.rows.get(k)).map(|(j, _)| (j.0, c.0)));
-            }
-        }
-        pairs.sort_unstable();
-        pairs.dedup();
-        for &(j, _) in &pairs {
-            self.var_start[j as usize + 1] += 1;
-        }
-        for j in 0..nv {
-            self.var_start[j + 1] += self.var_start[j];
-        }
-        self.var_heads.clear();
-        self.var_heads.extend(pairs.iter().map(|&(_, c)| c));
+        index_by_var(
+            std::iter::once(&self.rows),
+            &mut self.var_start,
+            &mut self.var_heads,
+        );
     }
 
     fn enqueue_heads_of(&mut self, j: VarId, queue: &mut PropQueue) {
         let i = j.0 as usize;
-        let Some(&end) = self.var_start.get(i + 1) else {
-            return;
-        };
-        let heads = &self.var_heads[self.var_start[i] as usize..end as usize];
-        self.notified += heads.len() as u64;
-        for &c in heads {
-            queue.enqueue(PropId(self.first_prop + c), GROUP_LEVEL);
+        if let Some(&end) = self.var_start.get(i + 1) {
+            let heads = &self.var_heads[self.var_start[i] as usize..end as usize];
+            self.notified += heads.len() as u64;
+            for &c in heads {
+                queue.enqueue(PropId(self.first_prop + c), GROUP_LEVEL);
+            }
+        }
+        if self.limits.fixpoint_percent > 0 {
+            let nr = self.num_rows as u32;
+            for (start, heads) in [
+                (&self.kept_var_start, &self.kept_var_heads),
+                (&self.gen_var_start, &self.gen_var_heads),
+            ] {
+                let heads = &heads[start[i] as usize..start[i + 1] as usize];
+                self.notified += heads.len() as u64;
+                for &c in heads {
+                    queue.enqueue(PropId(self.first_prop + nr + c), GROUP_LEVEL);
+                }
+            }
+            self.notified += 1;
+            queue.enqueue(PropId(self.first_prop + 2 * nr), FIXPOINT_LEVEL);
         }
     }
 
-    /// Bound consistency on derived row `k`.
-    fn run(&mut self, k: usize, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
-        let comb = self.rows.get(k);
-        let bounds = self.rows.bounds(comb, io.le_allowance, io.rc);
+    /// Bound consistency on the derived row named by `data` (see
+    /// [`locate`](Self::locate)).
+    fn run(&mut self, data: u32, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
+        let fixpoint = data & FIXPOINT_BIT != 0;
+        let (g, k) = Self::split_data(data);
+        let (rows, k) = if !fixpoint {
+            (&self.rows, data as usize)
+        } else if g == KEPT_GEN {
+            (&self.kept, k)
+        } else {
+            (&self.gens[g as usize], k)
+        };
+        let comb = rows.get(k);
+        let bounds = rows.bounds(comb, io.le_allowance, io.rc);
         if bounds == (None, None) {
             return None;
         }
-        let entries = self.rows.num_entries(comb) as u64;
+        let entries = rows.num_entries(comb) as u64;
         crate::charge_span!(
             io.ticks,
             NESTED_SCAN_ALPHA * entries,
             "nested_scan",
             items = entries
         );
-        let violated = rows::scan(&self.rows, comb, bounds, io.trail, &mut self.forced);
-        let data = u32::try_from(k).expect("derived rows fit in u32");
+        let violated = rows::scan(rows, comb, bounds, io.trail, &mut self.forced);
         if let Some(side) = violated {
             self.stats.conflicts += 1;
+            self.stats.fixpoint_conflicts += u64::from(fixpoint);
             // Conflict analysis seeds the named row with weight +1: a member
             // for the upper side, where the members are added, and the head
             // for the lower side.
             let (named, rule) = match side {
-                Side::Upper => (self.rows.members(comb)[0].row, RULE_UPPER),
+                Side::Upper => (rows.members(comb)[0].row, RULE_UPPER),
                 Side::Lower => (comb.head.row, RULE_LOWER),
             };
             return Some((
@@ -218,6 +667,7 @@ impl NestedRows {
             };
             io.push(j, value, head, kind, end);
             self.stats.forcings += 1;
+            self.stats.fixpoint_forcings += u64::from(fixpoint);
             self.enqueue_heads_of(j, io.queue);
         }
         None
@@ -239,9 +689,14 @@ impl PropagatorKind for NestedRows {
         &[]
     }
 
-    /// One instance per row, as a head.
+    /// One instance per row, as a head; with detection at fixpoints, one
+    /// more per row for its rows of the pass, and the detection.
     fn num_props(&self) -> usize {
-        self.num_rows
+        if self.limits.fixpoint_percent > 0 {
+            2 * self.num_rows + 1
+        } else {
+            self.num_rows
+        }
     }
 
     fn set_first_prop(&mut self, first: u32) {
@@ -286,6 +741,20 @@ impl PropagatorKind for NestedRows {
             &mut stats,
         );
         self.index_heads();
+        if self.limits.fixpoint_percent > 0 {
+            self.detector.save_supports(&mut self.base);
+            self.root_keys.clear();
+            for k in 0..self.rows.len() {
+                self.root_keys.insert(key(&self.rows, self.rows.get(k)));
+            }
+            let saved = self.base.num_entries() as u64;
+            crate::charge_span!(
+                ticks,
+                NESTED_PASS_ALPHA * saved,
+                "nested_save_supports",
+                items = saved
+            );
+        }
         let entries = self.rows.total_entries() as u64;
         crate::charge_span!(
             ticks,
@@ -306,6 +775,21 @@ impl PropagatorKind for NestedRows {
     }
 
     fn rebuild_base(&mut self, _root_trail: &Trail, _seeds: &[i8], _ticks: &mut TickCounter) {}
+
+    /// Credit each row found at a fixpoint that explained part of `dir` with
+    /// the multiplier mass the step moved through its rows: per row, the
+    /// smaller of its weight in the explanation and its coefficient in `dir`.
+    fn direction_applied(&mut self, dir: &Direction, step: f64) {
+        let rows = std::mem::take(&mut self.explained_rows);
+        for &(data, row, weight) in &rows {
+            let d = dir.slack_coeff(row).to_f64().abs() + dir.eq_weight(row).to_f64().abs();
+            if let Some(a) = self.activity_mut(data) {
+                *a += step * weight.min(d);
+            }
+        }
+        self.explained_rows = rows;
+        self.explained_rows.clear();
+    }
 
     fn patch_base(
         &mut self,
@@ -331,6 +815,27 @@ impl PropagatorKind for NestedRows {
         for &c in heads {
             queue.enqueue(PropId(self.first_prop + c.0), GROUP_LEVEL);
         }
+        if self.limits.fixpoint_percent > 0 {
+            self.explained_rows.clear();
+            self.merge_found(ticks);
+            for &c in self.kept.heads() {
+                queue.enqueue(
+                    PropId(self.first_prop + self.num_rows as u32 + c.0),
+                    GROUP_LEVEL,
+                );
+            }
+            let kept = self.kept.heads().len() as u64;
+            crate::charge_span!(
+                ticks,
+                NESTED_PASS_ALPHA * kept,
+                "nested_begin_pass_kept",
+                items = kept
+            );
+            queue.enqueue(
+                PropId(self.first_prop + 2 * self.num_rows as u32),
+                FIXPOINT_LEVEL,
+            );
+        }
     }
 
     /// A forcing on one derived row of a head moves the others.
@@ -340,11 +845,34 @@ impl PropagatorKind for NestedRows {
 
     fn propagate(&mut self, p: PropId, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
         self.charge_notified(io.ticks);
-        let head = ConstraintId(p.0 - self.first_prop);
-        for k in self.rows.of_head(head) {
-            if let Some(conflict) = self.run(k, io) {
-                return Some(conflict);
+        let i = (p.0 - self.first_prop) as usize;
+        let nr = self.num_rows;
+        if i < nr {
+            let head = ConstraintId(i as u32);
+            for k in self.rows.of_head(head) {
+                let data = u32::try_from(k).expect("derived rows fit in u32");
+                if let Some(conflict) = self.run(data, io) {
+                    return Some(conflict);
+                }
             }
+        } else if i < 2 * nr {
+            let head = ConstraintId((i - nr) as u32);
+            for k in self.kept.of_head(head) {
+                let data = FIXPOINT_BIT | KEPT_GEN << GEN_SHIFT | k as u32;
+                if let Some(conflict) = self.run(data, io) {
+                    return Some(conflict);
+                }
+            }
+            for g in 0..self.num_gens {
+                for k in self.gens[g].of_head(head) {
+                    let data = FIXPOINT_BIT | (g as u32) << GEN_SHIFT | k as u32;
+                    if let Some(conflict) = self.run(data, io) {
+                        return Some(conflict);
+                    }
+                }
+            }
+        } else {
+            self.detect_at_fixpoint(io);
         }
         None
     }
@@ -358,11 +886,11 @@ impl PropagatorKind for NestedRows {
         data: u32,
         io: &mut Io<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
-        let k = data as usize;
-        if k >= self.rows.len() || self.rows.get(k).head.row != c {
+        let (rows, k) = self.locate(data)?;
+        if rows.get(k).head.row != c {
             return None;
         }
-        self.run(k, io)
+        self.run(data, io)
     }
 
     fn explained(&self, _rule: u8) -> bool {
@@ -382,18 +910,18 @@ impl PropagatorKind for NestedRows {
         _end: u32,
         reason: &mut ReasonRows<'_>,
     ) -> Option<()> {
-        let comb = self.rows.get(data as usize);
-        let members = self.rows.members(comb);
+        // Taken while the rows are borrowed; an explanation that fails aborts
+        // the analysis, and with it the step its rows would be credited for.
+        let mut noted = std::mem::take(&mut self.explained_rows);
+        let (rows, k) = self.locate(data)?;
+        let comb = rows.get(k);
+        let members = rows.members(comb);
         let upper = rule == RULE_UPPER;
         // Weights of the combination read as a `≥` row.
         let sign: i64 = if upper { -1 } else { 1 };
         let scale = match pivot {
             Some((j, c_j)) => {
-                let e_j = self
-                    .rows
-                    .entries(comb)
-                    .find(|&(k, _)| k == j)
-                    .map(|(_, e)| e)?;
+                let e_j = rows.entries(comb).find(|&(k, _)| k == j).map(|(_, e)| e)?;
                 let lambda = (-c_j).checked_div_narrow(ActiveScalar::from(sign * e_j))?;
                 if lambda <= ActiveScalar::zero() {
                     return None;
@@ -423,6 +951,16 @@ impl PropagatorKind for NestedRows {
             if weight == 0 {
                 continue;
             }
+            if data & FIXPOINT_BIT != 0 {
+                // The full weight: a conflict's named row is in with the rest.
+                let full = if pivot.is_none() && row == c {
+                    weight + 1
+                } else {
+                    weight
+                };
+                let mass = scale.to_f64() * full as f64;
+                noted.push((data, row, mass.abs()));
+            }
             let w = scale.checked_mul_narrow(ActiveScalar::from(weight))?;
             reason.add_row(row, w, true)?;
             entries += 1;
@@ -433,6 +971,7 @@ impl PropagatorKind for NestedRows {
             "nested_explain",
             items = entries
         );
+        self.explained_rows = noted;
         Some(())
     }
 }

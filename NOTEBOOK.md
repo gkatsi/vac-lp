@@ -5800,3 +5800,162 @@ Open: gating near pairs by the cost of fixing their extra literals false (the
 θ at which a pair completes is the least such reduced cost), removing derived
 rows that no explanation uses at the end of a θ level, and detection under a
 level's virtual fixings within a tick budget.
+
+**Near search priced on its own** (2026-10-03). The near pass now charges
+`nested_near_lookup` / `_search` / `_contain` / `_chains` under a
+`nested_near_search` region. Fitted on eight instances (rail516, core4284, BA
+fibo_10null50, randf794d2, neos-544324, australian-credit, SameQueensKnights
+b-35, comppebvc_opt_75): a near lookup costs 22–30 ns against the exact
+search's 35–41 ns, since its one binary search pays the cache misses the
+exact search's three share, so `NESTED_NEAR_LOOKUP_ALPHA` = 16; containment
+runs 0.5–2 ns, so `NESTED_NEAR_CONTAIN_ALPHA` = 1. The near region then reads
+0.7–1.0× its instance's average on rail516, core4284 and neos;
+SameQueensKnights stays at 4.6× (2 ms), like BA's exact search.
+
+**Detection at fixpoints** (`--fixpoint-nesting`, 2026-10-03). One instance at
+a new lowest queue level (`FIXPOINT_LEVEL`), so it runs only once every other
+propagator is at its fixpoint, and any fixing re-enqueues it. It finds the
+exact nestings of the rows read through the root closure and then through the
+pass's fixings, with no work limit, and keeps the combinations not found at
+the root or earlier in the pass. Its rows fold the pass's fixings into their
+constants, so they last for the pass; each detection's rows are a generation
+(at most 127 per pass). Explanations are S and the T_i, as for the root rows.
+A subset of 28 instances, sequential, against the default:
+
+| instance | default | fixpoint | ticks × | fixpoint ticks share |
+|---|---:|---:|---:|---:|
+| mps-v2 core2586-950 | 786 | 907.01 | 125 | 79% |
+| mps-v2 core2536-691 | 553 | 636.5 | 16.9 | 88% |
+| mps-v2 core4872-1529 | 1257.5 | 1279 | 3.1 | 63% |
+| setcover rail516 | 148 | 171 | 6.3 | 79% |
+| setcover rail507 | 132 | 156.17 | 4.3 | 62% |
+| PB06-30:70:4.5:0.95:98 | −70.33 | −43.83 | 2.1 | 40% |
+| PB06-30:30:4.5:0.95:100 | −29.5 | −25.5 | 1.6 | 35% |
+| PB06-10:10:4.5:0.5:100 | −5 | −3 | 2.3 | 55% |
+| PB06-30:30:4.5:0.5:100 | −5.58 | −5.51 | 2.9 | 71% |
+| addm4.r | 153.5 | 163.33 | 7.0 | 75% |
+| max1024.r | 233.5 | 240.87 | 20.3 | 75% |
+| alu4.b | 45.13 | 45.73 | 4.4 | 73% |
+| aim-200-2_0-yes1-2 | 124.47 | 126.35 | 10.6 | 30% |
+| planning logistics01cc | 1515.43 | 1568.93 | 2.1 | 49% |
+| planning mprime03c | 263.33 | 272.5 | 2.7 | 64% |
+| mpe random-net-100-2 network-1 | 12588.17 | 12734 | 3.2 | 69% |
+| upgradeability rand196_l2 | 1805732 | 1812664 | 1.4 | 16% |
+| PB06-30:70:4.5:0.5:100 | −54 | −60.25 | 1.7 | 42% |
+| PB06-cc | 1554.66 | 1553.83 | 1.8 | 50% |
+| mps-v2 mod010 (MaxSAT) | 3749.97 | 3748.67 | 0.97 | 5% |
+
+Unchanged: three PB06-10, PB06-30:30:4.5:0.95:98, PB06-30:70:4.5:0.95:100,
+core4284-1064, randf794d2, spot5 1405.dir. Every changed bound is
+VeriPB-verified. Most gains are well beyond what near pairs reached
+(core2586 804.5, rail516 153, PB06-30:70:0.95:98 −52.58). The cost is
+detection: on core2586 2209 detections build 887 k rows (5.2 s against
+0.03 s), on core2536 108 detections build 42 k. Nearly every detection finds
+something new, so a pass does several. Three falls are different fixpoints.
+
+`--fixpoint-nesting <p>` caps it: a fixpoint detection runs only while those
+before it used at most p% of the ticks so far (the first always runs). Ticks ×
+against the default at p = 5 / 10 / 25 / 100, and the bounds:
+
+| instance | default | p = 5 | 10 | 25 | 100 | ticks × |
+|---|---:|---:|---:|---:|---:|---|
+| core2586-950 | 786 | 791 | 792.5 | 804 | 907.01 | 1.12 / 1.19 / 1.52 / 125 |
+| core2536-691 | 553 | 553 | 553 | 553 | 636.5 | 1.20 / 1.20 / 1.38 / 16.9 |
+| core4872-1529 | 1257.5 | 1257.5 | 1258.5 | 1264 | 1279 | 1.10 / 1.15 / 1.42 / 3.10 |
+| rail516 | 148 | 148 | 148 | 148 | 171 | 1.37 / 1.37 / 1.37 / 6.27 |
+| rail507 | 132 | 132 | 132 | 141 | 156.17 | 1.23 / 1.23 / 1.76 / 4.34 |
+| PB06-30:70:4.5:0.95:98 | −70.33 | −48.33 | −44.11 | −43.83 | −43.83 | 1.11 / 1.26 / 1.69 / 2.11 |
+| PB06-30:30:4.5:0.95:100 | −29.5 | −25.5 | −25.5 | −25.5 | −25.5 | 1.08 / 1.15 / 1.36 / 1.56 |
+| addm4.r | 153.5 | 154.5 | 155.5 | 157.5 | 163.33 | 1.12 / 1.25 / 1.47 / 6.98 |
+| max1024.r | 233.5 | 234.13 | 235.13 | 235.39 | 240.87 | 1.42 / 1.49 / 1.35 / 20.3 |
+| logistics01cc | 1515.43 | 1515.43 | 1557.34 | 1568.93 | 1568.93 | 1.06 / 1.16 / 1.42 / 2.12 |
+| rand196_l2 | 1805732 | 1807040 | 1808199 | 1812664 | 1812664 | 1.13 / 1.14 / 1.37 / 1.38 |
+| mod010 (MaxSAT) | 3749.97 | 3787.15 | 3748.67 | 3748.67 | 3748.67 | 1.97 / 0.97 / 0.97 / 0.97 |
+
+At p = 25 most of the small gains are kept for 1.2–1.8× ticks, but the large
+ones (core2586, core2536, rail516) need nearly every detection. The ratio
+against ticks so far front-loads the budget: the first detection is a large
+share of a young solve, so the skips come early (rail516 skips 4 at every p
+and keeps none of its gain). aim-200's 7.8–10.6× is VAC iterations driven by
+its gain, as with near pairs. Every changed bound at every p is
+VeriPB-verified.
+
+**Keeping the rows found at fixpoints.** Each row found at a fixpoint is now
+stored as the full combination over the variables the root closure leaves
+free (no pass fixings folded in), so it stays valid; the next pass merges it
+into a kept store, and a combination already kept is not added again. When θ
+or the closure changes, kept rows that no explanation used in the last
+`--fixpoint-gc-age` changes are removed (default 8; 0 keeps everything). The
+budget is now p% of the ticks so far plus `--fixpoint-free` (default 4) times
+the cost of the first fixpoint detection. Same 28 instances, sequential:
+
+| p, age | up | down | ticks × median / max |
+|---|---:|---:|---|
+| 10, 2 | 17 | 3 | 1.64 / 19.5 |
+| 10, 8 | 18 | 2 | 1.64 / 26.1 |
+| 10, never | 18 | 2 | 1.64 / 42.4 |
+| 25, 8 | 18 | 2 | 1.83 / 30.2 |
+| 50, 8 | 18 | 2 | 2.02 / 30.2 |
+| 100, 8 | 18 | 2 | 2.03 / 30.2 |
+
+| instance | default | p = 10, age 8 | ticks × | p = 50, age 8 | ticks × |
+|---|---:|---:|---:|---:|---:|
+| core2586-950 | 786 | 899.14 | 14.6 | 907.43 | 16.4 |
+| core2536-691 | 553 | 628 | 3.1 | 642.5 | 5.8 |
+| core4872-1529 | 1257.5 | 1294 | 1.8 | 1294 | 1.9 |
+| rail516 | 148 | 171 | 3.2 | 171 | 3.2 |
+| rail507 | 132 | 169.28 | 26.1 | 169.28 | 30.2 |
+| PB06-10:10:4.5:0.5:100 | −5 | −1 | 1.7 | −1 | 2.4 |
+| max1024.r | 233.5 | 239.98 | 5.2 | 241.64 | 9.2 |
+| addm4.r | 153.5 | 163.33 | 2.6 | 163.86 | 9.4 |
+| mod010 (MaxSAT) | 3749.97 | 3765.23 | 1.2 | 3765.23 | 1.2 |
+| rand196_l2 | 1805732 | 1812705 | 1.3 | 1812705 | 1.3 |
+
+Kept rows make the large gains reachable at p = 10 (per-pass rows: core2586
+792.5, rail516 148). The remaining tick growth is VAC iterations, not
+detection: on rail507 iterations go from 9 to 468 and detection is 14% of the
+ticks. p = 50 and p = 100 barely differ: with rows kept, detection seldom
+reaches half the ticks. Age 2 removes rows that are then found again (it
+loses mod010's gain and costs core2586 59× at p = 25); age 8 and never are
+close, never costing more on rail507. The two falls (PB06-30:70:4.5:0.5:100,
+cc) are different fixpoints. Every changed bound of p = 10, age 8 is
+VeriPB-verified.
+
+**Activity-based reduction of the kept store.** Age-based removal is replaced
+by a reduction in the style of SAT clause-database cleaning. Each kept row
+carries an activity: when an explanation uses a fixpoint row, the row is
+recorded with its weight in the explanation, and when the resulting direction
+is applied with step k the row's activity grows by k · min(weight, |dual
+change on its base rows|). When the store would exceed `--fixpoint-cap`
+(default 2000; 0 never reduces), the new rows and the most active old rows
+are kept up to half the cap, all activities are halved, and the cap grows by
+`--fixpoint-cap-growth` (default 300; the sweep used 15% of the cap). Same 28
+instances, sequential, ticks relative to default:
+
+| p, cap | up | down | ticks × median / p90 / max |
+|---|---:|---:|---|
+| 10, none | 18 | 2 | 1.64 / 8.4 / 42.4 |
+| 10, 100 | 18 | 2 | 1.64 / 3.9 / 24.6 |
+| 10, 500 | 18 | 2 | 1.64 / 8.4 / 29.1 |
+| 10, 2000 | 18 | 2 | 1.64 / 8.4 / 42.4 |
+| 50, none | 18 | 2 | 2.02 / 10.4 / 42.9 |
+| 50, 100 | 18 | 2 | 2.05 / 10.4 / 29.7 |
+| 50, 500 | 18 | 2 | 2.03 / 11.0 / 30.1 |
+| 50, 2000 | 18 | 2 | 2.02 / 10.4 / 42.9 |
+
+| instance | p10 none | p10 cap 100 | p10 cap 500 | p50 cap 100 | p50 cap 500 |
+|---|---:|---:|---:|---:|---:|
+| core2586-950 | 903.24 (14.5×) | 862.83 (3.9×) | 877.70 (10.5×) | 879.69 (7.0×) | 869.75 (5.1×) |
+| core2536-691 | 628 (3.1×) | 619 (2.9×) | 619 (2.9×) | 640 (5.7×) | 625 (3.4×) |
+| core4872-1529 | 1294 (1.8×) | 1388.25 (2.6×) | 1350 (2.2×) | 1446.82 (13.2×) | 1458.13 (11.0×) |
+| max1024.r | 239.52 (2.3×) | 236.82 (2.3×) | 239.52 (2.3×) | 240.82 (9.1×) | 241.65 (12.7×) |
+| addm4.r | 163.86 (5.6×) | 163.25 (2.3×) | 163.86 (5.6×) | 163.86 (7.1×) | 163.86 (9.1×) |
+| rail507 | 169.30 (42.4×) | 169.20 (24.6×) | 169.28 (29.1×) | 169.20 (29.7×) | 169.28 (30.1×) |
+
+Cap 2000 almost never triggers on this subset, so it reproduces no reduction.
+A small cap cuts the tail (p = 10, cap 100: p90 8.4× → 3.9×) at a small loss
+on core2586 and core2536, and it moves core4872 much higher: with fewer kept
+rows VAC reaches a different, better fixpoint there (1294 → 1388–1458). Every
+changed bound of p = 10, cap 100 and both p = 50 core4872 bounds are
+VeriPB-verified.
+

@@ -59,7 +59,7 @@
 //!   conflict, conflict analysis has already added the conflict row with
 //!   σ = +1.
 
-use crate::conflict::ReasonRows;
+use crate::conflict::{Direction, ReasonRows};
 use crate::constraint_slack::ConstraintSlack;
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::{ConflictKind, NUM_LEVELS, ROW_PROPS, enqueue_bc};
@@ -247,6 +247,10 @@ pub trait PropagatorKind {
     /// row alone does not imply it. Otherwise conflict analysis resolves it
     /// through the row, as a bound-consistency propagation.
     fn explained(&self, rule: u8) -> bool;
+
+    /// An EPT step of size `step` (approximately) applied `dir`, the direction
+    /// built by the last conflict analysis of the pass.
+    fn direction_applied(&mut self, _dir: &Direction, _step: f64) {}
 
     /// Explain an [explained](Self::explained) propagation `Family { rule,
     /// data }` of `pivot` (with its coefficient in the direction) on row `c`,
@@ -619,6 +623,13 @@ impl Propagators {
         reason: &mut ReasonRows<'_>,
     ) -> Option<()> {
         self.families.kinds[family as usize].explain(c, rule, data, pivot, end, reason)
+    }
+
+    /// An EPT step of size `step` (approximately) applied `dir`.
+    pub fn direction_applied(&mut self, dir: &Direction, step: f64) {
+        for kind in &mut self.families.kinds {
+            kind.direction_applied(dir, step);
+        }
     }
 
     /// The root closure was first built, or grew.

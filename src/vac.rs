@@ -4133,6 +4133,9 @@ pub fn vac_with_stats(
                             continue;
                         }
                         stats.ept_steps += 1;
+                        if !groups.is_empty() {
+                            groups.direction_applied(&dir, *k.numer() as f64 / *k.denom() as f64);
+                        }
                         if Dyadic::from_rational_exact(k).is_none() {
                             stats.nondyadic_steps += 1;
                         }
@@ -4229,6 +4232,12 @@ pub fn vac_with_stats(
                             continue;
                         }
                         apply_prepared_headroom_capped_effects(rc, &ept_buffers);
+                        if !groups.is_empty() {
+                            groups.direction_applied(
+                                &dir,
+                                *applied_k.numer() as f64 / *applied_k.denom() as f64,
+                            );
+                        }
                         if Dyadic::from_rational_exact(applied_k).is_none() {
                             stats.nondyadic_steps += 1;
                         }

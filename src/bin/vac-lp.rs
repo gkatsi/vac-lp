@@ -21,6 +21,11 @@
 //!   --no-nested-rows       Do not propagate rows derived from nested supports
 //!   --count-near-nesting   Also count row pairs one or two literals short of nesting
 //!   --near-nesting <m>     Also derive rows from pairs up to m literals short of nesting
+//!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
+//!                          within p% of the ticks
+//!   --fixpoint-free <n>    ... plus n times the cost of the first such detection (default 4)
+//!   --fixpoint-cap <n>     Reduce the rows found at fixpoints to the most active half past n (default 100, 0 never)
+//!   --fixpoint-cap-growth <n>  Raise that cap by n at each reduction (default 15)
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
 //!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
@@ -577,6 +582,41 @@ fn main() {
                     limits.near_missing = m;
                 }
             }
+            "--fixpoint-nesting" => {
+                i += 1;
+                let Some(p) = args.get(i).and_then(|v| v.parse::<u64>().ok()) else {
+                    eprintln!("error: --fixpoint-nesting requires a percentage of the ticks");
+                    std::process::exit(1);
+                };
+                if let Some(limits) = nested_rows.as_mut() {
+                    limits.fixpoint_percent = p;
+                }
+            }
+            "--fixpoint-free" => {
+                i += 1;
+                let Some(n) = args.get(i).and_then(|v| v.parse::<u64>().ok()) else {
+                    eprintln!("error: --fixpoint-free requires a count");
+                    std::process::exit(1);
+                };
+                if let Some(limits) = nested_rows.as_mut() {
+                    limits.fixpoint_free = n;
+                }
+            }
+            "--fixpoint-cap" | "--fixpoint-cap-growth" => {
+                let flag = args[i].clone();
+                i += 1;
+                let Some(n) = args.get(i).and_then(|v| v.parse::<u64>().ok()) else {
+                    eprintln!("error: {flag} requires a count");
+                    std::process::exit(1);
+                };
+                if let Some(limits) = nested_rows.as_mut() {
+                    if flag == "--fixpoint-cap" {
+                        limits.fixpoint_cap = n;
+                    } else {
+                        limits.fixpoint_cap_growth = n;
+                    }
+                }
+            }
             "--no-binary-tables" => {
                 binary_tables = false;
             }
@@ -808,6 +848,18 @@ fn main() {
             );
             eprintln!(
                 "  --near-nesting <m>    Also derive rows from pairs up to m literals short of nesting"
+            );
+            eprintln!(
+                "  --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root, within p% of the ticks"
+            );
+            eprintln!(
+                "  --fixpoint-free <n>   ... plus n times the cost of the first such detection (default 4)"
+            );
+            eprintln!(
+                "  --fixpoint-cap <n>    Reduce the rows found at fixpoints to the most active half past n (default 100, 0 never)"
+            );
+            eprintln!(
+                "  --fixpoint-cap-growth <n> Raise that cap by n at each reduction (default 15)"
             );
             eprintln!(
                 "  --table-cover         Explain a table's removed value by a cover of its tuples"
@@ -1228,6 +1280,22 @@ fn main() {
                     n.forcings,
                     n.conflicts
                 );
+                if n.fixpoint_detections > 0 {
+                    println!(
+                        "Fixpoint nesting: detections={} (productive {}, capped {}, skipped {}) rows={} (reductions {}, removed {}, kept {}) forcings={} conflicts={} ticks={}",
+                        n.fixpoint_detections,
+                        n.fixpoint_productive,
+                        n.fixpoint_capped,
+                        n.fixpoint_skipped,
+                        n.fixpoint_rows,
+                        n.fixpoint_reductions,
+                        n.fixpoint_removed,
+                        n.fixpoint_kept,
+                        n.fixpoint_forcings,
+                        n.fixpoint_conflicts,
+                        n.fixpoint_ticks
+                    );
+                }
                 if n.near_one + n.near_two + n.near_pairs > 0 {
                     println!(
                         "Near nesting: one={} two={} chained={}{}",
@@ -1388,7 +1456,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),
         format!(
-            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{}}}",
+            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{},\"fixpoint_detections\":{},\"fixpoint_productive\":{},\"fixpoint_capped\":{},\"fixpoint_skipped\":{},\"fixpoint_rows\":{},\"fixpoint_reductions\":{},\"fixpoint_removed\":{},\"fixpoint_kept\":{},\"fixpoint_forcings\":{},\"fixpoint_conflicts\":{},\"fixpoint_ticks\":{}}}",
             ctx.stats.nested.pairs,
             ctx.stats.nested.combinations,
             ctx.stats.nested.heads,
@@ -1400,7 +1468,18 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.nested.near_pairs,
             ctx.stats.nested.near_budget_exhausted,
             ctx.stats.nested.forcings,
-            ctx.stats.nested.conflicts
+            ctx.stats.nested.conflicts,
+            ctx.stats.nested.fixpoint_detections,
+            ctx.stats.nested.fixpoint_productive,
+            ctx.stats.nested.fixpoint_capped,
+            ctx.stats.nested.fixpoint_skipped,
+            ctx.stats.nested.fixpoint_rows,
+            ctx.stats.nested.fixpoint_reductions,
+            ctx.stats.nested.fixpoint_removed,
+            ctx.stats.nested.fixpoint_kept,
+            ctx.stats.nested.fixpoint_forcings,
+            ctx.stats.nested.fixpoint_conflicts,
+            ctx.stats.nested.fixpoint_ticks
         ),
         format!("\"vac_iterations\":{}", ctx.stats.conflict_analyses),
         format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),
