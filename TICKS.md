@@ -393,8 +393,9 @@ run is unaffected. Nothing in CI depends on a budget.
   rescale lands, do it **once, deliberately**, and re-derive the
   `probe_tick_budget` column in `instances/miplib-2017-interesting.csv`.
 - **The C++ FFI driver compares tick counts** against the native run and fails
-  loudly when built against different constants. Rebuild it with
-  `scripts/build_ffi_api_driver.sh`.
+  loudly when built against different constants. Its test rebuilds it with
+  `scripts/build_ffi_api_driver.sh` first; a driver run by hand
+  (`--ffi-driver`, `VAC_LP_FFI_API_DRIVER`) must be rebuilt the same way.
 - **Exact-tick assertions** in the test suite are computed from the constants
   rather than hardcoded, so they follow a re-fit automatically. If you add one,
   keep it that way.

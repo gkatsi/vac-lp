@@ -25,3 +25,6 @@
 /maxsat-2024-lp
 /evalgm
 /slurm-runs/
+
+# HiGHS writes its log to the working directory
+Highs.log

@@ -740,27 +740,39 @@ mod tests {
         ));
     }
 
-    /// The compiled C++ driver, if it has been built. CI images that skip
-    /// `build_ffi_api_driver.sh` do not have it, so the driver-backed test
-    /// reports a skip rather than a failure — the way the certified tests treat
-    /// a missing VeriPB.
+    /// The compiled C++ driver, rebuilt from the current source. The test
+    /// compares tick counts, so a driver left over from before a change to the
+    /// solver reports a mismatch that is only a stale build; rebuilding with
+    /// `build_ffi_api_driver.sh` costs about a second when nothing changed.
+    /// Without a C++ compiler the test reports a skip rather than a failure —
+    /// the way the certified tests treat a missing VeriPB. A path in
+    /// `VAC_LP_FFI_API_DRIVER` is used as given, without rebuilding.
     fn api_ffi_driver() -> Option<std::path::PathBuf> {
         if let Some(path) = std::env::var_os("VAC_LP_FFI_API_DRIVER") {
             let path = std::path::PathBuf::from(path);
             return path.exists().then_some(path);
         }
-        // Tests run with the crate directory as the working directory; the
-        // driver is built into the workspace target directory two levels up.
-        // Each backend has its own, because this test compares tick counts:
-        // a dyadic driver against a Rational native run reports a mismatch that
-        // is only a build mix-up. `build_ffi_api_driver.sh` writes them to the
-        // paths named here.
-        let path = if cfg!(feature = "dyadic") {
-            std::path::Path::new("../../target/release/vac-lp-api-ffi")
-        } else {
-            std::path::Path::new("../../target/rational/release/vac-lp-api-ffi")
-        };
-        path.exists().then(|| path.to_owned())
+        if Command::new("g++").arg("--version").output().is_err() {
+            return None;
+        }
+        // Each backend has its own driver, because a dyadic driver against a
+        // Rational native run also reports a mismatch that is only a build
+        // mix-up; with CARGO_FEATURE_ARGS set, the script builds from and
+        // writes to target/rational.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut build = Command::new("bash");
+        build.arg(root.join("scripts/build_ffi_api_driver.sh"));
+        if !cfg!(feature = "dyadic") {
+            build.env("CARGO_FEATURE_ARGS", "--no-default-features");
+        }
+        let output = build.output().expect("run build_ffi_api_driver.sh");
+        assert!(
+            output.status.success(),
+            "build_ffi_api_driver.sh failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let path = String::from_utf8(output.stdout).expect("driver path is UTF-8");
+        Some(path.trim().into())
     }
 
     /// Drive several bridged histories through the real C++ driver and require
