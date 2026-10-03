@@ -6056,3 +6056,74 @@ the drop in summed gain), domset_430 back to off, and small losses on KE_610,
 KE_680, KE_260, BA_RDC4 fibo, dalculus, 9symml. On the heart instances an
 empty free detection came before a productive one. VeriPB verifies the four
 new bounds.
+
+### `vac-calibrate` streams its traces; the calibration at 3G ticks (2026-10-03)
+
+The tick-calibration pass above (*Tick calibration*) had to stop at 500M ticks
+because seven traces at 3G took 22.5 GB and were OOM-killed. Two things held
+the trace in memory:
+
+- **The tool** decoded every trace into a `Vec` of events with a `String` name
+  each, cloned the charges to sort them, and kept a sample per region
+  occurrence for the fits: ~210 bytes per event. It now reads one packet at a
+  time and folds each event into running sums. The per-charge-point and
+  per-region fits keep co-moments (Welford), and the joint work fit keeps
+  `XᵀX`/`Xᵀy`, from which `‖y − Xβ‖²` follows. Memory depends on the number of
+  charge points and region paths only. On the same three recorded traces
+  (5.8 M events) the report is identical to the old tool's, at 4.3 MB instead
+  of 1.24 GB and 1.2 s instead of 7.3 s; over the 5.1 GB of 3G traces below it
+  peaks at 4.3 MB.
+- **The solver's writer** grew one `Vec<TraceEvent>` (56 B per event, up to
+  twice that in capacity) and then encoded the whole trace into a second
+  buffer before writing it. It now stores events in 64 k-event chunks and
+  encodes straight to a `BufWriter`, reusing its packet buffers rather than
+  allocating five per event. Peak RSS for `problem.lp` at 400M ticks fell from
+  903 MB to 432 MB; at 1.9 G ticks (22 M events) a traced solve takes 1.36 GB
+  against 150 MB untraced, and 4.5 s against 8.6 s before the buffer reuse
+  (1.7 s untraced). The chunks also remove a measurement artefact:
+  each doubling of the single buffer copied the whole trace inside whichever
+  region charged next, and the trace reported that copy as the region's time.
+
+Also new: `--trace-dir` (the default temporary directory is a tmpfs here, so
+the trace sat in RAM), `--keep-traces`, `.pftrace` inputs analysed without a
+run, and per-trace breakdowns of each finding labelled by instance with its
+self time.
+
+**The calibration at 3G.** Same seven instances, `--tick-budget 3000000000`,
+quiet machine (load < 2), solves capped at 10 GB. Two runs; `problem.lp`
+completes at 1.89 G ticks and `505` at 22 M, the others stop at the budget.
+
+| instance | ns/tick at 500M | 3G, run 1 | 3G, run 2 |
+|---|---:|---:|---:|
+| `problem.lp` | 1.110 | 1.151 | 1.200 |
+| `505` | 1.598 | 1.555 | 1.510 |
+| `graph06` | 1.036 | 1.008 | 1.023 |
+| `scen06` | 1.046 | 0.976 | 0.945 |
+| `graph11` | 1.147 | 1.329 | 1.252 |
+| `scen08` | 1.286 | 1.614 | 1.414 |
+| `scen07` | 1.152 | 1.259 | 1.208 |
+
+The calibration holds: spread 1.7× / 1.6× against 1.54× at 500M, inside the
+3× band, so no constant is re-priced. The longer runs read 5–25% higher on `graph11`,
+`scen08` and `scen07`, but the two 3G runs differ by up to 12% from each other
+on the same instance, so the drift is barely resolved. The coverage gap is 5.3–5.4%, down from 17.8%: the gap is mostly fixed
+per-solve cost (`solve`, `vac`, `build_csc`), which a longer run amortises.
+
+Four regions are flagged at 3G:
+
+- **`propagation` DISPERSED** — 1.09× its trace average on `problem.lp`
+  (980 ms self), 8–27× on every WCSP (90–118 ms self on `graph11`, `scen08`,
+  `scen07`). On WCSP its self time is the loop around 717 k `table_propagate`
+  entries on `graph11` (116 ms self, 11.6 M ticks): ~160 ns per child entry
+  that nothing charges. Part of that is likely tracing itself — a closing
+  slice's event is recorded after its timestamp, so its cost lands in the
+  parent — and part per-group dispatch. **Not measured apart**; doing that
+  needs a run with the child scope removed.
+- **`nested_index` DISPERSED** — 1.16× on `problem.lp`, 11–16× on every WCSP
+  (6–29 ms each). The nested-support family (bc37d7dd) postdates the last
+  calibration.
+- **`nested_search` DISPERSED** — two traces only, 11 ms in all.
+- **`ca_resolution_loop` MISPRICED** 3.2× — under-priced on every trace
+  (2.2–5.3×), so a constant, not a shape; 83 ms of 16.5 s.
+
+None moves the per-instance spread out of the band. Recorded, not re-priced.

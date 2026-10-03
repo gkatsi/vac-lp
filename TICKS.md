@@ -40,6 +40,22 @@ Tracing is always compiled in. With no trace installed a region costs two
 relaxed atomic loads and a charge costs one TLS read plus a `RefCell` borrow,
 ~3–5 ns; measured end-to-end as within noise (*Tick coverage measurement*).
 
+### Running it
+
+`vac-calibrate` streams each trace and keeps only running sums, so its own
+memory does not grow with the trace (4 MB over 5 GB of traces). What does grow
+is the trace: about 90 bytes per event on disk, and ~56 bytes per event inside
+the solver until it exits — 1.36 GB RSS for `problem.lp` at 1.9 G ticks,
+against 150 MB untraced. So:
+
+- Pass `--trace-dir` on a disk. The default is the system temporary directory,
+  which on a tmpfs puts the whole trace in RAM.
+- Keep a memory cap on the solves (`systemd-run --user --scope -p MemoryMax=10G
+  -p MemorySwapMax=0`) and run nothing else alongside: rates are wall-clock.
+- `--keep-traces` keeps each trace as `<instance>.pftrace`; a `.pftrace` given
+  as an input is analysed without running anything, so a set of traces can be
+  re-read, subset or analysed singly after one measured run.
+
 ## Adding a charge point
 
 1. Pick cost constants in `ticks.rs` (`ALPHA` = per-item, `BETA` = fixed

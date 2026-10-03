@@ -29,11 +29,20 @@
 //! is checked against the run's average and, across several traces, against
 //! itself; both are flagged at `--rate-threshold`.
 //!
+//! **Memory.** Every analysis above is a sum, so the traces are streamed: each
+//! event is folded into per-charge-point and per-region accumulators as it is
+//! read and then dropped, and the tool's memory is bounded by the number of
+//! distinct charge points and region paths, not by the length of the trace. The
+//! regressions keep their sufficient statistics (co-moments, and `XᵀX`/`Xᵀy` for
+//! the joint fit) rather than their samples. Holding the parsed traces instead
+//! cost ~210 bytes per event and took the machine down at a 3G-tick budget.
+//!
 //! Usage:
 //!   vac-calibrate [--binary <path>] [--threshold <f64>]
 //!                 [--gap-threshold <f64>] [--min-gap-ms <f64>] <instances...>
 
 use std::collections::HashMap;
+use std::io::{self, BufRead, Read};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Instant;
@@ -51,7 +60,9 @@ pub enum EventKind {
     SliceEnd,
 }
 
-/// A single event parsed from a pftrace file.
+/// A single event parsed from a pftrace file, with its name spelled out. The
+/// analyses consume [`RawEvent`]s; this form is for building and inspecting
+/// small traces.
 #[derive(Debug, Clone)]
 pub struct CalibrationEvent {
     pub kind: EventKind,
@@ -67,6 +78,41 @@ pub struct CalibrationEvent {
     pub items: u64,
 }
 
+/// An event as the streaming analysis consumes it: the name interned in a
+/// [`Names`] table. A trace repeats a handful of names tens of millions of
+/// times, and a `String` per event was most of what the tool used to hold.
+#[derive(Debug, Clone, Copy)]
+pub struct RawEvent {
+    pub kind: EventKind,
+    pub name: u32,
+    pub timestamp_ns: u64,
+    pub tick_amount: u64,
+    pub items: u64,
+}
+
+/// Interned event names: charge points and regions alike.
+#[derive(Debug, Default)]
+pub struct Names {
+    ids: HashMap<Box<[u8]>, u32>,
+    names: Vec<String>,
+}
+
+impl Names {
+    pub fn intern(&mut self, bytes: &[u8]) -> u32 {
+        if let Some(&id) = self.ids.get(bytes) {
+            return id;
+        }
+        let id = self.names.len() as u32;
+        self.names.push(String::from_utf8_lossy(bytes).into_owned());
+        self.ids.insert(bytes.into(), id);
+        id
+    }
+
+    pub fn get(&self, id: u32) -> &str {
+        &self.names[id as usize]
+    }
+}
+
 /// A region's measured cost, in nanoseconds, per charge call and per work item.
 #[derive(Debug, Clone)]
 pub struct WorkFit {
@@ -79,18 +125,6 @@ pub struct WorkFit {
     /// single per-item cost, and this is what replaces the pooled figure there.
     pub per_point_ns: Vec<(String, f64)>,
     pub r_squared: f64,
-}
-
-/// One occurrence of a region: what it cost, and the work its charge points
-/// reported while it ran.
-#[derive(Debug, Clone)]
-pub struct WorkSample {
-    pub calls: f64,
-    /// Items pooled over every charge point — the regressor the single-point fit
-    /// uses, and the blend the multi-point fit replaces.
-    pub items: f64,
-    pub self_ns: f64,
-    pub items_by_point: Vec<(String, f64)>,
 }
 
 /// Per-charge-point statistics from regression.
@@ -115,51 +149,126 @@ pub struct CalibrationReport {
     pub threshold: f64,
 }
 
-// ── pftrace parser ────────────────────────────────────────────────────────────
+// ── pftrace reader ────────────────────────────────────────────────────────────
 
-/// Parse a pftrace file and return all tick-charge events.
-///
-/// The pftrace format (Perfetto protobuf) is decoded with a minimal hand-rolled
-/// reader that mirrors the encoder in `src/trace.rs`.
+/// Decode a whole in-memory pftrace. A convenience for small traces; the tool
+/// itself reads through [`TraceReader`] and never holds a trace.
 pub fn parse_pftrace(data: &[u8]) -> Vec<CalibrationEvent> {
+    let mut names = Names::default();
+    let mut reader = TraceReader::new(data);
     let mut events = Vec::new();
-    let mut pos = 0;
-
-    while pos < data.len() {
-        // Outer Trace: repeated field 1 (TracePacket, length-delimited).
-        let (field, wire_type, p) = match read_tag(data, pos) {
-            Some(x) => x,
-            None => break,
-        };
-        pos = p;
-
-        if wire_type == 2 {
-            let (pkt_data, p) = match read_length_delimited(data, pos) {
-                Some(x) => x,
-                None => break,
-            };
-            pos = p;
-
-            if field == 1 {
-                // TracePacket
-                if let Some(ev) = parse_packet(pkt_data) {
-                    events.push(ev);
-                }
-            }
-        } else {
-            // Skip unknown field.
-            pos = match skip_field(data, pos, wire_type) {
-                Some(p) => p,
-                None => break,
-            };
-        }
+    while let Ok(Some(ev)) = reader.next_event(&mut names) {
+        events.push(CalibrationEvent {
+            kind: ev.kind,
+            name: names.get(ev.name).to_string(),
+            timestamp_ns: ev.timestamp_ns,
+            tick_amount: ev.tick_amount,
+            items: ev.items,
+        });
     }
-
     events
 }
 
-/// Try to extract a `CalibrationEvent` from a TracePacket body.
-fn parse_packet(data: &[u8]) -> Option<CalibrationEvent> {
+/// Streaming decoder for the Perfetto protobuf the solver writes, mirroring the
+/// encoder in `src/trace.rs`. It holds one packet at a time.
+pub struct TraceReader<R> {
+    input: R,
+    packet: Vec<u8>,
+    /// The input ended inside a packet rather than between two — a solver
+    /// killed while writing, or a file still being copied. Everything before
+    /// the cut has been delivered.
+    pub incomplete: bool,
+}
+
+impl<R: BufRead> TraceReader<R> {
+    pub fn new(input: R) -> Self {
+        TraceReader {
+            input,
+            packet: Vec::new(),
+            incomplete: false,
+        }
+    }
+
+    /// The next charge or slice event, or `None` at the end of the trace.
+    /// Packets that are not track events (the track descriptor) are skipped.
+    pub fn next_event(&mut self, names: &mut Names) -> io::Result<Option<RawEvent>> {
+        loop {
+            // A clean end of trace is an end of input exactly here.
+            let Some(tag) = self.read_varint(true)? else {
+                return Ok(None);
+            };
+            let field = tag >> 3;
+            let wire_type = tag & 0x7;
+            let complete = match wire_type {
+                0 => self.read_varint(false)?.is_some(),
+                1 => self.skip(8)?,
+                5 => self.skip(4)?,
+                2 => {
+                    let Some(len) = self.read_varint(false)? else {
+                        return Ok(None);
+                    };
+                    if field != 1 {
+                        self.skip(len)?
+                    } else {
+                        self.packet.resize(len as usize, 0);
+                        match self.input.read_exact(&mut self.packet) {
+                            Ok(()) => {
+                                if let Some(ev) = parse_packet(&self.packet, names) {
+                                    return Ok(Some(ev));
+                                }
+                                true
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                // Groups are not part of the format; nothing after one can be
+                // framed.
+                _ => false,
+            };
+            if !complete {
+                self.incomplete = true;
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Read a varint. `None` at end of input; an end of input after the first
+    /// byte, or anywhere but at a packet boundary (`at_boundary`), marks the
+    /// trace incomplete.
+    fn read_varint(&mut self, at_boundary: bool) -> io::Result<Option<u64>> {
+        let mut value: u64 = 0;
+        let mut shift = 0u32;
+        loop {
+            let Some(&b) = self.input.fill_buf()?.first() else {
+                if shift > 0 || !at_boundary {
+                    self.incomplete = true;
+                }
+                return Ok(None);
+            };
+            self.input.consume(1);
+            value |= ((b & 0x7F) as u64) << shift;
+            if b & 0x80 == 0 {
+                return Ok(Some(value));
+            }
+            shift += 7;
+            if shift >= 64 {
+                self.incomplete = true;
+                return Ok(None); // overflow
+            }
+        }
+    }
+
+    /// Skip `n` bytes; false when the input ends first.
+    fn skip(&mut self, n: u64) -> io::Result<bool> {
+        let skipped = io::copy(&mut (&mut self.input).take(n), &mut io::sink())?;
+        Ok(skipped == n)
+    }
+}
+
+/// Try to extract an event from a TracePacket body.
+fn parse_packet(data: &[u8], names: &mut Names) -> Option<RawEvent> {
     let mut timestamp_ns: Option<u64> = None;
     let mut track_event: Option<&[u8]> = None;
     let mut pos = 0;
@@ -192,9 +301,9 @@ fn parse_packet(data: &[u8]) -> Option<CalibrationEvent> {
 
     let (name, kind, tick_amount, items) = parse_track_event(te_data)?;
     let is_instant = kind == EventKind::Instant;
-    Some(CalibrationEvent {
+    Some(RawEvent {
         kind,
-        name,
+        name: names.intern(name),
         timestamp_ns: ts,
         // A slice boundary charges nothing; only an instant carries ticks.
         tick_amount: if is_instant { tick_amount } else { 0 },
@@ -202,13 +311,13 @@ fn parse_packet(data: &[u8]) -> Option<CalibrationEvent> {
     })
 }
 
-/// Extract (name, kind, tick_amount) from a TrackEvent body.
+/// Extract (name, kind, tick_amount, items) from a TrackEvent body.
 ///
 /// A packet with no recognised `type` is skipped rather than guessed at: the
 /// span tree is built by matching begin/end pairs, and an event of unknown
 /// polarity would corrupt the nesting for everything after it.
-fn parse_track_event(data: &[u8]) -> Option<(String, EventKind, u64, u64)> {
-    let mut name: Option<String> = None;
+fn parse_track_event(data: &[u8]) -> Option<(&[u8], EventKind, u64, u64)> {
+    let mut name: Option<&[u8]> = None;
     let mut kind: Option<EventKind> = None;
     let mut tick_amount: u64 = 0;
     let mut items: u64 = 0;
@@ -233,17 +342,16 @@ fn parse_track_event(data: &[u8]) -> Option<(String, EventKind, u64, u64)> {
             (23, 2) => {
                 // Event name (string)
                 let (bytes, p) = read_length_delimited(data, pos)?;
-                name = Some(String::from_utf8_lossy(bytes).into_owned());
+                name = Some(bytes);
                 pos = p;
             }
             (4, 2) => {
                 // DebugAnnotation
                 let (da_data, p) = read_length_delimited(data, pos)?;
-                if let Some(v) = parse_debug_annotation_named(da_data, "tick_amount") {
-                    tick_amount = v;
-                }
-                if let Some(v) = parse_debug_annotation_named(da_data, "items") {
-                    items = v;
+                match parse_debug_annotation(da_data) {
+                    Some((b"tick_amount", v)) => tick_amount = v,
+                    Some((b"items", v)) => items = v,
+                    _ => {}
                 }
                 pos = p;
             }
@@ -256,10 +364,10 @@ fn parse_track_event(data: &[u8]) -> Option<(String, EventKind, u64, u64)> {
     Some((name?, kind?, tick_amount, items))
 }
 
-/// Extract a named uint_value from a DebugAnnotation. Returns `None` when the
-/// annotation carries a different name (e.g. "tick_total") or no value.
-fn parse_debug_annotation_named(data: &[u8], want: &str) -> Option<u64> {
-    let mut da_name: Option<String> = None;
+/// Extract `(name, uint_value)` from a DebugAnnotation; `None` when it lacks
+/// either.
+fn parse_debug_annotation(data: &[u8]) -> Option<(&[u8], u64)> {
+    let mut da_name: Option<&[u8]> = None;
     let mut da_value: Option<u64> = None;
     let mut pos = 0;
 
@@ -271,7 +379,7 @@ fn parse_debug_annotation_named(data: &[u8], want: &str) -> Option<u64> {
             (6, 2) => {
                 // name
                 let (bytes, p) = read_length_delimited(data, pos)?;
-                da_name = Some(String::from_utf8_lossy(bytes).into_owned());
+                da_name = Some(bytes);
                 pos = p;
             }
             (4, 0) => {
@@ -286,11 +394,7 @@ fn parse_debug_annotation_named(data: &[u8], want: &str) -> Option<u64> {
         }
     }
 
-    if da_name.as_deref() == Some(want) {
-        da_value
-    } else {
-        None
-    }
+    Some((da_name?, da_value?))
 }
 
 // ── Protobuf decoding primitives ──────────────────────────────────────────────
@@ -345,123 +449,164 @@ fn skip_field(data: &[u8], pos: usize, wire_type: u8) -> Option<usize> {
 
 // ── Linear regression ─────────────────────────────────────────────────────────
 
+/// Running least-squares fit of `y` on `x`, kept as co-moments (Welford) so it
+/// needs no samples and does not lose the variance to cancellation the way raw
+/// sums of squares would over millions of points.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OnlineRegression {
+    pub n: u64,
+    pub mean_x: f64,
+    pub mean_y: f64,
+    /// `Σ (x − x̄)²`, `Σ (x − x̄)(y − ȳ)`, `Σ (y − ȳ)²`.
+    pub sxx: f64,
+    pub sxy: f64,
+    pub syy: f64,
+}
+
+impl OnlineRegression {
+    pub fn push(&mut self, x: f64, y: f64) {
+        self.n += 1;
+        let n = self.n as f64;
+        let dx = x - self.mean_x;
+        let dy = y - self.mean_y;
+        self.mean_x += dx / n;
+        self.mean_y += dy / n;
+        self.sxx += dx * (x - self.mean_x);
+        self.syy += dy * (y - self.mean_y);
+        self.sxy += dx * (y - self.mean_y);
+    }
+
+    /// (slope α, intercept β, R²); (0, 0, 0) for fewer than 2 points, and a
+    /// zero slope and R² when either variable is constant.
+    pub fn fit(&self) -> (f64, f64, f64) {
+        if self.n < 2 {
+            return (0.0, 0.0, 0.0);
+        }
+        if self.sxx == 0.0 || self.syy == 0.0 {
+            return (0.0, self.mean_y, 0.0);
+        }
+        let slope = self.sxy / self.sxx;
+        let intercept = self.mean_y - slope * self.mean_x;
+        let r_squared = (self.sxy * self.sxy) / (self.sxx * self.syy);
+        (slope, intercept, r_squared)
+    }
+}
+
 /// Ordinary least-squares: returns (slope α, intercept β, R²).
 /// `pairs` is `(x, y)` where x = tick_amount, y = wall_time_ns_delta.
 /// Returns (0, 0, 0) for < 2 points.
 pub fn linear_regression(pairs: &[(f64, f64)]) -> (f64, f64, f64) {
-    let n = pairs.len();
-    if n < 2 {
-        return (0.0, 0.0, 0.0);
+    let mut reg = OnlineRegression::default();
+    for &(x, y) in pairs {
+        reg.push(x, y);
     }
-
-    let n_f = n as f64;
-    let mean_x = pairs.iter().map(|(x, _)| x).sum::<f64>() / n_f;
-    let mean_y = pairs.iter().map(|(_, y)| y).sum::<f64>() / n_f;
-
-    let ss_xx: f64 = pairs.iter().map(|(x, _)| (x - mean_x).powi(2)).sum();
-    let ss_xy: f64 = pairs.iter().map(|(x, y)| (x - mean_x) * (y - mean_y)).sum();
-    let ss_yy: f64 = pairs.iter().map(|(_, y)| (y - mean_y).powi(2)).sum();
-
-    if ss_xx == 0.0 || ss_yy == 0.0 {
-        return (0.0, mean_y, 0.0);
-    }
-
-    let slope = ss_xy / ss_xx;
-    let intercept = mean_y - slope * mean_x;
-    let r_squared = (ss_xy * ss_xy) / (ss_xx * ss_yy);
-
-    (slope, intercept, r_squared)
+    reg.fit()
 }
 
-// ── Calibration ───────────────────────────────────────────────────────────────
-
-/// Analyse the charge points of a single trace (see `calibrate_traces`).
-pub fn calibrate(events: &[CalibrationEvent], threshold: f64) -> CalibrationReport {
-    calibrate_traces(std::slice::from_ref(&events.to_vec()), threshold)
+/// Sufficient statistics for the joint work fit of one region: the normal
+/// equations `XᵀX β = Xᵀy` with regressors `[calls, items of each charge
+/// point]`, accumulated one occurrence at a time. Regressors are numbered in the
+/// order their charge point first appears; [`Analyzer::finish`] re-orders them
+/// by name.
+#[derive(Debug, Clone, Default)]
+pub struct WorkStats {
+    /// Occurrences accumulated — the rows of `X`.
+    pub n: u64,
+    /// Charge point of each item regressor (index 1 onwards).
+    pub points: Vec<String>,
+    pub xtx: Vec<Vec<f64>>,
+    pub xty: Vec<f64>,
+    /// `Σ y²`, the uncentred total the R² is taken against.
+    pub yy: f64,
+    /// Items each charge point reported, summed over occurrences.
+    pub items: Vec<f64>,
 }
 
-/// Analyse events from one or more trace files and produce a calibration report.
-///
-/// For each charge point:
-/// - Compute wall_time_delta[i] = timestamp[i] - timestamp[i-1] (per trace).
-/// - Collect (tick_amount, wall_time_delta) per charge-point name.
-/// - Run linear regression.
-///
-/// Traces stay separate for the delta computation: each trace's clock starts at
-/// its own `set_trace_output`, so a delta taken across a file boundary would
-/// measure the difference between two unrelated clocks.
-pub fn calibrate_traces(traces: &[Vec<CalibrationEvent>], threshold: f64) -> CalibrationReport {
-    // Only charge instants take part in the regression. Slice boundaries carry
-    // no ticks, and letting them split the intervals would hand each charge a
-    // wall time truncated at the nearest span boundary.
-    let mut sorted: Vec<CalibrationEvent> = Vec::new();
-    let mut deltas: Vec<(&CalibrationEvent, u64)> = Vec::new();
-    for trace in traces {
-        let mut charges: Vec<CalibrationEvent> = trace
-            .iter()
-            .filter(|e| e.kind == EventKind::Instant)
-            .cloned()
-            .collect();
-        charges.sort_by_key(|e| e.timestamp_ns);
-        sorted.append(&mut charges);
-    }
-    // Deltas are computed per trace, so restart the clock at each trace's first
-    // event. `sorted` holds the traces back to back in input order.
-    let mut offset = 0usize;
-    for trace in traces {
-        let n = trace
-            .iter()
-            .filter(|e| e.kind == EventKind::Instant)
-            .count();
-        let mut prev_ts = 0u64;
-        for ev in &sorted[offset..offset + n] {
-            deltas.push((ev, ev.timestamp_ns.saturating_sub(prev_ts)));
-            prev_ts = ev.timestamp_ns;
+/// As [`WorkStats`], with charge points still interned.
+#[derive(Debug, Clone)]
+struct WorkAcc {
+    n: u64,
+    points: Vec<u32>,
+    xtx: Vec<Vec<f64>>,
+    xty: Vec<f64>,
+    yy: f64,
+    items: Vec<f64>,
+    /// Scratch: one occurrence's regressor row.
+    x: Vec<f64>,
+}
+
+impl WorkAcc {
+    fn new() -> Self {
+        WorkAcc {
+            n: 0,
+            points: Vec::new(),
+            xtx: vec![vec![0.0]],
+            xty: vec![0.0],
+            yy: 0.0,
+            items: Vec::new(),
+            x: Vec::new(),
         }
-        offset += n;
     }
 
-    // Group (tick_amount, wall_time_delta) pairs by charge-point name.
-    let mut groups: HashMap<&str, Vec<(f64, f64)>> = HashMap::new();
-    for (ev, delta) in &deltas {
-        groups
-            .entry(&ev.name)
-            .or_default()
-            .push((ev.tick_amount as f64, *delta as f64));
+    fn regressor(&mut self, point: u32) -> usize {
+        if let Some(i) = self.points.iter().position(|&p| p == point) {
+            return i + 1;
+        }
+        self.points.push(point);
+        self.items.push(0.0);
+        for row in &mut self.xtx {
+            row.push(0.0);
+        }
+        self.xtx.push(vec![0.0; self.points.len() + 1]);
+        self.xty.push(0.0);
+        self.points.len()
     }
 
-    // Per-charge-point stats.
-    let mut charge_points: Vec<ChargePointStats> = groups
-        .iter()
-        .map(|(&name, pairs)| {
-            let (slope, _, r2) = linear_regression(pairs);
-            let total_ticks: u64 = sorted
-                .iter()
-                .filter(|e| e.name == name)
-                .map(|e| e.tick_amount)
-                .sum();
-            let total_time_ns: u64 = deltas
-                .iter()
-                .filter(|(e, _)| e.name == name)
-                .map(|(_, dt)| *dt)
-                .sum();
-            ChargePointStats {
-                name: name.to_string(),
-                count: pairs.len(),
-                total_ticks,
-                total_time_ns,
-                slope_ns_per_tick: slope,
-                r_squared: r2,
-                ok: r2 >= threshold,
+    fn push(&mut self, calls: f64, by_point: &[OpenCharge], self_ns: f64) {
+        for c in by_point {
+            self.regressor(c.point);
+        }
+        let k = self.points.len() + 1;
+        self.x.clear();
+        self.x.resize(k, 0.0);
+        self.x[0] = calls;
+        for c in by_point {
+            let i = 1 + self.points.iter().position(|&p| p == c.point).unwrap();
+            self.x[i] = c.items as f64;
+            self.items[i - 1] += c.items as f64;
+        }
+        for i in 0..k {
+            for j in 0..k {
+                self.xtx[i][j] += self.x[i] * self.x[j];
             }
-        })
-        .collect();
+            self.xty[i] += self.x[i] * self_ns;
+        }
+        self.yy += self_ns * self_ns;
+        self.n += 1;
+    }
 
-    charge_points.sort_by(|a, b| a.name.cmp(&b.name));
-
-    CalibrationReport {
-        charge_points,
-        threshold,
+    /// Resolve names, ordering the item regressors by them.
+    fn resolve(&self, names: &Names) -> WorkStats {
+        let mut order: Vec<usize> = (0..self.points.len()).collect();
+        order.sort_by(|&a, &b| names.get(self.points[a]).cmp(names.get(self.points[b])));
+        // Regressor indices in the new order: calls first, then points by name.
+        let idx: Vec<usize> = std::iter::once(0)
+            .chain(order.iter().map(|&p| p + 1))
+            .collect();
+        WorkStats {
+            n: self.n,
+            points: order
+                .iter()
+                .map(|&p| names.get(self.points[p]).to_string())
+                .collect(),
+            xtx: idx
+                .iter()
+                .map(|&i| idx.iter().map(|&j| self.xtx[i][j]).collect())
+                .collect(),
+            xty: idx.iter().map(|&i| self.xty[i]).collect(),
+            yy: self.yy,
+            items: order.iter().map(|&p| self.items[p]).collect(),
+        }
     }
 }
 
@@ -484,15 +629,14 @@ pub struct SpanStats {
     pub self_ticks: u64,
     /// Ticks charged anywhere in this span's subtree.
     pub subtree_ticks: u64,
-    /// One `(subtree_ticks, duration_ns)` sample per occurrence, for the fit
-    /// below. Regions are coarse, so this stays small — thousands of entries at
-    /// most, against millions of charge instants.
-    pub samples: Vec<(f64, f64)>,
-    /// One `(charge_calls, items, duration_ns)` sample per occurrence. This is
-    /// the *work* fit: regressing duration on counts the solver actually
-    /// reported recovers a charge point's constants in nanoseconds directly,
-    /// instead of dividing `tick_amount` by the constant under test.
-    pub work_samples: Vec<WorkSample>,
+    /// Running fit of each occurrence's duration on the ticks charged in its
+    /// subtree, for [`tick_fit`](Self::tick_fit).
+    pub tick_samples: OnlineRegression,
+    /// The *work* fit's normal equations: self time regressed on the charge
+    /// calls and item counts the solver reported, one row per occurrence. This
+    /// recovers a charge point's constants in nanoseconds directly, instead of
+    /// dividing `tick_amount` by the constant under test.
+    pub work: WorkStats,
     /// Charge instants recorded directly in this region, and the work counts
     /// they reported, summed over occurrences.
     pub self_charge_calls: u64,
@@ -550,13 +694,13 @@ impl SpanStats {
     /// only the constant is mis-scaled, while a low R² means the formula is
     /// missing a term and no constant will fix it.
     pub fn tick_fit(&self) -> Option<(f64, f64)> {
-        if self.self_ticks == 0 || self.samples.len() < 2 || !self.fit_is_meaningful() {
+        if self.self_ticks == 0 || self.tick_samples.n < 2 || !self.fit_is_meaningful() {
             return None;
         }
         if !self.tick_regressor_varies() {
             return None;
         }
-        let (slope, _, r2) = linear_regression(&self.samples);
+        let (slope, _, r2) = self.tick_samples.fit();
         Some((slope, r2))
     }
 
@@ -575,21 +719,12 @@ impl SpanStats {
     /// through its determinant test; the rate fit needs it too, or it reports a
     /// missing term wherever the work per call is simply constant.
     pub fn tick_regressor_cv(&self) -> Option<f64> {
-        if self.samples.len() < 2 {
+        let s = &self.tick_samples;
+        if s.n < 2 || s.mean_x <= 0.0 {
             return None;
         }
-        let n = self.samples.len() as f64;
-        let mean = self.samples.iter().map(|&(x, _)| x).sum::<f64>() / n;
-        if mean <= 0.0 {
-            return None;
-        }
-        let var = self
-            .samples
-            .iter()
-            .map(|&(x, _)| (x - mean) * (x - mean))
-            .sum::<f64>()
-            / n;
-        Some(var.sqrt() / mean)
+        let var = s.sxx / s.n as f64;
+        Some(var.sqrt() / s.mean_x)
     }
 
     /// Whether the per-occurrence tick charge varies enough for a fit to mean
@@ -602,51 +737,33 @@ impl SpanStats {
     }
 
     /// Least-squares fit of this region's self time onto the work its charge
-    /// points reported: `self_ns ≈ per_call · calls + per_item · items`.
+    /// points reported: `self_ns ≈ per_call · calls + Σ per_item_p · items_p`.
     ///
     /// The coefficients are nanoseconds, and they are what the tick constants
     /// should be proportional to — `BETA` tracks `per_call`, `ALPHA` tracks
     /// `per_item`. Unlike the ns/tick rate, this does not presuppose the current
     /// constants are right: it reads the counts the solver reported and asks
     /// what they cost. Returns `None` unless the region reports item counts and
-    /// the two regressors are actually distinguishable — if every occurrence has
+    /// the regressors are actually distinguishable — if every occurrence has
     /// the same items-per-call ratio the system is collinear and only their sum
     /// is identifiable, in which case reporting two coefficients would be
     /// inventing precision.
     pub fn work_fit(&self) -> Option<WorkFit> {
-        if self.self_items == 0 || self.work_samples.len() < 3 || !self.fit_is_meaningful() {
+        let w = &self.work;
+        if self.self_items == 0 || w.n < 3 || !self.fit_is_meaningful() {
             return None;
         }
         // Regressors: the call count, then one item count per charge point. A
         // region with a single charge point is the old two-regressor fit; a
         // region with several is what used to be reported as one pooled
         // `ns/item` that fitted no constant in it.
-        let mut names: Vec<String> = self.ticks_by_charge.keys().cloned().collect();
-        names.sort();
-        let rows: Vec<(Vec<f64>, f64)> = self
-            .work_samples
-            .iter()
-            .map(|s| {
-                let mut x = Vec::with_capacity(names.len() + 1);
-                x.push(s.calls);
-                for name in &names {
-                    x.push(
-                        s.items_by_point
-                            .iter()
-                            .find(|(n, _)| n == name)
-                            .map(|(_, v)| *v)
-                            .unwrap_or(0.0),
-                    );
-                }
-                (x, s.self_ns)
-            })
-            .collect();
         // No intercept: the region is entered many times, and a constant term
         // would just absorb the per-call cost.
-        let beta = solve_normal_equations(&rows)?;
+        let beta = solve_normal_equations(&w.xtx, &w.xty, w.n)?;
 
         let per_call = beta[0];
-        let per_point: Vec<(String, f64)> = names
+        let per_point: Vec<(String, f64)> = w
+            .points
             .iter()
             .cloned()
             .zip(beta[1..].iter().copied())
@@ -662,34 +779,23 @@ impl SpanStats {
             if total > 0.0 {
                 per_point
                     .iter()
-                    .map(|(name, c)| {
-                        let items: f64 = self
-                            .work_samples
-                            .iter()
-                            .filter_map(|s| {
-                                s.items_by_point
-                                    .iter()
-                                    .find(|(n, _)| n == name)
-                                    .map(|(_, v)| *v)
-                            })
-                            .sum();
-                        c * items / total
-                    })
+                    .zip(&w.items)
+                    .map(|((_, c), items)| c * items / total)
                     .sum()
             } else {
                 0.0
             }
         };
 
-        let sdd: f64 = rows.iter().map(|(_, d)| d * d).sum();
-        let ss_res: f64 = rows
-            .iter()
-            .map(|(x, d)| {
-                let e = d - x.iter().zip(&beta).map(|(xi, bi)| xi * bi).sum::<f64>();
-                e * e
-            })
+        // Residual sum of squares from the normal equations:
+        // ‖y − Xβ‖² = yᵀy − 2βᵀXᵀy + βᵀXᵀXβ.
+        let k = beta.len();
+        let bxty: f64 = (0..k).map(|i| beta[i] * w.xty[i]).sum();
+        let bxtxb: f64 = (0..k)
+            .map(|i| beta[i] * (0..k).map(|j| w.xtx[i][j] * beta[j]).sum::<f64>())
             .sum();
-        let r2 = if sdd > 0.0 { 1.0 - ss_res / sdd } else { 0.0 };
+        let ss_res = (w.yy - 2.0 * bxty + bxtxb).max(0.0);
+        let r2 = if w.yy > 0.0 { 1.0 - ss_res / w.yy } else { 0.0 };
         Some(WorkFit {
             per_call_ns: per_call,
             per_item_ns: per_item,
@@ -802,6 +908,9 @@ pub struct SpanReport {
     /// End events with no matching open span. A non-zero count means the tree
     /// below is unreliable.
     pub unmatched_ends: usize,
+    /// What to call each input trace in per-trace breakdowns, by position.
+    /// Unnamed traces are numbered.
+    pub trace_names: Vec<String>,
 }
 
 impl SpanReport {
@@ -956,6 +1065,14 @@ impl SpanReport {
             .unwrap_or(0)
     }
 
+    /// The label of input trace `idx`.
+    pub fn trace_name(&self, idx: usize) -> String {
+        self.trace_names
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| format!("trace {}", idx + 1))
+    }
+
     /// Gap regions, largest self time first.
     pub fn gaps(&self) -> Vec<&SpanStats> {
         let mut v: Vec<&SpanStats> = self.spans.iter().filter(|s| s.is_gap()).collect();
@@ -964,8 +1081,8 @@ impl SpanReport {
     }
 }
 
-/// Least-squares solve of `X·β ≈ y` through the normal equations, by Gaussian
-/// elimination with partial pivoting.
+/// Least-squares solve of `X·β ≈ y` from its normal equations `XᵀX β = Xᵀy`
+/// over `rows` observations, by Gaussian elimination with partial pivoting.
 ///
 /// Returns `None` when the system is not identifiable — which for this tool is
 /// the common case worth refusing rather than an edge case. Two charge points
@@ -976,24 +1093,22 @@ impl SpanReport {
 /// for the conditioning of `XᵀX`: it generalises the `det / (scc·sii)` test the
 /// two-regressor version used, which was exactly `1 − r²` between the two
 /// columns.
-fn solve_normal_equations(rows: &[(Vec<f64>, f64)]) -> Option<Vec<f64>> {
+fn solve_normal_equations(xtx: &[Vec<f64>], xty: &[f64], rows: u64) -> Option<Vec<f64>> {
     /// Smallest tolerated ratio between the weakest and strongest pivot.
     const MIN_PIVOT_RATIO: f64 = 1e-6;
 
-    let k = rows.first()?.0.len();
-    if k == 0 || rows.len() < k + 1 {
+    let k = xty.len();
+    if k == 0 || rows < k as u64 + 1 {
         return None;
     }
     // Augmented normal matrix [XᵀX | Xᵀy].
-    let mut m = vec![vec![0.0f64; k + 1]; k];
-    for (x, d) in rows {
-        for i in 0..k {
-            for j in 0..k {
-                m[i][j] += x[i] * x[j];
-            }
-            m[i][k] += x[i] * d;
-        }
-    }
+    let mut m: Vec<Vec<f64>> = (0..k)
+        .map(|i| {
+            let mut row = xtx[i].clone();
+            row.push(xty[i]);
+            row
+        })
+        .collect();
     // A column that is all zeros carries no information: the charge point never
     // reported items here, so its coefficient is not merely ill-determined but
     // absent. Refuse rather than return a zero that reads as a measurement.
@@ -1055,223 +1170,427 @@ fn solve_normal_equations(rows: &[(Vec<f64>, f64)]) -> Option<Vec<f64>> {
     Some(beta)
 }
 
+/// One charge point's activity during a single occurrence of a region.
+#[derive(Debug, Clone, Copy)]
+struct OpenCharge {
+    point: u32,
+    ticks: u64,
+    calls: u64,
+    /// Items reported during *this* occurrence. The region's aggregate cannot
+    /// substitute: separating two charge points' costs needs their counts to
+    /// vary against each other across occurrences, which only per-occurrence
+    /// figures show.
+    items: u64,
+}
+
 /// A span opened but not yet closed.
 struct OpenSpan {
-    name: String,
+    name: u32,
+    /// Index of this span's path in `Analyzer::paths`, resolved on entry.
+    path: usize,
     start_ns: u64,
     child_ns: u64,
     self_ticks: u64,
     subtree_ticks: u64,
     self_charge_calls: u64,
     self_items: u64,
-    ticks_by_charge: HashMap<String, (u64, u64)>,
-    /// Items reported by each charge point during *this* occurrence. The
-    /// aggregate in `ticks_by_charge` cannot substitute: separating two charge
-    /// points' costs needs their counts to vary against each other across
-    /// occurrences, which only per-occurrence figures show.
-    items_by_charge: HashMap<String, u64>,
+    /// Few points charge in any one region, so a list beats a map.
+    charges: Vec<OpenCharge>,
 }
 
-/// Build the span tree from one or more traces and aggregate it by span path.
+/// One region path's accumulators, names still interned.
+struct PathAcc {
+    path: Vec<u32>,
+    first_seen: usize,
+    calls: usize,
+    total_ns: u64,
+    child_ns: u64,
+    self_ticks: u64,
+    subtree_ticks: u64,
+    tick_samples: OnlineRegression,
+    work: WorkAcc,
+    self_charge_calls: u64,
+    self_items: u64,
+    ticks_by_charge: Vec<(u32, u64, u64)>,
+    per_trace: Vec<(u64, u64)>,
+}
+
+/// One charge point's accumulators for the per-instant regression.
+#[derive(Default, Clone)]
+struct ChargeAcc {
+    count: usize,
+    total_ticks: u64,
+    total_time_ns: u64,
+    reg: OnlineRegression,
+}
+
+/// Streaming analysis of one or more traces: every event is folded into the
+/// charge-point and region accumulators as it arrives, so memory is bounded by
+/// the number of distinct charge points and region paths, never by the length
+/// of a trace.
 ///
-/// Each trace gets a fresh stack: slices never nest across files. Events are
-/// consumed in file order, which is emission order — timestamps can tie at
-/// clock granularity, so sorting by them could invert a begin/end pair.
-pub fn analyze_spans(traces: &[Vec<CalibrationEvent>]) -> SpanReport {
-    let mut report = SpanReport::default();
-    let mut by_path: HashMap<Vec<String>, SpanStats> = HashMap::new();
-    let mut next_ordinal = 0usize;
+/// Traces are fed one after another, each bracketed by
+/// [`begin_trace`](Self::begin_trace) / [`end_trace`](Self::end_trace). Each
+/// gets a fresh span stack and a fresh charge clock: slices never nest across
+/// files, and each trace's clock starts at its own `set_trace_output`, so a
+/// delta taken across a file boundary would measure the difference between
+/// two unrelated clocks. Events are consumed in file order, which is emission
+/// order — timestamps can tie at clock granularity, so sorting by them could
+/// invert a begin/end pair.
+#[derive(Default)]
+pub struct Analyzer {
+    pub names: Names,
+    charges: Vec<ChargeAcc>,
+    paths: Vec<PathAcc>,
+    path_ids: HashMap<Vec<u32>, usize>,
+    stack: Vec<OpenSpan>,
+    /// Names on `stack`, outermost first: the key of the current path.
+    path_buf: Vec<u32>,
+    /// Charge lists of closed spans, kept to be reused by the next to open.
+    spare: Vec<Vec<OpenCharge>>,
+    /// Index of the trace being fed; the number fed once it ends.
+    traces: usize,
+    prev_charge_ts: u64,
+    last_ts: u64,
+    trace_root_start: u64,
+    root_ns: u64,
+    unattributed_ticks: u64,
+    truncated_spans: usize,
+    unmatched_ends: usize,
+}
 
-    for (trace_idx, trace) in traces.iter().enumerate() {
-        let mut stack: Vec<OpenSpan> = Vec::new();
-        let last_ts = trace.last().map(|e| e.timestamp_ns).unwrap_or(0);
+/// What [`Analyzer::read_trace`] found in one trace.
+#[derive(Debug, Clone, Copy)]
+pub struct TraceSummary {
+    pub events: u64,
+    /// Wall time under this trace's outermost spans.
+    pub traced_ns: u64,
+    /// The trace ended inside a packet; see [`TraceReader::incomplete`].
+    pub incomplete: bool,
+}
 
-        for ev in trace {
-            match ev.kind {
-                EventKind::Instant => match stack.last_mut() {
+impl Analyzer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn begin_trace(&mut self) {
+        self.stack.clear();
+        self.path_buf.clear();
+        self.prev_charge_ts = 0;
+        self.last_ts = 0;
+        self.trace_root_start = self.root_ns;
+    }
+
+    /// Close the current trace. A trace can end mid-span (the solver was
+    /// killed, or the writer was flushed inside a region): what is left is
+    /// closed at the last timestamp so its time is still attributed, and
+    /// counted. Returns the wall time under this trace's outermost spans.
+    pub fn end_trace(&mut self) -> u64 {
+        while !self.stack.is_empty() {
+            self.truncated_spans += 1;
+            self.close_top(self.last_ts);
+        }
+        self.traces += 1;
+        self.root_ns - self.trace_root_start
+    }
+
+    /// Stream one whole trace through the analysis.
+    pub fn read_trace<R: BufRead>(&mut self, input: R) -> io::Result<TraceSummary> {
+        let mut reader = TraceReader::new(input);
+        let mut events = 0u64;
+        self.begin_trace();
+        while let Some(ev) = reader.next_event(&mut self.names)? {
+            self.push(ev);
+            events += 1;
+        }
+        Ok(TraceSummary {
+            events,
+            traced_ns: self.end_trace(),
+            incomplete: reader.incomplete,
+        })
+    }
+
+    pub fn push(&mut self, ev: RawEvent) {
+        self.last_ts = ev.timestamp_ns;
+        match ev.kind {
+            EventKind::Instant => {
+                // Only charge instants take part in the per-charge-point
+                // regression. Slice boundaries carry no ticks, and letting them
+                // split the intervals would hand each charge a wall time
+                // truncated at the nearest span boundary.
+                let delta = ev.timestamp_ns.saturating_sub(self.prev_charge_ts);
+                self.prev_charge_ts = ev.timestamp_ns;
+                let id = ev.name as usize;
+                if self.charges.len() <= id {
+                    self.charges.resize(id + 1, ChargeAcc::default());
+                }
+                let c = &mut self.charges[id];
+                c.count += 1;
+                c.total_ticks += ev.tick_amount;
+                c.total_time_ns += delta;
+                c.reg.push(ev.tick_amount as f64, delta as f64);
+
+                match self.stack.last_mut() {
                     Some(top) => {
                         top.self_ticks += ev.tick_amount;
                         top.subtree_ticks += ev.tick_amount;
                         top.self_charge_calls += 1;
                         top.self_items += ev.items;
-                        let slot = top.ticks_by_charge.entry(ev.name.clone()).or_default();
-                        slot.0 += ev.tick_amount;
-                        slot.1 += 1;
-                        *top.items_by_charge.entry(ev.name.clone()).or_default() += ev.items;
+                        match top.charges.iter_mut().find(|c| c.point == ev.name) {
+                            Some(c) => {
+                                c.ticks += ev.tick_amount;
+                                c.calls += 1;
+                                c.items += ev.items;
+                            }
+                            None => top.charges.push(OpenCharge {
+                                point: ev.name,
+                                ticks: ev.tick_amount,
+                                calls: 1,
+                                items: ev.items,
+                            }),
+                        }
                     }
-                    None => report.unattributed_ticks += ev.tick_amount,
-                },
-                EventKind::SliceBegin => {
-                    stack.push(OpenSpan {
-                        name: ev.name.clone(),
-                        start_ns: ev.timestamp_ns,
-                        child_ns: 0,
-                        self_ticks: 0,
-                        subtree_ticks: 0,
-                        self_charge_calls: 0,
-                        self_items: 0,
-                        ticks_by_charge: HashMap::new(),
-                        items_by_charge: HashMap::new(),
-                    });
-                    // Reserve the ordinal on entry, so the report lists a parent
-                    // before its children even though spans close innermost-first.
-                    let path: Vec<String> = stack.iter().map(|o| o.name.clone()).collect();
-                    by_path.entry(path.clone()).or_insert_with(|| {
-                        let ord = next_ordinal;
-                        next_ordinal += 1;
-                        SpanStats {
-                            path,
-                            first_seen: ord,
+                    None => self.unattributed_ticks += ev.tick_amount,
+                }
+            }
+            EventKind::SliceBegin => {
+                self.path_buf.push(ev.name);
+                // Reserve the ordinal on entry, so the report lists a parent
+                // before its children even though spans close innermost-first.
+                let path = match self.path_ids.get(self.path_buf.as_slice()) {
+                    Some(&p) => p,
+                    None => {
+                        let p = self.paths.len();
+                        self.paths.push(PathAcc {
+                            path: self.path_buf.clone(),
+                            first_seen: p,
                             calls: 0,
                             total_ns: 0,
                             child_ns: 0,
                             self_ticks: 0,
                             subtree_ticks: 0,
-                            samples: Vec::new(),
-                            work_samples: Vec::new(),
+                            tick_samples: OnlineRegression::default(),
+                            work: WorkAcc::new(),
                             self_charge_calls: 0,
                             self_items: 0,
-                            ticks_by_charge: HashMap::new(),
+                            ticks_by_charge: Vec::new(),
                             per_trace: Vec::new(),
-                        }
-                    });
-                }
-                EventKind::SliceEnd => {
-                    // The name on the closing boundary must match the innermost
-                    // open span. A mismatch means the writer's nesting broke;
-                    // record it and drop the event rather than closing the wrong
-                    // region and silently mis-attributing everything after it.
-                    match stack.last() {
-                        Some(top) if top.name == ev.name => {
-                            let closed = stack.pop().expect("checked non-empty");
-                            close_span(
-                                &mut stack,
-                                &mut by_path,
-                                closed,
-                                ev.timestamp_ns,
-                                &mut report,
-                                trace_idx,
-                            );
-                        }
-                        _ => report.unmatched_ends += 1,
+                        });
+                        self.path_ids.insert(self.path_buf.clone(), p);
+                        p
                     }
+                };
+                let charges = self.spare.pop().unwrap_or_default();
+                self.stack.push(OpenSpan {
+                    name: ev.name,
+                    path,
+                    start_ns: ev.timestamp_ns,
+                    child_ns: 0,
+                    self_ticks: 0,
+                    subtree_ticks: 0,
+                    self_charge_calls: 0,
+                    self_items: 0,
+                    charges,
+                });
+            }
+            EventKind::SliceEnd => {
+                // The name on the closing boundary must match the innermost
+                // open span. A mismatch means the writer's nesting broke;
+                // record it and drop the event rather than closing the wrong
+                // region and silently mis-attributing everything after it.
+                match self.stack.last() {
+                    Some(top) if top.name == ev.name => self.close_top(ev.timestamp_ns),
+                    _ => self.unmatched_ends += 1,
                 }
             }
         }
-
-        // A trace can end mid-span (the solver was killed, or the writer was
-        // flushed inside a region). Close what is left at the last timestamp so
-        // its time is still attributed, and say how many were affected.
-        while let Some(closed) = stack.pop() {
-            report.truncated_spans += 1;
-            close_span(
-                &mut stack,
-                &mut by_path,
-                closed,
-                last_ts,
-                &mut report,
-                trace_idx,
-            );
-        }
     }
 
-    // Order the tree as a depth-first walk: a span follows its parent, and
-    // siblings keep the order they were first entered in. Sorting on a span's
-    // own `first_seen` alone would not do this — a child discovered late (a
-    // conflict only analysed at the third theta level, say) carries a higher
-    // ordinal than its parent's later siblings and would be printed under the
-    // wrong one.
-    let ordinals: HashMap<Vec<String>, usize> = by_path
-        .iter()
-        .map(|(path, st)| (path.clone(), st.first_seen))
-        .collect();
-    let mut spans: Vec<SpanStats> = by_path.into_values().filter(|s| s.calls > 0).collect();
-    spans.sort_by_cached_key(|s| {
-        (1..=s.path.len())
-            .map(|n| ordinals.get(&s.path[..n]).copied().unwrap_or(usize::MAX))
-            .collect::<Vec<usize>>()
-    });
-    report.spans = spans;
-    report
+    /// Fold the innermost open span into its aggregate and into its parent's
+    /// child totals.
+    fn close_top(&mut self, end_ns: u64) {
+        let mut closed = self.stack.pop().expect("a span is open");
+        self.path_buf.pop();
+        let duration = end_ns.saturating_sub(closed.start_ns);
+        // Self time, not total: the charge counts below are this region's own,
+        // so regressing them on a duration that includes nested children would
+        // price the children's work into this region's constants.
+        let self_ns = duration.saturating_sub(closed.child_ns);
+
+        let entry = &mut self.paths[closed.path];
+        entry.calls += 1;
+        entry.total_ns += duration;
+        entry.child_ns += closed.child_ns;
+        entry.self_ticks += closed.self_ticks;
+        entry.subtree_ticks += closed.subtree_ticks;
+        entry
+            .tick_samples
+            .push(closed.subtree_ticks as f64, duration as f64);
+        entry.self_charge_calls += closed.self_charge_calls;
+        entry.self_items += closed.self_items;
+        entry.work.push(
+            closed.self_charge_calls as f64,
+            &closed.charges,
+            self_ns as f64,
+        );
+        for c in &closed.charges {
+            match entry.ticks_by_charge.iter_mut().find(|t| t.0 == c.point) {
+                Some(t) => {
+                    t.1 += c.ticks;
+                    t.2 += c.calls;
+                }
+                None => entry.ticks_by_charge.push((c.point, c.ticks, c.calls)),
+            }
+        }
+        if entry.per_trace.len() <= self.traces {
+            entry.per_trace.resize(self.traces + 1, (0, 0));
+        }
+        let slot = &mut entry.per_trace[self.traces];
+        slot.0 += self_ns;
+        slot.1 += closed.self_ticks;
+
+        match self.stack.last_mut() {
+            Some(parent) => {
+                parent.child_ns += duration;
+                parent.subtree_ticks += closed.subtree_ticks;
+            }
+            // An outermost span: its duration is the traced region's wall time.
+            None => self.root_ns += duration,
+        }
+        closed.charges.clear();
+        self.spare.push(closed.charges);
+    }
+
+    /// The per-charge-point report and the span report over everything fed.
+    pub fn finish(mut self, threshold: f64) -> (CalibrationReport, SpanReport) {
+        if !self.stack.is_empty() {
+            self.end_trace();
+        }
+        let names = &self.names;
+
+        let mut charge_points: Vec<ChargePointStats> = self
+            .charges
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.count > 0)
+            .map(|(id, c)| {
+                let (slope, _, r2) = c.reg.fit();
+                ChargePointStats {
+                    name: names.get(id as u32).to_string(),
+                    count: c.count,
+                    total_ticks: c.total_ticks,
+                    total_time_ns: c.total_time_ns,
+                    slope_ns_per_tick: slope,
+                    r_squared: r2,
+                    ok: r2 >= threshold,
+                }
+            })
+            .collect();
+        charge_points.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let mut spans: Vec<SpanStats> = self
+            .paths
+            .iter()
+            .filter(|p| p.calls > 0)
+            .map(|p| SpanStats {
+                path: p.path.iter().map(|&n| names.get(n).to_string()).collect(),
+                first_seen: p.first_seen,
+                calls: p.calls,
+                total_ns: p.total_ns,
+                child_ns: p.child_ns,
+                self_ticks: p.self_ticks,
+                subtree_ticks: p.subtree_ticks,
+                tick_samples: p.tick_samples,
+                work: p.work.resolve(names),
+                self_charge_calls: p.self_charge_calls,
+                self_items: p.self_items,
+                ticks_by_charge: p
+                    .ticks_by_charge
+                    .iter()
+                    .map(|&(n, t, c)| (names.get(n).to_string(), (t, c)))
+                    .collect(),
+                per_trace: p.per_trace.clone(),
+            })
+            .collect();
+        // Order the tree as a depth-first walk: a span follows its parent, and
+        // siblings keep the order they were first entered in. Sorting on a
+        // span's own `first_seen` alone would not do this — a child discovered
+        // late (a conflict only analysed at the third theta level, say) carries
+        // a higher ordinal than its parent's later siblings and would be
+        // printed under the wrong one.
+        let ordinals: HashMap<&[String], usize> = spans
+            .iter()
+            .map(|s| (s.path.as_slice(), s.first_seen))
+            .collect();
+        let keys: Vec<Vec<usize>> = spans
+            .iter()
+            .map(|s| {
+                (1..=s.path.len())
+                    .map(|n| ordinals.get(&s.path[..n]).copied().unwrap_or(usize::MAX))
+                    .collect()
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..spans.len()).collect();
+        order.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
+        let mut slots: Vec<Option<SpanStats>> = spans.drain(..).map(Some).collect();
+        let spans: Vec<SpanStats> = order.iter().map(|&i| slots[i].take().unwrap()).collect();
+
+        (
+            CalibrationReport {
+                charge_points,
+                threshold,
+            },
+            SpanReport {
+                spans,
+                root_ns: self.root_ns,
+                unattributed_ticks: self.unattributed_ticks,
+                truncated_spans: self.truncated_spans,
+                unmatched_ends: self.unmatched_ends,
+                trace_names: Vec::new(),
+            },
+        )
+    }
+
+    /// Feed already-decoded events as one trace.
+    fn feed(&mut self, trace: &[CalibrationEvent]) {
+        self.begin_trace();
+        for ev in trace {
+            let name = self.names.intern(ev.name.as_bytes());
+            self.push(RawEvent {
+                kind: ev.kind,
+                name,
+                timestamp_ns: ev.timestamp_ns,
+                tick_amount: ev.tick_amount,
+                items: ev.items,
+            });
+        }
+        self.end_trace();
+    }
 }
 
-/// Fold a closed span into its aggregate and into its parent's child totals.
-fn close_span(
-    stack: &mut [OpenSpan],
-    by_path: &mut HashMap<Vec<String>, SpanStats>,
-    closed: OpenSpan,
-    end_ns: u64,
-    report: &mut SpanReport,
-    trace_idx: usize,
-) {
-    let duration = end_ns.saturating_sub(closed.start_ns);
-    let mut path: Vec<String> = stack.iter().map(|o| o.name.clone()).collect();
-    path.push(closed.name.clone());
+/// Analyse the charge points of a single trace (see `calibrate_traces`).
+pub fn calibrate(events: &[CalibrationEvent], threshold: f64) -> CalibrationReport {
+    calibrate_traces(std::slice::from_ref(&events.to_vec()), threshold)
+}
 
-    let entry = by_path.entry(path).or_insert_with(|| SpanStats {
-        path: Vec::new(),
-        first_seen: usize::MAX,
-        calls: 0,
-        total_ns: 0,
-        child_ns: 0,
-        self_ticks: 0,
-        subtree_ticks: 0,
-        samples: Vec::new(),
-        work_samples: Vec::new(),
-        self_charge_calls: 0,
-        self_items: 0,
-        ticks_by_charge: HashMap::new(),
-        per_trace: Vec::new(),
-    });
-    if entry.path.is_empty() {
-        entry.path = stack.iter().map(|o| o.name.clone()).collect();
-        entry.path.push(closed.name.clone());
+/// Per-charge-point regression over decoded traces: each charge instant's tick
+/// amount against the wall time since the previous instant in its trace.
+pub fn calibrate_traces(traces: &[Vec<CalibrationEvent>], threshold: f64) -> CalibrationReport {
+    let mut analyzer = Analyzer::new();
+    for trace in traces {
+        analyzer.feed(trace);
     }
-    entry.calls += 1;
-    entry.total_ns += duration;
-    entry.child_ns += closed.child_ns;
-    entry.self_ticks += closed.self_ticks;
-    entry.subtree_ticks += closed.subtree_ticks;
-    entry
-        .samples
-        .push((closed.subtree_ticks as f64, duration as f64));
-    entry.self_charge_calls += closed.self_charge_calls;
-    entry.self_items += closed.self_items;
-    // Self time, not total: the charge counts below are this region's own, so
-    // regressing them on a duration that includes nested children would price
-    // the children's work into this region's constants.
-    let mut items_by_point: Vec<(String, f64)> = closed
-        .items_by_charge
-        .iter()
-        .map(|(name, items)| (name.clone(), *items as f64))
-        .collect();
-    items_by_point.sort_by(|a, b| a.0.cmp(&b.0));
-    entry.work_samples.push(WorkSample {
-        calls: closed.self_charge_calls as f64,
-        items: closed.self_items as f64,
-        self_ns: duration.saturating_sub(closed.child_ns) as f64,
-        items_by_point,
-    });
-    for (charge, (amount, count)) in closed.ticks_by_charge {
-        let slot = entry.ticks_by_charge.entry(charge).or_default();
-        slot.0 += amount;
-        slot.1 += count;
-    }
-    if entry.per_trace.len() <= trace_idx {
-        entry.per_trace.resize(trace_idx + 1, (0, 0));
-    }
-    let slot = &mut entry.per_trace[trace_idx];
-    slot.0 += duration.saturating_sub(closed.child_ns);
-    slot.1 += closed.self_ticks;
+    analyzer.finish(threshold).0
+}
 
-    match stack.last_mut() {
-        Some(parent) => {
-            parent.child_ns += duration;
-            parent.subtree_ticks += closed.subtree_ticks;
-        }
-        // An outermost span: its duration is the traced region's wall time.
-        None => report.root_ns += duration,
+/// Build the span tree from decoded traces and aggregate it by span path.
+pub fn analyze_spans(traces: &[Vec<CalibrationEvent>]) -> SpanReport {
+    let mut analyzer = Analyzer::new();
+    for trace in traces {
+        analyzer.feed(trace);
     }
+    analyzer.finish(0.0).1
 }
 
 // ── Report printer ────────────────────────────────────────────────────────────
@@ -1504,10 +1823,7 @@ fn print_span_report(
             .spans
             .iter()
             .filter(|s| {
-                s.self_items > 0
-                    && s.work_samples.len() >= 3
-                    && s.fit_is_meaningful()
-                    && s.work_fit().is_none()
+                s.self_items > 0 && s.work.n >= 3 && s.fit_is_meaningful() && s.work_fit().is_none()
             })
             .collect();
         if !withheld.is_empty() {
@@ -1579,12 +1895,7 @@ fn print_span_report(
             // the corpus, and the dispersion check had nothing to compare.
             let rates = report.normalized_trace_rates(st, (min_gap_ms * 1e6) as u64);
             let detail = if rates.len() >= 2 {
-                let each: Vec<String> = rates.iter().map(|(_, r)| format!("{r:.2}")).collect();
-                format!(
-                    "{}  vs each trace's own average: {}",
-                    finding.label(),
-                    each.join(" / ")
-                )
+                format!("{}  per trace, against its own average:", finding.label())
             } else if traces > 1 {
                 format!(
                     "{}  on {} of {} traces; the rest spend too little here to time",
@@ -1603,6 +1914,19 @@ fn print_span_report(
                 off,
                 detail,
             );
+            // Which instance each rate belongs to, and how much of the region
+            // it holds: a rate with no name and no mass behind it cannot say
+            // whether it is the instance the constant was fitted on.
+            if rates.len() >= 2 {
+                for (idx, rate) in &rates {
+                    println!(
+                        "      {:<40} {:>8.2}x  {:>10.3} ms self",
+                        truncate(&report.trace_name(*idx), 40),
+                        rate,
+                        ms(st.per_trace[*idx].0),
+                    );
+                }
+            }
         }
         println!(
             "  MISPRICED is a scale error: the formula may track the region's work\n\
@@ -1679,7 +2003,11 @@ fn print_span_report(
 
 /// Print the per-instance wall time the trace does *not* cover: everything
 /// outside the outermost span (parsing, model building, teardown).
-fn print_process_coverage(rows: &[(String, u64, u64)], spans: &SpanReport, spread_threshold: f64) {
+fn print_process_coverage(
+    rows: &[(String, Option<u64>, u64)],
+    spans: &SpanReport,
+    spread_threshold: f64,
+) {
     if rows.is_empty() {
         return;
     }
@@ -1696,12 +2024,18 @@ fn print_process_coverage(rows: &[(String, u64, u64)], spans: &SpanReport, sprea
         if let Some(r) = rate {
             rates.push(r);
         }
+        // A recorded trace was not timed as a process.
+        let process = process_ns.map_or_else(|| "—".to_string(), |p| format!("{:.3}", ms(p)));
+        let untraced = process_ns.map_or_else(
+            || "—".to_string(),
+            |p| format!("{:.3}", ms(p.saturating_sub(*traced_ns))),
+        );
         println!(
-            "{:<32} {:>13.3} {:>13.3} {:>13.3} {:>14} {:>9}",
+            "{:<32} {:>13} {:>13.3} {:>13} {:>14} {:>9}",
             truncate(name, 32),
-            ms(*process_ns),
+            process,
             ms(*traced_ns),
-            ms(process_ns.saturating_sub(*traced_ns)),
+            untraced,
             ticks,
             rate.map_or_else(|| "—".to_string(), |r| format!("{r:.3}")),
         );
@@ -1753,7 +2087,7 @@ fn usage() {
     eprintln!(
         "Usage: vac-calibrate [--binary <path>] [--threshold <f64>] \
          [--gap-threshold <f64>] [--min-gap-ms <f64>] [--rate-threshold <f64>] \
-         <instances...>"
+         [--trace-dir <dir>] [--keep-traces] <instances...>"
     );
     eprintln!("  --binary <path>       Path to vac-lp binary [default: vac-lp]");
     eprintln!("  --threshold <f>       R² threshold for WARN status [default: 0.85]");
@@ -1771,6 +2105,17 @@ fn usage() {
          \x20                       [default: 3.0]"
     );
     eprintln!(
+        "  --trace-dir <dir>     Where to write each solve's trace [default: the\n\
+         \x20                       system temporary directory]. Traces run to\n\
+         \x20                       gigabytes at large budgets; if that is a RAM-backed\n\
+         \x20                       tmpfs, point this at a disk."
+    );
+    eprintln!("  --keep-traces         Keep the traces written for each solve");
+    eprintln!(
+        "  An instance ending in .pftrace is a recorded trace: it is analysed\n\
+         \x20 without running anything, and has no process time."
+    );
+    eprintln!(
         "  --solver-arg <arg>    Extra argument for vac-lp (repeatable), e.g.\n\
          \x20                       --solver-arg --clamp --solver-arg --budget=1e9"
     );
@@ -1785,6 +2130,8 @@ fn main() {
     let mut rate_threshold = 3.0f64;
     let mut solver_args: Vec<String> = Vec::new();
     let mut instances: Vec<PathBuf> = Vec::new();
+    let mut trace_dir: PathBuf = std::env::temp_dir();
+    let mut keep_traces = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1840,6 +2187,13 @@ fn main() {
                     std::process::exit(1);
                 }));
             }
+            "--trace-dir" => {
+                trace_dir = PathBuf::from(args.next().unwrap_or_else(|| {
+                    eprintln!("--trace-dir requires a value");
+                    std::process::exit(1);
+                }));
+            }
+            "--keep-traces" => keep_traces = true,
             "--help" | "-h" => {
                 usage();
                 return;
@@ -1859,88 +2213,133 @@ fn main() {
     // different rates from the same source, and nothing about a path says which
     // one built it — a `--no-default-features` build in a shared target
     // directory has repeatedly been profiled by mistake and read as a result.
-    match Command::new(&binary).arg("--version").output() {
-        Ok(out) if out.status.success() => {
-            print!("Calibrating {}", String::from_utf8_lossy(&out.stdout));
+    // A recorded trace says nothing about its binary, so say that instead.
+    if instances.iter().any(|p| !is_recorded_trace(p)) {
+        match Command::new(&binary).arg("--version").output() {
+            Ok(out) if out.status.success() => {
+                print!("Calibrating {}", String::from_utf8_lossy(&out.stdout));
+            }
+            _ => println!(
+                "Calibrating {} (backend unknown: it does not answer --version)",
+                binary
+            ),
         }
-        _ => println!(
-            "Calibrating {} (backend unknown: it does not answer --version)",
-            binary
-        ),
+    }
+    if instances.iter().any(|p| is_recorded_trace(p)) {
+        println!("Recorded traces carry no backend or process time; check how they were made.");
     }
 
-    let tmp_dir = std::env::temp_dir();
-    // One entry per instance: the traces stay separate so slice nesting and
-    // wall-time deltas are never computed across two different clocks.
-    let mut traces: Vec<Vec<CalibrationEvent>> = Vec::new();
-    // (instance, process wall time, traced wall time) for the process-coverage table.
-    let mut process_rows: Vec<(String, u64, u64)> = Vec::new();
+    // The traces are streamed through one analysis, one at a time, each read
+    // only after its solve has exited: parsing while the next instance runs
+    // would compete with the solve it is timing.
+    let mut analyzer = Analyzer::new();
+    // (instance, process wall time, traced wall time) for the process-coverage
+    // table. A recorded trace has no process time.
+    let mut process_rows: Vec<(String, Option<u64>, u64)> = Vec::new();
 
     for instance in &instances {
-        let trace_path = tmp_dir.join(format!(
-            "vac_calibrate_{}.pftrace",
-            instance
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("trace")
-        ));
+        // The file name, not the whole path: the table has one row per
+        // instance, and long shared directory prefixes are what would get
+        // truncated away, leaving the rows indistinguishable.
+        // A recorded trace is labelled by the instance it was named after.
+        let label = if is_recorded_trace(instance) {
+            instance.file_stem()
+        } else {
+            instance.file_name()
+        }
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| instance.display().to_string());
 
-        // Run vac-lp with tracing. The process wall time brackets everything the
-        // trace cannot see (argument parsing, LP reading, model building,
-        // teardown), which the trace's own clock starts too late to measure.
-        let started = Instant::now();
-        let status = Command::new(&binary)
-            .args(["--trace", trace_path.to_str().unwrap()])
-            .args(&solver_args)
-            .arg(instance)
-            .status();
-        let process_ns = started.elapsed().as_nanos() as u64;
+        let (trace_path, process_ns) = if is_recorded_trace(instance) {
+            (instance.clone(), None)
+        } else {
+            // A kept trace is named after its instance, so it can be passed
+            // back in later and still be labelled by it; a temporary one also
+            // carries the process id, so concurrent runs cannot collide.
+            let trace_path = trace_dir.join(if keep_traces {
+                format!("{label}.pftrace")
+            } else {
+                format!("vac_calibrate_{}_{label}.pftrace", std::process::id())
+            });
 
-        match status {
-            Ok(s) if s.success() => {}
-            Ok(s) => {
-                eprintln!("vac-lp exited with {} on {}", s, instance.display());
-                continue;
+            // Run vac-lp with tracing. The process wall time brackets
+            // everything the trace cannot see (argument parsing, LP reading,
+            // model building, teardown), which the trace's own clock starts too
+            // late to measure.
+            let started = Instant::now();
+            let status = Command::new(&binary)
+                .arg("--trace")
+                .arg(&trace_path)
+                .args(&solver_args)
+                .arg(instance)
+                .status();
+            let process_ns = started.elapsed().as_nanos() as u64;
+
+            match status {
+                Ok(s) if s.success() => {}
+                Ok(s) => {
+                    eprintln!("vac-lp exited with {} on {}", s, instance.display());
+                    let _ = std::fs::remove_file(&trace_path);
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("Failed to run vac-lp on {}: {}", instance.display(), e);
+                    continue;
+                }
+            }
+            (trace_path, Some(process_ns))
+        };
+
+        let read = std::fs::File::open(&trace_path).and_then(|f| {
+            let bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let summary = analyzer.read_trace(io::BufReader::with_capacity(1 << 20, f))?;
+            Ok((bytes, summary))
+        });
+        match read {
+            Ok((bytes, summary)) => {
+                eprintln!(
+                    "{}: {} events, {:.1} MB of trace{}",
+                    instance.display(),
+                    summary.events,
+                    bytes as f64 / 1e6,
+                    if summary.incomplete {
+                        " — ends mid-packet, read up to the cut"
+                    } else {
+                        ""
+                    }
+                );
+                process_rows.push((label, process_ns, summary.traced_ns));
             }
             Err(e) => {
-                eprintln!("Failed to run vac-lp on {}: {}", instance.display(), e);
-                continue;
+                // A trace that failed part-way has already been fed in part,
+                // and its rows cannot be taken back out; the run is not
+                // reportable.
+                eprintln!("Could not read trace {}: {}", trace_path.display(), e);
+                std::process::exit(1);
             }
         }
-
-        match std::fs::read(&trace_path) {
-            Ok(bytes) => {
-                let events = parse_pftrace(&bytes);
-                eprintln!("{}: {} events", instance.display(), events.len());
-                let traced_ns = analyze_spans(std::slice::from_ref(&events)).root_ns;
-                // The file name, not the whole path: the table has one row per
-                // instance, and long shared directory prefixes are what would
-                // get truncated away, leaving the rows indistinguishable.
-                let label = instance
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| instance.display().to_string());
-                process_rows.push((label, process_ns, traced_ns));
-                traces.push(events);
-                let _ = std::fs::remove_file(&trace_path);
-            }
-            Err(e) => {
-                eprintln!("Could not read trace {}: {}", trace_path.display(), e);
-            }
+        if process_ns.is_some() && !keep_traces {
+            let _ = std::fs::remove_file(&trace_path);
+        } else if process_ns.is_some() {
+            eprintln!("  trace kept at {}", trace_path.display());
         }
     }
 
-    if traces.iter().all(Vec::is_empty) {
+    let (report, mut spans) = analyzer.finish(threshold);
+    spans.trace_names = process_rows.iter().map(|r| r.0.clone()).collect();
+    if report.charge_points.is_empty() && spans.spans.is_empty() {
         eprintln!("No events collected. Run vac-lp with --trace to enable tracing.");
         std::process::exit(1);
     }
 
-    let report = calibrate_traces(&traces, threshold);
     print_report(&report);
-
-    let spans = analyze_spans(&traces);
     print_span_report(&spans, gap_threshold, min_gap_ms, rate_threshold);
     print_process_coverage(&process_rows, &spans, rate_threshold);
+}
+
+/// An input that is already a trace, to analyse without running anything.
+fn is_recorded_trace(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|e| e == "pftrace")
 }
 
 // ── Unit tests ────────────────────────────────────────────────────────────────
@@ -2765,5 +3164,137 @@ mod tests {
         assert_eq!(stat.total_ticks, 35);
         // Deltas: 1000, 2000, 4000 → total = 7000
         assert_eq!(stat.total_time_ns, 7_000);
+    }
+
+    // ── streaming ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_reader_fed_a_byte_at_a_time_sees_every_event() {
+        // Packets straddle every buffer boundary when the buffer is one byte;
+        // the reader must reassemble them rather than depend on a packet
+        // arriving whole.
+        let raw = &[("a", 1_000, 10), ("b", 2_000, 20), ("a", 3_000, 30)];
+        let data = make_pftrace(raw);
+        let mut names = Names::default();
+        let mut reader = TraceReader::new(io::BufReader::with_capacity(1, data.as_slice()));
+        let mut seen = Vec::new();
+        while let Some(ev) = reader.next_event(&mut names).unwrap() {
+            seen.push((
+                names.get(ev.name).to_string(),
+                ev.timestamp_ns,
+                ev.tick_amount,
+            ));
+        }
+        assert!(!reader.incomplete);
+        assert_eq!(
+            seen,
+            vec![
+                ("a".to_string(), 1_000, 10),
+                ("b".to_string(), 2_000, 20),
+                ("a".to_string(), 3_000, 30)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_trace_cut_mid_packet_delivers_what_precedes_the_cut_and_says_so() {
+        let data = make_pftrace(&[("a", 1_000, 10), ("b", 2_000, 20)]);
+        let cut = &data[..data.len() - 3];
+        let mut analyzer = Analyzer::new();
+        let summary = analyzer.read_trace(cut).unwrap();
+        assert!(summary.incomplete, "a cut inside a packet is reported");
+        assert_eq!(summary.events, 1);
+
+        let whole = Analyzer::new().read_trace(data.as_slice()).unwrap();
+        assert!(
+            !whole.incomplete,
+            "a trace ending between packets is complete"
+        );
+        assert_eq!(whole.events, 2);
+    }
+
+    #[test]
+    fn the_running_fit_survives_a_large_offset() {
+        // Raw sums of squares lose the variance to cancellation once the mean
+        // dwarfs the spread: at this offset `Σx² − n·x̄²` is a difference of
+        // two 10²¹-sized numbers whose last bit is worth more than the spread.
+        let base = 1e9;
+        let pairs: Vec<(f64, f64)> = (0..1000)
+            .map(|i| {
+                let x = base + i as f64;
+                (x, 3.0 * i as f64 + 7.0)
+            })
+            .collect();
+        let (slope, _, r2) = linear_regression(&pairs);
+        assert!((slope - 3.0).abs() < 1e-9, "slope {slope}");
+        assert!((r2 - 1.0).abs() < 1e-9, "r2 {r2}");
+    }
+
+    #[test]
+    fn a_charge_point_first_seen_late_is_still_fitted_to_its_own_cost() {
+        // The joint fit's regressors are added as charge points appear. One
+        // absent from the region's first occurrences must enter with zero
+        // items for them, not shift the others' columns.
+        let mut trace = vec![begin("solve", 0)];
+        let mut t = 0u64;
+        for (sort_items, scan_items) in [
+            (10_000u64, 0u64),
+            (40_000, 0),
+            (10_000, 90_000),
+            (80_000, 5_000),
+            (30_000, 30_000),
+            (5_000, 100_000),
+            (90_000, 10_000),
+        ] {
+            let dur = 5 * sort_items + 2 * scan_items;
+            trace.push(begin("knapsack", t));
+            trace.push(work("sort", t + 1, 1, sort_items));
+            if scan_items > 0 {
+                trace.push(work("scan", t + 2, 1, scan_items));
+            }
+            t += dur;
+            trace.push(end("knapsack", t));
+        }
+        trace.push(end("solve", t));
+
+        let report = analyze_spans(&[trace]);
+        let fit = span(&report, &["solve", "knapsack"])
+            .work_fit()
+            .expect("two counts that move apart");
+        let by = |n: &str| {
+            fit.per_point_ns
+                .iter()
+                .find(|(name, _)| name == n)
+                .map(|(_, v)| *v)
+                .expect("charge point fitted")
+        };
+        assert!((by("sort") - 5.0).abs() < 1e-6, "sort: {}", by("sort"));
+        assert!((by("scan") - 2.0).abs() < 1e-6, "scan: {}", by("scan"));
+        assert!(fit.r_squared > 0.999_999, "exact data: {}", fit.r_squared);
+    }
+
+    #[test]
+    fn decoding_and_streaming_analyse_a_trace_identically() {
+        let kinds = [
+            (EventKind::SliceBegin, "solve", 0, 0),
+            (EventKind::Instant, "a", 1_000, 10),
+            (EventKind::SliceBegin, "inner", 1_500, 0),
+            (EventKind::Instant, "b", 2_500, 20),
+            (EventKind::SliceEnd, "inner", 4_000, 0),
+            (EventKind::SliceEnd, "solve", 5_000, 0),
+        ];
+        let data = make_pftrace_kinds(&kinds);
+        let decoded = analyze_spans(&[parse_pftrace(&data)]);
+        let mut analyzer = Analyzer::new();
+        analyzer.read_trace(data.as_slice()).unwrap();
+        let (_, streamed) = analyzer.finish(0.85);
+        let rows = |r: &SpanReport| -> Vec<(Vec<String>, u64, u64, u64)> {
+            r.spans
+                .iter()
+                .map(|s| (s.path.clone(), s.total_ns, s.self_ns(), s.self_ticks))
+                .collect()
+        };
+        assert_eq!(rows(&decoded), rows(&streamed));
+        assert_eq!(decoded.root_ns, streamed.root_ns);
     }
 }

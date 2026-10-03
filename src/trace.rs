@@ -151,8 +151,16 @@ mod tracing_impl {
     struct ThreadWriter {
         start: Instant,
         output_path: PathBuf,
-        events: Vec<TraceEvent>,
+        /// Events in fixed-size chunks rather than one growing `Vec`. Growing
+        /// a single buffer copies the whole trace on each doubling — a
+        /// gigabyte `memcpy` inside whatever region happens to charge next,
+        /// which the trace then reports as that region's time — and leaves up
+        /// to half its capacity unused at the end.
+        events: Vec<Vec<TraceEvent>>,
     }
+
+    /// Events per chunk of `ThreadWriter::events` (a few MB).
+    const CHUNK_EVENTS: usize = 1 << 16;
 
     /// Install a trace writer for the current thread. Overwrites any existing one.
     pub fn set_trace_output(path: PathBuf) {
@@ -233,7 +241,8 @@ mod tracing_impl {
         WRITER.with(|w| {
             w.borrow()
                 .as_ref()
-                .and_then(|tw| tw.events.last().map(|e| e.tick_total))
+                .and_then(|tw| tw.events.last().and_then(|c| c.last()))
+                .map(|e| e.tick_total)
                 .unwrap_or(0)
         })
     }
@@ -242,7 +251,11 @@ mod tracing_impl {
         WRITER.with(|w| {
             if let Some(ref mut tw) = *w.borrow_mut() {
                 let timestamp_ns = tw.start.elapsed().as_nanos() as u64;
-                tw.events.push(TraceEvent {
+                if tw.events.last().is_none_or(|c| c.len() == CHUNK_EVENTS) {
+                    tw.events.push(Vec::with_capacity(CHUNK_EVENTS));
+                }
+                let chunk = tw.events.last_mut().expect("a chunk with room");
+                chunk.push(TraceEvent {
                     kind,
                     name,
                     timestamp_ns,
@@ -262,10 +275,7 @@ mod tracing_impl {
             if let Some(tw) = borrow.take() {
                 // Drop this thread's contribution only when it actually had one.
                 ACTIVE_WRITERS.fetch_sub(1, Ordering::Relaxed);
-                let count = tw.events.len();
-                let bytes = encode_trace(&tw.events);
-                let _ = std::fs::write(&tw.output_path, bytes);
-                count
+                write_trace(tw).unwrap_or(0)
             } else {
                 0
             }
@@ -299,13 +309,29 @@ mod tracing_impl {
 
     const TRACK_UUID: u64 = 0x7661_636c_7000_0001; // "vaclp\x00\x00\x01"
 
-    fn encode_trace(events: &[TraceEvent]) -> Vec<u8> {
-        let mut out = Vec::new();
-        emit_track_descriptor_packet(&mut out);
-        for ev in events {
-            emit_tick_event_packet(&mut out, ev);
+    /// Encode the trace straight to its file, one packet at a time, releasing
+    /// each chunk of events once it is written. Encoding into one buffer first
+    /// held the trace twice over — the events and their encoding, which is
+    /// larger — at the moment the run was already at its largest.
+    fn write_trace(tw: ThreadWriter) -> std::io::Result<usize> {
+        use std::io::Write;
+        let file = std::fs::File::create(&tw.output_path)?;
+        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+        let mut buf = Vec::new();
+        emit_track_descriptor_packet(&mut buf);
+        let mut scratch = PacketScratch::default();
+        let mut count = 0;
+        for chunk in tw.events {
+            for ev in &chunk {
+                emit_tick_event_packet(&mut buf, ev, &mut scratch);
+                out.write_all(&buf)?;
+                buf.clear();
+            }
+            count += chunk.len();
         }
-        out
+        out.write_all(&buf)?;
+        out.flush()?;
+        Ok(count)
     }
 
     fn emit_track_descriptor_packet(out: &mut Vec<u8>) {
@@ -320,39 +346,50 @@ mod tracing_impl {
         write_bytes(out, 1, &pkt);
     }
 
-    fn emit_tick_event_packet(out: &mut Vec<u8>, ev: &TraceEvent) {
-        let mut pkt = Vec::new();
-        write_uint64(&mut pkt, 8, ev.timestamp_ns);
-        write_uint32(&mut pkt, 10, 1);
+    /// Buffers for the nested messages of one packet, reused across packets:
+    /// allocating them afresh cost five allocations per event, which at tens
+    /// of millions of events made writing the trace take several times as
+    /// long as the solve it recorded.
+    #[derive(Default)]
+    struct PacketScratch {
+        pkt: Vec<u8>,
+        te: Vec<u8>,
+        da: Vec<u8>,
+    }
+
+    fn emit_tick_event_packet(out: &mut Vec<u8>, ev: &TraceEvent, s: &mut PacketScratch) {
+        s.pkt.clear();
+        write_uint64(&mut s.pkt, 8, ev.timestamp_ns);
+        write_uint32(&mut s.pkt, 10, 1);
         // TrackEvent (field 11)
-        let mut te = Vec::new();
-        write_uint32(&mut te, 9, ev.kind as u32);
-        write_uint64(&mut te, 11, TRACK_UUID);
+        s.te.clear();
+        write_uint32(&mut s.te, 9, ev.kind as u32);
+        write_uint64(&mut s.te, 11, TRACK_UUID);
         // The name rides on the closing boundary too: it is redundant for
         // perfetto (which pairs by nesting) but lets a reader detect a
         // mismatched pair rather than silently mis-attributing a region.
-        write_string(&mut te, 23, ev.name);
+        write_string(&mut s.te, 23, ev.name);
         // DebugAnnotation: tick_amount
-        let mut da1 = Vec::new();
-        write_string(&mut da1, 6, "tick_amount");
-        write_uint64(&mut da1, 4, ev.tick_amount);
-        write_bytes(&mut te, 4, &da1);
+        s.da.clear();
+        write_string(&mut s.da, 6, "tick_amount");
+        write_uint64(&mut s.da, 4, ev.tick_amount);
+        write_bytes(&mut s.te, 4, &s.da);
         // DebugAnnotation: tick_total
-        let mut da2 = Vec::new();
-        write_string(&mut da2, 6, "tick_total");
-        write_uint64(&mut da2, 4, ev.tick_total);
-        write_bytes(&mut te, 4, &da2);
+        s.da.clear();
+        write_string(&mut s.da, 6, "tick_total");
+        write_uint64(&mut s.da, 4, ev.tick_total);
+        write_bytes(&mut s.te, 4, &s.da);
         // DebugAnnotation: items. Omitted when zero — "not reported" and "zero
         // items" are the same thing for a fit, and skipping it keeps the trace
         // the same size for the charge points that have no natural item count.
         if ev.items != 0 {
-            let mut da3 = Vec::new();
-            write_string(&mut da3, 6, "items");
-            write_uint64(&mut da3, 4, ev.items);
-            write_bytes(&mut te, 4, &da3);
+            s.da.clear();
+            write_string(&mut s.da, 6, "items");
+            write_uint64(&mut s.da, 4, ev.items);
+            write_bytes(&mut s.te, 4, &s.da);
         }
-        write_bytes(&mut pkt, 11, &te);
-        write_bytes(out, 1, &pkt);
+        write_bytes(&mut s.pkt, 11, &s.te);
+        write_bytes(out, 1, &s.pkt);
     }
 
     // ── Protobuf wire encoding primitives ────────────────────────────────────
