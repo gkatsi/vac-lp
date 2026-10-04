@@ -43,6 +43,9 @@ pub struct PropQueue {
     queued: usize,
     /// The idempotent instance being run, or `NO_RUN`.
     running: u32,
+    /// The first learned row (§9.5): rows from here on run their `≥` side at
+    /// the learned-row level. `u32::MAX` when there is none.
+    first_learned_row: u32,
 }
 
 const NO_RUN: u32 = u32::MAX;
@@ -67,6 +70,7 @@ impl PropQueue {
             stale: vec![0; num_props],
             queued: 0,
             running: NO_RUN,
+            first_learned_row: u32::MAX,
         }
     }
 
@@ -204,6 +208,17 @@ impl PropQueue {
     /// per instance per clear, far below what any cost constant could express,
     /// which is why this carries no charge point (`TICKS.md`, "Charge for work
     /// actually performed").
+    /// Rows from `c` on are learned rows.
+    pub fn set_first_learned_row(&mut self, c: u32) {
+        self.first_learned_row = c;
+    }
+
+    /// The first learned row, or `u32::MAX`.
+    #[inline]
+    pub fn first_learned_row(&self) -> u32 {
+        self.first_learned_row
+    }
+
     pub fn clear(&mut self) {
         for level in &mut self.levels {
             level.fifo.clear();

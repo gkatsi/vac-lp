@@ -17,6 +17,7 @@ use crate::api_trace::{
     terms as trace_terms,
 };
 use crate::charge_span;
+use crate::cuts::{LearnedRow, LearnedRows};
 use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
@@ -66,6 +67,9 @@ pub enum ProofLogError {
     /// now — two different models — so it is declined. Call `solve()` again
     /// before writing the proof.
     ModelEditedSinceSolve,
+    /// The solve learned rows by integer conflict analysis (§9.5), whose
+    /// derivations the proof log does not record yet.
+    LearnedRows,
 }
 
 impl std::fmt::Display for ProofLogError {
@@ -92,6 +96,11 @@ impl std::fmt::Display for ProofLogError {
                 "proof log unsupported: the model was edited after the last \
                  solve(); the bound was reached on a different model. Call \
                  solve() again before writing the proof"
+            ),
+            ProofLogError::LearnedRows => write!(
+                f,
+                "proof log unsupported: the solve learned rows by integer \
+                 conflict analysis, whose derivations are not logged yet"
             ),
         }
     }
@@ -416,6 +425,8 @@ pub struct SolveStats {
     pub nested: crate::nested::NestedStats,
     /// Number of conflict analyses attempted inside VAC.
     pub conflict_analyses: u64,
+    /// Rows learned by integer conflict analysis (§9.5), over the whole solve.
+    pub learned_rows: u64,
     /// Number of successful EPT steps applied.
     pub ept_steps: u64,
     /// Number of EPT attempts abandoned because of rounding offenders.
@@ -533,6 +544,11 @@ pub struct Solver {
     /// consistency as the only propagator; deductions are deferred to smaller
     /// theta rather than lost.
     knapsack_propagation: bool,
+    /// Whether conflict analysis learns cutting planes (§9.5).
+    learn_cuts: bool,
+    /// The rows learned so far, and their internal ids.
+    learned: LearnedRows,
+    learned_row_ids: Vec<ConstraintId>,
     /// Whether propagation replays the previous iteration's productive
     /// propagator calls first (§7.3).
     replay: bool,
@@ -686,6 +702,9 @@ impl Solver {
             verify_dual_each_iteration: false,
             pure_lp: false,
             knapsack_propagation: true,
+            learn_cuts: false,
+            learned: LearnedRows::default(),
+            learned_row_ids: Vec::new(),
             replay: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -794,6 +813,9 @@ impl Solver {
             verify_dual_each_iteration: false,
             pure_lp: false,
             knapsack_propagation: true,
+            learn_cuts: false,
+            learned: LearnedRows::default(),
+            learned_row_ids: Vec::new(),
             replay: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -1282,7 +1304,30 @@ impl Solver {
         self.solve_impl(on_iter)
     }
 
+    /// Solve, and while a run learns rows, add them and solve again within
+    /// what is left of the budget.
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
+        let budget = self.budget;
+        let start = Instant::now();
+        let mut spent = 0u64;
+        loop {
+            let result = self.solve_once(&mut on_iter);
+            spent = spent.saturating_add(self.last_ticks);
+            let pending = std::mem::take(&mut self.learned.pending);
+            if pending.is_empty() || spent >= budget {
+                self.budget = budget;
+                self.last_ticks = spent;
+                self.last_stats.elapsed = start.elapsed();
+                return result;
+            }
+            for row in pending {
+                self.add_learned_row(row);
+            }
+            self.budget = budget - spent;
+        }
+    }
+
+    fn solve_once<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
         crate::trace_scope!("solve");
         self.record_api_call(TraceRecord::Solve);
         let start = Instant::now();
@@ -1348,6 +1393,9 @@ impl Solver {
                 &owned,
                 limits,
             )));
+        }
+        if let Some(&c) = self.learned_row_ids.first() {
+            propagators.set_first_learned_row(c);
         }
         // From here on the bound and duals describe the model as it stands now.
         self.model_edited_since_solve = false;
@@ -1425,6 +1473,7 @@ impl Solver {
             PropagationOptions {
                 knapsack: self.knapsack_propagation,
                 replay: self.replay,
+                learn_cuts: self.learn_cuts,
             },
             self.fold_min,
             ScheduleOptions {
@@ -1435,6 +1484,7 @@ impl Solver {
             &mut cert,
             Some(&mut self.bc_closure),
             &mut propagators,
+            &mut self.learned,
         );
         let blocked_vars_at_stop = self.rc.num_rounding_zero_vars();
         let blocked_constraints_at_stop = self.rc.num_blocked_constraints();
@@ -1468,6 +1518,7 @@ impl Solver {
             restart_capped: vac_stats.restart_capped,
             nested: vac_stats.nested,
             conflict_analyses: vac_stats.conflict_analyses,
+            learned_rows: self.learned_row_ids.len() as u64 + vac_stats.learned_rows,
             ept_steps: vac_stats.ept_steps,
             blocked_epts: vac_stats.blocked_epts,
             discarded_directions: vac_stats.discarded_directions,
@@ -1556,6 +1607,8 @@ impl Solver {
                 SolveResult::Infeasible
             }
             StopReason::BudgetExhausted => SolveResult::BudgetExhausted,
+            // The caller adds the rows and solves again.
+            StopReason::Learned => SolveResult::VACConsistent,
         };
         self.last_result = result;
         self.embedded_groups.clear();
@@ -1749,6 +1802,41 @@ impl Solver {
     /// not emit this one.
     pub fn set_knapsack_propagation(&mut self, enabled: bool) {
         self.knapsack_propagation = enabled;
+    }
+
+    /// Learn cutting planes from conflicts that yield no LP direction (§9.5;
+    /// off by default). A learned row is valid for every integer solution, so
+    /// the bound can pass the LP optimum. Each one ends the VAC run, is added to
+    /// the model as an internal row and the solve continues from the dual state
+    /// it reached. Not written to the API trace, and a proof log is declined
+    /// once a row was learned.
+    pub fn set_learn_cuts(&mut self, enabled: bool) {
+        self.learn_cuts = enabled;
+    }
+
+    /// Number of rows learned by integer conflict analysis.
+    pub fn num_learned_rows(&self) -> usize {
+        self.learned_row_ids.len()
+    }
+
+    /// Add a learned row `Σ a_j x_j ≥ rhs` as an internal row, with multiplier 0.
+    fn add_learned_row(&mut self, row: LearnedRow) {
+        let id = ConstraintId(self.constraints.len() as u32);
+        self.matrix.push_row(&row.terms, row.rhs, false);
+        for &(var, coefficient) in &row.terms {
+            if coefficient != 0 {
+                self.var_degree[var.0 as usize] += 1;
+            }
+        }
+        self.constraints.push(ConstraintData {
+            terms: row.terms,
+            rhs: row.rhs,
+            is_equality: false,
+            decomposition: None,
+        });
+        self.rc.push_constraint();
+        self.learned_row_ids.push(id);
+        self.csc_dirty = true;
     }
 
     /// Enable or disable guided replay (enabled by default). Replay reruns the
@@ -2006,6 +2094,9 @@ impl Solver {
         }
         if self.model_edited_since_solve {
             return Err(ProofLogError::ModelEditedSinceSolve);
+        }
+        if !self.learned_row_ids.is_empty() {
+            return Err(ProofLogError::LearnedRows);
         }
         if !self.certificate_complete {
             return Err(ProofLogError::CertificateNotCollected);

@@ -448,6 +448,8 @@ pub struct Propagators {
     families: Families,
     index: WatchIndex,
     registry: Registry,
+    /// The first learned row (§9.5), if any.
+    first_learned_row: Option<u32>,
 }
 
 /// The families themselves, apart from the watch index so that a running
@@ -529,7 +531,16 @@ impl Propagators {
 
     /// A queue over every instance laid out by [`layout`](Self::layout).
     pub fn new_queue(&self) -> PropQueue {
-        PropQueue::new(self.families.num_props, NUM_LEVELS)
+        let mut queue = PropQueue::new(self.families.num_props, NUM_LEVELS);
+        if let Some(c) = self.first_learned_row {
+            queue.set_first_learned_row(c);
+        }
+        queue
+    }
+
+    /// Rows from `c` on are learned rows, propagated first.
+    pub fn set_first_learned_row(&mut self, c: ConstraintId) {
+        self.first_learned_row = Some(c.0);
     }
 
     /// Whether `p` is a linear row's instance.

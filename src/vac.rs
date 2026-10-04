@@ -16,6 +16,7 @@ use crate::conflict::{
     analyze_conflict_with_buffers,
 };
 use crate::constraint_slack::ConstraintSlack;
+use crate::cuts::{CutBuffers, CutContext, LearnedRows, learn_cut};
 use crate::dyadic::Dyadic;
 use crate::ept::EptStepResult;
 use crate::ept::{
@@ -100,6 +101,9 @@ pub enum StopReason {
     Infeasible(InfeasibilitySource),
     /// Tick budget was exhausted.
     BudgetExhausted,
+    /// Conflict analysis learned a row (§9.5); the caller adds it to the model
+    /// and solves again.
+    Learned,
 }
 
 /// Aggregate counters from a single VAC solve.
@@ -124,6 +128,8 @@ pub struct VacStats {
     pub restart_capped: bool,
     /// Number of conflict analyses attempted inside VAC.
     pub conflict_analyses: u64,
+    /// Rows learned by integer conflict analysis (§9.5).
+    pub learned_rows: u64,
     /// Number of successful EPT steps applied.
     pub ept_steps: u64,
     /// Number of EPT attempts abandoned because of rounding offenders.
@@ -3441,6 +3447,7 @@ pub fn vac(
         &mut CertLog::new(verify_dual_each_iteration),
         None,
         &mut Propagators::empty(),
+        &mut LearnedRows::default(),
     )
 }
 
@@ -3452,6 +3459,9 @@ pub struct PropagationOptions {
     pub knapsack: bool,
     /// Guided replay of the previous iteration's productive propagator calls.
     pub replay: bool,
+    /// Learn a cutting plane from a conflict that yields no LP direction
+    /// (§9.5), and stop the solve to add it.
+    pub learn_cuts: bool,
 }
 
 impl Default for PropagationOptions {
@@ -3459,6 +3469,7 @@ impl Default for PropagationOptions {
         Self {
             knapsack: true,
             replay: true,
+            learn_cuts: false,
         }
     }
 }
@@ -3480,6 +3491,7 @@ pub fn vac_with_stats(
     cert: &mut CertLog,
     out_crisp: Option<&mut Vec<Option<bool>>>,
     groups: &mut Propagators,
+    learned: &mut LearnedRows,
 ) -> StopReason {
     crate::trace_scope!("vac");
     let knapsack_propagation = propagation.knapsack;
@@ -3721,6 +3733,7 @@ pub fn vac_with_stats(
     // Pre-allocate reusable structures.
     let mut dir = Direction::new(nv, nc);
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
+    let mut cut_buffers = CutBuffers::default();
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
     let mut replay = Vec::<ReplayEntry>::new();
@@ -3992,6 +4005,22 @@ pub fn vac_with_stats(
                 stats.conflict_direction_rows = diagnostics.selected_direction_rows;
                 stats.candidates = diagnostics.candidates;
                 if matches!(ca_result, ConflictAnalysisResult::Abort) {
+                    if propagation.learn_cuts {
+                        let cut_ctx = CutContext {
+                            matrix: problem.matrix,
+                            trail,
+                            crisp: &crisp_set,
+                            le_allowance,
+                            walk_from: root_len.max(replay_start),
+                        };
+                        if let Some(row) =
+                            learn_cut(conflict_c, kind, &cut_ctx, &mut cut_buffers, ticks)
+                            && learned.offer(row)
+                        {
+                            stats.learned_rows += 1;
+                            finish!(StopReason::Learned);
+                        }
+                    }
                     // A `≤` side reads the row's slack as an integer, so a conflict
                     // through one can be an integrality conflict with no LP
                     // counterpart (`2x + 2y = 1`). Look again at this theta with
@@ -4086,6 +4115,22 @@ pub fn vac_with_stats(
                             slack_info.join(", "),
                         );
                         stats.discarded_directions += 1;
+                        if propagation.learn_cuts {
+                            let cut_ctx = CutContext {
+                                matrix: problem.matrix,
+                                trail,
+                                crisp: &crisp_set,
+                                le_allowance,
+                                walk_from: root_len.max(replay_start),
+                            };
+                            if let Some(row) =
+                                learn_cut(conflict_c, kind, &cut_ctx, &mut cut_buffers, ticks)
+                                && learned.offer(row)
+                            {
+                                stats.learned_rows += 1;
+                                finish!(StopReason::Learned);
+                            }
+                        }
                         // As for an abort above: the zero step may be an
                         // integrality artefact of a `≤` side.
                         if conflict_buffers.read_le_side() && root_cache.suppress_le_sides() {

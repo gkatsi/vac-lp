@@ -22,6 +22,7 @@
 //!   --count-near-nesting   Also count row pairs one or two literals short of nesting
 //!   --near-nesting <m>     Also derive rows from pairs up to m literals short of nesting
 //!   --merge-equivalent     Also merge rows modulo the equivalences of exact two-literal rows
+//!   --learn-cuts           Learn cutting planes from conflicts with no LP direction
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
 //!                          within p% of the ticks
 //!   --fixpoint-free <n>    ... plus n times the cost of the first such detection, until one
@@ -480,6 +481,7 @@ fn main() {
     let mut verify_dual_each_iteration = false;
     let mut pure_lp = false;
     let mut knapsack_propagation = true;
+    let mut learn_cuts = false;
     let mut replay = true;
     let mut table_propagation = true;
     let mut nested_rows = Some(DetectLimits::default());
@@ -591,6 +593,7 @@ fn main() {
                     limits.near_missing = m;
                 }
             }
+            "--learn-cuts" => learn_cuts = true,
             "--merge-equivalent" => {
                 if let Some(limits) = nested_rows.as_mut() {
                     limits.merge_equivalent = true;
@@ -877,6 +880,9 @@ fn main() {
                 "  --merge-equivalent    Also merge rows modulo the equivalences of exact two-literal rows"
             );
             eprintln!(
+                "  --learn-cuts          Learn cutting planes from conflicts with no LP direction"
+            );
+            eprintln!(
                 "  --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root, within p% of the ticks"
             );
             eprintln!(
@@ -1085,6 +1091,7 @@ fn main() {
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
     solver.set_pure_lp(pure_lp);
     solver.set_knapsack_propagation(knapsack_propagation);
+    solver.set_learn_cuts(learn_cuts);
     solver.set_replay(replay);
     solver.set_table_propagation(table_propagation);
     solver.set_nested_rows(nested_rows);
@@ -1360,6 +1367,9 @@ fn main() {
                     stats.blocked_epts,
                     stats.discarded_directions
                 );
+                if stats.learned_rows > 0 {
+                    println!("Learned rows: {}", stats.learned_rows);
+                }
                 println!(
                     "Conflict diagnostics: resolutions={} selected_directions={} direction_vars={} direction_rows={}",
                     stats.conflict_resolutions,
@@ -1536,6 +1546,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.nested.equiv_conflicts
         ),
         format!("\"vac_iterations\":{}", ctx.stats.conflict_analyses),
+        format!("\"learned_rows\":{}", ctx.stats.learned_rows),
         format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),
         format!("\"time_secs\":{:.6}", ctx.stats.elapsed.as_secs_f64()),
         format!("\"blocked_epts\":{}", ctx.stats.blocked_epts),

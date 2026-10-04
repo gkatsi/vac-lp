@@ -1042,3 +1042,33 @@ fn a_row_derived_from_nested_supports_refutes_the_model() {
     assert_eq!((stats.pairs, stats.conflicts), (2, 1));
     assert_eq!(solve(false).0, SolveResult::VACConsistent);
 }
+
+/// `min 2r + q` over `3r + q ≥ 1` and `r + q ≤ 1`: the LP optimum is 2/3 at
+/// `r = 1/3`, the integer optimum 1 at `q = 1`. Once `q = 0` is seeded, the
+/// `≥` side of the first row forces `r = 1` and its `≤` side fails: an integer
+/// conflict, with no LP direction. Learning `r + q ≥ 1` (the row divided by 3,
+/// rounded up) closes the gap.
+#[test]
+fn learned_cut_passes_the_lp_optimum() {
+    let build = |learn: bool| {
+        let mut solver = Solver::new();
+        let r_ = solver.add_variable(2).unwrap();
+        let q = solver.add_variable(1).unwrap();
+        solver.add_constraint(&[(r_, 3), (q, 1)], 1, false).unwrap();
+        solver
+            .add_constraint(&[(r_, -1), (q, -1)], -1, false)
+            .unwrap();
+        solver.set_learn_cuts(learn);
+        solver
+    };
+    let mut plain = build(false);
+    assert_eq!(plain.solve(), SolveResult::VACConsistent);
+    assert!(plain.lower_bound() < r(1));
+    assert_eq!(plain.num_learned_rows(), 0);
+
+    let mut learning = build(true);
+    assert_eq!(learning.solve(), SolveResult::VACConsistent);
+    assert_eq!(learning.lower_bound(), r(1));
+    assert_eq!(learning.num_learned_rows(), 1);
+    assert_eq!(learning.stats().learned_rows, 1);
+}

@@ -1,6 +1,7 @@
 pub mod api_trace;
 pub mod conflict;
 pub mod constraint_slack;
+pub mod cuts;
 pub mod debug;
 pub mod dyadic;
 pub mod ept;

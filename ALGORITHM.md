@@ -1077,6 +1077,51 @@ zero step, the level is retried with every `<=` side off — the one-sided syste
 was tried: on PB instances with many tight rows it took one full propagation
 pass per row, and on the instances compared it did no better.
 
+### 9.5 Integer Conflict Analysis and Learned Rows
+
+Off by default (`Solver::set_learn_cuts`, `--learn-cuts`). When the analysis of
+§9.3 yields no direction from a conflict — every candidate has margin `<= 0`
+(§9.4), or the selected one has a zero step — the conflict may be an integer
+one. `3r + q >= 1` with `q = 0` seeded forces `r = 1` on its `>=` side and fails
+on its `<=` side (`u = 0`), though `r = 1/3` satisfies both. The conflict is
+then analysed again, as cutting-planes conflict analysis does in
+pseudo-Boolean solvers (`src/cuts.rs`):
+
+- It starts from the violated side of the conflicting row, and walks the trail
+  above the seeds once in reverse, as in §9.
+- A literal is resolved only when a bound propagation on a model row forced it.
+  The reason, in literal form `Σ w_l l >= B`, is weakened on the literals whose
+  coefficient the pivot's coefficient `p` does not divide and that were not
+  false when it propagated, divided by `p` and rounded up, then added `|c|`
+  times, so that the pivot cancels. Rounding up a division keeps a constraint
+  valid for every integer solution, and weakening uses only the Boolean
+  domain.
+- Seeds, the root closure, and literals forced by knapsack fixing or by a
+  family stay in as literals. The result follows from the model's rows alone,
+  with no reduced-cost argument.
+- A `<=` side is a hypothesis, not a constraint: the row exceeds its
+  right-hand side by at most `u` only because more would cost theta. So the
+  row's surplus `s = a·x − b` enters as a non-negative integer variable whose
+  bound `s <= u` is the hypothesis, the division rounds its coefficient up and
+  never weakens it away, and it is substituted back at the end. Equalities
+  have no surplus.
+
+The result, divided by the gcd of its coefficients, is kept if the assignment
+violates it (the surpluses at their hypotheses) and the box does not satisfy
+it outright. It is a row every integer solution satisfies, so the bound can
+pass the LP optimum, as bound-consistency forcing already does. Its derivation
+is not logged yet: a proof log is declined once a row was learned.
+
+A learned row ends the VAC run. The solver adds it to the model as an internal
+`>=` row with multiplier 0, which leaves the dual state feasible, and solves
+again from that state within the remaining budget. A row learned before is not
+learned again. Learned rows run their `>=` side at a queue level ahead of
+bound consistency on the model's rows, so that what a learned row forces has
+it as its reason: in the example, the next pass forces `r = 1` through
+`r + q >= 1`, the conflict on `3r + q <= 1` resolves against it, and the
+direction has a positive margin. Forced through `3r + q >= 1` instead, the
+conflict would be the same integer one as before.
+
 ## 10. EPT Step Size
 
 Given a direction, the solver computes the maximal improving step by combining:

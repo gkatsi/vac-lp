@@ -73,20 +73,24 @@ pub enum PropResult {
 /// `≥` side at `ROW_PROPS · c`, on its `≤` side (equalities only) after it,
 /// then its knapsack fixing, then its F∅IC.
 pub const ROW_PROPS: usize = 4;
-/// Queue level of bound consistency: the cheapest.
-pub const BC_LEVEL: usize = 0;
+/// Queue level of bound consistency on the `≥` side of a learned row (§9.5),
+/// ahead of the model's rows: a learned row is the reason for what it forces,
+/// so that conflict analysis meets it.
+pub const LEARNED_LEVEL: usize = 0;
+/// Queue level of bound consistency: the cheapest after learned rows.
+pub const BC_LEVEL: usize = 1;
 /// Queue level of the group propagators.
-pub const GROUP_LEVEL: usize = 1;
+pub const GROUP_LEVEL: usize = 2;
 /// Queue level of knapsack fixing, which runs once bound consistency and the
 /// groups are at their fixpoint.
-pub const KNAPSACK_LEVEL: usize = 2;
+pub const KNAPSACK_LEVEL: usize = 3;
 /// Queue level of F∅IC, the dual steps of the rows at the root.
-pub const FOIC_LEVEL: usize = 3;
+pub const FOIC_LEVEL: usize = 4;
 /// Queue level of the work that runs only at a fixpoint of everything else:
 /// the dearest.
-pub const FIXPOINT_LEVEL: usize = 4;
+pub const FIXPOINT_LEVEL: usize = 5;
 /// Levels of a propagation queue.
-pub const NUM_LEVELS: usize = 5;
+pub const NUM_LEVELS: usize = 6;
 
 /// One side of a row `Σ a_j x_j ⋈ b`. An inequality has only its `≥` side; an
 /// equality has both. Each side's bound consistency is one pass: a forcing sets
@@ -143,7 +147,12 @@ pub fn row_prop(p: PropId) -> (ConstraintId, RowPart) {
 /// it runs, which keeps this hot path free of a matrix lookup.
 #[inline]
 pub fn enqueue_bc(queue: &mut PropQueue, c: ConstraintId) {
-    queue.enqueue(bc_prop(c, Side::Ge), BC_LEVEL);
+    let level = if c.0 >= queue.first_learned_row() {
+        LEARNED_LEVEL
+    } else {
+        BC_LEVEL
+    };
+    queue.enqueue(bc_prop(c, Side::Ge), level);
 }
 
 /// Unschedule every bound-consistency instance of row `c`.

@@ -6326,3 +6326,37 @@ then fails. But that is an integer conflict, so a usable direction needs
 integer reasoning in conflict analysis. `--merge-equivalent` stays in, off by
 default, until there is some.
 
+**Learned rows from integer conflicts (`--learn-cuts`, 2026-10-04,
+ALGORITHM.md §9.5).** A conflict whose LP analysis gives no direction is
+analysed again as cutting-planes conflict analysis (divide each reason by the
+pivot's coefficient, round up; a `≤` side's surplus kept as an integer
+variable) and the result is added as a row; the solve continues from its dual
+state. Learned rows propagate ahead of the model's rows, or the next pass
+forces the same literal through the same model row and meets the same integer
+conflict (`3r + q ≥ 1`: learned `r + q ≥ 1` changes nothing until it is the
+reason for `r = 1`). The unit fixture now reaches the integer optimum 1
+(LP 2/3).
+
+The 25 RoundingSat dumps that equivalences refute (`eqsub3.tsv`; 13 distinct
+LPs, the `lp-0-root`/`lp-1-int` pairs are identical), in
+`experiments/2026-10-directions/learn-cuts/eqwins.tsv`:
+
+| | base | `--learn-cuts` | `--merge-equivalent --learn-cuts` |
+|---|---|---|---|
+| PB06 (4 LPs) | | identical: no integer conflict | same bound, +6–12 % ticks, 0 rows |
+| PB09-250-1000 | −259.1667 | same | −259.1343 (3 rows, 1.7× ticks) |
+| PB09-250-2000 | −262.2271 | same | −260.9215 (13, 3.9×) |
+| PB09-250-3000 | −280.9437 | same | −280.5244 (12, 3.1×) |
+| PB09-250-4000 | −254.6185 | same | −251.9921 (16, 4.6×) |
+| PB09-250-5000 | −258.8889 | same | −253.3125 (21, 6.6×) |
+| PB09-250-8000 | −270.0972 | same | −274.8333 (0; merging alone, another fixpoint) |
+| PB09-750-2000 | −241.2833 | same | −241.4204 (2; merging alone −241.2833) |
+| PB09-750-3000 | −252.8056 | same | −252.3734 (4, 1.9×) |
+| PB09-750-8000 | −254.4259 | same | −250.6497 (13, 3.1×) |
+
+Without merging no integer conflict arises on any of them, so learning alone
+changes nothing; the conflicts come from the merged rows. With both, 7 of the
+9 PB09 LPs gain, by up to 5.6. The PB06 LPs need nesting modulo equivalence.
+None of this is certified yet: the proof log declines a solve with learned
+rows, and the one learned decrease (750-2000) is unexplained until it is.
+
