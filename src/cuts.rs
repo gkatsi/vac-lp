@@ -19,6 +19,17 @@
 //! `s ≤ u`, and it is substituted back at the end. Division by `d` keeps a
 //! constraint valid over non-negative integer variables; weakening a literal
 //! uses only its Boolean domain.
+//!
+//! With certificate collection on, each learned row carries its derivation
+//! ([`CutDerivation`]) for the proof log. Every resolved reason becomes one
+//! cutting-planes step over the model's rows: a `≥` side is the row with its
+//! weakened literals cancelled by literal axioms, divided by the pivot's
+//! coefficient. A `≤` side's surplus substituted back makes the same step
+//! `(p − 1)` times the row's `≥` side plus literal axioms, divided by `p`; that
+//! division mixes the reason's literals with the surplus's before rounding, so
+//! it agrees with dividing the reason first only when every literal the reason
+//! keeps has a coefficient divisible by `p`. A `≤`-side reason therefore
+//! weakens a falsified literal it keeps down to a multiple of `p`.
 
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::{ConflictKind, NO_LE_SIDE};
@@ -40,22 +51,48 @@ pub struct LearnedRow {
     pub rhs: i64,
 }
 
+/// One resolved reason of a derivation: `(base · row + Σ amount · literal) / pivot`,
+/// where `row` is `constraint`'s `≥` side, or its `≤` side when `le_side`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutStep {
+    pub constraint: ConstraintId,
+    pub le_side: bool,
+    pub base: i128,
+    /// Literal axioms `x ≥ 0` (`true`) or `~x ≥ 0` (`false`), with multipliers.
+    pub axioms: Vec<(VarId, bool, i128)>,
+    pub pivot: i128,
+    /// How many times the step enters the learned row.
+    pub times: i128,
+}
+
+/// How a learned row follows from the model: the conflicting row's violated
+/// side (none when it is a `≤` side whose surplus cancels), plus each step
+/// `times` times, divided by `divisor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CutDerivation {
+    pub conflict: Option<(ConstraintId, bool)>,
+    pub steps: Vec<CutStep>,
+    pub divisor: i128,
+}
+
 /// The rows a solve learned and has not yet added to the model, and every row
 /// learned before, so that the same row does not stop a solve twice.
 #[derive(Default)]
 pub struct LearnedRows {
-    pub pending: Vec<LearnedRow>,
+    pub pending: Vec<(LearnedRow, Option<CutDerivation>)>,
     seen: std::collections::HashSet<LearnedRow>,
+    /// Whether to record each row's derivation for the proof log.
+    pub record: bool,
 }
 
 impl LearnedRows {
     /// Record `row`. Returns whether it is new.
-    pub fn offer(&mut self, row: LearnedRow) -> bool {
+    pub fn offer(&mut self, row: LearnedRow, derivation: Option<CutDerivation>) -> bool {
         if self.seen.contains(&row) {
             return false;
         }
         self.seen.insert(row.clone());
-        self.pending.push(row);
+        self.pending.push((row, derivation));
         true
     }
 }
@@ -70,6 +107,8 @@ pub(crate) struct CutContext<'a> {
     pub(crate) le_allowance: &'a [i64],
     /// The walk resolves literals above this trail position only.
     pub(crate) walk_from: usize,
+    /// Whether to record the derivation.
+    pub(crate) record: bool,
 }
 
 /// Reusable buffers: the derived constraint `Σ c_j x_j + Σ g_i s_i ≥ rhs`.
@@ -82,6 +121,8 @@ pub(crate) struct CutBuffers {
     rhs: i128,
     /// One reason in literal form: variable, negated, coefficient.
     lits: Vec<(VarId, bool, i128)>,
+    /// The derivation, when recorded.
+    derivation: Option<CutDerivation>,
 }
 
 fn ceil_div(a: i128, d: i128) -> i128 {
@@ -108,6 +149,7 @@ impl CutBuffers {
         self.in_dirty.clear();
         self.slacks.clear();
         self.rhs = 0;
+        self.derivation = None;
     }
 
     fn add(&mut self, j: VarId, c: i128) -> Option<()> {
@@ -169,16 +211,16 @@ fn surplus_bound(ctx: &CutContext<'_>, e: ConstraintId) -> i64 {
     }
 }
 
-/// Derive a learned row from the conflict on `conflict_c`, or `None` when the
-/// conflict is not one the analysis reads, an intermediate value overflows, or
-/// the result is not violated.
+/// Derive a learned row from the conflict on `conflict_c`, with its derivation
+/// when `ctx.record`, or `None` when the conflict is not one the analysis
+/// reads, an intermediate value overflows, or the result is not violated.
 pub(crate) fn learn_cut(
     conflict_c: ConstraintId,
     kind: ConflictKind,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
     ticks: &mut TickCounter,
-) -> Option<LearnedRow> {
+) -> Option<(LearnedRow, Option<CutDerivation>)> {
     crate::trace_scope!("integer_analysis");
     let mut read = ctx.matrix.row_len(conflict_c) as u64;
     let result = derive(conflict_c, kind, ctx, buf, &mut read);
@@ -189,7 +231,7 @@ pub(crate) fn learn_cut(
         result
     );
     crate::charge_span!(ticks, CUT_ALPHA * read, "integer_analysis", items = read);
-    result
+    result.map(|row| (row, buf.derivation.take()))
 }
 
 fn derive(
@@ -211,8 +253,16 @@ fn derive(
         buf.add(j, sign * i128::from(a))?;
     }
     buf.add_rhs(sign * i128::from(matrix.rhs(conflict_c)))?;
-    if sign < 0 && !matrix.is_equality(conflict_c) {
+    let conflict_surplus = sign < 0 && !matrix.is_equality(conflict_c);
+    if conflict_surplus {
         buf.add_slack(conflict_c, 1)?;
+    }
+    if ctx.record {
+        buf.derivation = Some(CutDerivation {
+            conflict: (!conflict_surplus).then_some((conflict_c, sign < 0)),
+            steps: Vec::new(),
+            divisor: 1,
+        });
     }
     if !buf.conflicting(ctx) {
         return None;
@@ -266,20 +316,48 @@ fn derive(
             .map(|&(_, _, w)| w)?;
         // Weaken the literals the division would round up and that were not
         // false when `e` propagated: dividing then keeps the reason propagating.
+        // A `≤` side weakens a falsified one only down to a multiple of `p`.
         let before = |k: VarId| match ctx.trail.position(k) {
             Some(pos) => pos < antecedent_end as usize,
             None => ctx.crisp[k.0 as usize].is_some(),
         };
+        let mut step = ctx.record.then(|| CutStep {
+            constraint: e,
+            le_side: side < 0 && !surplus,
+            base: if surplus { p - 1 } else { 1 },
+            axioms: Vec::new(),
+            pivot: p,
+            times: c.abs(),
+        });
         let mut i = 0;
         while i < buf.lits.len() {
             let (k, neg, w) = buf.lits[i];
             let falsified = before(k) && value(ctx, k) == Some(neg);
-            if k != j && w % p != 0 && !falsified {
-                b -= w;
+            // Cancelling `r` of literal `ℓ` adds `r` times the axiom `~ℓ ≥ 0`.
+            let removed = if k == j || w % p == 0 {
+                0
+            } else if !falsified {
+                w
+            } else if surplus {
+                w % p
+            } else {
+                0
+            };
+            if removed > 0 {
+                b -= removed;
+                if let Some(step) = &mut step {
+                    step.axioms.push((k, neg, removed));
+                }
+            }
+            if removed == w {
                 buf.lits.swap_remove(i);
             } else {
+                buf.lits[i].2 = w - removed;
                 i += 1;
             }
+        }
+        if let (Some(step), Some(derivation)) = (step, &mut buf.derivation) {
+            derivation.steps.push(step);
         }
         let b = ceil_div(b, p);
         // Add `|c|` times the divided reason; `j` cancels.
@@ -321,6 +399,9 @@ fn derive(
         return None;
     }
     let rhs = ceil_div(buf.rhs, g);
+    if let Some(derivation) = &mut buf.derivation {
+        derivation.divisor = g;
+    }
     let mut terms = Vec::new();
     let mut min = 0i128;
     for &j in &buf.dirty {

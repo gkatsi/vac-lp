@@ -6357,6 +6357,16 @@ LPs, the `lp-0-root`/`lp-1-int` pairs are identical), in
 Without merging no integer conflict arises on any of them, so learning alone
 changes nothing; the conflicts come from the merged rows. With both, 7 of the
 9 PB09 LPs gain, by up to 5.6. The PB06 LPs need nesting modulo equivalence.
-None of this is certified yet: the proof log declines a solve with learned
-rows, and the one learned decrease (750-2000) is unexplained until it is.
+The decrease on 750-2000 is another fixpoint, not unsoundness: see below.
+
+**Learned rows in the proof log (2026-10-04).** Each learned row is derived in
+the `.pbp` by `pol` steps over the model's rows and stated with `ia`. A `≤`-side
+reason has no cutting-planes form unless the pivot's coefficient divides every
+literal it keeps: substituting the surplus back merges each literal with the
+same variable in the row's `≥` side before VeriPB's division rounds. So a `≤`
+side now weakens a falsified non-divisible literal by its remainder. All nine
+PB09 LPs above verify with `--merge-equivalent --learn-cuts --prooflog`
+(`learn-cuts/proof/results.tsv`), the 750-2000 decrease included. The partial
+weakening left every bound unchanged; three LPs learn a row or two fewer
+(250-4000 16→15, 250-5000 21→19, 750-8000 13→12).
 

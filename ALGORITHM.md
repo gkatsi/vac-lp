@@ -1104,13 +1104,24 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   row's surplus `s = a·x − b` enters as a non-negative integer variable whose
   bound `s <= u` is the hypothesis, the division rounds its coefficient up and
   never weakens it away, and it is substituted back at the end. Equalities
-  have no surplus.
+  have no surplus. Such a reason also weakens a falsified literal whose
+  coefficient `p` does not divide, but only by the remainder, down to a
+  multiple of `p`; otherwise the step has no cutting-planes form over the
+  model's 0/1 variables (below).
 
 The result, divided by the gcd of its coefficients, is kept if the assignment
 violates it (the surpluses at their hypotheses) and the box does not satisfy
 it outright. It is a row every integer solution satisfies, so the bound can
-pass the LP optimum, as bound-consistency forcing already does. Its derivation
-is not logged yet: a proof log is declined once a row was learned.
+pass the LP optimum, as bound-consistency forcing already does.
+
+With certificate collection on, each learned row keeps its derivation, and the
+proof log derives it from the model's rows (VERIPB.md). A resolved `>=` side is
+the row plus literal axioms cancelling its weakened literals, divided by `p`.
+For a `<=` side, substituting `s` makes the same step `(p − 1)` times the row's
+`>=` side plus literal axioms, divided by `p`. That division merges each of the
+reason's literals with the same variable in `s` before rounding, which agrees
+with dividing the reason alone only when `p` divides every coefficient it
+keeps — hence the partial weakening above.
 
 A learned row ends the VAC run. The solver adds it to the model as an internal
 `>=` row with multiplier 0, which leaves the dual state feasible, and solves

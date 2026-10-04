@@ -135,6 +135,22 @@ numeric certificate value must equal the reported bound exactly. A mismatch is
 an internal invariant violation; it must not be repaired by an unchecked
 assertion or by redistributing a residual after solving.
 
+## Learned Rows
+
+A row learned by integer conflict analysis (ALGORITHM.md §9.5) is a model row
+for the solver but not for the proof: the `.opb` leaves it out, and the `.pbp`
+derives it right after the header, in the order the rows were learned. Each
+resolved reason is one `pol` — its row (or `p − 1` times the row's `>=` side,
+for a `<=` side whose surplus was substituted back) plus literal axioms, divided
+by the pivot coefficient `p`. A last `pol` adds the conflicting row and each
+reason the number of times the analysis did and divides by the gcd. `ia` then
+states the row as the solver holds it, which VeriPB checks against that `pol`,
+and every later step prices the row by the `ia` line's id.
+
+The solver records the derivation as it learns the row, only while certificates
+are collected; a learned row without one makes `write_prooflog` return
+`ProofLogError::CertificateNotCollected`.
+
 ## Infeasibility
 
 The proof logger emits an infeasibility refutation for both conflict sources.

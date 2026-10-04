@@ -17,7 +17,7 @@ use crate::api_trace::{
     terms as trace_terms,
 };
 use crate::charge_span;
-use crate::cuts::{LearnedRow, LearnedRows};
+use crate::cuts::{CutDerivation, LearnedRow, LearnedRows};
 use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
@@ -67,9 +67,6 @@ pub enum ProofLogError {
     /// now — two different models — so it is declined. Call `solve()` again
     /// before writing the proof.
     ModelEditedSinceSolve,
-    /// The solve learned rows by integer conflict analysis (§9.5), whose
-    /// derivations the proof log does not record yet.
-    LearnedRows,
 }
 
 impl std::fmt::Display for ProofLogError {
@@ -96,11 +93,6 @@ impl std::fmt::Display for ProofLogError {
                 "proof log unsupported: the model was edited after the last \
                  solve(); the bound was reached on a different model. Call \
                  solve() again before writing the proof"
-            ),
-            ProofLogError::LearnedRows => write!(
-                f,
-                "proof log unsupported: the solve learned rows by integer \
-                 conflict analysis, whose derivations are not logged yet"
             ),
         }
     }
@@ -549,6 +541,8 @@ pub struct Solver {
     /// The rows learned so far, and their internal ids.
     learned: LearnedRows,
     learned_row_ids: Vec<ConstraintId>,
+    /// Each learned row's derivation, when certificates were collected.
+    learned_derivations: Vec<Option<CutDerivation>>,
     /// Whether propagation replays the previous iteration's productive
     /// propagator calls first (§7.3).
     replay: bool,
@@ -705,6 +699,7 @@ impl Solver {
             learn_cuts: false,
             learned: LearnedRows::default(),
             learned_row_ids: Vec::new(),
+            learned_derivations: Vec::new(),
             replay: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -816,6 +811,7 @@ impl Solver {
             learn_cuts: false,
             learned: LearnedRows::default(),
             learned_row_ids: Vec::new(),
+            learned_derivations: Vec::new(),
             replay: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -1320,8 +1316,9 @@ impl Solver {
                 self.last_stats.elapsed = start.elapsed();
                 return result;
             }
-            for row in pending {
+            for (row, derivation) in pending {
                 self.add_learned_row(row);
+                self.learned_derivations.push(derivation);
             }
             self.budget = budget - spent;
         }
@@ -1394,6 +1391,7 @@ impl Solver {
                 limits,
             )));
         }
+        self.learned.record = self.collect_certificate;
         if let Some(&c) = self.learned_row_ids.first() {
             propagators.set_first_learned_row(c);
         }
@@ -1808,8 +1806,8 @@ impl Solver {
     /// off by default). A learned row is valid for every integer solution, so
     /// the bound can pass the LP optimum. Each one ends the VAC run, is added to
     /// the model as an internal row and the solve continues from the dual state
-    /// it reached. Not written to the API trace, and a proof log is declined
-    /// once a row was learned.
+    /// it reached. Not written to the API trace. With certificate collection
+    /// on, the proof log derives each learned row from the model's rows.
     pub fn set_learn_cuts(&mut self, enabled: bool) {
         self.learn_cuts = enabled;
     }
@@ -2095,9 +2093,15 @@ impl Solver {
         if self.model_edited_since_solve {
             return Err(ProofLogError::ModelEditedSinceSolve);
         }
-        if !self.learned_row_ids.is_empty() {
-            return Err(ProofLogError::LearnedRows);
-        }
+        let learned: Option<Vec<(ConstraintId, &CutDerivation)>> = self
+            .learned_row_ids
+            .iter()
+            .zip(&self.learned_derivations)
+            .map(|(&c, d)| d.as_ref().map(|d| (c, d)))
+            .collect();
+        let Some(learned) = learned else {
+            return Err(ProofLogError::CertificateNotCollected);
+        };
         if !self.certificate_complete {
             return Err(ProofLogError::CertificateNotCollected);
         }
@@ -2142,6 +2146,7 @@ impl Solver {
                 &self.rc,
                 &self.certificate,
                 &self.bc_forced_log,
+                &learned,
                 ProofGoal::Infeasible { farkas_ray },
                 opb,
                 pbp,
@@ -2172,6 +2177,7 @@ impl Solver {
             &self.rc,
             &self.certificate,
             &self.bc_forced_log,
+            &learned,
             ProofGoal::Bound {
                 final_bound: self.lower_bound(),
                 bc_closure: &self.bc_closure,

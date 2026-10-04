@@ -16,7 +16,7 @@ use crate::conflict::{
     analyze_conflict_with_buffers,
 };
 use crate::constraint_slack::ConstraintSlack;
-use crate::cuts::{CutBuffers, CutContext, LearnedRows, learn_cut};
+use crate::cuts::{CutBuffers, CutContext, CutDerivation, LearnedRows, learn_cut};
 use crate::dyadic::Dyadic;
 use crate::ept::EptStepResult;
 use crate::ept::{
@@ -2729,6 +2729,15 @@ fn reduce_row(
     Ok((id, rc, reduced_rhs))
 }
 
+/// The `pol` token for `times` copies of `token`.
+fn scaled(token: String, times: i128) -> String {
+    if times == 1 {
+        token
+    } else {
+        format!("{token} {times} *")
+    }
+}
+
 /// Reduce a cached row *further* by any newly-fixed literal, in place. The row
 /// `rr` is the latest reduced form `(id, coeffs, rhs)` (initially the original
 /// row); [`reduce_row`] folds only the crisp variables still present (earlier
@@ -2839,12 +2848,14 @@ pub fn emit_prooflog(
     rc: &ReducedCosts,
     groups: &[RcFixGroup],
     bc_forced: &[(VarId, bool, usize)],
+    learned: &[(ConstraintId, &CutDerivation)],
     goal: ProofGoal<'_>,
     opb: &mut dyn Write,
     pbp: &mut dyn Write,
 ) -> Result<ProofSummary, ProofEmitError> {
     use crate::prooflog::{
-        BigRational, PbpWriter, PolBuilder, Term, denom_lcm, opb_rows, rat_to_big, write_opb,
+        BigRational, PbpWriter, PolBuilder, Term, denom_lcm, opb_rows, rat_to_big, render_sum,
+        write_opb,
     };
     use num_bigint::BigInt;
     use num_traits::{One, Signed, Zero};
@@ -2858,12 +2869,17 @@ pub fn emit_prooflog(
     );
 
     // ---- OPB: the LP as a 0/1 ILP ----
-    write_opb(opb, obj, objective_offset, matrix)?;
+    // A learned row is not part of the model: the proof derives it.
+    let mut derived = vec![false; nc];
+    for &(c, _) in learned {
+        derived[c.0 as usize] = true;
+    }
+    write_opb(opb, obj, objective_offset, matrix, &derived)?;
 
     // Row layout: each inequality is one `>=` row; each equality is a `>=` row
     // plus a `<=` row (`Σ −a x >= −b`). A `pol` selects the row whose
     // non-negative multiplier matches the sign of the (signed) dual.
-    let rows = opb_rows(matrix);
+    let mut rows = opb_rows(matrix, &derived);
 
     // One constraint's pol forms: the `>=` row (`coeffs`/`rhs`) and, for an
     // equality, the `<=` row (`neg_coeffs`/`neg_rhs` = the `>=` form negated).
@@ -2938,6 +2954,66 @@ pub fn emit_prooflog(
     // ---- PBP header ----
     let mut w = PbpWriter::new(pbp);
     w.header(rows.total)?;
+
+    // ---- learned rows (§9.5), in the order they were learned ----
+    // Each resolved reason is one `pol`: `base` times its row plus literal
+    // axioms, divided by the pivot's coefficient. The learned row is the
+    // conflicting row plus each reason `times` times, divided by the gcd, and
+    // `ia` states it as the solver holds it.
+    for &(c, derivation) in learned {
+        let row_id = |rows: &crate::prooflog::OpbRows, e: ConstraintId, le: bool| {
+            if le {
+                rows.le_id[e.0 as usize]
+            } else {
+                Some(rows.ge_id[e.0 as usize])
+            }
+        };
+        let missing = |what: &str| ProofEmitError::SelfCheckFailed {
+            detail: format!("learned row C{}: {what}", c.0),
+        };
+        let mut sum: Vec<String> = Vec::new();
+        if let Some((e, le)) = derivation.conflict {
+            let id = row_id(&rows, e, le).ok_or_else(|| missing("conflict side has no row"))?;
+            sum.push(id.to_string());
+        }
+        for step in &derivation.steps {
+            let mut terms: Vec<String> = Vec::new();
+            if step.base > 0 {
+                let id = row_id(&rows, step.constraint, step.le_side)
+                    .ok_or_else(|| missing("reason side has no row"))?;
+                terms.push(scaled(id.to_string(), step.base));
+            }
+            for &(k, positive, amount) in &step.axioms {
+                let lit = format!("{}x{}", if positive { "" } else { "~" }, k.0 + 1);
+                terms.push(scaled(lit, amount));
+            }
+            if terms.is_empty() {
+                continue;
+            }
+            let mut prog = render_sum(&terms);
+            if step.pivot > 1 {
+                prog.push_str(&format!(" {} d", step.pivot));
+            }
+            let id = w.pol(&prog)?;
+            sum.push(scaled(id.to_string(), step.times));
+        }
+        if sum.is_empty() {
+            return Err(missing("empty derivation"));
+        }
+        let mut prog = render_sum(&sum);
+        if derivation.divisor > 1 {
+            prog.push_str(&format!(" {} d", derivation.divisor));
+        }
+        let from = w.pol(&prog)?;
+        let mut body = String::new();
+        for (j, a) in matrix.row(c) {
+            body.push_str(&format!("{:+} x{} ", a, j.0 + 1));
+        }
+        body.push_str(&format!(">= {}", matrix.rhs(c)));
+        let id = w.implied(&body, from)?;
+        rows.ge_id[c.0 as usize] = id;
+        red_ge[c.0 as usize].0 = id;
+    }
 
     // ---- the cutoff: obj <= ub-1  <=>  Σ -obj_j x_j >= 1-ub ----
     // Derived from a logged solution worth `ub` when the caller supplied one
@@ -4012,10 +4088,11 @@ pub fn vac_with_stats(
                             crisp: &crisp_set,
                             le_allowance,
                             walk_from: root_len.max(replay_start),
+                            record: learned.record,
                         };
-                        if let Some(row) =
+                        if let Some((row, derivation)) =
                             learn_cut(conflict_c, kind, &cut_ctx, &mut cut_buffers, ticks)
-                            && learned.offer(row)
+                            && learned.offer(row, derivation)
                         {
                             stats.learned_rows += 1;
                             finish!(StopReason::Learned);
@@ -4122,10 +4199,11 @@ pub fn vac_with_stats(
                                 crisp: &crisp_set,
                                 le_allowance,
                                 walk_from: root_len.max(replay_start),
+                                record: learned.record,
                             };
-                            if let Some(row) =
+                            if let Some((row, derivation)) =
                                 learn_cut(conflict_c, kind, &cut_ctx, &mut cut_buffers, ticks)
-                                && learned.offer(row)
+                                && learned.offer(row, derivation)
                             {
                                 stats.learned_rows += 1;
                                 finish!(StopReason::Learned);

@@ -1347,3 +1347,30 @@ fn a_logged_solution_clamps_the_conclusion_to_its_own_cutoff() {
         assert!(ok, "veripb must verify the clamped conclusion:\n{pbp}");
     }
 }
+
+/// A row learned by integer conflict analysis is not written to the OPB: the
+/// proof derives it by division and states it with `ia`, and the bound above
+/// the LP optimum (2/3) rests on it.
+#[test]
+fn prooflog_derives_learned_row() {
+    let mut s = Solver::new();
+    let r_ = s.add_variable(2).unwrap();
+    let q = s.add_variable(1).unwrap();
+    s.add_constraint(&[(r_, 3), (q, 1)], 1, false).unwrap();
+    s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
+    s.set_learn_cuts(true);
+    s.set_collect_certificate(true);
+    s.solve();
+    assert_eq!(s.lower_bound(), r(1));
+    assert_eq!(s.num_learned_rows(), 1);
+    let (opb, pbp, _) = write_proof(&s);
+    assert!(
+        opb.contains("#constraint= 2"),
+        "learned row kept out of the OPB"
+    );
+    assert!(pbp.contains("\nia +1 x1 +1 x2 >= 1 : "));
+    assert!(pbp.contains("conclusion BOUNDS 1 INF"));
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the learned row and the bound");
+    }
+}

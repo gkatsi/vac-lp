@@ -63,19 +63,25 @@ fn to_big(r: Rational) -> BigRational {
 /// is an equality. `total` is the row count (= `#constraint=` in the OPB and the
 /// `f` count in the `.pbp`). The order matches [`write_opb`]: each constraint's
 /// `>=` row, then (for equalities) its `<=` row, so the loader numbers them
-/// identically.
+/// identically. A derived row (`derived[i]`, a learned row) has no OPB row:
+/// its `ge_id` is 0 until the proof derives it.
 pub(crate) struct OpbRows {
     pub ge_id: Vec<usize>,
     pub le_id: Vec<Option<usize>>,
     pub total: usize,
 }
 
-pub(crate) fn opb_rows(matrix: &ConstraintMatrix) -> OpbRows {
+pub(crate) fn opb_rows(matrix: &ConstraintMatrix, derived: &[bool]) -> OpbRows {
     let nc = matrix.num_constraints();
     let mut ge_id = Vec::with_capacity(nc);
     let mut le_id = Vec::with_capacity(nc);
     let mut rid = 0usize;
-    for i in 0..nc {
+    for (i, &derived) in derived.iter().enumerate().take(nc) {
+        if derived {
+            ge_id.push(0);
+            le_id.push(None);
+            continue;
+        }
         rid += 1;
         ge_id.push(rid);
         if matrix.is_equality(ConstraintId(i as u32)) {
@@ -95,17 +101,19 @@ pub(crate) fn opb_rows(matrix: &ConstraintMatrix) -> OpbRows {
 /// Write the LP as an OPB 0/1 ILP. Variables `VarId(j)` map to `x{j+1}`;
 /// constraints are emitted in `ConstraintId` order. An inequality emits its
 /// single `>=` row; an equality emits its `>=` row immediately followed by the
-/// `<=` row written as `Σ −a_ij x_j >= −b_i`, matching [`opb_rows`]. A nonzero
-/// `offset` is written as the objective's constant term.
+/// `<=` row written as `Σ −a_ij x_j >= −b_i`, matching [`opb_rows`]. A derived
+/// row (`derived[i]`) is left out. A nonzero `offset` is written as the
+/// objective's constant term.
 pub fn write_opb(
     w: &mut dyn Write,
     obj: &[i64],
     offset: i64,
     matrix: &ConstraintMatrix,
+    derived: &[bool],
 ) -> io::Result<()> {
     let nv = obj.len();
     let nc = matrix.num_constraints();
-    let total = opb_rows(matrix).total;
+    let total = opb_rows(matrix, derived).total;
     writeln!(w, "* #variable= {nv} #constraint= {total}")?;
     write!(w, "min:")?;
     for (j, &c) in obj.iter().enumerate() {
@@ -117,7 +125,7 @@ pub fn write_opb(
         write!(w, " {:+}", offset)?;
     }
     writeln!(w, " ;")?;
-    for i in 0..nc {
+    for i in (0..nc).filter(|&i| !derived[i]) {
         let cid = ConstraintId(i as u32);
         for (j, a) in matrix.row(cid) {
             write!(w, "{:+} x{} ", a, j.0 + 1)?;
@@ -240,21 +248,7 @@ impl PolBuilder {
         // sum and costs quadratic time in the number of terms. As a chain, the
         // final bound of a CELAR instance had not been checked after 40
         // minutes; one of 415k rows checks in 1.3 s as a balanced sum.
-        fn render(tokens: &[String], prog: &mut String) {
-            if let [only] = tokens {
-                if !prog.is_empty() {
-                    prog.push(' ');
-                }
-                prog.push_str(only);
-                return;
-            }
-            let (left, right) = tokens.split_at(tokens.len() / 2);
-            render(left, prog);
-            render(right, prog);
-            prog.push_str(" +");
-        }
-        let mut prog = String::new();
-        render(&self.tokens, &mut prog);
+        let mut prog = render_sum(&self.tokens);
         if let Some(d) = divide_by {
             assert!(d.is_positive(), "pol division by non-positive value");
             prog.push_str(&format!(" {d} d"));
@@ -286,6 +280,26 @@ impl PolBuilder {
         }
         prog
     }
+}
+
+/// The reverse-polish program summing `tokens`, as a balanced tree.
+pub(crate) fn render_sum(tokens: &[String]) -> String {
+    fn render(tokens: &[String], prog: &mut String) {
+        if let [only] = tokens {
+            if !prog.is_empty() {
+                prog.push(' ');
+            }
+            prog.push_str(only);
+            return;
+        }
+        let (left, right) = tokens.split_at(tokens.len() / 2);
+        render(left, prog);
+        render(right, prog);
+        prog.push_str(" +");
+    }
+    let mut prog = String::new();
+    render(tokens, &mut prog);
+    prog
 }
 
 /// Ceiling division matching VeriPB's `d` rule: `ceil(n / d)` for `d > 0`.
@@ -365,6 +379,14 @@ impl<'a> PbpWriter<'a> {
     /// derivation), returning its assigned constraint id.
     pub(crate) fn pol(&mut self, prog: &str) -> io::Result<usize> {
         writeln!(self.w, "pol {prog};")?;
+        self.next_id += 1;
+        Ok(self.next_id)
+    }
+
+    /// Write an `ia {constraint} : {from} ;` line (VeriPB checks that
+    /// constraint `from` implies it), returning its assigned constraint id.
+    pub(crate) fn implied(&mut self, constraint: &str, from: usize) -> io::Result<usize> {
+        writeln!(self.w, "ia {constraint} : {from} ;")?;
         self.next_id += 1;
         Ok(self.next_id)
     }
