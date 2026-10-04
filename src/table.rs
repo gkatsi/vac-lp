@@ -64,7 +64,7 @@
 #[allow(unused_imports)]
 use crate::charge_span;
 use crate::conflict::ReasonRows;
-use crate::model::{ConstraintId, VarId};
+use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::ConflictKind;
 use crate::propagation::GROUP_LEVEL;
 use crate::propagator::{Io, PropagatorKind, Registry, SEED_ONE, SEED_ZERO, Watch, WatchIndex};
@@ -131,6 +131,7 @@ const NO_SUPPORT: ConflictKind = ConflictKind::Family {
     family: 0,
     rule: RULE_SUPPORT,
     data: 0,
+    le_side: false,
 };
 const DERIVED_SUPPORT: PropagationKind = PropagationKind::Family {
     family: 0,
@@ -141,6 +142,7 @@ const DERIVED_NO_SUPPORT: ConflictKind = ConflictKind::Family {
     family: 0,
     rule: RULE_DERIVED_SUPPORT,
     data: 0,
+    le_side: false,
 };
 
 /// How a table explains a value it removed for lack of support.
@@ -2129,7 +2131,14 @@ impl PropagatorKind for TableGroups {
         TableGroups::patch_base(self, changes, root_trail, seeds, ticks)
     }
 
-    fn begin_pass(&mut self, trail: &Trail, ticks: &mut TickCounter, queue: &mut PropQueue) {
+    fn begin_pass(
+        &mut self,
+        _problem: &Problem<'_>,
+        trail: &Trail,
+        _le_allowance: &[i64],
+        ticks: &mut TickCounter,
+        queue: &mut PropQueue,
+    ) {
         TableGroups::begin_pass(self, trail, ticks, queue)
     }
 

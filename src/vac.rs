@@ -3806,7 +3806,7 @@ pub fn vac_with_stats(
                     queue.clear();
                 }
                 if !groups.is_empty() {
-                    groups.begin_pass(trail, ticks, &mut queue);
+                    groups.begin_pass(problem, trail, le_allowance, ticks, &mut queue);
                 }
                 // Propagation reads the folded matrix (crisp vars folded out); CA /
                 // EPT / weaken / verify_dual below keep `problem` (the original).

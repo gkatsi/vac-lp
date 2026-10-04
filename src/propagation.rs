@@ -34,17 +34,27 @@ pub enum ConflictKind {
     /// The row's knapsack LP gains from raising its multiplier (σ = +1).
     LpDual,
     /// A propagator family found its row violated in combination with other
-    /// rows (σ = +1). Conflict analysis seeds the row and asks the family for
-    /// the rest ([`crate::propagator::PropagatorKind::explain`]), handing back
-    /// the family's tag and annotation as for
+    /// rows (σ = +1, or −1 with `le_side`: the row read on its `≤` side).
+    /// Conflict analysis seeds the row and asks the family for the rest
+    /// ([`crate::propagator::PropagatorKind::explain`]), handing back the
+    /// family's tag and annotation as for
     /// [`PropagationKind::Family`](crate::trail::PropagationKind::Family).
-    Family { family: u8, rule: u8, data: u32 },
+    Family {
+        family: u8,
+        rule: u8,
+        data: u32,
+        le_side: bool,
+    },
 }
 
 impl ConflictKind {
-    /// The sign σ used in conflict analysis: +1 for Undershoot/LpDual, −1 for Overshoot.
+    /// The sign σ used in conflict analysis: −1 for Overshoot and a family's
+    /// row read on its `≤` side, +1 otherwise.
     pub fn overshoot(self) -> bool {
-        matches!(self, ConflictKind::Overshoot)
+        matches!(
+            self,
+            ConflictKind::Overshoot | ConflictKind::Family { le_side: true, .. }
+        )
     }
 }
 

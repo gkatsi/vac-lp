@@ -61,7 +61,7 @@
 
 use crate::conflict::{Direction, ReasonRows};
 use crate::constraint_slack::ConstraintSlack;
-use crate::model::{ConstraintId, VarId};
+use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{ConflictKind, NUM_LEVELS, ROW_PROPS, enqueue_bc};
 use crate::queue::{PropId, PropQueue};
 use crate::reduced_costs::ReducedCosts;
@@ -215,7 +215,17 @@ pub trait PropagatorKind {
 
     /// Start a pass above the root on `trail`, which holds the root closure
     /// and the virtual seeds, and enqueue the instances that need running.
-    fn begin_pass(&mut self, trail: &Trail, ticks: &mut TickCounter, queue: &mut PropQueue);
+    /// `problem` is the model (not the folded working matrix), and
+    /// `le_allowance` the pass's `≤`-side allowance of each row, as in
+    /// [`Io::le_allowance`].
+    fn begin_pass(
+        &mut self,
+        problem: &Problem<'_>,
+        trail: &Trail,
+        le_allowance: &[i64],
+        ticks: &mut TickCounter,
+        queue: &mut PropQueue,
+    );
 
     /// Run instance `p`. Returns the first conflict found.
     fn propagate(&mut self, p: PropId, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)>;
@@ -591,9 +601,16 @@ impl Propagators {
         }
     }
 
-    pub fn begin_pass(&mut self, trail: &Trail, ticks: &mut TickCounter, queue: &mut PropQueue) {
+    pub fn begin_pass(
+        &mut self,
+        problem: &Problem<'_>,
+        trail: &Trail,
+        le_allowance: &[i64],
+        ticks: &mut TickCounter,
+        queue: &mut PropQueue,
+    ) {
         for kind in &mut self.families.kinds {
-            kind.begin_pass(trail, ticks, queue);
+            kind.begin_pass(problem, trail, le_allowance, ticks, queue);
         }
     }
 
@@ -696,12 +713,18 @@ impl Families {
         conflict: Option<(ConstraintId, ConflictKind)>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         conflict.map(|(c, kind)| match kind {
-            ConflictKind::Family { rule, data, .. } => (
+            ConflictKind::Family {
+                rule,
+                data,
+                le_side,
+                ..
+            } => (
                 c,
                 ConflictKind::Family {
                     family: index as u8,
                     rule,
                     data,
+                    le_side,
                 },
             ),
             kind => (c, kind),

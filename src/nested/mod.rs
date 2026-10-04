@@ -25,10 +25,11 @@
 //! - [`rows`] stores them and runs bound consistency on one.
 
 pub mod detect;
+pub mod equiv;
 pub mod rows;
 
 use crate::conflict::{Direction, ReasonRows};
-use crate::model::{ConstraintId, VarId};
+use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{ConflictKind, FIXPOINT_LEVEL, GROUP_LEVEL};
 use crate::propagator::{Io, PropagatorKind, Registry, Watch};
 use crate::queue::{PropId, PropQueue};
@@ -43,6 +44,7 @@ use crate::trail::{PropagationKind, Trail};
 use crate::vac::VacStats;
 pub use detect::DetectLimits;
 use detect::{Detector, Supports};
+use equiv::Equivalences;
 use rows::{DerivedRows, Side};
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -61,6 +63,9 @@ const GEN_SHIFT: u32 = 24;
 const MAX_GENS: usize = 127;
 const KEPT_GEN: u32 = MAX_GENS as u32;
 const INDEX_MASK: u32 = (1 << GEN_SHIFT) - 1;
+
+/// `data` of a row merged modulo equivalences: this bit and the index.
+const EQUIV_BIT: u32 = 1 << 30;
 
 /// Counters of the derived rows, reported with the solve.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -113,6 +118,18 @@ pub struct NestedStats {
     pub fixpoint_removed: u64,
     pub fixpoint_unused: u64,
     pub fixpoint_kept: u64,
+    /// Rows merged modulo equivalences ([`DetectLimits::merge_equivalent`]):
+    /// the rows of the model short enough to state one, the rebuilds of the
+    /// classes, the classes and merged rows of the last one,
+    /// the cycles that made a literal its own complement, and the variables
+    /// the merged rows fixed and the conflicts they found.
+    pub equiv_short_rows: u64,
+    pub equiv_rebuilds: u64,
+    pub equiv_classes: u64,
+    pub equiv_rows: u64,
+    pub equiv_contradictions: u64,
+    pub equiv_forcings: u64,
+    pub equiv_conflicts: u64,
 }
 
 impl NestedStats {
@@ -142,6 +159,15 @@ impl NestedStats {
         self.fixpoint_removed += other.fixpoint_removed;
         self.fixpoint_unused += other.fixpoint_unused;
         self.fixpoint_kept = other.fixpoint_kept;
+        self.equiv_short_rows = self.equiv_short_rows.max(other.equiv_short_rows);
+        if other.equiv_rebuilds > 0 {
+            self.equiv_classes = other.equiv_classes;
+            self.equiv_rows = other.equiv_rows;
+        }
+        self.equiv_rebuilds += other.equiv_rebuilds;
+        self.equiv_contradictions += other.equiv_contradictions;
+        self.equiv_forcings += other.equiv_forcings;
+        self.equiv_conflicts += other.equiv_conflicts;
     }
 }
 
@@ -154,6 +180,10 @@ pub struct NestedRows {
     root_mode: bool,
     detector: Detector,
     rows: DerivedRows,
+    /// Rows merged modulo equivalences (§7.7), rebuilt when the exact
+    /// two-literal rows change; `None` when off.
+    equiv: Option<Equivalences>,
+    equiv_rows: DerivedRows,
     /// Heads whose derived rows contain each variable, `var_heads[var_start[j]..]`.
     var_start: Vec<u32>,
     var_heads: Vec<u32>,
@@ -221,6 +251,21 @@ fn key(rows: &DerivedRows, comb: &rows::Combination) -> u64 {
     h.finish()
 }
 
+/// The row a conflict on `side` of `comb` names, and whether it is read on its
+/// `≤` side: conflict analysis seeds it with weight ±1 and the family adds the
+/// rest. The head for the lower side; for the upper side a subtracted member,
+/// read on its `≥` side, or the head on its `≤` side when every member is
+/// added.
+fn named_row(rows: &DerivedRows, comb: &rows::Combination, side: Side) -> (ConstraintId, bool) {
+    match side {
+        Side::Lower => (comb.head.row, false),
+        Side::Upper => match rows.members(comb).iter().find(|m| m.weight > 0) {
+            Some(m) => (m.row, false),
+            None => (comb.head.row, true),
+        },
+    }
+}
+
 /// Rebuild `start`/`heads` as an index of the heads of `rows` by their
 /// variables.
 fn index_by_var<'a>(
@@ -263,6 +308,10 @@ impl NestedRows {
             root_mode: true,
             detector: Detector::new(num_vars, owned.to_vec()),
             rows: DerivedRows::empty(num_rows),
+            equiv: limits
+                .merge_equivalent
+                .then(|| Equivalences::new(num_vars, owned.to_vec())),
+            equiv_rows: DerivedRows::empty(num_rows),
             var_start: vec![0; num_vars + 1],
             var_heads: Vec::new(),
             forced: Vec::new(),
@@ -310,6 +359,10 @@ impl NestedRows {
 
     /// The derived rows that `data` names, and the index among them.
     fn locate(&self, data: u32) -> Option<(&DerivedRows, usize)> {
+        if data & (FIXPOINT_BIT | EQUIV_BIT) == EQUIV_BIT {
+            let k = (data & !EQUIV_BIT) as usize;
+            return (k < self.equiv_rows.len()).then_some((&self.equiv_rows, k));
+        }
         if data & FIXPOINT_BIT == 0 {
             let k = data as usize;
             return (k < self.rows.len()).then_some((&self.rows, k));
@@ -638,7 +691,7 @@ impl NestedRows {
     /// Index the heads by the variables of their derived rows.
     fn index_heads(&mut self) {
         index_by_var(
-            std::iter::once(&self.rows),
+            [&self.rows, &self.equiv_rows].into_iter(),
             &mut self.var_start,
             &mut self.var_heads,
             &mut self.index_pairs,
@@ -692,8 +745,11 @@ impl NestedRows {
     /// [`locate`](Self::locate)).
     fn run(&mut self, data: u32, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
         let fixpoint = data & FIXPOINT_BIT != 0;
+        let merged = !fixpoint && data & EQUIV_BIT != 0;
         let (g, k) = Self::split_data(data);
-        let (rows, k) = if !fixpoint {
+        let (rows, k) = if merged {
+            (&self.equiv_rows, (data & !EQUIV_BIT) as usize)
+        } else if !fixpoint {
             (&self.rows, data as usize)
         } else if g == KEPT_GEN {
             (&self.kept, k)
@@ -716,12 +772,11 @@ impl NestedRows {
         if let Some(side) = violated {
             self.stats.conflicts += 1;
             self.stats.fixpoint_conflicts += u64::from(fixpoint);
-            // Conflict analysis seeds the named row with weight +1: a member
-            // for the upper side, where the members are added, and the head
-            // for the lower side.
-            let (named, rule) = match side {
-                Side::Upper => (rows.members(comb)[0].row, RULE_UPPER),
-                Side::Lower => (comb.head.row, RULE_LOWER),
+            self.stats.equiv_conflicts += u64::from(merged);
+            let (named, le_side) = named_row(rows, comb, side);
+            let rule = match side {
+                Side::Upper => RULE_UPPER,
+                Side::Lower => RULE_LOWER,
             };
             return Some((
                 named,
@@ -729,6 +784,7 @@ impl NestedRows {
                     family: 0,
                     rule,
                     data,
+                    le_side,
                 },
             ));
         }
@@ -748,6 +804,7 @@ impl NestedRows {
             io.push(j, value, head, kind, end);
             self.stats.forcings += 1;
             self.stats.fixpoint_forcings += u64::from(fixpoint);
+            self.stats.equiv_forcings += u64::from(merged);
             self.enqueue_heads_of(j, io.queue);
         }
         None
@@ -801,6 +858,9 @@ impl PropagatorKind for NestedRows {
         root_trail: &Trail,
         ticks: &mut TickCounter,
     ) {
+        if let Some(equiv) = &mut self.equiv {
+            equiv.prepare(matrix, ticks, &mut self.stats);
+        }
         // Derived rows built over a smaller closure stay valid: the scan reads
         // the closure's fixings from the trail.
         let start = ticks.elapsed();
@@ -882,9 +942,38 @@ impl PropagatorKind for NestedRows {
 
     /// Every head runs once per pass: the seeds are laid down without events,
     /// and a derived row can propagate with nothing fixed.
-    fn begin_pass(&mut self, _trail: &Trail, ticks: &mut TickCounter, queue: &mut PropQueue) {
+    fn begin_pass(
+        &mut self,
+        problem: &Problem<'_>,
+        trail: &Trail,
+        le_allowance: &[i64],
+        ticks: &mut TickCounter,
+        queue: &mut PropQueue,
+    ) {
         self.root_mode = false;
         self.charge_notified(ticks);
+        if let Some(equiv) = &mut self.equiv
+            && equiv.refresh(
+                problem,
+                trail,
+                le_allowance,
+                ticks,
+                &mut self.equiv_rows,
+                &mut self.stats,
+            )
+        {
+            self.index_heads();
+            let entries = self.rows.total_entries() + self.equiv_rows.total_entries();
+            crate::charge_span!(
+                ticks,
+                NESTED_PASS_ALPHA * entries as u64,
+                "nested_index_heads",
+                items = entries as u64
+            );
+        }
+        for &c in self.equiv_rows.heads() {
+            queue.enqueue(PropId(self.first_prop + c.0), GROUP_LEVEL);
+        }
         let heads = self.rows.heads();
         crate::charge_span!(
             ticks,
@@ -931,6 +1020,13 @@ impl PropagatorKind for NestedRows {
             let head = ConstraintId(i as u32);
             for k in self.rows.of_head(head) {
                 let data = u32::try_from(k).expect("derived rows fit in u32");
+                debug_assert!(data & EQUIV_BIT == 0);
+                if let Some(conflict) = self.run(data, io) {
+                    return Some(conflict);
+                }
+            }
+            for k in self.equiv_rows.of_head(head) {
+                let data = EQUIV_BIT | u32::try_from(k).expect("merged rows fit in u32");
                 if let Some(conflict) = self.run(data, io) {
                     return Some(conflict);
                 }
@@ -1010,34 +1106,37 @@ impl PropagatorKind for NestedRows {
             }
             None => ActiveScalar::from(1i64),
         };
+        // A member subtracted is read on the side opposite the head's.
         let reads_le_side = if upper {
-            !comb.head.equality
+            !comb.head.equality || members.iter().any(|m| m.weight < 0 && !m.equality)
         } else {
-            members.iter().any(|m| !m.equality)
+            members.iter().any(|m| m.weight > 0 && !m.equality)
         };
         if reads_le_side {
             reason.note_le_side();
         }
+        // A conflict's named row is in already, with weight ±1.
+        let named = pivot.is_none().then(|| {
+            let side = if upper { Side::Upper } else { Side::Lower };
+            let (row, le_side) = named_row(rows, comb, side);
+            (row, if le_side { -1 } else { 1 })
+        });
         let mut entries = 0u64;
         let rows = std::iter::once((comb.head.row, sign * comb.head.weight))
             .chain(members.iter().map(|m| (m.row, -sign * m.weight)));
         for (row, weight) in rows {
-            // The named row of a conflict is in already, with weight 1.
-            let weight = if pivot.is_none() && row == c {
-                weight - 1
-            } else {
-                weight
+            let seeded = match named {
+                Some((named, seed)) if named == row => seed,
+                _ => 0,
             };
+            debug_assert!(named.is_none_or(|(named, _)| named == c));
+            let full = weight;
+            let weight = weight - seeded;
             if weight == 0 {
                 continue;
             }
             if data & FIXPOINT_BIT != 0 {
                 // The full weight: a conflict's named row is in with the rest.
-                let full = if pivot.is_none() && row == c {
-                    weight + 1
-                } else {
-                    weight
-                };
                 let mass = scale.to_f64() * full as f64;
                 noted.push((data, row, mass.abs()));
             }

@@ -993,7 +993,10 @@ pub(crate) fn analyze_conflict_with_buffers(
             None,
         );
     }
-    if let ConflictKind::Family { family, rule, data } = kind {
+    if let ConflictKind::Family {
+        family, rule, data, ..
+    } = kind
+    {
         // The row alone need not be violated: the propagator adds the rows that
         // make up the rest of the violated combination.
         crate::trace_scope!("ca_group_seed");

@@ -21,6 +21,7 @@
 //!   --no-nested-rows       Do not propagate rows derived from nested supports
 //!   --count-near-nesting   Also count row pairs one or two literals short of nesting
 //!   --near-nesting <m>     Also derive rows from pairs up to m literals short of nesting
+//!   --merge-equivalent     Also merge rows modulo the equivalences of exact two-literal rows
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
 //!                          within p% of the ticks
 //!   --fixpoint-free <n>    ... plus n times the cost of the first such detection, until one
@@ -229,6 +230,8 @@ fn write_oracle_lp(
         } else if tight {
             st.tight_rows += 1;
         }
+        // The row's length in the model, before the fixings shortened it.
+        writeln!(out, "\\ terms {}", solver.constraint_num_terms(c))?;
         // A tight inequality is named `t`, so that a reader can tell it from
         // an equality of the model.
         writeln!(
@@ -588,6 +591,11 @@ fn main() {
                     limits.near_missing = m;
                 }
             }
+            "--merge-equivalent" => {
+                if let Some(limits) = nested_rows.as_mut() {
+                    limits.merge_equivalent = true;
+                }
+            }
             "--fixpoint-nesting" => {
                 i += 1;
                 let Some(p) = args.get(i).and_then(|v| v.parse::<u64>().ok()) else {
@@ -864,6 +872,9 @@ fn main() {
             );
             eprintln!(
                 "  --near-nesting <m>    Also derive rows from pairs up to m literals short of nesting"
+            );
+            eprintln!(
+                "  --merge-equivalent    Also merge rows modulo the equivalences of exact two-literal rows"
             );
             eprintln!(
                 "  --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root, within p% of the ticks"
@@ -1299,6 +1310,18 @@ fn main() {
                     n.forcings,
                     n.conflicts
                 );
+                if n.equiv_short_rows > 0 {
+                    println!(
+                        "Equivalences: short rows={} rebuilds={} classes={} rows={} contradictions={} forcings={} conflicts={}",
+                        n.equiv_short_rows,
+                        n.equiv_rebuilds,
+                        n.equiv_classes,
+                        n.equiv_rows,
+                        n.equiv_contradictions,
+                        n.equiv_forcings,
+                        n.equiv_conflicts
+                    );
+                }
                 if n.fixpoint_detections > 0 {
                     println!(
                         "Fixpoint nesting: detections={} (productive {}, capped {}, skipped {}, stalled {}) rows={} (reductions {}, removed {}, unused {}, kept {}) forcings={} conflicts={} ticks={}",
@@ -1478,7 +1501,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),
         format!(
-            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{},\"fixpoint_detections\":{},\"fixpoint_productive\":{},\"fixpoint_capped\":{},\"fixpoint_skipped\":{},\"fixpoint_stalled\":{},\"fixpoint_rows\":{},\"fixpoint_reductions\":{},\"fixpoint_removed\":{},\"fixpoint_unused\":{},\"fixpoint_kept\":{},\"fixpoint_forcings\":{},\"fixpoint_conflicts\":{},\"fixpoint_ticks\":{}}}",
+            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{},\"fixpoint_detections\":{},\"fixpoint_productive\":{},\"fixpoint_capped\":{},\"fixpoint_skipped\":{},\"fixpoint_stalled\":{},\"fixpoint_rows\":{},\"fixpoint_reductions\":{},\"fixpoint_removed\":{},\"fixpoint_unused\":{},\"fixpoint_kept\":{},\"fixpoint_forcings\":{},\"fixpoint_conflicts\":{},\"fixpoint_ticks\":{},\"equiv_short_rows\":{},\"equiv_rebuilds\":{},\"equiv_classes\":{},\"equiv_rows\":{},\"equiv_contradictions\":{},\"equiv_forcings\":{},\"equiv_conflicts\":{}}}",
             ctx.stats.nested.pairs,
             ctx.stats.nested.combinations,
             ctx.stats.nested.heads,
@@ -1503,7 +1526,14 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.nested.fixpoint_kept,
             ctx.stats.nested.fixpoint_forcings,
             ctx.stats.nested.fixpoint_conflicts,
-            ctx.stats.nested.fixpoint_ticks
+            ctx.stats.nested.fixpoint_ticks,
+            ctx.stats.nested.equiv_short_rows,
+            ctx.stats.nested.equiv_rebuilds,
+            ctx.stats.nested.equiv_classes,
+            ctx.stats.nested.equiv_rows,
+            ctx.stats.nested.equiv_contradictions,
+            ctx.stats.nested.equiv_forcings,
+            ctx.stats.nested.equiv_conflicts
         ),
         format!("\"vac_iterations\":{}", ctx.stats.conflict_analyses),
         format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),

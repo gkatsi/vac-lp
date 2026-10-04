@@ -80,6 +80,9 @@ pub struct DetectLimits {
     /// has used at most this percentage of the solve's ticks. The first
     /// detection always runs.
     pub redetect_percent: u64,
+    /// Also merge rows modulo the equivalences that exact two-literal rows
+    /// state (ALGORITHM.md §7.7).
+    pub merge_equivalent: bool,
 }
 
 impl Default for DetectLimits {
@@ -98,6 +101,7 @@ impl Default for DetectLimits {
             fixpoint_cap: 100,
             fixpoint_cap_growth: 15,
             redetect_percent: 1,
+            merge_equivalent: false,
         }
     }
 }

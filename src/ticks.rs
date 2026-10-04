@@ -431,6 +431,16 @@ pub mod costs {
     /// Explanation: α per row of a combination added to the direction (the
     /// row entries themselves are priced by conflict analysis). Uncalibrated.
     pub const NESTED_EXPLAIN_ALPHA: u64 = 2;
+    /// Rows merged modulo equivalences, finding the two-literal rows and the
+    /// candidates: α per matrix entry read, a union-find lookup each.
+    /// Uncalibrated.
+    pub const EQUIV_PREPARE_ALPHA: u64 = 3;
+    /// Checking at a pass start whether a two-literal row is exact: α per
+    /// row. Uncalibrated.
+    pub const EQUIV_CHECK_ALPHA: u64 = 1;
+    /// Rebuilding the classes and the merged rows: α per forest entry and per
+    /// candidate entry read. Uncalibrated.
+    pub const EQUIV_BUILD_ALPHA: u64 = 3;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

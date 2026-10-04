@@ -1,19 +1,22 @@
 //! Storage of the derived rows and bound consistency on one of them.
 //!
 //! A derived row is `Q·S − Σ_i P_i·T_i` for a row `S` (its *head*) and rows
-//! `T_i` (its *members*), with positive integer weights, written over the
+//! `T_i` (its *members*), with integer weights, `Q` positive, written over the
 //! variables left free by the root closure:
 //!
 //! ```text
 //!   L  ≤  Σ_j e_j x_j  ≤  U
-//!   U = K + Q·u_S                       (S on its ≤ side, the T_i on their ≥ sides)
-//!   L = K − Σ_i P_i·u_{T_i}             (S on its ≥ side, the T_i on their ≤ sides)
+//!   U = K + Q·u_S + Σ_{P_i<0} |P_i|·u_{T_i}   (S on its ≤ side, the T_i that are
+//!                                             subtracted on their ≥ sides, the
+//!                                             others on their ≤ sides)
+//!   L = K − Σ_{P_i>0} P_i·u_{T_i}             (every side the reverse)
 //!   K = Q·b_S − Σ_i P_i·b_{T_i} − (the closure's contribution to Σ_j e_j x_j)
 //! ```
 //!
 //! where `u_c` is row `c`'s `≤`-side allowance: 0 for an equality, the theta
 //! allowance for a priced inequality. A side exists only while every row it
-//! reads on its `≤` side has one.
+//! reads on its `≤` side has one. The members of a nesting are all
+//! subtracted; a row merged modulo equivalences (§7.7) adds some of them.
 
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::NO_LE_SIDE;
@@ -185,13 +188,23 @@ impl DerivedRows {
         {
             return (None, None);
         }
+        // `|P|·u` of a member read on its `≤` side by the side that reads
+        // members of `sign` there.
+        let widen = |acc: i64, m: &Weighted, sign: i64| -> Option<i64> {
+            if m.weight.signum() != sign {
+                return Some(acc);
+            }
+            let u = le_allowance(*m, allowance)?;
+            acc.checked_add(m.weight.checked_abs()?.checked_mul(u)?)
+        };
         let upper = le_allowance(comb.head, allowance)
             .and_then(|u| comb.head.weight.checked_mul(u))
-            .and_then(|qu| comb.constant.checked_add(qu));
-        let lower = members.iter().try_fold(comb.constant, |l, m| {
-            let u = le_allowance(*m, allowance)?;
-            l.checked_sub(m.weight.checked_mul(u)?)
-        });
+            .and_then(|qu| members.iter().try_fold(qu, |acc, m| widen(acc, m, -1)))
+            .and_then(|w| comb.constant.checked_add(w));
+        let lower = members
+            .iter()
+            .try_fold(0, |acc, m| widen(acc, m, 1))
+            .and_then(|w| comb.constant.checked_sub(w));
         (lower, upper)
     }
 }

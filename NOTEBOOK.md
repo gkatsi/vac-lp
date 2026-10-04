@@ -6214,7 +6214,7 @@ a positive reduced cost, so the classes below are at `--oracle-theta 2^-20`
 | class | n | |
 |---|---:|---|
 | run ended on a tolerance stop | 47 | 21 violated rows, 20 propagation, 6 other: step collapse, not missing inference |
-| fixpoint, propagation refutes | 12 | PB10 j-series (9), PB09-6000 (2), Init (1) |
+| fixpoint, 0/1 propagation refutes | 12 | PB10 j-series (9), PB09-6000 (2), Init (1); see below |
 | fixpoint, small core (≤ 8 rows) | 32 | |
 | fixpoint, core 9-300 rows | 21 | PB09 (16), KE_610, 2club, pebbling |
 | fixpoint, global (> 300 rows) | 21 | objective-cut rows, covering arguments |
@@ -6243,9 +6243,86 @@ tight rows only feeds the reasoning below.
 - Combinations of 5-7 rows (rail507, neos, g100x100 overlapping covers,
   circ8).
 
-**Propagation at a fixpoint.** On PB10 j3046 the oracle is refuted by `≥`-side
-propagation alone at every oracle θ up to 1, and the LP optimum (HiGHS
-45.615) is above VAC's 45, yet VAC ends at a fixpoint with no discarded
-direction. This is a solver-side gap, the same family as the j1202/j12042
-zero-step directions in *The Farkas oracle after the `≤` side*. Not
-investigated yet.
+**Propagation at a fixpoint.** The 0/1 bound propagation of the classifier is
+integer reasoning on knapsacks, so it overstates what an LP direction can
+find. Continuous bound propagation (`fbbt.py`, exact) refutes only 3 of the
+12: PB09-6000 lp-0-root and lp-1-int, which need the `≤` sides of tight rows,
+and Init lp-0-root, a 12-row chain of unit-coefficient tight rows. Init's
+refutation exists only at oracle θ = 2^-20; at 2^-16 and above there is no
+conflict, so it rests on prices between the tolerance and 2^-16.
+
+The PB10 j-series is a global argument, not a missed propagation. On j3046
+(VAC 45, HiGHS 45.615) the least-L1 certificate has 943 rows, 913 short
+unit-coefficient rows and 30 knapsacks, and continuous propagation leaves all
+9 oracles open. After the first step (+45) conflict analysis builds three
+directions, through knapsacks C60322, C60600 and C60313. The oracle backend
+completes them (R = −116/45, −71/5, −9/5) and EPT discards each with step 0:
+free columns with negative coefficients and `rc0 = 0`, the family of the
+j1202/j12042 zero-step directions in *The Farkas oracle after the `≤` side*.
+The dyadic backend never gets that far: λ = 1/9 and 9/10 are not dyadic,
+`checked_div_narrow` fails and conflict analysis aborts, counted neither as
+discarded nor as blocked. Same bound either way here, but the abort is silent;
+scaling the direction by the odd part of |a| would keep λ dyadic. The
+other two have real gaps too: PB09-6000 lp-0-root ends at −281.79 against an
+LP optimum of −273.71, and Init at 1031.02 against at least 1033.78 (HiGHS's
+dual objective when it hit an 800 s limit). Init's refutation at 2^-20 is
+therefore only the first step of a larger argument.
+
+**Literal equivalences, measured** (`eqsub.py`, `eqsub3.tsv`). Two-literal
+equalities `x = y` and `x = 1 − y` (model or tight rows) are merged by
+union-find with parity and substituted into every row. Then each exact
+nesting yields its derived rows, on both sides as in §7.6, and continuous
+bound propagation runs over all of them. 120 of the 135 oracles finished; the
+rest ran out of memory or time (PB07 matrix, opm2, vertexcover, NG).
+
+| | n |
+|---|---:|
+| refuted with or without equivalences | 60 |
+| refuted only with equivalences | 25 |
+| refuted only without | 2 |
+| open either way | 33 |
+
+23 of the 25 come from runs that ended at a fixpoint: PB09 (16, the 9-300-row
+class), PB06-30:70 (4), PB06-10 (1). The other 2 are PB06-30:30 tolerance
+stops. The 2 apparent losses (PB07 matrix_5x3_6) are an artefact of the
+test: the substituted rows alone are refuted, but substitution there turns
+50 738 derived rows into 3.4 M, and propagation stopped at its round limit.
+That growth is a cost warning for an implementation. The PB10
+j-series stays open, as expected of a global argument.
+
+**Merged rows in the solver (`--merge-equivalent`, 2026-10-04).** A first
+implementation builds, at each pass, the equivalences stated by two-literal
+rows (tight rows read on both sides, including longer rows shortened by the
+pass's fixings), merges every row with two variables of one class along a
+spanning forest, and propagates the merged rows as nested-family derived rows.
+On PB09-1000, PB06-30:70 and PB06-10 no bound moves; it costs 5–20 % ticks.
+Two reasons, the second decisive:
+
+- Each of the last theta levels starts with the `≤` sides on, meets a conflict
+  through one that conflict analysis cannot turn into a direction (abort or
+  k = 0), and retries with every `≤` side off. That takes every equivalence
+  stated by an inequality with it, so the merged rows ran about 50 times in
+  the whole PB09 solve. Switching off only the sides the failed conflict read
+  (a throwaway experiment, removed again) keeps them longer (171 forcings against
+  13), but a level then meets a stream of such conflicts, each removing a few
+  more sides, among them rows on the refutation below (223, 51681). No
+  conflict through a merged row, and the same bound.
+- The 0/1 refutation of the merged PB09 oracle (`jgap/reasons01.py`, the
+  7-row chain t40291 … t61682) is **not an LP refutation**: those 7 rows with
+  all 158 equivalence rows of the oracle, under its bounds, are LP-feasible
+  (`jgap/chainlp.py`, HiGHS: optimal). The chain rounds, as `2x + z ≤ 1 ⇒
+  x = 0` does where the LP has `x = y = ½`. Conflict analysis would reject it
+  (R ≤ 0) like the other integrality conflicts. The refutation that is LP-valid
+  is the continuous one (`eqsub.py`), which 0/1 propagation cannot express.
+
+The refutation `eqsub.py` finds there (`jgap/fbbtwhy.py`) has 11 rows, all
+tight: with `y = x74`, eight two-literal rows make x35, x44, x88, x94, x171,
+x251 equal to `y` and x1695, x1959 equal to `1 − y`; then t341 (`x285 = 1`)
+and t2780 give `2y = 1`, and t3109 gives `3y = 2`. HiGHS confirms the 11 rows
+alone are LP-infeasible (`jgap/refut.lp`). 0/1 propagation also sees it, once
+every row with newly equivalent literals is woken: merged t3109 reads
+`3r = 1` over `r = x1959`, whose `≥` side forces `r = 1` and whose `≤` side
+then fails. But that is an integer conflict, so a usable direction needs
+integer reasoning in conflict analysis. `--merge-equivalent` stays in, off by
+default, until there is some.
+
