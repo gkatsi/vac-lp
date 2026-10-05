@@ -96,6 +96,63 @@ pub mod bridge {
         unit_row: u32,
     }
 
+    /// A row a derivation cites: constraint `constraint`, or its chain
+    /// equality `chain_index` when that is not `u32::MAX`; the `<=` side of an
+    /// equality when `le_side`.
+    struct RowRefFfi {
+        constraint: u32,
+        chain_index: u32,
+        le_side: bool,
+    }
+
+    /// One resolved reason of a learned row's derivation (proof_tracer.h).
+    struct DerivationStepFfi {
+        row: RowRefFfi,
+        saturate_row: bool,
+        base: i64,
+        pivot: i64,
+        saturate: bool,
+        times: i64,
+        axioms_begin: u32,
+        axioms_end: u32,
+    }
+
+    /// The literal axiom `x_var >= 0` (`positive`) or `~x_var >= 0`, times
+    /// `multiplier`.
+    struct LiteralAxiomFfi {
+        var: u32,
+        positive: bool,
+        multiplier: i64,
+    }
+
+    /// A learned row `Σ terms >= rhs` under public id `id`, with the parts of
+    /// its derivation that are not lists (proof_tracer.h).
+    struct LearnedRowFfi {
+        id: u32,
+        rhs: i64,
+        has_conflict: bool,
+        conflict: RowRefFfi,
+        saturate_conflict: bool,
+        saturate: bool,
+        divisor: i64,
+    }
+
+    unsafe extern "C++" {
+        include!("vac-lp/proof_tracer.h");
+
+        /// A C++ proof tracer (proof_tracer.h).
+        type ProofTracer;
+
+        fn learned(
+            self: Pin<&mut ProofTracer>,
+            row: &LearnedRowFfi,
+            terms: &[LinearTermFfi],
+            steps: &[DerivationStepFfi],
+            axioms: &[LiteralAxiomFfi],
+        ) -> Result<()>;
+        fn deleted(self: Pin<&mut ProofTracer>, id: u32) -> Result<()>;
+    }
+
     extern "Rust" {
         /// Opaque solver handle.
         type Solver;
@@ -162,6 +219,24 @@ pub mod bridge {
 
         /// Run the VAC algorithm from the current dual state.
         fn solve(self: &mut Solver) -> SolveResult;
+
+        /// Learn rows from integer conflicts (ALGORITHM.md §9.5), restarting
+        /// with each; the same as `set_cut_mode("restart")`.
+        fn set_learn_cuts(self: &mut Solver, enabled: bool);
+
+        /// When to learn rows from integer conflicts: `off`, `restart`,
+        /// `retry`, `level` or `always` (ALGORITHM.md §9.5).
+        fn set_cut_mode(self: &mut Solver, mode: &str) -> Result<()>;
+
+        /// Connect `tracer`, replacing any connected before (proof_tracer.h).
+        fn connect_proof_tracer(self: &mut Solver, tracer: UniquePtr<ProofTracer>);
+
+        /// Disconnect the proof tracer.
+        fn disconnect_proof_tracer(self: &mut Solver);
+
+        /// The message of the exception that disconnected the proof tracer, or
+        /// empty.
+        fn proof_tracer_error(self: &Solver) -> String;
 
         /// Reduced cost of `var` taking `value`.
         fn reduced_cost(self: &Solver, var: u32, value: bool) -> RationalFfi;
@@ -292,8 +367,117 @@ pub mod bridge {
 
 // Re-export bridge types at the `ffi` module level for Rust callers.
 pub use bridge::{
-    Config, Fixing, FixingEvent, FixingKind, LinearTermFfi, RationalFfi, SolveResult, SolveStatus,
+    Config, DerivationStepFfi, Fixing, FixingEvent, FixingKind, LearnedRowFfi, LinearTermFfi,
+    LiteralAxiomFfi, RationalFfi, RowRefFfi, SolveResult, SolveStatus,
 };
+
+/// Forwards a solver's proof events to a C++ `ProofTracer`. An exception from
+/// it disconnects it: its message is kept, and later events are dropped.
+struct CxxTracer {
+    tracer: cxx::UniquePtr<bridge::ProofTracer>,
+    error: std::rc::Rc<std::cell::RefCell<String>>,
+}
+
+impl CxxTracer {
+    fn live(&self) -> bool {
+        self.error.borrow().is_empty() && !self.tracer.is_null()
+    }
+
+    fn fail(&self, error: cxx::Exception) {
+        *self.error.borrow_mut() = error.what().to_string();
+    }
+}
+
+fn row_ref_ffi(row: crate::cuts::RowRef, le_side: bool) -> RowRefFfi {
+    match row {
+        crate::cuts::RowRef::Constraint(c) => RowRefFfi {
+            constraint: c.0,
+            chain_index: u32::MAX,
+            le_side,
+        },
+        crate::cuts::RowRef::DecompositionChain { constraint, index } => RowRefFfi {
+            constraint: constraint.0,
+            chain_index: index as u32,
+            le_side,
+        },
+    }
+}
+
+impl crate::cuts::ProofTracer for CxxTracer {
+    fn learned(&mut self, row: &crate::cuts::LearnedConstraint<'_>) {
+        if !self.live() {
+            return;
+        }
+        let derivation = row.derivation;
+        let terms: Vec<LinearTermFfi> = row
+            .terms
+            .iter()
+            .map(|&(var, coefficient)| LinearTermFfi {
+                var: var.0,
+                coefficient,
+            })
+            .collect();
+        let mut steps = Vec::with_capacity(derivation.steps.len());
+        let mut axioms = Vec::new();
+        for step in &derivation.steps {
+            let axioms_begin = axioms.len() as u32;
+            axioms.extend(
+                step.axioms
+                    .iter()
+                    .map(|&(var, positive, multiplier)| LiteralAxiomFfi {
+                        var: var.0,
+                        positive,
+                        multiplier,
+                    }),
+            );
+            steps.push(DerivationStepFfi {
+                row: row_ref_ffi(step.row, step.le_side),
+                saturate_row: step.saturate_row,
+                base: step.base,
+                pivot: step.pivot,
+                saturate: step.saturate,
+                times: step.times,
+                axioms_begin,
+                axioms_end: axioms.len() as u32,
+            });
+        }
+        let (has_conflict, conflict) = match derivation.conflict {
+            Some((r, le)) => (true, row_ref_ffi(r, le)),
+            None => (
+                false,
+                row_ref_ffi(
+                    crate::cuts::RowRef::Constraint(ConstraintId(u32::MAX)),
+                    false,
+                ),
+            ),
+        };
+        let learned = LearnedRowFfi {
+            id: row.id.0,
+            rhs: row.rhs,
+            has_conflict,
+            conflict,
+            saturate_conflict: derivation.saturate_conflict,
+            saturate: derivation.saturate,
+            divisor: derivation.divisor,
+        };
+        if let Err(error) = self
+            .tracer
+            .pin_mut()
+            .learned(&learned, &terms, &steps, &axioms)
+        {
+            self.fail(error);
+        }
+    }
+
+    fn deleted(&mut self, id: ConstraintId) {
+        if !self.live() {
+            return;
+        }
+        if let Err(error) = self.tracer.pin_mut().deleted(id.0) {
+            self.fail(error);
+        }
+    }
+}
 
 // ── FFI solver wrapper ────────────────────────────────────────────────────────
 
@@ -307,9 +491,36 @@ pub struct Solver {
     api_trace_setup: Option<crate::api_trace::TraceSetup>,
     /// Whether the imported model still exactly matches `api_trace_setup`.
     api_trace_setup_pristine: bool,
+    /// The message of the exception that disconnected the proof tracer.
+    proof_tracer_error: std::rc::Rc<std::cell::RefCell<String>>,
 }
 
 impl Solver {
+    pub fn set_learn_cuts(&mut self, enabled: bool) {
+        self.inner.set_learn_cuts(enabled);
+    }
+
+    pub fn set_cut_mode(&mut self, mode: &str) -> Result<(), FfiError> {
+        self.inner.set_cut_mode(mode.parse().map_err(FfiError)?);
+        Ok(())
+    }
+
+    pub fn connect_proof_tracer(&mut self, tracer: cxx::UniquePtr<bridge::ProofTracer>) {
+        self.proof_tracer_error = Default::default();
+        self.inner.connect_proof_tracer(Box::new(CxxTracer {
+            tracer,
+            error: self.proof_tracer_error.clone(),
+        }));
+    }
+
+    pub fn disconnect_proof_tracer(&mut self) {
+        self.inner.disconnect_proof_tracer();
+    }
+
+    pub fn proof_tracer_error(&self) -> String {
+        self.proof_tracer_error.borrow().clone()
+    }
+
     pub fn enable_api_trace(&mut self, path: &str) -> Result<(), FfiError> {
         if self.api_trace_setup.is_some() && !self.api_trace_setup_pristine {
             return Err(FfiError(
@@ -747,6 +958,7 @@ pub fn new_solver(config: &Config) -> Box<Solver> {
         trace_path: config.trace_path.clone(),
         api_trace_setup: None,
         api_trace_setup_pristine: true,
+        proof_tracer_error: Default::default(),
     })
 }
 
@@ -771,6 +983,7 @@ pub fn load_solver(config: &Config, path: &str, clamp: bool) -> Result<Box<Solve
             clamp,
         }),
         api_trace_setup_pristine: true,
+        proof_tracer_error: Default::default(),
     }))
 }
 

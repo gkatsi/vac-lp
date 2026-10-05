@@ -22,7 +22,11 @@
 //!   --count-near-nesting   Also count row pairs one or two literals short of nesting
 //!   --near-nesting <m>     Also derive rows from pairs up to m literals short of nesting
 //!   --merge-equivalent     Also merge rows modulo the equivalences of exact two-literal rows
-//!   --learn-cuts           Learn cutting planes from conflicts with no LP direction
+//!   --learn-cuts           Learn cutting planes from conflicts with no LP direction,
+//!                          restarting with each (same as --cut-mode restart)
+//!   --cut-mode <m>         When to learn cutting planes: off, restart, retry (after
+//!                          the LP analysis fails, inside it), level (as retry, then
+//!                          first until the threshold changes) or always
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
 //!                          within p% of the ticks
 //!   --fixpoint-free <n>    ... plus n times the cost of the first such detection, until one
@@ -481,7 +485,7 @@ fn main() {
     let mut verify_dual_each_iteration = false;
     let mut pure_lp = false;
     let mut knapsack_propagation = true;
-    let mut learn_cuts = false;
+    let mut cut_mode = vac_lp::cuts::CutMode::Off;
     let mut replay = true;
     let mut table_propagation = true;
     let mut nested_rows = Some(DetectLimits::default());
@@ -593,7 +597,15 @@ fn main() {
                     limits.near_missing = m;
                 }
             }
-            "--learn-cuts" => learn_cuts = true,
+            "--learn-cuts" => cut_mode = vac_lp::cuts::CutMode::Restart,
+            "--cut-mode" => {
+                i += 1;
+                let Some(mode) = args.get(i).and_then(|m| m.parse().ok()) else {
+                    eprintln!("error: --cut-mode requires off, restart, retry, level or always");
+                    process::exit(1);
+                };
+                cut_mode = mode;
+            }
             "--merge-equivalent" => {
                 if let Some(limits) = nested_rows.as_mut() {
                     limits.merge_equivalent = true;
@@ -880,7 +892,10 @@ fn main() {
                 "  --merge-equivalent    Also merge rows modulo the equivalences of exact two-literal rows"
             );
             eprintln!(
-                "  --learn-cuts          Learn cutting planes from conflicts with no LP direction"
+                "  --learn-cuts          Learn cutting planes from conflicts with no LP direction (= --cut-mode restart)"
+            );
+            eprintln!(
+                "  --cut-mode <m>        When to learn cutting planes: off, restart, retry, level or always"
             );
             eprintln!(
                 "  --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root, within p% of the ticks"
@@ -1091,7 +1106,7 @@ fn main() {
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
     solver.set_pure_lp(pure_lp);
     solver.set_knapsack_propagation(knapsack_propagation);
-    solver.set_learn_cuts(learn_cuts);
+    solver.set_cut_mode(cut_mode);
     solver.set_replay(replay);
     solver.set_table_propagation(table_propagation);
     solver.set_nested_rows(nested_rows);

@@ -84,6 +84,13 @@ impl Direction {
         }
     }
 
+    /// Make room for `num_constraints` constraints (rows added during a run).
+    pub fn grow_constraints(&mut self, num_constraints: usize) {
+        let zero = ActiveScalar::zero();
+        self.slack_coeff.resize(num_constraints, zero);
+        self.eq_weight.resize(num_constraints, zero);
+    }
+
     /// Number of variables with a non-zero coefficient.
     pub fn nonzero_vars(&self) -> usize {
         self.nonzero_vars
@@ -448,6 +455,11 @@ impl ConflictBuffers {
             e_row: Vec::new(),
             diagnostics: ConflictDiagnostics::default(),
         }
+    }
+
+    /// Make room for `num_constraints` constraints (rows added during a run).
+    pub(crate) fn grow_constraints(&mut self, num_constraints: usize) {
+        self.snapshot.grow_constraints(num_constraints);
     }
 
     pub(crate) fn diagnostics(&self) -> ConflictDiagnostics {

@@ -17,7 +17,10 @@ use crate::api_trace::{
     terms as trace_terms,
 };
 use crate::charge_span;
-use crate::cuts::{CutDerivation, LearnedRow, LearnedRows};
+use crate::cuts::{
+    CutMode, CutRow, Derivation, LearnedConstraint, LearnedRows, LoggedRow, PendingRow, Placement,
+    ProofTracer, RowRef,
+};
 use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
 use crate::model::{ConstraintId, Model, Problem, VarId};
@@ -494,6 +497,18 @@ struct Decomposition {
     chain_constraints: Vec<ConstraintId>,
 }
 
+/// A constraint learned by integer conflict analysis (§9.5).
+struct LearnedEntry {
+    /// Its matrix row, or `None` for one kept for the proof only, whose terms
+    /// are the public id's `IgnoredBoxRow`.
+    internal: Option<ConstraintId>,
+    public: ConstraintId,
+    /// How it follows from earlier rows, when recorded.
+    derivation: Option<Derivation<CutRow>>,
+    /// False once removed: the row is then `0 ≥ 0` and is never cited again.
+    live: bool,
+}
+
 /// High-level VAC solver.
 struct EmbeddedGroup {
     closure: Vec<Option<bool>>,
@@ -536,13 +551,15 @@ pub struct Solver {
     /// consistency as the only propagator; deductions are deferred to smaller
     /// theta rather than lost.
     knapsack_propagation: bool,
-    /// Whether conflict analysis learns cutting planes (§9.5).
-    learn_cuts: bool,
-    /// The rows learned so far, and their internal ids.
+    /// When conflict analysis learns cutting planes (§9.5).
+    cut_mode: CutMode,
+    /// Whether the last run learned a row to restart with.
+    restart_learned: bool,
+    /// The rows learned so far, and every row added to the model.
     learned: LearnedRows,
-    learned_row_ids: Vec<ConstraintId>,
-    /// Each learned row's derivation, when certificates were collected.
-    learned_derivations: Vec<Option<CutDerivation>>,
+    learned_entries: Vec<LearnedEntry>,
+    /// Told of each learned row as it is added, and of its removal.
+    proof_tracer: Option<Box<dyn ProofTracer>>,
     /// Whether propagation replays the previous iteration's productive
     /// propagator calls first (§7.3).
     replay: bool,
@@ -696,10 +713,11 @@ impl Solver {
             verify_dual_each_iteration: false,
             pure_lp: false,
             knapsack_propagation: true,
-            learn_cuts: false,
+            cut_mode: CutMode::Off,
+            restart_learned: false,
             learned: LearnedRows::default(),
-            learned_row_ids: Vec::new(),
-            learned_derivations: Vec::new(),
+            learned_entries: Vec::new(),
+            proof_tracer: None,
             replay: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -808,10 +826,11 @@ impl Solver {
             verify_dual_each_iteration: false,
             pure_lp: false,
             knapsack_propagation: true,
-            learn_cuts: false,
+            cut_mode: CutMode::Off,
+            restart_learned: false,
             learned: LearnedRows::default(),
-            learned_row_ids: Vec::new(),
-            learned_derivations: Vec::new(),
+            learned_entries: Vec::new(),
+            proof_tracer: None,
             replay: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -1309,16 +1328,11 @@ impl Solver {
         loop {
             let result = self.solve_once(&mut on_iter);
             spent = spent.saturating_add(self.last_ticks);
-            let pending = std::mem::take(&mut self.learned.pending);
-            if pending.is_empty() || spent >= budget {
+            if !self.restart_learned || spent >= budget {
                 self.budget = budget;
                 self.last_ticks = spent;
                 self.last_stats.elapsed = start.elapsed();
                 return result;
-            }
-            for (row, derivation) in pending {
-                self.add_learned_row(row);
-                self.learned_derivations.push(derivation);
             }
             self.budget = budget - spent;
         }
@@ -1391,9 +1405,18 @@ impl Solver {
                 limits,
             )));
         }
-        self.learned.record = self.collect_certificate;
-        if let Some(&c) = self.learned_row_ids.first() {
-            propagators.set_first_learned_row(c);
+        self.learned.record = self.collect_certificate || self.proof_tracer.is_some();
+        self.learned.first_index = self.learned_entries.len();
+        // A learned row is used only if it propagates ahead of the model rows
+        // that force the same literals; rows learned during the run join after
+        // the model's.
+        if self.cut_mode != CutMode::Off {
+            let first = self
+                .learned_entries
+                .iter()
+                .find_map(|entry| entry.internal)
+                .unwrap_or(ConstraintId(self.constraints.len() as u32));
+            propagators.set_first_learned_row(first);
         }
         // From here on the bound and duals describe the model as it stands now.
         self.model_edited_since_solve = false;
@@ -1471,7 +1494,7 @@ impl Solver {
             PropagationOptions {
                 knapsack: self.knapsack_propagation,
                 replay: self.replay,
-                learn_cuts: self.learn_cuts,
+                cuts: self.cut_mode,
             },
             self.fold_min,
             ScheduleOptions {
@@ -1489,6 +1512,11 @@ impl Solver {
         self.rc.reset_rounding_zero_flags();
         self.rc.reset_blocked_constraint_flags();
         self.last_ticks = ticks.elapsed();
+        // Rows learned during the run are already in its dual state; log them
+        // before anything reads the model's size.
+        let pending = std::mem::take(&mut self.learned.pending);
+        self.restart_learned = pending.iter().any(|p| p.placement == Placement::Restart);
+        self.log_learned(pending);
 
         // Scalar-backend study: scan the final dual state for dyadic
         // representability (pure measurement; the solve ran on `Ratio<i64>`).
@@ -1516,7 +1544,7 @@ impl Solver {
             restart_capped: vac_stats.restart_capped,
             nested: vac_stats.nested,
             conflict_analyses: vac_stats.conflict_analyses,
-            learned_rows: self.learned_row_ids.len() as u64 + vac_stats.learned_rows,
+            learned_rows: self.num_learned_rows() as u64,
             ept_steps: vac_stats.ept_steps,
             blocked_epts: vac_stats.blocked_epts,
             discarded_directions: vac_stats.discarded_directions,
@@ -1802,39 +1830,207 @@ impl Solver {
         self.knapsack_propagation = enabled;
     }
 
-    /// Learn cutting planes from conflicts that yield no LP direction (§9.5;
-    /// off by default). A learned row is valid for every integer solution, so
-    /// the bound can pass the LP optimum. Each one ends the VAC run, is added to
-    /// the model as an internal row and the solve continues from the dual state
-    /// it reached. Not written to the API trace. With certificate collection
-    /// on, the proof log derives each learned row from the model's rows.
+    /// Learn cutting planes from conflicts that yield no LP direction, in the
+    /// restart mode ([`CutMode::Restart`]); see [`set_cut_mode`](Self::set_cut_mode).
     pub fn set_learn_cuts(&mut self, enabled: bool) {
-        self.learn_cuts = enabled;
+        self.set_cut_mode(if enabled {
+            CutMode::Restart
+        } else {
+            CutMode::Off
+        });
     }
 
-    /// Number of rows learned by integer conflict analysis.
+    /// When conflict analysis learns cutting planes (§9.5; off by default). A
+    /// learned row is valid for every integer solution, so the bound can pass
+    /// the LP optimum. In the restart mode each one ends the VAC run, is added
+    /// to the model as an internal row and the solve continues from the dual
+    /// state it reached. In the other modes the analysis learns it, adds it at
+    /// once and takes its direction from it; every intermediate resolvent is
+    /// kept, outside the model, when derivations are recorded. Not written to
+    /// the API trace. With certificate collection on, the proof log derives
+    /// each learned constraint from the model's rows and earlier ones.
+    pub fn set_cut_mode(&mut self, mode: CutMode) {
+        self.cut_mode = mode;
+    }
+
+    /// Number of rows learned by integer conflict analysis and added to the
+    /// model, removed ones included.
     pub fn num_learned_rows(&self) -> usize {
-        self.learned_row_ids.len()
+        self.learned_entries
+            .iter()
+            .filter(|entry| entry.internal.is_some())
+            .count()
     }
 
-    /// Add a learned row `Σ a_j x_j ≥ rhs` as an internal row, with multiplier 0.
-    fn add_learned_row(&mut self, row: LearnedRow) {
-        let id = ConstraintId(self.constraints.len() as u32);
-        self.matrix.push_row(&row.terms, row.rhs, false);
-        for &(var, coefficient) in &row.terms {
-            if coefficient != 0 {
-                self.var_degree[var.0 as usize] += 1;
+    /// Number of constraints learned by integer conflict analysis, those kept
+    /// for the proof only included.
+    pub fn num_learned_constraints(&self) -> usize {
+        self.learned_entries.len()
+    }
+
+    /// Connect `tracer`, replacing any connected before. It is told of each
+    /// row learned from now on, with its derivation from rows it knows, and of
+    /// each learned row removed (VERIPB.md, "Proof tracing").
+    pub fn connect_proof_tracer(&mut self, tracer: Box<dyn ProofTracer>) {
+        self.proof_tracer = Some(tracer);
+    }
+
+    /// Disconnect the proof tracer, returning it.
+    pub fn disconnect_proof_tracer(&mut self) -> Option<Box<dyn ProofTracer>> {
+        self.proof_tracer.take()
+    }
+
+    /// The row each internal row is to the caller: a public constraint (a
+    /// model row or a learned row) or a chain equality of a decomposed one.
+    fn internal_row_refs(&self) -> Vec<Option<RowRef>> {
+        let mut refs = vec![None; self.constraints.len()];
+        for (public, internal) in self.public_to_internal_constraint.iter().enumerate() {
+            let Some(internal) = internal else { continue };
+            let constraint = ConstraintId(public as u32);
+            refs[internal.0 as usize] = Some(RowRef::Constraint(constraint));
+            if let Some(decomposition) = &self.constraints[internal.0 as usize].decomposition {
+                for (index, chain) in decomposition.chain_constraints.iter().enumerate() {
+                    refs[chain.0 as usize] = Some(RowRef::DecompositionChain { constraint, index });
+                }
             }
         }
-        self.constraints.push(ConstraintData {
-            terms: row.terms,
-            rhs: row.rhs,
-            is_equality: false,
-            decomposition: None,
-        });
-        self.rc.push_constraint();
-        self.learned_row_ids.push(id);
-        self.csc_dirty = true;
+        refs
+    }
+
+    fn is_learned(&self, c: ConstraintId) -> bool {
+        self.learned_entries.iter().any(|entry| entry.public == c)
+    }
+
+    /// Remove every learned row: a model row they may follow from is about to
+    /// change. Each becomes `0 ≥ 0` with multiplier 0, keeping its id; the
+    /// caller rebuilds the matrix and the warm start.
+    fn drop_learned_rows(&mut self) {
+        for entry in &mut self.learned_entries {
+            if !entry.live {
+                continue;
+            }
+            entry.live = false;
+            match entry.internal {
+                Some(internal) => {
+                    let data = &mut self.constraints[internal.0 as usize];
+                    data.terms.clear();
+                    data.rhs = 0;
+                    self.rc.set_rc_slack(internal, ActiveScalar::from(0));
+                }
+                None => {
+                    if let Some(row) = &mut self.public_box_constraint[entry.public.0 as usize] {
+                        row.terms.clear();
+                        row.rhs = 0;
+                    }
+                }
+            }
+            if let Some(tracer) = self.proof_tracer.as_mut() {
+                tracer.deleted(entry.public);
+            }
+        }
+        self.learned.forget();
+        self.warm_start_dirty = true;
+    }
+
+    /// Log the constraints a solve learned, in order, under fresh public ids:
+    /// add each row to the model (one added during the run already has its
+    /// multiplier; one learned to restart with gets multiplier 0), keep each
+    /// proof-only constraint outside it, and tell the proof tracer.
+    fn log_learned(&mut self, pending: Vec<PendingRow>) {
+        let first = self.learned_entries.len();
+        for PendingRow {
+            row,
+            derivation,
+            placement,
+        } in pending
+        {
+            let public = ConstraintId(self.public_to_internal_constraint.len() as u32);
+            self.public_unit_constraint.push(None);
+            let internal = match placement {
+                Placement::ProofOnly => {
+                    self.public_to_internal_constraint.push(None);
+                    self.public_box_constraint.push(Some(IgnoredBoxRow {
+                        terms: row.terms,
+                        rhs: row.rhs,
+                        is_equality: false,
+                    }));
+                    None
+                }
+                Placement::Restart | Placement::Row(_) => {
+                    let id = ConstraintId(self.constraints.len() as u32);
+                    match placement {
+                        Placement::Row(c) => debug_assert_eq!(c, id, "rows join in order"),
+                        _ => self.rc.push_constraint(),
+                    }
+                    self.public_to_internal_constraint.push(Some(id));
+                    self.public_box_constraint.push(None);
+                    self.matrix.push_row(&row.terms, row.rhs, false);
+                    for &(var, coefficient) in &row.terms {
+                        if coefficient != 0 {
+                            self.var_degree[var.0 as usize] += 1;
+                        }
+                    }
+                    self.constraints.push(ConstraintData {
+                        terms: row.terms,
+                        rhs: row.rhs,
+                        is_equality: false,
+                        decomposition: None,
+                    });
+                    self.csc_dirty = true;
+                    Some(id)
+                }
+            };
+            self.learned_entries.push(LearnedEntry {
+                internal,
+                public,
+                derivation,
+                live: true,
+            });
+        }
+        if self.proof_tracer.is_none() || first == self.learned_entries.len() {
+            return;
+        }
+        let refs = self.internal_row_refs();
+        let publics: Vec<ConstraintId> = self.learned_entries.iter().map(|e| e.public).collect();
+        for index in first..self.learned_entries.len() {
+            let entry = &self.learned_entries[index];
+            let derivation = entry
+                .derivation
+                .as_ref()
+                .expect("recorded while a tracer is connected")
+                .map_rows(|c| match c {
+                    CutRow::Row(c) => refs[c.0 as usize].expect("every cited row has a public id"),
+                    CutRow::Learned(k) => RowRef::Constraint(publics[k]),
+                });
+            let (terms, rhs) = self.learned_terms(entry);
+            let terms = terms.to_vec();
+            let public = entry.public;
+            let row = LearnedConstraint {
+                id: public,
+                terms: &terms,
+                rhs,
+                derivation: &derivation,
+            };
+            if let Some(tracer) = self.proof_tracer.as_mut() {
+                tracer.learned(&row);
+            }
+        }
+    }
+
+    /// The terms and right-hand side of a learned constraint.
+    fn learned_terms(&self, entry: &LearnedEntry) -> (&[(VarId, i64)], i64) {
+        match entry.internal {
+            Some(c) => {
+                let data = &self.constraints[c.0 as usize];
+                (&data.terms, data.rhs)
+            }
+            None => {
+                let row = self.public_box_constraint[entry.public.0 as usize]
+                    .as_ref()
+                    .expect("a proof-only constraint keeps its row");
+                (&row.terms, row.rhs)
+            }
+        }
     }
 
     /// Enable or disable guided replay (enabled by default). Replay reruns the
@@ -2093,11 +2289,24 @@ impl Solver {
         if self.model_edited_since_solve {
             return Err(ProofLogError::ModelEditedSinceSolve);
         }
-        let learned: Option<Vec<(ConstraintId, &CutDerivation)>> = self
-            .learned_row_ids
+        // A removed row is `0 ≥ 0` and needs no derivation.
+        let learned: Option<Vec<LoggedRow<'_>>> = self
+            .learned_entries
             .iter()
-            .zip(&self.learned_derivations)
-            .map(|(&c, d)| d.as_ref().map(|d| (c, d)))
+            .map(|entry| {
+                let derivation = match (&entry.derivation, entry.live) {
+                    (_, false) => None,
+                    (Some(d), true) => Some(d),
+                    (None, true) => return None,
+                };
+                let (terms, rhs) = self.learned_terms(entry);
+                Some(LoggedRow {
+                    row: entry.internal,
+                    terms,
+                    rhs,
+                    derivation,
+                })
+            })
             .collect();
         let Some(learned) = learned else {
             return Err(ProofLogError::CertificateNotCollected);
@@ -2422,6 +2631,12 @@ impl Solver {
                     reason: "it is a derived unit row or an ignored box row",
                 });
             };
+            if self.is_learned(c_id) {
+                return Err(MisuseError::RowNotDecomposable {
+                    constraint: c_id,
+                    reason: "it is a learned row",
+                });
+            }
             let cd = &self.constraints[internal_c.0 as usize];
             if cd.is_equality {
                 return Err(MisuseError::RowNotDecomposable {
@@ -2492,6 +2707,9 @@ impl Solver {
                 incumbent[var.0 as usize] = index as i64 + 1 == slack;
             }
         }
+
+        // Learned rows cite the row as it was.
+        self.drop_learned_rows();
 
         // Modify original constraint: becomes equality, order vars replace slack.
         {
@@ -2578,10 +2796,12 @@ impl Solver {
             },
             other => other,
         })?;
-        // Reject a derived unit row before recording, so a rejected call never
-        // lands in the API trace and every persisted record stays replayable.
-        if self.public_to_internal_constraint[index].is_none()
-            && self.public_box_constraint[index].is_none()
+        // Reject a derived unit row or a learned row before recording, so a
+        // rejected call never lands in the API trace and every persisted record
+        // stays replayable.
+        if (self.public_to_internal_constraint[index].is_none()
+            && self.public_box_constraint[index].is_none())
+            || self.is_learned(c_id)
         {
             return Err(MisuseError::NotModifiable { constraint: c_id });
         }
@@ -2607,6 +2827,7 @@ impl Solver {
             return Ok(());
         }
         self.invalidate_fixing_ledger();
+        self.drop_learned_rows();
         let internal_c = self.public_to_internal_constraint[index].expect("resolved above");
         // If decomposed, revert: the order/excess vars are removed.
         // Full reset is conservative but safe.

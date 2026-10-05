@@ -1079,8 +1079,8 @@ pass per row, and on the instances compared it did no better.
 
 ### 9.5 Integer Conflict Analysis and Learned Rows
 
-Off by default (`Solver::set_learn_cuts`, `--learn-cuts`). When the analysis of
-§9.3 yields no direction from a conflict — every candidate has margin `<= 0`
+Off by default (`Solver::set_cut_mode`, `--cut-mode`; `--learn-cuts` is the
+restart mode). When the analysis of §9.3 yields no direction from a conflict — every candidate has margin `<= 0`
 (§9.4), or the selected one has a zero step — the conflict may be an integer
 one. `3r + q >= 1` with `q = 0` seeded forces `r = 1` on its `>=` side and fails
 on its `<=` side (`u = 0`), though `r = 1/3` satisfies both. The conflict is
@@ -1121,12 +1121,40 @@ For a `<=` side, substituting `s` makes the same step `(p − 1)` times the row'
 `>=` side plus literal axioms, divided by `p`. That division merges each of the
 reason's literals with the same variable in `s` before rounding, which agrees
 with dividing the reason alone only when `p` divides every coefficient it
-keeps — hence the partial weakening above.
+keeps — hence the partial weakening above. A connected proof tracer receives
+each learned row, under a public id, with that derivation (VERIPB.md, "Proof
+tracing"). Modifying or decomposing a model row removes every learned row,
+whose derivations cite the rows as they were.
 
-A learned row ends the VAC run. The solver adds it to the model as an internal
-`>=` row with multiplier 0, which leaves the dual state feasible, and solves
-again from that state within the remaining budget. A row learned before is not
-learned again. Learned rows run their `>=` side at a queue level ahead of
+Two designs share this analysis, chosen by the cut mode:
+
+- **`restart`** resolves as above, with full weakening and no saturation, and
+  learns only the final resolvent. A learned row ends the VAC run. The solver
+  adds it to the model as an internal `>=` row with multiplier 0, which leaves
+  the dual state feasible, and solves again from that state within the
+  remaining budget.
+- **`retry`**, **`level`** and **`always`** resolve as RoundingSat does. At
+  each step the reason is saturated, weakened only by the remainder on
+  non-falsified literals the pivot's coefficient does not divide, divided and
+  rounded up, and saturated again; the resolvent is saturated after the
+  addition. Each intermediate resolvent is a learned constraint, from which the
+  next step resolves. Only the last joins the model, as a row added during the
+  run with multiplier 0; the others are kept for the proof only, and are
+  recorded only when the proof is. The pass then propagates again at the same
+  theta, as a CDCL solver backjumps and propagates the clause it learned. The
+  modes differ in when the analysis runs: `retry` runs it on a conflict whose
+  LP analysis aborts or gives a zero step; `level` does the same and, once it
+  has, runs it first on every conflict until theta changes; `always` runs it
+  first on every conflict. When it runs first and learns nothing new, the LP
+  analysis follows.
+
+Saturation caps every literal's coefficient at the constraint's degree. A
+surplus variable has no degree, so a constraint is saturated only while it has
+none. Once one enters it stays: its coefficient only grows. The proof records
+each intermediate with its surpluses substituted back, which keeps every
+derivation linear, and saturates the final row after substitution.
+
+A row learned before is not learned again. Learned rows run their `>=` side at a queue level ahead of
 bound consistency on the model's rows, so that what a learned row forces has
 it as its reason: in the example, the next pass forces `r = 1` through
 `r + q >= 1`, the conflict on `3r + q <= 1` resolves against it, and the

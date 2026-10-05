@@ -19,11 +19,14 @@
 //   ./vac_lp_test
 
 #include "vac-lp/src/ffi.rs.h"
+#include "vac-lp/proof_tracer.h"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -395,6 +398,166 @@ static void test_fixture_duals(const char* fixture_manifest) {
     std::printf("PASS test_fixture_duals (%zu fixtures)\n", num_instances);
 }
 
+// ── Proof tracing: learned rows and their derivations ──────────────────────
+
+// A constraint `Σ coeff·x >= rhs` over variables, for replaying a derivation.
+struct Linear {
+    std::map<uint32_t, int64_t> coeff;
+    int64_t rhs = 0;
+
+    void add(const Linear& other, int64_t times) {
+        for (auto [var, a] : other.coeff) coeff[var] += times * a;
+        rhs += times * other.rhs;
+    }
+    static int64_t ceil_div(int64_t a, int64_t d) {
+        return a >= 0 ? (a + d - 1) / d : -((-a) / d);
+    }
+    // VeriPB's `d`: divide the literal-normalized form, rounding up.
+    void divide(int64_t d) {
+        int64_t norm_rhs = rhs, shift = 0;
+        for (auto& [var, a] : coeff) {
+            if (a < 0) {
+                norm_rhs -= a;
+                int64_t b = ceil_div(-a, d);
+                shift -= b;
+                a = -b;
+            } else {
+                a = ceil_div(a, d);
+            }
+        }
+        rhs = ceil_div(norm_rhs, d) + shift;
+    }
+    // VeriPB's `s`: cap each literal-normalized coefficient at the degree.
+    void saturate() {
+        int64_t degree = rhs;
+        for (auto [var, a] : coeff)
+            if (a < 0) degree -= a;
+        if (degree <= 0) return;
+        for (auto& [var, a] : coeff) {
+            if (a > degree) {
+                a = degree;
+            } else if (-a > degree) {
+                rhs += -a - degree;
+                a = -degree;
+            }
+        }
+    }
+};
+
+static Linear cited_row(const vac_lp::Solver& solver, const RowRefFfi& row) {
+    assert(row.chain_index == UINT32_MAX);
+    Linear out;
+    int64_t sign = row.le_side ? -1 : 1;
+    for (size_t k = 0; k < solver.constraint_num_terms(row.constraint); ++k) {
+        LinearTermFfi t = solver.constraint_term(row.constraint, k);
+        out.coeff[t.var] += sign * t.coefficient;
+    }
+    out.rhs = sign * solver.constraint_rhs(row.constraint);
+    return out;
+}
+
+struct TracedRow {
+    LearnedRowFfi row;
+    std::vector<LinearTermFfi> terms;
+    std::vector<DerivationStepFfi> steps;
+    std::vector<LiteralAxiomFfi> axioms;
+};
+
+struct RecordingTracer : vac_lp::ProofTracer {
+    std::vector<TracedRow>* learned_rows;
+    std::vector<uint32_t>* deleted_rows;
+    bool throw_on_delete = false;
+
+    void learned(const LearnedRowFfi& row, rust::Slice<const LinearTermFfi> terms,
+                 rust::Slice<const DerivationStepFfi> steps,
+                 rust::Slice<const LiteralAxiomFfi> axioms) override {
+        learned_rows->push_back({row, {terms.begin(), terms.end()},
+                                 {steps.begin(), steps.end()},
+                                 {axioms.begin(), axioms.end()}});
+    }
+    void deleted(uint32_t id) override {
+        deleted_rows->push_back(id);
+        if (throw_on_delete) throw std::runtime_error("tracer failed");
+    }
+};
+
+// Replay a traced derivation; it must give the row the solver states.
+static void check_derivation(const vac_lp::Solver& solver, const TracedRow& t) {
+    Linear derived;
+    if (t.row.has_conflict) {
+        derived.add(cited_row(solver, t.row.conflict), 1);
+        if (t.row.saturate_conflict) derived.saturate();
+    }
+    for (const DerivationStepFfi& step : t.steps) {
+        Linear s;
+        if (step.base > 0) {
+            Linear row = cited_row(solver, step.row);
+            if (step.saturate_row) row.saturate();
+            s.add(row, step.base);
+        }
+        for (uint32_t k = step.axioms_begin; k < step.axioms_end; ++k) {
+            const LiteralAxiomFfi& ax = t.axioms[k];
+            Linear lit;
+            lit.coeff[ax.var] = ax.positive ? 1 : -1;
+            lit.rhs = ax.positive ? 0 : -1;
+            s.add(lit, ax.multiplier);
+        }
+        if (step.pivot > 1) s.divide(step.pivot);
+        if (step.saturate) s.saturate();
+        derived.add(s, step.times);
+    }
+    for (auto it = derived.coeff.begin(); it != derived.coeff.end();)
+        it = it->second == 0 ? derived.coeff.erase(it) : std::next(it);
+    if (t.row.saturate) derived.saturate();
+    if (t.row.divisor > 1) derived.divide(t.row.divisor);
+    Linear stated;
+    for (const LinearTermFfi& term : t.terms) stated.coeff[term.var] += term.coefficient;
+    stated.rhs = t.row.rhs;
+    if (derived.coeff != stated.coeff || derived.rhs != stated.rhs) {
+        std::fprintf(stderr, "FAIL [proof tracer]: derivation does not give the learned row\n");
+        std::abort();
+    }
+}
+
+static void test_proof_tracer() {
+    for (const char* mode : {"restart", "retry", "level", "always"}) {
+        Config cfg;
+        cfg.tick_budget = UINT64_MAX;
+        cfg.trace_path = "";
+        auto solver = new_solver(cfg);
+        uint32_t r = solver->add_variable(2);
+        uint32_t q = solver->add_variable(1);
+        uint32_t vars[] = {r, q};
+        int64_t ge[] = {3, 1};
+        int64_t le[] = {-1, -1};
+        uint32_t c0 = solver->add_constraint(rust::Slice<const uint32_t>(vars, 2),
+                                             rust::Slice<const int64_t>(ge, 2), 1, false);
+        solver->add_constraint(rust::Slice<const uint32_t>(vars, 2),
+                               rust::Slice<const int64_t>(le, 2), -1, false);
+        solver->set_cut_mode(mode);
+        std::vector<TracedRow> learned_rows;
+        std::vector<uint32_t> deleted_rows;
+        auto tracer = std::make_unique<RecordingTracer>();
+        tracer->learned_rows = &learned_rows;
+        tracer->deleted_rows = &deleted_rows;
+        tracer->throw_on_delete = true;
+        solver->connect_proof_tracer(std::unique_ptr<vac_lp::ProofTracer>(std::move(tracer)));
+        solver->solve();
+        assert_rational(solver->lower_bound(), 1, 1, "learned row passes the LP optimum");
+        assert(!learned_rows.empty());
+        for (const TracedRow& t : learned_rows) check_derivation(*solver, t);
+        RationalFfi m = solver->dual_multiplier(learned_rows.back().row.id);
+        assert(m.num > 0);
+
+        // Editing a model row removes the learned rows; the tracer's exception
+        // is caught and reported.
+        solver->modify_constraint(c0, rust::Slice<const uint32_t>(vars, 2),
+                                  rust::Slice<const int64_t>(ge, 2), 1, false);
+        assert(deleted_rows.size() == 1 && deleted_rows[0] == learned_rows[0].row.id);
+        assert(std::string(solver->proof_tracer_error()) == "tracer failed");
+    }
+}
+
 // ── API misuse crosses the bridge as a thrown exception ─────────────────────
 
 static void test_api_misuse_throws() {
@@ -427,6 +590,7 @@ int main(int argc, char** argv) {
     test_negative_objective_dual();
     test_api_trace();
     test_api_misuse_throws();
+    test_proof_tracer();
     if (argc == 2)
         test_fixture_duals(argv[1]);
     std::printf("All C++ tests passed.\n");

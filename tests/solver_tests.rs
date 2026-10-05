@@ -1,3 +1,4 @@
+use vac_lp::cuts::CutMode;
 use vac_lp::rational::{r, rat};
 use vac_lp::solver::{FixingKind, IterPhase, IterationInfo, SolveResult, Solver};
 
@@ -1050,7 +1051,7 @@ fn a_row_derived_from_nested_supports_refutes_the_model() {
 /// rounded up) closes the gap.
 #[test]
 fn learned_cut_passes_the_lp_optimum() {
-    let build = |learn: bool| {
+    let build = |mode: CutMode| {
         let mut solver = Solver::new();
         let r_ = solver.add_variable(2).unwrap();
         let q = solver.add_variable(1).unwrap();
@@ -1058,17 +1059,24 @@ fn learned_cut_passes_the_lp_optimum() {
         solver
             .add_constraint(&[(r_, -1), (q, -1)], -1, false)
             .unwrap();
-        solver.set_learn_cuts(learn);
+        solver.set_cut_mode(mode);
         solver
     };
-    let mut plain = build(false);
+    let mut plain = build(CutMode::Off);
     assert_eq!(plain.solve(), SolveResult::VACConsistent);
     assert!(plain.lower_bound() < r(1));
     assert_eq!(plain.num_learned_rows(), 0);
 
-    let mut learning = build(true);
-    assert_eq!(learning.solve(), SolveResult::VACConsistent);
-    assert_eq!(learning.lower_bound(), r(1));
-    assert_eq!(learning.num_learned_rows(), 1);
-    assert_eq!(learning.stats().learned_rows, 1);
+    for mode in [
+        CutMode::Restart,
+        CutMode::Retry,
+        CutMode::Level,
+        CutMode::Always,
+    ] {
+        let mut learning = build(mode);
+        assert_eq!(learning.solve(), SolveResult::VACConsistent, "{mode:?}");
+        assert_eq!(learning.lower_bound(), r(1), "{mode:?}");
+        assert_eq!(learning.num_learned_rows(), 1, "{mode:?}");
+        assert_eq!(learning.stats().learned_rows, 1, "{mode:?}");
+    }
 }

@@ -147,9 +147,49 @@ reason the number of times the analysis did and divides by the gcd. `ia` then
 states the row as the solver holds it, which VeriPB checks against that `pol`,
 and every later step prices the row by the `ia` line's id.
 
-The solver records the derivation as it learns the row, only while certificates
-are collected; a learned row without one makes `write_prooflog` return
-`ProofLogError::CertificateNotCollected`.
+In the cut modes that resolve as RoundingSat does (`retry`, `level`,
+`always`), every intermediate resolvent is a learned constraint of its own,
+derived the same way from the one before it (its `conflict`) and one reason.
+Saturation is VeriPB's `s`, written where the analysis saturated: after a
+reason's row and after its division, after the conflicting row, and after the
+final sum. Only the last of a chain is a model row; the others are stated by
+`ia` and cited by id like it, but carry no multiplier. They are recorded only
+when the derivations are, so with recording off a solve learns the last row
+alone, and the public ids that follow differ.
+
+The solver records the derivation as it learns the row, while certificates are
+collected or a proof tracer is connected; a learned row without one makes
+`write_prooflog` return `ProofLogError::CertificateNotCollected`.
+
+A learned row is removed when a model row is modified or decomposed, since its
+derivation cites the rows as they were. It becomes `0 >= 0` with multiplier 0
+and keeps its id; the proof derives it by `rup >= 0`.
+
+## Proof tracing
+
+A caller that writes its own proof connects a tracer
+(`Solver::connect_proof_tracer`, the `ProofTracer` trait in `src/cuts.rs`; over
+the C++ bridge the abstract class in `cxx/include/vac-lp/proof_tracer.h`). The
+tracer is told of each learned row when the solver adds it, inside `solve()`,
+and of each one removed. Dual multipliers are read after `solve()`, as for any
+other row.
+
+- A learned row takes a fresh public constraint id, from the space
+  `add_constraint` draws from, so later derivations cite it by id rather than
+  repeating its own derivation, and `dual_multiplier(id)` reads it. It cannot
+  be modified or decomposed. So does each proof-only intermediate constraint,
+  reported in order before the row it leads to; its multiplier reads 0.
+- A derivation cites only rows the caller knows: a constraint (a model row or
+  a learned row) or a chain equality of a decomposed row. Rows the solver
+  derives for propagation (nested supports, merged equivalences) are never
+  resolved on; what they force stays in the learned row as a literal.
+- No slack variable appears. A `<=` side's surplus is substituted back before
+  the derivation is recorded, as for the model rows' own slacks.
+- `LearnedConstraint::veripb_lines` renders the derivation as VeriPB lines,
+  given the caller's proof id for each cited row. The `pol` steps refer to each
+  other by relative ids (`-1`, `-2`, ...), so the lines need only be written
+  consecutively; the closing `ia` line states the row, and its id is the row's.
+  `write_prooflog` renders its learned rows the same way.
 
 ## Infeasibility
 

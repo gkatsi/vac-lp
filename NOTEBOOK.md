@@ -6370,3 +6370,43 @@ PB09 LPs above verify with `--merge-equivalent --learn-cuts --prooflog`
 weakening left every bound unchanged; three LPs learn a row or two fewer
 (250-4000 16→15, 250-5000 21→19, 750-8000 13→12).
 
+**RoundingSat-style analysis inside the conflict analysis (`--cut-mode`,
+2026-10-05, ALGORITHM.md §9.5).** The restart design learns one row per VAC
+run, with full weakening and no saturation. The new modes resolve as
+RoundingSat's `genericResolve` does. At each step the reason is saturated,
+weakened by the remainder only on non-falsified non-divisible literals, divided
+(rounding up) and saturated again, and the resolvent is saturated. Every
+intermediate resolvent is a learned constraint, used for the next step; only the
+last joins the model, mid-run, and the pass propagates again at the same theta.
+The re-propagation is needed: the learned row is not violated on the trail that
+produced it, because the model row it replaces as a reason has already forced
+its literals. So LP analysis started from it finds nothing (first attempt:
+`3r + q ≥ 1` stayed at 2/3 in `retry`). Modes: `retry` (after LP analysis
+aborts or gives a zero step), `level` (as `retry`, then first until theta
+changes), `always` (first on every conflict).
+
+Same nine PB09 LPs, `--merge-equivalent`, bound / learned rows / ticks
+(`learn-cuts/modes/results.tsv`):
+
+| | off | restart | retry | level | always |
+|---|---|---|---|---|---|
+| 250-1000 | −259.1667 | −259.1343 (3) | −259.1667 (3) | −259.1667 (3) | **−236.0000** (46, 1.08×) |
+| 250-2000 | −262.2271 | −260.9215 (13) | −262.5181 (3) | −261.8896 (11) | **−237.0000** (47, 1.23×) |
+| 250-3000 | −280.9437 | −280.5244 (12) | −280.8542 (4) | −280.8542 (4) | **−261.2396** (51, 1.46×) |
+| 250-4000 | −254.6185 | −251.9921 (15) | −254.1096 (4) | −254.1096 (4) | **−222.5000** (49, 1.19×) |
+| 250-5000 | −258.8889 | −253.3136 (19) | −256.1667 (8) | −255.8210 (16) | **−228.7384** (70, 1.85×) |
+| 250-8000 | −274.8333 | same | same | same | **−245.5000** (50, 2.02×) |
+| 750-2000 | −241.2833 | −241.4204 (2) | same | same | **−204.8750** (59, 1.55×) |
+| 750-3000 | −252.8056 | −252.3734 (4) | −252.6681 (4) | −252.6681 (4) | **−210.3333** (64, 1.67×) |
+| 750-8000 | −254.4259 | −250.6497 (12) | −254.1343 (7) | −253.9167 (12) | **−213.0000** (58, 1.33×) |
+
+`always` ticks are against `off`; `restart` costs 1.25–4.9×. Every
+`retry`/`level`/`always` bound verifies with `--prooflog` and VeriPB, 27 of 27
+(`learn-cuts/modes/verify.tsv`). `always` needs no merging: without
+`--merge-equivalent` it reaches the same bounds (250-3000 −261.5174) at
+1.2–2.1× the ticks (`modes/nomerge.tsv`), where restart learns nothing. The gains
+come from running the analysis on conflicts that do have an LP direction.
+`retry` and `level` only reach the conflicts `restart` reaches, learn fewer rows
+from them, and come out at or below `restart`. On 250-2000, `retry` ends below
+`off`: another fixpoint.
+

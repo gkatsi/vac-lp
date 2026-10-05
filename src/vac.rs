@@ -16,7 +16,10 @@ use crate::conflict::{
     analyze_conflict_with_buffers,
 };
 use crate::constraint_slack::ConstraintSlack;
-use crate::cuts::{CutBuffers, CutContext, CutDerivation, LearnedRows, learn_cut};
+use crate::cuts::{
+    CutBuffers, CutContext, CutMode, CutRow, LearnedRows, LoggedRow, analyze_integer, learn_cut,
+    veripb_row,
+};
 use crate::dyadic::Dyadic;
 use crate::ept::EptStepResult;
 use crate::ept::{
@@ -42,12 +45,13 @@ use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
 use crate::ticks::{
     TickCounter,
     costs::{
-        BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, DUAL_STEP_ALPHA, ENQUEUE_ROW_ALPHA,
-        ENQUEUE_SCAN_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA,
-        FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA,
-        LE_ALLOWANCE_SCAN_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA,
-        RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA,
-        THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA,
+        ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA,
+        FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA,
+        LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA,
+        RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA,
+        SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
+        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -1320,6 +1324,9 @@ struct RootClosureCache {
     /// Pure-LP mode: build no BC closure (see `rebuild_BC_closure`), so the solve
     /// runs on the raw LP relaxation with an empty crisp set and wall 0.
     pure_lp: bool,
+    /// Rows joined the matrix during the run (§9.5): the next pass refolds the
+    /// working matrix and rebuilds every slack.
+    rows_added: bool,
 
     // ── Permanent constraint fold behind the wall (§2.2) ──────────────────────
     // The below-wall crisp closure (rc-fixed ∪ BC-forced) is permanent, so we
@@ -1470,7 +1477,39 @@ fn log_bc_forced(
     }
 }
 
+/// The most row `c`'s left-hand side can exceed its right-hand side, or
+/// `i64::MIN` for a row that never gets a `≤` side (see
+/// [`RootClosureCache::le_span`]).
+fn le_span(matrix: &ConstraintMatrix, c: ConstraintId, groups: &Propagators) -> i64 {
+    if matrix.is_equality(c) || groups.is_owned(c) {
+        return i64::MIN;
+    }
+    matrix
+        .row(c)
+        .try_fold(0i64, |sum, (_, a)| sum.checked_add(a.max(0)))
+        .and_then(|max| max.checked_sub(matrix.rhs(c)))
+        .unwrap_or(i64::MIN)
+}
+
 impl RootClosureCache {
+    /// Take in the rows appended to `matrix` since the cache last saw it (rows
+    /// learned during the run, §9.5): size the per-row state for them, and
+    /// have the next pass refold the working matrix and rebuild every slack.
+    /// The root closure stays as it is; the rows join it when it next grows.
+    fn add_rows(&mut self, matrix: &ConstraintMatrix, groups: &Propagators) {
+        let nc = matrix.num_constraints();
+        let old = self.le_allowance.len();
+        if nc == old {
+            return;
+        }
+        self.le_span
+            .extend((old..nc).map(|i| le_span(matrix, ConstraintId(i as u32), groups)));
+        self.le_allowance.resize(nc, NO_LE_SIDE);
+        self.is_partial_crisp.resize(nc, false);
+        self.queue = groups.new_queue();
+        self.rows_added = true;
+    }
+
     fn new(
         matrix: &ConstraintMatrix,
         num_vars: usize,
@@ -1508,20 +1547,11 @@ impl RootClosureCache {
             vbase_rc_fixed_len: usize::MAX,
             le_allowance: vec![NO_LE_SIDE; matrix.num_constraints()],
             le_span: (0..matrix.num_constraints())
-                .map(|i| {
-                    let c = ConstraintId(i as u32);
-                    if matrix.is_equality(c) || groups.is_owned(c) {
-                        return i64::MIN;
-                    }
-                    matrix
-                        .row(c)
-                        .try_fold(0i64, |sum, (_, a)| sum.checked_add(a.max(0)))
-                        .and_then(|max| max.checked_sub(matrix.rhs(c)))
-                        .unwrap_or(i64::MIN)
-                })
+                .map(|i| le_span(matrix, ConstraintId(i as u32), groups))
                 .collect(),
             le_suppressed: false,
             pure_lp,
+            rows_added: false,
             folded_matrix,
             folded_csc,
             folded_len: 0,
@@ -1746,9 +1776,11 @@ impl RootClosureCache {
         // row (RHS absorbing the fixed-to-1 contribution), rebuild the CSC, and
         // re-derive the folded static slack base. In pure-LP mode `root_len`
         // stays 0, so the fold never fires.
-        if self.fold_min != usize::MAX
+        let folding = self.fold_min != usize::MAX;
+        if (folding
             && ((self.folded_len == 0 && self.root_len > 0)
-                || self.root_len >= 2 * self.folded_len.max(self.fold_min))
+                || self.root_len >= 2 * self.folded_len.max(self.fold_min)))
+            || self.rows_added
         {
             let nv = crisp_set.len();
             let nnz = problem.matrix.nnz() as u64;
@@ -1760,7 +1792,7 @@ impl RootClosureCache {
             );
             self.folded_matrix.fold_below_wall_masked_into(
                 problem.matrix,
-                crisp_set,
+                if folding { crisp_set } else { &[] },
                 groups.owned_rows(),
             );
             build_csc_into(&mut self.folded_csc, &self.folded_matrix, nv);
@@ -1782,7 +1814,16 @@ impl RootClosureCache {
             self.root_slack.recompute_static_from(&self.folded_matrix);
             self.slack.recompute_static_from(&self.folded_matrix);
             self.vbase_slack.recompute_static_from(&self.folded_matrix);
-            self.folded_len = self.root_len;
+            if self.rows_added {
+                // A fold to rebuild the slack for new rows covers the closure
+                // only when folding is on; replaying it is right either way.
+                self.root_slack
+                    .rebuild_from_trail(&self.folded_csc, &self.root_trail);
+                self.rows_added = false;
+            }
+            if folding {
+                self.folded_len = self.root_len;
+            }
             self.invalidate_virtual_base();
         }
 
@@ -2729,15 +2770,6 @@ fn reduce_row(
     Ok((id, rc, reduced_rhs))
 }
 
-/// The `pol` token for `times` copies of `token`.
-fn scaled(token: String, times: i128) -> String {
-    if times == 1 {
-        token
-    } else {
-        format!("{token} {times} *")
-    }
-}
-
 /// Reduce a cached row *further* by any newly-fixed literal, in place. The row
 /// `rr` is the latest reduced form `(id, coeffs, rhs)` (initially the original
 /// row); [`reduce_row`] folds only the crisp variables still present (earlier
@@ -2848,14 +2880,13 @@ pub fn emit_prooflog(
     rc: &ReducedCosts,
     groups: &[RcFixGroup],
     bc_forced: &[(VarId, bool, usize)],
-    learned: &[(ConstraintId, &CutDerivation)],
+    learned: &[LoggedRow<'_>],
     goal: ProofGoal<'_>,
     opb: &mut dyn Write,
     pbp: &mut dyn Write,
 ) -> Result<ProofSummary, ProofEmitError> {
     use crate::prooflog::{
-        BigRational, PbpWriter, PolBuilder, Term, denom_lcm, opb_rows, rat_to_big, render_sum,
-        write_opb,
+        BigRational, PbpWriter, PolBuilder, Term, denom_lcm, opb_rows, rat_to_big, write_opb,
     };
     use num_bigint::BigInt;
     use num_traits::{One, Signed, Zero};
@@ -2871,7 +2902,7 @@ pub fn emit_prooflog(
     // ---- OPB: the LP as a 0/1 ILP ----
     // A learned row is not part of the model: the proof derives it.
     let mut derived = vec![false; nc];
-    for &(c, _) in learned {
+    for c in learned.iter().filter_map(|entry| entry.row) {
         derived[c.0 as usize] = true;
     }
     write_opb(opb, obj, objective_offset, matrix, &derived)?;
@@ -2956,63 +2987,47 @@ pub fn emit_prooflog(
     w.header(rows.total)?;
 
     // ---- learned rows (§9.5), in the order they were learned ----
-    // Each resolved reason is one `pol`: `base` times its row plus literal
-    // axioms, divided by the pivot's coefficient. The learned row is the
-    // conflicting row plus each reason `times` times, divided by the gcd, and
-    // `ia` states it as the solver holds it.
-    for &(c, derivation) in learned {
-        let row_id = |rows: &crate::prooflog::OpbRows, e: ConstraintId, le: bool| {
-            if le {
-                rows.le_id[e.0 as usize]
-            } else {
-                Some(rows.ge_id[e.0 as usize])
+    // Each is derived by the `pol`s of its derivation, which cite model rows
+    // and earlier learned constraints, and stated by `ia` as the solver holds
+    // it. A removed one is `0 ≥ 0`. A learned row in the matrix then stands
+    // for its `≥` row.
+    let mut learned_ids: Vec<usize> = Vec::with_capacity(learned.len());
+    for (index, entry) in learned.iter().enumerate() {
+        let id = match entry.derivation {
+            None => w.rup(">= 0")?,
+            Some(derivation) => {
+                let pols = derivation
+                    .veripb_pols(|e, le| match e {
+                        CutRow::Row(e) => {
+                            let i = e.0 as usize;
+                            if le {
+                                rows.le_id[i]
+                            } else {
+                                Some(rows.ge_id[i])
+                            }
+                            .map(|id| id as i64)
+                        }
+                        CutRow::Learned(k) => learned_ids.get(k).map(|&id| id as i64),
+                    })
+                    .ok_or_else(|| ProofEmitError::SelfCheckFailed {
+                        detail: format!("learned constraint {index} cites a row with no proof id"),
+                    })?;
+                let mut from = None;
+                for prog in &pols {
+                    from = Some(w.pol(prog)?);
+                }
+                let body = veripb_row(entry.terms, entry.rhs);
+                match from {
+                    Some(from) => w.implied(&body, from)?,
+                    None => w.rup(&body)?,
+                }
             }
         };
-        let missing = |what: &str| ProofEmitError::SelfCheckFailed {
-            detail: format!("learned row C{}: {what}", c.0),
-        };
-        let mut sum: Vec<String> = Vec::new();
-        if let Some((e, le)) = derivation.conflict {
-            let id = row_id(&rows, e, le).ok_or_else(|| missing("conflict side has no row"))?;
-            sum.push(id.to_string());
+        learned_ids.push(id);
+        if let Some(c) = entry.row {
+            rows.ge_id[c.0 as usize] = id;
+            red_ge[c.0 as usize].0 = id;
         }
-        for step in &derivation.steps {
-            let mut terms: Vec<String> = Vec::new();
-            if step.base > 0 {
-                let id = row_id(&rows, step.constraint, step.le_side)
-                    .ok_or_else(|| missing("reason side has no row"))?;
-                terms.push(scaled(id.to_string(), step.base));
-            }
-            for &(k, positive, amount) in &step.axioms {
-                let lit = format!("{}x{}", if positive { "" } else { "~" }, k.0 + 1);
-                terms.push(scaled(lit, amount));
-            }
-            if terms.is_empty() {
-                continue;
-            }
-            let mut prog = render_sum(&terms);
-            if step.pivot > 1 {
-                prog.push_str(&format!(" {} d", step.pivot));
-            }
-            let id = w.pol(&prog)?;
-            sum.push(scaled(id.to_string(), step.times));
-        }
-        if sum.is_empty() {
-            return Err(missing("empty derivation"));
-        }
-        let mut prog = render_sum(&sum);
-        if derivation.divisor > 1 {
-            prog.push_str(&format!(" {} d", derivation.divisor));
-        }
-        let from = w.pol(&prog)?;
-        let mut body = String::new();
-        for (j, a) in matrix.row(c) {
-            body.push_str(&format!("{:+} x{} ", a, j.0 + 1));
-        }
-        body.push_str(&format!(">= {}", matrix.rhs(c)));
-        let id = w.implied(&body, from)?;
-        rows.ge_id[c.0 as usize] = id;
-        red_ge[c.0 as usize].0 = id;
     }
 
     // ---- the cutoff: obj <= ub-1  <=>  Σ -obj_j x_j >= 1-ub ----
@@ -3535,9 +3550,8 @@ pub struct PropagationOptions {
     pub knapsack: bool,
     /// Guided replay of the previous iteration's productive propagator calls.
     pub replay: bool,
-    /// Learn a cutting plane from a conflict that yields no LP direction
-    /// (§9.5), and stop the solve to add it.
-    pub learn_cuts: bool,
+    /// When integer conflict analysis learns cutting planes (§9.5).
+    pub cuts: CutMode,
 }
 
 impl Default for PropagationOptions {
@@ -3545,7 +3559,7 @@ impl Default for PropagationOptions {
         Self {
             knapsack: true,
             replay: true,
-            learn_cuts: false,
+            cuts: CutMode::Off,
         }
     }
 }
@@ -3571,8 +3585,30 @@ pub fn vac_with_stats(
 ) -> StopReason {
     crate::trace_scope!("vac");
     let knapsack_propagation = propagation.knapsack;
-    let nc = problem.matrix.num_constraints();
+    let mut nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
+    // Rows learned inside conflict analysis join the matrix during the run
+    // (§9.5); the first copies the matrix and its column index here. The
+    // propagator families keep the model they were built for, `problem`.
+    let mut grown: Option<(ConstraintMatrix, VariableIndex)> = None;
+    macro_rules! current {
+        () => {
+            match &grown {
+                Some((matrix, var_index)) => Problem {
+                    matrix,
+                    var_index,
+                    obj: problem.obj,
+                    var_names: problem.var_names,
+                },
+                None => Problem {
+                    matrix: problem.matrix,
+                    var_index: problem.var_index,
+                    obj: problem.obj,
+                    var_names: problem.var_names,
+                },
+            }
+        };
+    }
 
     // Pure-LP mode: ignore the upper bound, which disables every reduced-cost
     // fixing path (the entry scan, FOIC's fixing, and the per-step fixing are all
@@ -3810,6 +3846,7 @@ pub fn vac_with_stats(
     let mut dir = Direction::new(nv, nc);
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
     let mut cut_buffers = CutBuffers::default();
+    let mut cut_chain = Vec::new();
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
     let mut replay = Vec::<ReplayEntry>::new();
@@ -3833,6 +3870,9 @@ pub fn vac_with_stats(
             let mut improved = false;
             let mut theta_blocked = false;
             let mut consecutive_discards: u32 = 0;
+            // Conflicts are analysed by cutting planes first until theta
+            // changes (`CutMode::Level`).
+            let mut integer_level = false;
 
             loop {
                 crate::trace_scope!("vac_pass");
@@ -3856,8 +3896,10 @@ pub fn vac_with_stats(
                     break 'run;
                 }
 
+                // Rows learned in the last analysis join the per-row state.
+                root_cache.add_rows(current!().matrix, groups);
                 let root_len = match root_cache.prepare_pass(
-                    problem,
+                    &current!(),
                     rc,
                     ticks,
                     rc_fixed,
@@ -4055,25 +4097,100 @@ pub fn vac_with_stats(
                 stats.conflict_analyses += 1;
 
                 // ── Phase 3: Conflict analysis ─────────────────────────────────
-                let mut conflict_ctx = ConflictContext {
-                    matrix: problem.matrix,
-                    trail,
-                    rc,
-                    theta,
-                    wall: root_len,
-                    seeds_end: replay_start,
-                    rc_fixed_set: &crisp_set,
-                    ticks,
-                    var_names: problem.var_names,
-                    groups,
+                // Cutting-planes analysis of this conflict (§9.5): the last
+                // resolvent joins the matrix and the dual as a row, and the
+                // direction is analysed from it as the conflicting row. `None`
+                // when nothing new is learned.
+                macro_rules! integer_analysis {
+                    () => {{
+                        let cut_ctx = CutContext {
+                            matrix: current!().matrix,
+                            trail,
+                            crisp: &crisp_set,
+                            le_allowance,
+                            walk_from: root_len.max(replay_start),
+                            record: learned.record,
+                        };
+                        let cut = analyze_integer(
+                            conflict_c,
+                            kind,
+                            &cut_ctx,
+                            &mut cut_buffers,
+                            ticks,
+                            learned.next_index(),
+                            &mut cut_chain,
+                        );
+                        match cut {
+                            Some(row) if !learned.is_known(&row) => {
+                                let (matrix, var_index) = grown.get_or_insert_with(|| {
+                                    (problem.matrix.clone(), problem.var_index.clone())
+                                });
+                                let c = ConstraintId(matrix.num_constraints() as u32);
+                                matrix.push_row(&row.terms, row.rhs, false);
+                                build_csc_into(var_index, matrix, nv);
+                                let entries = matrix.nnz() as u64;
+                                charge_span!(
+                                    ticks,
+                                    CUT_ADD_ROW_ALPHA * entries,
+                                    "cut_add_row",
+                                    items = entries
+                                );
+                                rc.push_constraint();
+                                nc += 1;
+                                dir.grow_constraints(nc);
+                                conflict_buffers.grow_constraints(nc);
+                                groups.layout(nc, nv);
+                                queue = groups.new_queue();
+                                learned.add_chain(cut_chain.drain(..), c);
+                                stats.learned_rows += 1;
+                                true
+                            }
+                            _ => false,
+                        }
+                    }};
+                }
+                let in_analysis = propagation.cuts.in_analysis();
+                let integer_first = propagation.cuts == CutMode::Always
+                    || (propagation.cuts == CutMode::Level && integer_level);
+                // A learned row is not violated on this trail: the model row it
+                // replaces as a reason has already forced its literals. Propagate
+                // the pass again, learned rows first (as a CDCL solver backjumps
+                // and propagates the learned clause), for the conflict it causes.
+                if integer_first && integer_analysis!() {
+                    continue;
+                }
+                let integer_tried = integer_first;
+                let ca_result = {
+                    let mut conflict_ctx = ConflictContext {
+                        matrix: current!().matrix,
+                        trail,
+                        rc,
+                        theta,
+                        wall: root_len,
+                        seeds_end: replay_start,
+                        rc_fixed_set: &crisp_set,
+                        ticks,
+                        var_names: problem.var_names,
+                        groups,
+                    };
+                    analyze_conflict_with_buffers(
+                        conflict_c,
+                        kind,
+                        &mut conflict_ctx,
+                        &mut dir,
+                        &mut conflict_buffers,
+                    )
                 };
-                let ca_result = analyze_conflict_with_buffers(
-                    conflict_c,
-                    kind,
-                    &mut conflict_ctx,
-                    &mut dir,
-                    &mut conflict_buffers,
-                );
+                // No LP direction: analyse the same conflict by cutting planes.
+                if matches!(ca_result, ConflictAnalysisResult::Abort)
+                    && in_analysis
+                    && !integer_tried
+                {
+                    integer_level |= propagation.cuts == CutMode::Level;
+                    if integer_analysis!() {
+                        continue;
+                    }
+                }
                 let diagnostics = conflict_buffers.diagnostics();
                 stats.conflict_resolutions = diagnostics.resolutions;
                 stats.conflict_selected_directions = diagnostics.selected_directions;
@@ -4081,9 +4198,9 @@ pub fn vac_with_stats(
                 stats.conflict_direction_rows = diagnostics.selected_direction_rows;
                 stats.candidates = diagnostics.candidates;
                 if matches!(ca_result, ConflictAnalysisResult::Abort) {
-                    if propagation.learn_cuts {
+                    if propagation.cuts == CutMode::Restart {
                         let cut_ctx = CutContext {
-                            matrix: problem.matrix,
+                            matrix: current!().matrix,
                             trail,
                             crisp: &crisp_set,
                             le_allowance,
@@ -4117,23 +4234,38 @@ pub fn vac_with_stats(
 
                 // Conflict analysis computed the selected direction's structural
                 // step when it scored the candidates, against the same reduced costs.
-                let selected_result = match conflict_buffers.take_selected_step(&mut ept_buffers) {
-                    Some(step) => step_size_from_structural(
-                        &dir,
-                        rc,
-                        ticks,
-                        &crisp_set,
-                        &mut ept_buffers,
-                        step,
-                    ),
-                    None => compute_step_size_with_buffers(
-                        &dir,
-                        rc,
-                        ticks,
-                        &crisp_set,
-                        &mut ept_buffers,
-                    ),
-                };
+                macro_rules! step_size {
+                    () => {
+                        match conflict_buffers.take_selected_step(&mut ept_buffers) {
+                            Some(step) => step_size_from_structural(
+                                &dir,
+                                rc,
+                                ticks,
+                                &crisp_set,
+                                &mut ept_buffers,
+                                step,
+                            ),
+                            None => compute_step_size_with_buffers(
+                                &dir,
+                                rc,
+                                ticks,
+                                &crisp_set,
+                                &mut ept_buffers,
+                            ),
+                        }
+                    };
+                }
+                let selected_result = step_size!();
+                // A zero step: analyse the same conflict by cutting planes.
+                if matches!(selected_result, EptStepResult::Discard)
+                    && in_analysis
+                    && !integer_tried
+                {
+                    integer_level |= propagation.cuts == CutMode::Level;
+                    if integer_analysis!() {
+                        continue;
+                    }
+                }
 
                 // ── Phase 4: Compute step size ─────────────────────────────────
                 match selected_result {
@@ -4192,9 +4324,9 @@ pub fn vac_with_stats(
                             slack_info.join(", "),
                         );
                         stats.discarded_directions += 1;
-                        if propagation.learn_cuts {
+                        if propagation.cuts == CutMode::Restart {
                             let cut_ctx = CutContext {
-                                matrix: problem.matrix,
+                                matrix: current!().matrix,
                                 trail,
                                 crisp: &crisp_set,
                                 le_allowance,
@@ -4264,7 +4396,7 @@ pub fn vac_with_stats(
                         }
                         if verify_dual_each_iteration {
                             verify_dual(
-                                problem.matrix,
+                                current!().matrix,
                                 problem.obj,
                                 rc,
                                 &format!("VAC step {} k={}", stats.ept_steps, k),
@@ -4367,7 +4499,7 @@ pub fn vac_with_stats(
                         stats.ept_steps += 1;
                         if verify_dual_each_iteration {
                             verify_dual(
-                                problem.matrix,
+                                current!().matrix,
                                 problem.obj,
                                 rc,
                                 &format!(
@@ -4555,7 +4687,7 @@ pub fn vac_with_stats(
     // re-proven from its own stored multipliers. Collection-only callers (FFI
     // export) skip this self-check and just keep the collected groups.
     if verify_dual_each_iteration && let Some(ub) = upper_bound {
-        verify_rc_fix_certificate(problem, problem.obj, ub, cert);
+        verify_rc_fix_certificate(&current!(), problem.obj, ub, cert);
     }
 
     // Final dual verification. The identity is checked after every
@@ -4563,7 +4695,7 @@ pub fn vac_with_stats(
     // the solve converged with no improving step (so no per-iteration check fired).
     // Unit-row multipliers make the identity exact with either fixing mechanism.
     if verify_dual_each_iteration {
-        verify_dual(problem.matrix, problem.obj, rc, "converged");
+        verify_dual(current!().matrix, problem.obj, rc, "converged");
     }
 
     // Export the crisp closure (rc-fixed ∪ BC-forced) so the prooflog emitter can

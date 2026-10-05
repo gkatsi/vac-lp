@@ -5,6 +5,7 @@
 use std::io::Write;
 use std::process::Command;
 
+use vac_lp::cuts::CutMode;
 use vac_lp::rational::{r, rat};
 use vac_lp::solver::{ProofLogError, Solver};
 use vac_lp::vac::ProofEmitError;
@@ -1350,27 +1351,165 @@ fn a_logged_solution_clamps_the_conclusion_to_its_own_cutoff() {
 
 /// A row learned by integer conflict analysis is not written to the OPB: the
 /// proof derives it by division and states it with `ia`, and the bound above
-/// the LP optimum (2/3) rests on it.
+/// the LP optimum (2/3) rests on it. In every cut mode.
 #[test]
 fn prooflog_derives_learned_row() {
+    for mode in [
+        CutMode::Restart,
+        CutMode::Retry,
+        CutMode::Level,
+        CutMode::Always,
+    ] {
+        let mut s = Solver::new();
+        let r_ = s.add_variable(2).unwrap();
+        let q = s.add_variable(1).unwrap();
+        s.add_constraint(&[(r_, 3), (q, 1)], 1, false).unwrap();
+        s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
+        s.set_cut_mode(mode);
+        s.set_collect_certificate(true);
+        s.solve();
+        assert_eq!(s.lower_bound(), r(1), "{mode:?}");
+        assert_eq!(s.num_learned_rows(), 1, "{mode:?}");
+        let (opb, pbp, _) = write_proof(&s);
+        assert!(
+            opb.contains("#constraint= 2"),
+            "learned row kept out of the OPB"
+        );
+        assert!(pbp.contains("\nia +1 x1 +1 x2 >= 1 : "), "{mode:?}:\n{pbp}");
+        assert!(pbp.contains("conclusion BOUNDS 1 INF"));
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(
+                ok,
+                "{mode:?}: veripb must verify the learned row and the bound:\n{pbp}"
+            );
+        }
+    }
+}
+
+/// What a caller's tracer saw.
+#[derive(Default)]
+struct Traced {
+    /// Each learned row's id and the VeriPB lines deriving it.
+    learned: Vec<(vac_lp::model::ConstraintId, Vec<String>)>,
+    deleted: Vec<vac_lp::model::ConstraintId>,
+}
+
+struct Recorder(std::rc::Rc<std::cell::RefCell<Traced>>);
+
+impl vac_lp::cuts::ProofTracer for Recorder {
+    fn learned(&mut self, row: &vac_lp::cuts::LearnedConstraint<'_>) {
+        // The caller's proof numbers its model rows 1, 2, … in id order, and
+        // each learned row by the `ia` line that states it.
+        let mut traced = self.0.borrow_mut();
+        let ids: Vec<(vac_lp::model::ConstraintId, i64)> = {
+            let mut at = 2;
+            traced
+                .learned
+                .iter()
+                .map(|(id, lines)| {
+                    at += lines.len() as i64;
+                    (*id, at)
+                })
+                .collect()
+        };
+        let lines = row
+            .veripb_lines(|r, le| match r {
+                vac_lp::cuts::RowRef::Constraint(c) if !le && c.0 < 2 => Some(i64::from(c.0) + 1),
+                vac_lp::cuts::RowRef::Constraint(c) if !le => {
+                    ids.iter().find(|(id, _)| *id == c).map(|&(_, at)| at)
+                }
+                _ => None,
+            })
+            .expect("every cited row is known");
+        traced.learned.push((row.id, lines));
+    }
+
+    fn deleted(&mut self, id: vac_lp::model::ConstraintId) {
+        self.0.borrow_mut().deleted.push(id);
+    }
+}
+
+/// A connected tracer receives each learned row, under a public id, with a
+/// derivation from the caller's rows that VeriPB checks in the caller's own
+/// proof; the row's multiplier is read like any other. Editing a model row
+/// removes the learned rows and says so.
+#[test]
+fn proof_tracer_receives_checkable_learned_rows() {
+    proof_tracer_receives_checkable_learned_rows_in(CutMode::Restart);
+}
+
+/// The same for the modes that learn inside the analysis: each intermediate
+/// constraint is reported and checked, and the bound rests on the last.
+#[test]
+fn proof_tracer_receives_checkable_learned_chains() {
+    for mode in [CutMode::Retry, CutMode::Level, CutMode::Always] {
+        let traced = std::rc::Rc::new(std::cell::RefCell::new(Traced::default()));
+        let mut s = Solver::new();
+        let r_ = s.add_variable(2).unwrap();
+        let q = s.add_variable(1).unwrap();
+        s.add_constraint(&[(r_, 3), (q, 1)], 1, false).unwrap();
+        s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
+        s.set_cut_mode(mode);
+        s.connect_proof_tracer(Box::new(Recorder(traced.clone())));
+        s.solve();
+        assert_eq!(s.lower_bound(), r(1), "{mode:?}");
+        let traced = traced.borrow();
+        let last = traced.learned.last().expect("a row is learned").0;
+        assert!(s.dual_multiplier(last) > r(0), "{mode:?}");
+        let lines: Vec<String> = traced.learned.iter().flat_map(|(_, l)| l.clone()).collect();
+        let opb = "* #variable= 2 #constraint= 2\nmin: +2 x1 +1 x2 ;\n+3 x1 +1 x2 >= 1 ;\n-1 x1 -1 x2 >= -1 ;\n";
+        let pbp = format!(
+            "pseudo-Boolean proof version 3.0\nf 2;\n{}\noutput NONE;\nconclusion NONE;\nend pseudo-Boolean proof;\n",
+            lines.join("\n")
+        );
+        if let Some(ok) = run_veripb(opb, &pbp) {
+            assert!(
+                ok,
+                "{mode:?}: veripb must check the traced derivations:\n{pbp}"
+            );
+        }
+    }
+}
+
+fn proof_tracer_receives_checkable_learned_rows_in(mode: CutMode) {
+    let traced = std::rc::Rc::new(std::cell::RefCell::new(Traced::default()));
     let mut s = Solver::new();
     let r_ = s.add_variable(2).unwrap();
     let q = s.add_variable(1).unwrap();
-    s.add_constraint(&[(r_, 3), (q, 1)], 1, false).unwrap();
+    let c0 = s.add_constraint(&[(r_, 3), (q, 1)], 1, false).unwrap();
     s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
-    s.set_learn_cuts(true);
-    s.set_collect_certificate(true);
+    s.set_cut_mode(mode);
+    s.connect_proof_tracer(Box::new(Recorder(traced.clone())));
     s.solve();
     assert_eq!(s.lower_bound(), r(1));
-    assert_eq!(s.num_learned_rows(), 1);
-    let (opb, pbp, _) = write_proof(&s);
+
+    let (id, lines) = traced.borrow().learned[0].clone();
+    assert_eq!(traced.borrow().learned.len(), 1);
+    assert_eq!(id.0, 2, "a learned row takes the next public id");
     assert!(
-        opb.contains("#constraint= 2"),
-        "learned row kept out of the OPB"
+        s.dual_multiplier(id) > r(0),
+        "the bound rests on the learned row"
     );
-    assert!(pbp.contains("\nia +1 x1 +1 x2 >= 1 : "));
-    assert!(pbp.contains("conclusion BOUNDS 1 INF"));
-    if let Some(ok) = run_veripb(&opb, &pbp) {
-        assert!(ok, "veripb must verify the learned row and the bound");
+    let opb = "* #variable= 2 #constraint= 2\nmin: +2 x1 +1 x2 ;\n+3 x1 +1 x2 >= 1 ;\n-1 x1 -1 x2 >= -1 ;\n";
+    let pbp = format!(
+        "pseudo-Boolean proof version 3.0\nf 2;\n{}\noutput NONE;\nconclusion NONE;\nend pseudo-Boolean proof;\n",
+        lines.join("\n")
+    );
+    if let Some(ok) = run_veripb(opb, &pbp) {
+        assert!(ok, "veripb must check the traced derivation:\n{pbp}");
     }
+
+    assert!(
+        s.modify_constraint(id, &[(r_, 1)], 1, false).is_err(),
+        "a learned row is not modifiable"
+    );
+    s.modify_constraint(c0, &[(r_, 3), (q, 1)], 1, false)
+        .unwrap();
+    assert_eq!(traced.borrow().deleted, vec![id]);
+    assert_eq!(s.dual_multiplier(id), r(0));
+    // Solving again learns the row anew, under a new id.
+    s.solve();
+    assert_eq!(s.lower_bound(), r(1));
+    assert_eq!(traced.borrow().learned.len(), 2);
+    assert_eq!(traced.borrow().learned[1].0.0, 3);
 }

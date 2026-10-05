@@ -36,6 +36,7 @@ mkdir -p "$(dirname "$OUTPUT")"
 g++ -O3 -DNDEBUG -std=c++17 \
     -I"$TARGET_DIR/cxxbridge/include" \
     -I"$TARGET_DIR/cxxbridge" \
+    -I"$ROOT/cxx/include" \
     "$ROOT/cxx/src/driver.cc" \
     "$TARGET_DIR/release/libvac_lp.a" \
     -lpthread -ldl -o "$OUTPUT"

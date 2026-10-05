@@ -17,6 +17,7 @@ use crate::model::{ConstraintId, VarId};
 /// inequality constraint `i` (coefficient -1) is implicit and identified
 /// by `ConstraintId(i)`. Use `is_equality[i]` to check whether constraint
 /// `i` has a slack.
+#[derive(Clone)]
 pub struct ConstraintMatrix {
     /// `row_start[i]..row_start[i+1]` is the range in `col_idx`/`coeff`
     /// for constraint `i`. Length = num_constraints + 1.
@@ -33,6 +34,7 @@ pub struct ConstraintMatrix {
 }
 
 /// CSC index: for each 0/1 variable, which constraints contain it.
+#[derive(Clone)]
 pub struct VariableIndex {
     /// `col_start[j]..col_start[j+1]` is the range in `row_idx` for
     /// variable `j`. Length = num_vars + 1.

@@ -30,6 +30,19 @@
 //! it agrees with dividing the reason first only when every literal the reason
 //! keeps has a coefficient divisible by `p`. A `≤`-side reason therefore
 //! weakens a falsified literal it keeps down to a multiple of `p`.
+//!
+//! The analysis runs in one of two modes ([`CutMode`]). In the restart mode it
+//! resolves the whole conflict, learns the result as a row and stops the solve
+//! so that the next one prices it. In the modes inside the analysis it follows
+//! RoundingSat's conflict analysis step by step: each reason is saturated,
+//! weakened on its non-divisible literals that are not falsified (partially, by
+//! the remainder), divided by the pivot's coefficient and saturated again; the
+//! resolvent is saturated after each addition. Every resolvent is recorded as a
+//! learned constraint for the proof, citing the one before it; only the last
+//! enters the model, and the analysis's direction starts from it. Saturation
+//! caps literal coefficients only and needs the constraint to be over literals:
+//! once a surplus variable enters the resolvent, the resolvent is saturated
+//! again only after the surplus is substituted back, at the end.
 
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::{ConflictKind, NO_LE_SIDE};
@@ -51,49 +64,347 @@ pub struct LearnedRow {
     pub rhs: i64,
 }
 
-/// One resolved reason of a derivation: `(base · row + Σ amount · literal) / pivot`,
-/// where `row` is `constraint`'s `≥` side, or its `≤` side when `le_side`.
+/// When integer conflict analysis runs (ALGORITHM.md §9.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CutMode {
+    /// Never.
+    #[default]
+    Off,
+    /// After a conflict with no LP direction, learn a row from it and stop the
+    /// solve; the solve is repeated with the row added.
+    Restart,
+    /// After a conflict with no LP direction, analyse the same conflict again
+    /// by cutting planes; the direction starts from the cut.
+    Retry,
+    /// As `Retry`, and from then until theta changes every conflict is
+    /// analysed by cutting planes first.
+    Level,
+    /// Every conflict is analysed by cutting planes first.
+    Always,
+}
+
+impl CutMode {
+    /// Whether the cut is learned inside the conflict analysis.
+    pub fn in_analysis(self) -> bool {
+        matches!(self, Self::Retry | Self::Level | Self::Always)
+    }
+}
+
+impl std::str::FromStr for CutMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "off" => Ok(Self::Off),
+            "restart" => Ok(Self::Restart),
+            "retry" => Ok(Self::Retry),
+            "level" => Ok(Self::Level),
+            "always" => Ok(Self::Always),
+            _ => Err(format!(
+                "unknown cut mode '{s}' (off, restart, retry, level, always)"
+            )),
+        }
+    }
+}
+
+/// A row a derivation cites inside the solver: a row of the matrix, or a
+/// learned constraint by its position in the solver's log of learned
+/// constraints, which also holds those kept out of the matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CutRow {
+    Row(ConstraintId),
+    Learned(usize),
+}
+
+/// A row a derivation cites, as the caller knows it: a constraint (a model
+/// row or a learned row), or one chain equality of a decomposed row's slack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RowRef {
+    Constraint(ConstraintId),
+    DecompositionChain {
+        constraint: ConstraintId,
+        index: usize,
+    },
+}
+
+/// One resolved reason of a derivation: `(base · row + Σ amount · literal) /
+/// pivot`, where `row` is the cited row's `≥` side, or its `≤` side (an
+/// equality's) when `le_side`. With `saturate_row` the row is saturated before
+/// the literal axioms are added (`base` is then 1), and with `saturate` the
+/// quotient is saturated.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CutStep {
-    pub constraint: ConstraintId,
+pub struct DerivationStep<R = RowRef> {
+    pub row: R,
     pub le_side: bool,
-    pub base: i128,
+    pub base: i64,
+    pub saturate_row: bool,
     /// Literal axioms `x ≥ 0` (`true`) or `~x ≥ 0` (`false`), with multipliers.
-    pub axioms: Vec<(VarId, bool, i128)>,
-    pub pivot: i128,
+    pub axioms: Vec<(VarId, bool, i64)>,
+    pub pivot: i64,
+    pub saturate: bool,
     /// How many times the step enters the learned row.
-    pub times: i128,
+    pub times: i64,
 }
 
-/// How a learned row follows from the model: the conflicting row's violated
-/// side (none when it is a `≤` side whose surplus cancels), plus each step
-/// `times` times, divided by `divisor`.
+/// How a learned row follows from earlier rows by cutting planes: the
+/// conflicting row's violated side (none when it cancels; saturated first
+/// when `saturate_conflict`), plus each step `times` times, saturated when
+/// `saturate`, then divided by `divisor`. No slack variable appears: a `≤`
+/// side's surplus is substituted back before the derivation is recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CutDerivation {
-    pub conflict: Option<(ConstraintId, bool)>,
-    pub steps: Vec<CutStep>,
-    pub divisor: i128,
+pub struct Derivation<R = RowRef> {
+    /// The cited row, and whether its `≤` side (an equality's).
+    pub conflict: Option<(R, bool)>,
+    pub saturate_conflict: bool,
+    pub steps: Vec<DerivationStep<R>>,
+    pub saturate: bool,
+    pub divisor: i64,
 }
 
-/// The rows a solve learned and has not yet added to the model, and every row
-/// learned before, so that the same row does not stop a solve twice.
+impl<R: Copy> Derivation<R> {
+    /// The same derivation with every cited row mapped by `f`.
+    pub fn map_rows<S>(&self, mut f: impl FnMut(R) -> S) -> Derivation<S> {
+        Derivation {
+            conflict: self.conflict.map(|(r, le)| (f(r), le)),
+            saturate_conflict: self.saturate_conflict,
+            steps: self
+                .steps
+                .iter()
+                .map(|s| DerivationStep {
+                    row: f(s.row),
+                    le_side: s.le_side,
+                    base: s.base,
+                    saturate_row: s.saturate_row,
+                    axioms: s.axioms.clone(),
+                    pivot: s.pivot,
+                    saturate: s.saturate,
+                    times: s.times,
+                })
+                .collect(),
+            saturate: self.saturate,
+            divisor: self.divisor,
+        }
+    }
+
+    /// The VeriPB `pol` programs that derive the row, in order, the last one
+    /// deriving the learned row itself. `row_id(row, le_side)` names a cited
+    /// row's constraint in the caller's proof; the programs refer to each other
+    /// by relative ids (`-k`), so they are written consecutively. `None` when
+    /// `row_id` has no id for a cited row; no program when the row is the sum
+    /// of nothing, `0 ≥ 0`.
+    pub fn veripb_pols(
+        &self,
+        mut row_id: impl FnMut(R, bool) -> Option<i64>,
+    ) -> Option<Vec<String>> {
+        fn scaled(token: String, times: i64) -> String {
+            if times == 1 {
+                token
+            } else {
+                format!("{token} {times} *")
+            }
+        }
+        let mut pols = Vec::with_capacity(self.steps.len() + 1);
+        // Steps written, and the multiplier of each in the sum.
+        let mut written: Vec<i64> = Vec::with_capacity(self.steps.len());
+        for step in &self.steps {
+            let mut terms = Vec::new();
+            if step.base > 0 {
+                let mut row = row_id(step.row, step.le_side)?.to_string();
+                if step.saturate_row {
+                    row.push_str(" s");
+                }
+                terms.push(scaled(row, step.base));
+            }
+            for &(k, positive, amount) in &step.axioms {
+                let negation = if positive { "" } else { "~" };
+                terms.push(scaled(format!("{negation}x{}", k.0 + 1), amount));
+            }
+            if terms.is_empty() {
+                continue;
+            }
+            let mut prog = crate::prooflog::render_sum(&terms);
+            if step.pivot > 1 {
+                prog.push_str(&format!(" {} d", step.pivot));
+            }
+            if step.saturate {
+                prog.push_str(" s");
+            }
+            pols.push(prog);
+            written.push(step.times);
+        }
+        let mut sum = Vec::with_capacity(written.len() + 1);
+        if let Some((r, le)) = self.conflict {
+            let mut row = row_id(r, le)?.to_string();
+            if self.saturate_conflict {
+                row.push_str(" s");
+            }
+            sum.push(row);
+        }
+        let n = written.len() as i64;
+        for (k, &times) in written.iter().enumerate() {
+            sum.push(scaled((k as i64 - n).to_string(), times));
+        }
+        if sum.is_empty() {
+            return Some(pols);
+        }
+        let mut prog = crate::prooflog::render_sum(&sum);
+        if self.saturate {
+            prog.push_str(" s");
+        }
+        if self.divisor > 1 {
+            prog.push_str(&format!(" {} d", self.divisor));
+        }
+        pols.push(prog);
+        Some(pols)
+    }
+}
+
+/// A learned row as the caller sees it: `Σ a_j x_j ≥ rhs` under a fresh
+/// public constraint id, and how it follows from rows the caller knows.
+#[derive(Clone, Copy, Debug)]
+pub struct LearnedConstraint<'a> {
+    pub id: ConstraintId,
+    pub terms: &'a [(VarId, i64)],
+    pub rhs: i64,
+    pub derivation: &'a Derivation,
+}
+
+impl LearnedConstraint<'_> {
+    /// VeriPB lines that derive the row and state it, to be written
+    /// consecutively: the `pol` steps of [`Derivation::veripb_pols`], then an
+    /// `ia` line stating the row, checked against the last of them (a `rup`
+    /// line for a row derived from nothing, which every point satisfies). The
+    /// row's id in the proof is that last line's. Variable `VarId(j)` is
+    /// `x{j+1}`.
+    pub fn veripb_lines(
+        &self,
+        row_id: impl FnMut(RowRef, bool) -> Option<i64>,
+    ) -> Option<Vec<String>> {
+        let mut lines: Vec<String> = self
+            .derivation
+            .veripb_pols(row_id)?
+            .into_iter()
+            .map(|prog| format!("pol {prog};"))
+            .collect();
+        let statement = veripb_row(self.terms, self.rhs);
+        if lines.is_empty() {
+            lines.push(format!("rup {statement} ;"));
+        } else {
+            lines.push(format!("ia {statement} : -1 ;"));
+        }
+        Some(lines)
+    }
+}
+
+/// `Σ a_j x_j >= rhs` in VeriPB's syntax, `VarId(j)` as `x{j+1}`.
+pub fn veripb_row(terms: &[(VarId, i64)], rhs: i64) -> String {
+    let mut row = String::new();
+    for &(j, a) in terms {
+        row.push_str(&format!("{a:+} x{} ", j.0 + 1));
+    }
+    row.push_str(&format!(">= {rhs}"));
+    row
+}
+
+/// Receives what a solve derives, as it derives it, so that a caller can
+/// write its own proof (VERIPB.md, "Proof tracing").
+pub trait ProofTracer {
+    /// A row was learned and added to the model under `row.id`.
+    fn learned(&mut self, row: &LearnedConstraint<'_>);
+    /// A learned row was removed from the model; it is never cited again.
+    fn deleted(&mut self, _id: ConstraintId) {}
+}
+
+/// A learned constraint as the proof log reads it.
+pub struct LoggedRow<'a> {
+    /// The matrix row it is, if any.
+    pub row: Option<ConstraintId>,
+    pub terms: &'a [(VarId, i64)],
+    pub rhs: i64,
+    /// `None` once removed: it is then `0 ≥ 0`.
+    pub derivation: Option<&'a Derivation<CutRow>>,
+}
+
+/// Where a learned constraint lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Not yet in the model: the solver adds it after the solve, then solves
+    /// again.
+    Restart,
+    /// Added to the matrix as this row during the solve, with its multiplier.
+    Row(ConstraintId),
+    /// Kept out of the model: a step of a later row's derivation, recorded for
+    /// the proof.
+    ProofOnly,
+}
+
+/// A constraint a solve learned.
+pub struct PendingRow {
+    pub row: LearnedRow,
+    pub derivation: Option<Derivation<CutRow>>,
+    pub placement: Placement,
+}
+
+/// The constraints a solve learned, which the solver logs once it returns, and
+/// every row learned before, so that the same row is not learned twice.
 #[derive(Default)]
 pub struct LearnedRows {
-    pub pending: Vec<(LearnedRow, Option<CutDerivation>)>,
+    pub pending: Vec<PendingRow>,
     seen: std::collections::HashSet<LearnedRow>,
     /// Whether to record each row's derivation for the proof log.
     pub record: bool,
+    /// The position in the solver's log of the first pending constraint.
+    pub first_index: usize,
 }
 
 impl LearnedRows {
-    /// Record `row`. Returns whether it is new.
-    pub fn offer(&mut self, row: LearnedRow, derivation: Option<CutDerivation>) -> bool {
+    /// Forget every row learned, so that it may be learned again.
+    pub fn forget(&mut self) {
+        self.pending.clear();
+        self.seen.clear();
+    }
+
+    /// The position in the solver's log the next constraint will take.
+    pub fn next_index(&self) -> usize {
+        self.first_index + self.pending.len()
+    }
+
+    /// Whether `row` was learned before.
+    pub fn is_known(&self, row: &LearnedRow) -> bool {
+        self.seen.contains(row)
+    }
+
+    /// Record `row` for the solver to add after the solve. Returns whether it
+    /// is new.
+    pub fn offer(&mut self, row: LearnedRow, derivation: Option<Derivation<CutRow>>) -> bool {
         if self.seen.contains(&row) {
             return false;
         }
         self.seen.insert(row.clone());
-        self.pending.push((row, derivation));
+        self.pending.push(PendingRow {
+            row,
+            derivation,
+            placement: Placement::Restart,
+        });
         true
+    }
+
+    /// Record the resolvents of one analysis, in order; the last was added to
+    /// the matrix as row `c`, the others are kept for the proof.
+    pub fn add_chain(
+        &mut self,
+        chain: impl IntoIterator<Item = (LearnedRow, Option<Derivation<CutRow>>)>,
+        c: ConstraintId,
+    ) {
+        for (row, derivation) in chain {
+            self.pending.push(PendingRow {
+                row,
+                derivation,
+                placement: Placement::ProofOnly,
+            });
+        }
+        let last = self.pending.last_mut().expect("a chain has a resolvent");
+        last.placement = Placement::Row(c);
+        self.seen.insert(last.row.clone());
     }
 }
 
@@ -122,7 +433,7 @@ pub(crate) struct CutBuffers {
     /// One reason in literal form: variable, negated, coefficient.
     lits: Vec<(VarId, bool, i128)>,
     /// The derivation, when recorded.
-    derivation: Option<CutDerivation>,
+    derivation: Option<Derivation<CutRow>>,
 }
 
 fn ceil_div(a: i128, d: i128) -> i128 {
@@ -196,6 +507,128 @@ impl CutBuffers {
         }
         max < self.rhs
     }
+
+    /// Saturate the constraint, which has no surplus: cap the coefficient of
+    /// every literal at the degree, the right-hand side once every negative
+    /// coefficient is read as its complement's. Returns whether anything
+    /// changed, or `None` when the degree is not positive.
+    fn saturate(&mut self) -> Option<bool> {
+        debug_assert!(self.slacks.is_empty(), "a surplus cannot be saturated");
+        let mut degree = self.rhs;
+        for &j in &self.dirty {
+            degree -= self.coeff[j.0 as usize].min(0);
+        }
+        if degree <= 0 {
+            return None;
+        }
+        let mut changed = false;
+        for &j in &self.dirty {
+            let slot = &mut self.coeff[j.0 as usize];
+            if *slot > degree {
+                *slot = degree;
+                changed = true;
+            } else if *slot < -degree {
+                self.rhs -= *slot + degree;
+                *slot = -degree;
+                changed = true;
+            }
+        }
+        Some(changed)
+    }
+
+    /// Add `sign` times each surplus's row, `g·s = g·(a·x − b)`.
+    fn add_slack_rows(&mut self, ctx: &CutContext<'_>, sign: i128, read: &mut u64) -> Option<()> {
+        for i in 0..self.slacks.len() {
+            let (e, g) = self.slacks[i];
+            let g = sign * g;
+            *read += ctx.matrix.row_len(e) as u64;
+            for (k, a) in ctx.matrix.row(e) {
+                self.add(k, g.checked_mul(i128::from(a))?)?;
+            }
+            self.add_rhs(g.checked_mul(i128::from(ctx.matrix.rhs(e)))?)?;
+        }
+        Some(())
+    }
+
+    /// The constraint divided by `g`, rounding the right-hand side up, as a
+    /// row; `None` when it does not fit one. Every coefficient must be a
+    /// multiple of `g`.
+    fn row(&self, g: i128) -> Option<LearnedRow> {
+        let rhs = ceil_div(self.rhs, g);
+        if rhs.abs() >= MAX_ROW_MAGNITUDE {
+            return None;
+        }
+        let mut terms = Vec::new();
+        for &j in &self.dirty {
+            let c = self.coeff[j.0 as usize] / g;
+            if c != 0 {
+                if c.abs() >= MAX_ROW_MAGNITUDE {
+                    return None;
+                }
+                terms.push((j, c as i64));
+            }
+        }
+        terms.sort_unstable_by_key(|&(j, _)| j);
+        Some(LearnedRow {
+            terms,
+            rhs: rhs as i64,
+        })
+    }
+
+    /// The constraint with its surpluses substituted back, as a row.
+    fn expanded(&mut self, ctx: &CutContext<'_>, read: &mut u64) -> Option<LearnedRow> {
+        self.add_slack_rows(ctx, 1, read)?;
+        let row = self.row(1);
+        self.add_slack_rows(ctx, -1, read)?;
+        row
+    }
+
+    /// Start from the violated side of the conflicting row. Returns whether
+    /// that side carries the row's surplus, or `None` when the conflict is not
+    /// one the analysis reads.
+    fn seed(
+        &mut self,
+        conflict_c: ConstraintId,
+        kind: ConflictKind,
+        ctx: &CutContext<'_>,
+    ) -> Option<bool> {
+        let matrix = ctx.matrix;
+        self.reset(ctx.crisp.len());
+        let sign: i128 = match kind {
+            ConflictKind::Undershoot => 1,
+            ConflictKind::Overshoot => -1,
+            ConflictKind::LpDual | ConflictKind::Family { .. } => return None,
+        };
+        for (j, a) in matrix.row(conflict_c) {
+            self.add(j, sign * i128::from(a))?;
+        }
+        self.add_rhs(sign * i128::from(matrix.rhs(conflict_c)))?;
+        let surplus = sign < 0 && !matrix.is_equality(conflict_c);
+        if surplus {
+            self.add_slack(conflict_c, 1)?;
+        }
+        Some(surplus)
+    }
+
+    /// Add `m` times the reason prepared in `lits`, of degree `b`, and its
+    /// row's surplus when it carries it.
+    fn add_reason(&mut self, m: i128, b: i128, surplus: Option<ConstraintId>) -> Option<()> {
+        self.add_rhs(m.checked_mul(b)?)?;
+        for i in 0..self.lits.len() {
+            let (k, neg, w) = self.lits[i];
+            let w = m.checked_mul(w)?;
+            if neg {
+                self.add(k, -w)?;
+                self.add_rhs(-w)?;
+            } else {
+                self.add(k, w)?;
+            }
+        }
+        if let Some(e) = surplus {
+            self.add_slack(e, m)?;
+        }
+        Some(())
+    }
 }
 
 fn value(ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
@@ -211,16 +644,184 @@ fn surplus_bound(ctx: &CutContext<'_>, e: ConstraintId) -> i64 {
     }
 }
 
+/// How a reason is prepared before it is added.
+#[derive(Clone, Copy)]
+struct Rules {
+    /// Weaken a non-divisible literal that is not falsified away entirely,
+    /// rather than down to a multiple of the pivot's coefficient.
+    full_weakening: bool,
+    /// Saturate the reason before weakening it and after dividing it.
+    saturate: bool,
+}
+
+/// A reason prepared in `buf.lits`: its degree, the row whose surplus it
+/// carries, and the step that derives it.
+struct Prepared {
+    degree: i128,
+    surplus: Option<ConstraintId>,
+    step: Option<DerivationStep<CutRow>>,
+}
+
+/// The trail literals the analysis resolves, newest first: those above the
+/// walk's start that falsify the constraint, with the row that forced each.
+fn resolvable(
+    j: VarId,
+    buf: &CutBuffers,
+    ctx: &CutContext<'_>,
+) -> Option<(bool, i128, ConstraintId, u32)> {
+    let c = buf.coeff[j.0 as usize];
+    let v = ctx.trail.value(j)?;
+    if c == 0 || (v && c > 0) || (!v && c < 0) {
+        return None;
+    }
+    let Reason::Propagated {
+        constraint: e,
+        kind: PropagationKind::Bound,
+        antecedent_end,
+    } = ctx.trail.reason(j)
+    else {
+        return None;
+    };
+    Some((v, c, e, antecedent_end))
+}
+
+/// Read the side of row `e` that forced `j` to `v` into `buf.lits` in literal
+/// form `Σ w ℓ (+ s) ≥ B`, weakened and divided by the pivot's coefficient.
+/// `None` when the side is a `≤` side with no hypothesis at this theta, or the
+/// pivot is not in the row.
+#[allow(clippy::too_many_arguments)]
+fn prepare_reason(
+    j: VarId,
+    v: bool,
+    e: ConstraintId,
+    antecedent_end: u32,
+    times: i128,
+    rules: Rules,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    read: &mut u64,
+) -> Option<Prepared> {
+    let matrix = ctx.matrix;
+    *read += matrix.row_len(e) as u64;
+    let a_ej = matrix.row(e).find(|&(k, _)| k == j).map(|(_, a)| a)?;
+    let side: i128 = if (a_ej > 0) == v { 1 } else { -1 };
+    let surplus = side < 0 && !matrix.is_equality(e);
+    // A `≤` side propagates only under its hypothesis.
+    if surplus
+        && ctx
+            .le_allowance
+            .get(e.0 as usize)
+            .is_none_or(|&u| u == NO_LE_SIDE)
+    {
+        return None;
+    }
+    let mut b = side * i128::from(matrix.rhs(e));
+    buf.lits.clear();
+    for (k, a) in matrix.row(e) {
+        let d = side * i128::from(a);
+        if d < 0 {
+            b += -d;
+        }
+        if d != 0 {
+            buf.lits.push((k, d < 0, d.abs()));
+        }
+    }
+    // A surplus cannot be saturated, so neither can a reason that carries one.
+    let saturate = rules.saturate && !surplus;
+    let mut saturate_row = false;
+    if saturate {
+        if b <= 0 {
+            return None;
+        }
+        for lit in &mut buf.lits {
+            if lit.2 > b {
+                lit.2 = b;
+                saturate_row = true;
+            }
+        }
+    }
+    let p = buf
+        .lits
+        .iter()
+        .find(|&&(k, neg, _)| k == j && neg != v)
+        .map(|&(_, _, w)| w)?;
+    // Weaken the literals the division would round up and that were not
+    // false when `e` propagated: dividing then keeps the reason propagating.
+    // A `≤` side weakens a falsified one only down to a multiple of `p`.
+    let before = |k: VarId| match ctx.trail.position(k) {
+        Some(pos) => pos < antecedent_end as usize,
+        None => ctx.crisp[k.0 as usize].is_some(),
+    };
+    // Every value below `MAX_MAGNITUDE` fits an `i64`.
+    let mut step = ctx.record.then(|| DerivationStep {
+        row: CutRow::Row(e),
+        le_side: side < 0 && !surplus,
+        base: if surplus { p as i64 - 1 } else { 1 },
+        saturate_row,
+        axioms: Vec::new(),
+        pivot: p as i64,
+        saturate: false,
+        times: times as i64,
+    });
+    let mut i = 0;
+    while i < buf.lits.len() {
+        let (k, neg, w) = buf.lits[i];
+        let falsified = before(k) && value(ctx, k) == Some(neg);
+        // Cancelling `r` of literal `ℓ` adds `r` times the axiom `~ℓ ≥ 0`.
+        let removed = if k == j || w % p == 0 {
+            0
+        } else if !falsified {
+            if rules.full_weakening { w } else { w % p }
+        } else if surplus {
+            w % p
+        } else {
+            0
+        };
+        if removed > 0 {
+            b -= removed;
+            if let Some(step) = &mut step {
+                step.axioms.push((k, neg, removed as i64));
+            }
+        }
+        if removed == w {
+            buf.lits.swap_remove(i);
+        } else {
+            buf.lits[i].2 = ceil_div(w - removed, p);
+            i += 1;
+        }
+    }
+    let degree = ceil_div(b, p);
+    if saturate {
+        if degree <= 0 {
+            return None;
+        }
+        for lit in &mut buf.lits {
+            if lit.2 > degree {
+                lit.2 = degree;
+                if let Some(step) = &mut step {
+                    step.saturate = true;
+                }
+            }
+        }
+    }
+    Some(Prepared {
+        degree,
+        surplus: surplus.then_some(e),
+        step,
+    })
+}
+
 /// Derive a learned row from the conflict on `conflict_c`, with its derivation
 /// when `ctx.record`, or `None` when the conflict is not one the analysis
 /// reads, an intermediate value overflows, or the result is not violated.
+/// This is the restart mode: the whole conflict resolved at once, unsaturated.
 pub(crate) fn learn_cut(
     conflict_c: ConstraintId,
     kind: ConflictKind,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
     ticks: &mut TickCounter,
-) -> Option<(LearnedRow, Option<CutDerivation>)> {
+) -> Option<(LearnedRow, Option<Derivation<CutRow>>)> {
     crate::trace_scope!("integer_analysis");
     let mut read = ctx.matrix.row_len(conflict_c) as u64;
     let result = derive(conflict_c, kind, ctx, buf, &mut read);
@@ -241,156 +842,55 @@ fn derive(
     buf: &mut CutBuffers,
     read: &mut u64,
 ) -> Option<LearnedRow> {
-    let matrix = ctx.matrix;
-    buf.reset(ctx.crisp.len());
-    // The violated side of the conflicting row.
-    let sign: i128 = match kind {
-        ConflictKind::Undershoot => 1,
-        ConflictKind::Overshoot => -1,
-        ConflictKind::LpDual | ConflictKind::Family { .. } => return None,
-    };
-    for (j, a) in matrix.row(conflict_c) {
-        buf.add(j, sign * i128::from(a))?;
-    }
-    buf.add_rhs(sign * i128::from(matrix.rhs(conflict_c)))?;
-    let conflict_surplus = sign < 0 && !matrix.is_equality(conflict_c);
-    if conflict_surplus {
-        buf.add_slack(conflict_c, 1)?;
-    }
+    let conflict_surplus = buf.seed(conflict_c, kind, ctx)?;
     if ctx.record {
-        buf.derivation = Some(CutDerivation {
-            conflict: (!conflict_surplus).then_some((conflict_c, sign < 0)),
+        buf.derivation = Some(Derivation {
+            conflict: (!conflict_surplus)
+                .then_some((CutRow::Row(conflict_c), kind == ConflictKind::Overshoot)),
+            saturate_conflict: false,
             steps: Vec::new(),
+            saturate: false,
             divisor: 1,
         });
     }
     if !buf.conflicting(ctx) {
         return None;
     }
-
+    let rules = Rules {
+        full_weakening: true,
+        saturate: false,
+    };
     for j in ctx.trail.iter_rev_above(ctx.walk_from) {
-        let c = buf.coeff[j.0 as usize];
-        let Some(v) = ctx.trail.value(j) else {
+        let Some((v, c, e, antecedent_end)) = resolvable(j, buf, ctx) else {
             continue;
         };
-        if c == 0 || (v && c > 0) || (!v && c < 0) {
-            continue;
-        }
-        let Reason::Propagated {
-            constraint: e,
-            kind: PropagationKind::Bound,
-            antecedent_end,
-        } = ctx.trail.reason(j)
-        else {
-            continue;
-        };
-        *read += matrix.row_len(e) as u64;
-        // The side of `e` that forced `j`, in literal form `Σ w ℓ (+ s) ≥ B`.
-        let a_ej = matrix.row(e).find(|&(k, _)| k == j).map(|(_, a)| a)?;
-        let side: i128 = if (a_ej > 0) == v { 1 } else { -1 };
-        let surplus = side < 0 && !matrix.is_equality(e);
-        // A `≤` side propagates only under its hypothesis.
-        if surplus
-            && ctx
-                .le_allowance
-                .get(e.0 as usize)
-                .is_none_or(|&u| u == NO_LE_SIDE)
-        {
-            return None;
-        }
-        let mut b = side * i128::from(matrix.rhs(e));
-        buf.lits.clear();
-        for (k, a) in matrix.row(e) {
-            let d = side * i128::from(a);
-            if d < 0 {
-                b += -d;
-            }
-            if d != 0 {
-                buf.lits.push((k, d < 0, d.abs()));
-            }
-        }
-        let p = buf
-            .lits
-            .iter()
-            .find(|&&(k, neg, _)| k == j && neg != v)
-            .map(|&(_, _, w)| w)?;
-        // Weaken the literals the division would round up and that were not
-        // false when `e` propagated: dividing then keeps the reason propagating.
-        // A `≤` side weakens a falsified one only down to a multiple of `p`.
-        let before = |k: VarId| match ctx.trail.position(k) {
-            Some(pos) => pos < antecedent_end as usize,
-            None => ctx.crisp[k.0 as usize].is_some(),
-        };
-        let mut step = ctx.record.then(|| CutStep {
-            constraint: e,
-            le_side: side < 0 && !surplus,
-            base: if surplus { p - 1 } else { 1 },
-            axioms: Vec::new(),
-            pivot: p,
-            times: c.abs(),
-        });
-        let mut i = 0;
-        while i < buf.lits.len() {
-            let (k, neg, w) = buf.lits[i];
-            let falsified = before(k) && value(ctx, k) == Some(neg);
-            // Cancelling `r` of literal `ℓ` adds `r` times the axiom `~ℓ ≥ 0`.
-            let removed = if k == j || w % p == 0 {
-                0
-            } else if !falsified {
-                w
-            } else if surplus {
-                w % p
-            } else {
-                0
-            };
-            if removed > 0 {
-                b -= removed;
-                if let Some(step) = &mut step {
-                    step.axioms.push((k, neg, removed));
-                }
-            }
-            if removed == w {
-                buf.lits.swap_remove(i);
-            } else {
-                buf.lits[i].2 = w - removed;
-                i += 1;
-            }
-        }
-        if let (Some(step), Some(derivation)) = (step, &mut buf.derivation) {
+        let m = c.abs();
+        let reason = prepare_reason(j, v, e, antecedent_end, m, rules, ctx, buf, read)?;
+        if let (Some(step), Some(derivation)) = (reason.step, &mut buf.derivation) {
             derivation.steps.push(step);
         }
-        let b = ceil_div(b, p);
         // Add `|c|` times the divided reason; `j` cancels.
-        let m = c.abs();
-        buf.add_rhs(m.checked_mul(b)?)?;
-        for i in 0..buf.lits.len() {
-            let (k, neg, w) = buf.lits[i];
-            let w = m.checked_mul(ceil_div(w, p))?;
-            if neg {
-                buf.add(k, -w)?;
-                buf.add_rhs(-w)?;
-            } else {
-                buf.add(k, w)?;
-            }
-        }
-        if surplus {
-            buf.add_slack(e, m)?;
-        }
+        buf.add_reason(m, reason.degree, reason.surplus)?;
         debug_assert_eq!(buf.coeff[j.0 as usize], 0, "pivot must cancel");
     }
     if !buf.conflicting(ctx) {
         return None;
     }
-
-    // Substitute each surplus back: `g·s = g·(a·x − b)`.
-    for i in 0..buf.slacks.len() {
-        let (e, g) = buf.slacks[i];
-        *read += matrix.row_len(e) as u64;
-        for (k, a) in matrix.row(e) {
-            buf.add(k, g.checked_mul(i128::from(a))?)?;
-        }
-        buf.add_rhs(g.checked_mul(i128::from(matrix.rhs(e)))?)?;
+    buf.add_slack_rows(ctx, 1, read)?;
+    buf.slacks.clear();
+    let (row, divisor, _) = finish_row(buf, false)?;
+    if let Some(derivation) = &mut buf.derivation {
+        derivation.divisor = divisor;
     }
+    Some(row)
+}
+
+/// The derived constraint, its surpluses already substituted back, saturated
+/// when `saturate`, then divided by the gcd of its coefficients, with that
+/// divisor and whether saturation changed it; `None` when every point of the
+/// box satisfies it or it does not fit a row.
+fn finish_row(buf: &mut CutBuffers, saturate: bool) -> Option<(LearnedRow, i64, bool)> {
+    let saturated = saturate && buf.saturate()?;
     let mut g = 0;
     for &j in &buf.dirty {
         g = gcd(g, buf.coeff[j.0 as usize]);
@@ -398,29 +898,110 @@ fn derive(
     if g == 0 {
         return None;
     }
-    let rhs = ceil_div(buf.rhs, g);
-    if let Some(derivation) = &mut buf.derivation {
-        derivation.divisor = g;
-    }
-    let mut terms = Vec::new();
-    let mut min = 0i128;
-    for &j in &buf.dirty {
-        let c = buf.coeff[j.0 as usize] / g;
-        if c != 0 {
-            if c.abs() >= MAX_ROW_MAGNITUDE {
-                return None;
-            }
-            min += c.min(0);
-            terms.push((j, c as i64));
-        }
-    }
+    let row = buf.row(g)?;
+    let min: i64 = row.terms.iter().map(|&(_, c)| c.min(0)).sum();
     // A row every point of the box satisfies teaches nothing.
-    if min >= rhs || rhs.abs() >= MAX_ROW_MAGNITUDE {
+    if min >= row.rhs {
         return None;
     }
-    terms.sort_unstable_by_key(|&(j, _)| j);
-    Some(LearnedRow {
-        terms,
-        rhs: rhs as i64,
-    })
+    Some((row, g as i64, saturated))
+}
+
+/// Analyse the conflict on `conflict_c` by cutting planes, as RoundingSat does
+/// (see the module documentation), and return the last resolvent. When
+/// `ctx.record`, `chain` receives every resolvent in order, each with its
+/// derivation from the one before; the first constraint of the chain takes
+/// position `first` in the solver's log, and the last is the row returned.
+/// `None` when the conflict is not one the analysis reads, an intermediate
+/// value overflows, nothing is resolved, or the result is not violated.
+pub(crate) fn analyze_integer(
+    conflict_c: ConstraintId,
+    kind: ConflictKind,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    ticks: &mut TickCounter,
+    first: usize,
+    chain: &mut Vec<(LearnedRow, Option<Derivation<CutRow>>)>,
+) -> Option<LearnedRow> {
+    crate::trace_scope!("integer_analysis");
+    let mut read = ctx.matrix.row_len(conflict_c) as u64;
+    chain.clear();
+    let result = resolve(conflict_c, kind, ctx, buf, first, chain, &mut read);
+    if result.is_none() {
+        chain.clear();
+    }
+    crate::debug_eprintln!(
+        "[CUT] conflict C{} {:?}: {} resolvents, learned {:?}",
+        conflict_c.0,
+        kind,
+        chain.len(),
+        result
+    );
+    crate::charge_span!(ticks, CUT_ALPHA * read, "integer_analysis", items = read);
+    result
+}
+
+fn resolve(
+    conflict_c: ConstraintId,
+    kind: ConflictKind,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    first: usize,
+    chain: &mut Vec<(LearnedRow, Option<Derivation<CutRow>>)>,
+    read: &mut u64,
+) -> Option<LearnedRow> {
+    let conflict_surplus = buf.seed(conflict_c, kind, ctx)?;
+    if !buf.conflicting(ctx) {
+        return None;
+    }
+    let saturate_conflict = !conflict_surplus && buf.saturate()?;
+    let mut previous =
+        (!conflict_surplus).then_some((CutRow::Row(conflict_c), kind == ConflictKind::Overshoot));
+    let rules = Rules {
+        full_weakening: false,
+        saturate: true,
+    };
+    let mut resolved = 0usize;
+    for j in ctx.trail.iter_rev_above(ctx.walk_from) {
+        let Some((v, c, e, antecedent_end)) = resolvable(j, buf, ctx) else {
+            continue;
+        };
+        let m = c.abs();
+        let reason = prepare_reason(j, v, e, antecedent_end, m, rules, ctx, buf, read)?;
+        buf.add_reason(m, reason.degree, reason.surplus)?;
+        debug_assert_eq!(buf.coeff[j.0 as usize], 0, "pivot must cancel");
+        let saturated = buf.slacks.is_empty() && buf.saturate()?;
+        if ctx.record {
+            let row = buf.expanded(ctx, read)?;
+            let derivation = Derivation {
+                conflict: previous,
+                saturate_conflict: resolved == 0 && saturate_conflict,
+                steps: reason.step.into_iter().collect(),
+                saturate: saturated,
+                divisor: 1,
+            };
+            previous = Some((CutRow::Learned(first + chain.len()), false));
+            chain.push((row, Some(derivation)));
+        }
+        resolved += 1;
+    }
+    if resolved == 0 || !buf.conflicting(ctx) {
+        return None;
+    }
+    // The last resolvent with its surpluses substituted back, saturated, and
+    // divided by the gcd of its coefficients.
+    buf.add_slack_rows(ctx, 1, read)?;
+    buf.slacks.clear();
+    let (row, divisor, saturated) = finish_row(buf, true)?;
+    match chain.last_mut() {
+        Some((last, derivation)) => {
+            *last = row.clone();
+            if let Some(derivation) = derivation {
+                derivation.saturate |= saturated;
+                derivation.divisor = divisor;
+            }
+        }
+        None => chain.push((row.clone(), None)),
+    }
+    Some(row)
 }
