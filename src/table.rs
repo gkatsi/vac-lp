@@ -1675,6 +1675,8 @@ impl TableGroups {
                     kind: REMOVE,
                     ..
                 } => constraint,
+                // Kept as a false literal; see `explain_cover`.
+                Reason::Propagated { .. } if reason.is_cut() => continue,
                 Reason::Propagated { .. } => {
                     debug_assert!(false, "tuple {} fixed above the wall by a row", y.0);
                     return None;
@@ -1756,6 +1758,10 @@ impl TableGroups {
                         kind: REMOVE,
                         ..
                     } => self.row_of_constraint[constraint.0 as usize],
+                    // Without a wall, a tuple fixed at the root by another
+                    // row stays in the learned row as a false literal; the
+                    // analysis resolves it through that row in turn.
+                    Reason::Propagated { .. } if reason.is_cut() => continue,
                     Reason::Propagated { .. } => {
                         debug_assert!(false, "tuple {} fixed above the wall by a row", y.0);
                         return None;

@@ -44,8 +44,12 @@
 //! once a surplus variable enters the resolvent, the resolvent is saturated
 //! again only after the surplus is substituted back, at the end.
 
+use crate::conflict::ReasonRows;
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::{ConflictKind, NO_LE_SIDE};
+use crate::propagator::Propagators;
+use crate::reduced_costs::ReducedCosts;
+use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
 use crate::stamp::StampSet;
 use crate::ticks::TickCounter;
@@ -412,6 +416,8 @@ impl LearnedRows {
 pub(crate) struct CutContext<'a> {
     pub(crate) matrix: &'a ConstraintMatrix,
     pub(crate) trail: &'a Trail,
+    /// The dual state, which a propagator's explanation reads.
+    pub(crate) rc: &'a ReducedCosts,
     /// Values fixed below the wall and folded out of the working matrix.
     pub(crate) crisp: &'a [Option<bool>],
     /// The `≤`-side allowance of each row at this theta.
@@ -434,6 +440,11 @@ pub(crate) struct CutBuffers {
     lits: Vec<(VarId, bool, i128)>,
     /// The derivation, when recorded.
     derivation: Option<Derivation<CutRow>>,
+    /// Whether rows added by a propagator's explanation are recorded, in
+    /// `explained`.
+    record: bool,
+    /// The rows an explanation added since it was last taken, as steps.
+    explained: Vec<DerivationStep<CutRow>>,
 }
 
 fn ceil_div(a: i128, d: i128) -> i128 {
@@ -461,6 +472,46 @@ impl CutBuffers {
         self.slacks.clear();
         self.rhs = 0;
         self.derivation = None;
+        self.explained.clear();
+    }
+
+    /// The coefficient of `j`, for a propagator's explanation.
+    pub(crate) fn coeff_scalar(&self, j: VarId) -> ActiveScalar {
+        // Every coefficient is below `MAX_MAGNITUDE`, so fits an `i64`.
+        ActiveScalar::from(self.coeff.get(j.0 as usize).copied().unwrap_or(0) as i64)
+    }
+
+    /// Add `weight` times row `c`, for a propagator's explanation. `None` when
+    /// the weight is not an integer, would read an inequality's `≤` side (a
+    /// hypothesis the explanation does not account for), or overflows.
+    pub(crate) fn add_reason_row(
+        &mut self,
+        matrix: &ConstraintMatrix,
+        c: ConstraintId,
+        weight: ActiveScalar,
+    ) -> Option<()> {
+        let w = Scalar::floor_toward_zero(weight);
+        if ActiveScalar::from(w) != weight || (w < 0 && !matrix.is_equality(c)) {
+            return None;
+        }
+        let w = i128::from(w);
+        for (k, a) in matrix.row(c) {
+            self.add(k, w.checked_mul(i128::from(a))?)?;
+        }
+        self.add_rhs(w.checked_mul(i128::from(matrix.rhs(c)))?)?;
+        if self.record {
+            self.explained.push(DerivationStep {
+                row: CutRow::Row(c),
+                le_side: w < 0,
+                base: 1,
+                saturate_row: false,
+                axioms: Vec::new(),
+                pivot: 1,
+                saturate: false,
+                times: w.abs() as i64,
+            });
+        }
+        Some(())
     }
 
     fn add(&mut self, j: VarId, c: i128) -> Option<()> {
@@ -585,7 +636,8 @@ impl CutBuffers {
 
     /// Start from the violated side of the conflicting row. Returns whether
     /// that side carries the row's surplus, or `None` when the conflict is not
-    /// one the analysis reads.
+    /// one the analysis reads. A propagator's conflict also needs the rows its
+    /// explanation adds, which the caller adds.
     fn seed(
         &mut self,
         conflict_c: ConstraintId,
@@ -595,9 +647,9 @@ impl CutBuffers {
         let matrix = ctx.matrix;
         self.reset(ctx.crisp.len());
         let sign: i128 = match kind {
-            ConflictKind::Undershoot => 1,
-            ConflictKind::Overshoot => -1,
-            ConflictKind::LpDual | ConflictKind::Family { .. } => return None,
+            ConflictKind::LpDual => return None,
+            _ if kind.overshoot() => -1,
+            _ => 1,
         };
         for (j, a) in matrix.row(conflict_c) {
             self.add(j, sign * i128::from(a))?;
@@ -662,13 +714,27 @@ struct Prepared {
     step: Option<DerivationStep<CutRow>>,
 }
 
+/// A trail literal the analysis resolves: its value, its coefficient in the
+/// resolvent, the row that forced it and the trail position its reason reads
+/// up to, and the propagation when a propagator must explain it (its row alone
+/// does not imply it).
+struct Resolvable {
+    value: bool,
+    coeff: i128,
+    row: ConstraintId,
+    antecedent_end: u32,
+    explained: Option<(u8, u8, u32)>,
+}
+
 /// The trail literals the analysis resolves, newest first: those above the
-/// walk's start that falsify the constraint, with the row that forced each.
+/// walk's start that falsify the constraint. Restart mode resolves rows only
+/// (`groups` is `None`).
 fn resolvable(
     j: VarId,
     buf: &CutBuffers,
     ctx: &CutContext<'_>,
-) -> Option<(bool, i128, ConstraintId, u32)> {
+    groups: Option<&Propagators>,
+) -> Option<Resolvable> {
     let c = buf.coeff[j.0 as usize];
     let v = ctx.trail.value(j)?;
     if c == 0 || (v && c > 0) || (!v && c < 0) {
@@ -676,13 +742,26 @@ fn resolvable(
     }
     let Reason::Propagated {
         constraint: e,
-        kind: PropagationKind::Bound,
+        kind,
         antecedent_end,
     } = ctx.trail.reason(j)
     else {
         return None;
     };
-    Some((v, c, e, antecedent_end))
+    let explained = match (kind, groups) {
+        (PropagationKind::Bound, _) => None,
+        (PropagationKind::Family { family, rule, data }, Some(groups)) => groups
+            .explained(family, rule)
+            .then_some((family, rule, data)),
+        _ => return None,
+    };
+    Some(Resolvable {
+        value: v,
+        coeff: c,
+        row: e,
+        antecedent_end,
+        explained,
+    })
 }
 
 /// Read the side of row `e` that forced `j` to `v` into `buf.lits` in literal
@@ -811,6 +890,27 @@ fn prepare_reason(
     })
 }
 
+/// Add the rows a propagator explains `propagation` on row `c` with (the
+/// conflict there when `pivot` is `None`) to the resolvent, as LP conflict
+/// analysis adds them to a direction. `None` when it cannot.
+#[allow(clippy::too_many_arguments)]
+fn explain(
+    c: ConstraintId,
+    (family, rule, data): (u8, u8, u32),
+    pivot: Option<(VarId, ActiveScalar)>,
+    end: u32,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    groups: &mut Propagators,
+    ticks: &mut TickCounter,
+    read: &mut u64,
+) -> Option<()> {
+    let mut reason = ReasonRows::cut(ctx.matrix, ctx.trail, ctx.rc, ticks, buf);
+    let explained = groups.explain(c, family, rule, data, pivot, end, &mut reason);
+    *read += reason.entries();
+    explained
+}
+
 /// Derive a learned row from the conflict on `conflict_c`, with its derivation
 /// when `ctx.record`, or `None` when the conflict is not one the analysis
 /// reads, an intermediate value overflows, or the result is not violated.
@@ -842,6 +942,9 @@ fn derive(
     buf: &mut CutBuffers,
     read: &mut u64,
 ) -> Option<LearnedRow> {
+    if matches!(kind, ConflictKind::Family { .. }) {
+        return None;
+    }
     let conflict_surplus = buf.seed(conflict_c, kind, ctx)?;
     if ctx.record {
         buf.derivation = Some(Derivation {
@@ -861,7 +964,14 @@ fn derive(
         saturate: false,
     };
     for j in ctx.trail.iter_rev_above(ctx.walk_from) {
-        let Some((v, c, e, antecedent_end)) = resolvable(j, buf, ctx) else {
+        let Some(Resolvable {
+            value: v,
+            coeff: c,
+            row: e,
+            antecedent_end,
+            ..
+        }) = resolvable(j, buf, ctx, None)
+        else {
             continue;
         };
         let m = c.abs();
@@ -914,11 +1024,13 @@ fn finish_row(buf: &mut CutBuffers, saturate: bool) -> Option<(LearnedRow, i64, 
 /// position `first` in the solver's log, and the last is the row returned.
 /// `None` when the conflict is not one the analysis reads, an intermediate
 /// value overflows, nothing is resolved, or the result is not violated.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_integer(
     conflict_c: ConstraintId,
     kind: ConflictKind,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
+    groups: &mut Propagators,
     ticks: &mut TickCounter,
     first: usize,
     chain: &mut Vec<(LearnedRow, Option<Derivation<CutRow>>)>,
@@ -926,7 +1038,9 @@ pub(crate) fn analyze_integer(
     crate::trace_scope!("integer_analysis");
     let mut read = ctx.matrix.row_len(conflict_c) as u64;
     chain.clear();
-    let result = resolve(conflict_c, kind, ctx, buf, first, chain, &mut read);
+    let result = resolve(
+        conflict_c, kind, ctx, buf, groups, ticks, first, chain, &mut read,
+    );
     if result.is_none() {
         chain.clear();
     }
@@ -941,42 +1055,115 @@ pub(crate) fn analyze_integer(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve(
     conflict_c: ConstraintId,
     kind: ConflictKind,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
+    groups: &mut Propagators,
+    ticks: &mut TickCounter,
     first: usize,
     chain: &mut Vec<(LearnedRow, Option<Derivation<CutRow>>)>,
     read: &mut u64,
 ) -> Option<LearnedRow> {
     let conflict_surplus = buf.seed(conflict_c, kind, ctx)?;
+    buf.record = ctx.record;
+    // A propagator's conflict: its named row alone need not be violated, and
+    // the propagator adds the rest of the violated combination. Those rows
+    // enter the first resolvent's derivation.
+    let family = match kind {
+        ConflictKind::Family {
+            family, rule, data, ..
+        } => {
+            let end = ctx.trail.len() as u32;
+            let explained = explain(
+                conflict_c,
+                (family, rule, data),
+                None,
+                end,
+                ctx,
+                buf,
+                groups,
+                ticks,
+                read,
+            );
+            if explained.is_none() {
+                crate::debug_eprintln!("[CUT] the conflict's explanation is not integral");
+                return None;
+            }
+            true
+        }
+        _ => false,
+    };
+    let mut seed_steps = std::mem::take(&mut buf.explained);
     if !buf.conflicting(ctx) {
+        crate::debug_eprintln!("[CUT] the conflict is not violated");
         return None;
     }
-    let saturate_conflict = !conflict_surplus && buf.saturate()?;
-    let mut previous =
-        (!conflict_surplus).then_some((CutRow::Row(conflict_c), kind == ConflictKind::Overshoot));
+    // Saturating before the explanation's rows are summed would misstate the
+    // derivation, which adds them to the named row.
+    let saturate_conflict = !family && !conflict_surplus && buf.saturate()?;
+    let mut previous = (!conflict_surplus).then_some((CutRow::Row(conflict_c), kind.overshoot()));
     let rules = Rules {
         full_weakening: false,
         saturate: true,
     };
     let mut resolved = 0usize;
     for j in ctx.trail.iter_rev_above(ctx.walk_from) {
-        let Some((v, c, e, antecedent_end)) = resolvable(j, buf, ctx) else {
+        let Some(Resolvable {
+            value: v,
+            coeff: c,
+            row: e,
+            antecedent_end,
+            explained,
+        }) = resolvable(j, buf, ctx, Some(groups))
+        else {
             continue;
         };
-        let m = c.abs();
-        let reason = prepare_reason(j, v, e, antecedent_end, m, rules, ctx, buf, read)?;
-        buf.add_reason(m, reason.degree, reason.surplus)?;
-        debug_assert_eq!(buf.coeff[j.0 as usize], 0, "pivot must cancel");
+        let mut steps = std::mem::take(&mut seed_steps);
+        match explained {
+            // The propagator's rows, chosen against the resolvent as it
+            // stands, cancel `j`; a value indicator's coefficient in its row is
+            // −1, so there is nothing to divide.
+            Some(propagation) => {
+                let pivot = Some((j, ActiveScalar::from(c as i64)));
+                let explained = explain(
+                    e,
+                    propagation,
+                    pivot,
+                    antecedent_end,
+                    ctx,
+                    buf,
+                    groups,
+                    ticks,
+                    read,
+                );
+                if explained.is_none() {
+                    crate::debug_eprintln!("[CUT] the explanation of x{} is not integral", j.0);
+                    return None;
+                }
+                if buf.coeff[j.0 as usize] != 0 {
+                    debug_assert!(false, "the explanation must cancel the pivot");
+                    return None;
+                }
+                steps.append(&mut buf.explained);
+            }
+            None => {
+                let m = c.abs();
+                let reason = prepare_reason(j, v, e, antecedent_end, m, rules, ctx, buf, read)?;
+                buf.add_reason(m, reason.degree, reason.surplus)?;
+                debug_assert_eq!(buf.coeff[j.0 as usize], 0, "pivot must cancel");
+                steps.extend(reason.step);
+            }
+        }
         let saturated = buf.slacks.is_empty() && buf.saturate()?;
         if ctx.record {
             let row = buf.expanded(ctx, read)?;
             let derivation = Derivation {
                 conflict: previous,
                 saturate_conflict: resolved == 0 && saturate_conflict,
-                steps: reason.step.into_iter().collect(),
+                steps,
                 saturate: saturated,
                 divisor: 1,
             };
@@ -986,6 +1173,10 @@ fn resolve(
         resolved += 1;
     }
     if resolved == 0 || !buf.conflicting(ctx) {
+        crate::debug_eprintln!(
+            "[CUT] {resolved} resolved, violated: {}",
+            buf.conflicting(ctx)
+        );
         return None;
     }
     // The last resolvent with its surpluses substituted back, saturated, and

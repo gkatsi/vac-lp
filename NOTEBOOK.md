@@ -6410,3 +6410,189 @@ come from running the analysis on conflicts that do have an LP direction.
 from them, and come out at or below `restart`. On 250-2000, `retry` ends below
 `off`: another fixpoint.
 
+
+### Integer conflict analysis on the corpora (2026-10-06, 36d02fc7)
+
+**Sweep** (`experiments/2026-10-directions/learn-cuts/analysis`, runs
+`cuts-lp`/`cuts-wcsp-20261006-*`). Each `--cut-mode` gets 600 s on PB25,
+MaxSAT 2024 and `evalgm` without WPMS, beside HiGHS's dual simplex on the
+same LP. Counts are instances; "up"/"down" are against `off`:
+
+| | n with LP opt | `always` up | down | > LP opt (`off`) | time× | ticks× |
+|---|---:|---:|---:|---:|---:|---:|
+| MaxSAT | 465 | 251 | 42 | 204 (0) | 1.42 | 1.23 |
+| PB | 372 | 89 | 97 | 46 (2) | 1.07 | 1.11 |
+| WCSP (all families) | 2,128 | 0 | 0 | 0 (0) | ≈1.0 | 1.00 |
+
+`restart`, `retry` and `level` move a few dozen instances either way. Only
+`always` matters, which agrees with PB09. VeriPB checked the 252 PB and
+MaxSAT instances where `always` ends above the LP optimum (job
+`veripb-always-20261006-125800`, 3,600 s, 15 GB). It verifies 251. The other,
+`-BA_RDC4…luby_0…binary`, ran out of memory, so it has no verdict either way.
+
+- **WCSP: nothing, because no table conflict was analysed.** Every WCSP
+  conflict is a propagator conflict (`ConflictKind::Family`), and integer
+  analysis declined those outright, so `always` learned 0 rows on 2,512 runs.
+  Fixed below.
+- **Decreases are other fixpoints.** 97 PB and 42 MaxSAT instances end below
+  `off`. On 15 PB and 16 MaxSAT of them, `off` reaches the LP optimum and
+  `always` does not (worst: PB24-KE_260_007, −23.9; MaxSAT `warehouses_wt-cap*`).
+  The learned rows are valid, but they move VAC to a worse fixpoint. See
+  PB06-vtxcov below for an extreme case.
+
+**How deep the learned rows cut** (`learn-cuts/depth`, 20 instances).
+`cutdepth.py` reads the `ia` lines of the proof, keeps each distinct learned
+row `a·x ≥ b`, and measures:
+- its *depth*, `b − min{a·x : x ∈ LP}`, with one HiGHS LP per row (`≤ 0`:
+  the row is implied by the LP, i.e. a nonnegative combination of model rows);
+- its violation and efficacy at HiGHS's `x*`;
+- the LP optimum with all rows added.
+
+| | rows | implied | LP + rows gain | VAC `always` |
+|---|---:|---:|---:|---|
+| PB06-vtxcov_21 | 539 | 539 | 0 | 964.875, below LP 974.5 |
+| PB09 (10 LPs) | 186–297 | 36–52 % | 17.5–41.1 | 60–90 % of that gain |
+| MaxSAT (8) | 9–436 | 0–77 % | 0.875–5,097 | equal to LP + rows on every one |
+
+- On vtxcov every learned row is a plain LP combination. They add nothing to
+  the LP, and VAC ends at a worse fixpoint than without them.
+- On MaxSAT, VAC with its rows reaches exactly the optimum of the LP with
+  those rows. The gap to the integer optimum that remains is a gap in what is
+  learned: propagation is still only bound consistency.
+- The median row has efficacy 0 at `x*`: most rows do not cut off the vertex
+  HiGHS returns, yet together they raise the LP bound.
+
+**Strict rows** (`strict.py`). A row is *strict* if integer rounding made it
+stronger than the linear combination it came from. That is the case if, in
+its own derivation:
+- some division left a remainder on the degree;
+- some saturation lowered a coefficient; or
+- it uses a strict learned row or a `rup` fact (bound-consistency forcing).
+
+A row that is not strict is *plain*: an exact nonnegative combination of model
+rows, so implied by the LP by construction. On the 20 instances, **no row is
+plain and deep.** 31 of about 2,000 strict rows are still implied, because the
+rounding was absorbed. 2–155 rows per instance are copies of a model row.
+Strictness is free to compute during the analysis, so it can filter at
+generation: drop a plain resolvent and keep the linear combination, which LP
+analysis already uses. Not built yet.
+
+**No threshold separates deep from shallow; the depths do.** The only
+cut-off is the 1e-6 tolerance of the LP test. Non-implied rows, by family:
+
+| | n | min depth | median | p90 | max | coefficient range | median nnz |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| PB09 | 1,371 | 0.083 | 0.5 | 0.667 | 3 | ≤ 6 | 4 |
+| MaxSAT | 461 | 0.333 | 0.6 | 0.826 | 1.67 | ≤ 2 | 18 |
+| PB06-count.b | 5 | 0.455 | 0.455 | 0.455 | 0.455 | 1 | 98 |
+
+No depth falls between 1e-6 and 1e-2. A row is either implied (depth ≤ 0) or
+cuts by at least 1/12. These are Chvátal–Gomory cuts with small divisors
+(the pivot's coefficient) on short, small-coefficient rows, derived from a
+conflict, not from a fractional vertex. They show none of the near-parallel,
+large-coefficient, minuscule-improvement behaviour that makes Gomory mixed-
+integer cuts from a simplex tableau numerically delicate.
+
+**Table conflicts by integer analysis (2026-10-06).** The analysis now
+resolves a propagator's conflict and its propagations through the rows of the
+explanation (ALGORITHM.md §9.5), with integer weights. Three points matter:
+- The explanation is chosen against the resolvent after the previous division,
+  not against the original conflict.
+- On pure tables the pivot's weight is 1 (the value indicator has coefficient
+  −1 in its row), so only saturation and the final gcd division strengthen
+  anything.
+- The explanation must see no wall. The first version kept the wall and
+  learned almost nothing. After an explained step the resolvent was no longer
+  violated (slack +1 to +3): tuples dead only by values below the wall stayed
+  in as free literals, when they must be cancelled onto the value literals.
+
+SPOT5 under `always` (LP optimum from HiGHS):
+
+| | `off` | `always` | learned rows | LP opt |
+|---|---:|---:|---:|---:|
+| 1401 | 161,219.67 | 164,180.25 | 38 | 165,553 |
+| 404 | 67 | 68 | | |
+
+VeriPB verifies 1401, 404, 28 and 503. On 1401, 37 analyses still end with
+nothing resolved and a violated resolvent, and 19 with one step resolved and
+no violation. With no wall, a tuple that another row fixed at the root is
+reachable: it now stays in as a false literal, where `explain_cover` and
+`explain_removal` used to assert. The random-WCSP test
+(`integer_analysis_of_tables_stays_below_the_optimum`) found that case. Its
+bounds stay below brute force and VeriPB checks the proofs.
+
+**toulbar2 for comparison.** toulbar2's VAC is integer VAC on costs scaled by
+`-C` (here 10⁶): its root bound is not a fractional LP bound. Job
+`tb2-wcsp-20261006-120835` runs `toulbar2 -A -C=1000000` for 3,600 s on the
+same WCSPs (runner `scripts/slurm/runners/tb2.sh`). It records the root bounds
+after preprocessing and the best dual and primal bounds, so most instances get
+an integer optimum or a near one to measure the gap left above the LP.
+
+**WCSP sweep with table conflicts analysed** (`always-wcsp-20261006-140615`,
+600 s, against `off` from `cuts-wcsp-20261006-083420`, the LP optimum from
+HiGHS and toulbar2 `-A -C=1000000` at 3,600 s; `analysis/wcsp2.py`,
+`wcsp2.txt`). The new `always` is called `always2` here. Times are the
+solver's `time_secs`, without reading the model:
+
+| family | n | learn | up | down | > LP | at LP under `off`, below under `always2` | time× | ticks× | no bound |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| CFN | 260 | 246 | 134 | 76 | 131 | 63 | 3.35 | 2.53 | 21 |
+| CP | 23 | 12 | 4 | 8 | 3 | 3 | 2.47 | 1.44 | 2 |
+| CVPR | 1,327 | 1,325 | 17 | 193 | 1 | 190 | 4.79 | 3.17 | 126 |
+| MRF | 293 | 292 | 140 | 62 | 139 | 33 | 8.08 | 4.83 | 26 |
+| MaxCSP | 503 | 0 | 0 | 0 | 0 | 0 | 1.27 | 1.00 | 0 |
+
+- **Gains, and where they come from.** On CFN and MRF, `always2` passes the LP
+  optimum on about half the instances. The gains come from a few families:
+  - Auction (127 up, median +3 %);
+  - DBN (105 up, +0.1 %);
+  - Grid (21 up, median +16 %);
+  - GeomSurf-7 (16 up, +17 %).
+- **The LP-to-optimum gap.** Where toulbar2 proves an optimum above the LP, the
+  share of that gap closed is small: median 2 % on CFN and MRF, and at most
+  43 % and 75 %.
+- **Soundness.** No bound, from `off` or `always2`, exceeds an optimum toulbar2
+  proved.
+- **Decreases, as on PB.** These are worse VAC fixpoints. Most are small, but
+  some are not: ProteinFolding up to −39 %, CELAR −33 %, ObjectDetection −25 %.
+  CVPR is the bad case: it learns rows on 1,325 instances and gains on 17. On
+  190 of them, `off` reaches the LP optimum and `always2` does not; GeomSurf-7
+  alone accounts for 138 decreases.
+- **Cost.** 3–8× the time. 140 runs hit the 600 s limit, against 41 under `off`.
+- **MaxCSP.** No rows are learned on any of the 503 instances. Not
+  investigated.
+
+**Depth and strictness at scale** (`cutdepth-20261006-140657`, complete: 923
+PB25 and MaxSAT instances, at most 500 rows measured per instance, chosen in a
+seeded random order; aggregate by `learn-cuts/depth/scale.py`, output in
+`scale.txt`). The first runner had no time limit for the per-row LPs, and an
+instance killed at the task limit lost everything. The runner now writes each
+depth as it is measured and stops in time; the 97 lost instances ran again.
+
+| | instances measured | no rows learned | not measured | deep, strict | implied, plain (copies) | implied, strict |
+|---|---:|---:|---:|---:|---:|---:|
+| PB | 230 | 161 | 22 | 19,231 | 27,170 (2,717) | 2,299 |
+| MaxSAT | 374 | 127 | 9 | 27,494 | 45,774 (589) | 1,863 |
+
+Not measured: 6 memouts (15 GB) and 7 solves over 600 s; and 18 instances where
+`cutdepth.py` divided by zero on a row with no terms. That row is an
+intermediate resolvent of the analysis, written to the proof as `0 >= 0`: its
+surpluses cancelled once substituted back. It is trivially true and never joins
+the model (`finish_row` rejects a row the box satisfies), so it counts as
+implied. The script now handles it; the 18 have not been rerun.
+
+- **No plain row is deep**, over 123,831 measured rows.
+- **Plain rows are 59 % of all learned rows** (PB 56 %, MaxSAT 61 %). A filter
+  at generation would drop them. 6–11 % of strict rows are implied anyway: the
+  rounding was absorbed.
+- **Depth.** No deep row has depth below 1e-2. The smallest are 0.029 (PB) and
+  0.05 (MaxSAT); the median is 0.54 (PB) and 0.75 (MaxSAT).
+- **Depth relative to the largest coefficient.** On MaxSAT the largest
+  coefficient is 1 up to p90 (p99 28), and only 81 of 27,494 deep rows have
+  depth/max|a| below 1e-2. On PB the tail is wide: max|a| p90 8,192, p99 2²⁰,
+  max 2²³, and 3,287 of 19,231 deep rows (17 %) have depth/max|a| below 1e-2,
+  down to 6e-8. These concentrate: 2,363 of the 2,461 rows below 1e-3 come from
+  the 10 `linearized_pebbling` instances, the rest mostly from one
+  `BA_RDC4` instance. So the small-coefficient claim holds for MaxSAT, PB09 and
+  most of PB, but on instances with large coefficients a deep row can be
+  shallow in relative terms.

@@ -5,6 +5,7 @@
 
 #[allow(unused_imports)]
 use crate::charge_span;
+use crate::cuts::CutBuffers;
 use crate::ept::{DirectionVars, EptBuffers, SweepBuffers, SweepEnd, structural_step};
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::ConflictKind;
@@ -627,24 +628,70 @@ pub(crate) struct ConflictContext<'a> {
 /// `kind` determines σ: `Overshoot` → σ = −1, otherwise σ = +1.
 /// The rows a group propagator adds to a direction to explain a propagation
 /// or a conflict ([`crate::propagator::PropagatorKind::explain`]).
+///
+/// The rows go into an LP direction, or into the integer resolvent of
+/// cutting-planes analysis ([`crate::cuts`]), which an explanation reads the
+/// same way: a positive coefficient on a false literal is a charge to cancel.
 pub struct ReasonRows<'a> {
     matrix: &'a ConstraintMatrix,
     trail: &'a Trail,
     rc: &'a ReducedCosts,
     wall: usize,
-    dir: &'a mut Direction,
-    marked: &'a mut StampSet<u32>,
+    target: ReasonTarget<'a>,
     /// The propagated variable and its reason cutoff, when explaining a
     /// propagation.
     pivot: Option<(VarId, u32)>,
     ticks: &'a mut TickCounter,
     /// Matrix entries added to the direction.
     entries: u64,
-    /// Set when the explanation reads an inequality's `≤` side (§9.4).
-    read_le_side: &'a mut bool,
 }
 
-impl ReasonRows<'_> {
+enum ReasonTarget<'a> {
+    Direction {
+        dir: &'a mut Direction,
+        marked: &'a mut StampSet<u32>,
+        /// Set when the explanation reads an inequality's `≤` side (§9.4).
+        read_le_side: &'a mut bool,
+    },
+    Cut(&'a mut CutBuffers),
+}
+
+impl<'a> ReasonRows<'a> {
+    /// Rows for the integer resolvent `buf`. There is no wall: a direction
+    /// treats a value fixed below it as a constant, so an explanation leaves
+    /// the tuples it kills charged, but the resolvent reads a tuple that is
+    /// dead only by its values as free. The explanation must move that charge
+    /// onto the value, a false literal the learned row keeps.
+    pub(crate) fn cut(
+        matrix: &'a ConstraintMatrix,
+        trail: &'a Trail,
+        rc: &'a ReducedCosts,
+        ticks: &'a mut TickCounter,
+        buf: &'a mut CutBuffers,
+    ) -> Self {
+        ReasonRows {
+            matrix,
+            trail,
+            rc,
+            wall: 0,
+            target: ReasonTarget::Cut(buf),
+            pivot: None,
+            ticks,
+            entries: 0,
+        }
+    }
+
+    /// Matrix entries added so far.
+    pub(crate) fn entries(&self) -> u64 {
+        self.entries
+    }
+
+    /// Whether the rows are summed into a learned row with integer weights
+    /// rather than into an LP direction.
+    pub fn is_cut(&self) -> bool {
+        matches!(self.target, ReasonTarget::Cut(_))
+    }
+
     /// The trail being analysed.
     pub fn trail(&self) -> &Trail {
         self.trail
@@ -662,7 +709,10 @@ impl ReasonRows<'_> {
 
     /// The direction's coefficient of `j`.
     pub fn coeff(&self, j: VarId) -> ActiveScalar {
-        self.dir.coeff(j)
+        match &self.target {
+            ReasonTarget::Direction { dir, .. } => dir.coeff(j),
+            ReasonTarget::Cut(buf) => buf.coeff_scalar(j),
+        }
     }
 
     /// The tick counter, for the propagator's own work.
@@ -674,14 +724,22 @@ impl ReasonRows<'_> {
     /// conflict through it that yields no direction retries the theta level
     /// with the `≤` sides off (ALGORITHM.md §9.4).
     pub fn note_le_side(&mut self) {
-        *self.read_le_side = true;
+        if let ReasonTarget::Direction { read_le_side, .. } = &mut self.target {
+            **read_le_side = true;
+        }
     }
 
     /// Add `weight` times row `c` to the direction. With `mark`, the row's
     /// fixed variables join the reason, as for a row that propagated the pivot
     /// (or that conflicts, when there is none). `None` on arithmetic overflow.
     pub fn add_row(&mut self, c: ConstraintId, weight: ActiveScalar, mark: bool) -> Option<()> {
-        let dir = &mut *self.dir;
+        let (dir, marked) = match &mut self.target {
+            ReasonTarget::Direction { dir, marked, .. } => (&mut **dir, &mut **marked),
+            ReasonTarget::Cut(buf) => {
+                self.entries += self.matrix.row_len(c) as u64;
+                return buf.add_reason_row(self.matrix, c, weight);
+            }
+        };
         for (k, a_k) in self.matrix.row(c) {
             self.entries += 1;
             let new_val = weight
@@ -703,7 +761,7 @@ impl ReasonRows<'_> {
                 weight < ActiveScalar::zero(),
                 self.matrix,
                 self.trail,
-                self.marked,
+                marked,
                 self.pivot,
             );
         }
@@ -1017,12 +1075,14 @@ pub(crate) fn analyze_conflict_with_buffers(
             trail,
             rc,
             wall: *wall,
-            dir: &mut *dir,
-            marked: &mut buffers.marked,
+            target: ReasonTarget::Direction {
+                dir: &mut *dir,
+                marked: &mut buffers.marked,
+                read_le_side: &mut buffers.read_le_side,
+            },
             pivot: None,
             ticks,
             entries: 0,
-            read_le_side: &mut buffers.read_le_side,
         };
         let end = trail.len() as u32;
         let explained = groups.explain(conflict_c, family, rule, data, None, end, &mut reason);
@@ -1135,12 +1195,14 @@ pub(crate) fn analyze_conflict_with_buffers(
                     trail,
                     rc,
                     wall: *wall,
-                    dir: &mut *dir,
-                    marked: &mut buffers.marked,
+                    target: ReasonTarget::Direction {
+                        dir: &mut *dir,
+                        marked: &mut buffers.marked,
+                        read_le_side: &mut buffers.read_le_side,
+                    },
                     pivot: Some((j, antecedent_end)),
                     ticks,
                     entries: 0,
-                    read_le_side: &mut buffers.read_le_side,
                 };
                 let explained = groups.explain(
                     e_id,

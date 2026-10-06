@@ -1096,9 +1096,21 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   times, so that the pivot cancels. Rounding up a division keeps a constraint
   valid for every integer solution, and weakening uses only the Boolean
   domain.
-- Seeds, the root closure, and literals forced by knapsack fixing or by a
-  family stay in as literals. The result follows from the model's rows alone,
-  with no reduced-cost argument.
+- Seeds, the root closure, and literals forced by knapsack fixing stay in as
+  literals, and so do those a family forced, in the restart mode. The result
+  follows from the model's rows alone, with no reduced-cost argument.
+- In the other modes, a family's conflicts and the literals it forced are
+  resolved through the rows it explains them with (§7.5), as LP analysis adds
+  them to a direction. The explanation is chosen against the resolvent as it
+  stands, after the previous step's division, and each row enters with its
+  weight rounded toward zero; a fractional weight, or a negative one on an
+  inequality, abandons the analysis. A table's value indicator has
+  coefficient −1 in its row, so the pivot's weights are 1 and nothing is
+  divided. The explanation sees no wall: below it, LP analysis treats a tuple
+  removed by its values as a constant, but here it must be cancelled onto the
+  value literals, or the resolvent charges the tuple as free and stops being
+  violated. A tuple a row other than the table fixed at the root stays in as a
+  false literal and is resolved through that row in turn.
 - A `<=` side is a hypothesis, not a constraint: the row exceeds its
   right-hand side by at most `u` only because more would cost theta. So the
   row's surplus `s = a·x − b` enters as a non-negative integer variable whose

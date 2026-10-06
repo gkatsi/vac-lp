@@ -4104,6 +4104,7 @@ pub fn vac_with_stats(
                 macro_rules! integer_analysis {
                     () => {{
                         let cut_ctx = CutContext {
+                            rc,
                             matrix: current!().matrix,
                             trail,
                             crisp: &crisp_set,
@@ -4116,6 +4117,7 @@ pub fn vac_with_stats(
                             kind,
                             &cut_ctx,
                             &mut cut_buffers,
+                            groups,
                             ticks,
                             learned.next_index(),
                             &mut cut_chain,
@@ -4200,6 +4202,7 @@ pub fn vac_with_stats(
                 if matches!(ca_result, ConflictAnalysisResult::Abort) {
                     if propagation.cuts == CutMode::Restart {
                         let cut_ctx = CutContext {
+                            rc,
                             matrix: current!().matrix,
                             trail,
                             crisp: &crisp_set,
@@ -4326,6 +4329,7 @@ pub fn vac_with_stats(
                         stats.discarded_directions += 1;
                         if propagation.cuts == CutMode::Restart {
                             let cut_ctx = CutContext {
+                                rc,
                                 matrix: current!().matrix,
                                 trail,
                                 crisp: &crisp_set,

@@ -2,7 +2,7 @@
 
 use vac_lp::lp_parser::{parse_lp, write_lp};
 use vac_lp::model::{ConstraintId, Model, VarId};
-use vac_lp::rational::Rational;
+use vac_lp::rational::{Rational, rat};
 use vac_lp::solver::{IterPhase, MisuseError, SolveResult, Solver};
 use vac_lp::table::TableExplanation;
 use vac_lp::wcsp::{
@@ -530,4 +530,135 @@ fn table_dac_moves_the_least_tuple_cost_into_the_bound() {
      1 1 1 7";
     assert_eq!(foic_bound(text, true), Rational::from(3));
     assert_eq!(foic_bound(text, false), Rational::from(0));
+}
+
+// ── Integer conflict analysis ───────────────────────────────────────────────
+
+/// Three variables and four binary tables whose local polytope optimum is 5.5;
+/// the optimum is 6.
+const HALF_GAP: &str = "half 3 3 5 1000
+3 2 2
+1 0 0 3
+0 0
+1 3
+2 0
+1 1 0 2
+0 1
+1 0
+2 1 2 0 4
+0 0 3
+0 1 1
+1 0 2
+1 1 4
+2 0 2 0 6
+0 0 1
+0 1 0
+1 0 4
+1 1 3
+2 0 4
+2 1 1
+2 0 1 0 6
+0 0 4
+0 1 4
+1 0 4
+1 1 0
+2 0 4
+2 1 1";
+
+fn solve_with_cuts(text: &str, mode: vac_lp::cuts::CutMode) -> (Solver, Rational) {
+    let (_, model, polytope) = encode(text);
+    let mut solver = Solver::from_model_with_budget(model, u64::MAX);
+    declare_tables(&mut solver, &polytope);
+    solver.set_cut_mode(mode);
+    solver.set_collect_certificate(true);
+    solver.solve();
+    let bound = solver.lower_bound() + Rational::from(polytope.objective_offset);
+    (solver, bound)
+}
+
+/// Run `veripb` on the solver's proof; `None` when it is not on `PATH`.
+fn veripb_verifies(solver: &Solver) -> Option<bool> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let (mut opb, mut pbp) = (Vec::new(), Vec::new());
+    let summary = solver.write_prooflog(&mut opb, &mut pbp).expect("prooflog");
+    let uniq = format!(
+        "{}_{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let dir = std::env::temp_dir();
+    let opb_path = dir.join(format!("vaclp_wcsp_{uniq}.opb"));
+    let pbp_path = dir.join(format!("vaclp_wcsp_{uniq}.pbp"));
+    std::fs::File::create(&opb_path)
+        .unwrap()
+        .write_all(&opb)
+        .unwrap();
+    std::fs::File::create(&pbp_path)
+        .unwrap()
+        .write_all(&pbp)
+        .unwrap();
+    let out = std::process::Command::new("veripb")
+        .arg(&opb_path)
+        .arg(&pbp_path)
+        .output();
+    let _ = std::fs::remove_file(&opb_path);
+    let _ = std::fs::remove_file(&pbp_path);
+    let out = out.ok()?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(
+        out.status.success()
+            && (text.contains("s VERIFIED")
+                || (summary.used_unchecked_axiom && text.contains("s UNDER ASSERTIONS"))),
+    )
+}
+
+/// A conflict found by a table propagator is analysed with integer reasoning:
+/// its explanation and those of the propagated values are added with integer
+/// multipliers, and the learned rows close the gap between the local polytope
+/// and the optimum. The proof derives them and VeriPB checks it.
+#[test]
+fn integer_analysis_resolves_table_conflicts() {
+    use vac_lp::cuts::CutMode;
+    let (_, off) = solve_with_cuts(HALF_GAP, CutMode::Off);
+    assert_eq!(off, rat(11, 2));
+    let (solver, always) = solve_with_cuts(HALF_GAP, CutMode::Always);
+    assert_eq!(always, Rational::from(6));
+    assert!(solver.num_learned_rows() > 0);
+    if let Some(ok) = veripb_verifies(&solver) {
+        assert!(ok, "veripb must verify the learned rows and the bound");
+    }
+}
+
+/// Integer analysis of table conflicts never takes the bound above the
+/// optimum, and its proof checks.
+#[test]
+fn integer_analysis_of_tables_stays_below_the_optimum() {
+    use vac_lp::cuts::CutMode;
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let mut learned = 0;
+    for case in 0..300 {
+        let text = random_wcsp(&mut rng);
+        let (wcsp, _, _) = encode(&text);
+        let Some(optimum) = brute_force_optimum(&wcsp) else {
+            continue;
+        };
+        let (solver, bound) = solve_with_cuts(&text, CutMode::Always);
+        assert!(
+            bound <= Rational::from(optimum),
+            "case {case}: bound {bound} above optimum {optimum}\n{text}"
+        );
+        if solver.num_learned_rows() > 0 {
+            learned += 1;
+            if let Some(ok) = veripb_verifies(&solver) {
+                assert!(ok, "case {case}: veripb rejects the proof\n{text}");
+            }
+        }
+    }
+    assert!(learned > 0, "no case learned a row");
 }
