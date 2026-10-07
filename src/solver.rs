@@ -728,7 +728,7 @@ impl Solver {
             knapsack_propagation: true,
             cut_mode: CutMode::Off,
             linear_cuts: true,
-            learned_last: false,
+            learned_last: true,
             restart_learned: false,
             learned: LearnedRows::default(),
             learned_entries: Vec::new(),
@@ -843,7 +843,7 @@ impl Solver {
             knapsack_propagation: true,
             cut_mode: CutMode::Off,
             linear_cuts: true,
-            learned_last: false,
+            learned_last: true,
             restart_learned: false,
             learned: LearnedRows::default(),
             learned_entries: Vec::new(),
@@ -1888,9 +1888,8 @@ impl Solver {
     }
 
     /// Whether learned rows propagate after the model's rows and the
-    /// propagator groups rather than before them (off by default). The row
-    /// learned last still propagates first in the pass that follows it. A
-    /// measurement switch.
+    /// propagator groups rather than before them (on by default). The row
+    /// learned last still propagates first in the pass that follows it.
     pub fn set_learned_rows_last(&mut self, enabled: bool) {
         self.learned_last = enabled;
     }

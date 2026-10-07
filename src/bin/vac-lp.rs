@@ -29,8 +29,8 @@
 //!                          first until the threshold changes) or always
 //!   --no-linear-cuts       Do not learn a cutting plane whose derivation rounds
 //!                          nothing (a combination of rows the LP implies)
-//!   --learned-rows-last    Propagate learned rows after the model's rows, except
-//!                          the row just learned
+//!   --learned-rows-first   Propagate learned rows before the model's rows (by
+//!                          default they follow them, except the row just learned)
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
 //!                          within p% of the ticks
 //!   --fixpoint-free <n>    ... plus n times the cost of the first such detection, until one
@@ -491,7 +491,7 @@ fn main() {
     let mut knapsack_propagation = true;
     let mut cut_mode = vac_lp::cuts::CutMode::Off;
     let mut linear_cuts = true;
-    let mut learned_last = false;
+    let mut learned_last = true;
     let mut replay = true;
     let mut table_propagation = true;
     let mut nested_rows = Some(DetectLimits::default());
@@ -605,7 +605,7 @@ fn main() {
             }
             "--learn-cuts" => cut_mode = vac_lp::cuts::CutMode::Restart,
             "--no-linear-cuts" => linear_cuts = false,
-            "--learned-rows-last" => learned_last = true,
+            "--learned-rows-first" => learned_last = false,
             "--cut-mode" => {
                 i += 1;
                 let Some(mode) = args.get(i).and_then(|m| m.parse().ok()) else {
@@ -909,7 +909,7 @@ fn main() {
                 "  --no-linear-cuts      Do not learn a cutting plane whose derivation rounds nothing"
             );
             eprintln!(
-                "  --learned-rows-last   Propagate learned rows after the model's rows, except the row just learned"
+                "  --learned-rows-first  Propagate learned rows before the model's rows (by default they follow them, except the row just learned)"
             );
             eprintln!(
                 "  --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root, within p% of the ticks"

@@ -3581,7 +3581,7 @@ impl Default for PropagationOptions {
             replay: true,
             cuts: CutMode::Off,
             linear_cuts: true,
-            learned_last: false,
+            learned_last: true,
         }
     }
 }
@@ -3782,7 +3782,17 @@ pub fn vac_with_stats(
     let tolerance = schedule.tolerance.max(rzero());
     let restart = schedule.restart;
     let mut queue = groups.new_queue();
-    queue.set_learned_last(propagation.learned_last, u32::MAX);
+    // The restart mode learns a row and ends the run; the row propagates first
+    // in the run that follows, as in the other modes in the pass that follows.
+    let promoted = match (problem.matrix.num_constraints() as u32).checked_sub(1) {
+        Some(newest)
+            if propagation.cuts == CutMode::Restart && newest >= groups.first_learned_row() =>
+        {
+            newest
+        }
+        _ => u32::MAX,
+    };
+    queue.set_learned_last(propagation.learned_last, promoted);
     foic_with_stats(
         problem.matrix,
         problem.var_index,

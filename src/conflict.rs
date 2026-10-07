@@ -1253,6 +1253,16 @@ pub(crate) fn analyze_conflict_with_buffers(
                     continue;
                 }
                 if e_id == conflict_c {
+                    // Forced by the conflict row's own `≤` side, then
+                    // violated on its `≥` side: the row has no 0/1 point
+                    // between its sides, an integrality conflict (§9.4).
+                    let a_c_j = matrix
+                        .row(e_id)
+                        .find(|&(k, _)| k == j)
+                        .map_or(0, |(_, a)| a);
+                    buffers.read_le_side |= prop_kind == PropagationKind::Bound
+                        && !matrix.is_equality(e_id)
+                        && (a_c_j > 0) != trail.value(j).unwrap_or(false);
                     crate::debug_eprintln!(
                         "[CA] {}: skip (C{} is the conflict row)",
                         vname(j),

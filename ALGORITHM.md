@@ -1077,6 +1077,13 @@ zero step, the level is retried with every `<=` side off — the one-sided syste
 was tried: on PB instances with many tight rows it took one full propagation
 pass per row, and on the instances compared it did no better.
 
+An analysis reads a `<=` side also when the conflicting row forced a literal
+through its own `<=` side and then fails on its `>=` side. Such a literal is not
+resolved (its reason is the conflicting row), but the conflict is the same
+integrality conflict: `2x + 2y >= 1` with `2x + 2y <= 1` has no 0/1 point. A
+learned row priced by a step gets a `<=` side at the levels that follow, and
+before this was counted it ended every later level (2026-10-07).
+
 ### 9.5 Integer Conflict Analysis and Learned Rows
 
 Off by default (`Solver::set_cut_mode`, `--cut-mode`; `--learn-cuts` is the
@@ -1185,9 +1192,13 @@ bound consistency on the model's rows, so that what a learned row forces has
 it as its reason: in the example, the next pass forces `r = 1` through
 `r + q >= 1`, the conflict on `3r + q <= 1` resolves against it, and the
 direction has a positive margin. Forced through `3r + q >= 1` instead, the
-conflict would be the same integer one as before. With `--learned-rows-last`
-learned rows instead run after the model's rows and the propagator groups,
-except the row just learned, which runs first in the pass that follows it.
+conflict would be the same integer one as before. Only the row just learned
+runs there, in the pass that follows it; the other learned rows run after the
+model's rows and the propagator groups. With learned rows first
+(`--learned-rows-first`), analysis resolves through older learned rows and
+learns rows several generations deep: the bound goes higher above the LP on
+some graphical models (MRF/Grid, CFN/Auction), at several times the work, and
+more instances end below the LP optimum.
 
 ## 10. EPT Step Size
 

@@ -6727,3 +6727,221 @@ rejected: theta cycles to the tolerance and the run reports VAC-consistent,
 with `blocked_epts` 0. Of the WCSP instances whose bound moved, about half have a
 full significand on one side or both, so the WCSP rows above are partly noise.
 On PB + MaxSAT 236 of 260 moved instances have it on neither side.
+
+**Learned rows after the model's rows** (`prio-lp-20261007-122714`,
+`prio-wcsp-20261007-122751`, `always` against `always --learned-rows-last`,
+same node, 600 s each; `learn-cuts/prio/compare.txt`, `cmp.py`). Built before
+the step-precision cap (fd93193f), so the WCSP half carries the significand
+stall; GeomSurf-7's largest changes are instances moving off or onto 2^36.
+
+| corpus | up | down | below LP | conflicts on an older learned row | learned rows as reasons (LP, cuts) | ticks |
+|---|---:|---:|---|---|---|---:|
+| PB | 53 | 55 | 139 → 138 | 48,532 → 1,749 | 10,332, 27,004 → 6,462, 10,254 | 1.06 |
+| MaxSAT | 71 | 59 | 38 → 31 | 11,921 → 9,329 | 16,699, 37,496 → 9,302, 15,828 | 0.98 |
+| CFN | 149 | 61 | 87 → 6 | 13,781 → 145 | 9,672, 57,423 → 5,082, 18,192 | 1.26 |
+| CVPR | 213 | 13 | 235 → 22 | 87,050 → 68 | 233,910, 446,626 → 896, 111 | 0.85 |
+| MRF | 96 | 87 | 46 → 10 | 60,905 → 26 | 36,996, 347,306 → 19,227, 50,772 | 0.81 |
+
+Run last, older learned rows almost never fail first, and are used as reasons
+far less. On the graphical models nearly every instance that ended below the
+LP optimum with learned rows first ends at or above it; above the LP goes up on
+CFN (127 → 184) and MRF (136 → 147). MRF/Grid is the exception: 20 of 21 go
+down (grid20x20.f10.wrap 66,236 → 28,536), so its gains came from older learned
+rows propagating first. PB is neutral.
+
+**Why MRF/Grid gains with learned rows first** (`learn-cuts/grid/`, `run.sh`,
+three instances, `always`; probe `probe-rank.diff`, reverted). A learned row's
+generation is one more than the highest generation among the learned rows it
+was derived from (the conflicting row and the reasons), 1 when it uses none.
+
+| instance | order | bound / LP | iterations | rows learned | learned reasons (cuts) | generation median / max | ticks |
+|---|---|---:|---:|---:|---:|---|---:|
+| 20x20.f10 | rerun, first | 2.01 | 773 | 362 | — | — | 68 M |
+| 20x20.f10 | direct, first | 3.33 | 1,755 | 1,689 | 3,270 | 4 / 26 | 491 M |
+| 20x20.f10 | direct, last | 1.13 | 34 | 11 | 28 | 1 / 3 | 6 M |
+| 20x20.f10.wrap | direct, first | 3.58 | 1,753 | 1,677 | 2,867 | 4 / 23 | 476 M |
+| 20x20.f10.wrap | direct, last | 1.51 | 226 | 120 | 235 | 2 / 6 | 27 M |
+| 40x40.f10 | direct, first | 1.87 | 2,170 | 2,107 | 4,043 | 4 / 17 | 1,502 M |
+| 40x40.f10 | direct, last | 1.17 | 135 | 84 | 98 | 2 / 4 | 64 M |
+
+With learned rows first, the trail's reasons are learned rows, so each analysis
+resolves through them and learns a row a generation deeper; nearly every
+iteration learns a new row (1,689 of 1,755). Run last, the reasons are model
+rows, the analysis soon rederives a row it already has, the conflict goes to LP
+analysis, and the loop converges after a few dozen iterations. The direct path
+lets each conflict yield a row instead of spending a pass on it. The gain is
+bought with work: 20 to 80 times the ticks of the run with learned rows last.
+
+**Minimizing conflicts, and the learned row that stops every θ level**
+(2026-10-07, `learn-cuts/minimize/`, probe uncommitted). Sixteen instances that
+end below the LP optimum with `--cut-mode always` but reach it without
+learning. `--minimize-conflicts` records which propagator fixed each trail
+entry, takes the conflict's cone (the reason rows walked back from the
+conflict, through the rows a table supplies as its explanation), checks that
+propagating the cone alone reproduces a conflict, then removes propagators one
+at a time, learned rows first, while a conflict remains. Analysis then runs on
+the trail of the minimal set.
+
+The conflicts are already small. Between 6 and 1,200 propagators fire in a
+pass (median per instance). The cone has a median of 1 to 13 propagators, and
+deletion barely shrinks it (median 1 to 13). Its learned rows are seldom
+removable: 122 of 130 remain on gm205, 52 of 64 on warehouse1. On most of these instances the cone is a single learned row: the row
+is violated by the seeds of the pass alone.
+
+The probe disables replay of the previous pass's productive propagators, and
+that alone accounts for every gain seen with the cone or the minimal set:
+`norep` (replay off, no masking) matches `cone` on all sixteen. Without replay,
+GeomSurf gm205 and gm71, langladeM7 and PB06-factor reach the LP bound, but
+the stuck instances do not move. Deletion moves three instances: factor up,
+2012-03-19 and warehouse1 down.
+
+The stuck instances share one pattern (Auction cat_paths_60_70_0000 with
+`always`: 1 row learned, 9 conflicts, 8 discarded directions, 0 resolutions).
+A learned row is violated by the seeds alone. Integer analysis of it yields
+only rows already known, and its LP direction is the row itself with a zero
+step. The θ level ends, every later level fails the same way, and the run
+stops below the LP. The probe `PROBE_DROP_STALE` instead removes such a row
+from propagation for the rest of the run and reruns the pass:
+
+| instance | LP | always | no replay | min | stale rows removed | last |
+|---|---:|---:|---:|---:|---:|---:|
+| Segmentation 18_11_s | 7410 | 7404 | 7403.5 | 7403.5 | **7410** (1) | 7410 |
+| SPOT5 29 | 7038.5 | 6532 | 6532 | 6532 | **7039.5** (2) | 7039.5 |
+| SPOT5 54 | 24.5 | 24 | 24 | 24 | **24.75** (1) | 24.75 |
+| Auction cat_paths_60_70_0000 | 31669.5 | 28521.5 | 28521.5 | 28521.5 | **38327.0** (4) | 38346.6 |
+| Auction cat_paths_60_80_0001 | 28821 | 27448 | 27448 | 27448 | **33884.7** (2) | 34648.6 |
+| Linkage pedigree31 | 4450 | 3554.5 | 3554.5 | 3554.5 | **4450** (2) | 4450 |
+| Linkage pedigree50 | 946 | 932.5 | 932.5 | 932.5 | **946** (1) | 946 |
+| DBN rus_20_40_0_2 | 689562 | 689308.5 | 689308.5 | 689308.5 | **690807.6** (1) | 691606.1 |
+| PB06-factor-size=9 | 56.83 | 54.36 | 56.01 | 56.83 | 56.01 (1) | 56.83 |
+| GeomSurf-3 gm205 | 1.8496e10 | 1.8003e10 | = LP | = LP | = LP (0) | = LP |
+| GeomSurf-7 gm71 | 1.3252e10 | 1.2605e10 | 1.3704e10 | 1.3704e10 | 1.3704e10 (0) | 1.3704e10 |
+| Pedigree langladeM7 | 23 | 22.5 | 23 | 23 | 23 (0) | 23 |
+| AMaze 2012-03-19 | 187 | 159.3 | 159.3 | 146.2 | 159.3 (0) | 187 |
+| PB06-count.b | 23.5 | 19.5 | 19 | 19 | 19 (0) | 19.5 |
+| MaxSAT auctions cat_paths_60_70_0007 | 28258.5 | 28256.5 | 28256.5 | 28256.5 | 28256.5 (0) | 28258.5 |
+| MaxSAT warehouse1 | 730567 | 729899.5 | 729899.5 | 728093.5 | 729899.5 (0) | 726955 |
+
+One to four removed rows bring eight instances to the bound of learned rows
+last, at about its ticks (cat_paths_60_70_0000: 28.6 M against 30.7 M). The
+stale run has replay off, so it is compared with `no replay`. Five instances
+still end below the LP with nothing removed: 2012-03-19, PB06-count.b, the two
+MaxSAT instances and warehouse1. They stop for some other reason, not yet
+identified. Not yet known: why a row violated by the seeds alone has a zero
+LP step (a variable in it at a zero reduced cost), and whether removing the
+row is right or the step should be fixed instead.
+
+**The precision cap on the corpora** (2026-10-07, fd93193f's change run as
+`cap-lp-…-c08d34dc-dirty` and `cap-wcsp-…-c08d34dc-dirty`; comparisons in
+`learn-cuts/direct/cap/corpus-{off,always}.txt`). Against the runs before the
+cap (`knap-lp`, `cuts-wcsp` for `off`; `direct-lp`, `direct-wcsp` for
+`always`):
+
+- `off`: bounds that stalled on a full significand now move. CVPR/GeomSurf-7
+  has 18 up and none down (gm294 17,179,869,184 = 2^34 → 22,364,162,930), and
+  below-LP instances on CVPR drop from 23 to 5. MRF/ObjectDetection is 13 up,
+  14 down, the ups being former stalls at 2^22. Everywhere else it is nearly
+  unchanged (MaxSAT 3 up, PB 10 up / 4 down, CFN 2 / 1). Ticks are 1.00–1.01×.
+- `always`: up and down balance (CVPR 73 / 74, PB 8 / 8, CFN 19 / 15), and the
+  number of instances above, at or below the LP is unchanged in every family.
+  The significand stalls were therefore not what kept these instances below
+  the LP with learning; the stale learned row above is. MRF is 75 up / 47 down
+  (DBN 65 / 30), but learns 1.66× the rows at 1.42× the ticks.
+
+**The stale learned row is an integrality conflict on its own sides**
+(2026-10-07, SPOT5 29, `learn-cuts/spot5/debug.txt`). The first conflict
+learns L = 2x24_0 − y133_2 + y243_2 − y263_2 + 2y361_2 ≥ 1, and the step
+along it prices L at 500. Inside the θ levels that follow, L has a `≤` side
+(§9.4): a x ≤ b + ⌈θ/p⌉ − 1 = 1. Once the three ±1 literals are fixed to 0,
+the `≤` side forces x24_0 = 0 and y361_2 = 0, and the `≥` side,
+2x24_0 + 2y361_2 ≥ 1, then fails. The row has no 0/1 point between its two
+sides: an integrality conflict, which should retry the level with the `≤`
+sides off. That retry is triggered when analysis resolves through a `≤`-side
+propagation, but here both forced literals have the conflicting row as their
+reason, and analysis skips such literals without recording the `≤` side. The
+LP direction is L alone, its step is zero (both literals have reduced cost 0
+on the side the direction needs), the level ends, and so does every later
+one.
+
+Fix (conflict.rs, the conflict-row skip): a literal the conflicting row forced
+through its own `≤` side sets `read_le_side`. On the sample, with replay on:
+
+| instance | LP | always | stale rows removed | fix | last |
+|---|---:|---:|---:|---:|---:|
+| Segmentation 18_11_s | 7410 | 7404 | 7410 | 7410 | 7410 |
+| SPOT5 29 | 7038.5 | 6532 | 7039.5 | 7039.25 | 7039.5 |
+| SPOT5 54 | 24.5 | 24 | 24.75 | 24.75 | 24.75 |
+| Auction 60_70_0000 | 31669.5 | 28521.5 | 38327.0 | 37796.0 | 38346.6 |
+| Auction 60_80_0001 | 28821 | 27448 | 33884.7 | 34159.8 | 34648.6 |
+| pedigree31 / pedigree50 | 4450 / 946 | 3554.5 / 932.5 | LP | LP | LP |
+| rus_20_40_0_2 | 689562 | 689308.5 | 690807.6 | 691049.7 | 691606.1 |
+| gm205, gm71, langladeM7 | | below LP | LP or above | LP or above | LP or above |
+
+Ticks are those of `last` (Auction 60_70_0000: 47.8 M against 30.7 M; the
+others within 10%). The gains attributed above to running without replay on
+gm205, gm71 and langladeM7 come with replay on too. SPOT5 29 and 54 certify
+with VeriPB (7040 and 25). Still below the LP, unchanged: AMaze 2012-03-19,
+PB06-count.b, PB06-factor-size=9 (54.36; 56.01 without replay), MaxSAT
+auctions 0007 and warehouse1. Dyadic regression 11/11 and tests pass; the
+rational backend is not yet run.
+
+### toulbar2 VAC on the PB and MaxSAT LPs (2026-10-07)
+
+Run `tb2-lp-20261007-145639` (`learn-cuts/tb2-lp/cmp.py`, `cmp.txt`): each LP
+is written out as a weighted CSP by toulbar2's own reader (`-z`, linear rows as
+`knapsackp` constraints), its forbidding cost lowered so that `-C=1000000` does
+not overflow, then solved with `-A -C=1000000`, 1800 s CPU. Compared with
+vac-lp `off` and `always` of `cap-lp-20261007-133410`. vac-lp's bound is
+rounded up (integer objectives); toulbar2's root bound is the one printed
+after preprocessing, which includes more than VAC (it exceeds ⌈LP⌉ on 16 PB
+and 16 MaxSAT instances; logistics01c: root 6,677, LP 2,720.8, optimum 8,865).
+
+The 107 instances with a negative objective coefficient are left out: the
+written-out WCSP loses the objective's constant, and toulbar2's bounds there
+are not bounds of the LP (maxcut nvert_69: 601 against an LP optimum of −1,322).
+
+| | PB (303) | MaxSAT (507) |
+|---|---:|---:|
+| no root bound within 1800 s | 18 | 57 |
+| vac-lp `off` above / equal / below toulbar2 | 74 / 178 / 33 | 131 / 232 / 86 |
+| vac-lp `always` above / equal / below toulbar2 | 56 / 177 / 52 | 238 / 167 / 41 |
+| at ⌈LP⌉: toulbar2 / vac-lp `off` | 136 / 167 | 217 / 275 |
+| toulbar2 preprocessing ÷ vac-lp time, geomean (median) | 74× (90×) | 88× (108×) |
+| toulbar2 slower | 274 / 285 | 447 / 449 |
+
+`-C=1` is fast but coarse: on PB06-count.b toulbar2 reaches 17 in 0.34 s,
+23 in 33.7 s with `-C=1000000`; vac-lp reaches 23.5 in 0.008 s.
+
+**The `≤`-side fix on the corpora** (2026-10-07, `lefix-lp-20261007-162953`,
+`lefix-wcsp-20261007-163031`; `learn-cuts/lefix/*.txt`). `off` is identical
+everywhere (bounds, conflicts, ticks), so the fix only touches learned rows.
+For `always`, with the fix against without (`cap-*`), instances below the LP:
+CFN 89 → 30 (Auction 96 up / 22 down, SPOT5 20 / 0), CVPR 239 → 186, MRF
+51 → 34, CP 5 → 4; PB and MaxSAT nearly unchanged (2 / 3 and 7 / 3). CFN
+spends 2.16× the ticks, because runs that stopped early now continue.
+
+`always` against `last`, both with the fix (instances where both converge):
+
+| family | below LP: always → last | bounds up / down with last | ticks last ÷ always |
+|---|---|---|---:|
+| MaxSAT | 35 → 29 | 72 / 58 | 0.97 |
+| PB | 139 → 138 | 53 / 55 | 1.06 |
+| CFN | 28 → 6 | 84 / 118 (Auction 48 / 113) | 0.56 |
+| CVPR | 184 → 1 | 184 / 2 | 0.93 |
+| MRF | 29 → 9 | 77 / 94 (Grid 0 / 21, DBN 48 / 60) | 0.50 |
+| CP | 4 → 5 | 4 / 4 | 1.28 |
+
+`last` still reaches the LP more often and is cheaper on the graphical models;
+`always` keeps the higher bounds above the LP on Auction, Grid and DBN, where
+chains of learned rows pay off.
+
+**Learned rows last is the default** (2026-10-07). `--learned-rows-last` is
+gone; `--learned-rows-first` restores the old order. The restart mode
+(`--cut-mode restart`) ends the run after learning a row, so it never reached
+the promotion of the row just learned: with learned rows last its learned row
+propagated after bound consistency, the conflict was forced through the
+model's row again, and the C++ bridge example (3r + q = 1, objective 2r + q)
+stayed at the LP optimum 2/3 instead of 1. The run that follows now promotes
+the newest learned row in that mode. The probes of this investigation
+(`--minimize-conflicts`, `PROBE_NO_MASK`, `PROBE_DROP_STALE`) are not
+committed; their diff is in `learn-cuts/minimize/probes-and-fix.diff`.
