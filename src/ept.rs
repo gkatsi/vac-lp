@@ -436,6 +436,36 @@ impl EptBuffers {
     }
 }
 
+/// Bits of growth the bound keeps room for under [`magnitude_ceiling`].
+const BOUND_GROWTH_BITS: u32 = 4;
+
+/// The finest step precision the current bound leaves room for.
+///
+/// A step with denominator `2^p` leaves the bound on that grid, where a dyadic
+/// value keeps a significand of `|δ_∅| · 2^p`. To keep that within
+/// `i64::MAX / 4`, `p` is held to `61 − bitlen(|δ_∅|)`, less
+/// [`BOUND_GROWTH_BITS`] for the bound to grow into. Without it a bound near
+/// `2^36` filled its significand at `p = 27`, and one near `2^22` at `p = 41`,
+/// and every later step was rejected.
+fn magnitude_ceiling(rc: &ReducedCosts) -> u32 {
+    let magnitude = rc.delta_zero().abs_upper_f64();
+    let bits = if magnitude >= 1.0 {
+        magnitude.log2().floor() as u32 + 1
+    } else {
+        0
+    };
+    61u32.saturating_sub(bits + BOUND_GROWTH_BITS)
+}
+
+/// The absolute exponent ceiling of the finest-step rule at the current bound:
+/// [`refine_max_exp`], which rounds a non-dyadic step, or the
+/// [`magnitude_ceiling`] if it is lower.
+fn exp_ceiling(rc: &ReducedCosts) -> u32 {
+    refine_max_exp()
+        .min(MAX_REFINE_MAX_EXP)
+        .min(magnitude_ceiling(rc))
+}
+
 /// Outcome of step-size computation.
 #[derive(Debug)]
 pub enum EptStepResult {
@@ -1088,17 +1118,33 @@ fn coarsest_positive_precision(exact: Rational) -> u32 {
 /// candidate, so the step-size computation prechecks it before `lo`, which
 /// saves a pass when it fits: a finer step that fits implies the coarser one
 /// does (precheck success is monotone in the step).
-fn finest_step_candidate(lo: Rational, exact_upper: Rational) -> Option<Rational> {
-    if ActiveScalar::from_rational(exact_upper).is_some() {
+fn finest_step_candidate(
+    lo: Rational,
+    exact_upper: Rational,
+    max_exp: u32,
+    magnitude: u32,
+) -> Option<Rational> {
+    if exact_step_allowed(lo, exact_upper, magnitude) {
         return (exact_upper != lo).then_some(exact_upper);
     }
     let p_lo = coarsest_positive_precision(exact_upper);
-    let high_p = p_lo.max(refine_max_exp().min(62));
+    let high_p = p_lo.max(max_exp);
     if p_lo < high_p {
         round_pow2(exact_upper, high_p).filter(|c| *c > rzero())
     } else {
         None
     }
+}
+
+/// Whether the exact step is taken as it is: the backend represents it, and
+/// its denominator is within the [`magnitude_ceiling`] `max_exp`, unless it is
+/// the coarse step `lo` itself (always so on `Rational`). A dyadic exact step
+/// finer than that is rounded like a non-dyadic one, or it would fill the
+/// bound's significand. It is not held to [`refine_max_exp`]: an exact step is
+/// often the one that closes the bound onto an integer.
+fn exact_step_allowed(lo: Rational, exact_upper: Rational, max_exp: u32) -> bool {
+    ActiveScalar::from_rational(exact_upper).is_some()
+        && (exact_upper == lo || *exact_upper.denom() <= 1i64 << max_exp.min(62))
 }
 
 /// `first_failed` says the caller already prechecked
@@ -1114,9 +1160,10 @@ fn refine_step_toward(
     let zero = rzero();
     // Whether the first candidate of the search below is still to be tried.
     let mut try_ceiling = true;
+    let max_exp: u32 = exp_ceiling(rc);
 
     // Exact step already representable in the active backend.
-    if ActiveScalar::from_rational(exact_upper).is_some() {
+    if exact_step_allowed(lo, exact_upper, magnitude_ceiling(rc)) {
         if exact_upper == lo {
             // `Rational` backend (and the dyadic case where the coarsest step
             // already equals the exact one): nothing finer exists. Returning
@@ -1151,7 +1198,7 @@ fn refine_step_toward(
     // back-off; the value E trades step fineness against headroom. The ceiling
     // is `set_refine_max_exp` (default `DEFAULT_REFINE_MAX_EXP`); see there for
     // why 30. One relaxed atomic load per call (this is a per-EPT-step hot path).
-    let max_exp: u32 = refine_max_exp();
+    // A large bound lowers it further (`exp_ceiling`).
 
     // Largest precision in `[p_lo, ceiling]` whose candidate still prechecks
     // `Ok`. The ceiling is the absolute cap, but never below `p_lo` (a tiny
@@ -1167,7 +1214,7 @@ fn refine_step_toward(
         })
     };
     let mut low_p = p_lo; // known good (≈ `lo`)
-    let mut high_p = p_lo.max(max_exp.min(62));
+    let mut high_p = p_lo.max(max_exp);
     // The ceiling almost always fits (every step on the CELAR instances did), and
     // by monotonicity the search would then return it anyway: try it first, so
     // the common case costs one precheck rather than one per halving.
@@ -1484,7 +1531,12 @@ fn representable_step(
             // coarse step needs no precheck of its own.
             let mut first_failed = false;
             if applied_upper == coarse_target_k
-                && let Some(fine) = finest_step_candidate(applied_upper, exact_target_k)
+                && let Some(fine) = finest_step_candidate(
+                    applied_upper,
+                    exact_target_k,
+                    exp_ceiling(rc),
+                    magnitude_ceiling(rc),
+                )
             {
                 if matches!(
                     precheck_ept_with_buffers(dir, fine, rc, buffers),
