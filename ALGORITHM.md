@@ -1126,6 +1126,16 @@ violates it (the surpluses at their hypotheses) and the box does not satisfy
 it outright. It is a row every integer solution satisfies, so the bound can
 pass the LP optimum, as bound-consistency forcing already does.
 
+A result whose derivation rounds nothing (no division leaves a remainder on the
+degree, no saturation lowers a coefficient, and no learned row is resolved) is
+a non-negative combination of the model's rows and bounds, so the LP implies
+it. It is still learned by default: a later conflict on it can round, as when
+its `<=` side fails and saturation lowers one of its coefficients. Turning
+linear cuts off (`--no-linear-cuts`) sends such a conflict to LP analysis
+instead. A table conflict's first resolvent rounds nothing (its rows enter
+with integer weights, its value indicators with coefficient −1), so without
+linear cuts tables learn little or nothing.
+
 With certificate collection on, each learned row keeps its derivation, and the
 proof log derives it from the model's rows (VERIPB.md). A resolved `>=` side is
 the row plus literal axioms cancelling its weakened literals, divided by `p`.
@@ -1152,8 +1162,12 @@ Two designs share this analysis, chosen by the cut mode:
   addition. Each intermediate resolvent is a learned constraint, from which the
   next step resolves. Only the last joins the model, as a row added during the
   run with multiplier 0; the others are kept for the proof only, and are
-  recorded only when the proof is. The pass then propagates again at the same
-  theta, as a CDCL solver backjumps and propagates the clause it learned. The
+  recorded only when the proof is. When the trail violates the learned row,
+  LP analysis starts from it as the conflicting row at once. Otherwise, which
+  happens only when its derivation read a slack's upper bound (the `<=` side
+  inside the theta level), the slack is substituted back and the row is
+  usually satisfied: the pass propagates again at the same theta, as a CDCL
+  solver backjumps and propagates the clause it learned. The
   modes differ in when the analysis runs: `retry` runs it on a conflict whose
   LP analysis aborts or gives a zero step; `level` does the same and, once it
   has, runs it first on every conflict until theta changes; `always` runs it
@@ -1171,7 +1185,9 @@ bound consistency on the model's rows, so that what a learned row forces has
 it as its reason: in the example, the next pass forces `r = 1` through
 `r + q >= 1`, the conflict on `3r + q <= 1` resolves against it, and the
 direction has a positive margin. Forced through `3r + q >= 1` instead, the
-conflict would be the same integer one as before.
+conflict would be the same integer one as before. With `--learned-rows-last`
+learned rows instead run after the model's rows and the propagator groups,
+except the row just learned, which runs first in the pass that follows it.
 
 ## 10. EPT Step Size
 

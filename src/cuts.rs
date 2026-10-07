@@ -424,6 +424,10 @@ pub(crate) struct CutContext<'a> {
     pub(crate) le_allowance: &'a [i64],
     /// The walk resolves literals above this trail position only.
     pub(crate) walk_from: usize,
+    /// Rows from this one on are learned rows.
+    pub(crate) first_learned_row: u32,
+    /// Whether to learn a row whose derivation rounds nothing.
+    pub(crate) linear: bool,
     /// Whether to record the derivation.
     pub(crate) record: bool,
 }
@@ -445,6 +449,27 @@ pub(crate) struct CutBuffers {
     record: bool,
     /// The rows an explanation added since it was last taken, as steps.
     explained: Vec<DerivationStep<CutRow>>,
+    /// Whether the derivation so far rounds: a division with a remainder on
+    /// the degree, a saturation that lowers a coefficient, or a learned row.
+    /// Without any, the constraint is a non-negative combination of the
+    /// model's rows and bounds, which the LP implies.
+    rounded: bool,
+    /// What the last learned row is, as bits of [`LearnedKind`].
+    pub(crate) kind: u8,
+    /// Learned rows read as reasons, over all analyses.
+    pub(crate) learned_reasons: u64,
+}
+
+/// Bits classifying a learned row, for the solve's statistics.
+pub(crate) struct LearnedKind;
+
+impl LearnedKind {
+    /// Its derivation rounds (not a non-negative combination).
+    pub(crate) const ROUNDED: u8 = 1;
+    /// Its derivation read a `≤` side's hypothesis on the surplus.
+    pub(crate) const HYPOTHESIS: u8 = 2;
+    /// The trail that produced it violates it.
+    pub(crate) const VIOLATED: u8 = 4;
 }
 
 fn ceil_div(a: i128, d: i128) -> i128 {
@@ -473,6 +498,7 @@ impl CutBuffers {
         self.rhs = 0;
         self.derivation = None;
         self.explained.clear();
+        self.rounded = false;
     }
 
     /// The coefficient of `j`, for a propagator's explanation.
@@ -584,6 +610,7 @@ impl CutBuffers {
                 changed = true;
             }
         }
+        self.rounded |= changed;
         Some(changed)
     }
 
@@ -651,6 +678,7 @@ impl CutBuffers {
             _ if kind.overshoot() => -1,
             _ => 1,
         };
+        self.rounded = conflict_c.0 >= ctx.first_learned_row;
         for (j, a) in matrix.row(conflict_c) {
             self.add(j, sign * i128::from(a))?;
         }
@@ -782,6 +810,8 @@ fn prepare_reason(
 ) -> Option<Prepared> {
     let matrix = ctx.matrix;
     *read += matrix.row_len(e) as u64;
+    buf.rounded |= e.0 >= ctx.first_learned_row;
+    buf.learned_reasons += u64::from(e.0 >= ctx.first_learned_row);
     let a_ej = matrix.row(e).find(|&(k, _)| k == j).map(|(_, a)| a)?;
     let side: i128 = if (a_ej > 0) == v { 1 } else { -1 };
     let surplus = side < 0 && !matrix.is_equality(e);
@@ -870,6 +900,7 @@ fn prepare_reason(
         }
     }
     let degree = ceil_div(b, p);
+    buf.rounded |= saturate_row || b.rem_euclid(p) != 0;
     if saturate {
         if degree <= 0 {
             return None;
@@ -877,6 +908,7 @@ fn prepare_reason(
         for lit in &mut buf.lits {
             if lit.2 > degree {
                 lit.2 = degree;
+                buf.rounded = true;
                 if let Some(step) = &mut step {
                     step.saturate = true;
                 }
@@ -989,6 +1021,10 @@ fn derive(
     buf.add_slack_rows(ctx, 1, read)?;
     buf.slacks.clear();
     let (row, divisor, _) = finish_row(buf, false)?;
+    if !buf.rounded && !ctx.linear {
+        crate::debug_eprintln!("[CUT] the row is a linear combination: {row:?}");
+        return None;
+    }
     if let Some(derivation) = &mut buf.derivation {
         derivation.divisor = divisor;
     }
@@ -1008,6 +1044,7 @@ fn finish_row(buf: &mut CutBuffers, saturate: bool) -> Option<(LearnedRow, i64, 
     if g == 0 {
         return None;
     }
+    buf.rounded |= buf.rhs.rem_euclid(g) != 0;
     let row = buf.row(g)?;
     let min: i64 = row.terms.iter().map(|&(_, c)| c.min(0)).sum();
     // A row every point of the box satisfies teaches nothing.
@@ -1179,11 +1216,34 @@ fn resolve(
         );
         return None;
     }
+    let hypothesis = buf.slacks.iter().any(|&(e, _)| {
+        ctx.le_allowance
+            .get(e.0 as usize)
+            .is_some_and(|&u| u != NO_LE_SIDE)
+    });
     // The last resolvent with its surpluses substituted back, saturated, and
     // divided by the gcd of its coefficients.
     buf.add_slack_rows(ctx, 1, read)?;
     buf.slacks.clear();
     let (row, divisor, saturated) = finish_row(buf, true)?;
+    // The LP implies a non-negative combination of its rows; its analysis
+    // finds the same conflict without the row.
+    if !buf.rounded && !ctx.linear {
+        crate::debug_eprintln!("[CUT] the row is a linear combination: {row:?}");
+        return None;
+    }
+    let max: i64 = row
+        .terms
+        .iter()
+        .map(|&(j, c)| match value(ctx, j) {
+            Some(true) => c,
+            Some(false) => 0,
+            None => c.max(0),
+        })
+        .sum();
+    buf.kind = u8::from(buf.rounded) * LearnedKind::ROUNDED
+        + u8::from(hypothesis) * LearnedKind::HYPOTHESIS
+        + u8::from(max < row.rhs) * LearnedKind::VIOLATED;
     match chain.last_mut() {
         Some((last, derivation)) => {
             *last = row.clone();

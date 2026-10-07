@@ -46,6 +46,10 @@ pub struct PropQueue {
     /// The first learned row (§9.5): rows from here on run their `≥` side at
     /// the learned-row level. `u32::MAX` when there is none.
     first_learned_row: u32,
+    /// Whether learned rows run after the model's rows and the groups.
+    learned_last: bool,
+    /// A learned row that runs first all the same, or `u32::MAX`.
+    promoted: u32,
 }
 
 const NO_RUN: u32 = u32::MAX;
@@ -71,6 +75,8 @@ impl PropQueue {
             queued: 0,
             running: NO_RUN,
             first_learned_row: u32::MAX,
+            learned_last: false,
+            promoted: u32::MAX,
         }
     }
 
@@ -217,6 +223,19 @@ impl PropQueue {
     #[inline]
     pub fn first_learned_row(&self) -> u32 {
         self.first_learned_row
+    }
+
+    /// Run learned rows after the model's rows and the groups, except the
+    /// row `promoted` (`u32::MAX` for none).
+    pub fn set_learned_last(&mut self, last: bool, promoted: u32) {
+        self.learned_last = last;
+        self.promoted = promoted;
+    }
+
+    /// Whether learned row `c` runs after the model's rows.
+    #[inline]
+    pub fn learned_late(&self, c: u32) -> bool {
+        self.learned_last && c != self.promoted
     }
 
     pub fn clear(&mut self) {

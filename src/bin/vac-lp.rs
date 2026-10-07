@@ -27,6 +27,10 @@
 //!   --cut-mode <m>         When to learn cutting planes: off, restart, retry (after
 //!                          the LP analysis fails, inside it), level (as retry, then
 //!                          first until the threshold changes) or always
+//!   --no-linear-cuts       Do not learn a cutting plane whose derivation rounds
+//!                          nothing (a combination of rows the LP implies)
+//!   --learned-rows-last    Propagate learned rows after the model's rows, except
+//!                          the row just learned
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
 //!                          within p% of the ticks
 //!   --fixpoint-free <n>    ... plus n times the cost of the first such detection, until one
@@ -486,6 +490,8 @@ fn main() {
     let mut pure_lp = false;
     let mut knapsack_propagation = true;
     let mut cut_mode = vac_lp::cuts::CutMode::Off;
+    let mut linear_cuts = true;
+    let mut learned_last = false;
     let mut replay = true;
     let mut table_propagation = true;
     let mut nested_rows = Some(DetectLimits::default());
@@ -598,6 +604,8 @@ fn main() {
                 }
             }
             "--learn-cuts" => cut_mode = vac_lp::cuts::CutMode::Restart,
+            "--no-linear-cuts" => linear_cuts = false,
+            "--learned-rows-last" => learned_last = true,
             "--cut-mode" => {
                 i += 1;
                 let Some(mode) = args.get(i).and_then(|m| m.parse().ok()) else {
@@ -898,6 +906,12 @@ fn main() {
                 "  --cut-mode <m>        When to learn cutting planes: off, restart, retry, level or always"
             );
             eprintln!(
+                "  --no-linear-cuts      Do not learn a cutting plane whose derivation rounds nothing"
+            );
+            eprintln!(
+                "  --learned-rows-last   Propagate learned rows after the model's rows, except the row just learned"
+            );
+            eprintln!(
                 "  --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root, within p% of the ticks"
             );
             eprintln!(
@@ -1107,6 +1121,8 @@ fn main() {
     solver.set_pure_lp(pure_lp);
     solver.set_knapsack_propagation(knapsack_propagation);
     solver.set_cut_mode(cut_mode);
+    solver.set_learn_linear_cuts(linear_cuts);
+    solver.set_learned_rows_last(learned_last);
     solver.set_replay(replay);
     solver.set_table_propagation(table_propagation);
     solver.set_nested_rows(nested_rows);
@@ -1562,6 +1578,15 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         ),
         format!("\"vac_iterations\":{}", ctx.stats.conflict_analyses),
         format!("\"learned_rows\":{}", ctx.stats.learned_rows),
+        format!("\"learned_kinds\":{:?}", ctx.stats.learned_kinds),
+        format!(
+            "\"conflicts_on_learned\":[{},{}]",
+            ctx.stats.conflicts_on_new_row, ctx.stats.conflicts_on_old_row
+        ),
+        format!(
+            "\"learned_reasons\":[{},{}]",
+            ctx.stats.learned_reasons_lp, ctx.stats.learned_reasons_cuts
+        ),
         format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),
         format!("\"time_secs\":{:.6}", ctx.stats.elapsed.as_secs_f64()),
         format!("\"blocked_epts\":{}", ctx.stats.blocked_epts),

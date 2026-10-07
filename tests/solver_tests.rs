@@ -1048,10 +1048,11 @@ fn a_row_derived_from_nested_supports_refutes_the_model() {
 /// `r = 1/3`, the integer optimum 1 at `q = 1`. Once `q = 0` is seeded, the
 /// `≥` side of the first row forces `r = 1` and its `≤` side fails: an integer
 /// conflict, with no LP direction. Learning `r + q ≥ 1` (the row divided by 3,
-/// rounded up) closes the gap.
+/// rounded up) closes the gap. Its derivation rounds, so it is learned with
+/// linear cuts off too.
 #[test]
 fn learned_cut_passes_the_lp_optimum() {
-    let build = |mode: CutMode| {
+    let build = |mode: CutMode, linear: bool| {
         let mut solver = Solver::new();
         let r_ = solver.add_variable(2).unwrap();
         let q = solver.add_variable(1).unwrap();
@@ -1060,9 +1061,10 @@ fn learned_cut_passes_the_lp_optimum() {
             .add_constraint(&[(r_, -1), (q, -1)], -1, false)
             .unwrap();
         solver.set_cut_mode(mode);
+        solver.set_learn_linear_cuts(linear);
         solver
     };
-    let mut plain = build(CutMode::Off);
+    let mut plain = build(CutMode::Off, true);
     assert_eq!(plain.solve(), SolveResult::VACConsistent);
     assert!(plain.lower_bound() < r(1));
     assert_eq!(plain.num_learned_rows(), 0);
@@ -1073,10 +1075,13 @@ fn learned_cut_passes_the_lp_optimum() {
         CutMode::Level,
         CutMode::Always,
     ] {
-        let mut learning = build(mode);
-        assert_eq!(learning.solve(), SolveResult::VACConsistent, "{mode:?}");
-        assert_eq!(learning.lower_bound(), r(1), "{mode:?}");
-        assert_eq!(learning.num_learned_rows(), 1, "{mode:?}");
-        assert_eq!(learning.stats().learned_rows, 1, "{mode:?}");
+        for linear in [true, false] {
+            let mut learning = build(mode, linear);
+            let case = format!("{mode:?}, linear {linear}");
+            assert_eq!(learning.solve(), SolveResult::VACConsistent, "{case}");
+            assert_eq!(learning.lower_bound(), r(1), "{case}");
+            assert_eq!(learning.num_learned_rows(), 1, "{case}");
+            assert_eq!(learning.stats().learned_rows, 1, "{case}");
+        }
     }
 }

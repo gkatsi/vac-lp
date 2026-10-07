@@ -17,8 +17,8 @@ use crate::conflict::{
 };
 use crate::constraint_slack::ConstraintSlack;
 use crate::cuts::{
-    CutBuffers, CutContext, CutMode, CutRow, LearnedRows, LoggedRow, analyze_integer, learn_cut,
-    veripb_row,
+    CutBuffers, CutContext, CutMode, CutRow, LearnedKind, LearnedRows, LoggedRow, analyze_integer,
+    learn_cut, veripb_row,
 };
 use crate::dyadic::Dyadic;
 use crate::ept::EptStepResult;
@@ -30,8 +30,8 @@ use crate::ept::{
 use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{
-    BC_LEVEL, ConflictKind, NO_LE_SIDE, PropResult, PropagationBuffers, PropagationContext,
-    RowPart, Side, bc_prop, cancel_bc, enqueue_bc, enqueue_foic, knapsack_prop,
+    ConflictKind, NO_LE_SIDE, PropResult, PropagationBuffers, PropagationContext, RowPart, Side,
+    bc_prop, cancel_bc, enqueue_bc, enqueue_bc_le, enqueue_foic, knapsack_prop,
     propagate_bounds_side, propagate_bounds_split_with_buffers, propagate_constraint_with_buffers,
     propagate_knapsack_split_with_buffers, row_prop, row_queue,
 };
@@ -134,6 +134,14 @@ pub struct VacStats {
     pub conflict_analyses: u64,
     /// Rows learned by integer conflict analysis (§9.5).
     pub learned_rows: u64,
+    /// Learned rows by kind, indexed by the bits of `cuts::LearnedKind`.
+    pub learned_kinds: [u64; 8],
+    /// Conflicts on the row learned last, and on an older learned row.
+    pub conflicts_on_new_row: u64,
+    pub conflicts_on_old_row: u64,
+    /// Learned rows used as reasons in LP and in integer conflict analysis.
+    pub learned_reasons_lp: u64,
+    pub learned_reasons_cuts: u64,
     /// Number of successful EPT steps applied.
     pub ept_steps: u64,
     /// Number of EPT attempts abandoned because of rounding offenders.
@@ -2083,6 +2091,11 @@ impl RootClosureCache {
         {
             crate::trace_scope!("le_allowance_patch");
             for &c in dirty_rows {
+                // A row learned in this pass joins the per-row state at the
+                // next one, which rebuilds the base.
+                if c.0 as usize >= self.le_span.len() {
+                    continue;
+                }
                 self.le_allowance[c.0 as usize] = self.allowance_of(rc, theta, c);
             }
             let rows = dirty_rows.len() as u64;
@@ -3552,6 +3565,13 @@ pub struct PropagationOptions {
     pub replay: bool,
     /// When integer conflict analysis learns cutting planes (§9.5).
     pub cuts: CutMode,
+    /// Whether it also learns a row whose derivation rounds nothing, a
+    /// non-negative combination of the model's rows that the LP implies.
+    pub linear_cuts: bool,
+    /// Whether learned rows propagate after the model's rows and the groups,
+    /// except the row just learned, which propagates first in the pass that
+    /// follows it.
+    pub learned_last: bool,
 }
 
 impl Default for PropagationOptions {
@@ -3560,6 +3580,8 @@ impl Default for PropagationOptions {
             knapsack: true,
             replay: true,
             cuts: CutMode::Off,
+            linear_cuts: true,
+            learned_last: false,
         }
     }
 }
@@ -3760,6 +3782,7 @@ pub fn vac_with_stats(
     let tolerance = schedule.tolerance.max(rzero());
     let restart = schedule.restart;
     let mut queue = groups.new_queue();
+    queue.set_learned_last(propagation.learned_last, u32::MAX);
     foic_with_stats(
         problem.matrix,
         problem.var_index,
@@ -3858,6 +3881,7 @@ pub fn vac_with_stats(
     let mut run_entry = to_r(rc.delta_zero());
     let mut abandon_at: Option<u64> = None;
     let mut restart_cap: Option<u64> = None;
+    let mut last_learned: Option<ConstraintId> = None;
     'run: loop {
         'levels: while to_r(theta) >= tolerance {
             crate::trace_scope!("theta_level");
@@ -3990,7 +4014,7 @@ pub fn vac_with_stats(
                         // A `≤` side can be violated by the closure alone, which
                         // no seed wakes, so every row that has one is scheduled.
                         if le_allowance[c_idx] != NO_LE_SIDE {
-                            queue.enqueue(bc_prop(c_id, Side::Le), BC_LEVEL);
+                            enqueue_bc_le(&mut queue, c_id);
                         }
                     }
                     let scanned = is_partial_crisp.len() as u64;
@@ -4093,8 +4117,15 @@ pub fn vac_with_stats(
                     break;
                 }
 
-                let (conflict_c, kind) = conflict.unwrap();
+                let (mut conflict_c, mut kind) = conflict.unwrap();
                 stats.conflict_analyses += 1;
+                if last_learned == Some(conflict_c) {
+                    stats.conflicts_on_new_row += 1;
+                } else if conflict_c.0 >= groups.first_learned_row() {
+                    stats.conflicts_on_old_row += 1;
+                }
+                last_learned = None;
+                queue.set_learned_last(propagation.learned_last, u32::MAX);
 
                 // ── Phase 3: Conflict analysis ─────────────────────────────────
                 // Cutting-planes analysis of this conflict (§9.5): the last
@@ -4110,6 +4141,8 @@ pub fn vac_with_stats(
                             crisp: &crisp_set,
                             le_allowance,
                             walk_from: root_len.max(replay_start),
+                            first_learned_row: groups.first_learned_row(),
+                            linear: propagation.linear_cuts,
                             record: learned.record,
                         };
                         let cut = analyze_integer(
@@ -4143,8 +4176,13 @@ pub fn vac_with_stats(
                                 conflict_buffers.grow_constraints(nc);
                                 groups.layout(nc, nv);
                                 queue = groups.new_queue();
+                                // The new row propagates first in the next
+                                // pass, for the conflict it causes.
+                                queue.set_learned_last(propagation.learned_last, c.0);
                                 learned.add_chain(cut_chain.drain(..), c);
                                 stats.learned_rows += 1;
+                                stats.learned_kinds[cut_buffers.kind as usize] += 1;
+                                last_learned = Some(c);
                                 true
                             }
                             _ => false,
@@ -4154,12 +4192,20 @@ pub fn vac_with_stats(
                 let in_analysis = propagation.cuts.in_analysis();
                 let integer_first = propagation.cuts == CutMode::Always
                     || (propagation.cuts == CutMode::Level && integer_level);
-                // A learned row is not violated on this trail: the model row it
-                // replaces as a reason has already forced its literals. Propagate
-                // the pass again, learned rows first (as a CDCL solver backjumps
-                // and propagates the learned clause), for the conflict it causes.
+                // A learned row that the trail violates is the conflict: the
+                // direction is analysed from it. One whose derivation read a
+                // slack's upper bound is usually satisfied here, because the
+                // bound is substituted out and a model row has already forced
+                // the literal it would force. Propagate the pass again, learned
+                // rows first, for the conflict it causes.
                 if integer_first && integer_analysis!() {
-                    continue;
+                    if cut_buffers.kind & LearnedKind::VIOLATED == 0 {
+                        continue;
+                    }
+                    conflict_c = last_learned.take().expect("a row was just learned");
+                    kind = ConflictKind::Undershoot;
+                    queue.set_learned_last(propagation.learned_last, u32::MAX);
+                    stats.conflicts_on_new_row += 1;
                 }
                 let integer_tried = integer_first;
                 let ca_result = {
@@ -4199,6 +4245,8 @@ pub fn vac_with_stats(
                 stats.conflict_direction_vars = diagnostics.selected_direction_vars;
                 stats.conflict_direction_rows = diagnostics.selected_direction_rows;
                 stats.candidates = diagnostics.candidates;
+                stats.learned_reasons_lp = diagnostics.learned_reasons;
+                stats.learned_reasons_cuts = cut_buffers.learned_reasons;
                 if matches!(ca_result, ConflictAnalysisResult::Abort) {
                     if propagation.cuts == CutMode::Restart {
                         let cut_ctx = CutContext {
@@ -4208,6 +4256,8 @@ pub fn vac_with_stats(
                             crisp: &crisp_set,
                             le_allowance,
                             walk_from: root_len.max(replay_start),
+                            first_learned_row: groups.first_learned_row(),
+                            linear: propagation.linear_cuts,
                             record: learned.record,
                         };
                         if let Some((row, derivation)) =
@@ -4335,6 +4385,8 @@ pub fn vac_with_stats(
                                 crisp: &crisp_set,
                                 le_allowance,
                                 walk_from: root_len.max(replay_start),
+                                first_learned_row: groups.first_learned_row(),
+                                linear: propagation.linear_cuts,
                                 record: learned.record,
                             };
                             if let Some((row, derivation)) =

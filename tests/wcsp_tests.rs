@@ -565,11 +565,12 @@ const HALF_GAP: &str = "half 3 3 5 1000
 2 0 4
 2 1 1";
 
-fn solve_with_cuts(text: &str, mode: vac_lp::cuts::CutMode) -> (Solver, Rational) {
+fn solve_with_cuts(text: &str, mode: vac_lp::cuts::CutMode, linear: bool) -> (Solver, Rational) {
     let (_, model, polytope) = encode(text);
     let mut solver = Solver::from_model_with_budget(model, u64::MAX);
     declare_tables(&mut solver, &polytope);
     solver.set_cut_mode(mode);
+    solver.set_learn_linear_cuts(linear);
     solver.set_collect_certificate(true);
     solver.solve();
     let bound = solver.lower_bound() + Rational::from(polytope.objective_offset);
@@ -622,21 +623,31 @@ fn veripb_verifies(solver: &Solver) -> Option<bool> {
 /// its explanation and those of the propagated values are added with integer
 /// multipliers, and the learned rows close the gap between the local polytope
 /// and the optimum. The proof derives them and VeriPB checks it.
+///
+/// The first row learned is a linear combination of the model's rows, which
+/// the LP implies; the row that closes the gap saturates it after a later
+/// conflict on its `≤` side. Without linear cuts, neither is learned.
 #[test]
 fn integer_analysis_resolves_table_conflicts() {
     use vac_lp::cuts::CutMode;
-    let (_, off) = solve_with_cuts(HALF_GAP, CutMode::Off);
+    let (_, off) = solve_with_cuts(HALF_GAP, CutMode::Off, true);
     assert_eq!(off, rat(11, 2));
-    let (solver, always) = solve_with_cuts(HALF_GAP, CutMode::Always);
+    let (solver, always) = solve_with_cuts(HALF_GAP, CutMode::Always, true);
     assert_eq!(always, Rational::from(6));
     assert!(solver.num_learned_rows() > 0);
     if let Some(ok) = veripb_verifies(&solver) {
         assert!(ok, "veripb must verify the learned rows and the bound");
     }
+    let (solver, no_linear) = solve_with_cuts(HALF_GAP, CutMode::Always, false);
+    assert_eq!(no_linear, rat(11, 2));
+    assert_eq!(solver.num_learned_rows(), 0);
 }
 
 /// Integer analysis of table conflicts never takes the bound above the
-/// optimum, and its proof checks.
+/// optimum, and its proof checks, with linear cuts or without. (Without
+/// them, these small instances learn nothing: a table's rows enter with
+/// integer weights and its value indicators have coefficient −1, so the
+/// first resolvent of a table conflict rounds nothing.)
 #[test]
 fn integer_analysis_of_tables_stays_below_the_optimum() {
     use vac_lp::cuts::CutMode;
@@ -648,15 +659,20 @@ fn integer_analysis_of_tables_stays_below_the_optimum() {
         let Some(optimum) = brute_force_optimum(&wcsp) else {
             continue;
         };
-        let (solver, bound) = solve_with_cuts(&text, CutMode::Always);
-        assert!(
-            bound <= Rational::from(optimum),
-            "case {case}: bound {bound} above optimum {optimum}\n{text}"
-        );
-        if solver.num_learned_rows() > 0 {
-            learned += 1;
-            if let Some(ok) = veripb_verifies(&solver) {
-                assert!(ok, "case {case}: veripb rejects the proof\n{text}");
+        for linear in [true, false] {
+            let (solver, bound) = solve_with_cuts(&text, CutMode::Always, linear);
+            assert!(
+                bound <= Rational::from(optimum),
+                "case {case}, linear {linear}: bound {bound} above optimum {optimum}\n{text}"
+            );
+            if solver.num_learned_rows() > 0 {
+                learned += 1;
+                if let Some(ok) = veripb_verifies(&solver) {
+                    assert!(
+                        ok,
+                        "case {case}, linear {linear}: veripb rejects the proof\n{text}"
+                    );
+                }
             }
         }
     }

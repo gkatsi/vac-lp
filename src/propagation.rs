@@ -81,16 +81,19 @@ pub const LEARNED_LEVEL: usize = 0;
 pub const BC_LEVEL: usize = 1;
 /// Queue level of the group propagators.
 pub const GROUP_LEVEL: usize = 2;
+/// Queue level of bound consistency on a learned row when learned rows run
+/// after the model's rows and the groups ([`PropQueue::set_learned_last`]).
+pub const LATE_LEARNED_LEVEL: usize = 3;
 /// Queue level of knapsack fixing, which runs once bound consistency and the
 /// groups are at their fixpoint.
-pub const KNAPSACK_LEVEL: usize = 3;
+pub const KNAPSACK_LEVEL: usize = 4;
 /// Queue level of F∅IC, the dual steps of the rows at the root.
-pub const FOIC_LEVEL: usize = 4;
+pub const FOIC_LEVEL: usize = 5;
 /// Queue level of the work that runs only at a fixpoint of everything else:
 /// the dearest.
-pub const FIXPOINT_LEVEL: usize = 5;
+pub const FIXPOINT_LEVEL: usize = 6;
 /// Levels of a propagation queue.
-pub const NUM_LEVELS: usize = 6;
+pub const NUM_LEVELS: usize = 7;
 
 /// One side of a row `Σ a_j x_j ⋈ b`. An inequality has only its `≥` side; an
 /// equality has both. Each side's bound consistency is one pass: a forcing sets
@@ -147,12 +150,26 @@ pub fn row_prop(p: PropId) -> (ConstraintId, RowPart) {
 /// it runs, which keeps this hot path free of a matrix lookup.
 #[inline]
 pub fn enqueue_bc(queue: &mut PropQueue, c: ConstraintId) {
-    let level = if c.0 >= queue.first_learned_row() {
+    let level = if c.0 < queue.first_learned_row() {
+        BC_LEVEL
+    } else if queue.learned_late(c.0) {
+        LATE_LEARNED_LEVEL
+    } else {
         LEARNED_LEVEL
+    };
+    queue.enqueue(bc_prop(c, Side::Ge), level);
+}
+
+/// Schedule bound consistency on the `≤` side of row `c`: with the model's
+/// rows, or with the learned rows when they run late.
+#[inline]
+pub fn enqueue_bc_le(queue: &mut PropQueue, c: ConstraintId) {
+    let level = if c.0 >= queue.first_learned_row() && queue.learned_late(c.0) {
+        LATE_LEARNED_LEVEL
     } else {
         BC_LEVEL
     };
-    queue.enqueue(bc_prop(c, Side::Ge), level);
+    queue.enqueue(bc_prop(c, Side::Le), level);
 }
 
 /// Unschedule every bound-consistency instance of row `c`.
@@ -904,7 +921,7 @@ pub fn propagate_bounds_side(
     );
     if result == PropResult::Ok && prepared.two_sided {
         match side {
-            Side::Ge => queue.enqueue(bc_prop(c_id, Side::Le), BC_LEVEL),
+            Side::Ge => enqueue_bc_le(queue, c_id),
             Side::Le if ctx.trail.len() > before => enqueue_bc(queue, c_id),
             Side::Le => {}
         }

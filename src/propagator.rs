@@ -543,6 +543,11 @@ impl Propagators {
         self.first_learned_row = Some(c.0);
     }
 
+    /// The first learned row, or `u32::MAX` when there is none.
+    pub fn first_learned_row(&self) -> u32 {
+        self.first_learned_row.unwrap_or(u32::MAX)
+    }
+
     /// Whether `p` is a linear row's instance.
     #[inline]
     pub fn is_row_prop(&self, p: PropId) -> bool {

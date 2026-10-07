@@ -402,6 +402,8 @@ pub(crate) struct ConflictDiagnostics {
     pub(crate) selected_directions: u64,
     pub(crate) selected_direction_vars: u64,
     pub(crate) selected_direction_rows: u64,
+    /// Resolutions on a learned row.
+    pub(crate) learned_reasons: u64,
     pub(crate) candidates: CandidateStats,
 }
 
@@ -1404,6 +1406,8 @@ pub(crate) fn analyze_conflict_with_buffers(
                 };
                 buffers.e_row = e_row;
                 buffers.diagnostics.resolutions += 1;
+                buffers.diagnostics.learned_reasons +=
+                    u64::from(e_id.0 >= groups.first_learned_row());
                 resolution_progress = true;
                 crate::debug_eprintln!(
                     "[CA]   λ={} rhs: {}→{}  dir: {}",

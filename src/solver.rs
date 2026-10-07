@@ -422,6 +422,15 @@ pub struct SolveStats {
     pub conflict_analyses: u64,
     /// Rows learned by integer conflict analysis (§9.5), over the whole solve.
     pub learned_rows: u64,
+    /// Rows learned in the last VAC run by kind, indexed by the bits of
+    /// `cuts::LearnedKind`.
+    pub learned_kinds: [u64; 8],
+    /// Conflicts on the row learned last, and on an older learned row.
+    pub conflicts_on_new_row: u64,
+    pub conflicts_on_old_row: u64,
+    /// Learned rows used as reasons in LP and in integer conflict analysis.
+    pub learned_reasons_lp: u64,
+    pub learned_reasons_cuts: u64,
     /// Number of successful EPT steps applied.
     pub ept_steps: u64,
     /// Number of EPT attempts abandoned because of rounding offenders.
@@ -553,6 +562,10 @@ pub struct Solver {
     knapsack_propagation: bool,
     /// When conflict analysis learns cutting planes (§9.5).
     cut_mode: CutMode,
+    /// Whether it learns rows whose derivation rounds nothing.
+    linear_cuts: bool,
+    /// Whether learned rows propagate after the model's rows.
+    learned_last: bool,
     /// Whether the last run learned a row to restart with.
     restart_learned: bool,
     /// The rows learned so far, and every row added to the model.
@@ -714,6 +727,8 @@ impl Solver {
             pure_lp: false,
             knapsack_propagation: true,
             cut_mode: CutMode::Off,
+            linear_cuts: true,
+            learned_last: false,
             restart_learned: false,
             learned: LearnedRows::default(),
             learned_entries: Vec::new(),
@@ -827,6 +842,8 @@ impl Solver {
             pure_lp: false,
             knapsack_propagation: true,
             cut_mode: CutMode::Off,
+            linear_cuts: true,
+            learned_last: false,
             restart_learned: false,
             learned: LearnedRows::default(),
             learned_entries: Vec::new(),
@@ -1495,6 +1512,8 @@ impl Solver {
                 knapsack: self.knapsack_propagation,
                 replay: self.replay,
                 cuts: self.cut_mode,
+                linear_cuts: self.linear_cuts,
+                learned_last: self.learned_last,
             },
             self.fold_min,
             ScheduleOptions {
@@ -1545,6 +1564,11 @@ impl Solver {
             nested: vac_stats.nested,
             conflict_analyses: vac_stats.conflict_analyses,
             learned_rows: self.num_learned_rows() as u64,
+            learned_kinds: vac_stats.learned_kinds,
+            conflicts_on_new_row: vac_stats.conflicts_on_new_row,
+            conflicts_on_old_row: vac_stats.conflicts_on_old_row,
+            learned_reasons_lp: vac_stats.learned_reasons_lp,
+            learned_reasons_cuts: vac_stats.learned_reasons_cuts,
             ept_steps: vac_stats.ept_steps,
             blocked_epts: vac_stats.blocked_epts,
             discarded_directions: vac_stats.discarded_directions,
@@ -1851,6 +1875,24 @@ impl Solver {
     /// each learned constraint from the model's rows and earlier ones.
     pub fn set_cut_mode(&mut self, mode: CutMode) {
         self.cut_mode = mode;
+    }
+
+    /// Whether integer conflict analysis learns a row whose derivation rounds
+    /// nothing: no division leaves a remainder on the degree, no saturation
+    /// lowers a coefficient, and no learned row is used (on by default). Such
+    /// a row is a non-negative combination of the model's rows and bounds, so
+    /// the LP implies it; but a later analysis that starts from it can round.
+    /// Off, the conflict goes to LP analysis instead. A measurement switch.
+    pub fn set_learn_linear_cuts(&mut self, enabled: bool) {
+        self.linear_cuts = enabled;
+    }
+
+    /// Whether learned rows propagate after the model's rows and the
+    /// propagator groups rather than before them (off by default). The row
+    /// learned last still propagates first in the pass that follows it. A
+    /// measurement switch.
+    pub fn set_learned_rows_last(&mut self, enabled: bool) {
+        self.learned_last = enabled;
     }
 
     /// Number of rows learned by integer conflict analysis and added to the

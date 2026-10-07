@@ -6598,3 +6598,132 @@ of the 18 instances; the rest learn only implied rows.
   `BA_RDC4` instance. So the small-coefficient claim holds for MaxSAT, PB09 and
   most of PB, but on instances with large coefficients a deep row can be
   shallow in relative terms.
+
+**Not learning plain rows** (`--no-linear-cuts`, off by default; runs
+`linear-lp-20261007-073521` and `linear-wcsp-20261007-073559`, both from
+9f868f78 with the flag uncommitted; `always` and `always --no-linear-cuts` on
+the same node, 600 s each; `learn-cuts/linear/compare.py`, `compare.txt`,
+`diag.txt`). With the flag, a resolvent whose derivation rounds nothing is not
+learned: it is a non-negative combination of the model's rows and bounds, and
+the conflict goes to LP analysis instead. The cost is that a plain row can be a
+stepping stone. A later conflict on its `≤` side can saturate it, and that
+row is strict (the `HALF_GAP` fixture: 6 with plain rows, 11/2 without).
+
+| corpus | n | rows learned | up | down | > LP | below LP | timeouts | total time |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| PB | 413 | 34,636 → 15,508 | 91 | 32 | 45 → 47 | 157 → 147 | 3 → 1 | 1,860 → 676 s |
+| MaxSAT | 510 | 112,962 → 15,884 | 73 | 40 | 206 → 207 | 68 → 59 | 5 → 1 | 8,306 → 4,122 s |
+| CFN | 281 | 24,962 → 0 | 76 | 135 | 131 → 0 | 73 → 12 | 6 → 3 | 1,959 → 792 s |
+| CP | 25 | 1,081 → 0 | 8 | 4 | 3 → 0 | 5 → 5 | 0 → 0 | 147 → 375 s |
+| CVPR | 1,452 | 238,949 → 0 | 189 | 17 | 1 → 0 | 201 → 23 | 110 → 29 | 6,259 → 2,140 s |
+| MRF | 319 | 114,356 → 0 | 58 | 139 | 139 → 0 | 49 → 29 | 27 → 11 | 5,852 → 2,312 s |
+| MaxCSP | 503 | 0 → 0 | 0 | 0 | 0 → 0 | 0 → 0 | 0 → 0 | 81 → 72 s |
+
+Up and down compare the bound without plain rows against `always`. "> LP" and
+"below LP" are against HiGHS's LP optimum. Times are summed over instances where
+both runs converged. Where both runs do identical work (same ticks), the
+second run's time is 0.97× the first's, so the order on the node costs little.
+
+- **PB and MaxSAT: a modest win.** More bounds go up than down (PB 91/32,
+  MaxSAT 73/40). Rises are larger than falls: median relative change +1.7 %
+  against −0.4 % on PB, and +1.1 % against −0.5 % on MaxSAT. The number of
+  instances above the LP is unchanged (PB 2 gained, MaxSAT 4 gained and 3
+  lost), fewer end below it, and total time halves or better. 55 % (PB) and
+  86 % (MaxSAT) of learned rows go.
+- **Tables: no learning at all.** Without plain rows, no WCSP learns a row, as
+  the random-WCSP test predicted: the first resolvent of a table conflict never
+  rounds, so every later strengthening starts from a plain row. All 274
+  instances above the LP fall back to it. In exchange, the worse fixpoints of
+  `always` disappear: CVPR has 23 instances below the LP instead of 201, and
+  GeomSurf-7 takes 138 of the 189 rises. The falls are in Auction, DBN and
+  Grid, the families where `always` gained most.
+- **Soundness not checked.** These bounds have not been through VeriPB.
+
+So dropping plain rows helps on PB and MaxSAT and removes all of the
+gain on tables. A rule that keeps a plain row only as a starting point for a
+later rounding (learn it only if a later analysis rounds it) would serve both.
+
+**Knapsack fixing with the slack bounded by the `≤` side (2026-10-07,
+rejected before building; `learn-cuts/knap-probe/`, `probe.txt`,
+`probe.diff`).** Bound consistency reads an inequality's `≤` side
+`a x ≤ b + u` inside a theta level; knapsack fixing still treats its slack as
+unbounded, with the dual step `t ≥ −p`. Bounding it is one more item in the row
+LP: `s = u·σ`, coefficient `−u`, cost `p·u`, solved as an equality with `t`
+free. The dual function changes only for `t < −p`, and today only a positive
+step produces a conflict or a forcing, so the bound matters only together with
+acting on negative steps. A probe solved both forms at every bound-consistency
+visit of an inequality (under `off`, 9 PB09 root LPs, 12 PB25 and 8 MaxSAT
+instances): of 498,452 visits with a `≤` side, the bounded step differs
+from today's on 36, all in two `domset` instances. No negative step, bounded or
+not, exceeds theta. Not built. Negative steps within `[−p, 0)`, where lowering
+the multiplier gains bound and nothing acts on it, are also rare: 5,707
+visits on the two `domset` instances, 27 elsewhere.
+
+The corpus run (`knap-lp-20261007-112803`, probe in its `working-tree.diff`,
+`off`, 600 s; `knap-probe/agg.py`, `cluster.txt`) confirms it. Of 3.46 billion
+visits with a `≤` side (PB 1.46 G, MaxSAT 2.00 G), the bounded step differs
+from today's on 8,518, in 35 instances (mostly `opm2`, `mitre` and
+`causal-discovery`). Exactly one bounded step on all of PB25 and MaxSAT exceeds
+theta in magnitude, and it forces nothing. Negative steps in `[−p, 0)` are more
+common on the full corpora (22 M visits on PB, 3.2 M on MaxSAT) but never exceed
+theta either.
+
+**Which learned rows are violated when learned** (`kinds-lp-20261007-103532`,
+`kinds-wcsp-20261007-103607`, `--cut-mode always`, 600 s; counters
+`learned_kinds` and `conflicts_on_learned`, uncommitted; `learn-cuts/kinds/`,
+`kinds.py`, `kinds.txt`). After a row is learned the pass is propagated again
+with learned rows first. A row whose derivation never reads a slack's upper
+bound (the `≤` side inside a theta level) is violated by the trail that produced
+it, by construction. One that reads it substitutes the slack back, drops the
+bound, and is usually satisfied there: it is a stronger reason for a literal a
+model row already forced, and needs the new pass to become the conflict.
+Timeouts print no counters (19 CFN, 124 CVPR, 25 MRF instances lost).
+
+| corpus | rows | plain | read a slack bound | not violated | next conflict on the new row | on an older learned row |
+|---|---:|---:|---:|---:|---:|---:|
+| PB | 34,636 | 11,689 | 13,581 (39 %) | 10,665 (31 %) | 21,164 | 48,170 |
+| MaxSAT | 112,962 | 88,913 | 10,451 (9 %) | 7,663 (7 %) | 102,852 | 20,893 |
+| CFN | 24,096 | 9,705 | 2,016 (8 %) | 1,572 (7 %) | 21,436 | 9,683 |
+| CVPR | 248,204 | 154,961 | 25,343 (10 %) | 17,027 (7 %) | 218,828 | 83,293 |
+| MRF | 117,353 | 70,741 | 4,644 (4 %) | 3,725 (3 %) | 107,850 | 33,028 |
+
+- Every row that reads no slack bound is violated when learned, as expected.
+  Every non-violated row read one.
+- Outside PB, 93–97 % of learned rows are violated, and the next conflict is on
+  the row just learned for 85–95 % of rows: the new pass mostly finds the
+  conflict the row already is. On PB a third of the rows need the new pass, and
+  an older learned row fails first more often than the new one.
+- No plain row on a WCSP reads a slack bound; rounded ones do (4–10 % of all rows).
+
+**Analysing a violated learned row directly** (`direct-lp-20261007-115132`,
+`direct-wcsp-20261007-115212`, against the `kinds-*` runs of the same code
+without it; `--cut-mode always`, 600 s; `learn-cuts/direct/compare.txt`, made
+by `learn-cuts/prio/cmp.py`). When the learned row is violated by the trail,
+LP analysis starts from it at once instead of propagating the pass again.
+Only a row that read a slack's upper bound still takes the new pass.
+
+| corpus | up | down | same | ticks (geomean, both converge) | conflicts |
+|---|---:|---:|---:|---:|---:|
+| PB | 57 | 56 | 297 | 0.97 | 105,209 → 97,621 |
+| MaxSAT | 57 | 66 | 382 | 0.95 | 229,571 → 133,967 |
+| CFN | 85 | 72 | 101 | 1.10 | 49,202 → 42,533 |
+| CVPR | 140 | 181 | 999 | 1.08 | 499,702 → 330,432 |
+| MRF | 108 | 85 | 87 | 1.32 | 213,139 → 200,981 |
+
+Fewer passes per learned row, more rows learned (MRF 100 k → 177 k), and bounds
+move both ways at about the same rate. Above the LP optimum is unchanged on PB
+(45) and MaxSAT (206 → 205). MRF/Grid gains 20 of 21 instances, up to 3× its LP
+optimum; grid20x20.f10.wrap at 66,236 (LP 18,938.5) is VeriPB-verified
+(`learn-cuts/direct/proof/`).
+
+**The WCSP half of this comparison is confounded by the dyadic significand.**
+Many runs end with `δ_∅`'s significand full (numerator ≥ 2^62): 316 WCSP
+instances without the direct path, 377 with it, 12 and 18 on PB + MaxSAT. On
+GeomSurf-7/gm269 the direct run stops at (2^63 − 43)/2^27 = 68,719,476,736,
+24 % under the LP optimum, after a twentieth of the ticks. A step of 2·10^8/3
+was rounded down to a 2^-27 grid, which put `δ_∅` on that grid at 6.7·10^10;
+integer steps then filled the significand, and from 2^36 on every step is
+rejected: theta cycles to the tolerance and the run reports VAC-consistent,
+with `blocked_epts` 0. Of the WCSP instances whose bound moved, about half have a
+full significand on one side or both, so the WCSP rows above are partly noise.
+On PB + MaxSAT 236 of 260 moved instances have it on neither side.
