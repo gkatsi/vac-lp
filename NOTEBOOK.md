@@ -6564,33 +6564,35 @@ solver's `time_secs`, without reading the model:
 
 **Depth and strictness at scale** (`cutdepth-20261006-140657`, complete: 923
 PB25 and MaxSAT instances, at most 500 rows measured per instance, chosen in a
-seeded random order; aggregate by `learn-cuts/depth/scale.py`, output in
-`scale.txt`). The first runner had no time limit for the per-row LPs, and an
-instance killed at the task limit lost everything. The runner now writes each
-depth as it is measured and stops in time; the 97 lost instances ran again.
+seeded random order; 18 instances rerun as `cutdepth-rerun-20261007-010007`;
+aggregate by `learn-cuts/depth/scale.py`, output in `scale.txt`). The first
+runner had no time limit for the per-row LPs, and an instance killed at the
+task limit lost everything. The runner now writes each depth as it is measured
+and stops in time; the 97 lost instances ran again.
 
 | | instances measured | no rows learned | not measured | deep, strict | implied, plain (copies) | implied, strict |
 |---|---:|---:|---:|---:|---:|---:|
-| PB | 230 | 161 | 22 | 19,231 | 27,170 (2,717) | 2,299 |
-| MaxSAT | 374 | 127 | 9 | 27,494 | 45,774 (589) | 1,863 |
+| PB | 244 | 161 | 8 | 20,326 | 30,497 (3,473) | 2,923 |
+| MaxSAT | 377 | 128 | 5 | 27,494 | 47,086 (653) | 2,051 |
 
-Not measured: 6 memouts (15 GB) and 7 solves over 600 s; and 18 instances where
-`cutdepth.py` divided by zero on a row with no terms. That row is an
-intermediate resolvent of the analysis, written to the proof as `0 >= 0`: its
-surpluses cancelled once substituted back. It is trivially true and never joins
-the model (`finish_row` rejects a row the box satisfies), so it counts as
-implied. The script now handles it; the 18 have not been rerun.
+Not measured: 6 memouts (15 GB) and 7 solves over 600 s. In the first run,
+`cutdepth.py` also divided by zero on 18 instances, on a row with no terms. That
+row is an intermediate resolvent of the analysis, written to the proof as
+`0 >= 0`: its surpluses cancelled once substituted back. It is trivially true
+and never joins the model (`finish_row` rejects a row the box satisfies), so it
+counts as implied. With the script fixed, the rerun adds 1,095 deep rows from 4
+of the 18 instances; the rest learn only implied rows.
 
-- **No plain row is deep**, over 123,831 measured rows.
-- **Plain rows are 59 % of all learned rows** (PB 56 %, MaxSAT 61 %). A filter
-  at generation would drop them. 6–11 % of strict rows are implied anyway: the
+- **No plain row is deep**, over 130,377 measured rows.
+- **Plain rows are 60 % of all learned rows** (PB 57 %, MaxSAT 61 %). A filter
+  at generation would drop them. 7–13 % of strict rows are implied anyway: the
   rounding was absorbed.
 - **Depth.** No deep row has depth below 1e-2. The smallest are 0.029 (PB) and
-  0.05 (MaxSAT); the median is 0.54 (PB) and 0.75 (MaxSAT).
+  0.05 (MaxSAT); the median is 0.67 (PB) and 0.75 (MaxSAT).
 - **Depth relative to the largest coefficient.** On MaxSAT the largest
   coefficient is 1 up to p90 (p99 28), and only 81 of 27,494 deep rows have
-  depth/max|a| below 1e-2. On PB the tail is wide: max|a| p90 8,192, p99 2²⁰,
-  max 2²³, and 3,287 of 19,231 deep rows (17 %) have depth/max|a| below 1e-2,
+  depth/max|a| below 1e-2. On PB the tail is wide: max|a| p90 about 10⁴, p99
+  2²⁰, max 2²³, and 3,294 of 20,326 deep rows (16 %) have depth/max|a| below 1e-2,
   down to 6e-8. These concentrate: 2,363 of the 2,461 rows below 1e-3 come from
   the 10 `linearized_pebbling` instances, the rest mostly from one
   `BA_RDC4` instance. So the small-coefficient claim holds for MaxSAT, PB09 and
