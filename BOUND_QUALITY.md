@@ -1,17 +1,22 @@
 # Bound Quality: Directions Beyond VAC
 
-Status: design discussion, 2026-09-08. Nothing here is built. The purpose is
-to record what each direction would entail, which questions decide its value,
-and the order in which to attack them. `ALGORITHM.md` is the reference for the
-solver as it stands; this document assumes it.
+Status: design discussion, 2026-09-08, updated 2026-10-08. Since it was
+written, parts have been built: the Farkas oracle LP (§1.3, as a diagnostic),
+the propagator layer and WCSP tables (§3), rows from nested supports (§7), and
+integer conflict analysis with learned rows (§2.1; ALGORITHM.md §9.5). §8
+records the directions discussed after learned rows landed, and supersedes
+the order of §6. The purpose is to record what each direction would entail,
+which questions decide its value, and the order in which to attack them.
+`ALGORITHM.md` is the reference for the solver as it stands; this document
+assumes it.
 
 Four directions: a simplex-derived improving direction (§1), more integer
 reasoning in conflict analysis (§2), propagators for structured row groups
 (§3), and learned rows from element-wise max of Farkas rays, stored outside
 the working model and activated lazily (§4). §5 is the measurement plan, §6
-the order, §7 what is still open. Two things are taken as given: the solver
-being used as the bounding engine of a search, and the validity of the
-element-wise max derivation.
+the order, §7 what is still open, §8 the directions of 2026-10. Two things
+are taken as given: the solver being used as the bounding engine of a search,
+and the validity of the element-wise max derivation.
 
 ## 0. Two facts that shape everything below
 
@@ -982,3 +987,175 @@ Decisions that are still open, or that the discussion so far has not touched:
   and gates by clausal equivalence sweeping. Whether it generalizes to
   pseudo-Boolean or linear rows, as a way to find implied rows that no single
   row propagates, is unexplored. Filed for later.
+
+## 8. Directions after learned rows (2026-10-08)
+
+Learned rows are in the solver (ALGORITHM.md §9.5): CG rounding during
+conflict analysis, learned rows propagated after the model's rows, and a
+conflict row's own `<=` side treated as an integrality conflict. What is left
+is of two kinds: rows that raise the LP optimum further (§8.1-§8.4), and VAC
+fixpoints that stop below the optimum of the LP the solver already has
+(§8.5). The two are not independent: there is no guarantee how far below the
+LP optimum VAC stops, but a higher LP optimum gives it a higher ceiling to
+stop below.
+
+### 8.1 MIR on the two-row system
+
+For `Σ a_j x_j >= b` over 0/1 variables with integer coefficients and a
+divisor `d`, CG rounding gives `Σ ⌈a_j/d⌉ x_j >= ⌈b/d⌉`. With `r = b mod d`
+and `r_j = a_j mod d`, MIR gives
+
+    Σ ( r·⌊a_j/d⌋ + min(r_j, r) ) x_j >= r·⌈b/d⌉.
+
+A literal whose remainder is at least `r` keeps CG's coefficient; one with a
+smaller remainder gets a proportionally smaller one. So MIR is never weaker
+than CG with the same divisor, and strictly stronger when the remainders
+differ. On 0/1 rows it is CG after complementing the literals of small
+remainder, so it is one `pol` line. The choices are the divisor and the
+complemented set; conflict analysis has already chosen the aggregation, which
+is what a MIP solver spends its separation effort on.
+
+The choice needs a fractional point, and §2.1's two-row view supplies one:
+minimize the reduced costs over `D x >= α`, `E x >= β`, `0 <= x <= 1`. There is
+no closed form as there is for the knapsack, but it is cheap:
+
+- the dual is a maximization over two multipliers `(λ, μ) >= 0` of
+  `λα + μβ + Σ_j min(0, c_j − λ a_j − μ b_j)`, concave and piecewise linear;
+- for fixed `μ` the maximization over `λ` is the single-row knapsack LP with
+  costs `c − μ b`, which the solver already has (§7.2);
+- as a function of `μ` alone it is concave too, with derivative
+  `β − b·x(μ)`, so bisection on `μ` costs a few dozen knapsack solves. Megiddo's
+  prune-and-search makes it linear in the support; not worth the complexity;
+- a basic optimum has at most two fractional variables, read off the knapsack
+  solutions on either side of the optimal `μ`.
+
+The supports are those of conflict rows, so the solve is small. Whether it
+pays is the open question, and it has an offline answer first:
+
+**Measure the ceiling offline.** Dump `(D, E, reduced costs on their
+support)` at each resolution, or only at the final aggregate. In Python,
+compute per step: the two-row LP bound; the bound with the CG row we derive
+now; with the best MIR row chosen from `x*`; and the integer hull bound of
+the two rows by DP or enumeration. The gap between the hull bound and the LP
+bound is what any cut on that pair can win. If CG already sits near the hull,
+MIR is not worth building. Only the dump touches the solver.
+
+### 8.2 Pricing cut families before building any
+
+§2.2's cheapest experiment was to add cuts as preprocessing rows. Cheaper
+still: Gurobi at the root (local, at most two processes), presolve off, node
+limit 0, with one cut class enabled at a time (MIR, zero-half, clique,
+Gomory). The root bound per class against the LP optimum says which family
+can move which instance family. It overestimates what we can get, because
+Gurobi separates against the fractional optimum, which VAC does not have.
+
+### 8.3 Clique rows
+
+The conflict graph has an edge between two literals that cannot both be
+true. Edges come from pairwise rows, and from any row that both literals at 1
+already violate, which knapsack rows often allow. A clique gives `Σ x <= 1`,
+which dominates its edge rows; the derivation is O(k) CG steps, so it is
+loggable. Within a WCSP table the value indicators are already a clique; the
+useful cliques span tables. Candidates: Auction (set packing), SPOT5, CELAR,
+MaxSAT instances with at-most-one structure. Add them as preprocessing rows
+first, not in conflict analysis. One clique row also replaces many pairwise
+rows, so it may help speed. Propagating at-most-one and cardinality rows is
+already complete row by row; what clique rows change is the LP, not
+propagation.
+
+### 8.4 Frustrated cycles and probing
+
+In MAP inference (Sontag et al., UAI 2008 and 2012) a cycle is frustrated
+when every edge has a zero-reduced-cost tuple but no assignment around the
+cycle uses only zero-cost tuples. That is dual separation (§2.2), so it fits
+VAC. For 0/1 rows it generalizes in two ways:
+
+- as cuts: odd-cycle inequalities in the binary pairwise case, zero-half cuts
+  (Caprara–Fischetti) on general rows;
+- as reasoning on the crisp subproblem: a frustrated cycle is a 2-SAT core
+  that unit propagation passes and that is unsatisfiable, and failed-literal
+  probing decides 2-SAT.
+
+Probing is the general mechanism and covers rows of any arity, but it
+approaches §4. Keep it simple: a single failed literal needs no combination,
+because conflict analysis on the failing branch already yields a learned row
+that propagates the opposite literal. Combining the rows of two failed
+branches is needed only when the crisp subproblem is infeasible, and is
+deferred. Expected gains: Grid (Ising grids, the textbook frustrated case),
+Max-2-SAT-like MaxSAT, CELAR and SPOT5. NOTEBOOK.md already lists probing at
+fixpoints for PB06-30.
+
+### 8.5 Why VAC stops at poor fixpoints
+
+What is known (NOTEBOOK.md, "Minimizing conflicts, and the learned row that
+stops every θ level"): conflicts are already near-minimal (cone median 1-13
+propagators) and minimizing them does not help. The gains seen came from
+disabling replay, and from learned rows that the seeds of a pass alone
+violate. So the question is whether poor fixpoints come from a sequence of
+locally poor directions or from something global. Two experiments, both
+needing a seed for propagation tie-breaks and reason choice:
+
+1. **Graph features against the fixpoint.** Record the graph of every
+   conflict (the reason rows and the variables they connect). Run each
+   instance under several seeds and with learned rows first and last, to get
+   different collections of graphs and different fixpoints. Look for a
+   measure on the graphs that correlates with the bound reached. Compare runs
+   of the same instance only, using the fraction of the gap closed,
+   `(δ_∅ − F∅IC bound) / (LP − F∅IC bound)`. A run that sticks early has fewer
+   conflicts, so compare over the same bound range or per unit of bound
+   gained. Features: size, depth, width (most nodes on one level), share of
+   learned rows, coefficient spread, the step and its bottleneck reduced
+   cost, and overlap with the previous conflict's rows (repeated pressure on
+   the same rows is the first suspect). Check first that the seed spreads the
+   fixpoints at all; instances where off, always and last already differ are
+   the candidates. One file per run.
+2. **Best of k alternative conflicts.** At each conflict, mask a random row
+   that took part in it and rerun the pass for a different conflict; repeat
+   three or four times, and include learned rows first and last among the
+   alternatives. Restore the masked rows, apply the alternative with the
+   largest bound gain (`λ·R`, not the step, whose scale is arbitrary), and
+   continue. A mask that leaves no conflict is a sample with zero gain. The
+   control is a random pick among the same alternatives: best-of-k beating
+   both it and the baseline means locally poor choices; random-of-k doing as
+   well means diversity is what helps; neither means the cause is global. The
+   per-propagator bookkeeping of the `--minimize-conflicts` probe
+   (uncommitted, `learn-cuts/minimize/`) should carry over. Cost is k+1 passes per conflict, so it runs on the cluster.
+
+A third measurement, after these: the capacity of a conflict's graph, the
+best bound gain any direction over its rows and variables achieves under the
+current reduced costs (a small LP), against the gain the direction the
+solver builds actually gets. A low ratio, lower on wide graphs, would point at
+choosing multipliers by that LP. Before any of it, sort the instances still
+below the LP: crisp LP infeasible at θ = 0 with no propagation conflict; a
+direction exists but its step is blocked by tolerance or representability;
+stale learned rows. The remedy differs for each. §1.5 has the related work;
+the relative-interior rule is the closest, and the Augmenting DAG algorithm
+(Koval–Schlesinger; Werner, PAMI 2007) is the flow view of the same step.
+
+### 8.6 Other directions
+
+- **Learned-row management.** Measure how much learned rows cost propagation
+  before designing deletion. Rows with a zero multiplier can go; stale rows
+  violated by the seeds alone already have an uncommitted probe
+  (`PROBE_DROP_STALE`).
+- **Primal solutions.** A rounding scheme or local search from the converged
+  dual gives an upper bound, and with it reduced-cost fixing, which raises the
+  bound without cuts. The WCSP `top` is the free version (`--wcsp-ub`).
+- **Farkas oracle LPs solved by presolve.** Log which reductions HiGHS
+  presolve applies on each and rank them by how often they appear in the
+  refutations; each is a candidate inference the solver lacks. Separate
+  primal reductions (implied bounds, doubleton rows) from dual ones
+  (dominated columns): dual reductions are optimality arguments and would
+  need more than the derivations the proof log has today.
+- **Search.** The branch-and-bound in `../branchandbound` is a proof of
+  concept only, so §4 and the search-side assumptions of §7 stay deferred.
+
+### 8.7 Order
+
+1. The two-row dump with its offline ceiling (§8.1), and Gurobi by cut class
+   (§8.2). Neither changes the solver.
+2. The two fixpoint experiments (§8.5), the best-of-k first.
+3. Single failed-literal probing (§8.4) or clique rows (§8.3), by what step 1
+   shows.
+
+Speed of propagation is in `PERF_FINDINGS.md`.

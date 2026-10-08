@@ -157,6 +157,56 @@ dyadic sense too — a sum that fits in magnitude can still fail to be
 representable — so derive it from the backend's actual failure conditions, not
 from `f64` magnitudes alone.
 
+## 8. Bound propagation: lessons from pseudo-Boolean solvers
+
+Bound propagation is a counting scheme: every fixing updates `residual`,
+`lhs_max` and `lhs_min` of each row containing the variable (`on_fix`,
+`src/constraint_slack.rs`), and the forcing scan of a row is skipped when
+`lhs_max − max_abs ≥ residual`, with `max_abs` the row's **static** largest
+coefficient. Recent PB-solver work bears on both halves:
+
+- **A tighter gate: significant literals** (Müßig & Johannsen, *Improving
+  Watched Pseudo-Boolean Propagation with Significant Literals*, Pragmatics of
+  SAT 2025). Devriendt's watched scheme bounds by the fixed largest
+  coefficient, as our gate does; they bound by the largest coefficient among
+  the unassigned significant literals, falling back to the fixed bound for
+  constraints without any. Gains were small on PB24 overall but substantial on
+  large-coefficient instances (knapsack), and best on input constraints only,
+  not learned ones. Here the analogue is the largest `|a_j|` over *unfixed*
+  literals: a row sorted by `|a_j|` descending with a pointer to the first
+  unfixed entry, advanced lazily when the gate is read and reset with the
+  trail. It applies to the `<=`-side gate too. Only rows with spread
+  coefficients can gain (PB, knapsack rows, learned rows after division);
+  clausal MaxSAT and WCSP rows have `max_abs = 1` and cannot.
+- **Watched versus counting.** Nieuwenhuis, Oliveras, Rodríguez-Carbonell &
+  Zhao, *Using Execution Logs for Improving Pseudo-Boolean Propagation*,
+  Artificial Intelligence, December 2025: on the 2025 RoundingSat,
+  watch-based propagation clearly beats counting, which loads many more
+  constraints, and hybrids beat either alone. Müßig & Johannsen, arXiv
+  2511.21417 (November 2025), replace RoundingSat's hybrid rule (count when
+  the watch set would hold at least 30% of the literals) by coefficient rules
+  (count if `a_1 > c`, or if `a_1 > c + a_2`), which do much better on the PB25
+  instances with a coefficient of at least 100, the additive rule with
+  `c = 500` best. Their SAT 2025 paper also reports that the earlier hybrid
+  mode lost instances on PB24, so the hybrid result is not uniformly robust.
+
+What does not carry over directly: watches pay most under backtracking
+search, where they need no undo. Here the trail is rolled back each pass, and
+the counters are read by more than the forcing test: the knapsack queue's
+filter takes a row's remaining required coverage from them (ALGORITHM.md
+§7.2), and the `<=` side reads `lhs_min`. A watched clause would have to answer
+"satisfied yet?" for that filter. So the plausible hybrid is watches for
+clausal rows (unit coefficients, right-hand side 1), which dominate MaxSAT
+and WCSP inputs, and counting for the rest.
+
+**Measure first, in the papers' own terms.** Count per pass the row loads
+`on_fix` performs, the forcing scans the gate lets through, and the scans that
+force something; split by row kind (clausal, cardinality, general, learned).
+The share of `on_fix` loads on clausal rows bounds what watches can save; the
+share of gated scans that force nothing, on rows with spread coefficients,
+bounds the significant-literal gate. Profile with learned rows on as well
+(`--cut-mode`): they add propagation load of their own.
+
 ## Recommended next experiment
 
 Item 4 — the largest single upper-bound cost, but it now buys bandwidth rather
@@ -183,6 +233,9 @@ sorting, and sparse-matrix construction. For projection-heavy MaxSAT workloads,
 item 3's trajectory-changing experiments. The box-bound-row elimination that used
 to sit here is done: the rows are gone, so peak memory on the large instances is
 no longer dominated by them.
+
+For propagation-heavy runs, item 8's counts come first: they are cheap
+instrumentation and decide whether either change is worth building.
 
 Not the knapsack queue: the item that used to lead this file has landed, and
 `NOTEBOOK.md`, "Filtering the knapsack queue at enqueue", records why the queue
