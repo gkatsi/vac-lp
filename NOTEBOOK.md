@@ -6945,3 +6945,74 @@ stayed at the LP optimum 2/3 instead of 1. The run that follows now promotes
 the newest learned row in that mode. The probes of this investigation
 (`--minimize-conflicts`, `PROBE_NO_MASK`, `PROBE_DROP_STALE`) are not
 committed; their diff is in `learn-cuts/minimize/probes-and-fix.diff`.
+
+**Pricing cut families: two-row MIR and Gurobi by cut class** (2026-10-08,
+`experiments/2026-10-directions/two-row/` and `gurobi-cuts/`; BOUND_QUALITY
+§8.1-§8.2). Two measurements, neither changing the solver, to decide which
+cuts to build.
+
+*Two-row MIR.* A probe (`two-row/probe.patch`, not committed) dumped every
+resolution step of integer analysis (`--cut-mode always`, 60 s) on 35
+instances where learned rows end above the LP: the aggregate `D`, the reason
+side `E` with its `≤`-side allowance, the resolvent `R`, and reduced costs,
+wall values and trail positions on their support. Offline (`analyze.py`, 300
+steps sampled per instance), each step is scored by the LP bound of one row
+alone under the current reduced costs, and compared with the two rows' LP and
+integer minimum (LP2, IP2). The MIR candidates are the raw combination, and
+the solver's own form (round `E`, add to `D`, saturate) with MIR in place of
+division, over divisors from the coefficients, with and without complementing
+by the two-row LP point and with and without the solver's weakening:
+
+| family | steps | IP2 > LP2 | `≤`-side, unscored | CG reaches IP2 | MIR beats CG | gap CG closes | with MIR |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| CFN/Auction | 764 | 132 | 29 | 31 | 5 | 0.62 | 0.64 |
+| CFN/SPOT5 | 359 | 91 | 54 | 19 | 0 | 0.74 | 0.74 |
+| MRF/DBN | 900 | 166 | 46 | 42 | 3 | 0.68 | 0.68 |
+| MRF/Grid | 668 | 158 | 54 | 26 | 3 | 0.59 | 0.60 |
+| MRF/Linkage | 618 | 67 | 12 | 14 | 7 | 0.46 | 0.54 |
+| PB/PB25 | 1830 | 299 | 0 | 67 | 193 | 0.22 | 0.32 |
+| MaxSAT 2024 | 1075 | 2 | 1 | 0 | 1 | - | - |
+
+CVPR/SceneDecomp and MRF/ProteinFolding have no step with an integer gap.
+Most steps have none: the two rows alone are satisfiable at zero cost, since
+the literals the conflict fixed are free in the two-row system. Where there
+is a gap, CG already closes most of it, and its strength comes from the
+weakening: dropping the reason's true literals before dividing lowers the
+degree so that division rounds in its favour; MIR on the unweakened reason is
+much weaker. All 193 PB steps where MIR wins are on one instance
+(`linearized_pebbling_..._layeredfan`, +16% of the gap); the other six PB
+instances never. **MIR is not worth building.**
+
+*Gurobi by cut class.* 87 instances (3 per evalgm subfamily, 10 each from PB25
+and MaxSAT 2024, among those HiGHS solves in 30 s), the LP from
+`--write-lp` with every variable declared binary. Gurobi 13, one thread,
+presolve, heuristics and symmetry off, node limit 1 (0 skips the root cut
+loop), 120 s, one cut class at a time. Instances where the class alone lifts
+the root bound by at least 1 over no cuts, and the median share of the
+default cuts' gain:
+
+| family | n | default | MIR | zero-half | clique | Gomory |
+|---|---:|---:|---|---|---|---|
+| CFN/Auction | 3 | 3 | 0 | 3 · 0.94 | 3 · 1.06 | 3 · 0.53 |
+| CFN/SPOT5 | 3 | 3 | 0 | 3 · 0.81 | 3 · 1.00 | 3 · 0.78 |
+| CFN/ProteinDesign | 3 | 2 | 0 | 2 · 1.45 | 0 | 0 |
+| CP/AMaze | 3 | 3 | 0 | 3 · 0.76 | 3 · 0.90 | 3 · 0.52 |
+| MRF/DBN | 3 | 3 | 0 | 3 · 0.88 | 0 | 3 · 0.03 |
+| MRF/Grid | 3 | 3 | 0 | 2 · 1.08 | 0 | 3 · 0.41 |
+| MRF/Linkage | 3 | 3 | 0 | 3 · 1.00 | 0 | 3 · 0.94 |
+| MRF/ProteinFolding | 3 | 3 | 0 | 3 · 1.82 | 0 | 3 · 1.82 |
+| CVPR/Matching | 1 | 1 | 0 | 1 · 0.26 | 0 | 0 |
+| MaxCSP/Coloring | 3 | 1 | 0 | 1 · 1.05 | 0 | 1 · 0.90 |
+| MaxSAT 2024 | 8 | 5 | 1 · 0.00 | 5 · 1.00 | 3 · 0.76 | 4 · 0.94 |
+| PB/PB25 | 10 | 4 | 4 · 0.55 | 3 · 0.67 | 2 · 0.19 | 4 · 0.96 |
+
+No class moves Pedigree, Warehouse, CELAR, GeomSurf, SceneDecomp,
+Segmentation, ImageAlignment, QCP, BlackHole, Langford or the other CP
+families. 29 runs hit the time limit (bound at the limit); two MaxSAT protein
+instances ran out of memory. A share above 1 means the class alone beat
+Gurobi's default mix. Gurobi separates against the fractional optimum, so
+these are upper estimates of what VAC can use. Zero-half is the broadest
+family (every subfamily with a root gap); clique cuts pay on set-packing
+structure (Auction 55k → 83k at the root, SPOT5, AMaze, some MaxSAT); MIR only
+on PB, where Gomory matches it. Order adopted: clique rows, then zero-half
+rows (or probing, BOUND_QUALITY §8.4), then the fixpoint experiments.

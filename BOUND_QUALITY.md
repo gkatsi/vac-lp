@@ -1032,6 +1032,12 @@ no closed form as there is for the knapsack, but it is cheap:
 The supports are those of conflict rows, so the solve is small. Whether it
 pays is the open question, and it has an offline answer first:
 
+**Measured 2026-10-08: not worth building.** Where two rows have an integer
+gap at all, the solver's CG step (weaken the reason's true literals, divide,
+add, saturate) already closes 46-74% of it on the WCSP families, and MIR adds
+almost nothing; its only gains are on one PB instance (NOTEBOOK.md, "Pricing
+cut families"). The method, for the record:
+
 **Measure the ceiling offline.** Dump `(D, E, reduced costs on their
 support)` at each resolution, or only at the final aggregate. In Python,
 compute per step: the two-row LP bound; the bound with the CG row we derive
@@ -1048,6 +1054,12 @@ limit 0, with one cut class enabled at a time (MIR, zero-half, clique,
 Gomory). The root bound per class against the LP optimum says which family
 can move which instance family. It overestimates what we can get, because
 Gurobi separates against the fractional optimum, which VAC does not have.
+
+Done 2026-10-08 (NOTEBOOK.md, "Pricing cut families"): zero-half moves every
+subfamily that has a root gap (Auction, SPOT5, ProteinDesign, AMaze, DBN,
+Grid, Linkage, ProteinFolding, Coloring, MaxSAT, PB); clique cuts move
+Auction, SPOT5, AMaze and some MaxSAT, matching the default cuts there; MIR
+moves only PB.
 
 ### 8.3 Clique rows
 
@@ -1152,10 +1164,11 @@ the relative-interior rule is the closest, and the Augmenting DAG algorithm
 
 ### 8.7 Order
 
-1. The two-row dump with its offline ceiling (§8.1), and Gurobi by cut class
-   (§8.2). Neither changes the solver.
-2. The two fixpoint experiments (§8.5), the best-of-k first.
-3. Single failed-literal probing (§8.4) or clique rows (§8.3), by what step 1
-   shows.
+1. ~~The two-row dump (§8.1) and Gurobi by cut class (§8.2)~~, done
+   2026-10-08: MIR dropped.
+2. Clique rows (§8.3).
+3. Zero-half rows, or single failed-literal probing for the same reasoning
+   (§8.4).
+4. The two fixpoint experiments (§8.5), the best-of-k first.
 
 Speed of propagation is in `PERF_FINDINGS.md`.
