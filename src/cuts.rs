@@ -1196,7 +1196,10 @@ fn resolve(
         }
         let saturated = buf.slacks.is_empty() && buf.saturate()?;
         if ctx.record {
-            let row = buf.expanded(ctx, read)?;
+            // Proof-only work, left off the tick count: a budget or a restart
+            // schedule reading it would stop a run with proof logging at a
+            // different point.
+            let row = buf.expanded(ctx, &mut 0)?;
             let derivation = Derivation {
                 conflict: previous,
                 saturate_conflict: resolved == 0 && saturate_conflict,

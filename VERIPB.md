@@ -224,7 +224,9 @@ state. Both are bugs to fix at their source.
 Keep proof-only work off normal runs. Proof-only vectors, maps, rendered
 strings, and denominator-clearing helpers should be populated only when proof
 logging or certificate collection is active, unless the data is also needed by
-normal solving.
+normal solving. Proof-only work is not charged to ticks either: a tick budget
+and the restart schedule read the count, so a charge for it would stop a run
+with proof logging at a different bound than the same run without.
 
 Keep solver algorithms readable. Put proof-specific arithmetic and rendering in
 focused helpers (`src/prooflog.rs`, `vac::emit_prooflog`, and nearby helper
