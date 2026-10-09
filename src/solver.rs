@@ -508,8 +508,9 @@ struct Decomposition {
 
 /// A constraint learned by integer conflict analysis (§9.5).
 struct LearnedEntry {
-    /// Its matrix row, or `None` for one kept for the proof only, whose terms
-    /// are the public id's `IgnoredBoxRow`.
+    /// Its matrix row, or `None` for one kept for the proof only: a step of a
+    /// later row's derivation, defined by its derivation alone. Its public row
+    /// reads `0 ≥ 0`.
     internal: Option<ConstraintId>,
     public: ConstraintId,
     /// How it follows from earlier rows, when recorded.
@@ -1991,13 +1992,14 @@ impl Solver {
                 Placement::ProofOnly => {
                     self.public_to_internal_constraint.push(None);
                     self.public_box_constraint.push(Some(IgnoredBoxRow {
-                        terms: row.terms,
-                        rhs: row.rhs,
+                        terms: Vec::new(),
+                        rhs: 0,
                         is_equality: false,
                     }));
                     None
                 }
                 Placement::Restart | Placement::Row(_) => {
+                    let row = row.expect("a row of the model has terms");
                     let id = ConstraintId(self.constraints.len() as u32);
                     match placement {
                         Placement::Row(c) => debug_assert_eq!(c, id, "rows join in order"),
@@ -2048,6 +2050,7 @@ impl Solver {
             let public = entry.public;
             let row = LearnedConstraint {
                 id: public,
+                stated: entry.internal.is_some(),
                 terms: &terms,
                 rhs,
                 derivation: &derivation,

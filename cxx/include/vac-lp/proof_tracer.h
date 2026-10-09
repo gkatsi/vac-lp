@@ -25,7 +25,9 @@
 // With a cut mode other than `restart`, the analysis resolves step by step and
 // reports every intermediate constraint, in order, each citing the one before.
 // Only the last of a chain is a row of the model; the others are kept for the
-// proof only and their `dual_multiplier` is 0.
+// proof only and their `dual_multiplier` is 0. Such an intermediate constraint
+// is not stated (`row.stated` is false, `terms` is empty): it is what its
+// derivation derives, and the constraint accessors read it as `0 >= 0`.
 //
 // The methods are called from inside `solve()` and from the call that removes
 // the rows (`modify_constraint`, `decompose_slack`). An exception thrown by one

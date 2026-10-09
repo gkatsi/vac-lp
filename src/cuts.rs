@@ -38,8 +38,9 @@
 //! weakened on its non-divisible literals that are not falsified (partially, by
 //! the remainder), divided by the pivot's coefficient and saturated again; the
 //! resolvent is saturated after each addition. Every resolvent is recorded as a
-//! learned constraint for the proof, citing the one before it; only the last
-//! enters the model, and the analysis's direction starts from it. Saturation
+//! learned constraint for the proof by its derivation alone, citing the one
+//! before it; only the last enters the model and is stated, and the analysis's
+//! direction starts from it. Saturation
 //! caps literal coefficients only and needs the constraint to be over literals:
 //! once a surplus variable enters the resolvent, the resolvent is saturated
 //! again only after the surplus is substituted back, at the end.
@@ -262,22 +263,25 @@ impl<R: Copy> Derivation<R> {
     }
 }
 
-/// A learned row as the caller sees it: `Σ a_j x_j ≥ rhs` under a fresh
-/// public constraint id, and how it follows from rows the caller knows.
+/// A learned constraint as the caller sees it, under a fresh public constraint
+/// id, and how it follows from rows the caller knows. A row of the model is
+/// `Σ a_j x_j ≥ rhs` (`stated`); a step of a later row's derivation is defined
+/// by its derivation alone, and `terms` is then empty and `rhs` 0.
 #[derive(Clone, Copy, Debug)]
 pub struct LearnedConstraint<'a> {
     pub id: ConstraintId,
+    pub stated: bool,
     pub terms: &'a [(VarId, i64)],
     pub rhs: i64,
     pub derivation: &'a Derivation,
 }
 
 impl LearnedConstraint<'_> {
-    /// VeriPB lines that derive the row and state it, to be written
-    /// consecutively: the `pol` steps of [`Derivation::veripb_pols`], then an
-    /// `ia` line stating the row, checked against the last of them (a `rup`
-    /// line for a row derived from nothing, which every point satisfies). The
-    /// row's id in the proof is that last line's. Variable `VarId(j)` is
+    /// VeriPB lines that derive the constraint, to be written consecutively:
+    /// the `pol` steps of [`Derivation::veripb_pols`], then, for a stated row,
+    /// an `ia` line stating it, checked against the last of them (a `rup` line
+    /// for a row derived from nothing, which every point satisfies). The
+    /// constraint's id in the proof is that last line's. Variable `VarId(j)` is
     /// `x{j+1}`.
     pub fn veripb_lines(
         &self,
@@ -289,6 +293,9 @@ impl LearnedConstraint<'_> {
             .into_iter()
             .map(|prog| format!("pol {prog};"))
             .collect();
+        if !self.stated && !lines.is_empty() {
+            return Some(lines);
+        }
         let statement = veripb_row(self.terms, self.rhs);
         if lines.is_empty() {
             lines.push(format!("rup {statement} ;"));
@@ -337,13 +344,15 @@ pub enum Placement {
     /// Added to the matrix as this row during the solve, with its multiplier.
     Row(ConstraintId),
     /// Kept out of the model: a step of a later row's derivation, recorded for
-    /// the proof.
+    /// the proof by its derivation alone.
     ProofOnly,
 }
 
 /// A constraint a solve learned.
 pub struct PendingRow {
-    pub row: LearnedRow,
+    /// `None` for a step of a later row's derivation: the analysis holds it
+    /// with its slacks, never as a row over the variables.
+    pub row: Option<LearnedRow>,
     pub derivation: Option<Derivation<CutRow>>,
     pub placement: Placement,
 }
@@ -385,7 +394,7 @@ impl LearnedRows {
         }
         self.seen.insert(row.clone());
         self.pending.push(PendingRow {
-            row,
+            row: Some(row),
             derivation,
             placement: Placement::Restart,
         });
@@ -396,7 +405,7 @@ impl LearnedRows {
     /// the matrix as row `c`, the others are kept for the proof.
     pub fn add_chain(
         &mut self,
-        chain: impl IntoIterator<Item = (LearnedRow, Option<Derivation<CutRow>>)>,
+        chain: impl IntoIterator<Item = (Option<LearnedRow>, Option<Derivation<CutRow>>)>,
         c: ConstraintId,
     ) {
         for (row, derivation) in chain {
@@ -408,7 +417,8 @@ impl LearnedRows {
         }
         let last = self.pending.last_mut().expect("a chain has a resolvent");
         last.placement = Placement::Row(c);
-        self.seen.insert(last.row.clone());
+        self.seen
+            .insert(last.row.clone().expect("the last resolvent is a row"));
     }
 }
 
@@ -651,14 +661,6 @@ impl CutBuffers {
             terms,
             rhs: rhs as i64,
         })
-    }
-
-    /// The constraint with its surpluses substituted back, as a row.
-    fn expanded(&mut self, ctx: &CutContext<'_>, read: &mut u64) -> Option<LearnedRow> {
-        self.add_slack_rows(ctx, 1, read)?;
-        let row = self.row(1);
-        self.add_slack_rows(ctx, -1, read)?;
-        row
     }
 
     /// Start from the violated side of the conflicting row. Returns whether
@@ -1070,7 +1072,7 @@ pub(crate) fn analyze_integer(
     groups: &mut Propagators,
     ticks: &mut TickCounter,
     first: usize,
-    chain: &mut Vec<(LearnedRow, Option<Derivation<CutRow>>)>,
+    chain: &mut Vec<(Option<LearnedRow>, Option<Derivation<CutRow>>)>,
 ) -> Option<LearnedRow> {
     crate::trace_scope!("integer_analysis");
     let mut read = ctx.matrix.row_len(conflict_c) as u64;
@@ -1101,7 +1103,7 @@ fn resolve(
     groups: &mut Propagators,
     ticks: &mut TickCounter,
     first: usize,
-    chain: &mut Vec<(LearnedRow, Option<Derivation<CutRow>>)>,
+    chain: &mut Vec<(Option<LearnedRow>, Option<Derivation<CutRow>>)>,
     read: &mut u64,
 ) -> Option<LearnedRow> {
     let conflict_surplus = buf.seed(conflict_c, kind, ctx)?;
@@ -1196,10 +1198,6 @@ fn resolve(
         }
         let saturated = buf.slacks.is_empty() && buf.saturate()?;
         if ctx.record {
-            // Proof-only work, left off the tick count: a budget or a restart
-            // schedule reading it would stop a run with proof logging at a
-            // different point.
-            let row = buf.expanded(ctx, &mut 0)?;
             let derivation = Derivation {
                 conflict: previous,
                 saturate_conflict: resolved == 0 && saturate_conflict,
@@ -1208,7 +1206,7 @@ fn resolve(
                 divisor: 1,
             };
             previous = Some((CutRow::Learned(first + chain.len()), false));
-            chain.push((row, Some(derivation)));
+            chain.push((None, Some(derivation)));
         }
         resolved += 1;
     }
@@ -1249,13 +1247,13 @@ fn resolve(
         + u8::from(max < row.rhs) * LearnedKind::VIOLATED;
     match chain.last_mut() {
         Some((last, derivation)) => {
-            *last = row.clone();
+            *last = Some(row.clone());
             if let Some(derivation) = derivation {
                 derivation.saturate |= saturated;
                 derivation.divisor = divisor;
             }
         }
-        None => chain.push((row.clone(), None)),
+        None => chain.push((Some(row.clone()), None)),
     }
     Some(row)
 }

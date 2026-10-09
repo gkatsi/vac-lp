@@ -7016,3 +7016,57 @@ family (every subfamily with a root gap); clique cuts pay on set-packing
 structure (Auction 55k → 83k at the root, SPOT5, AMaze, some MaxSAT); MIR only
 on PB, where Gomory matches it. Order adopted: clique rows, then zero-half
 rows (or probing, BOUND_QUALITY §8.4), then the fixpoint experiments.
+
+### Clique rows from probing; a learning loop; proof logging moved the bound (2026-10-09)
+
+**Clique rows as preprocessing** (cluster run `cliques-20261008-201221-e5467c1e`,
+345 instances; prototype `experiments/2026-10-directions/cliques/cliques.py`,
+`summary-cluster.py`, `summary-cluster.txt`). Edges from single rows
+(syntactic) or from probing every literal to bound consistency; cliques by a
+greedy cover or by an edge cover (a budgeted Bron–Kerbosch in the common
+neighbourhood of each uncovered edge). HiGHS's 120 s MIP gives the reference.
+
+| family | best variant | median gap closed (LP / off / last) | bound × plain (LP / off / last) |
+|---|---|---|---|
+| CFN/Auction (99) | probe-edges | 1.00 / 1.00 / 0.99 | 1.79 / 1.77 / 1.63 |
+| CFN/SPOT5 (12) | probe-edges | 0.97 / 0.95 / 0.66 | 1.61 / 1.46 / 1.27 |
+| MaxSAT 2024 (99) | probe-* off, syn-drop last | — | 1.19 / 1.16 off; 1.06 last |
+| PB25 (99) | probe-edges | — | 1.04 / 1.01 / 1.01 |
+
+Syntactic edges find nothing on any WCSP family (exclusions come only through
+the marginal rows); Grid, DBN, CELAR get no cliques. Dropping the covered
+two-literal rows helps (syn-drop beats syn-keep). No bound above HiGHS's best
+solution.
+
+**`--cut-mode always` looped** (fixed 317c7bb1). Most "last" timeouts were not
+slowness: every iteration learned a row and took no step, θ never fell. The
+conflict was on a learned row's `≤` side; the analysis read its allowance, the
+slack was substituted back, the row was satisfied, and the pass found the same
+conflict again, deriving a weaker variant each time (degree +12 per row,
+largest coefficient a sixth of it, so saturation never caps it). Workaround:
+after such a pass, a conflict not on the new row goes to LP analysis directly.
+On the sweep's 345 models (2e10 ticks): 32 bounds up, 5 down, runs ending at
+the budget 16 → 2; all 37 moved bounds VeriPB-verified. The real fix is a slack
+kept as a bounded integer variable, so the learned row stays falsified.
+
+**Proof logging changed the bound** (fixed d6d2e513). The expansion of each
+intermediate resolvent for the proof was charged to ticks; the restart cap and
+the tick budget read them. PB24-lp4l: 2634.32585 without, 2634.33224 with.
+After the fix, bound and ticks agree on all 345 models. A second divergence
+remains: an overflowing expansion abandons the analysis only when recording.
+The expansion itself is unnecessary for intermediate resolvents (the `pol`
+steps suffice, as RoundingSat logs them); removing it removes both.
+
+**Learned rows that read a `≤` side's allowance, after the loop fix** (sample
+above, `kinds/results.tsv`, old binary e5467c1e against 317c7bb1). The old
+counts are dominated by the loop, as the 2026-10-07 counts may have been:
+
+| corpus | rows old → fixed | read a `≤` side | not violated |
+|---|---:|---:|---:|
+| MaxSAT 2024 | 162,039 → 9,284 | 97 % → 46 % | 97 % → 30 % |
+| PB25 | 61,042 → 12,052 | 83 % → 17 % | 82 % → 10 % |
+| Auction | 10,213 → 10,162 | 2 % → 1 % | 1 % → 1 % |
+
+Other WCSP families: none. 43 of 61 PB and 50 of 77 MaxSAT instances that learn
+rows learn some; two `judgment-aggregation` instances hold 3,470 of MaxSAT's
+4,313.

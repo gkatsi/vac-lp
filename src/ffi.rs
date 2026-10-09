@@ -129,6 +129,9 @@ pub mod bridge {
     /// its derivation that are not lists (proof_tracer.h).
     struct LearnedRowFfi {
         id: u32,
+        /// Whether the row is stated (`terms`, `rhs`): false for a step of a
+        /// later row's derivation, which is what its derivation derives.
+        stated: bool,
         rhs: i64,
         has_conflict: bool,
         conflict: RowRefFfi,
@@ -453,6 +456,7 @@ impl crate::cuts::ProofTracer for CxxTracer {
         };
         let learned = LearnedRowFfi {
             id: row.id.0,
+            stated: row.stated,
             rhs: row.rhs,
             has_conflict,
             conflict,

@@ -3001,9 +3001,9 @@ pub fn emit_prooflog(
 
     // ---- learned rows (§9.5), in the order they were learned ----
     // Each is derived by the `pol`s of its derivation, which cite model rows
-    // and earlier learned constraints, and stated by `ia` as the solver holds
-    // it. A removed one is `0 ≥ 0`. A learned row in the matrix then stands
-    // for its `≥` row.
+    // and earlier learned constraints; a row in the matrix is then stated by
+    // `ia` as the solver holds it. A removed one is `0 ≥ 0`. A learned row in
+    // the matrix then stands for its `≥` row.
     let mut learned_ids: Vec<usize> = Vec::with_capacity(learned.len());
     for (index, entry) in learned.iter().enumerate() {
         let id = match entry.derivation {
@@ -3029,10 +3029,14 @@ pub fn emit_prooflog(
                 for prog in &pols {
                     from = Some(w.pol(prog)?);
                 }
-                let body = veripb_row(entry.terms, entry.rhs);
-                match from {
-                    Some(from) => w.implied(&body, from)?,
-                    None => w.rup(&body)?,
+                match (from, entry.row) {
+                    // A step of a later row's derivation is what its `pol`s
+                    // derive; the analysis never holds it as a row.
+                    (Some(from), None) => from,
+                    (Some(from), Some(_)) => {
+                        w.implied(&veripb_row(entry.terms, entry.rhs), from)?
+                    }
+                    (None, _) => w.rup(&veripb_row(entry.terms, entry.rhs))?,
                 }
             }
         };

@@ -152,8 +152,12 @@ In the cut modes that resolve as RoundingSat does (`retry`, `level`,
 derived the same way from the one before it (its `conflict`) and one reason.
 Saturation is VeriPB's `s`, written where the analysis saturated: after a
 reason's row and after its division, after the conflicting row, and after the
-final sum. Only the last of a chain is a model row; the others are stated by
-`ia` and cited by id like it, but carry no multiplier. They are recorded only
+final sum. Only the last of a chain is a model row and is stated by `ia`; the
+others are not stated at all, as RoundingSat does: each is what its last `pol`
+derives, cited by that line's id, with no multiplier. The analysis never holds
+them in the variables of the model (a `<=` side's slack stays in until the
+end), and restating them would be proof-only work that can fail where the
+analysis does not. They are recorded only
 when the derivations are, so with recording off a solve learns the last row
 alone, and the public ids that follow differ.
 
@@ -178,7 +182,8 @@ other row.
   `add_constraint` draws from, so later derivations cite it by id rather than
   repeating its own derivation, and `dual_multiplier(id)` reads it. It cannot
   be modified or decomposed. So does each proof-only intermediate constraint,
-  reported in order before the row it leads to; its multiplier reads 0.
+  reported in order before the row it leads to; it is not stated (empty terms,
+  `stated` false), its constraint reads `0 >= 0` and its multiplier 0.
 - A derivation cites only rows the caller knows: a constraint (a model row or
   a learned row) or a chain equality of a decomposed row. Rows the solver
   derives for propagation (nested supports, merged equivalences) are never
@@ -188,7 +193,8 @@ other row.
 - `LearnedConstraint::veripb_lines` renders the derivation as VeriPB lines,
   given the caller's proof id for each cited row. The `pol` steps refer to each
   other by relative ids (`-1`, `-2`, ...), so the lines need only be written
-  consecutively; the closing `ia` line states the row, and its id is the row's.
+  consecutively; the closing `ia` line states a model row, and its id is the
+  row's. An unstated constraint's id is its last `pol` line's.
   `write_prooflog` renders its learned rows the same way.
 
 ## Infeasibility

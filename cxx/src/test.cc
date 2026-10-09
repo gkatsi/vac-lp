@@ -444,9 +444,17 @@ struct Linear {
     }
 };
 
-static Linear cited_row(const vac_lp::Solver& solver, const RowRefFfi& row) {
+// What an unstated learned constraint derives, by id.
+using Derived = std::map<uint32_t, Linear>;
+
+static Linear cited_row(const vac_lp::Solver& solver, const Derived& unstated,
+                        const RowRefFfi& row) {
     assert(row.chain_index == UINT32_MAX);
     Linear out;
+    if (auto it = unstated.find(row.constraint); it != unstated.end()) {
+        assert(!row.le_side);
+        return it->second;
+    }
     int64_t sign = row.le_side ? -1 : 1;
     for (size_t k = 0; k < solver.constraint_num_terms(row.constraint); ++k) {
         LinearTermFfi t = solver.constraint_term(row.constraint, k);
@@ -481,17 +489,19 @@ struct RecordingTracer : vac_lp::ProofTracer {
     }
 };
 
-// Replay a traced derivation; it must give the row the solver states.
-static void check_derivation(const vac_lp::Solver& solver, const TracedRow& t) {
+// Replay a traced derivation; it must give the row the solver states. An
+// unstated constraint is recorded as derived for the rows that cite it.
+static void check_derivation(const vac_lp::Solver& solver, Derived& unstated,
+                             const TracedRow& t) {
     Linear derived;
     if (t.row.has_conflict) {
-        derived.add(cited_row(solver, t.row.conflict), 1);
+        derived.add(cited_row(solver, unstated, t.row.conflict), 1);
         if (t.row.saturate_conflict) derived.saturate();
     }
     for (const DerivationStepFfi& step : t.steps) {
         Linear s;
         if (step.base > 0) {
-            Linear row = cited_row(solver, step.row);
+            Linear row = cited_row(solver, unstated, step.row);
             if (step.saturate_row) row.saturate();
             s.add(row, step.base);
         }
@@ -510,6 +520,11 @@ static void check_derivation(const vac_lp::Solver& solver, const TracedRow& t) {
         it = it->second == 0 ? derived.coeff.erase(it) : std::next(it);
     if (t.row.saturate) derived.saturate();
     if (t.row.divisor > 1) derived.divide(t.row.divisor);
+    if (!t.row.stated) {
+        assert(t.terms.empty());
+        unstated[t.row.id] = derived;
+        return;
+    }
     Linear stated;
     for (const LinearTermFfi& term : t.terms) stated.coeff[term.var] += term.coefficient;
     stated.rhs = t.row.rhs;
@@ -545,7 +560,8 @@ static void test_proof_tracer() {
         solver->solve();
         assert_rational(solver->lower_bound(), 1, 1, "learned row passes the LP optimum");
         assert(!learned_rows.empty());
-        for (const TracedRow& t : learned_rows) check_derivation(*solver, t);
+        Derived unstated;
+        for (const TracedRow& t : learned_rows) check_derivation(*solver, unstated, t);
         RationalFfi m = solver->dual_multiplier(learned_rows.back().row.id);
         assert(m.num > 0);
 
