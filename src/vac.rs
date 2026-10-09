@@ -4134,6 +4134,11 @@ pub fn vac_with_stats(
                 } else if conflict_c.0 >= groups.first_learned_row() {
                     stats.conflicts_on_old_row += 1;
                 }
+                // The pass after a learned row the trail satisfied, which ran
+                // to find the conflict that row causes, found one elsewhere:
+                // the row changed nothing, and analysing again by cutting
+                // planes can derive a variant of it indefinitely.
+                let learned_in_vain = last_learned.is_some_and(|c| c != conflict_c);
                 last_learned = None;
                 queue.set_learned_last(propagation.learned_last, u32::MAX);
 
@@ -4200,8 +4205,9 @@ pub fn vac_with_stats(
                     }};
                 }
                 let in_analysis = propagation.cuts.in_analysis();
-                let integer_first = propagation.cuts == CutMode::Always
-                    || (propagation.cuts == CutMode::Level && integer_level);
+                let integer_first = (propagation.cuts == CutMode::Always
+                    || (propagation.cuts == CutMode::Level && integer_level))
+                    && !learned_in_vain;
                 // A learned row that the trail violates is the conflict: the
                 // direction is analysed from it. One whose derivation read a
                 // slack's upper bound is usually satisfied here, because the
@@ -4217,7 +4223,8 @@ pub fn vac_with_stats(
                     queue.set_learned_last(propagation.learned_last, u32::MAX);
                     stats.conflicts_on_new_row += 1;
                 }
-                let integer_tried = integer_first;
+                // After a row learned in vain, not by the fallbacks either.
+                let integer_tried = integer_first || learned_in_vain;
                 let ca_result = {
                     let mut conflict_ctx = ConflictContext {
                         matrix: current!().matrix,
