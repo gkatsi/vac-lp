@@ -383,6 +383,14 @@ impl<'a> PbpWriter<'a> {
         Ok(self.next_id)
     }
 
+    /// Write a complete line that derives one constraint (`pol …;`, `red …;`,
+    /// `rup …;`), returning its assigned constraint id.
+    pub(crate) fn line(&mut self, line: &str) -> io::Result<usize> {
+        writeln!(self.w, "{line}")?;
+        self.next_id += 1;
+        Ok(self.next_id)
+    }
+
     /// Write an `ia {constraint} : {from} ;` line (VeriPB checks that
     /// constraint `from` implies it), returning its assigned constraint id.
     pub(crate) fn implied(&mut self, constraint: &str, from: usize) -> io::Result<usize> {

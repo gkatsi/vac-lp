@@ -1483,9 +1483,21 @@ fn proof_tracer_receives_checkable_learned_rows_in(mode: CutMode) {
     s.solve();
     assert_eq!(s.lower_bound(), r(1));
 
-    let (id, lines) = traced.borrow().learned[0].clone();
-    assert_eq!(traced.borrow().learned.len(), 1);
-    assert_eq!(id.0, 2, "a learned row takes the next public id");
+    // The proof defines the slacks the derivation reads, each side a
+    // constraint of its own, before the row.
+    let n = traced.borrow().learned.len();
+    let (id, _) = traced.borrow().learned[n - 1].clone();
+    assert_eq!(
+        id.0 as usize,
+        1 + n,
+        "a learned row takes the next public id"
+    );
+    let lines: Vec<String> = traced
+        .borrow()
+        .learned
+        .iter()
+        .flat_map(|(_, l)| l.clone())
+        .collect();
     assert!(
         s.dual_multiplier(id) > r(0),
         "the bound rests on the learned row"
@@ -1505,11 +1517,12 @@ fn proof_tracer_receives_checkable_learned_rows_in(mode: CutMode) {
     );
     s.modify_constraint(c0, &[(r_, 3), (q, 1)], 1, false)
         .unwrap();
-    assert_eq!(traced.borrow().deleted, vec![id]);
+    let ids: Vec<_> = traced.borrow().learned.iter().map(|(id, _)| *id).collect();
+    assert_eq!(traced.borrow().deleted, ids);
     assert_eq!(s.dual_multiplier(id), r(0));
     // Solving again learns the row anew, under a new id.
     s.solve();
     assert_eq!(s.lower_bound(), r(1));
-    assert_eq!(traced.borrow().learned.len(), 2);
-    assert_eq!(traced.borrow().learned[1].0.0, 3);
+    assert_eq!(traced.borrow().learned.len(), 2 * n);
+    assert_eq!(traced.borrow().learned[2 * n - 1].0.0 as usize, 1 + 2 * n);
 }

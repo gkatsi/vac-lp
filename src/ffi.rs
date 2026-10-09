@@ -138,6 +138,13 @@ pub mod bridge {
         saturate_conflict: bool,
         saturate: bool,
         divisor: i64,
+        /// Whether the derivation reads a slack, which the fields above cannot
+        /// describe: only `veripb` does.
+        slacks: bool,
+        /// The VeriPB lines deriving the constraint, one per line, a cited row
+        /// written `@c` (its `>=` side), `@c<` (an equality's `<=` side) or
+        /// `@c#k` (chain equality `k` of decomposed row `c`).
+        veripb: String,
     }
 
     unsafe extern "C++" {
@@ -463,6 +470,19 @@ impl crate::cuts::ProofTracer for CxxTracer {
             saturate_conflict: derivation.saturate_conflict,
             saturate: derivation.saturate,
             divisor: derivation.divisor,
+            slacks: derivation.has_slacks(),
+            veripb: row
+                .veripb_lines(|r, le| {
+                    Some(match r {
+                        crate::cuts::RowRef::Constraint(c) if le => format!("@{}<", c.0),
+                        crate::cuts::RowRef::Constraint(c) => format!("@{}", c.0),
+                        crate::cuts::RowRef::DecompositionChain { constraint, index } => {
+                            format!("@{}#{index}", constraint.0)
+                        }
+                    })
+                })
+                .map(|lines| lines.join("\n"))
+                .unwrap_or_default(),
         };
         if let Err(error) = self
             .tracer

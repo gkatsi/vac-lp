@@ -431,6 +431,13 @@ pub mod costs {
     /// Explanation: α per row of a combination added to the direction (the
     /// row entries themselves are priced by conflict analysis). Uncalibrated.
     pub const NESTED_EXPLAIN_ALPHA: u64 = 2;
+    /// Bound consistency on a learned row's slack form: α per literal and
+    /// slack term, one trail or slack lookup each. Uncalibrated.
+    pub const SLACK_ROWS_SCAN_ALPHA: u64 = 3;
+    /// Explaining a slack form's propagation: α per row of the combination
+    /// added to the direction (the row entries themselves are priced by
+    /// conflict analysis). Uncalibrated.
+    pub const SLACK_ROWS_EXPLAIN_ALPHA: u64 = 2;
     /// Rows merged modulo equivalences, finding the two-literal rows and the
     /// candidates: α per matrix entry read, a union-find lookup each.
     /// Uncalibrated.

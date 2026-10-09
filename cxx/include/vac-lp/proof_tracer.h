@@ -22,6 +22,16 @@
 // decomposed row `constraint`. A step with `base == 0` and no axioms is
 // omitted from the sum.
 //
+// A derivation that reads a row's slack `s = a·x − b` as an integer variable
+// (`row.slacks`) is not described by the fields above. `row.veripb` holds
+// every derivation as VeriPB lines, one constraint each, consecutive: a cited
+// row is written `@c` (its `>=` side), `@c<` (an equality's `<=` side) or
+// `@c#k` (chain equality `k` of the decomposed row `c`), to be replaced by its
+// id in the caller's proof; the lines refer to each other by relative ids, and
+// the constraint's id is the last line's. A slack is written in binary over
+// fresh variables `s<c>b<k>`, introduced by the lines of an unstated
+// constraint that defines it (`red`).
+//
 // With a cut mode other than `restart`, the analysis resolves step by step and
 // reports every intermediate constraint, in order, each citing the one before.
 // Only the last of a chain is a row of the model; the others are kept for the

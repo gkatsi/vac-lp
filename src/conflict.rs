@@ -21,7 +21,7 @@ use crate::ticks::{
         CA_TRAIL_SCAN_ALPHA, RESOLUTION_ALPHA, RESOLUTION_BETA,
     },
 };
-use crate::trail::{PropagationKind, Reason, Trail};
+use crate::trail::{Entry, PropagationKind, Reason, Trail};
 
 const NO_INTRODUCER: u32 = u32::MAX;
 
@@ -655,7 +655,10 @@ enum ReasonTarget<'a> {
         /// Set when the explanation reads an inequality's `≤` side (§9.4).
         read_le_side: &'a mut bool,
     },
-    Cut(&'a mut CutBuffers),
+    Cut(
+        &'a mut CutBuffers,
+        &'a std::collections::HashMap<ConstraintId, usize>,
+    ),
 }
 
 impl<'a> ReasonRows<'a> {
@@ -670,13 +673,14 @@ impl<'a> ReasonRows<'a> {
         rc: &'a ReducedCosts,
         ticks: &'a mut TickCounter,
         buf: &'a mut CutBuffers,
+        slack_defs: &'a std::collections::HashMap<ConstraintId, usize>,
     ) -> Self {
         ReasonRows {
             matrix,
             trail,
             rc,
             wall: 0,
-            target: ReasonTarget::Cut(buf),
+            target: ReasonTarget::Cut(buf, slack_defs),
             pivot: None,
             ticks,
             entries: 0,
@@ -691,7 +695,7 @@ impl<'a> ReasonRows<'a> {
     /// Whether the rows are summed into a learned row with integer weights
     /// rather than into an LP direction.
     pub fn is_cut(&self) -> bool {
-        matches!(self.target, ReasonTarget::Cut(_))
+        matches!(self.target, ReasonTarget::Cut(..))
     }
 
     /// The trail being analysed.
@@ -713,8 +717,17 @@ impl<'a> ReasonRows<'a> {
     pub fn coeff(&self, j: VarId) -> ActiveScalar {
         match &self.target {
             ReasonTarget::Direction { dir, .. } => dir.coeff(j),
-            ReasonTarget::Cut(buf) => buf.coeff_scalar(j),
+            ReasonTarget::Cut(buf, _) => buf.coeff_scalar(j),
         }
+    }
+
+    /// The coefficient of `j` in row `c` of the matrix, 0 when absent.
+    pub fn row_coeff(&mut self, c: ConstraintId, j: VarId) -> i64 {
+        self.entries += self.matrix.row_len(c) as u64;
+        self.matrix
+            .row(c)
+            .find(|&(k, _)| k == j)
+            .map_or(0, |(_, a)| a)
     }
 
     /// The tick counter, for the propagator's own work.
@@ -737,9 +750,9 @@ impl<'a> ReasonRows<'a> {
     pub fn add_row(&mut self, c: ConstraintId, weight: ActiveScalar, mark: bool) -> Option<()> {
         let (dir, marked) = match &mut self.target {
             ReasonTarget::Direction { dir, marked, .. } => (&mut **dir, &mut **marked),
-            ReasonTarget::Cut(buf) => {
+            ReasonTarget::Cut(buf, defs) => {
                 self.entries += self.matrix.row_len(c) as u64;
-                return buf.add_reason_row(self.matrix, c, weight);
+                return buf.add_reason_row(self.matrix, defs, c, weight);
             }
         };
         for (k, a_k) in self.matrix.row(c) {
@@ -1152,7 +1165,71 @@ pub(crate) fn analyze_conflict_with_buffers(
         "ca_trail_scan",
         items = walked
     );
-    for j in trail.iter_rev_above(walk_from) {
+    for pos in (walk_from.min(trail.len())..trail.len()).rev() {
+        let j = match trail.entry_at(pos) {
+            Entry::Lit(j, _) => j,
+            Entry::Bound(bound) => {
+                // A bound on a slack the direction reads at that bound (a
+                // lower bound under a negative slack coefficient, an upper
+                // bound under a positive one): resolve it through the rows
+                // that pushed it.
+                let sigma = dir.slack_coeff(bound.row);
+                if sigma == zero || (sigma < zero) != bound.lower {
+                    continue;
+                }
+                let Reason::Propagated {
+                    constraint: e_id,
+                    kind: PropagationKind::Family { family, rule, data },
+                    antecedent_end,
+                } = *trail.bound_reason(pos)
+                else {
+                    continue;
+                };
+                if rc.blocked_constraint(e_id) {
+                    continue;
+                }
+                crate::trace_scope!("ca_resolve_slack");
+                crate::debug_eprintln!(
+                    "[CA] slack(C{}) {} {}: resolve via C{} sigma={}",
+                    bound.row.0,
+                    if bound.lower { ">=" } else { "<=" },
+                    bound.value,
+                    e_id.0,
+                    sigma
+                );
+                let mut reason = ReasonRows {
+                    matrix,
+                    trail,
+                    rc,
+                    wall: *wall,
+                    target: ReasonTarget::Direction {
+                        dir: &mut *dir,
+                        marked: &mut buffers.marked,
+                        read_le_side: &mut buffers.read_le_side,
+                    },
+                    // No variable is the pivot; the cutoff still applies.
+                    pivot: Some((VarId(u32::MAX), antecedent_end)),
+                    ticks,
+                    entries: 0,
+                };
+                let explained =
+                    groups.explain_slack(e_id, family, rule, data, bound.row, sigma, &mut reason);
+                let entries = reason.entries;
+                charge_span!(
+                    ticks,
+                    RESOLUTION_ALPHA * entries + RESOLUTION_BETA,
+                    "conflict_resolution",
+                    items = entries
+                );
+                if explained.is_none() {
+                    return ConflictAnalysisResult::Abort;
+                }
+                debug_assert!(dir.slack_coeff(bound.row) == zero, "the slack must cancel");
+                buffers.diagnostics.resolutions += 1;
+                resolution_progress = true;
+                continue;
+            }
+        };
         let c_j = dir.coeff[j.0 as usize];
         if c_j == zero {
             continue;

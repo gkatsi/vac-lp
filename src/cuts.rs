@@ -10,40 +10,46 @@
 //! solution satisfies and the current assignment violates. Learned as a row,
 //! the next pass meets it as an ordinary LP conflict.
 //!
-//! Only bound propagations on rows of the model are resolved. Virtual seeds,
-//! the root closure and every other reason stay in the derived constraint as
-//! literals, so it follows from the rows alone. A `≤` side is a hypothesis,
-//! not a constraint: the row exceeds its right-hand side by at most `u` only
-//! because more would cost theta. So the row's surplus `s = a·x − b` stays a
-//! variable (a non-negative integer), the hypothesis is its upper bound
-//! `s ≤ u`, and it is substituted back at the end. Division by `d` keeps a
-//! constraint valid over non-negative integer variables; weakening a literal
-//! uses only its Boolean domain.
+//! Bound propagations on rows of the model, propagations a family explains,
+//! and slack bounds are resolved. Virtual seeds, the root closure and every
+//! other reason stay in the derived constraint as literals, so it follows from
+//! the rows alone.
+//!
+//! The slack `s = a·x − b` of an inequality row is an integer variable in
+//! `[0, U]`, `U = Σ max(a, 0) − b`. A `≤` side is a bound on it: the
+//! allowance inside a theta level (the row exceeds its right-hand side by at
+//! most `u` only because more would cost theta) or an upper bound on the trail;
+//! a `≥` side that read a raised lower bound reads `s ≥ l`. Such a reason
+//! enters with its slack, `s − a·x ≥ −b` or `a·x − s ≥ b`, and so does a
+//! learned row's slack form (see [`crate::slack_rows`]). The resolvent carries
+//! the slacks as variables under every rule: a slack term the pivot's
+//! coefficient does not divide is weakened with `U` or rounded up by the
+//! division, and saturation reads `U − s` for a negative slack coefficient. At
+//! the end the resolvent is divided by the gcd of its coefficients, its slack
+//! form kept for propagation, and each slack substituted out; the row is then
+//! saturated and divided again.
 //!
 //! With certificate collection on, each learned row carries its derivation
-//! ([`CutDerivation`]) for the proof log. Every resolved reason becomes one
-//! cutting-planes step over the model's rows: a `≥` side is the row with its
-//! weakened literals cancelled by literal axioms, divided by the pivot's
-//! coefficient. A `≤` side's surplus substituted back makes the same step
-//! `(p − 1)` times the row's `≥` side plus literal axioms, divided by `p`; that
-//! division mixes the reason's literals with the surplus's before rounding, so
-//! it agrees with dividing the reason first only when every literal the reason
-//! keeps has a coefficient divisible by `p`. A `≤`-side reason therefore
-//! weakens a falsified literal it keeps down to a multiple of `p`.
+//! ([`Derivation`]) for the proof log. VeriPB has 0/1 variables only, so the
+//! proof writes each slack in binary over fresh variables, introduced by the
+//! two sides of its definition (`red`, [`SlackDefinition`]), which are learned
+//! constraints of their own. Every resolved reason becomes one cutting-planes
+//! step: the reason with its weakened terms cancelled by literal axioms (for a
+//! slack, axioms on its bits), divided by the pivot's coefficient. VeriPB
+//! rounds each bit's coefficient on its own, to at most the slack's rounded
+//! coefficient times the bit's weight; literal axioms on the bits raise each to
+//! exactly that, so the proof derives the constraint the analysis holds.
 //!
 //! The analysis runs in one of two modes ([`CutMode`]). In the restart mode it
 //! resolves the whole conflict, learns the result as a row and stops the solve
 //! so that the next one prices it. In the modes inside the analysis it follows
 //! RoundingSat's conflict analysis step by step: each reason is saturated,
-//! weakened on its non-divisible literals that are not falsified (partially, by
+//! weakened on its non-divisible terms that are not falsified (partially, by
 //! the remainder), divided by the pivot's coefficient and saturated again; the
 //! resolvent is saturated after each addition. Every resolvent is recorded as a
 //! learned constraint for the proof by its derivation alone, citing the one
 //! before it; only the last enters the model and is stated, and the analysis's
-//! direction starts from it. Saturation
-//! caps literal coefficients only and needs the constraint to be over literals:
-//! once a surplus variable enters the resolvent, the resolvent is saturated
-//! again only after the surplus is substituted back, at the end.
+//! direction starts from it.
 
 use crate::conflict::ReasonRows;
 use crate::model::{ConstraintId, VarId};
@@ -51,11 +57,12 @@ use crate::propagation::{ConflictKind, NO_LE_SIDE};
 use crate::propagator::Propagators;
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
+use crate::slack_rows::{SlackForm, SlackFormRef};
 use crate::sparse::ConstraintMatrix;
 use crate::stamp::StampSet;
 use crate::ticks::TickCounter;
 use crate::ticks::costs::CUT_ALPHA;
-use crate::trail::{PropagationKind, Reason, Trail};
+use crate::trail::{Entry, NO_SLACK_BOUND, PropagationKind, Reason, Trail};
 
 /// Coefficients and right-hand sides beyond this abandon the analysis.
 const MAX_MAGNITUDE: i128 = 1 << 62;
@@ -131,46 +138,379 @@ pub enum RowRef {
     },
 }
 
-/// One resolved reason of a derivation: `(base · row + Σ amount · literal) /
-/// pivot`, where `row` is the cited row's `≥` side, or its `≤` side (an
-/// equality's) when `le_side`. With `saturate_row` the row is saturated before
-/// the literal axioms are added (`base` is then 1), and with `saturate` the
-/// quotient is saturated.
+/// Names the bits of a slack in the proof. VeriPB has 0/1 variables only, so a
+/// slack `0 ≤ s ≤ U` is written in binary over fresh variables, introduced by
+/// the definition of its `≥` side ([`SlackDefinition`]) and named after that
+/// constraint.
+pub trait BitName {
+    /// The name of bit `k` of the slack the constraint `self` defines.
+    fn bit_name(&self, k: usize) -> String;
+}
+
+impl BitName for CutRow {
+    fn bit_name(&self, k: usize) -> String {
+        match self {
+            CutRow::Learned(i) => format!("s{i}b{k}"),
+            CutRow::Row(c) => format!("r{}b{k}", c.0),
+        }
+    }
+}
+
+impl BitName for RowRef {
+    fn bit_name(&self, k: usize) -> String {
+        match self {
+            RowRef::Constraint(c) => format!("s{}b{k}", c.0),
+            RowRef::DecompositionChain { constraint, index } => {
+                format!("s{}c{index}b{k}", constraint.0)
+            }
+        }
+    }
+}
+
+/// The weights of the bits of a slack with upper bound `bound`: `1, 2, …,
+/// 2^(m−2)` and, for the top bit, `bound − (2^(m−1) − 1)`, so that all bits set
+/// is `bound` and every value between 0 and `bound` is a sum of weights.
+pub fn slack_bit_weights(bound: i64) -> Vec<i128> {
+    let u = i128::from(bound.max(0));
+    let m = (128 - u.leading_zeros()) as usize;
+    let mut weights: Vec<i128> = (0..m).map(|k| 1i128 << k).collect();
+    if let Some(top) = weights.last_mut() {
+        *top = u - ((1i128 << (m - 1)) - 1);
+    }
+    weights
+}
+
+/// A slack in a derivation: the bits introduced by the definition `bits`,
+/// and the slack's upper bound `bound`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlackRef<R = RowRef> {
+    pub bits: R,
+    pub bound: i64,
+}
+
+/// `amount` times `s ≥ 0`, or `U − s ≥ 0` when `complement`: weakening a
+/// slack term on `U − s` (on `s`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlackAxiom<R = RowRef> {
+    pub slack: SlackRef<R>,
+    pub complement: bool,
+    pub amount: i64,
+}
+
+/// A slack term across a division or a saturation: `before` times `s` (or
+/// `U − s` when `complement`) became `after` times it. The proof writes the
+/// slack in binary, and VeriPB rounds each bit's coefficient on its own, to at
+/// most `after` times the bit's weight; literal axioms raise each to that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlackRounding<R = RowRef> {
+    pub slack: SlackRef<R>,
+    pub complement: bool,
+    pub before: i64,
+    pub after: i64,
+}
+
+/// The slack terms of a constraint that was saturated at `degree`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saturation<R = RowRef> {
+    pub degree: i64,
+    pub slacks: Vec<SlackRounding<R>>,
+}
+
+impl<R> Default for Saturation<R> {
+    fn default() -> Self {
+        Self {
+            degree: 0,
+            slacks: Vec::new(),
+        }
+    }
+}
+
+/// One side of the definition of the slack `s = a·x − b` of row `row`
+/// (`terms`, `rhs`), in binary: `a·x − s ≥ b`, or `s − a·x ≥ −b` when
+/// `le_side`. The `≥` side introduces the bits, and `slack.bits` is it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlackDefinition<R = RowRef> {
+    pub row: R,
+    pub terms: Vec<(VarId, i64)>,
+    pub rhs: i64,
+    pub le_side: bool,
+    pub slack: SlackRef<R>,
+}
+
+/// One resolved reason of a derivation: `(base · row + Σ times · extra + Σ
+/// amount · literal + Σ amount · slack bound) / pivot`, where `row` is the cited
+/// row's `≥` side, or its `≤` side (an equality's) when `le_side`. With
+/// `saturate_row` the rows are saturated before the axioms are added, and with
+/// `saturate` the quotient is saturated. The slack records say how each
+/// saturation and the division treated the slack terms.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DerivationStep<R = RowRef> {
     pub row: R,
     pub le_side: bool,
     pub base: i64,
+    /// Rows added to `row`, with multipliers.
+    pub extra: Vec<(R, i64)>,
     pub saturate_row: bool,
+    pub row_saturation: Saturation<R>,
     /// Literal axioms `x ≥ 0` (`true`) or `~x ≥ 0` (`false`), with multipliers.
     pub axioms: Vec<(VarId, bool, i64)>,
+    pub slack_axioms: Vec<SlackAxiom<R>>,
     pub pivot: i64,
+    pub division: Vec<SlackRounding<R>>,
     pub saturate: bool,
+    pub saturation: Saturation<R>,
     /// How many times the step enters the learned row.
     pub times: i64,
 }
 
-/// How a learned row follows from earlier rows by cutting planes: the
-/// conflicting row's violated side (none when it cancels; saturated first
-/// when `saturate_conflict`), plus each step `times` times, saturated when
-/// `saturate`, then divided by `divisor`. No slack variable appears: a `≤`
-/// side's surplus is substituted back before the derivation is recorded.
+impl<R> DerivationStep<R> {
+    /// The step `row` alone, once, before anything is added to it.
+    pub fn of_row(row: R, le_side: bool, times: i64) -> Self {
+        DerivationStep {
+            row,
+            le_side,
+            base: 1,
+            extra: Vec::new(),
+            saturate_row: false,
+            row_saturation: Saturation::default(),
+            axioms: Vec::new(),
+            slack_axioms: Vec::new(),
+            pivot: 1,
+            division: Vec::new(),
+            saturate: false,
+            saturation: Saturation::default(),
+            times,
+        }
+    }
+}
+
+/// How a learned constraint follows from earlier rows by cutting planes: the
+/// conflicting row's violated side, if any, plus `conflict_extra` (saturated first when
+/// `saturate_conflict`), plus each step `times` times, saturated when
+/// `saturate`, divided by `divisor`, plus the rows of `substitution`, which
+/// substitute out each slack, then saturated when `row_saturate` and divided
+/// by `row_divisor`. Or, when `definition` is set, one side of a
+/// slack's definition, which the proof introduces rather than derives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Derivation<R = RowRef> {
     /// The cited row, and whether its `≤` side (an equality's).
     pub conflict: Option<(R, bool)>,
+    pub conflict_extra: Vec<(R, i64)>,
     pub saturate_conflict: bool,
+    pub conflict_saturation: Saturation<R>,
     pub steps: Vec<DerivationStep<R>>,
     pub saturate: bool,
+    pub saturation: Saturation<R>,
     pub divisor: i64,
+    pub substitution: Vec<(R, i64)>,
+    pub row_saturate: bool,
+    pub row_divisor: i64,
+    pub definition: Option<SlackDefinition<R>>,
+}
+
+impl<R> Default for Derivation<R> {
+    fn default() -> Self {
+        Derivation {
+            conflict: None,
+            conflict_extra: Vec::new(),
+            saturate_conflict: false,
+            conflict_saturation: Saturation::default(),
+            steps: Vec::new(),
+            saturate: false,
+            saturation: Saturation::default(),
+            divisor: 1,
+            substitution: Vec::new(),
+            row_saturate: false,
+            row_divisor: 1,
+            definition: None,
+        }
+    }
+}
+
+/// `x{j+1}`, or `~x{j+1}` when `negated`.
+fn literal(j: VarId, negated: bool) -> String {
+    let negation = if negated { "~" } else { "" };
+    format!("{negation}x{}", j.0 + 1)
+}
+
+/// `token`, times `times` when that is not 1.
+fn scaled(token: String, times: impl Into<i128>) -> String {
+    let times = times.into();
+    if times == 1 {
+        token
+    } else {
+        format!("{token} {times} *")
+    }
+}
+
+/// A reverse-Polish sum built term by term.
+struct Rpn(String);
+
+impl Rpn {
+    fn new() -> Self {
+        Rpn(String::new())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Add `term` to the sum.
+    fn add(&mut self, term: &str) {
+        if self.0.is_empty() {
+            self.0.push_str(term);
+        } else {
+            self.0.push(' ');
+            self.0.push_str(term);
+            self.0.push_str(" +");
+        }
+    }
+
+    /// Apply a postfix operator (`s`, `2 d`) to the sum.
+    fn apply(&mut self, op: &str) {
+        self.0.push(' ');
+        self.0.push_str(op);
+    }
+}
+
+/// Add each of `rows`, cited by `row_id` (its `≥` side), times its multiplier.
+fn add_rows<R: Copy, D: std::fmt::Display>(
+    rpn: &mut Rpn,
+    rows: &[(R, i64)],
+    row_id: &mut impl FnMut(R, bool) -> Option<D>,
+) -> Option<()> {
+    for &(r, times) in rows {
+        rpn.add(&scaled(row_id(r, false)?.to_string(), times));
+    }
+    Some(())
+}
+
+/// How VeriPB rounded a slack's bit coefficients.
+#[derive(Clone, Copy)]
+enum Round {
+    Divide(i128),
+    Saturate(i128),
+}
+
+impl<R: Copy + BitName> SlackRef<R> {
+    /// Add `coeff · w_k` of each bit `k`, complemented when `complement`.
+    fn add_bits(&self, rpn: &mut Rpn, complement: bool, coeff: impl Fn(i128) -> i128) {
+        for (k, w) in slack_bit_weights(self.bound).into_iter().enumerate() {
+            let amount = coeff(w);
+            if amount > 0 {
+                let name = self.bits.bit_name(k);
+                let bit = if complement { format!("~{name}") } else { name };
+                rpn.add(&scaled(bit, amount));
+            }
+        }
+    }
+}
+
+impl<R: Copy + BitName> SlackRounding<R> {
+    /// Raise each bit's coefficient from what VeriPB's `round` left to
+    /// `after` times its weight.
+    fn raise(&self, rpn: &mut Rpn, round: Round) {
+        let (before, after) = (i128::from(self.before), i128::from(self.after));
+        self.slack.add_bits(rpn, self.complement, |w| {
+            let left = match round {
+                Round::Divide(p) => -((-(before * w)).div_euclid(p)),
+                Round::Saturate(degree) => (before * w).min(degree),
+            };
+            debug_assert!(after * w >= left, "VeriPB rounds a bit above the analysis");
+            after * w - left
+        });
+    }
+}
+
+impl<R: Copy + BitName> Saturation<R> {
+    /// `s`, and the raise of each slack's bits.
+    fn apply(&self, rpn: &mut Rpn) {
+        rpn.apply("s");
+        for slack in &self.slacks {
+            slack.raise(rpn, Round::Saturate(i128::from(self.degree)));
+        }
+    }
+}
+
+impl<R: Copy + BitName> SlackDefinition<R> {
+    /// The VeriPB lines that introduce this side. The bits are defined from
+    /// the top: `y_k` is set when `s − Σ_{i>k} w_i y_i ≥ w_k`. With `r_k = s −
+    /// Σ_{i≥k} w_i y_i`, the line for `0 ≤ r_k` is introduced by redundance
+    /// with `y_k = 0` (which leaves `0 ≤ r_{k+1}`), and the line for `r_k ≤
+    /// 2^k − 1` with `y_k = 1` (which leaves `r_{k+1} ≤ 2^(k+1) − 1`); the
+    /// first is the row itself at the top. `0 ≤ r_0` is the `≥` side and
+    /// `r_0 ≤ 0` the `≤` side: the `≥` side's lines run down to it, and the `≤`
+    /// side is the one line after them.
+    fn veripb_lines(&self) -> Vec<String> {
+        let weights = slack_bit_weights(self.slack.bound);
+        let side = |negate: bool, through: usize| {
+            let sign = if negate { -1 } else { 1 };
+            let mut row = String::new();
+            for &(j, a) in &self.terms {
+                row.push_str(&format!("{:+} x{} ", sign * a, j.0 + 1));
+            }
+            for (k, w) in weights.iter().enumerate().skip(through) {
+                row.push_str(&format!(
+                    "{:+} {} ",
+                    -i128::from(sign) * w,
+                    self.slack.bits.bit_name(k)
+                ));
+            }
+            row
+        };
+        let rhs = i128::from(self.rhs);
+        if weights.is_empty() {
+            // `s = 0`: the row, and `a·x ≤ b`, which every point satisfies.
+            let negate = self.le_side;
+            let rhs = if negate { -rhs } else { rhs };
+            return vec![format!("rup {}>= {rhs} ;", side(negate, 0))];
+        }
+        let low = |k: usize| {
+            format!(
+                "red {}>= {rhs} : {} -> 0 ;",
+                side(false, k),
+                self.slack.bits.bit_name(k)
+            )
+        };
+        let high = |k: usize| {
+            format!(
+                "red {}>= {} : {} -> 1 ;",
+                side(true, k),
+                -rhs - ((1i128 << k) - 1),
+                self.slack.bits.bit_name(k)
+            )
+        };
+        if self.le_side {
+            return vec![high(0)];
+        }
+        let mut lines = Vec::with_capacity(2 * weights.len());
+        for k in (0..weights.len()).rev() {
+            lines.push(low(k));
+            if k > 0 {
+                lines.push(high(k));
+            }
+        }
+        lines
+    }
 }
 
 impl<R: Copy> Derivation<R> {
+    /// The derivation of one side of a slack's definition.
+    pub fn of_definition(definition: SlackDefinition<R>) -> Self {
+        Derivation {
+            definition: Some(definition),
+            ..Derivation::default()
+        }
+    }
+
     /// The same derivation with every cited row mapped by `f`.
     pub fn map_rows<S>(&self, mut f: impl FnMut(R) -> S) -> Derivation<S> {
+        let f = &mut f;
         Derivation {
             conflict: self.conflict.map(|(r, le)| (f(r), le)),
+            conflict_extra: map_list(&self.conflict_extra, f),
             saturate_conflict: self.saturate_conflict,
+            conflict_saturation: map_saturation(&self.conflict_saturation, f),
             steps: self
                 .steps
                 .iter()
@@ -178,88 +518,183 @@ impl<R: Copy> Derivation<R> {
                     row: f(s.row),
                     le_side: s.le_side,
                     base: s.base,
+                    extra: map_list(&s.extra, f),
                     saturate_row: s.saturate_row,
+                    row_saturation: map_saturation(&s.row_saturation, f),
                     axioms: s.axioms.clone(),
+                    slack_axioms: s
+                        .slack_axioms
+                        .iter()
+                        .map(|a| SlackAxiom {
+                            slack: map_slack(&a.slack, f),
+                            complement: a.complement,
+                            amount: a.amount,
+                        })
+                        .collect(),
                     pivot: s.pivot,
+                    division: map_roundings(&s.division, f),
                     saturate: s.saturate,
+                    saturation: map_saturation(&s.saturation, f),
                     times: s.times,
                 })
                 .collect(),
             saturate: self.saturate,
+            saturation: map_saturation(&self.saturation, f),
             divisor: self.divisor,
+            substitution: map_list(&self.substitution, f),
+            row_saturate: self.row_saturate,
+            row_divisor: self.row_divisor,
+            definition: self.definition.as_ref().map(|d| SlackDefinition {
+                row: f(d.row),
+                terms: d.terms.clone(),
+                rhs: d.rhs,
+                le_side: d.le_side,
+                slack: map_slack(&d.slack, f),
+            }),
         }
     }
+}
 
-    /// The VeriPB `pol` programs that derive the row, in order, the last one
-    /// deriving the learned row itself. `row_id(row, le_side)` names a cited
-    /// row's constraint in the caller's proof; the programs refer to each other
-    /// by relative ids (`-k`), so they are written consecutively. `None` when
-    /// `row_id` has no id for a cited row; no program when the row is the sum
-    /// of nothing, `0 ≥ 0`.
-    pub fn veripb_pols(
+fn map_slack<R: Copy, S>(s: &SlackRef<R>, f: &mut impl FnMut(R) -> S) -> SlackRef<S> {
+    SlackRef {
+        bits: f(s.bits),
+        bound: s.bound,
+    }
+}
+
+fn map_roundings<R: Copy, S>(
+    r: &[SlackRounding<R>],
+    f: &mut impl FnMut(R) -> S,
+) -> Vec<SlackRounding<S>> {
+    r.iter()
+        .map(|r| SlackRounding {
+            slack: map_slack(&r.slack, f),
+            complement: r.complement,
+            before: r.before,
+            after: r.after,
+        })
+        .collect()
+}
+
+fn map_saturation<R: Copy, S>(s: &Saturation<R>, f: &mut impl FnMut(R) -> S) -> Saturation<S> {
+    Saturation {
+        degree: s.degree,
+        slacks: map_roundings(&s.slacks, f),
+    }
+}
+
+fn map_list<R: Copy, S>(rows: &[(R, i64)], f: &mut impl FnMut(R) -> S) -> Vec<(S, i64)> {
+    rows.iter().map(|&(r, t)| (f(r), t)).collect()
+}
+
+impl<R> Derivation<R> {
+    /// Whether the derivation reads a slack: defines one, or cites, rounds or
+    /// substitutes out a slack term. Only such a derivation needs
+    /// [`Derivation::veripb_lines`]'s binary encoding; the others are
+    /// combinations of rows and literal axioms.
+    pub fn has_slacks(&self) -> bool {
+        self.definition.is_some()
+            || !self.conflict_extra.is_empty()
+            || !self.conflict_saturation.slacks.is_empty()
+            || !self.saturation.slacks.is_empty()
+            || !self.substitution.is_empty()
+            || self.steps.iter().any(|step| {
+                !step.extra.is_empty()
+                    || !step.slack_axioms.is_empty()
+                    || !step.division.is_empty()
+                    || !step.row_saturation.slacks.is_empty()
+                    || !step.saturation.slacks.is_empty()
+            })
+    }
+}
+
+impl<R: Copy + BitName> Derivation<R> {
+    /// The VeriPB lines that derive the constraint, in order, the last one
+    /// deriving the constraint itself: `pol` steps, or the lines that
+    /// introduce a slack's definition. `row_id(row, le_side)` names a cited
+    /// row's constraint in the caller's proof; the `pol` steps refer to each
+    /// other by relative ids (`-k`), so the lines are written consecutively.
+    /// `None` when `row_id` has no id for a cited row; no line when the
+    /// constraint is the sum of nothing, `0 ≥ 0`.
+    pub fn veripb_lines<D: std::fmt::Display>(
         &self,
-        mut row_id: impl FnMut(R, bool) -> Option<i64>,
+        mut row_id: impl FnMut(R, bool) -> Option<D>,
     ) -> Option<Vec<String>> {
-        fn scaled(token: String, times: i64) -> String {
-            if times == 1 {
-                token
-            } else {
-                format!("{token} {times} *")
-            }
+        if let Some(definition) = &self.definition {
+            return Some(definition.veripb_lines());
         }
-        let mut pols = Vec::with_capacity(self.steps.len() + 1);
+        let row_id = &mut row_id;
+        let mut lines = Vec::with_capacity(self.steps.len() + 1);
         // Steps written, and the multiplier of each in the sum.
         let mut written: Vec<i64> = Vec::with_capacity(self.steps.len());
         for step in &self.steps {
-            let mut terms = Vec::new();
+            let mut rpn = Rpn::new();
             if step.base > 0 {
-                let mut row = row_id(step.row, step.le_side)?.to_string();
-                if step.saturate_row {
-                    row.push_str(" s");
-                }
-                terms.push(scaled(row, step.base));
+                rpn.add(&scaled(
+                    row_id(step.row, step.le_side)?.to_string(),
+                    step.base,
+                ));
+            }
+            add_rows(&mut rpn, &step.extra, row_id)?;
+            if step.saturate_row {
+                step.row_saturation.apply(&mut rpn);
             }
             for &(k, positive, amount) in &step.axioms {
-                let negation = if positive { "" } else { "~" };
-                terms.push(scaled(format!("{negation}x{}", k.0 + 1), amount));
+                rpn.add(&scaled(literal(k, !positive), amount));
             }
-            if terms.is_empty() {
+            for axiom in &step.slack_axioms {
+                axiom
+                    .slack
+                    .add_bits(&mut rpn, axiom.complement, |w| i128::from(axiom.amount) * w);
+            }
+            if rpn.is_empty() {
                 continue;
             }
-            let mut prog = crate::prooflog::render_sum(&terms);
             if step.pivot > 1 {
-                prog.push_str(&format!(" {} d", step.pivot));
+                rpn.apply(&format!("{} d", step.pivot));
+                for slack in &step.division {
+                    slack.raise(&mut rpn, Round::Divide(i128::from(step.pivot)));
+                }
             }
             if step.saturate {
-                prog.push_str(" s");
+                step.saturation.apply(&mut rpn);
             }
-            pols.push(prog);
+            lines.push(format!("pol {};", rpn.0));
             written.push(step.times);
         }
-        let mut sum = Vec::with_capacity(written.len() + 1);
-        if let Some((r, le)) = self.conflict {
-            let mut row = row_id(r, le)?.to_string();
-            if self.saturate_conflict {
-                row.push_str(" s");
+        let mut rpn = Rpn::new();
+        if self.conflict.is_some() || !self.conflict_extra.is_empty() {
+            if let Some((r, le)) = self.conflict {
+                rpn.add(&row_id(r, le)?.to_string());
             }
-            sum.push(row);
+            add_rows(&mut rpn, &self.conflict_extra, row_id)?;
+            if self.saturate_conflict {
+                self.conflict_saturation.apply(&mut rpn);
+            }
         }
         let n = written.len() as i64;
         for (k, &times) in written.iter().enumerate() {
-            sum.push(scaled((k as i64 - n).to_string(), times));
+            rpn.add(&scaled((k as i64 - n).to_string(), times));
         }
-        if sum.is_empty() {
-            return Some(pols);
+        if rpn.is_empty() {
+            return Some(lines);
         }
-        let mut prog = crate::prooflog::render_sum(&sum);
         if self.saturate {
-            prog.push_str(" s");
+            self.saturation.apply(&mut rpn);
         }
+        // The divisor divides every slack coefficient, so each bit's exactly.
         if self.divisor > 1 {
-            prog.push_str(&format!(" {} d", self.divisor));
+            rpn.apply(&format!("{} d", self.divisor));
         }
-        pols.push(prog);
-        Some(pols)
+        add_rows(&mut rpn, &self.substitution, row_id)?;
+        if self.row_saturate {
+            rpn.apply("s");
+        }
+        if self.row_divisor > 1 {
+            rpn.apply(&format!("{} d", self.row_divisor));
+        }
+        lines.push(format!("pol {};", rpn.0));
+        Some(lines)
     }
 }
 
@@ -278,21 +713,16 @@ pub struct LearnedConstraint<'a> {
 
 impl LearnedConstraint<'_> {
     /// VeriPB lines that derive the constraint, to be written consecutively:
-    /// the `pol` steps of [`Derivation::veripb_pols`], then, for a stated row,
-    /// an `ia` line stating it, checked against the last of them (a `rup` line
+    /// the lines of [`Derivation::veripb_lines`], then, for a stated row, an
+    /// `ia` line stating it, checked against the last of them (a `rup` line
     /// for a row derived from nothing, which every point satisfies). The
     /// constraint's id in the proof is that last line's. Variable `VarId(j)` is
-    /// `x{j+1}`.
-    pub fn veripb_lines(
+    /// `x{j+1}`; a slack's bits are named by [`BitName`].
+    pub fn veripb_lines<D: std::fmt::Display>(
         &self,
-        row_id: impl FnMut(RowRef, bool) -> Option<i64>,
+        row_id: impl FnMut(RowRef, bool) -> Option<D>,
     ) -> Option<Vec<String>> {
-        let mut lines: Vec<String> = self
-            .derivation
-            .veripb_pols(row_id)?
-            .into_iter()
-            .map(|prog| format!("pol {prog};"))
-            .collect();
+        let mut lines = self.derivation.veripb_lines(row_id)?;
         if !self.stated && !lines.is_empty() {
             return Some(lines);
         }
@@ -357,6 +787,10 @@ pub struct PendingRow {
     pub placement: Placement,
 }
 
+/// A chain of constraints one analysis recorded, in order: slack definitions,
+/// resolvents kept for the proof, and the learned row last.
+pub type Chain = Vec<(Option<LearnedRow>, Option<Derivation<CutRow>>)>;
+
 /// The constraints a solve learned, which the solver logs once it returns, and
 /// every row learned before, so that the same row is not learned twice.
 #[derive(Default)]
@@ -367,6 +801,9 @@ pub struct LearnedRows {
     pub record: bool,
     /// The position in the solver's log of the first pending constraint.
     pub first_index: usize,
+    /// The position in the solver's log of the definition of each slack the
+    /// proof has defined (its `≥` side; the `≤` side follows it).
+    pub(crate) slack_defs: std::collections::HashMap<ConstraintId, usize>,
 }
 
 impl LearnedRows {
@@ -374,6 +811,7 @@ impl LearnedRows {
     pub fn forget(&mut self) {
         self.pending.clear();
         self.seen.clear();
+        self.slack_defs.clear();
     }
 
     /// The position in the solver's log the next constraint will take.
@@ -386,27 +824,49 @@ impl LearnedRows {
         self.seen.contains(row)
     }
 
-    /// Record `row` for the solver to add after the solve. Returns whether it
-    /// is new.
-    pub fn offer(&mut self, row: LearnedRow, derivation: Option<Derivation<CutRow>>) -> bool {
-        if self.seen.contains(&row) {
-            return false;
+    /// Record `chain`, whose last entry is the row learned, for the solver to
+    /// add after the solve; the others are kept for the proof. Returns whether
+    /// the row is new (and records nothing when it is not).
+    pub fn offer(
+        &mut self,
+        chain: impl IntoIterator<Item = (Option<LearnedRow>, Option<Derivation<CutRow>>)>,
+    ) -> bool {
+        let start = self.pending.len();
+        self.push_chain(chain);
+        let row = self.pending.last().and_then(|p| p.row.clone());
+        match row {
+            Some(row) if self.pending.len() > start && !self.seen.contains(&row) => {
+                self.pending.last_mut().expect("just pushed").placement = Placement::Restart;
+                self.seen.insert(row);
+                self.register(start);
+                true
+            }
+            _ => {
+                self.pending.truncate(start);
+                false
+            }
         }
-        self.seen.insert(row.clone());
-        self.pending.push(PendingRow {
-            row: Some(row),
-            derivation,
-            placement: Placement::Restart,
-        });
-        true
     }
 
-    /// Record the resolvents of one analysis, in order; the last was added to
-    /// the matrix as row `c`, the others are kept for the proof.
+    /// Record the chain of one analysis, in order; the last was added to the
+    /// matrix as row `c`, the others are kept for the proof.
     pub fn add_chain(
         &mut self,
         chain: impl IntoIterator<Item = (Option<LearnedRow>, Option<Derivation<CutRow>>)>,
         c: ConstraintId,
+    ) {
+        let start = self.pending.len();
+        self.push_chain(chain);
+        let last = self.pending.last_mut().expect("a chain has a resolvent");
+        last.placement = Placement::Row(c);
+        self.seen
+            .insert(last.row.clone().expect("the last resolvent is a row"));
+        self.register(start);
+    }
+
+    fn push_chain(
+        &mut self,
+        chain: impl IntoIterator<Item = (Option<LearnedRow>, Option<Derivation<CutRow>>)>,
     ) {
         for (row, derivation) in chain {
             self.pending.push(PendingRow {
@@ -415,10 +875,24 @@ impl LearnedRows {
                 placement: Placement::ProofOnly,
             });
         }
-        let last = self.pending.last_mut().expect("a chain has a resolvent");
-        last.placement = Placement::Row(c);
-        self.seen
-            .insert(last.row.clone().expect("the last resolvent is a row"));
+    }
+
+    /// Note the slack definitions among the pending constraints from `start`.
+    fn register(&mut self, start: usize) {
+        for k in start..self.pending.len() {
+            if let Some(Derivation {
+                definition:
+                    Some(SlackDefinition {
+                        row: CutRow::Row(e),
+                        le_side: false,
+                        ..
+                    }),
+                ..
+            }) = &self.pending[k].derivation
+            {
+                self.slack_defs.insert(*e, self.first_index + k);
+            }
+        }
     }
 }
 
@@ -432,7 +906,7 @@ pub(crate) struct CutContext<'a> {
     pub(crate) crisp: &'a [Option<bool>],
     /// The `≤`-side allowance of each row at this theta.
     pub(crate) le_allowance: &'a [i64],
-    /// The walk resolves literals above this trail position only.
+    /// The walk resolves entries above this trail position only.
     pub(crate) walk_from: usize,
     /// Rows from this one on are learned rows.
     pub(crate) first_learned_row: u32,
@@ -440,6 +914,32 @@ pub(crate) struct CutContext<'a> {
     pub(crate) linear: bool,
     /// Whether to record the derivation.
     pub(crate) record: bool,
+    /// The slacks the proof has defined ([`LearnedRows::slack_defs`]).
+    pub(crate) slack_defs: &'a std::collections::HashMap<ConstraintId, usize>,
+}
+
+/// A slack term of the derived constraint: `coeff` times the slack of row
+/// `row`, `0 ≤ s ≤ bound`; `bits` is the log position of its definition when
+/// recording.
+#[derive(Clone, Copy, Debug)]
+struct SlackTerm {
+    row: ConstraintId,
+    coeff: i128,
+    bound: i128,
+    bits: usize,
+}
+
+/// A slack term of a reason in normal form: `coeff > 0` times `s`, or times
+/// `U − s` when `complement`; `max` is the most that variable could be when
+/// the reason propagated, as far as the analysis knows.
+#[derive(Clone, Copy, Debug)]
+struct ReasonSlack {
+    row: ConstraintId,
+    complement: bool,
+    coeff: i128,
+    bound: i128,
+    max: i128,
+    bits: usize,
 }
 
 /// Reusable buffers: the derived constraint `Σ c_j x_j + Σ g_i s_i ≥ rhs`.
@@ -448,17 +948,26 @@ pub(crate) struct CutBuffers {
     coeff: Vec<i128>,
     dirty: Vec<VarId>,
     in_dirty: StampSet<u32>,
-    slacks: Vec<(ConstraintId, i128)>,
+    slacks: Vec<SlackTerm>,
     rhs: i128,
-    /// One reason in literal form: variable, negated, coefficient.
+    /// One reason in normal form: its literals (variable, negated,
+    /// coefficient) and its slack terms.
     lits: Vec<(VarId, bool, i128)>,
+    rslacks: Vec<ReasonSlack>,
     /// The derivation, when recorded.
     derivation: Option<Derivation<CutRow>>,
-    /// Whether rows added by a propagator's explanation are recorded, in
-    /// `explained`.
+    /// Whether the derivation is recorded.
     record: bool,
     /// The rows an explanation added since it was last taken, as steps.
     explained: Vec<DerivationStep<CutRow>>,
+    /// The last saturation that changed the constraint, when recorded.
+    saturation: Saturation<CutRow>,
+    /// The position in the solver's log the next constraint recorded takes.
+    log_len: usize,
+    /// The slacks this analysis defined: row, position of its definition.
+    defs: Vec<(ConstraintId, usize)>,
+    /// Their definitions, not yet in the chain.
+    new_defs: Vec<Derivation<CutRow>>,
     /// Whether the derivation so far rounds: a division with a remainder on
     /// the degree, a saturation that lowers a coefficient, or a learned row.
     /// Without any, the constraint is a non-negative combination of the
@@ -468,6 +977,12 @@ pub(crate) struct CutBuffers {
     pub(crate) kind: u8,
     /// Learned rows read as reasons, over all analyses.
     pub(crate) learned_reasons: u64,
+    /// The slack form of the last learned row, when it has slack terms
+    /// (see [`crate::slack_rows`]).
+    pub(crate) slack_form: Option<SlackForm>,
+    /// Whether the trail that produced the last learned row violates its
+    /// slack form.
+    pub(crate) slack_violated: bool,
 }
 
 /// Bits classifying a learned row, for the solve's statistics.
@@ -476,9 +991,9 @@ pub(crate) struct LearnedKind;
 impl LearnedKind {
     /// Its derivation rounds (not a non-negative combination).
     pub(crate) const ROUNDED: u8 = 1;
-    /// Its derivation read a `≤` side's hypothesis on the surplus.
+    /// Its derivation keeps a slack bounded by a `≤` side's allowance.
     pub(crate) const HYPOTHESIS: u8 = 2;
-    /// The trail that produced it violates it.
+    /// The trail that produced it violates it, its slacks substituted out.
     pub(crate) const VIOLATED: u8 = 4;
 }
 
@@ -493,8 +1008,52 @@ fn gcd(mut a: i128, mut b: i128) -> i128 {
     a.abs()
 }
 
+/// `v`, if it is below [`MAX_MAGNITUDE`].
+fn bounded(v: i128) -> Option<i128> {
+    (v.abs() < MAX_MAGNITUDE).then_some(v)
+}
+
+/// The upper bound `U = Σ max(a, 0) − b` of row `e`'s slack, which the box
+/// allows. `None` when it does not fit, or the row cannot hold.
+fn slack_bound(matrix: &ConstraintMatrix, e: ConstraintId, read: &mut u64) -> Option<i128> {
+    *read += matrix.row_len(e) as u64;
+    let top: i128 = matrix.row(e).map(|(_, a)| i128::from(a.max(0))).sum();
+    bounded(top - i128::from(matrix.rhs(e))).filter(|&u| u >= 0)
+}
+
+/// The bounds of row `e`'s slack on the trail: what its row implies through
+/// the literals, its `≤`-side allowance, and the bounds pushed for it.
+fn slack_range(ctx: &CutContext<'_>, e: ConstraintId, bound: i128, read: &mut u64) -> (i128, i128) {
+    *read += ctx.matrix.row_len(e) as u64;
+    let (mut lo, mut hi) = (0i128, 0i128);
+    for (j, a) in ctx.matrix.row(e) {
+        let a = i128::from(a);
+        match value(ctx, j) {
+            Some(true) => {
+                lo += a;
+                hi += a;
+            }
+            Some(false) => {}
+            None => {
+                lo += a.min(0);
+                hi += a.max(0);
+            }
+        }
+    }
+    let rhs = i128::from(ctx.matrix.rhs(e));
+    let mut ub = (hi - rhs).min(bound);
+    if let Some(&u) = ctx.le_allowance.get(e.0 as usize)
+        && u != NO_LE_SIDE
+    {
+        ub = ub.min(i128::from(u));
+    }
+    ub = ub.min(i128::from(ctx.trail.slack_ub(e)));
+    let lb = (lo - rhs).max(0).max(i128::from(ctx.trail.slack_lb(e)));
+    (lb, ub)
+}
+
 impl CutBuffers {
-    fn reset(&mut self, num_vars: usize) {
+    fn reset(&mut self, num_vars: usize, first: usize) {
         if self.coeff.len() < num_vars {
             self.coeff.resize(num_vars, 0);
             self.in_dirty.resize(num_vars);
@@ -508,7 +1067,13 @@ impl CutBuffers {
         self.rhs = 0;
         self.derivation = None;
         self.explained.clear();
+        self.saturation = Saturation::default();
+        self.log_len = first;
+        self.defs.clear();
+        self.new_defs.clear();
         self.rounded = false;
+        self.slack_form = None;
+        self.slack_violated = false;
     }
 
     /// The coefficient of `j`, for a propagator's explanation.
@@ -517,37 +1082,115 @@ impl CutBuffers {
         ActiveScalar::from(self.coeff.get(j.0 as usize).copied().unwrap_or(0) as i64)
     }
 
+    /// The log position of the definition of row `e`'s slack (its `≥` side;
+    /// its `≤` side is the next), defining it when the proof has not yet.
+    /// Only while recording.
+    fn define(
+        &mut self,
+        e: ConstraintId,
+        bound: i128,
+        matrix: &ConstraintMatrix,
+        known: &std::collections::HashMap<ConstraintId, usize>,
+    ) -> usize {
+        if let Some(&k) = known.get(&e) {
+            return k;
+        }
+        if let Some(&(_, k)) = self.defs.iter().find(|&&(r, _)| r == e) {
+            return k;
+        }
+        let k = self.log_len;
+        let terms: Vec<(VarId, i64)> = matrix.row(e).collect();
+        let slack = SlackRef {
+            bits: CutRow::Learned(k),
+            // Below `MAX_MAGNITUDE`.
+            bound: bound as i64,
+        };
+        for le_side in [false, true] {
+            self.new_defs
+                .push(Derivation::of_definition(SlackDefinition {
+                    row: CutRow::Row(e),
+                    terms: terms.clone(),
+                    rhs: matrix.rhs(e),
+                    le_side,
+                    slack,
+                }));
+        }
+        self.log_len += 2;
+        self.defs.push((e, k));
+        k
+    }
+
+    /// Move the definitions made since the last call into `chain`.
+    fn flush_defs(&mut self, chain: &mut Chain) {
+        chain.extend(self.new_defs.drain(..).map(|d| (None, Some(d))));
+    }
+
+    /// The slack row `e` as a derivation cites it, of the slack term whose
+    /// definition is at `bits`: `a·x − s ≥ b` (`le_side` false) or `s − a·x ≥
+    /// −b`. Without recording `bits` is `usize::MAX`, and the row unused.
+    fn definition_row(bits: usize, le_side: bool) -> CutRow {
+        CutRow::Learned(bits.wrapping_add(usize::from(le_side)))
+    }
+
+    fn slack_ref(bits: usize, bound: i128) -> SlackRef<CutRow> {
+        SlackRef {
+            bits: CutRow::Learned(bits),
+            bound: bound as i64,
+        }
+    }
+
     /// Add `weight` times row `c`, for a propagator's explanation. `None` when
-    /// the weight is not an integer, would read an inequality's `≤` side (a
-    /// hypothesis the explanation does not account for), or overflows.
+    /// the weight is not an integer or overflows. A negative weight on an
+    /// inequality adds `|weight|` times its slack's `≤` side `s − a·x ≥ −b`, so
+    /// its slack enters with coefficient `−weight`.
     pub(crate) fn add_reason_row(
         &mut self,
         matrix: &ConstraintMatrix,
+        known: &std::collections::HashMap<ConstraintId, usize>,
         c: ConstraintId,
         weight: ActiveScalar,
     ) -> Option<()> {
         let w = Scalar::floor_toward_zero(weight);
-        if ActiveScalar::from(w) != weight || (w < 0 && !matrix.is_equality(c)) {
+        if ActiveScalar::from(w) != weight {
             return None;
         }
         let w = i128::from(w);
+        let mut top = 0i128;
         for (k, a) in matrix.row(c) {
             self.add(k, w.checked_mul(i128::from(a))?)?;
+            top += i128::from(a.max(0));
         }
         self.add_rhs(w.checked_mul(i128::from(matrix.rhs(c)))?)?;
+        let mut row = (CutRow::Row(c), w < 0);
+        if w < 0 && !matrix.is_equality(c) {
+            let bound = bounded(top - i128::from(matrix.rhs(c))).filter(|&u| u >= 0)?;
+            let bits = self.slack_bits(c, bound, matrix, known);
+            self.add_slack(c, -w, bound, bits)?;
+            row = (Self::definition_row(bits, true), false);
+        }
         if self.record {
-            self.explained.push(DerivationStep {
-                row: CutRow::Row(c),
-                le_side: w < 0,
-                base: 1,
-                saturate_row: false,
-                axioms: Vec::new(),
-                pivot: 1,
-                saturate: false,
-                times: w.abs() as i64,
-            });
+            self.explained
+                .push(DerivationStep::of_row(row.0, row.1, w.abs() as i64));
         }
         Some(())
+    }
+
+    /// The log position of the definition of row `e`'s slack while
+    /// recording, `usize::MAX` otherwise.
+    fn slack_bits(
+        &mut self,
+        e: ConstraintId,
+        bound: i128,
+        matrix: &ConstraintMatrix,
+        known: &std::collections::HashMap<ConstraintId, usize>,
+    ) -> usize {
+        if !self.record {
+            return usize::MAX;
+        }
+        if let Some(t) = self.slacks.iter().find(|t| t.row == e) {
+            return t.bits;
+        }
+        self.define(e, bound, matrix, known)
     }
 
     fn add(&mut self, j: VarId, c: i128) -> Option<()> {
@@ -555,29 +1198,31 @@ impl CutBuffers {
             self.dirty.push(j);
         }
         let slot = &mut self.coeff[j.0 as usize];
-        *slot = slot.checked_add(c).filter(|v| v.abs() < MAX_MAGNITUDE)?;
+        *slot = bounded(slot.checked_add(c)?)?;
         Some(())
     }
 
-    fn add_slack(&mut self, e: ConstraintId, g: i128) -> Option<()> {
-        match self.slacks.iter_mut().find(|(c, _)| *c == e) {
-            Some((_, slot)) => *slot = slot.checked_add(g).filter(|v| v.abs() < MAX_MAGNITUDE)?,
-            None => self.slacks.push((e, g)),
+    fn add_slack(&mut self, e: ConstraintId, g: i128, bound: i128, bits: usize) -> Option<()> {
+        match self.slacks.iter_mut().find(|t| t.row == e) {
+            Some(t) => t.coeff = bounded(t.coeff.checked_add(g)?)?,
+            None => self.slacks.push(SlackTerm {
+                row: e,
+                coeff: g,
+                bound,
+                bits,
+            }),
         }
         Some(())
     }
 
     fn add_rhs(&mut self, r: i128) -> Option<()> {
-        self.rhs = self
-            .rhs
-            .checked_add(r)
-            .filter(|v| v.abs() < MAX_MAGNITUDE)?;
+        self.rhs = bounded(self.rhs.checked_add(r)?)?;
         Some(())
     }
 
-    /// Whether no completion of the assignment satisfies the constraint, the
-    /// surpluses bounded by their hypotheses.
-    fn conflicting(&self, ctx: &CutContext<'_>) -> bool {
+    /// Whether no completion of the assignment satisfies the constraint, each
+    /// slack within its bounds on the trail.
+    fn conflicting(&self, ctx: &CutContext<'_>, read: &mut u64) -> bool {
         let mut max: i128 = 0;
         for &j in &self.dirty {
             let c = self.coeff[j.0 as usize];
@@ -587,24 +1232,29 @@ impl CutBuffers {
                 None => max += c.max(0),
             }
         }
-        for &(e, g) in &self.slacks {
-            if g > 0 {
-                max += g * i128::from(surplus_bound(ctx, e));
+        for t in &self.slacks {
+            if t.coeff != 0 {
+                let (lb, ub) = slack_range(ctx, t.row, t.bound, read);
+                max += t.coeff * if t.coeff > 0 { ub } else { lb };
             }
         }
         max < self.rhs
     }
 
-    /// Saturate the constraint, which has no surplus: cap the coefficient of
-    /// every literal at the degree, the right-hand side once every negative
-    /// coefficient is read as its complement's. Returns whether anything
-    /// changed, or `None` when the degree is not positive.
+    /// Saturate the constraint: cap the coefficient of every literal and every
+    /// slack at the degree, the right-hand side once every negative
+    /// coefficient is read as its complement's (`U − s` for a slack). Returns
+    /// whether anything changed, or `None` when the degree is not positive or
+    /// a value overflows. A change is recorded in `self.saturation`.
     fn saturate(&mut self) -> Option<bool> {
-        debug_assert!(self.slacks.is_empty(), "a surplus cannot be saturated");
         let mut degree = self.rhs;
         for &j in &self.dirty {
             degree -= self.coeff[j.0 as usize].min(0);
         }
+        for t in &self.slacks {
+            degree -= t.coeff.min(0) * t.bound;
+        }
+        let degree = bounded(degree)?;
         if degree <= 0 {
             return None;
         }
@@ -620,15 +1270,41 @@ impl CutBuffers {
                 changed = true;
             }
         }
+        let mut slacks = Vec::new();
+        for t in &mut self.slacks {
+            let before = t.coeff;
+            if t.coeff > degree {
+                t.coeff = degree;
+                changed = true;
+            } else if t.coeff < -degree {
+                self.rhs = bounded(self.rhs - (t.coeff + degree) * t.bound)?;
+                t.coeff = -degree;
+                changed = true;
+            }
+            if self.record && before != 0 {
+                slacks.push(SlackRounding {
+                    slack: Self::slack_ref(t.bits, t.bound),
+                    complement: before < 0,
+                    before: before.abs() as i64,
+                    after: t.coeff.abs() as i64,
+                });
+            }
+        }
+        if changed && self.record {
+            self.saturation = Saturation {
+                degree: degree as i64,
+                slacks,
+            };
+        }
         self.rounded |= changed;
         Some(changed)
     }
 
-    /// Add `sign` times each surplus's row, `g·s = g·(a·x − b)`.
+    /// Add `sign` times each slack's row, `g·s = g·(a·x − b)`.
     fn add_slack_rows(&mut self, ctx: &CutContext<'_>, sign: i128, read: &mut u64) -> Option<()> {
         for i in 0..self.slacks.len() {
-            let (e, g) = self.slacks[i];
-            let g = sign * g;
+            let SlackTerm { row: e, coeff, .. } = self.slacks[i];
+            let g = sign * coeff;
             *read += ctx.matrix.row_len(e) as u64;
             for (k, a) in ctx.matrix.row(e) {
                 self.add(k, g.checked_mul(i128::from(a))?)?;
@@ -638,17 +1314,14 @@ impl CutBuffers {
         Some(())
     }
 
-    /// The constraint divided by `g`, rounding the right-hand side up, as a
-    /// row; `None` when it does not fit one. Every coefficient must be a
-    /// multiple of `g`.
-    fn row(&self, g: i128) -> Option<LearnedRow> {
-        let rhs = ceil_div(self.rhs, g);
-        if rhs.abs() >= MAX_ROW_MAGNITUDE {
+    /// The constraint as a row; `None` when it does not fit one.
+    fn row(&self) -> Option<LearnedRow> {
+        if self.rhs.abs() >= MAX_ROW_MAGNITUDE {
             return None;
         }
         let mut terms = Vec::new();
         for &j in &self.dirty {
-            let c = self.coeff[j.0 as usize] / g;
+            let c = self.coeff[j.0 as usize];
             if c != 0 {
                 if c.abs() >= MAX_ROW_MAGNITUDE {
                     return None;
@@ -659,42 +1332,85 @@ impl CutBuffers {
         terms.sort_unstable_by_key(|&(j, _)| j);
         Some(LearnedRow {
             terms,
-            rhs: rhs as i64,
+            rhs: self.rhs as i64,
         })
     }
 
-    /// Start from the violated side of the conflicting row. Returns whether
-    /// that side carries the row's surplus, or `None` when the conflict is not
-    /// one the analysis reads. A propagator's conflict also needs the rows its
-    /// explanation adds, which the caller adds.
+    /// Start from the conflict on `conflict_c`: the violated side of its row,
+    /// or a slack form a propagator holds for it. Returns whether a
+    /// propagator must add the rest of the violated combination, or `None`
+    /// when the conflict is not one the analysis reads.
     fn seed(
         &mut self,
         conflict_c: ConstraintId,
         kind: ConflictKind,
         ctx: &CutContext<'_>,
+        groups: Option<&Propagators>,
+        read: &mut u64,
     ) -> Option<bool> {
         let matrix = ctx.matrix;
-        self.reset(ctx.crisp.len());
-        let sign: i128 = match kind {
+        let mut derivation = Derivation::default();
+        let explain = match kind {
             ConflictKind::LpDual => return None,
-            _ if kind.overshoot() => -1,
-            _ => 1,
+            ConflictKind::Family { family, .. } => {
+                if let Some(form) = groups?.slack_form(family, conflict_c) {
+                    self.rounded = true;
+                    *read += (form.terms.len() + form.slacks.len()) as u64;
+                    for &(j, c) in form.terms {
+                        self.add(j, i128::from(c))?;
+                    }
+                    self.add_rhs(i128::from(form.rhs))?;
+                    for &(e, g) in form.slacks {
+                        let bound = slack_bound(matrix, e, read)?;
+                        let bits = self.slack_bits(e, bound, matrix, ctx.slack_defs);
+                        self.add_slack(e, i128::from(g), bound, bits)?;
+                        derivation
+                            .conflict_extra
+                            .push((Self::definition_row(bits, g > 0), g.abs()));
+                    }
+                    // The form is `scale` times the row, less its slacks' rows.
+                    derivation
+                        .conflict_extra
+                        .insert(0, (CutRow::Row(conflict_c), form.scale));
+                    self.derivation = self.record.then_some(derivation);
+                    return Some(false);
+                }
+                true
+            }
+            _ => false,
         };
+        let sign: i128 = if kind.overshoot() { -1 } else { 1 };
         self.rounded = conflict_c.0 >= ctx.first_learned_row;
+        let mut top = 0i128;
         for (j, a) in matrix.row(conflict_c) {
             self.add(j, sign * i128::from(a))?;
+            top += i128::from(a.max(0));
         }
         self.add_rhs(sign * i128::from(matrix.rhs(conflict_c)))?;
-        let surplus = sign < 0 && !matrix.is_equality(conflict_c);
-        if surplus {
-            self.add_slack(conflict_c, 1)?;
+        let inequality = !matrix.is_equality(conflict_c);
+        // The `≤` side reads the slack's upper bound; the `≥` side of a row
+        // conflict, a lower bound pushed for it.
+        let slack = if inequality && sign < 0 {
+            Some(1)
+        } else if inequality && !explain && ctx.trail.slack_lb(conflict_c) > 0 {
+            Some(-1)
+        } else {
+            None
+        };
+        derivation.conflict = Some((CutRow::Row(conflict_c), sign < 0));
+        if let Some(g) = slack {
+            let bound = bounded(top - i128::from(matrix.rhs(conflict_c))).filter(|&u| u >= 0)?;
+            let bits = self.slack_bits(conflict_c, bound, matrix, ctx.slack_defs);
+            self.add_slack(conflict_c, g, bound, bits)?;
+            derivation.conflict = Some((Self::definition_row(bits, g > 0), false));
         }
-        Some(surplus)
+        self.derivation = self.record.then_some(derivation);
+        Some(explain)
     }
 
-    /// Add `m` times the reason prepared in `lits`, of degree `b`, and its
-    /// row's surplus when it carries it.
-    fn add_reason(&mut self, m: i128, b: i128, surplus: Option<ConstraintId>) -> Option<()> {
+    /// Add `m` times the reason prepared in `lits` and `rslacks`, of degree
+    /// `b`.
+    fn add_reason(&mut self, m: i128, b: i128) -> Option<()> {
         self.add_rhs(m.checked_mul(b)?)?;
         for i in 0..self.lits.len() {
             let (k, neg, w) = self.lits[i];
@@ -706,8 +1422,16 @@ impl CutBuffers {
                 self.add(k, w)?;
             }
         }
-        if let Some(e) = surplus {
-            self.add_slack(e, m)?;
+        for i in 0..self.rslacks.len() {
+            let r = self.rslacks[i];
+            let g = m.checked_mul(r.coeff)?;
+            if r.complement {
+                // `g·(U − s)`.
+                self.add_slack(r.row, -g, r.bound, r.bits)?;
+                self.add_rhs(-g.checked_mul(r.bound)?)?;
+            } else {
+                self.add_slack(r.row, g, r.bound, r.bits)?;
+            }
         }
         Some(())
     }
@@ -717,182 +1441,297 @@ fn value(ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
     ctx.trail.value(j).or(ctx.crisp[j.0 as usize])
 }
 
-/// The bound on row `e`'s surplus: its `≤`-side allowance, or what the box
-/// allows when it has none.
-fn surplus_bound(ctx: &CutContext<'_>, e: ConstraintId) -> i64 {
-    match ctx.le_allowance.get(e.0 as usize) {
-        Some(&u) if u != NO_LE_SIDE => u,
-        _ => ctx.matrix.row(e).map(|(_, a)| a.max(0)).sum::<i64>() - ctx.matrix.rhs(e),
-    }
-}
-
 /// How a reason is prepared before it is added.
 #[derive(Clone, Copy)]
 struct Rules {
-    /// Weaken a non-divisible literal that is not falsified away entirely,
+    /// Weaken a non-divisible term that is not falsified away entirely,
     /// rather than down to a multiple of the pivot's coefficient.
     full_weakening: bool,
     /// Saturate the reason before weakening it and after dividing it.
     saturate: bool,
 }
 
-/// A reason prepared in `buf.lits`: its degree, the row whose surplus it
-/// carries, and the step that derives it.
+/// What a reason propagated: a literal (its variable and value) or a bound on
+/// a slack (its row, and whether a lower bound).
+#[derive(Clone, Copy, Debug)]
+enum Pivot {
+    Lit(VarId, bool),
+    Slack(ConstraintId, bool),
+}
+
+/// A reason prepared in `buf.lits` and `buf.rslacks`: its degree, and the step
+/// that derives it.
 struct Prepared {
     degree: i128,
-    surplus: Option<ConstraintId>,
     step: Option<DerivationStep<CutRow>>,
 }
 
-/// A trail literal the analysis resolves: its value, its coefficient in the
-/// resolvent, the row that forced it and the trail position its reason reads
-/// up to, and the propagation when a propagator must explain it (its row alone
-/// does not imply it).
+/// Where a reason comes from.
+#[derive(Clone, Copy)]
+enum Source {
+    /// A side of a row of the matrix (bound consistency).
+    Row,
+    /// The slack form a family holds for the row.
+    Form(u8),
+    /// A propagator's explanation.
+    Explained(u8, u8, u32),
+}
+
+/// A trail entry the analysis resolves: what it propagated, its coefficient
+/// in the resolvent, the row that propagated it, the trail position its reason
+/// reads up to, and where the reason comes from.
 struct Resolvable {
-    value: bool,
+    pivot: Pivot,
     coeff: i128,
     row: ConstraintId,
     antecedent_end: u32,
-    explained: Option<(u8, u8, u32)>,
+    source: Source,
 }
 
-/// The trail literals the analysis resolves, newest first: those above the
-/// walk's start that falsify the constraint. Restart mode resolves rows only
-/// (`groups` is `None`).
+/// The trail entry at `pos` if the analysis resolves it: a literal that
+/// falsifies the constraint, or a slack bound the constraint reads. Restart
+/// mode resolves rows only (`groups` is `None`).
 fn resolvable(
-    j: VarId,
+    pos: usize,
     buf: &CutBuffers,
     ctx: &CutContext<'_>,
     groups: Option<&Propagators>,
 ) -> Option<Resolvable> {
-    let c = buf.coeff[j.0 as usize];
-    let v = ctx.trail.value(j)?;
-    if c == 0 || (v && c > 0) || (!v && c < 0) {
-        return None;
-    }
+    let (pivot, coeff, reason) = match ctx.trail.entry_at(pos) {
+        Entry::Lit(j, v) => {
+            let c = buf.coeff[j.0 as usize];
+            if c == 0 || (v && c > 0) || (!v && c < 0) {
+                return None;
+            }
+            (Pivot::Lit(j, v), c, ctx.trail.reason(j))
+        }
+        Entry::Bound(bound) => {
+            let g = buf.slacks.iter().find(|t| t.row == bound.row)?.coeff;
+            if g == 0 || (g < 0) != bound.lower {
+                return None;
+            }
+            (
+                Pivot::Slack(bound.row, bound.lower),
+                g,
+                ctx.trail.bound_reason(pos).clone(),
+            )
+        }
+    };
     let Reason::Propagated {
         constraint: e,
         kind,
         antecedent_end,
-    } = ctx.trail.reason(j)
+    } = reason
     else {
         return None;
     };
-    let explained = match (kind, groups) {
-        (PropagationKind::Bound, _) => None,
-        (PropagationKind::Family { family, rule, data }, Some(groups)) => groups
-            .explained(family, rule)
-            .then_some((family, rule, data)),
+    let source = match (kind, groups) {
+        (PropagationKind::Bound, _) if matches!(pivot, Pivot::Lit(..)) => Source::Row,
+        (PropagationKind::Family { family, rule, data }, Some(groups)) => {
+            if groups.slack_form(family, e).is_some() {
+                Source::Form(family)
+            } else if !matches!(pivot, Pivot::Lit(..)) {
+                return None;
+            } else if groups.explained(family, rule) {
+                Source::Explained(family, rule, data)
+            } else {
+                // The row alone implies what the family forced.
+                Source::Row
+            }
+        }
         _ => return None,
     };
     Some(Resolvable {
-        value: v,
-        coeff: c,
+        pivot,
+        coeff,
         row: e,
         antecedent_end,
-        explained,
+        source,
     })
 }
 
-/// Read the side of row `e` that forced `j` to `v` into `buf.lits` in literal
-/// form `Σ w ℓ (+ s) ≥ B`, weakened and divided by the pivot's coefficient.
-/// `None` when the side is a `≤` side with no hypothesis at this theta, or the
-/// pivot is not in the row.
+/// Read the reason row `e` gives for `pivot` into `buf.lits` and
+/// `buf.rslacks` in normal form `Σ w ℓ + Σ g ŝ ≥ B`, where `ŝ` is a slack or
+/// its complement `U − s`, then weaken it and divide it by the pivot's
+/// coefficient. The reason is a side of row `e` (with its slack when that side
+/// read a slack bound: `s − a·x ≥ −b` for a `≤` side, `a·x − s ≥ b` for a `≥`
+/// side that read a lower bound) or, with `form`, the slack form a family
+/// holds for it. `Some(None)` when the reason, divided, no longer implies the
+/// pivot; `None` when the side is a `≤` side with no bound on its slack, the
+/// pivot is not in the reason, or a value overflows.
 #[allow(clippy::too_many_arguments)]
 fn prepare_reason(
-    j: VarId,
-    v: bool,
+    pivot: Pivot,
     e: ConstraintId,
+    form: Option<SlackFormRef<'_>>,
     antecedent_end: u32,
     times: i128,
     rules: Rules,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
     read: &mut u64,
-) -> Option<Prepared> {
+) -> Option<Option<Prepared>> {
     let matrix = ctx.matrix;
-    *read += matrix.row_len(e) as u64;
+    let end = antecedent_end as usize;
+    buf.lits.clear();
+    buf.rslacks.clear();
+    let rounded = buf.rounded;
     buf.rounded |= e.0 >= ctx.first_learned_row;
     buf.learned_reasons += u64::from(e.0 >= ctx.first_learned_row);
-    let a_ej = matrix.row(e).find(|&(k, _)| k == j).map(|(_, a)| a)?;
-    let side: i128 = if (a_ej > 0) == v { 1 } else { -1 };
-    let surplus = side < 0 && !matrix.is_equality(e);
-    // A `≤` side propagates only under its hypothesis.
-    if surplus
-        && ctx
-            .le_allowance
-            .get(e.0 as usize)
-            .is_none_or(|&u| u == NO_LE_SIDE)
-    {
-        return None;
-    }
-    let mut b = side * i128::from(matrix.rhs(e));
-    buf.lits.clear();
-    for (k, a) in matrix.row(e) {
-        let d = side * i128::from(a);
-        if d < 0 {
-            b += -d;
+    let mut step = DerivationStep::of_row(CutRow::Row(e), false, times as i64);
+    let mut b: i128;
+    match form {
+        Some(form) => {
+            *read += (form.terms.len() + form.slacks.len()) as u64;
+            step.base = form.scale;
+            b = i128::from(form.rhs);
+            for &(k, c) in form.terms {
+                if c < 0 {
+                    b -= i128::from(c);
+                }
+                buf.lits.push((k, c < 0, i128::from(c.abs())));
+            }
+            for &(i, g) in form.slacks {
+                let bound = slack_bound(matrix, i, read)?;
+                let (lb, ub) = slack_range(ctx, i, bound, read);
+                let bits = buf.slack_bits(i, bound, matrix, ctx.slack_defs);
+                let g_abs = i128::from(g.abs());
+                if g < 0 {
+                    b = bounded(b + g_abs * bound)?;
+                }
+                buf.rslacks.push(ReasonSlack {
+                    row: i,
+                    complement: g < 0,
+                    coeff: g_abs,
+                    bound,
+                    max: if g > 0 { ub } else { bound - lb },
+                    bits,
+                });
+                step.extra
+                    .push((CutBuffers::definition_row(bits, g > 0), g.abs()));
+            }
         }
-        if d != 0 {
-            buf.lits.push((k, d < 0, d.abs()));
+        None => {
+            let Pivot::Lit(j, v) = pivot else {
+                return None;
+            };
+            *read += matrix.row_len(e) as u64;
+            let a_ej = matrix.row(e).find(|&(k, _)| k == j).map(|(_, a)| a)?;
+            let side: i128 = if (a_ej > 0) == v { 1 } else { -1 };
+            b = side * i128::from(matrix.rhs(e));
+            let mut top = 0i128;
+            for (k, a) in matrix.row(e) {
+                let d = side * i128::from(a);
+                if d < 0 {
+                    b += -d;
+                }
+                if d != 0 {
+                    buf.lits.push((k, d < 0, d.abs()));
+                }
+                top += i128::from(a.max(0));
+            }
+            step.le_side = side < 0;
+            if !matrix.is_equality(e) {
+                let bound = bounded(top - i128::from(matrix.rhs(e))).filter(|&u| u >= 0)?;
+                let trail = ctx.trail;
+                let slack = if side < 0 {
+                    // A `≤` side propagates only under a bound on its slack.
+                    let ub = i128::from(trail.slack_bound_before(e, false, end));
+                    let max = match ctx.le_allowance.get(e.0 as usize) {
+                        Some(&u) if u != NO_LE_SIDE => ub.min(i128::from(u)),
+                        _ if ub == i128::from(NO_SLACK_BOUND) => return None,
+                        _ => ub,
+                    };
+                    Some((false, max.min(bound)))
+                } else {
+                    let lb = i128::from(trail.slack_bound_before(e, true, end));
+                    (lb > 0).then_some((true, bound - lb))
+                };
+                if let Some((complement, max)) = slack {
+                    if complement {
+                        b = bounded(b + bound)?;
+                    }
+                    let bits = buf.slack_bits(e, bound, matrix, ctx.slack_defs);
+                    buf.rslacks.push(ReasonSlack {
+                        row: e,
+                        complement,
+                        coeff: 1,
+                        bound,
+                        max,
+                        bits,
+                    });
+                    step.row = CutBuffers::definition_row(bits, !complement);
+                    step.le_side = false;
+                }
+            }
         }
     }
-    // A surplus cannot be saturated, so neither can a reason that carries one.
-    let saturate = rules.saturate && !surplus;
-    let mut saturate_row = false;
-    if saturate {
+    // Saturate the reason as it stands.
+    if rules.saturate {
         if b <= 0 {
             return None;
         }
         for lit in &mut buf.lits {
             if lit.2 > b {
                 lit.2 = b;
-                saturate_row = true;
+                step.saturate_row = true;
             }
         }
+        let mut slacks = Vec::new();
+        for r in &mut buf.rslacks {
+            let before = r.coeff;
+            if r.coeff > b {
+                r.coeff = b;
+                step.saturate_row = true;
+            }
+            slacks.push(SlackRounding {
+                slack: CutBuffers::slack_ref(r.bits, r.bound),
+                complement: r.complement,
+                before: before as i64,
+                after: r.coeff as i64,
+            });
+        }
+        if step.saturate_row {
+            step.row_saturation = Saturation {
+                degree: b as i64,
+                slacks,
+            };
+        }
     }
-    let p = buf
-        .lits
-        .iter()
-        .find(|&&(k, neg, _)| k == j && neg != v)
-        .map(|&(_, _, w)| w)?;
+    let p = match pivot {
+        Pivot::Lit(j, v) => buf
+            .lits
+            .iter()
+            .find(|&&(k, neg, _)| k == j && neg != v)
+            .map(|&(_, _, w)| w)?,
+        Pivot::Slack(t, lower) => buf
+            .rslacks
+            .iter()
+            .find(|r| r.row == t && r.complement != lower)
+            .map(|r| r.coeff)?,
+    };
     // Weaken the literals the division would round up and that were not
     // false when `e` propagated: dividing then keeps the reason propagating.
-    // A `≤` side weakens a falsified one only down to a multiple of `p`.
     let before = |k: VarId| match ctx.trail.position(k) {
-        Some(pos) => pos < antecedent_end as usize,
+        Some(pos) => pos < end,
         None => ctx.crisp[k.0 as usize].is_some(),
     };
-    // Every value below `MAX_MAGNITUDE` fits an `i64`.
-    let mut step = ctx.record.then(|| DerivationStep {
-        row: CutRow::Row(e),
-        le_side: side < 0 && !surplus,
-        base: if surplus { p as i64 - 1 } else { 1 },
-        saturate_row,
-        axioms: Vec::new(),
-        pivot: p as i64,
-        saturate: false,
-        times: times as i64,
-    });
+    let slack_terms = !buf.rslacks.is_empty();
     let mut i = 0;
     while i < buf.lits.len() {
         let (k, neg, w) = buf.lits[i];
         let falsified = before(k) && value(ctx, k) == Some(neg);
         // Cancelling `r` of literal `ℓ` adds `r` times the axiom `~ℓ ≥ 0`.
-        let removed = if k == j || w % p == 0 {
+        let removed = if matches!(pivot, Pivot::Lit(j, _) if j == k) || w % p == 0 || falsified {
             0
-        } else if !falsified {
-            if rules.full_weakening { w } else { w % p }
-        } else if surplus {
-            w % p
+        } else if rules.full_weakening {
+            w
         } else {
-            0
+            w % p
         };
         if removed > 0 {
             b -= removed;
-            if let Some(step) = &mut step {
-                step.axioms.push((k, neg, removed as i64));
-            }
+            step.axioms.push((k, neg, removed as i64));
         }
         if removed == w {
             buf.lits.swap_remove(i);
@@ -901,27 +1740,110 @@ fn prepare_reason(
             i += 1;
         }
     }
+    // A slack term the division would round up: weakening it costs `r·(U −
+    // max)` of propagation strength, rounding it up `(p − r)·max`. Weaken it
+    // when that is the cheaper; cancelling `r` of `ŝ` adds `r` times `U − ŝ ≥
+    // 0`.
+    let mut i = 0;
+    while i < buf.rslacks.len() {
+        let r = buf.rslacks[i];
+        let pivot_term =
+            matches!(pivot, Pivot::Slack(t, lower) if t == r.row && r.complement != lower);
+        let rem = r.coeff % p;
+        let removed = if pivot_term || rem == 0 || rem * (r.bound - r.max) > (p - rem) * r.max {
+            0
+        } else if rules.full_weakening {
+            r.coeff
+        } else {
+            rem
+        };
+        if removed > 0 {
+            b = bounded(b - removed * r.bound)?;
+            step.slack_axioms.push(SlackAxiom {
+                slack: CutBuffers::slack_ref(r.bits, r.bound),
+                complement: !r.complement,
+                amount: removed as i64,
+            });
+        }
+        if removed == r.coeff {
+            buf.rslacks.swap_remove(i);
+        } else {
+            let after = ceil_div(r.coeff - removed, p);
+            if p > 1 {
+                step.division.push(SlackRounding {
+                    slack: CutBuffers::slack_ref(r.bits, r.bound),
+                    complement: r.complement,
+                    before: (r.coeff - removed) as i64,
+                    after: after as i64,
+                });
+            }
+            buf.rslacks[i].coeff = after;
+            i += 1;
+        }
+    }
     let degree = ceil_div(b, p);
-    buf.rounded |= saturate_row || b.rem_euclid(p) != 0;
-    if saturate {
+    // Literals lose no propagation strength above, but a slack term the
+    // trail bounds strictly inside its range loses some either way, and the
+    // reason can stop implying the pivot. Then the pivot is not resolved.
+    if slack_terms {
+        *read += (buf.lits.len() + buf.rslacks.len()) as u64;
+        let mut others = 0i128;
+        for &(k, neg, w) in &buf.lits {
+            let pivot_lit = matches!(pivot, Pivot::Lit(j, _) if j == k);
+            if !pivot_lit && !(before(k) && value(ctx, k) == Some(neg)) {
+                others += w;
+            }
+        }
+        for r in &buf.rslacks {
+            if !matches!(pivot, Pivot::Slack(t, lower) if t == r.row && r.complement != lower) {
+                others = bounded(others + r.coeff * r.max)?;
+            }
+        }
+        if others >= degree {
+            crate::debug_eprintln!("[CUT] the reason C{} divided does not propagate", e.0);
+            buf.rounded = rounded;
+            buf.learned_reasons -= u64::from(e.0 >= ctx.first_learned_row);
+            return Some(None);
+        }
+    }
+    step.pivot = p as i64;
+    buf.rounded |= step.saturate_row || b.rem_euclid(p) != 0;
+    if rules.saturate {
         if degree <= 0 {
             return None;
         }
         for lit in &mut buf.lits {
             if lit.2 > degree {
                 lit.2 = degree;
-                buf.rounded = true;
-                if let Some(step) = &mut step {
-                    step.saturate = true;
-                }
+                step.saturate = true;
             }
         }
+        let mut slacks = Vec::new();
+        for r in &mut buf.rslacks {
+            let before = r.coeff;
+            if r.coeff > degree {
+                r.coeff = degree;
+                step.saturate = true;
+            }
+            slacks.push(SlackRounding {
+                slack: CutBuffers::slack_ref(r.bits, r.bound),
+                complement: r.complement,
+                before: before as i64,
+                after: r.coeff as i64,
+            });
+        }
+        if step.saturate {
+            buf.rounded = true;
+            step.saturation = Saturation {
+                degree: degree as i64,
+                slacks,
+            };
+        }
     }
-    Some(Prepared {
+    Some(Some(Prepared {
         degree,
-        surplus: surplus.then_some(e),
-        step,
-    })
+        step: ctx.record.then_some(step),
+    }))
 }
 
 /// Add the rows a propagator explains `propagation` on row `c` with (the
@@ -939,26 +1861,108 @@ fn explain(
     ticks: &mut TickCounter,
     read: &mut u64,
 ) -> Option<()> {
-    let mut reason = ReasonRows::cut(ctx.matrix, ctx.trail, ctx.rc, ticks, buf);
+    let mut reason = ReasonRows::cut(ctx.matrix, ctx.trail, ctx.rc, ticks, buf, ctx.slack_defs);
     let explained = groups.explain(c, family, rule, data, pivot, end, &mut reason);
     *read += reason.entries();
     explained
 }
 
-/// Derive a learned row from the conflict on `conflict_c`, with its derivation
-/// when `ctx.record`, or `None` when the conflict is not one the analysis
-/// reads, an intermediate value overflows, or the result is not violated.
-/// This is the restart mode: the whole conflict resolved at once, unsaturated.
+/// Resolve the trail entry `r` against the resolvent: add its reason,
+/// prepared by `rules`, as many times as cancels it. Returns the steps that
+/// derive what was added, `Some(None)` when the entry is left unresolved (see
+/// [`prepare_reason`]), or `None` when it cannot be resolved.
+#[allow(clippy::too_many_arguments)]
+fn resolve_entry(
+    r: Resolvable,
+    rules: Rules,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    groups: Option<&mut Propagators>,
+    ticks: &mut TickCounter,
+    read: &mut u64,
+) -> Option<Option<Vec<DerivationStep<CutRow>>>> {
+    let m = r.coeff.abs();
+    let form = match (r.source, groups) {
+        (Source::Explained(family, rule, data), Some(groups)) => {
+            let Pivot::Lit(j, _) = r.pivot else {
+                return None;
+            };
+            // The propagator's rows, chosen against the resolvent as it
+            // stands, cancel `j`; a value indicator's coefficient in its row
+            // is −1, so there is nothing to divide.
+            let pivot = Some((j, ActiveScalar::from(r.coeff as i64)));
+            let explained = explain(
+                r.row,
+                (family, rule, data),
+                pivot,
+                r.antecedent_end,
+                ctx,
+                buf,
+                groups,
+                ticks,
+                read,
+            );
+            if explained.is_none() {
+                crate::debug_eprintln!("[CUT] the explanation of x{} is not integral", j.0);
+                return None;
+            }
+            if buf.coeff[j.0 as usize] != 0 {
+                debug_assert!(false, "the explanation must cancel the pivot");
+                return None;
+            }
+            return Some(Some(std::mem::take(&mut buf.explained)));
+        }
+        (Source::Form(family), Some(groups)) => Some(groups.slack_form(family, r.row)?),
+        (Source::Row, _) => None,
+        _ => return None,
+    };
+    let Some(reason) = prepare_reason(
+        r.pivot,
+        r.row,
+        form,
+        r.antecedent_end,
+        m,
+        rules,
+        ctx,
+        buf,
+        read,
+    )?
+    else {
+        return Some(None);
+    };
+    buf.add_reason(m, reason.degree)?;
+    debug_assert!(
+        match r.pivot {
+            Pivot::Lit(j, _) => buf.coeff[j.0 as usize] == 0,
+            Pivot::Slack(t, _) => buf.slacks.iter().all(|s| s.row != t || s.coeff == 0),
+        },
+        "pivot must cancel"
+    );
+    Some(Some(reason.step.into_iter().collect()))
+}
+
+/// Derive a learned row from the conflict on `conflict_c` and return it, or
+/// `None` when the conflict is not one the analysis reads, an intermediate
+/// value overflows, or the result is not violated. When `ctx.record`, `chain`
+/// receives the slack definitions it needs, then the row with its derivation;
+/// the first takes position `first` in the solver's log. This is the restart
+/// mode: the whole conflict resolved at once, unsaturated.
 pub(crate) fn learn_cut(
     conflict_c: ConstraintId,
     kind: ConflictKind,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
     ticks: &mut TickCounter,
-) -> Option<(LearnedRow, Option<Derivation<CutRow>>)> {
+    first: usize,
+    chain: &mut Chain,
+) -> Option<LearnedRow> {
     crate::trace_scope!("integer_analysis");
     let mut read = ctx.matrix.row_len(conflict_c) as u64;
-    let result = derive(conflict_c, kind, ctx, buf, &mut read);
+    chain.clear();
+    let result = derive(conflict_c, kind, ctx, buf, ticks, first, chain, &mut read);
+    if result.is_none() {
+        chain.clear();
+    }
     crate::debug_eprintln!(
         "[CUT] conflict C{} {:?}: learned {:?}",
         conflict_c.0,
@@ -966,103 +1970,202 @@ pub(crate) fn learn_cut(
         result
     );
     crate::charge_span!(ticks, CUT_ALPHA * read, "integer_analysis", items = read);
-    result.map(|row| (row, buf.derivation.take()))
+    result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive(
     conflict_c: ConstraintId,
     kind: ConflictKind,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
+    ticks: &mut TickCounter,
+    first: usize,
+    chain: &mut Chain,
     read: &mut u64,
 ) -> Option<LearnedRow> {
-    if matches!(kind, ConflictKind::Family { .. }) {
+    buf.reset(ctx.crisp.len(), first);
+    buf.record = ctx.record;
+    if buf.seed(conflict_c, kind, ctx, None, read)? {
         return None;
     }
-    let conflict_surplus = buf.seed(conflict_c, kind, ctx)?;
-    if ctx.record {
-        buf.derivation = Some(Derivation {
-            conflict: (!conflict_surplus)
-                .then_some((CutRow::Row(conflict_c), kind == ConflictKind::Overshoot)),
-            saturate_conflict: false,
-            steps: Vec::new(),
-            saturate: false,
-            divisor: 1,
-        });
-    }
-    if !buf.conflicting(ctx) {
+    if !buf.conflicting(ctx, read) {
         return None;
     }
     let rules = Rules {
         full_weakening: true,
         saturate: false,
     };
-    for j in ctx.trail.iter_rev_above(ctx.walk_from) {
-        let Some(Resolvable {
-            value: v,
-            coeff: c,
-            row: e,
-            antecedent_end,
-            ..
-        }) = resolvable(j, buf, ctx, None)
-        else {
+    for pos in (ctx.walk_from.min(ctx.trail.len())..ctx.trail.len()).rev() {
+        let Some(r) = resolvable(pos, buf, ctx, None) else {
             continue;
         };
-        let m = c.abs();
-        let reason = prepare_reason(j, v, e, antecedent_end, m, rules, ctx, buf, read)?;
-        if let (Some(step), Some(derivation)) = (reason.step, &mut buf.derivation) {
-            derivation.steps.push(step);
+        let Some(steps) = resolve_entry(r, rules, ctx, buf, None, ticks, read)? else {
+            continue;
+        };
+        if let Some(derivation) = &mut buf.derivation {
+            derivation.steps.extend(steps);
         }
-        // Add `|c|` times the divided reason; `j` cancels.
-        buf.add_reason(m, reason.degree, reason.surplus)?;
-        debug_assert_eq!(buf.coeff[j.0 as usize], 0, "pivot must cancel");
     }
-    if !buf.conflicting(ctx) {
+    if !buf.conflicting(ctx, read) {
         return None;
     }
-    buf.add_slack_rows(ctx, 1, read)?;
-    buf.slacks.clear();
-    let (row, divisor, _) = finish_row(buf, false)?;
+    let finished = finish(buf, ctx, read)?;
     if !buf.rounded && !ctx.linear {
-        crate::debug_eprintln!("[CUT] the row is a linear combination: {row:?}");
+        crate::debug_eprintln!("[CUT] the row is a linear combination: {:?}", finished.row);
         return None;
     }
-    if let Some(derivation) = &mut buf.derivation {
-        derivation.divisor = divisor;
+    buf.flush_defs(chain);
+    let mut derivation = buf.derivation.take();
+    if let Some(derivation) = &mut derivation {
+        derivation.divisor = finished.divisor;
+        derivation.substitution = finished.substitution;
+        derivation.row_saturate = finished.row_saturate;
+        derivation.row_divisor = finished.row_divisor;
     }
-    Some(row)
+    chain.push((Some(finished.row.clone()), derivation));
+    Some(finished.row)
 }
 
-/// The derived constraint, its surpluses already substituted back, saturated
-/// when `saturate`, then divided by the gcd of its coefficients, with that
-/// divisor and whether saturation changed it; `None` when every point of the
-/// box satisfies it or it does not fit a row.
-fn finish_row(buf: &mut CutBuffers, saturate: bool) -> Option<(LearnedRow, i64, bool)> {
-    let saturated = saturate && buf.saturate()?;
+/// The learned row a final resolvent gives.
+struct Finished {
+    /// The row, its slacks substituted out.
+    row: LearnedRow,
+    /// The gcd the resolvent was divided by.
+    divisor: i64,
+    /// The rows that substitute each slack out, when recorded.
+    substitution: Vec<(CutRow, i64)>,
+    /// Whether saturating the row after the substitution changed it.
+    row_saturate: bool,
+    /// The gcd the row was then divided by.
+    row_divisor: i64,
+}
+
+/// Divide the resolvent by the gcd of its coefficients (slacks included),
+/// rounding the right-hand side up, keep its slack form in `buf.slack_form`
+/// when it has slack terms, and substitute each slack out; then saturate the
+/// row and divide it by the gcd of its coefficients again: the row. `None`
+/// when every point of the box satisfies the row or it does not fit one.
+fn finish(buf: &mut CutBuffers, ctx: &CutContext<'_>, read: &mut u64) -> Option<Finished> {
+    buf.slacks.retain(|t| t.coeff != 0);
     let mut g = 0;
     for &j in &buf.dirty {
         g = gcd(g, buf.coeff[j.0 as usize]);
+    }
+    for t in &buf.slacks {
+        g = gcd(g, t.coeff);
     }
     if g == 0 {
         return None;
     }
     buf.rounded |= buf.rhs.rem_euclid(g) != 0;
-    let row = buf.row(g)?;
+    for &j in &buf.dirty {
+        buf.coeff[j.0 as usize] /= g;
+    }
+    for t in &mut buf.slacks {
+        t.coeff /= g;
+    }
+    buf.rhs = ceil_div(buf.rhs, g);
+    buf.slack_form = None;
+    buf.slack_violated = false;
+    let fits = |v: i128| i64::try_from(v).ok();
+    let mut slacks: Option<Vec<(ConstraintId, i64)>> = None;
+    if !buf.slacks.is_empty() {
+        buf.slack_violated = buf.conflicting(ctx, read);
+        slacks = buf
+            .slacks
+            .iter()
+            .map(|t| Some((t.row, fits(t.coeff)?)))
+            .collect();
+    }
+    let substitution = if buf.record {
+        buf.slacks
+            .iter()
+            .map(|t| {
+                (
+                    CutBuffers::definition_row(t.bits, t.coeff < 0),
+                    t.coeff.abs() as i64,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let substituted = !buf.slacks.is_empty();
+    buf.add_slack_rows(ctx, 1, read)?;
+    buf.slacks.clear();
+    let (mut row_saturate, mut row_divisor) = (false, 1);
+    if substituted {
+        row_saturate = buf.saturate()?;
+        let mut g = 0;
+        for &j in &buf.dirty {
+            g = gcd(g, buf.coeff[j.0 as usize]);
+        }
+        if g > 1 {
+            buf.rounded |= buf.rhs.rem_euclid(g) != 0;
+            for &j in &buf.dirty {
+                buf.coeff[j.0 as usize] /= g;
+            }
+            buf.rhs = ceil_div(buf.rhs, g);
+            row_divisor = g as i64;
+        }
+    }
+    let row = buf.row()?;
     let min: i64 = row.terms.iter().map(|&(_, c)| c.min(0)).sum();
     // A row every point of the box satisfies teaches nothing.
     if min >= row.rhs {
         return None;
     }
-    Some((row, g as i64, saturated))
+    // The slack form: the row times what it was divided by after the
+    // substitution, less each slack's row. The rounding of that division and
+    // the saturation only strengthen it.
+    if let Some(slacks) = slacks {
+        let scale = i128::from(row_divisor);
+        for &j in &buf.dirty {
+            buf.coeff[j.0 as usize] *= scale;
+        }
+        buf.rhs *= scale;
+        for &(e, g) in &slacks {
+            let g = i128::from(g);
+            *read += ctx.matrix.row_len(e) as u64;
+            for (k, a) in ctx.matrix.row(e) {
+                buf.add(k, -g * i128::from(a))?;
+            }
+            buf.add_rhs(-g * i128::from(ctx.matrix.rhs(e)))?;
+        }
+        let terms: Option<Vec<(VarId, i64)>> = buf
+            .dirty
+            .iter()
+            .filter(|&&j| buf.coeff[j.0 as usize] != 0)
+            .map(|&j| Some((j, fits(buf.coeff[j.0 as usize])?)))
+            .collect();
+        if let (Some(mut terms), Some(rhs)) = (terms, fits(buf.rhs)) {
+            terms.sort_unstable_by_key(|&(j, _)| j);
+            buf.slack_form = Some(SlackForm {
+                terms,
+                slacks,
+                rhs,
+                scale: row_divisor,
+            });
+        }
+    }
+    Some(Finished {
+        row,
+        divisor: g as i64,
+        substitution,
+        row_saturate,
+        row_divisor,
+    })
 }
 
 /// Analyse the conflict on `conflict_c` by cutting planes, as RoundingSat does
-/// (see the module documentation), and return the last resolvent. When
+/// (see the module documentation), and return the learned row. When
 /// `ctx.record`, `chain` receives every resolvent in order, each with its
-/// derivation from the one before; the first constraint of the chain takes
-/// position `first` in the solver's log, and the last is the row returned.
-/// `None` when the conflict is not one the analysis reads, an intermediate
-/// value overflows, nothing is resolved, or the result is not violated.
+/// derivation from the one before, after the slack definitions it needs; the
+/// first constraint of the chain takes position `first` in the solver's log,
+/// and the last is the row returned. `None` when the conflict is not one the
+/// analysis reads, an intermediate value overflows, nothing is resolved, or the
+/// result is not violated.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn analyze_integer(
     conflict_c: ConstraintId,
@@ -1072,7 +2175,7 @@ pub(crate) fn analyze_integer(
     groups: &mut Propagators,
     ticks: &mut TickCounter,
     first: usize,
-    chain: &mut Vec<(Option<LearnedRow>, Option<Derivation<CutRow>>)>,
+    chain: &mut Chain,
 ) -> Option<LearnedRow> {
     crate::trace_scope!("integer_analysis");
     let mut read = ctx.matrix.row_len(conflict_c) as u64;
@@ -1084,7 +2187,7 @@ pub(crate) fn analyze_integer(
         chain.clear();
     }
     crate::debug_eprintln!(
-        "[CUT] conflict C{} {:?}: {} resolvents, learned {:?}",
+        "[CUT] conflict C{} {:?}: {} constraints, learned {:?}",
         conflict_c.0,
         kind,
         chain.len(),
@@ -1103,136 +2206,117 @@ fn resolve(
     groups: &mut Propagators,
     ticks: &mut TickCounter,
     first: usize,
-    chain: &mut Vec<(Option<LearnedRow>, Option<Derivation<CutRow>>)>,
+    chain: &mut Chain,
     read: &mut u64,
 ) -> Option<LearnedRow> {
-    let conflict_surplus = buf.seed(conflict_c, kind, ctx)?;
+    buf.reset(ctx.crisp.len(), first);
     buf.record = ctx.record;
+    let explain_seed = buf.seed(conflict_c, kind, ctx, Some(groups), read)?;
     // A propagator's conflict: its named row alone need not be violated, and
     // the propagator adds the rest of the violated combination. Those rows
     // enter the first resolvent's derivation.
-    let family = match kind {
-        ConflictKind::Family {
-            family, rule, data, ..
-        } => {
-            let end = ctx.trail.len() as u32;
-            let explained = explain(
-                conflict_c,
-                (family, rule, data),
-                None,
-                end,
-                ctx,
-                buf,
-                groups,
-                ticks,
-                read,
-            );
-            if explained.is_none() {
-                crate::debug_eprintln!("[CUT] the conflict's explanation is not integral");
-                return None;
-            }
-            true
+    if let ConflictKind::Family {
+        family, rule, data, ..
+    } = kind
+        && explain_seed
+    {
+        let end = ctx.trail.len() as u32;
+        let explained = explain(
+            conflict_c,
+            (family, rule, data),
+            None,
+            end,
+            ctx,
+            buf,
+            groups,
+            ticks,
+            read,
+        );
+        if explained.is_none() {
+            crate::debug_eprintln!("[CUT] the conflict's explanation is not integral");
+            return None;
         }
-        _ => false,
-    };
+    }
     let mut seed_steps = std::mem::take(&mut buf.explained);
-    if !buf.conflicting(ctx) {
+    if !buf.conflicting(ctx, read) {
         crate::debug_eprintln!("[CUT] the conflict is not violated");
         return None;
     }
     // Saturating before the explanation's rows are summed would misstate the
     // derivation, which adds them to the named row.
-    let saturate_conflict = !family && !conflict_surplus && buf.saturate()?;
-    let mut previous = (!conflict_surplus).then_some((CutRow::Row(conflict_c), kind.overshoot()));
+    let saturate_conflict = !explain_seed && buf.saturate()?;
+    let conflict_saturation = std::mem::take(&mut buf.saturation);
+    let seed = buf.derivation.take();
     let rules = Rules {
         full_weakening: false,
         saturate: true,
     };
+    let mut previous: Option<(CutRow, bool)> = None;
     let mut resolved = 0usize;
-    for j in ctx.trail.iter_rev_above(ctx.walk_from) {
-        let Some(Resolvable {
-            value: v,
-            coeff: c,
-            row: e,
-            antecedent_end,
-            explained,
-        }) = resolvable(j, buf, ctx, Some(groups))
-        else {
+    for pos in (ctx.walk_from.min(ctx.trail.len())..ctx.trail.len()).rev() {
+        let Some(r) = resolvable(pos, buf, ctx, Some(groups)) else {
+            continue;
+        };
+        let Some(entry) = resolve_entry(r, rules, ctx, buf, Some(groups), ticks, read)? else {
             continue;
         };
         let mut steps = std::mem::take(&mut seed_steps);
-        match explained {
-            // The propagator's rows, chosen against the resolvent as it
-            // stands, cancel `j`; a value indicator's coefficient in its row is
-            // −1, so there is nothing to divide.
-            Some(propagation) => {
-                let pivot = Some((j, ActiveScalar::from(c as i64)));
-                let explained = explain(
-                    e,
-                    propagation,
-                    pivot,
-                    antecedent_end,
-                    ctx,
-                    buf,
-                    groups,
-                    ticks,
-                    read,
-                );
-                if explained.is_none() {
-                    crate::debug_eprintln!("[CUT] the explanation of x{} is not integral", j.0);
-                    return None;
-                }
-                if buf.coeff[j.0 as usize] != 0 {
-                    debug_assert!(false, "the explanation must cancel the pivot");
-                    return None;
-                }
-                steps.append(&mut buf.explained);
-            }
-            None => {
-                let m = c.abs();
-                let reason = prepare_reason(j, v, e, antecedent_end, m, rules, ctx, buf, read)?;
-                buf.add_reason(m, reason.degree, reason.surplus)?;
-                debug_assert_eq!(buf.coeff[j.0 as usize], 0, "pivot must cancel");
-                steps.extend(reason.step);
-            }
-        }
-        let saturated = buf.slacks.is_empty() && buf.saturate()?;
+        steps.extend(entry);
+        let saturated = buf.saturate()?;
         if ctx.record {
-            let derivation = Derivation {
-                conflict: previous,
-                saturate_conflict: resolved == 0 && saturate_conflict,
+            let mut derivation = Derivation {
                 steps,
                 saturate: saturated,
-                divisor: 1,
+                saturation: std::mem::take(&mut buf.saturation),
+                ..Derivation::default()
             };
-            previous = Some((CutRow::Learned(first + chain.len()), false));
+            match previous {
+                Some(p) => derivation.conflict = Some(p),
+                None => {
+                    let seed = seed.clone().expect("the seed is recorded");
+                    derivation.conflict = seed.conflict;
+                    derivation.conflict_extra = seed.conflict_extra;
+                    derivation.saturate_conflict = saturate_conflict;
+                    derivation.conflict_saturation = conflict_saturation.clone();
+                }
+            }
+            buf.flush_defs(chain);
+            previous = Some((CutRow::Learned(buf.log_len), false));
+            buf.log_len += 1;
             chain.push((None, Some(derivation)));
         }
         resolved += 1;
     }
-    if resolved == 0 || !buf.conflicting(ctx) {
+    if resolved == 0 || !buf.conflicting(ctx, read) {
         crate::debug_eprintln!(
             "[CUT] {resolved} resolved, violated: {}",
-            buf.conflicting(ctx)
+            buf.conflicting(ctx, read)
         );
         return None;
     }
-    let hypothesis = buf.slacks.iter().any(|&(e, _)| {
-        ctx.le_allowance
-            .get(e.0 as usize)
-            .is_some_and(|&u| u != NO_LE_SIDE)
+    let hypothesis = buf.slacks.iter().any(|t| {
+        t.coeff > 0
+            && ctx
+                .le_allowance
+                .get(t.row.0 as usize)
+                .is_some_and(|&u| u != NO_LE_SIDE)
     });
-    // The last resolvent with its surpluses substituted back, saturated, and
-    // divided by the gcd of its coefficients.
-    buf.add_slack_rows(ctx, 1, read)?;
-    buf.slacks.clear();
-    let (row, divisor, saturated) = finish_row(buf, true)?;
+    let finished = finish(buf, ctx, read)?;
     // The LP implies a non-negative combination of its rows; its analysis
     // finds the same conflict without the row.
     if !buf.rounded && !ctx.linear {
-        crate::debug_eprintln!("[CUT] the row is a linear combination: {row:?}");
+        crate::debug_eprintln!("[CUT] the row is a linear combination: {:?}", finished.row);
         return None;
     }
+    // A slack of a row a propagator owns has no implied bound to read.
+    if buf
+        .slack_form
+        .as_ref()
+        .is_some_and(|form| form.slacks.iter().any(|&(e, _)| groups.is_owned(e)))
+    {
+        buf.slack_form = None;
+    }
+    let row = finished.row;
     let max: i64 = row
         .terms
         .iter()
@@ -1245,15 +2329,14 @@ fn resolve(
     buf.kind = u8::from(buf.rounded) * LearnedKind::ROUNDED
         + u8::from(hypothesis) * LearnedKind::HYPOTHESIS
         + u8::from(max < row.rhs) * LearnedKind::VIOLATED;
-    match chain.last_mut() {
-        Some((last, derivation)) => {
-            *last = Some(row.clone());
-            if let Some(derivation) = derivation {
-                derivation.saturate |= saturated;
-                derivation.divisor = divisor;
-            }
-        }
-        None => chain.push((Some(row.clone()), None)),
+    if let Some((last, Some(derivation))) = chain.last_mut() {
+        *last = Some(row.clone());
+        derivation.divisor = finished.divisor;
+        derivation.substitution = finished.substitution;
+        derivation.row_saturate = finished.row_saturate;
+        derivation.row_divisor = finished.row_divisor;
+    } else {
+        chain.push((Some(row.clone()), None));
     }
     Some(row)
 }

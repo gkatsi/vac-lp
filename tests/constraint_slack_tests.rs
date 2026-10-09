@@ -152,12 +152,12 @@ fn forcing_scan_gate_for_inequality() {
 
     // C0: x0+x1+x2>=2, base lhs_max=3, max_abs=1, residual=2.
     // lhs_max - max_abs = 2 >= residual(2) → no forcing possible yet.
-    assert!(slack.max_side_redundant(ConstraintId(0)));
+    assert!(slack.max_side_redundant(ConstraintId(0), 0));
 
     // Fix x0=0: lhs_max drops to 2, residual stays 2.
     // lhs_max - max_abs = 1 < 2 → forcing now possible (x1,x2 both required).
     slack.on_fix(&csc, VarId(0), false);
-    assert!(!slack.max_side_redundant(ConstraintId(0)));
+    assert!(!slack.max_side_redundant(ConstraintId(0), 0));
 }
 
 #[test]
@@ -194,5 +194,5 @@ fn forcing_gate_accounts_for_negative_coefficients() {
     // lhs_max = 1, residual = -1, max_abs = 5. x1 is forced to 0
     // (lhs_max + a = 1 + (-5) = -4 < -1), so the scan must NOT be skipped.
     // A max_pos-based gate (1 - 1 = 0 >= -1) would wrongly skip it.
-    assert!(!slack.max_side_redundant(ConstraintId(0)));
+    assert!(!slack.max_side_redundant(ConstraintId(0), 0));
 }

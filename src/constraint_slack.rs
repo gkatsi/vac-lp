@@ -174,14 +174,14 @@ impl ConstraintSlack {
         self.lhs_min[c.0 as usize]
     }
 
-    /// `true` if the scan of the `≥` side of `c` is provably redundant: no
-    /// unfixed variable is forced by `Σ a_j x_j ≥ residual`. Every such test
-    /// reduces to `|a_j| > lhs_max − residual`, so none fires once
-    /// `lhs_max − max_abs ≥ residual`.
+    /// `true` if the scan of the `≥` side of `c`, its residual raised by `lb`,
+    /// is provably redundant: no unfixed variable is forced by `Σ a_j x_j ≥
+    /// residual + lb`. Every such test reduces to `|a_j| > lhs_max − residual −
+    /// lb`, so none fires once `lhs_max − max_abs ≥ residual + lb`.
     #[inline]
-    pub fn max_side_redundant(&self, c: ConstraintId) -> bool {
+    pub fn max_side_redundant(&self, c: ConstraintId, lb: i64) -> bool {
         let i = c.0 as usize;
-        self.lhs_max[i] - self.max_abs[i] >= self.residual[i]
+        self.lhs_max[i] - self.max_abs[i] >= self.residual[i] + lb
     }
 
     /// `true` if the scan of the `≤` side of `c`, `Σ a_j x_j ≤ rhs + allowance`,

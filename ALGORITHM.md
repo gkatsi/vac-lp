@@ -1110,27 +1110,42 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   resolved through the rows it explains them with (§7.5), as LP analysis adds
   them to a direction. The explanation is chosen against the resolvent as it
   stands, after the previous step's division, and each row enters with its
-  weight rounded toward zero; a fractional weight, or a negative one on an
-  inequality, abandons the analysis. A table's value indicator has
+  weight rounded toward zero; a fractional weight abandons the analysis. A
+  negative weight on an inequality adds its slack's `<=` side `s − a·x >= −b`,
+  so its slack enters with a positive coefficient (below). A table's value indicator has
   coefficient −1 in its row, so the pivot's weights are 1 and nothing is
   divided. The explanation sees no wall: below it, LP analysis treats a tuple
   removed by its values as a constant, but here it must be cancelled onto the
   value literals, or the resolvent charges the tuple as free and stops being
   violated. A tuple a row other than the table fixed at the root stays in as a
   false literal and is resolved through that row in turn.
-- A `<=` side is a hypothesis, not a constraint: the row exceeds its
-  right-hand side by at most `u` only because more would cost theta. So the
-  row's surplus `s = a·x − b` enters as a non-negative integer variable whose
-  bound `s <= u` is the hypothesis, the division rounds its coefficient up and
-  never weakens it away, and it is substituted back at the end. Equalities
-  have no surplus. Such a reason also weakens a falsified literal whose
-  coefficient `p` does not divide, but only by the remainder, down to a
-  multiple of `p`; otherwise the step has no cutting-planes form over the
-  model's 0/1 variables (below).
+- A row's slack `s = a·x − b` is an integer variable in `[0, U]`,
+  `U = Σ max(a, 0) − b` (§9.6). A `<=` side reads an upper bound on it: the
+  allowance `u` inside the theta level (the row exceeds its right-hand side by
+  at most `u` only because more would cost theta) or a bound on the trail. So
+  the reason is `s − a·x >= −b`, the slack a variable whose bound the
+  propagation read. A `>=` side that read a raised lower bound is
+  `a·x − s >= b` likewise. Equalities have no slack. A reason that is a learned
+  row's slack form (§9.6) enters with its slack terms, and a slack bound a
+  family pushed is resolved through that form, as a literal is.
+- The resolvent carries its slacks under every rule, each slack with its range
+  `[0, U]`. Weakening a slack term removes it against `U − s >= 0` (or
+  `s >= 0`); a term the pivot's coefficient does not divide is weakened when
+  that costs less propagation strength than rounding it up,
+  `r·(U − max) <= (p − r)·max` for a remainder `r` and the most `max` the
+  slack could be, and rounded up by the division otherwise. Unlike a literal's,
+  neither choice is free when the trail bounds the slack strictly inside its
+  range, and either can leave the divided reason no longer forcing its pivot;
+  that entry is then left unresolved, the resolvent unchanged, and the walk
+  goes on. Saturation reads a
+  negative slack coefficient `g` as `|g|·(U − s)`, so it caps it at the degree
+  as it caps a negated literal.
 
-The result, divided by the gcd of its coefficients, is kept if the assignment
-violates it (the surpluses at their hypotheses) and the box does not satisfy
-it outright. It is a row every integer solution satisfies, so the bound can
+The result, divided by the gcd of its coefficients (slacks included), is kept
+if the assignment violates it with each slack at its bound on the trail and
+the box does not satisfy it outright. Its slack form is kept for propagation
+(§9.6); the row is that form with each slack substituted out, saturated and
+divided by the gcd again. It is a row every integer solution satisfies, so the bound can
 pass the LP optimum, as bound-consistency forcing already does.
 
 A result whose derivation rounds nothing (no division leaves a remainder on the
@@ -1144,13 +1159,17 @@ with integer weights, its value indicators with coefficient −1), so without
 linear cuts tables learn little or nothing.
 
 With certificate collection on, each learned row keeps its derivation, and the
-proof log derives it from the model's rows (VERIPB.md). A resolved `>=` side is
-the row plus literal axioms cancelling its weakened literals, divided by `p`.
-For a `<=` side, substituting `s` makes the same step `(p − 1)` times the row's
-`>=` side plus literal axioms, divided by `p`. That division merges each of the
-reason's literals with the same variable in `s` before rounding, which agrees
-with dividing the reason alone only when `p` divides every coefficient it
-keeps — hence the partial weakening above. A connected proof tracer receives
+proof log derives it from the model's rows (VERIPB.md). VeriPB has 0/1
+variables only, so the proof writes a slack in binary,
+`s = Σ_k w_k y_k` with weights `1, 2, …, 2^(m−2)` and a top weight that makes
+all bits set exactly `U`; the two sides of `s = a·x − b` are introduced over
+fresh bits by redundance (`red`), as learned constraints of their own. A
+resolved reason is the row (or a slack's side, or a form with the slack sides
+that make it) plus literal axioms cancelling its weakened terms, divided by
+`p`. VeriPB rounds each bit's coefficient on its own, to at most the slack's
+rounded coefficient times the bit's weight, and literal axioms on the bits
+raise each to exactly that, so the proof derives what the analysis holds; a
+saturation is treated the same way. A connected proof tracer receives
 each learned row, under a public id, with that derivation (VERIPB.md, "Proof
 tracing"). Modifying or decomposing a model row removes every learned row,
 whose derivations cite the rows as they were.
@@ -1173,19 +1192,14 @@ Two designs share this analysis, chosen by the cut mode:
   LP analysis starts from it as the conflicting row at once. Otherwise, which
   happens only when its derivation read a slack's upper bound (the `<=` side
   inside the theta level), the slack is substituted back and the row is
-  usually satisfied: the pass propagates again at the same theta, as a CDCL
-  solver backjumps and propagates the clause it learned. The
+  usually satisfied; the row keeps its slacks in a second form, propagated by
+  a family of its own (§9.6), and the pass propagates again at the same
+  theta, as a CDCL solver backjumps and propagates the clause it learned. The
   modes differ in when the analysis runs: `retry` runs it on a conflict whose
   LP analysis aborts or gives a zero step; `level` does the same and, once it
   has, runs it first on every conflict until theta changes; `always` runs it
   first on every conflict. When it runs first and learns nothing new, the LP
   analysis follows.
-
-Saturation caps every literal's coefficient at the constraint's degree. A
-surplus variable has no degree, so a constraint is saturated only while it has
-none. Once one enters it stays: its coefficient only grows. The proof records
-each intermediate with its surpluses substituted back, which keeps every
-derivation linear, and saturates the final row after substitution.
 
 A row learned before is not learned again. Learned rows run their `>=` side at a queue level ahead of
 bound consistency on the model's rows, so that what a learned row forces has
@@ -1199,6 +1213,51 @@ model's rows and the propagator groups. With learned rows first
 learns rows several generations deep: the bound goes higher above the LP on
 some graphical models (MRF/Grid, CFN/Auction), at several times the work, and
 more instances end below the LP optimum.
+
+### 9.6 Learned Rows over Slacks
+
+The slack `s_i = a_i·x − b_i` of an inequality row is a non-negative integer
+variable of propagation and conflict analysis (`src/slack_rows.rs`). Its upper
+bound is the tightest of the bound its row implies through its literals
+(`lhs_max − residual`, never stored), its `<=`-side allowance `u_i` inside the
+theta level (§9.4), and a bound on the trail; its lower bound is the larger of
+0, the implied one and a bound on the trail. Slack bounds share the trail's
+chronology with literals: a slack may be bounded several times, and truncation
+restores the bound each entry replaced. Bound consistency on row `i` reads
+them: the `>=` side tests `a·x >= b + lb_i`, the `<=` side
+`a·x <= b + min(u_i, ub_i)`. Knapsack fixing reads the row without them.
+
+A learned row keeps its slack terms. Before they are substituted, the
+resolvent is `Σ c_j x_j + Σ g_i s_i >= r`, each `g_i` of either sign. The LP
+holds the learned row `S`, substituted, saturated and divided by `d`; its slack
+form is `R = d·S − Σ g_i·(a_i·x − s_i − b_i)`, implied by `S` and the slacks'
+definitions. `S` keeps all of a row's propagators (both sides,
+knapsack fixing, F∅IC), which price it with the LP's reduced costs. `R` is
+propagated by a family with one instance per learned row with at most 32 slack
+terms, a slack of a row owned by another family excluded. An instance runs
+bound consistency on `R`, each slack at its upper bound when `g_i > 0` and
+its lower bound otherwise: it detects a conflict, forces literals, and raises
+a slack's lower bound `s_t >= ⌈(r − (max R − g_t·ub_t)) / g_t⌉` (`g_t > 0`)
+or lowers its upper bound (`g_t < 0`) when that beats its current one. It
+wakes on the literals of `R` and of each slack's row, and on a bound raised on
+one of its slacks; it does not run in the root closure, where `R` deduces
+nothing `S` does not.
+
+Its explanation is the combination `d·S − Σ g_i·row_i` over the slacks read at
+an explicit bound (the allowance or a trail bound), recorded as a mask in the
+propagation; a slack read at its implied bound is the substitution, already in
+`S`. A subtracted row is a negative weight on an inequality, which in a
+direction is a positive slack coefficient: the allowance's step cap. LP
+analysis meets a slack bound on the trail as it meets a literal: when the
+direction's coefficient `σ` on that slack has the sign the bound damages
+(negative for a lower bound, positive for an upper one), it adds the
+combination scaled by `−σ / g_t` and `σ` times row `t`, which cancels it. Cutting-planes analysis resolves a slack bound through `R`
+(§9.5). The dual state is unchanged: `R` is not in the LP.
+
+Two copies of a learned row cost memory, and `S` can be much longer than `R`
+when a slack's row is long; they keep the LP free of slack columns. With
+general integer variables in the model, one form with a reduced cost per slack
+would be the natural design.
 
 ## 10. EPT Step Size
 

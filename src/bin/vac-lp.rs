@@ -1401,6 +1401,13 @@ fn main() {
                 if stats.learned_rows > 0 {
                     println!("Learned rows: {}", stats.learned_rows);
                 }
+                let s = &stats.slack_rows;
+                if s.rows > 0 {
+                    println!(
+                        "Slack forms: rows={} violated={} conflicts={} forcings={} slack_bounds={}",
+                        s.rows, s.violated, s.conflicts, s.forcings, s.bounds
+                    );
+                }
                 println!(
                     "Conflict diagnostics: resolutions={} selected_directions={} direction_vars={} direction_rows={}",
                     stats.conflict_resolutions,
@@ -1579,6 +1586,14 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"vac_iterations\":{}", ctx.stats.conflict_analyses),
         format!("\"learned_rows\":{}", ctx.stats.learned_rows),
         format!("\"learned_kinds\":{:?}", ctx.stats.learned_kinds),
+        format!(
+            "\"slack_rows\":[{},{},{},{},{}]",
+            ctx.stats.slack_rows.rows,
+            ctx.stats.slack_rows.violated,
+            ctx.stats.slack_rows.conflicts,
+            ctx.stats.slack_rows.forcings,
+            ctx.stats.slack_rows.bounds
+        ),
         format!(
             "\"conflicts_on_learned\":[{},{}]",
             ctx.stats.conflicts_on_new_row, ctx.stats.conflicts_on_old_row

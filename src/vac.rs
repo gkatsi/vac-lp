@@ -54,7 +54,7 @@ use crate::ticks::{
         VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
-use crate::trail::{PropagationKind, Reason, Trail};
+use crate::trail::{Entry, PropagationKind, Reason, Trail};
 
 /// Progress event emitted by [`vac`] and [`foic`].
 pub enum VacEvent {
@@ -188,6 +188,8 @@ pub struct VacStats {
     pub ordinary_propagator_calls: u64,
     /// Rows derived from nested supports (ALGORITHM.md §7.6).
     pub nested: crate::nested::NestedStats,
+    /// Learned rows propagated in slack form.
+    pub slack_rows: crate::slack_rows::SlackRowStats,
 }
 
 /// Check a single variable for a reduced-cost fixing opportunity.
@@ -1740,9 +1742,11 @@ impl RootClosureCache {
                 // slack then describes the old persistent virtual prefix.
                 let mut popped_columns: u64 = 0;
                 while self.trail.len() > self.virtual_end {
-                    let (j, value) = self.trail.pop().expect("propagated suffix is non-empty");
-                    popped_columns += self.folded_csc.degree(j);
-                    self.slack.on_unfix(&self.folded_csc, j, value);
+                    let entry = self.trail.pop().expect("propagated suffix is non-empty");
+                    if let Entry::Lit(j, value) = entry {
+                        popped_columns += self.folded_csc.degree(j);
+                        self.slack.on_unfix(&self.folded_csc, j, value);
+                    }
                 }
                 self.slack_matches_vbase = false;
                 // The two restart branches are separate charge points: one is
@@ -3009,8 +3013,8 @@ pub fn emit_prooflog(
         let id = match entry.derivation {
             None => w.rup(">= 0")?,
             Some(derivation) => {
-                let pols = derivation
-                    .veripb_pols(|e, le| match e {
+                let lines = derivation
+                    .veripb_lines(|e, le| match e {
                         CutRow::Row(e) => {
                             let i = e.0 as usize;
                             if le {
@@ -3026,12 +3030,13 @@ pub fn emit_prooflog(
                         detail: format!("learned constraint {index} cites a row with no proof id"),
                     })?;
                 let mut from = None;
-                for prog in &pols {
-                    from = Some(w.pol(prog)?);
+                for line in &lines {
+                    from = Some(w.line(line)?);
                 }
                 match (from, entry.row) {
-                    // A step of a later row's derivation is what its `pol`s
-                    // derive; the analysis never holds it as a row.
+                    // A step of a later row's derivation, or a slack's
+                    // definition, is what its lines derive; the analysis never
+                    // holds it as a row.
                     (Some(from), None) => from,
                     (Some(from), Some(_)) => {
                         w.implied(&veripb_row(entry.terms, entry.rhs), from)?
@@ -4163,6 +4168,7 @@ pub fn vac_with_stats(
                             first_learned_row: groups.first_learned_row(),
                             linear: propagation.linear_cuts,
                             record: learned.record,
+                            slack_defs: &learned.slack_defs,
                         };
                         let cut = analyze_integer(
                             conflict_c,
@@ -4193,6 +4199,13 @@ pub fn vac_with_stats(
                                 nc += 1;
                                 dir.grow_constraints(nc);
                                 conflict_buffers.grow_constraints(nc);
+                                // Its slack form, propagated by its own family.
+                                if let Some(form) = cut_buffers.slack_form.take()
+                                    && groups.add_slack_form(c, &form, matrix)
+                                {
+                                    stats.slack_rows.violated +=
+                                        u64::from(cut_buffers.slack_violated);
+                                }
                                 groups.layout(nc, nv);
                                 queue = groups.new_queue();
                                 // The new row propagates first in the next
@@ -4280,10 +4293,20 @@ pub fn vac_with_stats(
                             first_learned_row: groups.first_learned_row(),
                             linear: propagation.linear_cuts,
                             record: learned.record,
+                            slack_defs: &learned.slack_defs,
                         };
-                        if let Some((row, derivation)) =
-                            learn_cut(conflict_c, kind, &cut_ctx, &mut cut_buffers, ticks)
-                            && learned.offer(row, derivation)
+                        let first = learned.next_index();
+                        if learn_cut(
+                            conflict_c,
+                            kind,
+                            &cut_ctx,
+                            &mut cut_buffers,
+                            ticks,
+                            first,
+                            &mut cut_chain,
+                        )
+                        .is_some()
+                            && learned.offer(cut_chain.drain(..))
                         {
                             stats.learned_rows += 1;
                             finish!(StopReason::Learned);
@@ -4409,10 +4432,20 @@ pub fn vac_with_stats(
                                 first_learned_row: groups.first_learned_row(),
                                 linear: propagation.linear_cuts,
                                 record: learned.record,
+                                slack_defs: &learned.slack_defs,
                             };
-                            if let Some((row, derivation)) =
-                                learn_cut(conflict_c, kind, &cut_ctx, &mut cut_buffers, ticks)
-                                && learned.offer(row, derivation)
+                            let first = learned.next_index();
+                            if learn_cut(
+                                conflict_c,
+                                kind,
+                                &cut_ctx,
+                                &mut cut_buffers,
+                                ticks,
+                                first,
+                                &mut cut_chain,
+                            )
+                            .is_some()
+                                && learned.offer(cut_chain.drain(..))
                             {
                                 stats.learned_rows += 1;
                                 finish!(StopReason::Learned);

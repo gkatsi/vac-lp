@@ -20,6 +20,7 @@
 
 #include "vac-lp/src/ffi.rs.h"
 #include "vac-lp/proof_tracer.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -444,8 +446,10 @@ struct Linear {
     }
 };
 
-// What an unstated learned constraint derives, by id.
+// What an unstated learned constraint derives, by id; one that reads a slack
+// has no entry and is in `opaque`.
 using Derived = std::map<uint32_t, Linear>;
+using Opaque = std::set<uint32_t>;
 
 static Linear cited_row(const vac_lp::Solver& solver, const Derived& unstated,
                         const RowRefFfi& row) {
@@ -491,8 +495,20 @@ struct RecordingTracer : vac_lp::ProofTracer {
 
 // Replay a traced derivation; it must give the row the solver states. An
 // unstated constraint is recorded as derived for the rows that cite it.
-static void check_derivation(const vac_lp::Solver& solver, Derived& unstated,
-                             const TracedRow& t) {
+// A derivation that reads a slack is checked by VeriPB (tests/prooflog_tests.rs),
+// not here: replaying it needs the slacks' binary encoding. Returns whether it
+// was replayed.
+static bool check_derivation(const vac_lp::Solver& solver, Derived& unstated,
+                             Opaque& opaque, const TracedRow& t) {
+    assert(!std::string(t.row.veripb).empty());
+    bool cites_opaque = (t.row.has_conflict && opaque.count(t.row.conflict.constraint)) ||
+                        std::any_of(t.steps.begin(), t.steps.end(), [&](const DerivationStepFfi& s) {
+                            return s.base > 0 && opaque.count(s.row.constraint);
+                        });
+    if (t.row.slacks || cites_opaque) {
+        if (!t.row.stated) opaque.insert(t.row.id);
+        return false;
+    }
     Linear derived;
     if (t.row.has_conflict) {
         derived.add(cited_row(solver, unstated, t.row.conflict), 1);
@@ -523,7 +539,7 @@ static void check_derivation(const vac_lp::Solver& solver, Derived& unstated,
     if (!t.row.stated) {
         assert(t.terms.empty());
         unstated[t.row.id] = derived;
-        return;
+        return true;
     }
     Linear stated;
     for (const LinearTermFfi& term : t.terms) stated.coeff[term.var] += term.coefficient;
@@ -532,6 +548,7 @@ static void check_derivation(const vac_lp::Solver& solver, Derived& unstated,
         std::fprintf(stderr, "FAIL [proof tracer]: derivation does not give the learned row\n");
         std::abort();
     }
+    return true;
 }
 
 static void test_proof_tracer() {
@@ -561,7 +578,8 @@ static void test_proof_tracer() {
         assert_rational(solver->lower_bound(), 1, 1, "learned row passes the LP optimum");
         assert(!learned_rows.empty());
         Derived unstated;
-        for (const TracedRow& t : learned_rows) check_derivation(*solver, unstated, t);
+        Opaque opaque;
+        for (const TracedRow& t : learned_rows) check_derivation(*solver, unstated, opaque, t);
         RationalFfi m = solver->dual_multiplier(learned_rows.back().row.id);
         assert(m.num > 0);
 

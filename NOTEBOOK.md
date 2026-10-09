@@ -7070,3 +7070,46 @@ counts are dominated by the loop, as the 2026-10-07 counts may have been:
 Other WCSP families: none. 43 of 61 PB and 50 of 77 MaxSAT instances that learn
 rows learn some; two `judgment-aggregation` instances hold 3,470 of MaxSAT's
 4,313.
+
+### Slack variables in cutting-planes analysis (2026-10-09, stage C)
+
+Stage C of `SLACK_VARIABLES_PLAN.md`: the resolvent keeps slacks as integers
+in `[0, U]`, weakened, saturated and divided with the rows; the proof writes
+each slack in binary. Sample of 345 models, `--cut-mode always`, 2e10 ticks,
+against 6b213e3e (`slack-vars/results-c3.tsv`):
+
+| family | n | up / down | mean |
+|---|---:|---:|---:|
+| Auction | 99 | 76 / 19 | +3.25 % |
+| SPOT5 | 12 | 12 / 0 | +4.60 % |
+| Grid | 10 | 4 / 6 | +3.95 % (worst −35.5 %) |
+| MaxSAT 2024 | 99 | 40 / 3 | +3.37 % |
+| PB25 | 99 | 22 / 8 | −0.00 % (worst −12.2 %) |
+
+168 up, 36 down overall; learned rows 44,325 → 68,428. All 205 moved
+instances (and `mpe_wt-random-net`) VeriPB-verified, each at ⌈δ_∅⌉.
+
+Two defects found on the way:
+
+- **A family's propagation with no explanation was not resolvable.** It is
+  the row's own bound consistency, so the row alone is the reason. Treating it
+  as unresolvable cost Auction 79 instances (early stops after repeated
+  zero-step discards).
+- **Division can lose a reason's propagation through a slack term.** For a
+  0/1 literal one of weakening (unfalsified) and rounding up (falsified) is
+  free. A slack the trail bounds strictly inside its range, `max < U`, pays
+  `r·(U − max)` to weaken or `(p − r)·max` to round up, and either can exceed
+  the margin: `2x + y + ŝ ≥ 4` with `ŝ ≤ 2` forces `x`, but weakened gives
+  `2x ≥ 0` and rounded `x + ŝ ≥ 2`. The analysis then abandoned the conflict,
+  the LP analysis took a zero step, and the θ level was blocked:
+  grid20x20.f15 stopped at 21,363 (HEAD 45,346). Fix: leave that entry
+  unresolved and continue. The resolvent is unchanged, so still violated.
+  Multiplying the resolvent by `p` instead of dividing the reason
+  (generalised resolution) does not help: the undivided reason's slack at the
+  current assignment can match the resolvent's margin.
+
+**Slack forms on learned rows pay on average, not on Grid.** Without them
+(learned rows enter only substituted): Auction +0.52 %, SPOT5 +2.91 %, MaxSAT
++2.33 %, PB −0.40 %, but Grid +4.52 % with worst −8 %. On grid20x20.f15 a
+form's slack bound sets up a conflict whose cut is already known; the LP
+analysis then takes a zero step at each θ. That is stage D's question.

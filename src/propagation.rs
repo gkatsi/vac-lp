@@ -289,6 +289,30 @@ pub struct PropagationContext<'a> {
 /// An inequality row with no `≤` side (see [`PropagationContext::le_allowance`]).
 pub const NO_LE_SIDE: i64 = i64::MAX;
 
+/// How far row `c`'s slack bounds shift its sides, from the bounds on the
+/// trail: the `≥` side tests `a·x ≥ b + lb`, the `≤` side `a·x ≤ b + ub`.
+/// `lb` is the slack's lower bound, `ub` the tighter of the `≤`-side allowance
+/// and its upper bound (`None` when the row has no `≤` side). An equality has
+/// no slack: `(0, Some(0))`.
+#[inline]
+pub fn side_bounds(
+    matrix: &crate::sparse::ConstraintMatrix,
+    allowance: &[i64],
+    trail: &Trail,
+    c: ConstraintId,
+) -> (i64, Option<i64>) {
+    let le = le_allowance(matrix, allowance, c);
+    if matrix.is_equality(c) || !trail.has_slack_bounds() {
+        return (0, le);
+    }
+    let ub = trail.slack_ub(c);
+    let ub = match le {
+        Some(u) => Some(u.min(ub)),
+        None => (ub != crate::trail::NO_SLACK_BOUND).then_some(ub),
+    };
+    (trail.slack_lb(c), ub)
+}
+
 /// The allowance of row `c`'s `≤` side, or `None` when it has none: zero for an
 /// equality, [`PropagationContext::le_allowance`] for an inequality.
 #[inline]
@@ -1104,12 +1128,13 @@ fn build_constraint_debug_str(
 fn check_bound_feasibility(
     c_id: ConstraintId,
     slack: &crate::constraint_slack::ConstraintSlack,
+    lb: i64,
     le_allowance: Option<i64>,
     ticks: &mut TickCounter,
 ) -> Result<(), PropResult> {
     charge_span!(ticks, PROP_BETA, "constraint_prop");
 
-    let residual = slack.residual(c_id);
+    let residual = slack.residual(c_id) + lb;
     if slack.lhs_max(c_id) < residual {
         return Err(PropResult::Conflict {
             constraint: c_id,
@@ -1160,23 +1185,26 @@ fn bound_consistency<const SIDES: u8>(
 ) -> Result<PreparedPropagation, PropResult> {
     let matrix = problem.matrix;
     let is_eq = matrix.is_equality(c_id);
-    let le_allow = le_allowance(matrix, allowance, c_id);
+    // The `≥` side reads the slack's lower bound, the `≤` side its upper bound
+    // (`le_allow`), both relative to `b`.
+    let (lb, le_allow) = side_bounds(matrix, allowance, trail, c_id);
 
     if buffers.debug_output {
         build_constraint_debug_str(c_id, problem, trail, buffers);
     }
 
-    check_bound_feasibility(c_id, slack, le_allow, ticks)?;
+    check_bound_feasibility(c_id, slack, lb, le_allow, ticks)?;
 
-    let residual = slack.residual(c_id);
+    let base_residual = slack.residual(c_id);
+    let residual = base_residual + lb;
     let lhs_max = slack.lhs_max(c_id);
     let lhs_min = slack.lhs_min(c_id);
 
     // Collect forcings before applying (avoids borrow split on trail).
     buffers.forcings.clear();
 
-    let ge = SIDES & SCAN_GE != 0 && !slack.max_side_redundant(c_id);
-    let le_residual = le_allow.map_or(residual, |u| residual.saturating_add(u));
+    let ge = SIDES & SCAN_GE != 0 && !slack.max_side_redundant(c_id, lb);
+    let le_residual = le_allow.map_or(base_residual, |u| base_residual.saturating_add(u));
     let le = SIDES & SCAN_LE != 0 && le_allow.is_some_and(|u| !slack.min_side_redundant(c_id, u));
     if ge || le {
         let nnz = matrix.row_len(c_id) as u64;
@@ -1207,8 +1235,10 @@ fn bound_consistency<const SIDES: u8>(
         }
     }
 
+    // The knapsack step that follows reads the row without its slack's
+    // bounds.
     Ok(PreparedPropagation {
-        residual: ActiveScalar::from(residual),
+        residual: ActiveScalar::from(base_residual),
         is_eq,
         two_sided: le_allow.is_some(),
     })

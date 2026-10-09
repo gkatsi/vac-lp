@@ -140,12 +140,41 @@ assertion or by redistributing a residual after solving.
 A row learned by integer conflict analysis (ALGORITHM.md §9.5) is a model row
 for the solver but not for the proof: the `.opb` leaves it out, and the `.pbp`
 derives it right after the header, in the order the rows were learned. Each
-resolved reason is one `pol` — its row (or `p − 1` times the row's `>=` side,
-for a `<=` side whose surplus was substituted back) plus literal axioms, divided
-by the pivot coefficient `p`. A last `pol` adds the conflicting row and each
-reason the number of times the analysis did and divides by the gcd. `ia` then
-states the row as the solver holds it, which VeriPB checks against that `pol`,
-and every later step prices the row by the `ia` line's id.
+resolved reason is one `pol` — its row plus literal axioms, divided by the
+pivot coefficient `p`. A last `pol` adds the conflicting row and each reason
+the number of times the analysis did, divides by the gcd, adds the slack
+definitions that substitute each slack out, and saturates and divides again.
+`ia` then states the row as the solver holds it, which VeriPB checks against
+that `pol`, and every later step prices the row by the `ia` line's id.
+
+### Slacks in binary
+
+The analysis treats a row's slack `s = a·x − b` as an integer variable in
+`[0, U]`, `U = Σ max(a, 0) − b`. The proof writes it in binary over fresh
+variables `s<c>b<k>` (named after the constraint that introduces them), with
+weights `w_k = 2^k` below the top bit and a top weight `U − (2^(m−1) − 1)`, so
+that all bits set is exactly `U` and the complement `Σ w_k ~y_k` is `U − s`.
+The first time an analysis reads a slack, it records the two sides of its
+definition as learned constraints of their own, before the step that reads
+them:
+
+- `E+`: `a·x − Σ w_k y_k >= b`, and `E−`: `−a·x + Σ w_k y_k >= −b`.
+- Each is introduced by redundance top-down, one bit at a time:
+  `L_k: a·x − Σ_{j>=k} w_j y_j >= b` by `red … : y_k -> 0`, then
+  `G_k: −a·x + Σ_{j>=k} w_j y_j >= −b − (2^k − 1)` by `red … : y_k -> 1`, for
+  `k` from the top bit down; `L_0` is `E+` and `G_0` is `E−`. VeriPB proves
+  each witness's side conditions automatically. A row with `U = 0` has no bits,
+  and its two sides are `rup`.
+
+A step that reads a slack cites `E−` (`+s`, a `<=` side) or `E+` (`−s`). A
+weakened slack term adds literal axioms on its bits. VeriPB's `d` and `s` round
+each bit's coefficient on its own: after `d p` bit `k` holds `⌈g·w_k / p⌉`,
+after `s` `min(g·w_k, degree)`, both at most the analysis's coefficient times
+`w_k`; literal axioms on the bits raise each to exactly that, so every
+constraint the proof derives is the one the analysis holds. The final gcd
+division divides every slack coefficient, and needs no raise. A definition
+lives as long as the learned rows: the registry is cleared with them, and a
+later analysis defines the slack again under new names.
 
 In the cut modes that resolve as RoundingSat does (`retry`, `level`,
 `always`), every intermediate resolvent is a learned constraint of its own,
@@ -155,9 +184,9 @@ reason's row and after its division, after the conflicting row, and after the
 final sum. Only the last of a chain is a model row and is stated by `ia`; the
 others are not stated at all, as RoundingSat does: each is what its last `pol`
 derives, cited by that line's id, with no multiplier. The analysis never holds
-them in the variables of the model (a `<=` side's slack stays in until the
-end), and restating them would be proof-only work that can fail where the
-analysis does not. They are recorded only
+them in the variables of the model (its slacks stay in until the end), and
+restating them would be proof-only work that can fail where the analysis does
+not. They are recorded only
 when the derivations are, so with recording off a solve learns the last row
 alone, and the public ids that follow differ.
 
@@ -188,14 +217,18 @@ other row.
   a learned row) or a chain equality of a decomposed row. Rows the solver
   derives for propagation (nested supports, merged equivalences) are never
   resolved on; what they force stays in the learned row as a literal.
-- No slack variable appears. A `<=` side's surplus is substituted back before
-  the derivation is recorded, as for the model rows' own slacks.
+- A derivation that reads a slack is preceded by the slack's definitions,
+  each an unstated learned constraint of its own ("Slacks in binary").
+  `Derivation::has_slacks` tells whether a derivation needs the binary
+  encoding; over the C++ bridge such a derivation is flagged `slacks` and only
+  `veripb` describes it.
 - `LearnedConstraint::veripb_lines` renders the derivation as VeriPB lines,
-  given the caller's proof id for each cited row. The `pol` steps refer to each
+  given the caller's proof id for each cited row. The steps refer to each
   other by relative ids (`-1`, `-2`, ...), so the lines need only be written
   consecutively; the closing `ia` line states a model row, and its id is the
-  row's. An unstated constraint's id is its last `pol` line's.
-  `write_prooflog` renders its learned rows the same way.
+  row's. An unstated constraint's id is its last line's. `write_prooflog`
+  renders its learned rows the same way. Over the C++ bridge the lines come
+  in `row.veripb`, a cited row written `@c`, `@c<` or `@c#k`.
 
 ## Infeasibility
 

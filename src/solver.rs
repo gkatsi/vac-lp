@@ -31,6 +31,7 @@ use crate::rational::{
 };
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
+use crate::slack_rows::SlackRows;
 use crate::sparse::{ConstraintMatrix, build_csc};
 use crate::table::{TableExplanation, TableGroups, TableOptions};
 use crate::ticks::TickCounter;
@@ -418,6 +419,8 @@ pub struct SolveStats {
     pub restart_capped: bool,
     /// Rows derived from nested supports (ALGORITHM.md §7.6).
     pub nested: crate::nested::NestedStats,
+    /// Learned rows propagated in slack form.
+    pub slack_rows: crate::slack_rows::SlackRowStats,
     /// Number of conflict analyses attempted inside VAC.
     pub conflict_analyses: u64,
     /// Rows learned by integer conflict analysis (§9.5), over the whole solve.
@@ -1423,6 +1426,11 @@ impl Solver {
                 limits,
             )));
         }
+        // Rows learned inside conflict analysis keep their slacks, propagated
+        // by a family of their own.
+        if self.cut_mode.in_analysis() {
+            propagators.push(Box::new(SlackRows::new()));
+        }
         self.learned.record = self.collect_certificate || self.proof_tracer.is_some();
         self.learned.first_index = self.learned_entries.len();
         // A learned row is used only if it propagates ahead of the model rows
@@ -1563,6 +1571,7 @@ impl Solver {
             abandoned_restarts: vac_stats.abandoned_restarts,
             restart_capped: vac_stats.restart_capped,
             nested: vac_stats.nested,
+            slack_rows: vac_stats.slack_rows,
             conflict_analyses: vac_stats.conflict_analyses,
             learned_rows: self.num_learned_rows() as u64,
             learned_kinds: vac_stats.learned_kinds,

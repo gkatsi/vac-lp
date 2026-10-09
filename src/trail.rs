@@ -37,16 +37,58 @@ pub enum PropagationKind {
     },
 }
 
+/// A bound on the slack `s = a·x − b` of an inequality row, as it was pushed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlackBound {
+    pub row: ConstraintId,
+    /// `s >= value` when set, `s <= value` otherwise.
+    pub lower: bool,
+    pub value: i64,
+}
+
+/// One trail entry: a literal, or a bound on a row's slack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Lit(VarId, bool),
+    Bound(SlackBound),
+}
+
+/// A slack bound on the trail, with what it replaced and why it holds.
+#[derive(Clone, Debug)]
+struct BoundEntry {
+    bound: SlackBound,
+    previous: i64,
+    reason: Reason,
+    /// Its trail position.
+    pos: u32,
+}
+
+/// Entries at or above this encode the index of a slack bound plus one; below
+/// it, `±(var+1)` encodes a literal. Variable ids stay below it.
+const BOUND_TAG: i32 = 1 << 30;
+
+/// The upper bound of a slack nothing has bounded.
+pub const NO_SLACK_BOUND: i64 = i64::MAX;
+
 /// Chronological assignment stack.
 ///
 /// Each variable appears at most once. Position lookup is O(1) via the
-/// `position` array (indexed by VarId).
+/// `position` array (indexed by VarId). Bounds on the slacks of inequality
+/// rows share the chronology: a slack may be bounded several times, each
+/// bound tighter than the one before, and truncation restores the previous.
 #[derive(Clone)]
 pub struct Trail {
-    /// Literals in push order.  Encoding: (1+var)*(2*value-1)
+    /// Entries in push order.  Encoding: (1+var)*(2*value-1)
     ///   (var, true)  →  (var+1) as i32
     ///   (var, false) → -(var+1) as i32
+    /// and `BOUND_TAG + k` for the slack bound `bounds[k]`.
     literals: Vec<i32>,
+    /// Slack bounds in push order.
+    bounds: Vec<BoundEntry>,
+    /// Current lower and upper bound pushed for each row's slack, `0` and
+    /// [`NO_SLACK_BOUND`] past the end.
+    slack_lb: Vec<i64>,
+    slack_ub: Vec<i64>,
     /// `position[j]` = index in `literals` where VarId(j) was pushed,
     /// or NOT_ON_TRAIL if not yet fixed.
     position: Vec<u32>,
@@ -70,8 +112,15 @@ fn assigned_byte(value: bool) -> u8 {
 
 impl Trail {
     pub fn new(num_vars: usize) -> Self {
+        assert!(
+            num_vars < BOUND_TAG as usize,
+            "too many variables for the trail"
+        );
         Self {
             literals: Vec::new(),
+            bounds: Vec::new(),
+            slack_lb: Vec::new(),
+            slack_ub: Vec::new(),
             position: vec![NOT_ON_TRAIL; num_vars],
             assigned: vec![UNASSIGNED; num_vars],
             reason: vec![Reason::Virtual; num_vars],
@@ -90,6 +139,7 @@ impl Trail {
     /// Decode a literal back to `(VarId, value)`.
     #[inline]
     pub fn decode(lit: i32) -> (VarId, bool) {
+        debug_assert!(lit < BOUND_TAG, "a slack bound is not a literal");
         if lit > 0 {
             (VarId((lit - 1) as u32), true)
         } else {
@@ -128,6 +178,59 @@ impl Trail {
         self.literals.push(Self::encode(var, value));
     }
 
+    /// Push a bound on row `row`'s slack, tighter than its current one.
+    pub fn push_slack_bound(&mut self, bound: SlackBound, reason: Reason) {
+        let i = bound.row.0 as usize;
+        if i >= self.slack_lb.len() {
+            self.slack_lb.resize(i + 1, 0);
+            self.slack_ub.resize(i + 1, NO_SLACK_BOUND);
+        }
+        let slot = if bound.lower {
+            &mut self.slack_lb[i]
+        } else {
+            &mut self.slack_ub[i]
+        };
+        debug_assert!(if bound.lower {
+            bound.value > *slot
+        } else {
+            bound.value < *slot
+        });
+        let previous = std::mem::replace(slot, bound.value);
+        let k = self.bounds.len();
+        assert!(k < (i32::MAX - BOUND_TAG) as usize, "too many slack bounds");
+        let pos = self.literals.len() as u32;
+        self.literals.push(BOUND_TAG + k as i32);
+        self.bounds.push(BoundEntry {
+            bound,
+            previous,
+            reason,
+            pos,
+        });
+    }
+
+    /// Restore what slack bound `k`, the last one, replaced, and remove it.
+    fn undo_bound(&mut self, k: usize) {
+        debug_assert_eq!(k + 1, self.bounds.len());
+        let entry = self.bounds.pop().expect("the bound is on the trail");
+        let i = entry.bound.row.0 as usize;
+        if entry.bound.lower {
+            self.slack_lb[i] = entry.previous;
+        } else {
+            self.slack_ub[i] = entry.previous;
+        }
+    }
+
+    /// The entry an encoded trail value stands for.
+    #[inline]
+    fn entry(&self, code: i32) -> Entry {
+        if code >= BOUND_TAG {
+            Entry::Bound(self.bounds[(code - BOUND_TAG) as usize].bound)
+        } else {
+            let (j, value) = Self::decode(code);
+            Entry::Lit(j, value)
+        }
+    }
+
     /// Clear the trail (unfix all variables). O(len), not O(num_vars):
     /// `position[j]` is `NOT_ON_TRAIL` for every variable off the trail, so only
     /// the entries actually present need resetting. A dense fill here cost the
@@ -144,7 +247,23 @@ impl Trail {
     pub fn reset_from(&mut self, other: &Trail) {
         self.truncate(0);
         self.literals.extend_from_slice(&other.literals);
+        self.bounds.extend_from_slice(&other.bounds);
+        for entry in &other.bounds {
+            let i = entry.bound.row.0 as usize;
+            if i >= self.slack_lb.len() {
+                self.slack_lb.resize(i + 1, 0);
+                self.slack_ub.resize(i + 1, NO_SLACK_BOUND);
+            }
+            if entry.bound.lower {
+                self.slack_lb[i] = entry.bound.value;
+            } else {
+                self.slack_ub[i] = entry.bound.value;
+            }
+        }
         for (idx, &lit) in other.literals.iter().enumerate() {
+            if lit >= BOUND_TAG {
+                continue;
+            }
             let (j, value) = Self::decode(lit);
             self.position[j.0 as usize] = idx as u32;
             self.assigned[j.0 as usize] = assigned_byte(value);
@@ -155,7 +274,12 @@ impl Trail {
     /// Truncate the trail to `len` entries, unfixing variables pushed after
     /// position `len`. O(entries removed).
     pub fn truncate(&mut self, len: usize) {
-        for &lit in &self.literals[len..] {
+        for idx in (len..self.literals.len()).rev() {
+            let lit = self.literals[idx];
+            if lit >= BOUND_TAG {
+                self.undo_bound((lit - BOUND_TAG) as usize);
+                continue;
+            }
             let (j, _) = Self::decode(lit);
             self.position[j.0 as usize] = NOT_ON_TRAIL;
             self.assigned[j.0 as usize] = UNASSIGNED;
@@ -163,12 +287,20 @@ impl Trail {
         self.literals.truncate(len);
     }
 
-    /// Pop the most recently pushed literal, unfixing its variable.
-    pub(crate) fn pop(&mut self) -> Option<(VarId, bool)> {
-        let (j, value) = Self::decode(self.literals.pop()?);
+    /// Pop the most recently pushed entry, unfixing its variable or restoring
+    /// the slack bound it replaced.
+    pub(crate) fn pop(&mut self) -> Option<Entry> {
+        let code = self.literals.pop()?;
+        if code >= BOUND_TAG {
+            let k = (code - BOUND_TAG) as usize;
+            let bound = self.bounds[k].bound;
+            self.undo_bound(k);
+            return Some(Entry::Bound(bound));
+        }
+        let (j, value) = Self::decode(code);
         self.position[j.0 as usize] = NOT_ON_TRAIL;
         self.assigned[j.0 as usize] = UNASSIGNED;
-        Some((j, value))
+        Some(Entry::Lit(j, value))
     }
 
     /// Change the value of an existing virtual assignment in place.
@@ -225,6 +357,54 @@ impl Trail {
         }
     }
 
+    /// The lower bound pushed for row `row`'s slack, `0` if none.
+    #[inline]
+    pub fn slack_lb(&self, row: ConstraintId) -> i64 {
+        self.slack_lb.get(row.0 as usize).copied().unwrap_or(0)
+    }
+
+    /// The upper bound pushed for row `row`'s slack, [`NO_SLACK_BOUND`] if
+    /// none.
+    #[inline]
+    pub fn slack_ub(&self, row: ConstraintId) -> i64 {
+        self.slack_ub
+            .get(row.0 as usize)
+            .copied()
+            .unwrap_or(NO_SLACK_BOUND)
+    }
+
+    /// The lower (`lower`) or upper bound pushed for row `row`'s slack as it
+    /// stood before trail position `end`. O(slack bounds pushed since).
+    pub fn slack_bound_before(&self, row: ConstraintId, lower: bool, end: usize) -> i64 {
+        let mut value = if lower {
+            self.slack_lb(row)
+        } else {
+            self.slack_ub(row)
+        };
+        for entry in self.bounds.iter().rev() {
+            if (entry.pos as usize) < end {
+                break;
+            }
+            if entry.bound.row == row && entry.bound.lower == lower {
+                value = entry.previous;
+            }
+        }
+        value
+    }
+
+    /// Whether any slack bound is on the trail.
+    #[inline]
+    pub fn has_slack_bounds(&self) -> bool {
+        !self.bounds.is_empty()
+    }
+
+    /// The reason for the slack bound at trail position `pos`.
+    pub fn bound_reason(&self, pos: usize) -> &Reason {
+        let code = self.literals[pos];
+        debug_assert!(code >= BOUND_TAG, "a literal is not a slack bound");
+        &self.bounds[(code - BOUND_TAG) as usize].reason
+    }
+
     /// Return the reason `var` was fixed (valid only if `is_fixed`).
     pub fn reason(&self, var: VarId) -> Reason {
         self.reason[var.0 as usize].clone()
@@ -251,40 +431,53 @@ impl Trail {
     }
 
     /// Iterate over trail variables from most-recently-pushed to first-pushed.
+    /// Slack bounds are skipped.
     pub fn iter_rev(&self) -> impl Iterator<Item = VarId> + '_ {
-        self.literals.iter().rev().map(|&lit| Self::decode(lit).0)
+        self.literals
+            .iter()
+            .rev()
+            .filter(|&&lit| lit < BOUND_TAG)
+            .map(|&lit| Self::decode(lit).0)
     }
 
     /// Iterate over trail variables above position `wall` (i.e. positions
     /// `[wall, len)`) from most-recently-pushed down to `wall`, stopping *at*
     /// the wall. Used by conflict analysis to avoid traversing the contiguous
     /// prefix of rc/foic-fixed literals, which it must never cross (§2.4).
-    /// `wall` is clamped to `len()`.
+    /// `wall` is clamped to `len()`. Slack bounds are skipped.
     pub fn iter_rev_above(&self, wall: usize) -> impl Iterator<Item = VarId> + '_ {
         let wall = wall.min(self.literals.len());
         self.literals[wall..]
             .iter()
             .rev()
+            .filter(|&&lit| lit < BOUND_TAG)
             .map(|&lit| Self::decode(lit).0)
     }
 
-    /// Iterate over trail variables in push order.
+    /// Iterate over trail variables in push order. Slack bounds are skipped.
     pub fn iter(&self) -> impl Iterator<Item = VarId> + '_ {
-        self.literals.iter().map(|&lit| Self::decode(lit).0)
+        self.literals
+            .iter()
+            .filter(|&&lit| lit < BOUND_TAG)
+            .map(|&lit| Self::decode(lit).0)
     }
 
-    /// Iterate `(var, value)` for the trail entries at positions `[start, len)`,
+    /// Iterate `(var, value)` for the literals at positions `[start, len)`,
     /// in push order. Used to harvest the literals an incremental closure
-    /// extension appended (`start` = the previous trail length).
+    /// extension appended (`start` = the previous trail length). Slack bounds
+    /// are skipped.
     pub fn entries_from(&self, start: usize) -> impl Iterator<Item = (VarId, bool)> + '_ {
         let start = start.min(self.literals.len());
-        self.literals[start..].iter().map(|&lit| Self::decode(lit))
+        self.literals[start..]
+            .iter()
+            .filter(|&&lit| lit < BOUND_TAG)
+            .map(|&lit| Self::decode(lit))
     }
 
-    /// The variable at trail position `i`.
+    /// The entry at trail position `i`.
     #[inline]
-    pub fn var_at(&self, i: usize) -> VarId {
-        Self::decode(self.literals[i]).0
+    pub fn entry_at(&self, i: usize) -> Entry {
+        self.entry(self.literals[i])
     }
 
     /// Number of assignments currently on the trail.
@@ -333,10 +526,10 @@ mod tests {
         trail.push_virtual(VarId(0), true);
         trail.push_propagated(VarId(1), false, ConstraintId(3), PropagationKind::Bound, 1);
 
-        assert_eq!(trail.pop(), Some((VarId(1), false)));
+        assert_eq!(trail.pop(), Some(Entry::Lit(VarId(1), false)));
         assert!(!trail.is_fixed(VarId(1)));
         assert_eq!(trail.value(VarId(0)), Some(true));
-        assert_eq!(trail.pop(), Some((VarId(0), true)));
+        assert_eq!(trail.pop(), Some(Entry::Lit(VarId(0), true)));
         assert!(trail.is_empty());
         assert_eq!(trail.pop(), None);
     }
@@ -391,5 +584,85 @@ mod tests {
         // The trail is reusable: a fresh push lands at position 0.
         trail.push_virtual(VarId(5), true);
         assert_eq!(trail.position(VarId(5)), Some(0));
+    }
+
+    fn bound(row: u32, lower: bool, value: i64) -> SlackBound {
+        SlackBound {
+            row: ConstraintId(row),
+            lower,
+            value,
+        }
+    }
+
+    #[test]
+    fn slack_bounds_tighten_and_truncation_restores_them() {
+        let mut trail = Trail::new(3);
+        assert_eq!(trail.slack_lb(ConstraintId(4)), 0);
+        assert_eq!(trail.slack_ub(ConstraintId(4)), NO_SLACK_BOUND);
+        trail.push_virtual(VarId(0), true);
+        trail.push_slack_bound(bound(4, false, 5), Reason::Virtual);
+        trail.push_propagated(VarId(1), false, ConstraintId(0), PropagationKind::Bound, 2);
+        let after_first = trail.len();
+        trail.push_slack_bound(bound(4, false, 2), Reason::Virtual);
+        trail.push_slack_bound(bound(4, true, 1), Reason::Virtual);
+        trail.push_propagated(VarId(2), true, ConstraintId(1), PropagationKind::Bound, 5);
+
+        assert_eq!(trail.len(), 6);
+        assert_eq!(trail.position(VarId(2)), Some(5));
+        assert_eq!(
+            (
+                trail.slack_lb(ConstraintId(4)),
+                trail.slack_ub(ConstraintId(4))
+            ),
+            (1, 2)
+        );
+        assert_eq!(trail.entry_at(3), Entry::Bound(bound(4, false, 2)));
+        assert_eq!(
+            trail.iter_rev().collect::<Vec<_>>(),
+            [VarId(2), VarId(1), VarId(0)]
+        );
+        assert_eq!(trail.entries_from(1).count(), 2);
+        // Each bound as it stood before a position.
+        let ub_before = |end| trail.slack_bound_before(ConstraintId(4), false, end);
+        assert_eq!([ub_before(6), ub_before(4), ub_before(3)], [2, 2, 5]);
+        assert_eq!([ub_before(2), ub_before(1)], [5, NO_SLACK_BOUND]);
+        let lb_before = |end| trail.slack_bound_before(ConstraintId(4), true, end);
+        assert_eq!([lb_before(5), lb_before(4), lb_before(0)], [1, 0, 0]);
+        assert_eq!(
+            trail.slack_bound_before(ConstraintId(3), false, 0),
+            NO_SLACK_BOUND
+        );
+
+        trail.truncate(after_first);
+        assert_eq!(
+            (
+                trail.slack_lb(ConstraintId(4)),
+                trail.slack_ub(ConstraintId(4))
+            ),
+            (0, 5)
+        );
+        assert!(!trail.is_fixed(VarId(2)));
+        assert_eq!(trail.pop(), Some(Entry::Lit(VarId(1), false)));
+        assert_eq!(trail.pop(), Some(Entry::Bound(bound(4, false, 5))));
+        assert_eq!(trail.slack_ub(ConstraintId(4)), NO_SLACK_BOUND);
+        assert!(!trail.has_slack_bounds());
+    }
+
+    #[test]
+    fn reset_from_copies_slack_bounds() {
+        let mut source = Trail::new(2);
+        source.push_virtual(VarId(0), true);
+        source.push_slack_bound(bound(1, true, 3), Reason::Virtual);
+        let mut trail = Trail::new(2);
+        trail.push_slack_bound(bound(0, false, 7), Reason::Virtual);
+
+        trail.reset_from(&source);
+
+        assert_eq!(trail.slack_ub(ConstraintId(0)), NO_SLACK_BOUND);
+        assert_eq!(trail.slack_lb(ConstraintId(1)), 3);
+        assert_eq!(trail.entry_at(1), Entry::Bound(bound(1, true, 3)));
+        assert!(matches!(trail.bound_reason(1), Reason::Virtual));
+        trail.clear();
+        assert_eq!(trail.slack_lb(ConstraintId(1)), 0);
     }
 }

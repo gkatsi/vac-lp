@@ -17,6 +17,7 @@ pub mod queue;
 pub mod rational;
 pub mod reduced_costs;
 pub mod scalar;
+pub mod slack_rows;
 pub mod solver;
 pub mod sparse;
 pub mod stamp;

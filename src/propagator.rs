@@ -69,7 +69,7 @@ use crate::scalar::ActiveScalar;
 use crate::sparse::ConstraintMatrix;
 use crate::sparse::VariableIndex;
 use crate::ticks::TickCounter;
-use crate::trail::Trail;
+use crate::trail::{Entry, Trail};
 use crate::vac::{DualSteps, VacStats};
 
 /// Virtual seed encoding shared with the VAC loop: fixed to 1.
@@ -277,6 +277,40 @@ pub trait PropagatorKind {
         end: u32,
         reason: &mut ReasonRows<'_>,
     ) -> Option<()>;
+
+    /// Explain a bound on the slack of row `slack_row` that the propagation
+    /// `Family { rule, data }` on row `c` pushed, given the slack's
+    /// coefficient `sigma` in the direction, which the rows added must cancel.
+    /// Only a family that pushes slack bounds is asked.
+    #[allow(clippy::too_many_arguments)]
+    fn explain_slack(
+        &mut self,
+        _c: ConstraintId,
+        _rule: u8,
+        _data: u32,
+        _slack_row: ConstraintId,
+        _sigma: ActiveScalar,
+        _reason: &mut ReasonRows<'_>,
+    ) -> Option<()> {
+        None
+    }
+
+    /// The slack form this family propagates for row `c`, if it propagates
+    /// one: cutting-planes analysis reads it as the reason of what it forced.
+    fn slack_form(&self, _c: ConstraintId) -> Option<crate::slack_rows::SlackFormRef<'_>> {
+        None
+    }
+
+    /// Propagate `form`, the slack form of learned row `row`, if this family
+    /// propagates slack forms. Returns whether it took it.
+    fn add_slack_form(
+        &mut self,
+        _row: ConstraintId,
+        _form: &crate::slack_rows::SlackForm,
+        _matrix: &ConstraintMatrix,
+    ) -> bool {
+        false
+    }
 }
 
 // ── Watch index ──────────────────────────────────────────────────────────────
@@ -658,6 +692,47 @@ impl Propagators {
         self.families.kinds[family as usize].explain(c, rule, data, pivot, end, reason)
     }
 
+    /// Explain a slack bound pushed by `family` (see
+    /// [`PropagatorKind::explain_slack`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn explain_slack(
+        &mut self,
+        c: ConstraintId,
+        family: u8,
+        rule: u8,
+        data: u32,
+        slack_row: ConstraintId,
+        sigma: ActiveScalar,
+        reason: &mut ReasonRows<'_>,
+    ) -> Option<()> {
+        self.families.kinds[family as usize].explain_slack(c, rule, data, slack_row, sigma, reason)
+    }
+
+    /// The slack form family `family` propagates for row `c`
+    /// ([`PropagatorKind::slack_form`]).
+    pub fn slack_form(
+        &self,
+        family: u8,
+        c: ConstraintId,
+    ) -> Option<crate::slack_rows::SlackFormRef<'_>> {
+        self.families.kinds[family as usize].slack_form(c)
+    }
+
+    /// Hand `form`, the slack form of learned row `row`, to the family that
+    /// propagates slack forms. Returns whether one took it; the caller lays
+    /// the instances out again.
+    pub fn add_slack_form(
+        &mut self,
+        row: ConstraintId,
+        form: &crate::slack_rows::SlackForm,
+        matrix: &ConstraintMatrix,
+    ) -> bool {
+        self.families
+            .kinds
+            .iter_mut()
+            .any(|kind| kind.add_slack_form(row, form, matrix))
+    }
+
     /// An EPT step of size `step` (approximately) applied `dir`.
     pub fn direction_applied(&mut self, dir: &Direction, step: f64) {
         for kind in &mut self.families.kinds {
@@ -775,9 +850,9 @@ impl Families {
             return;
         }
         for p in start..io.trail.len() {
-            let j = io.trail.var_at(p);
-            let value = io.trail.value(j).expect("a trail entry is fixed");
-            self.deliver(io.watches, j, value, io.queue, Some(index));
+            if let Entry::Lit(j, value) = io.trail.entry_at(p) {
+                self.deliver(io.watches, j, value, io.queue, Some(index));
+            }
         }
     }
 
