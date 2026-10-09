@@ -7113,3 +7113,12 @@ Two defects found on the way:
 +2.33 %, PB −0.40 %, but Grid +4.52 % with worst −8 %. On grid20x20.f15 a
 form's slack bound sets up a conflict whose cut is already known; the LP
 analysis then takes a zero step at each θ. That is stage D's question.
+
+**Stage D: the guard from 317c7bb1 removed.** After a learned row that changed
+nothing, a conflict elsewhere went straight to LP analysis, to break a loop of
+ever-weaker variants. With slacks kept, the sample (cluster run
+`slack-stageD`) shows no loop: runs ending at the budget stay at 1. Against
+stage C: 29 up, 35 down (nearly all Auction, −10 % to +14.5 %); family means
+move by at most 0.24 points (Auction +3.25 → +3.01 %, MaxSAT +3.37 → +3.44 %);
+rows learned 68,428 → 67,621. All 68 moved bounds VeriPB-verified. Grid is
+unchanged: its loss is the forms', not the guard's.

@@ -240,7 +240,8 @@ C. **Learned rows keep `s`**: `R` in the propagation matrix with its slack
    analysis substitution goes. Not bit-identical: re-pin `expected*.tsv`,
    VeriPB the moved instances, run the 345-instance sample against the
    current binary (bound, ticks, rows learned, `VIOLATED` share).
-D. Remove the `learned_in_vain` guard; measure again.
+D. Remove the `learned_in_vain` guard; measure again. Done: neutral, no
+   loops (NOTEBOOK.md, "Slack variables in cutting-planes analysis").
 E. (Later.) General integer variables in the model. (Division, weakening and
    saturation on slack terms came with stage C, with the binary encoding in
    the proof.)
