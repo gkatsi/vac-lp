@@ -249,7 +249,7 @@ pub fn parse_lp(input: &str) -> Result<(Model, String), ParseError> {
 fn parse_lp_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), ParseError> {
     // ── Pass 1: split into labeled lines, detect section boundaries ──────────
     let mut minimize = true;
-    let mut obj_terms: Vec<(i64, String)> = Vec::new(); // (coeff, var_name)
+    let mut obj_terms: Vec<(i64, usize)> = Vec::new(); // (coeff, variable index)
     let mut raw_constraints: Vec<RawConstraint> = Vec::new();
     let mut has_subject_to = false;
     let mut integrality_warning = false;
@@ -422,7 +422,6 @@ fn parse_lp_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Par
         obj_terms,
         raw_constraints,
         var_order,
-        var_map,
         bounds,
         integrality_warning,
         // The LP format has no indicator constraints.
@@ -436,10 +435,9 @@ fn parse_lp_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Par
 /// hand it to [`assemble_model`] so the two formats produce identical models.
 struct AssembledProblem {
     minimize: bool,
-    obj_terms: Vec<(i64, String)>,
+    obj_terms: Vec<(i64, usize)>,
     raw_constraints: Vec<RawConstraint>,
     var_order: Vec<String>,
-    var_map: HashMap<String, usize>,
     bounds: HashMap<String, ExplicitBounds>,
     integrality_warning: bool,
     indicators_linearized: bool,
@@ -456,7 +454,6 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
         obj_terms,
         raw_constraints,
         var_order,
-        var_map,
         bounds,
         integrality_warning,
         indicators_linearized,
@@ -467,36 +464,41 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
 
     let nv = var_order.len();
     let mut obj_vec = vec![0i64; nv];
-    for (coeff, var_name) in &obj_terms {
-        let idx = *var_map.get(var_name.as_str()).unwrap();
-        let c = if minimize { *coeff } else { -coeff };
+    for &(coeff, idx) in &obj_terms {
+        let c = if minimize { coeff } else { -coeff };
         obj_vec[idx] += c;
     }
     for &c in &obj_vec {
         b.add_variable(c);
     }
 
-    for raw in &raw_constraints {
+    // Rows are consumed one at a time, so each one's term list is freed as soon
+    // as the model holds it.
+    let mut combined = vec![0i64; nv];
+    let mut in_row = vec![false; nv];
+    let mut order: Vec<usize> = Vec::new();
+    let mut terms: Vec<(crate::model::VarId, i64)> = Vec::new();
+    for raw in raw_constraints {
         // Both front-ends may list a variable more than once in one row (MPS
         // accumulates repeated column entries); the model builder requires
         // distinct columns, so combine coefficients per variable here, dropping
         // any that cancel to zero.
-        let mut order: Vec<usize> = Vec::with_capacity(raw.terms.len());
-        let mut combined: HashMap<usize, i64> = HashMap::with_capacity(raw.terms.len());
-        for (c, name) in &raw.terms {
-            let idx = *var_map.get(name.as_str()).unwrap();
-            if combined
-                .insert(idx, combined.get(&idx).copied().unwrap_or(0) + c)
-                .is_none()
-            {
+        order.clear();
+        for &(c, idx) in &raw.terms {
+            if !in_row[idx] {
+                in_row[idx] = true;
                 order.push(idx);
             }
+            combined[idx] += c;
         }
-        let terms: Vec<(crate::model::VarId, i64)> = order
-            .into_iter()
-            .map(|idx| (crate::model::VarId(idx as u32), combined[&idx]))
-            .filter(|&(_, c)| c != 0)
-            .collect();
+        terms.clear();
+        for &idx in &order {
+            if combined[idx] != 0 {
+                terms.push((crate::model::VarId(idx as u32), combined[idx]));
+            }
+            combined[idx] = 0;
+            in_row[idx] = false;
+        }
         let to_parse_error = |e: crate::solver::MisuseError| ParseError::Syntax(e.to_string());
         match raw.op {
             Op::Ge => {
@@ -578,7 +580,7 @@ fn parse_mps_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Pa
     let mut rows: Vec<MpsRow> = Vec::new();
     let mut row_index: HashMap<String, usize> = HashMap::new();
     let mut obj_row: Option<String> = None;
-    let mut obj_terms: Vec<(i64, String)> = Vec::new();
+    let mut obj_terms: Vec<(i64, usize)> = Vec::new();
 
     let mut section = MpsSection::None;
     let mut in_integer_marker = false;
@@ -709,8 +711,7 @@ fn parse_mps_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Pa
                         line_num
                     )));
                 }
-                let col = fields[0].to_string();
-                ensure_var_registered(&col, &mut var_order, &mut var_map);
+                let col = register_var(fields[0], &mut var_order, &mut var_map);
                 if in_integer_marker {
                     integrality_warning = true;
                 }
@@ -720,9 +721,9 @@ fn parse_mps_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Pa
                     let row_name = rest[0];
                     let value = parse_mps_int(rest[1]).map_err(|e| e.with_line(line_num))?;
                     if Some(row_name) == obj_row.as_deref() {
-                        obj_terms.push((value, col.clone()));
+                        obj_terms.push((value, col));
                     } else if let Some(&idx) = row_index.get(row_name) {
-                        rows[idx].terms.push((value, col.clone()));
+                        rows[idx].terms.push((value, col));
                     } else {
                         return Err(ParseError::Syntax(format!(
                             "line {}: COLUMNS references unknown row: {}",
@@ -810,7 +811,7 @@ fn parse_mps_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Pa
                         line_num, trigger_val
                     )));
                 }
-                ensure_var_registered(trigger_var, &mut var_order, &mut var_map);
+                let trigger_var = register_var(trigger_var, &mut var_order, &mut var_map);
                 match row_index.get(row_name) {
                     Some(&idx) => {
                         if rows[idx].indicator.is_some() {
@@ -819,7 +820,7 @@ fn parse_mps_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Pa
                                 line_num, row_name
                             )));
                         }
-                        rows[idx].indicator = Some((trigger_var.to_string(), trigger_val));
+                        rows[idx].indicator = Some((trigger_var, trigger_val));
                     }
                     None => {
                         return Err(ParseError::Syntax(format!(
@@ -873,7 +874,6 @@ fn parse_mps_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Pa
         obj_terms,
         raw_constraints,
         var_order,
-        var_map,
         bounds,
         integrality_warning,
         indicators_linearized,
@@ -897,13 +897,13 @@ enum MpsSection {
 /// A constraint row accumulated while scanning an MPS file.
 struct MpsRow {
     op: Op,
-    terms: Vec<(i64, String)>,
+    terms: Vec<(i64, usize)>,
     rhs: i64,
     range: Option<i64>,
     /// `Some((trigger_var, trigger_value))` when an `INDICATORS` entry makes
     /// this row conditional; the row is enforced only when `trigger_var ==
     /// trigger_value`.
-    indicator: Option<(String, i64)>,
+    indicator: Option<(usize, i64)>,
 }
 
 fn parse_objsense(sense: &str, line_num: usize) -> Result<bool, ParseError> {
@@ -1024,7 +1024,7 @@ fn expand_mps_row(row: MpsRow, out: &mut Vec<RawConstraint>) -> Result<(), Parse
                 "a row cannot have both a RANGES range and an INDICATORS trigger".to_string(),
             ));
         }
-        expand_indicator_row(op, terms, rhs, &trigger_var, trigger_val, out);
+        expand_indicator_row(op, terms, rhs, trigger_var, trigger_val, out);
         return Ok(());
     }
 
@@ -1059,11 +1059,11 @@ fn expand_mps_row(row: MpsRow, out: &mut Vec<RawConstraint>) -> Result<(), Parse
 }
 
 /// Add `coeff * var` to a term list, merging into an existing entry for `var`.
-fn add_term(terms: &mut Vec<(i64, String)>, coeff: i64, var: &str) {
-    if let Some(entry) = terms.iter_mut().find(|(_, name)| name == var) {
+fn add_term(terms: &mut Vec<(i64, usize)>, coeff: i64, var: usize) {
+    if let Some(entry) = terms.iter_mut().find(|&&mut (_, j)| j == var) {
         entry.0 += coeff;
     } else {
-        terms.push((coeff, var.to_string()));
+        terms.push((coeff, var));
     }
 }
 
@@ -1079,9 +1079,9 @@ fn add_term(terms: &mut Vec<(i64, String)>, coeff: i64, var: &str) {
 /// indicator is trivially satisfiable and contributes no constraint.
 fn expand_indicator_row(
     op: Op,
-    terms: Vec<(i64, String)>,
+    terms: Vec<(i64, usize)>,
     rhs: i64,
-    trigger_var: &str,
+    trigger_var: usize,
     trigger_val: i64,
     out: &mut Vec<RawConstraint>,
 ) {
@@ -1097,9 +1097,9 @@ fn expand_indicator_row(
 }
 
 fn push_indicator_le(
-    mut terms: Vec<(i64, String)>,
+    mut terms: Vec<(i64, usize)>,
     rhs: i64,
-    trigger_var: &str,
+    trigger_var: usize,
     trigger_val: i64,
     out: &mut Vec<RawConstraint>,
 ) {
@@ -1129,9 +1129,9 @@ fn push_indicator_le(
 }
 
 fn push_indicator_ge(
-    mut terms: Vec<(i64, String)>,
+    mut terms: Vec<(i64, usize)>,
     rhs: i64,
-    trigger_var: &str,
+    trigger_var: usize,
     trigger_val: i64,
     out: &mut Vec<RawConstraint>,
 ) {
@@ -1179,7 +1179,7 @@ enum Op {
 }
 
 struct RawConstraint {
-    terms: Vec<(i64, String)>,
+    terms: Vec<(i64, usize)>,
     op: Op,
     rhs: i64,
 }
@@ -1262,6 +1262,21 @@ fn parse_bound_number(s: &str) -> Result<i64, ParseError> {
     }
     s.parse::<i64>()
         .map_err(|_| ParseError::Syntax(format!("bad bound: {}", s)))
+}
+
+/// The index of `var_name`, registering it first if it is new.
+fn register_var(
+    var_name: &str,
+    var_order: &mut Vec<String>,
+    var_map: &mut HashMap<String, usize>,
+) -> usize {
+    if let Some(&j) = var_map.get(var_name) {
+        return j;
+    }
+    let j = var_order.len();
+    var_map.insert(var_name.to_string(), j);
+    var_order.push(var_name.to_string());
+    j
 }
 
 fn ensure_var_registered(
@@ -1456,7 +1471,7 @@ fn parse_terms(
     s: &str,
     var_order: &mut Vec<String>,
     var_map: &mut HashMap<String, usize>,
-) -> Result<Vec<(i64, String)>, ParseError> {
+) -> Result<Vec<(i64, usize)>, ParseError> {
     let mut terms = Vec::new();
     let mut s = s.trim();
 
@@ -1510,15 +1525,10 @@ fn parse_terms(
         if var_end == 0 {
             break;
         }
-        let var_name = s[..var_end].to_string();
+        let var = register_var(&s[..var_end], var_order, var_map);
         s = &s[var_end..];
 
-        if !var_map.contains_key(&var_name) {
-            var_map.insert(var_name.clone(), var_order.len());
-            var_order.push(var_name.clone());
-        }
-
-        terms.push((sign * coeff, var_name));
+        terms.push((sign * coeff, var));
     }
 
     Ok(terms)
