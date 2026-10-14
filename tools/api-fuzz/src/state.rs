@@ -410,6 +410,7 @@ impl ModelState {
             TraceRecord::Solve => self.solves += 1,
             TraceRecord::SetFoldMin { .. }
             | TraceRecord::SetTolerance { .. }
+            | TraceRecord::SetThetaDivisor { .. }
             | TraceRecord::SetRestart { .. }
             | TraceRecord::SetVerifyDualEachIteration { .. }
             | TraceRecord::SetCollectCertificate { .. } => {}

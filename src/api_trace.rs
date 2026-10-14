@@ -186,6 +186,10 @@ pub enum TraceRecord {
     SetTolerance {
         value: String,
     },
+    /// Factor theta falls by between levels.
+    SetThetaDivisor {
+        value: i64,
+    },
     /// Restart policy of the theta schedule. With `enabled` false the other
     /// fields are ignored; `min_gain` is a rational string, absent for the
     /// convergence tolerance; `max_ratio` is absent for no cap.
@@ -508,6 +512,7 @@ fn replay_record(
         TraceRecord::SetPureLp { enabled } => solver.set_pure_lp(*enabled),
         TraceRecord::SetFoldMin { value } => solver.set_fold_min(*value),
         TraceRecord::SetTolerance { value } => solver.set_tolerance(parse_rational(value)?),
+        TraceRecord::SetThetaDivisor { value } => solver.set_theta_divisor(*value),
         TraceRecord::SetRestart {
             enabled,
             min_gain,

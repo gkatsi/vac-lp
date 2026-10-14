@@ -350,7 +350,7 @@ fn scale_rows(actions: &[TraceRecord]) -> Option<Vec<TraceRecord>> {
         let Some(row) = layout.writes_row[index] else {
             continue;
         };
-        if layout.decomposed.contains(&row) {
+        if layout.decomposed.contains(&row) || layout.table_rows.contains(&row) {
             continue;
         }
         let (TraceRecord::AddConstraint { terms, rhs, .. }
@@ -485,6 +485,9 @@ struct Layout {
     decomposed: HashSet<usize>,
     /// Variables introduced as decomposition excess.
     excess: HashSet<u32>,
+    /// Marginalization rows some `declare_table_group` names: their
+    /// coefficients are fixed by the table encoding.
+    table_rows: HashSet<usize>,
 }
 
 impl Layout {
@@ -494,6 +497,7 @@ impl Layout {
             writes_row: vec![None; actions.len()],
             decomposed: HashSet::new(),
             excess: HashSet::new(),
+            table_rows: HashSet::new(),
         };
         let mut aliases = HashMap::new();
         let mut variables = 0usize;
@@ -523,6 +527,14 @@ impl Layout {
                     }
                     layout.excess.extend(excess_vars.iter().copied());
                     variables += (2 * *n as usize).saturating_sub(1);
+                }
+                TraceRecord::DeclareTableGroup { positions } => {
+                    layout.table_rows.extend(
+                        positions
+                            .iter()
+                            .flatten()
+                            .filter_map(|row| resolve(row, &aliases)),
+                    );
                 }
                 _ => {}
             }

@@ -110,6 +110,38 @@ pub enum StopReason {
     Learned,
 }
 
+/// Why a run of the theta schedule ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    /// No run ended: the solve stopped inside one (tick budget, infeasibility)
+    /// or never entered the schedule.
+    #[default]
+    None,
+    /// Theta fell below the convergence tolerance.
+    ThetaFloor,
+    /// A step or a theta level gained no more than the tolerance.
+    Tolerance,
+    /// No reduced cost was left below theta to lower it to.
+    NoReducedCost,
+    /// A restarted run used its tick budget without raising the bound.
+    Abandoned,
+    /// The restarts reached [`RestartOptions::max_ratio`].
+    Capped,
+}
+
+impl RunEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunEnd::None => "none",
+            RunEnd::ThetaFloor => "theta-floor",
+            RunEnd::Tolerance => "tolerance",
+            RunEnd::NoReducedCost => "no-reduced-cost",
+            RunEnd::Abandoned => "abandoned",
+            RunEnd::Capped => "capped",
+        }
+    }
+}
+
 /// Aggregate counters from a single VAC solve.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct VacStats {
@@ -130,6 +162,9 @@ pub struct VacStats {
     pub abandoned_restarts: u64,
     /// Whether the restarts ended at [`RestartOptions::max_ratio`].
     pub restart_capped: bool,
+    /// Why the last run of the theta schedule ended. Whether a restart then
+    /// followed is in `restarts`.
+    pub last_run_end: RunEnd,
     /// Number of conflict analyses attempted inside VAC.
     pub conflict_analyses: u64,
     /// Rows learned by integer conflict analysis (§9.5).
@@ -1437,10 +1472,19 @@ pub const DEFAULT_RESTART: Option<RestartOptions> = Some(RestartOptions {
     max_ratio: Some(DEFAULT_RESTART_MAX_RATIO),
 });
 
-/// When the theta schedule ends: the convergence tolerance, and whether and
-/// how it is rerun from the top.
+/// Default for [`ScheduleOptions::theta_divisor`]: theta halves.
+pub const DEFAULT_THETA_DIVISOR: i64 = 2;
+
+/// How the theta schedule descends and when it ends: the factor theta falls
+/// by, the convergence tolerance, and whether and how it is rerun from the top.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScheduleOptions {
+    /// A theta level that fixes nothing new is followed by one at
+    /// `min(theta / theta_divisor, largest rc below theta)`. A larger divisor
+    /// visits fewer levels. Values below 2 are read as 2. With the dyadic
+    /// backend a divisor that is not a power of two leaves theta to the rc
+    /// jump whenever the quotient is not representable.
+    pub theta_divisor: i64,
     /// See [`DEFAULT_TOLERANCE`].
     pub tolerance: Rational,
     /// `None` runs the schedule once.
@@ -1450,6 +1494,7 @@ pub struct ScheduleOptions {
 impl Default for ScheduleOptions {
     fn default() -> Self {
         Self {
+            theta_divisor: DEFAULT_THETA_DIVISOR,
             tolerance: DEFAULT_TOLERANCE,
             restart: DEFAULT_RESTART,
         }
@@ -3791,6 +3836,7 @@ pub fn vac_with_stats(
     // The caller's convergence tolerance, floored at zero: a negative one would
     // mean "never stop", which no schedule below is written to survive.
     let tolerance = schedule.tolerance.max(rzero());
+    let theta_divisor = schedule.theta_divisor.max(2);
     let restart = schedule.restart;
     let mut queue = groups.new_queue();
     // The restart mode learns a row and ends the run; the row propagates first
@@ -3904,6 +3950,7 @@ pub fn vac_with_stats(
     let mut restart_cap: Option<u64> = None;
     let mut last_learned: Option<ConstraintId> = None;
     'run: loop {
+        stats.last_run_end = RunEnd::ThetaFloor;
         'levels: while to_r(theta) >= tolerance {
             crate::trace_scope!("theta_level");
             if ticks.budget_exceeded() {
@@ -3933,11 +3980,13 @@ pub fn vac_with_stats(
                         abandon_at = None;
                     } else {
                         stats.abandoned_restarts += 1;
+                        stats.last_run_end = RunEnd::Abandoned;
                         break 'run;
                     }
                 }
                 if restart_cap.is_some_and(|c| ticks.elapsed() > c) {
                     stats.restart_capped = true;
+                    stats.last_run_end = RunEnd::Capped;
                     break 'run;
                 }
 
@@ -4540,6 +4589,7 @@ pub fn vac_with_stats(
                         });
                         if step_gain_is_negligible(rc, step_entry_bound, tolerance) {
                             stats.tolerance_stops += 1;
+                            stats.last_run_end = RunEnd::Tolerance;
                             if restart.is_some() {
                                 break 'levels;
                             }
@@ -4717,13 +4767,15 @@ pub fn vac_with_stats(
             // arithmetic to end a solve.
             if step_gain_is_negligible(rc, level_entry_bound, tolerance) {
                 stats.tolerance_stops += 1;
+                stats.last_run_end = RunEnd::Tolerance;
                 break;
             }
 
             if !improved || theta_blocked {
                 crate::trace_scope!("theta_schedule");
-                // Next theta is the smaller of theta/2 and the largest rc strictly
-                // below theta. The halving ensures geometric convergence; the rc
+                // Next theta is the smaller of theta/theta_divisor and the largest
+                // rc strictly below theta. The division ensures geometric
+                // convergence; the rc
                 // jump skips past regions where no variable would be newly fixed.
                 charge_span!(
                     ticks,
@@ -4741,15 +4793,16 @@ pub fn vac_with_stats(
                     }
                 }
                 if best_rc <= zero {
+                    stats.last_run_end = RunEnd::NoReducedCost;
                     break;
                 }
-                // The halving is only the accelerator, and it is not always
+                // The division is only the accelerator, and it is not always
                 // available: a backend value at the bottom of its representable
-                // range has no representable half. The rc jump alone still
+                // range has no representable quotient. The rc jump alone still
                 // decreases theta strictly (`best_rc < theta` by construction), so
                 // fall back to it rather than treating the missing half as fatal.
-                theta = match theta.checked_div_int(2) {
-                    Some(half_theta) => half_theta.min(best_rc),
+                theta = match theta.checked_div_int(theta_divisor) {
+                    Some(lower_theta) => lower_theta.min(best_rc),
                     None => best_rc,
                 };
                 rc.reset_rounding_zero_flags();

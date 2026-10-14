@@ -253,6 +253,7 @@ fn is_stripped_mode(action: &TraceRecord) -> bool {
         TraceRecord::SetPureLp { .. }
             | TraceRecord::SetFoldMin { .. }
             | TraceRecord::SetTolerance { .. }
+            | TraceRecord::SetThetaDivisor { .. }
             | TraceRecord::SetRestart { .. }
             | TraceRecord::SetVerifyDualEachIteration { .. }
     )
@@ -474,6 +475,7 @@ fn encode(program: &ApiProgram) -> Option<String> {
             TraceRecord::SetPureLp { .. }
             | TraceRecord::SetFoldMin { .. }
             | TraceRecord::SetTolerance { .. }
+            | TraceRecord::SetThetaDivisor { .. }
             | TraceRecord::SetRestart { .. }
             | TraceRecord::SetVerifyDualEachIteration { .. } => unreachable!("stripped above"),
         }

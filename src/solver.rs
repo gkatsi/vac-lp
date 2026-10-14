@@ -40,9 +40,9 @@ use crate::ticks::costs::{
     WARM_START_VAR_ALPHA,
 };
 use crate::vac::{
-    CertLog, DEFAULT_FOLD_MIN, DEFAULT_RESTART, DEFAULT_TOLERANCE, InfeasibilitySource,
-    ProofEmitError, ProofGoal, ProofSummary, PropagationOptions, RcFixGroup, RestartOptions,
-    ScheduleOptions, StopReason, VacEvent, VacStats, emit_prooflog, vac_with_stats,
+    CertLog, DEFAULT_FOLD_MIN, DEFAULT_RESTART, DEFAULT_THETA_DIVISOR, DEFAULT_TOLERANCE,
+    InfeasibilitySource, ProofEmitError, ProofGoal, ProofSummary, PropagationOptions, RcFixGroup,
+    RestartOptions, ScheduleOptions, StopReason, VacEvent, VacStats, emit_prooflog, vac_with_stats,
 };
 
 /// Why [`Solver::write_prooflog`] could not produce a proof log.
@@ -417,6 +417,8 @@ pub struct SolveStats {
     pub abandoned_restarts: u64,
     /// Whether the restarts ended at [`RestartOptions::max_ratio`].
     pub restart_capped: bool,
+    /// Why the last run of the theta schedule ended.
+    pub last_run_end: crate::vac::RunEnd,
     /// Rows derived from nested supports (ALGORITHM.md §7.6).
     pub nested: crate::nested::NestedStats,
     /// Learned rows propagated in slack form.
@@ -592,6 +594,9 @@ pub struct Solver {
     /// whole theta level gains no more bound than it. Defaults to
     /// [`vac::DEFAULT_TOLERANCE`]; see [`set_tolerance`](Self::set_tolerance).
     tolerance: Rational,
+    /// Factor theta falls by between levels; see
+    /// [`set_theta_divisor`](Self::set_theta_divisor).
+    theta_divisor: i64,
     /// Whether and how the theta schedule is rerun from the top once it ends.
     /// Defaults to [`vac::DEFAULT_RESTART`]; see [`set_restart`](Self::set_restart).
     restart: Option<RestartOptions>,
@@ -741,6 +746,7 @@ impl Solver {
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
+            theta_divisor: DEFAULT_THETA_DIVISOR,
             restart: DEFAULT_RESTART,
             collect_certificate: false,
             certificate_complete: false,
@@ -856,6 +862,7 @@ impl Solver {
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
+            theta_divisor: DEFAULT_THETA_DIVISOR,
             restart: DEFAULT_RESTART,
             collect_certificate: false,
             certificate_complete: false,
@@ -904,6 +911,7 @@ impl Solver {
             || self.pure_lp
             || self.fold_min != DEFAULT_FOLD_MIN
             || self.tolerance != DEFAULT_TOLERANCE
+            || self.theta_divisor != DEFAULT_THETA_DIVISOR
             || self.restart != DEFAULT_RESTART
         {
             return Err(std::io::Error::new(
@@ -1526,6 +1534,7 @@ impl Solver {
             },
             self.fold_min,
             ScheduleOptions {
+                theta_divisor: self.theta_divisor,
                 tolerance: self.tolerance,
                 restart: self.restart,
             },
@@ -1570,6 +1579,7 @@ impl Solver {
             restarts: vac_stats.restarts,
             abandoned_restarts: vac_stats.abandoned_restarts,
             restart_capped: vac_stats.restart_capped,
+            last_run_end: vac_stats.last_run_end,
             nested: vac_stats.nested,
             slack_rows: vac_stats.slack_rows,
             conflict_analyses: vac_stats.conflict_analyses,
@@ -2139,6 +2149,25 @@ impl Solver {
     /// The convergence tolerance in force.
     pub fn tolerance(&self) -> Rational {
         self.tolerance
+    }
+
+    /// Set the factor the variable-fixing threshold theta falls by when a
+    /// level fixes nothing new: the next level is at the smaller of
+    /// `theta / divisor` and the largest reduced cost below theta.
+    ///
+    /// Defaults to [`DEFAULT_THETA_DIVISOR`] (2). A larger divisor visits fewer
+    /// levels, each with a coarser threshold. Values below 2 are read as 2.
+    /// Prefer powers of two: with the dyadic backend any other divisor leaves
+    /// theta to the reduced-cost jump whenever the quotient is not
+    /// representable. The bound stays valid at any divisor.
+    pub fn set_theta_divisor(&mut self, divisor: i64) {
+        self.record_api_call(TraceRecord::SetThetaDivisor { value: divisor });
+        self.theta_divisor = divisor;
+    }
+
+    /// The theta divisor in force.
+    pub fn theta_divisor(&self) -> i64 {
+        self.theta_divisor
     }
 
     /// Set whether the theta schedule is rerun from its initial level once a

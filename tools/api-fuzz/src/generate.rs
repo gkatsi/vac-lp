@@ -152,6 +152,7 @@ fn choose_action(
     choices.extend([8; 3]);
     choices.extend([9; 3]);
     choices.extend([12; 3]);
+    choices.extend([13; 3]);
     // A table needs at least two new tuple indicators. The incumbent lane is
     // left out: the solver extends the incumbent over new columns with 0, and
     // a table's marginalization rows can need a 1 there.
@@ -236,6 +237,11 @@ fn choose_action(
             min_gain: [None, Some("1/16"), Some("1")][rng.index(3)].map(str::to_owned),
             budget_percent: [0, 30, 100][rng.index(3)],
             max_ratio: [None, Some(1), Some(5)][rng.index(3)],
+        },
+        // Powers of two keep theta exact in the dyadic backend; 10 is the one
+        // that is not, where the schedule falls back to the reduced-cost jump.
+        13 => TraceRecord::SetThetaDivisor {
+            value: [2, 4, 8, 10][rng.index(4)],
         },
         _ => unreachable!(),
     }]

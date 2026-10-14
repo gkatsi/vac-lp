@@ -515,6 +515,7 @@ fn main() {
     let mut oracle_drop_violated = false;
     let mut reformulated_lp_path: Option<String> = None;
     let mut tolerance: Option<Rational> = None;
+    let mut theta_divisor: Option<i64> = None;
     let mut restart = vac_lp::vac::DEFAULT_RESTART;
     let mut restart_min_gain: Option<Rational> = None;
     let mut restart_budget: Option<u32> = None;
@@ -773,6 +774,16 @@ fn main() {
                     }
                 }
             }
+            "--theta-divisor" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<i64>().ok()) {
+                    Some(d) if d >= 2 => theta_divisor = Some(d),
+                    _ => {
+                        eprintln!("error: --theta-divisor requires an integer >= 2");
+                        process::exit(1);
+                    }
+                }
+            }
             "--no-restart" => restart = None,
             "--restart-min-gain" => {
                 i += 1;
@@ -971,6 +982,10 @@ fn main() {
                 "  --oracle-theta <q>    Reduced costs and multipliers above q are nonzero (default 0)"
             );
             eprintln!("  --tolerance <q>       Convergence tolerance (default 2^-20)");
+            eprintln!("  --theta-divisor <d>   Factor theta falls by between levels (default 2;");
+            eprintln!(
+                "                        powers of two keep it exact with the dyadic backend)"
+            );
             eprintln!("  --no-restart          Run the theta schedule once");
             eprintln!(
                 "  --restart-min-gain <q>  Rerun the theta schedule from the top after a run"
@@ -1157,6 +1172,9 @@ fn main() {
     if let Some(t) = tolerance {
         solver.set_tolerance(t);
     }
+    if let Some(d) = theta_divisor {
+        solver.set_theta_divisor(d);
+    }
     if let Some(r) = restart.as_mut() {
         r.min_gain = restart_min_gain.or(r.min_gain);
         r.budget_percent = restart_budget.unwrap_or(r.budget_percent);
@@ -1331,10 +1349,11 @@ fn main() {
                 println!("Stop reason: {}", stop_str);
                 println!("#theta levels: {}", stats.theta_levels);
                 println!(
-                    "Restarts: {} ({} abandoned{})",
+                    "Restarts: {} ({} abandoned{}), last run ended: {}",
                     stats.restarts,
                     stats.abandoned_restarts,
-                    if stats.restart_capped { ", capped" } else { "" }
+                    if stats.restart_capped { ", capped" } else { "" },
+                    stats.last_run_end.as_str()
                 );
                 let n = &stats.nested;
                 println!(
@@ -1548,6 +1567,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"restarts\":{}", ctx.stats.restarts),
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),
+        format!("\"last_run_end\":\"{}\"", ctx.stats.last_run_end.as_str()),
         format!(
             "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{},\"fixpoint_detections\":{},\"fixpoint_productive\":{},\"fixpoint_capped\":{},\"fixpoint_skipped\":{},\"fixpoint_stalled\":{},\"fixpoint_rows\":{},\"fixpoint_reductions\":{},\"fixpoint_removed\":{},\"fixpoint_unused\":{},\"fixpoint_kept\":{},\"fixpoint_forcings\":{},\"fixpoint_conflicts\":{},\"fixpoint_ticks\":{},\"equiv_short_rows\":{},\"equiv_rebuilds\":{},\"equiv_classes\":{},\"equiv_rows\":{},\"equiv_contradictions\":{},\"equiv_forcings\":{},\"equiv_conflicts\":{}}}",
             ctx.stats.nested.pairs,

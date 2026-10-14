@@ -719,6 +719,7 @@ fn apply_solver_action(
         TraceRecord::SetTolerance { value } => {
             solver.set_tolerance(parse_rational(value, action_index)?);
         }
+        TraceRecord::SetThetaDivisor { value } => solver.set_theta_divisor(*value),
         TraceRecord::SetRestart {
             enabled,
             min_gain,
