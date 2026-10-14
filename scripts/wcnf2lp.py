@@ -52,11 +52,19 @@ def convert(src, out):
         if not lits:
             raise Reject("empty clause")
 
+        # A repeated literal would become a coefficient of 2, a weaker LP than
+        # the clause it repeats; a clause with both x and -x always holds.
+        try:
+            lits = sorted(set(int(lit) for lit in lits), key=abs)
+        except ValueError:
+            raise Reject("bad literal in %r" % line[:40])
+        if 0 in lits:
+            raise Reject("zero literal")
+        if len({abs(v) for v in lits}) < len(lits):
+            continue
+
         terms, rhs = [], 1
-        for lit in lits:
-            v = int(lit)
-            if v == 0:
-                raise Reject("zero literal")
+        for v in lits:
             a = abs(v)
             maxvar = max(maxvar, a)
             if v < 0:
