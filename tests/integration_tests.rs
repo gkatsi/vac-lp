@@ -545,7 +545,9 @@ fn pure_lp_verify_dual_certifies_lp_bound() {
     s.set_pure_lp(true);
     s.set_verify_dual_each_iteration(true);
     assert_eq!(s.solve(), SolveResult::VACConsistent); // panicked pre-fix
-    assert_eq!(s.lower_bound(), vac_lp::rational::rat(5, 2));
+    // The LP optimum. Before every row was scheduled in pure-LP mode, the unit
+    // row c3 was never propagated and the solve stopped at 5/2.
+    assert_eq!(s.lower_bound(), r(3));
 }
 
 #[test]

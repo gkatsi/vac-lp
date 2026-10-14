@@ -2157,6 +2157,7 @@ impl RootClosureCache {
         &VariableIndex,
         &[bool],
         &[i64],
+        &ConstraintSlack,
     ) {
         (
             &mut self.trail,
@@ -2165,6 +2166,7 @@ impl RootClosureCache {
             &self.folded_csc,
             &self.is_partial_crisp,
             &self.le_allowance,
+            &self.root_slack,
         )
     }
 
@@ -3969,7 +3971,7 @@ pub fn vac_with_stats(
                 // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
                 root_cache.apply_virtual_seeds(rc, theta, ticks, groups);
                 let replay_start = root_cache.virtual_end;
-                let (trail, slack, fmatrix, fcsc, is_partial_crisp, le_allowance) =
+                let (trail, slack, fmatrix, fcsc, is_partial_crisp, le_allowance, root_slack) =
                     root_cache.working();
                 // The queue is drained empty when propagation reaches a fixpoint,
                 // but a conflict breaks out of the loop below with whatever it had
@@ -4005,6 +4007,14 @@ pub fn vac_with_stats(
                 // bit-identical no-op the original scan wasted work on.
                 // `is_partial_crisp` has one entry per constraint, so iterating it
                 // visits every `ConstraintId` in ascending order (== `0..nc`).
+                //
+                // Pure-LP mode builds no closure, so a row that propagates with
+                // nothing fixed (a unit row, say) has no seed and no crisp entry to
+                // wake it. Such a row is scheduled every pass: its `≥` side is not
+                // redundant on the empty trail, which `root_slack` holds in this
+                // mode. Its propagations stay in this pass: a conflict they reach
+                // becomes a direction whose EPT keeps the dual feasible, so δ_∅
+                // remains an LP-dual bound.
                 {
                     crate::trace_scope!("enqueue_scan");
                     // The row probe short-circuits at the first fixed entry, so the
@@ -4016,17 +4026,18 @@ pub fn vac_with_stats(
                         if rc.blocked_constraint(c_id) {
                             continue;
                         }
-                        let enqueue = partial || {
-                            let mut found = false;
-                            for (j, _) in fmatrix.row(c_id) {
-                                probed += 1;
-                                if trail.is_fixed(j) {
-                                    found = true;
-                                    break;
+                        let enqueue =
+                            partial || (pure_lp && !root_slack.max_side_redundant(c_id, 0)) || {
+                                let mut found = false;
+                                for (j, _) in fmatrix.row(c_id) {
+                                    probed += 1;
+                                    if trail.is_fixed(j) {
+                                        found = true;
+                                        break;
+                                    }
                                 }
-                            }
-                            found
-                        };
+                                found
+                            };
                         if enqueue {
                             enqueue_bc(&mut queue, c_id);
                         }

@@ -11,7 +11,7 @@
 \ appears after the termination sweep, so no per-step LP-dual identity holds. It
 \ requires `--pure-lp`, which builds no BC closure at all — c3 is then priced by
 \ ordinary dual ascent and the solve stays on the raw LP relaxation, converging to
-\ delta_0 = 5/2 <= LP_opt = 3 with an exact, verifiable dual. (The full solver
+\ delta_0 = LP_opt = 3 with an exact, verifiable dual. (The full solver
 \ still banks 3 via forcing; --prooflog certifies that.) This was the lone
 \ known-red case of the dyadic-soundness gate before --verify-dual required
 \ --pure-lp.
