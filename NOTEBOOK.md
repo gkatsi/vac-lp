@@ -7200,15 +7200,17 @@ vac-lp: run `vac-mse18-20261014-163430-17da67f9-dirty` (after the `--pure-lp`
 enqueue fix 72315244 and the parser fix 17da67f9). Summary:
 `experiments/2026-10-baselines/mse18-compare.py DW_RUN VAC_RUN`.
 
-| config | bound | killed | =LP | <LP | median s | p90 s |
+| config | bound | at 900 s | =LP | <LP | median s | p90 s |
 |---|---:|---:|---:|---:|---:|---:|
-| dw-inf | 1200 | 0 | 586 | 503 | 0.61 | 20.6 |
-| dw-top | 1200 | 0 | 557 | 532 | 0.36 | 6.7 |
-| HiGHS (LP optimum) | 1089 | 0 | — | — | 12.3 | 197.6 |
+| dw-inf | 1200 | 24 | 586 | 503 | 0.61 | 20.6 |
+| dw-top | 1200 | 1 | 557 | 532 | 0.36 | 6.7 |
+| HiGHS (LP optimum) | 1089 | — | — | — | 12.3 | 197.6 |
 | vac-lp default | 1191 | 33 | 577 | 512 | 0.92 | 24.5 |
 | vac-lp `--pure-lp` | 1191 | 38 | 593 | 496 | 1.10 | 34.4 |
 
-(=LP / <LP over instances where HiGHS finished; nobody is ever above the LP.)
+(=LP / <LP over instances where HiGHS finished; nobody is ever above the LP.
+"At 900 s": D&W stops itself at the limit, vac-lp is killed and its bound read
+from the trace.)
 
 Pairwise, vac-lp default against dw-inf:
 
@@ -7224,11 +7226,15 @@ Pairwise, vac-lp default against dw-inf:
   sweep above moves vac-lp's bound up or down by similar amounts). vac-lp
   wins most on bcp, af, spot5; D&W on tcp, drmx, rna, des, cluster.
   `--pure-lp` is the same (228 / 245).
-- **vac-lp is a little slower:** ×1.22 wall time against dw-inf (geometric
-  mean over the 1158 runs vac-lp finished), ×2.8 against dw-top. vac-lp's 33–38
-  timeouts are slow θ levels (see the θ divisor section); D&W has none.
-- **dw-top is weaker:** 557 at the LP against 586 with `inf`; against
-  vac-lp 301 lower / 215 higher. `inf` is the fair baseline.
+- **vac-lp is a little slower:** ×1.24 wall time against dw-inf (geometric
+  mean of per-instance ratios over all 1191, a run stopped at the limit
+  counted at 900 s), ×1.40 for `--pure-lp`, ×3.1 against dw-top. Of vac-lp's
+  33 timeouts, dw-inf also reaches the limit on 17 and converges on 16; dw-top
+  converges on all 33 (median 5.5 s). vac-lp's timeouts are slow θ levels
+  (see the θ divisor section). Caveat: the two solvers ran in separate
+  cluster jobs, possibly on different nodes.
+- **dw-top is faster but weaker:** 557 at the LP against 586 with `inf`;
+  against vac-lp 301 lower / 215 higher. `inf` is the fair baseline.
 - **Memory:** 9 instances of 17–27 M clauses run out of 24 GB in vac-lp
   (solver matrix copies); D&W does them in ~70 s.
 - Integer reasoning (cuts) is where vac-lp should pull ahead; that data is
