@@ -7122,3 +7122,171 @@ stage C: 29 up, 35 down (nearly all Auction, −10 % to +14.5 %); family means
 move by at most 0.24 points (Auction +3.25 → +3.01 %, MaxSAT +3.37 → +3.44 %);
 rows learned 68,428 → 67,621. All 68 moved bounds VeriPB-verified. Grid is
 unchanged: its loss is the forms', not the guard's.
+
+## The θ divisor and restarts on MaxSAT Evaluation 2018 (2026-10-14)
+
+Next θ after a level that fixes nothing new is `min(θ/d, largest rc below θ)`;
+`d` was hard-coded 2, now `--theta-divisor` (e7fec6a4, default unchanged). D&W
+(JAIR 2024) divide by 10, toulbar2 uses at most ~20 thresholds from a histogram
+of the cost values and then halves. The JSON now also reports `last_run_end`:
+why the last run of the schedule ended. Slurm job 2397591, run
+`vac-theta-20261014-180910-e7fec6a4-dirty`: the 1189 MSE18 instances that fit
+in 24 GB (`experiments/2026-10-baselines/mse18-fits.txt`, converted by
+`wcnf2lp.py`), default and `--pure-lp`, d ∈ {2, 4, 8, 16} with restarts and
+d ∈ {2, 8} without, 900 s each. Summary:
+`experiments/2026-10-baselines/theta-summary.py`.
+
+| default mode | killed | =LP | Σ time (s) | median s | median levels |
+|---|---:|---:|---:|---:|---:|
+| d2 | 33 | 577 | 41,854 | 0.94 | 8 |
+| d4 | 33 | 571 | 41,075 | 0.93 | 6 |
+| d8 | 31 | 575 | 40,384 | 0.91 | 6 |
+| d16 | 30 | 579 | 41,070 | 0.92 | 6 |
+| d2, no restart | 31 | 577 | 39,180 | 0.90 | 5 |
+| d8, no restart | 28 | 574 | 38,627 | 0.89 | 4 |
+
+`--pure-lp` behaves the same way.
+
+- **The divisor matters little here.** d8 against d2: wall time ×0.93
+  (geometric mean over instances both finish), 2 fewer timeouts. The bound
+  reaches a different fixpoint: 192 up, 152 down, median ±0.4–0.5 % of the LP
+  optimum, up to ~20 %. d16 is no better than d8. The time is in the
+  iterations within a level, not in the number of levels.
+- **The timeouts are not restarts.** 28–33 of the 31–37 killed runs, depending
+  on configuration, are still in the first run of the schedule (restarts
+  counted from θ rising in the `--verb` trace). They are slow levels, ~1000
+  iterations each on causal-discovery (causal_Voting).
+- **Restarts cost ~11 % here and gain little.** No restart: time ×0.89; the
+  bound falls on 56 instances, median 0.01 % of the LP, up to 32 %. This
+  matches the MaxSAT 2024 result above (median relative gain 7e-8), while
+  PB25, the RoundingSat dumps and WCSP showed real gains, so restarts stay on.
+- How the last run ended (default, d2): no rc left below θ 668, θ below the
+  tolerance 320, tolerance stop 122, abandoned restart 38 (3 at d8), cap 4.
+
+**Open:** d8 is worth a measurement on the other corpora (PB25, RoundingSat
+dumps, evalgm WCSP) before changing the default; MaxSAT alone cannot decide it.
+
+### Default against `--pure-lp` on MSE18: the root closure strands cost (2026-10-14, open)
+
+Same run, d2, both finished: default is higher on 109 instances (median
++0.89 % of the LP optimum), pure LP on 90 (median 0.16 %). On aggregate default
+wins, but pure LP reaches the LP optimum more often (593 against 577); the
+largest family where it does is rna-alignment (pure = LP, default 2–5 % below).
+On `rna-alignment-random-dif-10` (LP 300; `experiments/2026-10-baselines/default-vs-pure`):
+
+| variant | bound, 6 row orders |
+|---|---|
+| pure LP, original | 300 every time |
+| default, original (closure folded) | 288–295 |
+| both modes, hard-clause unit propagation substituted (467 vars) | 297–299.5 |
+
+Neither nested rows nor the pure-LP enqueue rule explains it. Removing the
+fixed variables costs ~1 %; keeping them as a folded closure costs 2–4 %. At
+the default's fixpoint, 69.5 units of reduced cost sit on the excluded side of
+closure variables (`rc0` of a variable forced to 1, `rc1` of one forced to 0),
+where no assignment ever pays them; pure LP has none. Directions are also
+larger in default (3.1 variables each against 1.7). Next: find which steps move
+cost there, and whether it can be priced back through the unit rows.
+
+## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
+
+Baseline: Dlask & Werner, JAIR 80 (2024), §6, the Max-SAT instantiation,
+reimplemented in f64 with no warm start (`ca-for-vac/dw-maxsat`; no authors'
+code exists). The paper never says how it treated hard clauses, so two modes:
+`--hard inf` (Remark 12: drop `y_c ≤ w_c`) and `--hard top` (weight `top`).
+1200 MSE18 instances, cluster, one task per instance, 900 s per configuration,
+24 GB. D&W and the HiGHS LP optimum: run `dw-mse18-20261014-123518-ee0cd11d-dirty`;
+vac-lp: run `vac-mse18-20261014-163430-17da67f9-dirty` (after the `--pure-lp`
+enqueue fix 72315244 and the parser fix 17da67f9). Summary:
+`experiments/2026-10-baselines/mse18-compare.py DW_RUN VAC_RUN`.
+
+| config | bound | killed | =LP | <LP | median s | p90 s |
+|---|---:|---:|---:|---:|---:|---:|
+| dw-inf | 1200 | 0 | 586 | 503 | 0.61 | 20.6 |
+| dw-top | 1200 | 0 | 557 | 532 | 0.36 | 6.7 |
+| HiGHS (LP optimum) | 1089 | 0 | — | — | 12.3 | 197.6 |
+| vac-lp default | 1191 | 33 | 577 | 512 | 0.92 | 24.5 |
+| vac-lp `--pure-lp` | 1191 | 38 | 593 | 496 | 1.10 | 34.4 |
+
+(=LP / <LP over instances where HiGHS finished; nobody is ever above the LP.)
+
+Pairwise, vac-lp default against dw-inf:
+
+| outcome | count |
+|---|---:|
+| equal, both 0 | 243 |
+| equal, nonzero | 464 |
+| vac-lp higher (median 1.35 % of the LP, max 95 %) | 225 |
+| dw-inf higher (median 1.11 %, max 48 %) | 259 |
+
+- **About even.** Bounds split nearly evenly, by similar margins, because
+  both stop at a VAC fixpoint, and fixpoints are not unique (the θ-divisor
+  sweep above moves vac-lp's bound up or down by similar amounts). vac-lp
+  wins most on bcp, af, spot5; D&W on tcp, drmx, rna, des, cluster.
+  `--pure-lp` is the same (228 / 245).
+- **vac-lp is a little slower:** ×1.22 wall time against dw-inf (geometric
+  mean over the 1158 runs vac-lp finished), ×2.8 against dw-top. vac-lp's 33–38
+  timeouts are slow θ levels (see the θ divisor section); D&W has none.
+- **dw-top is weaker:** 557 at the LP against 586 with `inf`; against
+  vac-lp 301 lower / 215 higher. `inf` is the fair baseline.
+- **Memory:** 9 instances of 17–27 M clauses run out of 24 GB in vac-lp
+  (solver matrix copies); D&W does them in ~70 s.
+- Integer reasoning (cuts) is where vac-lp should pull ahead; that data is
+  to be collected separately.
+
+## Against Schwing et al.'s ε-descent (dcBP) on evalgm WCSP (2026-10-15)
+
+Baseline: Schwing et al., NIPS 2012, ε-descent on top of dcBP v1.1, with Gurobi
+for the QP direction (`ca-for-vac/schwing-dcbp`; driver `dcbp-eps`). Local runs
+(no Gurobi on the cluster), 300 s, one core, `ulimit -v` 12 GB, on a
+115-instance sample of evalgm (`experiments/2026-10-baselines/schwing-sample.tsv`):
+109 without hard tuples, 6 whose only hard costs are unary (a separate group,
+capped at `top`). Instances with hard tuples of arity ≥ 2 are excluded; this
+kind of solver handles them badly. vac-lp rows: `schwing-local/`
+(e7fec6a4); dcBP rows: `schwing-epsrel/` (schwing-dcbp 2ed0934/6cca720).
+Summary: `experiments/2026-10-baselines/schwing-aggregate.py schwing-local --dcbp schwing-epsrel`.
+
+**ε must scale with the costs.** The paper's ε = 0.01 is effectively zero
+for CVPR costs (up to 1e12 and beyond), so the first run (`schwing-local/`) was
+handicapped. `--eps-rel 0.01` starts ε at 0.01·median |θ| (ε_min and the switch
+gain stay absolute; scaling all three stops at a coarser precision). The median,
+not the mean: CVPR Matching has 2,128 near-hard pair costs of 1e15. Against the
+paper's ε it gains 3.6–5.3 % on Matching and 3.8 % on InPainting-4 (inverse),
+and moves no other bound by more than 0.01 %.
+
+No hard tuples, vac-lp default against dcBP:
+
+| outcome | count |
+|---|---:|
+| equal, both 0 (57 MaxCSP, 2 CFN) | 59 |
+| equal, nonzero, dcBP converged | 15 |
+| equal, nonzero, dcBP at the time limit | 7 |
+| vac-lp higher (median 0.27 %, max 14.4 %) | 10 |
+| dcBP higher (matching1 +0.8 %, matching3 +3.6 %) | 2 |
+| no comparison (a solver failed) | 16 |
+
+- **Most ties say nothing.** 59 of the 81 ties are bound 0 on both sides; on 13
+  of them dcBP was still at the time limit. Report them apart, or check whether
+  the LP optimum is 0 there.
+- **vac-lp is ~200× faster.** Where both converge on a nonzero bound (15
+  instances), dcBP takes 210× longer (geometric mean); 532× on the bound-0 ones.
+- **Where vac-lp is higher, dcBP ran out of time:** InPainting-4 inverse
+  (14.4 %), CELAR graph11 (1.7 %), ObjectSeg, ProteinFolding (≤ 0.7 %).
+- **dcBP wins on Matching** (matching1, matching3; matching3 within 0.13 % of
+  the LP optimum 1,072,127). vac-lp is still 0.2 % higher on matching2.
+- `--pure-lp` gives the same picture (82 equal, 10 higher, 2 lower).
+- **Failures under 12 GB.** vac-lp aborts on 9 large CVPR instances
+  (ColorSeg, PhotoMontage, MatchingStereo tsu-gm) at ~45 s. dcBP's Gurobi runs
+  out of memory on 6 (BlackHole-13 ×3, ImageAlignment 350markers, family-gm,
+  lake-small; deterministic on rerun) and gives no bound in 300 s on 3
+  (colseg-cow3/4, pano-gm). Rerunning both solvers with a higher cap needs the
+  machine quiet and sequential runs.
+
+Hard unary group (6): equal 3; vac-lp default higher on 2 (1.2 %), lower on
+giraffe K20 (−1.05 %); `--pure-lp` is higher on all three giraffes (up to
+3.3 %) — the root-closure effect of the previous section.
+
+Run history: in the first run, a laptop suspend and a lost USB Ethernet adapter
+(Gurobi licence host ID) broke 16 dcBP runs, and `target/release` was rebuilt
+mid-run (pure-LP rows rerun); `schwing-local/NOTES.txt` and
+`schwing-epsrel/NOTES.txt` have the details.

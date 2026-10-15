@@ -54,6 +54,9 @@ solver trajectory:
   `alpha < 1`;
 - tune the dyadic exponent cap adaptively (bound quality is not monotone in step
   granularity).
+- θ divisor 8 instead of 2 (`--theta-divisor 8`): on MSE18 ×0.93 wall time,
+  bounds neutral (a different fixpoint, NOTEBOOK.md 2026-10-14). Measure on
+  PB25, the RoundingSat dumps and evalgm before changing the default.
 
 Measure support distributions and candidate counts before the direction
 experiments. For adaptive replay, first decide how to estimate the ordinary ratio
