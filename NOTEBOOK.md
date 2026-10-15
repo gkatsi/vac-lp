@@ -7231,8 +7231,8 @@ Pairwise, vac-lp default against dw-inf:
   counted at 900 s), ×1.40 for `--pure-lp`, ×3.1 against dw-top. Of vac-lp's
   33 timeouts, dw-inf also reaches the limit on 17 and converges on 16; dw-top
   converges on all 33 (median 5.5 s). vac-lp's timeouts are slow θ levels
-  (see the θ divisor section). Caveat: the two solvers ran in separate
-  cluster jobs, possibly on different nodes.
+  (see the θ divisor section). The two solvers ran in separate cluster
+  jobs; the nodes are identical, so the times are comparable up to noise.
 - **dw-top is faster but weaker:** 557 at the LP against 586 with `inf`;
   against vac-lp 301 lower / 215 higher. `inf` is the fair baseline.
 - **Memory:** 9 instances of 17–27 M clauses run out of 24 GB in vac-lp
