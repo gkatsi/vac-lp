@@ -48,12 +48,13 @@ use crate::ticks::{
     TickCounter,
     costs::{
         BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA,
-        ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA, F0IC_CONSTRAINT_BETA,
-        F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA,
-        LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA,
-        QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA,
-        RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA,
-        THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        ENQUEUE_MARK_ALPHA, ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA, ENQUEUE_SEED_ALPHA,
+        ENQUEUE_WITNESS_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA,
+        FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA,
+        LE_ALLOWANCE_SCAN_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA,
+        RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA,
+        SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
+        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -1927,9 +1928,12 @@ impl RootClosureCache {
     ) {
         crate::trace_scope!("virtual_seeds");
         // Bound consistency with only closure literals fixed reads no reduced
-        // cost and no theta, so a theta change alone keeps `quiet.bc`.
-        let closure_moved = !self.vbase_valid || self.vbase_rc_fixed_len != self.rc_fixed_len;
-        let rebuild = closure_moved || self.vbase_theta.as_ref() != Some(&theta);
+        // cost and no theta, so only a grown closure clears `quiet.bc`: a theta
+        // change, a refold, an added row (which starts outside the set) or an
+        // invalidated base keeps it.
+        let closure_moved = self.vbase_rc_fixed_len != self.rc_fixed_len;
+        let rebuild =
+            closure_moved || !self.vbase_valid || self.vbase_theta.as_ref() != Some(&theta);
         if rebuild {
             self.rebuild_virtual_base(rc, theta, ticks, groups);
             self.quiet.rows.clear();
@@ -4114,17 +4118,26 @@ pub fn vac_with_stats(
                 // remains an LP-dual bound.
                 {
                     crate::trace_scope!("enqueue_scan");
-                    // The seeds are the trail above the closure: mark their rows
-                    // through the column index rather than walking every row.
+                    // The seeds are the trail above the closure. When there are
+                    // few of them, mark their rows through the column index;
+                    // when there are many (table indicators, most of which
+                    // appear in no row), probe a row for a fixed entry only
+                    // when its bound consistency is quiet. Folded rows hold no
+                    // closure literal, so both find the same rows.
+                    let seeds = (trail.len() - root_len) as u64;
+                    let mark_seeds = seeds <= fmatrix.nnz() as u64;
+                    let mut marked: u64 = 0;
                     let mut probed: u64 = 0;
                     let mut witnessed: u64 = 0;
-                    seeded_rows.resize(le_allowance.len());
-                    seeded_rows.clear();
-                    for (j, _) in trail.entries_from(root_len) {
-                        for c in fcsc.constraints_of(j) {
-                            seeded_rows.insert(c.0 as usize);
+                    if mark_seeds {
+                        seeded_rows.resize(le_allowance.len());
+                        seeded_rows.clear();
+                        for (j, _) in trail.entries_from(root_len) {
+                            for c in fcsc.constraints_of(j) {
+                                seeded_rows.insert(c.0 as usize);
+                            }
+                            marked += fcsc.degree(j);
                         }
-                        probed += fcsc.degree(j);
                     }
                     // `le_allowance` has one entry per constraint, so iterating
                     // it visits every `ConstraintId` in ascending order.
@@ -4136,7 +4149,14 @@ pub fn vac_with_stats(
                         if fmatrix.row_len(c_id) > 0 {
                             if !quiet.bc.contains(c_idx)
                                 || (pure_lp && !root_slack.max_side_redundant(c_id, 0))
-                                || seeded_rows.contains(c_idx)
+                                || if mark_seeds {
+                                    seeded_rows.contains(c_idx)
+                                } else {
+                                    fmatrix.row(c_id).any(|(j, _)| {
+                                        probed += 1;
+                                        trail.is_fixed(j)
+                                    })
+                                }
                             {
                                 enqueue_bc(&mut queue, c_id);
                             } else if knapsack_propagation && !quiet.rows.contains(c_idx) {
@@ -4167,6 +4187,12 @@ pub fn vac_with_stats(
                     charge_span!(
                         ticks,
                         scanned * ENQUEUE_SCAN_ALPHA
+                            + if mark_seeds {
+                                seeds * ENQUEUE_SEED_ALPHA
+                            } else {
+                                0
+                            }
+                            + marked * ENQUEUE_MARK_ALPHA
                             + probed * ENQUEUE_ROW_ALPHA
                             + witnessed * ENQUEUE_WITNESS_ALPHA,
                         "enqueue_scan",

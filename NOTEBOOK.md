@@ -7248,7 +7248,92 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   passed 68 GB unfinished. One `pol` per group plus a `rup` per fixing gives
   98 MB, checked in 254 s (5.7 GB); 150000 and 200000 give 54 MB and 21 MB.
 - On the PB instance `-BA_RDC4…newVersion` the default run takes 161M ticks
-  against 781M. Full timing comparison on the cluster pending.
+  against 781M.
+- Cluster, e63c5fd4 against e36eeb0c on the same node (wall time on runs
+  ≥ 1 s where both finished; bounds up/down/equal):
+
+  | corpus | mode | up | down | equal | time new/old (geomean) | ticks |
+  |---|---|---:|---:|---:|---:|---:|
+  | MSE18 (1189, 900 s) | default | 157 | 216 | 780 | 1.13 | 0.99 |
+  | | pure-lp | 151 | 235 | 764 | 1.19 | 1.00 |
+  | | cut | 134 | 127 | 897 | 1.07 | 0.98 |
+  | PB25+MSE24 (923, 600 s) | default | 112 | 190 | 611 | 1.21 | 0.97 |
+  | | pure-lp | 112 | 196 | 604 | 1.20 | 0.97 |
+  | | cut | 104 | 143 | 655 | 1.12 | 0.97 |
+  | evalgm (2581, 600 s) | default | 1 | 0 | 2504 | 0.97 | 1.00 |
+  | | pure-lp | 1 | 1 | 2489 | 0.95 | 1.00 |
+  | | cut | 98 | 54 | 2209 | 0.99 | 1.00 |
+
+  Median moves are under 1 % each way; the largest are order luck again
+  (mod008 57.65 → 0.20 in default, back to 57.02 after the fix below). The
+  time ratio over the tick ratio was a systematic 1.14 (median, MSE18 and
+  PB). Three costs, found by profiling hailfinder, cluster-expansion IS15 and
+  mod008 against the old build and counting propagator calls per kind:
+  1. A row woken by a reduced-cost change reran bound consistency on both
+     sides before its knapsack, though bound consistency reads no reduced
+     cost (IS15: 37.0M calls against 9.9M).
+  2. A theta change emptied the quiet set, so every row was offered to the
+     knapsack at every theta level, nearly all to be rejected by the witness
+     pre-pass (hailfinder: 20.9M knapsack calls against 8.7K, no forcings).
+  3. The scan walked each bound-quiet row for a seed with a `crisp_set` load
+     per entry.
+  Fix (39f1de20): bound-consistency quietness is a separate set that only a
+  closure or fold change empties; a seedless row with quiet bound consistency
+  goes to the knapsack level alone, and is marked quiet at the scan when its
+  cached witness holds; seeded rows are stamped from the seeds' columns.
+  Locally (`taskset`, one run each): IS15 9.0 → 5.7 s (old build 5.6),
+  hailfinder 1.63 → 1.39 s (1.28), mod008 6.2 → 0.21 s (1.9). The seven
+  regression rows moved again (af 10.80, kemeny 421.63, problem.lp ub rows
+  within 0.003 %), all VeriPB-verified and re-pinned. Cluster rerun against
+  the same old build: jobs 2452246 (MSE18), 2452332 (PB25+MSE24) and 2452420
+  (evalgm).
+- Rerun, 39f1de20 against e36eeb0c:
+
+  | corpus | mode | up | down | equal | time | ticks |
+  |---|---|---:|---:|---:|---:|---:|
+  | MSE18 | default | 139 | 106 | 904 | 1.06 | 0.91 |
+  | | pure-lp | 110 | 101 | 938 | 1.07 | 0.89 |
+  | | cut | 133 | 112 | 918 | 1.04 | 0.98 |
+  | PB25+MSE24 | default | 103 | 93 | 723 | 1.08 | 0.89 |
+  | | pure-lp | 96 | 77 | 746 | 1.09 | 0.89 |
+  | | cut | 91 | 142 | 666 | 1.13 | 0.99 |
+  | evalgm | default | 2 | 1 | 2501 | 1.10 | 1.00 |
+  | | pure-lp | 0 | 1 | 2489 | 1.07 | 1.00 |
+  | | cut | 54 | 107 | 2198 | 1.01 | 1.02 |
+
+  Why ticks missed it. Per instance, tick and time ratios correlate at
+  0.95–0.99 in log space on MSE18 and PB, so the large blow-ups did show in
+  ticks; they come with moved bounds in both directions and cancel in the
+  geomean. What ticks miss is a uniform 1.10–1.25 in time over ticks, from
+  three sources:
+  1. The old build overcharged its row probe: on IS15 its scan reads 0.68
+     ns/tick, and charged 2.06G ticks where the new one charges 0.91G for the
+     same 1.4 s. Part of the ratio is the old build's overcharge, not new cost.
+  2. evalgm (bounds unchanged, 1.10× time): the seed marking walked the whole
+     trail above the closure, uncharged. On gm166 (GeomSurf-7) that is 330M
+     seeds whose columns hold 3.8M row entries; most seeds are table
+     indicators in no row. The scan went from 0.25 to 1.42 s on the same
+     ticks.
+  3. Cut mode: every learned row refolds and invalidates the virtual base,
+     which 39f1de20 read as a closure change and so emptied `quiet.bc`; every
+     row then reran bound consistency, none able to force. On synplicate
+     (arity5, size 7) that is 104.7G instructions against 75.0G.
+  Fix: choose per pass between marking from the seeds' columns (when seeds ≤
+  folded nnz) and probing a bound-quiet row for a fixed entry; charge each
+  for what it walks (`ENQUEUE_SEED_ALPHA`, `ENQUEUE_MARK_ALPHA`,
+  `ENQUEUE_ROW_ALPHA`). Empty `quiet.bc` only when the closure grows: the closure
+  is at a bound-consistency fixpoint, and an added row starts outside the
+  set. A cross-check build asserting probe = marking on every row passed 21
+  runs (WCSP, MaxSAT, PB, all three modes). `taskset` cycles, quiet machine:
+  gm166 7.82G (old build) / 8.96G (39f1de20) / 7.5–7.7G (fix); 1HZ5 44.6G /
+  51.5G / 43.2G; synplicate cut 22.3–22.6G / ~28G / 23.3–23.8G; IS15 17.1G /
+  — / 17.8G. The rest on synplicate is the witness test at the scan: 13.3M
+  tests at ~80 cycles, mostly cache misses. That is the cost of offering
+  rows whose reduced costs moved, and is priced at about a third of it
+  (`ENQUEUE_WITNESS_ALPHA` = 4). Dyadic regression unchanged; the three
+  problem.lp ub rows moved on the oracle (147895.66 → 147895.78,
+  147905.01 → 147904.20, 147924.86 → 147924.97), VeriPB-verified and
+  re-pinned.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 

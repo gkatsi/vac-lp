@@ -508,12 +508,18 @@ is scheduled the same way whether the closure is folded out of it or
 substituted out of the instance.
 
 Bound consistency reads only bounds, so its quietness is kept apart: it
-survives projections and changes of theta, and is lost only when the root
-closure or the folded matrix changes. A row without a seed whose bound
-consistency is quiet is scheduled at the knapsack level alone, and not at all
-when its cached witness (above) still proves the knapsack inert; that row is
-then quiet. The rows holding a seed are found from the seeds' columns, not by
-walking every row.
+survives projections, changes of theta and refolds, and is lost only when the
+root closure grows. Rows added to the instance (learned rows, say) start out
+not quiet. A row without a seed whose bound consistency is quiet is scheduled
+at the knapsack level alone, and not at all when its cached witness (above)
+still proves the knapsack inert; that row is then quiet.
+
+The rows holding a seed are found in one of two ways, whichever is cheaper. When
+there are no more seeds than entries in the folded matrix, they are marked from
+the seeds' columns. Otherwise a row is probed for a fixed entry, and only when its
+bound consistency is quiet. This happens on graphical models, where the seeds are
+mostly table indicators that appear in no row. Folded rows hold no closure
+literal, so both ways find the same rows.
 
 ### 7.3 Guided Replay
 
