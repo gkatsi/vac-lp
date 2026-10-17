@@ -234,22 +234,26 @@ pub mod costs {
     /// unconditionally — a queue push and a membership-flag write each.
     pub const BC_REBUILD_ENQUEUE_ALPHA: u64 = 1;
     /// Per-iteration enqueue scan: α per constraint visited. Every constraint is
-    /// tested for a blocked flag and a quiet stamp, both sequential reads
-    /// of constraint-indexed arrays.
+    /// tested for a blocked flag and its quiet and seed stamps, all sequential
+    /// reads of constraint-indexed arrays.
     ///
     /// Identified exactly by the upper-bound run, where the row probe below
     /// never fires: 1777 scans charging 7033 items each — `num_constraints`,
     /// with no probe term — took 25.7 ms, or 2.05 ns per constraint.
     pub const ENQUEUE_SCAN_ALPHA: u64 = 2;
-    /// Enqueue scan row probe: α per row entry tested for a fixed variable. Only
-    /// quiet, unblocked rows reach the probe, and it stops at the first
-    /// fixed entry, so this counts entries actually visited.
+    /// Enqueue scan seed marking: α per column entry of a virtual seed, each
+    /// stamping one row as seeded.
     ///
-    /// Recovered by subtraction, which is what makes this a determined fit
-    /// rather than a blend: the run without an upper bound scans the same 7033
-    /// constraints and additionally probes ~16,880 entries in 66.5 µs per call,
-    /// leaving ~3.1 ns per probe once the scan above is accounted for.
+    /// Calibrated as a row probe that walked rows for a fixed entry, which
+    /// cost ~3.1 ns per entry (by subtraction: the run without an upper bound
+    /// scans the same 7033 constraints and additionally probed ~16,880 entries
+    /// in 66.5 µs per call). The marking does the same random access per entry
+    /// and has not been recalibrated.
     pub const ENQUEUE_ROW_ALPHA: u64 = 3;
+    /// Enqueue scan knapsack filter: α per woken row whose cached witness, a
+    /// free literal covering the row, is tested before the row is queued.
+    /// Not yet calibrated; one row entry, one reduced cost and a few compares.
+    pub const ENQUEUE_WITNESS_ALPHA: u64 = 4;
     /// Waking rows after a projection: α per column entry of a variable whose
     /// reduced cost the step changed, each clearing one row's quiet stamp.
     /// Not yet calibrated; priced like the column fan-out of a fixing.

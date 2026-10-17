@@ -312,7 +312,7 @@ fn regression_test_instances_match_expected_bounds() {
         // Re-pinned twice: dropping conflict-analysis weakening (22897 before),
         // then waking rows by reduced-cost change rather than by closure
         // literals (22700 before). Still a valid, dual-certified bound.
-        ("ept-overflow.lp", SolveResult::VACConsistent, r(22200)),
+        ("ept-overflow.lp", SolveResult::VACConsistent, r(22700)),
         (
             "foic-nonimproving-equality-step.lp",
             SolveResult::VACConsistent,

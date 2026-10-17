@@ -31,8 +31,9 @@ use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers}
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{
     ConflictKind, NO_LE_SIDE, PropResult, PropagationBuffers, PropagationContext, RowPart, Side,
-    bc_prop, cancel_bc, enqueue_bc, enqueue_bc_le, enqueue_foic, knapsack_prop,
-    propagate_bounds_side, propagate_bounds_split_with_buffers, propagate_constraint_with_buffers,
+    bc_prop, cancel_bc, enqueue_bc, enqueue_bc_le, enqueue_foic, enqueue_knapsack,
+    knapsack_offer_is_pointless, knapsack_prop, propagate_bounds_side,
+    propagate_bounds_split_with_buffers, propagate_constraint_with_buffers,
     propagate_knapsack_split_with_buffers, row_prop, row_queue,
 };
 use crate::propagator::{Io, Propagators, SEED_ONE, SEED_ZERO};
@@ -47,12 +48,12 @@ use crate::ticks::{
     TickCounter,
     costs::{
         BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA,
-        ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA,
-        FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA,
-        LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA,
-        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
-        REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
-        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA, F0IC_CONSTRAINT_BETA,
+        F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA,
+        LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA,
+        QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA,
+        RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA,
+        THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -1309,6 +1310,37 @@ fn replay_productive_propagators(
     None
 }
 
+/// Rows known to propagate nothing with only root-closure literals fixed in
+/// them (indexed by `ConstraintId`). `rows` empties when the seed base is
+/// rebuilt (theta, the closure or the fold changed); `bc` only when the closure
+/// or the fold did, as bound consistency reads no reduced cost and no theta.
+struct QuietRows {
+    /// Rows that force nothing under the current reduced costs and theta. A row
+    /// with no virtual seed can still force through its knapsack once the
+    /// reduced costs of its variables or theta have moved, so the enqueue scan
+    /// schedules every row outside this set. A row leaves it when a projection
+    /// changes a reduced cost or the multiplier in it.
+    rows: StampSet<u32>,
+    /// Rows whose bound consistency forces nothing. Bound consistency reads
+    /// only bounds, so a projection does not wake these: a row in this set but
+    /// not in `rows` is scheduled for its knapsack alone.
+    bc: StampSet<u32>,
+}
+
+impl QuietRows {
+    fn new(nc: usize) -> Self {
+        Self {
+            rows: StampSet::new(nc),
+            bc: StampSet::new(nc),
+        }
+    }
+
+    fn resize(&mut self, nc: usize) {
+        self.rows.resize(nc);
+        self.bc.resize(nc);
+    }
+}
+
 struct RootClosureCache {
     root_trail: Trail,
     trail: Trail,
@@ -1392,15 +1424,8 @@ struct RootClosureCache {
     /// Equal to `root_len` at the last refold; the geometric trigger refolds
     /// once `root_len` reaches `2×` this.
     folded_len: usize,
-    /// Rows known to propagate nothing at the root closure under the current
-    /// reduced costs and theta (indexed by `ConstraintId`). A row with no
-    /// virtual seed can still force through its knapsack, once the reduced costs
-    /// of its variables or theta have moved, so the enqueue scan schedules every
-    /// row outside this set. A row joins it when it propagates nothing with only
-    /// closure literals fixed in it; it leaves when a projection changes a
-    /// reduced cost in it, and the set empties when the seed base is rebuilt
-    /// (theta, the closure or the fold changed).
-    quiet: StampSet<u32>,
+    /// Rows known to propagate nothing at the root closure; see [`QuietRows`].
+    quiet: QuietRows,
     /// Geometric-fold floor: refold once the closure reaches `2×` the last-folded
     /// size, but never below this many members (avoids churning tiny early
     /// folds). `usize::MAX` disables folding entirely (the working matrix stays an
@@ -1611,7 +1636,7 @@ impl RootClosureCache {
             folded_matrix,
             folded_csc,
             folded_len: 0,
-            quiet: StampSet::new(matrix.num_constraints()),
+            quiet: QuietRows::new(matrix.num_constraints()),
             fold_min,
             collect_bc,
             bc_log: Vec::new(),
@@ -1901,12 +1926,16 @@ impl RootClosureCache {
         groups: &mut Propagators,
     ) {
         crate::trace_scope!("virtual_seeds");
-        let rebuild = !self.vbase_valid
-            || self.vbase_theta.as_ref() != Some(&theta)
-            || self.vbase_rc_fixed_len != self.rc_fixed_len;
+        // Bound consistency with only closure literals fixed reads no reduced
+        // cost and no theta, so a theta change alone keeps `quiet.bc`.
+        let closure_moved = !self.vbase_valid || self.vbase_rc_fixed_len != self.rc_fixed_len;
+        let rebuild = closure_moved || self.vbase_theta.as_ref() != Some(&theta);
         if rebuild {
             self.rebuild_virtual_base(rc, theta, ticks, groups);
-            self.quiet.clear();
+            self.quiet.rows.clear();
+            if closure_moved {
+                self.quiet.bc.clear();
+            }
         }
 
         #[cfg(debug_assertions)]
@@ -2099,13 +2128,13 @@ impl RootClosureCache {
             let mut entries: u64 = 0;
             for &j in dirty {
                 for c in self.folded_csc.constraints_of(j) {
-                    self.quiet.remove(c.0 as usize);
+                    self.quiet.rows.remove(c.0 as usize);
                 }
                 entries += self.folded_csc.degree(j);
             }
             for &c in dirty_rows {
-                if (c.0 as usize) < self.quiet.len() {
-                    self.quiet.remove(c.0 as usize);
+                if (c.0 as usize) < self.quiet.rows.len() {
+                    self.quiet.rows.remove(c.0 as usize);
                 }
             }
             charge_span!(
@@ -2215,7 +2244,7 @@ impl RootClosureCache {
         &mut ConstraintSlack,
         &ConstraintMatrix,
         &VariableIndex,
-        &mut StampSet<u32>,
+        &mut QuietRows,
         &[i64],
         &ConstraintSlack,
     ) {
@@ -3856,6 +3885,8 @@ pub fn vac_with_stats(
     let theta_divisor = schedule.theta_divisor.max(2);
     let restart = schedule.restart;
     let mut queue = groups.new_queue();
+    // Rows holding a virtual seed, rebuilt by every pass's enqueue scan.
+    let mut seeded_rows: StampSet<u32> = StampSet::new(0);
     // The restart mode learns a row and ends the run; the row propagates first
     // in the run that follows, as in the other modes in the pass that follows.
     let promoted = match (problem.matrix.num_constraints() as u32).checked_sub(1) {
@@ -4063,12 +4094,15 @@ pub fn vac_with_stats(
                 // something this pass:
                 //   • it holds a virtual seed (a fixed entry that is not a closure
                 //     literal), or
+                //   • its bound consistency is not known quiet, or
                 //   • it is not known quiet: its knapsack may force with nothing
                 //     but the closure fixed, because reduced costs in it or theta
-                //     have moved since it was last found inert.
+                //     have moved since it was last found inert. Bound consistency
+                //     reads no reduced cost, so such a row whose bound
+                //     consistency is quiet goes to the knapsack level directly.
                 // Closure literals are not seeds: the closure is at a bound
                 // consistency fixpoint, so they wake a row only through the
-                // second case, exactly as if they had been substituted out of the
+                // last case, exactly as if they had been substituted out of the
                 // instance. Empty folded rows can force nothing.
                 //
                 // Pure-LP mode builds no closure, so a row that propagates with
@@ -4080,10 +4114,18 @@ pub fn vac_with_stats(
                 // remains an LP-dual bound.
                 {
                     crate::trace_scope!("enqueue_scan");
-                    // The row probe short-circuits at the first fixed entry, so the
-                    // entries it visits are counted rather than derived from row
-                    // length: charging `nnz` here would price rows never read.
+                    // The seeds are the trail above the closure: mark their rows
+                    // through the column index rather than walking every row.
                     let mut probed: u64 = 0;
+                    let mut witnessed: u64 = 0;
+                    seeded_rows.resize(le_allowance.len());
+                    seeded_rows.clear();
+                    for (j, _) in trail.entries_from(root_len) {
+                        for c in fcsc.constraints_of(j) {
+                            seeded_rows.insert(c.0 as usize);
+                        }
+                        probed += fcsc.degree(j);
+                    }
                     // `le_allowance` has one entry per constraint, so iterating
                     // it visits every `ConstraintId` in ascending order.
                     for (c_idx, &allowance) in le_allowance.iter().enumerate() {
@@ -4091,22 +4133,29 @@ pub fn vac_with_stats(
                         if rc.blocked_constraint(c_id) {
                             continue;
                         }
-                        let enqueue = fmatrix.row_len(c_id) > 0
-                            && (!quiet.contains(c_idx)
+                        if fmatrix.row_len(c_id) > 0 {
+                            if !quiet.bc.contains(c_idx)
                                 || (pure_lp && !root_slack.max_side_redundant(c_id, 0))
-                                || {
-                                    let mut found = false;
-                                    for (j, _) in fmatrix.row(c_id) {
-                                        probed += 1;
-                                        if trail.is_fixed(j) && crisp_set[j.0 as usize].is_none() {
-                                            found = true;
-                                            break;
-                                        }
-                                    }
-                                    found
-                                });
-                        if enqueue {
-                            enqueue_bc(&mut queue, c_id);
+                                || seeded_rows.contains(c_idx)
+                            {
+                                enqueue_bc(&mut queue, c_id);
+                            } else if knapsack_propagation && !quiet.rows.contains(c_idx) {
+                                // A free literal that alone covers the row proves
+                                // its knapsack inert in O(1), without a queue trip.
+                                witnessed += 1;
+                                if knapsack_offer_is_pointless(
+                                    c_id,
+                                    fmatrix,
+                                    slack,
+                                    rc,
+                                    trail,
+                                    &propagation_buffers,
+                                ) {
+                                    quiet.rows.insert(c_idx);
+                                } else {
+                                    enqueue_knapsack(&mut queue, c_id);
+                                }
+                            }
                         }
                         // A `≤` side can be violated by the closure alone, which
                         // no seed wakes, so every row that has one is scheduled.
@@ -4117,7 +4166,9 @@ pub fn vac_with_stats(
                     let scanned = le_allowance.len() as u64;
                     charge_span!(
                         ticks,
-                        scanned * ENQUEUE_SCAN_ALPHA + probed * ENQUEUE_ROW_ALPHA,
+                        scanned * ENQUEUE_SCAN_ALPHA
+                            + probed * ENQUEUE_ROW_ALPHA
+                            + witnessed * ENQUEUE_WITNESS_ALPHA,
                         "enqueue_scan",
                         items = scanned
                     );
@@ -4201,17 +4252,23 @@ pub fn vac_with_stats(
                             conflict = Some((constraint, kind));
                         }
                         // Nothing forced with only closure literals fixed in the
-                        // row, and no knapsack offer left pending: the row is
-                        // inert until a reduced cost in it or theta moves.
+                        // row: its bound consistency is inert until the seed base
+                        // is rebuilt, and with no knapsack offer left pending the
+                        // whole row is inert until a reduced cost in it or theta
+                        // moves.
                         PropResult::Ok
                             if trail.len() == trail_before
                                 && !queue.contains(bc_prop(c_id, Side::Ge))
                                 && !queue.contains(bc_prop(c_id, Side::Le))
-                                && !queue.contains(knapsack_prop(c_id))
                                 && slack.lhs_max(c_id) == root_slack.lhs_max(c_id)
                                 && slack.lhs_min(c_id) == root_slack.lhs_min(c_id) =>
                         {
-                            quiet.insert(c_id.0 as usize);
+                            if matches!(part, RowPart::Bound(_)) {
+                                quiet.bc.insert(c_id.0 as usize);
+                            }
+                            if !queue.contains(knapsack_prop(c_id)) {
+                                quiet.rows.insert(c_id.0 as usize);
+                            }
                         }
                         PropResult::Ok => {}
                     }

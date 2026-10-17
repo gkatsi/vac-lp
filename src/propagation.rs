@@ -566,13 +566,43 @@ fn knapsack_enqueue_is_pointless(
     if ctx.theta.is_none() {
         return false;
     }
+    knapsack_witness_holds(
+        c_id,
+        ctx.problem.matrix,
+        ctx.slack,
+        ctx.rc,
+        ctx.trail,
+        watch,
+    )
+}
+
+/// [`knapsack_enqueue_is_pointless`] for a row offered by the enqueue scan,
+/// before a propagation pass: the same O(1) test against the witness the
+/// dequeue pre-pass left, with the pass state passed piecewise.
+pub fn knapsack_offer_is_pointless(
+    c_id: ConstraintId,
+    matrix: &crate::sparse::ConstraintMatrix,
+    slack: &crate::constraint_slack::ConstraintSlack,
+    rc: &ReducedCosts,
+    trail: &Trail,
+    buffers: &PropagationBuffers,
+) -> bool {
+    knapsack_witness_holds(c_id, matrix, slack, rc, trail, &buffers.knapsack_watch)
+}
+
+/// Whether the row's cached witness, a free literal, alone covers what the row
+/// still requires, which leaves its knapsack nothing to force.
+fn knapsack_witness_holds(
+    c_id: ConstraintId,
+    matrix: &crate::sparse::ConstraintMatrix,
+    slack: &crate::constraint_slack::ConstraintSlack,
+    rc: &ReducedCosts,
+    trail: &Trail,
+    watch: &[u32],
+) -> bool {
     // The requirement in the solver's transformed frame, in O(1):
     // `need = residual + Σ_{unfixed, a<0} |a_j| = residual − lhs_min`.
-    let Some(need) = ctx
-        .slack
-        .residual(c_id)
-        .checked_sub(ctx.slack.lhs_min(c_id))
-    else {
+    let Some(need) = slack.residual(c_id).checked_sub(slack.lhs_min(c_id)) else {
         return false;
     };
     if need <= 0 {
@@ -580,14 +610,9 @@ fn knapsack_enqueue_is_pointless(
     }
 
     match watch.get(c_id.0 as usize) {
-        Some(&cached) if cached != NO_WATCH => watch_covers(
-            ctx.problem.matrix,
-            c_id,
-            cached as usize,
-            ctx.rc,
-            ctx.trail,
-            need,
-        ),
+        Some(&cached) if cached != NO_WATCH => {
+            watch_covers(matrix, c_id, cached as usize, rc, trail, need)
+        }
         // No witness recorded yet: the row has not reached the dequeue pre-pass
         // since the buffers were last grown, so admit it and let that pre-pass
         // both answer the question and leave the witness behind.

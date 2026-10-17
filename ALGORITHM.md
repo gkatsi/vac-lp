@@ -507,6 +507,14 @@ matrix makes every row not quiet. Root-closure literals are not seeds, so a row
 is scheduled the same way whether the closure is folded out of it or
 substituted out of the instance.
 
+Bound consistency reads only bounds, so its quietness is kept apart: it
+survives projections and changes of theta, and is lost only when the root
+closure or the folded matrix changes. A row without a seed whose bound
+consistency is quiet is scheduled at the knapsack level alone, and not at all
+when its cached witness (above) still proves the knapsack inert; that row is
+then quiet. The rows holding a seed are found from the seeds' columns, not by
+walking every row.
+
 ### 7.3 Guided Replay
 
 After a successful elementary projection, the propagated suffix is saved as a
