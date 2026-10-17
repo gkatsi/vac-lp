@@ -7241,7 +7241,12 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   1593.7–1595.9.
 - Regression: 7 of 11 rows move on each backend (af-synthesis 10.78 → 10.97,
   kemeny 421.63 → 422.33, problem.lp's `--upper-bound` rows by < 0.03 %);
-  re-pinned. Oracle fixture `ept-overflow.lp` 22700 → 22200.
+  re-pinned. Oracle fixture `ept-overflow.lp` 22700 → 22200. VeriPB verifies
+  all seven moved dyadic rows. The three problem.lp rows needed a fix to the
+  proof first: the emitter wrote a `pol` per reduced-cost fixing, each
+  flooring every other column (~210k terms, 3.5 MB), so `--upper-bound 148000`
+  passed 68 GB unfinished. One `pol` per group plus a `rup` per fixing gives
+  98 MB, checked in 254 s (5.7 GB); 150000 and 200000 give 54 MB and 21 MB.
 - On the PB instance `-BA_RDC4…newVersion` the default run takes 161M ticks
   against 781M. Full timing comparison on the cluster pending.
 

@@ -11,10 +11,11 @@
 //!    `obj <= ub-1` (VeriPB rule `a`). It is taken as given, without proof — the
 //!    `.pbp` therefore certifies only the *lower* bound, never the upper bound,
 //!    and VeriPB reports `The proof used unchecked assumptions`.
-//! 2. For each group of rc-fixings, a `pol` line reconstructs the folded-LP dual
-//!    bound `δ_∅ = Σ slack·b' − Σ rc0` from that group's stored `rc_slack`
-//!    multipliers and, combined with the `ub` axiom, derives each fixing literal
-//!    `x_j >= 1` / `~x_j >= 1`. BC-forced facts are propagations, derived by
+//! 2. For each group of rc-fixings, one `pol` line reconstructs the folded-LP
+//!    dual bound `δ_∅ = Σ slack·b' − Σ rc0` from that group's stored `rc_slack`
+//!    multipliers and combines it with the `ub` axiom; the result propagates
+//!    each fixing literal `x_j >= 1` / `~x_j >= 1`, which a `rup` line then
+//!    derives. BC-forced facts are propagations, derived by
 //!    `rup`. Both kinds of derived literal fold into the constraint database used
 //!    by later groups (`as if x_j >= 1 exists`).
 //! 3. A final `pol` derives `obj >= ceil(δ_∅)` from the converged dual.

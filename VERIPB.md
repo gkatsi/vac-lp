@@ -82,9 +82,13 @@ The `.pbp` mirrors the data the VAC solver actually produced:
 
 1. If an upper bound is present, emit `obj <= ub - 1` as the single allowed
    unchecked axiom.
-2. For each reduced-cost-fixing group, emit a `pol` derivation from that
-   group's stored `rc_slack` multipliers and the upper-bound axiom, then emit
-   the fixing literal as `rup`.
+2. For each reduced-cost-fixing group, emit one `pol` combining that group's
+   stored `rc_slack` multipliers with the upper-bound axiom, then emit each of
+   the group's fixing literals as `rup`: every fixed variable's reduced cost
+   exceeds the gap the combination leaves, so the one constraint propagates
+   them all. A `pol` per fixing, flooring the other columns, made the proof
+   O(fixings × columns): 68 GB and growing on `problem.lp --upper-bound 148000`,
+   98 MB with one per group.
 3. Replay bound-consistency consequences as `rup` units when they are needed by
    later groups or by the final folded bound.
 4. Emit a final `pol` deriving `obj >= ceil(delta_zero)` from the converged dual
@@ -115,9 +119,9 @@ The proof path handles these bounds by folding derived units into the final
 literals via their interleaved `rup` units, and rc-fixed literals via their
 group's derived `rup` unit — because the converged dual lives on the fully
 folded LP; flooring an rc-fixed variable whose column the dual over-charges
-(`lhs > obj`) would subtract bound the solver never paid. Group `pol`s, by
-contrast, floor rc-fixed co-variables: that is the group-dual identity the
-stored multipliers certify.
+(`lhs > obj`) would subtract bound the solver never paid. Group `pol`s fold
+only the closure before the group; VeriPB's propagation of the group constraint
+does the rest.
 
 - a variable forced to 0 is folded by the derived `~x >= 1` unit;
 - a variable forced to 1 is folded by the derived `x >= 1` unit and by the

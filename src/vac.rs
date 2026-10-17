@@ -3248,58 +3248,60 @@ pub fn emit_prooflog(
             &crisp,
         )?;
 
-        for &(j, v) in group.fixings() {
-            let ji = j.0 as usize;
-            // Already derived as a BC `rup` unit with the same value (the
-            // variable is both BC-forced and rc-fixed): the literal is in the
-            // database, so skip the redundant reduced-cost `pol`. A BC unit with
-            // the *opposite* value is a conflict between the two (a later solve's
-            // row forcing the literal an earlier rc-fixing ruled out), and the
-            // fixing's `pol` is what the refutation needs, so it is still emitted.
-            if bc_unit_id[ji].is_some() && crisp[ji].map(|(value, _)| value) == Some(v) {
+        // Already derived as a BC `rup` unit with the same value (the variable
+        // is both BC-forced and rc-fixed): the literal is in the database and
+        // needs nothing more. A BC unit with the *opposite* value is a conflict
+        // between the two (a later solve's row forcing the literal an earlier
+        // rc-fixing ruled out), and the fixing's derivation is what the
+        // refutation needs, so it is still derived.
+        let pending = |crisp: &[Option<(bool, usize)>], ji: usize, v: bool| {
+            !(bc_unit_id[ji].is_some() && crisp[ji].map(|(value, _)| value) == Some(v))
+        };
+        if !group
+            .fixings()
+            .iter()
+            .any(|&(j, v)| pending(&crisp, j.0 as usize, v))
+        {
+            continue;
+        }
+        // One `pol` per group: `Σ m_i · reduced_row_i + D · reduced_ub`, the
+        // group dual's bound against the cutoff. Every variable the group fixes
+        // has a reduced cost above the gap it leaves, so this one constraint
+        // propagates each fixing, and each is then a `rup` unit. VeriPB checks
+        // that it does; the emitter does not.
+        let mut b = PolBuilder::new(nv);
+        for i in 0..nc {
+            if m[i].is_zero() {
                 continue;
             }
-            // `Σ m_i · reduced_row_i + D · reduced_ub`, then floor the remaining
-            // free variables (prefix variables already have zero coefficient in
-            // the reduced rows). We emit this faithfully and let VeriPB verify it
-            // propagates the fixing — the emitter does not re-check it.
-            let mut b = PolBuilder::new(nv);
-            for i in 0..nc {
-                if m[i].is_zero() {
-                    continue;
-                }
-                let (id, coeffs, rhs) = if m[i].is_positive() {
-                    &red_ge[i]
-                } else {
-                    red_le[i]
-                        .as_ref()
-                        .expect("negative multiplier needs a `<=` row")
-                };
-                let t = Term {
-                    token: format!("{id}"),
-                    coeffs,
-                    rhs: rhs.clone(),
-                };
-                b.add(&t, &m[i].abs());
-            }
-            let (uid, ucoeffs, urhs) = red_ub.as_ref().unwrap();
-            let t = Term {
-                token: format!("{uid}"),
-                coeffs: ucoeffs,
-                rhs: urhs.clone(),
+            let (id, coeffs, rhs) = if m[i].is_positive() {
+                &red_ge[i]
+            } else {
+                red_le[i]
+                    .as_ref()
+                    .expect("negative multiplier needs a `<=` row")
             };
-            b.add(&t, &d);
-            for k in 0..nv {
-                if k == ji {
-                    continue;
-                }
-                let a = b.coeff(k).clone();
-                if !a.is_zero() {
-                    prooflog_floor_var(&mut b, k, &a);
-                }
+            let t = Term {
+                token: format!("{id}"),
+                coeffs,
+                rhs: rhs.clone(),
+            };
+            b.add(&t, &m[i].abs());
+        }
+        let (uid, ucoeffs, urhs) = red_ub.as_ref().unwrap();
+        let t = Term {
+            token: format!("{uid}"),
+            coeffs: ucoeffs,
+            rhs: urhs.clone(),
+        };
+        b.add(&t, &d);
+        let prog = b.finish(None);
+        w.pol(&prog)?;
+        for &(j, v) in group.fixings() {
+            let ji = j.0 as usize;
+            if !pending(&crisp, ji, v) {
+                continue;
             }
-            let prog = b.finish(None);
-            w.pol(&prog)?;
             let lit = if v {
                 format!("+1 x{}", ji + 1)
             } else {
