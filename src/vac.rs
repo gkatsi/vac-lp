@@ -42,16 +42,17 @@ use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
+use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{
         BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA,
         ENQUEUE_ROW_ALPHA, ENQUEUE_SCAN_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA,
         FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA,
-        LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA,
-        RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA,
-        SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
-        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA,
+        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
+        REPLAY_COLLECT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
+        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -1391,15 +1392,15 @@ struct RootClosureCache {
     /// Equal to `root_len` at the last refold; the geometric trigger refolds
     /// once `root_len` reaches `2×` this.
     folded_len: usize,
-    /// Per-constraint marker (indexed by `ConstraintId`): `true` iff the row lost
-    /// ≥1 entry to the fold **and** still has ≥1 surviving (unfixed) entry — i.e.
-    /// a *partially*-crisp row. Such a row is enqueued every iteration regardless
-    /// of whether it currently holds a virtual seed: its knapsack LP-rc forcing
-    /// can newly fire from rc drift, and the folded matrix no longer shows its
-    /// crisp entries. Fully-crisp rows (folded row empty) are *not* marked — they
-    /// can never force and the closure already proved them feasible, so skipping
-    /// them is a bit-identical no-op. Recomputed at each refold.
-    is_partial_crisp: Vec<bool>,
+    /// Rows known to propagate nothing at the root closure under the current
+    /// reduced costs and theta (indexed by `ConstraintId`). A row with no
+    /// virtual seed can still force through its knapsack, once the reduced costs
+    /// of its variables or theta have moved, so the enqueue scan schedules every
+    /// row outside this set. A row joins it when it propagates nothing with only
+    /// closure literals fixed in it; it leaves when a projection changes a
+    /// reduced cost in it, and the set empties when the seed base is rebuilt
+    /// (theta, the closure or the fold changed).
+    quiet: StampSet<u32>,
     /// Geometric-fold floor: refold once the closure reaches `2×` the last-folded
     /// size, but never below this many members (avoids churning tiny early
     /// folds). `usize::MAX` disables folding entirely (the working matrix stays an
@@ -1560,7 +1561,7 @@ impl RootClosureCache {
         self.le_span
             .extend((old..nc).map(|i| le_span(matrix, ConstraintId(i as u32), groups)));
         self.le_allowance.resize(nc, NO_LE_SIDE);
-        self.is_partial_crisp.resize(nc, false);
+        self.quiet.resize(nc);
         self.queue = groups.new_queue();
         self.rows_added = true;
     }
@@ -1610,7 +1611,7 @@ impl RootClosureCache {
             folded_matrix,
             folded_csc,
             folded_len: 0,
-            is_partial_crisp: vec![false; matrix.num_constraints()],
+            quiet: StampSet::new(matrix.num_constraints()),
             fold_min,
             collect_bc,
             bc_log: Vec::new(),
@@ -1853,17 +1854,6 @@ impl RootClosureCache {
                 groups.owned_rows(),
             );
             build_csc_into(&mut self.folded_csc, &self.folded_matrix, nv);
-            // Mark partially-crisp rows (lost ≥1 entry, still non-empty) so the
-            // per-iteration enqueue scan can run on the *folded* matrix yet still
-            // enqueue rows whose only fixed vars are crisp (no live seed).
-            let nc = problem.matrix.num_constraints();
-            self.is_partial_crisp.clear();
-            self.is_partial_crisp.resize(nc, false);
-            for c_idx in 0..nc {
-                let c = ConstraintId(c_idx as u32);
-                let fl = self.folded_matrix.row_len(c);
-                self.is_partial_crisp[c_idx] = fl > 0 && fl < problem.matrix.row_len(c);
-            }
             // `restore_from` does not carry `max_abs`, so refresh the static base
             // (incl. `max_abs`) on every slack whose forcing-scan gate reads the
             // folded rows. The residual/lhs are reset to the folded base = full
@@ -1916,6 +1906,7 @@ impl RootClosureCache {
             || self.vbase_rc_fixed_len != self.rc_fixed_len;
         if rebuild {
             self.rebuild_virtual_base(rc, theta, ticks, groups);
+            self.quiet.clear();
         }
 
         #[cfg(debug_assertions)]
@@ -2100,6 +2091,30 @@ impl RootClosureCache {
         {
             return;
         }
+        {
+            // The projection moved the reduced costs of `dirty` and the
+            // multipliers of `dirty_rows`: every row they touch may now force
+            // through its knapsack.
+            crate::trace_scope!("quiet_wake");
+            let mut entries: u64 = 0;
+            for &j in dirty {
+                for c in self.folded_csc.constraints_of(j) {
+                    self.quiet.remove(c.0 as usize);
+                }
+                entries += self.folded_csc.degree(j);
+            }
+            for &c in dirty_rows {
+                if (c.0 as usize) < self.quiet.len() {
+                    self.quiet.remove(c.0 as usize);
+                }
+            }
+            charge_span!(
+                ticks,
+                entries * QUIET_WAKE_ALPHA,
+                "quiet_wake",
+                items = entries
+            );
+        }
         let mut patched_columns: u64 = 0;
         self.group_changes.clear();
         for &j in dirty {
@@ -2200,7 +2215,7 @@ impl RootClosureCache {
         &mut ConstraintSlack,
         &ConstraintMatrix,
         &VariableIndex,
-        &[bool],
+        &mut StampSet<u32>,
         &[i64],
         &ConstraintSlack,
     ) {
@@ -2209,7 +2224,7 @@ impl RootClosureCache {
             &mut self.slack,
             &self.folded_matrix,
             &self.folded_csc,
-            &self.is_partial_crisp,
+            &mut self.quiet,
             &self.le_allowance,
             &self.root_slack,
         )
@@ -4020,7 +4035,7 @@ pub fn vac_with_stats(
                 // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
                 root_cache.apply_virtual_seeds(rc, theta, ticks, groups);
                 let replay_start = root_cache.virtual_end;
-                let (trail, slack, fmatrix, fcsc, is_partial_crisp, le_allowance, root_slack) =
+                let (trail, slack, fmatrix, fcsc, quiet, le_allowance, root_slack) =
                     root_cache.working();
                 // The queue is drained empty when propagation reaches a fixpoint,
                 // but a conflict breaks out of the loop below with whatever it had
@@ -4041,21 +4056,18 @@ pub fn vac_with_stats(
                     obj: problem.obj,
                     var_names: problem.var_names,
                 };
-                // Enqueue seed scan on the FOLDED matrix. A constraint needs
-                // propagation this iteration iff it has an unfixed var that a forcing
-                // could touch. Two cases, in ascending `ConstraintId` order to match
-                // the pre-fold trajectory exactly:
-                //   • `is_partial_crisp[c]` — the row has permanent crisp fixings plus
-                //     surviving unfixed vars; its LP-rc forcing can fire from rc drift
-                //     even with no live seed, and the folded rows hide the crisp
-                //     entries, so mark it unconditionally.
-                //   • a folded entry is currently fixed (a virtual seed) — the
-                //     remaining rows-with-a-fixed-var the original scan would catch.
-                // Fully-crisp rows (empty folded row) are skipped: they can force
-                // nothing and the closure already proved them feasible — a
-                // bit-identical no-op the original scan wasted work on.
-                // `is_partial_crisp` has one entry per constraint, so iterating it
-                // visits every `ConstraintId` in ascending order (== `0..nc`).
+                // Enqueue seed scan on the FOLDED matrix, in ascending
+                // `ConstraintId` order. A row is scheduled when it can force
+                // something this pass:
+                //   • it holds a virtual seed (a fixed entry that is not a closure
+                //     literal), or
+                //   • it is not known quiet: its knapsack may force with nothing
+                //     but the closure fixed, because reduced costs in it or theta
+                //     have moved since it was last found inert.
+                // Closure literals are not seeds: the closure is at a bound
+                // consistency fixpoint, so they wake a row only through the
+                // second case, exactly as if they had been substituted out of the
+                // instance. Empty folded rows can force nothing.
                 //
                 // Pure-LP mode builds no closure, so a row that propagates with
                 // nothing fixed (a unit row, say) has no seed and no crisp entry to
@@ -4070,33 +4082,37 @@ pub fn vac_with_stats(
                     // entries it visits are counted rather than derived from row
                     // length: charging `nnz` here would price rows never read.
                     let mut probed: u64 = 0;
-                    for (c_idx, &partial) in is_partial_crisp.iter().enumerate() {
+                    // `le_allowance` has one entry per constraint, so iterating
+                    // it visits every `ConstraintId` in ascending order.
+                    for (c_idx, &allowance) in le_allowance.iter().enumerate() {
                         let c_id = ConstraintId(c_idx as u32);
                         if rc.blocked_constraint(c_id) {
                             continue;
                         }
-                        let enqueue =
-                            partial || (pure_lp && !root_slack.max_side_redundant(c_id, 0)) || {
-                                let mut found = false;
-                                for (j, _) in fmatrix.row(c_id) {
-                                    probed += 1;
-                                    if trail.is_fixed(j) {
-                                        found = true;
-                                        break;
+                        let enqueue = fmatrix.row_len(c_id) > 0
+                            && (!quiet.contains(c_idx)
+                                || (pure_lp && !root_slack.max_side_redundant(c_id, 0))
+                                || {
+                                    let mut found = false;
+                                    for (j, _) in fmatrix.row(c_id) {
+                                        probed += 1;
+                                        if trail.is_fixed(j) && crisp_set[j.0 as usize].is_none() {
+                                            found = true;
+                                            break;
+                                        }
                                     }
-                                }
-                                found
-                            };
+                                    found
+                                });
                         if enqueue {
                             enqueue_bc(&mut queue, c_id);
                         }
                         // A `≤` side can be violated by the closure alone, which
                         // no seed wakes, so every row that has one is scheduled.
-                        if le_allowance[c_idx] != NO_LE_SIDE {
+                        if allowance != NO_LE_SIDE {
                             enqueue_bc_le(&mut queue, c_id);
                         }
                     }
-                    let scanned = is_partial_crisp.len() as u64;
+                    let scanned = le_allowance.len() as u64;
                     charge_span!(
                         ticks,
                         scanned * ENQUEUE_SCAN_ALPHA + probed * ENQUEUE_ROW_ALPHA,
@@ -4150,6 +4166,7 @@ pub fn vac_with_stats(
                         continue;
                     }
                     let (c_id, part) = row_prop(p);
+                    let trail_before = trail.len();
                     let mut ctx = PropagationContext {
                         problem: &folded_problem,
                         trail,
@@ -4177,8 +4194,24 @@ pub fn vac_with_stats(
                         ),
                         RowPart::Foic => unreachable!("F∅IC runs at the root only"),
                     };
-                    if let PropResult::Conflict { constraint, kind } = result {
-                        conflict = Some((constraint, kind));
+                    match result {
+                        PropResult::Conflict { constraint, kind } => {
+                            conflict = Some((constraint, kind));
+                        }
+                        // Nothing forced with only closure literals fixed in the
+                        // row, and no knapsack offer left pending: the row is
+                        // inert until a reduced cost in it or theta moves.
+                        PropResult::Ok
+                            if trail.len() == trail_before
+                                && !queue.contains(bc_prop(c_id, Side::Ge))
+                                && !queue.contains(bc_prop(c_id, Side::Le))
+                                && !queue.contains(knapsack_prop(c_id))
+                                && slack.lhs_max(c_id) == root_slack.lhs_max(c_id)
+                                && slack.lhs_min(c_id) == root_slack.lhs_min(c_id) =>
+                        {
+                            quiet.insert(c_id.0 as usize);
+                        }
+                        PropResult::Ok => {}
                     }
                 }
 

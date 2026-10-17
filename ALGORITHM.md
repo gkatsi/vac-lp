@@ -497,6 +497,16 @@ deduce. Within a propagation pass the reduced costs and theta are fixed, so only
 the trail moves, and every fixing enqueues the other rows containing that
 variable — a row that becomes able to deduce is always re-offered.
 
+Across passes the reduced costs do move, so a pass starts by scheduling, in
+row order, every row that holds a virtual seed and every row not known to be
+quiet. A row is quiet when it last ran with nothing but root-closure literals
+fixed in it and deduced nothing, and nothing it reads has changed since: an
+elementary projection makes the rows of the variables and multipliers it
+changed not quiet, and a change of theta, of the root closure or of the folded
+matrix makes every row not quiet. Root-closure literals are not seeds, so a row
+is scheduled the same way whether the closure is folded out of it or
+substituted out of the instance.
+
 ### 7.3 Guided Replay
 
 After a successful elementary projection, the propagated suffix is saved as a

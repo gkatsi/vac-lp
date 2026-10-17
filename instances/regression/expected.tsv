@@ -25,8 +25,8 @@
 #
 # file	stop_reason	num	den	solver_args
 very-long-running.lp.xz	VAC-consistent	30566	1
-af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	370545623787	34359738368
-judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	3373	8
+af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	376861964849	34359738368
+judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	113369240917	268435456
 problem.lp.xz	VAC-consistent	147923	1
 #
 # ── Upper-bound rows ────────────────────────────────────────────────────────
@@ -56,8 +56,8 @@ problem.lp.xz	VAC-consistent	147923	1
 #
 very-long-running.lp.xz	infeasible	59139	2	--upper-bound 29600
 very-long-running.lp.xz	VAC-consistent	30566	1	--upper-bound 40000
-af-synthesis-stb-50-200-5.lp.xz	infeasible	13889617455	1073741824	--upper-bound 12
-judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	3373	8	--upper-bound 426
-problem.lp.xz	VAC-consistent	81308067533308009	549755813888	--upper-bound 148000
-problem.lp.xz	VAC-consistent	20329881591260621	137438953472	--upper-bound 150000
-problem.lp.xz	VAC-consistent	40653797702916563	274877906944	--upper-bound 200000
+af-synthesis-stb-50-200-5.lp.xz	infeasible	24802924823	2147483648	--upper-bound 12
+judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	113369240917	268435456	--upper-bound 426
+problem.lp.xz	VAC-consistent	81308069752730621	549755813888	--upper-bound 148000
+problem.lp.xz	VAC-consistent	40659590312671583	274877906944	--upper-bound 150000
+problem.lp.xz	VAC-consistent	40662852701990673	274877906944	--upper-bound 200000

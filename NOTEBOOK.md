@@ -7166,7 +7166,7 @@ d ∈ {2, 8} without, 900 s each. Summary:
 **Open:** d8 is worth a measurement on the other corpora (PB25, RoundingSat
 dumps, evalgm WCSP) before changing the default; MaxSAT alone cannot decide it.
 
-### Default against `--pure-lp` on MSE18: the root closure strands cost (2026-10-14, open)
+### Default against `--pure-lp` on MSE18: queue order, not stranded cost (2026-10-14, resolved 2026-10-17)
 
 Same run, d2, both finished: default is higher on 109 instances (median
 +0.89 % of the LP optimum), pure LP on 90 (median 0.16 %). On aggregate default
@@ -7180,13 +7180,70 @@ On `rna-alignment-random-dif-10` (LP 300; `experiments/2026-10-baselines/default
 | default, original (closure folded) | 288–295 |
 | both modes, hard-clause unit propagation substituted (467 vars) | 297–299.5 |
 
-Neither nested rows nor the pure-LP enqueue rule explains it. Removing the
-fixed variables costs ~1 %; keeping them as a folded closure costs 2–4 %. At
-the default's fixpoint, 69.5 units of reduced cost sit on the excluded side of
-closure variables (`rc0` of a variable forced to 1, `rc1` of one forced to 0),
-where no assignment ever pays them; pure LP has none. Directions are also
-larger in default (3.1 variables each against 1.7). Next: find which steps move
-cost there, and whether it can be priced back through the unit rows.
+Neither nested rows nor the pure-LP enqueue rule explains it.
+
+**Resolved (2026-10-15): it is queue order, not lost cost.**
+
+- The dual is exact. The default run's final multipliers, evaluated on the LP
+  reduced by its closure (467 variables, all at 0), give exactly 292. The
+  "69.5 units on the excluded side" were stale reduced costs on fixed
+  columns: 127 of them do not satisfy dual feasibility, because a folded
+  column's reduced cost is not maintained. They are not lost bound; that
+  reading was wrong.
+- 292 is a genuine fixpoint: solving again from it, with replay on or off,
+  finds nothing.
+- Substituting the closure outside the solver while keeping every row and
+  column id (`experiments/2026-10-baselines/default-vs-pure`, scratch script
+  `subst.py`) gives 297, not 292. The two runs agree for 32 steps, then the
+  first conflict found differs.
+- The cause is the enqueue scan: a row with crisp entries folded out and free
+  entries left (`is_partial_crisp`) is enqueued on every pass, in id order,
+  ahead of the seeded rows. This was inherited from the pre-fold scan, which
+  enqueued any row with a fixed entry (c32c5762 kept it bit-identical). With
+  that enqueue disabled, the original instance follows the substituted
+  instance's trajectory step for step and reaches 297.
+- On rna10 the forced enqueue costs bound in every row order tried: default
+  288–295, without it 298.5–299.5, `--pure-lp` 300 (6 shuffles).
+- But it is not a general loss. On 40 MSE18 instances where default and pure
+  differ (sequential, local), disabling it raises 16 bounds (median 0.16 %)
+  and lowers 12 (median 0.59 %); against `--pure-lp` it is higher on 23,
+  lower on 13. It is an ordering heuristic.
+- Open: the field's comment says the forced enqueue is needed because the
+  knapsack's reduced-cost forcing "can fire from rc drift" with no seed. If
+  so, a row with no crisp entries could miss the same forcing; if not, the
+  enqueue is wasted work. Not yet checked. Also open: why `--pure-lp`, whose
+  directions go through the hard rows, reaches the LP optimum more often.
+- `--no-replay` also moves rna10 (default 299, pure 300), another order
+  effect.
+
+**Rows woken by reduced-cost change (2026-10-17).** The rule was wrong in both
+directions. A row's knapsack can force with nothing fixed in it once its
+reduced costs or theta move (`x+y+z ≥ 2` with every reduced cost in
+`(θ/2, θ)`), so a row with no seed and no closure literal could be missed, while
+a row with a closure literal was re-run every pass whether anything had changed
+or not. The scan now schedules rows holding a seed plus rows not known quiet
+(ALGORITHM.md §7.2): a row becomes quiet when it runs with only closure literals
+fixed and deduces nothing; the last direction's variables and multipliers wake
+their rows; theta, closure and fold changes wake all rows. `is_partial_crisp`
+is gone. Experiments in `experiments/2026-10-quiet-rows`.
+
+- rna10: original and id-preserving substituted copy now agree (299). Six row
+  orders: default 299–300 (was 288–295); `--pure-lp` 298.5–300 (was always
+  300), since pure LP now also checks rows without a seed.
+- 40 MSE18 instances (above): default 20 up (median +0.70 %), 12 down
+  (median −2.1 %), 8 equal; `--pure-lp` 17 up, 14 down, 9 equal.
+- The large drops are row-order luck, not missed rows. causal-discovery
+  `Meta_7_528` drops 1008 → 919 and tcp `students_91_it_3` 1596 → 1508, in
+  both modes. Scheduling *every* row every pass does worse still (819, 1501),
+  and `--no-knapsack` gives the same two bounds as with it, so it is the
+  position of already-queued rows, not deductions. Over six row orders:
+  causal 894–1162 (old) against 1026–1333 (new), tcp 1594.0–1596.4 against
+  1593.7–1595.9.
+- Regression: 7 of 11 rows move on each backend (af-synthesis 10.78 → 10.97,
+  kemeny 421.63 → 422.33, problem.lp's `--upper-bound` rows by < 0.03 %);
+  re-pinned. Oracle fixture `ept-overflow.lp` 22700 → 22200.
+- On the PB instance `-BA_RDC4…newVersion` the default run takes 161M ticks
+  against 781M. Full timing comparison on the cluster pending.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 

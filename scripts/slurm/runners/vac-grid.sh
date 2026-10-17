@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Parameter grid: vac-lp on INSTANCE once per line of the configuration file
-# GRID (uploaded with --tool; "<id> <TAB> <vac-lp flags>"). Appends one line
+# GRID (uploaded with --tool; "<id> <TAB> <vac-lp flags> [<TAB> <binary>]",
+# the optional binary another vac-lp uploaded with --tool, to compare two
+# builds on the same node). Appends one line
 # per configuration to OUTDIR/results.tsv: "<id>\t<exit status>\t<JSON>",
 # with the JSON empty when the run printed none (timeout, memory). A run's
 # stderr goes to OUTDIR/stderr.txt only when it is not empty: one file per
@@ -20,11 +22,13 @@ limit=${CONFIG_LIMIT:-$((${TIME_LIMIT:-1800} / n))}
 err="${TMPDIR:-/tmp}/vac-grid.$$.err"
 trap 'rm -f "$err"' EXIT
 
-while IFS=$'\t' read -r id flags; do
+while IFS= read -r line; do
+  # Not `read` with a tab IFS: it merges the two tabs around empty flags.
+  id=$(cut -sf1 <<<"$line") flags=$(cut -sf2 <<<"$line") bin=$(cut -sf3 <<<"$line")
   [[ -z "$id" || "$id" == \#* ]] && continue
   grep -q "^$id	" "$out/results.tsv" 2>/dev/null && continue
   read -r -a f <<<"$flags"
-  json=$(timeout "$limit" "$BIN_DIR/vac-lp" --output-format json "${f[@]}" "${extra[@]}" "$inst" 2>"$err" | tail -1)
+  json=$(timeout "$limit" "$BIN_DIR/${bin:-vac-lp}" --output-format json "${f[@]}" "${extra[@]}" "$inst" 2>"$err" | tail -1)
   status=${PIPESTATUS[0]}
   if [[ -s "$err" ]]; then
     { echo "== $id"; cat "$err"; } >>"$out/stderr.txt"
