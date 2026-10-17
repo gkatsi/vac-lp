@@ -7334,6 +7334,36 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   problem.lp ub rows moved on the oracle (147895.66 → 147895.78,
   147905.01 → 147904.20, 147924.86 → 147924.97), VeriPB-verified and
   re-pinned.
+- Rerun, 7085cb38 against e36eeb0c (time / ticks; equal-bound time in
+  brackets):
+
+  | corpus | default | pure-lp | cut |
+  |---|---|---|---|
+  | MSE18 | 1.056 / 0.91 (1.066) | 1.053 / 0.90 (1.081) | 1.012 / 0.96 (1.013) |
+  | PB25+MSE24 | 1.075 / 0.90 (1.071) | 1.084 / 0.89 (1.042) | 1.066 / 0.95 (1.039) |
+  | evalgm | 0.951 / 1.00 | 0.944 / 1.00 | 0.987 / 1.01 |
+
+  evalgm and MSE18 cut are fixed. What is left is systematic on instances
+  whose bound did not move, so it is cost, not trajectory. Two causes:
+  1. Pure-LP: there is no closure, so the literals unit rows force are
+     forced again every pass, and every row holding one never runs with
+     nothing fixed and never joins `quiet.bc`. All of them were scheduled
+     every pass: on vpa-UAutomizer_invert_string 70M bound-consistency calls
+     against 1.3M (8.74G cycles against 5.09G, same ticks). The pure-LP
+     redundancy test is exact on the empty trail, so it now replaces
+     `quiet.bc` in that mode: 5.58G.
+  2. Default: the scan's witness test ran on every row offered to its
+     knapsack alone, though most passes end in a conflict at bound
+     consistency and never reach the knapsack level. Rows that never
+     reached it have no witness, so they failed the test, stayed not quiet,
+     and were tested again on the next pass (mancoosi i3000-73: 29K tests per
+     pass, 98 % failed, 23.5M offers queued against 76K knapsack runs). The
+     scan now only lists those rows; the test and the offer run once the
+     queue drains without a conflict. mancoosi 11.42G (old build) / 12.07G
+     / 11.60G. On correlation-clustering Protein2 (30.3G / 32.3G) passes do
+     drain and the witness tests are 7.8 % of cycles: that is the cost of
+     offering rows whose reduced costs moved.
+  Regression unchanged on both backends.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 

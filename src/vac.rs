@@ -1315,6 +1315,42 @@ fn replay_productive_propagators(
 /// them (indexed by `ConstraintId`). `rows` empties when the seed base is
 /// rebuilt (theta, the closure or the fold changed); `bc` only when the closure
 /// or the fold did, as bound consistency reads no reduced cost and no theta.
+/// Offer the rows the enqueue scan left for their knapsack alone, once the
+/// pass has drained its queue without a conflict, and empty the list. A free
+/// literal that alone covers a row proves its knapsack inert in O(1), without a
+/// queue trip, and the row joins the quiet set.
+#[allow(clippy::too_many_arguments)]
+fn offer_knapsacks(
+    offers: &mut Vec<ConstraintId>,
+    fmatrix: &ConstraintMatrix,
+    slack: &ConstraintSlack,
+    rc: &ReducedCosts,
+    trail: &Trail,
+    buffers: &PropagationBuffers,
+    quiet: &mut QuietRows,
+    queue: &mut PropQueue,
+    ticks: &mut TickCounter,
+) {
+    if offers.is_empty() {
+        return;
+    }
+    crate::trace_scope!("knapsack_offers");
+    let witnessed = offers.len() as u64;
+    for c_id in offers.drain(..) {
+        if knapsack_offer_is_pointless(c_id, fmatrix, slack, rc, trail, buffers) {
+            quiet.rows.insert(c_id.0 as usize);
+        } else {
+            enqueue_knapsack(queue, c_id);
+        }
+    }
+    charge_span!(
+        ticks,
+        witnessed * ENQUEUE_WITNESS_ALPHA,
+        "knapsack_offers",
+        items = witnessed
+    );
+}
+
 struct QuietRows {
     /// Rows that force nothing under the current reduced costs and theta. A row
     /// with no virtual seed can still force through its knapsack once the
@@ -3891,6 +3927,9 @@ pub fn vac_with_stats(
     let mut queue = groups.new_queue();
     // Rows holding a virtual seed, rebuilt by every pass's enqueue scan.
     let mut seeded_rows: StampSet<u32> = StampSet::new(0);
+    // Rows the enqueue scan leaves for the knapsack alone, offered only if the
+    // pass drains its queue without a conflict.
+    let mut knapsack_offers: Vec<ConstraintId> = Vec::new();
     // The restart mode learns a row and ends the run; the row propagates first
     // in the run that follows, as in the other modes in the pass that follows.
     let promoted = match (problem.matrix.num_constraints() as u32).checked_sub(1) {
@@ -4103,7 +4142,10 @@ pub fn vac_with_stats(
                 //     but the closure fixed, because reduced costs in it or theta
                 //     have moved since it was last found inert. Bound consistency
                 //     reads no reduced cost, so such a row whose bound
-                //     consistency is quiet goes to the knapsack level directly.
+                //     consistency is quiet is offered to its knapsack alone,
+                //     and only once the queue drains without a conflict: most
+                //     passes end in one at bound consistency, and the offer
+                //     would be paid for and never run.
                 // Closure literals are not seeds: the closure is at a bound
                 // consistency fixpoint, so they wake a row only through the
                 // last case, exactly as if they had been substituted out of the
@@ -4115,7 +4157,10 @@ pub fn vac_with_stats(
                 // redundant on the empty trail, which `root_slack` holds in this
                 // mode. Its propagations stay in this pass: a conflict they reach
                 // becomes a direction whose EPT keeps the dual feasible, so δ_∅
-                // remains an LP-dual bound.
+                // remains an LP-dual bound. That test replaces the quiet set for
+                // bound consistency: on the empty trail it is exact, while the
+                // quiet set would never admit the rows that hold a literal such
+                // a row forces again every pass, and would schedule them all.
                 {
                     crate::trace_scope!("enqueue_scan");
                     // The seeds are the trail above the closure. When there are
@@ -4128,7 +4173,7 @@ pub fn vac_with_stats(
                     let mark_seeds = seeds <= fmatrix.nnz() as u64;
                     let mut marked: u64 = 0;
                     let mut probed: u64 = 0;
-                    let mut witnessed: u64 = 0;
+                    knapsack_offers.clear();
                     if mark_seeds {
                         seeded_rows.resize(le_allowance.len());
                         seeded_rows.clear();
@@ -4147,7 +4192,7 @@ pub fn vac_with_stats(
                             continue;
                         }
                         if fmatrix.row_len(c_id) > 0 {
-                            if !quiet.bc.contains(c_idx)
+                            if (!pure_lp && !quiet.bc.contains(c_idx))
                                 || (pure_lp && !root_slack.max_side_redundant(c_id, 0))
                                 || if mark_seeds {
                                     seeded_rows.contains(c_idx)
@@ -4160,21 +4205,7 @@ pub fn vac_with_stats(
                             {
                                 enqueue_bc(&mut queue, c_id);
                             } else if knapsack_propagation && !quiet.rows.contains(c_idx) {
-                                // A free literal that alone covers the row proves
-                                // its knapsack inert in O(1), without a queue trip.
-                                witnessed += 1;
-                                if knapsack_offer_is_pointless(
-                                    c_id,
-                                    fmatrix,
-                                    slack,
-                                    rc,
-                                    trail,
-                                    &propagation_buffers,
-                                ) {
-                                    quiet.rows.insert(c_idx);
-                                } else {
-                                    enqueue_knapsack(&mut queue, c_id);
-                                }
+                                knapsack_offers.push(c_id);
                             }
                         }
                         // A `≤` side can be violated by the closure alone, which
@@ -4193,8 +4224,7 @@ pub fn vac_with_stats(
                                 0
                             }
                             + marked * ENQUEUE_MARK_ALPHA
-                            + probed * ENQUEUE_ROW_ALPHA
-                            + witnessed * ENQUEUE_WITNESS_ALPHA,
+                            + probed * ENQUEUE_ROW_ALPHA,
                         "enqueue_scan",
                         items = scanned
                     );
@@ -4226,7 +4256,22 @@ pub fn vac_with_stats(
                 // Bound consistency, then the tables, then knapsack fixing: the
                 // levels of the queue.
                 while conflict.is_none() {
-                    let Some(p) = queue.dequeue() else { break };
+                    let Some(p) = queue.dequeue().or_else(|| {
+                        offer_knapsacks(
+                            &mut knapsack_offers,
+                            fmatrix,
+                            slack,
+                            rc,
+                            trail,
+                            &propagation_buffers,
+                            quiet,
+                            &mut queue,
+                            ticks,
+                        );
+                        queue.dequeue()
+                    }) else {
+                        break;
+                    };
                     stats.ordinary_propagator_calls += 1;
                     if !groups.is_row_prop(p) {
                         let (families, watches) = groups.split();

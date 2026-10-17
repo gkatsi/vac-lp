@@ -510,9 +510,16 @@ substituted out of the instance.
 Bound consistency reads only bounds, so its quietness is kept apart: it
 survives projections, changes of theta and refolds, and is lost only when the
 root closure grows. Rows added to the instance (learned rows, say) start out
-not quiet. A row without a seed whose bound consistency is quiet is scheduled
-at the knapsack level alone, and not at all when its cached witness (above)
-still proves the knapsack inert; that row is then quiet.
+not quiet. A row without a seed whose bound consistency is quiet is offered to
+its knapsack alone, and only once the pass drains its queue without a conflict:
+most passes end in a conflict at bound consistency, which leaves such an offer
+unused. It is not made at all when the row's cached witness (above) still
+proves the knapsack inert; that row is then quiet.
+
+Pure-LP mode has no root closure, so the rows that hold a literal some row
+forces on the empty trail never run with nothing fixed and would never become
+quiet. There bound consistency is scheduled instead by the exact test on the
+empty trail: a row whose `≥` side is not redundant there, or that holds a seed.
 
 The rows holding a seed are found in one of two ways, whichever is cheaper. When
 there are no more seeds than entries in the folded matrix, they are marked from
