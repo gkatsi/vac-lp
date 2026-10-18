@@ -214,6 +214,9 @@ pub struct PropagationBuffers {
     /// current state in O(1) — so a stale entry costs one comparison and can
     /// never give a wrong answer.
     knapsack_watch: Vec<u32>,
+    /// Whether the last bound-consistency or knapsack call on a row proved
+    /// its knapsack inert: no forcing and no conflict at any theta.
+    knapsack_inert: bool,
 }
 
 /// `knapsack_watch` entry meaning "no witness known for this row".
@@ -231,11 +234,18 @@ impl Default for PropagationBuffers {
             debug_output: crate::debug::debug_output_enabled(),
             knapsack: KnapsackBuffers::default(),
             knapsack_watch: Vec::new(),
+            knapsack_inert: false,
         }
     }
 }
 
 impl PropagationBuffers {
+    /// Whether the last bound-consistency or knapsack call proved the row's
+    /// knapsack inert at any theta, for the quiet set.
+    pub fn knapsack_inert(&self) -> bool {
+        self.knapsack_inert
+    }
+
     fn begin_forcing_generation(&mut self) {
         self.forcing_seen.clear();
     }
@@ -777,6 +787,7 @@ fn propagate_constraint_inner(
     buffers: &mut PropagationBuffers,
     queue: &mut PropQueue,
 ) -> PropResult {
+    buffers.knapsack_inert = false;
     if ctx.rc.blocked_constraint(c_id) {
         buffers.forcings.clear();
         return PropResult::Ok;
@@ -988,11 +999,13 @@ pub fn propagate_bounds_split_with_buffers(
     queue: &mut PropQueue,
 ) -> PropResult {
     let result = propagate_bounds_side(c_id, side, ctx, buffers, queue);
-    if ctx.knapsack
-        && matches!(result, PropResult::Ok)
-        && !knapsack_enqueue_is_pointless(c_id, ctx, &buffers.knapsack_watch)
-    {
-        enqueue_knapsack(queue, c_id);
+    buffers.knapsack_inert = false;
+    if matches!(result, PropResult::Ok) {
+        if !ctx.knapsack || knapsack_enqueue_is_pointless(c_id, ctx, &buffers.knapsack_watch) {
+            buffers.knapsack_inert = true;
+        } else {
+            enqueue_knapsack(queue, c_id);
+        }
     }
     result
 }
@@ -1003,6 +1016,7 @@ pub fn propagate_knapsack_split_with_buffers(
     buffers: &mut PropagationBuffers,
     queue: &mut PropQueue,
 ) -> PropResult {
+    buffers.knapsack_inert = false;
     if ctx.rc.blocked_constraint(c_id) {
         buffers.forcings.clear();
         return PropResult::Ok;
@@ -1017,6 +1031,7 @@ pub fn propagate_knapsack_split_with_buffers(
     // check adds no per-fix maintenance.
     if ctx.slack.lhs_max(c_id) == 0 && ctx.slack.lhs_min(c_id) == 0 {
         buffers.forcings.clear();
+        buffers.knapsack_inert = true;
         return PropResult::Ok;
     }
 
@@ -1029,6 +1044,7 @@ pub fn propagate_knapsack_split_with_buffers(
     let is_eq = ctx.problem.matrix.is_equality(c_id);
     if knapsack_solve_is_skippable(c_id, ctx, &mut buffers.knapsack_watch) {
         buffers.forcings.clear();
+        buffers.knapsack_inert = true;
         return PropResult::Ok;
     }
     let residual = ActiveScalar::from(ctx.slack.residual(c_id));
@@ -1076,6 +1092,10 @@ pub fn propagate_knapsack_split_with_buffers(
         for &(j, val) in buffers.knapsack.forced() {
             buffers.forcings.push((j, val, true));
         }
+    }
+    // A step of zero passes neither gate at any theta.
+    if ctx.theta.is_some() && !lp_active && step <= ActiveScalar::zero() {
+        buffers.knapsack_inert = true;
     }
 
     let vname = |j: crate::model::VarId| -> String {

@@ -502,8 +502,10 @@ row order, every row that holds a virtual seed and every row not known to be
 quiet. A row is quiet when it last ran with nothing but root-closure literals
 fixed in it and deduced nothing, and nothing it reads has changed since: an
 elementary projection makes the rows of the variables and multipliers it
-changed not quiet, and a change of theta, of the root closure or of the folded
-matrix makes every row not quiet. Root-closure literals are not seeds, so a row
+changed not quiet, and a change of the root closure or of the folded matrix
+makes every row not quiet. A row is quiet for its knapsack only when the
+knapsack is inert at every theta (a step of zero, a fully fixed row, or a
+witness that still holds), so a change of theta keeps it. Root-closure literals are not seeds, so a row
 is scheduled the same way whether the closure is folded out of it or
 substituted out of the instance.
 
@@ -516,15 +518,22 @@ most passes end in a conflict at bound consistency, which leaves such an offer
 unused. It is not made at all when the row's cached witness (above) still
 proves the knapsack inert; that row is then quiet.
 
+The scan does not visit every row. It walks, a 64-row word at a time, the
+union of three bit sets: rows that may not be quiet (a row enters when it is
+made not quiet or added, and leaves when the scan finds it quiet), rows with a
+`≤` side inside the current theta level, and the rows holding a seed. Its cost
+follows the rows that need work, not the instance.
+
 Pure-LP mode has no root closure, so the rows that hold a literal some row
 forces on the empty trail never run with nothing fixed and would never become
 quiet. There bound consistency is scheduled instead by the exact test on the
 empty trail: a row whose `≥` side is not redundant there, or that holds a seed.
+Such a row stays in the set the scan visits.
 
 The rows holding a seed are found in one of two ways, whichever is cheaper. When
 there are no more seeds than entries in the folded matrix, they are marked from
-the seeds' columns. Otherwise a row is probed for a fixed entry, and only when its
-bound consistency is quiet. This happens on graphical models, where the seeds are
+the seeds' columns. Otherwise every row is visited, and a row is probed for a fixed
+entry only when its bound consistency is quiet. This happens on graphical models, where the seeds are
 mostly table indicators that appear in no row. Folded rows hold no closure
 literal, so both ways find the same rows.
 

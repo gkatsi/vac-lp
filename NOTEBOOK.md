@@ -7364,6 +7364,50 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
      drain and the witness tests are 7.8 % of cycles: that is the cost of
      offering rows whose reduced costs moved.
   Regression unchanged on both backends.
+- Rerun, 46693541 against e36eeb0c (time; equal-bound bounds now match in
+  pure-LP almost everywhere): MSE18 1.058 / 1.059 / 1.020, PB25+MSE24 1.094 /
+  1.092 / 1.062, evalgm 0.958 / 0.949 / 0.990 (default / pure-lp / cut). What
+  is left is the scan's per-row cost: on mancoosi (98K rows) the knapsack
+  offers cost about 2 ms, and the scan visits every row every pass. That cost
+  is instructions, not memory: the extra 2.71G instructions took 0.58G cycles
+  (IPC ≈ 4.7) over SOA arrays read in order, about 25 bytes a row. A row is
+  skipped only when every test says so, so every row pays for all of them.
+- Bitset scan (2026-10-18). The scan now walks, a word at a time, the union of
+  three bitsets (`fixedbitset`): rows pending (a superset of those not quiet
+  in both senses: a row enters on a wake, an emptied set or when added, and
+  leaves when the scan finds it quiet), rows with a `≤` side inside the theta
+  level, and the pass's seeded rows. Probe mode (seeds > folded nnz) still
+  visits every row. A theta change no longer empties the knapsack quiet set:
+  a row enters it only when its knapsack is inert at every theta (step zero,
+  fully fixed, or the witness holds).
+
+  Tried with it and rejected: a per-row activation threshold, `max(step,
+  step·residual)`, below which theta would let the knapsack force or
+  conflict, so a theta change would recheck only rows with a finite
+  threshold. With the bitset scan it changed nothing: instructions equal to
+  the any-theta set on 8 of 10 runs, +0.04G on the other two. Dropped.
+
+  `taskset` on one P-core, G cycles / G instructions, bounds identical
+  across the three new builds:
+
+  | run | e36eeb0c | 46693541 | threshold, row scan | bitset + threshold | bitset |
+  |---|---|---|---|---|---|
+  | rbcl 00906 default | 11.63 / 30.30 | 12.20 / 33.01 | 12.29 / 33.54 | 12.52 / 32.88 | 12.91 / 32.88 |
+  | mancoosi 00479 default | 31.43 / 59.20 | 31.26 / 61.48 | 32.54 / 62.44 | 30.70 / 51.00 | 30.73 / 51.00 |
+  | 00588 default | 106.80 / 226.96 | 107.18 / 243.63 | 108.87 / 247.74 | 108.70 / 244.30 | 109.59 / 244.34 |
+  | 00468 default | 6.59 / 17.51 | 8.40 / 23.47 | 8.49 / 22.51 | 7.75 / 19.10 | 7.69 / 19.10 |
+  | 00468 pure-lp | 10.43 / 28.87 | 11.25 / 31.08 | 11.50 / 30.30 | 10.81 / 26.12 | 11.29 / 26.12 |
+  | 00475 pure-lp | 10.18 / 36.55 | 10.46 / 38.08 | 10.84 / 38.10 | 10.59 / 35.58 | 10.51 / 35.58 |
+  | 00644 pure-lp | 12.53 / 34.22 | 13.39 / 36.95 | 13.12 / 35.74 | 12.59 / 30.22 | 12.75 / 30.22 |
+  | 00907 pure-lp | 12.56 / 32.48 | 12.99 / 34.39 | 12.73 / 34.96 | 13.36 / 34.32 | 13.18 / 34.32 |
+  | vpa pure-lp | 5.11 / 22.80 | 4.71 / 21.82 | 4.89 / 22.47 | 4.85 / 21.25 | 4.82 / 21.25 |
+  | 00866 cut | 48.99 / 170.18 | 50.50 / 168.53 | 50.42 / 168.99 | 48.35 / 154.03 | 48.38 / 154.04 |
+
+  Instructions fall 2–19 % against 46693541 on 9 of 10 runs; cycles follow
+  on most, and are within single-run noise (about ±3 %) on 00906 and 00907.
+  Also fixed: the knapsack entry point did not reset the flag that marks a
+  row inert, so a call could inherit the previous call's mark. Regression
+  unchanged on both backends.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 

@@ -233,14 +233,18 @@ pub mod costs {
     /// rebuild starts from an empty state, so every constraint is enqueued
     /// unconditionally — a queue push and a membership-flag write each.
     pub const BC_REBUILD_ENQUEUE_ALPHA: u64 = 1;
-    /// Per-iteration enqueue scan: α per constraint visited. Every constraint is
-    /// tested for a blocked flag and its quiet and seed stamps, all sequential
-    /// reads of constraint-indexed arrays.
+    /// Per-iteration enqueue scan: α per constraint visited. A visited
+    /// constraint is tested for a blocked flag and its quiet and seed state,
+    /// reads of constraint-indexed arrays in ascending order.
     ///
     /// Identified exactly by the upper-bound run, where the row probe below
     /// never fires: 1777 scans charging 7033 items each — `num_constraints`,
     /// with no probe term — took 25.7 ms, or 2.05 ns per constraint.
     pub const ENQUEUE_SCAN_ALPHA: u64 = 2;
+    /// Enqueue scan bitmap walk: α per 64-row word of the rows to visit, each
+    /// the union of three words (pending, `≤` side, seeded). Not yet
+    /// calibrated.
+    pub const ENQUEUE_WORD_ALPHA: u64 = 1;
     /// Enqueue scan row probe: α per entry read while walking a row for a
     /// fixed entry. Measured ~3.1 ns per entry (by subtraction: the run without
     /// an upper bound scans the same 7033 constraints and additionally probed
