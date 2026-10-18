@@ -502,8 +502,12 @@ row order, every row that holds a virtual seed and every row not known to be
 quiet. A row is quiet when it last ran with nothing but root-closure literals
 fixed in it and deduced nothing, and nothing it reads has changed since: an
 elementary projection makes the rows of the variables and multipliers it
-changed not quiet, and a change of the root closure or of the folded matrix
-makes every row not quiet. A row is quiet for its knapsack only when the
+changed not quiet, and growing the root closure makes every row not quiet.
+A refold keeps them: folding out a fixed variable changes neither side of a
+row's activity range. The test "nothing but root-closure literals fixed" compares that range,
+`lhs_max − lhs_min`, with the root closure's. Fixing a variable only shrinks the
+range, so it is equal exactly when both sides are, and the test reads one
+array of the root state rather than two. A row is quiet for its knapsack only when the
 knapsack is inert at every theta (a step of zero, a fully fixed row, or a
 witness that still holds), so a change of theta keeps it. Root-closure literals are not seeds, so a row
 is scheduled the same way whether the closure is folded out of it or

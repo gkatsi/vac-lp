@@ -52,9 +52,9 @@ use crate::ticks::{
         F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA,
         LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA,
         QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA,
-        RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, SEED_ROW_COUNT_ALPHA,
-        SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
-        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA,
+        ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA,
+        TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -1312,6 +1312,28 @@ fn replay_productive_propagators(
     None
 }
 
+/// The root closure's slack, with each row's range taken from it when the
+/// closure last moved. Fixing a variable only narrows a row's range, so
+/// comparing ranges reads one cold array where comparing both sides reads two.
+#[derive(Clone, Copy)]
+struct RootSlack<'a> {
+    slack: &'a ConstraintSlack,
+    range: &'a [i64],
+}
+
+impl RootSlack<'_> {
+    /// Whether only root-closure literals are fixed in `c` under `slack`.
+    #[inline]
+    fn matches(&self, slack: &ConstraintSlack, c: ConstraintId) -> bool {
+        let matches = slack.lhs_range(c) == self.range[c.0 as usize];
+        debug_assert_eq!(
+            matches,
+            slack.lhs_max(c) == self.slack.lhs_max(c) && slack.lhs_min(c) == self.slack.lhs_min(c)
+        );
+        matches
+    }
+}
+
 /// Offer the rows the enqueue scan left for their knapsack alone, once the
 /// pass has drained its queue without a conflict, and empty the list. A free
 /// literal that alone covers a row proves its knapsack inert in O(1), without a
@@ -1323,7 +1345,7 @@ fn offer_knapsacks(
     offers: &mut Vec<ConstraintId>,
     fmatrix: &ConstraintMatrix,
     slack: &ConstraintSlack,
-    root_slack: &ConstraintSlack,
+    root: RootSlack<'_>,
     rc: &ReducedCosts,
     trail: &Trail,
     buffers: &PropagationBuffers,
@@ -1338,9 +1360,7 @@ fn offer_knapsacks(
     let witnessed = offers.len() as u64;
     for c_id in offers.drain(..) {
         if knapsack_offer_is_pointless(c_id, fmatrix, slack, rc, trail, buffers) {
-            if slack.lhs_max(c_id) == root_slack.lhs_max(c_id)
-                && slack.lhs_min(c_id) == root_slack.lhs_min(c_id)
-            {
+            if root.matches(slack, c_id) {
                 quiet.mark_knapsack(c_id);
             }
         } else {
@@ -1486,6 +1506,11 @@ struct RootClosureCache {
     /// the seeded rows instead of walking the seeds' columns every pass.
     seed_count: Vec<u32>,
     seeded_rows: FixedBitSet,
+    /// `root_slack.lhs_range` per folded row, taken when the root closure
+    /// moves. After a call that forces nothing, the propagation loop compares
+    /// the row's range with this one cold read, where both sides of the root
+    /// slack would cost two.
+    root_range: Vec<i64>,
     /// Whether `seed_value` / `vbase_slack` are valid for the current theta/root.
     vbase_valid: bool,
     /// Theta the seed base was built for; a change forces a full rebuild.
@@ -1732,6 +1757,7 @@ impl RootClosureCache {
             vbase_slack: ConstraintSlack::new(&folded_matrix),
             seed_count: Vec::new(),
             seeded_rows: FixedBitSet::new(),
+            root_range: Vec::new(),
             vbase_valid: false,
             vbase_theta: None,
             vbase_rc_fixed_len: usize::MAX,
@@ -1789,6 +1815,8 @@ impl RootClosureCache {
             var_names: problem.var_names,
         };
         if !self.valid {
+            // The closure is built afresh: every row's range is taken again.
+            self.root_range.clear();
             // Proof-log: capture the root closure C(0) — literals forced by the
             // rows alone, independent of any rc-fixing — so the emitter can fold
             // them into the *first* rc-fixing group's `pol`s. The seeded build
@@ -1889,9 +1917,23 @@ impl RootClosureCache {
             )
             .is_some();
             self.rc_fixed_len = rc_fixed.len();
+            let mut patched: u64 = 0;
             for (j, v) in self.root_trail.entries_from(prev_root_len) {
                 crisp_set[j.0 as usize] = Some(v);
+                // Only the rows of a newly fixed column change range.
+                for c in self.folded_csc.constraints_of(j) {
+                    if let Some(r) = self.root_range.get_mut(c.0 as usize) {
+                        *r = self.root_slack.lhs_range(c);
+                        patched += 1;
+                    }
+                }
             }
+            charge_span!(
+                ticks,
+                patched * ROOT_RANGE_PATCH_ALPHA,
+                "root_range_patch",
+                items = patched
+            );
             // Log BC facts newly forced by this batch of rc-fixings, attributed to
             // the grown rc-fixed prefix so the emitter emits them after the group.
             // Logged even on conflict: the pre-conflict forced literals are valid
@@ -2036,24 +2078,53 @@ impl RootClosureCache {
     ) {
         crate::trace_scope!("virtual_seeds");
         // Bound consistency with only closure literals fixed reads no reduced
-        // cost and no theta, so only a grown closure clears `quiet.bc`: a theta
-        // change, a refold, an added row (which starts outside the set) or an
-        // invalidated base keeps it.
+        // cost and no theta, and a knapsack mark holds at every theta for a
+        // row whose range is still the root's. So only a grown closure clears
+        // the quiet sets: a theta change, a refold (which leaves every range
+        // alone), an added row (which starts outside the sets) or an
+        // invalidated base keeps them.
         let closure_moved = self.vbase_rc_fixed_len != self.rc_fixed_len;
         let rebuild =
             closure_moved || !self.vbase_valid || self.vbase_theta.as_ref() != Some(&theta);
         if rebuild {
             self.rebuild_virtual_base(rc, theta, ticks, groups);
-            if closure_moved || !self.vbase_valid {
-                self.quiet.clear_knapsack();
-            }
             if closure_moved {
+                self.quiet.clear_knapsack();
                 self.quiet.clear_bc();
             }
         }
 
+        // Take the range of rows the closure has not seen: all of them after a
+        // fresh build, the added ones otherwise. A closure extension patches
+        // the rows it touches, and folding out a fixed variable leaves a
+        // range alone.
+        let nc = self.root_slack.num_constraints();
+        if self.root_range.len() > nc {
+            self.root_range.clear();
+        }
+        let old = self.root_range.len();
+        if old < nc {
+            self.root_range
+                .extend((old..nc).map(|i| self.root_slack.lhs_range(ConstraintId(i as u32))));
+            charge_span!(
+                ticks,
+                (nc - old) as u64 * ROOT_RANGE_ALPHA,
+                "root_range",
+                items = (nc - old) as u64
+            );
+        }
+
         #[cfg(debug_assertions)]
         self.assert_seeds_match_scan(rc, &theta);
+        debug_assert!(
+            self.root_range.len() == self.root_slack.num_constraints()
+                && self
+                    .root_range
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &r)| { r == self.root_slack.lhs_range(ConstraintId(i as u32)) }),
+            "root range drift"
+        );
 
         if rebuild {
             // Root/theta/fold changes invalidate the relationship between the
@@ -2398,7 +2469,7 @@ impl RootClosureCache {
         &VariableIndex,
         &mut QuietRows,
         &[i64],
-        &ConstraintSlack,
+        RootSlack<'_>,
         &FixedBitSet,
     ) {
         (
@@ -2408,7 +2479,10 @@ impl RootClosureCache {
             &self.folded_csc,
             &mut self.quiet,
             &self.le_allowance,
-            &self.root_slack,
+            RootSlack {
+                slack: &self.root_slack,
+                range: &self.root_range,
+            },
             &self.seeded_rows,
         )
     }
@@ -4245,7 +4319,7 @@ pub fn vac_with_stats(
                 // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
                 root_cache.apply_virtual_seeds(rc, theta, ticks, groups);
                 let replay_start = root_cache.virtual_end;
-                let (trail, slack, fmatrix, fcsc, quiet, le_allowance, root_slack, seeded_rows) =
+                let (trail, slack, fmatrix, fcsc, quiet, le_allowance, root, seeded_rows) =
                     root_cache.working();
                 // The queue is drained empty when propagation reaches a fixpoint,
                 // but a conflict breaks out of the loop below with whatever it had
@@ -4317,7 +4391,7 @@ pub fn vac_with_stats(
                             }
                             if fmatrix.row_len(c_id) > 0 {
                                 let bc_unseeded = if pure_lp {
-                                    !root_slack.max_side_redundant(c_id, 0)
+                                    !root.slack.max_side_redundant(c_id, 0)
                                 } else {
                                     !quiet.bc.contains(c_idx)
                                 };
@@ -4384,7 +4458,7 @@ pub fn vac_with_stats(
                             &mut knapsack_offers,
                             fmatrix,
                             slack,
-                            root_slack,
+                            root,
                             rc,
                             trail,
                             &propagation_buffers,
@@ -4449,14 +4523,12 @@ pub fn vac_with_stats(
                         // Nothing forced with only closure literals fixed in the
                         // row: its bound consistency is inert until the closure
                         // grows, and with no knapsack offer left pending its
-                        // knapsack is inert until a reduced cost in it moves or
-                        // theta falls to the threshold the last call recorded.
+                        // knapsack is inert until a reduced cost in it moves.
                         PropResult::Ok
                             if trail.len() == trail_before
                                 && !queue.contains(bc_prop(c_id, Side::Ge))
                                 && !queue.contains(bc_prop(c_id, Side::Le))
-                                && slack.lhs_max(c_id) == root_slack.lhs_max(c_id)
-                                && slack.lhs_min(c_id) == root_slack.lhs_min(c_id) =>
+                                && root.matches(slack, c_id) =>
                         {
                             if matches!(part, RowPart::Bound(_)) {
                                 quiet.bc.insert(c_id.0 as usize);

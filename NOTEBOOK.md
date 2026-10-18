@@ -7483,8 +7483,45 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   comparison, 7.3M pass it, 2.1M add a mark. Two fixes tried and reverted,
   both bit-identical and no faster: testing for a missing mark before the
   comparison (277G cycles, 647G instructions) and testing `pending` first
-  (253G / 626G). The line profile that put 5 % on that comparison was skid
-  from the call's return.
+  (253G / 626G). ~~The line profile that put 5 % on that comparison was skid
+  from the call's return.~~ Wrong: a precise (`cycles:pp`) profile puts the
+  cost on that comparison after all, and so does PEBS
+  `mem_load_retired.l2_miss/pp`: reading `lhs_max` and `lhs_min` of the root
+  slack, two cold constraint-indexed arrays, missed L2 about 190M times.
+- Fix, retained: compare the activity range `lhs_max − lhs_min` (wrapping)
+  with a snapshot of the root's. Fixing a variable only shrinks the range, so
+  it is equal exactly when both sides are (`RootSlack::matches`, debug-checked
+  against the two-sided test). One cold array instead of two. The snapshot is
+  taken in full after a fresh root closure, extended for added rows, and
+  patched per column entry when the closure grows (`ROOT_RANGE_ALPHA`,
+  `ROOT_RANGE_PATCH_ALPHA`, uncalibrated); a refold leaves every range alone.
+  The range load now misses about 14M times. Bit-identical: same trajectory
+  and propagator calls everywhere measured, both regression manifests
+  unchanged.
+- Rejected on the way: (a) testing `pending` first, or the missing mark
+  first (above); (b) checking only rows the enqueue scan scheduled (L2 1.80G
+  on RBAC, the best) — inexact, since replay and slack-form rows call rows
+  the scan did not schedule with the slack still at the root, and the debug
+  check fired in `pure_lp_box_pinned_excess_dual_is_reconstructed`;
+  (c) a first range build that hoisted the `!vbase_valid` test above
+  `rebuild_virtual_base`. In the old code that test came after the rebuild,
+  which sets the flag, so it was dead and only a grown closure cleared the
+  knapsack quiet set; hoisting it cleared the set on every refold, one per
+  learned row in cut mode, and 00866 cut's enqueue scan went from 25M to
+  397M ticks (+16 % ticks, +11 % instructions). ALGORITHM.md §7.2 had
+  described the dead behaviour ("a change of … the folded matrix makes every
+  row not quiet") and is corrected.
+- Result, single runs on one P-core against ce3a7163 (G cycles): neutral or
+  better on the ten-run set (00866 cut 48.5 → 49.0, 154.0 → 154.1 G
+  instructions, +0.05 % ticks). RBAC 0.1_1 default, three interleaved
+  repeats, G cycles / G instructions / G L2 misses: e36eeb0c 224.6 / 602.6 /
+  1.711, ce3a7163 245.3 / 624.1 / 1.978, now 244.1 / 618.1 / 1.965 —
+  so +8.7 % against e36eeb0c remains. Re-taking the full range after each
+  refold (one extra 2.08M-row pass on RBAC, identical work) gives 241 /
+  618.1 / 1.857, but the 100M misses it saves are on the propagation
+  queue's per-row word at pop, not on anything this change reads: memory
+  placement, not work. Not adopted, since on 00866 cut it would cost 87
+  full passes (4.5 % of ticks).
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 

@@ -174,6 +174,16 @@ impl ConstraintSlack {
         self.lhs_min[c.0 as usize]
     }
 
+    /// `lhs_max[c] − lhs_min[c]`, wrapping. Fixing a variable only lowers
+    /// `lhs_max` or raises `lhs_min`, so a row's range equals an earlier
+    /// state's exactly when both sides do: the true difference between the two
+    /// ranges lies in `[0, 2^64)`, where wrapping is exact.
+    #[inline]
+    pub fn lhs_range(&self, c: ConstraintId) -> i64 {
+        let i = c.0 as usize;
+        self.lhs_max[i].wrapping_sub(self.lhs_min[i])
+    }
+
     /// `true` if the scan of the `≥` side of `c`, its residual raised by `lb`,
     /// is provably redundant: no unfixed variable is forced by `Σ a_j x_j ≥
     /// residual + lb`. Every such test reduces to `|a_j| > lhs_max − residual −

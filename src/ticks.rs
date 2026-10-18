@@ -249,6 +249,15 @@ pub mod costs {
     /// seed base, each adjusting one row's count of seeds. A random access per
     /// entry; not separately calibrated.
     pub const SEED_ROW_COUNT_ALPHA: u64 = 3;
+    /// Root slack range snapshot: α per constraint whose range is taken, one
+    /// subtraction over two constraint-indexed arrays: every row after a fresh
+    /// root closure, the new rows when rows are added. Sequential, like
+    /// [`SLACK_RESTORE_ALPHA`]; not separately calibrated.
+    pub const ROOT_RANGE_ALPHA: u64 = 1;
+    /// Root slack range patch: α per column entry of a literal the root
+    /// closure gains, each re-reading one row's range. A scattered access per
+    /// entry, priced like [`FIX_COLUMN_ALPHA`]; not separately calibrated.
+    pub const ROOT_RANGE_PATCH_ALPHA: u64 = 2;
     /// Enqueue scan knapsack filter: α per woken row whose cached witness, a
     /// free literal covering the row, is tested before the row is queued.
     /// Not yet calibrated; one row entry, one reduced cost and a few compares.
