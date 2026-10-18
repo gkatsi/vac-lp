@@ -530,12 +530,13 @@ quiet. There bound consistency is scheduled instead by the exact test on the
 empty trail: a row whose `≥` side is not redundant there, or that holds a seed.
 Such a row stays in the set the scan visits.
 
-The rows holding a seed are found in one of two ways, whichever is cheaper. When
-there are no more seeds than entries in the folded matrix, they are marked from
-the seeds' columns. Otherwise every row is visited, and a row is probed for a fixed
-entry only when its bound consistency is quiet. This happens on graphical models, where the seeds are
-mostly table indicators that appear in no row. Folded rows hold no closure
-literal, so both ways find the same rows.
+The rows holding a seed are kept with the seed base: a count of seeds per folded
+row, adjusted along a seed's column when it enters or leaves the base, and the
+set of rows where the count is nonzero. Seeds change only at a rebuild of the
+base and at the projection's patch, so the scan reads the set instead of walking
+the seeds' columns every pass. That walk cost about as much as the folded
+matrix whenever most columns are fixed at the current theta, as in pure-LP mode
+on instances with few rows.
 
 ### 7.3 Guided Replay
 

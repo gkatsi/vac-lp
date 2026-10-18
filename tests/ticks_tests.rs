@@ -105,7 +105,7 @@ fn cost_constants_nonzero() {
     assert!(costs::VSEED_PATCH_ALPHA > 0);
     assert!(costs::VSEED_APPLY_ALPHA > 0);
     assert!(costs::ENQUEUE_SCAN_ALPHA > 0);
-    assert!(costs::ENQUEUE_ROW_ALPHA > 0);
+    assert!(costs::SEED_ROW_COUNT_ALPHA > 0);
     assert!(costs::THETA_SCAN_ALPHA > 0);
     assert!(costs::TRAIL_POP_ALPHA > 0);
     assert!(costs::TABLE_BUILD_ALPHA > 0);

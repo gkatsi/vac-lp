@@ -7417,12 +7417,36 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   | PB25+MSE24 | 0.991 (1.031) | 1.026 (1.025) | 1.036 |
   | evalgm | 0.962 (0.961) | 0.946 (0.946) | 0.996 (1.007) |
 
-  Most of the gap is gone. What is left in pure-LP is not scan cost: on
-  PB11 mul_8_* and PB24 KE_* the bound is unchanged but the ticks are
-  2.6–4.5× (mul_8_13: 15.2G against 3.3G), the same at 46693541, so the new
-  build takes a longer path to the same bound. PB cut is driven by instances
+  Most of the gap is gone. On PB11 mul_8_* and PB24 KE_* in pure-LP the
+  bound is unchanged but the ticks are 2.6–4.5× (mul_8_13: 15.2G against
+  3.3G), the same at 46693541. PB cut is driven by instances
   whose bound moved, with ticks moving alongside (PB09, hailfinder,
   Protein1).
+- The pure-LP PB slowdowns were the seed marking (2026-10-18). KE_680_004
+  runs the same 767 iterations on both builds; the enqueue scan took 227 ms
+  against 4.8 ms. It has 83K columns and 615 rows: at each theta about 82K
+  columns are fixed, so every pass walked 82K seeds and 243K column entries
+  (nnz 247K) to mark all 615 rows. `seeds ≤ nnz` chose marking; probing
+  would have read about one entry a row. Fix: keep a per-row seed count and
+  the seeded-row set with the seed base, adjusted where a seed enters or
+  leaves it (rebuild and projection patch, which already walk that column
+  for the slack). The scan reads the set; the per-pass marking and the
+  probe mode are gone. A cross-check build asserting the set equals the
+  trail walk found no mismatch; debug builds check the counts every pass.
+
+  `taskset` on one P-core, G cycles / G instructions (e36eeb0c / 144c0020 /
+  seed counts): KE_680 pure-lp 2.03 / 3.18 / 2.23 (6.93 / 12.31 / 7.30);
+  mul_8_13 pure-lp 32.3 / 45.2 / 31.9 (70.2 / 135.0 / 82.6); gm166 default
+  7.74 / 7.66 / 7.11 (29.96 / 29.08 / 26.54). On the ten-run set it is at or
+  below 144c0020 in instructions everywhere, and 00906, 00588 and 00907 now
+  match or beat e36eeb0c in cycles. 00468 default remains 1.24× e36eeb0c
+  (7.95G against 6.42G cycles), unchanged by this.
+
+  Bounds identical on dyadic. The oracle's three problem.lp ub rows moved:
+  those runs end on the restart cap (5× the first run's ticks), and the
+  repriced scan reaches it after 13 restarts instead of 16. VeriPB
+  verified all three (147895.782 → 147895.782 with a different fraction,
+  147904.198 → 147904.196, 147924.968 → 147924.889); re-pinned.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 

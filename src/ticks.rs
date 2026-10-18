@@ -245,20 +245,10 @@ pub mod costs {
     /// the union of three words (pending, `≤` side, seeded). Not yet
     /// calibrated.
     pub const ENQUEUE_WORD_ALPHA: u64 = 1;
-    /// Enqueue scan row probe: α per entry read while walking a row for a
-    /// fixed entry. Measured ~3.1 ns per entry (by subtraction: the run without
-    /// an upper bound scans the same 7033 constraints and additionally probed
-    /// ~16,880 entries in 66.5 µs per call).
-    pub const ENQUEUE_ROW_ALPHA: u64 = 3;
-    /// Enqueue scan seed walk: α per trail entry above the closure when the
-    /// scan marks seeded rows from the seeds' columns. Measured ~3.5 ns per
-    /// seed on `gm166` (GeomSurf-7), whose seeds are mostly table indicators
-    /// in no row.
-    pub const ENQUEUE_SEED_ALPHA: u64 = 2;
-    /// Enqueue scan seed marking: α per column entry of a seed, each stamping
-    /// one row as seeded. The same random access per entry as the row probe;
-    /// not separately calibrated.
-    pub const ENQUEUE_MARK_ALPHA: u64 = 3;
+    /// Seeded-row counts: α per column entry of a seed entering or leaving the
+    /// seed base, each adjusting one row's count of seeds. A random access per
+    /// entry; not separately calibrated.
+    pub const SEED_ROW_COUNT_ALPHA: u64 = 3;
     /// Enqueue scan knapsack filter: α per woken row whose cached witness, a
     /// free literal covering the row, is tested before the row is queued.
     /// Not yet calibrated; one row entry, one reduced cost and a few compares.
