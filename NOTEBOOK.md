@@ -7408,6 +7408,21 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   Also fixed: the knapsack entry point did not reset the flag that marks a
   row inert, so a call could inherit the previous call's mark. Regression
   unchanged on both backends.
+- Rerun, 144c0020 against e36eeb0c (time, runs ≥ 1 s; equal-bound time in
+  brackets):
+
+  | corpus | default | pure-lp | cut |
+  |---|---|---|---|
+  | MSE18 | 0.991 (1.022) | 1.025 (1.025) | 1.000 (1.008) |
+  | PB25+MSE24 | 0.991 (1.031) | 1.026 (1.025) | 1.036 |
+  | evalgm | 0.962 (0.961) | 0.946 (0.946) | 0.996 (1.007) |
+
+  Most of the gap is gone. What is left in pure-LP is not scan cost: on
+  PB11 mul_8_* and PB24 KE_* the bound is unchanged but the ticks are
+  2.6–4.5× (mul_8_13: 15.2G against 3.3G), the same at 46693541, so the new
+  build takes a longer path to the same bound. PB cut is driven by instances
+  whose bound moved, with ticks moving alongside (PB09, hailfinder,
+  Protein1).
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
