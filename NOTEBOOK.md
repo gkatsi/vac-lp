@@ -7468,6 +7468,23 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   locally. Bounds match 144c0020 apart from restart-capped runs (PB25
   dobutsu-shogi-master pure-LP 396.5 at e36eeb0c, 392.5 at 144c0020, 391.5
   now). Every task finished with zero status.
+- Same work, slower? Restricting to runs with the same bound and identical
+  iteration, conflict, learned-row, theta-level and restart counts on both
+  builds, time is 1.007 / 1.000 / 1.011 (MSE18 default / pure-LP / cut) and
+  1.014 / 1.003 / 1.022 (PB). The outliers are ParametricRBACMaintenance
+  (1.09–1.14), PB06 wnq (1.05–1.11) and PB11 (1.12–1.13); the rest is
+  noise. On RBAC 0.1_1 default, one P-core, G cycles / G instructions:
+  e36eeb0c 222 / 603, e63c5fd4 231 / 637, 39f1de20 247 / 650, 7085cb38
+  262 / 658, 46693541 252 / 654, 144c0020 254 / 645, ce3a7163 242 / 624
+  (single runs, about ±4 %). All but e63c5fd4 run the same 753 iterations
+  and 948M propagator calls, so it is per-call cost, about 20 instructions
+  a call, and it arrived with the separate bound-consistency quiet set.
+  Counting the post-call quiet check: 934M calls reach the root-slack
+  comparison, 7.3M pass it, 2.1M add a mark. Two fixes tried and reverted,
+  both bit-identical and no faster: testing for a missing mark before the
+  comparison (277G cycles, 647G instructions) and testing `pending` first
+  (253G / 626G). The line profile that put 5 % on that comparison was skid
+  from the call's return.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
