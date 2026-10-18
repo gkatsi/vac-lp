@@ -38,8 +38,16 @@ pub struct PropQueue {
     /// Stale occurrence count in the low 24 bits, tagged in the top 8 with the
     /// generation of `member` it belongs to, which is never 0. A word left
     /// behind by an earlier generation reads as zero, so it retires with the
-    /// stamps and costs `dequeue` the same single load an untagged count did.
+    /// stamps. Read only where `has_stale` says the count is nonzero.
     stale: Vec<u32>,
+    /// One bit per instance, set while its stale count is nonzero in this
+    /// generation. Few instances have one at a time, and `stale` is four bytes
+    /// per instance, so on a large instance reading it at every pop misses the
+    /// cache almost every time; this array is a 32nd of its size.
+    has_stale: Vec<u64>,
+    /// The instances whose `has_stale` bit was set this generation, so that
+    /// `clear` resets only theirs.
+    stale_touched: Vec<u32>,
     queued: usize,
     /// The idempotent instance being run, or `NO_RUN`.
     running: u32,
@@ -72,6 +80,8 @@ impl PropQueue {
             nonempty: 0,
             member: StampSet::new(num_props),
             stale: vec![0; num_props],
+            has_stale: vec![0; num_props.div_ceil(64)],
+            stale_touched: Vec::new(),
             queued: 0,
             running: NO_RUN,
             first_learned_row: u32::MAX,
@@ -89,6 +99,19 @@ impl PropQueue {
         } else {
             0
         }
+    }
+
+    /// Whether `index` has a stale count, without a bounds check: `dequeue`
+    /// tests it at every pop.
+    #[inline]
+    fn has_stale(&self, index: usize) -> bool {
+        debug_assert!(index < self.stale.len());
+        // SAFETY: `index` names an instance, which is below `num_props`: it was
+        // inserted into `member`, whose bounds-checked array has `num_props`
+        // entries, before any occurrence of it entered a FIFO. `has_stale`
+        // holds `num_props.div_ceil(64)` words and is never resized.
+        let word = unsafe { *self.has_stale.get_unchecked(index >> 6) };
+        word >> (index & 63) & 1 != 0
     }
 
     #[inline]
@@ -120,7 +143,13 @@ impl PropQueue {
         let index = p.0 as usize;
         if self.member.contains(index) {
             self.member.remove(index);
-            let count = self.stale_count(index) + 1;
+            let count = if self.has_stale(index) {
+                self.stale_count(index) + 1
+            } else {
+                self.has_stale[index >> 6] |= 1 << (index & 63);
+                self.stale_touched.push(index as u32);
+                1
+            };
             assert!(
                 count <= STALE_COUNT_MASK,
                 "propagation queue stale count overflow"
@@ -154,8 +183,11 @@ impl PropQueue {
             let p = self.levels[l].fifo[self.levels[l].head];
             self.levels[l].head += 1;
             let index = p.0 as usize;
-            let stale = self.stale_count(index);
-            if stale > 0 {
+            if self.has_stale(index) {
+                let stale = self.stale_count(index);
+                if stale == 1 {
+                    self.has_stale[index >> 6] &= !(1 << (index & 63));
+                }
                 self.set_stale_count(index, stale - 1);
                 continue;
             }
@@ -246,6 +278,10 @@ impl PropQueue {
         self.nonempty = 0;
         self.queued = 0;
         debug_assert_eq!(self.running, NO_RUN, "cleared while an instance runs");
+        for &i in &self.stale_touched {
+            self.has_stale[i as usize >> 6] = 0;
+        }
+        self.stale_touched.clear();
         if self.member.clear() {
             self.stale.fill(0);
         }

@@ -7522,6 +7522,24 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   queue's per-row word at pop, not on anything this change reads: memory
   placement, not work. Not adopted, since on 00866 cut it would cost 87
   full passes (4.5 % of ticks).
+- The queue's stale counts. The misses that placement moved are
+  `PropQueue::dequeue` reading `stale[index]`, a 4-byte word per propagator
+  (5 per row on RBAC: 10.4M, 41.6 MB), at every pop. Few propagators have a
+  stale count at a time (RBAC at most 153K, 1.5 %; 00588 2.9K; 00475
+  pure-LP 77K, 4.4 %), but 33–97 % of pops happen while some do, so a
+  global "none outstanding" gate is useless. Kept: one bit per propagator,
+  set while its count is nonzero, read before `stale` (a 32nd of its size;
+  `clear` zeroes only the words it set). LLVM keeps the bounds check on
+  the bit load, so it is read unchecked — the solver's first `unsafe`,
+  justified in place. RBAC, three interleaved repeats, G cycles / G
+  instructions / G L2 misses: HEAD 250.1 / 618.1 / 1.951, `FixedBitSet`
+  243.4 / 664.4 / 1.835, checked 244.5 / 664.2 / 1.829, unchecked 241.5 /
+  660.2 / 1.792. Ten-run set with `FixedBitSet`: 0.966–1.033, geometric
+  mean 0.997 (single runs, noise). Rejected: packing membership and the
+  count into one `u32` per propagator (RBAC 257.4, 00479 default 1.255×):
+  the 4-byte membership word costs `enqueue` and `contains` more than the
+  shared line saves at pop. Roaring was not tried: at 0.2–4 % density it
+  would be array containers, a binary search per pop.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
