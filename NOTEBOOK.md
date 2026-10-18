@@ -7452,6 +7452,22 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   repriced scan reaches it after 13 restarts instead of 16. VeriPB
   verified all three (147895.782 → 147895.782 with a different fraction,
   147904.198 → 147904.196, 147924.968 → 147924.889); re-pinned.
+- Rerun, e88d54c6 (seed counts) against e36eeb0c, same layout as above:
+
+  | corpus | default | pure-lp | cut |
+  |---|---|---|---|
+  | MSE18 | 0.973 (1.005) | 1.002 (1.001) | 1.002 (1.007) |
+  | PB25+MSE24 | 0.967 (1.004) | 1.002 (1.003) | 1.040 (1.021) |
+  | evalgm | 0.885 (0.884) | 0.876 (0.876) | 0.992 (1.003) |
+
+  The pure-LP slowdown is gone on both MaxSAT and PB; KE_*, mul_8_* and
+  optic-gen no longer head the list. evalgm gains another 8 % on default
+  and pure-LP, with ticks at 0.93: the seeded-row set replaces per-pass
+  marking there too. PB cut is still 1.04, mostly from moved bounds (1.084
+  on those); equal-bound 1.021 against 1.011 at 144c0020, unmeasured
+  locally. Bounds match 144c0020 apart from restart-capped runs (PB25
+  dobutsu-shogi-master pure-LP 396.5 at e36eeb0c, 392.5 at 144c0020, 391.5
+  now). Every task finished with zero status.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
