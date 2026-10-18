@@ -7440,7 +7440,12 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   7.74 / 7.66 / 7.11 (29.96 / 29.08 / 26.54). On the ten-run set it is at or
   below 144c0020 in instructions everywhere, and 00906, 00588 and 00907 now
   match or beat e36eeb0c in cycles. 00468 default remains 1.24× e36eeb0c
-  (7.95G against 6.42G cycles), unchanged by this.
+  (7.95G against 6.42G cycles), unchanged by this. That one is trajectory,
+  not cost: with `--no-restart` both builds take the same cycles (6.44G /
+  6.40G; instructions 15.51G / 13.75G), and the new one ends at a bound
+  3.8 % higher (578.04M against 556.69M). The default run's extra time is a
+  further restart (123 theta levels against 82, 301 passes against 234)
+  that adds 10 to the bound.
 
   Bounds identical on dyadic. The oracle's three problem.lp ub rows moved:
   those runs end on the restart cap (5× the first run's ticks), and the
