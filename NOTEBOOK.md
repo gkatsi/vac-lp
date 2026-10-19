@@ -7629,6 +7629,29 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   L2 misses +5 %, branch misses +19 %. The queue, rebuild, witness and
   split changes net to zero in cycles (83.2 → 82.8 G). What remains is the
   cache footprint of the per-row quiet state, not a code path.
+- **Both orders, 2b5af97a against e36eeb0c (2026-10-19).** Six jobs, each
+  corpus once with new first and once with base first
+  (`cluster/deploy-2b5af97a.sh`); every task finished with zero status.
+  Same-trajectory new/base, geometric mean of the two orders (new first,
+  base first in brackets):
+
+  | corpus | default | pure-lp | cut |
+  |---|---|---|---|
+  | MSE18 | 1.000 (1.004, 0.995) | 1.009 (1.010, 1.008) | 1.007 (1.006, 1.009) |
+  | PB25+MSE24 | 0.995 (1.009, 0.981) | 0.994 (0.993, 0.995) | 1.005 (1.006, 1.004) |
+  | evalgm | 0.911 (0.931, 0.892) | 0.874 (0.869, 0.879) | 1.002 (1.005, 0.999) |
+
+  The ~2.5 % slowdown of e0903523 on MSE18 and PB is gone; pure LP keeps
+  about 1 % on MSE18. On the runs whose trajectory differs (any bound or
+  counter unequal), bounds move both ways: PB+MSE24 default 106 up, 90
+  down; cut 74 / 62; MSE18 default 139 / 107, cut 108 / 69; evalgm cut 87
+  / 23; elsewhere under 10. Median relative change 2–10e-3 either way, the
+  largest moves on the same families (dalculus, causal discovery). Where
+  the bound falls the run ends early (time 0.80–0.87); where it rises,
+  default takes the same time (1.00 both corpora, averaged over orders)
+  and cut takes longer (PB 1.19, MSE18 1.22, evalgm 1.03). So on MaxSAT
+  and PB the quiet sets do not reach higher bounds sooner; they reach
+  different fixpoints. The raised bounds are not VeriPB-checked.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
