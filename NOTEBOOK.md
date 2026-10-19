@@ -7570,6 +7570,14 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   pinned on either change; the base runs come first in each task, up to
   15 minutes before the new ones, on nodes loaded differently from the
   e88d54c6 run.
+- rna10 across the quiet-rows builds (original, then six row orders,
+  `experiments/2026-10-baselines/default-vs-pure/shuf`): e36eeb0c default
+  292, 288–295, pure LP 300 always; e63c5fd4 default 299, 299–300, pure LP
+  298.5–300; 39f1de20 and every build since (through e0903523) default
+  297, 298.5–299.5, pure LP 300 always. The separate bound-consistency
+  quiet set (39f1de20) moved it from 299 to 297 on the original order and
+  gave pure LP back its 300; nothing after it changed a bound. The copy
+  with the hard-clause closure substituted gives 297 in both modes.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
