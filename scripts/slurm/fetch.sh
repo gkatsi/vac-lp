@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Fetch the results of a run submitted by deploy.sh, over one `ssh | tar`
-# stream (no scp). Safe to repeat while the job runs: each call brings back
-# everything finished so far.
+# Fetch the results of a run submitted by deploy.sh, over one uncompressed
+# `ssh | tar` stream (no scp; gzip on the login node was slower than the
+# link). Safe to repeat while the job runs: each call brings back everything
+# finished so far.
 #
 #   scripts/slurm/fetch.sh slurm-runs/RUN.env [--dest DIR] [--all] [--clean]
 #   scripts/slurm/fetch.sh --remote USER@HOST --remote-dir DIR [--job-id ID]
@@ -54,13 +55,13 @@ if [[ -n "$job_id" ]]; then
 fi
 
 if ((clean)); then
-  ssh "$remote" "tar -C $rdir --exclude=./instances --exclude=./bin -czf - ." | tar -xzf - -C "$dest"
+  ssh "$remote" "tar -C $rdir --exclude=./instances --exclude=./bin -cf - ." | tar -xf - -C "$dest"
 elif ((all)); then
-  ssh "$remote" "tar -C $rdir -czf - ." | tar -xzf - -C "$dest"
+  ssh "$remote" "tar -C $rdir -cf - ." | tar -xf - -C "$dest"
 else
   # Finished instance dirs only: a running one would arrive half-written.
   ssh "$remote" "cd $rdir && { ls -d outputs/*/done 2>/dev/null | sed 's|/done\$||'; echo slurm/logs; echo instances.tsv; echo deploy.txt; } |
-    tar -czf - -T -" | tar -xzf - -C "$dest"
+    tar -cf - -T -" | tar -xf - -C "$dest"
 fi
 
 total=$(wc -l <"$dest/instances.tsv")
