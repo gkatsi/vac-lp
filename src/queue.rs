@@ -161,7 +161,10 @@ impl PropQueue {
 
     /// Dequeue the next instance of the lowest non-empty level, or `None` if
     /// the queue is empty. Clears its membership so it can be re-enqueued.
-    #[inline]
+    ///
+    /// Inlined at its call site: it runs once per propagator call, and as an
+    /// out-of-line call its prologue and spills cost more than the pop.
+    #[inline(always)]
     pub fn dequeue(&mut self) -> Option<PropId> {
         while self.nonempty != 0 {
             let l = self.nonempty.trailing_zeros() as usize;
@@ -177,18 +180,14 @@ impl PropQueue {
     }
 
     /// The next live occurrence of level `l`, skipping stale ones.
-    #[inline]
+    #[inline(always)]
     fn pop_level(&mut self, l: usize) -> Option<PropId> {
         while self.levels[l].head < self.levels[l].fifo.len() {
             let p = self.levels[l].fifo[self.levels[l].head];
             self.levels[l].head += 1;
             let index = p.0 as usize;
             if self.has_stale(index) {
-                let stale = self.stale_count(index);
-                if stale == 1 {
-                    self.has_stale[index >> 6] &= !(1 << (index & 63));
-                }
-                self.set_stale_count(index, stale - 1);
+                self.skip_stale(index);
                 continue;
             }
             debug_assert!(self.member.contains(index));
@@ -197,6 +196,17 @@ impl PropQueue {
             return Some(p);
         }
         None
+    }
+
+    /// Retire one stale occurrence of `index`. Out of line: few pops meet one.
+    #[cold]
+    #[inline(never)]
+    fn skip_stale(&mut self, index: usize) {
+        let stale = self.stale_count(index);
+        if stale == 1 {
+            self.has_stale[index >> 6] &= !(1 << (index & 63));
+        }
+        self.set_stale_count(index, stale - 1);
     }
 
     /// Start running idempotent instance `p`, which has just been dequeued:
