@@ -53,8 +53,8 @@ use crate::ticks::{
         LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA,
         QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA,
         RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA,
-        ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA,
-        TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA, SLACK_RESTORE_ALPHA,
+        THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -1501,10 +1501,11 @@ struct RootClosureCache {
     /// `root_slack` with every current virtual seed applied. Used for rebuilds
     /// and the large-suffix dense fallback instead of replaying every seed.
     vbase_slack: ConstraintSlack,
-    /// Per folded row, the number of virtual seeds in it, and the rows where
-    /// that is nonzero. Kept with the seed base, so the enqueue scan reads
-    /// the seeded rows instead of walking the seeds' columns every pass.
-    seed_count: Vec<u32>,
+    /// The folded rows holding a virtual seed. Kept with the seed base, so
+    /// the enqueue scan reads the seeded rows instead of walking the seeds'
+    /// columns every pass. Every seed narrows its rows' activity range, so a
+    /// row is seeded exactly when its range in `vbase_slack` is narrower than
+    /// in `root_slack`; that comparison, not a count, keeps the set.
     seeded_rows: FixedBitSet,
     /// `root_slack.lhs_range` per folded row, taken when the root closure
     /// moves. After a call that forces nothing, the propagation loop compares
@@ -1755,7 +1756,6 @@ impl RootClosureCache {
             virtual_changes: Vec::new(),
             group_changes: Vec::new(),
             vbase_slack: ConstraintSlack::new(&folded_matrix),
-            seed_count: Vec::new(),
             seeded_rows: FixedBitSet::new(),
             root_range: Vec::new(),
             vbase_valid: false,
@@ -2208,7 +2208,7 @@ impl RootClosureCache {
         #[cfg(debug_assertions)]
         self.assert_virtual_trail_matches_seeds();
         #[cfg(debug_assertions)]
-        self.assert_seed_counts();
+        self.assert_seeded_rows();
 
         // The working slack (root + seeds) must match the working trail exactly.
         // Checked against the *folded* matrix: the crisp members remain on the
@@ -2232,12 +2232,11 @@ impl RootClosureCache {
         self.vbase_slack.restore_from(&self.root_slack);
         self.seed_value.iter_mut().for_each(|s| *s = 0);
         let nv = self.seed_value.len();
-        // Three shapes here, priced separately because their ratio moves with
+        // Four shapes here, priced separately because their ratio moves with
         // the instance: a dense snapshot copy over constraints, a scan over
-        // every variable, and the column fan-out of the seeds that land.
+        // every variable, the column fan-out of the seeds that land, and a
+        // dense range comparison over constraints for the seeded rows.
         let nc = self.vbase_slack.num_constraints() as u64;
-        self.seed_count.clear();
-        self.seed_count.resize(nc as usize, 0);
         self.seeded_rows.clear();
         self.seeded_rows.grow(nc as usize);
         let mut seeded_columns: u64 = 0;
@@ -2247,17 +2246,31 @@ impl RootClosureCache {
                 self.seed_value[j_idx] = if v { SEED_ONE } else { SEED_ZERO };
                 seeded_columns += self.folded_csc.degree(j);
                 self.vbase_slack.on_fix(&self.folded_csc, j, v);
-                for c in self.folded_csc.constraints_of(j) {
-                    self.seed_count[c.0 as usize] += 1;
-                    self.seeded_rows.insert(c.0 as usize);
+            }
+        }
+        // A sequential pass over the ranges instead of a second walk of every
+        // seeded column, whose per-row writes land at random.
+        let compared = if seeded_columns > 0 { nc } else { 0 };
+        if compared > 0 {
+            let (vbase, root) = (&self.vbase_slack, &self.root_slack);
+            for (w, word) in self.seeded_rows.as_mut_slice().iter_mut().enumerate() {
+                let lo = w * BLOCK_BITS;
+                let hi = (lo + BLOCK_BITS).min(nc as usize);
+                let mut bits: fixedbitset::Block = 0;
+                for i in lo..hi {
+                    let c = ConstraintId(i as u32);
+                    bits |= fixedbitset::Block::from(vbase.lhs_range(c) != root.lhs_range(c))
+                        << (i - lo);
                 }
+                *word = bits;
             }
         }
         charge_span!(
             ticks,
             nc * SLACK_RESTORE_ALPHA
                 + nv as u64 * VSEED_EVAL_ALPHA
-                + seeded_columns * (FIX_COLUMN_ALPHA + SEED_ROW_COUNT_ALPHA),
+                + seeded_columns * FIX_COLUMN_ALPHA
+                + compared * SEEDED_ROW_SCAN_ALPHA,
             "virtual_base_rebuild",
             items = nv as u64
         );
@@ -2347,16 +2360,9 @@ impl RootClosureCache {
             if (old == 0) != (new == 0) {
                 counted_columns += self.folded_csc.degree(j);
                 for c in self.folded_csc.constraints_of(j) {
-                    let count = &mut self.seed_count[c.0 as usize];
-                    if new != 0 {
-                        *count += 1;
-                        self.seeded_rows.insert(c.0 as usize);
-                    } else {
-                        *count -= 1;
-                        if *count == 0 {
-                            self.seeded_rows.remove(c.0 as usize);
-                        }
-                    }
+                    let seeded =
+                        new != 0 || self.vbase_slack.lhs_range(c) != self.root_slack.lhs_range(c);
+                    self.seeded_rows.set(c.0 as usize, seeded);
                 }
             }
             self.seed_value[j.0 as usize] = new;
@@ -2523,10 +2529,10 @@ impl RootClosureCache {
         }
     }
 
-    /// Debug-only: assert the per-row seed counts equal a fresh count.
+    /// Debug-only: assert the seeded rows are those a fresh count finds.
     #[cfg(debug_assertions)]
-    fn assert_seed_counts(&self) {
-        let mut count = vec![0u32; self.seed_count.len()];
+    fn assert_seeded_rows(&self) {
+        let mut count = vec![0u32; self.vbase_slack.num_constraints()];
         for (j_idx, &seed) in self.seed_value.iter().enumerate() {
             if seed != 0 {
                 for c in self.folded_csc.constraints_of(VarId(j_idx as u32)) {
@@ -2534,7 +2540,6 @@ impl RootClosureCache {
                 }
             }
         }
-        assert_eq!(count, self.seed_count, "seeded-row count drift");
         for (i, &n) in count.iter().enumerate() {
             assert_eq!(
                 self.seeded_rows.contains(i),
@@ -4382,8 +4387,8 @@ pub fn vac_with_stats(
                     crate::trace_scope!("enqueue_scan");
                     // Visit, in ascending order, the rows that may need work:
                     // pending, seeded or with a `≤` side. The seeds are the
-                    // trail above the closure; the seed base counts them per
-                    // row.
+                    // trail above the closure; the seed base keeps the rows
+                    // they reach.
                     let mut scanned: u64 = 0;
                     knapsack_offers.clear();
                     let seeded_words = seeded_rows.as_slice();

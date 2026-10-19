@@ -245,10 +245,16 @@ pub mod costs {
     /// the union of three words (pending, `≤` side, seeded). Not yet
     /// calibrated.
     pub const ENQUEUE_WORD_ALPHA: u64 = 1;
-    /// Seeded-row counts: α per column entry of a seed entering or leaving the
-    /// seed base, each adjusting one row's count of seeds. A random access per
-    /// entry; not separately calibrated.
+    /// Seeded rows, incrementally: α per column entry of a seed entering or
+    /// leaving the seed base, each setting one row's bit — after comparing
+    /// the row's two activity ranges when the seed leaves. A random access
+    /// per entry; not separately calibrated.
     pub const SEED_ROW_COUNT_ALPHA: u64 = 3;
+    /// Seeded rows, on a seed-base rebuild: α per constraint, one comparison
+    /// of the row's activity range in the seed base and at the root over four
+    /// constraint-indexed arrays. Sequential, like [`SLACK_RESTORE_ALPHA`];
+    /// not separately calibrated.
+    pub const SEEDED_ROW_SCAN_ALPHA: u64 = 1;
     /// Root slack range snapshot: α per constraint whose range is taken, one
     /// subtraction over two constraint-indexed arrays: every row after a fresh
     /// root closure, the new rows when rows are added. Sequential, like
