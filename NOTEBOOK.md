@@ -7618,8 +7618,17 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   (`calib/rate-untraced.txt`), e36eeb0c → 263804d4: problem.lp 3.93 →
   4.24, the CELAR instances within ±2 %, aes-mul_8_13 9.28 → 8.52, bcp-fir08
   7.01 → 8.11, RBAC 6.03 → 9.40. The untraced spread is 2.2× (2.4× before),
-  inside the 3× band, so no constant is re-priced. RBAC's rate rose 56 %:
-  the quiet checks stopped charging skipped work but cost time themselves.
+  inside the 3× band, so no constant is re-priced. RBAC's rate rose 56 %
+  because its ticks fell 28 % at nearly the same cycles: the rows the quiet
+  sets skip were charged a full propagation each but cost little time, so
+  e36eeb0c over-charged RBAC (6.0 against 4–5 elsewhere) more than
+  263804d4 under-charges it.
+- **RBAC's remaining 3 %** (cycles 231.2 → 238.5 G, `misses-rbac.sh`) is
+  all in `propagate_bounds_side`: 7.5 G fewer instructions, 4.3 G more
+  cycles, the same hot instructions. L1 load misses +11 % (4.39 → 4.89 G),
+  L2 misses +5 %, branch misses +19 %. The queue, rebuild, witness and
+  split changes net to zero in cycles (83.2 → 82.8 G). What remains is the
+  cache footprint of the per-row quiet state, not a code path.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
