@@ -3,8 +3,10 @@
 //! `set_trace_output(path)` installs a thread-local `TraceWriter`.
 //! `charge_span!` records instant events to the thread-local writer;
 //! `trace_scope!` records a nested duration slice covering a region of code.
-//! `finish_trace()` serialises the accumulated events to a `.pftrace` file
-//! and returns the number of events written.
+//! Events are encoded to the `.pftrace` file a chunk at a time as the run
+//! goes, so a trace's size is bounded by the disk, not by memory.
+//! `finish_trace()` writes the last chunk and returns the number of events
+//! written.
 //!
 //! When no trace output has been installed (the common case), both macros do a
 //! single relaxed atomic check that short-circuits immediately.
@@ -150,27 +152,48 @@ mod tracing_impl {
 
     struct ThreadWriter {
         start: Instant,
-        output_path: PathBuf,
-        /// Events in fixed-size chunks rather than one growing `Vec`. Growing
-        /// a single buffer copies the whole trace on each doubling — a
-        /// gigabyte `memcpy` inside whatever region happens to charge next,
-        /// which the trace then reports as that region's time — and leaves up
-        /// to half its capacity unused at the end.
-        events: Vec<Vec<TraceEvent>>,
+        /// Time spent writing chunks out, left out of every later timestamp:
+        /// otherwise a flush lands inside whatever region happens to charge
+        /// next, and the trace reports it as that region's time.
+        paused_ns: u64,
+        /// The file the trace is encoded to; `None` once a write has failed,
+        /// after which events are dropped and `finish_trace` reports none.
+        out: Option<std::io::BufWriter<std::fs::File>>,
+        /// Events not yet encoded. Written out whenever it reaches
+        /// `CHUNK_EVENTS`, so the solver holds one chunk of the trace rather
+        /// than all of it: at ~56 B per event a long run held gigabytes.
+        chunk: Vec<TraceEvent>,
+        scratch: PacketScratch,
+        buf: Vec<u8>,
+        written: usize,
+        last_total: u64,
     }
 
-    /// Events per chunk of `ThreadWriter::events` (a few MB).
+    /// Events per chunk (a few MB).
     const CHUNK_EVENTS: usize = 1 << 16;
 
     /// Install a trace writer for the current thread. Overwrites any existing one.
     pub fn set_trace_output(path: PathBuf) {
+        let mut buf = Vec::new();
+        emit_track_descriptor_packet(&mut buf);
+        let out = std::fs::File::create(&path).ok().and_then(|file| {
+            use std::io::Write;
+            let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+            out.write_all(&buf).ok().map(|_| out)
+        });
+        buf.clear();
         let had_writer = WRITER.with(|w| {
             let mut b = w.borrow_mut();
             let had = b.is_some();
             *b = Some(ThreadWriter {
                 start: Instant::now(),
-                output_path: path,
-                events: Vec::new(),
+                paused_ns: 0,
+                out,
+                chunk: Vec::with_capacity(CHUNK_EVENTS),
+                scratch: PacketScratch::default(),
+                buf,
+                written: 0,
+                last_total: 0,
             });
             had
         });
@@ -224,7 +247,7 @@ mod tracing_impl {
     #[cold]
     #[inline(never)]
     fn record_charge_slow(name: &'static str, amount: u64, items: u64, total: u64) {
-        push_event(EventKind::Instant, name, amount, items, total);
+        push_event(EventKind::Instant, name, amount, items, Some(total));
     }
 
     #[cold]
@@ -233,49 +256,77 @@ mod tracing_impl {
         // A slice boundary charges nothing; `tick_total` carries the running
         // total so far, which lets a reader bracket a region's tick spend
         // without re-summing the instants inside it.
-        let total = last_total();
-        push_event(kind, name, 0, 0, total);
+        push_event(kind, name, 0, 0, None);
     }
 
-    fn last_total() -> u64 {
-        WRITER.with(|w| {
-            w.borrow()
-                .as_ref()
-                .and_then(|tw| tw.events.last().and_then(|c| c.last()))
-                .map(|e| e.tick_total)
-                .unwrap_or(0)
-        })
-    }
-
-    fn push_event(kind: EventKind, name: &'static str, amount: u64, items: u64, total: u64) {
+    /// Record one event. `total` is `None` for a slice boundary, which carries
+    /// the running total of the last event before it.
+    fn push_event(
+        kind: EventKind,
+        name: &'static str,
+        amount: u64,
+        items: u64,
+        total: Option<u64>,
+    ) {
         WRITER.with(|w| {
             if let Some(ref mut tw) = *w.borrow_mut() {
-                let timestamp_ns = tw.start.elapsed().as_nanos() as u64;
-                if tw.events.last().is_none_or(|c| c.len() == CHUNK_EVENTS) {
-                    tw.events.push(Vec::with_capacity(CHUNK_EVENTS));
-                }
-                let chunk = tw.events.last_mut().expect("a chunk with room");
-                chunk.push(TraceEvent {
+                let timestamp_ns = (tw.start.elapsed().as_nanos() as u64) - tw.paused_ns;
+                let tick_total = total.unwrap_or(tw.last_total);
+                tw.last_total = tick_total;
+                tw.chunk.push(TraceEvent {
                     kind,
                     name,
                     timestamp_ns,
                     tick_amount: amount,
                     items,
-                    tick_total: total,
+                    tick_total,
                 });
+                if tw.chunk.len() == CHUNK_EVENTS {
+                    let flush_start = Instant::now();
+                    tw.write_chunk();
+                    tw.paused_ns += flush_start.elapsed().as_nanos() as u64;
+                }
             }
         });
     }
 
-    /// Serialise all recorded events to the configured path and clear state.
-    /// Returns the number of events written.
+    impl ThreadWriter {
+        /// Encode the pending events to the file and empty the chunk.
+        fn write_chunk(&mut self) {
+            use std::io::Write;
+            if let Some(out) = self.out.as_mut() {
+                let mut ok = true;
+                for ev in &self.chunk {
+                    emit_tick_event_packet(&mut self.buf, ev, &mut self.scratch);
+                    if out.write_all(&self.buf).is_err() {
+                        ok = false;
+                        break;
+                    }
+                    self.buf.clear();
+                }
+                if ok {
+                    self.written += self.chunk.len();
+                } else {
+                    self.out = None;
+                }
+            }
+            self.chunk.clear();
+        }
+    }
+
+    /// Write the remaining events, close the file and clear state. Returns
+    /// the number of events written, or 0 if writing the trace failed.
     pub fn finish_trace() -> usize {
         WRITER.with(|w| {
             let mut borrow = w.borrow_mut();
-            if let Some(tw) = borrow.take() {
+            if let Some(mut tw) = borrow.take() {
                 // Drop this thread's contribution only when it actually had one.
                 ACTIVE_WRITERS.fetch_sub(1, Ordering::Relaxed);
-                write_trace(tw).unwrap_or(0)
+                tw.write_chunk();
+                match tw.out.as_mut().map(std::io::Write::flush) {
+                    Some(Ok(())) => tw.written,
+                    _ => 0,
+                }
             } else {
                 0
             }
@@ -308,31 +359,6 @@ mod tracing_impl {
     //     field  4 = name (string)
 
     const TRACK_UUID: u64 = 0x7661_636c_7000_0001; // "vaclp\x00\x00\x01"
-
-    /// Encode the trace straight to its file, one packet at a time, releasing
-    /// each chunk of events once it is written. Encoding into one buffer first
-    /// held the trace twice over — the events and their encoding, which is
-    /// larger — at the moment the run was already at its largest.
-    fn write_trace(tw: ThreadWriter) -> std::io::Result<usize> {
-        use std::io::Write;
-        let file = std::fs::File::create(&tw.output_path)?;
-        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-        let mut buf = Vec::new();
-        emit_track_descriptor_packet(&mut buf);
-        let mut scratch = PacketScratch::default();
-        let mut count = 0;
-        for chunk in tw.events {
-            for ev in &chunk {
-                emit_tick_event_packet(&mut buf, ev, &mut scratch);
-                out.write_all(&buf)?;
-                buf.clear();
-            }
-            count += chunk.len();
-        }
-        out.write_all(&buf)?;
-        out.flush()?;
-        Ok(count)
-    }
 
     fn emit_track_descriptor_packet(out: &mut Vec<u8>) {
         let mut pkt = Vec::new();
