@@ -7540,6 +7540,36 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   the 4-byte membership word costs `enqueue` and `contains` more than the
   shared line saves at pop. Roaring was not tried: at 0.2–4 % density it
   would be array containers, a binary search per pop.
+- Rerun, e0903523 (range check + queue bitset) against e36eeb0c, same
+  layout as above (2026-10-19). sbatch was down, so the tasks ran through
+  `srun` from a driver on the login node (`QOSMaxMemoryPerUser` held it to
+  about 50 at once); every task finished with zero status:
+
+  | corpus | default | pure-lp | cut |
+  |---|---|---|---|
+  | MSE18 | 0.988 (1.016) | 1.025 (1.024) | 1.003 (1.016) |
+  | PB25+MSE24 | 0.982 (1.011) | 1.017 (1.016) | 1.038 (1.019) |
+  | evalgm | 0.875 (0.874) | 0.883 (0.876) | 0.969 (0.988) |
+
+  Brackets: same-trajectory runs (bound and iteration, conflict,
+  learned-row, theta-level and restart counts equal). Bounds and
+  trajectories equal the e88d54c6 run apart from 1–14 runs per
+  configuration, which end on a tick cap (the range upkeep is charged).
+  Both builds ran 1.10–1.35× slower than in that run, so only ratios
+  compare. Per instance, new/base rose by 1.008–1.014 on MSE18 and PB
+  default and cut and by 1.018–1.025 on pure-LP, across most families and
+  hosts; evalgm is unchanged (0.994–1.008). Locally, one P-core, on four
+  of the MSE18 pure-LP instances whose ratio rose most, converted and run
+  as the runner does (`cycles-20261019-mse18-*.txt`), G cycles, ce3a7163 /
+  4733e871 / e0903523 (three runs each): cluster-expansion IS4 33.6 / 33.4
+  / 33.4, bcp-fir08 34.5 / 35.5 / 35.3; and ce3a7163 / e0903523 (two runs):
+  mul_8_13 32.4 / 32.4, vpa LeeJones 32.3 / 32.1. The bitset adds
+  instructions (+1–6 %, bcp-fir 85.8 → 90.9 G) with no cycle cost;
+  bcp-fir's +3 % at 4733e871 is in cycles only (instructions +0.3 %). No
+  slowdown reproduces above single-run noise, so the cluster shift is not
+  pinned on either change; the base runs come first in each task, up to
+  15 minutes before the new ones, on nodes loaded differently from the
+  e88d54c6 run.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
