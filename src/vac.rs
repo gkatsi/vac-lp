@@ -2309,40 +2309,17 @@ impl RootClosureCache {
         groups: &mut Propagators,
     ) {
         crate::trace_scope!("virtual_base_update");
+        // Only a grown closure empties `quiet.knapsack`; a stale base or a
+        // theta change keeps it. So the rows this projection touched leave it
+        // whatever happens to the base.
+        self.wake_projected_rows(dirty, dirty_rows, ticks);
         // If the base is stale for any other reason, skip — the next
-        // `apply_virtual_seeds` will rebuild from scratch, and empty the quiet
-        // sets. Charged after the gate: an early return here evaluates no seed
-        // at all. A theta change alone keeps `quiet.knapsack`, so the rows
-        // this projection touched still leave it.
+        // `apply_virtual_seeds` will rebuild it from scratch. Charged after the
+        // gate: an early return here evaluates no seed at all.
         if !self.vbase_valid || self.vbase_rc_fixed_len != self.rc_fixed_len {
             return;
         }
-        let theta_moved = self.vbase_theta.as_ref() != Some(&theta);
-        {
-            // The projection moved the reduced costs of `dirty` and the
-            // multipliers of `dirty_rows`: every row they touch may now force
-            // through its knapsack.
-            crate::trace_scope!("quiet_wake");
-            let mut entries: u64 = 0;
-            for &j in dirty {
-                for c in self.folded_csc.constraints_of(j) {
-                    self.quiet.wake_knapsack(c);
-                }
-                entries += self.folded_csc.degree(j);
-            }
-            for &c in dirty_rows {
-                if (c.0 as usize) < self.quiet.knapsack.len() {
-                    self.quiet.wake_knapsack(c);
-                }
-            }
-            charge_span!(
-                ticks,
-                entries * QUIET_WAKE_ALPHA,
-                "quiet_wake",
-                items = entries
-            );
-        }
-        if theta_moved {
+        if self.vbase_theta.as_ref() != Some(&theta) {
             return;
         }
         let mut patched_columns: u64 = 0;
@@ -2449,6 +2426,38 @@ impl RootClosureCache {
     /// seed-base rebuild that the next theta triggers.
     fn clear_le_suppression(&mut self) {
         self.le_suppressed = false;
+    }
+
+    /// Take the rows a projection touched out of `quiet.knapsack`. The
+    /// projection moved the reduced costs of `dirty` and the multipliers of
+    /// `dirty_rows`, so every row they touch may now force through its
+    /// knapsack. Every applied projection must pass through here, including
+    /// one that ends the run: the quiet set outlives a restart.
+    fn wake_projected_rows(
+        &mut self,
+        dirty: &[VarId],
+        dirty_rows: &[ConstraintId],
+        ticks: &mut TickCounter,
+    ) {
+        crate::trace_scope!("quiet_wake");
+        let mut entries: u64 = 0;
+        for &j in dirty {
+            for c in self.folded_csc.constraints_of(j) {
+                self.quiet.wake_knapsack(c);
+            }
+            entries += self.folded_csc.degree(j);
+        }
+        for &c in dirty_rows {
+            if (c.0 as usize) < self.quiet.knapsack.len() {
+                self.quiet.wake_knapsack(c);
+            }
+        }
+        charge_span!(
+            ticks,
+            entries * QUIET_WAKE_ALPHA,
+            "quiet_wake",
+            items = entries
+        );
     }
 
     /// Force a full seed-base rebuild on the next pass (used after an EPT abandon,
@@ -4952,6 +4961,13 @@ pub fn vac_with_stats(
                             stats.tolerance_stops += 1;
                             stats.last_run_end = RunEnd::Tolerance;
                             if restart.is_some() {
+                                // Skipping `update_virtual_base_dirty` below;
+                                // the restart still needs these rows awake.
+                                root_cache.wake_projected_rows(
+                                    dir.dirty_vars(),
+                                    dir.dirty_slacks(),
+                                    ticks,
+                                );
                                 break 'levels;
                             }
                             finish!(StopReason::VACConsistent);
