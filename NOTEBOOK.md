@@ -7651,7 +7651,17 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   default takes the same time (1.00 both corpora, averaged over orders)
   and cut takes longer (PB 1.19, MSE18 1.22, evalgm 1.03). So on MaxSAT
   and PB the quiet sets do not reach higher bounds sooner; they reach
-  different fixpoints. The raised bounds are not VeriPB-checked.
+  different fixpoints. The longer cut runs are more iterations, not slower
+  ones: on runs whose bound rose (over 0.05 s, both orders), time per
+  iteration is 0.95 (PB), 1.00 (MSE18), 0.97 (evalgm) at 1.27 / 1.20 / 1.06×
+  the iterations and up to 1.46× the conflicts; default 0.91–0.96.
+- **The raised bounds are VeriPB-clean (2026-10-19).** All 524 (default 247,
+  pure-lp 8, cut 269; `experiments/2026-10-quiet-rows/certify/`, runs
+  `certify-raised-*` and `certify-rerun-*`) re-solved with `--prooflog` and
+  checked: every one `s VERIFIED`, the verified bound ⌈δ_∅⌉, and δ_∅ equal to
+  the sweep's (`check.py`). Five MSE18 instances first hit the 15 GB limit
+  (cut, 17–21 GB needed) or the 1800 s check (pa-1 default, 2380 s) and
+  passed on rerun with 32 GB / a 3 h check.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
