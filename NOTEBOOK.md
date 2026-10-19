@@ -7578,6 +7578,48 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   quiet set (39f1de20) moved it from 299 to 297 on the original order and
   gave pure LP back its 300; nothing after it changed a bound. The copy
   with the hard-clause closure substituted gives 297 in both modes.
+- **Run order on the cluster (2026-10-19).** The same e0903523 binary rerun
+  with each configuration's new run first and base right after
+  (`grid-quiet-pairs.tsv`): same-trajectory new/base MSE18 1.035 / 1.030 /
+  1.031, PB+MSE24 1.040 / 1.024 / 1.035, evalgm 0.925 / 0.885 / 1.015
+  (default / pure LP / cut), against 1.016 / 1.024 / 1.016, 1.011 / 1.016 /
+  1.019 and 0.874 / 0.876 / 0.988 with base first. Bounds and trajectories
+  identical to the earlier run. The second run of a pair gains 1–5 %;
+  averaged over both orders e0903523 is ~2.5 % slower than e36eeb0c on
+  MSE18 and PB. The local "no slowdown" above was too few runs: e36eeb0c
+  itself varied 10–16 % between two runs. Twelve interleaved runs per build
+  (`cycles-20261019-interleave.txt`, order rotated) give e0903523/e36eeb0c
+  1.022 on aes-mul_8_13 and 1.045 on bcp-fir08, minima within 0.2 % of the
+  medians.
+- **Where the instructions went.** On aes-mul_8_13, +14 G instructions
+  (70.2 → 84.2 G): +9.3 G in the seed-base rebuild, which since
+  7085cb38/144c0020 walked every seeded column a second time to keep a
+  per-row seed count; +1.5 G in `PropQueue::dequeue`, no longer inlined
+  after the stale-count bitset. Fixed by finding the seeded rows from the
+  activity ranges (a seed always narrows its rows' ranges, so a row is
+  seeded iff its seed-base range is narrower than the root's; 96a42f6d) and
+  by forcing the pop inline with the stale skip in a cold function
+  (c324af25). Cycles against e36eeb0c, interleaved
+  (`cycles-20261019-qinl.txt`): aes-mul_8_13 1.022 → 0.945, bcp-fir08 1.045
+  → 1.034, ParametricRBAC 0.1_1 (default) 1.044 → 1.027 (instructions 603 /
+  660 / 617 G). What remains on RBAC and bcp-fir is not yet located.
+- **Restart wake (ea15f984, found by review).** A projection whose gain was
+  within the tolerance ended the run before the seed-base update, which is
+  where its rows leave the knapsack quiet set, and a restart keeps that
+  set. On the 253 PB+MSE24 runs under 30 s that end a run this way, 251
+  bounds are unchanged and 2 rise by 1e-4 (PB24-opm2-z7-s2).
+- **Calibration (2026-10-19, 263804d4, 30G ticks, `calib/263804d4.txt`).**
+  The solver used to hold its trace in memory (scen08 at 30G: 10 GB); it
+  now writes it a chunk at a time (263804d4). Traced ns/tick: problem.lp
+  1.197, 505 1.743, graph06 1.441, scen06 1.257, graph11 1.450, scen08
+  1.575, scen07 1.321, aes-mul_8_13 2.534, bcp-fir08 4.625, RBAC 0.1_1
+  4.509 — 3.9×. The traced rate overstates event-dense runs: RBAC writes
+  0.05 events per tick, eight times the WCSPs. Untraced cycles per tick
+  (`calib/rate-untraced.txt`), e36eeb0c → 263804d4: problem.lp 3.93 →
+  4.24, the CELAR instances within ±2 %, aes-mul_8_13 9.28 → 8.52, bcp-fir08
+  7.01 → 8.11, RBAC 6.03 → 9.40. The untraced spread is 2.2× (2.4× before),
+  inside the 3× band, so no constant is re-priced. RBAC's rate rose 56 %:
+  the quiet checks stopped charging skipped work but cost time themselves.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
