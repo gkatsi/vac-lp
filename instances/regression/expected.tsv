@@ -70,5 +70,26 @@ problem.lp.xz	VAC-consistent	81327090673119931	549755813888	--upper-bound 200000
 # configurations and the path the default no longer runs. Both bounds are
 # VeriPB-verified (2026-10-20).
 #
+# The six instances after it are the cheapest others of the 21 in the PB25
+# evaluation corpus (pb-lp/) on which the cluster sweep of 2026-10-20 found
+# the two settings disagree. They cut both ways: the step raises the bound on
+# domset-mw19-18, pebbling-layeredfan-down-r10 and ba-rdc4-fibo, and lowers it
+# on domset-mw19-19, pb06-30-30-4.5 and n3div36. With each pinned off and on,
+# a change that moves the gap between the settings shows up as a diff here
+# instead of waiting for the next on/off sweep (PERF_FINDINGS.md). All
+# VeriPB-verified (2026-10-20).
+#
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	3811443735	2097152
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	16411901115	8388608	--knapsack
+domset-mw19-18.lp.xz	VAC-consistent	3897246770216236829	36028797018963968
+domset-mw19-18.lp.xz	VAC-consistent	7906098412603093931	72057594037927936	--knapsack
+domset-mw19-19.lp.xz	VAC-consistent	1938326349504197969	18014398509481984
+domset-mw19-19.lp.xz	VAC-consistent	1937025694061704529	18014398509481984	--knapsack
+pb06-30-30-4.5.lp.xz	VAC-consistent	-98070356933973	17592186044416
+pb06-30-30-4.5.lp.xz	VAC-consistent	-53269524949	8589934592	--knapsack
+n3div36.lp.xz	VAC-consistent	940878010205537413	2251799813685248
+n3div36.lp.xz	VAC-consistent	1874256247384939633	4503599627370496	--knapsack
+pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	781713915	1048576
+pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	1564940285	2097152	--knapsack
+ba-rdc4-fibo.lp.xz	VAC-consistent	-5332059781671227	68719476736
+ba-rdc4-fibo.lp.xz	VAC-consistent	-5331988746141883	68719476736	--knapsack

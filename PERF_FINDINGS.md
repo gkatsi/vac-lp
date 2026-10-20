@@ -210,6 +210,27 @@ share of gated scans that force nothing, on rows with spread coefficients,
 bounds the significant-literal gate. Profile with learned rows on as well
 (`--cut-mode`): they add propagation load of their own.
 
+## 9. Knapsack step — off by default, with a trigger
+
+**Nothing to do here now.** The knapsack step of propagation (`--knapsack`) has
+been off by default since 66f9ebec: on the 2026-10-20 cluster sweep it bought 17
+PB25 bounds and cost 4, left MaxSAT 2024 identical, and cost 9–11 % of wall
+time (`NOTEBOOK.md`, "The knapsack step on the cluster corpora"). Its earlier
+MaxSAT gains had come from the misread knapsack dual that ed3de2ec fixed, and
+e5a44635 then moved both settings at once. A change elsewhere has flipped the
+verdict twice, so the step can become worth having again without any change to
+its own code.
+
+**Revisit after a change to propagation, the dual or conflict analysis**, or
+whenever the knapsack rows of `instances/regression/expected*.tsv` need
+re-pinning. Those rows pin seven PB instances on which the settings disagree,
+in both directions, with the step off and on; a change that moves the gap
+between the two shows up there first. That is the cheap signal; the verdict
+needs the sweep again: `experiments/2026-10-knapsack-off/recheck/deploy.sh`
+(commit first), then `fetch.sh … --clean` and `recheck/analyze.py`, and compare
+with `../summary.txt`, weighing bounds gained against wall time as the
+default-flip decision did.
+
 ## Recommended next experiment
 
 Item 4 — the largest single upper-bound cost, but it now buys bandwidth rather

@@ -67,5 +67,24 @@ problem.lp.xz	VAC-consistent	26828760299493427	181367424000	--upper-bound 200000
 # configurations and the path the default no longer runs. Both bounds are
 # VeriPB-verified (2026-10-20).
 #
+# The six instances after it are the cheapest others of the 21 in the PB25
+# evaluation corpus (pb-lp/) on which the dyadic cluster sweep of 2026-10-20
+# found the two settings disagree, in both directions (see expected.tsv). On
+# this backend the step leaves domset-mw19-19 and ba-rdc4-fibo unchanged; they
+# are pinned for the dyadic trajectory and kept here so the two manifests list
+# the same rows. All VeriPB-verified (2026-10-20).
+#
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	3811443735	2097152
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	16411901115	8388608	--knapsack
+domset-mw19-18.lp.xz	VAC-consistent	530625887790695219	5464011735000000
+domset-mw19-18.lp.xz	VAC-consistent	7034243724775640041	71373653288437500	--knapsack
+domset-mw19-19.lp.xz	VAC-consistent	312495078348200131	3201432609375000
+domset-mw19-19.lp.xz	VAC-consistent	312495078348200131	3201432609375000	--knapsack
+pb06-30-30-4.5.lp.xz	VAC-consistent	-1613	288
+pb06-30-30-4.5.lp.xz	VAC-consistent	-893	144	--knapsack
+n3div36.lp.xz	VAC-consistent	266780058533	536699520
+n3div36.lp.xz	VAC-consistent	612909524130831401	1257649879449600	--knapsack
+pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	781713915	1048576
+pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	1564940285	2097152	--knapsack
+ba-rdc4-fibo.lp.xz	VAC-consistent	-544430534518776449	6986723192064
+ba-rdc4-fibo.lp.xz	VAC-consistent	-544430534518776449	6986723192064	--knapsack

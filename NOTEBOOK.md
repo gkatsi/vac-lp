@@ -7823,6 +7823,17 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   The spread is 2.6× (2.2× before), inside the 3× band, so nothing is
   re-priced.
 
+  Guarding against the verdict flipping again: six more PB25 instances on
+  which the settings disagree (three each way: domset mw19_18 / mw19_19,
+  30:30:4.5, n3div36, layeredfan_down_r10, BA_RDC4 fibo 50null20) are pinned
+  off and on in both manifests, all 24 bounds VeriPB-verified
+  (`experiments/2026-10-knapsack-off/regression-pin2/`). The oracle cannot
+  tell the settings apart on mw19_19 and BA_RDC4. Two negative bounds among
+  them showed that `regression.sh` read a negative numerator as empty, so no
+  negative-bound row could ever pass; fixed. The sweep is kept as a re-check
+  in `recheck/` (PERF_FINDINGS item 9). The old `deploy.sh` must not be
+  reused: its `-nk` side is the default now, so it would compare off with off.
+
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
 Baseline: Dlask & Werner, JAIR 80 (2024), §6, the Max-SAT instantiation,

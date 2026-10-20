@@ -88,7 +88,7 @@ failed_names=()
 # Extract a JSON field via grep; the binary emits a flat object with no nesting
 # beyond the lower_bound num/den, so a targeted grep is sufficient and avoids a
 # jq dependency in the CI image.
-json_field() { grep -o "\"$2\":[0-9]*" <<<"$1" | head -1 | cut -d: -f2; }
+json_field() { grep -o "\"$2\":-\?[0-9]*" <<<"$1" | head -1 | cut -d: -f2; }
 
 while IFS=$'\t' read -r file stop num den args; do
     [[ -z "${file:-}" || "${file:0:1}" == "#" ]] && continue
