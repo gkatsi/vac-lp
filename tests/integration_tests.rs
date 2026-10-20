@@ -675,9 +675,9 @@ fn rows_called_quiet_deduce_nothing_on_the_fixtures() {
         let input = std::fs::read_to_string(path).unwrap();
         for cuts in [vac_lp::cuts::CutMode::Off, vac_lp::cuts::CutMode::Always] {
             // Open, and independent of the quiet sets: on the oracle backend
-            // with cutting planes this fixture abandons a projection whose
-            // offending columns no constraint introduced, and the abandon
-            // assertion fires.
+            // with cutting planes this fixture abandons a projection without
+            // blocking any constraint that introduced its offending columns,
+            // and the abandon assertion fires.
             if cfg!(not(feature = "dyadic"))
                 && cuts == vac_lp::cuts::CutMode::Always
                 && path.ends_with("ept-overflow.lp")
