@@ -1438,6 +1438,10 @@ struct QuietRows {
     /// with it off debug builds check that a row they call quiet deduces
     /// nothing when it runs.
     enabled: bool,
+    /// Whether the knapsack step runs ([`PropagationOptions::knapsack`]).
+    /// With it off every row's knapsack is quiet, and a projection, which
+    /// wakes only knapsacks, has nothing to wake.
+    knapsack_runs: bool,
 }
 
 impl QuietRows {
@@ -1452,6 +1456,7 @@ impl QuietRows {
             },
             le_rows: FixedBitSet::with_capacity(nc),
             enabled: true,
+            knapsack_runs: true,
         }
     }
 
@@ -2473,6 +2478,9 @@ impl RootClosureCache {
         ticks: &mut TickCounter,
     ) {
         crate::trace_scope!("quiet_wake");
+        if !self.quiet.knapsack_runs {
+            return;
+        }
         let mut entries: u64 = 0;
         for &j in dirty {
             for c in self.folded_csc.constraints_of(j) {
@@ -4101,6 +4109,7 @@ pub fn vac_with_stats(
     let mut root_cache =
         RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups);
     root_cache.quiet.enabled = propagation.quiet_rows;
+    root_cache.quiet.knapsack_runs = knapsack_propagation;
     let mut out_crisp = out_crisp;
     macro_rules! finish {
         ($reason:expr) => {{

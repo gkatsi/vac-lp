@@ -1864,18 +1864,16 @@ impl Solver {
         self.verify_dual_each_iteration = enabled;
     }
 
-    /// Enable or disable the knapsack step of propagation (§7.2). Default on.
+    /// Enable or disable the knapsack step of propagation (§7.2). Default off.
     ///
     /// With it off, bound consistency is the only propagator. No conflict is
     /// lost outright: a row the knapsack would have priced above the threshold
     /// fails bound consistency once theta has fallen far enough to fix its
     /// cheap literals away, so the conflict arrives at a later theta level.
-    ///
-    /// Measurement switch, not part of the replayable API surface: it is not
-    /// written to the API trace, because the trace exists for the fuzzer to
-    /// replay and minimize the programs it generates, and the generator does
-    /// not emit this one.
+    /// On the corpora measured the step raises few bounds for about a tenth of
+    /// the wall time (NOTEBOOK.md, "The knapsack step on the cluster corpora").
     pub fn set_knapsack_propagation(&mut self, enabled: bool) {
+        self.record_api_call(TraceRecord::SetKnapsackPropagation { enabled });
         self.knapsack_propagation = enabled;
     }
 

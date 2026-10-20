@@ -153,6 +153,7 @@ fn choose_action(
     choices.extend([9; 3]);
     choices.extend([12; 3]);
     choices.extend([13; 3]);
+    choices.extend([14; 3]);
     // A table needs at least two new tuple indicators. The incumbent lane is
     // left out: the solver extends the incumbent over new columns with 0, and
     // a table's marginalization rows can need a 1 there.
@@ -242,6 +243,11 @@ fn choose_action(
         // that is not, where the schedule falls back to the reduced-cost jump.
         13 => TraceRecord::SetThetaDivisor {
             value: [2, 4, 8, 10][rng.index(4)],
+        },
+        // The step is off by default, so `true` is the state-changing case;
+        // `false` switches it off again for the solves that follow.
+        14 => TraceRecord::SetKnapsackPropagation {
+            enabled: rng.index(4) != 0,
         },
         _ => unreachable!(),
     }]

@@ -638,7 +638,8 @@ End
 /// the reduced costs in row 2, which has no seed and no fixed entry: unless
 /// the projection takes the row out of the knapsack quiet set, the row is
 /// skipped while its knapsack can deduce. The columns in no row are part of
-/// the instance; without them the trajectory never reaches that state.
+/// the instance; without them the trajectory never reaches that state. The
+/// knapsack step is off by default, and with it off nothing can wake.
 #[cfg(debug_assertions)]
 #[test]
 fn a_projection_wakes_the_rows_whose_reduced_costs_it_changes() {
@@ -660,12 +661,14 @@ Bounds
 End
 ";
     let mut s = Solver::from_model_with_budget(parse_fixture_lp(INPUT), u64::MAX);
+    s.set_knapsack_propagation(true);
     s.set_quiet_rows(false);
     assert_eq!(s.solve(), SolveResult::VACConsistent);
 }
 
 /// The same check over every fixture, with and without cutting-planes
-/// analysis, whose learned rows join the instance during the run.
+/// analysis, whose learned rows join the instance during the run, and with
+/// and without the knapsack step.
 #[cfg(debug_assertions)]
 #[test]
 fn rows_called_quiet_deduce_nothing_on_the_fixtures() {
@@ -678,10 +681,13 @@ fn rows_called_quiet_deduce_nothing_on_the_fixtures() {
     for path in &files {
         let input = std::fs::read_to_string(path).unwrap();
         for cuts in [vac_lp::cuts::CutMode::Off, vac_lp::cuts::CutMode::Always] {
-            let mut s = Solver::from_model_with_budget(parse_fixture_lp(&input), u64::MAX);
-            s.set_quiet_rows(false);
-            s.set_cut_mode(cuts);
-            s.solve();
+            for knapsack in [false, true] {
+                let mut s = Solver::from_model_with_budget(parse_fixture_lp(&input), u64::MAX);
+                s.set_knapsack_propagation(knapsack);
+                s.set_quiet_rows(false);
+                s.set_cut_mode(cuts);
+                s.solve();
+            }
         }
     }
 }

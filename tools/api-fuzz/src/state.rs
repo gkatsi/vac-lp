@@ -411,6 +411,7 @@ impl ModelState {
             TraceRecord::SetFoldMin { .. }
             | TraceRecord::SetTolerance { .. }
             | TraceRecord::SetThetaDivisor { .. }
+            | TraceRecord::SetKnapsackPropagation { .. }
             | TraceRecord::SetRestart { .. }
             | TraceRecord::SetVerifyDualEachIteration { .. }
             | TraceRecord::SetCollectCertificate { .. } => {}

@@ -720,6 +720,9 @@ fn apply_solver_action(
             solver.set_tolerance(parse_rational(value, action_index)?);
         }
         TraceRecord::SetThetaDivisor { value } => solver.set_theta_divisor(*value),
+        TraceRecord::SetKnapsackPropagation { enabled } => {
+            solver.set_knapsack_propagation(*enabled);
+        }
         TraceRecord::SetRestart {
             enabled,
             min_gain,

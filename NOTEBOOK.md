@@ -7798,6 +7798,24 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   is still accepted). The tests, the fixtures and both regression manifests
   are unchanged: no regression instance depends on the step.
 
+  What switching it off left behind, and how it was closed:
+  - Two quiet-row tests ran with the step off and so checked nothing: the
+    projection-wake test now turns it on (and fails again with the wake
+    removed), and the fixture sweep runs with it on and off.
+  - With the step off a projection still woke the knapsack quiet set, paying
+    a walk over every column it changed to schedule rows whose knapsack never
+    runs. It now wakes nothing. Ticks drop; no bound in the tests or either
+    manifest moved.
+  - The API fuzzer never turned the step on (it was not in the API trace).
+    `SetKnapsackPropagation` is now a trace action the generator emits; 10
+    minutes per backend: about 88k runs, 3.0M solves, each with a
+    VeriPB-checked proof, 0 failures, 15/15 action kinds.
+  - No regression instance depends on the step: with `--knapsack` every row
+    gives the same bound on both backends, ticks up 0.3–2 %. Added PB24
+    pebbling `layeredfan_up_r22_c44_a5` (27 KB, ~1 s), pinned at 1817.4 by
+    default and 1956.5 with `--knapsack` on both backends, both bounds
+    VeriPB-verified.
+
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
 Baseline: Dlask & Werner, JAIR 80 (2024), §6, the Max-SAT instantiation,

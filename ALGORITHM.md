@@ -542,6 +542,11 @@ most passes end in a conflict at bound consistency, which leaves such an offer
 unused. It is not made at all when the row's cached witness (above) still
 proves the knapsack inert; that row is then quiet.
 
+All of the knapsack's half applies only with the step on (`--knapsack`). In
+the default configuration every row's knapsack is quiet, a projection wakes
+nothing, and the scan schedules a row for its seeds, its `≤` side or its bound
+consistency alone.
+
 The quiet sets can be ignored (`Solver::set_quiet_rows`, `--no-quiet-rows`):
 they are still kept, but every row is scheduled every pass. That is not
 neutral, since a row the scan queues runs earlier than a fixing in it would

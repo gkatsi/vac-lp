@@ -61,3 +61,14 @@ judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	422	1	--upper-bound 426
 problem.lp.xz	VAC-consistent	40654038211219889	274877906944	--upper-bound 148000
 problem.lp.xz	VAC-consistent	81319276506563223	549755813888	--upper-bound 150000
 problem.lp.xz	VAC-consistent	81327090673119931	549755813888	--upper-bound 200000
+#
+# ── Knapsack rows ───────────────────────────────────────────────────────────
+#
+# The knapsack step of propagation is off by default, and no row above
+# depends on it. PB24 linearized pebbling (layeredfan_up_r22_c44_a5) does:
+# the step takes its bound from 1817.4 to 1956.5, so the pair pins both
+# configurations and the path the default no longer runs. Both bounds are
+# VeriPB-verified (2026-10-20).
+#
+pebbling-layeredfan-r22.lp.xz	VAC-consistent	3811443735	2097152
+pebbling-layeredfan-r22.lp.xz	VAC-consistent	16411901115	8388608	--knapsack

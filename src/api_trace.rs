@@ -190,6 +190,10 @@ pub enum TraceRecord {
     SetThetaDivisor {
         value: i64,
     },
+    /// Whether the knapsack step of propagation runs (off by default).
+    SetKnapsackPropagation {
+        enabled: bool,
+    },
     /// Restart policy of the theta schedule. With `enabled` false the other
     /// fields are ignored; `min_gain` is a rational string, absent for the
     /// convergence tolerance; `max_ratio` is absent for no cap.
@@ -513,6 +517,9 @@ fn replay_record(
         TraceRecord::SetFoldMin { value } => solver.set_fold_min(*value),
         TraceRecord::SetTolerance { value } => solver.set_tolerance(parse_rational(value)?),
         TraceRecord::SetThetaDivisor { value } => solver.set_theta_divisor(*value),
+        TraceRecord::SetKnapsackPropagation { enabled } => {
+            solver.set_knapsack_propagation(*enabled);
+        }
         TraceRecord::SetRestart {
             enabled,
             min_gain,
