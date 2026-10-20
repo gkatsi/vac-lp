@@ -29,8 +29,9 @@ every flag set in CONFIGS on every binary, each with a tick budget
 Running out of ticks is not a failure. Without an upper bound VAC cannot stop
 on every infeasible LP: its propagation detects integer infeasibility, not LP
 infeasibility, and where it cannot refute the instance the dual is unbounded
-and the bound grows without end (as under --pure-lp, which skips the
-propagation at the root). A bound below the optimum is not a failure either,
+(as under --pure-lp, which skips the propagation at the root). The solver
+stops once the bound passes the objective's range over the box, but a dual
+can also approach a value below it and never get there. A bound below the optimum is not a failure either,
 so this checks soundness only in
 the direction enumeration can refute; certifying a bound is VeriPB's job
 (`--prooflog`). Each failure is saved as DIR/<seed>-<i>.lp with a .txt

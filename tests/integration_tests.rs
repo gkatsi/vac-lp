@@ -332,9 +332,13 @@ fn regression_test_instances_match_expected_bounds() {
             // (366210216604/91552734375 before). This bound converges on 4 from
             // below through fifths, so the tolerance gives up the last few
             // 1e-6 of a bound that was never going to reach it. Same ceiling.
+            // Re-pinned a fourth time when the solver began stopping once the
+            // bound passes the objective's range: the objective is `2a`, so
+            // a bound of 4 already proved the instance infeasible (which it
+            // is, as an LP), and the solve now stops on passing 2.
             "non-blocked-abandoned-ept.lp",
-            SolveResult::VACConsistent,
-            rat(610350972676, 152587890625),
+            SolveResult::Infeasible,
+            rat(12, 5),
         ),
         (
             "prooflog-bc-forced-and-rc-fixed.lp",

@@ -342,6 +342,22 @@ Stopping early only forgoes improvement. The bound remains a valid lower bound
 at any tolerance, and the dual that certifies it remains feasible — it is simply
 a less optimal dual.
 
+### 6.5 A Bound Past the Objective's Range
+
+No 0/1 point has an objective above `U = Σ_j max(c_j, 0)`, so a lower bound
+above `U` proves that none is feasible. Internally this is `δ_∅ > Σ_j |c_j|`
+(§5.3). F∅IC tests it after each row step that raises the bound, and the VAC
+loop at the start of every pass, which follows each step; either stops with
+`InfeasibilitySource::ObjectiveBox`.
+
+The test matters when the LP relaxation is infeasible and nothing else ends
+the solve. Neither propagation nor the upper bound can stop it in `--pure-lp`,
+and the dual is then unbounded: F∅IC's coordinate ascent raises the bound
+without limit, typically cycling through the same rows with a fixed gain per
+cycle, so it would otherwise run to the tick budget. A dual that approaches a
+finite value below `U` instead still does (NOTEBOOK.md, "Stopping at the
+objective's range").
+
 ## 7. Propagation
 
 Propagation on a constraint has two logically distinct parts.

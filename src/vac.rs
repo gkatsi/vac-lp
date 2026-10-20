@@ -97,6 +97,10 @@ pub enum InfeasibilitySource {
     /// infeasible. The refutation is a Farkas dual-ray living in the transient
     /// conflict direction, which RUP cannot replay — not emittable as `rup`.
     ElementaryProjection,
+    /// The bound exceeds the largest objective value over the box, `Σ_j
+    /// max(c_j, 0)`: the current multipliers prove that no 0/1 point is
+    /// feasible. The proof derives the lower bound and refutes it by `rup`.
+    ObjectiveBox,
 }
 
 /// Why `vac` stopped.
@@ -240,6 +244,23 @@ pub struct VacStats {
 fn to_r(x: ActiveScalar) -> Rational {
     x.to_rational()
         .expect("active scalar value fits in Ratio<i64>")
+}
+
+/// `Σ_j |c_j|`, the largest value `δ_∅` can take while some 0/1 point is
+/// feasible: the objective is at most `Σ_j max(c_j, 0)` over the box, and the
+/// reported bound is `δ_∅ + Σ_j min(c_j, 0)`. `None` when the sum overflows.
+pub(crate) fn objective_box(obj: &[i64]) -> Option<ActiveScalar> {
+    obj.iter()
+        .try_fold(0i64, |acc, &c| acc.checked_add(c.checked_abs()?))
+        .map(<ActiveScalar as Scalar>::from_int)
+}
+
+/// Whether `δ_∅` has passed [`objective_box`], proving the problem infeasible.
+/// Without an upper bound this is the only way an LP-infeasible problem whose
+/// dual F∅IC or the VAC loop drives without limit can stop.
+#[inline]
+fn exceeds_box(rc: &ReducedCosts, objective_box: Option<ActiveScalar>) -> bool {
+    objective_box.is_some_and(|b| rc.delta_zero() > b)
 }
 
 /// `Rational` zero, disambiguated from `Scalar::zero` (both traits are in scope).
@@ -2973,6 +2994,10 @@ pub enum ProofGoal<'a> {
         /// The full converged BC-forced closure (the emitter decides whether to
         /// fold it or floor every variable).
         bc_closure: &'a [Option<bool>],
+        /// The bound exceeds the objective's range over the box
+        /// ([`InfeasibilitySource::ObjectiveBox`]): follow the derived bound
+        /// with a `rup` contradiction and conclude infeasibility.
+        refute: bool,
     },
     /// Certify infeasibility. With `farkas_ray` `None` (a bound-consistency
     /// conflict), terminate with a `rup` contradiction — VeriPB replays the same
@@ -3224,6 +3249,42 @@ impl From<io::Error> for ProofEmitError {
     fn from(e: io::Error) -> Self {
         ProofEmitError::Io(e)
     }
+}
+
+/// Close an infeasibility refutation whose contradiction has been derived.
+///
+/// A ub-dependent refutation (rc-fixings rest on the unchecked `obj <= ub-1`
+/// axiom) refutes `obj <= ub-1`, i.e. certifies the lower bound `obj >= ub`. A
+/// ub-independent one (no axiom) is unconditional infeasibility, optimum +∞.
+/// `used_axiom ⇔ ub.is_some()`.
+fn conclude_infeasible(
+    w: &mut crate::prooflog::PbpWriter<'_>,
+    ub: Option<Rational>,
+    objective_offset: i64,
+    used_axiom: bool,
+    logged_solution: bool,
+) -> Result<ProofSummary, ProofEmitError> {
+    use num_bigint::BigInt;
+    use num_traits::Zero;
+    w.raw("output NONE;")?;
+    let lb = match ub {
+        Some(u) => {
+            let lb = BigInt::from(*u.numer()) + objective_offset;
+            w.raw(&format!("conclusion BOUNDS {lb} INF;"))?;
+            lb
+        }
+        None => {
+            w.raw("conclusion BOUNDS INF INF;")?;
+            BigInt::zero()
+        }
+    };
+    w.raw("end pseudo-Boolean proof;")?;
+    Ok(ProofSummary {
+        used_unchecked_axiom: used_axiom,
+        logged_solution,
+        lower_bound: lb,
+        infeasible: true,
+    })
 }
 
 /// Emit an OPB 0/1 ILP and a VeriPB (`.pbp`) cutting-planes proof of the lower
@@ -3619,11 +3680,12 @@ pub fn emit_prooflog(
     // from the converged dual; the Infeasible goal instead closes with a `rup`
     // contradiction — VeriPB replays the same integer unit propagation (RUP ⊇ our
     // BC) over those fixings and the rows to reach the empty clause.
-    let (final_bound, bc_closure): (Rational, &[Option<bool>]) = match goal {
+    let (final_bound, bc_closure, refute): (Rational, &[Option<bool>], bool) = match goal {
         ProofGoal::Bound {
             final_bound,
             bc_closure,
-        } => (final_bound, bc_closure),
+            refute,
+        } => (final_bound, bc_closure, refute),
         ProofGoal::Infeasible { farkas_ray } => {
             match farkas_ray {
                 // Elementary-projection (LP) conflict: the ray is a non-negative
@@ -3694,29 +3756,7 @@ pub fn emit_prooflog(
                     w.rup(">= 1")?;
                 }
             }
-            w.raw("output NONE;")?;
-            // A ub-dependent conflict (rc-fixings rest on the unchecked `obj <=
-            // ub-1` axiom) refutes `obj <= ub-1`, i.e. certifies the lower bound
-            // `obj >= ub`. A ub-independent conflict (no axiom) is unconditional
-            // infeasibility, optimum +∞. `used_axiom ⇔ ub.is_some()`.
-            let lb = match ub {
-                Some(u) => {
-                    let lb = BigInt::from(*u.numer()) + objective_offset;
-                    w.raw(&format!("conclusion BOUNDS {lb} INF;"))?;
-                    lb
-                }
-                None => {
-                    w.raw("conclusion BOUNDS INF INF;")?;
-                    BigInt::zero()
-                }
-            };
-            w.raw("end pseudo-Boolean proof;")?;
-            return Ok(ProofSummary {
-                used_unchecked_axiom: used_axiom,
-                logged_solution,
-                lower_bound: lb,
-                infeasible: true,
-            });
+            return conclude_infeasible(&mut w, ub, objective_offset, used_axiom, logged_solution);
         }
     };
 
@@ -3884,6 +3924,13 @@ pub fn emit_prooflog(
         let prog = b.finish(Some(&d));
         w.pol(&prog)?;
     }
+    // A bound past the objective's range over the box: the derived constraint
+    // has a right-hand side above its coefficient sum, so it propagates to a
+    // contradiction on its own.
+    if refute {
+        w.rup(">= 1")?;
+        return conclude_infeasible(&mut w, ub, objective_offset, used_axiom, logged_solution);
+    }
 
     w.raw("output NONE;")?;
     w.raw(&format!("conclusion BOUNDS {lb} INF;"))?;
@@ -4015,6 +4062,9 @@ pub fn vac_with_stats(
     // (the closure is built empty, see `rebuild_BC_closure`). Together these leave
     // δ_∅ a pure LP-dual bound the terminal `verify_dual` can reconstruct exactly.
     let upper_bound = if pure_lp { None } else { upper_bound };
+    // The objective's range over the box: a bound past it proves infeasibility,
+    // with or without an upper bound.
+    let obj_box = objective_box(problem.obj);
 
     // Build rc_fixed_set from the incoming rc_fixed list.
     let mut rc_fixed_set: Vec<Option<bool>> = vec![None; nv];
@@ -4078,6 +4128,13 @@ pub fn vac_with_stats(
             }
             return $reason;
         }};
+    }
+    macro_rules! stop_past_box {
+        () => {
+            if exceeds_box(rc, obj_box) {
+                finish!(StopReason::Infeasible(InfeasibilitySource::ObjectiveBox));
+            }
+        };
     }
     // The root closure length the families last saw
     // ([`Propagators::root_closure_changed`]); it only grows.
@@ -4189,13 +4246,14 @@ pub fn vac_with_stats(
         &mut rc_fixed_set,
         rc_fixed,
         verify_dual_each_iteration,
-        pure_lp,
+        obj_box,
         &mut queue,
         true,
         tolerance,
         stats,
         cert,
     );
+    stop_past_box!();
 
     // Close the loop between F∅IC and bound consistency at the root. F∅IC's
     // steps raise the bound and so fix more columns by reduced cost; the
@@ -4239,13 +4297,14 @@ pub fn vac_with_stats(
             &mut rc_fixed_set,
             rc_fixed,
             verify_dual_each_iteration,
-            pure_lp,
+            obj_box,
             &mut queue,
             false,
             tolerance,
             stats,
             cert,
         );
+        stop_past_box!();
     }
     if ticks.budget_exceeded() {
         finish!(StopReason::BudgetExhausted);
@@ -4296,6 +4355,7 @@ pub fn vac_with_stats(
                 crate::trace_scope!("vac_pass");
                 // The bound this pass starts from, to measure what a step gained.
                 let step_entry_bound = to_r(rc.delta_zero());
+                stop_past_box!();
                 if ticks.budget_exceeded() {
                     finish!(StopReason::BudgetExhausted);
                 }
@@ -5357,9 +5417,7 @@ pub fn foic(
         rc_fixed_set,
         rc_fixed,
         verify_dual_each_iteration,
-        // Public `foic` has no pure-LP plumbing; per-pass verification is a no-op
-        // here (it requires pure-LP). `vac_with_stats` drives the real check.
-        false,
+        objective_box(obj),
         &mut queue,
         true,
         DEFAULT_TOLERANCE,
@@ -5399,7 +5457,7 @@ pub fn foic_with_stats(
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
     verify_dual_each_iteration: bool,
-    _pure_lp: bool,
+    objective_box: Option<ActiveScalar>,
     queue: &mut PropQueue,
     schedule_all: bool,
     tolerance: Rational,
@@ -5440,6 +5498,10 @@ pub fn foic_with_stats(
             // `rc` is a consistent dual here: this constraint's δ_∅/slacks are
             // committed and any fixings made inside used exactly these values.
             cert.record(rc, matrix.num_constraints(), rc_fixed);
+            // The caller stops as infeasible (`InfeasibilitySource::ObjectiveBox`).
+            if exceeds_box(rc, objective_box) {
+                return;
+            }
             // An unrepresentable gain counts as real progress, as in
             // `step_gain_is_negligible`.
             let moved = checked_add_wide(to_r(rc.delta_zero()), -to_r(entry))

@@ -2424,7 +2424,10 @@ impl Solver {
         // LP conflict but no ray was recorded, the provenance is missing and a
         // faithful proof cannot be rendered, so decline rather than emit a wrong
         // one.
-        if self.last_result == SolveResult::Infeasible {
+        // A bound past the objective's range over the box is refuted by the
+        // derived bound itself, below.
+        let past_box = self.last_infeasibility_source == Some(InfeasibilitySource::ObjectiveBox);
+        if self.last_result == SolveResult::Infeasible && !past_box {
             let farkas_ray = match self.last_infeasibility_source {
                 Some(InfeasibilitySource::BoundConsistency) => None,
                 Some(InfeasibilitySource::ElementaryProjection) => {
@@ -2433,7 +2436,9 @@ impl Solver {
                         None => return Err(ProofLogError::Infeasible),
                     }
                 }
-                None => return Err(ProofLogError::Infeasible),
+                Some(InfeasibilitySource::ObjectiveBox) | None => {
+                    return Err(ProofLogError::Infeasible);
+                }
             };
             let effective_obj = self.effective_objective();
             let var_index = build_csc(&self.matrix, self.obj.len());
@@ -2489,6 +2494,7 @@ impl Solver {
             ProofGoal::Bound {
                 final_bound: self.lower_bound(),
                 bc_closure: &self.bc_closure,
+                refute: past_box,
             },
             opb,
             pbp,

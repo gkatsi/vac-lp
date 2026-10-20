@@ -6,8 +6,9 @@
 
 - an OPB 0/1 ILP (`.opb`) containing the original objective and constraints;
 - a VeriPB proof (`.pbp`) certifying the reported lower bound, or certifying
-  infeasibility — a `rup` contradiction for a bound-consistency conflict, or a
-  single Farkas `pol` for an elementary-projection (LP) conflict.
+  infeasibility — a `rup` contradiction for a bound-consistency conflict, a
+  single Farkas `pol` for an elementary-projection (LP) conflict, or the derived
+  lower bound and a `rup` when the bound passes the objective's range.
 
 The public entry point is `Solver::write_prooflog`; the CLI exposes it through
 `--prooflog`, `--proof-opb`, and `--proof-pbp`. The proof emitter is implemented
@@ -257,6 +258,12 @@ The solver captures the ray at the conflict site (`CertLog::record_farkas_ray`)
 rather than reconstructing it in the emitter; the emitter only logs it, and
 VeriPB checks it. Emitting a claim VeriPB might reject is deliberate: declining
 would mask a bug on this path (see Engineering Principles).
+
+An `InfeasibilitySource::ObjectiveBox` stop (the bound passed `Σ_j max(c_j, 0)`,
+ALGORITHM.md §6.5) has no ray to log; the converged dual is the certificate.
+The emitter derives the lower bound exactly as for a feasible run
+(`ProofGoal::Bound` with `refute`), and that constraint's right-hand side
+exceeds the sum of its coefficients, so a `rup >= 1` follows from it alone.
 
 ## Engineering Principles
 

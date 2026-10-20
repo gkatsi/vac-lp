@@ -1526,3 +1526,41 @@ fn proof_tracer_receives_checkable_learned_rows_in(mode: CutMode) {
     assert_eq!(traced.borrow().learned.len(), 2 * n);
     assert_eq!(traced.borrow().learned[2 * n - 1].0.0 as usize, 1 + 2 * n);
 }
+
+#[test]
+fn prooflog_infeasible_past_the_objective_box() {
+    // LP-infeasible (row 0 forces every variable to 0, row 2 then fails), but
+    // without bound consistency or an upper bound nothing proves it: F∅IC's
+    // coordinate ascent raises the bound without limit. Once the bound passes
+    // `Σ max(c_j, 0) = 5`, the largest objective over the box, the solver stops
+    // as infeasible, and the derived bound refutes itself.
+    let mut s = Solver::with_budget(1_000_000);
+    let x: Vec<_> = [-4, 2, 3]
+        .iter()
+        .map(|&c| s.add_variable(c).unwrap())
+        .collect();
+    s.add_constraint(&[(x[0], -1), (x[1], -1), (x[2], -2)], 0, false)
+        .unwrap();
+    s.add_constraint(&[(x[0], 2), (x[1], 2), (x[2], 3)], 3, false)
+        .unwrap();
+    s.add_constraint(&[(x[0], 2), (x[1], -2)], 1, true).unwrap();
+    s.set_pure_lp(true);
+    s.set_collect_certificate(true);
+    assert_eq!(s.solve(), vac_lp::solver::SolveResult::Infeasible);
+    assert_eq!(
+        s.infeasibility_source(),
+        Some(vac_lp::vac::InfeasibilitySource::ObjectiveBox)
+    );
+    assert!(s.lower_bound() > r(5));
+
+    let mut opb = Vec::new();
+    let mut pbp = Vec::new();
+    let summary = s.write_prooflog(&mut opb, &mut pbp).expect("prooflog");
+    assert!(summary.infeasible);
+    let opb = String::from_utf8(opb).unwrap();
+    let pbp = String::from_utf8(pbp).unwrap();
+    assert!(pbp.contains("conclusion BOUNDS INF INF"), "{pbp}");
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify:\n{opb}\n---\n{pbp}");
+    }
+}

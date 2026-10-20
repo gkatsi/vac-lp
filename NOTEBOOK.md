@@ -7722,6 +7722,30 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   `200000` (147924.889 → 147924.912) moved with 96a42f6d's tick charges
   (restarts read ticks; bisected); both new bounds VeriPB-verified with the
   upper bound as an unchecked assumption. The dyadic manifest was unaffected.
+- **Stopping at the objective's range (2026-10-20).** A bound above
+  `U = Σ_j max(c_j, 0)` proves infeasibility (ALGORITHM.md §6.5); F∅IC and the
+  VAC loop now stop there with `InfeasibilitySource::ObjectiveBox`, in every
+  mode. Before building it, an experiment
+  (`experiments/2026-10-quiet-rows/box-ub/`) generated 3477 LP-infeasible
+  random instances. Default and cut mode never exhausted a 10^6-tick budget
+  (propagation refutes them at the root). `--pure-lp` did on 169: 167 in F∅IC,
+  2 in the VAC loop. The bound crossed `U` on 167 of them, at a median 1319
+  ticks (p90 5830, max 59167). The other 2 approach a value below `U` (25.9
+  against 27, 17.0 against 24) and still run to the budget. A snapshot test on
+  F∅IC's period instead would only fire when the cycle lines up with the
+  snapshots, and VAC's directions need not cycle at all, so the box test was
+  preferred: the instances that matter here carry a non-trivial bound.
+  With the check, all 167 stop as infeasible, and each refutation is
+  VeriPB-verified (`BOUNDS INF INF`). The proof derives the lower bound as for
+  a feasible run; its right-hand side exceeds its coefficient sum, so `rup >= 1`
+  follows. Another 208 `--pure-lp` runs that had ended VAC-consistent, with a
+  bound already above `U`, now report infeasible. On infeasible runs the
+  reported bound changes when the box stops them earlier. On the rest, nothing
+  moved: no VAC-consistent run changed its bound. The regression manifests
+  are unchanged on both backends. One oracle fixture moved:
+  `non-blocked-abandoned-ept.lp` (objective `2a`, LP-infeasible) had been
+  pinned VAC-consistent at a bound converging on 4, twice its objective's
+  range; it is now infeasible at 12/5.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
