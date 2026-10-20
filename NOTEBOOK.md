@@ -7682,10 +7682,45 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
     the restart wake (ea15f984) removed: 0 of 12 000 random instances at
     four tolerances.
   - Found on the way: conflict analysis's count of nonzero row multipliers
-    underflowed (a0fa80a5; a diagnostic only). Open, and on e36eeb0c
-    already: the oracle backend with `--cut-mode always` on
-    `ept-overflow.lp` trips the EPT-abandon assertion ("did not newly block
-    any introducing constraint"), reason family 1 (slack rows).
+    underflowed (a0fa80a5; a diagnostic only). The oracle backend with
+    `--cut-mode always` on `ept-overflow.lp` tripped the EPT-abandon
+    assertion ("did not newly block any introducing constraint"); fixed
+    below.
+- **Slack rows let blocked rows into directions (2026-10-20, b0ebeb42,
+  594f10b6; `experiments/2026-10-quiet-rows/{ept-abandon,gneg}/`).**
+  - The abandon: learned row C181's slack form reads the slacks of C178 and
+    C119 at their `≤`-side allowance (0 inside the level), so its conflict
+    is explained by `k·S − g·C178 − g·C119`. A projection abandoned for
+    C178's columns blocked C178, but the instance checked only its own row,
+    read the allowance again, rebuilt the identical direction, and nothing
+    was left to block. A blocked row's slack is now read at the bound its
+    literals imply. PB25 cut mode: bit-identical, ticks included.
+  - Same reasoning, `g_i < 0`: the implied lower bound was clamped at 0, but
+    `s_i ≥ 0` is row `i`'s own `≥` side, so reading 0 above what the literals
+    imply used the row without putting it in the explanation (`k·S` alone
+    need not be violated). Unclamped, the bit is set and the row added. Cut
+    mode: PB25 412/413 identical, fir07_trarea_ac −0.15 (same ⌈δ_∅⌉); MaxSAT
+    2024 508/510 identical, css-refactoring_wt-archlinux +53.7,
+    upgradeability_wt-rand653_l2 +146. All three VeriPB-verified. The case
+    is rare: slack forms with negative slack coefficients are few.
+- **Random instances under debug assertions (2026-10-20, 7ff0f036).**
+  `scripts/random_debug.py` with the `release-debug` profile, now a scheduled
+  CI job. Its first 10 minutes (1467 instances × 9 flag sets × 2 backends)
+  found, all under `--pure-lp`: an `i64` overflow in the representable-step
+  search's midpoint (b0e04d63; release builds wrapped to a negative probe),
+  and no termination on LP-infeasible instances. The latter is F∅IC:
+  coordinate ascent on an unbounded dual. On a 4-column instance the dual
+  cycles with period 4 rounds, the row multipliers advancing by the same
+  `Δy` each cycle (δ_∅ +40), the column reduced costs repeating except one
+  that grows; that `Δy` is a Farkas ray of the box-constrained LP
+  (`Δyᵀb − Σ_j max((ΔyᵀA)_j, 0) > 0`). Default mode refutes these at the
+  root by propagation, but LP infeasibility that propagation cannot refute
+  has no stopping rule without an upper bound, so the script gives every run
+  a tick budget and accepts exhausting it.
+- **`expected-rational.tsv` is stale since 96a42f6d.** The oracle's
+  `problem.lp` bounds at `--upper-bound 148000` and `200000` moved with that
+  commit's tick charges (restarts read ticks) and were not re-pinned;
+  bisected 2026-10-20. The dyadic manifest passes.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 

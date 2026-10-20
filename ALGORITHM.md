@@ -1296,9 +1296,11 @@ one of its slacks; it does not run in the root closure, where `R` deduces
 nothing `S` does not.
 
 Its explanation is the combination `d·S − Σ g_i·row_i` over the slacks read at
-an explicit bound (the allowance or a trail bound), recorded as a mask in the
-propagation; a slack read at its implied bound is the substitution, already in
-`S`. A subtracted row is a negative weight on an inequality, which in a
+an explicit bound (the allowance, a trail bound, or the lower bound 0 when the
+literals imply less, since `s_i ≥ 0` is row `i`'s own `≥` side), recorded as a
+mask in the propagation; a slack read at its implied bound is the
+substitution, already in `S`. A slack whose row is blocked is read at its
+implied bound only, so a blocked row does not enter an explanation through `R`. A subtracted row is a negative weight on an inequality, which in a
 direction is a positive slack coefficient: the allowance's step cap. LP
 analysis meets a slack bound on the trail as it meets a literal: when the
 direction's coefficient `σ` on that slack has the sign the bound damages
