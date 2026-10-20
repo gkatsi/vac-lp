@@ -3973,8 +3973,9 @@ pub fn vac(
     )
 }
 
-/// Which optional propagation steps the main loop runs. Both are on by
-/// default; turning one off is a measurement switch.
+/// Which optional propagation steps the main loop runs. The knapsack step is
+/// off by default; the others are on, and turning one off is a measurement
+/// switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PropagationOptions {
     /// The knapsack step of propagation (§7.2).
@@ -4000,7 +4001,7 @@ pub struct PropagationOptions {
 impl Default for PropagationOptions {
     fn default() -> Self {
         Self {
-            knapsack: true,
+            knapsack: false,
             replay: true,
             cuts: CutMode::Off,
             linear_cuts: true,

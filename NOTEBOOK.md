@@ -2105,6 +2105,9 @@ budget was parked as good enough, and it is the trigger that section named.
 
 ### Two new corpora, and what they said about switching the step off
 
+(Superseded for MaxSAT 2024 since ed3de2ec: see "The knapsack step on the
+cluster corpora" below.)
+
 The MaxSAT trio and the 13 active MIPLIB rows are too thin to decide whether the
 knapsack step earns its keep, and both under-represent non-unit coefficients. Two
 larger corpora were built (`scripts/opb2lp.py`, `scripts/wcnf2lp.py`; symlinked
@@ -7746,6 +7749,54 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   `non-blocked-abandoned-ept.lp` (objective `2a`, LP-infeasible) had been
   pinned VAC-consistent at a bound converging on 4, twice its objective's
   range; it is now infeasible at 12/5.
+- **The knapsack step on the cluster corpora (2026-10-20, b78b975a-dirty).**
+  `default`, `--no-knapsack`, `--cut-mode always` and both together, 600 s each,
+  on the LP corpus (PB + MaxSAT 2024, 923), MSE18 (1189) and evalgm WCSP
+  (2581). Each corpus ran twice with the configurations in opposite orders,
+  and times are the mean of the two. Converged bounds agreed between the two
+  runs everywhere. Bounds are compared where all four runs finished; times
+  only where one side took at least 1 s
+  (`experiments/2026-10-knapsack-off/analyze.py`, `summary.txt`).
+
+  | corpus, mode | n | bound same / on higher / off higher | ⌈bound⌉ on / off higher | time off/on (geomean) | ticks off/on |
+  |---|---:|---|---|---:|---:|
+  | LP, default | 920 | 899 / 17 / 4 | 10 / 2 | 0.891 | 0.966 |
+  | LP, cut | 905 | 829 / 42 / 34 | 33 / 23 | 0.958 | 0.973 |
+  | MSE18, default | 1150 | 1149 / 0 / 1 | 0 / 0 | 0.909 | 0.974 |
+  | MSE18, cut | 1166 | 1097 / 28 / 41 | 23 / 23 | 0.962 | 0.983 |
+  | WCSP, default | 2523 | 2523 / 0 / 0 | 0 / 0 | 0.989 | 1.000 |
+  | WCSP, cut | 2365 | 2294 / 4 / 67 | 4 / 41 | 1.000 | 1.000 |
+
+  In default mode the step costs about 10% of wall time on LP and MSE18 and buys
+  bound only on LP. There it raises 17 bounds and lowers 4, and the largest
+  gains are on PB24 pebbling (`layeredfan_up_r22_c44_a5` 1817.4 → 1956.5). On
+  MSE18 it changes one bound by under 1e-4. On WCSP it is inert (ticks
+  identical). In cut mode the trajectories diverge both ways, roughly evenly on
+  LP and MSE18; on WCSP, turning the step off raises 67 bounds and lowers 4.
+  Time ratios on single instances range from ×0.07 to ×7.6 there, which is a
+  change of trajectory, not the step's own cost. Exit 134 runs (WCSP ~30 per
+  config, MSE18 2) are allocation failures at the 15 GB cap, not panics.
+
+  This contradicts "Two new corpora, and what they said about switching the
+  step off" for MaxSAT 2024, which is part of the LP corpus here. On PB25 the
+  two agree: 17 bounds higher with the step and 4 lower now, against 12 and 5
+  then. On MaxSAT 2024 the step used to raise 43 bounds and now raises none
+  (507 identical, 3 unfinished). The corpus is the same, so the code changed.
+  On that section's four largest gains (af-synthesis stb_50_160_5, RBAC
+  smallcomp_multiple_0.1_9, driverlog05cc, factor-size=9-P=83-Q=367), commit
+  by commit (`experiments/2026-10-knapsack-off/then-and-now/`):
+  - **ed3de2ec** (reading the knapsack's dual as a change to the row's
+    multiplier) removes every gain: the bound with the step falls to the bound
+    without it (driverlog05cc 695.8 → 657.1, factor 3.36 → 2.90, af-synthesis
+    10.04 → 9.55). The 2026-09 gains came from the misread dual's trajectory,
+    not from anything the knapsack deduces that bound consistency does not.
+  - **e5a44635** (the `≤` side of a priced inequality) then raises both
+    configurations past the old knapsack-on bound (driverlog05cc 775.8, RBAC
+    60832 → 70640, factor 6.65), equal with and without the step.
+
+  **The step is now off by default** (`--knapsack` turns it on; `--no-knapsack`
+  is still accepted). The tests, the fixtures and both regression manifests
+  are unchanged: no regression instance depends on the step.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 

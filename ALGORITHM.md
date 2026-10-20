@@ -438,12 +438,16 @@ reduced to `x_1 + ... + x_10 >= 9` whose literals each cost `theta/2` banks
 positive are excluded from the product test; conflict analysis derives a non-positive
 margin from them.
 
-The step can be switched off entirely (`Solver::set_knapsack_propagation`,
-`--no-knapsack`), leaving bound consistency as the only propagator. No
+The step is off by default and switched on with
+`Solver::set_knapsack_propagation` or `--knapsack`. Off, bound consistency is
+the only propagator. No
 deduction is lost outright — a row the knapsack would have priced above the
 threshold fails bound consistency once theta has fallen far enough to fix its
 cheap literals away — but the deferral changes where the loop converges, in
 both directions.
+Its gain no longer pays for its cost: on PB25, MaxSAT 2024, MSE18 and the
+WCSP corpus it raises few bounds and costs about a tenth of the wall time
+(NOTEBOOK.md, "The knapsack step on the cluster corpora").
 
 The greedy fill reads the row in order of ratio but stops at the split, and
 what it decides — which literals lie below the split, the dual read off the

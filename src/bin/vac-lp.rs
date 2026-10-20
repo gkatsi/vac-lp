@@ -12,7 +12,8 @@
 //! Options:
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
-//!   --no-knapsack          Propagate bound consistency only (no knapsack LP step)
+//!   --knapsack             Run the knapsack LP step of propagation (off by default)
+//!   --no-knapsack          Propagate bound consistency only (the default)
 //!   --no-replay            Do not replay the previous iteration's productive propagations
 //!   --no-quiet-rows        Schedule every row every pass, quiet or not
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
@@ -489,7 +490,7 @@ fn main() {
     let mut trace_path: Option<String> = None;
     let mut verify_dual_each_iteration = false;
     let mut pure_lp = false;
-    let mut knapsack_propagation = true;
+    let mut knapsack_propagation = false;
     let mut cut_mode = vac_lp::cuts::CutMode::Off;
     let mut linear_cuts = true;
     let mut learned_last = true;
@@ -578,6 +579,9 @@ fn main() {
             }
             "--pure-lp" => {
                 pure_lp = true;
+            }
+            "--knapsack" => {
+                knapsack_propagation = true;
             }
             "--no-knapsack" => {
                 knapsack_propagation = false;
@@ -894,8 +898,9 @@ fn main() {
             eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
             eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
             eprintln!(
-                "  --no-knapsack         Propagate bound consistency only (no knapsack LP step)"
+                "  --knapsack            Run the knapsack LP step of propagation (off by default)"
             );
+            eprintln!("  --no-knapsack         Propagate bound consistency only (the default)");
             eprintln!(
                 "  --no-replay           Do not replay the previous iteration's productive propagations"
             );

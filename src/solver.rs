@@ -562,9 +562,9 @@ pub struct Solver {
     /// only by EPT/FOIC dual ascent and is an exact LP-dual bound (`≤ LP_opt`). The
     /// full solver's tighter BC integer bounds (δ_∅ > LP_opt) are given up here.
     pure_lp: bool,
-    /// Whether the knapsack step of propagation (§7.2) runs. Off leaves bound
-    /// consistency as the only propagator; deductions are deferred to smaller
-    /// theta rather than lost.
+    /// Whether the knapsack step of propagation (§7.2) runs; off by default.
+    /// Off leaves bound consistency as the only propagator; deductions are
+    /// deferred to smaller theta rather than lost.
     knapsack_propagation: bool,
     /// When conflict analysis learns cutting planes (§9.5).
     cut_mode: CutMode,
@@ -736,7 +736,7 @@ impl Solver {
             incumbent: None,
             verify_dual_each_iteration: false,
             pure_lp: false,
-            knapsack_propagation: true,
+            knapsack_propagation: false,
             cut_mode: CutMode::Off,
             linear_cuts: true,
             learned_last: true,
@@ -853,7 +853,7 @@ impl Solver {
             incumbent: None,
             verify_dual_each_iteration: false,
             pure_lp: false,
-            knapsack_propagation: true,
+            knapsack_propagation: false,
             cut_mode: CutMode::Off,
             linear_cuts: true,
             learned_last: true,
