@@ -242,7 +242,7 @@ impl SlackRows {
                 if g > 0 {
                     (io.slack.lhs_max(i) - io.slack.residual(i), false)
                 } else {
-                    ((io.slack.lhs_min(i) - io.slack.residual(i)).max(0), false)
+                    (io.slack.lhs_min(i) - io.slack.residual(i), false)
                 }
             } else if g > 0 {
                 let implied = io.slack.lhs_max(i) - io.slack.residual(i);
@@ -253,7 +253,9 @@ impl SlackRows {
                 let set = allowance.min(io.trail.slack_ub(i));
                 (set.min(implied), set < implied)
             } else {
-                let implied = (io.slack.lhs_min(i) - io.slack.residual(i)).max(0);
+                // `s_i ≥ 0` is row `i` itself, so a lower bound of 0 above
+                // what the literals imply is explicit too.
+                let implied = io.slack.lhs_min(i) - io.slack.residual(i);
                 let set = io.trail.slack_lb(i);
                 (set.max(implied), set > implied)
             };
