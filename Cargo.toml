@@ -46,3 +46,10 @@ harness = false
 [profile.release-overflow]
 inherits = "release"
 overflow-checks = true
+
+# Release speed with debug assertions and overflow checks, for
+# scripts/random_debug.py (the `random-debug` CI job).
+[profile.release-debug]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true

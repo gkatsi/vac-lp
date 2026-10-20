@@ -71,6 +71,14 @@ since renumbering them often changes the trajectory. See the script's docstring
 for the details. `tools/api-fuzz --minimize` is the counterpart for API-call
 programs the fuzzer found; it does not take LP files.
 
+`scripts/random_debug.py` generates random small 0/1 LPs and runs builds with
+the `release-debug` profile (debug assertions and overflow checks at release
+speed) under every cut mode and propagation switch. It fails on a panic, a hang,
+or a bound above the enumerated optimum. The scheduled `random-debug` CI job
+runs it on both backends (`target/release-debug`,
+`target/rational/release-debug`); its failures are inputs for
+`lp_minimize.py`.
+
 ## Performance work
 
 Three committed documents govern performance work; consult them before starting:

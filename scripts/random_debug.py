@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Run vac-lp on random small 0/1 LPs under several flag sets, and fail on
+anything a debug assertion, a hang, or a brute-forced optimum can catch.
+
+    random_debug.py --binary BIN [--binary BIN ...] [--seed N]
+                    [--max-seconds S] [--runs N] [--failures DIR]
+
+Meant for a build with debug assertions and overflow checks (the
+`release-debug` profile), on each backend:
+
+    cargo build --profile release-debug -p vac-lp --bin vac-lp
+    cargo build --profile release-debug --no-default-features \\
+        --target-dir target/rational -p vac-lp --bin vac-lp
+    scripts/random_debug.py --binary target/release-debug/vac-lp \\
+        --binary target/rational/release-debug/vac-lp --max-seconds 600
+
+The API fuzzer (tools/api-fuzz) drives the incremental interface but never
+the command-line options, so this covers what it does not: cut modes, the
+knapsack step, quiet rows, restarts, nested rows. Each instance runs under
+every flag set in CONFIGS on every binary, each with a tick budget
+(--ticks). A run fails when it
+
+  - exits non-zero (a panic, a debug assertion, an overflow);
+  - takes longer than --timeout seconds, which a run that charges its ticks
+    cannot do inside the budget, so a loop that charges none;
+  - reports a lower bound above the integer optimum, found by enumeration;
+  - reports the instance infeasible when an assignment satisfies it.
+
+Running out of ticks is not a failure. Without an upper bound VAC cannot stop
+on every infeasible LP: its propagation detects integer infeasibility, not LP
+infeasibility, and where it cannot refute the instance the dual is unbounded
+and the bound grows without end (as under --pure-lp, which skips the
+propagation at the root). A bound below the optimum is not a failure either,
+so this checks soundness only in
+the direction enumeration can refute; certifying a bound is VeriPB's job
+(`--prooflog`). Each failure is saved as DIR/<seed>-<i>.lp with a .txt
+beside it holding the binary, the flags, and the tail of stderr; shrink it
+with scripts/lp_minimize.py. Exits 1 when any run failed.
+"""
+import argparse
+import itertools
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+from fractions import Fraction
+
+CONFIGS = [
+    [],
+    ["--cut-mode", "always"],
+    ["--cut-mode", "retry"],
+    ["--cut-mode", "always", "--no-knapsack"],
+    ["--no-knapsack"],
+    ["--no-quiet-rows"],
+    ["--no-restart"],
+    ["--no-nested-rows"],
+    ["--pure-lp", "--verify-dual"],
+]
+
+
+def generate(rng):
+    """A random instance: (objective, rows), rows as (terms, op, rhs)."""
+    nv = rng.randint(3, 12)
+    wide = rng.random() < 0.3  # larger coefficients reach knapsack and cuts
+    obj = [rng.choice([0] + list(range(1, 10)) * 3 + list(range(-5, 0))) for _ in range(nv)]
+    rows = []
+    for _ in range(rng.randint(1, 8)):
+        k = rng.randint(2, min(nv, 6))
+        vs = rng.sample(range(nv), k)
+        top = 20 if wide else 3
+        cs = [rng.choice([1, 1, 2, rng.randint(1, top)]) * (1 if rng.random() < 0.8 else -1)
+              for _ in vs]
+        lo = sum(min(c, 0) for c in cs)
+        hi = sum(max(c, 0) for c in cs)
+        op = rng.choices([">=", "<=", "="], weights=[6, 2, 1])[0]
+        rhs = rng.randint(lo, hi)
+        if op == ">=" and rhs == lo:
+            rhs = min(hi, lo + 1)
+        rows.append((list(zip(cs, vs)), op, rhs))
+    return obj, rows
+
+
+def write_lp(obj, rows):
+    nv = len(obj)
+    term = lambda c, j: f"{'+' if c >= 0 else '-'} {abs(c)} x{j}"
+    s = "Minimize\n obj: " + " ".join(term(c, j) for j, c in enumerate(obj)) + "\n"
+    s += "Subject To\n"
+    for i, (t, op, rhs) in enumerate(rows):
+        s += f" c{i}: " + " ".join(term(c, j) for c, j in t) + f" {op} {rhs}\n"
+    s += "Bounds\n" + "".join(f" 0 <= x{j} <= 1\n" for j in range(nv)) + "End\n"
+    return s
+
+
+def optimum(obj, rows):
+    """The integer optimum, or None when no 0/1 assignment is feasible."""
+    best = None
+    for x in itertools.product((0, 1), repeat=len(obj)):
+        ok = True
+        for t, op, rhs in rows:
+            lhs = sum(c * x[j] for c, j in t)
+            if (op == ">=" and lhs < rhs) or (op == "<=" and lhs > rhs) or (op == "=" and lhs != rhs):
+                ok = False
+                break
+        if ok:
+            v = sum(c * xj for c, xj in zip(obj, x))
+            best = v if best is None else min(best, v)
+    return best
+
+
+def check(binary, flags, path, opt, ticks, timeout):
+    """None when the run is fine, else a one-line description of the failure."""
+    cmd = [binary, "--quiet", "--output-format", "json", "--tick-budget", str(ticks),
+           *flags, path]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return f"timeout after {timeout}s", ""
+    if p.returncode != 0:
+        return f"exit {p.returncode}", p.stderr
+    try:
+        out = json.loads(p.stdout)
+        lb = Fraction(out["lower_bound"]["num"], out["lower_bound"]["den"])
+    except (ValueError, KeyError) as e:
+        return f"unreadable output ({e})", p.stdout[-2000:] + p.stderr
+    if out.get("stop_reason") == "infeasible":
+        if opt is not None:
+            return f"reported infeasible, optimum is {opt}", p.stderr
+    elif opt is not None and lb > opt:
+        return f"lower bound {lb} above the optimum {opt}", p.stderr
+    return None, ""
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--binary", action="append", required=True,
+                    help="vac-lp binary to run (repeatable)")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--runs", type=int, default=10**9, help="instances to generate")
+    ap.add_argument("--max-seconds", type=float, default=600,
+                    help="stop generating after this long (default 600)")
+    ap.add_argument("--ticks", type=int, default=10**7,
+                    help="tick budget per run (default 10^7, about a second)")
+    ap.add_argument("--timeout", type=float, default=30, help="seconds per run (default 30)")
+    ap.add_argument("--failures", default="target/random-debug-failures")
+    opts = ap.parse_args()
+
+    for b in opts.binary:
+        v = subprocess.run([b, "--version"], capture_output=True, text=True).stdout.strip()
+        print(f"{b}: {v}", flush=True)
+    os.makedirs(opts.failures, exist_ok=True)
+    rng = random.Random(opts.seed)
+    path = os.path.join(opts.failures, f"current-{opts.seed}.lp")
+    start, failures, runs, i = time.monotonic(), 0, 0, 0
+    while i < opts.runs and time.monotonic() - start < opts.max_seconds:
+        obj, rows = generate(rng)
+        text = write_lp(obj, rows)
+        with open(path, "w") as f:
+            f.write(text)
+        opt = optimum(obj, rows)
+        for b in opts.binary:
+            for flags in CONFIGS:
+                runs += 1
+                what, stderr = check(b, flags, path, opt, opts.ticks, opts.timeout)
+                if what is None:
+                    continue
+                failures += 1
+                stem = os.path.join(opts.failures, f"{opts.seed}-{i}")
+                with open(stem + ".lp", "w") as f:
+                    f.write(text)
+                with open(stem + ".txt", "a") as f:
+                    f.write(f"{b} {' '.join(flags)}: {what}\n{stderr[-3000:]}\n")
+                print(f"FAIL {stem}.lp: {b} {' '.join(flags)}: {what}", flush=True)
+        i += 1
+    os.remove(path)
+    print(f"{i} instances, {runs} runs, {failures} failures "
+          f"in {time.monotonic() - start:.0f}s (seed {opts.seed})", flush=True)
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

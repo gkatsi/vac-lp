@@ -169,7 +169,7 @@ dyadic-soundness:
 # pipeline schedule — the ordinary push/MR pipeline does not carry it. GitLab
 # keeps the cadence in the schedule, not here: create a *weekly* schedule under
 # Settings → CI/CD → Pipeline schedules (or via the API, see FUZZING.md §10.5),
-# targeting `main`. Every scheduled pipeline runs this one job.
+# targeting `main`. A scheduled pipeline runs this job and `random-debug` below.
 #
 # The campaign self-limits its wall clock with --max-seconds, so it ends cleanly
 # and uploads its artifacts wherever the runner's own job-timeout ceiling sits
@@ -205,4 +205,36 @@ fuzz-soak:
     when: always
     paths:
       - target/api-fuzz-failures/
+    expire_in: 90 days
+
+# ── Random instances under debug assertions (scheduled) ──────────────────────
+#
+# The soak above is a release build, so no debug assertion or overflow check
+# fires in it, and the API fuzzer never sets the command-line options. This job
+# builds both backends with the `release-debug` profile (release speed, debug
+# assertions and overflow checks on) and runs scripts/random_debug.py: random
+# small 0/1 LPs under every cut mode and propagation switch, failing on a
+# panic, a hang, or a bound above the enumerated optimum. Same schedule as the
+# soak; RANDOM_DEBUG_SECONDS (default 2400) is the real limit. The seed is the
+# pipeline ID, and failing instances are kept under target/random-debug-failures/.
+random-debug:
+  stage: soak
+  timeout: 1h
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq python3
+  script:
+    - cargo build --profile release-debug -p vac-lp --bin vac-lp
+    - cargo build --profile release-debug --no-default-features
+      --target-dir target/rational -p vac-lp --bin vac-lp
+    - python3 scripts/random_debug.py
+      --binary target/release-debug/vac-lp
+      --binary target/rational/release-debug/vac-lp
+      --seed "${CI_PIPELINE_ID:-0}" --max-seconds "${RANDOM_DEBUG_SECONDS:-2400}"
+      --failures target/random-debug-failures
+  artifacts:
+    when: always
+    paths:
+      - target/random-debug-failures/
     expire_in: 90 days
