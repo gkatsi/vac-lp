@@ -860,7 +860,8 @@ fn search_representable_step_with_same_denominator(
     let mut high = numer;
 
     while low + 1 < high {
-        let mid = low + (high - low + 1) / 2;
+        // The upper midpoint, written so that `high = i64::MAX` cannot overflow.
+        let mid = high - (high - low) / 2;
         let probe = Rational::new(mid, denom);
         match precheck_ept_with_buffers(dir, probe, rc, buffers) {
             EptPrecheckResult::Ok { .. } => low = mid,
@@ -1006,7 +1007,8 @@ fn search_representable_step(
         let mut high = i64::try_from(high).unwrap_or(i64::MAX);
 
         while low + 1 < high {
-            let mid = low + (high - low + 1) / 2;
+            // The upper midpoint, written so that `high = i64::MAX` cannot overflow.
+            let mid = high - (high - low) / 2;
             let probe = Rational::new(mid, scaled_den_i64);
             match precheck_ept_with_buffers(dir, probe, rc, buffers) {
                 EptPrecheckResult::Ok { .. } => low = mid,
