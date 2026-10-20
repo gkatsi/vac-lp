@@ -1144,6 +1144,41 @@ stale learned rows. The remedy differs for each. §1.5 has the related work;
 the relative-interior rule is the closest, and the Augmenting DAG algorithm
 (Koval–Schlesinger; Werner, PAMI 2007) is the flow view of the same step.
 
+**Plan of 2026-10-20.** Three concrete forms of the experiments above, in
+order:
+
+1. **A seed for the queue order.** Shuffle the rows within each queue level
+   (never across levels: the families' order is deliberate), once per pass or
+   only at each θ restart, never continuously. Order is known to matter: rna10
+   ranges 288–300 and causal `Meta_7_528` 894–1333 over six row orders
+   (NOTEBOOK.md, "Default against `--pure-lp` on MSE18"). It will not raise
+   the average, since the default order is not systematically bad, but it is
+   the instrument for everything else: the spread of bounds over seeds bounds
+   what a trajectory heuristic can win on an instance, and experiment 1 needs
+   it. A fresh seed per restart is also a randomized restart in the SAT sense,
+   on a mechanism that already pays (θ restarts: 72 PB25 bounds up, 0 down).
+   Report replay on and off: replay alone explained the gains of the
+   minimize-conflicts probe.
+2. **Flat optima in the step (relative-interior rule).** The breakpoint sweep
+   stops at the first breakpoint past which the slope is no longer positive,
+   so when a row's optimal multipliers form an interval, F∅IC takes its left
+   end. The relative-interior rule (§1.5) takes a point inside it, e.g. the
+   midpoint. It changes nothing where the optimum is unique, so count first
+   how often F∅IC's sweep, and VAC's along a conflict direction (same sweep,
+   same choice), ends on a zero-slope interval; ties are likeliest in
+   unweighted MaxSAT and uniform-cost WCSP. Any point of the interval is
+   optimal for the row, so a row still does not schedule itself and the
+   proof is unchanged.
+3. **Several conflicts per pass** (best-of-k in one pass). After a conflict,
+   analyze it, mask every row in its cone, backtrack to where the first of
+   them propagated, and repropagate; repeat for k conflicts. Masking only the
+   failing row would give near-duplicates, since cones are 1–13 rows and the
+   trail is unchanged. Keep the random-of-k control and rank by `λ·R`.
+   Conflicts with disjoint rows and columns do not interact, so all of them
+   could be applied rather than the best: more bound per pass, and the
+   second independent conflict at the same θ that the vacuous-direction stop
+   can lose today.
+
 ### 8.6 Other directions
 
 - **Learned-row management.** Measure how much learned rows cost propagation
@@ -1169,6 +1204,7 @@ the relative-interior rule is the closest, and the Augmenting DAG algorithm
 2. Clique rows (§8.3).
 3. Zero-half rows, or single failed-literal probing for the same reasoning
    (§8.4).
-4. The two fixpoint experiments (§8.5), the best-of-k first.
+4. The fixpoint experiments (§8.5), in the order of the plan of 2026-10-20:
+   the queue-order seed, flat optima, then several conflicts per pass.
 
 Speed of propagation is in `PERF_FINDINGS.md`.
