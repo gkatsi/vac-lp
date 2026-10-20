@@ -522,6 +522,13 @@ most passes end in a conflict at bound consistency, which leaves such an offer
 unused. It is not made at all when the row's cached witness (above) still
 proves the knapsack inert; that row is then quiet.
 
+The quiet sets can be ignored (`Solver::set_quiet_rows`, `--no-quiet-rows`):
+they are still kept, but every row is scheduled every pass. That is not
+neutral, since a row the scan queues runs earlier than a fixing in it would
+have queued it, and the trajectory can change. It is a check: debug builds
+assert that a row the sets call quiet, run without a seed, with nothing but
+closure literals fixed in it and no bound on its slack, deduces nothing.
+
 The scan does not visit every row. It walks, a 64-row word at a time, the
 union of three bit sets: rows that may not be quiet (a row enters when it is
 made not quiet or added, and leaves when the scan finds it quiet), rows with a

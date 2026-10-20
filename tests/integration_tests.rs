@@ -574,6 +574,124 @@ fn negative_coeff_trivial_lb() {
     assert!(s.lower_bound() >= r(0));
 }
 
+// ── scheduling rows at the start of a propagation pass (ALGORITHM.md §7.2) ────
+
+/// `x4 >= 1` puts x4 in the root closure. The second instance substitutes it
+/// out of the other rows and keeps every row and column id. A row is scheduled
+/// by its seeds and its quietness, never by the closure literals in it, so the
+/// two instances follow the same trajectory. When the scan scheduled every row
+/// holding a fixed entry, the rows folded over x4 ran on every pass ahead of
+/// the seeded rows, and the folded instance stopped at 9 against 10.
+#[test]
+fn closure_literals_folded_or_substituted_schedule_alike() {
+    const FOLDED: &str = "Minimize
+ 4 x0 + 6 x1 + 7 x2 + 4 x4 + 1 x5
+Subject To
+ 1 x4 >= 1
+ 1 x0 + 1 x4 + 1 x5 >= 2
+ 2 x2 + 1 x0 + 1 x4 >= 2
+ 1 x5 + 1 x2 + 2 x1 >= 2
+Bounds
+ 0 <= x0 <= 1
+ 0 <= x1 <= 1
+ 0 <= x2 <= 1
+ 0 <= x4 <= 1
+ 0 <= x5 <= 1
+End
+";
+    const SUBSTITUTED: &str = "Minimize
+ 4 x0 + 6 x1 + 7 x2 + 4 x4 + 1 x5
+Subject To
+ 1 x4 >= 1
+ 1 x0 + 1 x5 >= 1
+ 2 x2 + 1 x0 >= 1
+ 1 x5 + 1 x2 + 2 x1 >= 2
+Bounds
+ 0 <= x0 <= 1
+ 0 <= x1 <= 1
+ 0 <= x2 <= 1
+ 0 <= x4 <= 1
+ 0 <= x5 <= 1
+End
+";
+    let run = |input: &str| {
+        let mut s = Solver::from_model_with_budget(parse_fixture_lp(input), u64::MAX);
+        assert_eq!(s.solve(), SolveResult::VACConsistent);
+        let stats = s.stats();
+        (
+            s.lower_bound(),
+            stats.theta_levels,
+            stats.conflict_analyses,
+            stats.restarts,
+        )
+    };
+    assert_eq!(run(FOLDED), run(SUBSTITUTED));
+}
+
+/// With the quiet sets off every row is scheduled every pass, and debug builds
+/// assert that a row the sets call quiet, run unseeded with nothing but
+/// closure literals fixed in it, deduces nothing. Here a projection changes
+/// the reduced costs in row 2, which has no seed and no fixed entry: unless
+/// the projection takes the row out of the knapsack quiet set, the row is
+/// skipped while its knapsack can deduce. The columns in no row are part of
+/// the instance; without them the trajectory never reaches that state.
+#[cfg(debug_assertions)]
+#[test]
+fn a_projection_wakes_the_rows_whose_reduced_costs_it_changes() {
+    const INPUT: &str = "Minimize
+ 1 x0 + 6 x1 + 6 x2 + 1 x3 + 2 x4 + 1 x5 + 5 x6 + 2 x7
+Subject To
+ 1 x2 + 2 x4 >= 1
+ 1 x2 + 2 x1 + 1 x4 >= 2
+ 2 x2 + 2 x1 + 1 x7 >= 3
+Bounds
+ 0 <= x0 <= 1
+ 0 <= x1 <= 1
+ 0 <= x2 <= 1
+ 0 <= x3 <= 1
+ 0 <= x4 <= 1
+ 0 <= x5 <= 1
+ 0 <= x6 <= 1
+ 0 <= x7 <= 1
+End
+";
+    let mut s = Solver::from_model_with_budget(parse_fixture_lp(INPUT), u64::MAX);
+    s.set_quiet_rows(false);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+}
+
+/// The same check over every fixture, with and without cutting-planes
+/// analysis, whose learned rows join the instance during the run.
+#[cfg(debug_assertions)]
+#[test]
+fn rows_called_quiet_deduce_nothing_on_the_fixtures() {
+    let mut files: Vec<_> = std::fs::read_dir("instances/fixtures")
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "lp"))
+        .collect();
+    files.sort();
+    for path in &files {
+        let input = std::fs::read_to_string(path).unwrap();
+        for cuts in [vac_lp::cuts::CutMode::Off, vac_lp::cuts::CutMode::Always] {
+            // Open, and independent of the quiet sets: on the oracle backend
+            // with cutting planes this fixture abandons a projection whose
+            // offending columns no constraint introduced, and the abandon
+            // assertion fires.
+            if cfg!(not(feature = "dyadic"))
+                && cuts == vac_lp::cuts::CutMode::Always
+                && path.ends_with("ept-overflow.lp")
+            {
+                continue;
+            }
+            let mut s = Solver::from_model_with_budget(parse_fixture_lp(&input), u64::MAX);
+            s.set_quiet_rows(false);
+            s.set_cut_mode(cuts);
+            s.solve();
+        }
+    }
+}
+
 // ── dual solution feasibility spot-check ──────────────────────────────────────
 
 /// For worked example with lb=1: the dual multiplier for c1 should equal 1/3

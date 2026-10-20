@@ -14,6 +14,7 @@
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
 //!   --no-knapsack          Propagate bound consistency only (no knapsack LP step)
 //!   --no-replay            Do not replay the previous iteration's productive propagations
+//!   --no-quiet-rows        Schedule every row every pass, quiet or not
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
@@ -493,6 +494,7 @@ fn main() {
     let mut linear_cuts = true;
     let mut learned_last = true;
     let mut replay = true;
+    let mut quiet_rows = true;
     let mut table_propagation = true;
     let mut nested_rows = Some(DetectLimits::default());
     let mut binary_tables = true;
@@ -582,6 +584,9 @@ fn main() {
             }
             "--no-replay" => {
                 replay = false;
+            }
+            "--no-quiet-rows" => {
+                quiet_rows = false;
             }
             "--no-tables" => {
                 table_propagation = false;
@@ -894,6 +899,7 @@ fn main() {
             eprintln!(
                 "  --no-replay           Do not replay the previous iteration's productive propagations"
             );
+            eprintln!("  --no-quiet-rows       Schedule every row every pass, quiet or not");
             eprintln!(
                 "  --no-tables           Propagate a .wcsp file's marginalization rows row by row"
             );
@@ -1139,6 +1145,7 @@ fn main() {
     solver.set_learn_linear_cuts(linear_cuts);
     solver.set_learned_rows_last(learned_last);
     solver.set_replay(replay);
+    solver.set_quiet_rows(quiet_rows);
     solver.set_table_propagation(table_propagation);
     solver.set_nested_rows(nested_rows);
     solver.set_binary_tables(binary_tables);

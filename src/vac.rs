@@ -1412,6 +1412,11 @@ struct QuietRows {
     /// Rows with a `≤` side inside the current theta level, scheduled every
     /// pass.
     le_rows: FixedBitSet,
+    /// Whether the enqueue scan skips the rows these sets call quiet
+    /// ([`PropagationOptions::quiet_rows`]). The sets are kept either way, so
+    /// with it off debug builds check that a row they call quiet deduces
+    /// nothing when it runs.
+    enabled: bool,
 }
 
 impl QuietRows {
@@ -1425,6 +1430,7 @@ impl QuietRows {
                 all
             },
             le_rows: FixedBitSet::with_capacity(nc),
+            enabled: true,
         }
     }
 
@@ -3937,6 +3943,11 @@ pub struct PropagationOptions {
     /// except the row just learned, which propagates first in the pass that
     /// follows it.
     pub learned_last: bool,
+    /// Whether the enqueue scan skips rows known quiet (§7.2). Off, every row
+    /// is scheduled every pass; a quiet row deduces nothing, but rows queued
+    /// at the scan run earlier than a fixing would have queued them, so the
+    /// trajectory can differ. A measurement and checking switch.
+    pub quiet_rows: bool,
 }
 
 impl Default for PropagationOptions {
@@ -3947,6 +3958,7 @@ impl Default for PropagationOptions {
             cuts: CutMode::Off,
             linear_cuts: true,
             learned_last: true,
+            quiet_rows: true,
         }
     }
 }
@@ -4037,6 +4049,7 @@ pub fn vac_with_stats(
     groups.layout(nc, nv);
     let mut root_cache =
         RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups);
+    root_cache.quiet.enabled = propagation.quiet_rows;
     let mut out_crisp = out_crisp;
     macro_rules! finish {
         ($reason:expr) => {{
@@ -4407,10 +4420,10 @@ pub fn vac_with_stats(
                                 let bc_unseeded = if pure_lp {
                                     !root.slack.max_side_redundant(c_id, 0)
                                 } else {
-                                    !quiet.bc.contains(c_idx)
+                                    !quiet.enabled || !quiet.bc.contains(c_idx)
                                 };
-                                let knapsack_quiet =
-                                    !knapsack_propagation || quiet.knapsack_quiet(c_idx);
+                                let knapsack_quiet = !knapsack_propagation
+                                    || quiet.enabled && quiet.knapsack_quiet(c_idx);
                                 if bc_unseeded || seeded_rows.contains(c_idx) {
                                     enqueue_bc(&mut queue, c_id);
                                 } else if !knapsack_quiet {
@@ -4503,6 +4516,21 @@ pub fn vac_with_stats(
                     }
                     let (c_id, part) = row_prop(p);
                     let trail_before = trail.len();
+                    // A row called quiet, run unseeded with nothing but closure
+                    // literals fixed in it and no bound on its slack, must
+                    // deduce nothing. The scan skips such rows, so only
+                    // `quiet_rows` off runs them.
+                    #[cfg(debug_assertions)]
+                    let called_quiet = !pure_lp
+                        && !seeded_rows.contains(c_id.0 as usize)
+                        && root.matches(slack, c_id)
+                        && trail.slack_lb(c_id) == 0
+                        && trail.slack_ub(c_id) == crate::trail::NO_SLACK_BOUND
+                        && match part {
+                            RowPart::Knapsack => quiet.knapsack_quiet(c_id.0 as usize),
+                            RowPart::Bound(Side::Ge) => quiet.bc.contains(c_id.0 as usize),
+                            _ => false,
+                        };
                     let mut ctx = PropagationContext {
                         problem: &folded_problem,
                         trail,
@@ -4530,6 +4558,15 @@ pub fn vac_with_stats(
                         ),
                         RowPart::Foic => unreachable!("F∅IC runs at the root only"),
                     };
+                    #[cfg(debug_assertions)]
+                    debug_assert!(
+                        !called_quiet
+                            || trail.len() == trail_before
+                                && !matches!(result, PropResult::Conflict { .. }),
+                        "row {} was quiet but deduced at theta {}",
+                        c_id.0,
+                        theta
+                    );
                     match result {
                         PropResult::Conflict { constraint, kind } => {
                             conflict = Some((constraint, kind));

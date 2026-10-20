@@ -582,6 +582,8 @@ pub struct Solver {
     /// Whether propagation replays the previous iteration's productive
     /// propagator calls first (§7.3).
     replay: bool,
+    /// Whether the enqueue scan skips rows known quiet (§7.2).
+    quiet_rows: bool,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
     /// [`vac::DEFAULT_FOLD_MIN`]; exposed for tuning and the fold differential
@@ -743,6 +745,7 @@ impl Solver {
             learned_entries: Vec::new(),
             proof_tracer: None,
             replay: true,
+            quiet_rows: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -859,6 +862,7 @@ impl Solver {
             learned_entries: Vec::new(),
             proof_tracer: None,
             replay: true,
+            quiet_rows: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -1531,6 +1535,7 @@ impl Solver {
                 cuts: self.cut_mode,
                 linear_cuts: self.linear_cuts,
                 learned_last: self.learned_last,
+                quiet_rows: self.quiet_rows,
             },
             self.fold_min,
             ScheduleOptions {
@@ -2106,6 +2111,18 @@ impl Solver {
     /// same reason as [`set_knapsack_propagation`](Self::set_knapsack_propagation).
     pub fn set_replay(&mut self, enabled: bool) {
         self.replay = enabled;
+    }
+
+    /// Enable or disable skipping the rows known quiet at the start of a
+    /// propagation pass (§7.2). Default on. Off, every row is scheduled every
+    /// pass, which moves rows earlier in the queue and so can change the
+    /// trajectory; debug builds then check that each row called quiet
+    /// deduces nothing when it runs.
+    ///
+    /// Measurement switch, not part of the replayable API surface, for the
+    /// same reason as [`set_knapsack_propagation`](Self::set_knapsack_propagation).
+    pub fn set_quiet_rows(&mut self, enabled: bool) {
+        self.quiet_rows = enabled;
     }
 
     /// Enable or disable pure-LP mode: solve the raw LP relaxation with no
