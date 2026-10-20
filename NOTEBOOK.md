@@ -7718,7 +7718,7 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   has no stopping rule without an upper bound, so the script gives every run
   a tick budget and accepts exhausting it.
 - **`expected-rational.tsv` re-pinned (2026-10-20).** The oracle's
-  `problem.lp` bounds at `--upper-bound 148000` (147894.79 → 147895.78) and
+  `problem.lp` bounds at `--upper-bound 148000` (147895.7824 → 147895.7819) and
   `200000` (147924.889 → 147924.912) moved with 96a42f6d's tick charges
   (restarts read ticks; bisected); both new bounds VeriPB-verified with the
   upper bound as an unchecked assumption. The dyadic manifest was unaffected.
