@@ -1790,7 +1790,8 @@ fn prepare_reason(
         let mut others = 0i128;
         for &(k, neg, w) in &buf.lits {
             let pivot_lit = matches!(pivot, Pivot::Lit(j, _) if j == k);
-            if !pivot_lit && !(before(k) && value(ctx, k) == Some(neg)) {
+            let false_before = before(k) && value(ctx, k) == Some(neg);
+            if !(pivot_lit || false_before) {
                 others += w;
             }
         }
