@@ -909,13 +909,13 @@ pub(crate) fn analyze_conflict_with_buffers(
         }
     }
 
-    if matrix.is_equality(conflict_c) {
-        dir.eq_weight[conflict_c.0 as usize] = sigma;
-        dir.dirty_eq_weights.push(conflict_c);
+    // The direction is empty here, so neither addition can overflow.
+    let seeded = if matrix.is_equality(conflict_c) {
+        dir.add_eq_weight(conflict_c, sigma)
     } else {
-        dir.slack_coeff[conflict_c.0 as usize] = -sigma;
-        dir.dirty_slacks.push(conflict_c);
-    }
+        dir.add_slack_coeff(conflict_c, -sigma)
+    };
+    debug_assert!(seeded.is_ok());
 
     if crate::debug::debug_output_enabled() {
         let lhs = matrix
@@ -1457,27 +1457,14 @@ pub(crate) fn analyze_conflict_with_buffers(
                 dir.set_coeff_with_source(j, zero, None);
 
                 // Update slack or eq_weight for E.
-                if matrix.is_equality(e_id) {
-                    let old_ew = dir.eq_weight[e_id.0 as usize];
-                    let new_ew = match old_ew.checked_add_narrow(lambda) {
-                        Some(v) => v,
-                        None => return ConflictAnalysisResult::Abort,
-                    };
-                    if old_ew == zero && new_ew != zero {
-                        dir.dirty_eq_weights.push(e_id);
-                    }
-                    dir.eq_weight[e_id.0 as usize] = new_ew;
+                let added = if matrix.is_equality(e_id) {
+                    dir.add_eq_weight(e_id, lambda)
                 } else {
                     // d_E += λ × (−1)
-                    let old_sc = dir.slack_coeff[e_id.0 as usize];
-                    let new_sc = match old_sc.checked_add_narrow(-lambda) {
-                        Some(v) => v,
-                        None => return ConflictAnalysisResult::Abort,
-                    };
-                    if old_sc == zero && new_sc != zero {
-                        dir.dirty_slacks.push(e_id);
-                    }
-                    dir.slack_coeff[e_id.0 as usize] = new_sc;
+                    dir.add_slack_coeff(e_id, -lambda)
+                };
+                if added.is_err() {
+                    return ConflictAnalysisResult::Abort;
                 }
 
                 // Update RHS: R += λ × b_E.
