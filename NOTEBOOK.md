@@ -7662,6 +7662,30 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   the sweep's (`check.py`). Five MSE18 instances first hit the 15 GB limit
   (cut, 17–21 GB needed) or the 1800 s check (pa-1 default, 2380 s) and
   passed on rerun with 32 GB / a 3 h check.
+- **Tests, and what they found (2026-10-20, ad94c0b9;
+  `experiments/2026-10-quiet-rows/test-search/`).**
+  - A row woken by a reduced-cost change with no seed and nothing fixed in
+    it deduces rarely: an instrumented build saw it on 1 of 160 small PB and
+    MaxSAT instances (linearized pebbling, 35 times), and both builds reached
+    the same bound there. A missed deduction returns one theta level lower,
+    once the row's literals become seeds, so final bounds do not show it.
+  - The fold/substitute agreement does show: a 4-row instance (in
+    `integration_tests.rs`) stops at 9 folded and 10 substituted on
+    e36eeb0c, 9 and 9 on e63c5fd4, 10 and 10 at HEAD.
+  - "Ignoring the quiet sets changes only ticks" is false: 47 of 1500 random
+    instances differ (bounds both ways). It is queue order, not a quiet row
+    deducing: a shadow build that keeps the sets but ignores them found no
+    quiet row deducing once `≤` sides (scheduled each pass anyway) and
+    slack bounds on the trail (cutting-planes mode) are excluded. That check
+    is now a debug assertion under `--no-quiet-rows`. It catches the
+    projection wake removed (the test's 3-row instance; pebbling) but not
+    the restart wake (ea15f984) removed: 0 of 12 000 random instances at
+    four tolerances.
+  - Found on the way: conflict analysis's count of nonzero row multipliers
+    underflowed (a0fa80a5; a diagnostic only). Open, and on e36eeb0c
+    already: the oracle backend with `--cut-mode always` on
+    `ept-overflow.lp` trips the EPT-abandon assertion ("did not newly block
+    any introducing constraint"), reason family 1 (slack rows).
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
