@@ -51,6 +51,26 @@ copy in a scratch directory), where no build rule can protect them.
 CI (`.gitlab-ci.yml`) runs exactly these checks in order: lint → test → bench →
 regression. All must pass before merging.
 
+### Minimizing a failing instance
+
+To shrink an LP file that shows a bug (a panic, an assertion, two builds or two
+flags disagreeing on the bound), use `scripts/lp_minimize.py`. It is a delta
+debugger driven by any shell predicate. It deletes rows and terms and shrinks
+coefficients while the predicate keeps exiting 0:
+
+```bash
+scripts/lp_minimize.py --timeout 10 big.lp small.lp -- sh -c \
+    'test "$(target/release/vac-lp {} | grep "^Lower bound")" != \
+          "$(target/release/vac-lp --no-quiet-rows {} | grep "^Lower bound")"'
+```
+
+The predicate should check that the bug is still there, not merely that the run
+fails: a bare `! vac-lp {}` happily shrinks a soundness bug down to a parse
+error. Columns that are in no row are kept unless you pass `--drop-columns`,
+since renumbering them often changes the trajectory. See the script's docstring
+for the details. `tools/api-fuzz --minimize` is the counterpart for API-call
+programs the fuzzer found; it does not take LP files.
+
 ## Performance work
 
 Three committed documents govern performance work; consult them before starting:
