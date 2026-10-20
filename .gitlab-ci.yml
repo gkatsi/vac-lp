@@ -1,7 +1,7 @@
 default:
   # Pinned (not rust:latest) so a new toolchain can't break CI unannounced;
   # bump deliberately and re-run `cargo clippy --workspace --all-targets`.
-  image: rust:1.96.0
+  image: rust:1.98.0
   before_script:
     - apt-get update -qq && apt-get install -y -qq g++ libboost-dev
     - rustup component add rustfmt clippy
