@@ -628,6 +628,14 @@ current one. Membership is a generation-stamped set, so clearing the queue is
 O(1), and `cancel` (used by guided replay) is O(1) through a stale count per
 instance.
 
+**Seeded order.** By default a pass starts with its rows in ascending
+`ConstraintId` order, the order of the enqueue scan. With a seed
+(`--queue-seed`, `Solver::set_queue_seed`) the occurrences the pass starts
+with are shuffled within each level after the scan, and so are the rows
+offered to the knapsack; the levels keep their order. A seed gives the same
+trajectory every time; different seeds reach different fixpoints. It is a
+measurement switch (BOUND_QUALITY.md §8.5).
+
 **Events.** A family registers watches when the PropIds are laid out: a
 `(PropId, payload)` pair on a variable, stored in a per-solve CSC over
 variables (`WatchIndex`) and sorted by family, so one fixing becomes one

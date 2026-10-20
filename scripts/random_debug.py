@@ -16,9 +16,9 @@ Meant for a build with debug assertions and overflow checks (the
 
 The API fuzzer (tools/api-fuzz) drives the incremental interface but never
 the command-line options, so this covers what it does not: cut modes, the
-knapsack step, quiet rows, restarts, nested rows. Each instance runs under
-every flag set in CONFIGS on every binary, each with a tick budget
-(--ticks). A run fails when it
+knapsack step, quiet rows, restarts, nested rows, a seeded queue order. Each
+instance runs under every flag set in CONFIGS on every binary, each with a
+tick budget (--ticks). A run fails when it
 
   - exits non-zero (a panic, a debug assertion, an overflow);
   - takes longer than --timeout seconds, which a run that charges its ticks
@@ -57,6 +57,7 @@ CONFIGS = [
     ["--no-quiet-rows"],
     ["--no-restart"],
     ["--no-nested-rows"],
+    ["--queue-seed", "1"],
     ["--pure-lp", "--verify-dual"],
 ]
 

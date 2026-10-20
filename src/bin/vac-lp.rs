@@ -16,6 +16,7 @@
 //!   --no-knapsack          Propagate bound consistency only (the default)
 //!   --no-replay            Do not replay the previous iteration's productive propagations
 //!   --no-quiet-rows        Schedule every row every pass, quiet or not
+//!   --queue-seed <n>       Shuffle each pass's queue, within each level, from seed n
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
@@ -502,6 +503,7 @@ fn main() {
     let mut table_explanation = TableExplanation::default();
     let mut derived_tables = true;
     let mut fold_min: Option<usize> = None;
+    let mut queue_seed: Option<u64> = None;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
     let mut print_non01_vars = false;
@@ -682,6 +684,20 @@ fn main() {
             }
             "--no-derived-tables" => {
                 derived_tables = false;
+            }
+            "--queue-seed" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --queue-seed requires a value");
+                    process::exit(1);
+                }
+                match args[i].parse::<u64>() {
+                    Ok(n) => queue_seed = Some(n),
+                    Err(_) => {
+                        eprintln!("error: invalid queue seed: {}", args[i]);
+                        process::exit(1);
+                    }
+                }
             }
             "--fold-min" => {
                 i += 1;
@@ -905,6 +921,9 @@ fn main() {
                 "  --no-replay           Do not replay the previous iteration's productive propagations"
             );
             eprintln!("  --no-quiet-rows       Schedule every row every pass, quiet or not");
+            eprintln!(
+                "  --queue-seed <n>      Shuffle each pass's queue, within each level, from seed n"
+            );
             eprintln!(
                 "  --no-tables           Propagate a .wcsp file's marginalization rows row by row"
             );
@@ -1151,6 +1170,7 @@ fn main() {
     solver.set_learned_rows_last(learned_last);
     solver.set_replay(replay);
     solver.set_quiet_rows(quiet_rows);
+    solver.set_queue_seed(queue_seed);
     solver.set_table_propagation(table_propagation);
     solver.set_nested_rows(nested_rows);
     solver.set_binary_tables(binary_tables);

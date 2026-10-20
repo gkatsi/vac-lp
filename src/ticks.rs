@@ -241,6 +241,10 @@ pub mod costs {
     /// never fires: 1777 scans charging 7033 items each — `num_constraints`,
     /// with no probe term — took 25.7 ms, or 2.05 ns per constraint.
     pub const ENQUEUE_SCAN_ALPHA: u64 = 2;
+    /// Seeded queue order (`--queue-seed`): α per pending occurrence or
+    /// knapsack offer shuffled, one SplitMix64 draw and a swap. Not yet
+    /// calibrated.
+    pub const QUEUE_SHUFFLE_ALPHA: u64 = 2;
     /// Enqueue scan bitmap walk: α per 64-row word of the rows to visit, each
     /// the union of three words (pending, `≤` side, seeded). Not yet
     /// calibrated.

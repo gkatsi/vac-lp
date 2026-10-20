@@ -51,10 +51,11 @@ use crate::ticks::{
         ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA, ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA,
         F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA,
         LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA,
-        QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA,
-        RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA,
-        ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA, SLACK_RESTORE_ALPHA,
-        THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA,
+        RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA,
+        ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA,
+        SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
+        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -4004,6 +4005,12 @@ pub struct PropagationOptions {
     /// at the scan run earlier than a fixing would have queued them, so the
     /// trajectory can differ. A measurement and checking switch.
     pub quiet_rows: bool,
+    /// A seed for the order of each pass's queue, or `None` for the default
+    /// order. With a seed, the instances the pass starts with are shuffled
+    /// within each queue level, and so are the knapsack offers. The levels
+    /// keep their order. A measurement switch: it moves the trajectory, not
+    /// what a pass can deduce.
+    pub queue_seed: Option<u64>,
 }
 
 impl Default for PropagationOptions {
@@ -4015,6 +4022,7 @@ impl Default for PropagationOptions {
             linear_cuts: true,
             learned_last: true,
             quiet_rows: true,
+            queue_seed: None,
         }
     }
 }
@@ -4040,6 +4048,7 @@ pub fn vac_with_stats(
 ) -> StopReason {
     crate::trace_scope!("vac");
     let knapsack_propagation = propagation.knapsack;
+    let mut queue_rng = propagation.queue_seed.map(crate::queue::QueueRng::new);
     let mut nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
     // Rows learned inside conflict analysis join the matrix during the run
@@ -4521,6 +4530,17 @@ pub fn vac_with_stats(
                         scanned * ENQUEUE_SCAN_ALPHA + words as u64 * ENQUEUE_WORD_ALPHA,
                         "enqueue_scan",
                         items = scanned
+                    );
+                }
+                if let Some(rng) = queue_rng.as_mut() {
+                    crate::trace_scope!("queue_shuffle");
+                    let n = queue.shuffle(rng) + knapsack_offers.len();
+                    rng.shuffle(&mut knapsack_offers);
+                    charge_span!(
+                        ticks,
+                        n as u64 * QUEUE_SHUFFLE_ALPHA,
+                        "queue_shuffle",
+                        items = n as u64
                     );
                 }
 

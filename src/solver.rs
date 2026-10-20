@@ -584,6 +584,7 @@ pub struct Solver {
     replay: bool,
     /// Whether the enqueue scan skips rows known quiet (§7.2).
     quiet_rows: bool,
+    queue_seed: Option<u64>,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
     /// [`vac::DEFAULT_FOLD_MIN`]; exposed for tuning and the fold differential
@@ -746,6 +747,7 @@ impl Solver {
             proof_tracer: None,
             replay: true,
             quiet_rows: true,
+            queue_seed: None,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -863,6 +865,7 @@ impl Solver {
             proof_tracer: None,
             replay: true,
             quiet_rows: true,
+            queue_seed: None,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -1536,6 +1539,7 @@ impl Solver {
                 linear_cuts: self.linear_cuts,
                 learned_last: self.learned_last,
                 quiet_rows: self.quiet_rows,
+                queue_seed: self.queue_seed,
             },
             self.fold_min,
             ScheduleOptions {
@@ -2121,6 +2125,19 @@ impl Solver {
     /// same reason as [`set_knapsack_propagation`](Self::set_knapsack_propagation).
     pub fn set_quiet_rows(&mut self, enabled: bool) {
         self.quiet_rows = enabled;
+    }
+
+    /// Shuffle the rows each propagation pass starts with, within each queue
+    /// level, from `seed`; `None` (the default) keeps the scan's ascending
+    /// row order. The same seed gives the same trajectory. Different seeds
+    /// reach different VAC fixpoints, so the spread of bounds over seeds says
+    /// how much the queue order alone moves an instance (BOUND_QUALITY.md
+    /// §8.5).
+    ///
+    /// Measurement switch, not part of the replayable API surface, for the
+    /// same reason as [`set_knapsack_propagation`](Self::set_knapsack_propagation).
+    pub fn set_queue_seed(&mut self, seed: Option<u64>) {
+        self.queue_seed = seed;
     }
 
     /// Enable or disable pure-LP mode: solve the raw LP relaxation with no

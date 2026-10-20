@@ -280,6 +280,24 @@ impl PropQueue {
         self.learned_last && c != self.promoted
     }
 
+    /// Shuffle the pending occurrences of every level, each within its level,
+    /// and return how many were shuffled. Levels keep their order: only the
+    /// FIFO order inside a level changes.
+    ///
+    /// A cancelled instance re-enqueued at the same level then may have its
+    /// live occurrence ahead of a stale one. `dequeue` still runs it once: it
+    /// skips as many occurrences as the stale count says and accepts the
+    /// next, which is the same instance at a different position.
+    pub fn shuffle(&mut self, rng: &mut QueueRng) -> usize {
+        let mut n = 0;
+        for level in &mut self.levels {
+            let pending = &mut level.fifo[level.head..];
+            rng.shuffle(pending);
+            n += pending.len();
+        }
+        n
+    }
+
     pub fn clear(&mut self) {
         for level in &mut self.levels {
             level.fifo.clear();
@@ -298,12 +316,71 @@ impl PropQueue {
     }
 }
 
+/// The generator behind a seeded queue order (`--queue-seed`): SplitMix64, so
+/// a seed gives the same order on every platform and run.
+pub struct QueueRng {
+    state: u64,
+}
+
+impl QueueRng {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// A uniform index below `n`, by multiply-shift; the bias is below
+    /// `n / 2^64`.
+    pub fn below(&mut self, n: usize) -> usize {
+        ((self.next() as u128 * n as u128) >> 64) as usize
+    }
+
+    /// Shuffle `items` in place.
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.below(i + 1));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn p(i: u32) -> PropId {
         PropId(i)
+    }
+
+    #[test]
+    fn shuffle_keeps_levels_and_runs_each_instance_once() {
+        let mut q = PropQueue::new(64, 2);
+        for i in 0..20 {
+            q.enqueue(p(i), (i % 2) as usize);
+        }
+        // A cancelled and re-enqueued instance leaves a stale occurrence
+        // that the shuffle may move behind the live one.
+        q.cancel(p(4));
+        q.enqueue(p(4), 0);
+        assert_eq!(q.shuffle(&mut QueueRng::new(7)), 21);
+        let order: Vec<u32> = std::iter::from_fn(|| q.dequeue()).map(|x| x.0).collect();
+        let (even, odd) = order.split_at(10);
+        assert!(even.iter().all(|i| i % 2 == 0) && odd.iter().all(|i| i % 2 == 1));
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..20).collect::<Vec<_>>());
+        assert_ne!(
+            order,
+            (0..20)
+                .step_by(2)
+                .chain((1..20).step_by(2))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
