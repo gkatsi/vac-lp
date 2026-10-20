@@ -7717,10 +7717,11 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
   root by propagation, but LP infeasibility that propagation cannot refute
   has no stopping rule without an upper bound, so the script gives every run
   a tick budget and accepts exhausting it.
-- **`expected-rational.tsv` is stale since 96a42f6d.** The oracle's
-  `problem.lp` bounds at `--upper-bound 148000` and `200000` moved with that
-  commit's tick charges (restarts read ticks) and were not re-pinned;
-  bisected 2026-10-20. The dyadic manifest passes.
+- **`expected-rational.tsv` re-pinned (2026-10-20).** The oracle's
+  `problem.lp` bounds at `--upper-bound 148000` (147894.79 → 147895.78) and
+  `200000` (147924.889 → 147924.912) moved with 96a42f6d's tick charges
+  (restarts read ticks; bisected); both new bounds VeriPB-verified with the
+  upper bound as an unchecked assumption. The dyadic manifest was unaffected.
 
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
