@@ -7816,6 +7816,13 @@ is gone. Experiments in `experiments/2026-10-quiet-rows`.
     default and 1956.5 with `--knapsack` on both backends, both bounds
     VeriPB-verified.
 
+  Untraced cycles per tick at 30G ticks on the calibration set, 4576850a
+  against 263804d4 (`experiments/2026-10-knapsack-off/calib/`, one pinned
+  core, load ~1): problem.lp 4.24 → 3.79, aes-mul_8_13 8.52 → 7.81,
+  bcp-fir08 8.11 → 7.79, RBAC 0.1_1 9.40 → 9.90, the WCSPs within −6 %..+5 %.
+  The spread is 2.6× (2.2× before), inside the 3× band, so nothing is
+  re-priced.
+
 ## Against Dlask & Werner (JAIR 2024) on MaxSAT Evaluation 2018 (2026-10-14)
 
 Baseline: Dlask & Werner, JAIR 80 (2024), §6, the Max-SAT instantiation,
