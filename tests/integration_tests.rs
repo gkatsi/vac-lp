@@ -674,22 +674,28 @@ fn rows_called_quiet_deduce_nothing_on_the_fixtures() {
     for path in &files {
         let input = std::fs::read_to_string(path).unwrap();
         for cuts in [vac_lp::cuts::CutMode::Off, vac_lp::cuts::CutMode::Always] {
-            // Open, and independent of the quiet sets: on the oracle backend
-            // with cutting planes this fixture abandons a projection without
-            // blocking any constraint that introduced its offending columns,
-            // and the abandon assertion fires.
-            if cfg!(not(feature = "dyadic"))
-                && cuts == vac_lp::cuts::CutMode::Always
-                && path.ends_with("ept-overflow.lp")
-            {
-                continue;
-            }
             let mut s = Solver::from_model_with_budget(parse_fixture_lp(&input), u64::MAX);
             s.set_quiet_rows(false);
             s.set_cut_mode(cuts);
             s.solve();
         }
     }
+}
+
+/// A blocked row stays out of a direction that a learned row's slack form
+/// would otherwise explain through it. On the oracle with cutting planes,
+/// this fixture's learned row C181 has a slack term on row C178, read at its
+/// `≤`-side allowance. A projection abandoned for C178's columns blocked
+/// C178, but the slack form still read the allowance, so the next conflict
+/// on C181 added C178 again, produced the same direction, and the abandon
+/// assertion fired with nothing left to block.
+#[cfg(not(feature = "dyadic"))]
+#[test]
+fn a_slack_form_does_not_read_a_blocked_rows_allowance() {
+    let input = std::fs::read_to_string("instances/fixtures/ept-overflow.lp").unwrap();
+    let mut s = Solver::from_model_with_budget(parse_fixture_lp(&input), u64::MAX);
+    s.set_cut_mode(vac_lp::cuts::CutMode::Always);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
 }
 
 // ── dual solution feasibility spot-check ──────────────────────────────────────

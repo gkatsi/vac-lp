@@ -235,7 +235,16 @@ impl SlackRows {
         let mut explicit = 0u32;
         self.bound.clear();
         for (t, &(i, g)) in self.slacks[inst.slacks.clone()].iter().enumerate() {
-            let (bound, set) = if g > 0 {
+            // A blocked row may not enter a direction, and an explicit bound
+            // would put it in the explanation; read its slack at the bound
+            // its literals imply, which the substituted row already carries.
+            let (bound, set) = if io.rc.blocked_constraint(i) {
+                if g > 0 {
+                    (io.slack.lhs_max(i) - io.slack.residual(i), false)
+                } else {
+                    ((io.slack.lhs_min(i) - io.slack.residual(i)).max(0), false)
+                }
+            } else if g > 0 {
                 let implied = io.slack.lhs_max(i) - io.slack.residual(i);
                 let allowance = match io.le_allowance.get(i.0 as usize) {
                     Some(&u) if u != NO_LE_SIDE => u,
