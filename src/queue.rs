@@ -351,6 +351,62 @@ impl PropQueue {
     }
 }
 
+/// One pass in this many takes the order that is not leading
+/// (`--queue-adaptive`).
+const ORDER_EXPLORE: usize = 8;
+/// Weight of a pass's rate in its order's moving average.
+const ORDER_DECAY: f64 = 0.25;
+
+/// Greedy choice, pass by pass, between the default queue order and a varied
+/// one (`--queue-adaptive`, BOUND_QUALITY.md §8.5). Each order is scored by a
+/// moving average of the bound a pass gained per tick under it, counted from
+/// the start of the pass to the start of the next, so it includes the
+/// pass's analysis and step. A pass that finds no conflict is not credited:
+/// whether there is a conflict does not depend on the order, only which one
+/// is found. Each order is tried once, then the leader is taken except for
+/// one pass in [`ORDER_EXPLORE`], drawn from the queue's generator.
+///
+/// The scores are `f64`, and the choice depends only on them and the seed,
+/// so a run is reproducible on one platform.
+#[derive(Default)]
+pub struct OrderChoice {
+    score: [Option<f64>; 2],
+    /// The order of the pass in progress, the bound and the tick count it
+    /// started from.
+    pending: Option<(usize, f64, u64)>,
+}
+
+impl OrderChoice {
+    /// Credit the pass just ended, if it found a conflict, and choose the
+    /// order of the next: `true` for the varied one.
+    pub fn choose(&mut self, rng: &mut QueueRng, bound: f64, ticks: u64) -> bool {
+        if let Some((order, start_bound, start_ticks)) = self.pending.take() {
+            let rate = (bound - start_bound) / ticks.saturating_sub(start_ticks).max(1) as f64;
+            let score = &mut self.score[order];
+            *score = Some(score.map_or(rate, |s| s + ORDER_DECAY * (rate - s)));
+        }
+        let order = match self.score {
+            [None, _] => 0,
+            [_, None] => 1,
+            [Some(default), Some(varied)] => {
+                let leader = usize::from(varied > default);
+                if rng.below(ORDER_EXPLORE) == 0 {
+                    1 - leader
+                } else {
+                    leader
+                }
+            }
+        };
+        self.pending = Some((order, bound, ticks));
+        order == 1
+    }
+
+    /// The pass in progress found no conflict, so it is not credited.
+    pub fn no_conflict(&mut self) {
+        self.pending = None;
+    }
+}
+
 /// The generator behind a seeded queue order (`--queue-seed`): SplitMix64, so
 /// a seed gives the same order on every platform and run.
 pub struct QueueRng {
@@ -390,6 +446,26 @@ mod tests {
 
     fn p(i: u32) -> PropId {
         PropId(i)
+    }
+
+    #[test]
+    fn order_choice_tries_both_orders_then_follows_the_leader() {
+        let mut c = OrderChoice::default();
+        let mut rng = QueueRng::new(3);
+        assert!(!c.choose(&mut rng, 0.0, 0), "the default order first");
+        // A pass without a conflict is not credited: the default is retried.
+        c.no_conflict();
+        assert!(!c.choose(&mut rng, 0.0, 10));
+        assert!(c.choose(&mut rng, 1.0, 20), "then the varied order");
+        // The varied order gains 9 per tick against the default's 0.1.
+        let mut varied = 0;
+        let (mut bound, mut ticks) = (10.0, 21);
+        for _ in 0..64 {
+            varied += usize::from(c.choose(&mut rng, bound, ticks));
+            bound += 1.0;
+            ticks += 1;
+        }
+        assert!((48..64).contains(&varied), "mostly the leader: {varied}");
     }
 
     #[test]

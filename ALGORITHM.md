@@ -637,7 +637,13 @@ trajectory every time; different seeds reach different fixpoints. It is a
 measurement switch (BOUND_QUALITY.md §8.5). With `--queue-random-pick` the
 queue is not shuffled; instead every pop takes a uniformly random pending
 instance of the lowest non-empty level, so instances enqueued during the pass
-mix with those it started with.
+mix with those it started with. Two further switches choose between the
+default order and the varied one: `--queue-adaptive` pass by pass, greedily by
+the bound each order has gained per tick over the passes that found a conflict
+(one pass in eight takes the other order); `--queue-vary-on-stall` keeps the
+default order until the restarts would end the solve (a run that gains no
+more than the minimum, or an abandoned restart), then gives the varied order
+one more run.
 
 **Events.** A family registers watches when the PropIds are laid out: a
 `(PropId, payload)` pair on a variable, stored in a per-solve CSC over

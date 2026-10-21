@@ -18,6 +18,8 @@
 //!   --no-quiet-rows        Schedule every row every pass, quiet or not
 //!   --queue-seed <n>       Shuffle each pass's queue, within each level, from seed n
 //!   --queue-random-pick    With --queue-seed, pop a random row of the lowest level each time
+//!   --queue-adaptive       With --queue-seed, choose the default or the varied order each pass
+//!   --queue-vary-on-stall  With --queue-seed, switch to the varied order when the restarts stall
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
@@ -506,6 +508,8 @@ fn main() {
     let mut fold_min: Option<usize> = None;
     let mut queue_seed: Option<u64> = None;
     let mut queue_random_pick = false;
+    let mut queue_adaptive = false;
+    let mut queue_vary_on_stall = false;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
     let mut print_non01_vars = false;
@@ -703,6 +707,12 @@ fn main() {
             }
             "--queue-random-pick" => {
                 queue_random_pick = true;
+            }
+            "--queue-adaptive" => {
+                queue_adaptive = true;
+            }
+            "--queue-vary-on-stall" => {
+                queue_vary_on_stall = true;
             }
             "--fold-min" => {
                 i += 1;
@@ -931,6 +941,12 @@ fn main() {
             );
             eprintln!(
                 "  --queue-random-pick   With --queue-seed, pop a random row of the lowest level each time"
+            );
+            eprintln!(
+                "  --queue-adaptive      With --queue-seed, choose the default or the varied order each pass"
+            );
+            eprintln!(
+                "  --queue-vary-on-stall With --queue-seed, switch to the varied order when the restarts stall"
             );
             eprintln!(
                 "  --no-tables           Propagate a .wcsp file's marginalization rows row by row"
@@ -1178,12 +1194,16 @@ fn main() {
     solver.set_learned_rows_last(learned_last);
     solver.set_replay(replay);
     solver.set_quiet_rows(quiet_rows);
-    if queue_random_pick && queue_seed.is_none() {
-        eprintln!("error: --queue-random-pick requires --queue-seed");
+    if (queue_random_pick || queue_adaptive || queue_vary_on_stall) && queue_seed.is_none() {
+        eprintln!(
+            "error: --queue-random-pick, --queue-adaptive and --queue-vary-on-stall require --queue-seed"
+        );
         process::exit(1);
     }
     solver.set_queue_seed(queue_seed);
     solver.set_queue_random_pick(queue_random_pick);
+    solver.set_queue_adaptive(queue_adaptive);
+    solver.set_queue_vary_on_stall(queue_vary_on_stall);
     solver.set_table_propagation(table_propagation);
     solver.set_nested_rows(nested_rows);
     solver.set_binary_tables(binary_tables);
@@ -1609,6 +1629,15 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"stop_reason\":\"{}\"", ctx.stop_str),
         format!("\"theta_levels\":{}", ctx.stats.theta_levels),
         format!("\"tolerance_stops\":{}", ctx.stats.tolerance_stops),
+        format!("\"queue_varied_passes\":{}", ctx.stats.queue_varied_passes),
+        format!(
+            "\"queue_default_passes\":{}",
+            ctx.stats.queue_default_passes
+        ),
+        format!(
+            "\"queue_stall_switches\":{}",
+            ctx.stats.queue_stall_switches
+        ),
         format!("\"restarts\":{}", ctx.stats.restarts),
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),

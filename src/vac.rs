@@ -164,6 +164,12 @@ pub struct VacStats {
     /// Number of theta levels that ended the loop by gaining no more than the
     /// convergence tolerance. At most one per run of the theta schedule.
     pub tolerance_stops: u64,
+    /// Passes run in the varied queue order, and in the default order, under
+    /// `--queue-adaptive`.
+    pub queue_varied_passes: u64,
+    pub queue_default_passes: u64,
+    /// Restarts made by `--queue-vary-on-stall` switching to the varied order.
+    pub queue_stall_switches: u64,
     /// Times the theta schedule was rerun from its initial level.
     pub restarts: u64,
     /// Restarted runs abandoned for using their tick budget without raising
@@ -4014,6 +4020,14 @@ pub struct PropagationOptions {
     /// With a seed, pop a random pending instance of the lowest level at
     /// every step rather than shuffling the pass's queue once.
     pub queue_random_pick: bool,
+    /// With a seed, choose pass by pass between the default order and the
+    /// varied one (shuffled, or random picks), greedily by the bound each
+    /// gained per tick (`queue::OrderChoice`).
+    pub queue_adaptive: bool,
+    /// With a seed, keep the default order until the restarts would end the
+    /// solve, then restart once more and run every later pass in the varied
+    /// order.
+    pub queue_vary_on_stall: bool,
 }
 
 impl Default for PropagationOptions {
@@ -4027,6 +4041,8 @@ impl Default for PropagationOptions {
             quiet_rows: true,
             queue_seed: None,
             queue_random_pick: false,
+            queue_adaptive: false,
+            queue_vary_on_stall: false,
         }
     }
 }
@@ -4053,6 +4069,11 @@ pub fn vac_with_stats(
     crate::trace_scope!("vac");
     let knapsack_propagation = propagation.knapsack;
     let mut queue_rng = propagation.queue_seed.map(crate::queue::QueueRng::new);
+    let mut order_choice = (propagation.queue_adaptive && queue_rng.is_some())
+        .then(crate::queue::OrderChoice::default);
+    // Under `queue_vary_on_stall`, whether the solve has stalled in the
+    // default order and switched to the varied one.
+    let mut stalled = false;
     let mut nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
     // Rows learned inside conflict analysis join the matrix during the run
@@ -4387,6 +4408,15 @@ pub fn vac_with_stats(
                 {
                     if step_entry_bound > run_entry {
                         abandon_at = None;
+                    } else if propagation.queue_vary_on_stall && !stalled && queue_rng.is_some() {
+                        // A stall too: carry on in the varied order, with a
+                        // fresh budget from here.
+                        stalled = true;
+                        stats.queue_stall_switches += 1;
+                        let spent = ticks.elapsed();
+                        let percent = restart.map_or(0, |r| u64::from(r.budget_percent));
+                        abandon_at =
+                            Some(spent.saturating_add(spent.saturating_mul(percent) / 100));
                     } else {
                         stats.abandoned_restarts += 1;
                         stats.last_run_end = RunEnd::Abandoned;
@@ -4536,7 +4566,20 @@ pub fn vac_with_stats(
                         items = scanned
                     );
                 }
-                if let Some(rng) = queue_rng.as_mut() {
+                // Whether this pass runs in the varied order.
+                let vary = match (order_choice.as_mut(), queue_rng.as_mut()) {
+                    (Some(choice), Some(rng)) => {
+                        let vary = choice.choose(rng, rc.delta_zero().to_f64(), ticks.elapsed());
+                        if vary {
+                            stats.queue_varied_passes += 1;
+                        } else {
+                            stats.queue_default_passes += 1;
+                        }
+                        vary
+                    }
+                    _ => queue_rng.is_some() && (stalled || !propagation.queue_vary_on_stall),
+                };
+                if let Some(rng) = queue_rng.as_mut().filter(|_| vary) {
                     crate::trace_scope!("queue_shuffle");
                     // Under random picks the queue order is drawn at each pop.
                     let n = if propagation.queue_random_pick {
@@ -4578,7 +4621,9 @@ pub fn vac_with_stats(
                 let _propagation_scope = crate::trace::SpanGuard::new("propagation");
                 // Bound consistency, then the tables, then knapsack fixing: the
                 // levels of the queue.
-                let mut pick_rng = queue_rng.as_mut().filter(|_| propagation.queue_random_pick);
+                let mut pick_rng = queue_rng
+                    .as_mut()
+                    .filter(|_| vary && propagation.queue_random_pick);
                 let mut dequeue = |queue: &mut PropQueue, ticks: &mut TickCounter| match pick_rng
                     .as_deref_mut()
                 {
@@ -4719,6 +4764,9 @@ pub fn vac_with_stats(
                 slack.assert_consistent(fmatrix, trail);
 
                 if conflict.is_none() {
+                    if let Some(choice) = order_choice.as_mut() {
+                        choice.no_conflict();
+                    }
                     // VAC-consistent at this theta level.
                     break;
                 }
@@ -5349,7 +5397,16 @@ pub fn vac_with_stats(
         // the tolerance, an unrepresentable difference counts as progress.
         if let Some(r) = restart {
             let min_gain = r.min_gain.unwrap_or(tolerance);
-            if checked_add_wide(to_r(rc.delta_zero()), -run_entry).is_none_or(|g| g > min_gain) {
+            let gained =
+                checked_add_wide(to_r(rc.delta_zero()), -run_entry).is_none_or(|g| g > min_gain);
+            // A stall in the default order earns one more run, in the varied one.
+            let switch =
+                !gained && propagation.queue_vary_on_stall && !stalled && queue_rng.is_some();
+            if switch {
+                stalled = true;
+                stats.queue_stall_switches += 1;
+            }
+            if gained || switch {
                 stats.restarts += 1;
                 run_entry = to_r(rc.delta_zero());
                 let spent = ticks.elapsed();

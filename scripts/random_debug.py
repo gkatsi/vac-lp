@@ -59,6 +59,8 @@ CONFIGS = [
     ["--no-nested-rows"],
     ["--queue-seed", "1"],
     ["--queue-seed", "1", "--queue-random-pick"],
+    ["--queue-seed", "1", "--queue-adaptive"],
+    ["--queue-seed", "1", "--queue-vary-on-stall"],
     ["--pure-lp", "--verify-dual"],
 ]
 

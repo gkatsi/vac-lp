@@ -410,6 +410,12 @@ pub struct SolveStats {
     /// Theta levels that ended the loop by gaining no more than the
     /// convergence tolerance.
     pub tolerance_stops: u64,
+    /// Passes run in the varied queue order, and in the default order, under
+    /// [`Solver::set_queue_adaptive`].
+    pub queue_varied_passes: u64,
+    pub queue_default_passes: u64,
+    /// Restarts made by [`Solver::set_queue_vary_on_stall`] switching orders.
+    pub queue_stall_switches: u64,
     /// Times the theta schedule was rerun from its initial level.
     pub restarts: u64,
     /// Restarted runs abandoned for using their tick budget without raising
@@ -586,6 +592,8 @@ pub struct Solver {
     quiet_rows: bool,
     queue_seed: Option<u64>,
     queue_random_pick: bool,
+    queue_adaptive: bool,
+    queue_vary_on_stall: bool,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
     /// [`vac::DEFAULT_FOLD_MIN`]; exposed for tuning and the fold differential
@@ -750,6 +758,8 @@ impl Solver {
             quiet_rows: true,
             queue_seed: None,
             queue_random_pick: false,
+            queue_adaptive: false,
+            queue_vary_on_stall: false,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -869,6 +879,8 @@ impl Solver {
             quiet_rows: true,
             queue_seed: None,
             queue_random_pick: false,
+            queue_adaptive: false,
+            queue_vary_on_stall: false,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -1544,6 +1556,8 @@ impl Solver {
                 quiet_rows: self.quiet_rows,
                 queue_seed: self.queue_seed,
                 queue_random_pick: self.queue_random_pick,
+                queue_adaptive: self.queue_adaptive,
+                queue_vary_on_stall: self.queue_vary_on_stall,
             },
             self.fold_min,
             ScheduleOptions {
@@ -1589,6 +1603,9 @@ impl Solver {
             root_closure_rounds: vac_stats.root_closure_rounds,
             theta_levels: vac_stats.theta_levels,
             tolerance_stops: vac_stats.tolerance_stops,
+            queue_varied_passes: vac_stats.queue_varied_passes,
+            queue_default_passes: vac_stats.queue_default_passes,
+            queue_stall_switches: vac_stats.queue_stall_switches,
             restarts: vac_stats.restarts,
             abandoned_restarts: vac_stats.abandoned_restarts,
             restart_capped: vac_stats.restart_capped,
@@ -2149,6 +2166,23 @@ impl Solver {
     /// (BOUND_QUALITY.md §8.5). No effect without a seed. Measurement switch.
     pub fn set_queue_random_pick(&mut self, enabled: bool) {
         self.queue_random_pick = enabled;
+    }
+
+    /// With a queue seed, choose pass by pass between the default queue
+    /// order and the varied one (shuffled, or random picks with
+    /// [`set_queue_random_pick`](Self::set_queue_random_pick)), greedily by
+    /// the bound each has gained per tick (BOUND_QUALITY.md §8.5). No effect
+    /// without a seed. Measurement switch.
+    pub fn set_queue_adaptive(&mut self, enabled: bool) {
+        self.queue_adaptive = enabled;
+    }
+
+    /// With a queue seed, run in the default queue order until the restarts
+    /// would end the solve, then restart once more and run in the varied
+    /// order from then on (BOUND_QUALITY.md §8.5). Needs restarts. No effect
+    /// without a seed. Measurement switch.
+    pub fn set_queue_vary_on_stall(&mut self, enabled: bool) {
+        self.queue_vary_on_stall = enabled;
     }
 
     /// Enable or disable pure-LP mode: solve the raw LP relaxation with no
