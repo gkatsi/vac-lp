@@ -150,11 +150,10 @@ configuration. `deploy.txt` in each run records the commit, whether the tree
 was dirty, and `vac-lp --version`; a dirty tree also ships its diff. Commit
 before a run that has to be reproducible.
 
-The nodes are not all alike: Xeon E5-2695 and several EPYC generations, and
-the same instance runs at up to twice the ns/tick from one to another. Where
-time matters (a wall-clock limit that can cut runs short, or a timing), pass
-`--constraint` with one CPU feature (`sinfo -o "%N %f"` lists them), and
-compare configurations by a tick budget rather than by a wall-clock limit.
+A cluster's nodes may differ in CPU, and then the same run takes different
+times on different nodes. Where time matters (a wall-clock limit that can cut
+runs short, or a timing), keep the run on one node type with `--constraint`,
+and compare configurations by a tick budget rather than by a wall-clock limit.
 
 Results do not stay on the cluster. Once a job has left the queue,
 `fetch.sh RUN.env --clean` brings the run home and deletes it remotely.
