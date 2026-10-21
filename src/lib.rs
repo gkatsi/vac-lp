@@ -3,6 +3,7 @@ pub mod conflict;
 pub mod constraint_slack;
 pub mod cuts;
 pub mod debug;
+pub mod direction_log;
 pub mod dyadic;
 pub mod ept;
 pub mod ffi;

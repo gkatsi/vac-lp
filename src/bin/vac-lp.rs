@@ -51,6 +51,7 @@
 //!   --no-verify-dual       Disable dual verification (default)
 //!   --output-format <fmt>  text (default) or json
 //!   --trace <path>         Write Perfetto trace to <path>
+//!   --direction-log <path> Write every applied direction to <path>, one line per step
 //!   -q, --quiet            Only output the bound value
 //!   --verb                 Print progress: one line per VAC theta-level pass
 //!   --print-solution       Print duals / reduced costs / fixed literals
@@ -492,6 +493,7 @@ fn main() {
     let mut quiet = false;
     let mut verbose = false;
     let mut trace_path: Option<String> = None;
+    let mut direction_log_path: Option<String> = None;
     let mut verify_dual_each_iteration = false;
     let mut pure_lp = false;
     let mut knapsack_propagation = false;
@@ -765,6 +767,14 @@ fn main() {
                         process::exit(1);
                     }
                 }
+            }
+            "--direction-log" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --direction-log requires a path");
+                    process::exit(1);
+                }
+                direction_log_path = Some(args[i].clone());
             }
             "--trace" => {
                 i += 1;
@@ -1254,6 +1264,12 @@ fn main() {
         solver.set_objective_offset(polytope.as_ref().map_or(0, |p| p.objective_offset));
     }
 
+    if let Some(ref p) = direction_log_path
+        && let Err(e) = vac_lp::direction_log::set_output(std::path::Path::new(p))
+    {
+        eprintln!("error: cannot write {p}: {e}");
+        process::exit(1);
+    }
     if let Some(ref p) = trace_path {
         vac_lp::trace::set_trace_output(std::path::PathBuf::from(p));
     }
@@ -1295,6 +1311,12 @@ fn main() {
         solver.solve()
     };
 
+    if direction_log_path.is_some()
+        && let Err(e) = vac_lp::direction_log::finish()
+    {
+        eprintln!("error: writing the direction log: {e}");
+        process::exit(1);
+    }
     if let Some(ref p) = trace_path {
         let n = vac_lp::trace::finish_trace();
         if !quiet {

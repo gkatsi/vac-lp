@@ -5140,6 +5140,15 @@ pub fn vac_with_stats(
                                 &format!("VAC step {} k={}", stats.ept_steps, k),
                             );
                         }
+                        crate::direction_log::record(
+                            &dir,
+                            stats.ept_steps,
+                            stats.restarts,
+                            theta.to_f64(),
+                            *k.numer() as f64 / *k.denom() as f64,
+                            rc.delta_zero().to_f64(),
+                            conflict_c,
+                        );
                         improved = true;
                         consecutive_discards = 0;
                         if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
@@ -5254,6 +5263,15 @@ pub fn vac_with_stats(
                                 ),
                             );
                         }
+                        crate::direction_log::record(
+                            &dir,
+                            stats.ept_steps,
+                            stats.restarts,
+                            theta.to_f64(),
+                            *applied_k.numer() as f64 / *applied_k.denom() as f64,
+                            rc.delta_zero().to_f64(),
+                            conflict_c,
+                        );
                         improved = true;
                         consecutive_discards = 0;
                         if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
