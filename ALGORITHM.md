@@ -634,7 +634,10 @@ instance.
 with are shuffled within each level after the scan, and so are the rows
 offered to the knapsack; the levels keep their order. A seed gives the same
 trajectory every time; different seeds reach different fixpoints. It is a
-measurement switch (BOUND_QUALITY.md §8.5).
+measurement switch (BOUND_QUALITY.md §8.5). With `--queue-random-pick` the
+queue is not shuffled; instead every pop takes a uniformly random pending
+instance of the lowest non-empty level, so instances enqueued during the pass
+mix with those it started with.
 
 **Events.** A family registers watches when the PropIds are laid out: a
 `(PropId, payload)` pair on a variable, stored in a per-solve CSC over

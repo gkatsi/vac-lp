@@ -198,6 +198,41 @@ impl PropQueue {
         None
     }
 
+    /// Like [`dequeue`](Self::dequeue), but take a uniformly random pending
+    /// occurrence of the lowest non-empty level rather than its oldest. A
+    /// stale occurrence drawn is retired and the draw repeated; an instance
+    /// with a stale count has that many more occurrences than it is live, so
+    /// which of them is retired does not matter. Returns the instance and the
+    /// number of draws.
+    pub fn dequeue_random(&mut self, rng: &mut QueueRng) -> (Option<PropId>, usize) {
+        let mut draws = 0;
+        while self.nonempty != 0 {
+            let l = self.nonempty.trailing_zeros() as usize;
+            while self.levels[l].head < self.levels[l].fifo.len() {
+                let level = &mut self.levels[l];
+                let i = level.head + rng.below(level.fifo.len() - level.head);
+                level.fifo.swap(level.head, i);
+                let p = level.fifo[level.head];
+                level.head += 1;
+                draws += 1;
+                let index = p.0 as usize;
+                if self.has_stale(index) {
+                    self.skip_stale(index);
+                    continue;
+                }
+                debug_assert!(self.member.contains(index));
+                self.member.remove(index);
+                self.queued -= 1;
+                return (Some(p), draws);
+            }
+            let level = &mut self.levels[l];
+            level.fifo.clear();
+            level.head = 0;
+            self.nonempty &= !(1 << l);
+        }
+        (None, draws)
+    }
+
     /// Retire one stale occurrence of `index`. Out of line: few pops meet one.
     #[cold]
     #[inline(never)]
@@ -355,6 +390,37 @@ mod tests {
 
     fn p(i: u32) -> PropId {
         PropId(i)
+    }
+
+    #[test]
+    fn random_pick_keeps_levels_and_runs_each_instance_once() {
+        let mut q = PropQueue::new(64, 2);
+        for i in 0..20 {
+            q.enqueue(p(i), (i % 2) as usize);
+        }
+        q.cancel(p(4));
+        q.enqueue(p(4), 0);
+        q.cancel(p(6));
+        let mut rng = QueueRng::new(7);
+        let mut order = Vec::new();
+        let mut draws = 0;
+        loop {
+            let (next, d) = q.dequeue_random(&mut rng);
+            draws += d;
+            let Some(x) = next else { break };
+            order.push(x.0);
+            // An instance enqueued while the level drains joins the draw.
+            if x.0 == 8 {
+                q.enqueue(p(6), 0);
+            }
+        }
+        assert_eq!(draws, 22, "two stale occurrences retired");
+        let (even, odd) = order.split_at(10);
+        assert!(even.iter().all(|i| i % 2 == 0) && odd.iter().all(|i| i % 2 == 1));
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..20).collect::<Vec<_>>());
+        assert!(q.is_empty());
     }
 
     #[test]

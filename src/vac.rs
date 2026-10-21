@@ -4011,6 +4011,9 @@ pub struct PropagationOptions {
     /// keep their order. A measurement switch: it moves the trajectory, not
     /// what a pass can deduce.
     pub queue_seed: Option<u64>,
+    /// With a seed, pop a random pending instance of the lowest level at
+    /// every step rather than shuffling the pass's queue once.
+    pub queue_random_pick: bool,
 }
 
 impl Default for PropagationOptions {
@@ -4023,6 +4026,7 @@ impl Default for PropagationOptions {
             learned_last: true,
             quiet_rows: true,
             queue_seed: None,
+            queue_random_pick: false,
         }
     }
 }
@@ -4534,7 +4538,12 @@ pub fn vac_with_stats(
                 }
                 if let Some(rng) = queue_rng.as_mut() {
                     crate::trace_scope!("queue_shuffle");
-                    let n = queue.shuffle(rng) + knapsack_offers.len();
+                    // Under random picks the queue order is drawn at each pop.
+                    let n = if propagation.queue_random_pick {
+                        0
+                    } else {
+                        queue.shuffle(rng)
+                    } + knapsack_offers.len();
                     rng.shuffle(&mut knapsack_offers);
                     charge_span!(
                         ticks,
@@ -4569,8 +4578,24 @@ pub fn vac_with_stats(
                 let _propagation_scope = crate::trace::SpanGuard::new("propagation");
                 // Bound consistency, then the tables, then knapsack fixing: the
                 // levels of the queue.
+                let mut pick_rng = queue_rng.as_mut().filter(|_| propagation.queue_random_pick);
+                let mut dequeue = |queue: &mut PropQueue, ticks: &mut TickCounter| match pick_rng
+                    .as_deref_mut()
+                {
+                    None => queue.dequeue(),
+                    Some(rng) => {
+                        let (p, draws) = queue.dequeue_random(rng);
+                        charge_span!(
+                            ticks,
+                            draws as u64 * QUEUE_SHUFFLE_ALPHA,
+                            "queue_pick",
+                            items = draws as u64
+                        );
+                        p
+                    }
+                };
                 while conflict.is_none() {
-                    let Some(p) = queue.dequeue().or_else(|| {
+                    let Some(p) = dequeue(&mut queue, ticks).or_else(|| {
                         offer_knapsacks(
                             &mut knapsack_offers,
                             fmatrix,
@@ -4583,7 +4608,7 @@ pub fn vac_with_stats(
                             &mut queue,
                             ticks,
                         );
-                        queue.dequeue()
+                        dequeue(&mut queue, ticks)
                     }) else {
                         break;
                     };

@@ -58,6 +58,7 @@ CONFIGS = [
     ["--no-restart"],
     ["--no-nested-rows"],
     ["--queue-seed", "1"],
+    ["--queue-seed", "1", "--queue-random-pick"],
     ["--pure-lp", "--verify-dual"],
 ]
 

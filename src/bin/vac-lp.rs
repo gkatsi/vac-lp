@@ -17,6 +17,7 @@
 //!   --no-replay            Do not replay the previous iteration's productive propagations
 //!   --no-quiet-rows        Schedule every row every pass, quiet or not
 //!   --queue-seed <n>       Shuffle each pass's queue, within each level, from seed n
+//!   --queue-random-pick    With --queue-seed, pop a random row of the lowest level each time
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
@@ -504,6 +505,7 @@ fn main() {
     let mut derived_tables = true;
     let mut fold_min: Option<usize> = None;
     let mut queue_seed: Option<u64> = None;
+    let mut queue_random_pick = false;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
     let mut print_non01_vars = false;
@@ -698,6 +700,9 @@ fn main() {
                         process::exit(1);
                     }
                 }
+            }
+            "--queue-random-pick" => {
+                queue_random_pick = true;
             }
             "--fold-min" => {
                 i += 1;
@@ -923,6 +928,9 @@ fn main() {
             eprintln!("  --no-quiet-rows       Schedule every row every pass, quiet or not");
             eprintln!(
                 "  --queue-seed <n>      Shuffle each pass's queue, within each level, from seed n"
+            );
+            eprintln!(
+                "  --queue-random-pick   With --queue-seed, pop a random row of the lowest level each time"
             );
             eprintln!(
                 "  --no-tables           Propagate a .wcsp file's marginalization rows row by row"
@@ -1170,7 +1178,12 @@ fn main() {
     solver.set_learned_rows_last(learned_last);
     solver.set_replay(replay);
     solver.set_quiet_rows(quiet_rows);
+    if queue_random_pick && queue_seed.is_none() {
+        eprintln!("error: --queue-random-pick requires --queue-seed");
+        process::exit(1);
+    }
     solver.set_queue_seed(queue_seed);
+    solver.set_queue_random_pick(queue_random_pick);
     solver.set_table_propagation(table_propagation);
     solver.set_nested_rows(nested_rows);
     solver.set_binary_tables(binary_tables);
