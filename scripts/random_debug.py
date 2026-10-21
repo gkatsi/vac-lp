@@ -16,7 +16,8 @@ Meant for a build with debug assertions and overflow checks (the
 
 The API fuzzer (tools/api-fuzz) drives the incremental interface but never
 the command-line options, so this covers what it does not: cut modes, the
-knapsack step, quiet rows, restarts, nested rows, a seeded queue order. Each
+knapsack step, quiet rows, restarts, nested rows, a seeded queue order,
+perturbation, and an upper bound (reduced-cost fixing). Each
 instance runs under every flag set in CONFIGS on every binary, each with a
 tick budget (--ticks). A run fails when it
 
@@ -66,6 +67,12 @@ CONFIGS = [
     ["--queue-random-pick", "--no-queue-vary-on-stall"],
     ["--queue-adaptive"],
     ["--pure-lp", "--verify-dual"],
+    # UB is replaced by the optimum plus one, which leaves the optimum
+    # strictly better than the incumbent: reduced-cost fixing runs, and a
+    # bound above the optimum or an infeasible verdict is still wrong.
+    ["--upper-bound", "UB"],
+    ["--upper-bound", "UB", "--perturb-on-stall", "3", "--perturb-mode", "both"],
+    ["--upper-bound", "UB", "--perturb-on-stall", "3", "--perturb-mode", "both", "--perturb-grid", "2"],
 ]
 
 
@@ -170,6 +177,10 @@ def main():
         opt = optimum(obj, rows)
         for b in opts.binary:
             for flags in CONFIGS:
+                if "UB" in flags:
+                    if opt is None:
+                        continue
+                    flags = [str(opt + 1) if f == "UB" else f for f in flags]
                 runs += 1
                 what, stderr = check(b, flags, path, opt, opts.ticks, opts.timeout)
                 if what is None:

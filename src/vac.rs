@@ -1742,60 +1742,54 @@ pub struct PerturbOptions {
     pub seed: u64,
 }
 
-/// The best dual solution a perturbed solve has reached, and what it was
-/// computed against: a solution from before a fixing is not restored, since
-/// the fixed variables no longer match its unit rows.
+/// The best dual solution a perturbed solve has reached.
 struct BestDual {
     rc: ReducedCosts,
-    rc_fixed_len: usize,
-    crisp_len: usize,
-}
-
-fn crisp_count(crisp_set: &[Option<bool>]) -> usize {
-    crisp_set.iter().filter(|v| v.is_some()).count()
 }
 
 /// Keep `rc` as the best dual solution if it is better than `best`.
-fn keep_best(
-    best: &mut Option<BestDual>,
-    rc: &ReducedCosts,
-    rc_fixed_len: usize,
-    crisp_set: &[Option<bool>],
-) -> bool {
+fn keep_best(best: &mut Option<BestDual>, rc: &ReducedCosts) -> bool {
     if best
         .as_ref()
         .is_some_and(|b| b.rc.delta_zero() >= rc.delta_zero())
     {
         return false;
     }
-    *best = Some(BestDual {
-        rc: rc.clone(),
-        rc_fixed_len,
-        crisp_len: crisp_count(crisp_set),
-    });
+    *best = Some(BestDual { rc: rc.clone() });
     true
 }
 
-/// Put the best dual solution back into `rc` if it is better and still
-/// matches the fixed variables. Rows learned since keep multiplier 0.
+/// Put the best dual solution back into `rc` if it is better. Variables
+/// fixed since it was kept are fixed in it too, each by the unit row that
+/// projects the cost of its other value into the bound: a fixing holds
+/// whichever dual solution derived it, so the kept one stays valid and only
+/// gains. Rows learned since keep multiplier 0.
 fn restore_best(
     best: &Option<BestDual>,
     rc: &mut ReducedCosts,
-    rc_fixed_len: usize,
+    rc_fixed: &[(VarId, bool)],
     crisp_set: &[Option<bool>],
 ) -> bool {
     let Some(b) = best else { return false };
-    if b.rc.delta_zero() <= rc.delta_zero()
-        || b.rc_fixed_len != rc_fixed_len
-        || b.crisp_len != crisp_count(crisp_set)
-    {
+    let mut kept = b.rc.clone();
+    let fixed = rc_fixed.iter().copied().chain(
+        crisp_set
+            .iter()
+            .enumerate()
+            .filter_map(|(j, v)| v.map(|v| (VarId(j as u32), v))),
+    );
+    for (j, v) in fixed {
+        if kept.fixed_value(j).is_none() {
+            kept.bank_forced_value(j, v);
+        }
+    }
+    if kept.delta_zero() <= rc.delta_zero() {
         return false;
     }
-    let nc = rc.num_constraints();
-    *rc = b.rc.clone();
-    while rc.num_constraints() < nc {
-        rc.push_constraint();
+    while kept.num_constraints() < rc.num_constraints() {
+        kept.push_constraint();
     }
+    *rc = kept;
     true
 }
 
@@ -4365,7 +4359,7 @@ pub fn vac_with_stats(
     let mut best_dual: Option<BestDual> = None;
     macro_rules! finish {
         ($reason:expr) => {{
-            if restore_best(&best_dual, rc, rc_fixed.len(), &crisp_set) {
+            if restore_best(&best_dual, rc, rc_fixed, &crisp_set) {
                 stats.perturb_restored = true;
             }
             groups.report(stats);
@@ -5688,12 +5682,12 @@ pub fn vac_with_stats(
             && restart.is_some()
         {
             perturbations_left -= 1;
-            if keep_best(&mut best_dual, rc, rc_fixed.len(), &crisp_set) {
+            if keep_best(&mut best_dual, rc) {
                 if stats.perturbations > 0 {
                     stats.perturb_new_best += 1;
                 }
             } else {
-                restore_best(&best_dual, rc, rc_fixed.len(), &crisp_set);
+                restore_best(&best_dual, rc, rc_fixed, &crisp_set);
             }
             stats.perturbations += 1;
             let before = rc.delta_zero().to_f64();
@@ -5717,6 +5711,9 @@ pub fn vac_with_stats(
             stats.perturb_rows += moved;
             if upper_bound.is_some() {
                 cert.record(rc, nc, rc_fixed);
+                // The moves fixed columns outside the scan and changed
+                // reduced costs throughout: seed it afresh, as after F∅IC.
+                rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
             }
             if moved > 0 {
                 run_entry = to_r(rc.delta_zero());
@@ -5744,7 +5741,7 @@ pub fn vac_with_stats(
         }
         break;
     }
-    if restore_best(&best_dual, rc, rc_fixed.len(), &crisp_set) {
+    if restore_best(&best_dual, rc, rc_fixed, &crisp_set) {
         stats.perturb_restored = true;
     }
 
