@@ -14,7 +14,9 @@ use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
-    costs::{EPT_ALPHA, EPT_BREAKPOINT_ALPHA, EPT_PRECHECK_ALPHA, EPT_SWEEP_ALPHA},
+    costs::{
+        EPT_ALPHA, EPT_BREAKPOINT_ALPHA, EPT_FLAT_END_ALPHA, EPT_PRECHECK_ALPHA, EPT_SWEEP_ALPHA,
+    },
 };
 
 /// Lift a stored `ActiveScalar` dual value into exact `Rational` for the
@@ -97,6 +99,14 @@ impl Slope {
             Slope::Wide(s) => s > rzero(),
         }
     }
+
+    #[inline]
+    fn is_zero(self) -> bool {
+        match self {
+            Slope::Native(s) => s == azero(),
+            Slope::Wide(s) => s == rzero(),
+        }
+    }
 }
 
 /// Distance, in units in the last place, beyond which two approximate steps
@@ -126,6 +136,14 @@ type SweepEntry = (u64, f32, u32);
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub(crate) enum SweepEnd {
     Step(<ActiveScalar as Scalar>::Quotient),
+    /// A flat optimum: the gain is the same at every step from `lo` to `hi`,
+    /// and under [`StepRule::Interior`] the step goes to the midpoint. The
+    /// sweep finds only `lo`; [`structural_step`] finds `hi`, and leaves it
+    /// `None` when nothing bounds the interval, which is a step to `lo`.
+    Flat(
+        <ActiveScalar as Scalar>::Quotient,
+        Option<<ActiveScalar as Scalar>::Quotient>,
+    ),
     Discard,
     Infeasible,
     /// A slack whose reduced cost is zero bounds the step at zero.
@@ -296,11 +314,7 @@ fn sweep_sorted(
 /// it (not positive): a point, or a flat part, bounded by `later` or not.
 fn flat_class(slope: Slope, later: bool) -> usize {
     use crate::flat_probe::*;
-    let zero = match slope {
-        Slope::Native(s) => s == azero(),
-        Slope::Wide(s) => s == rzero(),
-    };
-    match (zero, later) {
+    match (slope.is_zero(), later) {
         (false, _) => VAC_POINT,
         (true, true) => VAC_FLAT_BOUNDED,
         (true, false) => VAC_FLAT_UNBOUNDED,
@@ -340,8 +354,9 @@ fn sweep_window(
     let zero_q = azero()
         .quotient(<ActiveScalar as Scalar>::one())
         .expect("zero over one is a quotient");
+    let n_order = order.len();
     let mut start = 0;
-    while start < order.len() {
+    while start < n_order {
         let mut end = start + 1;
         while end < order.len()
             && order[end].0 <= order[end - 1].0.saturating_add(BREAKPOINT_APPROX_ULPS)
@@ -386,15 +401,22 @@ fn sweep_window(
             };
             slope = next_slope;
             if !slope.is_positive() {
-                if k_t > zero_q {
-                    let later = pos + 1 < run.len() || end < order.len() || hard_cap.is_some();
-                    crate::flat_probe::count(flat_class(slope, later));
+                if k_t <= zero_q {
+                    return Ok(SweepEnd::Discard);
                 }
-                return Ok(if k_t > zero_q {
-                    SweepEnd::Step(k_t)
-                } else {
-                    SweepEnd::Discard
-                });
+                let later = pos + 1 < run.len() || end < n_order || hard_cap.is_some();
+                crate::flat_probe::count(flat_class(slope, later));
+                // Flat past `k_t` only if no breakpoint tied with it is still
+                // to come: its delta, negative, would leave the slope below
+                // zero. Ties are adjacent in the run, which is sorted exactly
+                // when it holds more than one breakpoint.
+                let tie_after = run
+                    .get(pos + 1)
+                    .is_some_and(|&(_, _, j)| breakpoints[j as usize].0 == k_t);
+                if step_rule().interior_directions() && slope.is_zero() && !tie_after {
+                    return Ok(SweepEnd::Flat(k_t, None));
+                }
+                return Ok(SweepEnd::Step(k_t));
             }
         }
         start = end;
@@ -1098,6 +1120,63 @@ pub fn refine_max_exp() -> u32 {
     REFINE_MAX_EXP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Where a step stops along a direction, or in a row's dual (F∅IC), when the
+/// optimum is not the only candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StepRule {
+    /// The optimum nearest the current dual: the near end of a flat optimum.
+    #[default]
+    Near,
+    /// The midpoint of a bounded flat optimum (the relative-interior rule of
+    /// block-coordinate descent), else as `Near`.
+    Interior,
+    /// `Interior` along directions only; rows in F∅IC take the `Near` step.
+    InteriorDirections,
+    /// `Interior` for rows in F∅IC only; directions take the `Near` step.
+    InteriorRows,
+    /// The first breakpoint along a direction, an improving step that need
+    /// not be optimal. Rows in F∅IC take the `Near` step.
+    First,
+}
+
+static STEP_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Set the [`StepRule`]. Process-global, like [`set_refine_max_exp`]: it
+/// affects subsequent steps on every solver.
+pub fn set_step_rule(rule: StepRule) {
+    let v = match rule {
+        StepRule::Near => 0,
+        StepRule::Interior => 1,
+        StepRule::First => 2,
+        StepRule::InteriorDirections => 3,
+        StepRule::InteriorRows => 4,
+    };
+    STEP_RULE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The current [`StepRule`].
+pub fn step_rule() -> StepRule {
+    match STEP_RULE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => StepRule::Interior,
+        2 => StepRule::First,
+        3 => StepRule::InteriorDirections,
+        4 => StepRule::InteriorRows,
+        _ => StepRule::Near,
+    }
+}
+
+impl StepRule {
+    /// Whether a flat optimum along a direction is stepped to its midpoint.
+    pub fn interior_directions(self) -> bool {
+        matches!(self, StepRule::Interior | StepRule::InteriorDirections)
+    }
+
+    /// Whether a flat optimum of a row's dual is stepped to its midpoint.
+    pub fn interior_rows(self) -> bool {
+        matches!(self, StepRule::Interior | StepRule::InteriorRows)
+    }
+}
+
 /// Grow a known-good coarse step `lo` toward the exact structural optimum
 /// `exact_upper`, returning the *finest* backend-representable step that still
 /// prechecks `Ok` (the dyadic finest-step rule).
@@ -1447,12 +1526,21 @@ pub(crate) fn structural_step(
         crate::flat_probe::count(crate::flat_probe::VAC_CAP);
         return SweepEnd::Step(cap);
     }
+    let rule = step_rule();
+    // The first breakpoint is where some reduced cost first reaches zero: an
+    // improving step, not in general the best one along the direction.
+    if rule == StepRule::First {
+        return SweepEnd::Step(first);
+    }
     let Some(slope) = slope.plus(tie) else {
         return SweepEnd::Discard;
     };
     if !slope.is_positive() {
         let later = hard_cap.is_some() || sweep.breakpoints.iter().any(|&(k, _)| k > first);
         crate::flat_probe::count(flat_class(slope, later));
+        if rule.interior_directions() && slope.is_zero() {
+            return flat_end(first, &sweep.breakpoints, hard_cap, ticks);
+        }
         return SweepEnd::Step(first);
     }
     sweep.breakpoints.retain(|&(k, _)| k > first);
@@ -1464,7 +1552,38 @@ pub(crate) fn structural_step(
         "ept_sweep",
         items = n_sweep
     );
-    sweep_breakpoints(&sweep.breakpoints, &mut sweep.order, hard_cap, slope)
+    match sweep_breakpoints(&sweep.breakpoints, &mut sweep.order, hard_cap, slope) {
+        SweepEnd::Flat(lo, None) => flat_end(lo, &sweep.breakpoints, hard_cap, ticks),
+        end => end,
+    }
+}
+
+/// The flat optimum that starts at `lo`: it ends at the next breakpoint past
+/// `lo`, or at the hard cap if that comes first, and is unbounded (a step to
+/// `lo`) if neither exists. The sweep stops at `lo` without reading what lies
+/// beyond it, so this is one more pass over the breakpoints.
+fn flat_end(
+    lo: <ActiveScalar as Scalar>::Quotient,
+    breakpoints: &[Breakpoint],
+    hard_cap: Option<<ActiveScalar as Scalar>::Quotient>,
+    ticks: &mut TickCounter,
+) -> SweepEnd {
+    crate::trace_scope!("ept_flat_end");
+    let n = breakpoints.len() as u64;
+    charge_span!(ticks, EPT_FLAT_END_ALPHA * n, "ept_flat_end", items = n);
+    let next = breakpoints
+        .iter()
+        .map(|&(k, _)| k)
+        .filter(|&k| k > lo)
+        .min();
+    let hi = match (next, hard_cap) {
+        (Some(k), Some(cap)) => Some(k.min(cap)),
+        (k, cap) => k.or(cap),
+    };
+    match hi {
+        Some(hi) if hi > lo => SweepEnd::Flat(lo, Some(hi)),
+        _ => SweepEnd::Step(lo),
+    }
 }
 
 /// The step to apply along a direction whose structural step is `end`: made
@@ -1521,8 +1640,21 @@ fn representable_step(
                 offenders.join(", ")
             );
         }
-        SweepEnd::Step(k) => match ActiveScalar::quotient_to_rational(k) {
-            Some(k) => EptStepResult::Step(k),
+        SweepEnd::Step(k) | SweepEnd::Flat(k, None) => {
+            match ActiveScalar::quotient_to_rational(k) {
+                Some(k) => EptStepResult::Step(k),
+                None => EptStepResult::Discard,
+            }
+        }
+        // The midpoint, or the low end when it cannot be formed: every point
+        // of the interval attains the same gain.
+        SweepEnd::Flat(lo, Some(hi)) => match ActiveScalar::quotient_to_rational(lo) {
+            Some(lo) => {
+                let mid = ActiveScalar::quotient_to_rational(hi)
+                    .and_then(|hi| num_traits::CheckedAdd::checked_add(&lo, &hi))
+                    .and_then(|sum| num_traits::CheckedDiv::checked_div(&sum, &Rational::from(2)));
+                EptStepResult::Step(mid.unwrap_or(lo))
+            }
             None => EptStepResult::Discard,
         },
         SweepEnd::Discard => EptStepResult::Discard,
@@ -1951,6 +2083,29 @@ mod sweep_breakpoints_tests {
         // The same run taken whole, and a hard cap landing inside it.
         check(&steps, None, 10 * THREE_SCALED);
         check(&steps, Some((1, 3)), 10 * THREE_SCALED);
+    }
+
+    #[test]
+    fn a_flat_optimum_ends_at_the_next_breakpoint_or_the_cap() {
+        let mut ticks = TickCounter::unlimited();
+        let breakpoints: Vec<Breakpoint> = [(1, 1), (1, 1), (3, 1), (5, 2)]
+            .iter()
+            .map(|&(n, d)| (quotient(n, d), -ActiveScalar::from_int(1)))
+            .collect();
+        let lo = quotient(1, 1);
+        assert_eq!(
+            flat_end(lo, &breakpoints, None, &mut ticks),
+            SweepEnd::Flat(lo, Some(quotient(5, 2)))
+        );
+        assert_eq!(
+            flat_end(lo, &breakpoints, Some(quotient(2, 1)), &mut ticks),
+            SweepEnd::Flat(lo, Some(quotient(2, 1)))
+        );
+        // Nothing past the low end: unbounded, a step to it.
+        assert_eq!(
+            flat_end(quotient(3, 1), &breakpoints, None, &mut ticks),
+            SweepEnd::Step(quotient(3, 1))
+        );
     }
 
     proptest! {

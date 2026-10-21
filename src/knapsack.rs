@@ -21,6 +21,7 @@
 use crate::charge_span;
 use crate::ept::{BREAKPOINT_APPROX_ULPS, f64_order_key};
 use crate::model::VarId;
+use crate::rational::Rational;
 // `Scalar` supplies the trait methods on the `Rational` backend; on the dyadic
 // backend the same calls resolve to inherent `Dyadic` methods, so the trait
 // import looks unused there.
@@ -386,7 +387,9 @@ fn solve_positive_knapsack(
             End::At(p) => p.cmp(&Price::value(zero)),
         };
         let finite = |e: End| matches!(e, End::At(_));
-        let class = if lo == hi {
+        let class = if lo == hi && sign(lo).is_ne() {
+            FOIC_POINT_STEP
+        } else if lo == hi {
             FOIC_POINT
         } else if sign(lo).is_gt() {
             if finite(hi) {
@@ -438,10 +441,33 @@ fn solve_positive_knapsack(
     // step as a gain, a negative one as a gain from lowering — so a smaller
     // magnitude can miss one of these but never claims one that is not there.
     // An overflow of the rounding claims nothing at all.
+    //
+    // Under the interior step rule, a bounded interval that excludes zero
+    // gives its midpoint instead, rounded the same way: the same gain, with
+    // the row's multiplier off the end at which a neighbouring row's reduced
+    // cost runs out.
+    let interior = crate::ept::step_rule().interior_rows();
+    // The magnitude of the step to the interval `[near, far]` on one side of
+    // zero, both ends given as magnitudes.
+    let step = |near: Price, far: End| {
+        let at_near = near.floor_value().unwrap_or(zero);
+        match far {
+            End::At(far) if interior => near
+                .midpoint(&far)
+                .and_then(floor_rational)
+                .filter(|&m| m > at_near)
+                .unwrap_or(at_near),
+            _ => at_near,
+        }
+    };
     match (lo, hi) {
-        (End::At(l), _) if l.cmp(&Price::value(zero)).is_gt() => l.floor_value().unwrap_or(zero),
+        (End::At(l), _) if l.cmp(&Price::value(zero)).is_gt() => step(l, hi),
         (_, End::At(h)) if h.cmp(&Price::value(zero)).is_lt() => {
-            h.neg().floor_value().map_or(zero, |v| -v)
+            let far = match lo {
+                End::At(l) => End::At(l.neg()),
+                _ => End::PosInf,
+            };
+            -step(h.neg(), far)
         }
         _ => zero,
     }
@@ -559,15 +585,40 @@ impl Price {
         if let Some(exact) = self.value {
             return Some(exact);
         }
-        let q = self.num.checked_ratio(ActiveScalar::from(self.den))?;
-        let (n, d) = (i128::from(*q.numer()), i128::from(*q.denom()));
-        // The finest power-of-two denominator whose floor fits.
-        (0..=62u32).rev().find_map(|p| {
-            let scaled = (n * (1i128 << p)).div_euclid(d);
-            let base = i64::try_from(scaled).ok()?;
-            ActiveScalar::try_from_ratio(base, 1i64 << p)
-        })
+        floor_rational(self.num.checked_ratio(ActiveScalar::from(self.den))?)
     }
+
+    /// `(self + other) / 2` for two finite prices, or `None` when it does not
+    /// fit `Ratio<i64>`.
+    fn midpoint(&self, other: &Self) -> Option<Rational> {
+        let a = self.to_rational()?;
+        let b = other.to_rational()?;
+        let sum = num_traits::CheckedAdd::checked_add(&a, &b)?;
+        num_traits::CheckedDiv::checked_div(&sum, &Rational::from(2))
+    }
+
+    /// The price as a rational, or `None` when it is infinite or does not fit.
+    fn to_rational(self) -> Option<Rational> {
+        if self.den == 0 {
+            return None;
+        }
+        match self.value {
+            Some(v) => v.to_rational(),
+            None => self.num.checked_ratio(ActiveScalar::from(self.den)),
+        }
+    }
+}
+
+/// `q`, or the largest backend value below it when it is not representable.
+/// `None` only when neither fits.
+fn floor_rational(q: Rational) -> Option<ActiveScalar> {
+    let (n, d) = (i128::from(*q.numer()), i128::from(*q.denom()));
+    // The finest power-of-two denominator whose floor fits.
+    (0..=62u32).rev().find_map(|p| {
+        let scaled = (n * (1i128 << p)).div_euclid(d);
+        let base = i64::try_from(scaled).ok()?;
+        ActiveScalar::try_from_ratio(base, 1i64 << p)
+    })
 }
 
 /// Where [`select_split`] leaves a row: the scan may read `vars[..end]` in

@@ -4,7 +4,8 @@
 //!
 //! F∅IC (per row, from the knapsack's interval `[lo, hi]` of optimal changes
 //! to the multiplier):
-//! - `foic_point`: `lo = hi`, the optimum is unique;
+//! - `foic_point`: `lo = hi`, the optimum is unique; `foic_point_step`
+//!   when it is a non-zero step;
 //! - `foic_end_bounded`: a non-zero step to an end of an interval whose other
 //!   end is finite, so there is an interior to move to;
 //! - `foic_end_unbounded`: the same with the other end infinite;
@@ -22,7 +23,7 @@
 
 use std::cell::Cell;
 
-pub const NAMES: [&str; 10] = [
+pub const NAMES: [&str; 11] = [
     "foic_point",
     "foic_end_bounded",
     "foic_end_unbounded",
@@ -33,6 +34,7 @@ pub const NAMES: [&str; 10] = [
     "vac_flat_bounded",
     "vac_flat_unbounded",
     "vac_cap",
+    "foic_point_step",
 ];
 
 pub const FOIC_POINT: usize = 0;
@@ -45,9 +47,10 @@ pub const VAC_POINT: usize = 6;
 pub const VAC_FLAT_BOUNDED: usize = 7;
 pub const VAC_FLAT_UNBOUNDED: usize = 8;
 pub const VAC_CAP: usize = 9;
+pub const FOIC_POINT_STEP: usize = 10;
 
 thread_local! {
-    static COUNTS: Cell<[u64; 10]> = const { Cell::new([0; 10]) };
+    static COUNTS: Cell<[u64; 11]> = const { Cell::new([0; 11]) };
 }
 
 #[inline]
@@ -75,6 +78,6 @@ pub fn last_knapsack() -> usize {
 }
 
 /// The counts since the last call, which resets them.
-pub fn take() -> [u64; 10] {
-    COUNTS.with(|c| c.replace([0; 10]))
+pub fn take() -> [u64; 11] {
+    COUNTS.with(|c| c.replace([0; 11]))
 }

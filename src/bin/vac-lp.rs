@@ -63,6 +63,7 @@
 //!   --print-non01-vars     Print the names of variables with normalized bounds
 //!   --clamp                Add missing bounds and restrict wider bounds to [0,1]
 //!   --refine-max-exp <N>   Dyadic finest-step exponent cap E (default: 30)
+//!   --step-rule <R>        near (default), interior or first: where a step stops
 //!   --write-lp <path>      Write the model being solved in .lp format, then solve
 //!   --wcsp-ub              Use a .wcsp file's upper bound for reduced-cost fixing
 
@@ -526,6 +527,7 @@ fn main() {
     let mut print_non01_vars = false;
     let mut clamp = false;
     let mut refine_max_exp: Option<u32> = None;
+    let mut step_rule = vac_lp::ept::StepRule::Near;
     let mut prooflog = false;
     let mut proof_opb: Option<String> = None;
     let mut proof_pbp: Option<String> = None;
@@ -743,6 +745,20 @@ fn main() {
                     "--perturb-loss-ppm" => perturb_loss_ppm = n,
                     _ => perturb_grid = n,
                 }
+            }
+            "--step-rule" => {
+                i += 1;
+                step_rule = match args.get(i).map(String::as_str) {
+                    Some("near") => vac_lp::ept::StepRule::Near,
+                    Some("interior") => vac_lp::ept::StepRule::Interior,
+                    Some("first") => vac_lp::ept::StepRule::First,
+                    Some("interior-directions") => vac_lp::ept::StepRule::InteriorDirections,
+                    Some("interior-rows") => vac_lp::ept::StepRule::InteriorRows,
+                    _ => {
+                        eprintln!("error: --step-rule requires near, interior or first");
+                        process::exit(1);
+                    }
+                };
             }
             "--perturb-mode" => {
                 i += 1;
@@ -1080,6 +1096,11 @@ fn main() {
             );
             eprintln!("                        on the exact rational backend)");
             eprintln!(
+                "  --step-rule <R>       near (default): the optimum nearest the current dual;"
+            );
+            eprintln!("                        interior: the midpoint of a bounded flat optimum;");
+            eprintln!("                        first: the first breakpoint of a direction");
+            eprintln!(
                 "  --prooflog            Write ./<stem>.opb and ./<stem>.pbp (VeriPB proof of"
             );
             eprintln!("                        the lower bound, certifying rc-fixings)");
@@ -1335,6 +1356,7 @@ fn main() {
     if let Some(e) = refine_max_exp {
         vac_lp::ept::set_refine_max_exp(e);
     }
+    vac_lp::ept::set_step_rule(step_rule);
 
     let mut iter_num = 0u64;
     let solve_start = std::time::Instant::now();

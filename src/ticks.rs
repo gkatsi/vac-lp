@@ -56,6 +56,11 @@ pub mod costs {
     /// (33.7 ns) and the build's fit, since no instance measured sweeps
     /// enough to time it.
     pub const EPT_SWEEP_ALPHA: u64 = 12;
+    /// The end of a flat optimum under the interior step rule: one pass over
+    /// the breakpoints for the least one past the step, an exact comparison
+    /// each. Not fitted: a guess below the build pass (`EPT_BREAKPOINT_ALPHA`),
+    /// which also reads a reduced cost and divides.
+    pub const EPT_FLAT_END_ALPHA: u64 = 4;
     /// The interval of optimal dual steps: one pass over every variable,
     /// after the greedy scan, for the weight tied at the split and the next
     /// ratio above it.

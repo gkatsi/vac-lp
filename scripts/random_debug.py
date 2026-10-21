@@ -17,7 +17,7 @@ Meant for a build with debug assertions and overflow checks (the
 The API fuzzer (tools/api-fuzz) drives the incremental interface but never
 the command-line options, so this covers what it does not: cut modes, the
 knapsack step, quiet rows, restarts, nested rows, a seeded queue order,
-perturbation, and an upper bound (reduced-cost fixing). Each
+perturbation, the step rules, and an upper bound (reduced-cost fixing). Each
 instance runs under every flag set in CONFIGS on every binary, each with a
 tick budget (--ticks). A run fails when it
 
@@ -67,10 +67,15 @@ CONFIGS = [
     ["--queue-random-pick", "--no-queue-vary-on-stall"],
     ["--queue-adaptive"],
     ["--pure-lp", "--verify-dual"],
+    ["--step-rule", "interior"],
+    ["--step-rule", "first"],
+    ["--step-rule", "interior", "--cut-mode", "always", "--knapsack"],
+    ["--pure-lp", "--verify-dual", "--step-rule", "interior"],
     # UB is replaced by the optimum plus one, which leaves the optimum
     # strictly better than the incumbent: reduced-cost fixing runs, and a
     # bound above the optimum or an infeasible verdict is still wrong.
     ["--upper-bound", "UB"],
+    ["--upper-bound", "UB", "--step-rule", "interior"],
     ["--upper-bound", "UB", "--perturb-on-stall", "3", "--perturb-mode", "both"],
     ["--upper-bound", "UB", "--perturb-on-stall", "3", "--perturb-mode", "both", "--perturb-grid", "2"],
 ]
