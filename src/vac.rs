@@ -4011,11 +4011,11 @@ pub struct PropagationOptions {
     /// at the scan run earlier than a fixing would have queued them, so the
     /// trajectory can differ. A measurement and checking switch.
     pub quiet_rows: bool,
-    /// A seed for the order of each pass's queue, or `None` for the default
-    /// order. With a seed, the instances the pass starts with are shuffled
-    /// within each queue level, and so are the knapsack offers. The levels
-    /// keep their order. A measurement switch: it moves the trajectory, not
-    /// what a pass can deduce.
+    /// A seed for the varied order of the queue, or `None` to keep the scan's
+    /// order throughout. In the varied order the instances a pass starts with
+    /// are shuffled within each queue level, and so are the knapsack offers;
+    /// the levels keep their order. It moves the trajectory, not what a pass
+    /// can deduce. Which passes use it is `queue_vary_on_stall`'s choice.
     pub queue_seed: Option<u64>,
     /// With a seed, pop a random pending instance of the lowest level at
     /// every step rather than shuffling the pass's queue once.
@@ -4026,9 +4026,16 @@ pub struct PropagationOptions {
     pub queue_adaptive: bool,
     /// With a seed, keep the default order until the restarts would end the
     /// solve, then restart once more and run every later pass in the varied
-    /// order.
+    /// order. On by default; off, every pass is varied.
     pub queue_vary_on_stall: bool,
 }
+
+/// The default seed of the varied queue order (`PropagationOptions::queue_seed`).
+/// The default order runs until the restarts stall, and the varied order
+/// after that: on PB25 and MaxSAT 2024 this raised the bound on 78 of 460
+/// instances whose bound depends on the order and lowered none, at 12% more
+/// ticks (geometric mean; NOTEBOOK.md).
+pub const DEFAULT_QUEUE_SEED: u64 = 1;
 
 impl Default for PropagationOptions {
     fn default() -> Self {
@@ -4039,10 +4046,10 @@ impl Default for PropagationOptions {
             linear_cuts: true,
             learned_last: true,
             quiet_rows: true,
-            queue_seed: None,
+            queue_seed: Some(DEFAULT_QUEUE_SEED),
             queue_random_pick: false,
             queue_adaptive: false,
-            queue_vary_on_stall: false,
+            queue_vary_on_stall: true,
         }
     }
 }
@@ -4072,7 +4079,10 @@ pub fn vac_with_stats(
     let mut order_choice = (propagation.queue_adaptive && queue_rng.is_some())
         .then(crate::queue::OrderChoice::default);
     // Under `queue_vary_on_stall`, whether the solve has stalled in the
-    // default order and switched to the varied one.
+    // default order and switched to the varied one. The adaptive choice
+    // decides every pass itself, so it overrides the switch.
+    let vary_on_stall =
+        propagation.queue_vary_on_stall && order_choice.is_none() && queue_rng.is_some();
     let mut stalled = false;
     let mut nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
@@ -4375,6 +4385,7 @@ pub fn vac_with_stats(
     // restarted run has not raised it, the tick count at which it is
     // abandoned; and the tick count at which the restarts end regardless.
     let mut run_entry = to_r(rc.delta_zero());
+    let mut run_entry_steps = stats.ept_steps;
     let mut abandon_at: Option<u64> = None;
     let mut restart_cap: Option<u64> = None;
     let mut last_learned: Option<ConstraintId> = None;
@@ -4408,7 +4419,7 @@ pub fn vac_with_stats(
                 {
                     if step_entry_bound > run_entry {
                         abandon_at = None;
-                    } else if propagation.queue_vary_on_stall && !stalled && queue_rng.is_some() {
+                    } else if vary_on_stall && !stalled && stats.ept_steps > run_entry_steps {
                         // A stall too: carry on in the varied order, with a
                         // fresh budget from here.
                         stalled = true;
@@ -4577,7 +4588,7 @@ pub fn vac_with_stats(
                         }
                         vary
                     }
-                    _ => queue_rng.is_some() && (stalled || !propagation.queue_vary_on_stall),
+                    _ => queue_rng.is_some() && (stalled || !vary_on_stall),
                 };
                 if let Some(rng) = queue_rng.as_mut().filter(|_| vary) {
                     crate::trace_scope!("queue_shuffle");
@@ -5417,9 +5428,12 @@ pub fn vac_with_stats(
             let min_gain = r.min_gain.unwrap_or(tolerance);
             let gained =
                 checked_add_wide(to_r(rc.delta_zero()), -run_entry).is_none_or(|g| g > min_gain);
-            // A stall in the default order earns one more run, in the varied one.
-            let switch =
-                !gained && propagation.queue_vary_on_stall && !stalled && queue_rng.is_some();
+            // A stall in the default order earns one more run, in the varied
+            // one. Not after a run that applied no step: the dual state is
+            // then the one it started from, and whether a theta level has a
+            // conflict does not depend on the order, so the varied run would
+            // find none either.
+            let switch = !gained && vary_on_stall && !stalled && stats.ept_steps > run_entry_steps;
             if switch {
                 stalled = true;
                 stats.queue_stall_switches += 1;
@@ -5427,6 +5441,7 @@ pub fn vac_with_stats(
             if gained || switch {
                 stats.restarts += 1;
                 run_entry = to_r(rc.delta_zero());
+                run_entry_steps = stats.ept_steps;
                 let spent = ticks.elapsed();
                 if stats.restarts == 1 {
                     restart_cap = r.max_ratio.map(|k| spent.saturating_mul(u64::from(k)));

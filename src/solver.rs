@@ -756,10 +756,10 @@ impl Solver {
             proof_tracer: None,
             replay: true,
             quiet_rows: true,
-            queue_seed: None,
+            queue_seed: Some(crate::vac::DEFAULT_QUEUE_SEED),
             queue_random_pick: false,
             queue_adaptive: false,
-            queue_vary_on_stall: false,
+            queue_vary_on_stall: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -877,10 +877,10 @@ impl Solver {
             proof_tracer: None,
             replay: true,
             quiet_rows: true,
-            queue_seed: None,
+            queue_seed: Some(crate::vac::DEFAULT_QUEUE_SEED),
             queue_random_pick: false,
             queue_adaptive: false,
-            queue_vary_on_stall: false,
+            queue_vary_on_stall: true,
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -2148,15 +2148,17 @@ impl Solver {
         self.quiet_rows = enabled;
     }
 
-    /// Shuffle the rows each propagation pass starts with, within each queue
-    /// level, from `seed`; `None` (the default) keeps the scan's ascending
-    /// row order. The same seed gives the same trajectory. Different seeds
-    /// reach different VAC fixpoints, so the spread of bounds over seeds says
-    /// how much the queue order alone moves an instance (BOUND_QUALITY.md
-    /// §8.5).
+    /// The seed of the varied queue order, in which the rows a propagation
+    /// pass starts with are shuffled within each queue level; `None` keeps
+    /// the scan's ascending row order in every pass. The default is
+    /// `Some(DEFAULT_QUEUE_SEED)`, used once the restarts stall (see
+    /// [`set_queue_vary_on_stall`](Self::set_queue_vary_on_stall)). The same
+    /// seed gives the same trajectory. Different seeds reach different VAC
+    /// fixpoints, so the spread of bounds over seeds says how much the queue
+    /// order alone moves an instance (BOUND_QUALITY.md §8.5).
     ///
-    /// Measurement switch, not part of the replayable API surface, for the
-    /// same reason as [`set_knapsack_propagation`](Self::set_knapsack_propagation).
+    /// Not part of the replayable API surface, for the same reason as
+    /// [`set_knapsack_propagation`](Self::set_knapsack_propagation).
     pub fn set_queue_seed(&mut self, seed: Option<u64>) {
         self.queue_seed = seed;
     }
@@ -2179,8 +2181,9 @@ impl Solver {
 
     /// With a queue seed, run in the default queue order until the restarts
     /// would end the solve, then restart once more and run in the varied
-    /// order from then on (BOUND_QUALITY.md §8.5). Needs restarts. No effect
-    /// without a seed. Measurement switch.
+    /// order from then on (BOUND_QUALITY.md §8.5). On by default; off, every
+    /// pass runs in the varied order. Needs restarts. No effect without a
+    /// seed.
     pub fn set_queue_vary_on_stall(&mut self, enabled: bool) {
         self.queue_vary_on_stall = enabled;
     }

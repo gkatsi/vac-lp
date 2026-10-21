@@ -16,10 +16,11 @@
 //!   --no-knapsack          Propagate bound consistency only (the default)
 //!   --no-replay            Do not replay the previous iteration's productive propagations
 //!   --no-quiet-rows        Schedule every row every pass, quiet or not
-//!   --queue-seed <n>       Shuffle each pass's queue, within each level, from seed n
-//!   --queue-random-pick    With --queue-seed, pop a random row of the lowest level each time
-//!   --queue-adaptive       With --queue-seed, choose the default or the varied order each pass
-//!   --queue-vary-on-stall  With --queue-seed, switch to the varied order when the restarts stall
+//!   --queue-seed <n>       Seed of the varied queue order, shuffled within each level (default 1)
+//!   --no-queue-seed        Keep the default queue order in every pass
+//!   --no-queue-vary-on-stall  Vary the queue order in every pass, not only once the restarts stall
+//!   --queue-random-pick    In the varied order, pop a random row of the lowest level each time
+//!   --queue-adaptive       Choose the default or the varied order each pass, by bound per tick
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
@@ -508,10 +509,10 @@ fn main() {
     let mut table_explanation = TableExplanation::default();
     let mut derived_tables = true;
     let mut fold_min: Option<usize> = None;
-    let mut queue_seed: Option<u64> = None;
+    let mut queue_seed: Option<u64> = Some(vac_lp::vac::DEFAULT_QUEUE_SEED);
     let mut queue_random_pick = false;
     let mut queue_adaptive = false;
-    let mut queue_vary_on_stall = false;
+    let mut queue_vary_on_stall = true;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
     let mut print_non01_vars = false;
@@ -713,8 +714,14 @@ fn main() {
             "--queue-adaptive" => {
                 queue_adaptive = true;
             }
+            "--no-queue-seed" => {
+                queue_seed = None;
+            }
             "--queue-vary-on-stall" => {
                 queue_vary_on_stall = true;
+            }
+            "--no-queue-vary-on-stall" => {
+                queue_vary_on_stall = false;
             }
             "--fold-min" => {
                 i += 1;
@@ -947,16 +954,17 @@ fn main() {
             );
             eprintln!("  --no-quiet-rows       Schedule every row every pass, quiet or not");
             eprintln!(
-                "  --queue-seed <n>      Shuffle each pass's queue, within each level, from seed n"
+                "  --queue-seed <n>      Seed of the varied queue order, shuffled within each level (default 1)"
+            );
+            eprintln!("  --no-queue-seed       Keep the default queue order in every pass");
+            eprintln!(
+                "  --no-queue-vary-on-stall  Vary the queue order in every pass, not only once the restarts stall"
             );
             eprintln!(
-                "  --queue-random-pick   With --queue-seed, pop a random row of the lowest level each time"
+                "  --queue-random-pick   In the varied order, pop a random row of the lowest level each time"
             );
             eprintln!(
-                "  --queue-adaptive      With --queue-seed, choose the default or the varied order each pass"
-            );
-            eprintln!(
-                "  --queue-vary-on-stall With --queue-seed, switch to the varied order when the restarts stall"
+                "  --queue-adaptive      Choose the default or the varied order each pass, by bound per tick"
             );
             eprintln!(
                 "  --no-tables           Propagate a .wcsp file's marginalization rows row by row"
@@ -1204,10 +1212,8 @@ fn main() {
     solver.set_learned_rows_last(learned_last);
     solver.set_replay(replay);
     solver.set_quiet_rows(quiet_rows);
-    if (queue_random_pick || queue_adaptive || queue_vary_on_stall) && queue_seed.is_none() {
-        eprintln!(
-            "error: --queue-random-pick, --queue-adaptive and --queue-vary-on-stall require --queue-seed"
-        );
+    if (queue_random_pick || queue_adaptive) && queue_seed.is_none() {
+        eprintln!("error: --queue-random-pick and --queue-adaptive need a queue seed");
         process::exit(1);
     }
     solver.set_queue_seed(queue_seed);

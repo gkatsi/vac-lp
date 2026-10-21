@@ -7942,3 +7942,98 @@ Run history: in the first run, a laptop suspend and a lost USB Ethernet adapter
 (Gurobi licence host ID) broke 16 dcBP runs, and `target/release` was rebuilt
 mid-run (pure-LP rows rerun); `schwing-local/NOTES.txt` and
 `schwing-epsrel/NOTES.txt` have the details.
+
+## Queue order: seeds, random picks, and a switch on stall (2026-10-21)
+
+BOUND_QUALITY.md §8.5, plan of 2026-10-20, item 1. Scripts, grids and summaries
+in `ca-for-vac/experiments/2026-10-queue-seed/` (`FLAGS.md` there maps the old
+flags to the current ones). Every comparison is against the default order (s0),
+on the same binary.
+
+**Modes.** `--queue-seed N` shuffles the rows a pass starts with, within each
+queue level, per pass. `--queue-random-pick` pops a random pending row of the
+lowest level instead (86081c9b). `--queue-adaptive` chooses the default or the
+varied order pass by pass, by the bound each has gained per tick (decayed
+average, one pass in eight explores). `--queue-vary-on-stall` runs the default
+order until the restarts would end the solve, then grants one more run in the
+varied order (68fd5939).
+
+**113-instance sample, 120 s per configuration** (jobs 2604958, 2606831;
+mean over instances of the change against s0, relative to max(1, |s0|), replay
+on):
+
+| mode | median seed | best seed | median above / below s0 |
+|---|---:|---:|---|
+| shuffle | +0.18 % | +0.56 % | 15 / 17 |
+| random pick | +0.76 % | +2.17 % | 16 / 16 |
+| adaptive | +0.01 % | +0.44 % | 14 / 15 |
+| vary on stall | +0.21 % | +0.32 % | 11 / 0 |
+
+- **Replay matters for the shuffle's gains.** On hailfinder s1 reaches 318 731
+  with replay (20 932 iterations, 239 s) against 300 188 for s0 (2 351
+  iterations, 22 s) and 274 866 without replay. The timeout is a long
+  productive run, not a slower iteration (3.3 M against 3.8 M ticks per
+  iteration). HiGHS: LP optimum 384 635.3 in 92 s.
+- **Domset: the variation between passes helps, not a bad fixed order.** A
+  fixed random row order (permuted LP file, default queue) gives 101–113, as s0
+  (107); re-shuffling every pass 117–126. The default order stops after 2
+  restarts, the seeded one makes up to 27. LP optimum 141.1.
+- **GolombRuler a3v18-15**: 2 under every shuffle, 3–5 under random pick;
+  5 is VeriPB-verified.
+- **Adaptive fails where the shuffle helps most:** on domset the default
+  order's early passes gain more per tick, so it keeps winning the vote.
+- **Timing on the cluster is node-dependent.** CPU time is at least wall time
+  (median 1.03–1.10), so the nodes are not oversubscribed, but the node types
+  differ: the same instance runs at 3–21 ns/tick. Hence `deploy.sh
+  --constraint` (ba8964d2) and tick budgets below.
+
+**Full corpora, 3·10^10 ticks per configuration, one node type** (job 2608259;
+seeds 1–4 per mode; only instances where some configuration moves the bound:
+177 of 413 PB25, 283 of 510 MaxSAT 2024):
+
+| corpus | mode | mean, median seed | mean, best seed | median above / below s0 | ceiling up / down |
+|---|---|---:|---:|---|---|
+| PB25 | shuffle | +0.54 % | +3.76 % | 63 / 89 | 52 / 54 |
+| PB25 | random pick | +0.81 % | +4.37 % | 61 / 97 | 54 / 70 |
+| PB25 | vary on stall (seed 1) | +0.76 % | | 48 / 0 | 19 / 0 |
+| MSE24 | shuffle | +0.39 % | +1.48 % | 111 / 114 | 72 / 79 |
+| MSE24 | random pick | −0.61 % | +0.92 % | 108 / 138 | 74 / 101 |
+| MSE24 | vary on stall (seed 1) | +0.05 % | | 30 / 0 | 6 / 0 |
+
+- The means are carried by a few families with small bounds: PB06 domset
+  (10/10 up, median +14 %), causal (11/12 up, +6 %), lp4l (+30 %), n3div36
+  (+15 %). Consistent losses under a varied order: drmx (0/15 up), PB24 maxcut
+  (0/10), the factor instances, css, graphpart.
+- **Random pick is worse than the shuffle** on the corpora: CSG falls by a
+  third (50× the iterations of s0 and still on the budget), and it hits the
+  budget most often (93 MaxSAT runs against 72 for the shuffle).
+- **Vary on stall never loses** (by construction: it only adds a run after
+  the default order's solve would end) and costs 12 % more ticks (geometric
+  mean v1/s0; median 6–8 %, p90 25 %; 1.4–1.6× where it gains). Wall time could
+  not resolve that (0.96–0.99).
+- The best-of-4 means (+3.8 %, +1.5 %) say the order moves single instances a
+  lot, but no order is better across the board: VAC fixpoints are not unique.
+
+**Directions at the first divergence** (`--direction-log`, d536a87b; 8
+instances, s0–s4, `directions/` in the experiment directory). A seed changes
+the very first conflict found, so the first steps are two alternatives from one
+dual state.
+- Their variable supports barely overlap (Jaccard 0–0.14, often disjoint), on
+  instances where the seeds win and where s0 wins alike.
+- The first step's gain does not predict the final bound: on factor149 the
+  best first step ends worst, on charlotte a 172 against 130 first step ends
+  lower; on domset s0 gains more over the first 10 steps than every seed.
+- **Where the seeds win, mostly by not stopping.** After as many steps as s0
+  applied in all, the seeds are level or below on domset (104.0–106.8 against
+  107.4 after 18 steps; the seeds go on for 268–708 steps) and lp4l; only
+  n3div36 is ahead early (441–483 against 418 after 40 steps). Where s0 wins
+  (geffe, maxcut, graphpart, charlotte), the seeds are lower at every point.
+- So disjoint alternative conflicts exist in one state (several per pass could
+  be applied), but choosing by immediate gain is not supported by these.
+
+**Retained:** vary on stall with seed 1 is the default (`--no-queue-seed` for
+the default order throughout, `--no-queue-vary-on-stall` to vary every pass).
+The switch is not granted after a run that applied no step: the dual state is
+then the run's starting one, and whether a θ level has a conflict does not
+depend on the order. Shuffle every pass, random pick and adaptive stay as
+switches. Regression manifests re-pinned.

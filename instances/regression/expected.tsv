@@ -8,6 +8,9 @@
 # The solver is deterministic, so a run-to-completion solve must reproduce the
 # exact lower bound and stop reason recorded here. A mismatch is a regression.
 #
+# Re-pinned 2026-10-21 for the vary-on-stall queue default: 12 rows moved, all
+# up, and every moved row was VeriPB-verified at its new bound.
+#
 # Columns (tab-separated):
 #   file              compressed instance under instances/regression/
 #   stop_reason       expected SolveResult: VAC-consistent | infeasible | budget-exhausted
@@ -58,9 +61,9 @@ very-long-running.lp.xz	infeasible	59139	2	--upper-bound 29600
 very-long-running.lp.xz	VAC-consistent	30566	1	--upper-bound 40000
 af-synthesis-stb-50-200-5.lp.xz	infeasible	25003356629	2147483648	--upper-bound 12
 judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	422	1	--upper-bound 426
-problem.lp.xz	VAC-consistent	40654038211219889	274877906944	--upper-bound 148000
-problem.lp.xz	VAC-consistent	81319276506563223	549755813888	--upper-bound 150000
-problem.lp.xz	VAC-consistent	81327090673119931	549755813888	--upper-bound 200000
+problem.lp.xz	VAC-consistent	40654038223604411	274877906944	--upper-bound 148000
+problem.lp.xz	VAC-consistent	81319276507851415	549755813888	--upper-bound 150000
+problem.lp.xz	VAC-consistent	81327090673422523	549755813888	--upper-bound 200000
 #
 # ── Knapsack rows ───────────────────────────────────────────────────────────
 #
@@ -79,17 +82,17 @@ problem.lp.xz	VAC-consistent	81327090673119931	549755813888	--upper-bound 200000
 # instead of waiting for the next on/off sweep (PERF_FINDINGS.md). All
 # VeriPB-verified (2026-10-20).
 #
-pebbling-layeredfan-r22.lp.xz	VAC-consistent	3811443735	2097152
-pebbling-layeredfan-r22.lp.xz	VAC-consistent	16411901115	8388608	--knapsack
-domset-mw19-18.lp.xz	VAC-consistent	3897246770216236829	36028797018963968
-domset-mw19-18.lp.xz	VAC-consistent	7906098412603093931	72057594037927936	--knapsack
-domset-mw19-19.lp.xz	VAC-consistent	1938326349504197969	18014398509481984
-domset-mw19-19.lp.xz	VAC-consistent	1937025694061704529	18014398509481984	--knapsack
+pebbling-layeredfan-r22.lp.xz	VAC-consistent	952860935	524288
+pebbling-layeredfan-r22.lp.xz	VAC-consistent	1025743835	524288	--knapsack
+domset-mw19-18.lp.xz	VAC-consistent	9132477034341230227	72057594037927936
+domset-mw19-18.lp.xz	VAC-consistent	8013102387115454163	72057594037927936	--knapsack
+domset-mw19-19.lp.xz	VAC-consistent	8638470387961890649	72057594037927936
+domset-mw19-19.lp.xz	VAC-consistent	2169236317388657289	18014398509481984	--knapsack
 pb06-30-30-4.5.lp.xz	VAC-consistent	-98070356933973	17592186044416
 pb06-30-30-4.5.lp.xz	VAC-consistent	-53269524949	8589934592	--knapsack
-n3div36.lp.xz	VAC-consistent	940878010205537413	2251799813685248
+n3div36.lp.xz	VAC-consistent	1921007168039291921	4503599627370496
 n3div36.lp.xz	VAC-consistent	1874256247384939633	4503599627370496	--knapsack
-pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	781713915	1048576
-pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	1564940285	2097152	--knapsack
+pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6253711325	8388608
+pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6259761145	8388608	--knapsack
 ba-rdc4-fibo.lp.xz	VAC-consistent	-5332059781671227	68719476736
 ba-rdc4-fibo.lp.xz	VAC-consistent	-5331988746141883	68719476736	--knapsack

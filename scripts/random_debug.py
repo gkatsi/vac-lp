@@ -57,10 +57,11 @@ CONFIGS = [
     ["--no-quiet-rows"],
     ["--no-restart"],
     ["--no-nested-rows"],
-    ["--queue-seed", "1"],
-    ["--queue-seed", "1", "--queue-random-pick"],
-    ["--queue-seed", "1", "--queue-adaptive"],
-    ["--queue-seed", "1", "--queue-vary-on-stall"],
+    ["--no-queue-seed"],
+    ["--queue-seed", "2", "--no-queue-vary-on-stall"],
+    ["--queue-random-pick"],
+    ["--queue-random-pick", "--no-queue-vary-on-stall"],
+    ["--queue-adaptive"],
     ["--pure-lp", "--verify-dual"],
 ]
 

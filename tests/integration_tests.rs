@@ -491,7 +491,9 @@ fn a_coarser_tolerance_stops_sooner_for_less_bound() {
 ///
 /// A restart of the theta schedule reopens the walk, since the run before it
 /// gained far more than the tolerance; the restarted run gains `2^-35`, no more
-/// than the tolerance, so the walk ends two bits further on.
+/// than the tolerance, so the walk ends two bits further on. That stall earns
+/// one more run in the varied queue order (`queue_vary_on_stall`), which takes
+/// the walk two bits further again.
 #[cfg(feature = "dyadic")]
 #[test]
 fn dyadic_to_r_overflow_stops_at_the_tolerance() {
@@ -500,7 +502,7 @@ fn dyadic_to_r_overflow_stops_at_the_tolerance() {
         (None, Rational::new(1431655765, 1i64 << 33)),
         (
             vac_lp::vac::DEFAULT_RESTART,
-            Rational::new(5726623061, 1i64 << 35),
+            Rational::new(22906492245, 1i64 << 37),
         ),
     ] {
         let mut s = Solver::from_model_with_budget(parse_fixture_lp(&input), u64::MAX);
