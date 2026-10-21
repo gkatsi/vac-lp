@@ -8037,3 +8037,194 @@ The switch is not granted after a run that applied no step: the dual state is
 then the run's starting one, and whether a θ level has a conflict does not
 depend on the order. Shuffle every pass, random pick and adaptive stay as
 switches. Regression manifests re-pinned.
+
+## Flat step optima and perturbation on stall (2026-10-21)
+
+BOUND_QUALITY.md §8.5, the two directions after the queue-order study.
+Experiment directories `ca-for-vac/experiments/2026-10-flat-optima/` and
+`2026-10-perturb/` (`summary.txt`, `veripb/verify*.txt` in each).
+
+**How often a step's optimum is an interval** (probe b0188a9f, job 2615133,
+full PB25 413 + MaxSAT 2024 510, 3·10^10 ticks). Counts only.
+
+| | PB25 | MSE24 |
+|---|---:|---:|
+| F∅IC: unique optimum | 84.3 % | 92.9 % |
+| F∅IC: step to an end of a bounded interval | 0.0 % | 0.0 % |
+| F∅IC: no step, multiplier at an end of an interval with interior | 15.7 % | 7.1 % |
+| VAC sweeps: slope turns negative at the stop | 65.1 % | 72.9 % |
+| VAC sweeps: slope exactly zero past the stop (bounded) | 28.7 % | 18.6 % |
+| VAC sweeps: cap ends the step | 6.1 % | 8.5 % |
+
+- The F∅IC shares are over every knapsack solved, and almost all of those
+  (43 M on PB25, 161 M on MSE24) take no step. Among the knapsacks that do
+  step (split out by 0b24b56b), the optimum is a bounded interval in 8.9 %
+  on PB25 (178k steps) and 94.9 % on MSE24 (41k), in 88 and 114
+  instances: clause rows, where the weight meets the residual exactly. So
+  the relative-interior rule has something to choose in F∅IC too. Its other
+  flat cases are rows already at their optimum with the multiplier at an
+  end, where moving inside gains nothing but changes the reduced costs (a
+  loss-free perturbation). Families: tcp 96 %, PB24-linearized 98 %, PB06
+  vertex cover / misc 42–47 %.
+- VAC sweeps are flat often (the counts include sweeps that only score a
+  candidate): PB10-j 100 %, mpmcs 93 %, warehouses 89 %, BTBNSL 84 %,
+  upgradeability 59 %, PB07-fir 56 %, css 55 %, auctions 51 %.
+
+**Perturbation on stall** (256b09b7, `--perturb-on-stall K`). Where the
+restarts would end the solve, keep the dual solution if it is the best so
+far, move the best one off its fixpoint and run the schedule again, K times;
+report the best. Moves, each an exact single-row projection that may lower the
+bound: `random` halves row multipliers in random order until the bound has
+fallen by 1000 ppm; `round` rounds every multiplier down to a multiple of
+2^-10, which puts the reduced costs on the same grid (re-conditioning);
+`both` rounds, then the random move. Abandoned and capped runs also reach the
+perturbation point, and the restart cap is granted afresh after each. The
+trajectory up to the first stall is the default's, so no instance can end
+below the default.
+
+With an upper bound, the perturbed runs fix variables by reduced cost from
+duals worse than the best. Such a fixing holds whichever dual derived it
+(its certificate group stores that dual's multipliers), so the kept best
+dual stays valid: the restore fixes each later-fixed variable in it too, by
+the unit row that projects the cost of its other value into the bound, which
+can only raise it. The first version (256b09b7) refused to restore after a
+fixing instead, and left the reduced-cost scan's list of unfixed columns
+stale after a perturbation fixed some (random_debug, new `--upper-bound
+optimum+1` configurations: 54 debug-assertion failures; now 0 in 212k runs).
+
+Job 2617349, same corpora and budget, one node type (epyc-9754). Against the
+default; "moves" = instances where some configuration changes the bound;
+relative change against max(1, |d|):
+
+| corpus | cfg | up | ⌈bound⌉ up | mean (moves) | ticks gm | ticks gm (up) |
+|---|---|---:|---:|---:|---:|---:|
+| PB25 (122 move) | rand5 | 80 | 38 | +2.12 % | 1.72 | 1.90 |
+| | round5 | 90 | 32 | +1.63 % | 1.46 | 2.95 |
+| | both5 | 103 | 46 | +2.46 % | 2.02 | 2.91 |
+| | both20 | 115 | 65 | +3.98 % | 3.90 | 6.34 |
+| MSE24 (171 move) | rand5 | 68 | 16 | +0.19 % | 1.86 | 2.80 |
+| | round5 | 147 | 29 | +0.24 % | 1.85 | 4.79 |
+| | both5 | 156 | 44 | +0.34 % | 2.56 | 4.96 |
+| | both20 | 169 | 64 | +0.92 % | 5.36 | 14.0 |
+
+- Compare vary-on-stall (the default since 307f25ce): 48 up on PB25 and 30 on
+  MSE24 at 1.12× ticks. Perturbation finds 2–5× as many, at 2–5× the ticks.
+- The two moves help different instances: random wins on maxcut, linearized
+  pebbling, graphpart, GolombRuler, correlation clustering (Pr); rounding wins
+  on most MaxSAT families (synplicate, metro, mpe, causal, judgment, PB09,
+  wnq), where it alone moves the bound. `both` is the steadiest.
+- Large movers (both20): lp4l +36 %, mitre +45 %, GolombRuler 2 → 3,
+  n3div36 +20 %, domset mw19 +5–17 %, PB06 random +11–50 %, correlation
+  clustering Vowel +42 %, factor P=223 +31 %, causal Horse/Water +5–6 %, qcp
+  +1–7 %.
+- Runs ending on the budget grow (MSE24 9 → 39 under both20), so at this
+  budget the extra tries are cut short on the largest instances.
+- VeriPB: 14 of the new bounds verified (4 local dev instances, then the 10
+  largest corpus movers: golomb, mitre, PB06 random ×2, factor223,
+  correlation-clustering Vowel, causal Horse, qcp N8, domset mw19_17,
+  timetabling comp16).
+
+With an upper bound (VeriPB-verified, default against `both5`): problem.lp
+ub 148000 147898.53 → 147898.58, ub 200000 147933.12 → 147933.16;
+very-long-running ub 40000 and kemeny ub 426 unchanged (30566, 422); domset16
+ub 135 124.87 → 129.30; lp4l ub 2400 1663.08 → 2237.33 (restored with later
+fixings); n3div36 ub 560 420.43 → 511.96.
+
+**Best-of-k queue seeds at equal ticks** (347c0221, job 2627433: the
+default under 8 more queue seeds, 101–108; the default itself is
+bit-identical across 256b09b7, 0b24b56b and 347c0221, 923/923 bounds and
+ticks). Per instance, run d, then s1, s2, … while the ticks stay within
+those the perturbation spent, and keep the best bound:
+
+| corpus | against | seeds that fit | pert > seeds | seeds > pert | up: pert | up: seeds | up: all 8 seeds |
+|---|---|---:|---:|---:|---:|---:|---:|
+| PB25 (409) | both5 | 1.17 | 103 | 6 | 103 | 18 | 32 |
+| | both20 | 3.34 | 115 | 5 | 115 | 27 | 32 |
+| MSE24 (510) | both5 | 1.95 | 156 | 0 | 156 | 3 | 13 |
+| | both20 | 4.17 | 169 | 0 | 169 | 4 | 13 |
+
+The gain is the perturbation, not the ticks: the queue order reaches the
+same fixpoint almost everywhere (all 8 seeds together raise 32 + 13
+instances, mean +0.15 % / +0.00 %), where both5 raises 103 + 156 (+0.74 %
+/ +0.54 % over all instances).
+
+**Status:** retained as an option, off by default. Open: the choice of loss
+budget and grid, perturbing from the best against from the current state.
+
+## Step rules: interior of a flat optimum, first breakpoint (2026-10-21)
+
+`--step-rule` (0b24b56b, default `near`, unchanged). `interior` steps to
+the midpoint of a bounded flat optimum: along a direction, the flat part
+ends at the next breakpoint or the hard cap (one more pass over the
+breakpoints, `EPT_FLAT_END_ALPHA`); in F∅IC, a row's interval of optimal
+multipliers when it excludes zero (the relative-interior rule of
+block-coordinate descent, Werner, Průša, Dlask, CVPR 2020).
+`interior-directions` and `interior-rows` apply it to one only. `first`
+stops a direction at its first breakpoint, the approximate line search of
+Dlask's thesis (§2.4.2, §3.2.3; "first-hit"), which dw-maxsat follows; the
+thesis uses the relative interior for block-coordinate descent only.
+Experiment directory `ca-for-vac/experiments/2026-10-step-rule/`.
+
+Locally (8 dev instances) interior looked strong: lp4l 1663 → 2074, n3div36
+427 → 534 (from the rows), charlotte 4723 → 4732, domset16 125 → 122; all
+four VeriPB-verified. Job 2626233, full corpora, 3·10^10 ticks:
+
+| corpus | cfg | up | down | ⌈⌉ up | ⌈⌉ down | mean (moves) | ticks gm |
+|---|---|---:|---:|---:|---:|---:|---:|
+| PB25 | interior | 55 | 51 | 41 | 25 | −0.02 % | 1.12 |
+| | interior-directions | 53 | 47 | 42 | 21 | +1.04 % | 1.10 |
+| | interior-rows | 24 | 25 | 22 | 21 | +0.05 % | 1.02 |
+| | first | 15 | 38 | 9 | 32 | −10.8 % | 0.98 |
+| | interior + both5 | 101 | 37 | 68 | 17 | +2.08 % | 2.21 |
+| MSE24 | interior | 59 | 64 | 49 | 45 | +0.09 % | 1.07 |
+| | interior-directions | 40 | 60 | 36 | 40 | +0.01 % | 1.07 |
+| | interior-rows | 24 | 17 | 20 | 14 | +0.08 % | 1.01 |
+| | first | 12 | 8 | 9 | 6 | +0.00 % | 0.99 |
+| | interior + both5 | 128 | 57 | 66 | 37 | +0.59 % | 2.81 |
+
+- Interior moves as many bounds down as up: another fixpoint, not a better
+  one. Steady by family: CSG +1.3–3.7 % (all), mpe and RBAC up to +4.5 %
+  (rows), aim; synplicate 7 up / 19 down, PB06-wnq 3 / 7; domset −3 to +10 %.
+- First is worse (domset −12 to −22 %, knapPI −148 %): the cheaper step,
+  not the better one.
+- With both5 it does no better than both5 alone (PB25 103 up, +2.46 %).
+- WCSP (2 small instances of SPOT5, CELAR, Pedigree, GeomSurf-3/-7,
+  Linkage; `wcsp/`): flat stops are rare (≤ 14 per instance), and interior
+  changes no bound but SPOT5-54's, down 24.5 → 24.25. The table
+  propagator's own steps (DAC extend/project) are not line searches and
+  are not probed.
+- random_debug: ~1.1 M runs on both backends, 0 failures.
+
+**Status:** retained as an option, off by default; not worth porting.
+
+## Perturbation at every theta level (2026-10-21)
+
+`--perturb-each-level P` (347c0221): where a theta level ends, keep the
+dual solution if it is the best so far, then the random move with every
+row's multiplier moved by at most θ, until the bound has fallen by P % of
+θ; the next level starts from there, and the solve reports the best dual.
+The same commit charges ticks for perturbation (row scan, row moves, copy
+of the best dual), which the on-stall version did not, and checks the
+halving of a multiplier, which overflowed `Ratio<i64>` (random_debug).
+Job 2627221, full corpora, 3·10^10 ticks, against the default:
+
+| corpus | cfg | up | down | ⌈⌉ up | ⌈⌉ down | mean (moves) | ticks gm |
+|---|---|---:|---:|---:|---:|---:|---:|
+| PB25 | 25 % | 89 | 58 | 68 | 31 | +3.73 % | 1.58 |
+| | 100 % | 94 | 59 | 72 | 35 | −4.13 % | 1.65 |
+| | 400 % | 100 | 59 | 82 | 35 | −3.33 % | 1.99 |
+| | interior + 100 % | 103 | 60 | 82 | 23 | +3.66 % | 1.98 |
+| MSE24 | 25 % | 108 | 75 | 67 | 47 | +0.57 % | 1.80 |
+| | 100 % | 117 | 79 | 78 | 47 | +1.16 % | 1.97 |
+| | 400 % | 135 | 89 | 98 | 54 | +1.24 % | 2.53 |
+| | interior + 100 % | 120 | 101 | 84 | 61 | +1.30 % | 2.25 |
+
+- About as many ups as perturbation on stall at similar ticks, but with
+  60–100 instances down: the trajectory leaves the default's at the first
+  level, so nothing keeps the default's bound. On stall never ends below
+  it (0 down), and wins at equal ticks.
+- The kept best dual is reported in ~260 (PB25) and ~375 (MSE24) runs: the
+  moves late in the schedule often end below a bound reached earlier.
+
+**Status:** retained as an option, off by default; perturbation on stall
+is the better form.
