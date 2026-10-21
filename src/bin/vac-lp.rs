@@ -23,6 +23,7 @@
 //!   --perturb-mode <m>     random (halve multipliers in random order), round (to a 2^-b grid) or both
 //!   --perturb-loss-ppm <n> The random move stops at a loss of n ppm of the bound (default 1000)
 //!   --perturb-grid <b>     The rounding move's grid, 2^-b (default 10)
+//!   --perturb-each-level <p> At the end of every theta level, the random move by at most theta, up to a loss of p% of theta
 //!   --queue-random-pick    In the varied order, pop a random row of the lowest level each time
 //!   --queue-adaptive       Choose the default or the varied order each pass, by bound per tick
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
@@ -522,6 +523,7 @@ fn main() {
     let mut perturb_mode = vac_lp::vac::PerturbMode::Random;
     let mut perturb_loss_ppm: u32 = 1000;
     let mut perturb_grid: u32 = 10;
+    let mut perturb_level: Option<u32> = None;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
     let mut print_non01_vars = false;
@@ -733,7 +735,10 @@ fn main() {
             "--no-queue-vary-on-stall" => {
                 queue_vary_on_stall = false;
             }
-            "--perturb-on-stall" | "--perturb-loss-ppm" | "--perturb-grid" => {
+            "--perturb-on-stall"
+            | "--perturb-loss-ppm"
+            | "--perturb-grid"
+            | "--perturb-each-level" => {
                 let flag = args[i].clone();
                 i += 1;
                 let Some(n) = args.get(i).and_then(|a| a.parse::<u32>().ok()) else {
@@ -743,6 +748,7 @@ fn main() {
                 match flag.as_str() {
                     "--perturb-on-stall" => perturb_tries = n,
                     "--perturb-loss-ppm" => perturb_loss_ppm = n,
+                    "--perturb-each-level" => perturb_level = Some(n),
                     _ => perturb_grid = n,
                 }
             }
@@ -1017,6 +1023,10 @@ fn main() {
             );
             eprintln!("  --perturb-grid <b>    The rounding move's grid, 2^-b (default 10)");
             eprintln!(
+                "  --perturb-each-level <p> At the end of every theta level, the random move by at most theta,"
+            );
+            eprintln!("                        up to a loss of p% of theta");
+            eprintln!(
                 "  --no-queue-vary-on-stall  Vary the queue order in every pass, not only once the restarts stall"
             );
             eprintln!(
@@ -1284,13 +1294,16 @@ fn main() {
     solver.set_queue_random_pick(queue_random_pick);
     solver.set_queue_adaptive(queue_adaptive);
     solver.set_queue_vary_on_stall(queue_vary_on_stall);
-    solver.set_perturb((perturb_tries > 0).then_some(vac_lp::vac::PerturbOptions {
-        tries: perturb_tries,
-        mode: perturb_mode,
-        loss_ppm: perturb_loss_ppm,
-        grid_bits: perturb_grid,
-        seed: queue_seed.unwrap_or(vac_lp::vac::DEFAULT_QUEUE_SEED),
-    }));
+    solver.set_perturb((perturb_tries > 0 || perturb_level.is_some()).then_some(
+        vac_lp::vac::PerturbOptions {
+            tries: perturb_tries,
+            mode: perturb_mode,
+            loss_ppm: perturb_loss_ppm,
+            grid_bits: perturb_grid,
+            seed: queue_seed.unwrap_or(vac_lp::vac::DEFAULT_QUEUE_SEED),
+            level_loss_pct: perturb_level,
+        },
+    ));
     solver.set_table_propagation(table_propagation);
     solver.set_nested_rows(nested_rows);
     solver.set_binary_tables(binary_tables);
@@ -1751,6 +1764,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"perturb_rows\":{}", ctx.stats.perturb_rows),
         format!("\"perturb_new_best\":{}", ctx.stats.perturb_new_best),
         format!("\"perturb_restored\":{}", ctx.stats.perturb_restored),
+        format!("\"level_perturbations\":{}", ctx.stats.level_perturbations),
         format!("\"restarts\":{}", ctx.stats.restarts),
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),

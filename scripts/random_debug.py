@@ -68,6 +68,8 @@ CONFIGS = [
     ["--queue-adaptive"],
     ["--pure-lp", "--verify-dual"],
     ["--step-rule", "interior"],
+    ["--perturb-each-level", "100"],
+    ["--perturb-each-level", "400", "--step-rule", "interior", "--cut-mode", "always"],
     ["--step-rule", "first"],
     ["--step-rule", "interior", "--cut-mode", "always", "--knapsack"],
     ["--pure-lp", "--verify-dual", "--step-rule", "interior"],
@@ -76,6 +78,7 @@ CONFIGS = [
     # bound above the optimum or an infeasible verdict is still wrong.
     ["--upper-bound", "UB"],
     ["--upper-bound", "UB", "--step-rule", "interior"],
+    ["--upper-bound", "UB", "--perturb-each-level", "100"],
     ["--upper-bound", "UB", "--perturb-on-stall", "3", "--perturb-mode", "both"],
     ["--upper-bound", "UB", "--perturb-on-stall", "3", "--perturb-mode", "both", "--perturb-grid", "2"],
 ]

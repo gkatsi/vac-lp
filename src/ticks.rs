@@ -285,6 +285,14 @@ pub mod costs {
     /// the current theta. Measured 6.57 ns: two reduced-cost reads, a max and
     /// three comparisons, over an array too large for L2.
     pub const THETA_SCAN_ALPHA: u64 = 7;
+    /// Perturbation: α per row scanned for a nonzero multiplier. Not fitted.
+    pub const PERTURB_SCAN_ALPHA: u64 = 2;
+    /// Perturbation: α per nonzero of a row whose multiplier is moved, an
+    /// exact projection of the row onto the reduced costs. Not fitted.
+    pub const PERTURB_ROW_ALPHA: u64 = 20;
+    /// Perturbation: α per column and row of the dual solution copied when it
+    /// is the best so far. Not fitted.
+    pub const PERTURB_KEEP_ALPHA: u64 = 2;
     // ── Warm-start revalidation ──────────────────────────────────────────────
     //
     // Run once per `solve()` when the model has been edited since the last one.

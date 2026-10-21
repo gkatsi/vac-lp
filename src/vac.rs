@@ -51,11 +51,11 @@ use crate::ticks::{
         ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA, ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA,
         F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA,
         LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA,
-        QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA,
-        RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA,
-        ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA,
-        SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
-        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA, PERTURB_SCAN_ALPHA, QUEUE_SHUFFLE_ALPHA,
+        QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA,
+        RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA,
+        ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA, SLACK_RESTORE_ALPHA,
+        THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -177,6 +177,9 @@ pub struct VacStats {
     pub perturb_rows: u64,
     pub perturb_new_best: u64,
     pub perturb_restored: bool,
+    /// Theta levels that ended with a perturbation
+    /// ([`PerturbOptions::level_loss_pct`]).
+    pub level_perturbations: u64,
     /// Times the theta schedule was rerun from its initial level.
     pub restarts: u64,
     /// Restarted runs abandoned for using their tick budget without raising
@@ -1740,6 +1743,11 @@ pub struct PerturbOptions {
     pub grid_bits: u32,
     /// Seed of the random move's row order.
     pub seed: u64,
+    /// Perturbation at every theta level: where a level ends, the random move,
+    /// each row's multiplier moved by at most theta and the move stopped
+    /// once the bound has fallen by this percentage of theta. `None` leaves
+    /// the levels alone. Independent of `tries`.
+    pub level_loss_pct: Option<u32>,
 }
 
 /// The best dual solution a perturbed solve has reached.
@@ -1818,8 +1826,12 @@ fn perturb_dual(
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
     rows: &mut Vec<ConstraintId>,
+    ticks: &mut TickCounter,
 ) -> u64 {
+    crate::trace_scope!("perturb");
     let mut moved = 0u64;
+    let nc = matrix.num_constraints() as u64;
+    charge_span!(ticks, PERTURB_SCAN_ALPHA * nc, "perturb_scan", items = nc);
     rows.clear();
     rows.extend(
         (0..matrix.num_constraints() as u32)
@@ -1838,6 +1850,8 @@ fn perturb_dual(
             if k.is_zero() {
                 continue;
             }
+            let n = matrix.row_len(c) as u64;
+            charge_span!(ticks, PERTURB_ROW_ALPHA * n, "perturb_row", items = n);
             if apply_constraint_ept(
                 c,
                 matrix,
@@ -1862,32 +1876,79 @@ fn perturb_dual(
         };
         let budget = checked_mul_wide(scale, Rational::new(i64::from(opts.loss_ppm), 1_000_000))
             .unwrap_or(scale);
-        rng.shuffle(rows);
-        for &c in rows.iter() {
-            let y = to_r(rc.rc_slack(c));
-            if y.is_zero() {
-                continue;
-            }
-            let k = ActiveScalar::coarsen_step_toward_zero(-y / Rational::from(2));
-            if k.is_zero() {
-                continue;
-            }
-            if apply_constraint_ept(
-                c,
-                matrix,
-                k,
-                rc,
-                upper_bound,
-                crisp_set,
-                rc_fixed_set,
-                rc_fixed,
-                true,
-            ) {
-                moved += 1;
-            }
-            if checked_add_wide(start, -to_r(rc.delta_zero())).is_none_or(|loss| loss >= budget) {
-                break;
-            }
+        moved += perturb_random(
+            rng,
+            matrix,
+            rc,
+            upper_bound,
+            crisp_set,
+            rc_fixed_set,
+            rc_fixed,
+            rows,
+            ticks,
+            budget,
+            None,
+        );
+    }
+    moved
+}
+
+/// The random move of a perturbation: take the rows of `rows` in random
+/// order and halve each multiplier, moving it by at most `max_step` when
+/// given, until the bound has fallen by `budget`. Returns the rows moved.
+#[allow(clippy::too_many_arguments)]
+fn perturb_random(
+    rng: &mut crate::queue::QueueRng,
+    matrix: &ConstraintMatrix,
+    rc: &mut ReducedCosts,
+    upper_bound: Option<Rational>,
+    crisp_set: &[Option<bool>],
+    rc_fixed_set: &mut [Option<bool>],
+    rc_fixed: &mut Vec<(VarId, bool)>,
+    rows: &mut [ConstraintId],
+    ticks: &mut TickCounter,
+    budget: Rational,
+    max_step: Option<Rational>,
+) -> u64 {
+    let start = to_r(rc.delta_zero());
+    let mut moved = 0u64;
+    rng.shuffle(rows);
+    for &c in rows.iter() {
+        let y = to_r(rc.rc_slack(c));
+        if y.is_zero() {
+            continue;
+        }
+        // Half a multiplier need not fit `Ratio<i64>` (an odd numerator over
+        // a denominator near the limit); such a row is left where it is.
+        let Some(half) = checked_mul_wide(-y, Rational::new(1, 2)) else {
+            continue;
+        };
+        let mut k = ActiveScalar::coarsen_step_toward_zero(half);
+        if let Some(m) = max_step
+            && k.abs() > m
+        {
+            k = if k < rzero() { -m } else { m };
+        }
+        if k.is_zero() {
+            continue;
+        }
+        let n = matrix.row_len(c) as u64;
+        charge_span!(ticks, PERTURB_ROW_ALPHA * n, "perturb_row", items = n);
+        if apply_constraint_ept(
+            c,
+            matrix,
+            k,
+            rc,
+            upper_bound,
+            crisp_set,
+            rc_fixed_set,
+            rc_fixed,
+            true,
+        ) {
+            moved += 1;
+        }
+        if checked_add_wide(start, -to_r(rc.delta_zero())).is_none_or(|loss| loss >= budget) {
+            break;
         }
     }
     moved
@@ -5595,6 +5656,56 @@ pub fn vac_with_stats(
             }
 
             if !improved || theta_blocked {
+                // Perturbation at the end of the level: keep the dual solution
+                // if it is the best yet, then move off it by a step of the
+                // order of theta. The next level starts from the moved dual.
+                if let Some(p) = perturb.as_ref()
+                    && let Some(pct) = p.level_loss_pct
+                {
+                    let nk = (nv + nc) as u64;
+                    charge_span!(ticks, PERTURB_KEEP_ALPHA * nk, "perturb_keep", items = nk);
+                    if keep_best(&mut best_dual, rc) && stats.level_perturbations > 0 {
+                        stats.perturb_new_best += 1;
+                    }
+                    let t = to_r(theta);
+                    let budget =
+                        checked_mul_wide(t, Rational::new(i64::from(pct), 100)).unwrap_or(t);
+                    let nc_scan = current!().matrix.num_constraints() as u64;
+                    charge_span!(
+                        ticks,
+                        PERTURB_SCAN_ALPHA * nc_scan,
+                        "perturb_scan",
+                        items = nc_scan
+                    );
+                    perturb_rows.clear();
+                    perturb_rows.extend(
+                        (0..nc_scan as u32)
+                            .map(ConstraintId)
+                            .filter(|&c| !rc.rc_slack(c).is_zero()),
+                    );
+                    let moved = perturb_random(
+                        &mut perturb_rng,
+                        current!().matrix,
+                        rc,
+                        upper_bound,
+                        &crisp_set,
+                        &mut rc_fixed_set,
+                        rc_fixed,
+                        &mut perturb_rows,
+                        ticks,
+                        budget,
+                        Some(t),
+                    );
+                    stats.level_perturbations += 1;
+                    stats.perturb_rows += moved;
+                    if moved > 0 {
+                        if upper_bound.is_some() {
+                            cert.record(rc, nc, rc_fixed);
+                            rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
+                        }
+                        root_cache.wake_all_rows();
+                    }
+                }
                 crate::trace_scope!("theta_schedule");
                 // Next theta is the smaller of theta/theta_divisor and the largest
                 // rc strictly below theta. The division ensures geometric
@@ -5701,6 +5812,7 @@ pub fn vac_with_stats(
                 &mut rc_fixed_set,
                 rc_fixed,
                 &mut perturb_rows,
+                ticks,
             );
             crate::debug_eprintln!(
                 "[perturb] {} rows moved, bound {} -> {}",
