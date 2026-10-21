@@ -416,6 +416,11 @@ pub struct SolveStats {
     pub queue_default_passes: u64,
     /// Restarts made by [`Solver::set_queue_vary_on_stall`] switching orders.
     pub queue_stall_switches: u64,
+    /// See [`crate::vac::VacStats::perturbations`].
+    pub perturbations: u64,
+    pub perturb_rows: u64,
+    pub perturb_new_best: u64,
+    pub perturb_restored: bool,
     /// Times the theta schedule was rerun from its initial level.
     pub restarts: u64,
     /// Restarted runs abandoned for using their tick budget without raising
@@ -612,6 +617,8 @@ pub struct Solver {
     /// Whether and how the theta schedule is rerun from the top once it ends.
     /// Defaults to [`vac::DEFAULT_RESTART`]; see [`set_restart`](Self::set_restart).
     restart: Option<RestartOptions>,
+    /// Off by default; see [`set_perturb`](Self::set_perturb).
+    perturb: Option<crate::vac::PerturbOptions>,
     /// Whether to collect per-fixing dual certificates during `solve()` for
     /// export. Independent of `verify_dual_each_iteration`: collection is cheap
     /// (a multiplier snapshot per fixing event), the per-iteration verify is not.
@@ -765,6 +772,7 @@ impl Solver {
             tolerance: DEFAULT_TOLERANCE,
             theta_divisor: DEFAULT_THETA_DIVISOR,
             restart: DEFAULT_RESTART,
+            perturb: None,
             collect_certificate: false,
             certificate_complete: false,
             certificate_gap: false,
@@ -886,6 +894,7 @@ impl Solver {
             tolerance: DEFAULT_TOLERANCE,
             theta_divisor: DEFAULT_THETA_DIVISOR,
             restart: DEFAULT_RESTART,
+            perturb: None,
             collect_certificate: false,
             certificate_complete: false,
             certificate_gap: false,
@@ -1564,6 +1573,7 @@ impl Solver {
                 theta_divisor: self.theta_divisor,
                 tolerance: self.tolerance,
                 restart: self.restart,
+                perturb: self.perturb,
             },
             &mut vac_stats,
             &mut cert,
@@ -1606,6 +1616,10 @@ impl Solver {
             queue_varied_passes: vac_stats.queue_varied_passes,
             queue_default_passes: vac_stats.queue_default_passes,
             queue_stall_switches: vac_stats.queue_stall_switches,
+            perturbations: vac_stats.perturbations,
+            perturb_rows: vac_stats.perturb_rows,
+            perturb_new_best: vac_stats.perturb_new_best,
+            perturb_restored: vac_stats.perturb_restored,
             restarts: vac_stats.restarts,
             abandoned_restarts: vac_stats.abandoned_restarts,
             restart_capped: vac_stats.restart_capped,
@@ -2272,6 +2286,14 @@ impl Solver {
             max_ratio: restart.and_then(|r| r.max_ratio),
         });
         self.restart = restart;
+    }
+
+    /// Perturbation on stall ([`crate::vac::PerturbOptions`]): where the
+    /// restarts would end the solve, move the dual solution off its fixpoint
+    /// by a step that may lower the bound and run again, reporting the best
+    /// dual solution reached. Needs restarts. Off by default.
+    pub fn set_perturb(&mut self, perturb: Option<crate::vac::PerturbOptions>) {
+        self.perturb = perturb;
     }
 
     /// The restart policy in force.

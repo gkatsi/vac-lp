@@ -19,6 +19,10 @@
 //!   --queue-seed <n>       Seed of the varied queue order, shuffled within each level (default 1)
 //!   --no-queue-seed        Keep the default queue order in every pass
 //!   --no-queue-vary-on-stall  Vary the queue order in every pass, not only once the restarts stall
+//!   --perturb-on-stall <k> Where the restarts end, perturb the best dual solution and run again, k times
+//!   --perturb-mode <m>     random (halve multipliers in random order), round (to a 2^-b grid) or both
+//!   --perturb-loss-ppm <n> The random move stops at a loss of n ppm of the bound (default 1000)
+//!   --perturb-grid <b>     The rounding move's grid, 2^-b (default 10)
 //!   --queue-random-pick    In the varied order, pop a random row of the lowest level each time
 //!   --queue-adaptive       Choose the default or the varied order each pass, by bound per tick
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
@@ -513,6 +517,10 @@ fn main() {
     let mut queue_random_pick = false;
     let mut queue_adaptive = false;
     let mut queue_vary_on_stall = true;
+    let mut perturb_tries: u32 = 0;
+    let mut perturb_mode = vac_lp::vac::PerturbMode::Random;
+    let mut perturb_loss_ppm: u32 = 1000;
+    let mut perturb_grid: u32 = 10;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
     let mut print_non01_vars = false;
@@ -722,6 +730,31 @@ fn main() {
             }
             "--no-queue-vary-on-stall" => {
                 queue_vary_on_stall = false;
+            }
+            "--perturb-on-stall" | "--perturb-loss-ppm" | "--perturb-grid" => {
+                let flag = args[i].clone();
+                i += 1;
+                let Some(n) = args.get(i).and_then(|a| a.parse::<u32>().ok()) else {
+                    eprintln!("error: {flag} requires a non-negative integer");
+                    process::exit(1);
+                };
+                match flag.as_str() {
+                    "--perturb-on-stall" => perturb_tries = n,
+                    "--perturb-loss-ppm" => perturb_loss_ppm = n,
+                    _ => perturb_grid = n,
+                }
+            }
+            "--perturb-mode" => {
+                i += 1;
+                perturb_mode = match args.get(i).map(String::as_str) {
+                    Some("random") => vac_lp::vac::PerturbMode::Random,
+                    Some("round") => vac_lp::vac::PerturbMode::Round,
+                    Some("both") => vac_lp::vac::PerturbMode::Both,
+                    _ => {
+                        eprintln!("error: --perturb-mode requires random, round or both");
+                        process::exit(1);
+                    }
+                };
             }
             "--fold-min" => {
                 i += 1;
@@ -957,6 +990,16 @@ fn main() {
                 "  --queue-seed <n>      Seed of the varied queue order, shuffled within each level (default 1)"
             );
             eprintln!("  --no-queue-seed       Keep the default queue order in every pass");
+            eprintln!(
+                "  --perturb-on-stall <k> Where the restarts end, perturb the best dual solution and run again, k times"
+            );
+            eprintln!(
+                "  --perturb-mode <m>    random (halve multipliers in random order), round (to a 2^-b grid) or both"
+            );
+            eprintln!(
+                "  --perturb-loss-ppm <n> The random move stops at a loss of n ppm of the bound (default 1000)"
+            );
+            eprintln!("  --perturb-grid <b>    The rounding move's grid, 2^-b (default 10)");
             eprintln!(
                 "  --no-queue-vary-on-stall  Vary the queue order in every pass, not only once the restarts stall"
             );
@@ -1220,6 +1263,13 @@ fn main() {
     solver.set_queue_random_pick(queue_random_pick);
     solver.set_queue_adaptive(queue_adaptive);
     solver.set_queue_vary_on_stall(queue_vary_on_stall);
+    solver.set_perturb((perturb_tries > 0).then_some(vac_lp::vac::PerturbOptions {
+        tries: perturb_tries,
+        mode: perturb_mode,
+        loss_ppm: perturb_loss_ppm,
+        grid_bits: perturb_grid,
+        seed: queue_seed.unwrap_or(vac_lp::vac::DEFAULT_QUEUE_SEED),
+    }));
     solver.set_table_propagation(table_propagation);
     solver.set_nested_rows(nested_rows);
     solver.set_binary_tables(binary_tables);
@@ -1675,6 +1725,10 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             "\"queue_stall_switches\":{}",
             ctx.stats.queue_stall_switches
         ),
+        format!("\"perturbations\":{}", ctx.stats.perturbations),
+        format!("\"perturb_rows\":{}", ctx.stats.perturb_rows),
+        format!("\"perturb_new_best\":{}", ctx.stats.perturb_new_best),
+        format!("\"perturb_restored\":{}", ctx.stats.perturb_restored),
         format!("\"restarts\":{}", ctx.stats.restarts),
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),

@@ -17,6 +17,7 @@ use crate::model::{ConstraintId, VarId};
 #[allow(unused_imports)]
 use crate::scalar::{ActiveScalar, Scalar};
 
+#[derive(Clone)]
 pub struct ReducedCosts {
     /// Signed reduced cost: rc[j] = rc[j][0] - rc[j][1].
     rc: Vec<ActiveScalar>,
@@ -174,6 +175,10 @@ impl ReducedCosts {
         self.rounding_zero.push(false);
         self.fixed_value.push(None);
         self.unit_multiplier.push(ActiveScalar::zero());
+    }
+
+    pub fn num_constraints(&self) -> usize {
+        self.rc_slack.len()
     }
 
     /// Append a new constraint (slack dual multiplier = 0).

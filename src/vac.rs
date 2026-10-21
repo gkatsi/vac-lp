@@ -170,6 +170,13 @@ pub struct VacStats {
     pub queue_default_passes: u64,
     /// Restarts made by `--queue-vary-on-stall` switching to the varied order.
     pub queue_stall_switches: u64,
+    /// Perturbations made ([`PerturbOptions`]), rows they moved, runs after
+    /// one that ended above the best bound before it, and whether the solve
+    /// reports a dual solution kept from before the last perturbation.
+    pub perturbations: u64,
+    pub perturb_rows: u64,
+    pub perturb_new_best: u64,
+    pub perturb_restored: bool,
     /// Times the theta schedule was rerun from its initial level.
     pub restarts: u64,
     /// Restarted runs abandoned for using their tick budget without raising
@@ -1687,6 +1694,8 @@ pub struct ScheduleOptions {
     pub tolerance: Rational,
     /// `None` runs the schedule once.
     pub restart: Option<RestartOptions>,
+    /// `None` ends the solve where the restarts end it.
+    pub perturb: Option<PerturbOptions>,
 }
 
 impl Default for ScheduleOptions {
@@ -1695,8 +1704,199 @@ impl Default for ScheduleOptions {
             theta_divisor: DEFAULT_THETA_DIVISOR,
             tolerance: DEFAULT_TOLERANCE,
             restart: DEFAULT_RESTART,
+            perturb: None,
         }
     }
+}
+
+/// How a perturbation moves the dual solution off the fixpoint the restarts
+/// ended at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerturbMode {
+    /// Halve the multipliers of rows taken in random order, until the bound
+    /// has fallen by [`PerturbOptions::loss_ppm`].
+    Random,
+    /// Round every row multiplier down to a multiple of
+    /// `2^-`[`PerturbOptions::grid_bits`], which puts the reduced costs on
+    /// the same grid and so shortens their significands.
+    Round,
+    /// `Round`, then `Random`.
+    Both,
+}
+
+/// Perturbation on stall: where the restarts would end the solve, keep the
+/// dual solution if it is the best so far, move off it by a step that may
+/// lower the bound, and run the schedule again from there. The solve reports
+/// the best dual solution it reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PerturbOptions {
+    /// Perturbations per solve.
+    pub tries: u32,
+    pub mode: PerturbMode,
+    /// The random move stops once the bound has fallen by this many parts
+    /// per million of `max(|bound|, 1)`.
+    pub loss_ppm: u32,
+    /// The grid of the rounding move.
+    pub grid_bits: u32,
+    /// Seed of the random move's row order.
+    pub seed: u64,
+}
+
+/// The best dual solution a perturbed solve has reached, and what it was
+/// computed against: a solution from before a fixing is not restored, since
+/// the fixed variables no longer match its unit rows.
+struct BestDual {
+    rc: ReducedCosts,
+    rc_fixed_len: usize,
+    crisp_len: usize,
+}
+
+fn crisp_count(crisp_set: &[Option<bool>]) -> usize {
+    crisp_set.iter().filter(|v| v.is_some()).count()
+}
+
+/// Keep `rc` as the best dual solution if it is better than `best`.
+fn keep_best(
+    best: &mut Option<BestDual>,
+    rc: &ReducedCosts,
+    rc_fixed_len: usize,
+    crisp_set: &[Option<bool>],
+) -> bool {
+    if best
+        .as_ref()
+        .is_some_and(|b| b.rc.delta_zero() >= rc.delta_zero())
+    {
+        return false;
+    }
+    *best = Some(BestDual {
+        rc: rc.clone(),
+        rc_fixed_len,
+        crisp_len: crisp_count(crisp_set),
+    });
+    true
+}
+
+/// Put the best dual solution back into `rc` if it is better and still
+/// matches the fixed variables. Rows learned since keep multiplier 0.
+fn restore_best(
+    best: &Option<BestDual>,
+    rc: &mut ReducedCosts,
+    rc_fixed_len: usize,
+    crisp_set: &[Option<bool>],
+) -> bool {
+    let Some(b) = best else { return false };
+    if b.rc.delta_zero() <= rc.delta_zero()
+        || b.rc_fixed_len != rc_fixed_len
+        || b.crisp_len != crisp_count(crisp_set)
+    {
+        return false;
+    }
+    let nc = rc.num_constraints();
+    *rc = b.rc.clone();
+    while rc.num_constraints() < nc {
+        rc.push_constraint();
+    }
+    true
+}
+
+/// `floor(y · 2^bits) / 2^bits`, or `None` if it does not fit.
+fn floor_to_grid(y: Rational, bits: u32) -> Option<Rational> {
+    let scale = 1i128.checked_shl(bits)?;
+    let n = i128::from(*y.numer()).checked_mul(scale)?;
+    let q = n.div_euclid(i128::from(*y.denom()));
+    Some(Rational::new(
+        i64::try_from(q).ok()?,
+        i64::try_from(scale).ok()?,
+    ))
+}
+
+/// Move the dual solution off its fixpoint (see [`PerturbOptions`]). Every
+/// row step is an exact projection that may lower the bound, so the result
+/// is a dual solution like any other. Returns the rows moved.
+#[allow(clippy::too_many_arguments)]
+fn perturb_dual(
+    opts: &PerturbOptions,
+    rng: &mut crate::queue::QueueRng,
+    matrix: &ConstraintMatrix,
+    rc: &mut ReducedCosts,
+    upper_bound: Option<Rational>,
+    crisp_set: &[Option<bool>],
+    rc_fixed_set: &mut [Option<bool>],
+    rc_fixed: &mut Vec<(VarId, bool)>,
+    rows: &mut Vec<ConstraintId>,
+) -> u64 {
+    let mut moved = 0u64;
+    rows.clear();
+    rows.extend(
+        (0..matrix.num_constraints() as u32)
+            .map(ConstraintId)
+            .filter(|&c| !rc.rc_slack(c).is_zero()),
+    );
+    if matches!(opts.mode, PerturbMode::Round | PerturbMode::Both) {
+        for &c in rows.iter() {
+            let y = to_r(rc.rc_slack(c));
+            let Some(target) = floor_to_grid(y, opts.grid_bits) else {
+                continue;
+            };
+            let Some(k) = checked_add_wide(target, -y) else {
+                continue;
+            };
+            if k.is_zero() {
+                continue;
+            }
+            if apply_constraint_ept(
+                c,
+                matrix,
+                k,
+                rc,
+                upper_bound,
+                crisp_set,
+                rc_fixed_set,
+                rc_fixed,
+                true,
+            ) {
+                moved += 1;
+            }
+        }
+    }
+    if matches!(opts.mode, PerturbMode::Random | PerturbMode::Both) {
+        let start = to_r(rc.delta_zero());
+        let scale = if start.abs() > Rational::from(1) {
+            start.abs()
+        } else {
+            Rational::from(1)
+        };
+        let budget = checked_mul_wide(scale, Rational::new(i64::from(opts.loss_ppm), 1_000_000))
+            .unwrap_or(scale);
+        rng.shuffle(rows);
+        for &c in rows.iter() {
+            let y = to_r(rc.rc_slack(c));
+            if y.is_zero() {
+                continue;
+            }
+            let k = ActiveScalar::coarsen_step_toward_zero(-y / Rational::from(2));
+            if k.is_zero() {
+                continue;
+            }
+            if apply_constraint_ept(
+                c,
+                matrix,
+                k,
+                rc,
+                upper_bound,
+                crisp_set,
+                rc_fixed_set,
+                rc_fixed,
+                true,
+            ) {
+                moved += 1;
+            }
+            if checked_add_wide(start, -to_r(rc.delta_zero())).is_none_or(|loss| loss >= budget) {
+                break;
+            }
+        }
+    }
+    moved
 }
 
 /// Largest propagated suffix rolled back through variable incidences.
@@ -2506,6 +2706,11 @@ impl RootClosureCache {
             "quiet_wake",
             items = entries
         );
+    }
+
+    /// Wake every row: a perturbation moved reduced costs throughout.
+    fn wake_all_rows(&mut self) {
+        self.quiet.clear_knapsack();
     }
 
     /// Force a full seed-base rebuild on the next pass (used after an EPT abandon,
@@ -4155,8 +4360,14 @@ pub fn vac_with_stats(
     root_cache.quiet.enabled = propagation.quiet_rows;
     root_cache.quiet.knapsack_runs = knapsack_propagation;
     let mut out_crisp = out_crisp;
+    // The best dual solution a perturbed solve has left behind
+    // ([`PerturbOptions`]); the solve reports it if nothing later beats it.
+    let mut best_dual: Option<BestDual> = None;
     macro_rules! finish {
         ($reason:expr) => {{
+            if restore_best(&best_dual, rc, rc_fixed.len(), &crisp_set) {
+                stats.perturb_restored = true;
+            }
             groups.report(stats);
             if cert.enabled {
                 cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
@@ -4271,6 +4482,10 @@ pub fn vac_with_stats(
     let tolerance = schedule.tolerance.max(rzero());
     let theta_divisor = schedule.theta_divisor.max(2);
     let restart = schedule.restart;
+    let perturb = schedule.perturb;
+    let mut perturbations_left = perturb.map_or(0, |p| p.tries);
+    let mut perturb_rng = crate::queue::QueueRng::new(perturb.map_or(0, |p| p.seed));
+    let mut perturb_rows: Vec<ConstraintId> = Vec::new();
     let mut queue = groups.new_queue();
     // Rows holding a virtual seed, rebuilt by every pass's enqueue scan.
     // Rows the enqueue scan leaves for the knapsack alone, offered only if the
@@ -4388,6 +4603,7 @@ pub fn vac_with_stats(
     let mut run_entry_steps = stats.ept_steps;
     let mut abandon_at: Option<u64> = None;
     let mut restart_cap: Option<u64> = None;
+    let mut first_run_ticks: u64 = 0;
     let mut last_learned: Option<ConstraintId> = None;
     'run: loop {
         stats.last_run_end = RunEnd::ThetaFloor;
@@ -4431,13 +4647,15 @@ pub fn vac_with_stats(
                     } else {
                         stats.abandoned_restarts += 1;
                         stats.last_run_end = RunEnd::Abandoned;
-                        break 'run;
+                        // Not a restart; a perturbation may follow.
+                        break 'levels;
                     }
                 }
                 if restart_cap.is_some_and(|c| ticks.elapsed() > c) {
                     stats.restart_capped = true;
                     stats.last_run_end = RunEnd::Capped;
-                    break 'run;
+                    // Not a restart; a perturbation may follow.
+                    break 'levels;
                 }
 
                 // Rows learned in the last analysis join the per-row state.
@@ -5424,7 +5642,9 @@ pub fn vac_with_stats(
         // The run has ended at its finest level. Rerun the schedule from the top
         // if it raised the bound by more than the restart's minimum gain. As with
         // the tolerance, an unrepresentable difference counts as progress.
-        if let Some(r) = restart {
+        if let Some(r) =
+            restart.filter(|_| !matches!(stats.last_run_end, RunEnd::Abandoned | RunEnd::Capped))
+        {
             let min_gain = r.min_gain.unwrap_or(tolerance);
             let gained =
                 checked_add_wide(to_r(rc.delta_zero()), -run_entry).is_none_or(|g| g > min_gain);
@@ -5444,6 +5664,7 @@ pub fn vac_with_stats(
                 run_entry_steps = stats.ept_steps;
                 let spent = ticks.elapsed();
                 if stats.restarts == 1 {
+                    first_run_ticks = spent;
                     restart_cap = r.max_ratio.map(|k| spent.saturating_mul(u64::from(k)));
                 }
                 abandon_at = Some(
@@ -5460,7 +5681,71 @@ pub fn vac_with_stats(
                 continue 'run;
             }
         }
+        // The restarts would end the solve here. Keep the dual solution if it
+        // is the best yet, perturb the best one, and run again from there.
+        if let Some(p) = perturb.as_ref()
+            && perturbations_left > 0
+            && restart.is_some()
+        {
+            perturbations_left -= 1;
+            if keep_best(&mut best_dual, rc, rc_fixed.len(), &crisp_set) {
+                if stats.perturbations > 0 {
+                    stats.perturb_new_best += 1;
+                }
+            } else {
+                restore_best(&best_dual, rc, rc_fixed.len(), &crisp_set);
+            }
+            stats.perturbations += 1;
+            let before = rc.delta_zero().to_f64();
+            let moved = perturb_dual(
+                p,
+                &mut perturb_rng,
+                current!().matrix,
+                rc,
+                upper_bound,
+                &crisp_set,
+                &mut rc_fixed_set,
+                rc_fixed,
+                &mut perturb_rows,
+            );
+            crate::debug_eprintln!(
+                "[perturb] {} rows moved, bound {} -> {}",
+                moved,
+                before,
+                rc.delta_zero().to_f64()
+            );
+            stats.perturb_rows += moved;
+            if upper_bound.is_some() {
+                cert.record(rc, nc, rc_fixed);
+            }
+            if moved > 0 {
+                run_entry = to_r(rc.delta_zero());
+                run_entry_steps = stats.ept_steps;
+                let spent = ticks.elapsed();
+                let percent = restart.map_or(0, |r| u64::from(r.budget_percent));
+                abandon_at = Some(spent.saturating_add(spent.saturating_mul(percent) / 100));
+                // The restarts after a perturbation get the cap afresh.
+                let first = if first_run_ticks > 0 {
+                    first_run_ticks
+                } else {
+                    spent
+                };
+                restart_cap = restart
+                    .and_then(|r| r.max_ratio)
+                    .map(|k| spent.saturating_add(first.saturating_mul(u64::from(k))));
+                theta = initial_theta(nv, rc);
+                rc.reset_rounding_zero_flags();
+                rc.reset_blocked_constraint_flags();
+                root_cache.clear_le_suppression();
+                root_cache.invalidate_virtual_base();
+                root_cache.wake_all_rows();
+                continue 'run;
+            }
+        }
         break;
+    }
+    if restore_best(&best_dual, rc, rc_fixed.len(), &crisp_set) {
+        stats.perturb_restored = true;
     }
 
     // Hand the interleaved BC-forced literal log to the certificate so both the
@@ -5781,6 +6066,7 @@ impl DualSteps<'_> {
             self.crisp_set,
             self.rc_fixed_set,
             self.rc_fixed,
+            false,
         );
         if applied {
             self.applied += 1;
@@ -5861,6 +6147,7 @@ fn foic_row(
         crisp_set,
         rc_fixed_set,
         rc_fixed,
+        false,
     )
 }
 
@@ -5880,6 +6167,10 @@ fn foic_row(
 /// function returns `false`. No state is changed on failure.
 ///
 /// Returns `true` when the EPT was successfully applied.
+///
+/// A step that would lower δ_∅ is refused unless `allow_loss`, which only
+/// a perturbation ([`PerturbOptions`]) passes.
+///
 /// Maximum magnitude for rc_signed after an EPT update.
 ///
 /// Keeps i64::MAX / 4 headroom so that downstream arithmetic (conflict
@@ -5898,6 +6189,7 @@ fn apply_constraint_ept(
     crisp_set: &[Option<bool>],
     rc_fixed_set: &mut [Option<bool>],
     rc_fixed: &mut Vec<(VarId, bool)>,
+    allow_loss: bool,
 ) -> bool {
     let zero = rzero();
     let rc_safe_max = Rational::from(RC_SAFE_MAX);
@@ -6069,7 +6361,7 @@ fn apply_constraint_ept(
     // such a step both violates monotonicity and parks the dual at a strictly
     // worse fixpoint that can block reaching the true optimum. Skip it (leaving
     // this constraint unchanged is equivalent to choosing step 0).
-    if total_dz_increment < zero {
+    if total_dz_increment < zero && !allow_loss {
         return false;
     }
     let new_delta_zero = match checked_add_wide(to_r(rc.delta_zero()), total_dz_increment) {
