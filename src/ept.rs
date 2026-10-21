@@ -267,7 +267,10 @@ fn sweep_breakpoints(
         // Breakpoints left above the window are there because the selection
         // placed the stop inside it, or the cap below them.
         Err(_) if hi < n => match hard_cap.filter(|_| cap_in_window.is_some()) {
-            Some(cap) => SweepEnd::Step(cap),
+            Some(cap) => {
+                crate::flat_probe::count(crate::flat_probe::VAC_CAP);
+                SweepEnd::Step(cap)
+            }
             None => sweep_sorted(breakpoints, order, hard_cap, initial),
         },
         Err(_) => sweep_tail(hard_cap),
@@ -289,6 +292,21 @@ fn sweep_sorted(
     }
 }
 
+/// The probe's class of a sweep that stops at a breakpoint with `slope` past
+/// it (not positive): a point, or a flat part, bounded by `later` or not.
+fn flat_class(slope: Slope, later: bool) -> usize {
+    use crate::flat_probe::*;
+    let zero = match slope {
+        Slope::Native(s) => s == azero(),
+        Slope::Wide(s) => s == rzero(),
+    };
+    match (zero, later) {
+        (false, _) => VAC_POINT,
+        (true, true) => VAC_FLAT_BOUNDED,
+        (true, false) => VAC_FLAT_UNBOUNDED,
+    }
+}
+
 /// Where the sweep ends when the slope is still positive after every
 /// breakpoint: at the hard cap, if there is one.
 fn sweep_tail(hard_cap: Option<<ActiveScalar as Scalar>::Quotient>) -> SweepEnd {
@@ -296,7 +314,10 @@ fn sweep_tail(hard_cap: Option<<ActiveScalar as Scalar>::Quotient>) -> SweepEnd 
         .quotient(<ActiveScalar as Scalar>::one())
         .expect("zero over one is a quotient");
     match hard_cap {
-        Some(cap) if cap > zero_q => SweepEnd::Step(cap),
+        Some(cap) if cap > zero_q => {
+            crate::flat_probe::count(crate::flat_probe::VAC_CAP);
+            SweepEnd::Step(cap)
+        }
         _ => SweepEnd::Infeasible,
     }
 }
@@ -346,12 +367,13 @@ fn sweep_window(
                 breakpoints[i as usize].0.cmp(&breakpoints[j as usize].0)
             });
         }
-        for &(_, _, i) in run.iter() {
+        for (pos, &(_, _, i)) in run.iter().enumerate() {
             let (k_t, delta) = breakpoints[i as usize];
             // Hard cap takes priority over the next breakpoint.
             if let Some(cap) = hard_cap
                 && cap < k_t
             {
+                crate::flat_probe::count(crate::flat_probe::VAC_CAP);
                 return Ok(SweepEnd::Step(cap));
             }
             // A slope that is not representable cannot be tested against zero,
@@ -364,6 +386,10 @@ fn sweep_window(
             };
             slope = next_slope;
             if !slope.is_positive() {
+                if k_t > zero_q {
+                    let later = pos + 1 < run.len() || end < order.len() || hard_cap.is_some();
+                    crate::flat_probe::count(flat_class(slope, later));
+                }
                 return Ok(if k_t > zero_q {
                     SweepEnd::Step(k_t)
                 } else {
@@ -1418,12 +1444,15 @@ pub(crate) fn structural_step(
     if let Some(cap) = hard_cap
         && cap < first
     {
+        crate::flat_probe::count(crate::flat_probe::VAC_CAP);
         return SweepEnd::Step(cap);
     }
     let Some(slope) = slope.plus(tie) else {
         return SweepEnd::Discard;
     };
     if !slope.is_positive() {
+        let later = hard_cap.is_some() || sweep.breakpoints.iter().any(|&(k, _)| k > first);
+        crate::flat_probe::count(flat_class(slope, later));
         return SweepEnd::Step(first);
     }
     sweep.breakpoints.retain(|&(k, _)| k > first);

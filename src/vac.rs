@@ -5840,6 +5840,7 @@ fn foic_row(
     };
 
     let step = solve_knapsack_with_buffers(vars, rc_slack_opt, residual, ticks, knapsack_buffers);
+    crate::flat_probe::count(crate::flat_probe::last_knapsack());
     let k = to_r(step);
     // Coarsen to a backend-representable step (identity for Rational), so the
     // constraint EPT keeps every updated reduced cost representable.

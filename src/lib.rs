@@ -7,6 +7,7 @@ pub mod direction_log;
 pub mod dyadic;
 pub mod ept;
 pub mod ffi;
+pub mod flat_probe;
 pub mod knapsack;
 pub mod lp_parser;
 pub mod model;

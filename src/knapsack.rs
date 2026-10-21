@@ -134,6 +134,7 @@ fn solve_knapsack_ordered(
     buffers: &mut KnapsackBuffers,
     allow_selection: bool,
 ) -> ActiveScalar {
+    crate::flat_probe::set_last_knapsack(crate::flat_probe::FOIC_NONE);
     buffers.forced.clear();
 
     buffers.transformed.clear();
@@ -377,6 +378,35 @@ fn solve_positive_knapsack(
         None if hi == End::NegInf => return zero,
         None => (lo, hi),
     };
+    {
+        use crate::flat_probe::*;
+        let sign = |e: End| match e {
+            End::NegInf => std::cmp::Ordering::Less,
+            End::PosInf => std::cmp::Ordering::Greater,
+            End::At(p) => p.cmp(&Price::value(zero)),
+        };
+        let finite = |e: End| matches!(e, End::At(_));
+        let class = if lo == hi {
+            FOIC_POINT
+        } else if sign(lo).is_gt() {
+            if finite(hi) {
+                FOIC_END_BOUNDED
+            } else {
+                FOIC_END_UNBOUNDED
+            }
+        } else if sign(hi).is_lt() {
+            if finite(lo) {
+                FOIC_END_BOUNDED
+            } else {
+                FOIC_END_UNBOUNDED
+            }
+        } else if sign(lo).is_eq() || sign(hi).is_eq() {
+            FOIC_ZERO_AT_END
+        } else {
+            FOIC_ZERO_INSIDE
+        };
+        set_last_knapsack(class);
+    }
 
     // Every optimal solution of the row sets `x_j = 1` when some optimal dual
     // prices it below its ratio, `c_j − t·w_j < 0` for a `t` in the interval,

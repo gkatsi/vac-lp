@@ -1659,6 +1659,15 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"tolerance_stops\":{}", ctx.stats.tolerance_stops),
         format!("\"queue_varied_passes\":{}", ctx.stats.queue_varied_passes),
         format!(
+            "\"flat\":{{{}}}",
+            vac_lp::flat_probe::NAMES
+                .iter()
+                .zip(vac_lp::flat_probe::take())
+                .map(|(n, c)| format!("\"{n}\":{c}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        format!(
             "\"queue_default_passes\":{}",
             ctx.stats.queue_default_passes
         ),
