@@ -30,6 +30,7 @@ job_name="vaclp"
 partition=""
 account=""
 qos=""
+constraint=""                 # node features, e.g. one CPU type for timings
 cpus_per_task="1"
 slurm_mem="8G"
 mem_limit_mb="7168"           # ulimit -v / runsolver -M, below slurm_mem
@@ -47,7 +48,7 @@ build_vaclp=1                 # build and upload a static vac-lp
 runner_env=()                 # NAME=VALUE pairs exported to the runner
 dry_run=0
 
-config_vars=(remote remote_dir_base job_name partition account qos cpus_per_task
+config_vars=(remote remote_dir_base job_name partition account qos constraint cpus_per_task
   slurm_mem mem_limit_mb time_limit_seconds slurm_time instances_per_task
   max_concurrent_tasks runsolver_source remote_runsolver runner instance_list
   bundle_libs build_vaclp)
@@ -70,6 +71,8 @@ Required (flag, config, or VACLP_* env):
 Slurm and limits:
   --job-name NAME              default vaclp
   --partition P  --account A  --qos Q
+  --constraint FEATURES        sbatch --constraint: nodes with these features,
+                               e.g. one CPU type so that rates are comparable
   --cpus-per-task N            default 1
   --slurm-mem MEM              default 8G
   --mem-limit-mb MB            ulimit -v and runsolver -M; default 7168
@@ -122,6 +125,7 @@ while (($#)); do
     --partition) partition="$2"; shift ;;
     --account) account="$2"; shift ;;
     --qos) qos="$2"; shift ;;
+    --constraint) constraint="$2"; shift ;;
     --cpus-per-task) cpus_per_task="$2"; shift ;;
     --slurm-mem) slurm_mem="$2"; shift ;;
     --mem-limit-mb) mem_limit_mb="$2"; shift ;;
@@ -213,6 +217,7 @@ fi
   printf 'date: %s\n' "$(date -Is)"
   printf 'instances: %d  tasks: %d  per-task: %d\n' "$n" "$tasks" "$instances_per_task"
   printf 'limits: %ss  %s MB  slurm %s / %s min\n' "$time_limit_seconds" "$mem_limit_mb" "$slurm_mem" "$slurm_time"
+  [[ -z "$constraint" ]] || printf 'constraint: %s\n' "$constraint"
   printf 'runner env:'; printf ' %q' "${runner_env[@]}"; printf '\n'
   [[ ! -x "$stage/bin/vac-lp" ]] || "$stage/bin/vac-lp" --version
 } >"$stage/deploy.txt"
@@ -236,6 +241,7 @@ array="1-$tasks"
   [[ -z "$partition" ]] || printf '#SBATCH --partition=%s\n' "$partition"
   [[ -z "$account" ]] || printf '#SBATCH --account=%s\n' "$account"
   [[ -z "$qos" ]] || printf '#SBATCH --qos=%s\n' "$qos"
+  [[ -z "$constraint" ]] || printf '#SBATCH --constraint=%s\n' "$constraint"
   printf 'set -uo pipefail\n'
   printf 'export RUN_DIR=%q BIN_DIR=%q/bin\n' "$remote_dir" "$remote_dir"
   printf 'export TIME_LIMIT=%q MEM_LIMIT_MB=%q\n' "$time_limit_seconds" "$mem_limit_mb"

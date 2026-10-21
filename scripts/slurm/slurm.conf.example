@@ -12,6 +12,7 @@ remote_dir_base="/scratch/user/vaclp-runs"
 # partition="cpu"
 # account="project"
 # qos="normal"
+# constraint="epyc-7662"     # one node type, so that timings compare
 # max_concurrent_tasks="50"
 
 cpus_per_task="1"
