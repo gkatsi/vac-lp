@@ -8376,7 +8376,7 @@ drop once interior picks the midpoint. Without it: domset-mw19-18 126.7
 → 22.6, domset-mw19-19 119.9 → 59.7, n3div36 426.5 → 378.3, ba-rdc4
 −77592 → −77792; no row went up. Kept.
 
-**Two perturbation variants** (branch `perturb-variants`, 597d15a4, not
+**Two perturbation variants** (branch `perturb-variants`, 9a49dd0a, not
 merged), both with `--perturb-on-stall`:
 
 - `--perturb-targeted`: the random move halves only the multipliers of
