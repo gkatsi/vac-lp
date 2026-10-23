@@ -4735,7 +4735,7 @@ pub fn vac_with_stats(
     let mut rc_fix_scan_state = upper_bound.map(|_| RcFixScan::new(nv, rc, &rc_fixed_set));
 
     // Auto-select initial theta: max rc side over all vars.
-    let mut theta = initial_theta(nv, rc);
+    let mut theta = initial_theta(nv, rc, &crisp_set);
 
     // Pre-allocate reusable structures.
     let mut dir = Direction::new(nv, nc);
@@ -5871,7 +5871,7 @@ pub fn vac_with_stats(
                 abandon_at = Some(
                     spent.saturating_add(spent.saturating_mul(u64::from(r.budget_percent)) / 100),
                 );
-                theta = initial_theta(nv, rc);
+                theta = initial_theta(nv, rc, &crisp_set);
                 rc.reset_rounding_zero_flags();
                 rc.reset_blocked_constraint_flags();
                 root_cache.clear_le_suppression();
@@ -5957,7 +5957,7 @@ pub fn vac_with_stats(
                 restart_cap = restart
                     .and_then(|r| r.max_ratio)
                     .map(|k| spent.saturating_add(first.saturating_mul(u64::from(k))));
-                theta = initial_theta(nv, rc);
+                theta = initial_theta(nv, rc, &crisp_set);
                 rc.reset_rounding_zero_flags();
                 rc.reset_blocked_constraint_flags();
                 root_cache.clear_le_suppression();
@@ -6011,11 +6011,17 @@ pub fn vac_with_stats(
     StopReason::VACConsistent
 }
 
-/// Compute the initial theta: max over all variables of max(rc0(j), rc1(j)).
-fn initial_theta(nv: usize, rc: &ReducedCosts) -> ActiveScalar {
+/// Compute the initial theta: max over the columns the root closure leaves
+/// free of max(rc0(j), rc1(j)). A fixed column's reduced cost names no
+/// variable to fix, and folding it into the rows or substituting it out
+/// must start at the same theta.
+fn initial_theta(nv: usize, rc: &ReducedCosts, crisp_set: &[Option<bool>]) -> ActiveScalar {
     let zero = azero();
     let mut theta = zero;
     for j_idx in 0..nv {
+        if crisp_set.get(j_idx).copied().flatten().is_some() {
+            continue;
+        }
         let j = crate::model::VarId(j_idx as u32);
         let max_rc = rc.rc0(j).max(rc.rc1(j));
         if max_rc > theta {
