@@ -8346,3 +8346,69 @@ Head to head, averaging against perturbation (higher / lower):
 
 **Status:** retained as an option, off by default; not a replacement for
 perturbation.
+
+## Interior as the default; θ from free columns; targeted perturbation (2026-10-23)
+
+**Interior is the default** (c6771118; `--step-rule near` keeps the old
+rule). The corpus runs above found it neutral on bounds, and it avoids
+leaving reduced costs at exactly zero. Deliberately not bit-identical:
+expected.tsv moved 11 rows up and 6 down (n3div36 426.5 → 533.6,
+domset-mw19-18 `--knapsack` 111.2 → 127.5, problem.lp 147923 → 147897);
+expected-rational.tsv moved mostly down (very-long-running 30566 →
+29999, domset-mw19-19 99.9 → 88.7, problem.lp `--upper-bound 200000`
+147925 → 147094). The rational drops were not investigated; midpoints
+double denominators, so steps that no longer fit in `Ratio<i64>` are the
+likely cause. The oracle backend is not where bounds are measured.
+`floor_rational` now returns its argument when the backend represents it
+exactly (the oracle was rounding midpoints to dyadics). VeriPB, all 25
+regression rows on the cluster (job 2712689): verified, or verified under
+assertions for the `--upper-bound` rows.
+
+**Initial θ skipped no columns** (1158e4be): `initial_theta` took the
+largest reduced cost over all columns, including those the root closure
+fixes, so a crisp column set the first threshold. Found as an extra θ
+level on the oracle (6 levels where the substituted form of the same
+model had 5). Only four `--upper-bound` rows per backend moved.
+
+**F∅IC step coarsening is load-bearing.** Rounding a row's step down to
+a coarse dyadic (`coarsen_step_toward_zero`) looked like a candidate to
+drop once interior picks the midpoint. Without it: domset-mw19-18 126.7
+→ 22.6, domset-mw19-19 119.9 → 59.7, n3div36 426.5 → 378.3, ba-rdc4
+−77592 → −77792; no row went up. Kept.
+
+**Two perturbation variants** (branch `perturb-variants`, 597d15a4, not
+merged), both with `--perturb-on-stall`:
+
+- `--perturb-targeted`: the random move halves only the multipliers of
+  rows with a nonzero coefficient in the directions applied during the
+  last run that raised the bound (falling back to all rows). Conflict
+  reasons cannot be the target: at a stall VAC is at its fixpoint and
+  there is no conflict left.
+- `--perturb-from-current`: perturb the dual the run stalled at, not the
+  best one (which is still kept and reported).
+
+Jobs 2712947 (PB25 + MSE24) and 2713193 (WCSP, 2270 of 2581 returned),
+3·10^10 ticks, one node type. Head to head (higher / lower, mean scaled
+by max(|a|, |b|, 1), ticks gm):
+
+| | PB25 | MSE24 | WCSP |
+|---|---|---|---|
+| both5 vs d | 113 / 0, +0.69 %, 1.96 | 161 / 0, +0.18 %, 2.60 | 49 / 0, ≈0 |
+| both20 vs both5 | 92 / 0, +0.32 %, 1.90 | 136 / 0, +0.14 %, 2.10 | — |
+| targeted vs both5 | 43 / 62, −0.16 %, 1.00 | 87 / 55, +0.01 %, 1.02 | 27 / 32, ≈0 |
+| from-current vs both5 | 18 / 12, −0.03 %, 1.01 | 25 / 19, ≈0, 1.02 | 2 / 2, ≈0 |
+| both vs both5 | 47 / 59, −0.24 %, 1.00 | 86 / 58, ≈0, 1.04 | 27 / 32, ≈0 |
+| targeted vs both20 (at 20) | 51 / 62, −0.18 %, 0.99 | 80 / 74, −0.01 %, 1.03 | — |
+
+- Targeting changes the trajectory, not its quality. Large wins on
+  linearized pebbling (2925 → 3206, 1622 → 1727 at 5; PB10-randf794d2
+  3138 → 4172 at 20), correlation-clustering 1569 → 1694; losses on
+  edgecross, graphpart, PB06 and normalized pseudoBoolean MaxSAT.
+- Perturbing from the current dual is nearly the same run: at a stall the
+  current dual is almost always the best one.
+- More stalls remain the only lever that raises bounds without lowering
+  any.
+- Not VeriPB-checked, as neither is adopted.
+
+**Status:** both variants rejected; branch left unmerged. Experiment
+directory `ca-for-vac/experiments/2026-10-perturb-variants/`.
