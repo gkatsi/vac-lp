@@ -421,6 +421,7 @@ pub struct SolveStats {
     pub perturb_rows: u64,
     pub perturb_new_best: u64,
     pub perturb_restored: bool,
+    pub perturb_averages: u64,
     pub level_perturbations: u64,
     /// Times the theta schedule was rerun from its initial level.
     pub restarts: u64,
@@ -1621,6 +1622,7 @@ impl Solver {
             perturb_rows: vac_stats.perturb_rows,
             perturb_new_best: vac_stats.perturb_new_best,
             perturb_restored: vac_stats.perturb_restored,
+            perturb_averages: vac_stats.perturb_averages,
             level_perturbations: vac_stats.level_perturbations,
             restarts: vac_stats.restarts,
             abandoned_restarts: vac_stats.abandoned_restarts,

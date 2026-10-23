@@ -23,6 +23,7 @@
 //!   --perturb-mode <m>     random (halve multipliers in random order), round (to a 2^-b grid) or both
 //!   --perturb-loss-ppm <n> The random move stops at a loss of n ppm of the bound (default 1000)
 //!   --perturb-grid <b>     The rounding move's grid, 2^-b (default 10)
+//!   --perturb-average      With --perturb-on-stall: from the second stall on, the midpoint of the dual reached and the best other one
 //!   --perturb-each-level <p> At the end of every theta level, the random move by at most theta, up to a loss of p% of theta
 //!   --queue-random-pick    In the varied order, pop a random row of the lowest level each time
 //!   --queue-adaptive       Choose the default or the varied order each pass, by bound per tick
@@ -525,6 +526,7 @@ fn main() {
     let mut perturb_loss_ppm: u32 = 1000;
     let mut perturb_grid: u32 = 10;
     let mut perturb_level: Option<u32> = None;
+    let mut perturb_average = false;
     let mut debug_output_enabled = false;
     let mut print_solution = false;
     let mut print_non01_vars = false;
@@ -779,6 +781,7 @@ fn main() {
                     }
                 };
             }
+            "--perturb-average" => perturb_average = true,
             "--perturb-mode" => {
                 i += 1;
                 perturb_mode = match args.get(i).map(String::as_str) {
@@ -1039,6 +1042,10 @@ fn main() {
                 "  --perturb-each-level <p> At the end of every theta level, the random move by at most theta,"
             );
             eprintln!("                        up to a loss of p% of theta");
+            eprintln!(
+                "  --perturb-average     From the second stall on, move to the midpoint of the dual reached"
+            );
+            eprintln!("                        and the best other one instead of perturbing");
             eprintln!(
                 "  --no-queue-vary-on-stall  Vary the queue order in every pass, not only once the restarts stall"
             );
@@ -1323,6 +1330,7 @@ fn main() {
             grid_bits: perturb_grid,
             seed: queue_seed.unwrap_or(vac_lp::vac::DEFAULT_QUEUE_SEED),
             level_loss_pct: perturb_level,
+            average: perturb_average,
         },
     ));
     solver.set_table_propagation(table_propagation);
@@ -1789,6 +1797,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"perturb_rows\":{}", ctx.stats.perturb_rows),
         format!("\"perturb_new_best\":{}", ctx.stats.perturb_new_best),
         format!("\"perturb_restored\":{}", ctx.stats.perturb_restored),
+        format!("\"perturb_averages\":{}", ctx.stats.perturb_averages),
         format!("\"level_perturbations\":{}", ctx.stats.level_perturbations),
         format!("\"restarts\":{}", ctx.stats.restarts),
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),

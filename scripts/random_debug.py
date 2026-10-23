@@ -69,6 +69,9 @@ CONFIGS = [
     ["--pure-lp", "--verify-dual"],
     ["--step-rule", "interior"],
     ["--perturb-each-level", "100"],
+    ["--perturb-on-stall", "6", "--perturb-average"],
+    ["--perturb-on-stall", "6", "--perturb-mode", "both", "--perturb-average", "--cut-mode", "always"],
+    ["--pure-lp", "--verify-dual", "--perturb-on-stall", "6", "--perturb-average"],
     ["--perturb-each-level", "400", "--step-rule", "interior", "--cut-mode", "always"],
     ["--step-rule", "first"],
     ["--step-rule", "interior", "--cut-mode", "always", "--knapsack"],
@@ -83,6 +86,7 @@ CONFIGS = [
     ["--upper-bound", "UB", "--step-rule", "interior"],
     ["--upper-bound", "UB", "--step-rule", "random", "--perturb-on-stall", "3"],
     ["--upper-bound", "UB", "--perturb-each-level", "100"],
+    ["--upper-bound", "UB", "--perturb-on-stall", "6", "--perturb-mode", "both", "--perturb-average"],
     ["--upper-bound", "UB", "--perturb-on-stall", "3", "--perturb-mode", "both"],
     ["--upper-bound", "UB", "--perturb-on-stall", "3", "--perturb-mode", "both", "--perturb-grid", "2"],
 ]

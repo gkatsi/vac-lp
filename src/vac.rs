@@ -51,11 +51,12 @@ use crate::ticks::{
         ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA, ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA,
         F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA,
         LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA,
-        PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA, PERTURB_SCAN_ALPHA, QUEUE_SHUFFLE_ALPHA,
-        QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA,
-        RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA,
-        ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA, SLACK_RESTORE_ALPHA,
-        THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        PERTURB_AVERAGE_ALPHA, PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA, PERTURB_SCAN_ALPHA,
+        QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA,
+        RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA,
+        ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA,
+        SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
+        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -177,6 +178,8 @@ pub struct VacStats {
     pub perturb_rows: u64,
     pub perturb_new_best: u64,
     pub perturb_restored: bool,
+    /// Stalls that moved to the midpoint of two dual solutions.
+    pub perturb_averages: u64,
     /// Theta levels that ended with a perturbation
     /// ([`PerturbOptions::level_loss_pct`]).
     pub level_perturbations: u64,
@@ -1748,6 +1751,10 @@ pub struct PerturbOptions {
     /// once the bound has fallen by this percentage of theta. `None` leaves
     /// the levels alone. Independent of `tries`.
     pub level_loss_pct: Option<u32>,
+    /// From the second stall on, move to the midpoint of the dual solution
+    /// reached and the best other one instead of perturbing (the move falls
+    /// back to perturbation where the two coincide).
+    pub average: bool,
 }
 
 /// The best dual solution a perturbed solve has reached.
@@ -1799,6 +1806,95 @@ fn restore_best(
     }
     *rc = kept;
     true
+}
+
+/// Replace `rc` by the midpoint of `other` and `rc`. Both are first given
+/// every fixing the solve now holds (as in [`restore_best`]), so they are
+/// dual solutions of the same problem, and so is their midpoint: the row and
+/// unit-row multipliers and the reduced costs are linear in the dual, and an
+/// inequality's multiplier stays non-negative. Its bound is at least the mean
+/// of the two, and more where a free column's reduced cost has opposite signs
+/// in the two: the dual objective counts `-max(s_j, 0)` for a reduced cost
+/// `s_j`, which is convex, so the midpoint gains `min(|s_a|, |s_b|) / 2`
+/// there. Returns how many columns and rows moved, `None` (and `rc`
+/// unchanged) when a value does not fit or the fixings disagree.
+fn average_duals(
+    other: &ReducedCosts,
+    rc: &mut ReducedCosts,
+    rc_fixed: &[(VarId, bool)],
+    crisp_set: &[Option<bool>],
+    ticks: &mut TickCounter,
+) -> Option<u64> {
+    let fixed = || {
+        rc_fixed.iter().copied().chain(
+            crisp_set
+                .iter()
+                .enumerate()
+                .filter_map(|(j, v)| v.map(|v| (VarId(j as u32), v))),
+        )
+    };
+    let mut a = other.clone();
+    let mut b = rc.clone();
+    for (j, v) in fixed() {
+        for d in [&mut a, &mut b] {
+            if d.fixed_value(j).is_none() {
+                d.bank_forced_value(j, v);
+            }
+        }
+    }
+    while a.num_constraints() < b.num_constraints() {
+        a.push_constraint();
+    }
+    let (nv, nc) = (b.num_vars(), b.num_constraints());
+    let n = (nv + nc) as u64;
+    charge_span!(
+        ticks,
+        PERTURB_AVERAGE_ALPHA * n,
+        "perturb_average",
+        items = n
+    );
+    let zero = azero();
+    let mid =
+        |x: ActiveScalar, y: ActiveScalar| x.checked_div_int(2)?.checked_add(y.checked_div_int(2)?);
+    let mut out = b.clone();
+    let mut moved = 0u64;
+    let mut gap = zero;
+    for j in (0..nv).map(|j| VarId(j as u32)) {
+        let (fa, fb) = (a.fixed_value(j), b.fixed_value(j));
+        if fa.is_some() && fb.is_some() && fa != fb {
+            return None;
+        }
+        let (sa, sb) = (a.rc_signed(j), b.rc_signed(j));
+        if sa != sb {
+            moved += 1;
+        }
+        out.set_signed(j, mid(sa, sb)?);
+        match fa.or(fb) {
+            Some(v) => {
+                out.materialize_fixing(j, v);
+                let ua = a.unit_multiplier(j).unwrap_or(zero);
+                let ub = b.unit_multiplier(j).unwrap_or(zero);
+                out.set_unit_multiplier(j, mid(ua, ub)?);
+            }
+            None if (sa > zero && sb < zero) || (sa < zero && sb > zero) => {
+                let (ma, mb) = (a.rc_magnitude(j), b.rc_magnitude(j));
+                gap = gap.checked_add(ma.min(mb).checked_div_int(2)?)?;
+            }
+            None => {}
+        }
+    }
+    for i in (0..nc).map(|i| ConstraintId(i as u32)) {
+        let (ya, yb) = (a.rc_slack(i), b.rc_slack(i));
+        if ya != yb {
+            moved += 1;
+        }
+        out.set_rc_slack(i, mid(ya, yb)?);
+    }
+    out.set_delta_zero(mid(a.delta_zero(), b.delta_zero())?.checked_add(gap)?);
+    if moved > 0 {
+        *rc = out;
+    }
+    Some(moved)
 }
 
 /// `floor(y · 2^bits) / 2^bits`, or `None` if it does not fit.
@@ -5793,34 +5889,53 @@ pub fn vac_with_stats(
             && restart.is_some()
         {
             perturbations_left -= 1;
-            if keep_best(&mut best_dual, rc) {
-                if stats.perturbations > 0 {
-                    stats.perturb_new_best += 1;
-                }
+            // Averaging: the best dual solution other than the one just
+            // reached, kept before `keep_best` may replace it.
+            let partner = if p.average && stats.perturbations > 0 {
+                let nk = (nv + nc) as u64;
+                charge_span!(ticks, PERTURB_KEEP_ALPHA * nk, "perturb_keep", items = nk);
+                best_dual.as_ref().map(|b| b.rc.clone())
             } else {
+                None
+            };
+            let new_best = keep_best(&mut best_dual, rc);
+            if new_best && stats.perturbations > 0 {
+                stats.perturb_new_best += 1;
+            }
+            let averaged = partner
+                .and_then(|other| average_duals(&other, rc, rc_fixed, &crisp_set, ticks))
+                .unwrap_or(0);
+            if averaged == 0 && !new_best {
                 restore_best(&best_dual, rc, rc_fixed, &crisp_set);
             }
             stats.perturbations += 1;
             let before = rc.delta_zero().to_f64();
-            let moved = perturb_dual(
-                p,
-                &mut perturb_rng,
-                current!().matrix,
-                rc,
-                upper_bound,
-                &crisp_set,
-                &mut rc_fixed_set,
-                rc_fixed,
-                &mut perturb_rows,
-                ticks,
-            );
+            let moved = if averaged > 0 {
+                stats.perturb_averages += 1;
+                averaged
+            } else {
+                perturb_dual(
+                    p,
+                    &mut perturb_rng,
+                    current!().matrix,
+                    rc,
+                    upper_bound,
+                    &crisp_set,
+                    &mut rc_fixed_set,
+                    rc_fixed,
+                    &mut perturb_rows,
+                    ticks,
+                )
+            };
             crate::debug_eprintln!(
                 "[perturb] {} rows moved, bound {} -> {}",
                 moved,
                 before,
                 rc.delta_zero().to_f64()
             );
-            stats.perturb_rows += moved;
+            if averaged == 0 {
+                stats.perturb_rows += moved;
+            }
             if upper_bound.is_some() {
                 cert.record(rc, nc, rc_fixed);
                 // The moves fixed columns outside the scan and changed

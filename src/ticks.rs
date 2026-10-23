@@ -293,6 +293,9 @@ pub mod costs {
     /// Perturbation: α per column and row of the dual solution copied when it
     /// is the best so far. Not fitted.
     pub const PERTURB_KEEP_ALPHA: u64 = 2;
+    /// Averaging two dual solutions: α per column and row of the midpoint.
+    /// Not fitted.
+    pub const PERTURB_AVERAGE_ALPHA: u64 = 4;
     // ── Warm-start revalidation ──────────────────────────────────────────────
     //
     // Run once per `solve()` when the model has been edited since the last one.
