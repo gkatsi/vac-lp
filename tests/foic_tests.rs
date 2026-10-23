@@ -218,15 +218,8 @@ fn budget_exhaustion_stops_early() {
 #[test]
 fn equality_constraint_foic() {
     // C: x0+x1=1 (equality). obj=[2,1].
-    // Knapsack with rc_slack=None, residual=1.
-    // rc1(x0)=2, rc1(x1)=1. Sort by ratio: x1 (ratio=1) < x0 (ratio=2).
-    // Fill x1: remaining=1-1=0. y_c=1. k=1-0=1.
-    // Apply: rc[x1][1]-=1. rc_slack[C] unchanged (equality: eq_weight, not slack).
-    // Hmm, for F∅IC: no slack variable for equality. How is rc_slack updated?
-    // Looking at PLAN: rc_slack[C] = current dual multiplier.
-    // For equality constraints, we still track rc_slack (as eq_weight).
-    // Step: k = y_c - rc_slack[C]. Apply: rc[x_j][1] -= k*a_j; rc_slack[C] += k; delta_zero += k*b.
-    // After: rc[x1][1]=0. rc_slack[C]=1. delta_zero=1*1=1.
+    // The row's knapsack, with no slack (equality) and residual 1: its
+    // multiplier is optimal anywhere in [1, 2], between the ratios of x1 and x0.
     let mut b = ModelBuilder::new();
     let x = [b.add_variable(2), b.add_variable(1)];
     let c0 = b.add_constraint(&[(x[0], 1), (x[1], 1)], 1, true).unwrap(); // equality
@@ -246,13 +239,16 @@ fn equality_constraint_foic() {
         false,
     );
 
-    // EPT applies k=1 to all vars: rc[x1][1] -= 1*1=0, rc[x0][1] -= 1*1 → 2-1=1.
-    // δ_∅ += k*b = 1*1=1. rc_slack[C] += 1.
+    // Every multiplier t in [1, 2] is optimal, with δ_∅ = t·b − (t − 1) = 1.
+    // Which one is taken depends on the step rule (interior: the midpoint) and
+    // on the backend (the dyadic one coarsens the step to 1). Either way,
+    // rc1(x0) = 2 − t and rc0(x1) = t − 1.
     assert_eq!(rc.delta_zero(), r(1));
-    assert_eq!(rc.rc_slack(c0), r(1));
+    let t = rc.rc_slack(c0);
+    assert!(t >= r(1) && t <= r(2), "multiplier {t:?}");
+    assert_eq!(rc.rc1(x[0]), r(2) - t);
+    assert_eq!(rc.rc0(x[1]), t - r(1));
     assert_eq!(rc.rc1(x[1]), r(0));
-    // x0 gets EPT too: rc1(x0) was 2, k*a_j = 1 → rc1(x0) = 1
-    assert_eq!(rc.rc1(x[0]), r(1));
 }
 
 // ── Fractional step size ──────────────────────────────────────────────────────

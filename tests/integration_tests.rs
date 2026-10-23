@@ -309,10 +309,15 @@ fn regression_test_instances_match_expected_bounds() {
             SolveResult::VACConsistent,
             rat(1313611302398400461, 1313681671142578125),
         ),
-        // Re-pinned twice: dropping conflict-analysis weakening (22897 before),
-        // then waking rows by reduced-cost change rather than by closure
-        // literals (22700 before). Still a valid, dual-certified bound.
-        ("ept-overflow.lp", SolveResult::VACConsistent, r(22700)),
+        // Re-pinned three times: dropping conflict-analysis weakening (22897
+        // before), waking rows by reduced-cost change rather than by closure
+        // literals (22700 before), then the interior step rule. Still a valid,
+        // dual-certified bound.
+        (
+            "ept-overflow.lp",
+            SolveResult::VACConsistent,
+            rat(2897333, 128),
+        ),
         (
             "foic-nonimproving-equality-step.lp",
             SolveResult::VACConsistent,

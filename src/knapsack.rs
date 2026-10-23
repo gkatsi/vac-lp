@@ -612,6 +612,9 @@ impl Price {
 /// `q`, or the largest backend value below it when it is not representable.
 /// `None` only when neither fits.
 fn floor_rational(q: Rational) -> Option<ActiveScalar> {
+    if let Some(exact) = ActiveScalar::from_rational(q) {
+        return Some(exact);
+    }
     let (n, d) = (i128::from(*q.numer()), i128::from(*q.denom()));
     // The finest power-of-two denominator whose floor fits.
     (0..=62u32).rev().find_map(|p| {
@@ -1192,10 +1195,11 @@ mod selection_tests {
     }
 
     /// The solver's step is the point of the optimal interval nearest zero,
-    /// independent of the order of the row, and it forces exactly the
-    /// variables that take one value in every optimum.
+    /// or its midpoint under the interior step rule, independent of the order
+    /// of the row, and it forces exactly the variables that take one value in
+    /// every optimum.
     #[test]
-    fn step_is_nearest_optimal_and_forcings_are_exact() {
+    fn step_is_optimal_and_forcings_are_exact() {
         let mut rng = Lcg(0xd0a1);
         for case in 0..20_000 {
             let n = 1 + rng.next(6) as usize;
@@ -1238,8 +1242,12 @@ mod selection_tests {
                 assert!(forced.is_empty(), "{ctx}: infeasible row forces");
                 continue;
             };
+            // Under the interior rule, the midpoint of a bounded interval.
+            let interior = crate::ept::step_rule().interior_rows();
             let want = match (lo, hi) {
+                (Some(l), Some(h)) if l > r(0) && interior => (l + h) / r(2),
                 (Some(l), _) if l > r(0) => l,
+                (Some(l), Some(h)) if h < r(0) && interior => (l + h) / r(2),
                 (_, Some(h)) if h < r(0) => h,
                 _ => r(0),
             };

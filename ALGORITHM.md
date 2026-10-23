@@ -1456,6 +1456,19 @@ The result is the step an exact sort would give, in expected linear time. A run
 of two or more is usually a set of equal steps. On the `Ratio<i64>` backend the
 breakpoints are divided when formed, as before, and the same procedure applies.
 
+When the slope past the stop is exactly zero, the optimum along the direction
+is not a point but an interval, a *flat* optimum. By default
+(`--step-rule interior`) the step goes to the midpoint of a bounded flat
+optimum, the relative-interior rule of block-coordinate descent; F∅IC applies
+the same rule to a row's multiplier. Finding the far end of the interval takes
+one more pass over the breakpoints. `--step-rule near` keeps the near end, the
+least step that attains the optimum. The two rules give the same bounds on
+converged runs, in aggregate, and interior takes 7–17 % more ticks
+(NOTEBOOK.md, "Step rules: interior of a flat optimum"). Interior is the
+default as a guard: a step to the near end leaves some reduced cost at exactly
+zero, the configuration in which coordinate ascent can cycle without gaining
+bound.
+
 ### 10.2 The Finest Representable Step
 
 On the dyadic backend the exact optimum `k*` is usually not dyadic. The applied

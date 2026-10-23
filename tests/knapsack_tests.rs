@@ -394,7 +394,8 @@ fn single_var_required_is_split() {
 fn two_vars_one_forced() {
     // a=[1,1], c=[1,3], rc_slack=2, residual=1
     // Sorted by ratio: x0 (ratio=1) < x1 (ratio=3).
-    // x0 fills the row exactly, so the optimal steps are [1, 3]; step 1.
+    // x0 fills the row exactly, so the optimal steps are [1, 3]; the step is
+    // their midpoint, 2 (the interior step rule).
     // At 3, rc_knapsack(x0) = 1 - 3 < 0 → forced to 1.
     // At 1, rc_knapsack(x1) = 3 - 1 > 0 → forced to 0.
     let res = solve_knapsack(
@@ -403,7 +404,7 @@ fn two_vars_one_forced() {
         r(1),
         &mut ticks(),
     );
-    assert_eq!(res.step, r(1));
+    assert_eq!(res.step, r(2));
     assert!(res.forced.contains(&(VarId(1), false)));
     assert!(res.forced.contains(&(VarId(0), true)));
 }
@@ -446,7 +447,7 @@ fn equality_step_positive() {
     // Equality: no slack. a=[1,1], c=[1,3], residual=1.
     // Sorted by ratio: x0(1), x1(3). No slack boundary.
     // Set x0=1 → fills 1 = residual. Split at x0; the optimal steps are
-    // [1, 3], step 1.
+    // [1, 3], step 2, their midpoint.
     // rc_knapsack(x1) = 3 - 1*1 = 2 > 0 → forced to 0.
     let res = solve_knapsack(
         &[var(0, 1, r(1)), var(1, 1, r(3))],
@@ -454,7 +455,7 @@ fn equality_step_positive() {
         r(1),
         &mut ticks(),
     );
-    assert_eq!(res.step, r(1));
+    assert_eq!(res.step, r(2));
     assert!(res.forced.contains(&(VarId(1), false)));
 }
 
@@ -501,7 +502,8 @@ fn equality_zero_step_forces_one() {
 fn fractional_rc_slack() {
     // a=[1,1], c=[rat(1,2), rat(3,2)], rc_slack=1, residual=1
     // Ratios: x0=1/2, x1=3/2. rc_slack=1.
-    // x0 ratio 1/2 < 1 → set x0=1, fills 1. y_c = 1/2.
+    // x0 ratio 1/2 < 1 → set x0=1, fills 1: the optimal steps are [1/2, 3/2],
+    // step 1, their midpoint.
     // x1 ratio 3/2 > 1 → rc_knapsack = 3/2 - 1/2 = 1 > 0 → forced 0.
     let res = solve_knapsack(
         &[var(0, 1, rat(1, 2)), var(1, 1, rat(3, 2))],
@@ -509,7 +511,7 @@ fn fractional_rc_slack() {
         r(1),
         &mut ticks(),
     );
-    assert_eq!(res.step, rat(1, 2));
+    assert_eq!(res.step, r(1));
     assert!(res.forced.contains(&(VarId(1), false)));
 }
 

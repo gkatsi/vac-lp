@@ -65,7 +65,7 @@
 //!   --print-non01-vars     Print the names of variables with normalized bounds
 //!   --clamp                Add missing bounds and restrict wider bounds to [0,1]
 //!   --refine-max-exp <N>   Dyadic finest-step exponent cap E (default: 30)
-//!   --step-rule <R>        near (default), interior, first or random: where a step stops
+//!   --step-rule <R>        interior (default), near, first or random: where a step stops
 //!   --step-random-power <N> Lean of the random rule toward the optimum (default 2)
 //!   --write-lp <path>      Write the model being solved in .lp format, then solve
 //!   --wcsp-ub              Use a .wcsp file's upper bound for reduced-cost fixing
@@ -532,7 +532,7 @@ fn main() {
     let mut print_non01_vars = false;
     let mut clamp = false;
     let mut refine_max_exp: Option<u32> = None;
-    let mut step_rule = vac_lp::ept::StepRule::Near;
+    let mut step_rule = vac_lp::ept::StepRule::Interior;
     let mut step_random_power = 2u32;
     let mut prooflog = false;
     let mut proof_opb: Option<String> = None;
@@ -1125,10 +1125,10 @@ fn main() {
                 "  --refine-max-exp <N>  Dyadic finest-step exponent cap E (default 30; no effect"
             );
             eprintln!("                        on the exact rational backend)");
+            eprintln!("  --step-rule <R>       interior (default): the midpoint of a bounded flat");
             eprintln!(
-                "  --step-rule <R>       near (default): the optimum nearest the current dual;"
+                "                        optimum; near: the optimum nearest the current dual;"
             );
-            eprintln!("                        interior: the midpoint of a bounded flat optimum;");
             eprintln!("                        first: the first breakpoint of a direction;");
             eprintln!(
                 "                        random: a draw between the first breakpoint and the"

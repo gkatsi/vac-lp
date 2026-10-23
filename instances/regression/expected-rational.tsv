@@ -24,10 +24,10 @@
 #   target/rational/release/vac-lp --clamp --output-format json [solver_args] <instance.lp>
 #
 # file	stop_reason	num	den	solver_args
-very-long-running.lp.xz	VAC-consistent	30566	1
+very-long-running.lp.xz	VAC-consistent	119995	4
 af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	4242356159487705869	392725601868600000
-judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	3373	8
-problem.lp.xz	VAC-consistent	147687	1
+judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	2848364861474016355	6755399441055744
+problem.lp.xz	VAC-consistent	590653	4
 #
 # ── Upper-bound rows ────────────────────────────────────────────────────────
 #
@@ -54,13 +54,13 @@ problem.lp.xz	VAC-consistent	147687	1
 # still *proves* it: a change that weakens the bound enough to lose the proof
 # reports a bound here instead, and fails.
 #
-very-long-running.lp.xz	infeasible	59177	2	--upper-bound 29600
-very-long-running.lp.xz	VAC-consistent	30566	1	--upper-bound 40000
+very-long-running.lp.xz	infeasible	8326426573635485555	281474976710656	--upper-bound 29600
+very-long-running.lp.xz	VAC-consistent	2115255267521761433	70368744177664	--upper-bound 40000
 af-synthesis-stb-50-200-5.lp.xz	infeasible	48901	4200	--upper-bound 12
-judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	422	1	--upper-bound 426
-problem.lp.xz	VAC-consistent	7552051539751283479	51056780544000	--upper-bound 148000
-problem.lp.xz	VAC-consistent	172216826663509003	1164533760000	--upper-bound 150000
-problem.lp.xz	VAC-consistent	3550518241656611	24004512000	--upper-bound 200000
+judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	5931968844197110243	14073748835532800	--upper-bound 426
+problem.lp.xz	VAC-consistent	1938994070000383379	13194139533312	--upper-bound 148000
+problem.lp.xz	VAC-consistent	5202479055532786329	35184372088832	--upper-bound 150000
+problem.lp.xz	VAC-consistent	2601216757062431835	17592186044416	--upper-bound 200000
 #
 # ── Knapsack rows ───────────────────────────────────────────────────────────
 #
@@ -80,15 +80,15 @@ problem.lp.xz	VAC-consistent	3550518241656611	24004512000	--upper-bound 200000
 #
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	952860935	524288
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	1025743835	524288	--knapsack
-domset-mw19-18.lp.xz	VAC-consistent	530625887790695219	5464011735000000
-domset-mw19-18.lp.xz	VAC-consistent	7034243724775640041	71373653288437500	--knapsack
-domset-mw19-19.lp.xz	VAC-consistent	8634602708462719687	86438680453125000
-domset-mw19-19.lp.xz	VAC-consistent	1822286583630223549	17964804000000000	--knapsack
-pb06-30-30-4.5.lp.xz	VAC-consistent	-1613	288
-pb06-30-30-4.5.lp.xz	VAC-consistent	-893	144	--knapsack
-n3div36.lp.xz	VAC-consistent	266780058533	536699520
-n3div36.lp.xz	VAC-consistent	612909524130831401	1257649879449600	--knapsack
+domset-mw19-18.lp.xz	VAC-consistent	8932374368142330257	99532200081600000
+domset-mw19-18.lp.xz	VAC-consistent	5418153800409793657	60504524205125000	--knapsack
+domset-mw19-19.lp.xz	VAC-consistent	2930053634898471859	33032261326428000
+domset-mw19-19.lp.xz	VAC-consistent	2930053634898471859	33032261326428000	--knapsack
+pb06-30-30-4.5.lp.xz	VAC-consistent	-7743856508761981	2533274790395904
+pb06-30-30-4.5.lp.xz	VAC-consistent	-2789881234926007	2251799813685248	--knapsack
+n3div36.lp.xz	VAC-consistent	7667302786294196867	15526875532492800
+n3div36.lp.xz	VAC-consistent	2619091217389	5691733110	--knapsack
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6253711325	8388608
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6259761145	8388608	--knapsack
-ba-rdc4-fibo.lp.xz	VAC-consistent	-544430534518776449	6986723192064
-ba-rdc4-fibo.lp.xz	VAC-consistent	-544430534518776449	6986723192064	--knapsack
+ba-rdc4-fibo.lp.xz	VAC-consistent	-388696649075464265	4988604514304
+ba-rdc4-fibo.lp.xz	VAC-consistent	-388696648936864793	4988604514304	--knapsack

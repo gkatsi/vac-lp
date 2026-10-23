@@ -1134,10 +1134,10 @@ pub fn refine_max_exp() -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum StepRule {
     /// The optimum nearest the current dual: the near end of a flat optimum.
-    #[default]
     Near,
     /// The midpoint of a bounded flat optimum (the relative-interior rule of
     /// block-coordinate descent), else as `Near`.
+    #[default]
     Interior,
     /// `Interior` along directions only; rows in F∅IC take the `Near` step.
     InteriorDirections,
@@ -1153,7 +1153,7 @@ pub enum StepRule {
     Random,
 }
 
-static STEP_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static STEP_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
 
 /// Set the [`StepRule`]. Process-global, like [`set_refine_max_exp`]: it
 /// affects subsequent steps on every solver.
@@ -2153,6 +2153,12 @@ mod sweep_breakpoints_tests {
             hard_cap.map(|(n, d)| quotient(n, d)),
             Slope::Native(ActiveScalar::from_int(slope)),
         );
+        // The sweep marks a flat optimum it stops at; its near end is the
+        // exact sweep's step.
+        let got = match got {
+            SweepEnd::Flat(k, None) => SweepEnd::Step(k),
+            end => end,
+        };
         assert_eq!(got, exact_sweep(&breakpoints, hard_cap, slope));
     }
 
