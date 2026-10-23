@@ -7985,7 +7985,7 @@ on):
 - **Timing on the cluster is node-dependent.** CPU time is at least wall time
   (median 1.03–1.10), so the nodes are not oversubscribed, but the node types
   differ: the same instance runs at 3–21 ns/tick. Hence `deploy.sh
-  --constraint` (ba8964d2) and tick budgets below.
+  --constraint` (72adb1b5) and tick budgets below.
 
 **Full corpora, 3·10^10 ticks per configuration, one node type** (job 2608259;
 seeds 1–4 per mode; only instances where some configuration moves the bound:
@@ -8014,7 +8014,7 @@ seeds 1–4 per mode; only instances where some configuration moves the bound:
 - The best-of-4 means (+3.8 %, +1.5 %) say the order moves single instances a
   lot, but no order is better across the board: VAC fixpoints are not unique.
 
-**Directions at the first divergence** (`--direction-log`, d536a87b; 8
+**Directions at the first divergence** (`--direction-log`, af9b47c6; 8
 instances, s0–s4, `directions/` in the experiment directory). A seed changes
 the very first conflict found, so the first steps are two alternatives from one
 dual state.
@@ -8044,7 +8044,7 @@ BOUND_QUALITY.md §8.5, the two directions after the queue-order study.
 Experiment directories `ca-for-vac/experiments/2026-10-flat-optima/` and
 `2026-10-perturb/` (`summary.txt`, `veripb/verify*.txt` in each).
 
-**How often a step's optimum is an interval** (probe b0188a9f, job 2615133,
+**How often a step's optimum is an interval** (probe d98cff6a, job 2615133,
 full PB25 413 + MaxSAT 2024 510, 3·10^10 ticks). Counts only.
 
 | | PB25 | MSE24 |
@@ -8058,7 +8058,7 @@ full PB25 413 + MaxSAT 2024 510, 3·10^10 ticks). Counts only.
 
 - The F∅IC shares are over every knapsack solved, and almost all of those
   (43 M on PB25, 161 M on MSE24) take no step. Among the knapsacks that do
-  step (split out by 0b24b56b), the optimum is a bounded interval in 8.9 %
+  step (split out by 59771110), the optimum is a bounded interval in 8.9 %
   on PB25 (178k steps) and 94.9 % on MSE24 (41k), in 88 and 114
   instances: clause rows, where the weight meets the residual exactly. So
   the relative-interior rule has something to choose in F∅IC too. Its other
@@ -8070,7 +8070,7 @@ full PB25 413 + MaxSAT 2024 510, 3·10^10 ticks). Counts only.
   candidate): PB10-j 100 %, mpmcs 93 %, warehouses 89 %, BTBNSL 84 %,
   upgradeability 59 %, PB07-fir 56 %, css 55 %, auctions 51 %.
 
-**Perturbation on stall** (256b09b7, `--perturb-on-stall K`). Where the
+**Perturbation on stall** (aacead11, `--perturb-on-stall K`). Where the
 restarts would end the solve, keep the dual solution if it is the best so
 far, move the best one off its fixpoint and run the schedule again, K times;
 report the best. Moves, each an exact single-row projection that may lower the
@@ -8087,7 +8087,7 @@ duals worse than the best. Such a fixing holds whichever dual derived it
 (its certificate group stores that dual's multipliers), so the kept best
 dual stays valid: the restore fixes each later-fixed variable in it too, by
 the unit row that projects the cost of its other value into the bound, which
-can only raise it. The first version (256b09b7) refused to restore after a
+can only raise it. The first version (aacead11) refused to restore after a
 fixing instead, and left the reduced-cost scan's list of unfixed columns
 stale after a perturbation fixed some (random_debug, new `--upper-bound
 optimum+1` configurations: 54 debug-assertion failures; now 0 in 212k runs).
@@ -8107,7 +8107,7 @@ relative change against max(1, |d|):
 | | both5 | 156 | 44 | +0.34 % | 2.56 | 4.96 |
 | | both20 | 169 | 64 | +0.92 % | 5.36 | 14.0 |
 
-- Compare vary-on-stall (the default since 307f25ce): 48 up on PB25 and 30 on
+- Compare vary-on-stall (the default since 5e8eefcf): 48 up on PB25 and 30 on
   MSE24 at 1.12× ticks. Perturbation finds 2–5× as many, at 2–5× the ticks.
 - The two moves help different instances: random wins on maxcut, linearized
   pebbling, graphpart, GolombRuler, correlation clustering (Pr); rounding wins
@@ -8130,9 +8130,9 @@ very-long-running ub 40000 and kemeny ub 426 unchanged (30566, 422); domset16
 ub 135 124.87 → 129.30; lp4l ub 2400 1663.08 → 2237.33 (restored with later
 fixings); n3div36 ub 560 420.43 → 511.96.
 
-**Best-of-k queue seeds at equal ticks** (347c0221, job 2627433: the
+**Best-of-k queue seeds at equal ticks** (9021184e, job 2627433: the
 default under 8 more queue seeds, 101–108; the default itself is
-bit-identical across 256b09b7, 0b24b56b and 347c0221, 923/923 bounds and
+bit-identical across aacead11, 59771110 and 9021184e, 923/923 bounds and
 ticks). Per instance, run d, then s1, s2, … while the ticks stay within
 those the perturbation spent, and keep the best bound:
 
@@ -8153,7 +8153,7 @@ budget and grid, perturbing from the best against from the current state.
 
 ## Step rules: interior of a flat optimum, first breakpoint (2026-10-21)
 
-`--step-rule` (0b24b56b, default `near`, unchanged). `interior` steps to
+`--step-rule` (59771110, default `near`, unchanged). `interior` steps to
 the midpoint of a bounded flat optimum: along a direction, the flat part
 ends at the next breakpoint or the hard cap (one more pass over the
 breakpoints, `EPT_FLAT_END_ALPHA`); in F∅IC, a row's interval of optimal
@@ -8199,7 +8199,7 @@ four VeriPB-verified. Job 2626233, full corpora, 3·10^10 ticks:
 
 ## Perturbation at every theta level (2026-10-21)
 
-`--perturb-each-level P` (347c0221): where a theta level ends, keep the
+`--perturb-each-level P` (9021184e): where a theta level ends, keep the
 dual solution if it is the best so far, then the random move with every
 row's multiplier moved by at most θ, until the bound has fallen by P % of
 θ; the next level starts from there, and the solve reports the best dual.
@@ -8231,7 +8231,7 @@ is the better form.
 
 ## Random step rule; step rules and perturbation on WCSP (2026-10-23)
 
-`--step-rule random` (1d2f5db9): a step drawn between the first breakpoint
+`--step-rule random` (f822f12d): a step drawn between the first breakpoint
 along a direction and the far end of its optimum (flat part included), the
 largest of `--step-random-power` N uniform draws on a 1/256 grid, so it
 leans toward the optimum; every such step improves the bound, the gain
@@ -8299,7 +8299,7 @@ more ticks, slightly behind at a budget stop on WCSP.
 
 ## Averaging two dual solutions on stall (2026-10-23)
 
-`--perturb-average` (987477d0), with `--perturb-on-stall`: from the second
+`--perturb-average` (9a1f9bce), with `--perturb-on-stall`: from the second
 stall on, instead of perturbing, move to the midpoint of the current dual
 and the best one (fixings unified first), then rerun VAC. The midpoint is
 dual-feasible; its bound is the mean plus min(|s_a|, |s_b|)/2 per free
@@ -8349,7 +8349,7 @@ perturbation.
 
 ## Interior as the default; θ from free columns; targeted perturbation (2026-10-23)
 
-**Interior is the default** (c6771118; `--step-rule near` keeps the old
+**Interior is the default** (c26a015c; `--step-rule near` keeps the old
 rule). The corpus runs above found it neutral on bounds, and it avoids
 leaving reduced costs at exactly zero. Deliberately not bit-identical:
 expected.tsv moved 11 rows up and 6 down (n3div36 426.5 → 533.6,
@@ -8364,7 +8364,7 @@ exactly (the oracle was rounding midpoints to dyadics). VeriPB, all 25
 regression rows on the cluster (job 2712689): verified, or verified under
 assertions for the `--upper-bound` rows.
 
-**Initial θ skipped no columns** (1158e4be): `initial_theta` took the
+**Initial θ skipped no columns** (963f8d28): `initial_theta` took the
 largest reduced cost over all columns, including those the root closure
 fixes, so a crisp column set the first threshold. Found as an extra θ
 level on the oracle (6 levels where the substituted form of the same

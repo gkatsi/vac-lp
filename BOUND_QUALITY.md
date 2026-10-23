@@ -1179,6 +1179,49 @@ order:
    second independent conflict at the same θ that the vacuous-direction stop
    can lose today.
 
+**Results to 2026-10-23** (NOTEBOOK.md, from "Queue order: seeds, random
+picks, and a switch on stall" to "Interior as the default; θ from free
+columns; targeted perturbation"). PB25, MaxSAT 2024 and evalgm WCSP, at
+3·10^10 ticks.
+
+- **Queue order** (item 1). The order reaches the same fixpoint almost
+  everywhere: eight seeds together raise 32 PB25 and 13 MSE24 bounds. Seeds
+  win mostly by not stopping, not by better directions. Kept: vary the
+  order once on stall (the default).
+- **Flat optima** (item 2). VAC's step lands on a bounded flat optimum in
+  29 % (PB25) and 19 % (MSE24) of sweeps; F∅IC almost never steps to one.
+  The interior rule moves as many bounds down as up: another fixpoint, not
+  a better one. It is now the default, as a guard against cycling on
+  reduced costs left at exactly zero. Taking the first breakpoint is worse;
+  a random step between the two is no better than either. F∅IC's coarse
+  dyadic step is load-bearing (domset 126.7 → 22.6 without it).
+- **Perturbation on stall** is the only change that raises bounds without
+  lowering any (5 tries: PB25 113 up, MSE24 161, WCSP 49; 0 down; 2–2.6×
+  the ticks), and more tries keep raising them (20 against 5: 92 / 136 up,
+  0 down). So the fixpoints are poor locally, and leaving one helps.
+  Perturbing at every θ level is worse than on stall. Averaging the current
+  and best duals contracts onto the best one and loses to perturbation.
+  Halving only the rows that last moved, or perturbing the stalled dual
+  rather than the best, changes the trajectory but not its quality. All
+  off by default.
+- **WCSP.** Perturbation raises 49 of 2270 bounds by a negligible amount:
+  this corpus's gap is not in the fixpoint.
+- Item 3 (several conflicts per pass) is not built. The seed study found
+  disjoint alternative conflicts in one state, but no support for choosing
+  among them by immediate gain.
+
+What is open here: the choice of perturbation (which rows, by how much),
+and the order of a perturbation's cost against a longer run. Pending as
+future work:
+
+- **The Farkas oracle (§1.3) as a direction source at a stall.** The oracle
+  LP over the crisp subproblem gives a direction propagation did not find.
+  Likely obstacles: it may return directions the solver has already
+  discarded (a step that is not representable, or blocked by tolerance),
+  and it is unclear how many such directions are needed before a new one
+  pays. Applying it earlier than the final stall, while the bound still
+  moves, may matter more than applying it at the end.
+
 ### 8.6 Other directions
 
 - **Learned-row management.** Measure how much learned rows cost propagation
@@ -1205,6 +1248,8 @@ order:
 3. Zero-half rows, or single failed-literal probing for the same reasoning
    (§8.4).
 4. The fixpoint experiments (§8.5), in the order of the plan of 2026-10-20:
-   the queue-order seed, flat optima, then several conflicts per pass.
+   ~~the queue-order seed, flat optima~~, done 2026-10-23 (with
+   perturbation on stall); several conflicts per pass and the Farkas
+   oracle at a stall remain.
 
 Speed of propagation is in `PERF_FINDINGS.md`.
