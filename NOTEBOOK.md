@@ -8296,3 +8296,53 @@ the rest stop on the tick budget). Against the default, 2242 instances:
 **Status:** random retained as an option, off by default. Interior as the
 default: neutral on bounds on all three corpora (converged runs), 7–17 %
 more ticks, slightly behind at a budget stop on WCSP.
+
+## Averaging two dual solutions on stall (2026-10-23)
+
+`--perturb-average` (987477d0), with `--perturb-on-stall`: from the second
+stall on, instead of perturbing, move to the midpoint of the current dual
+and the best one (fixings unified first), then rerun VAC. The midpoint is
+dual-feasible; its bound is the mean plus min(|s_a|, |s_b|)/2 per free
+column whose signed reduced cost changes sign. Falls back to perturbation
+when the two coincide or a value does not fit. VeriPB verified 5 runs
+(lp4l, domset16, charlotte, two with `--upper-bound`); random_debug 323 k
+runs, 0 failures. Experiment directory
+`ca-for-vac/experiments/2026-10-dual-average/`.
+
+**PB25 and MaxSAT 2024** (job 2702459, 3·10^10 ticks; default trajectory
+unchanged). Against d (mean scaled by max(|d|, |c|, 1)):
+
+| corpus | cfg | up | down | ⌈⌉ up | mean | ticks gm |
+|---|---|---:|---:|---:|---:|---:|
+| PB25 | both5 | 103 | 0 | 46 | +0.65 % | 2.04 |
+| | both20 | 115 | 0 | 65 | +1.07 % | 3.95 |
+| | avg5 | 98 | 0 | 44 | +0.52 % | 1.79 |
+| | avg20 | 106 | 0 | 49 | +0.63 % | 3.11 |
+| | avgr5 (random perturbation) | 68 | 0 | 32 | +0.51 % | 1.68 |
+| MSE24 | both5 | 156 | 0 | 45 | +0.11 % | 2.57 |
+| | both20 | 169 | 0 | 65 | +0.27 % | 5.41 |
+| | avg5 | 137 | 0 | 25 | +0.09 % | 2.01 |
+| | avg20 | 145 | 0 | 31 | +0.09 % | 3.55 |
+| | avgr5 | 54 | 0 | 10 | +0.06 % | 1.79 |
+
+Head to head, averaging against perturbation (higher / lower):
+
+| | PB25 | MSE24 |
+|---|---:|---:|
+| avg5 vs both5 | 11 / 78 | 8 / 123 |
+| avg20 vs both20 | 11 / 93 | 6 / 146 |
+| avg20 vs both5 (avg20 at 1.4–1.5× the ticks) | 29 / 63 | 18 / 111 |
+
+- Averaging fires on almost every stall after the first (avg20: 19
+  averages in 205 runs, ≥ 17 in most), so the comparison is fair.
+- It loses to perturbation, even at four times the stalls. Every average
+  is taken with the best dual and the next fixpoint starts from near it,
+  so the search contracts onto the best dual: avg20 barely improves on
+  avg5 (MSE24 +0.09 % both), where both20 keeps climbing.
+- It wins where the first average joins two distant fixpoints: lp4l
+  2255 → 2277, a pebbling instance 2278 → 2297, domset 129.5 → 130.0,
+  causal-discovery 19387 → 19447. Worst losses: correlation-clustering
+  1680 → 1184 (avg20 vs both20), PB06-30 family.
+
+**Status:** retained as an option, off by default; not a replacement for
+perturbation.
