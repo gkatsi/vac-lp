@@ -528,7 +528,7 @@ impl ConflictBuffers {
         // The structural step charges for itself.
         let step = structural_step(dir, rc, ticks, &mut self.vars, &mut self.sweep);
         let score = match step {
-            SweepEnd::Step(k) | SweepEnd::Flat(k, _) => {
+            SweepEnd::Step(k) | SweepEnd::Flat(k, _) | SweepEnd::Range(k, _, _) => {
                 margin.to_f64() * ActiveScalar::quotient_approx(k)
             }
             SweepEnd::Infeasible => f64::INFINITY,

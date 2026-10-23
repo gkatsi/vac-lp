@@ -148,6 +148,15 @@ pub(crate) enum SweepEnd {
     Infeasible,
     /// A slack whose reduced cost is zero bounds the step at zero.
     ZeroCap,
+    /// Under [`StepRule::Random`]: the optimum (nearest the current dual),
+    /// and the interval `[lo, hi]` a step is drawn from, from the first
+    /// breakpoint to the far end of the optimum. Every step in it improves
+    /// the bound, since the gain is concave.
+    Range(
+        <ActiveScalar as Scalar>::Quotient,
+        <ActiveScalar as Scalar>::Quotient,
+        <ActiveScalar as Scalar>::Quotient,
+    ),
 }
 
 /// Below this many breakpoints the sweep sorts them; above it, it selects.
@@ -1137,6 +1146,11 @@ pub enum StepRule {
     /// The first breakpoint along a direction, an improving step that need
     /// not be optimal. Rows in F∅IC take the `Near` step.
     First,
+    /// A random step between the first breakpoint along a direction and the
+    /// far end of its optimum, weighted toward the far end (the largest of
+    /// [`set_step_random`]'s `power` uniform draws). Rows in F∅IC take the
+    /// `Interior` step.
+    Random,
 }
 
 static STEP_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -1150,6 +1164,7 @@ pub fn set_step_rule(rule: StepRule) {
         StepRule::First => 2,
         StepRule::InteriorDirections => 3,
         StepRule::InteriorRows => 4,
+        StepRule::Random => 5,
     };
     STEP_RULE.store(v, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1161,6 +1176,7 @@ pub fn step_rule() -> StepRule {
         2 => StepRule::First,
         3 => StepRule::InteriorDirections,
         4 => StepRule::InteriorRows,
+        5 => StepRule::Random,
         _ => StepRule::Near,
     }
 }
@@ -1173,8 +1189,45 @@ impl StepRule {
 
     /// Whether a flat optimum of a row's dual is stepped to its midpoint.
     pub fn interior_rows(self) -> bool {
-        matches!(self, StepRule::Interior | StepRule::InteriorRows)
+        matches!(
+            self,
+            StepRule::Interior | StepRule::InteriorRows | StepRule::Random
+        )
     }
+}
+
+static STEP_RNG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STEP_RANDOM_POWER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+
+/// Seed the draws of [`StepRule::Random`], and set how strongly they lean
+/// toward the far end: a draw is the largest of `power` uniform ones, with
+/// density proportional to `t^(power-1)` on `[0, 1]`. Process-global, like
+/// [`set_step_rule`]; a run is deterministic for a given seed.
+pub fn set_step_random(seed: u64, power: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    STEP_RNG.store(seed, Relaxed);
+    STEP_RANDOM_POWER.store(power.max(1), Relaxed);
+}
+
+/// The denominator of a [`step_draw`].
+const STEP_DRAW_DEN: i64 = 256;
+
+/// A draw `t` in `0..=STEP_DRAW_DEN` for [`StepRule::Random`] (splitmix64).
+fn step_draw() -> i64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let power = STEP_RANDOM_POWER.load(Relaxed);
+    (0..power)
+        .map(|_| {
+            let mut z = STEP_RNG
+                .fetch_add(0x9e37_79b9_7f4a_7c15, Relaxed)
+                .wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            (z % (STEP_DRAW_DEN as u64 + 1)) as i64
+        })
+        .max()
+        .unwrap_or(STEP_DRAW_DEN)
 }
 
 /// Grow a known-good coarse step `lo` toward the exact structural optimum
@@ -1538,8 +1591,13 @@ pub(crate) fn structural_step(
     if !slope.is_positive() {
         let later = hard_cap.is_some() || sweep.breakpoints.iter().any(|&(k, _)| k > first);
         crate::flat_probe::count(flat_class(slope, later));
-        if rule.interior_directions() && slope.is_zero() {
-            return flat_end(first, &sweep.breakpoints, hard_cap, ticks);
+        if (rule.interior_directions() || rule == StepRule::Random) && slope.is_zero() {
+            let end = flat_end(first, &sweep.breakpoints, hard_cap, ticks);
+            return if rule == StepRule::Random {
+                random_range(first, end)
+            } else {
+                end
+            };
         }
         return SweepEnd::Step(first);
     }
@@ -1552,9 +1610,29 @@ pub(crate) fn structural_step(
         "ept_sweep",
         items = n_sweep
     );
-    match sweep_breakpoints(&sweep.breakpoints, &mut sweep.order, hard_cap, slope) {
+    let end = match sweep_breakpoints(&sweep.breakpoints, &mut sweep.order, hard_cap, slope) {
         SweepEnd::Flat(lo, None) => flat_end(lo, &sweep.breakpoints, hard_cap, ticks),
         end => end,
+    };
+    if rule == StepRule::Random {
+        random_range(first, end)
+    } else {
+        end
+    }
+}
+
+/// The interval [`StepRule::Random`] draws from: from the first breakpoint
+/// `first` to the far end of the optimum `end`.
+fn random_range(first: <ActiveScalar as Scalar>::Quotient, end: SweepEnd) -> SweepEnd {
+    let (opt, hi) = match end {
+        SweepEnd::Step(k) | SweepEnd::Flat(k, None) => (k, k),
+        SweepEnd::Flat(lo, Some(hi)) => (lo, hi),
+        end => return end,
+    };
+    if hi > first {
+        SweepEnd::Range(opt, first, hi)
+    } else {
+        SweepEnd::Step(opt)
     }
 }
 
@@ -1657,6 +1735,21 @@ fn representable_step(
             }
             None => EptStepResult::Discard,
         },
+        // A drawn point of the interval, or the optimum when it cannot be
+        // formed.
+        SweepEnd::Range(opt, lo, hi) => {
+            let t = Rational::new(step_draw(), STEP_DRAW_DEN);
+            let point = ActiveScalar::quotient_to_rational(lo).and_then(|lo| {
+                let hi = ActiveScalar::quotient_to_rational(hi)?;
+                let span = num_traits::CheckedSub::checked_sub(&hi, &lo)?;
+                let off = num_traits::CheckedMul::checked_mul(&span, &t)?;
+                num_traits::CheckedAdd::checked_add(&lo, &off)
+            });
+            match point.or_else(|| ActiveScalar::quotient_to_rational(opt)) {
+                Some(k) => EptStepResult::Step(k),
+                None => EptStepResult::Discard,
+            }
+        }
         SweepEnd::Discard => EptStepResult::Discard,
         SweepEnd::Infeasible => EptStepResult::Infeasible,
     };

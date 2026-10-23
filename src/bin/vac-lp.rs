@@ -64,7 +64,8 @@
 //!   --print-non01-vars     Print the names of variables with normalized bounds
 //!   --clamp                Add missing bounds and restrict wider bounds to [0,1]
 //!   --refine-max-exp <N>   Dyadic finest-step exponent cap E (default: 30)
-//!   --step-rule <R>        near (default), interior or first: where a step stops
+//!   --step-rule <R>        near (default), interior, first or random: where a step stops
+//!   --step-random-power <N> Lean of the random rule toward the optimum (default 2)
 //!   --write-lp <path>      Write the model being solved in .lp format, then solve
 //!   --wcsp-ub              Use a .wcsp file's upper bound for reduced-cost fixing
 
@@ -530,6 +531,7 @@ fn main() {
     let mut clamp = false;
     let mut refine_max_exp: Option<u32> = None;
     let mut step_rule = vac_lp::ept::StepRule::Near;
+    let mut step_random_power = 2u32;
     let mut prooflog = false;
     let mut proof_opb: Option<String> = None;
     let mut proof_pbp: Option<String> = None;
@@ -752,6 +754,16 @@ fn main() {
                     _ => perturb_grid = n,
                 }
             }
+            "--step-random-power" => {
+                i += 1;
+                match args.get(i).and_then(|s| s.parse::<u32>().ok()) {
+                    Some(n) if n >= 1 => step_random_power = n,
+                    _ => {
+                        eprintln!("error: --step-random-power requires a positive integer");
+                        process::exit(1);
+                    }
+                }
+            }
             "--step-rule" => {
                 i += 1;
                 step_rule = match args.get(i).map(String::as_str) {
@@ -760,8 +772,9 @@ fn main() {
                     Some("first") => vac_lp::ept::StepRule::First,
                     Some("interior-directions") => vac_lp::ept::StepRule::InteriorDirections,
                     Some("interior-rows") => vac_lp::ept::StepRule::InteriorRows,
+                    Some("random") => vac_lp::ept::StepRule::Random,
                     _ => {
-                        eprintln!("error: --step-rule requires near, interior or first");
+                        eprintln!("error: --step-rule requires near, interior, first or random");
                         process::exit(1);
                     }
                 };
@@ -1109,7 +1122,15 @@ fn main() {
                 "  --step-rule <R>       near (default): the optimum nearest the current dual;"
             );
             eprintln!("                        interior: the midpoint of a bounded flat optimum;");
-            eprintln!("                        first: the first breakpoint of a direction");
+            eprintln!("                        first: the first breakpoint of a direction;");
+            eprintln!(
+                "                        random: a draw between the first breakpoint and the"
+            );
+            eprintln!("                        far end of the optimum (rows as interior)");
+            eprintln!(
+                "  --step-random-power <N>  Lean of --step-rule random toward the far end: the"
+            );
+            eprintln!("                        largest of N uniform draws (default 2)");
             eprintln!(
                 "  --prooflog            Write ./<stem>.opb and ./<stem>.pbp (VeriPB proof of"
             );
@@ -1370,6 +1391,10 @@ fn main() {
         vac_lp::ept::set_refine_max_exp(e);
     }
     vac_lp::ept::set_step_rule(step_rule);
+    vac_lp::ept::set_step_random(
+        queue_seed.unwrap_or(vac_lp::vac::DEFAULT_QUEUE_SEED),
+        step_random_power,
+    );
 
     let mut iter_num = 0u64;
     let solve_start = std::time::Instant::now();

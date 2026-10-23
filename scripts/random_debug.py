@@ -73,11 +73,15 @@ CONFIGS = [
     ["--step-rule", "first"],
     ["--step-rule", "interior", "--cut-mode", "always", "--knapsack"],
     ["--pure-lp", "--verify-dual", "--step-rule", "interior"],
+    ["--step-rule", "random"],
+    ["--step-rule", "random", "--step-random-power", "1", "--cut-mode", "always", "--knapsack"],
+    ["--pure-lp", "--verify-dual", "--step-rule", "random"],
     # UB is replaced by the optimum plus one, which leaves the optimum
     # strictly better than the incumbent: reduced-cost fixing runs, and a
     # bound above the optimum or an infeasible verdict is still wrong.
     ["--upper-bound", "UB"],
     ["--upper-bound", "UB", "--step-rule", "interior"],
+    ["--upper-bound", "UB", "--step-rule", "random", "--perturb-on-stall", "3"],
     ["--upper-bound", "UB", "--perturb-each-level", "100"],
     ["--upper-bound", "UB", "--perturb-on-stall", "3", "--perturb-mode", "both"],
     ["--upper-bound", "UB", "--perturb-on-stall", "3", "--perturb-mode", "both", "--perturb-grid", "2"],
