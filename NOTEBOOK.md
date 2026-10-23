@@ -8228,3 +8228,71 @@ Job 2627221, full corpora, 3·10^10 ticks, against the default:
 
 **Status:** retained as an option, off by default; perturbation on stall
 is the better form.
+
+## Random step rule; step rules and perturbation on WCSP (2026-10-23)
+
+`--step-rule random` (1d2f5db9): a step drawn between the first breakpoint
+along a direction and the far end of its optimum (flat part included), the
+largest of `--step-random-power` N uniform draws on a 1/256 grid, so it
+leans toward the optimum; every such step improves the bound, the gain
+being concave. Rows in F∅IC take the interior step. Experiment directory
+`ca-for-vac/experiments/2026-10-random-step/` (`analyze.py`,
+`corpus/summary.txt`, `wcsp/summary.txt`, `veripb/verify.txt`).
+
+**PB25 and MaxSAT 2024** (job 2692841, 3·10^10 ticks; the default
+trajectory is bit-identical to job 2626233's, 923/923). Mean relative change
+scaled by max(|d|, |c|, 1) over all instances, so not comparable with the
+"mean (moves)" columns above; interior and both5 re-read the same way:
+
+| corpus | cfg | up | down | ⌈⌉ up | ⌈⌉ down | mean | ticks gm |
+|---|---|---:|---:|---:|---:|---:|---:|
+| PB25 | interior | 55 | 51 | 41 | 25 | −0.04 % | 1.12 |
+| | random, N = 2 | 59 | 52 | 43 | 25 | +0.68 % | 1.17 |
+| | random, N = 4 | 64 | 47 | 45 | 21 | +0.74 % | 1.17 |
+| | random 2 + both5 | 105 | 34 | 70 | 14 | +1.29 % | 2.39 |
+| | both5 | 103 | 0 | 46 | 0 | +0.65 % | 2.02 |
+| MSE24 | interior | 59 | 64 | 50 | 45 | +0.03 % | 1.07 |
+| | random, N = 2 | 65 | 57 | 54 | 43 | +0.04 % | 1.14 |
+| | random, N = 4 | 63 | 55 | 52 | 40 | +0.05 % | 1.13 |
+| | random 2 + both5 | 134 | 54 | 70 | 41 | +0.24 % | 3.07 |
+| | both5 | 156 | 0 | 45 | 0 | +0.11 % | 2.56 |
+
+- As many down as up, like interior, but a few large gains carry the mean:
+  PB10-randf794d2.cudf 2201 → 3824 (N = 2) / 4416 (N = 4), interior 3136;
+  the PB06-30:* family (e.g. −26.75 → −9.20, interior −26.50); lp4l 2075.
+  VeriPB verified 5 of them (cudf N = 2 and 4, two PB06-30, lp4l).
+- On top of both5 it raises fewer bounds than both5 alone and lowers 34–54.
+
+**WCSP** (job 2693130, evalgm 2581, WPMS excluded; 17 instances, Warehouse
+`cap*`, ColorSeg, VRP, run out of the 15 GB cap under every config; 147 of
+the rest stop on the tick budget). Against the default, 2242 instances:
+
+| cfg | up | down | ticks gm | converged up / down | budget-stopped up / down |
+|---|---:|---:|---:|---:|---:|
+| interior | 46 | 153 | 1.17 | 20 / 29 | 27 / 127 |
+| first | 0 | 0 | 1.00 | | |
+| random, N = 2 | 47 | 155 | 1.24 | 22 / 30 | 26 / 128 |
+| random, N = 4 | 35 | 165 | 1.23 | 15 / 34 | 21 / 134 |
+| perturb random 5 | 32 | 0 | 2.79 | | |
+| perturb round 5 | 49 | 0 | 1.15 | | |
+| perturb both5 | 49 | 0 | 2.87 | 29 / 0 | 20 / 0 |
+| perturb both20 | 50 | 0 | 6.56 | | |
+| per level 100 % | 66 | 133 | 1.45 | 40 / 15 | 26 / 122 |
+| queue seeds 101–104 | 0 | 0 | 1.00 | | |
+
+- The downs of interior and random are mostly runs stopped by the budget,
+  at the 10^-5 relative level (all 100 CVPR/ChineseChars, ObjectSeg):
+  slower progress per tick, not a different fixpoint. Among converged
+  runs they are near neutral, with MRF/ObjectDetection 14 down.
+- `first` changes nothing: on WCSP the optimum of a direction is at its
+  first breakpoint.
+- The queue seed changes nothing either: identical ticks on 2503 of 2547
+  instances, identical bounds on all. So best-of-k seeds raises no bound,
+  and perturbation on stall beats it everywhere it moves (both5: 49).
+- Perturbation gains are tiny (+0.001 % mean): WCSP fixpoints are not where
+  this corpus's gap is.
+- random_debug with the random rule: 295 k runs, both backends, 0 failures.
+
+**Status:** random retained as an option, off by default. Interior as the
+default: neutral on bounds on all three corpora (converged runs), 7–17 %
+more ticks, slightly behind at a budget stop on WCSP.
