@@ -43,6 +43,11 @@ criterion = { version = "0.5", features = ["html_reports"] }
 name = "vac_bench"
 harness = false
 
+# Line tables are enough for backtraces and roughly halve the size of
+# debug builds (and `cargo test`, which inherits this profile).
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release-overflow]
 inherits = "release"
 overflow-checks = true
