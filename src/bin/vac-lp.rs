@@ -72,6 +72,8 @@
 //!   --write-mip <path>     After solving, write model + learned rows + root fixings as a 0/1 program
 //!   --mip-cuts all|tight   Learned rows --write-mip writes: all live ones (default), or only
 //!                          those with a nonzero multiplier in the final dual
+//!   --mip-user-cuts        --write-mip puts the learned rows in a `User Cuts` section (SCIP,
+//!                          CPLEX): the solver adds one to its LP only when it is violated
 
 use std::collections::BTreeSet;
 use std::env;
@@ -390,11 +392,14 @@ fn write_reformulated_lp(solver: &Solver, out: &mut impl std::io::Write) -> std:
 /// `l<public id>`), and the root fixings of the crisp closure as fixed
 /// bounds. Every column is declared binary. Without an upper bound the
 /// closure holds only bound-consistency inferences, so the integer optimum is
-/// unchanged. Returns (model rows, learned rows, fixed columns).
+/// unchanged. With `user_cuts`, the learned rows go in a `User Cuts`
+/// section instead of `Subject To`. Returns (model rows, learned rows
+/// written, live learned rows, fixed columns).
 fn write_mip(
     solver: &Solver,
     comment: &str,
     tight_cuts_only: bool,
+    user_cuts: bool,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<(usize, usize, usize, usize)> {
     use vac_lp::model::{ConstraintId, VarId};
@@ -456,6 +461,9 @@ fn write_mip(
         .copied()
         .filter(|&c| !tight_cuts_only || solver.dual_multiplier(c) != Rational::from(0))
         .collect();
+    if user_cuts && !learned.is_empty() {
+        writeln!(out, "User Cuts")?;
+    }
     for &c in &learned {
         write_row(out, format!("l{}", c.0), c)?;
     }
@@ -643,6 +651,7 @@ fn main() {
     let mut reformulated_lp_path: Option<String> = None;
     let mut mip_path: Option<String> = None;
     let mut mip_tight_cuts = false;
+    let mut mip_user_cuts = false;
     let mut tolerance: Option<Rational> = None;
     let mut theta_divisor: Option<i64> = None;
     let mut restart = vac_lp::vac::DEFAULT_RESTART;
@@ -1002,6 +1011,7 @@ fn main() {
                     }
                 };
             }
+            "--mip-user-cuts" => mip_user_cuts = true,
             "--write-reformulated-lp" => {
                 i += 1;
                 if i >= args.len() {
@@ -1313,6 +1323,9 @@ fn main() {
             );
             eprintln!(
                 "                        or only those with a nonzero multiplier in the final dual"
+            );
+            eprintln!(
+                "  --mip-user-cuts       --write-mip puts the learned rows in a User Cuts section"
             );
             process::exit(1);
         }
@@ -1644,7 +1657,7 @@ fn main() {
         );
         let written = std::fs::File::create(path).and_then(|file| {
             let mut out = std::io::BufWriter::new(file);
-            let st = write_mip(&solver, &comment, mip_tight_cuts, &mut out)?;
+            let st = write_mip(&solver, &comment, mip_tight_cuts, mip_user_cuts, &mut out)?;
             std::io::Write::flush(&mut out)?;
             Ok(st)
         });
