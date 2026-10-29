@@ -15,12 +15,14 @@
 # (node table and statistics) end in OUTDIR/logs.tar.xz. Everything runs in
 # node-local scratch.
 #   runner.sh INSTANCE OUTDIR      (BIN_DIR from deploy.sh)
-# Give deploy.sh --time-limit >= VAC_LIMIT + 3 * MIP_LIMIT + 300.
+# SCIP_RUNS lists the programs SCIP runs on (default "orig vac vaccuts").
+# Give deploy.sh --time-limit >= VAC_LIMIT + |SCIP_RUNS| * MIP_LIMIT + 300.
 set -uo pipefail
 inst="$1" out="$2"
 vac_limit=${VAC_LIMIT:-300}
 mip_limit=${MIP_LIMIT:-600}
 mem_mb=${SCIP_MEM_MB:-12000}
+read -r -a scip_runs <<<"${SCIP_RUNS:-orig vac vaccuts}"
 read -r -a vac_flags <<<"${VAC_FLAGS:---cut-mode always --tolerance 1/128 --tick-budget 30000000000}"
 work=$(mktemp -d "${TMPDIR:-/tmp}/vac-mip-scip.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -45,9 +47,12 @@ if ! done_run vac; then
   printf 'vac\t%s\t%s\t{"mip":"%s","run":%s}\n' "$status" "$wall" "$mip" "${json:-null}" >>"$out/results.tsv"
 fi
 # The same program with the learned rows (named l<id>) in a User Cuts section.
+# SCIP's LP reader looks one token past a row's right-hand side before creating
+# the row, so the row just before the section header becomes a user cut (not
+# checked, not in the LP); a vacuous row takes that place.
 [[ -s "$work/vac.lp" ]] && awk '
   /^Subject To/ { print; s = 1; next }
-  s && /^Bounds/ { if (nl) print "User Cuts"; for (i = 1; i <= nl; i++) print L[i]; s = 0 }
+  s && /^Bounds/ { if (nl) print " guard: + 1 x0 >= 0\nUser Cuts"; for (i = 1; i <= nl; i++) print L[i]; s = 0 }
   s && $1 ~ /^l[0-9]+:$/ { L[++nl] = $0; next }
   { print }' "$work/vac.lp" >"$work/vaccuts.lp"
 
@@ -78,8 +83,6 @@ scip_run() { # id program
           st, num(pb), num(db), num(t), num(nd), num(flp), num(rdb), num(fli), num(rli), (off == "" ? 0 : off) }' off="$offset" "$logs/$id.log")
   printf '%s\t%s\t%s\t%s\n' "$id" "$status" "$wall" "$json" >>"$out/results.tsv"
 }
-scip_run scip-orig "$work/orig.lp"
-scip_run scip-vac "$work/vac.lp"
-scip_run scip-vaccuts "$work/vaccuts.lp"
+for p in "${scip_runs[@]}"; do scip_run "scip-$p" "$work/$p.lp"; done
 
 tar -C "$work" -cJf "$out/logs.tar.xz" logs

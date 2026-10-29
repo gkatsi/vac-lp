@@ -462,6 +462,10 @@ fn write_mip(
         .filter(|&c| !tight_cuts_only || solver.dual_multiplier(c) != Rational::from(0))
         .collect();
     if user_cuts && !learned.is_empty() {
+        // SCIP's LP reader looks one token past a row's right-hand side before
+        // creating the row, so a section header there makes the row before it
+        // a user cut (not checked, not in the LP). That row is this vacuous one.
+        writeln!(out, " guard: + 1 x0 >= 0")?;
         writeln!(out, "User Cuts")?;
     }
     for &c in &learned {
