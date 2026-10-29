@@ -69,6 +69,9 @@
 //!   --step-random-power <N> Lean of the random rule toward the optimum (default 2)
 //!   --write-lp <path>      Write the model being solved in .lp format, then solve
 //!   --wcsp-ub              Use a .wcsp file's upper bound for reduced-cost fixing
+//!   --write-mip <path>     After solving, write model + learned rows + root fixings as a 0/1 program
+//!   --mip-cuts all|tight   Learned rows --write-mip writes: all live ones (default), or only
+//!                          those with a nonzero multiplier in the final dual
 
 use std::collections::BTreeSet;
 use std::env;
@@ -382,6 +385,100 @@ fn write_reformulated_lp(solver: &Solver, out: &mut impl std::io::Write) -> std:
     Ok(constant)
 }
 
+/// Write the 0/1 program the solve leaves: the original objective, every
+/// model row (box rows omitted), every learned row still in the model (named
+/// `l<public id>`), and the root fixings of the crisp closure as fixed
+/// bounds. Every column is declared binary. Without an upper bound the
+/// closure holds only bound-consistency inferences, so the integer optimum is
+/// unchanged. Returns (model rows, learned rows, fixed columns).
+fn write_mip(
+    solver: &Solver,
+    comment: &str,
+    tight_cuts_only: bool,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<(usize, usize, usize, usize)> {
+    use vac_lp::model::{ConstraintId, VarId};
+
+    let nv = solver.num_variables();
+    let write_row = |out: &mut dyn std::io::Write, name: String, c: ConstraintId| {
+        let (rhs, eq) = solver.constraint_metadata(c);
+        write!(out, " {name}:")?;
+        let mut any = false;
+        for t in 0..solver.constraint_num_terms(c) {
+            let (v, a) = solver.constraint_term(c, t);
+            if a == 0 {
+                continue;
+            }
+            assert!((v.0 as usize) < nv, "row {} cites an internal column", c.0);
+            write!(
+                out,
+                " {} {} x{}",
+                if a < 0 { "-" } else { "+" },
+                a.unsigned_abs(),
+                v.0
+            )?;
+            any = true;
+        }
+        if !any {
+            write!(out, " 0 x0")?;
+        }
+        writeln!(out, " {} {rhs}", if eq { "=" } else { ">=" })
+    };
+    writeln!(out, "\\ {comment}")?;
+    writeln!(out, "Minimize")?;
+    write!(out, " obj:")?;
+    for j in 0..nv {
+        let c = solver.objective_coefficient(VarId(j as u32));
+        if c != 0 {
+            write!(
+                out,
+                " {} {} x{j}",
+                if c < 0 { "-" } else { "+" },
+                c.unsigned_abs()
+            )?;
+        }
+    }
+    writeln!(out)?;
+    writeln!(out, "Subject To")?;
+    let mut rows = 0;
+    for index in 0..solver.num_constraints() {
+        let c = solver.constraint_id(index);
+        if is_box_row(solver, c) {
+            continue;
+        }
+        write_row(out, format!("c{}", c.0), c)?;
+        rows += 1;
+    }
+    // A learned row with a zero multiplier contributes nothing to the bound.
+    let live = solver.live_learned_rows();
+    let learned: Vec<_> = live
+        .iter()
+        .copied()
+        .filter(|&c| !tight_cuts_only || solver.dual_multiplier(c) != Rational::from(0))
+        .collect();
+    for &c in &learned {
+        write_row(out, format!("l{}", c.0), c)?;
+    }
+    writeln!(out, "Bounds")?;
+    let closure = solver.crisp_closure();
+    let mut fixed = 0;
+    for j in 0..nv {
+        match closure.get(j).copied().flatten() {
+            Some(value) => {
+                writeln!(out, " x{j} = {}", u8::from(value))?;
+                fixed += 1;
+            }
+            None => writeln!(out, " 0 <= x{j} <= 1")?,
+        }
+    }
+    writeln!(out, "Binaries")?;
+    for j in 0..nv {
+        writeln!(out, " x{j}")?;
+    }
+    writeln!(out, "End")?;
+    Ok((rows, learned.len(), live.len(), fixed))
+}
+
 /// Write the final dual: one `c<public id> <multiplier>` line per row (box
 /// rows omitted), then `x<index> <rc0> <rc1> <fixed>` per column, where
 /// `fixed` is `-`, `0` or `1` from the crisp closure.
@@ -544,6 +641,8 @@ fn main() {
     let mut dual_path: Option<String> = None;
     let mut oracle_drop_violated = false;
     let mut reformulated_lp_path: Option<String> = None;
+    let mut mip_path: Option<String> = None;
+    let mut mip_tight_cuts = false;
     let mut tolerance: Option<Rational> = None;
     let mut theta_divisor: Option<i64> = None;
     let mut restart = vac_lp::vac::DEFAULT_RESTART;
@@ -884,6 +983,25 @@ fn main() {
                 }
                 oracle_lp_path = Some(args[i].clone());
             }
+            "--write-mip" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --write-mip requires a path");
+                    process::exit(1);
+                }
+                mip_path = Some(args[i].clone());
+            }
+            "--mip-cuts" => {
+                i += 1;
+                mip_tight_cuts = match args.get(i).map(String::as_str) {
+                    Some("all") => false,
+                    Some("tight") => true,
+                    _ => {
+                        eprintln!("error: --mip-cuts takes all or tight");
+                        process::exit(1);
+                    }
+                };
+            }
             "--write-reformulated-lp" => {
                 i += 1;
                 if i >= args.len() {
@@ -1185,6 +1303,16 @@ fn main() {
             );
             eprintln!(
                 "  --write-dual <path>   After solving, write row multipliers and reduced costs"
+            );
+            eprintln!(
+                "  --write-mip <path>    After solving, write the model, the learned rows and the"
+            );
+            eprintln!("                        root fixings as a 0/1 program in .lp format");
+            eprintln!(
+                "  --mip-cuts all|tight  Learned rows --write-mip writes: all live ones (default),"
+            );
+            eprintln!(
+                "                        or only those with a nonzero multiplier in the final dual"
             );
             process::exit(1);
         }
@@ -1502,6 +1630,30 @@ fn main() {
                 st.over_satisfied_rows,
                 st.nonzeros
             ),
+            Err(e) => {
+                eprintln!("error: cannot write {}: {}", path, e);
+                process::exit(1);
+            }
+        }
+    }
+    if let Some(path) = &mip_path {
+        let comment = format!(
+            "vac-lp bound {} (offset included), objective offset {}",
+            solver.lower_bound() + objective_offset,
+            objective_offset
+        );
+        let written = std::fs::File::create(path).and_then(|file| {
+            let mut out = std::io::BufWriter::new(file);
+            let st = write_mip(&solver, &comment, mip_tight_cuts, &mut out)?;
+            std::io::Write::flush(&mut out)?;
+            Ok(st)
+        });
+        match written {
+            Ok((rows, cuts, live, fixed)) => {
+                eprintln!(
+                    "mip: rows={rows} learned_rows={cuts} live_learned={live} fixed_vars={fixed}"
+                )
+            }
             Err(e) => {
                 eprintln!("error: cannot write {}: {}", path, e);
                 process::exit(1);

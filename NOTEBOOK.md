@@ -8412,3 +8412,54 @@ by max(|a|, |b|, 1), ticks gm):
 
 **Status:** both variants rejected; branch left unmerged. Experiment
 directory `ca-for-vac/experiments/2026-10-perturb-variants/`.
+
+## vac-lp as a preprocessor for HiGHS (2026-10-29)
+
+`--write-mip FILE` (uncommitted) writes the 0/1 program vac-lp leaves: the
+model rows, the learned rows still live (named `l<id>`), the root fixings and
+a Binaries section. `--mip-cuts tight` keeps only learned rows with a nonzero
+multiplier. Runner `scripts/slurm/runners/vac-mip.sh`; analysis and lists in
+`ca-for-vac/experiments/2026-10-vac-mip/`. vac-lp: `--cut-mode always
+--tolerance 1/128`, 3·10^10 ticks; HiGHS 1.14, one thread, gap 0, 600 s; both
+programs written by the same code (`orig` with `--pure-lp`). epyc-9754 only.
+HiGHS shares `Highs.log` in its working directory unless given `log_file`:
+the first run (thousands of processes on one shared file) was discarded.
+
+**Main run** (job 2867097, 3428 instances, 3322 with a known solution):
+
+- Root: mean gap vac 0.308, HiGHS root 0.285, vac + HiGHS root 0.247
+  (better on 426, worse on 191).
+- Solved: 2198 HiGHS, 2199 vac + HiGHS. On the 2183 both solve, vac + HiGHS
+  is slower on 1957 (sgm 4.94 s against 3.44 s); node counts are nearly
+  equal, HiGHS on vac.lp alone is 4–12% slower.
+- Anytime dual gap 0.35 against 0.75 at 1 s, 0.221 against 0.232 at 600 s.
+  Primal gap at 600 s worse: 0.045 against 0.027.
+- Learned rows are few (median 5 PB, 16 MaxSAT, 116 evalgm) but long: 12–93
+  nonzeros each against 2–9 for a model row; nonzero growth p90 42% PB, 9%
+  MaxSAT, 49% evalgm, up to 44×. Slowdown and primal loss grow with it.
+- `--mip-cuts tight` is no remedy: almost every learned row has a nonzero
+  multiplier (0–26% dropped on 8 dense instances). No cluster run.
+
+**Seed noise** (jobs 2880109 + 2880806, `vac-mip-noise.sh`): all 1139
+instances not solved by both programs, HiGHS `random_seed` 1 and 2 on each
+program, and vac.lp with learned rows first at seed 0. Selecting on a seed-0
+loss biases seed 0; seeds 1 and 2 are the clean comparison.
+
+- Seed to seed, the final primal gap of one program moves by 0.07–0.10 per
+  instance on average, more than orig to vac at one seed (0.06–0.07).
+- Selected losses regress: the 323 seed-0 losses went from +0.148 to +0.053
+  / +0.048 at seeds 1 / 2; the 268 seed-0 wins from −0.112 to −0.027 /
+  −0.012. Some instance-level effect survives in both directions.
+- Overall, vac is worse by +0.007 / +0.009 mean gap at seeds 1 / 2 (worse on
+  426 / 454, better on 383 / 343). By corpus: MaxSAT −0.005 / −0.018 (vac
+  better), PB +0.001 / +0.018, evalgm +0.013 / +0.016 consistently.
+- Learned rows first: like another seed (+0.005 against vac at seed 0).
+- By nonzero growth of vac.lp (seeds 1 and 2 pooled, vac − orig): none
+  (609) −0.001, under 1.1× (397) −0.003, 1.1–2× (78) +0.040 (worse 104,
+  better 30), 2× or more (55) +0.142 (worse 85, better 24). The 133
+  instances above 1.1× are mostly evalgm.
+
+So the primal loss is seed noise except where the learned rows add more than
+about 10% nonzeros; there it is real and grows with the density. Next: cap
+the nonzeros exported (per row, or in total relative to the model) and rerun
+the main comparison.

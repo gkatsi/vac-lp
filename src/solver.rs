@@ -1969,6 +1969,17 @@ impl Solver {
             .count()
     }
 
+    /// Public ids of the learned rows still in the model, in the order they
+    /// were learned. Read them with [`constraint_term`](Self::constraint_term)
+    /// and [`constraint_metadata`](Self::constraint_metadata); each is `≥`.
+    pub fn live_learned_rows(&self) -> Vec<ConstraintId> {
+        self.learned_entries
+            .iter()
+            .filter(|entry| entry.live && entry.internal.is_some())
+            .map(|entry| entry.public)
+            .collect()
+    }
+
     /// Number of constraints learned by integer conflict analysis, those kept
     /// for the proof only included.
     pub fn num_learned_constraints(&self) -> usize {
