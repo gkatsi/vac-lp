@@ -1085,3 +1085,42 @@ fn learned_cut_passes_the_lp_optimum() {
         }
     }
 }
+
+#[test]
+fn converged_closure_includes_rc_fixings_after_the_last_pass() {
+    // Weekly soak, seed 627286 (fixture
+    // `prooflog-rejected-rc-fix-after-last-pass.ndjson`). Under the ascending
+    // queue order the second solve rc-fixes x0 = 1 after its last propagation
+    // pass and then converges. The convergence exit exported the closure without
+    // that fixing, so the proof emitter priced x0 on `x0 >= 0` instead of its
+    // derived unit and proved one less than the reported bound. The default
+    // queue order no longer reaches this state, so the test pins the old one.
+    let mut s = Solver::new();
+    s.set_queue_seed(None);
+    s.set_queue_vary_on_stall(false);
+    s.set_collect_certificate(true);
+    let x0 = add_var(&mut s, 1);
+    let x1 = add_var(&mut s, 256);
+    let c0 = s.add_constraint(&[(x0, 19)], -4096, true).unwrap();
+    s.modify_constraint(c0, &[(x0, 2), (x1, 2)], 1, false)
+        .unwrap();
+    let x2 = add_var(&mut s, 0);
+    let (order, excess) = s.decompose_slack(c0, 3).unwrap();
+    let c2 = s.add_constraint(&[(order[1], 0)], -1, false).unwrap();
+    s.add_constraint(&[(order[0], 3), (x2, 0), (excess[1], 8)], 3, false)
+        .unwrap();
+    s.modify_constraint(c2, &[(x2, 1), (x0, -1), (x1, -2), (order[1], -1)], -2, true)
+        .unwrap();
+    s.solve();
+    s.try_set_upper_bound_with_incumbent(r(256), &[x1, order[0], excess[0]])
+        .unwrap();
+    s.add_constraint(&[(order[1], 0), (excess[1], -25)], 0, true)
+        .unwrap();
+    s.set_theta_divisor(8);
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+
+    assert!(s.fixed_literals().contains(&(x0, true)));
+    for &(var, value) in s.fixed_literals() {
+        assert_eq!(s.crisp_closure()[var.0 as usize], Some(value), "{var:?}");
+    }
+}

@@ -6001,10 +6001,15 @@ pub fn vac_with_stats(
     // Export the crisp closure (rc-fixed ∪ BC-forced) so the prooflog emitter can
     // fold exactly the BC-forced variables banked into δ_∅, rather than rebuilding
     // a (possibly over-forcing) maximal closure. This is the convergence exit;
-    // `finish!` exports the same way for every early one.
+    // `finish!` exports the same way for every early one. An rc-fixing made after
+    // the last `prepare_pass` is not in `crisp_set` here either, so the rc-fixed
+    // literals are added as on the early exits.
     if let Some(out) = out_crisp {
         out.clear();
         out.extend_from_slice(&crisp_set);
+        for &(j, v) in rc_fixed.iter() {
+            out[j.0 as usize].get_or_insert(v);
+        }
     }
 
     groups.report(stats);
