@@ -8494,5 +8494,18 @@ before it creates the row, so a `User Cuts` (or `Lazy Constraints`) header
 right after a row makes that row a user cut: not checked, not in the LP. The
 first `--mip-user-cuts` run lost its last model row and solved a relaxation
 (a PB instance reported a primal value far below the optimum). Fixed in
-ae53014b with a vacuous `guard` row before the header; job 2911512 reruns
-the user-cuts configuration.
+ae53014b with a vacuous `guard` row before the header.
+
+**SCIP with the learned rows as user cuts** (job 2911512, rerun after the
+fix; added to the LP only when violated): the best of the three, but still
+no better than SCIP alone.
+
+- Solved 2199 against 2206 (5 gained, 12 lost); sgm 7.80 s against 7.67 s
+  (8.94 s with vac-lp's time). The loss with nonzero growth over 10% is
+  mostly gone (1175 against 1177, LP iterations ×1.01–1.02).
+- Root bound 0.152 against 0.155 (higher on 258, lower on 108). SCIP's own
+  final bound where neither solves: higher on 181, lower on 103. Primal
+  integral 0.166 against 0.147.
+
+So cuts that enter only when violated remove the slowdown, and leave a
+small lower-bound gain that does not turn into solved instances.
