@@ -8413,9 +8413,15 @@ by max(|a|, |b|, 1), ticks gm):
 **Status:** both variants rejected; branch left unmerged. Experiment
 directory `ca-for-vac/experiments/2026-10-perturb-variants/`.
 
-## vac-lp as a preprocessor for HiGHS (2026-10-29)
+## vac-lp as a preprocessor for HiGHS and SCIP (2026-10-29) — rejected
 
-`--write-mip FILE` (uncommitted) writes the 0/1 program vac-lp leaves: the
+**Outcome: no gain.** vac-lp's learned rows raise the MIP solver's first LP,
+but the solver's own root cuts recover that bound, and the longer rows slow
+the LP and the primal side. Solved counts are a wash with HiGHS and slightly
+worse with SCIP; the lower bound at the end is no better once vac-lp's own
+bound is not counted (below). Not pursued.
+
+`--write-mip FILE` (f4d2565e) writes the 0/1 program vac-lp leaves: the
 model rows, the learned rows still live (named `l<id>`), the root fixings and
 a Binaries section. `--mip-cuts tight` keeps only learned rows with a nonzero
 multiplier. Runner `scripts/slurm/runners/vac-mip.sh`; analysis and lists in
@@ -8433,6 +8439,11 @@ the first run (thousands of processes on one shared file) was discarded.
   is slower on 1957 (sgm 4.94 s against 3.44 s); node counts are nearly
   equal, HiGHS on vac.lp alone is 4–12% slower.
 - Anytime dual gap 0.35 against 0.75 at 1 s, 0.221 against 0.232 at 600 s.
+  These count vac-lp's bound as the dual of vac + HiGHS (`summary.py`
+  takes the larger). HiGHS's own final bound on the 1154 instances neither
+  solves: higher with the learned rows on 190, equal on 812, lower on 152;
+  mean gap 0.694 against 0.690. vac-lp's bound is above it on 88, mostly
+  where HiGHS did not finish the root.
   Primal gap at 600 s worse: 0.045 against 0.027.
 - Learned rows are few (median 5 PB, 16 MaxSAT, 116 evalgm) but long: 12–93
   nonzeros each against 2–9 for a model row; nonzero growth p90 42% PB, 9%
@@ -8462,4 +8473,26 @@ loss biases seed 0; seeds 1 and 2 are the clean comparison.
 So the primal loss is seed noise except where the learned rows add more than
 about 10% nonzeros; there it is real and grows with the density. Next: cap
 the nonzeros exported (per row, or in total relative to the model) and rerun
-the main comparison.
+the main comparison. (Not done: the SCIP run below settled the question.)
+
+**SCIP** (job 2894961, `vac-mip-scip.sh`, SCIP 10.1.0 / SoPlex 8.1.0, static,
+one thread, gap 0, 600 s; analysis `scip-extract.py`, `scip-summary.py`):
+
+- Solved 2206 SCIP, 2183 vac + SCIP (8 gained, 31 lost); sgm on the 2175
+  both solve 7.77 s against 8.67 s (9.74 s with vac-lp's time).
+- First LP higher on 687, lower on 21 (mean gap 0.223 → 0.200), but the root
+  bound is the same (0.156 → 0.155). Root LP iterations ×1.16.
+- SCIP's own final bound on instances neither solves: higher on 166, lower
+  on 138. Primal integral worse, 0.147 → 0.175.
+- The loss is again where the learned rows add over 10% nonzeros (1177 →
+  1157 solved, sgm 10.3 → 12.7 s); below 10% the two are even.
+- Root bounds, SCIP against HiGHS on 3046 instances: about equal (mean gap
+  0.241 against 0.235; SCIP higher on 268, lower on 313).
+
+**SCIP LP reader bug.** SCIP reads one token past a row's right-hand side
+before it creates the row, so a `User Cuts` (or `Lazy Constraints`) header
+right after a row makes that row a user cut: not checked, not in the LP. The
+first `--mip-user-cuts` run lost its last model row and solved a relaxation
+(a PB instance reported a primal value far below the optimum). Fixed in
+ae53014b with a vacuous `guard` row before the header; job 2911512 reruns
+the user-cuts configuration.
