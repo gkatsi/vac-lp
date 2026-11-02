@@ -8509,3 +8509,22 @@ no better than SCIP alone.
 
 So cuts that enter only when violated remove the slowdown, and leave a
 small lower-bound gain that does not turn into solved instances.
+
+**Time for SCIP or HiGHS alone to reach vac-lp's final bound**
+(`experiments/2026-10-vac-mip/time-to-bound.py`; vac-lp at wall time,
+reading included, the solvers on their own clocks, so the comparison leans
+towards the solvers). Of 3410 instances (SCIP) / 3417 (HiGHS):
+
+| | no later than vac-lp | ≤2× | ≤10× | >10× | not in 600 s | sgm vac-lp | sgm solver | median ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| SCIP | 342 | 163 | 878 | 1715 | 312 | 1.75 s | 12.7 s | 11.7× |
+| HiGHS | 541 | 513 | 1314 | 862 | 187 | 1.70 s | 9.9 s | 3.2× |
+
+By corpus, the median ratio is 4.8× / 2.7× (SCIP / HiGHS) on PB25, 4.7× /
+4.7× on MaxSAT 2024, 13.8× / 3.1× on evalgm. SCIP is slower to get there
+than HiGHS although its root ends about as high: it presolves longer before
+its first LP. SCIP logs its bound only on node-table lines (median 4 per
+run), but in the slow cases the previous line is at 87% of the reach time
+(median), so that does not explain the ratio. So vac-lp reaches its bound
+3–12× sooner than an ILP solver does, and on 5–9% of instances the solver
+does not reach it in 600 s; it is the bound beyond that it cannot give.
