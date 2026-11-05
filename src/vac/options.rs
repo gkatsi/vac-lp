@@ -257,3 +257,35 @@ impl Default for PropagationOptions {
         }
     }
 }
+
+/// Every option of the main loop ([`vac_with_stats`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoopOptions {
+    /// Check the dual identity after every step and the reduced-cost-fixing
+    /// certificate at the end. Slow.
+    ///
+    /// *Tooling*: `--verify-dual`.
+    pub verify_dual_each_iteration: bool,
+    /// Bound the LP relaxation alone: no reduced-cost fixing and no
+    /// bound-consistency forcing, so that the bound is an LP dual bound the
+    /// terminal check can reconstruct exactly.
+    ///
+    /// *Ablation* and *tooling*: `--pure-lp`.
+    pub pure_lp: bool,
+    pub propagation: PropagationOptions,
+    /// See [`DEFAULT_FOLD_MIN`]; 0 turns the fold off.
+    pub fold_min: usize,
+    pub schedule: ScheduleOptions,
+}
+
+impl Default for LoopOptions {
+    fn default() -> Self {
+        Self {
+            verify_dual_each_iteration: false,
+            pure_lp: false,
+            propagation: PropagationOptions::default(),
+            fold_min: DEFAULT_FOLD_MIN,
+            schedule: ScheduleOptions::default(),
+        }
+    }
+}

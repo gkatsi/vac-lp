@@ -41,8 +41,9 @@ use crate::ticks::costs::{
 };
 use crate::vac::{
     CertLog, DEFAULT_FOLD_MIN, DEFAULT_RESTART, DEFAULT_THETA_DIVISOR, DEFAULT_TOLERANCE,
-    InfeasibilitySource, ProofEmitError, ProofGoal, ProofSummary, PropagationOptions, RcFixGroup,
-    RestartOptions, ScheduleOptions, StopReason, VacEvent, VacStats, emit_prooflog, vac_with_stats,
+    InfeasibilitySource, LoopOptions, ProofEmitError, ProofGoal, ProofSummary, PropagationOptions,
+    RcFixGroup, RestartOptions, ScheduleOptions, StopReason, VacEvent, VacStats, emit_prooflog,
+    vac_with_stats,
 };
 
 /// Why [`Solver::write_prooflog`] could not produce a proof log.
@@ -1565,26 +1566,28 @@ impl Solver {
             },
             objective_ceiling,
             &mut rc_fixed,
-            self.verify_dual_each_iteration,
-            self.pure_lp,
-            PropagationOptions {
-                knapsack: self.knapsack_propagation,
-                replay: self.replay,
-                cuts: self.cut_mode,
-                linear_cuts: self.linear_cuts,
-                learned_last: self.learned_last,
-                quiet_rows: self.quiet_rows,
-                queue_seed: self.queue_seed,
-                queue_random_pick: self.queue_random_pick,
-                queue_adaptive: self.queue_adaptive,
-                queue_vary_on_stall: self.queue_vary_on_stall,
-            },
-            self.fold_min,
-            ScheduleOptions {
-                theta_divisor: self.theta_divisor,
-                tolerance: self.tolerance,
-                restart: self.restart,
-                perturb: self.perturb,
+            LoopOptions {
+                verify_dual_each_iteration: self.verify_dual_each_iteration,
+                pure_lp: self.pure_lp,
+                propagation: PropagationOptions {
+                    knapsack: self.knapsack_propagation,
+                    replay: self.replay,
+                    cuts: self.cut_mode,
+                    linear_cuts: self.linear_cuts,
+                    learned_last: self.learned_last,
+                    quiet_rows: self.quiet_rows,
+                    queue_seed: self.queue_seed,
+                    queue_random_pick: self.queue_random_pick,
+                    queue_adaptive: self.queue_adaptive,
+                    queue_vary_on_stall: self.queue_vary_on_stall,
+                },
+                fold_min: self.fold_min,
+                schedule: ScheduleOptions {
+                    theta_divisor: self.theta_divisor,
+                    tolerance: self.tolerance,
+                    restart: self.restart,
+                    perturb: self.perturb,
+                },
             },
             &mut vac_stats,
             &mut cert,

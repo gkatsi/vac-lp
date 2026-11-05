@@ -341,11 +341,10 @@ pub fn vac(
         on_event,
         upper_bound,
         rc_fixed,
-        verify_dual_each_iteration,
-        false,
-        PropagationOptions::default(),
-        DEFAULT_FOLD_MIN,
-        ScheduleOptions::default(),
+        LoopOptions {
+            verify_dual_each_iteration,
+            ..LoopOptions::default()
+        },
         &mut VacStats::default(),
         &mut CertLog::new(verify_dual_each_iteration),
         None,
@@ -362,11 +361,7 @@ pub fn vac_with_stats(
     on_event: &mut dyn FnMut(VacEvent),
     upper_bound: Option<Rational>,
     rc_fixed: &mut Vec<(VarId, bool)>,
-    verify_dual_each_iteration: bool,
-    pure_lp: bool,
-    propagation: PropagationOptions,
-    fold_min: usize,
-    schedule: ScheduleOptions,
+    opts: LoopOptions,
     stats: &mut VacStats,
     cert: &mut CertLog,
     out_crisp: Option<&mut Vec<Option<bool>>>,
@@ -374,6 +369,13 @@ pub fn vac_with_stats(
     learned: &mut LearnedRows,
 ) -> StopReason {
     crate::trace_scope!("vac");
+    let LoopOptions {
+        verify_dual_each_iteration,
+        pure_lp,
+        propagation,
+        fold_min,
+        schedule,
+    } = opts;
     let knapsack_propagation = propagation.knapsack;
     let mut queue_rng = propagation.queue_seed.map(crate::queue::QueueRng::new);
     let mut order_choice = (propagation.queue_adaptive && queue_rng.is_some())
