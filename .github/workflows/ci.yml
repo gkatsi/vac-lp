@@ -3,8 +3,12 @@
 name: CI
 
 on:
+  # Pushes to main, and pull requests into main. Other branches run CI by
+  # opening a pull request, which saves minutes while the repo is private.
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
   # Weekly long campaigns (fuzz-soak, random-debug). GitLab keeps this cadence
   # in a pipeline schedule; here it lives in the workflow.
   schedule:
