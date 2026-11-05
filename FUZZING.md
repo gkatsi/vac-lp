@@ -964,6 +964,11 @@ glab api --method POST projects/:id/pipeline_schedules/:schedule_id/variables \
   -f key=FUZZ_SECONDS -f value=3000
 ```
 
+On GitHub, `.github/workflows/ci.yml` carries the cadence itself (a weekly
+`schedule` trigger) and runs the same job; a manual run with the `soak` input
+ticked also runs it. The seed is the workflow run ID, and `FUZZ_SECONDS` is read
+from a repository variable of that name when one is set.
+
 ## 11. Proposed source layout
 
 ```text

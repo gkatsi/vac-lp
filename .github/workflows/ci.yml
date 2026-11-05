@@ -1,0 +1,308 @@
+# GitHub Actions mirror of .gitlab-ci.yml. Keep the two in step: same image,
+# same commands, same order (lint → test → bench → regression → soak).
+name: CI
+
+on:
+  push:
+  pull_request:
+  # Weekly long campaigns (fuzz-soak, random-debug). GitLab keeps this cadence
+  # in a pipeline schedule; here it lives in the workflow.
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      soak:
+        description: "Also run the long fuzz-soak and random-debug jobs"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  RUST_BACKTRACE: "1"
+  CARGO_TERM_COLOR: always
+  # The proof checker revision; see the `.veripb` note in .gitlab-ci.yml for
+  # why it is pinned to a commit.
+  VERIPB_REV: 4bb10c2ce98a8c80122a7a2399d7f35ffdc6e58e
+
+# Every job runs in the same pinned image as GitLab (not rust:latest), so a new
+# toolchain can't break CI unannounced; bump both files deliberately.
+jobs:
+  # ── Lint ────────────────────────────────────────────────────────────────────
+
+  fmt:
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt
+      - run: cargo fmt --all -- --check
+
+  # Default features = dyadic backend; benches are linted by clippy-rational.
+  clippy:
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
+      - run: rustup component add clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            target/
+          key: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-
+      - run: cargo clippy --workspace --lib --bins --tests -- -D warnings
+
+  # Exact `Ratio<i64>` reference (oracle) backend, including benches.
+  clippy-rational:
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
+      - run: rustup component add clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            target/
+          key: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-
+      - run: >-
+          cargo clippy --workspace --all-targets --no-default-features
+          --features vac-api-fuzz/checker --target-dir target/rational -- -D warnings
+
+  # ── Test ────────────────────────────────────────────────────────────────────
+
+  test:
+    needs: [fmt, clippy, clippy-rational]
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
+      - uses: actions/cache@v4
+        with:
+          path: .veripb
+          key: veripb-${{ env.VERIPB_REV }}
+      - name: Install VeriPB
+        run: |
+          cargo install --locked --root "$PWD/.veripb" \
+            --git https://gitlab.com/MIAOresearch/software/VeriPB.git \
+            --rev "$VERIPB_REV" veripb
+          echo "$PWD/.veripb/bin" >> "$GITHUB_PATH"
+      - run: veripb --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            target/
+          key: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-
+      # Rebuild the C++/FFI api driver so a cached one never stands in for it.
+      - run: ./scripts/build_ffi_api_driver.sh
+      - run: cargo test --workspace
+
+  test-rational:
+    needs: [fmt, clippy, clippy-rational]
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
+      - uses: actions/cache@v4
+        with:
+          path: .veripb
+          key: veripb-${{ env.VERIPB_REV }}
+      - name: Install VeriPB
+        run: |
+          cargo install --locked --root "$PWD/.veripb" \
+            --git https://gitlab.com/MIAOresearch/software/VeriPB.git \
+            --rev "$VERIPB_REV" veripb
+          echo "$PWD/.veripb/bin" >> "$GITHUB_PATH"
+      - run: veripb --version
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            target/
+          key: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-
+      # `--no-default-features` would also drop the fuzzer's linked proof
+      # checker, so that feature is asked for by name.
+      - run: CARGO_FEATURE_ARGS=--no-default-features ./scripts/build_ffi_api_driver.sh
+      - run: >-
+          cargo test --workspace --no-default-features --features vac-api-fuzz/checker
+          --target-dir target/rational
+
+  binary-smoke:
+    needs: [fmt, clippy, clippy-rational]
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            target/
+          key: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-
+      - run: cargo build -p vac-lp --bin vac-lp
+      - run: cargo run -p vac-lp --bin vac-lp -- --clamp instances/fixtures/worked_example.lp
+      - run: cargo run -p vac-lp --bin vac-lp -- --clamp --output-format json instances/fixtures/worked_example.lp
+      - run: ./scripts/build_ffi_driver.sh
+      - run: ./target/release/vac-lp-ffi --clamp instances/fixtures/worked_example.lp
+      # Cross-check the C++/FFI bridge against the native API (FUZZING.md
+      # §3.2, §10.3). No proof checker here, so VeriPbUnavailable is tolerated.
+      - run: ./scripts/build_ffi_api_driver.sh
+      - run: >-
+          cargo run -p vac-api-fuzz -- --seed 1 --runs 60 --histories 1
+          --tolerate VeriPbUnavailable --artifacts target/api-fuzz
+          --failures target/api-fuzz-failures
+          --ffi-driver ./target/release/vac-lp-api-ffi
+      - run: cargo build -p vac-calibrate
+
+  # ── Bench (compile check only) ──────────────────────────────────────────────
+
+  bench-build:
+    needs: [test, test-rational, binary-smoke]
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/cargo/registry
+            /usr/local/cargo/git
+            target/
+          key: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ github.job }}-${{ hashFiles('**/Cargo.lock') }}-
+      - run: cargo bench --no-default-features --target-dir target/rational --bench vac_bench -- --test
+
+  # ── Regression (longer-running, LFS instances) ──────────────────────────────
+
+  regression:
+    needs: [bench-build]
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    steps:
+      # git-lfs must be in the container before checkout can pull LFS objects.
+      - run: apt-get update -qq && apt-get install -y -qq g++ git-lfs xz-utils
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - run: ./scripts/regression.sh
+
+  # Same instances under the reference backend, pinned by its own manifest.
+  regression-rational:
+    needs: [bench-build]
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    steps:
+      - run: apt-get update -qq && apt-get install -y -qq g++ git-lfs xz-utils
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - run: ./scripts/regression.sh --rational
+
+  # End-to-end soundness gate for the dyadic backend.
+  dyadic-soundness:
+    needs: [bench-build]
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
+      - run: ./scripts/dyadic_regression.sh
+
+  # ── Soak (scheduled long fuzz campaign) ─────────────────────────────────────
+  #
+  # Runs from the weekly schedule, or a manual run with `soak` ticked. The
+  # campaign self-limits with --max-seconds (FUZZ_SECONDS, default 2400);
+  # timeout-minutes is only a backstop. The seed is the run ID, so each run
+  # explores fresh programs. Set FUZZ_SECONDS / RANDOM_DEBUG_SECONDS as
+  # repository variables to change the budgets.
+
+  fuzz-soak:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.soak)
+    needs: [regression, regression-rational, dyadic-soundness]
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    timeout-minutes: 60
+    env:
+      FUZZ_SECONDS: ${{ vars.FUZZ_SECONDS || '2400' }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
+      - uses: actions/cache@v4
+        with:
+          path: .veripb
+          key: veripb-${{ env.VERIPB_REV }}
+      - name: Install VeriPB
+        run: |
+          cargo install --locked --root "$PWD/.veripb" \
+            --git https://gitlab.com/MIAOresearch/software/VeriPB.git \
+            --rev "$VERIPB_REV" veripb
+          echo "$PWD/.veripb/bin" >> "$GITHUB_PATH"
+      - run: veripb --version
+      - run: ./scripts/build_ffi_api_driver.sh
+      - run: >-
+          cargo run --release -p vac-api-fuzz --
+          --seed "${{ github.run_id }}"
+          --runs 100000000 --max-seconds "$FUZZ_SECONDS"
+          --isolate --ffi-driver ./target/release/vac-lp-api-ffi
+          --artifacts target/api-fuzz --failures target/api-fuzz-failures
+          --coverage
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: api-fuzz-failures
+          path: target/api-fuzz-failures/
+          if-no-files-found: ignore
+          retention-days: 90
+
+  # Random small 0/1 LPs under debug assertions, both backends.
+  random-debug:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.soak)
+    needs: [regression, regression-rational, dyadic-soundness]
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    timeout-minutes: 60
+    env:
+      RANDOM_DEBUG_SECONDS: ${{ vars.RANDOM_DEBUG_SECONDS || '2400' }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update -qq && apt-get install -y -qq python3
+      - run: cargo build --profile release-debug -p vac-lp --bin vac-lp
+      - run: >-
+          cargo build --profile release-debug --no-default-features
+          --target-dir target/rational -p vac-lp --bin vac-lp
+      - run: >-
+          python3 scripts/random_debug.py
+          --binary target/release-debug/vac-lp
+          --binary target/rational/release-debug/vac-lp
+          --seed "${{ github.run_id }}" --max-seconds "$RANDOM_DEBUG_SECONDS"
+          --failures target/random-debug-failures
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: random-debug-failures
+          path: target/random-debug-failures/
+          if-no-files-found: ignore
+          retention-days: 90

@@ -376,5 +376,6 @@ cargo clippy --workspace --lib --bins --tests -- -D warnings
 cargo clippy --workspace --all-targets --no-default-features -- -D warnings
 ```
 
-CI is configured in `.gitlab-ci.yml` and runs lint, tests, benchmark
+CI is configured in `.gitlab-ci.yml` (GitLab) and mirrored in
+`.github/workflows/ci.yml` (GitHub Actions). Both run lint, tests, benchmark
 compile-checks, and regression checks on every push.

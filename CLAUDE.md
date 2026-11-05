@@ -48,7 +48,8 @@ what the binary it was handed reports before it measures anything. Check it
 before trusting a number: tools are pointed at binaries *by path* (`--binary`, a
 copy in a scratch directory), where no build rule can protect them.
 
-CI (`.gitlab-ci.yml`) runs exactly these checks in order: lint → test → bench →
+CI (`.gitlab-ci.yml`, mirrored for GitHub in `.github/workflows/ci.yml`; change
+both together) runs exactly these checks in order: lint → test → bench →
 regression. All must pass before merging.
 
 ### Minimizing a failing instance
