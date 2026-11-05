@@ -492,8 +492,9 @@ fn write_mip(
 }
 
 /// Write the final dual: one `c<public id> <multiplier>` line per row (box
-/// rows omitted), then `x<index> <rc0> <rc1> <fixed>` per column, where
-/// `fixed` is `-`, `0` or `1` from the crisp closure.
+/// rows omitted), one `l<public id> <multiplier>` line per live learned row
+/// (named as `--write-mip` names it), then `x<index> <rc0> <rc1> <fixed>` per
+/// column, where `fixed` is `-`, `0` or `1` from the crisp closure.
 fn write_dual(solver: &Solver, out: &mut impl std::io::Write) -> std::io::Result<()> {
     use vac_lp::model::VarId;
 
@@ -504,6 +505,9 @@ fn write_dual(solver: &Solver, out: &mut impl std::io::Write) -> std::io::Result
             continue;
         }
         writeln!(out, "c{} {}", c.0, solver.dual_multiplier(c))?;
+    }
+    for c in solver.live_learned_rows() {
+        writeln!(out, "l{} {}", c.0, solver.dual_multiplier(c))?;
     }
     let closure = solver.crisp_closure();
     for j in 0..solver.num_variables() {
