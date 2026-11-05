@@ -25,6 +25,10 @@ use crate::trail::{Entry, PropagationKind, Reason, Trail};
 
 const NO_INTRODUCER: u32 = u32::MAX;
 
+/// Significant bits of a resolution multiplier the backend cannot hold exactly
+/// (see the resolution step).
+const LAMBDA_BITS: u32 = 24;
+
 /// Dense direction representation (§4.6).
 ///
 /// Stores `Σ_j c_j × x_j + Σ_i d_i × s_i = R`. Uses dirty lists so the
@@ -399,6 +403,9 @@ pub(crate) struct ConflictBuffers {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConflictDiagnostics {
     pub(crate) resolutions: u64,
+    /// Resolutions whose multiplier was rounded, leaving a residual on the
+    /// resolved variable (dyadic backend only).
+    pub(crate) rounded_resolutions: u64,
     pub(crate) selected_directions: u64,
     pub(crate) selected_direction_vars: u64,
     pub(crate) selected_direction_rows: u64,
@@ -1421,11 +1428,26 @@ pub(crate) fn analyze_conflict_with_buffers(
                     Some((j, antecedent_end)),
                 );
 
-                // λ = -c_j / a_{E,j}
-                let lambda = match (-c_j).checked_div_narrow(ActiveScalar::from(a_e_j)) {
+                // λ = -c_j / a_{E,j}. On the dyadic backend the quotient is not
+                // representable when a_{E,j} has an odd factor that c_j lacks
+                // (c_j = 1, a = 3); λ is then rounded toward zero, and j keeps
+                // the residual c_j + λ·a_{E,j}, of c_j's sign and at most
+                // 2^-LAMBDA_BITS·|c_j|. The direction is still a combination
+                // of rows, so it stays valid; the residual lowers its gain by
+                // at most its size per unit of step.
+                let lambda =
+                    match (-c_j).checked_div_toward_zero(ActiveScalar::from(a_e_j), LAMBDA_BITS) {
+                        Some(v) => v,
+                        None => return ConflictAnalysisResult::Abort,
+                    };
+                let residual = match lambda
+                    .checked_mul_narrow(ActiveScalar::from(a_e_j))
+                    .and_then(|t| c_j.checked_add_narrow(t))
+                {
                     Some(v) => v,
                     None => return ConflictAnalysisResult::Abort,
                 };
+                buffers.diagnostics.rounded_resolutions += u64::from(!residual.is_zero());
 
                 // Update other variables in E. Reasons are chronological — the
                 // marking gate above never marks a literal fixed at or after the
@@ -1455,8 +1477,9 @@ pub(crate) fn analyze_conflict_with_buffers(
                     dir.set_coeff_with_source(k, new_val, Some(e_id));
                 }
 
-                // Zero out resolved variable.
-                dir.set_coeff_with_source(j, zero, None);
+                // Zero out the resolved variable, or leave it the residual of
+                // a rounded λ.
+                dir.set_coeff_with_source(j, residual, None);
 
                 // Update slack or eq_weight for E.
                 let added = if matrix.is_equality(e_id) {

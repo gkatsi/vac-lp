@@ -84,13 +84,13 @@ problem.lp.xz	VAC-consistent	81322174686342279	549755813888	--upper-bound 200000
 #
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	952860935	524288
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	1025743835	524288	--knapsack
-domset-mw19-18.lp.xz	VAC-consistent	71090217135196481	562949953421312
-domset-mw19-18.lp.xz	VAC-consistent	4487360107867143	35184372088832	--knapsack
-domset-mw19-19.lp.xz	VAC-consistent	130734228114235697	1125899906842624
-domset-mw19-19.lp.xz	VAC-consistent	131201003750897711	1125899906842624	--knapsack
+domset-mw19-18.lp.xz	VAC-consistent	4335171072076966781	36028797018963968
+domset-mw19-18.lp.xz	VAC-consistent	2203359729031084585	18014398509481984	--knapsack
+domset-mw19-19.lp.xz	VAC-consistent	3885331114250003645	36028797018963968
+domset-mw19-19.lp.xz	VAC-consistent	8853793907713754651	72057594037927936	--knapsack
 pb06-30-30-4.5.lp.xz	VAC-consistent	-5373953	1048576
 pb06-30-30-4.5.lp.xz	VAC-consistent	-5488641	1048576	--knapsack
-n3div36.lp.xz	VAC-consistent	1201546423248273465	2251799813685248
+n3div36.lp.xz	VAC-consistent	1185232421957317871	2251799813685248
 n3div36.lp.xz	VAC-consistent	2118364774493347201	4503599627370496	--knapsack
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6253711325	8388608
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6259761145	8388608	--knapsack

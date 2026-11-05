@@ -1812,8 +1812,9 @@ fn main() {
                     );
                 }
                 println!(
-                    "Conflict diagnostics: resolutions={} selected_directions={} direction_vars={} direction_rows={}",
+                    "Conflict diagnostics: resolutions={} rounded={} selected_directions={} direction_vars={} direction_rows={}",
                     stats.conflict_resolutions,
+                    stats.conflict_rounded_resolutions,
                     stats.conflict_selected_directions,
                     stats.conflict_direction_vars,
                     stats.conflict_direction_rows,
@@ -2040,6 +2041,10 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!(
             "\"conflict_resolutions\":{}",
             ctx.stats.conflict_resolutions
+        ),
+        format!(
+            "\"conflict_rounded_resolutions\":{}",
+            ctx.stats.conflict_rounded_resolutions
         ),
         format!(
             "\"conflict_selected_directions\":{}",

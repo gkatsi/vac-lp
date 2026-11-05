@@ -457,6 +457,8 @@ pub struct SolveStats {
     pub discarded_directions: u64,
     /// Propagated literals eliminated during conflict analysis.
     pub conflict_resolutions: u64,
+    /// Of those, the ones whose multiplier was rounded (dyadic backend).
+    pub conflict_rounded_resolutions: u64,
     /// Conflict analyses that returned a valid direction.
     pub conflict_selected_directions: u64,
     /// Total nonzero variable coefficients in selected conflict directions.
@@ -1641,6 +1643,7 @@ impl Solver {
             blocked_epts: vac_stats.blocked_epts,
             discarded_directions: vac_stats.discarded_directions,
             conflict_resolutions: vac_stats.conflict_resolutions,
+            conflict_rounded_resolutions: vac_stats.conflict_rounded_resolutions,
             conflict_selected_directions: vac_stats.conflict_selected_directions,
             conflict_direction_vars: vac_stats.conflict_direction_vars,
             conflict_direction_rows: vac_stats.conflict_direction_rows,
