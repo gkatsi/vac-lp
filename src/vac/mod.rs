@@ -71,6 +71,7 @@ mod prooflog_emit;
 mod rc_fix;
 mod replay;
 mod root_cache;
+mod runs;
 mod verify;
 
 pub use cert::*;
@@ -82,6 +83,7 @@ pub use prooflog_emit::*;
 use rc_fix::*;
 use replay::*;
 use root_cache::*;
+use runs::*;
 use verify::*;
 
 /// Progress event emitted by [`vac`] and [`foic`].
@@ -603,15 +605,7 @@ pub fn vac_with_stats(
         schedule,
     } = opts;
     let knapsack_propagation = propagation.knapsack;
-    let mut queue_rng = propagation.queue_seed.map(crate::queue::QueueRng::new);
-    let mut order_choice = (propagation.queue_adaptive && queue_rng.is_some())
-        .then(crate::queue::OrderChoice::default);
-    // Under `queue_vary_on_stall`, whether the solve has stalled in the
-    // default order and switched to the varied one. The adaptive choice
-    // decides every pass itself, so it overrides the switch.
-    let vary_on_stall =
-        propagation.queue_vary_on_stall && order_choice.is_none() && queue_rng.is_some();
-    let mut stalled = false;
+    let mut order = QueueOrder::new(&propagation);
     let mut nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
     // Rows learned inside conflict analysis join the matrix during the run
@@ -669,17 +663,10 @@ pub fn vac_with_stats(
     // mean "never stop", which no schedule below is written to survive.
     let tolerance = schedule.tolerance.max(rzero());
     let theta_divisor = schedule.theta_divisor.max(2);
-    let restart = schedule.restart;
-    let perturb = schedule.perturb;
-    let mut perturbations_left = perturb.map_or(0, |p| p.tries);
-    let mut perturb_rng = crate::queue::QueueRng::new(perturb.map_or(0, |p| p.seed));
-    let mut perturb_rows: Vec<ConstraintId> = Vec::new();
-    // The best dual solution a perturbed solve has left behind
-    // ([`PerturbOptions`]); the solve reports it if nothing later beats it.
-    let mut best_dual: Option<BestDual> = None;
+    let mut runs = RunControl::new(&schedule, tolerance, nv);
     macro_rules! finish {
         ($reason:expr) => {{
-            if restore_best(&best_dual, rc, rc_fixed, &crisp_set) {
+            if restore_best(&runs.best, rc, rc_fixed, &crisp_set) {
                 stats.perturb_restored = true;
             }
             groups.report(stats);
@@ -897,14 +884,7 @@ pub fn vac_with_stats(
     let mut replay = Vec::<ReplayEntry>::new();
     let mut replay_pending = false;
 
-    // The bound and the step count the current run started from; while a
-    // restarted run has not raised it, the tick count at which it is
-    // abandoned; and the tick count at which the restarts end regardless.
-    let mut run_entry = to_r(rc.delta_zero());
-    let mut run_entry_steps = stats.ept_steps;
-    let mut abandon_at: Option<u64> = None;
-    let mut restart_cap: Option<u64> = None;
-    let mut first_run_ticks: u64 = 0;
+    runs.begin(rc, stats);
     let mut last_learned: Option<ConstraintId> = None;
     'run: loop {
         stats.last_run_end = RunEnd::ThetaFloor;
@@ -931,31 +911,7 @@ pub fn vac_with_stats(
                 if ticks.budget_exceeded() {
                     finish!(StopReason::BudgetExhausted);
                 }
-                if let Some(t) = abandon_at
-                    && ticks.elapsed() > t
-                {
-                    if step_entry_bound > run_entry {
-                        abandon_at = None;
-                    } else if vary_on_stall && !stalled && stats.ept_steps > run_entry_steps {
-                        // A stall too: carry on in the varied order, with a
-                        // fresh budget from here.
-                        stalled = true;
-                        stats.queue_stall_switches += 1;
-                        let spent = ticks.elapsed();
-                        let percent = restart.map_or(0, |r| u64::from(r.budget_percent));
-                        abandon_at =
-                            Some(spent.saturating_add(spent.saturating_mul(percent) / 100));
-                    } else {
-                        stats.abandoned_restarts += 1;
-                        stats.last_run_end = RunEnd::Abandoned;
-                        // Not a restart; a perturbation may follow.
-                        break 'levels;
-                    }
-                }
-                if restart_cap.is_some_and(|c| ticks.elapsed() > c) {
-                    stats.restart_capped = true;
-                    stats.last_run_end = RunEnd::Capped;
-                    // Not a restart; a perturbation may follow.
+                if runs.ends_before_pass(step_entry_bound, ticks, stats, &mut order) {
                     break 'levels;
                 }
 
@@ -1007,35 +963,10 @@ pub fn vac_with_stats(
                     );
                 }
                 root_cache.enqueue_scan(rc, &mut queue, &mut knapsack_offers, ticks);
-                // Whether this pass runs in the varied order.
-                let vary = match (order_choice.as_mut(), queue_rng.as_mut()) {
-                    (Some(choice), Some(rng)) => {
-                        let vary = choice.choose(rng, rc.delta_zero().to_f64(), ticks.elapsed());
-                        if vary {
-                            stats.queue_varied_passes += 1;
-                        } else {
-                            stats.queue_default_passes += 1;
-                        }
-                        vary
-                    }
-                    _ => queue_rng.is_some() && (stalled || !vary_on_stall),
-                };
-                if let Some(rng) = queue_rng.as_mut().filter(|_| vary) {
-                    crate::trace_scope!("queue_shuffle");
-                    // Under random picks the queue order is drawn at each pop.
-                    let n = if propagation.queue_random_pick {
-                        0
-                    } else {
-                        queue.shuffle(rng)
-                    } + knapsack_offers.len();
-                    rng.shuffle(&mut knapsack_offers);
-                    charge_span!(
-                        ticks,
-                        n as u64 * QUEUE_SHUFFLE_ALPHA,
-                        "queue_shuffle",
-                        items = n as u64
-                    );
-                }
+                // This pass's queue order; a varied one shuffles the queue and
+                // the knapsack offers before the replay below adds to the queue.
+                let mut pick_rng =
+                    order.begin_pass(rc, &mut queue, &mut knapsack_offers, ticks, stats);
                 let (trail, slack, fmatrix, fcsc, quiet, le_allowance, root, seeded_rows) =
                     root_cache.working();
                 // Read only by a debug assertion below.
@@ -1074,9 +1005,6 @@ pub fn vac_with_stats(
                 let _propagation_scope = crate::trace::SpanGuard::new("propagation");
                 // Bound consistency, then the tables, then knapsack fixing: the
                 // levels of the queue.
-                let mut pick_rng = queue_rng
-                    .as_mut()
-                    .filter(|_| vary && propagation.queue_random_pick);
                 let mut dequeue = |queue: &mut PropQueue, ticks: &mut TickCounter| match pick_rng
                     .as_deref_mut()
                 {
@@ -1217,9 +1145,7 @@ pub fn vac_with_stats(
                 slack.assert_consistent(fmatrix, trail);
 
                 if conflict.is_none() {
-                    if let Some(choice) = order_choice.as_mut() {
-                        choice.no_conflict();
-                    }
+                    order.no_conflict();
                     // VAC-consistent at this theta level.
                     break;
                 }
@@ -1599,7 +1525,7 @@ pub fn vac_with_stats(
                 if !capped && step_gain_is_negligible(rc, step_entry_bound, tolerance) {
                     stats.tolerance_stops += 1;
                     stats.last_run_end = RunEnd::Tolerance;
-                    if restart.is_some() {
+                    if runs.restarts() {
                         // Skipping `update_virtual_base_dirty` below;
                         // the restart still needs these rows awake.
                         root_cache.wake_projected_rows(dir.dirty_vars(), dir.dirty_slacks(), ticks);
@@ -1659,55 +1585,25 @@ pub fn vac_with_stats(
             }
 
             if !improved || theta_blocked {
-                // Perturbation at the end of the level: keep the dual solution
-                // if it is the best yet, then move off it by a step of the
-                // order of theta. The next level starts from the moved dual.
-                if let Some(p) = perturb.as_ref()
-                    && let Some(pct) = p.level_loss_pct
-                {
-                    let nk = (nv + nc) as u64;
-                    charge_span!(ticks, PERTURB_KEEP_ALPHA * nk, "perturb_keep", items = nk);
-                    if keep_best(&mut best_dual, rc) && stats.level_perturbations > 0 {
-                        stats.perturb_new_best += 1;
-                    }
-                    let t = to_r(theta);
-                    let budget =
-                        checked_mul_wide(t, Rational::new(i64::from(pct), 100)).unwrap_or(t);
-                    let nc_scan = current(&grown, problem).matrix.num_constraints() as u64;
-                    charge_span!(
-                        ticks,
-                        PERTURB_SCAN_ALPHA * nc_scan,
-                        "perturb_scan",
-                        items = nc_scan
-                    );
-                    perturb_rows.clear();
-                    perturb_rows.extend(
-                        (0..nc_scan as u32)
-                            .map(ConstraintId)
-                            .filter(|&c| !rc.rc_slack(c).is_zero()),
-                    );
-                    let moved = perturb_random(
-                        &mut perturb_rng,
-                        current(&grown, problem).matrix,
-                        rc,
+                let moved = runs.perturb_level(
+                    current(&grown, problem).matrix,
+                    rc,
+                    theta,
+                    Fixings {
                         upper_bound,
-                        &crisp_set,
-                        &mut rc_fixed_set,
-                        rc_fixed,
-                        &mut perturb_rows,
-                        ticks,
-                        budget,
-                        Some(t),
-                    );
-                    stats.level_perturbations += 1;
-                    stats.perturb_rows += moved;
-                    if moved > 0 {
-                        if upper_bound.is_some() {
-                            cert.record(rc, nc, rc_fixed);
-                            rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
-                        }
-                        root_cache.wake_all_rows();
+                        crisp_set: &crisp_set,
+                        set: &mut rc_fixed_set,
+                        list: rc_fixed,
+                    },
+                    ticks,
+                    stats,
+                );
+                if moved > 0 {
+                    if upper_bound.is_some() {
+                        cert.record(rc, nc, rc_fixed);
+                        rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
                     }
+                    root_cache.wake_all_rows();
                 }
                 crate::trace_scope!("theta_schedule");
                 let Some(lower) = next_theta(nv, rc, theta, theta_divisor, ticks) else {
@@ -1720,102 +1616,31 @@ pub fn vac_with_stats(
                 root_cache.clear_le_suppression();
             }
         }
-        // The run has ended at its finest level. Rerun the schedule from the top
-        // if it raised the bound by more than the restart's minimum gain. As with
-        // the tolerance, an unrepresentable difference counts as progress.
-        if let Some(r) =
-            restart.filter(|_| !matches!(stats.last_run_end, RunEnd::Abandoned | RunEnd::Capped))
-        {
-            let min_gain = r.min_gain.unwrap_or(tolerance);
-            let gained =
-                checked_add_wide(to_r(rc.delta_zero()), -run_entry).is_none_or(|g| g > min_gain);
-            // A stall in the default order earns one more run, in the varied
-            // one. Not after a run that applied no step: the dual state is
-            // then the one it started from, and whether a theta level has a
-            // conflict does not depend on the order, so the varied run would
-            // find none either.
-            let switch = !gained && vary_on_stall && !stalled && stats.ept_steps > run_entry_steps;
-            if switch {
-                stalled = true;
-                stats.queue_stall_switches += 1;
-            }
-            if gained || switch {
-                stats.restarts += 1;
-                run_entry = to_r(rc.delta_zero());
-                run_entry_steps = stats.ept_steps;
-                let spent = ticks.elapsed();
-                if stats.restarts == 1 {
-                    first_run_ticks = spent;
-                    restart_cap = r.max_ratio.map(|k| spent.saturating_mul(u64::from(k)));
-                }
-                abandon_at = Some(
-                    spent.saturating_add(spent.saturating_mul(u64::from(r.budget_percent)) / 100),
-                );
-                theta = initial_theta(nv, rc, &crisp_set);
-                rc.reset_rounding_zero_flags();
-                rc.reset_blocked_constraint_flags();
-                root_cache.clear_le_suppression();
-                // The seed base is rebuilt when theta changes, which a restart
-                // at the theta the run ended at would not do, leaving the `≤`
-                // sides of the suppression just cleared switched off.
-                root_cache.invalidate_virtual_base();
-                continue 'run;
-            }
+        if runs.restart(rc, ticks, stats, &mut order) {
+            theta = initial_theta(nv, rc, &crisp_set);
+            rc.reset_rounding_zero_flags();
+            rc.reset_blocked_constraint_flags();
+            root_cache.clear_le_suppression();
+            // The seed base is rebuilt when theta changes, which a restart
+            // at the theta the run ended at would not do, leaving the `≤`
+            // sides of the suppression just cleared switched off.
+            root_cache.invalidate_virtual_base();
+            continue 'run;
         }
-        // The restarts would end the solve here. Keep the dual solution if it
-        // is the best yet, perturb the best one, and run again from there.
-        if let Some(p) = perturb.as_ref()
-            && perturbations_left > 0
-            && restart.is_some()
-        {
-            perturbations_left -= 1;
-            // Averaging: the best dual solution other than the one just
-            // reached, kept before `keep_best` may replace it.
-            let partner = if p.average && stats.perturbations > 0 {
-                let nk = (nv + nc) as u64;
-                charge_span!(ticks, PERTURB_KEEP_ALPHA * nk, "perturb_keep", items = nk);
-                best_dual.as_ref().map(|b| b.rc.clone())
-            } else {
-                None
-            };
-            let new_best = keep_best(&mut best_dual, rc);
-            if new_best && stats.perturbations > 0 {
-                stats.perturb_new_best += 1;
-            }
-            let averaged = partner
-                .and_then(|other| average_duals(&other, rc, rc_fixed, &crisp_set, ticks))
-                .unwrap_or(0);
-            if averaged == 0 && !new_best {
-                restore_best(&best_dual, rc, rc_fixed, &crisp_set);
-            }
-            stats.perturbations += 1;
-            let before = rc.delta_zero().to_f64();
-            let moved = if averaged > 0 {
-                stats.perturb_averages += 1;
-                averaged
-            } else {
-                perturb_dual(
-                    p,
-                    &mut perturb_rng,
-                    current(&grown, problem).matrix,
-                    rc,
-                    upper_bound,
-                    &crisp_set,
-                    &mut rc_fixed_set,
-                    rc_fixed,
-                    &mut perturb_rows,
-                    ticks,
-                )
-            };
-            crate::debug_eprintln!(
-                "[perturb] {} rows moved, bound {} -> {}",
-                moved,
-                before,
-                rc.delta_zero().to_f64()
-            );
-            if averaged == 0 {
-                stats.perturb_rows += moved;
-            }
+        // The restarts would end the solve here: move the dual solution and
+        // run again from there.
+        if let Some(moved) = runs.perturb_run(
+            current(&grown, problem).matrix,
+            rc,
+            Fixings {
+                upper_bound,
+                crisp_set: &crisp_set,
+                set: &mut rc_fixed_set,
+                list: rc_fixed,
+            },
+            ticks,
+            stats,
+        ) {
             if upper_bound.is_some() {
                 cert.record(rc, nc, rc_fixed);
                 // The moves fixed columns outside the scan and changed
@@ -1823,20 +1648,7 @@ pub fn vac_with_stats(
                 rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
             }
             if moved > 0 {
-                run_entry = to_r(rc.delta_zero());
-                run_entry_steps = stats.ept_steps;
-                let spent = ticks.elapsed();
-                let percent = restart.map_or(0, |r| u64::from(r.budget_percent));
-                abandon_at = Some(spent.saturating_add(spent.saturating_mul(percent) / 100));
-                // The restarts after a perturbation get the cap afresh.
-                let first = if first_run_ticks > 0 {
-                    first_run_ticks
-                } else {
-                    spent
-                };
-                restart_cap = restart
-                    .and_then(|r| r.max_ratio)
-                    .map(|k| spent.saturating_add(first.saturating_mul(u64::from(k))));
+                runs.begin_after_move(rc, ticks, stats);
                 theta = initial_theta(nv, rc, &crisp_set);
                 rc.reset_rounding_zero_flags();
                 rc.reset_blocked_constraint_flags();
@@ -1848,7 +1660,7 @@ pub fn vac_with_stats(
         }
         break;
     }
-    if restore_best(&best_dual, rc, rc_fixed, &crisp_set) {
+    if restore_best(&runs.best, rc, rc_fixed, &crisp_set) {
         stats.perturb_restored = true;
     }
 
