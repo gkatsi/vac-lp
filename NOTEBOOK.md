@@ -8528,3 +8528,126 @@ run), but in the slow cases the previous line is at 87% of the reach time
 (median), so that does not explain the ratio. So vac-lp reaches its bound
 3–12× sooner than an ILP solver does, and on 5–9% of instances the solver
 does not reach it in 600 s; it is the bound beyond that it cannot give.
+
+## vac-lp as a preprocessor for toulbar2; dyadic aborts on knapsack resolution (2026-11-03)
+
+Setup in `ca-for-vac/experiments/2026-11-vac-tb2/`. `tb2vac.py` turns a
+Boolean `.wcsp` with `knapsack` globals and hard tables into a 0/1 program,
+and turns vac-lp's dual (`--write-dual`, which now also lists learned rows'
+multipliers as `l<id>`) back into a `.wcsp`. Each row with multiplier y
+becomes a cost function equal to y (a·x − b) on its feasible tuples: a
+knapsack gets toulbar2's new `deltacosts`/`lb`, a table gets the costs.
+Costs are scaled by D = 2^K. On 72 KPCG instances (6 classes × 4 groups ×
+3 densities, 30 s), every check held: optimum = D × original, toulbar2's
+initial bound ≥ c0. Solved: toulbar2 alone 45, vac-lp without cuts 43,
+with cuts 29. Learned rows reach toulbar2 as wide knapsacks with deltas,
+and toulbar2 slows down sharply with several of them, more so as D grows
+(examples in `toulbar2/vac-delta-slowdown/`).
+
+The C classes (profit = weight + 10) exposed a dyadic-backend weakness:
+at conflict density ≥ 0.5 vac-lp stopped far below the LP optimum (C1/4:
+64614 against 69539). Minimized (`cfix/c1-min.lp`, 6 columns, 2 rows):
+F∅IC prices the knapsack at y = 1, leaving rc0 = 2 on one column; at
+θ = 2 the knapsack's `≤` side forces two columns that violate the conflict
+row, and resolving through the knapsack needs λ = −c_j / a_{E,j} = 1/3,
+which `checked_div_narrow` cannot represent. Conflict analysis aborts, the
+retry without `≤` sides finds no conflict, and the θ schedule (next θ = the
+largest reduced cost below θ) has nothing left, so the run ends at −12
+against an LP of −10. The rational backend reaches the LP: over the 72, the
+mean gap to the LP on the C classes goes from −1663.6 (dyadic) to −3.4; on
+the R classes it is −29.5 against −29.7. Every resolution through a row
+whose coefficient is not a power of two is exposed to this; MaxSAT and
+WCSP rows have unit coefficients, PB rows do not.
+
+## Dyadic rounding: λ in conflict analysis, F∅IC's step (2026-11-05)
+
+Two commits answer the abort above.
+
+**λ rounding** (a13b79c8). Instead of aborting, resolution rounds a
+non-dyadic λ toward zero to 24 significant bits and leaves the residual
+c_j + λ·a_{E,j} on column j (`rounded=` in the conflict diagnostics). The
+direction is still a combination of rows; the gain function is concave
+with initial slope the box margin, so the residual costs at most |ε| per
+unit of step. Alone it moves little: KPCG C1 without cuts +13 %, the rest
+near neutral, because the C classes were stuck earlier.
+
+**F∅IC's step** (20d06076). F∅IC rounded each row's step to the coarsest
+positive dyadic below it (11/10 → 1, 0.9 → 1/2). On C1 that lets the
+conflict rows absorb every cost: all reduced costs 0, no θ levels, −5150
+against an LP of −225. F∅IC now first tries the main loop's finest step
+(`finest_step_candidate`, with the same ceilings on the denominator that
+fixed the WCSP significand stall), and falls back to the coarse step.
+
+Cluster run (job 3084194, `experiments/2026-11-dyadic-rounding/`, epyc-9754,
+3·10^10 ticks, PB25 + KPCG converted to LP + every 6th GeomSurf-7 + SPOT5;
+three builds: head 5db194c3, λ, λ + F∅IC; `analyze.py`, `summary.txt`).
+Mean change scaled by max(|a|, |b|, 1) against head, λ + F∅IC:
+
+| corpus | off: up / down, mean | cut: up / down, mean |
+|---|---|---|
+| KPCG C1 | 683 / 37, +48 % | 657 / 63, +32 % |
+| KPCG C3 | 710 / 10, +43 % | 713 / 7, +42 % |
+| KPCG C10 | 630 / 90, +23 % | 659 / 61, +23 % |
+| KPCG C1000 | 162 / 76, +4.4 % | 176 / 64, +4.0 % |
+| KPCG R1 | 531 / 182, +1.7 % | 412 / 306, +1.4 % |
+| KPCG R3 | 410 / 309, +2.2 % | 228 / 492, −1.4 % |
+| KPCG R10 | 206 / 514, −0.6 % | 63 / 657, −4.8 % |
+| PB25 | 44 / 38, +2.8 % | 59 / 53, +1.2 % |
+| GeomSurf-7, SPOT5 | neutral | neutral |
+
+GeomSurf and SPOT5 show the WCSP stall did not return. The C classes take
+more ticks where runs that used to stop early now continue (C10 with cuts:
+54× the geometric mean). R10 and R3 with cuts lose: another fixpoint (see
+the restart case below for one mechanism by which a finer step does that).
+
+**VeriPB**: every bound λ + F∅IC moved, 9840 (instance, mode) pairs, was
+proved with `--prooflog` and checked: all verified. Two needed 200 GB
+nodes (PB24-opm2-z7-s2 and test_1000_2000_r0.02-0, peak RSS 28 and 18 GB).
+The memory is the proofs' running sums, not big integers: 1.1–1.9 M `pol`
+lines, no `del`, each sum built as `pol X; pol ACC -1 k * +`, so every
+intermediate version of a dense sum of up to ~2000 literals stays in the
+database; coefficients stay under 17 digits. Writing one `pol` per
+certificate, or deleting the superseded sums, would fix it.
+
+**Cluster file quota.** Two ~5k-instance deploys submitted together
+exceeded the cluster's ~100k-file quota (≈ 4 files per instance per run);
+the second job's tasks all failed within seconds and looked finished.
+Submit large runs one at a time and compare fetch's count with sacct
+before `--clean`.
+
+**A loss in restart mode, seen and not fixed.** `min 2r + q`,
+`3r + q ≥ 1`, `r + q ≤ 1` (LP 2/3, IP 1), learned row `r + q ≥ 1`. Dyadic
+`--cut-mode restart` stops at 7/9; every other mode, and the rational
+backend, reach 1. `tests/solver_tests.rs::learned_cut_non_dyadic_lp_optimum`
+pins it; the other learned-row tests moved to `4r + q ≥ 1`, where the LP
+optimum is dyadic.
+
+- The fine F∅IC step can only approach 2/3 and leaves r a reduced cost of
+  2^-29 (rational: exactly 0).
+- After the restart, F∅IC on the learned row finds a flat optimum: every
+  multiplier in [2^-29, 1/3] gains 2^-29. The interior rule takes the
+  midpoint, ≈ 1/6, which splits q's cost evenly: r = 0 and q = 1 both cost
+  1/6. (Rational skips the row: its gain is 0.)
+- The next θ is 1/6, which fixes r = 1 and q = 0 from their reduced costs in
+  the same pass. The newest learned row is promoted for one pass only
+  (ALGORITHM.md §9.5); in that pass it has nothing left to force, so it is
+  not r's reason, and the analysis builds a direction from the unary costs
+  (+1/9).
+- In the later passes r is free again, the learned row runs after the
+  model's rows (learned rows last), `3r + q ≥ 1` forces r = 1 and is itself
+  the conflict row, so the analysis has nothing to resolve and every
+  direction gets step 0.
+- Before the F∅IC change the same midpoint was coarsened to 1/8, so r = 0
+  cost 1/8 and q = 1 cost 5/24; θ = 5/24 fixed q alone, the promoted row
+  forced r, and analysis resolved through it. The tie in θ is structural
+  (a near-zero residue puts the midpoint at half of q's cost); the coarse
+  rounding broke it by accident.
+
+Fix, tried and not kept: keep the newest learned row promoted until it has
+propagated once, rather than for one pass (tried as "for the whole run" in
+restart mode: the example reaches 1). `--learned-rows-first` and
+`--step-rule near` / `first` also reach 1. Not kept because no measured path
+uses restart mode (the default is `off`; sweeps use `off` and `always`).
+`always` also promotes for one pass only, so the same mechanism may account
+for some of the R10/R3 losses with cuts; the fix there would change the
+default learning path and needs a corpus run.

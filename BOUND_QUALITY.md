@@ -1239,6 +1239,18 @@ future work:
   need more than the derivations the proof log has today.
 - **Search.** The branch-and-bound in `../branchandbound` is a proof of
   concept only, so §4 and the search-side assumptions of §7 stay deferred.
+- **Multiple-choice knapsack rows** (future work, noted 2026-11-03).
+  toulbar2's knapsack propagator handles one linear row together with
+  disjoint at-most-one or exactly-one groups over its literals: a
+  multiple-choice knapsack (Montalbano, de Givry, Katsirelos, CPAIOR 2022).
+  Its LP relaxation is still solved greedily, in `O(N log N)` (Pisinger). Our
+  knapsack reasoning takes one row at a time. A linear row over the value
+  indicators of a WCSP, such as a Hamming-distance row in diverse protein
+  design, can then use fractions of several values of one variable, which
+  that variable's exactly-one row forbids. A propagator for the row together
+  with the exactly-one rows of the variables in its scope uses shared
+  supports explicitly: all values of a variable share one unit of support.
+  It is a group propagator in the sense of §3.
 
 ### 8.7 Order
 
