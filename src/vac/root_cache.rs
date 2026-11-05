@@ -1,0 +1,1300 @@
+//! Per-solve state kept across passes: the root closure, the virtual seed
+//! base, the folded working matrix and the rows known quiet.
+
+use super::*;
+
+/// The root closure's slack, with each row's range taken from it when the
+/// closure last moved. Fixing a variable only narrows a row's range, so
+/// comparing ranges reads one cold array where comparing both sides reads two.
+#[derive(Clone, Copy)]
+pub(super) struct RootSlack<'a> {
+    pub(super) slack: &'a ConstraintSlack,
+    pub(super) range: &'a [i64],
+}
+
+impl RootSlack<'_> {
+    /// Whether only root-closure literals are fixed in `c` under `slack`.
+    #[inline]
+    pub(super) fn matches(&self, slack: &ConstraintSlack, c: ConstraintId) -> bool {
+        let matches = slack.lhs_range(c) == self.range[c.0 as usize];
+        debug_assert_eq!(
+            matches,
+            slack.lhs_max(c) == self.slack.lhs_max(c) && slack.lhs_min(c) == self.slack.lhs_min(c)
+        );
+        matches
+    }
+}
+
+/// Offer the rows the enqueue scan left for their knapsack alone, once the
+/// pass has drained its queue without a conflict, and empty the list. A free
+/// literal that alone covers a row proves its knapsack inert in O(1), without a
+/// queue trip. The proof holds at any theta, but only for the state it was
+/// read in: a row is marked quiet only while its slack is the root slack, as
+/// propagation in this pass may have fixed some of its variables.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn offer_knapsacks(
+    offers: &mut Vec<ConstraintId>,
+    fmatrix: &ConstraintMatrix,
+    slack: &ConstraintSlack,
+    root: RootSlack<'_>,
+    rc: &ReducedCosts,
+    trail: &Trail,
+    buffers: &PropagationBuffers,
+    quiet: &mut QuietRows,
+    queue: &mut PropQueue,
+    ticks: &mut TickCounter,
+) {
+    if offers.is_empty() {
+        return;
+    }
+    crate::trace_scope!("knapsack_offers");
+    let witnessed = offers.len() as u64;
+    for c_id in offers.drain(..) {
+        if knapsack_offer_is_pointless(c_id, fmatrix, slack, rc, trail, buffers) {
+            if root.matches(slack, c_id) {
+                quiet.mark_knapsack(c_id);
+            }
+        } else {
+            enqueue_knapsack(queue, c_id);
+        }
+    }
+    charge_span!(
+        ticks,
+        witnessed * ENQUEUE_WITNESS_ALPHA,
+        "knapsack_offers",
+        items = witnessed
+    );
+}
+
+pub(super) const BLOCK_BITS: usize = fixedbitset::Block::BITS as usize;
+
+/// Call `f` on every set bit of `word`, whose bit 0 is index `base`, in
+/// ascending order.
+#[inline]
+pub(super) fn for_each_bit(mut word: fixedbitset::Block, base: usize, mut f: impl FnMut(usize)) {
+    while word != 0 {
+        f(base + word.trailing_zeros() as usize);
+        word &= word - 1;
+    }
+}
+
+/// Rows known to propagate nothing with only root-closure literals fixed in
+/// them (indexed by `ConstraintId`). `knapsack` empties when the closure grows
+/// or the seed base is invalidated, and loses a row when a projection changes
+/// a reduced cost or the multiplier in it; `bc` empties only when the closure
+/// grows, as bound consistency reads no reduced cost and no theta. Neither
+/// is cleared by a theta change: a row enters `knapsack` only when its
+/// knapsack is inert at every theta.
+pub(super) struct QuietRows {
+    /// Rows whose knapsack, with no virtual seed in the row, forces nothing
+    /// and raises no conflict at any theta.
+    pub(super) knapsack: StampSet<u32>,
+    /// Rows whose bound consistency forces nothing. Bound consistency reads
+    /// only bounds, so a projection does not wake these: a row in this set but
+    /// not knapsack-quiet is scheduled for its knapsack alone.
+    pub(super) bc: StampSet<u32>,
+    /// Rows the enqueue scan must visit, apart from the seeded rows and
+    /// `le_rows`: a superset of the rows not quiet in both senses. A row
+    /// enters when it may have stopped being quiet (a wake, an emptied set, a
+    /// new row) and leaves when the scan
+    /// visits it and finds it quiet, so the scan's cost follows the rows that
+    /// need work rather than the instance.
+    pub(super) pending: FixedBitSet,
+    /// Rows with a `≤` side inside the current theta level, scheduled every
+    /// pass.
+    pub(super) le_rows: FixedBitSet,
+    /// Whether the enqueue scan skips the rows these sets call quiet
+    /// ([`PropagationOptions::quiet_rows`]). The sets are kept either way, so
+    /// with it off debug builds check that a row they call quiet deduces
+    /// nothing when it runs.
+    pub(super) enabled: bool,
+    /// Whether the knapsack step runs ([`PropagationOptions::knapsack`]).
+    /// With it off every row's knapsack is quiet, and a projection, which
+    /// wakes only knapsacks, has nothing to wake.
+    pub(super) knapsack_runs: bool,
+}
+
+impl QuietRows {
+    pub(super) fn new(nc: usize) -> Self {
+        Self {
+            knapsack: StampSet::new(nc),
+            bc: StampSet::new(nc),
+            pending: {
+                let mut all = FixedBitSet::with_capacity(nc);
+                all.insert_range(..);
+                all
+            },
+            le_rows: FixedBitSet::with_capacity(nc),
+            enabled: true,
+            knapsack_runs: true,
+        }
+    }
+
+    pub(super) fn resize(&mut self, nc: usize) {
+        self.knapsack.resize(nc);
+        self.bc.resize(nc);
+        let old = self.pending.len();
+        self.pending.grow(nc);
+        self.pending.insert_range(old..);
+        self.le_rows.grow(nc);
+    }
+
+    pub(super) fn mark_knapsack(&mut self, c: ConstraintId) {
+        self.knapsack.insert(c.0 as usize);
+    }
+
+    pub(super) fn wake_knapsack(&mut self, c: ConstraintId) {
+        self.knapsack.remove(c.0 as usize);
+        self.pending.insert(c.0 as usize);
+    }
+
+    pub(super) fn clear_knapsack(&mut self) {
+        self.knapsack.clear();
+        self.pending.insert_range(..);
+    }
+
+    pub(super) fn clear_bc(&mut self) {
+        self.bc.clear();
+        self.pending.insert_range(..);
+    }
+
+    /// Whether row `c`'s knapsack is known to do nothing.
+    #[inline]
+    pub(super) fn knapsack_quiet(&self, c: usize) -> bool {
+        self.knapsack.contains(c)
+    }
+}
+
+pub(super) struct RootClosureCache {
+    pub(super) root_trail: Trail,
+    pub(super) trail: Trail,
+    /// Incremental slack snapshot for `root_trail` (rebuilt with the closure).
+    pub(super) root_slack: ConstraintSlack,
+    /// Working slack, kept in sync with `trail`. Propagated suffixes are rolled
+    /// back incrementally on ordinary iterations; root/theta rebuilds restore a
+    /// dense snapshot.
+    pub(super) slack: ConstraintSlack,
+    pub(super) queue: PropQueue,
+    pub(super) propagation_buffers: PropagationBuffers,
+    pub(super) valid: bool,
+    pub(super) rc_fixed_len: usize,
+    pub(super) root_len: usize,
+    /// End of the persistent `[root | virtual assignments]` trail prefix.
+    pub(super) virtual_end: usize,
+    /// Whether working slack was restored from the already-patched virtual
+    /// snapshot on the current restart.
+    pub(super) slack_matches_vbase: bool,
+
+    // ── Incremental virtual-phase base (§2.1) ─────────────────────────────────
+    // The virtual seed set (root closure + variables fixed by the virtual phase)
+    // is stable across inner-loop iterations except for the variables an EPT step
+    // dirties. Rather than rescan all `nv` variables and re-`on_fix` every seed on
+    // each iteration, we maintain the seeded slack snapshot and the per-variable
+    // seed decisions, rebuilding once per theta level and patching only dirty
+    // variables after each step.
+    /// Per-variable virtual seed decision: 0 = none, 1 = fixed to 1, 2 = fixed to 0.
+    pub(super) seed_value: Vec<i8>,
+    /// Virtual decisions changed by the previous projection and awaiting a
+    /// sparse update of the persistent working-trail segment.
+    pub(super) virtual_changes: Vec<VarId>,
+    /// The decisions the last patch changed, with their previous value, for the
+    /// group propagators' base.
+    pub(super) group_changes: Vec<(VarId, i8)>,
+    /// `root_slack` with every current virtual seed applied. Used for rebuilds
+    /// and the large-suffix dense fallback instead of replaying every seed.
+    pub(super) vbase_slack: ConstraintSlack,
+    /// The folded rows holding a virtual seed. Kept with the seed base, so
+    /// the enqueue scan reads the seeded rows instead of walking the seeds'
+    /// columns every pass. Every seed narrows its rows' activity range, so a
+    /// row is seeded exactly when its range in `vbase_slack` is narrower than
+    /// in `root_slack`; that comparison, not a count, keeps the set.
+    pub(super) seeded_rows: FixedBitSet,
+    /// `root_slack.lhs_range` per folded row, taken when the root closure
+    /// moves. After a call that forces nothing, the propagation loop compares
+    /// the row's range with this one cold read, where both sides of the root
+    /// slack would cost two.
+    pub(super) root_range: Vec<i64>,
+    /// Whether `seed_value` / `vbase_slack` are valid for the current theta/root.
+    pub(super) vbase_valid: bool,
+    /// Theta the seed base was built for; a change forces a full rebuild.
+    pub(super) vbase_theta: Option<ActiveScalar>,
+    /// Root epoch (`rc_fixed_len`) the seed base was built for.
+    pub(super) vbase_rc_fixed_len: usize,
+    /// The slack counterpart of `seed_value`: how far each inequality row may
+    /// exceed its right-hand side at the current theta, or [`NO_LE_SIDE`]
+    /// (see [`PropagationContext::le_allowance`]). Rebuilt with the seed base
+    /// and patched for the rows whose multiplier a step changed.
+    pub(super) le_allowance: Vec<i64>,
+    /// Static per row: the most an inequality row's left-hand side can exceed
+    /// its right-hand side, `sum_j max(a_j, 0) - b`. An allowance this large
+    /// leaves the `≤` side nothing to rule out. `i64::MIN` for rows that never
+    /// get a `≤` side: equalities, and rows a group propagator owns.
+    pub(super) le_span: Vec<i64>,
+    /// Every `≤` side is switched off until theta next changes, because a
+    /// conflict through one yielded no improving direction (see the abort
+    /// handling in [`vac_with_stats`]).
+    pub(super) le_suppressed: bool,
+    /// Pure-LP mode: build no BC closure (see `rebuild_BC_closure`), so the solve
+    /// runs on the raw LP relaxation with an empty crisp set and wall 0.
+    pub(super) pure_lp: bool,
+    /// Rows joined the matrix during the run (§9.5): the next pass refolds the
+    /// working matrix and rebuilds every slack.
+    pub(super) rows_added: bool,
+
+    // ── Permanent constraint fold behind the wall (§2.2) ──────────────────────
+    // The below-wall crisp closure (rc-fixed ∪ BC-forced) is permanent, so we
+    // fold its variables out of a *working* copy of the matrix once per geometric
+    // epoch. The propagation gather (`fill_knapsack_vars`, the bound-consistency
+    // forcing scans, the incremental slack) reads this folded matrix/CSC instead
+    // of the original; conflict analysis / EPT / F∅IC / verify_dual keep reading
+    // the original (they reconstruct directions/duals against the original rows).
+    /// Working matrix with all below-wall-fixed vars folded out. ConstraintId
+    /// indexing is **stable**: fully-fixed rows become empty, never renumbered
+    /// (trail reasons store the original `ConstraintId`).
+    pub(super) folded_matrix: ConstraintMatrix,
+    /// CSC of `folded_matrix`. Folded-out (crisp) vars have empty columns; the
+    /// still-unfixed vars keep the identical column they have in the original.
+    pub(super) folded_csc: VariableIndex,
+    /// Number of crisp members baked into `folded_matrix` (the fold epoch).
+    /// Equal to `root_len` at the last refold; the geometric trigger refolds
+    /// once `root_len` reaches `2×` this.
+    pub(super) folded_len: usize,
+    /// Rows known to propagate nothing at the root closure; see [`QuietRows`].
+    pub(super) quiet: QuietRows,
+    /// Geometric-fold floor: refold once the closure reaches `2×` the last-folded
+    /// size, but never below this many members (avoids churning tiny early
+    /// folds). `usize::MAX` disables folding entirely (the working matrix stays an
+    /// identity copy of the original) — used by the fold-on/fold-off differential
+    /// test and available as a tuning knob.
+    pub(super) fold_min: usize,
+
+    // ── Proof-log BC-forced literal log (proof/verify only) ───────────────────
+    /// When set, every BC-forced (`Propagated`) closure literal is logged in
+    /// discovery order, tagged with the rc-fixed *prefix length* at which it
+    /// became forced (0 = forced by the rows alone). The prooflog emitter and the
+    /// certificate verifier consume this to interleave `rup` BC units between
+    /// rc-fixing groups **without re-running propagation** — the closure is a
+    /// consumed solver fact, per VERIPB.md. Off (empty, zero cost) on normal
+    /// solves.
+    pub(super) collect_bc: bool,
+    pub(super) bc_log: Vec<(VarId, bool, usize)>,
+    /// Dedup marker (indexed by `VarId`): whether a variable is already in
+    /// `bc_log`, so the same forced literal is logged once at its earliest prefix.
+    pub(super) bc_logged: Vec<bool>,
+}
+
+/// Largest propagated suffix rolled back through variable incidences.
+///
+/// Beyond this point, scattered CSC updates lose to copying the three dense
+/// slack arrays. `2^16` leaves a wide margin above the small-suffix `problem`
+/// workload (about 14k literals per restart) while selecting dense restoration
+/// for `judgment-aggregation` (about 740k) in the 2026-07-17 screening.
+/// Recalibrate this workload cutoff when propagation behavior changes
+/// materially.
+pub(super) const MAX_INCREMENTAL_SLACK_ROLLBACK_LITERALS: usize = 1 << 16;
+
+/// Log the BC-forced (`Propagated`) literals in `root_trail[from..]` into
+/// `bc_log` at `prefix` (their forcing rc-fixed prefix length), skipping rc-fixed
+/// (`Virtual`) entries and any variable already marked in `bc_logged`. A free
+/// function (not a method) so it borrows only these three fields, leaving the
+/// caller's `folded_matrix`/`folded_csc` borrow (`folded_problem`) intact.
+/// Proof/verify only — call sites gate on `collect_bc`.
+pub(super) fn log_bc_forced(
+    root_trail: &Trail,
+    bc_log: &mut Vec<(VarId, bool, usize)>,
+    bc_logged: &mut [bool],
+    from: usize,
+    prefix: usize,
+) {
+    for (j, v) in root_trail.entries_from(from) {
+        if matches!(root_trail.reason(j), Reason::Propagated { .. }) && !bc_logged[j.0 as usize] {
+            bc_logged[j.0 as usize] = true;
+            bc_log.push((j, v, prefix));
+        }
+    }
+}
+
+/// The most row `c`'s left-hand side can exceed its right-hand side, or
+/// `i64::MIN` for a row that never gets a `≤` side (see
+/// [`RootClosureCache::le_span`]).
+pub(super) fn le_span(matrix: &ConstraintMatrix, c: ConstraintId, groups: &Propagators) -> i64 {
+    if matrix.is_equality(c) || groups.is_owned(c) {
+        return i64::MIN;
+    }
+    matrix
+        .row(c)
+        .try_fold(0i64, |sum, (_, a)| sum.checked_add(a.max(0)))
+        .and_then(|max| max.checked_sub(matrix.rhs(c)))
+        .unwrap_or(i64::MIN)
+}
+
+impl RootClosureCache {
+    /// Take in the rows appended to `matrix` since the cache last saw it (rows
+    /// learned during the run, §9.5): size the per-row state for them, and
+    /// have the next pass refold the working matrix and rebuild every slack.
+    /// The root closure stays as it is; the rows join it when it next grows.
+    pub(super) fn add_rows(&mut self, matrix: &ConstraintMatrix, groups: &Propagators) {
+        let nc = matrix.num_constraints();
+        let old = self.le_allowance.len();
+        if nc == old {
+            return;
+        }
+        self.le_span
+            .extend((old..nc).map(|i| le_span(matrix, ConstraintId(i as u32), groups)));
+        self.le_allowance.resize(nc, NO_LE_SIDE);
+        self.quiet.resize(nc);
+        self.queue = groups.new_queue();
+        self.rows_added = true;
+    }
+
+    pub(super) fn new(
+        matrix: &ConstraintMatrix,
+        num_vars: usize,
+        pure_lp: bool,
+        fold_min: usize,
+        collect_bc: bool,
+        groups: &Propagators,
+    ) -> Self {
+        // Start with an identity fold (no crisp members): the folded matrix is a
+        // structural copy of the original, so every slack built from it equals a
+        // slack built from the original. The first refold happens once the
+        // closure lands (see `prepare_pass`). Rows a group propagator owns are
+        // emptied in every fold: their propagator handles them.
+        let mut folded_matrix = ConstraintMatrix::empty();
+        folded_matrix.fold_below_wall_masked_into(matrix, &[], groups.owned_rows());
+        let folded_csc = build_csc(&folded_matrix, num_vars);
+        Self {
+            root_trail: Trail::new(num_vars),
+            trail: Trail::new(num_vars),
+            root_slack: ConstraintSlack::new(&folded_matrix),
+            slack: ConstraintSlack::new(&folded_matrix),
+            queue: groups.new_queue(),
+            propagation_buffers: PropagationBuffers::default(),
+            valid: false,
+            rc_fixed_len: 0,
+            root_len: 0,
+            virtual_end: 0,
+            slack_matches_vbase: false,
+            seed_value: vec![0i8; num_vars],
+            virtual_changes: Vec::new(),
+            group_changes: Vec::new(),
+            vbase_slack: ConstraintSlack::new(&folded_matrix),
+            seeded_rows: FixedBitSet::new(),
+            root_range: Vec::new(),
+            vbase_valid: false,
+            vbase_theta: None,
+            vbase_rc_fixed_len: usize::MAX,
+            le_allowance: vec![NO_LE_SIDE; matrix.num_constraints()],
+            le_span: (0..matrix.num_constraints())
+                .map(|i| le_span(matrix, ConstraintId(i as u32), groups))
+                .collect(),
+            le_suppressed: false,
+            pure_lp,
+            rows_added: false,
+            folded_matrix,
+            folded_csc,
+            folded_len: 0,
+            quiet: QuietRows::new(matrix.num_constraints()),
+            fold_min,
+            collect_bc,
+            bc_log: Vec::new(),
+            bc_logged: vec![false; num_vars],
+        }
+    }
+
+    /// Rebuild the root closure if stale, then reset the working trail/slack to
+    /// the root. Returns `root_len`. Virtual seeds are applied separately by
+    /// [`apply_virtual_seeds`](Self::apply_virtual_seeds).
+    ///
+    /// `crisp_set` (indexed by `VarId`) is maintained in lock-step with the
+    /// closure: every literal in the closure — rc-fixed (`Virtual`) *and*
+    /// BC-forced (`Propagated`) — is recorded with its value. It is the full set
+    /// of crisp facts conflict analysis treats as a fixed context (folded into
+    /// the effective RHS rather than resolved), so the CA `wall` sits at
+    /// `root_len` (the top of the closure). Since the closure only grows
+    /// monotonically, `crisp_set` is only ever extended: a full rebuild
+    /// repopulates it from scratch, an incremental extend appends just the new
+    /// literals.
+    pub(super) fn prepare_pass(
+        &mut self,
+        problem: &Problem<'_>,
+        rc: &mut ReducedCosts,
+        ticks: &mut TickCounter,
+        rc_fixed: &[(VarId, bool)],
+        crisp_set: &mut [Option<bool>],
+        groups: &mut Propagators,
+    ) -> Result<usize, StopReason> {
+        crate::trace_scope!("prepare_pass");
+        // BC-closure propagation runs on the *folded* working matrix (of the
+        // current epoch): the crisp members discovered here are not yet folded
+        // (they still have live rows/columns), and the folded rows carry the
+        // identical closure residual/lhs bounds and survivor order, so the
+        // closure produced is bit-identical to one built on the original matrix.
+        // CA/EPT/F∅IC/verify_dual keep `problem` (the original matrix).
+        let folded_problem = Problem {
+            matrix: &self.folded_matrix,
+            var_index: &self.folded_csc,
+            obj: problem.obj,
+            var_names: problem.var_names,
+        };
+        if !self.valid {
+            // The closure is built afresh: every row's range is taken again.
+            self.root_range.clear();
+            // Proof-log: capture the root closure C(0) — literals forced by the
+            // rows alone, independent of any rc-fixing — so the emitter can fold
+            // them into the *first* rc-fixing group's `pol`s. The seeded build
+            // below would attribute them to the seed's prefix, one group too late.
+            // A throwaway tick counter keeps the deterministic solve trajectory
+            // untouched; a conflict here (rows infeasible) is ignored — the seeded
+            // build reports it as `Infeasible` and the Bound proof path never runs.
+            if self.collect_bc && !rc_fixed.is_empty() {
+                let mut scratch_ticks = TickCounter::unlimited();
+                let _ = rebuild_BC_closure(
+                    &folded_problem,
+                    rc,
+                    &mut scratch_ticks,
+                    &[],
+                    &mut self.root_trail,
+                    &mut self.root_slack,
+                    &mut self.queue,
+                    &mut self.propagation_buffers,
+                    self.pure_lp,
+                    groups,
+                );
+                log_bc_forced(
+                    &self.root_trail,
+                    &mut self.bc_log,
+                    &mut self.bc_logged,
+                    0,
+                    0,
+                );
+            }
+            // First build: seed every fixing and propagate all constraints.
+            let conflict = rebuild_BC_closure(
+                &folded_problem,
+                rc,
+                ticks,
+                rc_fixed,
+                &mut self.root_trail,
+                &mut self.root_slack,
+                &mut self.queue,
+                &mut self.propagation_buffers,
+                self.pure_lp,
+                groups,
+            )
+            .is_some();
+            // Log BC facts forced by the seed prefix (dedup skips C(0), logged
+            // above at prefix 0); attributed to the current rc-fixed prefix. Logged
+            // even on conflict: the pre-conflict forced literals are valid units the
+            // Infeasible proof's group `pol`s still fold.
+            if self.collect_bc {
+                log_bc_forced(
+                    &self.root_trail,
+                    &mut self.bc_log,
+                    &mut self.bc_logged,
+                    0,
+                    rc_fixed.len(),
+                );
+            }
+            // Record the closure before the conflict check, as the incremental
+            // branch below does: the literals propagated ahead of the conflict
+            // are the stopping state, and `bc_log` already carries them. Exiting
+            // first would export an all-`None` closure that reports nothing was
+            // forced. Nothing between here and the old position touches
+            // `crisp_set` or `root_trail`, so the converging path is unchanged.
+            crisp_set.fill(None);
+            for (j, v) in self.root_trail.entries_from(0) {
+                crisp_set[j.0 as usize] = Some(v);
+            }
+            if conflict {
+                return Err(StopReason::Infeasible(
+                    InfeasibilitySource::BoundConsistency,
+                ));
+            }
+            self.valid = true;
+            self.rc_fixed_len = rc_fixed.len();
+            self.trail.reset_from(&self.root_trail);
+            self.root_len = self.trail.len();
+            self.virtual_end = self.root_len;
+            // The initial closure is deliberately NOT banked here: this branch
+            // runs pre-F∅IC, and banking mutates `rc`, which would break the
+            // unfolded dual identity F∅IC's accounting (and verification)
+            // relies on. `vac_with_stats` banks it right after F∅IC instead.
+        } else if rc_fixed.len() != self.rc_fixed_len {
+            // `rc_fixed` grew (it only ever grows). Extend the existing closure
+            // incrementally instead of rebuilding from scratch: seed only the
+            // new fixings, propagate only their cascade. The new literals land at
+            // the top of the trail (above `root_len`); record them in `crisp_set`
+            // and advance `root_len` so the CA wall covers them too.
+            let prev_root_len = self.root_len;
+            let conflict = extend_BC_closure(
+                &folded_problem,
+                rc,
+                ticks,
+                &rc_fixed[self.rc_fixed_len..],
+                &mut self.root_trail,
+                &mut self.root_slack,
+                &mut self.queue,
+                &mut self.propagation_buffers,
+                groups,
+            )
+            .is_some();
+            self.rc_fixed_len = rc_fixed.len();
+            let mut patched: u64 = 0;
+            for (j, v) in self.root_trail.entries_from(prev_root_len) {
+                crisp_set[j.0 as usize] = Some(v);
+                // Only the rows of a newly fixed column change range.
+                for c in self.folded_csc.constraints_of(j) {
+                    if let Some(r) = self.root_range.get_mut(c.0 as usize) {
+                        *r = self.root_slack.lhs_range(c);
+                        patched += 1;
+                    }
+                }
+            }
+            charge_span!(
+                ticks,
+                patched * ROOT_RANGE_PATCH_ALPHA,
+                "root_range_patch",
+                items = patched
+            );
+            // Log BC facts newly forced by this batch of rc-fixings, attributed to
+            // the grown rc-fixed prefix so the emitter emits them after the group.
+            // Logged even on conflict: the pre-conflict forced literals are valid
+            // units the Infeasible proof's group `pol`s still fold.
+            if self.collect_bc {
+                log_bc_forced(
+                    &self.root_trail,
+                    &mut self.bc_log,
+                    &mut self.bc_logged,
+                    prev_root_len,
+                    self.rc_fixed_len,
+                );
+            }
+            if conflict {
+                return Err(StopReason::Infeasible(
+                    InfeasibilitySource::BoundConsistency,
+                ));
+            }
+            bank_closure_forcings(&self.root_trail, prev_root_len, rc);
+            self.trail.reset_from(&self.root_trail);
+            self.root_len = self.trail.len();
+            self.virtual_end = self.root_len;
+        } else {
+            crate::trace_scope!("restart");
+            let propagated_len = self.trail.len() - self.virtual_end;
+            if propagated_len <= MAX_INCREMENTAL_SLACK_ROLLBACK_LITERALS {
+                // Small restart: pop and undo the suffix in one pass. Working
+                // slack then describes the old persistent virtual prefix.
+                let mut popped_columns: u64 = 0;
+                while self.trail.len() > self.virtual_end {
+                    let entry = self.trail.pop().expect("propagated suffix is non-empty");
+                    if let Entry::Lit(j, value) = entry {
+                        popped_columns += self.folded_csc.degree(j);
+                        self.slack.on_unfix(&self.folded_csc, j, value);
+                    }
+                }
+                self.slack_matches_vbase = false;
+                // The two restart branches are separate charge points: one is
+                // column fan-out over the popped suffix, the other a dense copy
+                // over constraints, and which runs depends on the suffix length.
+                charge_span!(
+                    ticks,
+                    propagated_len as u64 * TRAIL_POP_ALPHA + popped_columns * FIX_COLUMN_ALPHA,
+                    "restart_pop",
+                    items = propagated_len as u64
+                );
+            } else {
+                // Large restart: the seeded snapshot already contains virtual
+                // changes recorded after the preceding EPT.
+                self.slack.restore_from(&self.vbase_slack);
+                self.trail.truncate(self.virtual_end);
+                self.slack_matches_vbase = true;
+                let nc = self.slack.num_constraints() as u64;
+                charge_span!(
+                    ticks,
+                    nc * SLACK_RESTORE_ALPHA,
+                    "restart_restore",
+                    items = nc
+                );
+            }
+        }
+        // The working trail now contains the root closure and, when the root did
+        // not change, the persistent virtual segment. Working slack now matches
+        // either the old virtual prefix (incremental path) or the already-patched
+        // virtual snapshot (dense path). Root/theta rebuilds restore the seeded
+        // snapshot in `apply_virtual_seeds`. The standalone pre-loop call does
+        // not use the working slack.
+
+        // Permanent constraint fold (§2.2). `root_len` counts the crisp closure
+        // literals exactly (one trail entry per member). Refold geometrically:
+        // once the closure has grown to ≥2× the last-folded size (with a small
+        // floor to avoid churning tiny early folds), rewrite the working matrix
+        // against the full current `crisp_set`, fold its variables out of every
+        // row (RHS absorbing the fixed-to-1 contribution), rebuild the CSC, and
+        // re-derive the folded static slack base. In pure-LP mode `root_len`
+        // stays 0, so the fold never fires.
+        let folding = self.fold_min != usize::MAX;
+        if (folding
+            && ((self.folded_len == 0 && self.root_len > 0)
+                || self.root_len >= 2 * self.folded_len.max(self.fold_min)))
+            || self.rows_added
+        {
+            let nv = crisp_set.len();
+            let nnz = problem.matrix.nnz() as u64;
+            charge_span!(
+                ticks,
+                nnz * FOLD_ALPHA + FOLD_BETA,
+                "matrix_fold",
+                items = nnz
+            );
+            self.folded_matrix.fold_below_wall_masked_into(
+                problem.matrix,
+                if folding { crisp_set } else { &[] },
+                groups.owned_rows(),
+            );
+            build_csc_into(&mut self.folded_csc, &self.folded_matrix, nv);
+            // `restore_from` does not carry `max_abs`, so refresh the static base
+            // (incl. `max_abs`) on every slack whose forcing-scan gate reads the
+            // folded rows. The residual/lhs are reset to the folded base = full
+            // closure state; the working slack is re-seeded next iteration.
+            self.root_slack.recompute_static_from(&self.folded_matrix);
+            self.slack.recompute_static_from(&self.folded_matrix);
+            self.vbase_slack.recompute_static_from(&self.folded_matrix);
+            if self.rows_added {
+                // A fold to rebuild the slack for new rows covers the closure
+                // only when folding is on; replaying it is right either way.
+                self.root_slack
+                    .rebuild_from_trail(&self.folded_csc, &self.root_trail);
+                self.rows_added = false;
+            }
+            if folding {
+                self.folded_len = self.root_len;
+            }
+            self.invalidate_virtual_base();
+        }
+
+        if ticks.budget_exceeded() {
+            return Err(StopReason::BudgetExhausted);
+        }
+
+        self.queue.clear();
+        Ok(self.root_len)
+    }
+
+    /// Apply the virtual phase to the working trail/slack (§2.1). Equivalent to
+    /// the former inline scan that, for every unfixed variable with `rc ≥ θ`,
+    /// pushed a virtual literal and `on_fix`'d the slack — but the seeded slack is
+    /// maintained incrementally (`vbase_slack`) and the working trail retains its
+    /// virtual segment. Ordinary projection iterations therefore restore the
+    /// seeded slack snapshot and patch only changed virtual assignments.
+    ///
+    /// Must be called after [`prepare_pass`](Self::prepare_pass), which removes
+    /// the propagated suffix but retains a valid virtual segment when the root
+    /// and theta epoch are unchanged. Ordinary iterations either arrive with a
+    /// dense restore already installed or patch slack alongside the trail.
+    pub(super) fn apply_virtual_seeds(
+        &mut self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        ticks: &mut TickCounter,
+        groups: &mut Propagators,
+    ) {
+        crate::trace_scope!("virtual_seeds");
+        // Bound consistency with only closure literals fixed reads no reduced
+        // cost and no theta, and a knapsack mark holds at every theta for a
+        // row whose range is still the root's. So only a grown closure clears
+        // the quiet sets: a theta change, a refold (which leaves every range
+        // alone), an added row (which starts outside the sets) or an
+        // invalidated base keeps them.
+        let closure_moved = self.vbase_rc_fixed_len != self.rc_fixed_len;
+        let rebuild =
+            closure_moved || !self.vbase_valid || self.vbase_theta.as_ref() != Some(&theta);
+        if rebuild {
+            self.rebuild_virtual_base(rc, theta, ticks, groups);
+            if closure_moved {
+                self.quiet.clear_knapsack();
+                self.quiet.clear_bc();
+            }
+        }
+
+        // Take the range of rows the closure has not seen: all of them after a
+        // fresh build, the added ones otherwise. A closure extension patches
+        // the rows it touches, and folding out a fixed variable leaves a
+        // range alone.
+        let nc = self.root_slack.num_constraints();
+        if self.root_range.len() > nc {
+            self.root_range.clear();
+        }
+        let old = self.root_range.len();
+        if old < nc {
+            self.root_range
+                .extend((old..nc).map(|i| self.root_slack.lhs_range(ConstraintId(i as u32))));
+            charge_span!(
+                ticks,
+                (nc - old) as u64 * ROOT_RANGE_ALPHA,
+                "root_range",
+                items = (nc - old) as u64
+            );
+        }
+
+        #[cfg(debug_assertions)]
+        self.assert_seeds_match_scan(rc, &theta);
+        debug_assert!(
+            self.root_range.len() == self.root_slack.num_constraints()
+                && self
+                    .root_range
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &r)| { r == self.root_slack.lhs_range(ConstraintId(i as u32)) }),
+            "root range drift"
+        );
+
+        if rebuild {
+            // Root/theta/fold changes invalidate the relationship between the
+            // working state and the old seed base, so install the rebuilt dense
+            // snapshot.
+            self.slack.restore_from(&self.vbase_slack);
+            self.slack_matches_vbase = true;
+            // Theta/root changes rebuild the complete segment. Sparse projection
+            // updates below retain it across ordinary inner iterations.
+            self.trail.truncate(self.root_len);
+            for (j_idx, &seed) in self.seed_value.iter().enumerate() {
+                match seed {
+                    1 => self.trail.push_virtual(VarId(j_idx as u32), true),
+                    2 => self.trail.push_virtual(VarId(j_idx as u32), false),
+                    _ => {}
+                }
+            }
+            self.virtual_end = self.trail.len();
+            // The dense snapshot copy plus one pass over the seed array; the
+            // entries pushed are counted by the array scan that finds them.
+            let scanned = self.seed_value.len() as u64;
+            charge_span!(
+                ticks,
+                self.slack.num_constraints() as u64 * SLACK_RESTORE_ALPHA
+                    + scanned * VSEED_APPLY_ALPHA,
+                "virtual_seeds_rebuild",
+                items = scanned
+            );
+        } else {
+            // Each change patches the trail and, when working slack has drifted
+            // from the base, one or two column fan-outs.
+            let applied = self.virtual_changes.len() as u64;
+            let mut patched_columns: u64 = 0;
+            for &j in &self.virtual_changes {
+                let seed = self.seed_value[j.0 as usize];
+                if seed == 0 {
+                    if !self.slack_matches_vbase {
+                        let old_value = self
+                            .trail
+                            .value(j)
+                            .expect("removed virtual assignment is on trail");
+                        patched_columns += self.folded_csc.degree(j);
+                        self.slack.on_unfix(&self.folded_csc, j, old_value);
+                    }
+                    self.trail
+                        .swap_remove_virtual(j, self.root_len, self.virtual_end);
+                    self.virtual_end -= 1;
+                } else if self.trail.is_fixed(j) {
+                    let new_value = seed == 1;
+                    let old_value = self
+                        .trail
+                        .value(j)
+                        .expect("updated virtual assignment is on trail");
+                    if new_value != old_value {
+                        if !self.slack_matches_vbase {
+                            patched_columns += 2 * self.folded_csc.degree(j);
+                            self.slack.on_unfix(&self.folded_csc, j, old_value);
+                            self.slack.on_fix(&self.folded_csc, j, new_value);
+                        }
+                        self.trail.update_virtual(j, new_value);
+                    }
+                } else {
+                    let new_value = seed == 1;
+                    if !self.slack_matches_vbase {
+                        patched_columns += self.folded_csc.degree(j);
+                        self.slack.on_fix(&self.folded_csc, j, new_value);
+                    }
+                    self.trail.push_virtual(j, new_value);
+                    self.virtual_end += 1;
+                }
+            }
+            self.virtual_changes.clear();
+            charge_span!(
+                ticks,
+                applied * VSEED_APPLY_ALPHA + patched_columns * FIX_COLUMN_ALPHA,
+                "virtual_seeds_apply",
+                items = applied
+            );
+        }
+
+        #[cfg(debug_assertions)]
+        self.assert_virtual_trail_matches_seeds();
+        #[cfg(debug_assertions)]
+        self.assert_seeded_rows();
+
+        // The working slack (root + seeds) must match the working trail exactly.
+        // Checked against the *folded* matrix: the crisp members remain on the
+        // working trail but are absent from the folded rows / folded RHS, so a
+        // fresh recompute from the folded matrix matches the folded slack.
+        #[cfg(debug_assertions)]
+        self.slack
+            .assert_consistent(&self.folded_matrix, &self.trail);
+    }
+
+    /// Full rebuild of the seed base from a fresh `nv` scan.
+    pub(super) fn rebuild_virtual_base(
+        &mut self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        ticks: &mut TickCounter,
+        groups: &mut Propagators,
+    ) {
+        crate::trace_scope!("virtual_base_rebuild");
+        self.virtual_changes.clear();
+        self.vbase_slack.restore_from(&self.root_slack);
+        self.seed_value.iter_mut().for_each(|s| *s = 0);
+        let nv = self.seed_value.len();
+        // Four shapes here, priced separately because their ratio moves with
+        // the instance: a dense snapshot copy over constraints, a scan over
+        // every variable, the column fan-out of the seeds that land, and a
+        // dense range comparison over constraints for the seeded rows.
+        let nc = self.vbase_slack.num_constraints() as u64;
+        self.seeded_rows.clear();
+        self.seeded_rows.grow(nc as usize);
+        let mut seeded_columns: u64 = 0;
+        for j_idx in 0..nv {
+            let j = VarId(j_idx as u32);
+            if let Some(v) = virtual_seed_value(&self.root_trail, rc, theta, j) {
+                self.seed_value[j_idx] = if v { SEED_ONE } else { SEED_ZERO };
+                seeded_columns += self.folded_csc.degree(j);
+                self.vbase_slack.on_fix(&self.folded_csc, j, v);
+            }
+        }
+        // A sequential pass over the ranges instead of a second walk of every
+        // seeded column, whose per-row writes land at random.
+        let compared = if seeded_columns > 0 { nc } else { 0 };
+        if compared > 0 {
+            let (vbase, root) = (&self.vbase_slack, &self.root_slack);
+            for (w, word) in self.seeded_rows.as_mut_slice().iter_mut().enumerate() {
+                let lo = w * BLOCK_BITS;
+                let hi = (lo + BLOCK_BITS).min(nc as usize);
+                let mut bits: fixedbitset::Block = 0;
+                for i in lo..hi {
+                    let c = ConstraintId(i as u32);
+                    bits |= fixedbitset::Block::from(vbase.lhs_range(c) != root.lhs_range(c))
+                        << (i - lo);
+                }
+                *word = bits;
+            }
+        }
+        charge_span!(
+            ticks,
+            nc * SLACK_RESTORE_ALPHA
+                + nv as u64 * VSEED_EVAL_ALPHA
+                + seeded_columns * FIX_COLUMN_ALPHA
+                + compared * SEEDED_ROW_SCAN_ALPHA,
+            "virtual_base_rebuild",
+            items = nv as u64
+        );
+        if !groups.is_empty() {
+            groups.rebuild_base(&self.root_trail, &self.seed_value, ticks);
+        }
+        {
+            crate::trace_scope!("le_allowance_rebuild");
+            let rows = self.le_span.len() as u64;
+            let mut priced = 0u64;
+            for i in 0..self.le_allowance.len() {
+                let c = ConstraintId(i as u32);
+                if !self.le_suppressed && self.le_span[i] > 0 && rc.rc_slack(c) > azero() {
+                    priced += 1;
+                }
+                self.le_allowance[i] = self.allowance_of(rc, theta, c);
+                self.quiet
+                    .le_rows
+                    .set(i, self.le_allowance[i] != NO_LE_SIDE);
+            }
+            charge_span!(
+                ticks,
+                rows * LE_ALLOWANCE_SCAN_ALPHA,
+                "le_allowance_scan",
+                items = rows
+            );
+            charge_span!(
+                ticks,
+                priced * LE_ALLOWANCE_EVAL_ALPHA,
+                "le_allowance_eval",
+                items = priced
+            );
+        }
+        self.vbase_valid = true;
+        self.vbase_theta = Some(theta);
+        self.vbase_rc_fixed_len = self.rc_fixed_len;
+    }
+
+    /// Patch the seed base for the variables an EPT step dirtied. An EPT changes
+    /// `rc` only for `dir.dirty_vars()`, so only those can change virtual status
+    /// (validated by `assert_seeds_match_scan` in debug builds).
+    pub(super) fn update_virtual_base_dirty(
+        &mut self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        dirty: &[VarId],
+        dirty_rows: &[ConstraintId],
+        ticks: &mut TickCounter,
+        groups: &mut Propagators,
+    ) {
+        crate::trace_scope!("virtual_base_update");
+        // Only a grown closure empties `quiet.knapsack`; a stale base or a
+        // theta change keeps it. So the rows this projection touched leave it
+        // whatever happens to the base.
+        self.wake_projected_rows(dirty, dirty_rows, ticks);
+        // If the base is stale for any other reason, skip — the next
+        // `apply_virtual_seeds` will rebuild it from scratch. Charged after the
+        // gate: an early return here evaluates no seed at all.
+        if !self.vbase_valid || self.vbase_rc_fixed_len != self.rc_fixed_len {
+            return;
+        }
+        if self.vbase_theta.as_ref() != Some(&theta) {
+            return;
+        }
+        let mut patched_columns: u64 = 0;
+        let mut counted_columns: u64 = 0;
+        self.group_changes.clear();
+        for &j in dirty {
+            let new = match virtual_seed_value(&self.root_trail, rc, theta, j) {
+                Some(true) => SEED_ONE,
+                Some(false) => SEED_ZERO,
+                None => 0,
+            };
+            let old = self.seed_value[j.0 as usize];
+            if new == old {
+                continue;
+            }
+            if old != 0 {
+                patched_columns += self.folded_csc.degree(j);
+                self.vbase_slack.on_unfix(&self.folded_csc, j, old == 1);
+            }
+            if new != 0 {
+                patched_columns += self.folded_csc.degree(j);
+                self.vbase_slack.on_fix(&self.folded_csc, j, new == 1);
+            }
+            // A seed that only changes value stays in its rows.
+            if (old == 0) != (new == 0) {
+                counted_columns += self.folded_csc.degree(j);
+                for c in self.folded_csc.constraints_of(j) {
+                    let seeded =
+                        new != 0 || self.vbase_slack.lhs_range(c) != self.root_slack.lhs_range(c);
+                    self.seeded_rows.set(c.0 as usize, seeded);
+                }
+            }
+            self.seed_value[j.0 as usize] = new;
+            self.virtual_changes.push(j);
+            self.group_changes.push((j, old));
+        }
+        let evaluated = dirty.len() as u64;
+        charge_span!(
+            ticks,
+            evaluated * VSEED_PATCH_ALPHA
+                + patched_columns * FIX_COLUMN_ALPHA
+                + counted_columns * SEED_ROW_COUNT_ALPHA,
+            "virtual_base_update",
+            items = evaluated
+        );
+        groups.patch_base(
+            &self.group_changes,
+            &self.root_trail,
+            &self.seed_value,
+            ticks,
+        );
+        {
+            crate::trace_scope!("le_allowance_patch");
+            for &c in dirty_rows {
+                // A row learned in this pass joins the per-row state at the
+                // next one, which rebuilds the base.
+                if c.0 as usize >= self.le_span.len() {
+                    continue;
+                }
+                self.le_allowance[c.0 as usize] = self.allowance_of(rc, theta, c);
+                self.quiet
+                    .le_rows
+                    .set(c.0 as usize, self.le_allowance[c.0 as usize] != NO_LE_SIDE);
+            }
+            let rows = dirty_rows.len() as u64;
+            charge_span!(
+                ticks,
+                rows * LE_ALLOWANCE_PATCH_ALPHA + LE_ALLOWANCE_PATCH_BETA,
+                "le_allowance_patch",
+                items = rows
+            );
+        }
+    }
+
+    /// The `≤`-side allowance of row `c` at `theta`, or [`NO_LE_SIDE`] while
+    /// the `≤` sides are suppressed.
+    pub(super) fn allowance_of(
+        &self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        c: ConstraintId,
+    ) -> i64 {
+        if self.le_suppressed {
+            return NO_LE_SIDE;
+        }
+        le_allowance_at(rc.rc_slack(c), theta, self.le_span[c.0 as usize])
+    }
+
+    /// Switch off every `≤` side until [`Self::clear_le_suppression`]. Returns
+    /// whether any side was still on.
+    pub(super) fn suppress_le_sides(&mut self) -> bool {
+        self.le_suppressed = true;
+        let mut any = false;
+        for allowance in &mut self.le_allowance {
+            any |= *allowance != NO_LE_SIDE;
+            *allowance = NO_LE_SIDE;
+        }
+        any
+    }
+
+    /// Switch the `≤` sides back on. The allowances are recomputed by the
+    /// seed-base rebuild that the next theta triggers.
+    pub(super) fn clear_le_suppression(&mut self) {
+        self.le_suppressed = false;
+    }
+
+    /// Take the rows a projection touched out of `quiet.knapsack`. The
+    /// projection moved the reduced costs of `dirty` and the multipliers of
+    /// `dirty_rows`, so every row they touch may now force through its
+    /// knapsack. Every applied projection must pass through here, including
+    /// one that ends the run: the quiet set outlives a restart.
+    pub(super) fn wake_projected_rows(
+        &mut self,
+        dirty: &[VarId],
+        dirty_rows: &[ConstraintId],
+        ticks: &mut TickCounter,
+    ) {
+        crate::trace_scope!("quiet_wake");
+        if !self.quiet.knapsack_runs {
+            return;
+        }
+        let mut entries: u64 = 0;
+        for &j in dirty {
+            for c in self.folded_csc.constraints_of(j) {
+                self.quiet.wake_knapsack(c);
+            }
+            entries += self.folded_csc.degree(j);
+        }
+        for &c in dirty_rows {
+            if (c.0 as usize) < self.quiet.knapsack.len() {
+                self.quiet.wake_knapsack(c);
+            }
+        }
+        charge_span!(
+            ticks,
+            entries * QUIET_WAKE_ALPHA,
+            "quiet_wake",
+            items = entries
+        );
+    }
+
+    /// Wake every row: a perturbation moved reduced costs throughout.
+    pub(super) fn wake_all_rows(&mut self) {
+        self.quiet.clear_knapsack();
+    }
+
+    /// Force a full seed-base rebuild on the next pass (used after an EPT abandon,
+    /// which can change `rc`/rounding-zero state outside the step's dirty set).
+    pub(super) fn invalidate_virtual_base(&mut self) {
+        self.vbase_valid = false;
+    }
+
+    /// Borrow the working trail/slack and the folded matrix/CSC for propagation.
+    /// The propagation gather reads the folded matrix; conflict analysis / EPT
+    /// keep the original (`problem.matrix`) — see the VAC loop body.
+    pub(super) fn working(
+        &mut self,
+    ) -> (
+        &mut Trail,
+        &mut ConstraintSlack,
+        &ConstraintMatrix,
+        &VariableIndex,
+        &mut QuietRows,
+        &[i64],
+        RootSlack<'_>,
+        &FixedBitSet,
+    ) {
+        (
+            &mut self.trail,
+            &mut self.slack,
+            &self.folded_matrix,
+            &self.folded_csc,
+            &mut self.quiet,
+            &self.le_allowance,
+            RootSlack {
+                slack: &self.root_slack,
+                range: &self.root_range,
+            },
+            &self.seeded_rows,
+        )
+    }
+
+    /// Debug-only: assert the incrementally-maintained seed set equals a fresh
+    /// scan, catching any drift in `update_virtual_base_dirty`.
+    #[cfg(debug_assertions)]
+    pub(super) fn assert_seeds_match_scan(&self, rc: &ReducedCosts, theta: &ActiveScalar) {
+        let nv = self.seed_value.len();
+        for j_idx in 0..nv {
+            let j = VarId(j_idx as u32);
+            let expect = match virtual_seed_value(&self.root_trail, rc, *theta, j) {
+                Some(true) => SEED_ONE,
+                Some(false) => SEED_ZERO,
+                None => 0,
+            };
+            debug_assert_eq!(
+                self.seed_value[j_idx], expect,
+                "virtual seed drift at {j:?} (theta={theta})"
+            );
+        }
+        for (i, &allowance) in self.le_allowance.iter().enumerate() {
+            let c = ConstraintId(i as u32);
+            debug_assert_eq!(
+                allowance,
+                self.allowance_of(rc, *theta, c),
+                "le allowance drift at {c:?} (theta={theta})"
+            );
+        }
+    }
+
+    /// Debug-only: assert the seeded rows are those a fresh count finds.
+    #[cfg(debug_assertions)]
+    pub(super) fn assert_seeded_rows(&self) {
+        let mut count = vec![0u32; self.vbase_slack.num_constraints()];
+        for (j_idx, &seed) in self.seed_value.iter().enumerate() {
+            if seed != 0 {
+                for c in self.folded_csc.constraints_of(VarId(j_idx as u32)) {
+                    count[c.0 as usize] += 1;
+                }
+            }
+        }
+        for (i, &n) in count.iter().enumerate() {
+            assert_eq!(
+                self.seeded_rows.contains(i),
+                n > 0,
+                "seeded-row set drift at {i}"
+            );
+        }
+    }
+
+    /// Validate the sparse trail patch against the dense seed representation.
+    #[cfg(debug_assertions)]
+    pub(super) fn assert_virtual_trail_matches_seeds(&self) {
+        assert_eq!(self.trail.len(), self.virtual_end);
+        for (j_idx, &seed) in self.seed_value.iter().enumerate() {
+            let j = VarId(j_idx as u32);
+            if self.root_trail.is_fixed(j) {
+                continue;
+            }
+            match seed {
+                0 => assert!(!self.trail.is_fixed(j), "stale virtual assignment at {j:?}"),
+                1 | 2 => {
+                    let pos = self
+                        .trail
+                        .position(j)
+                        .unwrap_or_else(|| panic!("missing virtual assignment at {j:?}"));
+                    assert!((self.root_len..self.virtual_end).contains(&pos));
+                    assert_eq!(self.trail.value(j), Some(seed == 1));
+                    assert!(matches!(self.trail.reason(j), Reason::Virtual));
+                }
+                _ => unreachable!("invalid virtual seed encoding"),
+            }
+        }
+    }
+}
+
+/// The virtual-phase decision for variable `j`: `Some(true)`/`Some(false)` to fix
+/// it to 1/0, or `None` to leave it unfixed. Mirrors the former inline scan:
+/// variables already fixed by the root closure are skipped, rounding-zero
+/// variables are skipped, otherwise `rc0 ≥ θ → 1`, else `rc1 ≥ θ → 0`.
+#[inline]
+pub(super) fn virtual_seed_value(
+    root_trail: &Trail,
+    rc: &ReducedCosts,
+    theta: ActiveScalar,
+    j: VarId,
+) -> Option<bool> {
+    if root_trail.is_fixed(j) || rc.rounding_zero(j) {
+        return None;
+    }
+    if rc.rc0(j) >= theta {
+        Some(true)
+    } else if rc.rc1(j) >= theta {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Verify the dual invariants of the current reduced-cost state; panics on any
+/// violation. The identity is checked after every EPT step and F∅IC pass (and
+/// once more at convergence), not just at termination.
+///
+/// Derived fixing rows are included explicitly, so the identity holds with
+/// reduced-cost fixing and bound-consistency forcing enabled as well as in the
+/// raw LP mode.
+///
+/// Checks:
+/// 1. **Dual feasibility**: `Σ_i rc_slack[i] * a_{ij} = rc_signed[j] + obj[j]`
+///    for every variable j.
+/// 2. **Bound correctness**: `delta_zero = Σ_i rc_slack[i] * b_i − Σ_j rc0(j)
+///    − Σ_j min(obj[j], 0)`.
+/// 3. **Dual sign**: `rc_slack[i] ≥ 0` for every inequality constraint.
+///
+/// Uses `BigRational` for accumulation to avoid i64 overflow in the sums.
+/// Whether the bound moved since `entry`, but by no more than `tolerance`.
+///
+/// This is the convergence test. A step that gains nothing is not convergence —
+/// the schedule has other reasons to take a zero-gain step, and lowering theta
+/// is its answer to them. A step that gains a little is the tail of a bound
+/// approaching a value it will never quite reach, which is both the point at
+/// which further work stops being worth its cost and the point at which an
+/// exact backend starts running out of significand to express the next
+/// increment in.
+///
+/// A difference the comparison arithmetic cannot express counts as real
+/// progress: this is a stopping rule for a converging bound, not another way
+/// for arithmetic to end a solve.
+/// The `≤`-side allowance of an inequality row with multiplier `p` at threshold
+/// `theta`: the largest `u` with `u * p < theta`. Each unit by which the row's
+/// left-hand side exceeds its right-hand side costs `p`, so `u + 1` units cost
+/// at least theta and are ruled out, as a value whose reduced cost reaches
+/// theta is. [`NO_LE_SIDE`] when nothing is ruled out: a zero multiplier, or an
+/// allowance of at least `span`, the most the row can be exceeded by. Also when
+/// the quotient cannot be formed, which only forgoes deductions.
+pub(super) fn le_allowance_at(p: ActiveScalar, theta: ActiveScalar, span: i64) -> i64 {
+    use std::cmp::Ordering::Less;
+    if span <= 0 || p <= azero() {
+        return NO_LE_SIDE;
+    }
+    // `n = ceil(theta / p)`, the fewest units that cost at least theta.
+    let mut n: i64 = if p.cmp_scaled(1, theta, 1) != Less {
+        1
+    } else {
+        let Some(q) = theta.quotient(p) else {
+            return NO_LE_SIDE;
+        };
+        let approx = ActiveScalar::quotient_approx(q);
+        if approx.partial_cmp(&(span as f64 + 2.0)) != Some(Less) {
+            return NO_LE_SIDE;
+        }
+        // Within a few ulps; the exact comparisons below settle the rest.
+        (approx.ceil() as i64).max(1)
+    };
+    while n > 1 && p.cmp_scaled(n - 1, theta, 1) != Less {
+        n -= 1;
+    }
+    while p.cmp_scaled(n, theta, 1) == Less {
+        n += 1;
+    }
+    let u = n - 1;
+    if u >= span { NO_LE_SIDE } else { u }
+}

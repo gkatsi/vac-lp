@@ -1,0 +1,193 @@
+//! Option structs and defaults for the main loop.
+
+use super::*;
+
+/// Default geometric-fold floor (see [`RootClosureCache::fold_min`]).
+pub const DEFAULT_FOLD_MIN: usize = 64;
+
+/// Default convergence tolerance, `2^-20`.
+///
+/// Two things are measured against it: the variable-fixing threshold theta,
+/// which stops the loop once it falls this low, and the bound gained by a theta
+/// level, which stops the loop once a level gains no more than this.
+///
+/// A power of two rather than a round decimal, so the value is exact in both
+/// scalar backends. It is also far below the granularity that can matter: the
+/// bound is consumed as `ceil(delta_zero)`, so refining it by `2^-20` cannot
+/// change what a caller sees unless it crosses an integer, and a level gaining
+/// that little is not about to cross one.
+pub const DEFAULT_TOLERANCE: Rational = Rational::new_raw(1, 1 << 20);
+
+/// Rerunning the theta schedule from its initial level once a run of it ends.
+///
+/// Lowering theta leaves the coarse levels behind, but the dual moves made at
+/// the fine levels can open new progress at the coarse ones. A restart runs the
+/// schedule again from the top, and repeats while each run raises the bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestartOptions {
+    /// Restart only after a run that raised the bound by more than this.
+    /// `None` uses the convergence tolerance.
+    pub min_gain: Option<Rational>,
+    /// A restarted run that has used this percentage of the ticks spent
+    /// before it without raising the bound is abandoned, and the solve ends.
+    pub budget_percent: u32,
+    /// The solve ends once it has used this multiple of the ticks the first
+    /// run took, however much the restarts are still gaining. `None` lets
+    /// restarts continue while each run gains more than `min_gain`.
+    pub max_ratio: Option<u32>,
+}
+
+/// Default for [`RestartOptions::budget_percent`].
+pub const DEFAULT_RESTART_BUDGET_PERCENT: u32 = 30;
+
+/// Default for [`RestartOptions::max_ratio`].
+pub const DEFAULT_RESTART_MAX_RATIO: u32 = 5;
+
+/// Default restart policy: on, with the gain measured against the
+/// convergence tolerance, a 30% tick budget for each restarted run, and the
+/// whole solve capped at 5 times the ticks of the first run.
+pub const DEFAULT_RESTART: Option<RestartOptions> = Some(RestartOptions {
+    min_gain: None,
+    budget_percent: DEFAULT_RESTART_BUDGET_PERCENT,
+    max_ratio: Some(DEFAULT_RESTART_MAX_RATIO),
+});
+
+/// Default for [`ScheduleOptions::theta_divisor`]: theta halves.
+pub const DEFAULT_THETA_DIVISOR: i64 = 2;
+
+/// How the theta schedule descends and when it ends: the factor theta falls
+/// by, the convergence tolerance, and whether and how it is rerun from the top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduleOptions {
+    /// A theta level that fixes nothing new is followed by one at
+    /// `min(theta / theta_divisor, largest rc below theta)`. A larger divisor
+    /// visits fewer levels. Values below 2 are read as 2. With the dyadic
+    /// backend a divisor that is not a power of two leaves theta to the rc
+    /// jump whenever the quotient is not representable.
+    pub theta_divisor: i64,
+    /// See [`DEFAULT_TOLERANCE`].
+    pub tolerance: Rational,
+    /// `None` runs the schedule once.
+    pub restart: Option<RestartOptions>,
+    /// `None` ends the solve where the restarts end it.
+    pub perturb: Option<PerturbOptions>,
+}
+
+impl Default for ScheduleOptions {
+    fn default() -> Self {
+        Self {
+            theta_divisor: DEFAULT_THETA_DIVISOR,
+            tolerance: DEFAULT_TOLERANCE,
+            restart: DEFAULT_RESTART,
+            perturb: None,
+        }
+    }
+}
+
+/// How a perturbation moves the dual solution off the fixpoint the restarts
+/// ended at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerturbMode {
+    /// Halve the multipliers of rows taken in random order, until the bound
+    /// has fallen by [`PerturbOptions::loss_ppm`].
+    Random,
+    /// Round every row multiplier down to a multiple of
+    /// `2^-`[`PerturbOptions::grid_bits`], which puts the reduced costs on
+    /// the same grid and so shortens their significands.
+    Round,
+    /// `Round`, then `Random`.
+    Both,
+}
+
+/// Perturbation on stall: where the restarts would end the solve, keep the
+/// dual solution if it is the best so far, move off it by a step that may
+/// lower the bound, and run the schedule again from there. The solve reports
+/// the best dual solution it reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PerturbOptions {
+    /// Perturbations per solve.
+    pub tries: u32,
+    pub mode: PerturbMode,
+    /// The random move stops once the bound has fallen by this many parts
+    /// per million of `max(|bound|, 1)`.
+    pub loss_ppm: u32,
+    /// The grid of the rounding move.
+    pub grid_bits: u32,
+    /// Seed of the random move's row order.
+    pub seed: u64,
+    /// Perturbation at every theta level: where a level ends, the random move,
+    /// each row's multiplier moved by at most theta and the move stopped
+    /// once the bound has fallen by this percentage of theta. `None` leaves
+    /// the levels alone. Independent of `tries`.
+    pub level_loss_pct: Option<u32>,
+    /// From the second stall on, move to the midpoint of the dual solution
+    /// reached and the best other one instead of perturbing (the move falls
+    /// back to perturbation where the two coincide).
+    pub average: bool,
+}
+
+/// Which optional propagation steps the main loop runs. The knapsack step is
+/// off by default; the others are on, and turning one off is a measurement
+/// switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PropagationOptions {
+    /// The knapsack step of propagation (§7.2).
+    pub knapsack: bool,
+    /// Guided replay of the previous iteration's productive propagator calls.
+    pub replay: bool,
+    /// When integer conflict analysis learns cutting planes (§9.5).
+    pub cuts: CutMode,
+    /// Whether it also learns a row whose derivation rounds nothing, a
+    /// non-negative combination of the model's rows that the LP implies.
+    pub linear_cuts: bool,
+    /// Whether learned rows propagate after the model's rows and the groups,
+    /// except the row just learned, which propagates first in the pass that
+    /// follows it.
+    pub learned_last: bool,
+    /// Whether the enqueue scan skips rows known quiet (§7.2). Off, every row
+    /// is scheduled every pass; a quiet row deduces nothing, but rows queued
+    /// at the scan run earlier than a fixing would have queued them, so the
+    /// trajectory can differ. A measurement and checking switch.
+    pub quiet_rows: bool,
+    /// A seed for the varied order of the queue, or `None` to keep the scan's
+    /// order throughout. In the varied order the instances a pass starts with
+    /// are shuffled within each queue level, and so are the knapsack offers;
+    /// the levels keep their order. It moves the trajectory, not what a pass
+    /// can deduce. Which passes use it is `queue_vary_on_stall`'s choice.
+    pub queue_seed: Option<u64>,
+    /// With a seed, pop a random pending instance of the lowest level at
+    /// every step rather than shuffling the pass's queue once.
+    pub queue_random_pick: bool,
+    /// With a seed, choose pass by pass between the default order and the
+    /// varied one (shuffled, or random picks), greedily by the bound each
+    /// gained per tick (`queue::OrderChoice`).
+    pub queue_adaptive: bool,
+    /// With a seed, keep the default order until the restarts would end the
+    /// solve, then restart once more and run every later pass in the varied
+    /// order. On by default; off, every pass is varied.
+    pub queue_vary_on_stall: bool,
+}
+
+/// The default seed of the varied queue order (`PropagationOptions::queue_seed`).
+/// The default order runs until the restarts stall, and the varied order
+/// after that: on PB25 and MaxSAT 2024 this raised the bound on 78 of 460
+/// instances whose bound depends on the order and lowered none, at 12% more
+/// ticks (geometric mean; NOTEBOOK.md).
+pub const DEFAULT_QUEUE_SEED: u64 = 1;
+
+impl Default for PropagationOptions {
+    fn default() -> Self {
+        Self {
+            knapsack: false,
+            replay: true,
+            cuts: CutMode::Off,
+            linear_cuts: true,
+            learned_last: true,
+            quiet_rows: true,
+            queue_seed: Some(DEFAULT_QUEUE_SEED),
+            queue_random_pick: false,
+            queue_adaptive: false,
+            queue_vary_on_stall: true,
+        }
+    }
+}

@@ -1,0 +1,2291 @@
+//! VAC algorithm: F∅IC preprocessing and full VAC loop (§2.2, §2.3a).
+//!
+//! This module exposes the low-level [`vac`] entry point used by the higher
+//! level [`crate::solver::Solver`]. Direct callers are responsible for
+//! supplying a normalized Boolean LP model, including the canonical domain
+//! rows `x >= 0` and `-x >= -1` for every Boolean variable.
+
+use std::io::{self, Write};
+
+use num_traits::{Signed, Zero};
+
+#[allow(unused_imports)]
+use crate::charge_span;
+use crate::conflict::{
+    ConflictAnalysisResult, ConflictBuffers, ConflictContext, Direction,
+    analyze_conflict_with_buffers,
+};
+use crate::constraint_slack::ConstraintSlack;
+use crate::cuts::{
+    CutBuffers, CutContext, CutMode, CutRow, LearnedKind, LearnedRows, LoggedRow, analyze_integer,
+    learn_cut, veripb_row,
+};
+use crate::dyadic::Dyadic;
+use crate::ept::EptStepResult;
+use crate::ept::{
+    EptBuffers, apply_ept_with_buffers, apply_prepared_headroom_capped_effects,
+    compute_step_size_with_buffers, prepare_headroom_capped_effects, rounding_offenders,
+    step_size_from_structural,
+};
+use crate::knapsack::{KnapsackBuffers, KnapsackVar, solve_knapsack_with_buffers};
+use crate::model::{ConstraintId, Problem, VarId};
+use crate::propagation::{
+    ConflictKind, NO_LE_SIDE, PropResult, PropagationBuffers, PropagationContext, RowPart, Side,
+    bc_prop, cancel_bc, enqueue_bc, enqueue_bc_le, enqueue_foic, enqueue_knapsack,
+    knapsack_offer_is_pointless, knapsack_prop, propagate_bounds_side,
+    propagate_bounds_split_with_buffers, propagate_constraint_with_buffers,
+    propagate_knapsack_split_with_buffers, row_prop, row_queue,
+};
+use crate::propagator::{Io, Propagators, SEED_ONE, SEED_ZERO};
+use crate::queue::PropQueue;
+use crate::rational::Rational;
+use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
+use crate::reduced_costs::ReducedCosts;
+use crate::scalar::{ActiveScalar, Scalar};
+use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
+use crate::stamp::StampSet;
+use crate::ticks::{
+    TickCounter,
+    costs::{
+        BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA,
+        ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA, ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA,
+        F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA,
+        LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA,
+        PERTURB_AVERAGE_ALPHA, PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA, PERTURB_SCAN_ALPHA,
+        QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA,
+        RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA,
+        ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA,
+        SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
+        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+    },
+};
+use crate::trail::{Entry, PropagationKind, Reason, Trail};
+use fixedbitset::FixedBitSet;
+
+mod cert;
+mod closure;
+mod foic;
+mod options;
+mod perturb;
+mod prooflog_emit;
+mod rc_fix;
+mod replay;
+mod root_cache;
+mod verify;
+
+pub use cert::*;
+use closure::*;
+pub use foic::*;
+pub use options::*;
+use perturb::*;
+pub use prooflog_emit::*;
+use rc_fix::*;
+use replay::*;
+use root_cache::*;
+use verify::*;
+
+/// Progress event emitted by [`vac`] and [`foic`].
+pub enum VacEvent {
+    /// An F∅IC pass completed and improved the bound.
+    Foic {
+        bound: Rational,
+        ticks: u64,
+        num_fixed: usize,
+    },
+    /// An EPT step was applied inside the VAC inner loop.
+    Step {
+        bound: Rational,
+        theta: Rational,
+        ticks: u64,
+        num_fixed: usize,
+    },
+    /// A VAC outer theta-level pass completed.
+    Theta {
+        bound: Rational,
+        theta: Rational,
+        ticks: u64,
+        num_fixed: usize,
+    },
+}
+
+/// How the solver established infeasibility. This distinguishes a proof we
+/// actually derived from one we merely suspect exists — it decides whether
+/// `write_prooflog` can emit a faithful refutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfeasibilitySource {
+    /// A bound-consistency (closure) conflict: a chain of unit propagations from
+    /// the fixings to a contradiction. This is a genuine unit-propagation proof,
+    /// faithfully replayable by VeriPB's reverse unit propagation (RUP ⊇ our BC).
+    BoundConsistency,
+    /// An elementary-projection (LP) conflict: the step-size computation returned
+    /// infeasible. The refutation is a Farkas dual-ray living in the transient
+    /// conflict direction, which RUP cannot replay — not emittable as `rup`.
+    ElementaryProjection,
+    /// The bound exceeds the largest objective value over the box, `Σ_j
+    /// max(c_j, 0)`: the current multipliers prove that no 0/1 point is
+    /// feasible. The proof derives the lower bound and refutes it by `rup`.
+    ObjectiveBox,
+}
+
+/// Why `vac` stopped.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The problem is VAC-consistent (no further improvement found at ε level).
+    VACConsistent,
+    /// The problem is infeasible; the source records which reasoning found it (a
+    /// closure propagation conflict, or an elementary-projection LP conflict).
+    Infeasible(InfeasibilitySource),
+    /// Tick budget was exhausted.
+    BudgetExhausted,
+    /// Conflict analysis learned a row (§9.5); the caller adds it to the model
+    /// and solves again.
+    Learned,
+}
+
+/// Why a run of the theta schedule ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    /// No run ended: the solve stopped inside one (tick budget, infeasibility)
+    /// or never entered the schedule.
+    #[default]
+    None,
+    /// Theta fell below the convergence tolerance.
+    ThetaFloor,
+    /// A step or a theta level gained no more than the tolerance.
+    Tolerance,
+    /// No reduced cost was left below theta to lower it to.
+    NoReducedCost,
+    /// A restarted run used its tick budget without raising the bound.
+    Abandoned,
+    /// The restarts reached [`RestartOptions::max_ratio`].
+    Capped,
+}
+
+impl RunEnd {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RunEnd::None => "none",
+            RunEnd::ThetaFloor => "theta-floor",
+            RunEnd::Tolerance => "tolerance",
+            RunEnd::NoReducedCost => "no-reduced-cost",
+            RunEnd::Abandoned => "abandoned",
+            RunEnd::Capped => "capped",
+        }
+    }
+}
+
+/// Aggregate counters from a single VAC solve.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct VacStats {
+    /// Number of improving F∅IC passes.
+    pub foic_passes: u64,
+    /// Times the root closure was extended with the reduced-cost fixings F∅IC
+    /// made, and F∅IC resumed on the rows over the new closure literals.
+    pub root_closure_rounds: u64,
+    /// Number of completed VAC theta-level iterations.
+    pub theta_levels: u64,
+    /// Number of theta levels that ended the loop by gaining no more than the
+    /// convergence tolerance. At most one per run of the theta schedule.
+    pub tolerance_stops: u64,
+    /// Passes run in the varied queue order, and in the default order, under
+    /// `--queue-adaptive`.
+    pub queue_varied_passes: u64,
+    pub queue_default_passes: u64,
+    /// Restarts made by `--queue-vary-on-stall` switching to the varied order.
+    pub queue_stall_switches: u64,
+    /// Perturbations made ([`PerturbOptions`]), rows they moved, runs after
+    /// one that ended above the best bound before it, and whether the solve
+    /// reports a dual solution kept from before the last perturbation.
+    pub perturbations: u64,
+    pub perturb_rows: u64,
+    pub perturb_new_best: u64,
+    pub perturb_restored: bool,
+    /// Stalls that moved to the midpoint of two dual solutions.
+    pub perturb_averages: u64,
+    /// Theta levels that ended with a perturbation
+    /// ([`PerturbOptions::level_loss_pct`]).
+    pub level_perturbations: u64,
+    /// Times the theta schedule was rerun from its initial level.
+    pub restarts: u64,
+    /// Restarted runs abandoned for using their tick budget without raising
+    /// the bound. At most one per solve.
+    pub abandoned_restarts: u64,
+    /// Whether the restarts ended at [`RestartOptions::max_ratio`].
+    pub restart_capped: bool,
+    /// Why the last run of the theta schedule ended. Whether a restart then
+    /// followed is in `restarts`.
+    pub last_run_end: RunEnd,
+    /// Number of conflict analyses attempted inside VAC.
+    pub conflict_analyses: u64,
+    /// Rows learned by integer conflict analysis (§9.5).
+    pub learned_rows: u64,
+    /// Learned rows by kind, indexed by the bits of `cuts::LearnedKind`.
+    pub learned_kinds: [u64; 8],
+    /// Conflicts on the row learned last, and on an older learned row.
+    pub conflicts_on_new_row: u64,
+    pub conflicts_on_old_row: u64,
+    /// Learned rows used as reasons in LP and in integer conflict analysis.
+    pub learned_reasons_lp: u64,
+    pub learned_reasons_cuts: u64,
+    /// Number of successful EPT steps applied.
+    pub ept_steps: u64,
+    /// Number of EPT attempts abandoned because of rounding offenders.
+    pub blocked_epts: u64,
+    /// Number of directions discarded before applying any EPT.
+    pub discarded_directions: u64,
+    /// Of the `ept_steps` applied, how many used a step size `k` that is **not**
+    /// dyadic-representable — i.e. how many steps a dyadic `{base,exp}` backend
+    /// would have had to coarsen (round down) rather than take exactly. Pure
+    /// instrumentation for the scalar-backend study; does not affect the solve.
+    pub nondyadic_steps: u64,
+    /// Propagated literals eliminated during conflict analysis.
+    pub conflict_resolutions: u64,
+    /// Of those, the ones whose multiplier was rounded (dyadic backend).
+    pub conflict_rounded_resolutions: u64,
+    /// Conflict analyses that returned a valid direction.
+    pub conflict_selected_directions: u64,
+    /// Total nonzero variable coefficients in selected conflict directions.
+    pub conflict_direction_vars: u64,
+    /// Total nonzero constraint-row coefficients in selected conflict directions.
+    pub conflict_direction_rows: u64,
+    /// How conflict analysis chose between its pre-resolution and resolved
+    /// candidate directions.
+    pub candidates: crate::conflict::CandidateStats,
+    /// Projection iterations that attempted guided propagation replay.
+    pub replay_attempts: u64,
+    /// Propagator batches invoked during guided replay.
+    pub replay_calls: u64,
+    /// Replayed propagator calls that produced at least one new literal.
+    pub replay_productive_calls: u64,
+    /// Replayed propagator calls that produced no literal and no conflict.
+    pub replay_unproductive_calls: u64,
+    /// Longest consecutive run of unproductive replay calls.
+    pub replay_longest_unproductive_streak: u64,
+    /// Old batches reproduced completely under the new state.
+    pub replay_reproduced_batches: u64,
+    /// Old literals covered by completely reproduced batches.
+    pub replay_reproduced_literals: u64,
+    /// Additional literals produced beyond the saved batch.
+    pub replay_extra_literals: u64,
+    /// Old batches that were not reproduced by their saved propagator call.
+    pub replay_failures: u64,
+    /// Conflicts found directly by a replayed propagator.
+    pub replay_conflicts: u64,
+    /// Propagator calls made by ordinary FIFO queue draining.
+    pub ordinary_propagator_calls: u64,
+    /// Rows derived from nested supports (ALGORITHM.md §7.6).
+    pub nested: crate::nested::NestedStats,
+    /// Learned rows propagated in slack form.
+    pub slack_rows: crate::slack_rows::SlackRowStats,
+}
+
+/// Check a single variable for a reduced-cost fixing opportunity.
+/// If `delta_zero + rc[j][v] >= ub`, appends the fixing to `list` and `set`. O(1).
+/// Lift a stored `ActiveScalar` dual value into exact `Rational` for the VAC
+/// loop's decision arithmetic (identity for the `Rational` backend; exact
+/// dyadic→rational widening for `Dyadic`). See the analogous helper in `ept`.
+#[inline]
+fn to_r(x: ActiveScalar) -> Rational {
+    x.to_rational()
+        .expect("active scalar value fits in Ratio<i64>")
+}
+
+/// `Σ_j |c_j|`, the largest value `δ_∅` can take while some 0/1 point is
+/// feasible: the objective is at most `Σ_j max(c_j, 0)` over the box, and the
+/// reported bound is `δ_∅ + Σ_j min(c_j, 0)`. `None` when the sum overflows.
+pub(crate) fn objective_box(obj: &[i64]) -> Option<ActiveScalar> {
+    obj.iter()
+        .try_fold(0i64, |acc, &c| acc.checked_add(c.checked_abs()?))
+        .map(<ActiveScalar as Scalar>::from_int)
+}
+
+/// Whether `δ_∅` has passed [`objective_box`], proving the problem infeasible.
+/// Without an upper bound this is the only way an LP-infeasible problem whose
+/// dual F∅IC or the VAC loop drives without limit can stop.
+#[inline]
+fn exceeds_box(rc: &ReducedCosts, objective_box: Option<ActiveScalar>) -> bool {
+    objective_box.is_some_and(|b| rc.delta_zero() > b)
+}
+
+/// `Rational` zero, disambiguated from `Scalar::zero` (both traits are in scope).
+#[inline]
+fn rzero() -> Rational {
+    <Rational as Zero>::zero()
+}
+
+/// `ActiveScalar` zero, disambiguated from `num_traits::Zero` (both traits are
+/// in scope because `Scalar` is also implemented for `Rational`).
+#[inline]
+fn azero() -> ActiveScalar {
+    <ActiveScalar as Scalar>::zero()
+}
+
+fn step_gain_is_negligible(rc: &ReducedCosts, entry: Rational, tolerance: Rational) -> bool {
+    checked_add_wide(to_r(rc.delta_zero()), -entry)
+        .is_some_and(|gain| gain > rzero() && gain <= tolerance)
+}
+
+pub fn vac(
+    problem: &Problem<'_>,
+    rc: &mut ReducedCosts,
+    ticks: &mut TickCounter,
+    on_event: &mut dyn FnMut(VacEvent),
+    upper_bound: Option<Rational>,
+    rc_fixed: &mut Vec<(VarId, bool)>,
+    verify_dual_each_iteration: bool,
+) -> StopReason {
+    vac_with_stats(
+        problem,
+        rc,
+        ticks,
+        on_event,
+        upper_bound,
+        rc_fixed,
+        verify_dual_each_iteration,
+        false,
+        PropagationOptions::default(),
+        DEFAULT_FOLD_MIN,
+        ScheduleOptions::default(),
+        &mut VacStats::default(),
+        &mut CertLog::new(verify_dual_each_iteration),
+        None,
+        &mut Propagators::empty(),
+        &mut LearnedRows::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn vac_with_stats(
+    problem: &Problem<'_>,
+    rc: &mut ReducedCosts,
+    ticks: &mut TickCounter,
+    on_event: &mut dyn FnMut(VacEvent),
+    upper_bound: Option<Rational>,
+    rc_fixed: &mut Vec<(VarId, bool)>,
+    verify_dual_each_iteration: bool,
+    pure_lp: bool,
+    propagation: PropagationOptions,
+    fold_min: usize,
+    schedule: ScheduleOptions,
+    stats: &mut VacStats,
+    cert: &mut CertLog,
+    out_crisp: Option<&mut Vec<Option<bool>>>,
+    groups: &mut Propagators,
+    learned: &mut LearnedRows,
+) -> StopReason {
+    crate::trace_scope!("vac");
+    let knapsack_propagation = propagation.knapsack;
+    let mut queue_rng = propagation.queue_seed.map(crate::queue::QueueRng::new);
+    let mut order_choice = (propagation.queue_adaptive && queue_rng.is_some())
+        .then(crate::queue::OrderChoice::default);
+    // Under `queue_vary_on_stall`, whether the solve has stalled in the
+    // default order and switched to the varied one. The adaptive choice
+    // decides every pass itself, so it overrides the switch.
+    let vary_on_stall =
+        propagation.queue_vary_on_stall && order_choice.is_none() && queue_rng.is_some();
+    let mut stalled = false;
+    let mut nc = problem.matrix.num_constraints();
+    let nv = problem.var_index.num_vars();
+    // Rows learned inside conflict analysis join the matrix during the run
+    // (§9.5); the first copies the matrix and its column index here. The
+    // propagator families keep the model they were built for, `problem`.
+    let mut grown: Option<(ConstraintMatrix, VariableIndex)> = None;
+    macro_rules! current {
+        () => {
+            match &grown {
+                Some((matrix, var_index)) => Problem {
+                    matrix,
+                    var_index,
+                    obj: problem.obj,
+                    var_names: problem.var_names,
+                },
+                None => Problem {
+                    matrix: problem.matrix,
+                    var_index: problem.var_index,
+                    obj: problem.obj,
+                    var_names: problem.var_names,
+                },
+            }
+        };
+    }
+
+    // Pure-LP mode: ignore the upper bound, which disables every reduced-cost
+    // fixing path (the entry scan, FOIC's fixing, and the per-step fixing are all
+    // gated on `Some(ub)`). BC-forcing is disabled separately in `prepare_pass`
+    // (the closure is built empty, see `rebuild_BC_closure`). Together these leave
+    // δ_∅ a pure LP-dual bound the terminal `verify_dual` can reconstruct exactly.
+    let upper_bound = if pure_lp { None } else { upper_bound };
+    // The objective's range over the box: a bound past it proves infeasibility,
+    // with or without an upper bound.
+    let obj_box = objective_box(problem.obj);
+
+    // Build rc_fixed_set from the incoming rc_fixed list.
+    let mut rc_fixed_set: Vec<Option<bool>> = vec![None; nv];
+    for &(j, v) in rc_fixed.iter() {
+        rc_fixed_set[j.0 as usize] = Some(v);
+    }
+
+    // Crisp closure assignment (rc-fixed *and* BC-forced literals), maintained
+    // by `prepare_pass`. This is the fixed context conflict analysis folds into
+    // the effective RHS; `rc_fixed_set` above stays pristine (rc-fixed only) for
+    // FOIC and the rc-fixing scans, which consult `crisp_set` only to refuse
+    // re-fixing an already-BC-forced literal (see `rc_fix_candidate`). Declared
+    // before the entry scan (where it is still all-`None`: no closure exists
+    // until `prepare_pass` below) so every scan takes the same context.
+    let mut crisp_set: Vec<Option<bool>> = vec![None; nv];
+
+    if let Some(ub) = upper_bound {
+        rc_fix_scan(
+            nv,
+            rc,
+            ub,
+            &crisp_set,
+            &mut RcFixSink {
+                set: &mut rc_fixed_set,
+                list: rc_fixed,
+            },
+            ticks,
+        );
+        cert.record(rc, nc, rc_fixed);
+    }
+
+    groups.layout(nc, nv);
+    let mut root_cache =
+        RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups);
+    root_cache.quiet.enabled = propagation.quiet_rows;
+    root_cache.quiet.knapsack_runs = knapsack_propagation;
+    let mut out_crisp = out_crisp;
+    // The best dual solution a perturbed solve has left behind
+    // ([`PerturbOptions`]); the solve reports it if nothing later beats it.
+    let mut best_dual: Option<BestDual> = None;
+    macro_rules! finish {
+        ($reason:expr) => {{
+            if restore_best(&best_dual, rc, rc_fixed, &crisp_set) {
+                stats.perturb_restored = true;
+            }
+            groups.report(stats);
+            if cert.enabled {
+                cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
+            }
+            // The closure export belongs with the `bc_log` transfer above: both
+            // hand the stopping state to the certificate. `crisp_set` is exactly
+            // what `bank_closure_forcings` has banked into `delta_zero`, so a
+            // solve that stops early (budget, conflict) must export it too — the
+            // emitter otherwise reads a stale (on a first solve, empty) closure,
+            // treats every BC-forced variable as free, and folds the trivial
+            // `x_k >= 0` axiom in place of the derived unit that banked the
+            // bound.
+            // A stop between an rc-fixing and the next `prepare_pass` (the budget
+            // check after F∅IC) leaves those fixings out of `crisp_set`; they
+            // are fixed all the same, and their columns are gone from the dual
+            // the proof prices, so export them with the closure.
+            if let Some(out) = out_crisp.as_deref_mut() {
+                out.clear();
+                out.extend_from_slice(&crisp_set);
+                for &(j, v) in rc_fixed.iter() {
+                    out[j.0 as usize].get_or_insert(v);
+                }
+            }
+            return $reason;
+        }};
+    }
+    macro_rules! stop_past_box {
+        () => {
+            if exceeds_box(rc, obj_box) {
+                finish!(StopReason::Infeasible(InfeasibilitySource::ObjectiveBox));
+            }
+        };
+    }
+    // The root closure length the families last saw
+    // ([`Propagators::root_closure_changed`]); it only grows.
+    let mut closure_seen =
+        match root_cache.prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set, groups) {
+            Ok(root_len) => {
+                groups.root_closure_changed(problem.matrix, &root_cache.root_trail, ticks);
+                Some(root_len)
+            }
+            // Conflict returns skip the tail that hands `bc_log` to the certificate
+            // (below), so an Infeasible (BoundConsistency) proof would see an empty
+            // `bc_forced` and lose the root-closure literals its group `pol`s must
+            // fold. Transfer here too before bailing out.
+            Err(reason) => finish!(reason),
+        };
+
+    // If the unconditional root closure fixes the complete assignment, its
+    // reduced costs can be banked immediately and there is no residual search
+    // problem for F∅IC or VAC to process.
+    if root_cache.root_trail.len() == nv {
+        bank_closure_forcings(&root_cache.root_trail, 0, rc);
+        if verify_dual_each_iteration && let Some(ub) = upper_bound {
+            verify_rc_fix_certificate(problem, problem.obj, ub, cert);
+        }
+        if verify_dual_each_iteration {
+            verify_dual(problem.matrix, problem.obj, rc, "complete root closure");
+        }
+        finish!(StopReason::VACConsistent);
+    }
+
+    // Materialize and price the initial closure before preprocessing. The unit
+    // rows keep the full dual identity exact while F∅IC folds these columns out
+    // of its working rows.
+    bank_closure_forcings(&root_cache.root_trail, 0, rc);
+
+    // Preprocessing: one DAC pass of the group propagators, then the rows'
+    // F∅IC.
+    if !groups.is_empty() {
+        crate::trace_scope!("group_dac");
+        let mut steps = DualSteps {
+            matrix: problem.matrix,
+            var_index: problem.var_index,
+            rc,
+            ticks,
+            upper_bound,
+            crisp_set: &crisp_set,
+            rc_fixed_set: &mut rc_fixed_set,
+            rc_fixed,
+            cert,
+            applied: 0,
+        };
+        groups.dac(&mut steps);
+        if steps.applied > 0 {
+            if let Some(ub) = upper_bound {
+                rc_fix_scan(
+                    nv,
+                    rc,
+                    ub,
+                    &crisp_set,
+                    &mut RcFixSink {
+                        set: &mut rc_fixed_set,
+                        list: rc_fixed,
+                    },
+                    ticks,
+                );
+                cert.record(rc, problem.matrix.num_constraints(), rc_fixed);
+            }
+            if verify_dual_each_iteration {
+                verify_dual(problem.matrix, problem.obj, rc, "group DAC");
+            }
+            on_event(VacEvent::Foic {
+                bound: to_r(rc.delta_zero()),
+                ticks: ticks.elapsed(),
+                num_fixed: rc_fixed.len(),
+            });
+        }
+    }
+    // The caller's convergence tolerance, floored at zero: a negative one would
+    // mean "never stop", which no schedule below is written to survive.
+    let tolerance = schedule.tolerance.max(rzero());
+    let theta_divisor = schedule.theta_divisor.max(2);
+    let restart = schedule.restart;
+    let perturb = schedule.perturb;
+    let mut perturbations_left = perturb.map_or(0, |p| p.tries);
+    let mut perturb_rng = crate::queue::QueueRng::new(perturb.map_or(0, |p| p.seed));
+    let mut perturb_rows: Vec<ConstraintId> = Vec::new();
+    let mut queue = groups.new_queue();
+    // Rows holding a virtual seed, rebuilt by every pass's enqueue scan.
+    // Rows the enqueue scan leaves for the knapsack alone, offered only if the
+    // pass drains its queue without a conflict.
+    let mut knapsack_offers: Vec<ConstraintId> = Vec::new();
+    // The restart mode learns a row and ends the run; the row propagates first
+    // in the run that follows, as in the other modes in the pass that follows.
+    let promoted = match (problem.matrix.num_constraints() as u32).checked_sub(1) {
+        Some(newest)
+            if propagation.cuts == CutMode::Restart && newest >= groups.first_learned_row() =>
+        {
+            newest
+        }
+        _ => u32::MAX,
+    };
+    queue.set_learned_last(propagation.learned_last, promoted);
+    foic_with_stats(
+        problem.matrix,
+        problem.var_index,
+        problem.obj,
+        rc,
+        ticks,
+        on_event,
+        upper_bound,
+        nv,
+        &crisp_set,
+        &mut rc_fixed_set,
+        rc_fixed,
+        verify_dual_each_iteration,
+        obj_box,
+        &mut queue,
+        true,
+        tolerance,
+        stats,
+        cert,
+    );
+    stop_past_box!();
+
+    // Close the loop between F∅IC and bound consistency at the root. F∅IC's
+    // steps raise the bound and so fix more columns by reduced cost; the
+    // closure extended with those fixings forces more literals, each of which
+    // removes a column from the knapsack of every row it sits in. Repeat until
+    // F∅IC fixes nothing new.
+    while !ticks.budget_exceeded() && rc_fixed.len() != root_cache.rc_fixed_len {
+        let prev_root_len = root_cache.root_len;
+        if let Err(reason) =
+            root_cache.prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set, groups)
+        {
+            finish!(reason);
+        }
+        if verify_dual_each_iteration {
+            verify_dual(problem.matrix, problem.obj, rc, "root closure");
+        }
+        let mut visited = 0u64;
+        for (j, _) in root_cache.root_trail.entries_from(prev_root_len) {
+            for c in problem.var_index.constraints_of(j) {
+                visited += 1;
+                enqueue_foic(&mut queue, c);
+            }
+        }
+        charge_span!(
+            ticks,
+            F0IC_WAKE_ALPHA * visited,
+            "f0ic_wake",
+            items = visited
+        );
+        stats.root_closure_rounds += 1;
+        foic_with_stats(
+            problem.matrix,
+            problem.var_index,
+            problem.obj,
+            rc,
+            ticks,
+            on_event,
+            upper_bound,
+            nv,
+            &crisp_set,
+            &mut rc_fixed_set,
+            rc_fixed,
+            verify_dual_each_iteration,
+            obj_box,
+            &mut queue,
+            false,
+            tolerance,
+            stats,
+            cert,
+        );
+        stop_past_box!();
+    }
+    if ticks.budget_exceeded() {
+        finish!(StopReason::BudgetExhausted);
+    }
+
+    // Candidate columns plus the gate bound for the per-step rc-fixing scan
+    // (§3.4). Seeded *after* FOIC, which has already mutated `rc`/`rc_fixed_set`.
+    let mut rc_fix_scan_state = upper_bound.map(|_| RcFixScan::new(nv, rc, &rc_fixed_set));
+
+    // Auto-select initial theta: max rc side over all vars.
+    let mut theta = initial_theta(nv, rc, &crisp_set);
+
+    // Pre-allocate reusable structures.
+    let mut dir = Direction::new(nv, nc);
+    let mut conflict_buffers = ConflictBuffers::new(nv, nc);
+    let mut cut_buffers = CutBuffers::default();
+    let mut cut_chain = Vec::new();
+    let mut propagation_buffers = PropagationBuffers::default();
+    let mut ept_buffers = EptBuffers::default();
+    let mut replay = Vec::<ReplayEntry>::new();
+    let mut replay_pending = false;
+
+    // The bound the current run of the schedule started from; while a
+    // restarted run has not raised it, the tick count at which it is
+    // abandoned; and the tick count at which the restarts end regardless.
+    let mut run_entry = to_r(rc.delta_zero());
+    let mut run_entry_steps = stats.ept_steps;
+    let mut abandon_at: Option<u64> = None;
+    let mut restart_cap: Option<u64> = None;
+    let mut first_run_ticks: u64 = 0;
+    let mut last_learned: Option<ConstraintId> = None;
+    'run: loop {
+        stats.last_run_end = RunEnd::ThetaFloor;
+        'levels: while to_r(theta) >= tolerance {
+            crate::trace_scope!("theta_level");
+            if ticks.budget_exceeded() {
+                finish!(StopReason::BudgetExhausted);
+            }
+
+            // The bound this theta level starts from, to measure what it gained.
+            let level_entry_bound = to_r(rc.delta_zero());
+            let mut improved = false;
+            let mut theta_blocked = false;
+            let mut consecutive_discards: u32 = 0;
+            // Conflicts are analysed by cutting planes first until theta
+            // changes (`CutMode::Level`).
+            let mut integer_level = false;
+
+            loop {
+                crate::trace_scope!("vac_pass");
+                // The bound this pass starts from, to measure what a step gained.
+                let step_entry_bound = to_r(rc.delta_zero());
+                stop_past_box!();
+                if ticks.budget_exceeded() {
+                    finish!(StopReason::BudgetExhausted);
+                }
+                if let Some(t) = abandon_at
+                    && ticks.elapsed() > t
+                {
+                    if step_entry_bound > run_entry {
+                        abandon_at = None;
+                    } else if vary_on_stall && !stalled && stats.ept_steps > run_entry_steps {
+                        // A stall too: carry on in the varied order, with a
+                        // fresh budget from here.
+                        stalled = true;
+                        stats.queue_stall_switches += 1;
+                        let spent = ticks.elapsed();
+                        let percent = restart.map_or(0, |r| u64::from(r.budget_percent));
+                        abandon_at =
+                            Some(spent.saturating_add(spent.saturating_mul(percent) / 100));
+                    } else {
+                        stats.abandoned_restarts += 1;
+                        stats.last_run_end = RunEnd::Abandoned;
+                        // Not a restart; a perturbation may follow.
+                        break 'levels;
+                    }
+                }
+                if restart_cap.is_some_and(|c| ticks.elapsed() > c) {
+                    stats.restart_capped = true;
+                    stats.last_run_end = RunEnd::Capped;
+                    // Not a restart; a perturbation may follow.
+                    break 'levels;
+                }
+
+                // Rows learned in the last analysis join the per-row state.
+                root_cache.add_rows(current!().matrix, groups);
+                let root_len = match root_cache.prepare_pass(
+                    &current!(),
+                    rc,
+                    ticks,
+                    rc_fixed,
+                    &mut crisp_set,
+                    groups,
+                ) {
+                    Ok(root_len) => root_len,
+                    Err(reason) => {
+                        // See the pre-F∅IC conflict return above: hand the BC log to
+                        // the certificate before bailing so the Infeasible proof's
+                        // group `pol`s can fold the closure.
+                        finish!(reason);
+                    }
+                };
+                if closure_seen != Some(root_len) {
+                    groups.root_closure_changed(problem.matrix, &root_cache.root_trail, ticks);
+                    closure_seen = Some(root_len);
+                }
+                // The whole crisp closure sits in `[0, root_len)`, so `root_len` is
+                // the CA wall: conflict analysis treats every closure literal as a
+                // fixed fact (folded into the effective RHS via `crisp_set`) rather
+                // than resolving it.
+
+                // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
+                root_cache.apply_virtual_seeds(rc, theta, ticks, groups);
+                let replay_start = root_cache.virtual_end;
+                let (trail, slack, fmatrix, fcsc, quiet, le_allowance, root, seeded_rows) =
+                    root_cache.working();
+                // The queue is drained empty when propagation reaches a fixpoint,
+                // but a conflict breaks out of the loop below with whatever it had
+                // left — up to one occurrence per instance. Retiring a generation
+                // resets that in O(1); see `PropQueue::clear`.
+                {
+                    crate::trace_scope!("queue_clear");
+                    queue.clear();
+                }
+                if !groups.is_empty() {
+                    groups.begin_pass(problem, trail, le_allowance, ticks, &mut queue);
+                }
+                // Propagation reads the folded matrix (crisp vars folded out); CA /
+                // EPT / weaken / verify_dual below keep `problem` (the original).
+                let folded_problem = Problem {
+                    matrix: fmatrix,
+                    var_index: fcsc,
+                    obj: problem.obj,
+                    var_names: problem.var_names,
+                };
+                // Enqueue seed scan on the FOLDED matrix, in ascending
+                // `ConstraintId` order. A row is scheduled when it can force
+                // something this pass:
+                //   • it holds a virtual seed (a fixed entry that is not a closure
+                //     literal), or
+                //   • its bound consistency is not known quiet, or
+                //   • it is not known quiet: its knapsack may force with nothing
+                //     but the closure fixed, because reduced costs in it or theta
+                //     have moved since it was last found inert. Bound consistency
+                //     reads no reduced cost, so such a row whose bound
+                //     consistency is quiet is offered to its knapsack alone,
+                //     and only once the queue drains without a conflict: most
+                //     passes end in one at bound consistency, and the offer
+                //     would be paid for and never run.
+                // Closure literals are not seeds: the closure is at a bound
+                // consistency fixpoint, so they wake a row only through the
+                // last case, exactly as if they had been substituted out of the
+                // instance. Empty folded rows can force nothing.
+                //
+                // Pure-LP mode builds no closure, so a row that propagates with
+                // nothing fixed (a unit row, say) has no seed and no crisp entry to
+                // wake it. Such a row is scheduled every pass: its `≥` side is not
+                // redundant on the empty trail, which `root_slack` holds in this
+                // mode. Its propagations stay in this pass: a conflict they reach
+                // becomes a direction whose EPT keeps the dual feasible, so δ_∅
+                // remains an LP-dual bound. That test replaces the quiet set for
+                // bound consistency: on the empty trail it is exact, while the
+                // quiet set would never admit the rows that hold a literal such
+                // a row forces again every pass, and would schedule them all.
+                {
+                    crate::trace_scope!("enqueue_scan");
+                    // Visit, in ascending order, the rows that may need work:
+                    // pending, seeded or with a `≤` side. The seeds are the
+                    // trail above the closure; the seed base keeps the rows
+                    // they reach.
+                    let mut scanned: u64 = 0;
+                    knapsack_offers.clear();
+                    let seeded_words = seeded_rows.as_slice();
+                    let words = quiet.pending.as_slice().len();
+                    for w in 0..words {
+                        let word = quiet.pending.as_slice()[w]
+                            | quiet.le_rows.as_slice()[w]
+                            | seeded_words.get(w).copied().unwrap_or(0);
+                        for_each_bit(word, w * BLOCK_BITS, |c_idx| {
+                            scanned += 1;
+                            let c_id = ConstraintId(c_idx as u32);
+                            if rc.blocked_constraint(c_id) {
+                                return;
+                            }
+                            if fmatrix.row_len(c_id) > 0 {
+                                let bc_unseeded = if pure_lp {
+                                    !root.slack.max_side_redundant(c_id, 0)
+                                } else {
+                                    !quiet.enabled || !quiet.bc.contains(c_idx)
+                                };
+                                let knapsack_quiet = !knapsack_propagation
+                                    || quiet.enabled && quiet.knapsack_quiet(c_idx);
+                                if bc_unseeded || seeded_rows.contains(c_idx) {
+                                    enqueue_bc(&mut queue, c_id);
+                                } else if !knapsack_quiet {
+                                    knapsack_offers.push(c_id);
+                                }
+                                // Pure-LP rows that propagate on the empty
+                                // trail stay pending: they are scheduled
+                                // every pass.
+                                if !bc_unseeded && knapsack_quiet {
+                                    quiet.pending.remove(c_idx);
+                                }
+                            } else {
+                                quiet.pending.remove(c_idx);
+                            }
+                            // A `≤` side can be violated by the closure alone,
+                            // which no seed wakes, so every row that has one
+                            // is scheduled.
+                            if le_allowance[c_idx] != NO_LE_SIDE {
+                                enqueue_bc_le(&mut queue, c_id);
+                            }
+                        });
+                    }
+                    charge_span!(
+                        ticks,
+                        scanned * ENQUEUE_SCAN_ALPHA + words as u64 * ENQUEUE_WORD_ALPHA,
+                        "enqueue_scan",
+                        items = scanned
+                    );
+                }
+                // Whether this pass runs in the varied order.
+                let vary = match (order_choice.as_mut(), queue_rng.as_mut()) {
+                    (Some(choice), Some(rng)) => {
+                        let vary = choice.choose(rng, rc.delta_zero().to_f64(), ticks.elapsed());
+                        if vary {
+                            stats.queue_varied_passes += 1;
+                        } else {
+                            stats.queue_default_passes += 1;
+                        }
+                        vary
+                    }
+                    _ => queue_rng.is_some() && (stalled || !vary_on_stall),
+                };
+                if let Some(rng) = queue_rng.as_mut().filter(|_| vary) {
+                    crate::trace_scope!("queue_shuffle");
+                    // Under random picks the queue order is drawn at each pop.
+                    let n = if propagation.queue_random_pick {
+                        0
+                    } else {
+                        queue.shuffle(rng)
+                    } + knapsack_offers.len();
+                    rng.shuffle(&mut knapsack_offers);
+                    charge_span!(
+                        ticks,
+                        n as u64 * QUEUE_SHUFFLE_ALPHA,
+                        "queue_shuffle",
+                        items = n as u64
+                    );
+                }
+
+                // ── Phase 2: Propagation ───────────────────────────────────────
+                let mut conflict = if replay_pending {
+                    replay_pending = false;
+                    replay_productive_propagators(
+                        &replay,
+                        &folded_problem,
+                        trail,
+                        slack,
+                        rc,
+                        theta,
+                        le_allowance,
+                        knapsack_propagation,
+                        ticks,
+                        &mut propagation_buffers,
+                        &mut queue,
+                        stats,
+                        groups,
+                    )
+                } else {
+                    None
+                };
+
+                let _propagation_scope = crate::trace::SpanGuard::new("propagation");
+                // Bound consistency, then the tables, then knapsack fixing: the
+                // levels of the queue.
+                let mut pick_rng = queue_rng
+                    .as_mut()
+                    .filter(|_| vary && propagation.queue_random_pick);
+                let mut dequeue = |queue: &mut PropQueue, ticks: &mut TickCounter| match pick_rng
+                    .as_deref_mut()
+                {
+                    None => queue.dequeue(),
+                    Some(rng) => {
+                        let (p, draws) = queue.dequeue_random(rng);
+                        charge_span!(
+                            ticks,
+                            draws as u64 * QUEUE_SHUFFLE_ALPHA,
+                            "queue_pick",
+                            items = draws as u64
+                        );
+                        p
+                    }
+                };
+                while conflict.is_none() {
+                    let Some(p) = dequeue(&mut queue, ticks).or_else(|| {
+                        offer_knapsacks(
+                            &mut knapsack_offers,
+                            fmatrix,
+                            slack,
+                            root,
+                            rc,
+                            trail,
+                            &propagation_buffers,
+                            quiet,
+                            &mut queue,
+                            ticks,
+                        );
+                        dequeue(&mut queue, ticks)
+                    }) else {
+                        break;
+                    };
+                    stats.ordinary_propagator_calls += 1;
+                    if !groups.is_row_prop(p) {
+                        let (families, watches) = groups.split();
+                        let mut io = Io {
+                            trail,
+                            slack,
+                            var_index: fcsc,
+                            queue: &mut queue,
+                            rc,
+                            ticks,
+                            watches,
+                            le_allowance,
+                            family: 0,
+                        };
+                        conflict = families.propagate(p, &mut io);
+                        continue;
+                    }
+                    let (c_id, part) = row_prop(p);
+                    let trail_before = trail.len();
+                    // A row called quiet, run unseeded with nothing but closure
+                    // literals fixed in it and no bound on its slack, must
+                    // deduce nothing. The scan skips such rows, so only
+                    // `quiet_rows` off runs them.
+                    #[cfg(debug_assertions)]
+                    let called_quiet = !pure_lp
+                        && !seeded_rows.contains(c_id.0 as usize)
+                        && root.matches(slack, c_id)
+                        && trail.slack_lb(c_id) == 0
+                        && trail.slack_ub(c_id) == crate::trail::NO_SLACK_BOUND
+                        && match part {
+                            RowPart::Knapsack => quiet.knapsack_quiet(c_id.0 as usize),
+                            RowPart::Bound(Side::Ge) => quiet.bc.contains(c_id.0 as usize),
+                            _ => false,
+                        };
+                    let mut ctx = PropagationContext {
+                        problem: &folded_problem,
+                        trail,
+                        slack,
+                        rc,
+                        theta: Some(theta),
+                        knapsack: knapsack_propagation,
+                        ticks,
+                        groups: Some(groups),
+                        le_allowance,
+                    };
+                    let result = match part {
+                        RowPart::Knapsack => propagate_knapsack_split_with_buffers(
+                            c_id,
+                            &mut ctx,
+                            &mut propagation_buffers,
+                            &mut queue,
+                        ),
+                        RowPart::Bound(side) => propagate_bounds_split_with_buffers(
+                            c_id,
+                            side,
+                            &mut ctx,
+                            &mut propagation_buffers,
+                            &mut queue,
+                        ),
+                        RowPart::Foic => unreachable!("F∅IC runs at the root only"),
+                    };
+                    #[cfg(debug_assertions)]
+                    debug_assert!(
+                        !called_quiet
+                            || trail.len() == trail_before
+                                && !matches!(result, PropResult::Conflict { .. }),
+                        "row {} was quiet but deduced at theta {}",
+                        c_id.0,
+                        theta
+                    );
+                    match result {
+                        PropResult::Conflict { constraint, kind } => {
+                            conflict = Some((constraint, kind));
+                        }
+                        // Nothing forced with only closure literals fixed in the
+                        // row: its bound consistency is inert until the closure
+                        // grows, and with no knapsack offer left pending its
+                        // knapsack is inert until a reduced cost in it moves.
+                        PropResult::Ok
+                            if trail.len() == trail_before
+                                && !queue.contains(bc_prop(c_id, Side::Ge))
+                                && !queue.contains(bc_prop(c_id, Side::Le))
+                                && root.matches(slack, c_id) =>
+                        {
+                            if matches!(part, RowPart::Bound(_)) {
+                                quiet.bc.insert(c_id.0 as usize);
+                            }
+                            if !queue.contains(knapsack_prop(c_id))
+                                && propagation_buffers.knapsack_inert()
+                            {
+                                quiet.mark_knapsack(c_id);
+                            }
+                        }
+                        PropResult::Ok => {}
+                    }
+                }
+
+                drop(_propagation_scope);
+
+                // Shadow validation (§1.1): the incrementally-maintained slack must
+                // still match a fresh recomputation from the (folded) trail, conflict
+                // or not. Checked against the folded matrix, which the working slack
+                // is derived from.
+                #[cfg(debug_assertions)]
+                slack.assert_consistent(fmatrix, trail);
+
+                if conflict.is_none() {
+                    if let Some(choice) = order_choice.as_mut() {
+                        choice.no_conflict();
+                    }
+                    // VAC-consistent at this theta level.
+                    break;
+                }
+
+                let (mut conflict_c, mut kind) = conflict.unwrap();
+                stats.conflict_analyses += 1;
+                if last_learned == Some(conflict_c) {
+                    stats.conflicts_on_new_row += 1;
+                } else if conflict_c.0 >= groups.first_learned_row() {
+                    stats.conflicts_on_old_row += 1;
+                }
+                last_learned = None;
+                queue.set_learned_last(propagation.learned_last, u32::MAX);
+
+                // ── Phase 3: Conflict analysis ─────────────────────────────────
+                // Cutting-planes analysis of this conflict (§9.5): the last
+                // resolvent joins the matrix and the dual as a row, and the
+                // direction is analysed from it as the conflicting row. `None`
+                // when nothing new is learned.
+                macro_rules! integer_analysis {
+                    () => {{
+                        let cut_ctx = CutContext {
+                            rc,
+                            matrix: current!().matrix,
+                            trail,
+                            crisp: &crisp_set,
+                            le_allowance,
+                            walk_from: root_len.max(replay_start),
+                            first_learned_row: groups.first_learned_row(),
+                            linear: propagation.linear_cuts,
+                            record: learned.record,
+                            slack_defs: &learned.slack_defs,
+                        };
+                        let cut = analyze_integer(
+                            conflict_c,
+                            kind,
+                            &cut_ctx,
+                            &mut cut_buffers,
+                            groups,
+                            ticks,
+                            learned.next_index(),
+                            &mut cut_chain,
+                        );
+                        match cut {
+                            Some(row) if !learned.is_known(&row) => {
+                                let (matrix, var_index) = grown.get_or_insert_with(|| {
+                                    (problem.matrix.clone(), problem.var_index.clone())
+                                });
+                                let c = ConstraintId(matrix.num_constraints() as u32);
+                                matrix.push_row(&row.terms, row.rhs, false);
+                                build_csc_into(var_index, matrix, nv);
+                                let entries = matrix.nnz() as u64;
+                                charge_span!(
+                                    ticks,
+                                    CUT_ADD_ROW_ALPHA * entries,
+                                    "cut_add_row",
+                                    items = entries
+                                );
+                                rc.push_constraint();
+                                nc += 1;
+                                dir.grow_constraints(nc);
+                                conflict_buffers.grow_constraints(nc);
+                                // Its slack form, propagated by its own family.
+                                if let Some(form) = cut_buffers.slack_form.take()
+                                    && groups.add_slack_form(c, &form, matrix)
+                                {
+                                    stats.slack_rows.violated +=
+                                        u64::from(cut_buffers.slack_violated);
+                                }
+                                groups.layout(nc, nv);
+                                queue = groups.new_queue();
+                                // The new row propagates first in the next
+                                // pass, for the conflict it causes.
+                                queue.set_learned_last(propagation.learned_last, c.0);
+                                learned.add_chain(cut_chain.drain(..), c);
+                                stats.learned_rows += 1;
+                                stats.learned_kinds[cut_buffers.kind as usize] += 1;
+                                last_learned = Some(c);
+                                true
+                            }
+                            _ => false,
+                        }
+                    }};
+                }
+                let in_analysis = propagation.cuts.in_analysis();
+                let integer_first = propagation.cuts == CutMode::Always
+                    || (propagation.cuts == CutMode::Level && integer_level);
+                // A learned row that the trail violates is the conflict: the
+                // direction is analysed from it. One whose derivation read a
+                // slack's upper bound is usually satisfied here, because the
+                // bound is substituted out and a model row has already forced
+                // the literal it would force. Propagate the pass again, learned
+                // rows first, for the conflict it causes.
+                if integer_first && integer_analysis!() {
+                    if cut_buffers.kind & LearnedKind::VIOLATED == 0 {
+                        continue;
+                    }
+                    conflict_c = last_learned.take().expect("a row was just learned");
+                    kind = ConflictKind::Undershoot;
+                    queue.set_learned_last(propagation.learned_last, u32::MAX);
+                    stats.conflicts_on_new_row += 1;
+                }
+                let integer_tried = integer_first;
+                let ca_result = {
+                    let mut conflict_ctx = ConflictContext {
+                        matrix: current!().matrix,
+                        trail,
+                        rc,
+                        theta,
+                        wall: root_len,
+                        seeds_end: replay_start,
+                        rc_fixed_set: &crisp_set,
+                        ticks,
+                        var_names: problem.var_names,
+                        groups,
+                    };
+                    analyze_conflict_with_buffers(
+                        conflict_c,
+                        kind,
+                        &mut conflict_ctx,
+                        &mut dir,
+                        &mut conflict_buffers,
+                    )
+                };
+                // No LP direction: analyse the same conflict by cutting planes.
+                if matches!(ca_result, ConflictAnalysisResult::Abort)
+                    && in_analysis
+                    && !integer_tried
+                {
+                    integer_level |= propagation.cuts == CutMode::Level;
+                    if integer_analysis!() {
+                        continue;
+                    }
+                }
+                let diagnostics = conflict_buffers.diagnostics();
+                stats.conflict_resolutions = diagnostics.resolutions;
+                stats.conflict_rounded_resolutions = diagnostics.rounded_resolutions;
+                stats.conflict_selected_directions = diagnostics.selected_directions;
+                stats.conflict_direction_vars = diagnostics.selected_direction_vars;
+                stats.conflict_direction_rows = diagnostics.selected_direction_rows;
+                stats.candidates = diagnostics.candidates;
+                stats.learned_reasons_lp = diagnostics.learned_reasons;
+                stats.learned_reasons_cuts = cut_buffers.learned_reasons;
+                if matches!(ca_result, ConflictAnalysisResult::Abort) {
+                    if propagation.cuts == CutMode::Restart {
+                        let cut_ctx = CutContext {
+                            rc,
+                            matrix: current!().matrix,
+                            trail,
+                            crisp: &crisp_set,
+                            le_allowance,
+                            walk_from: root_len.max(replay_start),
+                            first_learned_row: groups.first_learned_row(),
+                            linear: propagation.linear_cuts,
+                            record: learned.record,
+                            slack_defs: &learned.slack_defs,
+                        };
+                        let first = learned.next_index();
+                        if learn_cut(
+                            conflict_c,
+                            kind,
+                            &cut_ctx,
+                            &mut cut_buffers,
+                            ticks,
+                            first,
+                            &mut cut_chain,
+                        )
+                        .is_some()
+                            && learned.offer(cut_chain.drain(..))
+                        {
+                            stats.learned_rows += 1;
+                            finish!(StopReason::Learned);
+                        }
+                    }
+                    // A `≤` side reads the row's slack as an integer, so a conflict
+                    // through one can be an integrality conflict with no LP
+                    // counterpart (`2x + 2y = 1`). Look again at this theta with
+                    // every `≤` side off, as the one-sided system: switching off
+                    // only the sides this conflict read can take a retry per row,
+                    // each a full pass, and on the PB corpus bought no bound.
+                    if conflict_buffers.read_le_side() && root_cache.suppress_le_sides() {
+                        crate::debug_eprintln!("[CA] abort: retry without the ≤ sides");
+                        continue;
+                    }
+                    // Arithmetic overflow or R<=0: this theta level cannot make
+                    // progress through the current conflict. Treat it as blocked
+                    // instead of retrying the same analysis indefinitely.
+                    theta_blocked = true;
+                    break;
+                }
+
+                // Conflict analysis computed the selected direction's structural
+                // step when it scored the candidates, against the same reduced costs.
+                macro_rules! step_size {
+                    () => {
+                        match conflict_buffers.take_selected_step(&mut ept_buffers) {
+                            Some(step) => step_size_from_structural(
+                                &dir,
+                                rc,
+                                ticks,
+                                &crisp_set,
+                                &mut ept_buffers,
+                                step,
+                            ),
+                            None => compute_step_size_with_buffers(
+                                &dir,
+                                rc,
+                                ticks,
+                                &crisp_set,
+                                &mut ept_buffers,
+                            ),
+                        }
+                    };
+                }
+                let selected_result = step_size!();
+                // A zero step: analyse the same conflict by cutting planes.
+                if matches!(selected_result, EptStepResult::Discard)
+                    && in_analysis
+                    && !integer_tried
+                {
+                    integer_level |= propagation.cuts == CutMode::Level;
+                    if integer_analysis!() {
+                        continue;
+                    }
+                }
+
+                // ── Phase 4: Compute step size ─────────────────────────────────
+                match selected_result {
+                    EptStepResult::Infeasible => {
+                        crate::debug_eprintln!("[EPT] infeasible");
+                        // Capture the Farkas dual-ray before `finish!` discards the
+                        // direction: the emitter replays it as a single `pol`
+                        // contradiction (VeriPB checks it), rather than declining the
+                        // proof and masking any bug on this path.
+                        cert.record_farkas_ray(&dir, nc);
+                        finish!(StopReason::Infeasible(
+                            InfeasibilitySource::ElementaryProjection
+                        ));
+                    }
+                    EptStepResult::Discard => {
+                        // Variable zero-breakpoint discard. Nothing changes.
+                        let zero = rzero();
+                        let vn = |j: VarId| -> String {
+                            problem
+                                .var_names
+                                .get(j.0 as usize)
+                                .cloned()
+                                .unwrap_or_else(|| format!("x{}", j.0))
+                        };
+                        let bottleneck_vars: Vec<_> = dir
+                            .dirty_vars()
+                            .iter()
+                            .filter(|&&j| {
+                                (to_r(dir.coeff(j)) > zero && to_r(rc.rc1(j)) == zero)
+                                    || (to_r(dir.coeff(j)) < zero && to_r(rc.rc0(j)) == zero)
+                            })
+                            .map(|&j| format!("{}(c={})", vn(j), dir.coeff(j)))
+                            .collect();
+                        let total_vars = dir
+                            .dirty_vars()
+                            .iter()
+                            .filter(|&&j| to_r(dir.coeff(j)) != zero)
+                            .count();
+                        let slack_info: Vec<_> = dir
+                            .dirty_slacks()
+                            .iter()
+                            .filter(|&&i| to_r(dir.slack_coeff(i)) > zero)
+                            .map(|&i| {
+                                format!(
+                                    "C{}:d={} rc_slack={}",
+                                    i.0,
+                                    dir.slack_coeff(i),
+                                    rc.rc_slack(i),
+                                )
+                            })
+                            .collect();
+                        crate::debug_eprintln!(
+                            "[EPT] discard (k=0)  vars={} bottleneck=[{}]  slacks: {}",
+                            total_vars,
+                            bottleneck_vars.join(", "),
+                            slack_info.join(", "),
+                        );
+                        stats.discarded_directions += 1;
+                        if propagation.cuts == CutMode::Restart {
+                            let cut_ctx = CutContext {
+                                rc,
+                                matrix: current!().matrix,
+                                trail,
+                                crisp: &crisp_set,
+                                le_allowance,
+                                walk_from: root_len.max(replay_start),
+                                first_learned_row: groups.first_learned_row(),
+                                linear: propagation.linear_cuts,
+                                record: learned.record,
+                                slack_defs: &learned.slack_defs,
+                            };
+                            let first = learned.next_index();
+                            if learn_cut(
+                                conflict_c,
+                                kind,
+                                &cut_ctx,
+                                &mut cut_buffers,
+                                ticks,
+                                first,
+                                &mut cut_chain,
+                            )
+                            .is_some()
+                                && learned.offer(cut_chain.drain(..))
+                            {
+                                stats.learned_rows += 1;
+                                finish!(StopReason::Learned);
+                            }
+                        }
+                        // As for an abort above: the zero step may be an
+                        // integrality artefact of a `≤` side.
+                        if conflict_buffers.read_le_side() && root_cache.suppress_le_sides() {
+                            continue;
+                        }
+                        consecutive_discards += 1;
+                        assert!(
+                            consecutive_discards <= 1,
+                            "BUG: consecutive k=0 discards at theta={theta} — \
+                         same direction produced twice with no progress. \
+                         vars={total_vars} slacks=[{}]",
+                            slack_info.join(", "),
+                        );
+                        theta_blocked = true;
+                        break;
+                    }
+                    EptStepResult::Step(k) => {
+                        crate::debug_eprintln!("[EPT] step k={}", k);
+                        if !apply_ept_with_buffers(&dir, k, rc, ticks, &crisp_set, &mut ept_buffers)
+                        {
+                            crate::debug_eprintln!(
+                                "[EPT] abandoned: marked offending variables rounding_zero"
+                            );
+                            stats.blocked_epts += 1;
+                            let mut newly_blocked = false;
+                            let offenders = rounding_offenders(&ept_buffers).to_vec();
+                            for &j in &offenders {
+                                let Some(source) = dir.introduced_by(j) else {
+                                    continue;
+                                };
+                                if !rc.blocked_constraint(source) {
+                                    rc.set_blocked_constraint(source, true);
+                                    newly_blocked = true;
+                                }
+                            }
+                            assert!(
+                                newly_blocked,
+                                "BUG: EPT abandon at theta={} on C{} ({:?}) for k={} did not newly block any introducing constraint; offenders={:?}",
+                                theta, conflict_c.0, kind, k, offenders
+                            );
+                            // The abandon path can mark rounding-zero outside the
+                            // step's dirty set; force a seed-base rebuild (§2.1).
+                            root_cache.invalidate_virtual_base();
+                            consecutive_discards = 0;
+                            continue;
+                        }
+                        stats.ept_steps += 1;
+                        if !groups.is_empty() {
+                            groups.direction_applied(&dir, *k.numer() as f64 / *k.denom() as f64);
+                        }
+                        if Dyadic::from_rational_exact(k).is_none() {
+                            stats.nondyadic_steps += 1;
+                        }
+                        if verify_dual_each_iteration {
+                            verify_dual(
+                                current!().matrix,
+                                problem.obj,
+                                rc,
+                                &format!("VAC step {} k={}", stats.ept_steps, k),
+                            );
+                        }
+                        crate::direction_log::record(
+                            &dir,
+                            stats.ept_steps,
+                            stats.restarts,
+                            theta.to_f64(),
+                            *k.numer() as f64 / *k.denom() as f64,
+                            rc.delta_zero().to_f64(),
+                            conflict_c,
+                        );
+                        improved = true;
+                        consecutive_discards = 0;
+                        if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
+                            scan.after_step(
+                                rc,
+                                ub,
+                                dir.dirty_vars(),
+                                &crisp_set,
+                                &mut RcFixSink {
+                                    set: &mut rc_fixed_set,
+                                    list: rc_fixed,
+                                },
+                                ticks,
+                            );
+                            cert.record(rc, nc, rc_fixed);
+                        }
+                        on_event(VacEvent::Step {
+                            bound: to_r(rc.delta_zero()),
+                            theta: to_r(theta),
+                            ticks: ticks.elapsed(),
+                            num_fixed: rc_fixed.len(),
+                        });
+                        if step_gain_is_negligible(rc, step_entry_bound, tolerance) {
+                            stats.tolerance_stops += 1;
+                            stats.last_run_end = RunEnd::Tolerance;
+                            if restart.is_some() {
+                                // Skipping `update_virtual_base_dirty` below;
+                                // the restart still needs these rows awake.
+                                root_cache.wake_projected_rows(
+                                    dir.dirty_vars(),
+                                    dir.dirty_slacks(),
+                                    ticks,
+                                );
+                                break 'levels;
+                            }
+                            finish!(StopReason::VACConsistent);
+                        }
+                    }
+                    EptStepResult::HeadroomCappedStep {
+                        applied_k,
+                        headroom_cap,
+                        target_k,
+                    } => {
+                        crate::debug_eprintln!(
+                            "[EPT] headroom-capped step k={} (headroom cap {}, target {})",
+                            applied_k,
+                            headroom_cap,
+                            target_k
+                        );
+                        prepare_headroom_capped_effects(
+                            &dir,
+                            applied_k,
+                            headroom_cap,
+                            target_k,
+                            rc,
+                            &crisp_set,
+                            &mut ept_buffers,
+                        );
+                        if !apply_ept_with_buffers(
+                            &dir,
+                            applied_k,
+                            rc,
+                            ticks,
+                            &crisp_set,
+                            &mut ept_buffers,
+                        ) {
+                            crate::debug_eprintln!(
+                                "[EPT] abandoned after headroom cap: marked offending variables rounding_zero"
+                            );
+                            stats.blocked_epts += 1;
+                            let mut newly_blocked = false;
+                            let offenders = rounding_offenders(&ept_buffers).to_vec();
+                            for &j in &offenders {
+                                let Some(source) = dir.introduced_by(j) else {
+                                    continue;
+                                };
+                                if !rc.blocked_constraint(source) {
+                                    rc.set_blocked_constraint(source, true);
+                                    newly_blocked = true;
+                                }
+                            }
+                            assert!(
+                                newly_blocked,
+                                "BUG: EPT abandon at theta={} on C{} ({:?}) for k={} did not newly block any introducing constraint; offenders={:?}",
+                                theta, conflict_c.0, kind, applied_k, offenders
+                            );
+                            // The abandon path can mark rounding-zero outside the
+                            // step's dirty set; force a seed-base rebuild (§2.1).
+                            root_cache.invalidate_virtual_base();
+                            consecutive_discards = 0;
+                            continue;
+                        }
+                        apply_prepared_headroom_capped_effects(rc, &ept_buffers);
+                        if !groups.is_empty() {
+                            groups.direction_applied(
+                                &dir,
+                                *applied_k.numer() as f64 / *applied_k.denom() as f64,
+                            );
+                        }
+                        if Dyadic::from_rational_exact(applied_k).is_none() {
+                            stats.nondyadic_steps += 1;
+                        }
+                        stats.ept_steps += 1;
+                        if verify_dual_each_iteration {
+                            verify_dual(
+                                current!().matrix,
+                                problem.obj,
+                                rc,
+                                &format!(
+                                    "VAC headroom-capped step {} k={}",
+                                    stats.ept_steps, applied_k
+                                ),
+                            );
+                        }
+                        crate::direction_log::record(
+                            &dir,
+                            stats.ept_steps,
+                            stats.restarts,
+                            theta.to_f64(),
+                            *applied_k.numer() as f64 / *applied_k.denom() as f64,
+                            rc.delta_zero().to_f64(),
+                            conflict_c,
+                        );
+                        improved = true;
+                        consecutive_discards = 0;
+                        if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
+                            scan.after_step(
+                                rc,
+                                ub,
+                                dir.dirty_vars(),
+                                &crisp_set,
+                                &mut RcFixSink {
+                                    set: &mut rc_fixed_set,
+                                    list: rc_fixed,
+                                },
+                                ticks,
+                            );
+                            cert.record(rc, nc, rc_fixed);
+                        }
+                        on_event(VacEvent::Step {
+                            bound: to_r(rc.delta_zero()),
+                            theta: to_r(theta),
+                            ticks: ticks.elapsed(),
+                            num_fixed: rc_fixed.len(),
+                        });
+                    }
+                }
+
+                // Reaching here means a successful EPT step was applied this iteration
+                // (Discard/Abort/no-conflict break out; EPT-abandon continues). The
+                // step changed `rc` only for `dir.dirty_vars()`, so patch the virtual
+                // seed base for those variables (§2.1).
+                replay.clear();
+                // Without replay the trace stays empty, and propagation starts from
+                // the queues alone.
+                let replay_from = if propagation.replay {
+                    replay_start
+                } else {
+                    trail.len()
+                };
+                for (j, value) in trail.entries_from(replay_from) {
+                    let Reason::Propagated {
+                        constraint,
+                        kind,
+                        antecedent_end,
+                    } = trail.reason(j)
+                    else {
+                        debug_assert!(false, "only propagated entries occur above virtual_end");
+                        continue;
+                    };
+                    replay.push(ReplayEntry {
+                        var: j,
+                        value,
+                        constraint,
+                        kind,
+                        antecedent_end,
+                    });
+                }
+                replay_pending = !replay.is_empty();
+                charge_span!(
+                    ticks,
+                    replay.len() as u64 * REPLAY_COLLECT_ALPHA,
+                    "replay_collect",
+                    items = replay.len() as u64
+                );
+                root_cache.update_virtual_base_dirty(
+                    rc,
+                    theta,
+                    dir.dirty_vars(),
+                    dir.dirty_slacks(),
+                    ticks,
+                    groups,
+                );
+            }
+
+            on_event(VacEvent::Theta {
+                bound: to_r(rc.delta_zero()),
+                theta: to_r(theta),
+                ticks: ticks.elapsed(),
+                num_fixed: rc_fixed.len(),
+            });
+            stats.theta_levels += 1;
+
+            // Stop once a theta level gains something, but no more than the
+            // tolerance. What is left to win is finer than the caller asked to
+            // distinguish, and chasing it is how `delta_zero` walks toward values
+            // the backend cannot refine.
+            //
+            // A level that gains *nothing* is a different case and must not stop
+            // the loop: theta is simply still too coarse to fix anything, and the
+            // schedule's answer is to lower it and try again. Only a level that
+            // moved the bound a little says the bound is converging.
+            //
+            // An unrepresentable difference counts as real progress: the tolerance
+            // is a stopping rule for a converging bound, not another way for
+            // arithmetic to end a solve.
+            if step_gain_is_negligible(rc, level_entry_bound, tolerance) {
+                stats.tolerance_stops += 1;
+                stats.last_run_end = RunEnd::Tolerance;
+                break;
+            }
+
+            if !improved || theta_blocked {
+                // Perturbation at the end of the level: keep the dual solution
+                // if it is the best yet, then move off it by a step of the
+                // order of theta. The next level starts from the moved dual.
+                if let Some(p) = perturb.as_ref()
+                    && let Some(pct) = p.level_loss_pct
+                {
+                    let nk = (nv + nc) as u64;
+                    charge_span!(ticks, PERTURB_KEEP_ALPHA * nk, "perturb_keep", items = nk);
+                    if keep_best(&mut best_dual, rc) && stats.level_perturbations > 0 {
+                        stats.perturb_new_best += 1;
+                    }
+                    let t = to_r(theta);
+                    let budget =
+                        checked_mul_wide(t, Rational::new(i64::from(pct), 100)).unwrap_or(t);
+                    let nc_scan = current!().matrix.num_constraints() as u64;
+                    charge_span!(
+                        ticks,
+                        PERTURB_SCAN_ALPHA * nc_scan,
+                        "perturb_scan",
+                        items = nc_scan
+                    );
+                    perturb_rows.clear();
+                    perturb_rows.extend(
+                        (0..nc_scan as u32)
+                            .map(ConstraintId)
+                            .filter(|&c| !rc.rc_slack(c).is_zero()),
+                    );
+                    let moved = perturb_random(
+                        &mut perturb_rng,
+                        current!().matrix,
+                        rc,
+                        upper_bound,
+                        &crisp_set,
+                        &mut rc_fixed_set,
+                        rc_fixed,
+                        &mut perturb_rows,
+                        ticks,
+                        budget,
+                        Some(t),
+                    );
+                    stats.level_perturbations += 1;
+                    stats.perturb_rows += moved;
+                    if moved > 0 {
+                        if upper_bound.is_some() {
+                            cert.record(rc, nc, rc_fixed);
+                            rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
+                        }
+                        root_cache.wake_all_rows();
+                    }
+                }
+                crate::trace_scope!("theta_schedule");
+                // Next theta is the smaller of theta/theta_divisor and the largest
+                // rc strictly below theta. The division ensures geometric
+                // convergence; the rc
+                // jump skips past regions where no variable would be newly fixed.
+                charge_span!(
+                    ticks,
+                    nv as u64 * THETA_SCAN_ALPHA,
+                    "theta_scan",
+                    items = nv as u64
+                );
+                let zero = azero();
+                let mut best_rc = zero;
+                for j_idx in 0..nv {
+                    let j = crate::model::VarId(j_idx as u32);
+                    let m = rc.rc0(j).max(rc.rc1(j));
+                    if m > zero && m < theta && m > best_rc {
+                        best_rc = m;
+                    }
+                }
+                if best_rc <= zero {
+                    stats.last_run_end = RunEnd::NoReducedCost;
+                    break;
+                }
+                // The division is only the accelerator, and it is not always
+                // available: a backend value at the bottom of its representable
+                // range has no representable quotient. The rc jump alone still
+                // decreases theta strictly (`best_rc < theta` by construction), so
+                // fall back to it rather than treating the missing half as fatal.
+                theta = match theta.checked_div_int(theta_divisor) {
+                    Some(lower_theta) => lower_theta.min(best_rc),
+                    None => best_rc,
+                };
+                rc.reset_rounding_zero_flags();
+                rc.reset_blocked_constraint_flags();
+                root_cache.clear_le_suppression();
+            }
+        }
+        // The run has ended at its finest level. Rerun the schedule from the top
+        // if it raised the bound by more than the restart's minimum gain. As with
+        // the tolerance, an unrepresentable difference counts as progress.
+        if let Some(r) =
+            restart.filter(|_| !matches!(stats.last_run_end, RunEnd::Abandoned | RunEnd::Capped))
+        {
+            let min_gain = r.min_gain.unwrap_or(tolerance);
+            let gained =
+                checked_add_wide(to_r(rc.delta_zero()), -run_entry).is_none_or(|g| g > min_gain);
+            // A stall in the default order earns one more run, in the varied
+            // one. Not after a run that applied no step: the dual state is
+            // then the one it started from, and whether a theta level has a
+            // conflict does not depend on the order, so the varied run would
+            // find none either.
+            let switch = !gained && vary_on_stall && !stalled && stats.ept_steps > run_entry_steps;
+            if switch {
+                stalled = true;
+                stats.queue_stall_switches += 1;
+            }
+            if gained || switch {
+                stats.restarts += 1;
+                run_entry = to_r(rc.delta_zero());
+                run_entry_steps = stats.ept_steps;
+                let spent = ticks.elapsed();
+                if stats.restarts == 1 {
+                    first_run_ticks = spent;
+                    restart_cap = r.max_ratio.map(|k| spent.saturating_mul(u64::from(k)));
+                }
+                abandon_at = Some(
+                    spent.saturating_add(spent.saturating_mul(u64::from(r.budget_percent)) / 100),
+                );
+                theta = initial_theta(nv, rc, &crisp_set);
+                rc.reset_rounding_zero_flags();
+                rc.reset_blocked_constraint_flags();
+                root_cache.clear_le_suppression();
+                // The seed base is rebuilt when theta changes, which a restart
+                // at the theta the run ended at would not do, leaving the `≤`
+                // sides of the suppression just cleared switched off.
+                root_cache.invalidate_virtual_base();
+                continue 'run;
+            }
+        }
+        // The restarts would end the solve here. Keep the dual solution if it
+        // is the best yet, perturb the best one, and run again from there.
+        if let Some(p) = perturb.as_ref()
+            && perturbations_left > 0
+            && restart.is_some()
+        {
+            perturbations_left -= 1;
+            // Averaging: the best dual solution other than the one just
+            // reached, kept before `keep_best` may replace it.
+            let partner = if p.average && stats.perturbations > 0 {
+                let nk = (nv + nc) as u64;
+                charge_span!(ticks, PERTURB_KEEP_ALPHA * nk, "perturb_keep", items = nk);
+                best_dual.as_ref().map(|b| b.rc.clone())
+            } else {
+                None
+            };
+            let new_best = keep_best(&mut best_dual, rc);
+            if new_best && stats.perturbations > 0 {
+                stats.perturb_new_best += 1;
+            }
+            let averaged = partner
+                .and_then(|other| average_duals(&other, rc, rc_fixed, &crisp_set, ticks))
+                .unwrap_or(0);
+            if averaged == 0 && !new_best {
+                restore_best(&best_dual, rc, rc_fixed, &crisp_set);
+            }
+            stats.perturbations += 1;
+            let before = rc.delta_zero().to_f64();
+            let moved = if averaged > 0 {
+                stats.perturb_averages += 1;
+                averaged
+            } else {
+                perturb_dual(
+                    p,
+                    &mut perturb_rng,
+                    current!().matrix,
+                    rc,
+                    upper_bound,
+                    &crisp_set,
+                    &mut rc_fixed_set,
+                    rc_fixed,
+                    &mut perturb_rows,
+                    ticks,
+                )
+            };
+            crate::debug_eprintln!(
+                "[perturb] {} rows moved, bound {} -> {}",
+                moved,
+                before,
+                rc.delta_zero().to_f64()
+            );
+            if averaged == 0 {
+                stats.perturb_rows += moved;
+            }
+            if upper_bound.is_some() {
+                cert.record(rc, nc, rc_fixed);
+                // The moves fixed columns outside the scan and changed
+                // reduced costs throughout: seed it afresh, as after F∅IC.
+                rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
+            }
+            if moved > 0 {
+                run_entry = to_r(rc.delta_zero());
+                run_entry_steps = stats.ept_steps;
+                let spent = ticks.elapsed();
+                let percent = restart.map_or(0, |r| u64::from(r.budget_percent));
+                abandon_at = Some(spent.saturating_add(spent.saturating_mul(percent) / 100));
+                // The restarts after a perturbation get the cap afresh.
+                let first = if first_run_ticks > 0 {
+                    first_run_ticks
+                } else {
+                    spent
+                };
+                restart_cap = restart
+                    .and_then(|r| r.max_ratio)
+                    .map(|k| spent.saturating_add(first.saturating_mul(u64::from(k))));
+                theta = initial_theta(nv, rc, &crisp_set);
+                rc.reset_rounding_zero_flags();
+                rc.reset_blocked_constraint_flags();
+                root_cache.clear_le_suppression();
+                root_cache.invalidate_virtual_base();
+                root_cache.wake_all_rows();
+                continue 'run;
+            }
+        }
+        break;
+    }
+    if restore_best(&best_dual, rc, rc_fixed, &crisp_set) {
+        stats.perturb_restored = true;
+    }
+
+    // Hand the interleaved BC-forced literal log to the certificate so both the
+    // terminal verifier below and the downstream prooflog emitter consume it as a
+    // solver fact (no re-propagation on the proof path). A variable may be *both*
+    // BC-forced (rows force it) and rc-fixed (the scan also fixed it); it stays in
+    // `bc_forced`, and the emitter derives it via the simpler BC `rup` unit and
+    // skips its redundant reduced-cost `pol`.
+    if cert.enabled {
+        cert.bc_forced = std::mem::take(&mut root_cache.bc_log);
+    }
+
+    // Termination: when verification is requested, validate the full
+    // reduced-cost-fixing certificate against the original instance — every fixing
+    // re-proven from its own stored multipliers. Collection-only callers (FFI
+    // export) skip this self-check and just keep the collected groups.
+    if verify_dual_each_iteration && let Some(ub) = upper_bound {
+        verify_rc_fix_certificate(&current!(), problem.obj, ub, cert);
+    }
+
+    // Final dual verification. The identity is checked after every
+    // EPT step and FOIC pass above; this closing check also covers the case where
+    // the solve converged with no improving step (so no per-iteration check fired).
+    // Unit-row multipliers make the identity exact with either fixing mechanism.
+    if verify_dual_each_iteration {
+        verify_dual(current!().matrix, problem.obj, rc, "converged");
+    }
+
+    // Export the crisp closure (rc-fixed ∪ BC-forced) so the prooflog emitter can
+    // fold exactly the BC-forced variables banked into δ_∅, rather than rebuilding
+    // a (possibly over-forcing) maximal closure. This is the convergence exit;
+    // `finish!` exports the same way for every early one. An rc-fixing made after
+    // the last `prepare_pass` is not in `crisp_set` here either, so the rc-fixed
+    // literals are added as on the early exits.
+    if let Some(out) = out_crisp {
+        out.clear();
+        out.extend_from_slice(&crisp_set);
+        for &(j, v) in rc_fixed.iter() {
+            out[j.0 as usize].get_or_insert(v);
+        }
+    }
+
+    groups.report(stats);
+    StopReason::VACConsistent
+}
+
+/// Compute the initial theta: max over the columns the root closure leaves
+/// free of max(rc0(j), rc1(j)). A fixed column's reduced cost names no
+/// variable to fix, and folding it into the rows or substituting it out
+/// must start at the same theta.
+fn initial_theta(nv: usize, rc: &ReducedCosts, crisp_set: &[Option<bool>]) -> ActiveScalar {
+    let zero = azero();
+    let mut theta = zero;
+    for j_idx in 0..nv {
+        if crisp_set.get(j_idx).copied().flatten().is_some() {
+            continue;
+        }
+        let j = crate::model::VarId(j_idx as u32);
+        let max_rc = rc.rc0(j).max(rc.rc1(j));
+        if max_rc > theta {
+            theta = max_rc;
+        }
+    }
+    theta
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::{REPLAY_UNPRODUCTIVE_LIMIT, ReplayEntry, VacStats, replay_productive_propagators};
+    use crate::constraint_slack::ConstraintSlack;
+    use crate::model::{ModelBuilder, Problem};
+    use crate::propagation::{
+        PropagationBuffers, PropagationContext, bc_prop, enqueue_bc,
+        propagate_bounds_split_with_buffers, row_queue,
+    };
+    use crate::reduced_costs::ReducedCosts;
+    use crate::scalar::a as r;
+    use crate::ticks::TickCounter;
+    use crate::ticks::costs::{REPLAY_ALPHA, REPLAY_BETA};
+    use crate::trail::{PropagationKind, Trail};
+
+    #[test]
+    fn replay_calls_a_multi_pruning_propagator_once_and_keeps_extra_work() {
+        let mut builder = ModelBuilder::new();
+        let x = builder.add_variable(0);
+        let y = builder.add_variable(0);
+        let c = builder.add_constraint(&[(x, 1), (y, 1)], 2, false).unwrap();
+        let model = builder.build();
+        let problem = Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            obj: &model.obj,
+            var_names: &[],
+        };
+        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+        let replay = [ReplayEntry {
+            var: x,
+            value: true,
+            constraint: c,
+            kind: PropagationKind::Bound,
+            antecedent_end: 0,
+        }];
+
+        let mut trail = Trail::new(model.num_vars);
+        let mut slack = ConstraintSlack::new(&model.matrix);
+        let mut queue = row_queue(model.matrix.num_constraints());
+        let mut buffers = PropagationBuffers::default();
+        let mut ticks = TickCounter::unlimited();
+        let mut stats = VacStats::default();
+        enqueue_bc(&mut queue, c);
+        assert_eq!(
+            replay_productive_propagators(
+                &replay,
+                &problem,
+                &mut trail,
+                &mut slack,
+                &rc,
+                r(1),
+                &[],
+                true,
+                &mut ticks,
+                &mut buffers,
+                &mut queue,
+                &mut stats,
+                &mut crate::propagator::Propagators::empty(),
+            ),
+            None
+        );
+        assert_eq!(trail.value(x), Some(true));
+        assert_eq!(trail.value(y), Some(true));
+        assert_eq!(stats.replay_calls, 1);
+        assert_eq!(stats.replay_extra_literals, 1);
+
+        let mut direct_trail = Trail::new(model.num_vars);
+        let mut direct_slack = ConstraintSlack::new(&model.matrix);
+        let mut direct_queue = row_queue(model.matrix.num_constraints());
+        let mut direct_buffers = PropagationBuffers::default();
+        let mut direct_ticks = TickCounter::unlimited();
+        let mut ctx = PropagationContext {
+            knapsack: true,
+            problem: &problem,
+            trail: &mut direct_trail,
+            slack: &mut direct_slack,
+            rc: &rc,
+            theta: Some(r(1)),
+            ticks: &mut direct_ticks,
+            groups: None,
+            le_allowance: &[],
+        };
+        assert!(matches!(
+            propagate_bounds_split_with_buffers(
+                c,
+                crate::propagation::Side::Ge,
+                &mut ctx,
+                &mut direct_buffers,
+                &mut direct_queue,
+            ),
+            crate::propagation::PropResult::Ok
+        ));
+        assert_eq!(
+            ticks.elapsed(),
+            direct_ticks.elapsed() + REPLAY_ALPHA + REPLAY_BETA
+        );
+    }
+
+    #[test]
+    fn replay_continues_after_an_unproductive_mismatch() {
+        let mut builder = ModelBuilder::new();
+        let x = builder.add_variable(0);
+        let y = builder.add_variable(0);
+        let changed = builder.add_constraint(&[(x, 1)], 0, false).unwrap();
+        let still_productive = builder.add_constraint(&[(y, 1)], 1, false).unwrap();
+        let model = builder.build();
+        let problem = Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            obj: &model.obj,
+            var_names: &[],
+        };
+        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+        let replay = [
+            ReplayEntry {
+                var: x,
+                value: true,
+                constraint: changed,
+                kind: PropagationKind::Bound,
+                antecedent_end: 0,
+            },
+            ReplayEntry {
+                var: y,
+                value: true,
+                constraint: still_productive,
+                kind: PropagationKind::Bound,
+                antecedent_end: 1,
+            },
+        ];
+
+        let mut trail = Trail::new(model.num_vars);
+        let mut slack = ConstraintSlack::new(&model.matrix);
+        let mut queue = row_queue(model.matrix.num_constraints());
+        let mut buffers = PropagationBuffers::default();
+        let mut ticks = TickCounter::unlimited();
+        let mut stats = VacStats::default();
+        enqueue_bc(&mut queue, changed);
+        enqueue_bc(&mut queue, still_productive);
+
+        assert_eq!(
+            replay_productive_propagators(
+                &replay,
+                &problem,
+                &mut trail,
+                &mut slack,
+                &rc,
+                r(1),
+                &[],
+                true,
+                &mut ticks,
+                &mut buffers,
+                &mut queue,
+                &mut stats,
+                &mut crate::propagator::Propagators::empty(),
+            ),
+            None
+        );
+        assert_eq!(trail.value(x), None);
+        assert_eq!(trail.value(y), Some(true));
+        assert_eq!(stats.replay_calls, 2);
+        assert_eq!(stats.replay_productive_calls, 1);
+        assert_eq!(stats.replay_unproductive_calls, 1);
+        assert_eq!(stats.replay_failures, 1);
+        assert_eq!(stats.replay_longest_unproductive_streak, 1);
+    }
+
+    #[test]
+    fn replay_stops_after_the_unproductive_call_limit() {
+        let mut builder = ModelBuilder::new();
+        let mut replay = Vec::new();
+        for antecedent_end in 0..=REPLAY_UNPRODUCTIVE_LIMIT {
+            let var = builder.add_variable(0);
+            let constraint = builder.add_constraint(&[(var, 1)], 0, false).unwrap();
+            replay.push(ReplayEntry {
+                var,
+                value: true,
+                constraint,
+                kind: PropagationKind::Bound,
+                antecedent_end: antecedent_end as u32,
+            });
+        }
+        let model = builder.build();
+        let problem = Problem {
+            matrix: &model.matrix,
+            var_index: &model.var_index,
+            obj: &model.obj,
+            var_names: &[],
+        };
+        let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+        let mut trail = Trail::new(model.num_vars);
+        let mut slack = ConstraintSlack::new(&model.matrix);
+        let mut queue = row_queue(model.matrix.num_constraints());
+        for entry in &replay {
+            enqueue_bc(&mut queue, entry.constraint);
+        }
+        let mut buffers = PropagationBuffers::default();
+        let mut ticks = TickCounter::unlimited();
+        let mut stats = VacStats::default();
+
+        assert_eq!(
+            replay_productive_propagators(
+                &replay,
+                &problem,
+                &mut trail,
+                &mut slack,
+                &rc,
+                r(1),
+                &[],
+                true,
+                &mut ticks,
+                &mut buffers,
+                &mut queue,
+                &mut stats,
+                &mut crate::propagator::Propagators::empty(),
+            ),
+            None
+        );
+        assert_eq!(stats.replay_calls, REPLAY_UNPRODUCTIVE_LIMIT);
+        assert_eq!(stats.replay_unproductive_calls, REPLAY_UNPRODUCTIVE_LIMIT);
+        assert_eq!(
+            stats.replay_longest_unproductive_streak,
+            REPLAY_UNPRODUCTIVE_LIMIT
+        );
+        assert_eq!(
+            queue.dequeue(),
+            Some(bc_prop(
+                replay[REPLAY_UNPRODUCTIVE_LIMIT as usize].constraint,
+                crate::propagation::Side::Ge
+            ))
+        );
+    }
+}
+
+#[cfg(test)]
+mod le_allowance_tests {
+    use super::le_allowance_at;
+    use crate::propagation::NO_LE_SIDE;
+    use crate::scalar::{a, ar};
+
+    #[test]
+    fn le_allowance_is_the_most_excess_that_costs_under_theta() {
+        let theta = a(1);
+        // No multiplier: excess is free, nothing is ruled out.
+        assert_eq!(le_allowance_at(a(0), theta, 10), NO_LE_SIDE);
+        // A multiplier at or above theta rules out one unit already.
+        assert_eq!(le_allowance_at(a(1), theta, 10), 0);
+        assert_eq!(le_allowance_at(a(3), theta, 10), 0);
+        // theta / p = 8/3: two units cost 3/4, three cost 9/8.
+        assert_eq!(le_allowance_at(ar(3, 8), theta, 10), 2);
+        // theta / p = 4 exactly: four units reach theta, so three are allowed,
+        // one fewer than floor(theta / p).
+        assert_eq!(le_allowance_at(ar(1, 4), theta, 10), 3);
+        assert_eq!(le_allowance_at(ar(1, 2), a(2), 10), 3);
+        // An allowance the row cannot exceed leaves no `≤` side.
+        assert_eq!(le_allowance_at(ar(1, 4), theta, 4), 3);
+        assert_eq!(le_allowance_at(ar(1, 4), theta, 3), NO_LE_SIDE);
+        assert_eq!(le_allowance_at(a(1), theta, 0), NO_LE_SIDE);
+        // Far below theta the quotient is large, and the span rules it out
+        // before any unit is counted.
+        assert_eq!(le_allowance_at(ar(1, 1 << 40), theta, 10), NO_LE_SIDE);
+    }
+}
+
+#[cfg(all(test, not(feature = "dyadic")))]
+mod tests {
+    use super::foic_row;
+    use crate::knapsack::KnapsackBuffers;
+    use crate::model::ConstraintId;
+    use crate::model::ModelBuilder;
+    use crate::rational::r;
+    use crate::reduced_costs::ReducedCosts;
+    use crate::ticks::TickCounter;
+
+    #[test]
+    fn foic_folds_root_closure_variables_out_of_knapsack_rows() {
+        let mut b = ModelBuilder::new();
+        let fixed = b.add_variable(5);
+        let live = b.add_variable(1);
+        let c = b
+            .add_constraint(&[(fixed, 1), (live, 1)], 1, false)
+            .unwrap();
+        let model = b.build();
+        let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
+        let mut rc_fixed_set = vec![None; model.num_vars];
+        let crisp_set = vec![Some(true), None];
+
+        let improved = (0..model.matrix.num_constraints()).any(|i| {
+            foic_row(
+                ConstraintId(i as u32),
+                &model.matrix,
+                &mut rc,
+                &mut TickCounter::unlimited(),
+                None,
+                &crisp_set,
+                &mut rc_fixed_set,
+                &mut Vec::new(),
+                &mut Vec::new(),
+                &mut KnapsackBuffers::default(),
+            )
+        });
+
+        assert!(!improved);
+        assert_eq!(rc.rc1(fixed), r(5));
+        assert_eq!(rc.rc1(live), r(1));
+        assert_eq!(rc.rc_slack(c), r(0));
+    }
+}
