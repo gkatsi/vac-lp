@@ -3798,10 +3798,30 @@ pub fn emit_prooflog(
     w.header(rows.total)?;
 
     // ---- learned rows (§9.5), in the order they were learned ----
-    // Each is derived by the `pol`s of its derivation, which cite model rows
+    // Each is derived by the `pol` of its derivation, which cites model rows
     // and earlier learned constraints; a row in the matrix is then stated by
     // `ia` as the solver holds it. A removed one is `0 ≥ 0`. A learned row in
     // the matrix then stands for its `≥` row.
+    //
+    // A step of a later row's derivation (an intermediate resolvent of
+    // conflict analysis) that the rest of the chain cites once is not written:
+    // its expression goes inside the `pol` that cites it, so an analysis
+    // leaves the checker one constraint, not one per resolution step. One
+    // cited more often is written and cited by id; one never cited is not
+    // needed.
+    let mut cites = vec![0u32; learned.len()];
+    for entry in learned {
+        if let Some(derivation) = entry.derivation {
+            derivation.for_each_cited(|r| {
+                if let CutRow::Learned(k) = r {
+                    cites[k] += 1;
+                }
+            });
+        }
+    }
+    // Not written: an intermediate whose expression is inlined, or unused.
+    const NOT_WRITTEN: usize = usize::MAX;
+    let mut inlined: Vec<Option<String>> = vec![None; learned.len()];
     let mut learned_ids: Vec<usize> = Vec::with_capacity(learned.len());
     for (index, entry) in learned.iter().enumerate() {
         let id = match entry.derivation {
@@ -3816,13 +3836,30 @@ pub fn emit_prooflog(
                             } else {
                                 Some(rows.ge_id[i])
                             }
-                            .map(|id| id as i64)
+                            .map(|id| id.to_string())
                         }
-                        CutRow::Learned(k) => learned_ids.get(k).map(|&id| id as i64),
+                        CutRow::Learned(k) => inlined[k].take().or_else(|| {
+                            learned_ids
+                                .get(k)
+                                .filter(|&&id| id != NOT_WRITTEN)
+                                .map(|id| id.to_string())
+                        }),
                     })
                     .ok_or_else(|| ProofEmitError::SelfCheckFailed {
                         detail: format!("learned constraint {index} cites a row with no proof id"),
                     })?;
+                if entry.row.is_none() && derivation.definition.is_none() && cites[index] <= 1 {
+                    if cites[index] == 1
+                        && let [line] = lines.as_slice()
+                    {
+                        let expr = line.strip_prefix("pol ").and_then(|l| l.strip_suffix(';'));
+                        inlined[index] = expr.map(str::to_owned);
+                    }
+                    if cites[index] == 0 || inlined[index].is_some() {
+                        learned_ids.push(NOT_WRITTEN);
+                        continue;
+                    }
+                }
                 let mut from = None;
                 for line in &lines {
                     from = Some(w.line(line)?);

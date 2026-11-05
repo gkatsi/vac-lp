@@ -144,13 +144,24 @@ assertion or by redistributing a residual after solving.
 
 A row learned by integer conflict analysis (ALGORITHM.md §9.5) is a model row
 for the solver but not for the proof: the `.opb` leaves it out, and the `.pbp`
-derives it right after the header, in the order the rows were learned. Each
-resolved reason is one `pol` — its row plus literal axioms, divided by the
-pivot coefficient `p`. A last `pol` adds the conflicting row and each reason
-the number of times the analysis did, divides by the gcd, adds the slack
-definitions that substitute each slack out, and saturates and divides again.
-`ia` then states the row as the solver holds it, which VeriPB checks against
-that `pol`, and every later step prices the row by the `ia` line's id.
+derives it right after the header, in the order the rows were learned, by a
+single `pol`. Each resolved reason is a subexpression of it — its row plus
+literal axioms, divided by the pivot coefficient `p`. The `pol` adds the
+conflicting row and each reason the number of times the analysis did,
+divides by the gcd, adds the slack definitions that substitute each slack
+out, and saturates and divides again. `ia` then states the row as the solver
+holds it, which VeriPB checks against that `pol`, and every later step prices
+the row by the `ia` line's id.
+
+When the analysis rounds at each step (`--cut-mode always`), each
+intermediate resolvent is a derivation of its own that the next step cites.
+One cited once is not written: its expression goes inside the `pol` that
+cites it, so a whole analysis is one `pol`. VeriPB keeps every constraint a
+proof derives, and a line per reason and per running sum made the check
+need 28 GB on PB24-opm2-z7-s2 and 18 GB on test_1000_2000_r0.02-0 (KPCG
+C1000); with one `pol` per analysis they need 227 MB and 165 MB. An
+intermediate cited more than once is written and cited by id, so no
+expression is copied.
 
 ### Slacks in binary
 

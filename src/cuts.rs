@@ -608,14 +608,37 @@ impl<R> Derivation<R> {
     }
 }
 
+impl<R: Copy> Derivation<R> {
+    /// Call `f` for each row [`Derivation::veripb_lines`] cites by id, as often
+    /// as it cites it. A slack's definition cites none: its lines introduce
+    /// the slack.
+    pub fn for_each_cited(&self, mut f: impl FnMut(R)) {
+        if self.definition.is_some() {
+            return;
+        }
+        for step in &self.steps {
+            if step.base > 0 {
+                f(step.row);
+            }
+            step.extra.iter().for_each(|&(r, _)| f(r));
+        }
+        if let Some((r, _)) = self.conflict {
+            f(r);
+        }
+        self.conflict_extra.iter().for_each(|&(r, _)| f(r));
+        self.substitution.iter().for_each(|&(r, _)| f(r));
+    }
+}
+
 impl<R: Copy + BitName> Derivation<R> {
-    /// The VeriPB lines that derive the constraint, in order, the last one
-    /// deriving the constraint itself: `pol` steps, or the lines that
-    /// introduce a slack's definition. `row_id(row, le_side)` names a cited
-    /// row's constraint in the caller's proof; the `pol` steps refer to each
-    /// other by relative ids (`-k`), so the lines are written consecutively.
-    /// `None` when `row_id` has no id for a cited row; no line when the
-    /// constraint is the sum of nothing, `0 ≥ 0`.
+    /// The VeriPB lines that derive the constraint, the last one deriving the
+    /// constraint itself: a single `pol`, or the lines that introduce a
+    /// slack's definition. Each resolved reason is a subexpression of the one
+    /// `pol` rather than a line of its own, so the checker stores one
+    /// constraint per derivation, not one per reason as well.
+    /// `row_id(row, le_side)` names a cited row's constraint in the caller's
+    /// proof. `None` when `row_id` has no id for a cited row; no line when
+    /// the constraint is the sum of nothing, `0 ≥ 0`.
     pub fn veripb_lines<D: std::fmt::Display>(
         &self,
         mut row_id: impl FnMut(R, bool) -> Option<D>,
@@ -624,9 +647,8 @@ impl<R: Copy + BitName> Derivation<R> {
             return Some(definition.veripb_lines());
         }
         let row_id = &mut row_id;
-        let mut lines = Vec::with_capacity(self.steps.len() + 1);
-        // Steps written, and the multiplier of each in the sum.
-        let mut written: Vec<i64> = Vec::with_capacity(self.steps.len());
+        // Each step's expression, and its multiplier in the sum.
+        let mut written: Vec<(Rpn, i64)> = Vec::with_capacity(self.steps.len());
         for step in &self.steps {
             let mut rpn = Rpn::new();
             if step.base > 0 {
@@ -659,8 +681,7 @@ impl<R: Copy + BitName> Derivation<R> {
             if step.saturate {
                 step.saturation.apply(&mut rpn);
             }
-            lines.push(format!("pol {};", rpn.0));
-            written.push(step.times);
+            written.push((rpn, step.times));
         }
         let mut rpn = Rpn::new();
         if self.conflict.is_some() || !self.conflict_extra.is_empty() {
@@ -672,12 +693,11 @@ impl<R: Copy + BitName> Derivation<R> {
                 self.conflict_saturation.apply(&mut rpn);
             }
         }
-        let n = written.len() as i64;
-        for (k, &times) in written.iter().enumerate() {
-            rpn.add(&scaled((k as i64 - n).to_string(), times));
+        for (step, times) in written {
+            rpn.add(&scaled(step.0, times));
         }
         if rpn.is_empty() {
-            return Some(lines);
+            return Some(Vec::new());
         }
         if self.saturate {
             self.saturation.apply(&mut rpn);
@@ -693,8 +713,7 @@ impl<R: Copy + BitName> Derivation<R> {
         if self.row_divisor > 1 {
             rpn.apply(&format!("{} d", self.row_divisor));
         }
-        lines.push(format!("pol {};", rpn.0));
-        Some(lines)
+        Some(vec![format!("pol {};", rpn.0)])
     }
 }
 
