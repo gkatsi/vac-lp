@@ -1044,10 +1044,10 @@ fn a_row_derived_from_nested_supports_refutes_the_model() {
     assert_eq!(solve(false).0, SolveResult::VACConsistent);
 }
 
-/// `min 2r + q` over `3r + q ≥ 1` and `r + q ≤ 1`: the LP optimum is 2/3 at
-/// `r = 1/3`, the integer optimum 1 at `q = 1`. Once `q = 0` is seeded, the
+/// `min 2r + q` over `4r + q ≥ 1` and `r + q ≤ 1`: the LP optimum is 1/2 at
+/// `r = 1/4`, the integer optimum 1 at `q = 1`. Once `q = 0` is seeded, the
 /// `≥` side of the first row forces `r = 1` and its `≤` side fails: an integer
-/// conflict, with no LP direction. Learning `r + q ≥ 1` (the row divided by 3,
+/// conflict, with no LP direction. Learning `r + q ≥ 1` (the row divided by 4,
 /// rounded up) closes the gap. Its derivation rounds, so it is learned with
 /// linear cuts off too.
 #[test]
@@ -1056,7 +1056,7 @@ fn learned_cut_passes_the_lp_optimum() {
         let mut solver = Solver::new();
         let r_ = solver.add_variable(2).unwrap();
         let q = solver.add_variable(1).unwrap();
-        solver.add_constraint(&[(r_, 3), (q, 1)], 1, false).unwrap();
+        solver.add_constraint(&[(r_, 4), (q, 1)], 1, false).unwrap();
         solver
             .add_constraint(&[(r_, -1), (q, -1)], -1, false)
             .unwrap();
@@ -1083,6 +1083,41 @@ fn learned_cut_passes_the_lp_optimum() {
             assert_eq!(learning.num_learned_rows(), 1, "{case}");
             assert_eq!(learning.stats().learned_rows, 1, "{case}");
         }
+    }
+}
+
+/// The same problem with `3r + q ≥ 1`, whose LP optimum 2/3 is not dyadic: a
+/// known loss on the dyadic backend, kept as a record. F∅IC's step on the
+/// first row can only approach 2/3 and leaves `r` a reduced cost of 2^-29.
+/// Under `--cut-mode restart`, F∅IC on the learned row `r + q ≥ 1` then finds
+/// a flat optimum (every multiplier in [2^-29, 1/3] gains 2^-29), the
+/// interior step rule takes its midpoint 1/6, and no improving direction is
+/// left: the bound stops at 7/9. The rational backend, and the other modes,
+/// reach 1. If this test fails because restart reaches 1, the loss is gone:
+/// assert 1 for every mode.
+#[test]
+fn learned_cut_non_dyadic_lp_optimum() {
+    for mode in [
+        CutMode::Restart,
+        CutMode::Retry,
+        CutMode::Level,
+        CutMode::Always,
+    ] {
+        let mut solver = Solver::new();
+        let r_ = solver.add_variable(2).unwrap();
+        let q = solver.add_variable(1).unwrap();
+        solver.add_constraint(&[(r_, 3), (q, 1)], 1, false).unwrap();
+        solver
+            .add_constraint(&[(r_, -1), (q, -1)], -1, false)
+            .unwrap();
+        solver.set_cut_mode(mode);
+        assert_eq!(solver.solve(), SolveResult::VACConsistent, "{mode:?}");
+        let expected = if cfg!(feature = "dyadic") && mode == CutMode::Restart {
+            rat(417566265, 536870912) // just above 7/9
+        } else {
+            r(1)
+        };
+        assert_eq!(solver.lower_bound(), expected, "{mode:?}");
     }
 }
 

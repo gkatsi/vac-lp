@@ -504,7 +504,7 @@ const BOUND_GROWTH_BITS: u32 = 4;
 /// [`BOUND_GROWTH_BITS`] for the bound to grow into. Without it a bound near
 /// `2^36` filled its significand at `p = 27`, and one near `2^22` at `p = 41`,
 /// and every later step was rejected.
-fn magnitude_ceiling(rc: &ReducedCosts) -> u32 {
+pub(crate) fn magnitude_ceiling(rc: &ReducedCosts) -> u32 {
     let magnitude = rc.delta_zero().abs_upper_f64();
     let bits = if magnitude >= 1.0 {
         magnitude.log2().floor() as u32 + 1
@@ -517,7 +517,7 @@ fn magnitude_ceiling(rc: &ReducedCosts) -> u32 {
 /// The absolute exponent ceiling of the finest-step rule at the current bound:
 /// [`refine_max_exp`], which rounds a non-dyadic step, or the
 /// [`magnitude_ceiling`] if it is lower.
-fn exp_ceiling(rc: &ReducedCosts) -> u32 {
+pub(crate) fn exp_ceiling(rc: &ReducedCosts) -> u32 {
     refine_max_exp()
         .min(MAX_REFINE_MAX_EXP)
         .min(magnitude_ceiling(rc))
@@ -1278,7 +1278,7 @@ fn coarsest_positive_precision(exact: Rational) -> u32 {
 /// candidate, so the step-size computation prechecks it before `lo`, which
 /// saves a pass when it fits: a finer step that fits implies the coarser one
 /// does (precheck success is monotone in the step).
-fn finest_step_candidate(
+pub(crate) fn finest_step_candidate(
     lo: Rational,
     exact_upper: Rational,
     max_exp: u32,

@@ -6365,12 +6365,56 @@ fn foic_row(
 
     let step = solve_knapsack_with_buffers(vars, rc_slack_opt, residual, ticks, knapsack_buffers);
     crate::flat_probe::count(crate::flat_probe::last_knapsack());
-    let k = to_r(step);
+    let exact = to_r(step);
     // Coarsen to a backend-representable step (identity for Rational), so the
     // constraint EPT keeps every updated reduced cost representable.
-    let k = ActiveScalar::coarsen_step_toward_zero(k);
+    let k = ActiveScalar::coarsen_step_toward_zero(exact);
     if k <= rzero() {
         return false;
+    }
+
+    // On the dyadic backend the coarsest step can lose most of a non-dyadic
+    // multiplier (11/10 becomes 1). Try first the finest step the main loop
+    // would take, with the same ceiling on its denominator, and fall back to
+    // the coarse step if it does not fit.
+    if let Some(fine) = crate::ept::finest_step_candidate(
+        k,
+        exact,
+        crate::ept::exp_ceiling(rc),
+        crate::ept::magnitude_ceiling(rc),
+    ) {
+        vars.clear();
+        vars.extend(
+            matrix
+                .row(c_id)
+                .filter(|&(j, _)| rc.rounding_zero(j))
+                .map(|(j, a_j)| KnapsackVar {
+                    id: j,
+                    a_j,
+                    c_j: <ActiveScalar as Scalar>::zero(),
+                }),
+        );
+        if apply_constraint_ept(
+            c_id,
+            matrix,
+            fine,
+            rc,
+            upper_bound,
+            crisp_set,
+            rc_fixed_set,
+            rc_fixed,
+            false,
+        ) {
+            return true;
+        }
+        // A failed step changes no costs, only these flags: put them back.
+        rc.set_blocked_constraint(c_id, false);
+        for (j, _) in matrix.row(c_id) {
+            rc.set_rounding_zero(j, false);
+        }
+        for v in vars.iter() {
+            rc.set_rounding_zero(v.id, true);
+        }
     }
 
     // Apply EPT for this constraint (returns false and flags vars on overflow).

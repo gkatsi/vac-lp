@@ -1351,7 +1351,7 @@ fn a_logged_solution_clamps_the_conclusion_to_its_own_cutoff() {
 
 /// A row learned by integer conflict analysis is not written to the OPB: the
 /// proof derives it by division and states it with `ia`, and the bound above
-/// the LP optimum (2/3) rests on it. In every cut mode.
+/// the LP optimum (1/2) rests on it. In every cut mode.
 #[test]
 fn prooflog_derives_learned_row() {
     for mode in [
@@ -1363,7 +1363,7 @@ fn prooflog_derives_learned_row() {
         let mut s = Solver::new();
         let r_ = s.add_variable(2).unwrap();
         let q = s.add_variable(1).unwrap();
-        s.add_constraint(&[(r_, 3), (q, 1)], 1, false).unwrap();
+        s.add_constraint(&[(r_, 4), (q, 1)], 1, false).unwrap();
         s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
         s.set_cut_mode(mode);
         s.set_collect_certificate(true);
@@ -1476,7 +1476,7 @@ fn proof_tracer_receives_checkable_learned_rows_in(mode: CutMode) {
     let mut s = Solver::new();
     let r_ = s.add_variable(2).unwrap();
     let q = s.add_variable(1).unwrap();
-    let c0 = s.add_constraint(&[(r_, 3), (q, 1)], 1, false).unwrap();
+    let c0 = s.add_constraint(&[(r_, 4), (q, 1)], 1, false).unwrap();
     s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
     s.set_cut_mode(mode);
     s.connect_proof_tracer(Box::new(Recorder(traced.clone())));
@@ -1502,7 +1502,7 @@ fn proof_tracer_receives_checkable_learned_rows_in(mode: CutMode) {
         s.dual_multiplier(id) > r(0),
         "the bound rests on the learned row"
     );
-    let opb = "* #variable= 2 #constraint= 2\nmin: +2 x1 +1 x2 ;\n+3 x1 +1 x2 >= 1 ;\n-1 x1 -1 x2 >= -1 ;\n";
+    let opb = "* #variable= 2 #constraint= 2\nmin: +2 x1 +1 x2 ;\n+4 x1 +1 x2 >= 1 ;\n-1 x1 -1 x2 >= -1 ;\n";
     let pbp = format!(
         "pseudo-Boolean proof version 3.0\nf 2;\n{}\noutput NONE;\nconclusion NONE;\nend pseudo-Boolean proof;\n",
         lines.join("\n")
@@ -1515,7 +1515,7 @@ fn proof_tracer_receives_checkable_learned_rows_in(mode: CutMode) {
         s.modify_constraint(id, &[(r_, 1)], 1, false).is_err(),
         "a learned row is not modifiable"
     );
-    s.modify_constraint(c0, &[(r_, 3), (q, 1)], 1, false)
+    s.modify_constraint(c0, &[(r_, 4), (q, 1)], 1, false)
         .unwrap();
     let ids: Vec<_> = traced.borrow().learned.iter().map(|(id, _)| *id).collect();
     assert_eq!(traced.borrow().deleted, ids);

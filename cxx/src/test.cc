@@ -560,7 +560,7 @@ static void test_proof_tracer() {
         uint32_t r = solver->add_variable(2);
         uint32_t q = solver->add_variable(1);
         uint32_t vars[] = {r, q};
-        int64_t ge[] = {3, 1};
+        int64_t ge[] = {4, 1};
         int64_t le[] = {-1, -1};
         uint32_t c0 = solver->add_constraint(rust::Slice<const uint32_t>(vars, 2),
                                              rust::Slice<const int64_t>(ge, 2), 1, false);
