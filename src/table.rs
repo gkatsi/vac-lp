@@ -156,6 +156,10 @@ pub enum TableExplanation {
     /// The tuples still charged are cancelled by a weighted cover chosen among
     /// all the removed values that kill them: rows forced by a tuple with one
     /// candidate first, then the rest greedily (ALGORITHM.md §7.5).
+    ///
+    /// *Experimental* (`--table-cover`). NOTEBOOK.md, "Covering explanations,
+    /// derived liveness at every arity, reason payloads": kept as an option,
+    /// not the default.
     Cover,
 }
 
@@ -164,8 +168,14 @@ pub enum TableExplanation {
 pub struct TableOptions {
     /// Tables of arity 2 derive the liveness of their tuples from their value
     /// indicators rather than fixing them to 0.
+    ///
+    /// *Ablation*: `--no-binary-tables`. NOTEBOOK.md, "A binary propagator for
+    /// arity-2 tables"; retained.
     pub binary: bool,
     /// So do tables of arity 3 and more.
+    ///
+    /// *Ablation*: `--no-derived-tables`. NOTEBOOK.md, "Covering explanations,
+    /// derived liveness at every arity, reason payloads"; made the default.
     pub derived: bool,
     pub explanation: TableExplanation,
 }

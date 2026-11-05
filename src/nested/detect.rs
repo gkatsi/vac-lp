@@ -51,10 +51,15 @@ pub struct DetectLimits {
     /// read per entry of the matrix.
     pub work_per_entry: u64,
     /// Also count the pairs one or two literals short of nesting.
+    ///
+    /// *Tooling* (`--count-near-nesting`): a statistic only.
     pub count_near: bool,
     /// Also chain rows at most this many literals short of nesting in a
     /// head; 0 builds exact nestings only. The literals left over stay in the
     /// derived row.
+    ///
+    /// *Experimental*, 0 by default (`--near-nesting`). NOTEBOOK.md, "Rows
+    /// derived from nested supports": near pairs stay off by default.
     pub near_missing: usize,
     /// Near supersets recorded for one row.
     pub max_near_supersets: usize,
@@ -63,6 +68,12 @@ pub struct DetectLimits {
     /// used at most this percentage of the solve's ticks plus
     /// [`fixpoint_free`](Self::fixpoint_free) times the cost of the first
     /// one; 0 never detects there. A detection has no limit on its work.
+    ///
+    /// *Experimental*, 0 by default (`--fixpoint-nesting`; the other
+    /// `fixpoint_*` fields are its parameters, `--fixpoint-*`). NOTEBOOK.md,
+    /// "Rows derived from nested supports": detection at fixpoints stays off
+    /// by default; `--fixpoint-nesting 100` turns it on with the chosen
+    /// parameters.
     pub fixpoint_percent: u64,
     /// Detections at fixpoints allowed beyond the percentage, counted in
     /// the cost of the first, until one of them finds no new row.
@@ -82,6 +93,10 @@ pub struct DetectLimits {
     pub redetect_percent: u64,
     /// Also merge rows modulo the equivalences that exact two-literal rows
     /// state (ALGORITHM.md §7.7).
+    ///
+    /// *Experimental*, off by default (`--merge-equivalent`). NOTEBOOK.md,
+    /// "Why the Farkas oracle is still infeasible": stays in, off, until
+    /// conflict analysis reasons on integers.
     pub merge_equivalent: bool,
 }
 

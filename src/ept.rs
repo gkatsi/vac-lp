@@ -1134,22 +1134,38 @@ pub fn refine_max_exp() -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum StepRule {
     /// The optimum nearest the current dual: the near end of a flat optimum.
+    ///
+    /// *Ablation*: `--step-rule near`, the default before c26a015c.
+    /// NOTEBOOK.md, "Interior as the default; θ from free columns; targeted
+    /// perturbation".
     Near,
     /// The midpoint of a bounded flat optimum (the relative-interior rule of
     /// block-coordinate descent), else as `Near`.
     #[default]
     Interior,
     /// `Interior` along directions only; rows in F∅IC take the `Near` step.
+    ///
+    /// *Experimental*. NOTEBOOK.md, "Step rules: interior of a flat optimum,
+    /// first breakpoint"; not adopted.
     InteriorDirections,
     /// `Interior` for rows in F∅IC only; directions take the `Near` step.
+    ///
+    /// *Experimental*, as `InteriorDirections`.
     InteriorRows,
     /// The first breakpoint along a direction, an improving step that need
     /// not be optimal. Rows in F∅IC take the `Near` step.
+    ///
+    /// *Experimental*. NOTEBOOK.md, "Step rules: interior of a flat optimum,
+    /// first breakpoint": worse; the cheaper step, not the better one.
     First,
     /// A random step between the first breakpoint along a direction and the
     /// far end of its optimum, weighted toward the far end (the largest of
     /// [`set_step_random`]'s `power` uniform draws). Rows in F∅IC take the
     /// `Interior` step.
+    ///
+    /// *Experimental* (`--step-random-power`). NOTEBOOK.md, "Random step rule;
+    /// step rules and perturbation on WCSP": retained as an option, off by
+    /// default.
     Random,
 }
 

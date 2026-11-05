@@ -1181,6 +1181,9 @@ impl Solver {
 
     /// Whether declared tables are propagated as tables (the default) or row by
     /// row. Measurement switch; not written to the API trace.
+    ///
+    /// *Ablation*: `--no-tables`. NOTEBOOK.md, "Table propagation for WCSP
+    /// cost functions"; retained.
     pub fn set_table_propagation(&mut self, enabled: bool) {
         self.table_propagation = enabled;
     }
@@ -1213,6 +1216,10 @@ impl Solver {
     /// propagated above the root (ALGORITHM.md §7.6), and with what detection
     /// limits; `None` turns them off. On by default. Measurement switch; not
     /// written to the API trace.
+    ///
+    /// *Ablation*: `--no-nested-rows`. NOTEBOOK.md, "Rows derived from nested
+    /// supports"; retained. The experimental parts are labelled on
+    /// [`DetectLimits`].
     pub fn set_nested_rows(&mut self, limits: Option<DetectLimits>) {
         self.nested_rows = limits;
     }
