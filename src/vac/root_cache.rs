@@ -1108,6 +1108,101 @@ impl RootClosureCache {
         self.vbase_valid = false;
     }
 
+    /// Schedule the rows that may force something this pass.
+    ///
+    /// Runs on the FOLDED matrix, in ascending
+    /// `ConstraintId` order. A row is scheduled when it can force
+    /// something this pass:
+    ///   • it holds a virtual seed (a fixed entry that is not a closure
+    ///     literal), or
+    ///   • its bound consistency is not known quiet, or
+    ///   • it is not known quiet: its knapsack may force with nothing
+    ///     but the closure fixed, because reduced costs in it or theta
+    ///     have moved since it was last found inert. Bound consistency
+    ///     reads no reduced cost, so such a row whose bound
+    ///     consistency is quiet is offered to its knapsack alone,
+    ///     and only once the queue drains without a conflict: most
+    ///     passes end in one at bound consistency, and the offer
+    ///     would be paid for and never run.
+    /// Closure literals are not seeds: the closure is at a bound
+    /// consistency fixpoint, so they wake a row only through the
+    /// last case, exactly as if they had been substituted out of the
+    /// instance. Empty folded rows can force nothing.
+    ///
+    /// Pure-LP mode builds no closure, so a row that propagates with
+    /// nothing fixed (a unit row, say) has no seed and no crisp entry to
+    /// wake it. Such a row is scheduled every pass: its `≥` side is not
+    /// redundant on the empty trail, which `root_slack` holds in this
+    /// mode. Its propagations stay in this pass: a conflict they reach
+    /// becomes a direction whose EPT keeps the dual feasible, so δ_∅
+    /// remains an LP-dual bound. That test replaces the quiet set for
+    /// bound consistency: on the empty trail it is exact, while the
+    /// quiet set would never admit the rows that hold a literal such
+    /// a row forces again every pass, and would schedule them all.
+    pub(super) fn enqueue_scan(
+        &mut self,
+        rc: &ReducedCosts,
+        queue: &mut PropQueue,
+        knapsack_offers: &mut Vec<ConstraintId>,
+        ticks: &mut TickCounter,
+    ) {
+        crate::trace_scope!("enqueue_scan");
+        // Visit, in ascending order, the rows that may need work:
+        // pending, seeded or with a `≤` side. The seeds are the
+        // trail above the closure; the seed base keeps the rows
+        // they reach.
+        let mut scanned: u64 = 0;
+        knapsack_offers.clear();
+        let seeded_words = self.seeded_rows.as_slice();
+        let words = self.quiet.pending.as_slice().len();
+        for w in 0..words {
+            let word = self.quiet.pending.as_slice()[w]
+                | self.quiet.le_rows.as_slice()[w]
+                | seeded_words.get(w).copied().unwrap_or(0);
+            for_each_bit(word, w * BLOCK_BITS, |c_idx| {
+                scanned += 1;
+                let c_id = ConstraintId(c_idx as u32);
+                if rc.blocked_constraint(c_id) {
+                    return;
+                }
+                if self.folded_matrix.row_len(c_id) > 0 {
+                    let bc_unseeded = if self.pure_lp {
+                        !self.root_slack.max_side_redundant(c_id, 0)
+                    } else {
+                        !self.quiet.enabled || !self.quiet.bc.contains(c_idx)
+                    };
+                    let knapsack_quiet = !self.quiet.knapsack_runs
+                        || self.quiet.enabled && self.quiet.knapsack_quiet(c_idx);
+                    if bc_unseeded || self.seeded_rows.contains(c_idx) {
+                        enqueue_bc(queue, c_id);
+                    } else if !knapsack_quiet {
+                        knapsack_offers.push(c_id);
+                    }
+                    // Pure-LP rows that propagate on the empty
+                    // trail stay pending: they are scheduled
+                    // every pass.
+                    if !bc_unseeded && knapsack_quiet {
+                        self.quiet.pending.remove(c_idx);
+                    }
+                } else {
+                    self.quiet.pending.remove(c_idx);
+                }
+                // A `≤` side can be violated by the closure alone,
+                // which no seed wakes, so every row that has one
+                // is scheduled.
+                if self.le_allowance[c_idx] != NO_LE_SIDE {
+                    enqueue_bc_le(queue, c_id);
+                }
+            });
+        }
+        charge_span!(
+            ticks,
+            scanned * ENQUEUE_SCAN_ALPHA + words as u64 * ENQUEUE_WORD_ALPHA,
+            "enqueue_scan",
+            items = scanned
+        );
+    }
+
     /// Borrow the working trail/slack and the folded matrix/CSC for propagation.
     /// The propagation gather reads the folded matrix; conflict analysis / EPT
     /// keep the original (`problem.matrix`) — see the VAC loop body.
