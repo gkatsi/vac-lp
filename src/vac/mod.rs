@@ -592,7 +592,7 @@ pub fn vac_with_stats(
     // in the run that follows, as in the other modes in the pass that follows.
     let promoted = match (problem.matrix.num_constraints() as u32).checked_sub(1) {
         Some(newest)
-            if propagation.cuts == CutMode::Restart && newest >= groups.first_learned_row() =>
+            if propagation.cuts.learns_and_stops() && newest >= groups.first_learned_row() =>
         {
             newest
         }
@@ -1178,8 +1178,7 @@ pub fn vac_with_stats(
                     }};
                 }
                 let in_analysis = propagation.cuts.in_analysis();
-                let integer_first = propagation.cuts == CutMode::Always
-                    || (propagation.cuts == CutMode::Level && integer_level);
+                let integer_first = propagation.cuts.integer_first(integer_level);
                 // A learned row that the trail violates is the conflict: the
                 // direction is analysed from it. One whose derivation read a
                 // slack's upper bound is usually satisfied here, because the
@@ -1222,7 +1221,7 @@ pub fn vac_with_stats(
                     && in_analysis
                     && !integer_tried
                 {
-                    integer_level |= propagation.cuts == CutMode::Level;
+                    integer_level |= propagation.cuts.fallback_holds_for_level();
                     if integer_analysis!() {
                         continue;
                     }
@@ -1237,7 +1236,7 @@ pub fn vac_with_stats(
                 stats.learned_reasons_lp = diagnostics.learned_reasons;
                 stats.learned_reasons_cuts = cut_buffers.learned_reasons;
                 if matches!(ca_result, ConflictAnalysisResult::Abort) {
-                    if propagation.cuts == CutMode::Restart {
+                    if propagation.cuts.learns_and_stops() {
                         let cut_ctx = CutContext {
                             rc,
                             matrix: current!().matrix,
@@ -1313,7 +1312,7 @@ pub fn vac_with_stats(
                     && in_analysis
                     && !integer_tried
                 {
-                    integer_level |= propagation.cuts == CutMode::Level;
+                    integer_level |= propagation.cuts.fallback_holds_for_level();
                     if integer_analysis!() {
                         continue;
                     }
@@ -1376,7 +1375,7 @@ pub fn vac_with_stats(
                             slack_info.join(", "),
                         );
                         stats.discarded_directions += 1;
-                        if propagation.cuts == CutMode::Restart {
+                        if propagation.cuts.learns_and_stops() {
                             let cut_ctx = CutContext {
                                 rc,
                                 matrix: current!().matrix,

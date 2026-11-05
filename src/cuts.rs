@@ -100,6 +100,25 @@ impl CutMode {
     pub fn in_analysis(self) -> bool {
         matches!(self, Self::Retry | Self::Level | Self::Always)
     }
+
+    /// Whether a conflict is analysed by cutting planes before the LP
+    /// analysis. `integer_level` says whether the current theta level has
+    /// already fallen back to cutting planes (it matters to `Level` only).
+    pub fn integer_first(self, integer_level: bool) -> bool {
+        self == Self::Always || (self == Self::Level && integer_level)
+    }
+
+    /// Whether a fallback to cutting planes keeps cutting planes first for
+    /// the rest of the theta level.
+    pub fn fallback_holds_for_level(self) -> bool {
+        self == Self::Level
+    }
+
+    /// Whether a conflict with no LP direction ends the solve with a learned
+    /// row, for the caller to solve again.
+    pub fn learns_and_stops(self) -> bool {
+        self == Self::Restart
+    }
 }
 
 impl std::str::FromStr for CutMode {
