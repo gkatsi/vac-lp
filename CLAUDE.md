@@ -220,6 +220,12 @@ terminology specific to this codebase, unless necessary to express yourself.
 ## Coding conventions
 
 - `ALGORITHM.md` describes the current solver and is the authoritative algorithm reference.
+- A new solver option enters through an option struct (`LoopOptions` and the structs it
+  holds, `src/vac/options.rs`) and is read by a policy object (`QueueOrder`, `RunControl` in
+  `src/vac/runs.rs`, a `CutMode` method), never as a new parameter of `vac_with_stats` or a
+  new option test in the loop body. Label it *Ablation*, *Experimental* or *Tooling* in its
+  documentation (see `options.rs`), and check that the default configuration's bounds and
+  tick counts are unchanged.
 - Newtypes `VarId(u32)` and `ConstraintId(u32)` are used everywhere; never pass bare integers
   where an ID is expected.
 - `ReducedCosts` is the single source of truth for all dual state; do not cache rc values
