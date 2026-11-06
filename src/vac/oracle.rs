@@ -47,6 +47,12 @@ pub struct OracleStats {
     /// many failed, so that the simplex ray was used instead.
     pub refined: u64,
     pub refine_fallback: u64,
+    /// Ticks charged for the oracle's work, LPs skipped because the budget
+    /// could not pay for loading them, and LPs stopped by their iteration
+    /// limit.
+    pub ticks: u64,
+    pub budget_skips: u64,
+    pub budget_stops: u64,
     /// Rows in the directions handed on, by size: 1, 2, 3–4, 5–8, 9–32,
     /// 33–300, more.
     pub ray_rows: [u64; 7],
@@ -82,6 +88,8 @@ enum Col {
 #[derive(Default)]
 pub struct Oracle {
     calls: u32,
+    /// Ticks charged for the oracle so far.
+    spent: u64,
     cols: Vec<Col>,
     /// Matrix row of each LP row.
     rows: Vec<ConstraintId>,
@@ -111,8 +119,21 @@ pub struct OracleSite<'a> {
 
 impl Oracle {
     /// Whether the oracle runs at a fixpoint at `theta`.
-    pub fn applies(&self, opts: &OracleOptions, theta: ActiveScalar) -> bool {
-        opts.enabled && self.calls < opts.max_calls && super::to_r(theta) >= opts.min_theta
+    pub fn applies(&self, opts: &OracleOptions, theta: ActiveScalar, ticks: &TickCounter) -> bool {
+        opts.enabled
+            && self.calls < opts.max_calls
+            && super::to_r(theta) >= opts.min_theta
+            && self.budget_left(opts, ticks) != Some(0)
+    }
+
+    /// Ticks the oracle may still spend under `opts.budget`: that multiple of
+    /// the ticks spent outside it, less what it has spent.
+    fn budget_left(&self, opts: &OracleOptions, ticks: &TickCounter) -> Option<u64> {
+        let q = opts.budget?;
+        let outside = u128::from(ticks.elapsed().saturating_sub(self.spent));
+        let (num, den) = (*q.numer(), *q.denom());
+        let allowed = (outside * num.max(0) as u128 / den.max(1) as u128).min(u64::MAX as u128);
+        Some((allowed as u64).saturating_sub(self.spent))
     }
 
     /// Solve the restricted LP at `site`; on infeasibility, write the direction
@@ -127,8 +148,8 @@ impl Oracle {
         stats: &mut OracleStats,
     ) -> bool {
         use crate::charge_span;
-        use crate::highs::{Outcome, solve};
-        use crate::ticks::costs::{ORACLE_BUILD_ALPHA, ORACLE_SIMPLEX_ALPHA};
+        use crate::highs::Outcome;
+        use crate::ticks::costs::ORACLE_BUILD_ALPHA;
         crate::trace_scope!("oracle");
         self.calls += 1;
         stats.calls += 1;
@@ -210,28 +231,30 @@ impl Oracle {
             lp.row_upper.push(upper);
             self.rows.push(c);
         }
-        charge_span!(
-            ticks,
-            ORACLE_BUILD_ALPHA * (entries + nv as u64),
-            "oracle_build",
-            items = entries + nv as u64
-        );
+        let build = ORACLE_BUILD_ALPHA * (entries + nv as u64);
+        charge_span!(ticks, build, "oracle_build", items = entries + nv as u64);
+        self.spent += build;
+        stats.ticks += build;
 
         let want_iis = opts.certificate == OracleCertificate::Irreducible;
-        let (outcome, iterations) = solve(lp, &mut self.ray, want_iis.then_some(&mut self.iis));
-        stats.simplex_iterations += iterations;
-        let work = iterations * (self.rows.len() as u64 + num_free as u64);
-        charge_span!(
+        let left = self.budget_left(opts, ticks);
+        let Some(outcome) = run_lp(
+            &mut self.lp,
+            &mut self.ray,
+            want_iis.then_some(&mut self.iis),
+            left,
             ticks,
-            ORACLE_SIMPLEX_ALPHA * work,
-            "oracle_simplex",
-            items = work
-        );
+            &mut self.spent,
+            stats,
+        ) else {
+            return false;
+        };
         match outcome {
             Outcome::Feasible => {
                 stats.feasible += 1;
                 return false;
             }
+            Outcome::IterationLimit => return false,
             Outcome::Unknown => {
                 stats.unknown += 1;
                 return false;
@@ -240,8 +263,8 @@ impl Oracle {
         }
         match opts.certificate {
             OracleCertificate::Ray => {}
-            OracleCertificate::LeastL1 => self.sparse_certificate(ticks, stats),
-            OracleCertificate::Irreducible => self.irreducible_certificate(ticks, stats),
+            OracleCertificate::LeastL1 => self.sparse_certificate(opts, ticks, stats),
+            OracleCertificate::Irreducible => self.irreducible_certificate(opts, ticks, stats),
         }
 
         // HiGHS's sign convention for the ray is not ours to rely on: try both
@@ -284,10 +307,16 @@ impl Oracle {
     /// when the restricted LP is not. The matrix is the restricted LP's,
     /// transposed: its rows become columns here.
     #[cfg(feature = "highs")]
-    fn sparse_certificate(&mut self, ticks: &mut TickCounter, stats: &mut OracleStats) {
+    fn sparse_certificate(
+        &mut self,
+        opts: &OracleOptions,
+        ticks: &mut TickCounter,
+        stats: &mut OracleStats,
+    ) {
         use crate::charge_span;
-        use crate::highs::{Outcome, solve};
-        use crate::ticks::costs::{ORACLE_BUILD_ALPHA, ORACLE_SIMPLEX_ALPHA};
+        use crate::highs::Outcome;
+        use crate::ticks::costs::ORACLE_BUILD_ALPHA;
+        let left = self.budget_left(opts, ticks);
         let lp = &self.lp;
         let rows = lp.row_lower.len();
         let free = lp.col_lower.len();
@@ -341,23 +370,22 @@ impl Oracle {
             l1.value.push(1.0);
         }
         let entries = l1.value.len() as u64;
-        charge_span!(
-            ticks,
-            ORACLE_BUILD_ALPHA * entries,
-            "oracle_sparse_build",
-            items = entries
-        );
-        let (outcome, iterations) = solve(l1, &mut self.l1_solution, None);
+        let build = ORACLE_BUILD_ALPHA * entries;
+        charge_span!(ticks, build, "oracle_sparse_build", items = entries);
+        self.spent += build;
+        stats.ticks += build;
         stats.refined += 1;
-        stats.simplex_iterations += iterations;
-        let work = iterations * (l1.row_lower.len() + l1.col_lower.len()) as u64;
-        charge_span!(
+        let left = left.map(|l| l.saturating_sub(build));
+        let outcome = run_lp(
+            l1,
+            &mut self.l1_solution,
+            None,
+            left,
             ticks,
-            ORACLE_SIMPLEX_ALPHA * work,
-            "oracle_sparse_simplex",
-            items = work
+            &mut self.spent,
+            stats,
         );
-        if outcome != Outcome::Feasible {
+        if outcome != Some(Outcome::Feasible) {
             stats.refine_fallback += 1;
             return;
         }
@@ -375,11 +403,17 @@ impl Oracle {
     /// reports no iteration count; it is priced as one simplex iteration per
     /// row of the ray it starts from and row and column of the LP, a guess.
     #[cfg(feature = "highs")]
-    fn irreducible_certificate(&mut self, ticks: &mut TickCounter, stats: &mut OracleStats) {
+    fn irreducible_certificate(
+        &mut self,
+        opts: &OracleOptions,
+        ticks: &mut TickCounter,
+        stats: &mut OracleStats,
+    ) {
         use crate::charge_span;
-        use crate::highs::{Outcome, solve};
+        use crate::highs::Outcome;
         use crate::ticks::costs::ORACLE_SIMPLEX_ALPHA;
         let lp = &self.lp;
+        // Already done inside HiGHS, so not limited by the budget, only charged.
         let support = self.ray.iter().filter(|y| **y != 0.0).count() as u64;
         let work = support * (lp.row_lower.len() + lp.col_lower.len()) as u64;
         charge_span!(
@@ -388,6 +422,9 @@ impl Oracle {
             "oracle_iis",
             items = work
         );
+        self.spent += ORACLE_SIMPLEX_ALPHA * work;
+        stats.ticks += ORACLE_SIMPLEX_ALPHA * work;
+        let left = self.budget_left(opts, ticks);
         stats.refined += 1;
         if self.iis.is_empty() {
             stats.refine_fallback += 1;
@@ -411,16 +448,16 @@ impl Oracle {
             sub.index.extend_from_slice(&lp.index[start..end]);
             sub.value.extend_from_slice(&lp.value[start..end]);
         }
-        let (outcome, iterations) = solve(sub, &mut self.l1_solution, None);
-        stats.simplex_iterations += iterations;
-        let work = iterations * (sub.row_lower.len() + sub.col_lower.len()) as u64;
-        charge_span!(
+        let outcome = run_lp(
+            sub,
+            &mut self.l1_solution,
+            None,
+            left,
             ticks,
-            ORACLE_SIMPLEX_ALPHA * work,
-            "oracle_iis_simplex",
-            items = work
+            &mut self.spent,
+            stats,
         );
-        if outcome != Outcome::Infeasible {
+        if outcome != Some(Outcome::Infeasible) {
             stats.refine_fallback += 1;
             return;
         }
@@ -527,4 +564,51 @@ impl Oracle {
         }
         best < Scalar::to_f64(dir.rhs)
     }
+}
+
+/// Hand `lp` to HiGHS under the budget `left` (ticks; `None`: no limit) and
+/// charge for it: loading per matrix entry, then per simplex iteration and LP
+/// row or column. The iteration limit is what the budget leaves after
+/// loading. `None` if the budget cannot pay for loading the LP.
+#[cfg(feature = "highs")]
+fn run_lp(
+    lp: &mut crate::highs::FeasibilityLp,
+    out: &mut Vec<f64>,
+    iis: Option<&mut Vec<i32>>,
+    left: Option<u64>,
+    ticks: &mut TickCounter,
+    spent: &mut u64,
+    stats: &mut OracleStats,
+) -> Option<crate::highs::Outcome> {
+    use crate::charge_span;
+    use crate::highs::{Outcome, solve};
+    use crate::ticks::costs::{ORACLE_SETUP_ALPHA, ORACLE_SIMPLEX_ALPHA};
+    let entries = lp.value.len() as u64;
+    let size = (lp.row_lower.len() + lp.col_lower.len()).max(1) as u64;
+    let setup = ORACLE_SETUP_ALPHA * entries;
+    lp.iteration_limit = match left {
+        None => None,
+        Some(l) if l <= setup => {
+            stats.budget_skips += 1;
+            return None;
+        }
+        Some(l) => Some(((l - setup) / (ORACLE_SIMPLEX_ALPHA * size)).max(1)),
+    };
+    let (outcome, iterations) = solve(lp, out, iis);
+    let work = iterations * size;
+    charge_span!(ticks, setup, "oracle_setup", items = entries);
+    charge_span!(
+        ticks,
+        ORACLE_SIMPLEX_ALPHA * work,
+        "oracle_simplex",
+        items = work
+    );
+    let cost = setup + ORACLE_SIMPLEX_ALPHA * work;
+    *spent += cost;
+    stats.ticks += cost;
+    stats.simplex_iterations += iterations;
+    if outcome == Outcome::IterationLimit {
+        stats.budget_stops += 1;
+    }
+    Some(outcome)
 }

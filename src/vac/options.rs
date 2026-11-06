@@ -283,7 +283,7 @@ pub struct LoopOptions {
 /// (`src/vac/oracle.rs`).
 ///
 /// *Experimental*: `--oracle-directions` (needs the cargo feature `highs`),
-/// `--oracle-min-theta`, `--oracle-max-calls`, `--oracle-certificate`.
+/// `--oracle-min-theta`, `--oracle-max-calls`, `--oracle-certificate`, `--oracle-budget`.
 ///
 /// The LP solver's work is charged at a guessed rate per simplex iteration,
 /// so with the oracle on, ticks stay deterministic but are not a realistic
@@ -298,6 +298,10 @@ pub struct OracleOptions {
     pub max_calls: u32,
     /// Which certificate of infeasibility becomes the direction.
     pub certificate: OracleCertificate,
+    /// The oracle may spend at most this multiple of the ticks the rest of
+    /// the solver has spent; each LP gets the iteration limit that keeps it
+    /// inside. `None`: no limit.
+    pub budget: Option<Rational>,
 }
 
 /// The certificate the oracle takes from an infeasible restricted LP.
@@ -321,6 +325,7 @@ impl Default for OracleOptions {
             min_theta: Rational::new_raw(1, 1 << 10),
             max_calls: 1000,
             certificate: OracleCertificate::Ray,
+            budget: Some(Rational::from(100)),
         }
     }
 }

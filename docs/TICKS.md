@@ -28,15 +28,17 @@ Two consequences bound every use of them:
 
 ### Ticks with the Farkas oracle are a guess
 
-`--oracle-directions` (cargo feature `highs`) hands an LP to HiGHS, whose work
+`--oracle-directions` (cargo feature `highs`) hands LPs to HiGHS, whose work
 we cannot meter. The run stays deterministic: HiGHS's simplex is deterministic
-with one thread, and the oracle charges `ORACLE_SIMPLEX_ALPHA` per simplex
-iteration and LP row or column, from the iteration count HiGHS reports. That
-price is a guess fitted to wall time on two instances (HiGHS's time fits
-iterations × (rows + columns) at 12–16 ns per unit, R² ≥ 0.96), and HiGHS
-dominates such runs. **With the oracle on, ticks are not a realistic proxy for
-CPU time**: compare such runs by wall time, and do not use them to calibrate
-anything else.
+with one thread, and the oracle charges, per LP, `ORACLE_SETUP_ALPHA` per
+matrix entry plus `ORACLE_SIMPLEX_ALPHA` per simplex iteration and LP row or
+column, from the iteration count HiGHS reports. These prices are fitted to wall
+time on 21 instances (per-instance error 2.7×, geometric; `NOTEBOOK.md`, "A
+cost model and a budget"), and HiGHS dominates such runs. **With the oracle on,
+ticks are not a realistic proxy for CPU time**: compare such runs by wall time,
+and do not use them to calibrate anything else. The prices also set the
+oracle's own budget (`--oracle-budget`), which turns them into iteration
+limits.
 
 ## The two instruments
 

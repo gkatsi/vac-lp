@@ -1261,7 +1261,7 @@ pub fn vac_with_stats(
                 if conflict.is_none() {
                     // A fixpoint: propagation finds no conflict at this theta.
                     // The oracle may still find the restricted LP infeasible.
-                    if oracle.applies(&oracle_opts, theta)
+                    if oracle.applies(&oracle_opts, theta, ticks)
                         && oracle.direction(
                             &oracle_opts,
                             &OracleSite {

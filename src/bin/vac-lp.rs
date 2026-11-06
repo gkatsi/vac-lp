@@ -636,7 +636,7 @@ fn main() {
     let mut queue_vary_on_stall = true;
     // Experimental: directions from the oracle LP at fixpoints
     // (`--oracle-directions`, `--oracle-min-theta`, `--oracle-max-calls`,
-    // `--oracle-certificate`).
+    // `--oracle-certificate`, `--oracle-budget`).
     let mut oracle = vac_lp::vac::OracleOptions::default();
     let mut perturb_tries: u32 = 0;
     let mut perturb_mode = vac_lp::vac::PerturbMode::Random;
@@ -1125,6 +1125,25 @@ fn main() {
                     }
                 }
             }
+            "--oracle-budget" => {
+                i += 1;
+                oracle.budget = match args.get(i).map(String::as_str) {
+                    Some("none") => None,
+                    Some(q) => match q.parse::<Rational>().ok() {
+                        Some(q) if q >= Rational::from(0) => Some(q),
+                        _ => {
+                            eprintln!(
+                                "error: --oracle-budget requires a nonnegative rational or none"
+                            );
+                            process::exit(1);
+                        }
+                    },
+                    None => {
+                        eprintln!("error: --oracle-budget requires a nonnegative rational or none");
+                        process::exit(1);
+                    }
+                };
+            }
             "--oracle-certificate" => {
                 i += 1;
                 oracle.certificate = match args.get(i).map(String::as_str) {
@@ -1357,6 +1376,9 @@ fn main() {
             eprintln!("                        are not a realistic CPU-time proxy)");
             eprintln!("  --oracle-min-theta <q>  Only at theta >= q (default 2^-10)");
             eprintln!("  --oracle-max-calls <n>  At most n LPs per solve (default 1000)");
+            eprintln!(
+                "  --oracle-budget <q>|none  Oracle ticks at most q times the rest (default 100)"
+            );
             eprintln!("  --oracle-certificate ray|l1|iis  The oracle's direction: the simplex ray");
             eprintln!("                        (default), a least-L1 certificate, or the");
             eprintln!("                        certificate of an irreducible infeasible subset");
@@ -2096,7 +2118,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         {
             let o = &ctx.stats.oracle;
             format!(
-                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"refined\":{},\"refine_fallback\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{}}}",
+                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{}}}",
                 o.calls,
                 o.feasible,
                 o.infeasible,
@@ -2109,6 +2131,9 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
                 o.simplex_iterations,
                 o.refined,
                 o.refine_fallback,
+                o.ticks,
+                o.budget_skips,
+                o.budget_stops,
                 o.ray_rows,
                 o.ray_lowers,
                 o.ray_equalities

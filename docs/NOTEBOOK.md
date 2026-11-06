@@ -8782,3 +8782,39 @@ irreducible: at these fixpoints the refutations need about ten rows, and the
 size does not shrink at smaller θ. Small cores in *Why the Farkas oracle is
 still infeasible* were found at θ ≤ 2^-20 at the end of the run, a different
 LP.
+
+**A cost model and a budget.** Timing 267 HiGHS calls on 21 RoundingSat dumps
+(per-instance log error, geometric):
+
+| model | error | fit |
+|---|---:|---|
+| iterations × (rows + columns) | 3.6× | 10.7 ns |
+| iterations × entries | 4.1× | 2.9 ns |
+| entries + iterations × (rows + columns) | 2.7× | 414 + 5.2 ns |
+| (rows + columns) + iterations × entries | 2.7× | 2.1 µs + 1.2 ns |
+
+Iterations × entries is the worse single term; a per-call loading cost is what
+the first model lacked. Kept the third: `ORACLE_SETUP_ALPHA = 400` per entry,
+`ORACLE_SIMPLEX_ALPHA = 5` per iteration and row or column. Iteration counts
+do not tell feasible LPs from infeasible ones (PB09: infeasible median 2163
+against 350 feasible; rail507: 359 against 777), so the limit cannot be set
+per outcome.
+
+`--oracle-budget q` caps the oracle's ticks at `q` × the rest of the solver's.
+An LP is skipped if the budget cannot pay for loading it, otherwise it gets the
+iteration limit the rest pays for. With these prices the five instances read
+1.4–4.9 ns/tick unbudgeted, inside the solver's own spread. Unbudgeted, the
+oracle spends 13× (rail507) to 935× (PB09) the solver's ticks.
+
+| instance | default | q = 1 | q = 10 | q = 100 | none | LP opt |
+|---|---:|---:|---:|---:|---:|---:|
+| PB06-10:10 | 1 | 1 | 1 | 3 (0.4 s) | 3 (0.2 s) | 3 |
+| rail507 | 147.5 | 147.5 | 149.5 | 172.04 (16 s) | 172.04 (18 s) | 172.15 |
+| PB06-30:30:…:98 | 2.82 | 2.82 | 3.47 | 3.72 (33 s) | 3.93 (79 s) | 4 |
+| core2536 | 604.4 | 604.4 | 630.7 | **688.01** (74 s) | 682.53 (254 s) | 688.48 |
+| PB09 …-1000opt | −259.79 | −259.79 | −259.79 | −258.86 (11 s) | −253.46 (171 s) | −251.04 |
+
+At q = 1 no LP is ever affordable. q = 100 is the default: it keeps the whole
+gain on the small instances, and on core2536 does better than no limit,
+because cutting off the long LPs leaves calls for later fixpoints (194 calls
+against 70 steps unbudgeted). PB09 needs its long LPs.

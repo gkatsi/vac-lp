@@ -84,6 +84,7 @@ const SENSE_MINIMIZE: HighsInt = 1;
 const STATUS_OPTIMAL: HighsInt = 7;
 const STATUS_ERROR: HighsInt = -1;
 const STATUS_INFEASIBLE: HighsInt = 8;
+const STATUS_ITERATION_LIMIT: HighsInt = 14;
 const SIMPLEX_DUAL: HighsInt = 1;
 /// `iis_strategy`: start from the dual ray, then drop rows while the rest
 /// stays infeasible (a deletion filter), so the result is irreducible.
@@ -104,6 +105,8 @@ pub struct FeasibilityLp {
     pub row_start: Vec<HighsInt>,
     pub index: Vec<HighsInt>,
     pub value: Vec<f64>,
+    /// Stop the simplex after this many iterations (`Outcome::IterationLimit`).
+    pub iteration_limit: Option<u64>,
 }
 
 impl FeasibilityLp {
@@ -116,6 +119,7 @@ impl FeasibilityLp {
         self.row_start.clear();
         self.index.clear();
         self.value.clear();
+        self.iteration_limit = None;
     }
 }
 
@@ -126,6 +130,8 @@ pub enum Outcome {
     Feasible,
     /// Infeasible, with the ray written into the caller's buffer.
     Infeasible,
+    /// The iteration limit stopped the simplex.
+    IterationLimit,
     /// Infeasible without a ray, or any other status.
     Unknown,
 }
@@ -160,6 +166,10 @@ pub fn solve(lp: &FeasibilityLp, out: &mut Vec<f64>, iis: Option<&mut Vec<i32>>)
         Highs_setStringOptionValue(h, opt(c"solver"), opt(c"simplex"));
         Highs_setIntOptionValue(h, opt(c"simplex_strategy"), SIMPLEX_DUAL);
         Highs_setIntOptionValue(h, opt(c"threads"), 1);
+        if let Some(limit) = lp.iteration_limit {
+            let limit = limit.min(HighsInt::MAX as u64) as HighsInt;
+            Highs_setIntOptionValue(h, opt(c"simplex_iteration_limit"), limit);
+        }
         Highs_passLp(
             h,
             num_col as HighsInt,
@@ -232,6 +242,7 @@ pub fn solve(lp: &FeasibilityLp, out: &mut Vec<f64>, iis: Option<&mut Vec<i32>>)
                     Outcome::Unknown
                 }
             }
+            STATUS_ITERATION_LIMIT => Outcome::IterationLimit,
             _ => Outcome::Unknown,
         };
         Highs_destroy(h);
