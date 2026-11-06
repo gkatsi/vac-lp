@@ -72,6 +72,18 @@ Other queues, not repeated here:
 - **Evidence:** `NOTEBOOK.md`, "The Farkas oracle after the `≤` side";
   `BOUND_QUALITY.md` §1.4.
 
+### One small step ends the solve (tolerance stop)
+- **Status:** idea (2026-11-06), unmeasured.
+- **Problem:** a single step gaining bound but no more than the tolerance
+  ends the run. `--fixpoint-nesting-equivalent` triggers it early:
+  PB06-30:30:4.5:0.95:98 stops at 1.19 at 2^-20 and reaches 3.86 at 2^-24
+  (`NOTEBOOK.md`, "Nesting modulo equivalences at fixpoints"). Of the oracle
+  refutations VAC misses, 45 of 95 were already tolerance stops.
+- **Idea:** stop only after 5–10 steps *in a row* gain no more than the
+  tolerance, as a `RunControl` policy.
+- **Evidence to come:** the `nesteq` sweep runs both tolerances
+  (`experiments/2026-11-nesting-equivalent`).
+
 ### Nested-support rows: dynamic detection
 - **Status:** the structural version is on by default (bc37d7dd).
 - **Open:** PB06-30's pairs nest only after θ-level fixings, so they need
