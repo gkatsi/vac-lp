@@ -25,7 +25,9 @@ use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::NO_LE_SIDE;
 use crate::sparse::ConstraintMatrix;
 use crate::ticks::TickCounter;
-use crate::ticks::costs::{EQUIV_BUILD_ALPHA, EQUIV_CHECK_ALPHA, EQUIV_PREPARE_ALPHA};
+use crate::ticks::costs::{
+    EQUIV_BUILD_ALPHA, EQUIV_CHECK_ALPHA, EQUIV_FIXPOINT_SCAN_ALPHA, EQUIV_PREPARE_ALPHA,
+};
 use crate::trail::Trail;
 
 const NONE: u32 = u32::MAX;
@@ -291,15 +293,17 @@ impl Equivalences {
         true
     }
 
-    /// List the rows of `base`, the rows read through the root closure, short
-    /// enough to state an equivalence. Again whenever the closure grows.
+    /// List the rows of `base`, the rows read through the root closure, that
+    /// can state an equivalence: any with two entries or more, since the
+    /// fixings at a fixpoint can leave a long row with two free variables.
+    /// Again whenever the closure grows.
     pub fn prepare_from(&mut self, base: &Supports) {
         self.prepared = true;
         self.short.clear();
         self.edges.clear();
         for c in 0..base.num_rows() {
             let row = ConstraintId(c as u32);
-            if !self.excluded(c) && (2..=MAX_EDGE_LEN).contains(&base.row_len(row)) {
+            if !self.excluded(c) && base.row_len(row) >= 2 {
                 self.short.push(row);
             }
         }
@@ -317,9 +321,11 @@ impl Equivalences {
     ) -> bool {
         let mut edges = std::mem::take(&mut self.scratch_edges);
         edges.clear();
+        let mut read = 0u64;
         for &c in &self.short {
+            let entries = base.row(c).inspect(|_| read += 1);
             if let Some(edge) = Self::edge_of(
-                base.row(c),
+                entries,
                 base.rhs(c),
                 base.is_equality(c),
                 trail,
@@ -329,12 +335,11 @@ impl Equivalences {
                 edges.push(edge);
             }
         }
-        let checked = self.short.len() as u64;
         crate::charge_span!(
             ticks,
-            EQUIV_CHECK_ALPHA * checked,
-            "equiv_fixpoint_check",
-            items = checked
+            EQUIV_FIXPOINT_SCAN_ALPHA * read,
+            "equiv_fixpoint_scan",
+            items = read
         );
         if edges != self.edges {
             self.scratch_edges = std::mem::replace(&mut self.edges, edges);

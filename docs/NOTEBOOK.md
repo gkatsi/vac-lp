@@ -8853,6 +8853,25 @@ no more than 2^-20, after 46 θ levels against 523. At tolerance 2^-24:
 The equivalences survive to the end of these runs, unlike `--merge-equivalent`'s
 on PB09: these derived rows are LP combinations, so their conflicts have LP
 directions and no level falls back to having its `≤` sides off. Open: the
-tolerance stop; a corpus sweep; equivalences stated by two-literal rows with
-unequal coefficients, which hold only over integers (saturation and division of
-both sides), as learned rows under `--cut-mode always`.
+tolerance stop; a corpus sweep.
+
+**Long rows.** The first version read only rows of at most four entries. A
+long row that the fixings leave with two free variables states an equivalence
+just as well; on the PB06 instances they add 6–8% more equivalences (12, 386
+and 345 unit edges), none on PB09. Reading every row (`EQUIV_FIXPOINT_SCAN_ALPHA`
+per entry read), at tolerance 2^-24, all VeriPB-verified:
+
+| instance | short rows only | every row | rows with equivalences |
+|---|---:|---:|---:|
+| PB06-30:30:4.5:0.95:98 | 3.8633 | **3.8768** | 246 |
+| PB06-30:30:4.5:0.95:100 | 1.5624 | **1.8826** | 332 |
+| PB06-10:10:4.5:0.95:100 | −0.0001 | −0.00002 | 31 |
+
+**Integer equivalences are rare.** A two-literal row with unequal
+coefficients and both sides states an equivalence only over integers (e.g.
+`2 ≤ 3x + 2y ≤ 3` gives x = 1 − y). None occur on the four PB06/PB09 targets.
+On every tenth PB25 instance (42), the fixpoint rows give 39 819 exact
+equivalences and 8 integer ones, in two instances (graphpart_2pm-0088-0888: 2,
+sporttournament18: 6). Not built: deriving them needs saturation and division
+against the slack's θ-level bound, which loses propagation (the slack
+variables' stage F problem), and there is almost nothing to gain.

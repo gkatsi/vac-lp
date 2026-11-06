@@ -490,6 +490,10 @@ pub mod costs {
     /// Rebuilding the classes and the merged rows: α per forest entry and per
     /// candidate entry read. Uncalibrated.
     pub const EQUIV_BUILD_ALPHA: u64 = 3;
+    /// Reading the rows through the fixings at a fixpoint for the ones left
+    /// with two free variables: α per entry read, a trail lookup each.
+    /// Uncalibrated.
+    pub const EQUIV_FIXPOINT_SCAN_ALPHA: u64 = 2;
     /// Integer conflict analysis: α per entry of the conflicting row, of each
     /// reason resolved, and of each surplus substituted back. Uncalibrated.
     pub const CUT_ALPHA: u64 = 4;

@@ -967,8 +967,8 @@ found stop moving the bound.
 
 **Nesting modulo equivalences at fixpoints** (`DetectLimits::fixpoint_equivalent`,
 `--fixpoint-nesting-equivalent`, off by default, needs detection at fixpoints).
-Before a detection, the rows of at most four entries are read through the
-fixings: one left with two free variables of equal magnitude and an exact `≤`
+Before a detection, every row is read through the fixings (a long row can be
+left with two free variables): one left with two free variables of equal magnitude and an exact `≤`
 side states `x_u = x_v` or `x_u = 1 − x_v`, as in §7.7. The classes these
 equivalences form get a spanning forest. Detection then reads each variable as
 its class's representative (`a·x_j` over `x_j = 1 − x_r` as `a − a·x_r`) and
