@@ -9,16 +9,22 @@
 # instance, however many configurations, since clusters cap file counts.
 #   runner.sh INSTANCE OUTDIR      (BIN_DIR, TIME_LIMIT from deploy.sh)
 # Each configuration gets CONFIG_LIMIT seconds (default: TIME_LIMIT split
-# evenly), so give deploy.sh --time-limit = configurations * CONFIG_LIMIT.
+# evenly), so give deploy.sh --time-limit = (configurations + 1) * CONFIG_LIMIT.
 # Extra vac-lp arguments for every run: VACLP_ARGS. A configuration already
 # in results.tsv is skipped, so a rerun of OUTDIR resumes.
+# Before the first configuration, a warm-up run of it is made and discarded:
+# the first run on an instance is otherwise 6-8% slower, which biases any
+# timing comparison against whichever configuration comes first. WARMUP=0
+# turns it off. With the warm-up on, the default CONFIG_LIMIT splits
+# TIME_LIMIT over configurations + 1.
 set -uo pipefail
 inst="$1" out="$2"
 grid="$BIN_DIR/$(basename "${GRID:?set GRID to the uploaded configuration file}")"
 [[ -s "$grid" ]] || { echo "no configuration file: $grid" >&2; exit 2; }
 read -r -a extra <<<"${VACLP_ARGS:-}"
-n=$(grep -c . "$grid")
-limit=${CONFIG_LIMIT:-$((${TIME_LIMIT:-1800} / n))}
+n=$(grep -v '^#' "$grid" | grep -c .)
+warmup=${WARMUP:-1}
+limit=${CONFIG_LIMIT:-$((${TIME_LIMIT:-1800} / (n + warmup)))}
 err="${TMPDIR:-/tmp}/vac-grid.$$.err"
 trap 'rm -f "$err"' EXIT
 
@@ -28,6 +34,11 @@ while IFS= read -r line; do
   [[ -z "$id" || "$id" == \#* ]] && continue
   grep -q "^$id	" "$out/results.tsv" 2>/dev/null && continue
   read -r -a f <<<"$flags"
+  if [[ "$warmup" == 1 ]]; then
+    warmup=0
+    timeout "$limit" "$BIN_DIR/${bin:-vac-lp}" --output-format json "${f[@]}" "${extra[@]}" "$inst" \
+      >/dev/null 2>&1
+  fi
   json=$(timeout "$limit" "$BIN_DIR/${bin:-vac-lp}" --output-format json "${f[@]}" "${extra[@]}" "$inst" 2>"$err" | tail -1)
   status=${PIPESTATUS[0]}
   if [[ -s "$err" ]]; then

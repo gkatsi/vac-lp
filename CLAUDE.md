@@ -146,8 +146,10 @@ binary uploaded with `--tool`, keeping the proof on node-local scratch.
 `vac-highs.sh` times HiGHS's dual simplex on the LP relaxation against vac-lp
 configurations on the same node.
 `vac-grid.sh` runs one instance under every configuration line of a file
-uploaded with `--tool`, so give `--time-limit` = configurations × limit per
-configuration. `deploy.txt` in each run records the commit, whether the tree
+uploaded with `--tool`, after a discarded warm-up run of the first
+configuration (the first run on an instance is 6–8% slower; `WARMUP=0` skips
+it), so give `--time-limit` = (configurations + 1) × limit per configuration.
+`deploy.txt` in each run records the commit, whether the tree
 was dirty, and `vac-lp --version`; a dirty tree also ships its diff. Commit
 before a run that has to be reproducible.
 
