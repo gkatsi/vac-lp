@@ -98,6 +98,14 @@ pub struct DetectLimits {
     /// "Why the Farkas oracle is still infeasible": stays in, off, until
     /// conflict analysis reasons on integers.
     pub merge_equivalent: bool,
+    /// At fixpoints, also detect nestings modulo the equivalences that the
+    /// pass's two-literal rows state: each literal is read as its class's
+    /// representative, and the derived row adds the two-literal rows that
+    /// move it there (docs/ALGORITHM.md §7.6). Needs `fixpoint_percent`.
+    ///
+    /// *Experimental*, off by default (`--fixpoint-nesting-equivalent`).
+    /// docs/NOTEBOOK.md, "Nesting modulo equivalences at fixpoints".
+    pub fixpoint_equivalent: bool,
 }
 
 impl Default for DetectLimits {
@@ -117,6 +125,7 @@ impl Default for DetectLimits {
             fixpoint_cap_growth: 15,
             redetect_percent: 1,
             merge_equivalent: false,
+            fixpoint_equivalent: false,
         }
     }
 }
@@ -156,6 +165,29 @@ impl Supports {
     pub fn rhs(&self, r: ConstraintId) -> i64 {
         self.rhs[r.0 as usize]
     }
+
+    pub fn is_equality(&self, r: ConstraintId) -> bool {
+        self.equality[r.0 as usize]
+    }
+
+    pub fn num_rows(&self) -> usize {
+        self.rhs.len()
+    }
+
+    /// Row `r`'s number of entries.
+    pub fn row_len(&self, r: ConstraintId) -> usize {
+        let r = r.0 as usize;
+        (self.start[r + 1] - self.start[r]) as usize
+    }
+}
+
+/// Classes of equivalent variables: each variable's representative
+/// (`u32::MAX` outside every class) and whether it is the representative's
+/// complement.
+#[derive(Clone, Copy)]
+pub struct Substitution<'a> {
+    pub root: &'a [u32],
+    pub parity: &'a [bool],
 }
 
 /// The search over one model, with its reusable buffers.
@@ -191,6 +223,9 @@ pub struct Detector {
     used: Vec<bool>,
     /// The nested rows of the head being chained.
     candidates: Vec<u32>,
+    /// The row that last read each variable, to find a row with two
+    /// variables of one class.
+    mark: Vec<u32>,
 }
 
 fn lit(j: VarId, a: i64) -> u32 {
@@ -241,6 +276,7 @@ impl Detector {
                 Some((matrix.row(c), matrix.rhs(c), matrix.is_equality(c)))
             },
             root_trail,
+            None,
             ticks,
         );
         let budget = limits
@@ -261,11 +297,15 @@ impl Detector {
     }
 
     /// Rebuild `out` with the exact nestings of the rows in `base` read
-    /// through the fixings on `trail`, with no limit on the work.
+    /// through the fixings on `trail`, with no limit on the work. With
+    /// `subst`, each variable is read as its class's representative, and a
+    /// row with two variables of one class is left out.
+    #[allow(clippy::too_many_arguments)]
     pub fn detect_reduced(
         &mut self,
         base: &Supports,
         trail: &Trail,
+        subst: Option<Substitution<'_>>,
         limits: &DetectLimits,
         ticks: &mut TickCounter,
         out: &mut DerivedRows,
@@ -281,6 +321,7 @@ impl Detector {
                 Some((base.row(c), base.rhs(c), base.equality[r]))
             },
             trail,
+            subst,
             ticks,
         );
         let limits = DetectLimits {
@@ -332,10 +373,15 @@ impl Detector {
         nc: usize,
         mut row: impl FnMut(usize) -> Option<(I, i64, bool)>,
         trail: &Trail,
+        subst: Option<Substitution<'_>>,
         ticks: &mut TickCounter,
     ) {
         crate::trace_scope!("nested_index");
         let nv = self.num_vars;
+        if subst.is_some() {
+            self.mark.clear();
+            self.mark.resize(nv, u32::MAX);
+        }
         self.equality.clear();
         self.start.clear();
         self.lits.clear();
@@ -362,6 +408,26 @@ impl Detector {
                         Some(true) => fixed = fixed.saturating_add(a),
                         Some(false) => {}
                         None => {
+                            // `a·x_j` over `x_j = 1 − x_r` is `a − a·x_r`.
+                            let (j, a) = match subst {
+                                Some(s) if s.root[j.0 as usize] != u32::MAX => {
+                                    let r = VarId(s.root[j.0 as usize]);
+                                    if s.parity[j.0 as usize] {
+                                        fixed = fixed.saturating_add(a);
+                                        (r, -a)
+                                    } else {
+                                        (r, a)
+                                    }
+                                }
+                                _ => (j, a),
+                            };
+                            if subst.is_some() {
+                                let m = &mut self.mark[j.0 as usize];
+                                if *m == r as u32 {
+                                    ok = false;
+                                }
+                                *m = r as u32;
+                            }
                             let l = lit(j, a);
                             self.lits.push(l);
                             self.mags.push(a.abs());
@@ -372,7 +438,7 @@ impl Detector {
                         }
                     }
                 }
-                ok = fixed != i64::MAX && fixed != i64::MIN;
+                ok &= fixed != i64::MAX && fixed != i64::MIN;
             }
             if !ok {
                 self.lits.truncate(self.start[r] as usize);
@@ -990,7 +1056,9 @@ mod tests {
         detector.save_supports(&mut base);
         let mut trail = Trail::new(7);
         trail.push_virtual(VarId(6), false);
-        detector.detect_reduced(&base, &trail, &limits, &mut ticks, &mut out, &mut stats);
+        detector.detect_reduced(
+            &base, &trail, None, &limits, &mut ticks, &mut out, &mut stats,
+        );
         assert_eq!(out.len(), 1);
         let comb = out.get(0);
         assert_eq!(comb.head.row, ConstraintId(0));
@@ -1000,6 +1068,60 @@ mod tests {
             vec![(2, 1), (3, 1), (4, 1), (5, 1)]
         );
         assert_eq!(comb.constant, 1);
+    }
+
+    #[test]
+    fn a_pair_nested_modulo_an_equivalence_is_found() {
+        // Σ_0..5 x = 3 and T over x0, x1, x6 nest once x6 is read as x2:
+        // x0 + x1 + x6 ≥ 2 with x6 = x2, and x0 + x1 − x6 ≥ 1 with
+        // x6 = 1 − x2, both x0 + x1 + x2 ≥ 2.
+        let s: &[(u32, i64)] = &[(0, 1), (1, 1), (2, 1), (3, 1), (4, 1), (5, 1)];
+        for (t, rhs, odd) in [
+            (&[(0, 1), (1, 1), (6, 1)][..], 2, false),
+            (&[(0, 1), (1, 1), (6, -1)][..], 1, true),
+        ] {
+            let mut matrix = ConstraintMatrix::empty();
+            for (terms, rhs, eq) in [(s, 3, true), (t, rhs, false)] {
+                let terms: Vec<_> = terms.iter().map(|&(j, a)| (VarId(j), a)).collect();
+                matrix.push_row(&terms, rhs, eq);
+            }
+            let mut detector = Detector::new(7, vec![false; 2]);
+            let mut out = DerivedRows::empty(2);
+            let mut stats = NestedStats::default();
+            let mut ticks = TickCounter::new(u64::MAX);
+            let limits = DetectLimits::default();
+            let trail = Trail::new(7);
+            detector.detect(&matrix, &trail, &limits, &mut ticks, &mut out, &mut stats);
+            assert!(out.is_empty());
+            let mut base = Supports::default();
+            detector.save_supports(&mut base);
+            let mut root = vec![u32::MAX; 7];
+            let mut parity = vec![false; 7];
+            (root[2], root[6], parity[6]) = (2, 2, odd);
+            let subst = Substitution {
+                root: &root,
+                parity: &parity,
+            };
+            detector.detect_reduced(
+                &base,
+                &trail,
+                Some(subst),
+                &limits,
+                &mut ticks,
+                &mut out,
+                &mut stats,
+            );
+            assert_eq!(out.len(), 1, "odd = {odd}");
+            let comb = out.get(0);
+            assert_eq!(comb.head.row, ConstraintId(0));
+            assert_eq!(out.members(comb)[0].row, ConstraintId(1));
+            // Over the representatives: S − T = x3 + x4 + x5 against 1.
+            assert_eq!(
+                out.entries(comb).map(|(j, e)| (j.0, e)).collect::<Vec<_>>(),
+                vec![(3, 1), (4, 1), (5, 1)]
+            );
+            assert_eq!(comb.constant, 1);
+        }
     }
 
     #[test]

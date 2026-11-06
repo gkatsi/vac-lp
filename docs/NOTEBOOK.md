@@ -8818,3 +8818,41 @@ At q = 1 no LP is ever affordable. q = 100 is the default: it keeps the whole
 gain on the small instances, and on core2536 does better than no limit,
 because cutting off the long LPs leaves calls for later fixpoints (194 calls
 against 70 steps unbudgeted). PB09 needs its long LPs.
+
+### Nesting modulo equivalences at fixpoints (2026-11-06)
+
+The Farkas oracle's directions on the radar instances (PB06-10, PB06-30) are
+nestings that hold once the equivalences `x = y` stated by tight two-literal
+rows `x − y ≥ 0` are substituted: e.g. on PB06-10:10:4.5:0.5:100, c375 and
+c376 (both `≥ 3`) share six variables once c318 makes x348 = x349. "Literal
+equivalences, measured" had concluded that the PB06 LPs need nesting modulo
+equivalence; `--merge-equivalent` only merges a row with two variables of one
+class.
+
+`--fixpoint-nesting-equivalent` (ALGORITHM.md §7.6) reads the rows through the
+classes at each detection at a fixpoint and adds the two-literal rows to each
+derived row. All bounds below verify with `--prooflog` and VeriPB. At the
+default tolerance (2^-20):
+
+| instance | default | `--fixpoint-nesting 100` | + equivalences | rows with equivalences |
+|---|---:|---:|---:|---:|
+| PB06-10:10:4.5:0.5:100 | 0.9961 | 3.0 | 2.9987 | 10 of 14 |
+| PB06-10:10:4.5:0.95:100 | −0.5917 | −0.1145 | −0.0002 | 27 of 35 |
+| PB06-30:30:4.5:0.95:98 | 2.8226 | 3.1531 | **1.1874** | 275 of 304 |
+| PB06-30:30:4.5:0.95:100 | −2.9103 | −1.5595 | 1.5390 | 354 of 385 |
+
+The loss on 30:30:…:98 is a tolerance stop: the last run ends on a step gaining
+no more than 2^-20, after 46 θ levels against 523. At tolerance 2^-24:
+
+| instance | default | `--fixpoint-nesting 100` | + equivalences | Farkas oracle | LP optimum |
+|---|---:|---:|---:|---:|---:|
+| PB06-30:30:4.5:0.95:98 | 2.7759 | 3.1184 | **3.8633** (0.40× ticks) | 3.93 | 4 |
+| PB06-30:30:4.5:0.95:100 | −2.6550 | −1.4322 | **1.5624** (0.35×) | | |
+| PB06-10:10:4.5:0.95:100 | −0.5910 | −0.1145 | −0.0001 | | |
+
+The equivalences survive to the end of these runs, unlike `--merge-equivalent`'s
+on PB09: these derived rows are LP combinations, so their conflicts have LP
+directions and no level falls back to having its `≤` sides off. Open: the
+tolerance stop; a corpus sweep; equivalences stated by two-literal rows with
+unequal coefficients, which hold only over integers (saturation and division of
+both sides), as learned rows under `--cut-mode always`.

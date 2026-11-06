@@ -35,6 +35,7 @@
 //!   --count-near-nesting   Also count row pairs one or two literals short of nesting
 //!   --near-nesting <m>     Also derive rows from pairs up to m literals short of nesting
 //!   --merge-equivalent     Also merge rows modulo the equivalences of exact two-literal rows
+//!   --fixpoint-nesting-equivalent  With --fixpoint-nesting, nest modulo those equivalences
 //!   --learn-cuts           Learn cutting planes from conflicts with no LP direction,
 //!                          restarting with each (same as --cut-mode restart)
 //!   --cut-mode <m>         When to learn cutting planes: off, restart, retry (after
@@ -785,6 +786,11 @@ fn main() {
                 };
                 cut_mode = mode;
             }
+            "--fixpoint-nesting-equivalent" => {
+                if let Some(limits) = nested_rows.as_mut() {
+                    limits.fixpoint_equivalent = true;
+                }
+            }
             "--merge-equivalent" => {
                 if let Some(limits) = nested_rows.as_mut() {
                     limits.merge_equivalent = true;
@@ -1282,6 +1288,9 @@ fn main() {
             );
             eprintln!(
                 "  --merge-equivalent    Also merge rows modulo the equivalences of exact two-literal rows"
+            );
+            eprintln!(
+                "  --fixpoint-nesting-equivalent  With --fixpoint-nesting, nest modulo those equivalences"
             );
             eprintln!(
                 "  --learn-cuts          Learn cutting planes from conflicts with no LP direction (= --cut-mode restart)"
@@ -2070,7 +2079,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),
         format!("\"last_run_end\":\"{}\"", ctx.stats.last_run_end.as_str()),
         format!(
-            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{},\"fixpoint_detections\":{},\"fixpoint_productive\":{},\"fixpoint_capped\":{},\"fixpoint_skipped\":{},\"fixpoint_stalled\":{},\"fixpoint_rows\":{},\"fixpoint_reductions\":{},\"fixpoint_removed\":{},\"fixpoint_unused\":{},\"fixpoint_kept\":{},\"fixpoint_forcings\":{},\"fixpoint_conflicts\":{},\"fixpoint_ticks\":{},\"equiv_short_rows\":{},\"equiv_rebuilds\":{},\"equiv_classes\":{},\"equiv_rows\":{},\"equiv_contradictions\":{},\"equiv_forcings\":{},\"equiv_conflicts\":{}}}",
+            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{},\"fixpoint_detections\":{},\"fixpoint_productive\":{},\"fixpoint_capped\":{},\"fixpoint_skipped\":{},\"fixpoint_stalled\":{},\"fixpoint_rows\":{},\"fixpoint_reductions\":{},\"fixpoint_removed\":{},\"fixpoint_unused\":{},\"fixpoint_kept\":{},\"fixpoint_equiv_rows\":{},\"fixpoint_equiv_failed\":{},\"fixpoint_forcings\":{},\"fixpoint_conflicts\":{},\"fixpoint_ticks\":{},\"equiv_short_rows\":{},\"equiv_rebuilds\":{},\"equiv_classes\":{},\"equiv_rows\":{},\"equiv_contradictions\":{},\"equiv_forcings\":{},\"equiv_conflicts\":{}}}",
             ctx.stats.nested.pairs,
             ctx.stats.nested.combinations,
             ctx.stats.nested.heads,
@@ -2093,6 +2102,8 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.nested.fixpoint_removed,
             ctx.stats.nested.fixpoint_unused,
             ctx.stats.nested.fixpoint_kept,
+            ctx.stats.nested.fixpoint_equiv_rows,
+            ctx.stats.nested.fixpoint_equiv_failed,
             ctx.stats.nested.fixpoint_forcings,
             ctx.stats.nested.fixpoint_conflicts,
             ctx.stats.nested.fixpoint_ticks,

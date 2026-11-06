@@ -118,6 +118,11 @@ pub struct NestedStats {
     pub fixpoint_removed: u64,
     pub fixpoint_unused: u64,
     pub fixpoint_kept: u64,
+    /// With [`DetectLimits::fixpoint_equivalent`]: rows found at fixpoints
+    /// that add two-literal rows, and nestings dropped because a
+    /// coefficient could not be moved onto its representative.
+    pub fixpoint_equiv_rows: u64,
+    pub fixpoint_equiv_failed: u64,
     /// Rows merged modulo equivalences ([`DetectLimits::merge_equivalent`]):
     /// the rows of the model short enough to state one, the rebuilds of the
     /// classes, the classes and merged rows of the last one,
@@ -159,6 +164,8 @@ impl NestedStats {
         self.fixpoint_removed += other.fixpoint_removed;
         self.fixpoint_unused += other.fixpoint_unused;
         self.fixpoint_kept = other.fixpoint_kept;
+        self.fixpoint_equiv_rows += other.fixpoint_equiv_rows;
+        self.fixpoint_equiv_failed += other.fixpoint_equiv_failed;
         self.equiv_short_rows = self.equiv_short_rows.max(other.equiv_short_rows);
         if other.equiv_rebuilds > 0 {
             self.equiv_classes = other.equiv_classes;
@@ -184,6 +191,10 @@ pub struct NestedRows {
     /// two-literal rows change; `None` when off.
     equiv: Option<Equivalences>,
     equiv_rows: DerivedRows,
+    /// The classes read at fixpoints ([`DetectLimits::fixpoint_equivalent`]),
+    /// and the members of one derived row with its two-literal rows.
+    fixpoint_equiv: Option<Equivalences>,
+    members_buf: Vec<rows::Weighted>,
     /// Heads whose derived rows contain each variable, `var_heads[var_start[j]..]`.
     var_start: Vec<u32>,
     var_heads: Vec<u32>,
@@ -243,9 +254,13 @@ pub struct NestedRows {
 /// A combination's head and members with their weights, hashed. Two rows
 /// with the same key are the same combination, whatever the closure.
 fn key(rows: &DerivedRows, comb: &rows::Combination) -> u64 {
+    key_of(comb.head, rows.members(comb))
+}
+
+fn key_of(head: rows::Weighted, members: &[rows::Weighted]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (comb.head.row.0, comb.head.weight).hash(&mut h);
-    for m in rows.members(comb) {
+    (head.row.0, head.weight).hash(&mut h);
+    for m in members {
         (m.row.0, m.weight).hash(&mut h);
     }
     h.finish()
@@ -312,6 +327,9 @@ impl NestedRows {
                 .merge_equivalent
                 .then(|| Equivalences::new(num_vars, owned.to_vec())),
             equiv_rows: DerivedRows::empty(num_rows),
+            fixpoint_equiv: (limits.fixpoint_equivalent && limits.fixpoint_percent > 0)
+                .then(|| Equivalences::new(num_vars, owned.to_vec())),
+            members_buf: Vec::new(),
             var_start: vec![0; num_vars + 1],
             var_heads: Vec::new(),
             forced: Vec::new(),
@@ -388,24 +406,25 @@ impl NestedRows {
         }
     }
 
-    /// The full row of combination `comb` of `found`, over the variables the
-    /// closure leaves free, pushed to `rows`; `false` if it overflows.
+    /// The full row of the combination of `head` and `members`, over the
+    /// variables the closure leaves free, pushed to `rows`; `false` if it
+    /// overflows.
     fn push_full_row(
         base: &Supports,
-        found: &DerivedRows,
-        comb: &rows::Combination,
+        head: rows::Weighted,
+        members: &[rows::Weighted],
         acc: &mut [i64],
         touched: &mut Vec<VarId>,
         rows: &mut DerivedRows,
     ) -> (bool, u64) {
         touched.clear();
-        let mut constant = i128::from(comb.head.weight) * i128::from(base.rhs(comb.head.row));
+        let mut constant = i128::from(head.weight) * i128::from(base.rhs(head.row));
         let mut ok = true;
         let mut read = 0u64;
-        let terms = std::iter::once((comb.head.row, comb.head.weight))
-            .chain(found.members(comb).iter().map(|m| (m.row, -m.weight)));
-        for (row, weight) in terms {
-            if row != comb.head.row {
+        let terms = std::iter::once((head.row, head.weight, true))
+            .chain(members.iter().map(|m| (m.row, -m.weight, false)));
+        for (row, weight, is_head) in terms {
+            if !is_head {
                 constant -= i128::from(-weight) * i128::from(base.rhs(row));
             }
             for (j, a) in base.row(row) {
@@ -427,8 +446,8 @@ impl NestedRows {
             .filter(|c| c.abs() < detect::MAX_MAGNITUDE);
         if ok && let Some(constant) = constant {
             rows.push(
-                comb.head,
-                found.members(comb),
+                head,
+                members,
                 touched
                     .iter()
                     .map(|&j| (j, acc[j.0 as usize]))
@@ -597,9 +616,17 @@ impl NestedRows {
             }
         }
         let mut stats = NestedStats::default();
+        let subst = self
+            .fixpoint_equiv
+            .as_mut()
+            .is_some_and(|fe| fe.classes_at(&self.base, io.trail, io.le_allowance, io.ticks));
         self.detector.detect_reduced(
             &self.base,
             io.trail,
+            self.fixpoint_equiv
+                .as_ref()
+                .filter(|_| subst)
+                .map(|fe| fe.substitution()),
             &self.limits,
             io.ticks,
             &mut self.found,
@@ -617,7 +644,43 @@ impl NestedRows {
         let rows_scope = crate::trace::SpanGuard::new("nested_fixpoint_rows");
         for k in 0..self.found.len() {
             let comb = self.found.get(k);
-            let h = key(&self.found, comb);
+            self.members_buf.clear();
+            self.members_buf.extend_from_slice(self.found.members(comb));
+            let mut adds_edges = false;
+            if subst && let Some(fe) = &mut self.fixpoint_equiv {
+                // The combination over the free variables, then the
+                // two-literal rows that move it onto the representatives.
+                let n0 = self.members_buf.len();
+                let terms = std::iter::once((comb.head.row, comb.head.weight))
+                    .chain(self.members_buf.iter().map(|m| (m.row, -m.weight)));
+                for (row, weight) in terms {
+                    for (j, a) in self.base.row(row) {
+                        read += 1;
+                        if io.trail.value(j).is_some() {
+                            continue;
+                        }
+                        let slot = &mut self.acc[j.0 as usize];
+                        if *slot == 0 {
+                            self.touched.push(j);
+                        }
+                        *slot = slot.saturating_add(a.saturating_mul(weight));
+                    }
+                }
+                let closed = fe.close(&mut self.acc, &mut self.touched, &mut self.members_buf);
+                for &j in &self.touched {
+                    self.acc[j.0 as usize] = 0;
+                }
+                self.touched.clear();
+                match closed {
+                    Some(n) => read += n,
+                    None => {
+                        self.stats.fixpoint_equiv_failed += 1;
+                        continue;
+                    }
+                }
+                adds_edges = self.members_buf.len() > n0;
+            }
+            let h = key_of(comb.head, &self.members_buf);
             if self.root_keys.contains(&h) || self.found_keys.contains(&h) {
                 continue;
             }
@@ -626,8 +689,8 @@ impl NestedRows {
             }
             let (pushed, n) = Self::push_full_row(
                 &self.base,
-                &self.found,
-                comb,
+                comb.head,
+                &self.members_buf,
                 &mut self.acc,
                 &mut self.touched,
                 rows,
@@ -635,6 +698,7 @@ impl NestedRows {
             read += n;
             if pushed {
                 self.found_keys.insert(h);
+                self.stats.fixpoint_equiv_rows += u64::from(adds_edges);
             }
         }
         rows.finish();
@@ -883,6 +947,9 @@ impl PropagatorKind for NestedRows {
         self.index_heads();
         if self.limits.fixpoint_percent > 0 {
             self.detector.save_supports(&mut self.base);
+            if let Some(fe) = &mut self.fixpoint_equiv {
+                fe.prepare_from(&self.base);
+            }
             self.root_keys.clear();
             for k in 0..self.rows.len() {
                 self.root_keys.insert(key(&self.rows, self.rows.get(k)));

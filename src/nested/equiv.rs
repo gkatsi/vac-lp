@@ -19,7 +19,7 @@
 //! the forest.
 
 use super::NestedStats;
-use super::detect::MAX_MAGNITUDE;
+use super::detect::{MAX_MAGNITUDE, Substitution, Supports};
 use super::rows::{DerivedRows, Weighted};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::NO_LE_SIDE;
@@ -181,15 +181,33 @@ impl Equivalences {
         allowance: &[i64],
         c: ConstraintId,
     ) -> Option<Edge> {
-        let equality = matrix.is_equality(c);
+        Self::edge_of(
+            matrix.row(c),
+            matrix.rhs(c),
+            matrix.is_equality(c),
+            trail,
+            allowance,
+            c,
+        )
+    }
+
+    /// The equivalence that row `c`, `entries ≥ rhs` (or `=`), states.
+    fn edge_of(
+        entries: impl Iterator<Item = (VarId, i64)>,
+        rhs: i64,
+        equality: bool,
+        trail: &Trail,
+        allowance: &[i64],
+        c: ConstraintId,
+    ) -> Option<Edge> {
         let u_c = allowance.get(c.0 as usize).copied().unwrap_or(NO_LE_SIDE);
         if !equality && u_c == NO_LE_SIDE {
             return None;
         }
-        let mut rhs = matrix.rhs(c);
+        let mut rhs = rhs;
         let mut free = [(VarId(0), 0i64); 2];
         let mut n = 0;
-        for (j, a) in matrix.row(c) {
+        for (j, a) in entries {
             match trail.value(j) {
                 Some(true) => rhs -= a,
                 Some(false) => {}
@@ -271,6 +289,150 @@ impl Equivalences {
         stats.equiv_rebuilds += 1;
         crate::charge_span!(ticks, EQUIV_BUILD_ALPHA * read, "equiv_build", items = read);
         true
+    }
+
+    /// List the rows of `base`, the rows read through the root closure, short
+    /// enough to state an equivalence. Again whenever the closure grows.
+    pub fn prepare_from(&mut self, base: &Supports) {
+        self.prepared = true;
+        self.short.clear();
+        self.edges.clear();
+        for c in 0..base.num_rows() {
+            let row = ConstraintId(c as u32);
+            if !self.excluded(c) && (2..=MAX_EDGE_LEN).contains(&base.row_len(row)) {
+                self.short.push(row);
+            }
+        }
+    }
+
+    /// Read the rows listed by [`prepare_from`](Self::prepare_from) through
+    /// the fixings on `trail`, and rebuild the classes if the equivalences
+    /// changed. Returns whether there is any class.
+    pub fn classes_at(
+        &mut self,
+        base: &Supports,
+        trail: &Trail,
+        allowance: &[i64],
+        ticks: &mut TickCounter,
+    ) -> bool {
+        let mut edges = std::mem::take(&mut self.scratch_edges);
+        edges.clear();
+        for &c in &self.short {
+            if let Some(edge) = Self::edge_of(
+                base.row(c),
+                base.rhs(c),
+                base.is_equality(c),
+                trail,
+                allowance,
+                c,
+            ) {
+                edges.push(edge);
+            }
+        }
+        let checked = self.short.len() as u64;
+        crate::charge_span!(
+            ticks,
+            EQUIV_CHECK_ALPHA * checked,
+            "equiv_fixpoint_check",
+            items = checked
+        );
+        if edges != self.edges {
+            self.scratch_edges = std::mem::replace(&mut self.edges, edges);
+            let read = self.build_forest(&mut NestedStats::default());
+            if self.in_path.len() < self.edges.len() {
+                self.in_path.resize(self.edges.len(), false);
+            }
+            crate::charge_span!(
+                ticks,
+                EQUIV_BUILD_ALPHA * read,
+                "equiv_fixpoint_forest",
+                items = read
+            );
+        } else {
+            self.scratch_edges = edges;
+        }
+        !self.edges.is_empty()
+    }
+
+    /// The classes of the last [`classes_at`](Self::classes_at).
+    pub fn substitution(&self) -> Substitution<'_> {
+        Substitution {
+            root: &self.root,
+            parity: &self.parity,
+        }
+    }
+
+    /// Move the coefficients `acc` of the variables in `touched` (the free
+    /// ones) onto their classes' representatives by adding multiples of the
+    /// two-literal rows along the forest, appended to `members` as
+    /// subtracted rows. `None` if a coefficient is not a multiple of the row's,
+    /// or a value grows too large; `acc` is then partly moved.
+    pub fn close(
+        &mut self,
+        acc: &mut [i64],
+        touched: &mut Vec<VarId>,
+        members: &mut Vec<Weighted>,
+    ) -> Option<u64> {
+        self.path.clear();
+        let mut read = 0u64;
+        for &j in touched.iter() {
+            let r = self.root[j.0 as usize];
+            if acc[j.0 as usize] == 0 || r == NONE || r == j.0 {
+                continue;
+            }
+            let mut k = j;
+            while k.0 != r {
+                let e = self.parent_edge[k.0 as usize];
+                if self.in_path[e as usize] {
+                    break;
+                }
+                self.in_path[e as usize] = true;
+                self.path.push(e);
+                k = self.edges[e as usize].other(k);
+                read += 1;
+            }
+        }
+        for &e in &self.path {
+            self.in_path[e as usize] = false;
+        }
+        let (edges, depth, parent_edge) = (&self.edges, &self.depth, &self.parent_edge);
+        let child = |e: u32| {
+            let edge = &edges[e as usize];
+            if parent_edge[edge.u.0 as usize] == e {
+                (edge.u, edge.a_u, edge.v, edge.a_v)
+            } else {
+                (edge.v, edge.a_v, edge.u, edge.a_u)
+            }
+        };
+        self.path
+            .sort_unstable_by_key(|&e| (std::cmp::Reverse(depth[child(e).0.0 as usize]), e));
+        for &e in &self.path {
+            let (c, a_c, p, a_p) = child(e);
+            let coeff = acc[c.0 as usize];
+            if coeff == 0 {
+                continue;
+            }
+            if coeff % a_c != 0 {
+                return None;
+            }
+            let lambda = -coeff / a_c;
+            acc[c.0 as usize] = 0;
+            let slot = &mut acc[p.0 as usize];
+            if *slot == 0 {
+                touched.push(p);
+            }
+            *slot = slot
+                .checked_add(lambda.checked_mul(a_p)?)
+                .filter(|v| v.abs() < MAX_MAGNITUDE)?;
+            let edge = &self.edges[e as usize];
+            members.push(Weighted {
+                row: edge.row,
+                weight: -lambda,
+                equality: edge.equality,
+            });
+            read += 1;
+        }
+        Some(read)
     }
 
     /// The spanning forest of the edges. Returns the entries read.

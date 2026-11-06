@@ -965,6 +965,19 @@ the VAC work that the found rows set off, so once that work is large enough it
 pays for further detections. The progress test stops detection once the rows
 found stop moving the bound.
 
+**Nesting modulo equivalences at fixpoints** (`DetectLimits::fixpoint_equivalent`,
+`--fixpoint-nesting-equivalent`, off by default, needs detection at fixpoints).
+Before a detection, the rows of at most four entries are read through the
+fixings: one left with two free variables of equal magnitude and an exact `≤`
+side states `x_u = x_v` or `x_u = 1 − x_v`, as in §7.7. The classes these
+equivalences form get a spanning forest. Detection then reads each variable as
+its class's representative (`a·x_j` over `x_j = 1 − x_r` as `a − a·x_r`) and
+leaves out a row with two variables of one class. For each chain found, the
+combination over the free variables is moved onto the representatives by
+adding multiples of the forest's two-literal rows, deepest first, and those rows
+join the members. The derived row is then an exact combination of model rows,
+which conflict analysis and the proof log read like any other.
+
 `Solver::set_nested_rows(None)` (`--no-nested-rows`) turns the family off.
 `--count-near-nesting` also counts the pairs one or two literals short of
 nesting.
