@@ -41,9 +41,9 @@ use crate::ticks::costs::{
 };
 use crate::vac::{
     CertLog, DEFAULT_FOLD_MIN, DEFAULT_RESTART, DEFAULT_THETA_DIVISOR, DEFAULT_TOLERANCE,
-    InfeasibilitySource, LoopOptions, ProofEmitError, ProofGoal, ProofSummary, PropagationOptions,
-    RcFixGroup, RestartOptions, ScheduleOptions, StopReason, VacEvent, VacStats, emit_prooflog,
-    vac_with_stats,
+    InfeasibilitySource, LoopOptions, OracleOptions, ProofEmitError, ProofGoal, ProofSummary,
+    PropagationOptions, RcFixGroup, RestartOptions, ScheduleOptions, StopReason, VacEvent,
+    VacStats, emit_prooflog, vac_with_stats,
 };
 
 /// Why [`Solver::write_prooflog`] could not produce a proof log.
@@ -437,6 +437,8 @@ pub struct SolveStats {
     pub nested: crate::nested::NestedStats,
     /// Learned rows propagated in slack form.
     pub slack_rows: crate::slack_rows::SlackRowStats,
+    /// Directions from the oracle LP ([`Solver::set_oracle`]).
+    pub oracle: crate::vac::OracleStats,
     /// Number of conflict analyses attempted inside VAC.
     pub conflict_analyses: u64,
     /// Rows learned by integer conflict analysis (§9.5), over the whole solve.
@@ -604,6 +606,7 @@ pub struct Solver {
     queue_random_pick: bool,
     queue_adaptive: bool,
     queue_vary_on_stall: bool,
+    oracle: OracleOptions,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
     /// [`vac::DEFAULT_FOLD_MIN`]; exposed for tuning and the fold differential
@@ -772,6 +775,7 @@ impl Solver {
             queue_random_pick: false,
             queue_adaptive: false,
             queue_vary_on_stall: true,
+            oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -894,6 +898,7 @@ impl Solver {
             queue_random_pick: false,
             queue_adaptive: false,
             queue_vary_on_stall: true,
+            oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
@@ -1588,6 +1593,7 @@ impl Solver {
                     restart: self.restart,
                     perturb: self.perturb,
                 },
+                oracle: self.oracle,
             },
             &mut vac_stats,
             &mut cert,
@@ -1642,6 +1648,7 @@ impl Solver {
             last_run_end: vac_stats.last_run_end,
             nested: vac_stats.nested,
             slack_rows: vac_stats.slack_rows,
+            oracle: vac_stats.oracle,
             conflict_analyses: vac_stats.conflict_analyses,
             learned_rows: self.num_learned_rows() as u64,
             learned_kinds: vac_stats.learned_kinds,
@@ -2226,6 +2233,13 @@ impl Solver {
     /// order from then on (docs/BOUND_QUALITY.md §8.5). On by default; off, every
     /// pass runs in the varied order. Needs restarts. No effect without a
     /// seed.
+    /// Solve a feasibility LP at theta-level fixpoints and use its Farkas ray
+    /// as a direction ([`OracleOptions`]). *Experimental*; the oracle needs
+    /// the cargo feature `highs` and does nothing without it.
+    pub fn set_oracle(&mut self, oracle: OracleOptions) {
+        self.oracle = oracle;
+    }
+
     pub fn set_queue_vary_on_stall(&mut self, enabled: bool) {
         self.queue_vary_on_stall = enabled;
     }

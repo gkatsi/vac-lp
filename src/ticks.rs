@@ -496,6 +496,15 @@ pub mod costs {
     /// Adding a row learned inside conflict analysis to the matrix during the
     /// run: α per matrix entry, for rebuilding the column index. Uncalibrated.
     pub const CUT_ADD_ROW_ALPHA: u64 = 2;
+    /// Building the oracle's restricted LP: α per matrix entry and column
+    /// read. Uncalibrated.
+    pub const ORACLE_BUILD_ALPHA: u64 = 2;
+    /// Solving it with HiGHS: α per simplex iteration and LP row or column.
+    /// A deterministic guess, not a measurement of our code: HiGHS's time
+    /// fits iterations × (rows + columns) at 12–16 ns per unit (R² ≥ 0.96 on
+    /// two RoundingSat dumps), and α = 4 puts that near the solver's own
+    /// ns/tick. Ticks are realistic only with the oracle off (`docs/TICKS.md`).
+    pub const ORACLE_SIMPLEX_ALPHA: u64 = 4;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

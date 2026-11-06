@@ -66,6 +66,7 @@ mod cert;
 mod closure;
 mod foic;
 mod options;
+mod oracle;
 mod perturb;
 mod prooflog_emit;
 mod rc_fix;
@@ -78,6 +79,12 @@ pub use cert::*;
 use closure::*;
 pub use foic::*;
 pub use options::*;
+pub use oracle::OracleStats;
+use oracle::{Oracle, OracleSite};
+
+/// The source reported for a direction from the oracle (`src/vac/oracle.rs`)
+/// in the direction log, in place of a conflicting row.
+const ORACLE_DIRECTION: ConstraintId = ConstraintId(u32::MAX);
 use perturb::*;
 pub use prooflog_emit::*;
 use rc_fix::*;
@@ -279,6 +286,8 @@ pub struct VacStats {
     pub nested: crate::nested::NestedStats,
     /// Learned rows propagated in slack form.
     pub slack_rows: crate::slack_rows::SlackRowStats,
+    /// Directions from the oracle LP at fixpoints.
+    pub oracle: OracleStats,
 }
 
 /// Check a single variable for a reduced-cost fixing opportunity.
@@ -603,6 +612,7 @@ pub fn vac_with_stats(
         propagation,
         fold_min,
         schedule,
+        oracle: oracle_opts,
     } = opts;
     let knapsack_propagation = propagation.knapsack;
     let mut order = QueueOrder::new(&propagation);
@@ -882,6 +892,7 @@ pub fn vac_with_stats(
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
     let mut replay = Vec::<ReplayEntry>::new();
+    let mut oracle = Oracle::default();
     let mut replay_pending = false;
 
     runs.begin(rc, stats);
@@ -1144,7 +1155,174 @@ pub fn vac_with_stats(
                 #[cfg(debug_assertions)]
                 slack.assert_consistent(fmatrix, trail);
 
+                // The bookkeeping after an accepted step, shared by the
+                // directions of conflict analysis and of the oracle.
+                macro_rules! after_step {
+                    ($k:expr, $capped:expr, $source:expr) => {{
+                        let k = $k;
+                        let capped = $capped;
+                        let source = $source;
+                        if capped {
+                            apply_prepared_headroom_capped_effects(rc, &ept_buffers);
+                        }
+                        stats.ept_steps += 1;
+                        let k_f64 = *k.numer() as f64 / *k.denom() as f64;
+                        if !groups.is_empty() {
+                            groups.direction_applied(&dir, k_f64);
+                        }
+                        if Dyadic::from_rational_exact(k).is_none() {
+                            stats.nondyadic_steps += 1;
+                        }
+                        if verify_dual_each_iteration {
+                            let what = if capped {
+                                "VAC headroom-capped step"
+                            } else {
+                                "VAC step"
+                            };
+                            verify_dual(
+                                current(&grown, problem).matrix,
+                                problem.obj,
+                                rc,
+                                &format!("{what} {} k={}", stats.ept_steps, k),
+                            );
+                        }
+                        crate::direction_log::record(
+                            &dir,
+                            stats.ept_steps,
+                            stats.restarts,
+                            theta.to_f64(),
+                            k_f64,
+                            rc.delta_zero().to_f64(),
+                            source,
+                        );
+                        improved = true;
+                        consecutive_discards = 0;
+                        if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
+                            scan.after_step(
+                                rc,
+                                ub,
+                                dir.dirty_vars(),
+                                &crisp_set,
+                                &mut RcFixSink {
+                                    set: &mut rc_fixed_set,
+                                    list: rc_fixed,
+                                },
+                                ticks,
+                            );
+                            cert.record(rc, nc, rc_fixed);
+                        }
+                        on_event(VacEvent::Step {
+                            bound: to_r(rc.delta_zero()),
+                            theta: to_r(theta),
+                            ticks: ticks.elapsed(),
+                            num_fixed: rc_fixed.len(),
+                        });
+                        // Only an uncapped step is tested against the tolerance here;
+                        // the end of the theta level tests the capped ones too.
+                        if !capped && step_gain_is_negligible(rc, step_entry_bound, tolerance) {
+                            stats.tolerance_stops += 1;
+                            stats.last_run_end = RunEnd::Tolerance;
+                            if runs.restarts() {
+                                // Skipping `update_virtual_base_dirty` below;
+                                // the restart still needs these rows awake.
+                                root_cache.wake_projected_rows(
+                                    dir.dirty_vars(),
+                                    dir.dirty_slacks(),
+                                    ticks,
+                                );
+                                break 'levels;
+                            }
+                            finish!(StopReason::VACConsistent);
+                        }
+
+                        // Reaching here means a successful EPT step was applied this iteration
+                        // (Discard/Abort/no-conflict break out; EPT-abandon continues). The
+                        // step changed `rc` only for `dir.dirty_vars()`, so patch the virtual
+                        // seed base for those variables (§2.1).
+                        // Without replay the trace stays empty, and propagation starts from
+                        // the queues alone.
+                        let replay_from = if propagation.replay {
+                            replay_start
+                        } else {
+                            trail.len()
+                        };
+                        collect_replay(trail, replay_from, &mut replay, ticks);
+                        replay_pending = !replay.is_empty();
+                        root_cache.update_virtual_base_dirty(
+                            rc,
+                            theta,
+                            dir.dirty_vars(),
+                            dir.dirty_slacks(),
+                            ticks,
+                            groups,
+                        );
+                    }};
+                }
                 if conflict.is_none() {
+                    // A fixpoint: propagation finds no conflict at this theta.
+                    // The oracle may still find the restricted LP infeasible.
+                    if oracle.applies(&oracle_opts, theta)
+                        && oracle.direction(
+                            &oracle_opts,
+                            &OracleSite {
+                                matrix: current(&grown, problem).matrix,
+                                rc,
+                                theta,
+                                crisp: &crisp_set,
+                                le_allowance,
+                            },
+                            &mut dir,
+                            ticks,
+                            &mut stats.oracle,
+                        )
+                    {
+                        let (k, capped) = match compute_step_size_with_buffers(
+                            &dir,
+                            rc,
+                            ticks,
+                            &crisp_set,
+                            &mut ept_buffers,
+                        ) {
+                            EptStepResult::Step(k) => (k, false),
+                            EptStepResult::HeadroomCappedStep {
+                                applied_k,
+                                headroom_cap,
+                                target_k,
+                            } => {
+                                prepare_headroom_capped_effects(
+                                    &dir,
+                                    applied_k,
+                                    headroom_cap,
+                                    target_k,
+                                    rc,
+                                    &crisp_set,
+                                    &mut ept_buffers,
+                                );
+                                (applied_k, true)
+                            }
+                            EptStepResult::Infeasible => {
+                                cert.record_farkas_ray(&dir, nc);
+                                finish!(StopReason::Infeasible(
+                                    InfeasibilitySource::ElementaryProjection
+                                ));
+                            }
+                            EptStepResult::Discard => {
+                                stats.oracle.discarded += 1;
+                                order.no_conflict();
+                                break;
+                            }
+                        };
+                        if !apply_ept_with_buffers(&dir, k, rc, ticks, &crisp_set, &mut ept_buffers)
+                        {
+                            stats.oracle.abandoned += 1;
+                            root_cache.invalidate_virtual_base();
+                            order.no_conflict();
+                            break;
+                        }
+                        stats.oracle.steps += 1;
+                        after_step!(k, capped, ORACLE_DIRECTION);
+                        continue;
+                    }
                     order.no_conflict();
                     // VAC-consistent at this theta level.
                     break;
@@ -1465,96 +1643,7 @@ pub fn vac_with_stats(
                     consecutive_discards = 0;
                     continue;
                 }
-                if capped {
-                    apply_prepared_headroom_capped_effects(rc, &ept_buffers);
-                }
-                stats.ept_steps += 1;
-                let k_f64 = *k.numer() as f64 / *k.denom() as f64;
-                if !groups.is_empty() {
-                    groups.direction_applied(&dir, k_f64);
-                }
-                if Dyadic::from_rational_exact(k).is_none() {
-                    stats.nondyadic_steps += 1;
-                }
-                if verify_dual_each_iteration {
-                    let what = if capped {
-                        "VAC headroom-capped step"
-                    } else {
-                        "VAC step"
-                    };
-                    verify_dual(
-                        current(&grown, problem).matrix,
-                        problem.obj,
-                        rc,
-                        &format!("{what} {} k={}", stats.ept_steps, k),
-                    );
-                }
-                crate::direction_log::record(
-                    &dir,
-                    stats.ept_steps,
-                    stats.restarts,
-                    theta.to_f64(),
-                    k_f64,
-                    rc.delta_zero().to_f64(),
-                    conflict_c,
-                );
-                improved = true;
-                consecutive_discards = 0;
-                if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
-                    scan.after_step(
-                        rc,
-                        ub,
-                        dir.dirty_vars(),
-                        &crisp_set,
-                        &mut RcFixSink {
-                            set: &mut rc_fixed_set,
-                            list: rc_fixed,
-                        },
-                        ticks,
-                    );
-                    cert.record(rc, nc, rc_fixed);
-                }
-                on_event(VacEvent::Step {
-                    bound: to_r(rc.delta_zero()),
-                    theta: to_r(theta),
-                    ticks: ticks.elapsed(),
-                    num_fixed: rc_fixed.len(),
-                });
-                // Only an uncapped step is tested against the tolerance here;
-                // the end of the theta level tests the capped ones too.
-                if !capped && step_gain_is_negligible(rc, step_entry_bound, tolerance) {
-                    stats.tolerance_stops += 1;
-                    stats.last_run_end = RunEnd::Tolerance;
-                    if runs.restarts() {
-                        // Skipping `update_virtual_base_dirty` below;
-                        // the restart still needs these rows awake.
-                        root_cache.wake_projected_rows(dir.dirty_vars(), dir.dirty_slacks(), ticks);
-                        break 'levels;
-                    }
-                    finish!(StopReason::VACConsistent);
-                }
-
-                // Reaching here means a successful EPT step was applied this iteration
-                // (Discard/Abort/no-conflict break out; EPT-abandon continues). The
-                // step changed `rc` only for `dir.dirty_vars()`, so patch the virtual
-                // seed base for those variables (§2.1).
-                // Without replay the trace stays empty, and propagation starts from
-                // the queues alone.
-                let replay_from = if propagation.replay {
-                    replay_start
-                } else {
-                    trail.len()
-                };
-                collect_replay(trail, replay_from, &mut replay, ticks);
-                replay_pending = !replay.is_empty();
-                root_cache.update_virtual_base_dirty(
-                    rc,
-                    theta,
-                    dir.dirty_vars(),
-                    dir.dirty_slacks(),
-                    ticks,
-                    groups,
-                );
+                after_step!(k, capped, conflict_c);
             }
 
             on_event(VacEvent::Theta {

@@ -26,6 +26,18 @@ Two consequences bound every use of them:
   to match. Never re-insert work the new code does not do in order to preserve a
   prior total; re-pin the fixtures instead. See `CLAUDE.md`, "Determinism".
 
+### Ticks with the Farkas oracle are a guess
+
+`--oracle-directions` (cargo feature `highs`) hands an LP to HiGHS, whose work
+we cannot meter. The run stays deterministic: HiGHS's simplex is deterministic
+with one thread, and the oracle charges `ORACLE_SIMPLEX_ALPHA` per simplex
+iteration and LP row or column, from the iteration count HiGHS reports. That
+price is a guess fitted to wall time on two instances (HiGHS's time fits
+iterations × (rows + columns) at 12–16 ns per unit, R² ≥ 0.96), and HiGHS
+dominates such runs. **With the oracle on, ticks are not a realistic proxy for
+CPU time**: compare such runs by wall time, and do not use them to calibrate
+anything else.
+
 ## The two instruments
 
 | macro | records | what `vac-calibrate` does with it |

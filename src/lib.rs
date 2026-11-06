@@ -8,6 +8,8 @@ pub mod dyadic;
 pub mod ept;
 pub mod ffi;
 pub mod flat_probe;
+#[cfg(feature = "highs")]
+pub mod highs;
 pub mod knapsack;
 pub mod lp_parser;
 pub mod model;

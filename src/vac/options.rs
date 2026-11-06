@@ -276,6 +276,53 @@ pub struct LoopOptions {
     /// See [`DEFAULT_FOLD_MIN`]; 0 turns the fold off.
     pub fold_min: usize,
     pub schedule: ScheduleOptions,
+    pub oracle: OracleOptions,
+}
+
+/// Directions from a feasibility LP at a theta level's fixpoint
+/// (`src/vac/oracle.rs`).
+///
+/// *Experimental*: `--oracle-directions` (needs the cargo feature `highs`),
+/// `--oracle-min-theta`, `--oracle-max-calls`, `--oracle-certificate`.
+///
+/// The LP solver's work is charged at a guessed rate per simplex iteration,
+/// so with the oracle on, ticks stay deterministic but are not a realistic
+/// proxy for CPU time (`docs/TICKS.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OracleOptions {
+    pub enabled: bool,
+    /// The oracle runs only at levels with theta at or above this: at a small
+    /// theta a direction can gain little more than theta.
+    pub min_theta: Rational,
+    /// LPs solved per solve, at most.
+    pub max_calls: u32,
+    /// Which certificate of infeasibility becomes the direction.
+    pub certificate: OracleCertificate,
+}
+
+/// The certificate the oracle takes from an infeasible restricted LP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OracleCertificate {
+    /// The dual simplex's ray, as it comes.
+    #[default]
+    Ray,
+    /// A certificate of least L1 norm, from a second LP. Not least support:
+    /// it tends to use more rows than the ray.
+    LeastL1,
+    /// The certificate of an irreducible infeasible subset of the rows, which
+    /// HiGHS finds from the ray by a deletion filter: no row can be dropped.
+    Irreducible,
+}
+
+impl Default for OracleOptions {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_theta: Rational::new_raw(1, 1 << 10),
+            max_calls: 1000,
+            certificate: OracleCertificate::Ray,
+        }
+    }
 }
 
 impl Default for LoopOptions {
@@ -286,6 +333,7 @@ impl Default for LoopOptions {
             propagation: PropagationOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             schedule: ScheduleOptions::default(),
+            oracle: OracleOptions::default(),
         }
     }
 }

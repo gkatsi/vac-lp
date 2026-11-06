@@ -8693,3 +8693,92 @@ R1000 151 / 83; PB25 108 / 98; WCSP 21 / 0. So cuts lose on R10 only on 13
 instances (BPPC_5_0_3 0.5 among them). The "R10 657 of 720 down" in the
 previous entry compares the F∅IC step change with λ rounding alone, both
 with cuts, not cuts with no cuts.
+
+### Farkas-oracle directions inside the loop, with HiGHS (2026-11-06)
+
+Branch `farkas-oracle`. `--oracle-directions` (cargo feature `highs`, linked
+statically to HiGHS 1.14) solves, at each θ-level fixpoint with
+θ ≥ `--oracle-min-theta` (2^-10), the restricted feasibility LP: columns with a
+reduced cost ≥ θ and the crisp closure fixed, inequalities two-sided where they
+have a `≤` side. On infeasibility the dual ray is scaled to 2^20, rounded to
+integer row weights, rebuilt exactly as a `Direction` and handed to the usual
+step computation; nothing about the bound depends on HiGHS.
+
+RoundingSat dumps (`lp-0-root`) whose oracle LP earlier had small cores
+(*Why the Farkas oracle is still infeasible*); LP optimum from HiGHS IPM:
+
+| instance | default | oracle | LP opt | gap closed | time default → oracle |
+|---|---:|---:|---:|---:|---|
+| mps-v2 core2536-691 | 604.42 | 679.75 | 688.48 | 90% | 0.32 → 77 s |
+| mps-v2 rail507 | 147.50 | 172.04 | 172.15 | 99.6% | 0.88 → 15 s |
+| PB06-30:30:4.5:0.95:98 | 2.82 | 3.93 | 4.00 | 94% | 2.4 → 61 s |
+| PB06-10:10:4.5:0.5:100 | 1.00 | 3.00 | 3.00 | 100% | 0.03 → 0.17 s |
+| PB09 …-1000opt | −259.79 | −253.46 | −251.04 | 72% | 0.21 → 105 s |
+| g100x100 | 1700 | timeout (300 s) | 2022.3 | | |
+
+On PB10-j3046_8 every oracle LP (54 k rows) is feasible and the bound stays 55.
+VeriPB verifies the oracle runs' bounds on 10:10 (3) and rail507 (173).
+
+**What the directions are.** Every one of them (478 over the five runs) lowers
+the multiplier of some inequality (a negative weight on a tight row); none uses
+an equality (these models have none). They are large: 5–300 rows mostly, and
+14 of core2536's over 300. These are the "lowering a multiplier" directions of
+`OPEN_THREADS.md`, not short chains. Up to a third are discarded by the step
+computation (step 0).
+
+**Cost.** HiGHS takes ~100% of the extra time: cold dual simplex, presolve off
+(a presolve refutation carries no ray, and presolve-then-resolve was slower on
+PB09; presolve on helped feasible LPs on j3046). Per call, time fits
+iterations × (rows + columns) at 12–16 ns per unit (R² 0.96–0.99, PB09 and
+rail507), which `ORACLE_SIMPLEX_ALPHA = 4` prices. Ticks with the oracle on are
+a guess (`TICKS.md`).
+
+**What the directions are made of** (`experiments/2026-11-farkas-oracle/classify_dirs.py`
+on `--direction-log`, oracle steps only). Every ray is one connected
+combination: no direction is two independent conflicts batched. All rows are
+cardinality rows. By size:
+
+| instance | steps | ≤ 12 rows | > 12 rows | share of the oracle's own gain from ≤ 12 rows |
+|---|---:|---:|---:|---:|
+| PB06-10:10 | 8 | 7 | 1 | 97% |
+| PB06-30:30:…:98 | 186 | 99 | 87 | 51% |
+| mps-v2 rail507 | 77 | 26 | 51 | 28% |
+| mps-v2 core2536 | 70 | 25 | 45 | 11% |
+| PB09 …-1000opt | 39 | 0 | 39 | 0% |
+
+The small ones fall into two families:
+
+- **Packing inside a tight row** (mps-v2): `k` tight rows `Σ_R x = 1` lowered
+  and `k + 1` covering rows `Σ_A x ≥ 1` raised, unit weights, the covering rows'
+  free supports inside the tight rows'. `k = 1`: two covering rows with
+  disjoint free supports inside one tight row (12 of 70 on core2536); larger
+  `k` is an alternating chain (2↓3↑, 3↓4↑, 4↓5↑).
+- **Nesting through tight implications** (radar, PB06-10/30): one tight
+  cardinality row lowered, one raised, plus 1–7 tight two-literal rows
+  `x − y ≥ 0` lowered, i.e. the nesting holds once the equivalences `x = y`
+  those rows force at this θ are substituted (50 of 186 on 30:30).
+
+The large ones have fractional weights (1/3, 1/11, …) and no evident pattern.
+PB09's (median 153 rows, 403 entries cancelling to 15 columns) are the AND
+linearisation chains seen before.
+
+**Sparser certificates do not exist, mostly** (`--oracle-certificate l1|iis`).
+Two replacements for the simplex ray, on the same instances:
+
+| instance | median rows: ray / least L1 / IIS | bound: ray / L1 / IIS | time: ray / L1 / IIS |
+|---|---|---|---|
+| PB06-10:10 | 6.5 / 6 / 8.5 | 3.00 / 3.00 / 3.00 | 0.17 / 0.15 / 1.6 s |
+| rail507 | 23 / 195 / 11 | 172.04 / 172.14 / 170.11 | 15 / 28 / 668 s |
+| PB06-30:30:…:98 | 11 / 10 / 11 (partial) | 3.93 / 3.96 / — | 61 / 262 / > 900 s |
+| core2536 | 55 / — / — | 679.75 / — / — | 77 / > 600 / — s |
+| PB09 …-1000opt | 153 / 47 (partial) / — | −253.46 / — / — | 105 / > 600 / — s |
+
+Least L1 is not least support: it spreads weight over more rows wherever the
+right-hand sides allow (rail507), and costs a second LP of the transposed size.
+HiGHS's IIS (`iis_strategy` from the ray, then a deletion filter) halves
+rail507's certificates but leaves the radar instances' unchanged, and its
+filter costs one LP per row. So the simplex rays are already close to
+irreducible: at these fixpoints the refutations need about ten rows, and the
+size does not shrink at smaller θ. Small cores in *Why the Farkas oracle is
+still infeasible* were found at θ ≤ 2^-20 at the end of the run, a different
+LP.

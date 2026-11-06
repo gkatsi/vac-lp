@@ -19,6 +19,9 @@ default = ["dyadic"]
 # Selects the dyadic `{base, exp}` scalar backend in `scalar.rs` (`ActiveScalar`)
 # instead of the exact `Ratio<i64>` reference.
 dyadic = []
+# Links HiGHS (static library in `$HIGHS_LIB_DIR`) for the Farkas oracle
+# (`--oracle-directions`). Experimental; off by default.
+highs = []
 
 [dependencies]
 flate2 = "1"

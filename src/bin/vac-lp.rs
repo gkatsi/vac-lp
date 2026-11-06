@@ -634,6 +634,10 @@ fn main() {
     let mut queue_random_pick = false;
     let mut queue_adaptive = false;
     let mut queue_vary_on_stall = true;
+    // Experimental: directions from the oracle LP at fixpoints
+    // (`--oracle-directions`, `--oracle-min-theta`, `--oracle-max-calls`,
+    // `--oracle-certificate`).
+    let mut oracle = vac_lp::vac::OracleOptions::default();
     let mut perturb_tries: u32 = 0;
     let mut perturb_mode = vac_lp::vac::PerturbMode::Random;
     let mut perturb_loss_ppm: u32 = 1000;
@@ -1104,6 +1108,45 @@ fn main() {
                     }
                 }
             }
+            "--oracle-directions" => {
+                if !cfg!(feature = "highs") {
+                    eprintln!("error: --oracle-directions needs a build with the feature `highs`");
+                    process::exit(1);
+                }
+                oracle.enabled = true;
+            }
+            "--oracle-min-theta" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<Rational>().ok()) {
+                    Some(t) if t >= Rational::from(0) => oracle.min_theta = t,
+                    _ => {
+                        eprintln!("error: --oracle-min-theta requires a nonnegative rational");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--oracle-certificate" => {
+                i += 1;
+                oracle.certificate = match args.get(i).map(String::as_str) {
+                    Some("ray") => vac_lp::vac::OracleCertificate::Ray,
+                    Some("l1") => vac_lp::vac::OracleCertificate::LeastL1,
+                    Some("iis") => vac_lp::vac::OracleCertificate::Irreducible,
+                    _ => {
+                        eprintln!("error: --oracle-certificate requires ray, l1 or iis");
+                        process::exit(1);
+                    }
+                };
+            }
+            "--oracle-max-calls" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<u32>().ok()) {
+                    Some(n) => oracle.max_calls = n,
+                    None => {
+                        eprintln!("error: --oracle-max-calls requires a count");
+                        process::exit(1);
+                    }
+                }
+            }
             "--oracle-drop-violated" => {
                 oracle_drop_violated = true;
             }
@@ -1305,6 +1348,18 @@ fn main() {
             eprintln!(
                 "  --oracle-theta <q>    Reduced costs and multipliers above q are nonzero (default 0)"
             );
+            eprintln!(
+                "  --oracle-directions   At each theta level's fixpoint, solve the restricted"
+            );
+            eprintln!("                        LP with HiGHS and step along its Farkas ray");
+            eprintln!("                        (experimental; needs the feature `highs`;");
+            eprintln!("                        HiGHS's work is priced by a guess, so ticks");
+            eprintln!("                        are not a realistic CPU-time proxy)");
+            eprintln!("  --oracle-min-theta <q>  Only at theta >= q (default 2^-10)");
+            eprintln!("  --oracle-max-calls <n>  At most n LPs per solve (default 1000)");
+            eprintln!("  --oracle-certificate ray|l1|iis  The oracle's direction: the simplex ray");
+            eprintln!("                        (default), a least-L1 certificate, or the");
+            eprintln!("                        certificate of an irreducible infeasible subset");
             eprintln!("  --tolerance <q>       Convergence tolerance (default 2^-20)");
             eprintln!("  --theta-divisor <d>   Factor theta falls by between levels (default 2;");
             eprintln!(
@@ -1485,6 +1540,7 @@ fn main() {
     solver.set_queue_random_pick(queue_random_pick);
     solver.set_queue_adaptive(queue_adaptive);
     solver.set_queue_vary_on_stall(queue_vary_on_stall);
+    solver.set_oracle(oracle);
     solver.set_perturb((perturb_tries > 0 || perturb_level.is_some()).then_some(
         vac_lp::vac::PerturbOptions {
             tries: perturb_tries,
@@ -2037,6 +2093,27 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.slack_rows.forcings,
             ctx.stats.slack_rows.bounds
         ),
+        {
+            let o = &ctx.stats.oracle;
+            format!(
+                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"refined\":{},\"refine_fallback\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{}}}",
+                o.calls,
+                o.feasible,
+                o.infeasible,
+                o.unknown,
+                o.no_direction,
+                o.directions,
+                o.steps,
+                o.discarded,
+                o.abandoned,
+                o.simplex_iterations,
+                o.refined,
+                o.refine_fallback,
+                o.ray_rows,
+                o.ray_lowers,
+                o.ray_equalities
+            )
+        },
         format!(
             "\"conflicts_on_learned\":[{},{}]",
             ctx.stats.conflicts_on_new_row, ctx.stats.conflicts_on_old_row
