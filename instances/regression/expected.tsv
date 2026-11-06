@@ -50,7 +50,7 @@ problem.lp.xz	VAC-consistent	147908	1
 # so more fixing is not more bound, and a change to the order of inference
 # alone can move each of these rows up or down. On `problem.lp` the ranking of
 # the three has changed more than once. 200000 is additionally the
-# configuration every upper-bound profile in `NOTEBOOK.md` uses.
+# configuration every upper-bound profile in `docs/NOTEBOOK.md` uses.
 #
 # `--upper-bound 29600` and `--upper-bound 12` sit below their instance's
 # optimum, so the correct answer is infeasibility. They pin that the solver
@@ -79,7 +79,7 @@ problem.lp.xz	VAC-consistent	325202821443110581	2199023255552	--upper-bound 2000
 # domset-mw19-18, pebbling-layeredfan-down-r10 and ba-rdc4-fibo, and lowers it
 # on domset-mw19-19, pb06-30-30-4.5 and n3div36. With each pinned off and on,
 # a change that moves the gap between the settings shows up as a diff here
-# instead of waiting for the next on/off sweep (PERF_FINDINGS.md). All
+# instead of waiting for the next on/off sweep (docs/PERF_FINDINGS.md). All
 # VeriPB-verified (2026-10-20).
 #
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	952860935	524288

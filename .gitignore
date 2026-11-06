@@ -6,7 +6,7 @@
 # Shrinkray test-reducer working directory
 .shrinkray/
 
-# Local `perf record` profiles (see PERF_FINDINGS.md / PERF_REVIEW_*.md)
+# Local `perf record` profiles (see docs/PERF_FINDINGS.md / PERF_REVIEW_*.md)
 *lp.data
 
 # Local performance-review scratch notes (carry a "DO NOT COMMIT" banner)

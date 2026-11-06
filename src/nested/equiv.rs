@@ -1,4 +1,4 @@
-//! Rows merged modulo literal equivalences (ALGORITHM.md §7.7).
+//! Rows merged modulo literal equivalences (docs/ALGORITHM.md §7.7).
 //!
 //! A row that the fixings leave with two free literals of equal magnitude,
 //! `a·ℓ_1 + a·ℓ_2 ≥ a`, reads on its `≤` side `a·ℓ_1 + a·ℓ_2 ≤ a`. While that

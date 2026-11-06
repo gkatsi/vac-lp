@@ -201,7 +201,7 @@ pub mod costs {
     /// constraint. Three `copy_from_slice` calls over constraint-indexed arrays,
     /// so this is sequential bandwidth and prices well below a scattered column
     /// patch. This is the `O(num_constraints)` shape the cross-instance tick
-    /// error was missing (`NOTEBOOK.md`, 2026-07-25).
+    /// error was missing (`docs/NOTEBOOK.md`, 2026-07-25).
     pub const SLACK_RESTORE_ALPHA: u64 = 1;
     /// Virtual-seed evaluation, dense rebuild: α per variable passed to
     /// `virtual_seed_value` by the sequential `0..nv` scan. Measured 5.51 ns —
@@ -355,7 +355,7 @@ pub mod costs {
     // row-by-row propagation on them. Its work is indexed by *tuple entries* —
     // a tuple indicator's occurrence in one marginalization row, `arity` per
     // tuple — rather than by row or column. Build, validation, base patch and
-    // the tuple skips are fitted (NOTEBOOK.md, "Table propagation for WCSP cost
+    // the tuple skips are fitted (docs/NOTEBOOK.md, "Table propagation for WCSP cost
     // functions"). The propagation constants sit in regions whose item counts
     // move together, so only those regions' overall rates were checked.
 
@@ -418,7 +418,7 @@ pub mod costs {
     pub const DUAL_STEP_ALPHA: u64 = 20;
     /// Nested-support detection, indexing: α per row entry turned into a
     /// literal of a closure-reduced support, and per row. Calibrated on six
-    /// instances (NOTEBOOK.md, nested supports), as are the four below.
+    /// instances (docs/NOTEBOOK.md, nested supports), as are the four below.
     pub const NESTED_INDEX_ALPHA: u64 = 12;
     /// Nested-support detection, search: α per probe of the binary searches
     /// that look a queried row's literals up in their columns, three per
@@ -438,7 +438,7 @@ pub mod costs {
     /// Near-pair search (`--near-nesting`): α per literal of a queried row
     /// looked up in its column. One binary search where the exact search does
     /// three, but the first pays the cache misses: 22–30 ns against 35–41.
-    /// Calibrated on eight instances (NOTEBOOK.md, nested supports), as is
+    /// Calibrated on eight instances (docs/NOTEBOOK.md, nested supports), as is
     /// the one below.
     pub const NESTED_NEAR_LOOKUP_ALPHA: u64 = 16;
     /// Near-pair search: α per column entry read and its signature compared.

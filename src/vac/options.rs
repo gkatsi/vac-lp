@@ -7,14 +7,14 @@
 //! - *Ablation*: turns off a default feature, for measurement. Keep the ones
 //!   the paper's tables use.
 //! - *Experimental*: an alternative that is off by default, with where
-//!   NOTEBOOK.md measured it and what it concluded.
+//!   docs/NOTEBOOK.md measured it and what it concluded.
 //! - *Tooling*: checks and diagnostics; no effect on the bound.
 
 use super::*;
 
 /// Default geometric-fold floor (see [`RootClosureCache::fold_min`]).
 ///
-/// *Ablation*: 0 turns the fold off (`--fold-min 0`). NOTEBOOK.md,
+/// *Ablation*: 0 turns the fold off (`--fold-min 0`). docs/NOTEBOOK.md,
 /// "Permanent working-matrix fold"; retained.
 pub const DEFAULT_FOLD_MIN: usize = 64;
 
@@ -38,7 +38,7 @@ pub const DEFAULT_TOLERANCE: Rational = Rational::new_raw(1, 1 << 20);
 /// schedule again from the top, and repeats while each run raises the bound.
 ///
 /// On by default. *Ablation*: `--no-restart`. The three fields are tuning
-/// parameters, provisional (NOTEBOOK.md, "Restarting the θ schedule after a
+/// parameters, provisional (docs/NOTEBOOK.md, "Restarting the θ schedule after a
 /// run").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RestartOptions {
@@ -82,7 +82,7 @@ pub struct ScheduleOptions {
     /// backend a divisor that is not a power of two leaves theta to the rc
     /// jump whenever the quotient is not representable.
     ///
-    /// *Experimental* parameter (`--theta-divisor`); default 2. NOTEBOOK.md,
+    /// *Experimental* parameter (`--theta-divisor`); default 2. docs/NOTEBOOK.md,
     /// "The θ divisor and restarts on MaxSAT Evaluation 2018".
     pub theta_divisor: i64,
     /// See [`DEFAULT_TOLERANCE`].
@@ -125,7 +125,7 @@ pub enum PerturbMode {
 /// the best dual solution it reached.
 ///
 /// *Experimental*, off by default (`--perturb-on-stall`, `--perturb-mode`,
-/// `--perturb-loss-ppm`, `--perturb-grid`). NOTEBOOK.md, "Flat step optima
+/// `--perturb-loss-ppm`, `--perturb-grid`). docs/NOTEBOOK.md, "Flat step optima
 /// and perturbation on stall": retained as an option; the loss budget and
 /// grid are open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +145,7 @@ pub struct PerturbOptions {
     /// once the bound has fallen by this percentage of theta. `None` leaves
     /// the levels alone. Independent of `tries`.
     ///
-    /// *Experimental* (`--perturb-each-level`). NOTEBOOK.md, "Perturbation at
+    /// *Experimental* (`--perturb-each-level`). docs/NOTEBOOK.md, "Perturbation at
     /// every theta level": retained as an option; perturbation on stall is
     /// the better form.
     pub level_loss_pct: Option<u32>,
@@ -153,7 +153,7 @@ pub struct PerturbOptions {
     /// reached and the best other one instead of perturbing (the move falls
     /// back to perturbation where the two coincide).
     ///
-    /// *Experimental* (`--perturb-average`). NOTEBOOK.md, "Averaging two dual
+    /// *Experimental* (`--perturb-average`). docs/NOTEBOOK.md, "Averaging two dual
     /// solutions on stall": retained as an option; not a replacement for
     /// perturbation.
     pub average: bool,
@@ -166,32 +166,32 @@ pub struct PerturbOptions {
 pub struct PropagationOptions {
     /// The knapsack step of propagation (§7.2).
     ///
-    /// *Experimental*, off by default (`--knapsack`). NOTEBOOK.md, "Default
+    /// *Experimental*, off by default (`--knapsack`). docs/NOTEBOOK.md, "Default
     /// against `--pure-lp` on MSE18": its earlier gains came from a misread
     /// dual, and with the `≤` side the bounds measured there are the same
     /// with and without it.
     pub knapsack: bool,
     /// Guided replay of the previous iteration's productive propagator calls.
     ///
-    /// *Ablation*: `--no-replay`. NOTEBOOK.md, "Guided propagation replay";
+    /// *Ablation*: `--no-replay`. docs/NOTEBOOK.md, "Guided propagation replay";
     /// retained.
     pub replay: bool,
     /// When integer conflict analysis learns cutting planes (§9.5).
     ///
     /// *Experimental*, off by default (`--cut-mode`, `--learn-cuts`).
-    /// NOTEBOOK.md, "Integer conflict analysis on the corpora".
+    /// docs/NOTEBOOK.md, "Integer conflict analysis on the corpora".
     pub cuts: CutMode,
     /// Whether it also learns a row whose derivation rounds nothing, a
     /// non-negative combination of the model's rows that the LP implies.
     ///
-    /// *Ablation* of a cut mode: `--no-linear-cuts`. NOTEBOOK.md, "Integer
+    /// *Ablation* of a cut mode: `--no-linear-cuts`. docs/NOTEBOOK.md, "Integer
     /// conflict analysis on the corpora", "Not learning plain rows".
     pub linear_cuts: bool,
     /// Whether learned rows propagate after the model's rows and the groups,
     /// except the row just learned, which propagates first in the pass that
     /// follows it.
     ///
-    /// *Ablation* of a cut mode: `--learned-rows-first`. NOTEBOOK.md,
+    /// *Ablation* of a cut mode: `--learned-rows-first`. docs/NOTEBOOK.md,
     /// "Learned rows last is the default (2026-10-07)".
     pub learned_last: bool,
     /// Whether the enqueue scan skips rows known quiet (§7.2). Off, every row
@@ -199,7 +199,7 @@ pub struct PropagationOptions {
     /// at the scan run earlier than a fixing would have queued them, so the
     /// trajectory can differ. A measurement and checking switch.
     ///
-    /// *Ablation*: `--no-quiet-rows`. NOTEBOOK.md, "Default against
+    /// *Ablation*: `--no-quiet-rows`. docs/NOTEBOOK.md, "Default against
     /// `--pure-lp` on MSE18"; retained.
     pub quiet_rows: bool,
     /// A seed for the varied order of the queue, or `None` to keep the scan's
@@ -208,13 +208,13 @@ pub struct PropagationOptions {
     /// the levels keep their order. It moves the trajectory, not what a pass
     /// can deduce. Which passes use it is `queue_vary_on_stall`'s choice.
     ///
-    /// *Ablation*: `--no-queue-seed`. NOTEBOOK.md, "Queue order: seeds, random
+    /// *Ablation*: `--no-queue-seed`. docs/NOTEBOOK.md, "Queue order: seeds, random
     /// picks, and a switch on stall"; retained.
     pub queue_seed: Option<u64>,
     /// With a seed, pop a random pending instance of the lowest level at
     /// every step rather than shuffling the pass's queue once.
     ///
-    /// *Experimental* (`--queue-random-pick`). NOTEBOOK.md, "Queue order:
+    /// *Experimental* (`--queue-random-pick`). docs/NOTEBOOK.md, "Queue order:
     /// seeds, random picks, and a switch on stall": kept as a switch, not
     /// adopted.
     pub queue_random_pick: bool,
@@ -222,14 +222,14 @@ pub struct PropagationOptions {
     /// varied one (shuffled, or random picks), greedily by the bound each
     /// gained per tick (`queue::OrderChoice`).
     ///
-    /// *Experimental* (`--queue-adaptive`). NOTEBOOK.md, "Queue order: seeds,
+    /// *Experimental* (`--queue-adaptive`). docs/NOTEBOOK.md, "Queue order: seeds,
     /// random picks, and a switch on stall": kept as a switch, not adopted.
     pub queue_adaptive: bool,
     /// With a seed, keep the default order until the restarts would end the
     /// solve, then restart once more and run every later pass in the varied
     /// order. On by default; off, every pass is varied.
     ///
-    /// *Ablation*: `--no-queue-vary-on-stall`. NOTEBOOK.md, "Queue order:
+    /// *Ablation*: `--no-queue-vary-on-stall`. docs/NOTEBOOK.md, "Queue order:
     /// seeds, random picks, and a switch on stall"; retained.
     pub queue_vary_on_stall: bool,
 }
@@ -238,7 +238,7 @@ pub struct PropagationOptions {
 /// The default order runs until the restarts stall, and the varied order
 /// after that: on PB25 and MaxSAT 2024 this raised the bound on 78 of 460
 /// instances whose bound depends on the order and lowered none, at 12% more
-/// ticks (geometric mean; NOTEBOOK.md).
+/// ticks (geometric mean; docs/NOTEBOOK.md).
 pub const DEFAULT_QUEUE_SEED: u64 = 1;
 
 impl Default for PropagationOptions {

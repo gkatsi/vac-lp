@@ -1,4 +1,4 @@
-// C++/FFI incremental-program driver for the API fuzzer (FUZZING.md §3.2, §10.3).
+// C++/FFI incremental-program driver for the API fuzzer (docs/FUZZING.md §3.2, §10.3).
 //
 // Unlike the file-based `driver.cc`, this driver replays a sequence of
 // incremental API calls through the cxx bridge — the same history the Rust

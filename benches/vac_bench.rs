@@ -1,6 +1,6 @@
 //! Criterion micro-benchmarks for the VAC-LP solver hot paths (§11.4).
 //!
-//! These deliberately target the *components* that `PERF_FINDINGS.md` and the
+//! These deliberately target the *components* that `docs/PERF_FINDINGS.md` and the
 //! tick cost model (`ticks.rs`) flag as performance-critical, so that an
 //! optimization can be measured in isolation:
 //!

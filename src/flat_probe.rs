@@ -1,5 +1,5 @@
 //! Probe: how often a step's optimal set is an interval rather than a point
-//! (BOUND_QUALITY.md §8.5, the relative-interior rule). Counts only; the
+//! (docs/BOUND_QUALITY.md §8.5, the relative-interior rule). Counts only; the
 //! solver's choices are unchanged.
 //!
 //! F∅IC (per row, from the knapsack's interval `[lo, hi]` of optimal changes

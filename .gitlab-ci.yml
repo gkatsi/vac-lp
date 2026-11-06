@@ -109,7 +109,7 @@ binary-smoke:
     - ./scripts/build_ffi_driver.sh
     - ./target/release/vac-lp-ffi --clamp instances/fixtures/worked_example.lp
     # Build the C++/FFI program driver and cross-check the bridge against the
-    # native API over a short campaign (FUZZING.md §3.2, §10.3). The FFI oracle
+    # native API over a short campaign (docs/FUZZING.md §3.2, §10.3). The FFI oracle
     # needs no proof checker, so VeriPbUnavailable is tolerated here; a genuine
     # boundary mismatch still fails the campaign.
     - ./scripts/build_ffi_api_driver.sh
@@ -165,10 +165,10 @@ dyadic-soundness:
 
 # ── Soak (scheduled long fuzz campaign) ───────────────────────────────────────
 #
-# A long incremental-API fuzz campaign (FUZZING.md §12 stage 5), run only from a
+# A long incremental-API fuzz campaign (docs/FUZZING.md §12 stage 5), run only from a
 # pipeline schedule — the ordinary push/MR pipeline does not carry it. GitLab
 # keeps the cadence in the schedule, not here: create a *weekly* schedule under
-# Settings → CI/CD → Pipeline schedules (or via the API, see FUZZING.md §10.5),
+# Settings → CI/CD → Pipeline schedules (or via the API, see docs/FUZZING.md §10.5),
 # targeting `main`. A scheduled pipeline runs this job and `random-debug` below.
 #
 # The campaign self-limits its wall clock with --max-seconds, so it ends cleanly

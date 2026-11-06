@@ -746,7 +746,7 @@ impl<'a> ReasonRows<'a> {
 
     /// Record that the explanation read an inequality row's `≤` side, so a
     /// conflict through it that yields no direction retries the theta level
-    /// with the `≤` sides off (ALGORITHM.md §9.4).
+    /// with the `≤` sides off (docs/ALGORITHM.md §9.4).
     pub fn note_le_side(&mut self) {
         if let ReasonTarget::Direction { read_le_side, .. } = &mut self.target {
             **read_le_side = true;

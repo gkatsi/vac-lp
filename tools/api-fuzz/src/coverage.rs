@@ -2,7 +2,7 @@
 //! (§4) rather than of source lines.
 //!
 //! Source-code coverage answers "which lines ran". This answers the different
-//! question FUZZING.md §12 stage 5 asks to track separately: which *actions* the
+//! question docs/FUZZING.md §12 stage 5 asks to track separately: which *actions* the
 //! generator has emitted, and which model *state class* it emitted them from. A
 //! campaign can reach deep into the solver and still never modify a row after
 //! decomposing it, or never tighten an upper bound once one is installed — gaps

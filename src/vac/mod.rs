@@ -275,7 +275,7 @@ pub struct VacStats {
     pub replay_conflicts: u64,
     /// Propagator calls made by ordinary FIFO queue draining.
     pub ordinary_propagator_calls: u64,
-    /// Rows derived from nested supports (ALGORITHM.md §7.6).
+    /// Rows derived from nested supports (docs/ALGORITHM.md §7.6).
     pub nested: crate::nested::NestedStats,
     /// Learned rows propagated in slack form.
     pub slack_rows: crate::slack_rows::SlackRowStats,

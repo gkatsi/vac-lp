@@ -1,4 +1,4 @@
-// Proof tracing across the C++ bridge (VERIPB.md, "Proof tracing").
+// Proof tracing across the C++ bridge (docs/VERIPB.md, "Proof tracing").
 //
 // Derive from `vac_lp::ProofTracer` and pass an instance to
 // `Solver::connect_proof_tracer` to be told of each row the solver learns,

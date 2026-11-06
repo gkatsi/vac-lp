@@ -8651,3 +8651,45 @@ uses restart mode (the default is `off`; sweeps use `off` and `always`).
 `always` also promotes for one pass only, so the same mechanism may account
 for some of the R10/R3 losses with cuts; the fix there would change the
 default learning path and needs a corpus run.
+
+## Keeping the newest learned row first until it propagates (2026-11-06) — not adopted
+
+`--promote-until-propagated` (experimental, not merged; the patch is
+`experiments/2026-11-learned-promotion/promote-until-propagated.patch`): under
+`--cut-mode always`, the newest learned row stays at the head of the queue until
+it is the conflict row or the reason of a fixing, instead of for one pass
+(the mechanism of the restart-mode loss above). The default (`off`) is
+bit-identical (221 runs).
+
+Cluster run (job 3109878, `experiments/2026-11-learned-promotion/`,
+`compare.py`): PB25, KPCG converted to LP (all classes), 70 WCSP; `off`,
+`always`, `always` + promotion; 3·10^10 ticks. Five PB instances and one
+always-promo run failed when a node died (node-local `/tmp` gone); they are
+left out.
+
+Promotion against `always`: up / down / same, and the mean change scaled by
+max(|a|, |b|, 1):
+
+| corpus | up | down | same | mean |
+|---|---:|---:|---:|---:|
+| KPCG C1 | 21 | 22 | 677 | −0.000 % |
+| KPCG C3 | 87 | 81 | 552 | −0.001 % |
+| KPCG C10 | 168 | 151 | 401 | +0.001 % |
+| KPCG C1000 | 17 | 27 | 196 | −0.001 % |
+| KPCG R1 | 107 | 93 | 520 | +0.010 % |
+| KPCG R3 | 175 | 197 | 348 | +0.014 % |
+| KPCG R10 | 239 | 241 | 236 | +0.039 % |
+| KPCG R1000 | 33 | 19 | 188 | +0.004 % |
+| PB25 | 15 | 11 | 381 | −0.006 % |
+| WCSP | 0 | 1 | 69 | −0.037 % |
+
+A different fixpoint, not a better one: moves are as often down as up, and
+small. Ticks within ±3 % (geometric mean per corpus). Not adopted; VeriPB not
+run on the moved bounds, since the flag is not kept.
+
+`always` against `off` in the same run: KPCG R10 703 up / 13 down, R3 638 /
+82, R1 623 / 70, C10 692 / 28, C3 571 / 111, C1 361 / 56, C1000 95 / 86,
+R1000 151 / 83; PB25 108 / 98; WCSP 21 / 0. So cuts lose on R10 only on 13
+instances (BPPC_5_0_3 0.5 among them). The "R10 657 of 720 down" in the
+previous entry compares the F∅IC step change with λ rounding alone, both
+with cuts, not cuts with no cuts.

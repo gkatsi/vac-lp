@@ -1,5 +1,5 @@
 //! Integer conflict analysis: a cutting plane from a conflict that has no LP
-//! counterpart (ALGORITHM.md §9.5).
+//! counterpart (docs/ALGORITHM.md §9.5).
 //!
 //! When the LP analysis of a conflict yields no improving direction, the
 //! conflict may still be an integer one: `3r + q ≥ 1` with `q = 0` forces
@@ -76,7 +76,7 @@ pub struct LearnedRow {
     pub rhs: i64,
 }
 
-/// When integer conflict analysis runs (ALGORITHM.md §9.5).
+/// When integer conflict analysis runs (docs/ALGORITHM.md §9.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CutMode {
     /// Never.
@@ -785,7 +785,7 @@ pub fn veripb_row(terms: &[(VarId, i64)], rhs: i64) -> String {
 }
 
 /// Receives what a solve derives, as it derives it, so that a caller can
-/// write its own proof (VERIPB.md, "Proof tracing").
+/// write its own proof (docs/VERIPB.md, "Proof tracing").
 pub trait ProofTracer {
     /// A row was learned and added to the model under `row.id`.
     fn learned(&mut self, row: &LearnedConstraint<'_>);

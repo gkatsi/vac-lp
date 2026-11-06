@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the C++/FFI incremental-program driver used by the API fuzzer to
-# cross-check the bridge against the native Rust API (FUZZING.md §3.2, §10.3).
+# cross-check the bridge against the native Rust API (docs/FUZZING.md §3.2, §10.3).
 #
 # Unlike build_ffi_driver.sh (the file-based `driver.cc`), this compiles
 # `cxx/src/api_driver.cc`, which replays an action stream and prints per-solve

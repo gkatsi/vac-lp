@@ -58,7 +58,7 @@ pub struct DetectLimits {
     /// head; 0 builds exact nestings only. The literals left over stay in the
     /// derived row.
     ///
-    /// *Experimental*, 0 by default (`--near-nesting`). NOTEBOOK.md, "Rows
+    /// *Experimental*, 0 by default (`--near-nesting`). docs/NOTEBOOK.md, "Rows
     /// derived from nested supports": near pairs stay off by default.
     pub near_missing: usize,
     /// Near supersets recorded for one row.
@@ -70,7 +70,7 @@ pub struct DetectLimits {
     /// one; 0 never detects there. A detection has no limit on its work.
     ///
     /// *Experimental*, 0 by default (`--fixpoint-nesting`; the other
-    /// `fixpoint_*` fields are its parameters, `--fixpoint-*`). NOTEBOOK.md,
+    /// `fixpoint_*` fields are its parameters, `--fixpoint-*`). docs/NOTEBOOK.md,
     /// "Rows derived from nested supports": detection at fixpoints stays off
     /// by default; `--fixpoint-nesting 100` turns it on with the chosen
     /// parameters.
@@ -92,9 +92,9 @@ pub struct DetectLimits {
     /// detection always runs.
     pub redetect_percent: u64,
     /// Also merge rows modulo the equivalences that exact two-literal rows
-    /// state (ALGORITHM.md §7.7).
+    /// state (docs/ALGORITHM.md §7.7).
     ///
-    /// *Experimental*, off by default (`--merge-equivalent`). NOTEBOOK.md,
+    /// *Experimental*, off by default (`--merge-equivalent`). docs/NOTEBOOK.md,
     /// "Why the Farkas oracle is still infeasible": stays in, off, until
     /// conflict analysis reasons on integers.
     pub merge_equivalent: bool,

@@ -47,7 +47,7 @@ problem.lp.xz	VAC-consistent	590653	4
 # so more fixing is not more bound, and a change to the order of inference
 # alone can move each of these rows up or down. On `problem.lp` the ranking of
 # the three has changed more than once. 200000 is additionally the
-# configuration every upper-bound profile in `NOTEBOOK.md` uses.
+# configuration every upper-bound profile in `docs/NOTEBOOK.md` uses.
 #
 # `--upper-bound 29600` and `--upper-bound 12` sit below their instance's
 # optimum, so the correct answer is infeasibility. They pin that the solver

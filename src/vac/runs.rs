@@ -7,7 +7,7 @@
 
 use super::*;
 
-/// The order in which a pass takes rows from the queue (BOUND_QUALITY.md
+/// The order in which a pass takes rows from the queue (docs/BOUND_QUALITY.md
 /// §8.5): the default order, a shuffle of each queue level, or random picks;
 /// chosen for every pass, adaptively, or switched to once the solve stalls.
 pub(super) struct QueueOrder {

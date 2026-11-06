@@ -346,7 +346,7 @@ fn local_polytope_bound_never_exceeds_the_optimum() {
             let (_, model, polytope) = encode(&text);
             // Without the root closure an infeasible LP has an unbounded dual,
             // and the pure-LP loop can climb it by finite steps indefinitely
-            // (NOTEBOOK.md, "Pure-LP mode does not terminate on an infeasible
+            // (docs/NOTEBOOK.md, "Pure-LP mode does not terminate on an infeasible
             // LP"). Every bound is valid there, so a budget suffices.
             let budget = if optimum.is_some() {
                 u64::MAX

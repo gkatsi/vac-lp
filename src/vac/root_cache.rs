@@ -274,7 +274,7 @@ pub(super) struct RootClosureCache {
     /// became forced (0 = forced by the rows alone). The prooflog emitter and the
     /// certificate verifier consume this to interleave `rup` BC units between
     /// rc-fixing groups **without re-running propagation** — the closure is a
-    /// consumed solver fact, per VERIPB.md. Off (empty, zero cost) on normal
+    /// consumed solver fact, per docs/VERIPB.md. Off (empty, zero cost) on normal
     /// solves.
     pub(super) collect_bc: bool,
     pub(super) bc_log: Vec<(VarId, bool, usize)>,

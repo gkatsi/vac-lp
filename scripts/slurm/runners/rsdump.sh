@@ -6,7 +6,7 @@
 #   --tool scripts/rsdump2lp.py
 #   runner.sh INSTANCE OUTDIR
 # Writes OUTDIR/lp-<call>-{root,int}.i.lp.xz for calls 0, 1, 4, 16, ..., 1024
-# (the NOTEBOOK.md "RoundingSat's LPs" set), roundingsat.log and status.txt.
+# (the docs/NOTEBOOK.md "RoundingSat's LPs" set), roundingsat.log and status.txt.
 # RS_TIME (default 30) is RoundingSat's own time limit in seconds.
 set -uo pipefail
 inst="$1" out="$2"

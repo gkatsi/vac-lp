@@ -55,10 +55,10 @@ At a high level:
 3. **Termination**: stop when θ is negligibly small (VAC-consistent), when the problem
    is found infeasible, or when the tick budget is exhausted.
 
-See [`ALGORITHM.md`](ALGORITHM.md) for the implemented reason representation,
+See [`docs/ALGORITHM.md`](docs/ALGORITHM.md) for the implemented reason representation,
 the previous cyclic conflict analysis, chronological weakening, and EPT
 details. Completed design and performance investigations are recorded in
-[`NOTEBOOK.md`](NOTEBOOK.md); [`PERF_FINDINGS.md`](PERF_FINDINGS.md) contains
+[`docs/NOTEBOOK.md`](docs/NOTEBOOK.md); [`docs/PERF_FINDINGS.md`](docs/PERF_FINDINGS.md) contains
 only performance ideas that have not yet been explored.
 
 All computations use exact bounded scalar values. A non-representable
@@ -227,7 +227,7 @@ for the resulting 0/1 problem.
 A `.wcsp` file (toulbar2's weighted CSP format, extensional cost functions of
 any arity) is read as its local polytope: value and tuple indicators,
 normalization and marginalization rows. Each cost function is then propagated
-by the table propagator rather than row by row (ALGORITHM.md §7.5).
+by the table propagator rather than row by row (docs/ALGORITHM.md §7.5).
 `--wcsp-ub` uses the file's upper bound for reduced-cost fixing, `--no-tables`
 propagates the rows one by one, and `--no-derived-tables`,
 `--no-binary-tables` and `--table-cover` select table variants for

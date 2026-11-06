@@ -433,7 +433,7 @@ pub struct SolveStats {
     pub restart_capped: bool,
     /// Why the last run of the theta schedule ended.
     pub last_run_end: crate::vac::RunEnd,
-    /// Rows derived from nested supports (ALGORITHM.md §7.6).
+    /// Rows derived from nested supports (docs/ALGORITHM.md §7.6).
     pub nested: crate::nested::NestedStats,
     /// Learned rows propagated in slack form.
     pub slack_rows: crate::slack_rows::SlackRowStats,
@@ -1183,7 +1183,7 @@ impl Solver {
     /// Whether declared tables are propagated as tables (the default) or row by
     /// row. Measurement switch; not written to the API trace.
     ///
-    /// *Ablation*: `--no-tables`. NOTEBOOK.md, "Table propagation for WCSP
+    /// *Ablation*: `--no-tables`. docs/NOTEBOOK.md, "Table propagation for WCSP
     /// cost functions"; retained.
     pub fn set_table_propagation(&mut self, enabled: bool) {
         self.table_propagation = enabled;
@@ -1214,11 +1214,11 @@ impl Solver {
     }
 
     /// Whether rows derived from pairs of rows with nested supports are
-    /// propagated above the root (ALGORITHM.md §7.6), and with what detection
+    /// propagated above the root (docs/ALGORITHM.md §7.6), and with what detection
     /// limits; `None` turns them off. On by default. Measurement switch; not
     /// written to the API trace.
     ///
-    /// *Ablation*: `--no-nested-rows`. NOTEBOOK.md, "Rows derived from nested
+    /// *Ablation*: `--no-nested-rows`. docs/NOTEBOOK.md, "Rows derived from nested
     /// supports"; retained. The experimental parts are labelled on
     /// [`DetectLimits`].
     pub fn set_nested_rows(&mut self, limits: Option<DetectLimits>) {
@@ -1927,7 +1927,7 @@ impl Solver {
     /// fails bound consistency once theta has fallen far enough to fix its
     /// cheap literals away, so the conflict arrives at a later theta level.
     /// On the corpora measured the step raises few bounds for about a tenth of
-    /// the wall time (NOTEBOOK.md, "The knapsack step on the cluster corpora").
+    /// the wall time (docs/NOTEBOOK.md, "The knapsack step on the cluster corpora").
     pub fn set_knapsack_propagation(&mut self, enabled: bool) {
         self.record_api_call(TraceRecord::SetKnapsackPropagation { enabled });
         self.knapsack_propagation = enabled;
@@ -2001,7 +2001,7 @@ impl Solver {
 
     /// Connect `tracer`, replacing any connected before. It is told of each
     /// row learned from now on, with its derivation from rows it knows, and of
-    /// each learned row removed (VERIPB.md, "Proof tracing").
+    /// each learned row removed (docs/VERIPB.md, "Proof tracing").
     pub fn connect_proof_tracer(&mut self, tracer: Box<dyn ProofTracer>) {
         self.proof_tracer = Some(tracer);
     }
@@ -2197,7 +2197,7 @@ impl Solver {
     /// [`set_queue_vary_on_stall`](Self::set_queue_vary_on_stall)). The same
     /// seed gives the same trajectory. Different seeds reach different VAC
     /// fixpoints, so the spread of bounds over seeds says how much the queue
-    /// order alone moves an instance (BOUND_QUALITY.md §8.5).
+    /// order alone moves an instance (docs/BOUND_QUALITY.md §8.5).
     ///
     /// Not part of the replayable API surface, for the same reason as
     /// [`set_knapsack_propagation`](Self::set_knapsack_propagation).
@@ -2207,7 +2207,7 @@ impl Solver {
 
     /// With a queue seed, take a random pending instance of the lowest queue
     /// level at every pop instead of shuffling each pass once
-    /// (BOUND_QUALITY.md §8.5). No effect without a seed. Measurement switch.
+    /// (docs/BOUND_QUALITY.md §8.5). No effect without a seed. Measurement switch.
     pub fn set_queue_random_pick(&mut self, enabled: bool) {
         self.queue_random_pick = enabled;
     }
@@ -2215,7 +2215,7 @@ impl Solver {
     /// With a queue seed, choose pass by pass between the default queue
     /// order and the varied one (shuffled, or random picks with
     /// [`set_queue_random_pick`](Self::set_queue_random_pick)), greedily by
-    /// the bound each has gained per tick (BOUND_QUALITY.md §8.5). No effect
+    /// the bound each has gained per tick (docs/BOUND_QUALITY.md §8.5). No effect
     /// without a seed. Measurement switch.
     pub fn set_queue_adaptive(&mut self, enabled: bool) {
         self.queue_adaptive = enabled;
@@ -2223,7 +2223,7 @@ impl Solver {
 
     /// With a queue seed, run in the default queue order until the restarts
     /// would end the solve, then restart once more and run in the varied
-    /// order from then on (BOUND_QUALITY.md §8.5). On by default; off, every
+    /// order from then on (docs/BOUND_QUALITY.md §8.5). On by default; off, every
     /// pass runs in the varied order. Needs restarts. No effect without a
     /// seed.
     pub fn set_queue_vary_on_stall(&mut self, enabled: bool) {
@@ -2467,8 +2467,8 @@ impl Solver {
     /// soundness oracle without reimplementing the solver's dual bookkeeping;
     /// it is also useful when debugging the solver itself. Callers are not
     /// expected to consume the proofs a solve produces, and the emitter is not
-    /// held to a stability contract for that purpose. See `VERIPB.md` for the
-    /// proof conventions and `FUZZING.md` for how the fuzzer drives this.
+    /// held to a stability contract for that purpose. See `docs/VERIPB.md` for the
+    /// proof conventions and `docs/FUZZING.md` for how the fuzzer drives this.
     ///
     /// A sequence of incremental solves is certified by **one** proof, of the
     /// bound the sequence ends on: the fixing ledger and its certificate
@@ -2532,7 +2532,7 @@ impl Solver {
         // faithfully replays (RUP ⊇ our BC). An elementary-projection (LP/Farkas)
         // conflict is not `rup`-replayable, but its dual-ray is a single-`pol`
         // cutting-planes refutation — emit that and let VeriPB check it. Declining
-        // would only mask a bug on that path (see VERIPB.md, Engineering
+        // would only mask a bug on that path (see docs/VERIPB.md, Engineering
         // Principles). The ray is captured at the conflict; if the source is an
         // LP conflict but no ray was recorded, the provenance is missing and a
         // faithful proof cannot be rendered, so decline rather than emit a wrong

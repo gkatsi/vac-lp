@@ -958,13 +958,9 @@ Decisions that are still open, or that the discussion so far has not touched:
   LP-valid duals; a propagator that wants an integer-strength explanation
   (a Hall set expressed as a CG cut rather than a flow cut) is a derived row
   and follows 2a's path.
-- **F∅IC's step on the dyadic backend.** F∅IC rounds its constraint step down
-  to the coarsest power of two below it (`coarsen_step_toward_zero`), not to
-  the finest step of ALGORITHM.md §10.2, and loses up to half of it. Rounding
-  to `2^-30` returned the PB15 `hw` family and knapPI_3_50 exactly to the
-  rational oracle's bound (NOTEBOOK.md, "The knapsack's dual as an exact
-  fraction"). Adopting §10.2's policy there needs a corpus sweep: it moved
-  domset_17 down as well.
+- **F∅IC's step on the dyadic backend.** Done 2026-11-05 (20d06076): F∅IC
+  first tries the main loop's capped finest step and falls back to the coarse
+  one (NOTEBOOK.md, "Dyadic rounding: λ in conflict analysis, F∅IC's step").
 - **Search-side facts taken as given here:** node-local bounds and
   backtracking, the child's warm start from the parent's dual, and the
   policy for restarts. They are assumed easy and are not designed in this

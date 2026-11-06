@@ -1136,7 +1136,7 @@ pub enum StepRule {
     /// The optimum nearest the current dual: the near end of a flat optimum.
     ///
     /// *Ablation*: `--step-rule near`, the default before c26a015c.
-    /// NOTEBOOK.md, "Interior as the default; θ from free columns; targeted
+    /// docs/NOTEBOOK.md, "Interior as the default; θ from free columns; targeted
     /// perturbation".
     Near,
     /// The midpoint of a bounded flat optimum (the relative-interior rule of
@@ -1145,7 +1145,7 @@ pub enum StepRule {
     Interior,
     /// `Interior` along directions only; rows in F∅IC take the `Near` step.
     ///
-    /// *Experimental*. NOTEBOOK.md, "Step rules: interior of a flat optimum,
+    /// *Experimental*. docs/NOTEBOOK.md, "Step rules: interior of a flat optimum,
     /// first breakpoint"; not adopted.
     InteriorDirections,
     /// `Interior` for rows in F∅IC only; directions take the `Near` step.
@@ -1155,7 +1155,7 @@ pub enum StepRule {
     /// The first breakpoint along a direction, an improving step that need
     /// not be optimal. Rows in F∅IC take the `Near` step.
     ///
-    /// *Experimental*. NOTEBOOK.md, "Step rules: interior of a flat optimum,
+    /// *Experimental*. docs/NOTEBOOK.md, "Step rules: interior of a flat optimum,
     /// first breakpoint": worse; the cheaper step, not the better one.
     First,
     /// A random step between the first breakpoint along a direction and the
@@ -1163,7 +1163,7 @@ pub enum StepRule {
     /// [`set_step_random`]'s `power` uniform draws). Rows in F∅IC take the
     /// `Interior` step.
     ///
-    /// *Experimental* (`--step-random-power`). NOTEBOOK.md, "Random step rule;
+    /// *Experimental* (`--step-random-power`). docs/NOTEBOOK.md, "Random step rule;
     /// step rules and perturbation on WCSP": retained as an option, off by
     /// default.
     Random,

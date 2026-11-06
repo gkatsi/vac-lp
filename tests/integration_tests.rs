@@ -585,7 +585,7 @@ fn negative_coeff_trivial_lb() {
     assert!(s.lower_bound() >= r(0));
 }
 
-// ── scheduling rows at the start of a propagation pass (ALGORITHM.md §7.2) ────
+// ── scheduling rows at the start of a propagation pass (docs/ALGORITHM.md §7.2) ────
 
 /// `x4 >= 1` puts x4 in the root closure. The second instance substitutes it
 /// out of the other rows and keeps every row and column id. A row is scheduled

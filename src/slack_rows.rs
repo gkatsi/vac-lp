@@ -1,4 +1,4 @@
-//! Learned rows over literals and slacks (ALGORITHM.md §9.6).
+//! Learned rows over literals and slacks (docs/ALGORITHM.md §9.6).
 //!
 //! The slack `s_i = a_i·x − b_i` of an inequality row `i` is an integer
 //! variable of propagation, `0 ≤ s_i ≤ U_i`. Cutting-planes analysis derives a

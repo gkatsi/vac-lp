@@ -1,4 +1,4 @@
-//! VeriPB proof emission from a finished solve (see `VERIPB.md`).
+//! VeriPB proof emission from a finished solve (see `docs/VERIPB.md`).
 
 use super::*;
 
@@ -247,7 +247,7 @@ pub(super) fn reduce_cached(
 /// `SelfCheckFailed` covers the emitter's provenance invariants — facts a
 /// complete certificate log must supply but is missing: an rc-fixing group
 /// without the upper-bound axiom its dual prices, or a converged crisp variable
-/// with no derived unit to fold into the final bound. Per `VERIPB.md`'s "emit
+/// with no derived unit to fold into the final bound. Per `docs/VERIPB.md`'s "emit
 /// faithful claims and let VeriPB check them": these are should-never-fire
 /// invariants — if one does, the log is incomplete, an emitter/solver bug to
 /// fix (never floored over), never a user-input error.

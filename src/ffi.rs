@@ -230,12 +230,12 @@ pub mod bridge {
         /// Run the VAC algorithm from the current dual state.
         fn solve(self: &mut Solver) -> SolveResult;
 
-        /// Learn rows from integer conflicts (ALGORITHM.md §9.5), restarting
+        /// Learn rows from integer conflicts (docs/ALGORITHM.md §9.5), restarting
         /// with each; the same as `set_cut_mode("restart")`.
         fn set_learn_cuts(self: &mut Solver, enabled: bool);
 
         /// When to learn rows from integer conflicts: `off`, `restart`,
-        /// `retry`, `level` or `always` (ALGORITHM.md §9.5).
+        /// `retry`, `level` or `always` (docs/ALGORITHM.md §9.5).
         fn set_cut_mode(self: &mut Solver, mode: &str) -> Result<()>;
 
         /// Connect `tracer`, replacing any connected before (proof_tracer.h).

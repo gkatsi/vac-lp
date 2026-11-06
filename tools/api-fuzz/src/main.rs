@@ -319,7 +319,7 @@ struct Campaign {
     tolerated: BTreeMap<String, u64>,
     seen_fingerprints: HashSet<String>,
     /// Which actions and state transitions the campaign has generated, tracked
-    /// separately from source-code coverage (FUZZING.md §12 stage 5).
+    /// separately from source-code coverage (docs/FUZZING.md §12 stage 5).
     coverage: Coverage,
 }
 
@@ -484,7 +484,7 @@ impl Campaign {
         let Some(binary) = other_backend_binary(options) else {
             fail(&format!(
                 "--both-backends needs a binary built for the {} backend; pass \
-                 --other-backend, or build the sibling described in FUZZING.md §9.5",
+                 --other-backend, or build the sibling described in docs/FUZZING.md §9.5",
                 other_backend()
             ));
         };

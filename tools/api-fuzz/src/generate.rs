@@ -444,7 +444,7 @@ fn objective_coefficient(rng: &mut dyn Choices) -> i64 {
 }
 
 /// Mostly small values with a deliberate tail of moderate and power-of-two
-/// magnitudes, per the coefficient families in FUZZING.md.
+/// magnitudes, per the coefficient families in docs/FUZZING.md.
 fn coefficient(rng: &mut dyn Choices) -> i64 {
     let magnitude = match rng.index(100) {
         0..70 => rng.range_i64(1, 3),

@@ -13,7 +13,7 @@ libfuzzer-sys = "0.4"
 # of this crate's dependency graph. Everything cargo-fuzz compiles here is
 # instrumented, and an instrumented checker would feed its own coverage back to
 # libFuzzer, which would then spend mutations reaching VeriPB rules instead of
-# solver states. The corpus stage checks the proofs, in process (FUZZING.md
+# solver states. The corpus stage checks the proofs, in process (docs/FUZZING.md
 # §10.2).
 vac-api-fuzz = { path = "../tools/api-fuzz", default-features = false }
 

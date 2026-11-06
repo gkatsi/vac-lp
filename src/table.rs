@@ -47,7 +47,7 @@
 //! ([`RULE_DERIVED_SUPPORT`]; see [`TableGroups::live`]), so it fixes no tuple
 //! to 0 there, by default at every arity ([`TableOptions`]). The explanation
 //! of a value removed for lack of support is then chosen among the removed
-//! values of the other positions, the covering problem of ALGORITHM.md §7.5,
+//! values of the other positions, the covering problem of docs/ALGORITHM.md §7.5,
 //! which [`TableExplanation::Cover`] also applies to tuples on the trail.
 //!
 //! **Base.** The virtual seeds change only for the variables an EPT step
@@ -155,9 +155,9 @@ pub enum TableExplanation {
     Removal,
     /// The tuples still charged are cancelled by a weighted cover chosen among
     /// all the removed values that kill them: rows forced by a tuple with one
-    /// candidate first, then the rest greedily (ALGORITHM.md §7.5).
+    /// candidate first, then the rest greedily (docs/ALGORITHM.md §7.5).
     ///
-    /// *Experimental* (`--table-cover`). NOTEBOOK.md, "Covering explanations,
+    /// *Experimental* (`--table-cover`). docs/NOTEBOOK.md, "Covering explanations,
     /// derived liveness at every arity, reason payloads": kept as an option,
     /// not the default.
     Cover,
@@ -169,12 +169,12 @@ pub struct TableOptions {
     /// Tables of arity 2 derive the liveness of their tuples from their value
     /// indicators rather than fixing them to 0.
     ///
-    /// *Ablation*: `--no-binary-tables`. NOTEBOOK.md, "A binary propagator for
+    /// *Ablation*: `--no-binary-tables`. docs/NOTEBOOK.md, "A binary propagator for
     /// arity-2 tables"; retained.
     pub binary: bool,
     /// So do tables of arity 3 and more.
     ///
-    /// *Ablation*: `--no-derived-tables`. NOTEBOOK.md, "Covering explanations,
+    /// *Ablation*: `--no-derived-tables`. docs/NOTEBOOK.md, "Covering explanations,
     /// derived liveness at every arity, reason payloads"; made the default.
     pub derived: bool,
     pub explanation: TableExplanation,
@@ -1698,7 +1698,7 @@ impl TableGroups {
     }
 
     /// Cancel the tuples of member row `c` that the direction still charges
-    /// for with a weighted cover (ALGORITHM.md §7.5). The candidates of
+    /// for with a weighted cover (docs/ALGORITHM.md §7.5). The candidates of
     /// a tuple removed above the wall, or dead by its values when its liveness
     /// is derived, are the rows of its values at the other positions that are
     /// 0 before the cutoff, above the wall and through an unblocked row:

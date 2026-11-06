@@ -1,5 +1,5 @@
 //! Propagation of rows derived from pairs of rows with nested supports
-//! (ALGORITHM.md §7.6).
+//! (docs/ALGORITHM.md §7.6).
 //!
 //! When the support of row `T` is contained in that of row `S`, the
 //! combination `S − k·T` cancels `T`'s variables out of `S`, and bound

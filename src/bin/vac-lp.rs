@@ -656,20 +656,20 @@ fn main() {
     // structs in `vac::options`, `TableOptions`, `DetectLimits`, `StepRule`.
     // The CLI-only ones are labelled here.
     //
-    // Experimental, off by default: the WCSP file's upper bound. NOTEBOOK.md,
+    // Experimental, off by default: the WCSP file's upper bound. docs/NOTEBOOK.md,
     // "Bound consistency and F∅IC to a joint fixpoint": identical bounds on
     // every CFN instance that loads.
     let mut wcsp_ub = false;
     // Tooling: the Farkas oracle LP at the fixpoint and the dual it reads
     // (`--write-oracle-lp`, `--oracle-theta`, `--oracle-drop-violated`,
-    // `--write-dual`). NOTEBOOK.md, "The Farkas oracle LP at the fixpoint".
+    // `--write-dual`). docs/NOTEBOOK.md, "The Farkas oracle LP at the fixpoint".
     let mut oracle_lp_path: Option<String> = None;
     let mut oracle_theta = Rational::from(0);
     let mut dual_path: Option<String> = None;
     let mut oracle_drop_violated = false;
     let mut reformulated_lp_path: Option<String> = None;
     // Tooling: the model with the learned rows for a MIP solver (`--write-mip`,
-    // `--mip-cuts`, `--mip-user-cuts`). NOTEBOOK.md, "vac-lp as a preprocessor
+    // `--mip-cuts`, `--mip-user-cuts`). docs/NOTEBOOK.md, "vac-lp as a preprocessor
     // for HiGHS and SCIP": rejected as a use, kept for the experiment.
     let mut mip_path: Option<String> = None;
     let mut mip_tight_cuts = false;

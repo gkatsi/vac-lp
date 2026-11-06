@@ -289,7 +289,7 @@ impl PropQueue {
     /// so nothing per instance is touched. Only the wrap needs the arrays
     /// zeroed, and it arrives once per 255 clears: an amortised 5/255 of a byte
     /// per instance per clear, far below what any cost constant could express,
-    /// which is why this carries no charge point (`TICKS.md`, "Charge for work
+    /// which is why this carries no charge point (`docs/TICKS.md`, "Charge for work
     /// actually performed").
     /// Rows from `c` on are learned rows.
     pub fn set_first_learned_row(&mut self, c: u32) {
@@ -358,7 +358,7 @@ const ORDER_EXPLORE: usize = 8;
 const ORDER_DECAY: f64 = 0.25;
 
 /// Greedy choice, pass by pass, between the default queue order and a varied
-/// one (`--queue-adaptive`, BOUND_QUALITY.md §8.5). Each order is scored by a
+/// one (`--queue-adaptive`, docs/BOUND_QUALITY.md §8.5). Each order is scored by a
 /// moving average of the bound a pass gained per tick under it, counted from
 /// the start of the pass to the start of the next, so it includes the
 /// pass's analysis and step. A pass that finds no conflict is not credited:
