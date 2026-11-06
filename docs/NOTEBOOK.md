@@ -8853,7 +8853,7 @@ no more than 2^-20, after 46 θ levels against 523. At tolerance 2^-24:
 The equivalences survive to the end of these runs, unlike `--merge-equivalent`'s
 on PB09: these derived rows are LP combinations, so their conflicts have LP
 directions and no level falls back to having its `≤` sides off. Open: the
-tolerance stop; a corpus sweep.
+tolerance stop.
 
 **Long rows.** The first version read only rows of at most four entries. A
 long row that the fixings leave with two free variables states an equivalence
@@ -8866,6 +8866,41 @@ per entry read), at tolerance 2^-24, all VeriPB-verified:
 | PB06-30:30:4.5:0.95:98 | 3.8633 | **3.8768** | 246 |
 | PB06-30:30:4.5:0.95:100 | 1.5624 | **1.8826** | 332 |
 | PB06-10:10:4.5:0.95:100 | −0.0001 | −0.00002 | 31 |
+
+**Corpus sweep.** PB25 (413), MaxSAT 2024 (510) and the RoundingSat LP dumps
+(336, `--clamp`), at 3·10^10 ticks; `nest` is `--fixpoint-nesting 100`, `eq`
+adds equivalences from short rows (b79f507a), `eqL` from every row (51dbba72).
+Bounds up / down, compared exactly:
+
+| corpus | config | nest → eq | eq → eqL | nest → eqL |
+|---|---|---:|---:|---:|
+| PB25 | default | 39 / 19 | 37 / 23 | 53 / 24 |
+| | `--cut-mode always` | 16 / 16 | 13 / 23 | 19 / 23 |
+| | tolerance 2^-24 | 42 / 13 | 39 / 21 | 56 / 19 |
+| MaxSAT 2024 | default | 64 / 21 | 11 / 10 | 61 / 24 |
+| | `--cut-mode always` | 20 / 14 | 7 / 10 | 14 / 14 |
+| | tolerance 2^-24 | 64 / 24 | 17 / 12 | 61 / 27 |
+| RS dumps | default | 41 / 17 | 36 / 17 | 56 / 17 |
+| | `--cut-mode always` | 18 / 14 | 15 / 21 | 18 / 21 |
+| | tolerance 2^-24 | 42 / 15 | 38 / 15 | 58 / 16 |
+
+The rest are equal. Equivalences move the fixpoint both ways (the largest
+eq → eqL moves: causal_n6_i2_N500_uai13 1 905 248 → 2 025 164, PB07-11_22 RS
+dump +73; PB24-lp4l 2008 → 1857, a ParametricRBAC instance −170), and under
+`--cut-mode always` they lose more often than they gain. Every bound eqL raised
+over eq (213 runs across the three configurations) verifies with VeriPB, at
+the sweep's bound. Median tick count ×1.00 throughout.
+
+Seventeen eqL runs first hit the 300 s per-configuration wall cap; they had
+landed on two nodes running at 8–11 ns/tick against 4–5 on the others, and the
+short-row runs had already needed up to 260 s on the same instances. Rerun with
+900 s, they all stop on the tick budget. The scan's constant
+(`EQUIV_FIXPOINT_SCAN_ALPHA = 2`, uncalibrated) does not hide work: both builds
+back to back on one node, on 23 instances whose ns/tick had risen in the sweep,
+give a median eqL/eq ns/tick ratio of 0.99 over 46 pairs (0.86–1.16, single
+runs); `perf stat` cycles per tick on five of them locally agree within 2%.
+The one outlier, PB24-SMTI_25000_5_0.75_3 (4–6× per tick), reaches its
+fixpoint in 8–15% of the ticks and finishes in half the time.
 
 **Integer equivalences are rare.** A two-literal row with unequal
 coefficients and both sides states an equivalence only over integers (e.g.
