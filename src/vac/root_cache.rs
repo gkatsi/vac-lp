@@ -1139,6 +1139,7 @@ impl RootClosureCache {
     /// bound consistency: on the empty trail it is exact, while the
     /// quiet set would never admit the rows that hold a literal such
     /// a row forces again every pass, and would schedule them all.
+    #[inline(always)]
     pub(super) fn enqueue_scan(
         &mut self,
         rc: &ReducedCosts,
@@ -1151,13 +1152,27 @@ impl RootClosureCache {
         // pending, seeded or with a `≤` side. The seeds are the
         // trail above the closure; the seed base keeps the rows
         // they reach.
+        // Split `self` into separate borrows: through `&mut self`, each
+        // `pending.remove` would make the compiler reload the other fields.
+        let Self {
+            quiet,
+            folded_matrix,
+            root_slack,
+            seeded_rows,
+            le_allowance,
+            pure_lp,
+            ..
+        } = self;
+        let le_allowance: &[i64] = le_allowance;
+        let pure_lp = *pure_lp;
+        let knapsack_propagation = quiet.knapsack_runs;
         let mut scanned: u64 = 0;
         knapsack_offers.clear();
-        let seeded_words = self.seeded_rows.as_slice();
-        let words = self.quiet.pending.as_slice().len();
+        let seeded_words = seeded_rows.as_slice();
+        let words = quiet.pending.as_slice().len();
         for w in 0..words {
-            let word = self.quiet.pending.as_slice()[w]
-                | self.quiet.le_rows.as_slice()[w]
+            let word = quiet.pending.as_slice()[w]
+                | quiet.le_rows.as_slice()[w]
                 | seeded_words.get(w).copied().unwrap_or(0);
             for_each_bit(word, w * BLOCK_BITS, |c_idx| {
                 scanned += 1;
@@ -1165,15 +1180,15 @@ impl RootClosureCache {
                 if rc.blocked_constraint(c_id) {
                     return;
                 }
-                if self.folded_matrix.row_len(c_id) > 0 {
-                    let bc_unseeded = if self.pure_lp {
-                        !self.root_slack.max_side_redundant(c_id, 0)
+                if folded_matrix.row_len(c_id) > 0 {
+                    let bc_unseeded = if pure_lp {
+                        !root_slack.max_side_redundant(c_id, 0)
                     } else {
-                        !self.quiet.enabled || !self.quiet.bc.contains(c_idx)
+                        !quiet.enabled || !quiet.bc.contains(c_idx)
                     };
-                    let knapsack_quiet = !self.quiet.knapsack_runs
-                        || self.quiet.enabled && self.quiet.knapsack_quiet(c_idx);
-                    if bc_unseeded || self.seeded_rows.contains(c_idx) {
+                    let knapsack_quiet =
+                        !knapsack_propagation || quiet.enabled && quiet.knapsack_quiet(c_idx);
+                    if bc_unseeded || seeded_rows.contains(c_idx) {
                         enqueue_bc(queue, c_id);
                     } else if !knapsack_quiet {
                         knapsack_offers.push(c_id);
@@ -1182,15 +1197,15 @@ impl RootClosureCache {
                     // trail stay pending: they are scheduled
                     // every pass.
                     if !bc_unseeded && knapsack_quiet {
-                        self.quiet.pending.remove(c_idx);
+                        quiet.pending.remove(c_idx);
                     }
                 } else {
-                    self.quiet.pending.remove(c_idx);
+                    quiet.pending.remove(c_idx);
                 }
                 // A `≤` side can be violated by the closure alone,
                 // which no seed wakes, so every row that has one
                 // is scheduled.
-                if self.le_allowance[c_idx] != NO_LE_SIDE {
+                if le_allowance[c_idx] != NO_LE_SIDE {
                     enqueue_bc_le(queue, c_id);
                 }
             });
