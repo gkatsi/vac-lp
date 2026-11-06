@@ -8,7 +8,7 @@ Other queues, not repeated here:
 - `PERF_FINDINGS.md`: untried performance ideas.
 - `BOUND_QUALITY.md` §7: open design questions for the bound-quality directions.
 - `SLACK_VARIABLES_PLAN.md`: the slack-variable stages.
-- `CODE_HEALTH.md`: refactoring not yet done (see the last section).
+- `CODE_HEALTH.md`: refactoring not yet done.
 
 ## Bound quality
 
