@@ -1044,6 +1044,8 @@ pub(crate) struct CutBuffers {
     rounded: bool,
     /// What the last learned row is, as bits of [`LearnedKind`].
     pub(crate) kind: u8,
+    /// The last learned row's shape (a [`RowShape`]) and its number of literals.
+    pub(crate) shape: (RowShape, u64),
     /// Learned rows read as reasons, over all analyses.
     pub(crate) learned_reasons: u64,
     /// Clause minimization's state.
@@ -1066,6 +1068,46 @@ impl LearnedKind {
     pub(crate) const HYPOTHESIS: u8 = 2;
     /// The trail that produced it violates it, its slacks substituted out.
     pub(crate) const VIOLATED: u8 = 4;
+}
+
+/// The shape of a learned row, read on its literals: a clause (every
+/// coefficient at the degree), a cardinality row (equal coefficients below
+/// the degree), or a general pseudo-Boolean row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RowShape {
+    #[default]
+    Clause = 0,
+    Cardinality = 1,
+    General = 2,
+}
+
+impl RowShape {
+    fn of(row: &LearnedRow) -> RowShape {
+        let degree = i128::from(row.rhs)
+            + row
+                .terms
+                .iter()
+                .map(|&(_, c)| i128::from(c.min(0)).abs())
+                .sum::<i128>();
+        let mut first = None;
+        let mut equal = true;
+        let mut clause = true;
+        for &(_, c) in &row.terms {
+            let a = i128::from(c).abs();
+            if a == 0 {
+                continue;
+            }
+            clause &= a >= degree;
+            equal &= *first.get_or_insert(a) == a;
+        }
+        if clause {
+            RowShape::Clause
+        } else if equal {
+            RowShape::Cardinality
+        } else {
+            RowShape::General
+        }
+    }
 }
 
 fn ceil_div(a: i128, d: i128) -> i128 {
@@ -2951,6 +2993,10 @@ fn resolve(
     buf.kind = u8::from(buf.rounded) * LearnedKind::ROUNDED
         + u8::from(hypothesis) * LearnedKind::HYPOTHESIS
         + u8::from(max < row.rhs) * LearnedKind::VIOLATED;
+    buf.shape = (
+        RowShape::of(&row),
+        row.terms.iter().filter(|&&(_, c)| c != 0).count() as u64,
+    );
     if let Some((last, Some(derivation))) = chain.last_mut() {
         *last = Some(row.clone());
         derivation.divisor = finished.divisor;

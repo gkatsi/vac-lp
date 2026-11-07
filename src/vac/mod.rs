@@ -230,6 +230,10 @@ pub struct VacStats {
     pub learned_rows: u64,
     /// Learned rows by kind, indexed by the bits of `cuts::LearnedKind`.
     pub learned_kinds: [u64; 8],
+    /// Learned rows that are clauses, cardinality rows, and general rows,
+    /// and their literals.
+    pub learned_shapes: [u64; 3],
+    pub learned_shape_literals: [u64; 3],
     /// Conflicts on the row learned last, and on an older learned row.
     pub conflicts_on_new_row: u64,
     pub conflicts_on_old_row: u64,
@@ -1410,6 +1414,9 @@ pub fn vac_with_stats(
                                 learned.add_chain(cut_chain.drain(..), c);
                                 stats.learned_rows += 1;
                                 stats.learned_kinds[cut_buffers.kind as usize] += 1;
+                                let (shape, len) = cut_buffers.shape;
+                                stats.learned_shapes[shape as usize] += 1;
+                                stats.learned_shape_literals[shape as usize] += len;
                                 last_learned = Some(c);
                                 true
                             }

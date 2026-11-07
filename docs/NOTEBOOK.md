@@ -9154,3 +9154,20 @@ Finding more rows is better as well as cheaper: 170 bounds up and 49 down
 against the first version. What wall time `step` still costs is mostly not
 minimization (0.2–1.3 % of the profile) but the different, longer trajectory
 the learned rows lead to: the tick ratio is as large as the wall ratio.
+
+**Shapes of the learned rows** (`learned_shapes`, `learned_shape_literals`
+in the JSON; `experiments/2026-11-clause-minimization/shapes.sh`): 25 instances
+per corpus that learn rows, `--cut-minimize step`, 10^10 ticks. A clause has
+every coefficient at the degree; a cardinality row equal coefficients below it.
+
+| corpus | rows | clauses | cardinality | general | mean length (clause / card. / general) | median per-instance clause share (q1–q3) |
+|---|---:|---:|---:|---:|---|---|
+| MaxSAT 2024 | 8 586 | 60 % | 15 % | 25 % | 9.0 / 18.6 / 33.2 | 65 % (39–100 %) |
+| PB25 | 6 424 | 18 % | 13 % | 68 % | 73.5 / 24.3 / 178.8 | 21 % (3–100 %) |
+| RoundingSat dumps | 14 961 | 7 % | 11 % | 82 % | 69.4 / 26.5 / 77.4 | 22 % (0–100 %) |
+
+Bimodal: a quarter or more of the instances in every corpus learn only
+clauses. The three targets first looked at (4–23 % clauses of 2–4
+literals) are not representative; on the PB corpora the clauses are long.
+Vivifying learned clauses would have material on MaxSAT and on the
+clause-only PB instances; most PB learned rows remain general.

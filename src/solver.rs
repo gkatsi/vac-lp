@@ -446,6 +446,10 @@ pub struct SolveStats {
     /// Rows learned in the last VAC run by kind, indexed by the bits of
     /// `cuts::LearnedKind`.
     pub learned_kinds: [u64; 8],
+    /// Learned rows that are clauses, cardinality rows, and general rows,
+    /// and their literals.
+    pub learned_shapes: [u64; 3],
+    pub learned_shape_literals: [u64; 3],
     /// Conflicts on the row learned last, and on an older learned row.
     pub conflicts_on_new_row: u64,
     pub conflicts_on_old_row: u64,
@@ -1669,6 +1673,8 @@ impl Solver {
             conflict_analyses: vac_stats.conflict_analyses,
             learned_rows: self.num_learned_rows() as u64,
             learned_kinds: vac_stats.learned_kinds,
+            learned_shapes: vac_stats.learned_shapes,
+            learned_shape_literals: vac_stats.learned_shape_literals,
             conflicts_on_new_row: vac_stats.conflicts_on_new_row,
             conflicts_on_old_row: vac_stats.conflicts_on_old_row,
             learned_reasons_lp: vac_stats.learned_reasons_lp,

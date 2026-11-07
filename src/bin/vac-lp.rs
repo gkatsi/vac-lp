@@ -2151,6 +2151,11 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"vac_iterations\":{}", ctx.stats.conflict_analyses),
         format!("\"learned_rows\":{}", ctx.stats.learned_rows),
         format!("\"learned_kinds\":{:?}", ctx.stats.learned_kinds),
+        format!("\"learned_shapes\":{:?}", ctx.stats.learned_shapes),
+        format!(
+            "\"learned_shape_literals\":{:?}",
+            ctx.stats.learned_shape_literals
+        ),
         format!(
             "\"slack_rows\":[{},{},{},{},{}]",
             ctx.stats.slack_rows.rows,
