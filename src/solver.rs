@@ -18,8 +18,8 @@ use crate::api_trace::{
 };
 use crate::charge_span;
 use crate::cuts::{
-    CutMode, CutRow, Derivation, LearnedConstraint, LearnedRows, LoggedRow, PendingRow, Placement,
-    ProofTracer, RowRef,
+    ClauseMinimization, CutMode, CutRow, Derivation, LearnedConstraint, LearnedRows, LoggedRow,
+    PendingRow, Placement, ProofTracer, RowRef,
 };
 use crate::dyadic::is_dyadic;
 use crate::knapsack::{KnapsackVar, solve_knapsack};
@@ -452,8 +452,8 @@ pub struct SolveStats {
     /// Learned rows used as reasons in LP and in integer conflict analysis.
     pub learned_reasons_lp: u64,
     pub learned_reasons_cuts: u64,
-    /// Literals integer conflict analysis resolved along an implication.
-    pub cut_implication_merges: u64,
+    /// Literals clause minimization removed from integer conflict analysis's resolvents.
+    pub cut_minimized_literals: u64,
     /// Number of successful EPT steps applied.
     pub ept_steps: u64,
     /// Number of EPT attempts abandoned because of rounding offenders.
@@ -590,8 +590,8 @@ pub struct Solver {
     cut_mode: CutMode,
     /// Whether it learns rows whose derivation rounds nothing.
     linear_cuts: bool,
-    /// Whether it merges literals along implications.
-    cut_implications: bool,
+    /// When integer conflict analysis minimizes a clausal resolvent.
+    cut_minimize: ClauseMinimization,
     /// Whether learned rows propagate after the model's rows.
     learned_last: bool,
     /// Whether the last run learned a row to restart with.
@@ -772,7 +772,7 @@ impl Solver {
             knapsack_propagation: false,
             cut_mode: CutMode::Off,
             linear_cuts: true,
-            cut_implications: false,
+            cut_minimize: ClauseMinimization::Off,
             learned_last: true,
             restart_learned: false,
             learned: LearnedRows::default(),
@@ -898,7 +898,7 @@ impl Solver {
             knapsack_propagation: false,
             cut_mode: CutMode::Off,
             linear_cuts: true,
-            cut_implications: false,
+            cut_minimize: ClauseMinimization::Off,
             learned_last: true,
             restart_learned: false,
             learned: LearnedRows::default(),
@@ -1595,7 +1595,7 @@ impl Solver {
                     replay: self.replay,
                     cuts: self.cut_mode,
                     linear_cuts: self.linear_cuts,
-                    cut_implications: self.cut_implications,
+                    cut_minimize: self.cut_minimize,
                     learned_last: self.learned_last,
                     quiet_rows: self.quiet_rows,
                     queue_seed: self.queue_seed,
@@ -1673,7 +1673,7 @@ impl Solver {
             conflicts_on_old_row: vac_stats.conflicts_on_old_row,
             learned_reasons_lp: vac_stats.learned_reasons_lp,
             learned_reasons_cuts: vac_stats.learned_reasons_cuts,
-            cut_implication_merges: vac_stats.cut_implication_merges,
+            cut_minimized_literals: vac_stats.cut_minimized_literals,
             ept_steps: vac_stats.ept_steps,
             blocked_epts: vac_stats.blocked_epts,
             discarded_directions: vac_stats.discarded_directions,
@@ -1991,13 +1991,11 @@ impl Solver {
         self.linear_cuts = enabled;
     }
 
-    /// Whether integer conflict analysis also resolves a false literal `ℓ`
-    /// of the resolvent against a row that states `ℓ → m` once its other
-    /// literals are fixed, `m` being a false literal already in the
-    /// resolvent, so the two merge before saturation (off by default).
-    /// *Experimental*.
-    pub fn set_cut_implications(&mut self, enabled: bool) {
-        self.cut_implications = enabled;
+    /// When integer conflict analysis minimizes a resolvent that is a clause,
+    /// removing the literals its reasons imply, as MiniSat minimizes learned
+    /// clauses (off by default). *Experimental*.
+    pub fn set_cut_minimize(&mut self, when: ClauseMinimization) {
+        self.cut_minimize = when;
     }
 
     /// End each `solve()` once `limit` of wall-clock time has passed, as an

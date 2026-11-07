@@ -8951,3 +8951,127 @@ bound on one instance in eight. Follow-up: a smaller detection budget
 (`experiments/2026-11-nesting-budget`, 100 / 25 / 10 / 5% and 5% with one
 free detection). VeriPB not run on the moved bounds, since the default does
 not change.
+
+**A smaller detection budget** (same day, `experiments/2026-11-nesting-budget`,
+same corpora and setup; nesteqL at several `--fixpoint-nesting` shares against
+off, all 1 259 instances):
+
+| share | up / down | rounded up: up / down | ticks | wall time |
+|---|---:|---:|---:|---:|
+| 100 % | 225 / 62 | 154 / 37 | ×1.42 | ×1.34 |
+| 25 % | 224 / 61 | 152 / 35 | ×1.39 | ×1.30 |
+| 10 % | 224 / 57 | 150 / 35 | ×1.37 | ×1.27 |
+| 5 % | 215 / 58 | 147 / 36 | ×1.35 | ×1.25 |
+| 5 %, `--fixpoint-free 1` | 193 / 49 | 131 / 26 | ×1.24 | ×1.16 |
+
+The gain survives the smaller shares, and so does most of the cost: it is
+spent in the first detections, which the free allowance runs whatever the
+share. Still not a default; what would make one is a cheaper detection, not a
+smaller share.
+
+## Implications in cutting-planes analysis (2026-11-07) — replaced by clause minimization
+
+`--cut-implications` (89750c11, since removed): after each resolution step of
+the RoundingSat-style analysis, a false literal `ℓ` of the resolvent was
+resolved against a row whose other literals were fixed before `ℓ` and `m`, so
+that it states `ℓ → m`, for a false literal `m` the resolvent holds; `≥` sides
+and equalities only. The row propagates `¬ℓ` once `m` is false, so it is a
+reason for `ℓ` like the recorded one and the resolvent stays violated. The
+intent was that `m`'s coefficients add up before saturation.
+
+RoundingSat dumps of the equivalence history (`lp-0-root`, `--cut-mode always`
+against `always` + implications, 3·10^10 ticks): all 9 PB09 LPs up by 10–34
+(250-1000 −231.13 → −209.07, 750-2000 −194.38 → −163.50, 750-3000 −201.82 →
+−168.00), PB06 1 up (10:10 −1.15 → −0.78) and 3 down (30:70:0.95 −50.20 →
+−55.58). Five verified with VeriPB.
+
+Corpus sweep (`experiments/2026-11-cut-implications`; PB25, MaxSAT 2024, RS
+dumps; one node type, warm-up), `always` → `always` + implications:
+
+| corpus | up | down | same | rounded up: up / down | ticks | wall time |
+|---|---:|---:|---:|---:|---:|---:|
+| MaxSAT 2024 | 87 | 66 | 357 | 84 / 58 | ×1.10 | ×1.03 |
+| PB25 | 47 | 74 | 292 | 34 / 59 | ×1.61 | ×1.14 |
+| RS dumps | 42 | 70 | 224 | 35 / 59 | ×1.65 | ×1.18 |
+| all | 176 | 210 | 873 | 153 / 176 | ×1.39 | ×1.11 |
+
+By family: af-synthesis 15 / 0, css 11 / 0, PB09 20 / 0, causal-discovery 9 /
+0 gain; PB06 34 / 68, judgment-aggregation 0 / 15, PB24 9 / 36 lose. Budget
+stops double (52 → 102), so the same pairs were rerun on a wall-clock limit
+instead (`--time-limit 110`, `experiments/2026-11-cut-implications-wall`): 191
+up / 201 down, 166 / 166 rounded up, ×1.15 wall time, the same families either
+way. Ticks overprice the merge a little; they do not cause the losses.
+
+**What the gain is.** Instrumenting the merges on PB09 (all modes on the 9
+LPs): nearly every merge has `m` already at the resolvent's degree, in a
+resolvent that is a clause, with a reason row of 2–3 literals. Allowing only
+merges with `m` at the degree keeps the whole gain; allowing only those with `m`
+below it keeps almost none. So the gain is not coefficients adding up: it is
+learned-clause minimization by self-subsuming resolution (`ℓ ∨ m ∨ …` against
+`¬ℓ ∨ m` drops `ℓ`). Removing literals the walk would never resolve, and
+removing a literal before the walk resolves it through its recorded (longer)
+reason, each give part; together the most. Skipping merges with `m` at the
+degree (a guard tried against the PB06 loss) removed the PB09 gain with it.
+
+**`--cut-minimize`, which replaces it** (ALGORITHM.md §9.5 to follow).
+MiniSat-style minimization generalised to PB resolvents. The clausal reason of
+a literal is a greedy smallest set of its row's false literals, by decreasing
+coefficient, that alone make the row propagate it, so a literal the
+propagation did not need never enters. A false literal of the resolvent is
+removed when every literal of its clausal reason is a false literal at the
+resolvent's degree or is removable itself (recursively, along recorded
+reasons). What the removal adds to literals at the degree, saturation takes off
+again, so the resolvent only loses the literal. A second pass removes, one at a
+time, a literal that any row through the variables the step touched implies
+false from literals at the degree. That row need not be its trail reason, nor
+precede it. Each removal is a weakening, division, and saturation of the row:
+the proof log needs nothing new. `step` minimizes after each resolution step,
+`final` the last resolvent only.
+
+On the targets (bounds, 3·10^10 ticks):
+
+| LP | always | implications | step | final |
+|---|---:|---:|---:|---:|
+| PB09 750-2000 | −194.38 | −163.50 | −147.18 | −159.18 |
+| PB09 750-3000 | −201.82 | −168.00 | −163.43 | −187.50 |
+| PB09 250-3000 | −248.63 | −226.54 | −223.66 | −229.13 |
+| PB09 250-5000 | −216.18 | −206.42 | −209.89 | −211.53 |
+| PB09 750-8000 | −168.77 | −150.57 | −163.88 | −164.89 |
+| PB06 30:30:0.95 | −15.55 | −18.56 | −15.21 | −15.63 |
+| PB06 30:70:0.5 | −36.43 | −37.88 | −38.79 | −38.38 |
+
+Along recorded reasons alone, `final` removes nothing: by the end the walk has
+resolved every propagated literal, which leaves θ-level fixings and root
+literals. And minimizing only clauses removes nothing on PB06, whose resolvents
+are never clauses. Twelve proofs (both modes, six LPs) verified with VeriPB.
+
+Corpus sweep (`experiments/2026-11-clause-minimization`, same setup),
+against `always`:
+
+| | up | down | same | rounded up: up / down | ticks | wall time |
+|---|---:|---:|---:|---:|---:|---:|
+| step, MaxSAT 2024 | 91 | 60 | 352 | 83 / 49 | ×1.10 | ×1.06 |
+| step, PB25 | 53 | 50 | 300 | 37 / 25 | ×1.27 | ×1.22 |
+| step, RS dumps | 43 | 57 | 236 | 30 / 27 | ×1.20 | ×1.15 |
+| step, all | 187 | 167 | 888 | 150 / 101 | ×1.18 | ×1.13 |
+| final, all | 121 | 154 | 963 | 97 / 86 | ×1.04 | ×1.03 |
+
+`step` is ahead where implications were behind (150 / 101 rounded up against
+153 / 176), at less than half the extra ticks. By family it gains on PB09 19 /
+1, af-synthesis 15 / 0, synplicate 12 / 6, spot5 9 / 0, upgradeability 5 / 0,
+PB25 7 / 1, and still loses on PB06 33 / 55, PB24 12 / 27, judgment-aggregation
+1 / 13, PB07 4 / 10, PB11 1 / 6, drmx 0 / 5. `final` is cheap but no better than
+a different fixpoint. 14–21 runs per configuration (15 under `always` alone) hit
+the 300 s per-configuration wall limit before the tick budget (causal-
+discovery, CSG, css, PB11 mul, PB06 wnq); they are left out of the pairs.
+The gains are larger than the losses (relative to `|always|`, `magnitude.py`):
+
+| | gains: median, p90 | losses: median, p90 | changed by over 1 %: up / down |
+|---|---:|---:|---:|
+| step | 1.3 %, 15 % | 0.15 %, 5 % | 101 / 44 |
+| final | 1.1 %, 12 % | 0.11 %, 4 % | 64 / 36 |
+| implications | 1.8 %, 17 % | 1.0 %, 10 % | 105 / 106 |
+
+Most of `step`'s losses are another fixpoint a fraction of a unit away (median
+0.85); its largest are 25 % (MaxSAT 2024) and 15 % (PB25). Implications lost
+as much as they gained. `step` kept as an experimental switch, off by default.

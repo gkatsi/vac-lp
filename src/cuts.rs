@@ -137,6 +137,32 @@ impl std::str::FromStr for CutMode {
     }
 }
 
+/// When integer conflict analysis minimizes a resolvent that is a clause
+/// (`--cut-minimize`, §9.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClauseMinimization {
+    #[default]
+    Off,
+    /// The last resolvent, once the walk ends.
+    Final,
+    /// Every resolvent, after each resolution step.
+    Step,
+}
+
+impl std::str::FromStr for ClauseMinimization {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "off" => Ok(Self::Off),
+            "final" => Ok(Self::Final),
+            "step" => Ok(Self::Step),
+            _ => Err(format!(
+                "unknown clause minimization '{s}' (off, final, step)"
+            )),
+        }
+    }
+}
+
 /// A row a derivation cites inside the solver: a row of the matrix, or a
 /// learned constraint by its position in the solver's log of learned
 /// constraints, which also holds those kept out of the matrix.
@@ -952,9 +978,9 @@ pub(crate) struct CutContext<'a> {
     pub(crate) first_learned_row: u32,
     /// Whether to learn a row whose derivation rounds nothing.
     pub(crate) linear: bool,
-    /// Whether to merge literals along implications
-    /// ([`PropagationOptions::cut_implications`](crate::vac::options::PropagationOptions::cut_implications)).
-    pub(crate) implications: bool,
+    /// When to minimize a clausal resolvent
+    /// ([`PropagationOptions::cut_minimize`](crate::vac::options::PropagationOptions::cut_minimize)).
+    pub(crate) minimize: ClauseMinimization,
     /// Whether to record the derivation.
     pub(crate) record: bool,
     /// The slacks the proof has defined ([`LearnedRows::slack_defs`]).
@@ -1020,10 +1046,8 @@ pub(crate) struct CutBuffers {
     pub(crate) kind: u8,
     /// Learned rows read as reasons, over all analyses.
     pub(crate) learned_reasons: u64,
-    /// Literals resolved along an implication, over all analyses.
-    pub(crate) implication_merges: u64,
-    /// The variables [`merge_implications`] looks at.
-    implication_candidates: Vec<VarId>,
+    /// Clause minimization's state.
+    pub(crate) minimizer: Minimizer,
     /// The slack form of the last learned row, when it has slack terms
     /// (see [`crate::slack_rows`]).
     pub(crate) slack_form: Option<SlackForm>,
@@ -2245,153 +2269,511 @@ pub(crate) fn analyze_integer(
     result
 }
 
-/// Whether the resolvent's literal on `j` is false on the trail: `j`'s value,
-/// or `None` when the resolvent lacks `j` or its literal is not false.
-fn false_in_resolvent(ctx: &CutContext<'_>, buf: &CutBuffers, j: VarId) -> Option<bool> {
-    let c = buf.coeff[j.0 as usize];
-    // A positive coefficient is the literal `x_j`, false at 0.
-    (c != 0 && ctx.trail.value(j) == Some(c < 0)).then_some(c < 0)
+/// Whether the resolvent's literal on `k` is false.
+fn false_in_resolvent(ctx: &CutContext<'_>, buf: &CutBuffers, k: VarId) -> bool {
+    let c = buf.coeff[k.0 as usize];
+    // A positive coefficient is the literal `x_k`, false at 0.
+    c != 0 && value(ctx, k) == Some(c < 0)
 }
 
-/// Merge false literals of the resolvent along implications
-/// (`--cut-implications`, §9.5). A row whose literals, but for the two its
-/// variables fixed last, were fixed before them states `ℓ → m` on its `≥`
-/// side (or an equality's) once those are read: its two late literals are
-/// `¬ℓ` and `m`. With `ℓ` and `m` false literals of the resolvent and the
-/// row propagating `¬ℓ` on the trail, it is a reason for `ℓ` as good as the
-/// one the trail records, so resolving `ℓ` against it keeps the resolvent
-/// violated and adds `m`'s coefficients up before saturation. The rows are
-/// looked for through the variables of the reason just added and those new
-/// to the resolvent (from `dirty_from` on).
-#[allow(clippy::too_many_arguments)]
-fn merge_implications(
-    dirty_from: usize,
-    rules: Rules,
-    ctx: &CutContext<'_>,
-    buf: &mut CutBuffers,
-    groups: &Propagators,
-    steps: &mut Vec<DerivationStep<CutRow>>,
-    read: &mut u64,
-) -> Option<()> {
-    let mut candidates = std::mem::take(&mut buf.implication_candidates);
-    candidates.clear();
-    candidates.extend(buf.lits.iter().map(|&(k, _, _)| k));
-    candidates.extend_from_slice(&buf.dirty[dirty_from.min(buf.dirty.len())..]);
-    let result = merge_through(&candidates, rules, ctx, buf, groups, steps, read);
-    buf.implication_candidates = candidates;
-    result
+/// Whether the resolvent's literal on `k` is false and its coefficient is at
+/// least `degree`: adding to it changes nothing once saturated.
+fn at_degree(ctx: &CutContext<'_>, buf: &CutBuffers, k: VarId, degree: i128) -> bool {
+    false_in_resolvent(ctx, buf, k) && buf.coeff[k.0 as usize].abs() >= degree
 }
 
+/// The degree of the resolvent as [`CutBuffers::saturate`] reads it, when
+/// positive.
+fn resolvent_degree(buf: &CutBuffers) -> Option<i128> {
+    let mut degree = buf.rhs;
+    for &j in &buf.dirty {
+        degree -= buf.coeff[j.0 as usize].min(0);
+    }
+    for t in &buf.slacks {
+        degree -= t.coeff.min(0) * t.bound;
+    }
+    (degree > 0).then_some(degree)
+}
+
+/// The clausal reason of the trail literal on `j` (§9.5): a smallest set,
+/// chosen greedily, of the literals of its reason row that were false before
+/// the row propagated `j` and that alone make the row propagate it. Taken by
+/// decreasing coefficient, literals at the resolvent's degree first among equals, so
+/// that a literal the propagation did not need never enters (in `3x + 3y + z
+/// + w ≥ 5`, `x = 0` alone forces `y`). Appends the variables of the set to
+/// `out` (each literal is the false one of its variable) and returns the row
+/// and whether it is its `≤` side, or `None` when the row is a propagator's,
+/// the side is an inequality's `≤` side, or the row alone does not propagate
+/// `j`.
 #[allow(clippy::too_many_arguments)]
-fn merge_through(
-    candidates: &[VarId],
-    rules: Rules,
+fn clausal_reason(
+    j: VarId,
+    degree: i128,
     ctx: &CutContext<'_>,
-    buf: &mut CutBuffers,
+    buf: &CutBuffers,
     groups: &Propagators,
-    steps: &mut Vec<DerivationStep<CutRow>>,
+    scratch: &mut Vec<(i128, bool, VarId)>,
+    out: &mut Vec<VarId>,
     read: &mut u64,
-) -> Option<()> {
+) -> Option<(ConstraintId, bool)> {
+    let Reason::Propagated {
+        constraint: e,
+        antecedent_end,
+        ..
+    } = ctx.trail.reason(j)
+    else {
+        return None;
+    };
+    if groups.is_owned(e) {
+        return None;
+    }
+    let v = ctx.trail.value(j)?;
     let matrix = ctx.matrix;
-    for &t in candidates {
-        if false_in_resolvent(ctx, buf, t).is_none() {
+    *read += matrix.row_len(e) as u64;
+    let a_j = matrix.row(e).find(|&(k, _)| k == j)?.1;
+    let side: i128 = if (a_j > 0) == v { 1 } else { -1 };
+    if side < 0 && !matrix.is_equality(e) {
+        return None;
+    }
+    let end = antecedent_end as usize;
+    let mut b = side * i128::from(matrix.rhs(e));
+    let mut others = 0i128;
+    scratch.clear();
+    for (k, a) in matrix.row(e) {
+        let d = side * i128::from(a);
+        if d < 0 {
+            b -= d;
+        }
+        if k == j || d == 0 {
             continue;
         }
-        *read += ctx.var_index.degree(t);
-        'rows: for e in ctx.var_index.constraints_of(t) {
-            if groups.is_owned(e) {
+        others += d.abs();
+        let before = match ctx.trail.position(k) {
+            Some(pos) => pos < end,
+            None => ctx.crisp[k.0 as usize].is_some(),
+        };
+        if before && value(ctx, k) == Some(d < 0) {
+            scratch.push((d.abs(), at_degree(ctx, buf, k, degree), k));
+        }
+    }
+    // The literals left out of the set must fall short of the degree.
+    let excess = others - b;
+    scratch.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(y.1.cmp(&x.1)).then(x.2.cmp(&y.2)));
+    let mut sum = 0i128;
+    for &(w, _, k) in scratch.iter() {
+        if sum > excess {
+            break;
+        }
+        sum += w;
+        out.push(k);
+    }
+    (sum > excess).then_some((e, side < 0))
+}
+
+/// A literal whose clausal reason the search is reading: its variable, where
+/// its reason starts in [`Minimizer::arena`], and the next literal to read.
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    var: VarId,
+    start: usize,
+    cursor: usize,
+}
+
+/// Reusable state of clause minimization.
+#[derive(Default)]
+pub(crate) struct Minimizer {
+    /// Variables whose literal is redundant, or is not, for the clause at hand.
+    redundant: StampSet<u32>,
+    failed: StampSet<u32>,
+    /// Variables queued for removal.
+    queued: StampSet<u32>,
+    /// The clausal reason of the variable being removed.
+    in_reason: StampSet<u32>,
+    /// The clausal reason of each redundant variable: its range in `sets`,
+    /// its row and side.
+    reason_of: Vec<(u32, u32, ConstraintId, bool)>,
+    sets: Vec<VarId>,
+    /// The reasons the search is reading, as a stack.
+    arena: Vec<VarId>,
+    stack: Vec<Frame>,
+    /// The row and side of each frame's reason, parallel to `stack`.
+    rows: Vec<(ConstraintId, bool)>,
+    scratch: Vec<(i128, bool, VarId)>,
+    /// Literals to remove, latest on the trail first.
+    heap: std::collections::BinaryHeap<(usize, VarId)>,
+    /// The variables whose rows [`remove_through_rows`] reads, and the rows
+    /// it has read.
+    candidates: Vec<VarId>,
+    rows_seen: StampSet<u32>,
+    /// The degree of the resolvent being minimized.
+    degree: i128,
+    /// Literals removed from resolvents, over all analyses.
+    pub(crate) removed: u64,
+}
+
+impl Minimizer {
+    fn reset(&mut self, num_vars: usize) {
+        if self.redundant.len() < num_vars {
+            self.redundant.resize(num_vars);
+            self.failed.resize(num_vars);
+            self.queued.resize(num_vars);
+            self.in_reason.resize(num_vars);
+            self.reason_of
+                .resize(num_vars, (0, 0, ConstraintId(u32::MAX), false));
+        }
+        self.redundant.clear();
+        self.failed.clear();
+        self.queued.clear();
+        self.sets.clear();
+        self.heap.clear();
+    }
+
+    /// Record that the literal of the frame on top of the stack is redundant.
+    fn settle(&mut self, frame: Frame, row: (ConstraintId, bool)) {
+        let start = self.sets.len() as u32;
+        self.sets.extend_from_slice(&self.arena[frame.start..]);
+        let len = self.sets.len() as u32 - start;
+        self.reason_of[frame.var.0 as usize] = (start, len, row.0, row.1);
+        self.redundant.insert(frame.var.0 as usize);
+        self.arena.truncate(frame.start);
+    }
+
+    /// Whether the trail literal on `top` is redundant in the resolvent: every
+    /// literal of its clausal reason is a false literal of the resolvent at its
+    /// degree, or redundant itself, as in MiniSat's recursive minimization
+    /// (where every literal of a clause is at the degree). The search is depth first along
+    /// reasons, which lie earlier on the trail.
+    fn is_redundant(
+        &mut self,
+        top: VarId,
+        ctx: &CutContext<'_>,
+        buf: &CutBuffers,
+        groups: &Propagators,
+        read: &mut u64,
+    ) -> bool {
+        if self.redundant.contains(top.0 as usize) {
+            return true;
+        }
+        if self.failed.contains(top.0 as usize) {
+            return false;
+        }
+        self.arena.clear();
+        self.stack.clear();
+        self.rows.clear();
+        match clausal_reason(
+            top,
+            self.degree,
+            ctx,
+            buf,
+            groups,
+            &mut self.scratch,
+            &mut self.arena,
+            read,
+        ) {
+            Some(row) => self.rows.push(row),
+            None => {
+                self.failed.insert(top.0 as usize);
+                return false;
+            }
+        }
+        self.stack.push(Frame {
+            var: top,
+            start: 0,
+            cursor: 0,
+        });
+        while let Some(frame) = self.stack.last_mut() {
+            if frame.cursor == self.arena.len() {
+                let frame = self.stack.pop().expect("a frame");
+                let row = self.rows.pop().expect("a row");
+                self.settle(frame, row);
                 continue;
             }
-            *read += matrix.row_len(e) as u64;
-            // The two entries fixed last; every other one fixed before them.
-            let mut late = [(VarId(u32::MAX), 0i64, 0usize); 2];
-            let mut n_late = 0usize;
-            for (k, a) in matrix.row(e) {
-                let Some(pos) = ctx.trail.position(k) else {
-                    if ctx.crisp[k.0 as usize].is_some() {
-                        continue;
+            let k = self.arena[frame.cursor];
+            frame.cursor += 1;
+            if at_degree(ctx, buf, k, self.degree) || self.redundant.contains(k.0 as usize) {
+                continue;
+            }
+            let start = self.arena.len();
+            let row = if self.failed.contains(k.0 as usize) || ctx.trail.position(k).is_none() {
+                None
+            } else {
+                clausal_reason(
+                    k,
+                    self.degree,
+                    ctx,
+                    buf,
+                    groups,
+                    &mut self.scratch,
+                    &mut self.arena,
+                    read,
+                )
+            };
+            match row {
+                Some(row) => {
+                    self.rows.push(row);
+                    self.stack.push(Frame {
+                        var: k,
+                        start,
+                        cursor: start,
+                    });
+                }
+                None => {
+                    self.failed.insert(k.0 as usize);
+                    for f in &self.stack {
+                        self.failed.insert(f.var.0 as usize);
                     }
-                    continue 'rows;
-                };
-                let entry = (k, a, pos);
-                if n_late < 2 {
-                    late[n_late] = entry;
-                    n_late += 1;
-                } else {
-                    let older = if late[0].2 < late[1].2 { 0 } else { 1 };
-                    if pos > late[older].2 {
-                        late[older] = entry;
-                    }
+                    self.arena.clear();
+                    self.stack.clear();
+                    return false;
                 }
             }
-            if n_late < 2 || (late[0].0 != t && late[1].0 != t) {
+        }
+        true
+    }
+}
+
+/// Minimize the resolvent (`--cut-minimize`, §9.5): remove every false
+/// literal whose clausal reason is made of false literals at the resolvent's
+/// degree or of literals redundant themselves, recursively, as MiniSat
+/// minimizes a learned clause. Each removal resolves the literal against its
+/// clausal reason, which a step derives from the reason row by weakening the
+/// other literals, dividing by the degree left, and saturating; what it adds to
+/// the literals at the degree, saturation takes off again, so the resolvent
+/// only loses the literal. The literals are removed latest on the trail first,
+/// so that each is resolved once with the coefficient it has gathered. A
+/// resolvent whose every false literal is redundant is left as it is. Returns
+/// whether a literal was removed; the resolvent then needs saturating.
+fn minimize(
+    dirty_from: usize,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    groups: &Propagators,
+    steps: &mut Vec<DerivationStep<CutRow>>,
+    read: &mut u64,
+) -> Option<bool> {
+    let Some(degree) = resolvent_degree(buf) else {
+        return Some(false);
+    };
+    let mut m = std::mem::take(&mut buf.minimizer);
+    m.degree = degree;
+    // The variables the last step brought in, before the reasons below
+    // overwrite them.
+    m.candidates.clear();
+    m.candidates.extend(buf.lits.iter().map(|&(k, _, _)| k));
+    m.candidates
+        .extend_from_slice(&buf.dirty[dirty_from.min(buf.dirty.len())..]);
+    let along_reasons = minimize_with(&mut m, ctx, buf, groups, steps, read);
+    let along_rows = along_reasons.and_then(|r| {
+        let s = remove_through_rows(&mut m, ctx, buf, groups, steps, read)?;
+        Some(r | s)
+    });
+    buf.minimizer = m;
+    along_rows
+}
+
+/// Remove, one at a time, each false literal `ℓ` of the resolvent that some
+/// row through a candidate variable implies false from false literals of the
+/// resolvent at its degree: the row's literal on `ℓ`'s variable is the true
+/// one, and its literals at the degree outweigh what the row can spare. The
+/// row need not be `ℓ`'s reason on the trail, nor precede it; each removal
+/// reads the resolvent as the removals before it left it, so no literal is
+/// removed through itself. Returns whether a literal was removed.
+fn remove_through_rows(
+    m: &mut Minimizer,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    groups: &Propagators,
+    steps: &mut Vec<DerivationStep<CutRow>>,
+    read: &mut u64,
+) -> Option<bool> {
+    let matrix = ctx.matrix;
+    let degree = m.degree;
+    let mut any = false;
+    if m.rows_seen.len() < matrix.num_constraints() {
+        m.rows_seen.resize(matrix.num_constraints());
+    }
+    m.rows_seen.clear();
+    for c in 0..m.candidates.len() {
+        let t = m.candidates[c];
+        *read += ctx.var_index.degree(t);
+        for e in ctx.var_index.constraints_of(t) {
+            if groups.is_owned(e) || !m.rows_seen.insert(e.0 as usize) {
                 continue;
             }
-            for (pivot, partner) in [(late[0], late[1]), (late[1], late[0])] {
-                let (j, a_j, _) = pivot;
-                let (k, a_k, _) = partner;
-                let (Some(v), Some(v_k)) = (
-                    false_in_resolvent(ctx, buf, j),
-                    false_in_resolvent(ctx, buf, k),
-                ) else {
-                    continue 'rows;
-                };
-                let side: i64 = if (a_j > 0) == v { 1 } else { -1 };
+            for side in [1i128, -1] {
                 if side < 0 && !matrix.is_equality(e) {
                     continue;
                 }
-                // `m` is the row's literal on `k` on this side; the resolvent
-                // holds the literal of `k` that is false, `x_k` when `v_k` is
-                // false. They must be the same.
-                if (side * a_k > 0) != !v_k {
-                    continue;
-                }
-                // The side propagates `¬ℓ`: without the pivot its literals
-                // that are not false fall short of the degree.
-                let mut b = i128::from(side) * i128::from(matrix.rhs(e));
-                for (_, a) in matrix.row(e) {
-                    b += (-i128::from(side) * i128::from(a)).max(0);
-                }
-                if b <= 0 {
-                    continue;
-                }
-                let mut others = 0i128;
-                for (l, a) in matrix.row(e) {
-                    let d = i128::from(side) * i128::from(a);
-                    let falsified = value(ctx, l) == Some(d < 0);
-                    if l != j && d != 0 && !falsified {
-                        others += d.abs().min(b);
+                *read += matrix.row_len(e) as u64;
+                // What the row can spare above its degree, and what its
+                // literals at the resolvent's degree hold of it.
+                let mut b = side * i128::from(matrix.rhs(e));
+                let (mut total, mut held) = (0i128, 0i128);
+                for (k, a) in matrix.row(e) {
+                    let d = side * i128::from(a);
+                    if d < 0 {
+                        b -= d;
+                    }
+                    total += d.abs();
+                    if d != 0 && value(ctx, k) == Some(d < 0) && at_degree(ctx, buf, k, degree) {
+                        held += d.abs();
                     }
                 }
-                if others >= b {
-                    continue;
+                // Pick the first literal the row implies false.
+                let mut found = None;
+                for (l, a) in matrix.row(e) {
+                    let d = side * i128::from(a);
+                    // The row's literal on `l` is true: the resolvent's, false.
+                    if d == 0 || value(ctx, l) != Some(d > 0) || !false_in_resolvent(ctx, buf, l) {
+                        continue;
+                    }
+                    if held > total - d.abs() - b {
+                        found = Some(l);
+                        break;
+                    }
                 }
-                let times = buf.coeff[j.0 as usize].abs();
-                let (rounded, learned) = (buf.rounded, buf.learned_reasons);
-                let prepared = prepare_reason(
-                    Pivot::Lit(j, v),
-                    e,
-                    None,
-                    ctx.trail.len() as u32,
-                    times,
-                    rules,
-                    ctx,
-                    buf,
-                    read,
-                );
-                let Some(Some(reason)) = prepared else {
-                    (buf.rounded, buf.learned_reasons) = (rounded, learned);
+                let Some(l) = found else {
                     continue;
                 };
-                buf.add_reason(times, reason.degree)?;
-                debug_assert_eq!(buf.coeff[j.0 as usize], 0, "the pivot must cancel");
-                steps.extend(reason.step);
-                buf.implication_merges += 1;
-                continue 'rows;
+                // Its clausal reason: the literals at the degree, largest
+                // first, until they outweigh the rest.
+                let excess =
+                    total - matrix.row(e).find(|&(k, _)| k == l)?.1.unsigned_abs() as i128 - b;
+                m.scratch.clear();
+                for (k, a) in matrix.row(e) {
+                    let d = side * i128::from(a);
+                    if d != 0 && value(ctx, k) == Some(d < 0) && at_degree(ctx, buf, k, degree) {
+                        m.scratch.push((d.abs(), true, k));
+                    }
+                }
+                m.scratch
+                    .sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.2.cmp(&y.2)));
+                m.arena.clear();
+                let mut sum = 0i128;
+                for &(w, _, k) in &m.scratch {
+                    if sum > excess {
+                        break;
+                    }
+                    sum += w;
+                    m.arena.push(k);
+                }
+                debug_assert!(sum > excess, "the row implies the literal");
+                let v = ctx.trail.value(l).or(ctx.crisp[l.0 as usize])?;
+                let times = buf.coeff[l.0 as usize].abs();
+                buf.lits.clear();
+                buf.rslacks.clear();
+                buf.lits.push((l, !v, 1));
+                m.in_reason.clear();
+                for i in 0..m.arena.len() {
+                    let k = m.arena[i];
+                    buf.lits.push((k, value(ctx, k) == Some(true), 1));
+                    m.in_reason.insert(k.0 as usize);
+                }
+                buf.add_reason(times, 1)?;
+                debug_assert_eq!(buf.coeff[l.0 as usize], 0, "the literal must cancel");
+                if ctx.record {
+                    steps.push(clause_step(ctx, e, side < 0, l, times, &m.in_reason, read));
+                }
+                m.removed += 1;
+                any = true;
             }
         }
     }
-    Some(())
+    buf.rounded |= any;
+    Some(any)
+}
+
+/// The step that derives `times` the clause `ℓ' ∨ S` from side `le_side` of
+/// row `e`, `ℓ'` its literal on `l` and `S` its literals in `in_reason`:
+/// weaken every other literal, divide by the degree left, saturate.
+fn clause_step(
+    ctx: &CutContext<'_>,
+    e: ConstraintId,
+    le_side: bool,
+    l: VarId,
+    times: i128,
+    in_reason: &StampSet<u32>,
+    read: &mut u64,
+) -> DerivationStep<CutRow> {
+    let side: i128 = if le_side { -1 } else { 1 };
+    let mut step = DerivationStep::of_row(CutRow::Row(e), le_side, times as i64);
+    let mut b = side * i128::from(ctx.matrix.rhs(e));
+    *read += ctx.matrix.row_len(e) as u64;
+    for (k, a) in ctx.matrix.row(e) {
+        let d = side * i128::from(a);
+        if d < 0 {
+            b -= d;
+        }
+        if k == l || d == 0 || in_reason.contains(k.0 as usize) {
+            continue;
+        }
+        step.axioms.push((k, d < 0, d.abs() as i64));
+        b -= d.abs();
+    }
+    debug_assert!(b > 0, "the reason propagates");
+    step.pivot = b as i64;
+    step.saturate = true;
+    step.saturation = Saturation {
+        degree: 1,
+        slacks: Vec::new(),
+    };
+    step
+}
+
+fn minimize_with(
+    m: &mut Minimizer,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    groups: &Propagators,
+    steps: &mut Vec<DerivationStep<CutRow>>,
+    read: &mut u64,
+) -> Option<bool> {
+    m.reset(buf.coeff.len());
+    let mut literals = 0usize;
+    *read += buf.dirty.len() as u64;
+    for i in 0..buf.dirty.len() {
+        let j = buf.dirty[i];
+        if !false_in_resolvent(ctx, buf, j) {
+            continue;
+        }
+        literals += 1;
+        let Some(pos) = ctx.trail.position(j) else {
+            continue;
+        };
+        if m.is_redundant(j, ctx, buf, groups, read) && m.queued.insert(j.0 as usize) {
+            m.heap.push((pos, j));
+        }
+    }
+    let removed = m.heap.len();
+    if removed == 0 || removed == literals {
+        return Some(false);
+    }
+    m.removed += removed as u64;
+    buf.rounded = true;
+    while let Some((_, l)) = m.heap.pop() {
+        let times = buf.coeff[l.0 as usize].abs();
+        let v = ctx.trail.value(l)?;
+        let (start, len, e, le_side) = m.reason_of[l.0 as usize];
+        let set = &m.sets[start as usize..(start + len) as usize];
+        // The clause `ℓ' ∨ S`, `ℓ'` the literal on `l` the row propagated.
+        buf.lits.clear();
+        buf.rslacks.clear();
+        buf.lits.push((l, !v, 1));
+        m.in_reason.clear();
+        for &k in set {
+            buf.lits.push((k, value(ctx, k) == Some(true), 1));
+            m.in_reason.insert(k.0 as usize);
+            if m.redundant.contains(k.0 as usize) && m.queued.insert(k.0 as usize) {
+                m.heap.push((ctx.trail.position(k)?, k));
+            }
+        }
+        buf.add_reason(times, 1)?;
+        debug_assert_eq!(buf.coeff[l.0 as usize], 0, "the literal must cancel");
+        if ctx.record {
+            steps.push(clause_step(ctx, e, le_side, l, times, &m.in_reason, read));
+        }
+    }
+    Some(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2460,11 +2842,11 @@ fn resolve(
         };
         let mut steps = std::mem::take(&mut seed_steps);
         steps.extend(entry);
-        if ctx.implications {
-            merge_implications(dirty_from, rules, ctx, buf, groups, &mut steps, read)?;
+        if ctx.minimize == ClauseMinimization::Step {
+            minimize(dirty_from, ctx, buf, groups, &mut steps, read)?;
             debug_assert!(
                 buf.conflicting(ctx, read),
-                "an implication keeps the conflict"
+                "minimization keeps the conflict"
             );
         }
         let saturated = buf.saturate()?;
@@ -2491,6 +2873,28 @@ fn resolve(
             chain.push((None, Some(derivation)));
         }
         resolved += 1;
+    }
+    if resolved > 0 && ctx.minimize == ClauseMinimization::Final {
+        let mut steps = Vec::new();
+        if minimize(0, ctx, buf, groups, &mut steps, read)? {
+            debug_assert!(
+                buf.conflicting(ctx, read),
+                "minimization keeps the conflict"
+            );
+            let saturated = buf.saturate()?;
+            if ctx.record {
+                let derivation = Derivation {
+                    conflict: previous,
+                    steps,
+                    saturate: saturated,
+                    saturation: std::mem::take(&mut buf.saturation),
+                    ..Derivation::default()
+                };
+                buf.flush_defs(chain);
+                buf.log_len += 1;
+                chain.push((None, Some(derivation)));
+            }
+        }
     }
     if resolved == 0 || !buf.conflicting(ctx, read) {
         crate::debug_eprintln!(

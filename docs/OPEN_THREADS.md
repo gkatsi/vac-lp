@@ -12,36 +12,30 @@ Other queues, not repeated here:
 
 ## Bound quality
 
-### Fixpoint nesting on a smaller detection budget
-- **Status:** cluster sweep running (2026-11-07).
-- **Why:** nesting modulo equivalences was not made the default
-  (`NOTEBOOK.md`, "Fixpoint nesting by default?"). Against off it raises 225
-  bounds and lowers 63 of 1 259, but the gains are small (154 / 38 once
-  rounded up to an integer) and it costs ×1.34 wall time. Nearly all of the
-  extra cost is detection (a median 20% of the ticks); the rest of the solve
-  costs ×1.04.
-- **Sweep:** off against `--fixpoint-nesting-equivalent` with
-  `--fixpoint-nesting` 100, 25, 10 and 5, and 5 with `--fixpoint-free 1`;
-  default cuts, same corpora and setup (`experiments/2026-11-nesting-budget`).
-- **Decides:** whether a cheap setting keeps most of the gain and can be the
-  default.
+### Fixpoint nesting: a cheaper detection
+- **Status:** idea. A smaller share of the ticks does not help
+  (`NOTEBOOK.md`, "A smaller detection budget"): at 5% with one free
+  detection, nesting modulo equivalences still costs ×1.16 wall time for 131
+  better integer bounds of 1 259 (26 worse). The cost is in the first
+  detections themselves.
+- **Next:** profile a detection on an instance where it finds nothing, and
+  see what an incremental detection (rows read through new fixings only)
+  would save.
 
-### Implications in conflict analysis
-- **Status:** built (`--cut-implications`, experimental); corpus sweep
-  running (2026-11-07, `experiments/2026-11-cut-implications`).
-- **What:** equivalences found at fixpoints raise bounds under default cuts
-  but not under `--cut-mode always`: they act only in propagation, and the
-  cut sees the rows they came from. Cutting-planes analysis now resolves a
-  false literal `ℓ` of the resolvent against a row stating `ℓ → m` (its other
-  literals fixed first), with `m` false in the resolvent, so the two merge
-  before saturation. One-way implications, not equivalences: the analysis
-  needs only one direction.
-- **First numbers** (RoundingSat dumps, `always` against `always` +
-  implications): all 9 PB09 LPs up by 10–34 (e.g. 750-3000 −201.8 → −168.0),
-  PB06 1 up, 3 down; five verified with VeriPB.
-- **Open:** implications in the conflict row itself (only reasons added after
-  it are searched); implications in propagation (pays only with cuts on,
-  since otherwise its integer conflicts have no LP direction).
+### Clause minimization in conflict analysis
+- **Status:** built (`--cut-minimize step|final`, experimental, uncommitted
+  2026-11-07); replaces `--cut-implications`. Corpus sweep: `step` 187 up /
+  167 down against `always` (150 / 101 rounded up), ×1.18 ticks
+  (`NOTEBOOK.md`, "Implications in cutting-planes analysis").
+- **What:** the `--cut-implications` gain on PB09 was learned-clause
+  minimization by self-subsumption, not coefficients merging. `--cut-minimize`
+  does it directly: greedy-minimal clausal reasons, MiniSat-style recursion
+  over literals at the resolvent's degree, and a pass through any row implying
+  a literal from literals at the degree.
+- **Open:** why PB06, PB24, and judgment-aggregation still lose (a different
+  fixpoint, or longer learned rows as with implications?); ALGORITHM.md §9.5
+  text; whether implications belong in propagation at all, now that the gain
+  is not merging.
 
 ### The Farkas oracle lowers bounds without taking a step
 - **Status:** seen 2026-11-07, not investigated.

@@ -187,14 +187,14 @@ pub struct PropagationOptions {
     /// *Ablation* of a cut mode: `--no-linear-cuts`. docs/NOTEBOOK.md, "Integer
     /// conflict analysis on the corpora", "Not learning plain rows".
     pub linear_cuts: bool,
-    /// Whether integer conflict analysis, after each resolution step, also
-    /// resolves a false literal `ℓ` of the resolvent against a row that
-    /// states `ℓ → m` once its other literals are fixed, for a false literal
-    /// `m` already in the resolvent, so the two merge on `m` before the
-    /// resolvent is saturated (§9.5). `≥` sides and equalities only.
+    /// When integer conflict analysis minimizes a resolvent that is a
+    /// clause: removes each literal whose clausal reason (a greedy smallest
+    /// set of its reason row's false literals that propagates it) lies in the
+    /// clause or is itself removable, as MiniSat minimizes learned clauses
+    /// (§9.5). Never, on the last resolvent, or after each resolution step.
     ///
-    /// *Experimental*, off by default (`--cut-implications`).
-    pub cut_implications: bool,
+    /// *Experimental*, off by default (`--cut-minimize`).
+    pub cut_minimize: ClauseMinimization,
     /// Whether learned rows propagate after the model's rows and the groups,
     /// except the row just learned, which propagates first in the pass that
     /// follows it.
@@ -256,7 +256,7 @@ impl Default for PropagationOptions {
             replay: true,
             cuts: CutMode::Off,
             linear_cuts: true,
-            cut_implications: false,
+            cut_minimize: ClauseMinimization::Off,
             learned_last: true,
             quiet_rows: true,
             queue_seed: Some(DEFAULT_QUEUE_SEED),

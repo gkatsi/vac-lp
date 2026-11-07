@@ -45,8 +45,8 @@
 //!                          first until the threshold changes) or always
 //!   --no-linear-cuts       Do not learn a cutting plane whose derivation rounds
 //!                          nothing (a combination of rows the LP implies)
-//!   --cut-implications     In cutting-plane analysis, merge two false literals
-//!                          of the resolvent along a row stating l -> m
+//!   --cut-minimize <when>  In cutting-plane analysis, minimize a resolvent that
+//!                          is a clause: off, final (the last one), or step (each)
 //!   --learned-rows-first   Propagate learned rows before the model's rows (by
 //!                          default they follow them, except the row just learned)
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
@@ -627,7 +627,7 @@ fn main() {
     let mut knapsack_propagation = false;
     let mut cut_mode = vac_lp::cuts::CutMode::Off;
     let mut linear_cuts = true;
-    let mut cut_implications = false;
+    let mut cut_minimize = vac_lp::cuts::ClauseMinimization::Off;
     let mut learned_last = true;
     let mut replay = true;
     let mut quiet_rows = true;
@@ -793,7 +793,14 @@ fn main() {
             }
             "--learn-cuts" => cut_mode = vac_lp::cuts::CutMode::Restart,
             "--no-linear-cuts" => linear_cuts = false,
-            "--cut-implications" => cut_implications = true,
+            "--cut-minimize" => {
+                i += 1;
+                let Some(when) = args.get(i).and_then(|m| m.parse().ok()) else {
+                    eprintln!("error: --cut-minimize requires off, final, or step");
+                    process::exit(1);
+                };
+                cut_minimize = when;
+            }
             "--learned-rows-first" => learned_last = false,
             "--cut-mode" => {
                 i += 1;
@@ -1322,7 +1329,7 @@ fn main() {
                 "  --no-linear-cuts      Do not learn a cutting plane whose derivation rounds nothing"
             );
             eprintln!(
-                "  --cut-implications    In cutting-plane analysis, merge false literals along rows stating l -> m"
+                "  --cut-minimize <when> In cutting-plane analysis, minimize a clausal resolvent: off, final (the last), or step (each)"
             );
             eprintln!(
                 "  --learned-rows-first  Propagate learned rows before the model's rows (by default they follow them, except the row just learned)"
@@ -1583,7 +1590,7 @@ fn main() {
     solver.set_knapsack_propagation(knapsack_propagation);
     solver.set_cut_mode(cut_mode);
     solver.set_learn_linear_cuts(linear_cuts);
-    solver.set_cut_implications(cut_implications);
+    solver.set_cut_minimize(cut_minimize);
     solver.set_time_limit(time_limit.map(std::time::Duration::from_secs_f64));
     solver.set_learned_rows_last(learned_last);
     solver.set_replay(replay);
@@ -2185,8 +2192,8 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.learned_reasons_lp, ctx.stats.learned_reasons_cuts
         ),
         format!(
-            "\"cut_implication_merges\":{}",
-            ctx.stats.cut_implication_merges
+            "\"cut_minimized_literals\":{}",
+            ctx.stats.cut_minimized_literals
         ),
         format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),
         format!("\"time_secs\":{:.6}", ctx.stats.elapsed.as_secs_f64()),

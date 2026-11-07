@@ -17,8 +17,8 @@ use crate::conflict::{
 };
 use crate::constraint_slack::ConstraintSlack;
 use crate::cuts::{
-    CutBuffers, CutContext, CutMode, CutRow, LearnedKind, LearnedRows, LoggedRow, analyze_integer,
-    learn_cut, veripb_row,
+    ClauseMinimization, CutBuffers, CutContext, CutMode, CutRow, LearnedKind, LearnedRows,
+    LoggedRow, analyze_integer, learn_cut, veripb_row,
 };
 use crate::dyadic::Dyadic;
 use crate::ept::EptStepResult;
@@ -236,8 +236,8 @@ pub struct VacStats {
     /// Learned rows used as reasons in LP and in integer conflict analysis.
     pub learned_reasons_lp: u64,
     pub learned_reasons_cuts: u64,
-    /// Literals integer conflict analysis resolved along an implication.
-    pub cut_implication_merges: u64,
+    /// Literals clause minimization removed from integer conflict analysis's resolvents.
+    pub cut_minimized_literals: u64,
     /// Number of successful EPT steps applied.
     pub ept_steps: u64,
     /// Number of EPT attempts abandoned because of rounding offenders.
@@ -545,7 +545,7 @@ struct CutSite<'a> {
     le_allowance: &'a [i64],
     walk_from: usize,
     linear: bool,
-    implications: bool,
+    minimize: ClauseMinimization,
 }
 
 impl<'a> CutSite<'a> {
@@ -566,7 +566,7 @@ impl<'a> CutSite<'a> {
             walk_from: self.walk_from,
             first_learned_row,
             linear: self.linear,
-            implications: self.implications,
+            minimize: self.minimize,
             record: learned.record,
             slack_defs: &learned.slack_defs,
         }
@@ -1342,7 +1342,7 @@ pub fn vac_with_stats(
                     le_allowance,
                     walk_from: root_len.max(replay_start),
                     linear: propagation.linear_cuts,
-                    implications: propagation.cut_implications,
+                    minimize: propagation.cut_minimize,
                 };
                 stats.conflict_analyses += 1;
                 if last_learned == Some(conflict_c) {
@@ -1475,7 +1475,7 @@ pub fn vac_with_stats(
                 stats.candidates = diagnostics.candidates;
                 stats.learned_reasons_lp = diagnostics.learned_reasons;
                 stats.learned_reasons_cuts = cut_buffers.learned_reasons;
-                stats.cut_implication_merges = cut_buffers.implication_merges;
+                stats.cut_minimized_literals = cut_buffers.minimizer.removed;
                 if matches!(ca_result, ConflictAnalysisResult::Abort) {
                     if propagation.cuts.learns_and_stops() {
                         let cut_ctx = site.context(
