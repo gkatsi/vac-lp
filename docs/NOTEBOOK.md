@@ -9113,3 +9113,29 @@ PB09 bounds are unchanged and PB06 moves up slightly (30:70:0.5 −38.79 →
 −38.49, 30:70:0.95 −52.72 → −52.63); VeriPB verifies 3 proofs. An early exit
 when no literal of the resolvent is at the degree was tried and dropped: it
 misses literals a row forces on its own (33 fewer removals on PB09 250-4000).
+
+**Rows reached through literals at the degree.** Counting what the pass
+read showed that almost no row it scanned could remove anything: on
+judgment-aggregation 00049, 24.7 M rows were read, 0.3 M of them held a
+false literal of the resolvent at the degree, and none removed a literal
+(PB06 30:70:0.5: 2.4 M, 9 k, 37). A row that removes a literal must hold
+such a literal, with the resolvent's sign. So the pass now reaches rows only
+through the resolvent's literals at the degree, all of them rather than the
+variables the last step touched, and only on the side where the row's
+literal is the resolvent's. Restricting the touched candidates to those
+literals instead lost most removals (PB09 250-1000: 624 → 143, bound
+−206.81 → −219.89): the touched variable is usually the literal removed,
+not one at the degree. Rows that force a literal on their own, with nothing
+at the degree, are no longer found.
+
+| instance | profile share before | after |
+|---|---:|---:|
+| judgment-aggregation 00049 | 1.58 % | 0.21 % |
+| PB06 30:70:0.5 | 3.56 % | 0.26 % |
+| PB09 250-1000 | 3.11 % | 1.32 % |
+
+It finds rows the touched-variable version missed, so trajectories change.
+On the 13 targets, all VAC-consistent: PB09 5 up (250-8000 −210.53 →
+−204.52), 1 down (250-1000 −206.81 → −208.18), 3 unchanged; PB06 30:70 up by
+about 1, 30:30:0.95 down (−15.18 → −17.63, below `always`). VeriPB verifies
+4 proofs. Corpus sweep against `always`: see below.

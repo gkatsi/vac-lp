@@ -2401,8 +2401,8 @@ pub(crate) struct Minimizer {
     scratch: Vec<(i128, bool, VarId)>,
     /// Literals to remove, latest on the trail first.
     heap: std::collections::BinaryHeap<(usize, VarId)>,
-    /// The variables whose rows [`remove_through_rows`] reads, and the rows
-    /// it has read.
+    /// The literals through whose rows [`remove_through_rows`] looks, and
+    /// the row sides it has read.
     candidates: Vec<VarId>,
     rows_seen: StampSet<u32>,
     /// The literals a row could imply false, with their weights.
@@ -2546,7 +2546,6 @@ impl Minimizer {
 /// resolvent whose every false literal is redundant is left as it is. Returns
 /// whether a literal was removed; the resolvent then needs saturating.
 fn minimize(
-    dirty_from: usize,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
     groups: &Propagators,
@@ -2558,12 +2557,6 @@ fn minimize(
     };
     let mut m = std::mem::take(&mut buf.minimizer);
     m.degree = degree;
-    // The variables the last step brought in, before the reasons below
-    // overwrite them.
-    m.candidates.clear();
-    m.candidates.extend(buf.lits.iter().map(|&(k, _, _)| k));
-    m.candidates
-        .extend_from_slice(&buf.dirty[dirty_from.min(buf.dirty.len())..]);
     let along_reasons = minimize_with(&mut m, ctx, buf, groups, steps, read);
     let along_rows = along_reasons.and_then(|r| {
         let s = remove_through_rows(&mut m, ctx, buf, groups, steps, read)?;
@@ -2574,7 +2567,7 @@ fn minimize(
 }
 
 /// Remove, one at a time, each false literal `ℓ` of the resolvent that some
-/// row through a candidate variable implies false from false literals of the
+/// row implies false from false literals of the
 /// resolvent at its degree: the row's literal on `ℓ`'s variable is the true
 /// one, and its literals at the degree outweigh what the row can spare. The
 /// row need not be `ℓ`'s reason on the trail, nor precede it; each removal
@@ -2591,24 +2584,34 @@ fn remove_through_rows(
     let matrix = ctx.matrix;
     let degree = m.degree;
     let mut any = false;
-    if m.rows_seen.len() < matrix.num_constraints() {
-        m.rows_seen.resize(matrix.num_constraints());
+    if m.rows_seen.len() < 2 * matrix.num_constraints() {
+        m.rows_seen.resize(2 * matrix.num_constraints());
     }
     m.rows_seen.clear();
+    // A row that removes a literal holds false literals of the resolvent at
+    // its degree, with the resolvent's sign: it is reached through one of
+    // them, on that side.
+    m.candidates.clear();
+    *read += buf.dirty.len() as u64;
+    for i in 0..buf.dirty.len() {
+        let k = buf.dirty[i];
+        if at_degree(ctx, buf, k, degree) {
+            m.candidates.push(k);
+        }
+    }
     for c in 0..m.candidates.len() {
         let t = m.candidates[c];
-        // A useful row holds the literal it removes and literals at the
-        // degree, all false in the resolvent; it is found through one of them.
-        if !false_in_resolvent(ctx, buf, t) {
-            continue;
-        }
+        let negative = buf.coeff[t.0 as usize] < 0;
         *read += ctx.var_index.degree(t);
-        for e in ctx.var_index.constraints_of(t) {
-            if groups.is_owned(e) || !m.rows_seen.insert(e.0 as usize) {
+        for (e, a) in ctx.var_index.constraints_of_with_coeff(t) {
+            if groups.is_owned(e) {
                 continue;
             }
             for side in [1i128, -1] {
-                if side < 0 && !matrix.is_equality(e) {
+                if (side < 0 && !matrix.is_equality(e)) || negative != (side * i128::from(a) < 0) {
+                    continue;
+                }
+                if !m.rows_seen.insert(2 * e.0 as usize + usize::from(side < 0)) {
                     continue;
                 }
                 *read += matrix.row_len(e) as u64;
@@ -2847,14 +2850,13 @@ fn resolve(
         let Some(r) = resolvable(pos, buf, ctx, Some(groups)) else {
             continue;
         };
-        let dirty_from = buf.dirty.len();
         let Some(entry) = resolve_entry(r, rules, ctx, buf, Some(groups), ticks, read)? else {
             continue;
         };
         let mut steps = std::mem::take(&mut seed_steps);
         steps.extend(entry);
         if ctx.minimize == ClauseMinimization::Step {
-            minimize(dirty_from, ctx, buf, groups, &mut steps, read)?;
+            minimize(ctx, buf, groups, &mut steps, read)?;
             debug_assert!(
                 buf.conflicting(ctx, read),
                 "minimization keeps the conflict"
@@ -2887,7 +2889,7 @@ fn resolve(
     }
     if resolved > 0 && ctx.minimize == ClauseMinimization::Final {
         let mut steps = Vec::new();
-        if minimize(0, ctx, buf, groups, &mut steps, read)? {
+        if minimize(ctx, buf, groups, &mut steps, read)? {
             debug_assert!(
                 buf.conflicting(ctx, read),
                 "minimization keeps the conflict"
