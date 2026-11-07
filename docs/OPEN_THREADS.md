@@ -12,30 +12,36 @@ Other queues, not repeated here:
 
 ## Bound quality
 
-### Fixpoint nesting by default? (next)
+### Fixpoint nesting on a smaller detection budget
 - **Status:** cluster sweep running (2026-11-07).
-- **Question:** `--fixpoint-nesting 100` has been off by default since it
-  was built. On 2026-10-03 it raised 74 bounds and lowered 7 of 923 for
-  ticks ×1.26 median, ×6.8 p99 and ×43 max. That was measured before
-  `--cut-mode always` and before the code-health changes, and never on the
-  RoundingSat dumps. With equivalences from every row it now raises about
-  55 more per corpus under default cuts, and nothing under `always` cuts.
-- **Sweep:** off, `--fixpoint-nesting 100`, and the same plus
-  `--fixpoint-nesting-equivalent`, each under default and `always` cuts, on
-  PB25, MaxSAT 2024 and the RoundingSat dumps, at 3·10^10 ticks on one node
-  type (`experiments/2026-11-nesting-default`).
-- **Decides:** whether nesting (with equivalences) becomes the default, and
-  under which cut mode.
+- **Why:** nesting modulo equivalences was not made the default
+  (`NOTEBOOK.md`, "Fixpoint nesting by default?"). Against off it raises 225
+  bounds and lowers 63 of 1 259, but the gains are small (154 / 38 once
+  rounded up to an integer) and it costs ×1.34 wall time. Nearly all of the
+  extra cost is detection (a median 20% of the ticks); the rest of the solve
+  costs ×1.04.
+- **Sweep:** off against `--fixpoint-nesting-equivalent` with
+  `--fixpoint-nesting` 100, 25, 10 and 5, and 5 with `--fixpoint-free 1`;
+  default cuts, same corpora and setup (`experiments/2026-11-nesting-budget`).
+- **Decides:** whether a cheap setting keeps most of the gain and can be the
+  default.
 
-### Equivalences in conflict analysis
-- **Status:** idea, unmeasured.
+### Implications in conflict analysis
+- **Status:** built (`--cut-implications`, experimental); corpus sweep
+  running (2026-11-07, `experiments/2026-11-cut-implications`).
 - **What:** equivalences found at fixpoints raise bounds under default cuts
-  but not under `--cut-mode always` (`NOTEBOOK.md`, "Corpus sweep" under
-  nesting modulo equivalences). They act only in propagation: a reason that
-  goes through an equivalence reaches the cut as the rows it was derived
-  from, and the rounding may lose what the equivalence gave.
-- **Next:** check how an equivalence-derived reason enters a cut on an
-  instance that gains without cuts and loses the gain with them.
+  but not under `--cut-mode always`: they act only in propagation, and the
+  cut sees the rows they came from. Cutting-planes analysis now resolves a
+  false literal `ℓ` of the resolvent against a row stating `ℓ → m` (its other
+  literals fixed first), with `m` false in the resolvent, so the two merge
+  before saturation. One-way implications, not equivalences: the analysis
+  needs only one direction.
+- **First numbers** (RoundingSat dumps, `always` against `always` +
+  implications): all 9 PB09 LPs up by 10–34 (e.g. 750-3000 −201.8 → −168.0),
+  PB06 1 up, 3 down; five verified with VeriPB.
+- **Open:** implications in the conflict row itself (only reasons added after
+  it are searched); implications in propagation (pays only with cuts on,
+  since otherwise its integer conflicts have no LP direction).
 
 ### The Farkas oracle lowers bounds without taking a step
 - **Status:** seen 2026-11-07, not investigated.

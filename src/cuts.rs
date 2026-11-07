@@ -58,7 +58,7 @@ use crate::propagator::Propagators;
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::slack_rows::{SlackForm, SlackFormRef};
-use crate::sparse::ConstraintMatrix;
+use crate::sparse::{ConstraintMatrix, VariableIndex};
 use crate::stamp::StampSet;
 use crate::ticks::TickCounter;
 use crate::ticks::costs::CUT_ALPHA;
@@ -937,6 +937,8 @@ impl LearnedRows {
 /// What the analysis reads.
 pub(crate) struct CutContext<'a> {
     pub(crate) matrix: &'a ConstraintMatrix,
+    /// The columns of `matrix`.
+    pub(crate) var_index: &'a VariableIndex,
     pub(crate) trail: &'a Trail,
     /// The dual state, which a propagator's explanation reads.
     pub(crate) rc: &'a ReducedCosts,
@@ -950,6 +952,9 @@ pub(crate) struct CutContext<'a> {
     pub(crate) first_learned_row: u32,
     /// Whether to learn a row whose derivation rounds nothing.
     pub(crate) linear: bool,
+    /// Whether to merge literals along implications
+    /// ([`PropagationOptions::cut_implications`](crate::vac::options::PropagationOptions::cut_implications)).
+    pub(crate) implications: bool,
     /// Whether to record the derivation.
     pub(crate) record: bool,
     /// The slacks the proof has defined ([`LearnedRows::slack_defs`]).
@@ -1015,6 +1020,10 @@ pub(crate) struct CutBuffers {
     pub(crate) kind: u8,
     /// Learned rows read as reasons, over all analyses.
     pub(crate) learned_reasons: u64,
+    /// Literals resolved along an implication, over all analyses.
+    pub(crate) implication_merges: u64,
+    /// The variables [`merge_implications`] looks at.
+    implication_candidates: Vec<VarId>,
     /// The slack form of the last learned row, when it has slack terms
     /// (see [`crate::slack_rows`]).
     pub(crate) slack_form: Option<SlackForm>,
@@ -2236,6 +2245,155 @@ pub(crate) fn analyze_integer(
     result
 }
 
+/// Whether the resolvent's literal on `j` is false on the trail: `j`'s value,
+/// or `None` when the resolvent lacks `j` or its literal is not false.
+fn false_in_resolvent(ctx: &CutContext<'_>, buf: &CutBuffers, j: VarId) -> Option<bool> {
+    let c = buf.coeff[j.0 as usize];
+    // A positive coefficient is the literal `x_j`, false at 0.
+    (c != 0 && ctx.trail.value(j) == Some(c < 0)).then_some(c < 0)
+}
+
+/// Merge false literals of the resolvent along implications
+/// (`--cut-implications`, §9.5). A row whose literals, but for the two its
+/// variables fixed last, were fixed before them states `ℓ → m` on its `≥`
+/// side (or an equality's) once those are read: its two late literals are
+/// `¬ℓ` and `m`. With `ℓ` and `m` false literals of the resolvent and the
+/// row propagating `¬ℓ` on the trail, it is a reason for `ℓ` as good as the
+/// one the trail records, so resolving `ℓ` against it keeps the resolvent
+/// violated and adds `m`'s coefficients up before saturation. The rows are
+/// looked for through the variables of the reason just added and those new
+/// to the resolvent (from `dirty_from` on).
+#[allow(clippy::too_many_arguments)]
+fn merge_implications(
+    dirty_from: usize,
+    rules: Rules,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    groups: &Propagators,
+    steps: &mut Vec<DerivationStep<CutRow>>,
+    read: &mut u64,
+) -> Option<()> {
+    let mut candidates = std::mem::take(&mut buf.implication_candidates);
+    candidates.clear();
+    candidates.extend(buf.lits.iter().map(|&(k, _, _)| k));
+    candidates.extend_from_slice(&buf.dirty[dirty_from.min(buf.dirty.len())..]);
+    let result = merge_through(&candidates, rules, ctx, buf, groups, steps, read);
+    buf.implication_candidates = candidates;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_through(
+    candidates: &[VarId],
+    rules: Rules,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    groups: &Propagators,
+    steps: &mut Vec<DerivationStep<CutRow>>,
+    read: &mut u64,
+) -> Option<()> {
+    let matrix = ctx.matrix;
+    for &t in candidates {
+        if false_in_resolvent(ctx, buf, t).is_none() {
+            continue;
+        }
+        *read += ctx.var_index.degree(t);
+        'rows: for e in ctx.var_index.constraints_of(t) {
+            if groups.is_owned(e) {
+                continue;
+            }
+            *read += matrix.row_len(e) as u64;
+            // The two entries fixed last; every other one fixed before them.
+            let mut late = [(VarId(u32::MAX), 0i64, 0usize); 2];
+            let mut n_late = 0usize;
+            for (k, a) in matrix.row(e) {
+                let Some(pos) = ctx.trail.position(k) else {
+                    if ctx.crisp[k.0 as usize].is_some() {
+                        continue;
+                    }
+                    continue 'rows;
+                };
+                let entry = (k, a, pos);
+                if n_late < 2 {
+                    late[n_late] = entry;
+                    n_late += 1;
+                } else {
+                    let older = if late[0].2 < late[1].2 { 0 } else { 1 };
+                    if pos > late[older].2 {
+                        late[older] = entry;
+                    }
+                }
+            }
+            if n_late < 2 || (late[0].0 != t && late[1].0 != t) {
+                continue;
+            }
+            for (pivot, partner) in [(late[0], late[1]), (late[1], late[0])] {
+                let (j, a_j, _) = pivot;
+                let (k, a_k, _) = partner;
+                let (Some(v), Some(v_k)) = (
+                    false_in_resolvent(ctx, buf, j),
+                    false_in_resolvent(ctx, buf, k),
+                ) else {
+                    continue 'rows;
+                };
+                let side: i64 = if (a_j > 0) == v { 1 } else { -1 };
+                if side < 0 && !matrix.is_equality(e) {
+                    continue;
+                }
+                // `m` is the row's literal on `k` on this side; the resolvent
+                // holds the literal of `k` that is false, `x_k` when `v_k` is
+                // false. They must be the same.
+                if (side * a_k > 0) != !v_k {
+                    continue;
+                }
+                // The side propagates `¬ℓ`: without the pivot its literals
+                // that are not false fall short of the degree.
+                let mut b = i128::from(side) * i128::from(matrix.rhs(e));
+                for (_, a) in matrix.row(e) {
+                    b += (-i128::from(side) * i128::from(a)).max(0);
+                }
+                if b <= 0 {
+                    continue;
+                }
+                let mut others = 0i128;
+                for (l, a) in matrix.row(e) {
+                    let d = i128::from(side) * i128::from(a);
+                    let falsified = value(ctx, l) == Some(d < 0);
+                    if l != j && d != 0 && !falsified {
+                        others += d.abs().min(b);
+                    }
+                }
+                if others >= b {
+                    continue;
+                }
+                let times = buf.coeff[j.0 as usize].abs();
+                let (rounded, learned) = (buf.rounded, buf.learned_reasons);
+                let prepared = prepare_reason(
+                    Pivot::Lit(j, v),
+                    e,
+                    None,
+                    ctx.trail.len() as u32,
+                    times,
+                    rules,
+                    ctx,
+                    buf,
+                    read,
+                );
+                let Some(Some(reason)) = prepared else {
+                    (buf.rounded, buf.learned_reasons) = (rounded, learned);
+                    continue;
+                };
+                buf.add_reason(times, reason.degree)?;
+                debug_assert_eq!(buf.coeff[j.0 as usize], 0, "the pivot must cancel");
+                steps.extend(reason.step);
+                buf.implication_merges += 1;
+                continue 'rows;
+            }
+        }
+    }
+    Some(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve(
     conflict_c: ConstraintId,
@@ -2296,11 +2454,19 @@ fn resolve(
         let Some(r) = resolvable(pos, buf, ctx, Some(groups)) else {
             continue;
         };
+        let dirty_from = buf.dirty.len();
         let Some(entry) = resolve_entry(r, rules, ctx, buf, Some(groups), ticks, read)? else {
             continue;
         };
         let mut steps = std::mem::take(&mut seed_steps);
         steps.extend(entry);
+        if ctx.implications {
+            merge_implications(dirty_from, rules, ctx, buf, groups, &mut steps, read)?;
+            debug_assert!(
+                buf.conflicting(ctx, read),
+                "an implication keeps the conflict"
+            );
+        }
         let saturated = buf.saturate()?;
         if ctx.record {
             let mut derivation = Derivation {

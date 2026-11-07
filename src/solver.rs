@@ -452,6 +452,8 @@ pub struct SolveStats {
     /// Learned rows used as reasons in LP and in integer conflict analysis.
     pub learned_reasons_lp: u64,
     pub learned_reasons_cuts: u64,
+    /// Literals integer conflict analysis resolved along an implication.
+    pub cut_implication_merges: u64,
     /// Number of successful EPT steps applied.
     pub ept_steps: u64,
     /// Number of EPT attempts abandoned because of rounding offenders.
@@ -588,6 +590,8 @@ pub struct Solver {
     cut_mode: CutMode,
     /// Whether it learns rows whose derivation rounds nothing.
     linear_cuts: bool,
+    /// Whether it merges literals along implications.
+    cut_implications: bool,
     /// Whether learned rows propagate after the model's rows.
     learned_last: bool,
     /// Whether the last run learned a row to restart with.
@@ -764,6 +768,7 @@ impl Solver {
             knapsack_propagation: false,
             cut_mode: CutMode::Off,
             linear_cuts: true,
+            cut_implications: false,
             learned_last: true,
             restart_learned: false,
             learned: LearnedRows::default(),
@@ -887,6 +892,7 @@ impl Solver {
             knapsack_propagation: false,
             cut_mode: CutMode::Off,
             linear_cuts: true,
+            cut_implications: false,
             learned_last: true,
             restart_learned: false,
             learned: LearnedRows::default(),
@@ -1579,6 +1585,7 @@ impl Solver {
                     replay: self.replay,
                     cuts: self.cut_mode,
                     linear_cuts: self.linear_cuts,
+                    cut_implications: self.cut_implications,
                     learned_last: self.learned_last,
                     quiet_rows: self.quiet_rows,
                     queue_seed: self.queue_seed,
@@ -1656,6 +1663,7 @@ impl Solver {
             conflicts_on_old_row: vac_stats.conflicts_on_old_row,
             learned_reasons_lp: vac_stats.learned_reasons_lp,
             learned_reasons_cuts: vac_stats.learned_reasons_cuts,
+            cut_implication_merges: vac_stats.cut_implication_merges,
             ept_steps: vac_stats.ept_steps,
             blocked_epts: vac_stats.blocked_epts,
             discarded_directions: vac_stats.discarded_directions,
@@ -1971,6 +1979,15 @@ impl Solver {
     /// Off, the conflict goes to LP analysis instead. A measurement switch.
     pub fn set_learn_linear_cuts(&mut self, enabled: bool) {
         self.linear_cuts = enabled;
+    }
+
+    /// Whether integer conflict analysis also resolves a false literal `ℓ`
+    /// of the resolvent against a row that states `ℓ → m` once its other
+    /// literals are fixed, `m` being a false literal already in the
+    /// resolvent, so the two merge before saturation (off by default).
+    /// *Experimental*.
+    pub fn set_cut_implications(&mut self, enabled: bool) {
+        self.cut_implications = enabled;
     }
 
     /// Whether learned rows propagate after the model's rows and the

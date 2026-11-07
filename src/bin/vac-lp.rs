@@ -43,6 +43,8 @@
 //!                          first until the threshold changes) or always
 //!   --no-linear-cuts       Do not learn a cutting plane whose derivation rounds
 //!                          nothing (a combination of rows the LP implies)
+//!   --cut-implications     In cutting-plane analysis, merge two false literals
+//!                          of the resolvent along a row stating l -> m
 //!   --learned-rows-first   Propagate learned rows before the model's rows (by
 //!                          default they follow them, except the row just learned)
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
@@ -622,6 +624,7 @@ fn main() {
     let mut knapsack_propagation = false;
     let mut cut_mode = vac_lp::cuts::CutMode::Off;
     let mut linear_cuts = true;
+    let mut cut_implications = false;
     let mut learned_last = true;
     let mut replay = true;
     let mut quiet_rows = true;
@@ -777,6 +780,7 @@ fn main() {
             }
             "--learn-cuts" => cut_mode = vac_lp::cuts::CutMode::Restart,
             "--no-linear-cuts" => linear_cuts = false,
+            "--cut-implications" => cut_implications = true,
             "--learned-rows-first" => learned_last = false,
             "--cut-mode" => {
                 i += 1;
@@ -1302,6 +1306,9 @@ fn main() {
                 "  --no-linear-cuts      Do not learn a cutting plane whose derivation rounds nothing"
             );
             eprintln!(
+                "  --cut-implications    In cutting-plane analysis, merge false literals along rows stating l -> m"
+            );
+            eprintln!(
                 "  --learned-rows-first  Propagate learned rows before the model's rows (by default they follow them, except the row just learned)"
             );
             eprintln!(
@@ -1560,6 +1567,7 @@ fn main() {
     solver.set_knapsack_propagation(knapsack_propagation);
     solver.set_cut_mode(cut_mode);
     solver.set_learn_linear_cuts(linear_cuts);
+    solver.set_cut_implications(cut_implications);
     solver.set_learned_rows_last(learned_last);
     solver.set_replay(replay);
     solver.set_quiet_rows(quiet_rows);
@@ -2157,6 +2165,10 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!(
             "\"learned_reasons\":[{},{}]",
             ctx.stats.learned_reasons_lp, ctx.stats.learned_reasons_cuts
+        ),
+        format!(
+            "\"cut_implication_merges\":{}",
+            ctx.stats.cut_implication_merges
         ),
         format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),
         format!("\"time_secs\":{:.6}", ctx.stats.elapsed.as_secs_f64()),

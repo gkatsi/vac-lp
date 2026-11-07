@@ -236,6 +236,8 @@ pub struct VacStats {
     /// Learned rows used as reasons in LP and in integer conflict analysis.
     pub learned_reasons_lp: u64,
     pub learned_reasons_cuts: u64,
+    /// Literals integer conflict analysis resolved along an implication.
+    pub cut_implication_merges: u64,
     /// Number of successful EPT steps applied.
     pub ept_steps: u64,
     /// Number of EPT attempts abandoned because of rounding offenders.
@@ -543,25 +545,28 @@ struct CutSite<'a> {
     le_allowance: &'a [i64],
     walk_from: usize,
     linear: bool,
+    implications: bool,
 }
 
 impl<'a> CutSite<'a> {
     fn context(
         self,
         rc: &'a ReducedCosts,
-        matrix: &'a ConstraintMatrix,
+        problem: Problem<'a>,
         first_learned_row: u32,
         learned: &'a LearnedRows,
     ) -> CutContext<'a> {
         CutContext {
             rc,
-            matrix,
+            matrix: problem.matrix,
+            var_index: problem.var_index,
             trail: self.trail,
             crisp: self.crisp,
             le_allowance: self.le_allowance,
             walk_from: self.walk_from,
             first_learned_row,
             linear: self.linear,
+            implications: self.implications,
             record: learned.record,
             slack_defs: &learned.slack_defs,
         }
@@ -1337,6 +1342,7 @@ pub fn vac_with_stats(
                     le_allowance,
                     walk_from: root_len.max(replay_start),
                     linear: propagation.linear_cuts,
+                    implications: propagation.cut_implications,
                 };
                 stats.conflict_analyses += 1;
                 if last_learned == Some(conflict_c) {
@@ -1356,7 +1362,7 @@ pub fn vac_with_stats(
                     () => {{
                         let cut_ctx = site.context(
                             rc,
-                            current(&grown, problem).matrix,
+                            current(&grown, problem),
                             groups.first_learned_row(),
                             learned,
                         );
@@ -1469,11 +1475,12 @@ pub fn vac_with_stats(
                 stats.candidates = diagnostics.candidates;
                 stats.learned_reasons_lp = diagnostics.learned_reasons;
                 stats.learned_reasons_cuts = cut_buffers.learned_reasons;
+                stats.cut_implication_merges = cut_buffers.implication_merges;
                 if matches!(ca_result, ConflictAnalysisResult::Abort) {
                     if propagation.cuts.learns_and_stops() {
                         let cut_ctx = site.context(
                             rc,
-                            current(&grown, problem).matrix,
+                            current(&grown, problem),
                             groups.first_learned_row(),
                             learned,
                         );
@@ -1566,7 +1573,7 @@ pub fn vac_with_stats(
                         if propagation.cuts.learns_and_stops() {
                             let cut_ctx = site.context(
                                 rc,
-                                current(&grown, problem).matrix,
+                                current(&grown, problem),
                                 groups.first_learned_row(),
                                 learned,
                             );
