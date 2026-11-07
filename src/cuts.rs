@@ -2405,6 +2405,8 @@ pub(crate) struct Minimizer {
     /// it has read.
     candidates: Vec<VarId>,
     rows_seen: StampSet<u32>,
+    /// The literals a row could imply false, with their weights.
+    implied: Vec<(VarId, i128)>,
     /// The degree of the resolvent being minimized.
     degree: i128,
     /// Literals removed from resolvents, over all analyses.
@@ -2595,6 +2597,11 @@ fn remove_through_rows(
     m.rows_seen.clear();
     for c in 0..m.candidates.len() {
         let t = m.candidates[c];
+        // A useful row holds the literal it removes and literals at the
+        // degree, all false in the resolvent; it is found through one of them.
+        if !false_in_resolvent(ctx, buf, t) {
+            continue;
+        }
         *read += ctx.var_index.degree(t);
         for e in ctx.var_index.constraints_of(t) {
             if groups.is_owned(e) || !m.rows_seen.insert(e.0 as usize) {
@@ -2605,40 +2612,44 @@ fn remove_through_rows(
                     continue;
                 }
                 *read += matrix.row_len(e) as u64;
-                // What the row can spare above its degree, and what its
-                // literals at the resolvent's degree hold of it.
+                // One pass: what the row can spare above its degree, what its
+                // literals at the resolvent's degree hold of it, and the
+                // literals it could imply false (its literal true, the
+                // resolvent's false). A variable outside the resolvent is
+                // neither, so its value is not read.
                 let mut b = side * i128::from(matrix.rhs(e));
                 let (mut total, mut held) = (0i128, 0i128);
+                m.implied.clear();
                 for (k, a) in matrix.row(e) {
                     let d = side * i128::from(a);
                     if d < 0 {
                         b -= d;
                     }
                     total += d.abs();
-                    if d != 0 && value(ctx, k) == Some(d < 0) && at_degree(ctx, buf, k, degree) {
-                        held += d.abs();
-                    }
-                }
-                // Pick the first literal the row implies false.
-                let mut found = None;
-                for (l, a) in matrix.row(e) {
-                    let d = side * i128::from(a);
-                    // The row's literal on `l` is true: the resolvent's, false.
-                    if d == 0 || value(ctx, l) != Some(d > 0) || !false_in_resolvent(ctx, buf, l) {
+                    let c = buf.coeff[k.0 as usize];
+                    if c == 0 || d == 0 {
                         continue;
                     }
-                    if held > total - d.abs() - b {
-                        found = Some(l);
-                        break;
+                    // Both false: the same literal; opposite: the row's true.
+                    let same = (c < 0) == (d < 0);
+                    if value(ctx, k) != Some(c < 0) {
+                        continue;
+                    }
+                    if same {
+                        if c.abs() >= degree {
+                            held += d.abs();
+                        }
+                    } else {
+                        m.implied.push((k, d.abs()));
                     }
                 }
-                let Some(l) = found else {
+                // The first literal the row implies false.
+                let Some(&(l, d_l)) = m.implied.iter().find(|&&(_, d)| held > total - d - b) else {
                     continue;
                 };
                 // Its clausal reason: the literals at the degree, largest
                 // first, until they outweigh the rest.
-                let excess =
-                    total - matrix.row(e).find(|&(k, _)| k == l)?.1.unsigned_abs() as i128 - b;
+                let excess = total - d_l - b;
                 m.scratch.clear();
                 for (k, a) in matrix.row(e) {
                     let d = side * i128::from(a);

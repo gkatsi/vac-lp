@@ -32,10 +32,14 @@ Other queues, not repeated here:
   does it directly: greedy-minimal clausal reasons, MiniSat-style recursion
   over literals at the resolvent's degree, and a pass through any row implying
   a literal from literals at the degree.
-- **Open:** why PB06, PB24, and judgment-aggregation still lose (a different
-  fixpoint, or longer learned rows as with implications?); ALGORITHM.md §9.5
-  text; whether implications belong in propagation at all, now that the gain
-  is not merging.
+- **Losses:** not weaker rows. On the PB06 and PB24 losses neither
+  configuration's learned rows move the LP optimum, and VAC stops far below it
+  (by 45 on PB06 30:70, by 64 600 on PB24 mitre); judgment-aggregation losses
+  are under 0.05 %, on budget-limited runs (`NOTEBOOK.md`, "Where the losses
+  come from").
+- **Open:** ALGORITHM.md §9.5 text; whether implications belong in
+  propagation at all, now that the gain is not merging; why VAC stops so far
+  below the LP optimum on PB06 and PB24 (does `--oracle-directions` close it?).
 
 ### The Farkas oracle lowers bounds without taking a step
 - **Status:** seen 2026-11-07, not investigated.

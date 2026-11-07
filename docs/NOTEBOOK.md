@@ -9075,3 +9075,41 @@ The gains are larger than the losses (relative to `|always|`, `magnitude.py`):
 Most of `step`'s losses are another fixpoint a fraction of a unit away (median
 0.85); its largest are 25 % (MaxSAT 2024) and 15 % (PB25). Implications lost
 as much as they gained. `step` kept as an experimental switch, off by default.
+
+**Where the losses come from** (`experiments/2026-11-clause-minimization/losses`).
+Each run's learned rows, read from its proof, added to the model; LP optimum
+by HiGHS (`lprelax.py`), against the VAC bound:
+
+| LP | LP optimum | + `always` rows | + `step` rows | VAC `always` | VAC `step` |
+|---|---:|---:|---:|---:|---:|
+| PB09 750-2000 (gains) | −234.59 | −192.36 | −141.69 | −194.38 | −147.18 |
+| PB06 30:70:0.5 | 8.10 | 8.14 | 8.13 | −36.43 | −38.79 |
+| PB06 factor 131·277 | 71.01 | 71.01 | 71.01 | 63.88 | 61.22 |
+| PB24 mitre | 7 652.16 | 7 652.16 | 7 652.16 | −56 932.33 | −58 427.95 |
+
+On PB09 the learned rows are what moves the bound: VAC stays within a few
+units of the LP with its rows, and `step`'s rows raise that LP by 51 more
+than `always`'s. On the PB06 and PB24 losses neither run's rows move the LP
+(by 0.04 at most), and VAC ends far below the LP optimum, by 7–10 (factor),
+45 (30:70) and 64 600 (mitre). The losses there are where VAC stops, not
+weaker rows. Judgment-aggregation losses are all under 0.05 %, on runs that
+mostly stop on the tick budget in both configurations: minimization's cost,
+not its rows.
+
+**Cost of minimization** (`perf record`, `step`, same tick budgets). The
+recursion along recorded reasons is about 0.05 % of the profile, as in SAT;
+the pass through any row of a touched variable was all of it (3–9 %). Two
+changes to that pass, retained:
+
+| instance | before | one scan per row side | + skip variables not in the resolvent |
+|---|---:|---:|---:|
+| judgment-aggregation 00049 | 3.13 % | 2.41 % | 1.58 % |
+| PB06 30:70:0.5 | 9.38 % | 4.53 % | 3.56 % |
+| PB09 250-1000 | 8.2 % | 4.09 % | 3.11 % |
+
+The single scan is bit-identical (bounds and ticks, 3 targets). Skipping
+candidates that are not false in the resolvent is not: on the 13 targets the
+PB09 bounds are unchanged and PB06 moves up slightly (30:70:0.5 −38.79 →
+−38.49, 30:70:0.95 −52.72 → −52.63); VeriPB verifies 3 proofs. An early exit
+when no literal of the resolvent is at the degree was tried and dropped: it
+misses literals a row forces on its own (33 fewer removals on PB09 250-4000).
