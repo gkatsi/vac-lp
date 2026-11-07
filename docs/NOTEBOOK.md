@@ -8910,3 +8910,44 @@ equivalences and 8 integer ones, in two instances (graphpart_2pm-0088-0888: 2,
 sporttournament18: 6). Not built: deriving them needs saturation and division
 against the slack's θ-level bound, which loses propagation (the slack
 variables' stage F problem), and there is almost nothing to gain.
+
+## Fixpoint nesting by default? (2026-11-07) — no, not at this cost
+
+Cluster sweep from main c488da4d (`experiments/2026-11-nesting-default`,
+`analyze.py`): PB25 (413), MaxSAT 2024 (510), RoundingSat dumps (336,
+`--clamp`); off, `--fixpoint-nesting 100` (nest) and the same with
+`--fixpoint-nesting-equivalent` from every row (nesteqL), each under default
+and `--cut-mode always`; 3·10^10 ticks; all six configurations of an instance
+in one task on one node type after a warm-up, so wall times compare. Bounds
+up / down / same (exact), and geometric means of the ratios, all 1 259
+instances:
+
+| A → B | up | down | same | ticks | wall time |
+|---|---:|---:|---:|---:|---:|
+| off → nest | 134 | 56 | 1064 | ×1.41 | ×1.31 |
+| off → nesteqL | 225 | 63 | 968 | ×1.42 | ×1.34 |
+| nest → nesteqL | 167 | 64 | 1023 | ×1.01 | ×1.02 |
+| off-always → nest-always | 169 | 85 | 1001 | ×1.30 | ×1.21 |
+| off-always → nesteqL-always | 171 | 98 | 987 | ×1.30 | ×1.22 |
+| nest-always → nesteqL-always | 50 | 55 | 1150 | ×1.00 | ×1.00 |
+| off → off-always | 498 | 223 | 533 | ×1.77 | ×1.91 |
+
+off → nesteqL gains on every corpus (MaxSAT 2024 68 / 23, PB25 76 / 26, RS
+dumps 81 / 14); under `always` it loses on MaxSAT 2024 (39 / 52). The gains
+are small: median +0.56% where the bound rises, −0.06% where it falls.
+Rounded up to the next integer, off → nesteqL moves 154 bounds up and 38
+down; off-always → nesteqL-always 103 / 63; off → off-always 446 / 212.
+Budget stops barely change (14 → 15 default, 50 → 48 `always`). Seven
+instances hit the runner's 300 s cap in some configuration (two
+causal-discovery, PB07-matrix_5x3_4, four PB11-mul_8_*_shg, mostly under
+`always`).
+
+The cost is detection itself: in nesteqL runs, detection at fixpoints takes a
+median 20% of the ticks (p90 52%), and the ticks less detection are ×1.04 of
+off. Half the instances (637 of 1 256) have a detection that finds a row.
+
+Not made the default: a third more time for a gain that moves the integer
+bound on one instance in eight. Follow-up: a smaller detection budget
+(`experiments/2026-11-nesting-budget`, 100 / 25 / 10 / 5% and 5% with one
+free detection). VeriPB not run on the moved bounds, since the default does
+not change.
