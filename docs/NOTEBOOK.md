@@ -9171,3 +9171,22 @@ clauses. The three targets first looked at (4–23 % clauses of 2–4
 literals) are not representative; on the PB corpora the clauses are long.
 Vivifying learned clauses would have material on MaxSAT and on the
 clause-only PB instances; most PB learned rows remain general.
+
+**Vivification of learned clauses: measured, not pursued.** A measurement
+prototype (`experiments/2026-11-clause-minimization/vivify-measure.patch`,
+removed) took each learned clause before it joined the matrix, set its
+literals false one at a time from an empty assignment, and propagated bound
+consistency over every other row, counting the literals vivification would
+remove (found false, found true, or a conflict). Same sample as the shapes,
+`--cut-minimize step`, 10^10 ticks:
+
+| corpus | clauses | literals | shortened | literals removed |
+|---|---:|---:|---:|---:|
+| MaxSAT 2024 (25) | 5 134 | 46 163 | 79 | 100 (0.2 %) |
+| PB25 (25) | 1 180 | 86 686 | 0 | 0 |
+| RoundingSat dumps (25) | 1 020 | 70 813 | 10 | 24 |
+
+Six instances of 75 gain anything, mostly upgradeability. The learned clauses
+come from rounding, which propagation over the rows does not reproduce, and
+step minimization has already removed what rows imply at the degree. Not
+pursued.
