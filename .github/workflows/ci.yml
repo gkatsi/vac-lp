@@ -235,6 +235,39 @@ jobs:
       - run: apt-get update -qq && apt-get install -y -qq g++ libboost-dev
       - run: ./scripts/dyadic_regression.sh
 
+  # The Farkas oracle under the `highs` feature; see the note in .gitlab-ci.yml.
+  oracle:
+    needs: [bench-build]
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    steps:
+      # git-lfs must be in the container before checkout can pull LFS objects.
+      - run: apt-get update -qq && apt-get install -y -qq g++ cmake git-lfs xz-utils
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - run: rustup component add clippy
+      - uses: actions/cache@v4
+        with:
+          path: .veripb
+          key: veripb-${{ env.VERIPB_REV }}
+      - name: Install VeriPB
+        run: |
+          cargo install --locked --root "$PWD/.veripb" \
+            --git https://gitlab.com/MIAOresearch/software/VeriPB.git \
+            --rev "$VERIPB_REV" veripb
+          echo "$PWD/.veripb/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: .highs
+          key: highs-${{ hashFiles('scripts/build_highs.sh') }}
+      - name: Build HiGHS
+        run: echo "HIGHS_LIB_DIR=$(./scripts/build_highs.sh)" >> "$GITHUB_ENV"
+      - run: cargo clippy -p vac-lp --lib --bins --tests --features highs --target-dir target/highs -- -D warnings
+      - run: cargo test -p vac-lp --features highs --target-dir target/highs
+      - run: cargo build --release -p vac-lp --bin vac-lp --features highs --target-dir target/highs
+      - run: ./scripts/oracle_smoke.sh target/highs/release/vac-lp
+
   # ── Soak (scheduled long fuzz campaign) ─────────────────────────────────────
   #
   # Runs from the weekly schedule, or a manual run with `soak` ticked. The

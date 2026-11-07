@@ -12,6 +12,43 @@ Other queues, not repeated here:
 
 ## Bound quality
 
+### Fixpoint nesting by default? (next)
+- **Status:** cluster sweep running (2026-11-07).
+- **Question:** `--fixpoint-nesting 100` has been off by default since it
+  was built. On 2026-10-03 it raised 74 bounds and lowered 7 of 923 for
+  ticks ×1.26 median, ×6.8 p99 and ×43 max. That was measured before
+  `--cut-mode always` and before the code-health changes, and never on the
+  RoundingSat dumps. With equivalences from every row it now raises about
+  55 more per corpus under default cuts, and nothing under `always` cuts.
+- **Sweep:** off, `--fixpoint-nesting 100`, and the same plus
+  `--fixpoint-nesting-equivalent`, each under default and `always` cuts, on
+  PB25, MaxSAT 2024 and the RoundingSat dumps, at 3·10^10 ticks on one node
+  type (`experiments/2026-11-nesting-default`).
+- **Decides:** whether nesting (with equivalences) becomes the default, and
+  under which cut mode.
+
+### Equivalences in conflict analysis
+- **Status:** idea, unmeasured.
+- **What:** equivalences found at fixpoints raise bounds under default cuts
+  but not under `--cut-mode always` (`NOTEBOOK.md`, "Corpus sweep" under
+  nesting modulo equivalences). They act only in propagation: a reason that
+  goes through an equivalence reaches the cut as the rows it was derived
+  from, and the rounding may lose what the equivalence gave.
+- **Next:** check how an equivalence-derived reason enters a cut on an
+  instance that gains without cuts and loses the gain with them.
+
+### The Farkas oracle lowers bounds without taking a step
+- **Status:** seen 2026-11-07, not investigated.
+- **What:** with `--oracle-directions` at 3·10^9 ticks, domset-mw19-18 falls
+  from 117.53 to 100.80 and domset-mw19-19 from 118.16 to 111.27, though the
+  oracle takes no step on either (3 and 27 calls, all feasible) and uses a
+  small share of the ticks. So calling the oracle changes the trajectory by
+  itself. ba-rdc4-fibo and pb06-30-30-4.5 also drop, but there the oracle
+  uses most of the budget. All four bounds are VeriPB-verified.
+- **Next:** find what a feasible oracle call changes (state reset, θ, the
+  stop) on domset-mw19-18, which solves in 0.1 s.
+- **Evidence:** the pinned bounds in `instances/regression/expected-oracle.tsv`.
+
 ### Learned rows get priority for one pass only
 - **Status:** a loss in restart mode, seen and not fixed.
 - **Problem:** the newest learned row propagates ahead of the model's rows

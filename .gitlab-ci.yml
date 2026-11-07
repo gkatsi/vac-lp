@@ -17,6 +17,7 @@ cache:
     - .cargo/git
     - target/
     - .veripb/
+    - .highs/
 
 # The proof checker used by the prooflog tests and by the incremental API
 # fuzzer. Without it on PATH those tests skip silently, so the certified solves
@@ -162,6 +163,27 @@ dyadic-soundness:
   stage: regression
   script:
     - ./scripts/dyadic_regression.sh
+
+# The Farkas oracle (`--oracle-directions`) links HiGHS behind the `highs`
+# feature, which no other job builds. HiGHS is built once per version and
+# cached in .highs/; the build goes to target/highs so it never replaces the
+# default binary. oracle_smoke.sh checks the oracle's proofs with VeriPB,
+# fails if the oracle takes no step, and pins its exact bounds
+# (instances/regression/expected-oracle.tsv).
+oracle:
+  stage: regression
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq g++ cmake git-lfs xz-utils
+    - rustup component add clippy
+    - git lfs install
+    - git lfs pull
+    - !reference [.veripb, script]
+  script:
+    - export HIGHS_LIB_DIR=$(./scripts/build_highs.sh)
+    - cargo clippy -p vac-lp --lib --bins --tests --features highs --target-dir target/highs -- -D warnings
+    - cargo test -p vac-lp --features highs --target-dir target/highs
+    - cargo build --release -p vac-lp --bin vac-lp --features highs --target-dir target/highs
+    - ./scripts/oracle_smoke.sh target/highs/release/vac-lp
 
 # ── Soak (scheduled long fuzz campaign) ───────────────────────────────────────
 #

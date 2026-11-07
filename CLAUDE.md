@@ -42,6 +42,12 @@ set `MANIFEST`. `build_ffi_driver.sh` and `build_ffi_api_driver.sh` follow the
 same rule: with `CARGO_FEATURE_ARGS=--no-default-features` they build from and
 write to `target/rational`.
 
+The Farkas oracle (`--oracle-directions`) needs the `highs` feature, which
+links a static HiGHS from `HIGHS_LIB_DIR` (`scripts/build_highs.sh` builds one
+and prints the directory). Build it into `target/highs`, never `target/release`;
+`scripts/oracle_smoke.sh target/highs/release/vac-lp` is the CI check (VeriPB on
+its proofs, bounds pinned in `instances/regression/expected-oracle.tsv`).
+
 **The binary says which backend it is** — `vac-lp --version`, a `Backend:` line
 on every text run, and a `"backend"` field in the JSON. `vac-calibrate` prints
 what the binary it was handed reports before it measures anything. Check it
