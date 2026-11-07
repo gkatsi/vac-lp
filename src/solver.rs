@@ -680,6 +680,10 @@ pub struct Solver {
     embedded_groups: Vec<EmbeddedGroup>,
     /// Budget per `solve()` call (u64::MAX = unlimited).
     budget: u64,
+    /// Wall-clock limit per `solve()` call, and the deadline of the call in
+    /// progress.
+    time_limit: Option<Duration>,
+    deadline: Option<Instant>,
     /// Ticks elapsed in the most recent `solve()` call.
     last_ticks: u64,
     /// Aggregate stats from the most recent `solve()` call.
@@ -797,6 +801,8 @@ impl Solver {
             bc_closure: Vec::new(),
             embedded_groups: Vec::new(),
             budget,
+            time_limit: None,
+            deadline: None,
             last_ticks: 0,
             last_stats: SolveStats::default(),
             public_to_internal_constraint: Vec::new(),
@@ -921,6 +927,8 @@ impl Solver {
             bc_closure: Vec::new(),
             embedded_groups: Vec::new(),
             budget,
+            time_limit: None,
+            deadline: None,
             last_ticks: 0,
             last_stats: SolveStats::default(),
             public_to_internal_constraint: public_to_internal,
@@ -1407,11 +1415,13 @@ impl Solver {
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
         let budget = self.budget;
         let start = Instant::now();
+        self.deadline = self.time_limit.map(|d| start + d);
         let mut spent = 0u64;
         loop {
             let result = self.solve_once(&mut on_iter);
             spent = spent.saturating_add(self.last_ticks);
-            if !self.restart_learned || spent >= budget {
+            let late = self.deadline.is_some_and(|d| Instant::now() >= d);
+            if !self.restart_learned || spent >= budget || late {
                 self.budget = budget;
                 self.last_ticks = spent;
                 self.last_stats.elapsed = start.elapsed();
@@ -1425,7 +1435,7 @@ impl Solver {
         crate::trace_scope!("solve");
         self.record_api_call(TraceRecord::Solve);
         let start = Instant::now();
-        let mut ticks = TickCounter::new(self.budget);
+        let mut ticks = TickCounter::new(self.budget).with_deadline(self.deadline);
         let effective_obj = {
             crate::trace_scope!("effective_objective");
             self.effective_objective()
@@ -1988,6 +1998,20 @@ impl Solver {
     /// *Experimental*.
     pub fn set_cut_implications(&mut self, enabled: bool) {
         self.cut_implications = enabled;
+    }
+
+    /// End each `solve()` once `limit` of wall-clock time has passed, as an
+    /// exhausted tick budget ends it (`SolveResult::BudgetExhausted`). Not
+    /// deterministic: the same call can stop at a different bound. *Tooling*,
+    /// for comparing configurations by time on one machine; `None` (the
+    /// default) has no limit.
+    pub fn set_time_limit(&mut self, limit: Option<Duration>) {
+        self.time_limit = limit;
+    }
+
+    /// Whether the last `solve()` reached its wall-clock limit.
+    pub fn time_limit_reached(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     /// Whether learned rows propagate after the model's rows and the

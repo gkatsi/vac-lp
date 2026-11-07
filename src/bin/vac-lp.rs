@@ -11,6 +11,8 @@
 //!
 //! Options:
 //!   --tick-budget <N>      Tick budget (0 = unlimited, default: 0)
+//!   --time-limit <s>       Also stop after s seconds of wall-clock time (not
+//!                          deterministic; stop reason time-limit)
 //!   --upper-bound <N>      Upper bound for reduced-cost fixing (integer)
 //!   --knapsack             Run the knapsack LP step of propagation (off by default)
 //!   --no-knapsack          Propagate bound consistency only (the default)
@@ -613,6 +615,7 @@ fn main() {
 
     let mut input_file: Option<String> = None;
     let mut tick_budget: u64 = u64::MAX;
+    let mut time_limit: Option<f64> = None;
     let mut upper_bound: Option<Rational> = None;
     let mut output_format = OutputFormat::Text;
     let mut quiet = false;
@@ -692,6 +695,16 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--time-limit" => {
+                i += 1;
+                match args.get(i).and_then(|s| s.parse::<f64>().ok()) {
+                    Some(s) if s > 0.0 => time_limit = Some(s),
+                    _ => {
+                        eprintln!("error: --time-limit requires a positive number of seconds");
+                        process::exit(1);
+                    }
+                }
+            }
             "--tick-budget" => {
                 i += 1;
                 if i >= args.len() {
@@ -1237,6 +1250,9 @@ fn main() {
             eprintln!("Usage: vac-lp [OPTIONS] <input.{{lp,mps,wcsp}}[.gz|.xz]>");
             eprintln!("Options:");
             eprintln!("  --tick-budget <N>     Tick budget (0 = unlimited)");
+            eprintln!(
+                "  --time-limit <s>      Also stop after s seconds of wall-clock time (not deterministic)"
+            );
             eprintln!("  --upper-bound <N>     Upper bound for reduced-cost fixing");
             eprintln!(
                 "  --knapsack            Run the knapsack LP step of propagation (off by default)"
@@ -1568,6 +1584,7 @@ fn main() {
     solver.set_cut_mode(cut_mode);
     solver.set_learn_linear_cuts(linear_cuts);
     solver.set_cut_implications(cut_implications);
+    solver.set_time_limit(time_limit.map(std::time::Duration::from_secs_f64));
     solver.set_learned_rows_last(learned_last);
     solver.set_replay(replay);
     solver.set_quiet_rows(quiet_rows);
@@ -1820,6 +1837,7 @@ fn main() {
     let stop_str = match &result {
         SolveResult::VACConsistent => "VAC-consistent",
         SolveResult::Infeasible => "infeasible",
+        SolveResult::BudgetExhausted if solver.time_limit_reached() => "time-limit",
         SolveResult::BudgetExhausted => "budget-exhausted",
         SolveResult::InvalidModel => "invalid-model",
     };

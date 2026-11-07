@@ -519,18 +519,28 @@ pub mod costs {
 pub struct TickCounter {
     elapsed: u64,
     budget: u64, // u64::MAX = unlimited
+    /// A wall-clock deadline, which ends the budget too when it passes.
+    /// Not deterministic: a measurement tool (`--time-limit`), never a default.
+    deadline: Option<std::time::Instant>,
 }
 
 impl TickCounter {
     pub fn new(budget: u64) -> Self {
-        Self { elapsed: 0, budget }
+        Self {
+            elapsed: 0,
+            budget,
+            deadline: None,
+        }
     }
 
     pub fn unlimited() -> Self {
-        Self {
-            elapsed: 0,
-            budget: u64::MAX,
-        }
+        Self::new(u64::MAX)
+    }
+
+    /// Also end the budget at `deadline`.
+    pub fn with_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     #[inline(always)]
@@ -541,6 +551,9 @@ impl TickCounter {
     #[inline(always)]
     pub fn budget_exceeded(&self) -> bool {
         self.elapsed >= self.budget
+            || self
+                .deadline
+                .is_some_and(|d| std::time::Instant::now() >= d)
     }
 
     pub fn elapsed(&self) -> u64 {
