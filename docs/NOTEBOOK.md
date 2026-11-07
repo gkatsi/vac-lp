@@ -9190,3 +9190,31 @@ Six instances of 75 gain anything, mostly upgradeability. The learned clauses
 come from rounding, which propagation over the rows does not reproduce, and
 step minimization has already removed what rows imply at the degree. Not
 pursued.
+
+### The oracle and the restart budget (2026-11-07)
+
+Three instances lose bound with `--oracle-directions` (`--cut-mode always`,
+3·10^10 ticks). The JSON of PB06 factor 131·277 shows why: the oracle's 27
+calls are all feasible (no step), yet the run makes 1 restart instead of 8 and
+ends `abandoned`. A restarted run gets 30 % of the ticks spent so far and is
+abandoned if it has not raised the bound by then, and the restarts end at 5 ×
+the first run's ticks; both counted the oracle's ticks, which here were 71 %
+of the total. The oracle has its own budget (`--oracle-budget`), so restarts
+are now budgeted on the solver's ticks less the oracle's (`runs.rs`,
+`solver_ticks`). Without the oracle nothing changes.
+
+| instance | without oracle | oracle, before | oracle, now | oracle, restarts uncapped |
+|---|---:|---:|---:|---:|
+| PB06 factor 131·277 | 63.44 | 60.52 | 63.44 (101 calls, no step) | 63.93 |
+| PB24 mitre | −56 932 | −101 716 | −67 637 | 4 912 (LP optimum 7 652) |
+| PB06-30:70:0.5 | −36.43 | −74.75 | −74.75 | −74.75 |
+| domset-mw19-18 (3·10^9) | 117.53 | 100.80 | 117.53 | — |
+| domset-mw19-19 (3·10^9) | 118.16 | 111.27 | 118.16 | — |
+| n3div36 (3·10^9) | 410.03 | 527.95 | 553.47 | — |
+
+The oracle manifest is re-pinned (domset and n3div36 VeriPB-verified); the
+domset loss of "The Farkas oracle lowers bounds without taking a step" was
+this. Left open: on mitre the cap still stops restarts that gain (uncapped,
+9 restarts reach 4 912 in 2.4·10^10 ticks, 97 % of them the oracle's), and on
+PB06-30:70 the oracle's budget of 100 × the solver's takes 99 % of the ticks
+before the first run ends (the first run alone reaches −60.65 without it).

@@ -135,6 +135,13 @@ pub(super) struct RunControl {
     first_run_ticks: u64,
 }
 
+/// The ticks the solver has spent, less the oracle's: restarts are budgeted
+/// on the solver's own work, and the oracle has its own budget
+/// (`OracleOptions::budget`).
+fn solver_ticks(ticks: &TickCounter, stats: &VacStats) -> u64 {
+    ticks.elapsed().saturating_sub(stats.oracle.ticks)
+}
+
 impl RunControl {
     pub(super) fn new(schedule: &ScheduleOptions, tolerance: Rational, nv: usize) -> Self {
         let perturb = schedule.perturb;
@@ -183,15 +190,16 @@ impl RunControl {
         stats: &mut VacStats,
         order: &mut QueueOrder,
     ) -> bool {
+        let spent = solver_ticks(ticks, stats);
         if let Some(t) = self.abandon_at
-            && ticks.elapsed() > t
+            && spent > t
         {
             if pass_entry > self.entry {
                 self.abandon_at = None;
             } else if order.switch_on_stall(stats.ept_steps > self.entry_steps, stats) {
                 // A stall too: carry on in the varied order, with a fresh
                 // budget from here.
-                self.abandon_at = self.abandon_after(ticks.elapsed());
+                self.abandon_at = self.abandon_after(spent);
             } else {
                 stats.abandoned_restarts += 1;
                 stats.last_run_end = RunEnd::Abandoned;
@@ -199,7 +207,7 @@ impl RunControl {
                 return true;
             }
         }
-        if self.cap.is_some_and(|c| ticks.elapsed() > c) {
+        if self.cap.is_some_and(|c| spent > c) {
             stats.restart_capped = true;
             stats.last_run_end = RunEnd::Capped;
             // Not a restart; a perturbation may follow.
@@ -290,7 +298,7 @@ impl RunControl {
         stats.restarts += 1;
         self.entry = to_r(rc.delta_zero());
         self.entry_steps = stats.ept_steps;
-        let spent = ticks.elapsed();
+        let spent = solver_ticks(ticks, stats);
         if stats.restarts == 1 {
             self.first_run_ticks = spent;
             self.cap = r.max_ratio.map(|k| spent.saturating_mul(u64::from(k)));
@@ -377,7 +385,7 @@ impl RunControl {
     ) {
         self.entry = to_r(rc.delta_zero());
         self.entry_steps = stats.ept_steps;
-        let spent = ticks.elapsed();
+        let spent = solver_ticks(ticks, stats);
         self.abandon_at = self.abandon_after(spent);
         let first = if self.first_run_ticks > 0 {
             self.first_run_ticks

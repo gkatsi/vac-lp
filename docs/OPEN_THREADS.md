@@ -39,19 +39,26 @@ Other queues, not repeated here:
   come from").
 - **Open:** ALGORITHM.md §9.5 text; whether implications belong in
   propagation at all, now that the gain is not merging; why VAC stops so far
-  below the LP optimum on PB06 and PB24 (does `--oracle-directions` close it?).
+  below the LP optimum on PB06 and PB24 (`--oracle-directions` closes most
+  of it on mitre once restarts are uncapped; see the oracle thread below).
 
-### The Farkas oracle lowers bounds without taking a step
-- **Status:** seen 2026-11-07, not investigated.
-- **What:** with `--oracle-directions` at 3·10^9 ticks, domset-mw19-18 falls
-  from 117.53 to 100.80 and domset-mw19-19 from 118.16 to 111.27, though the
-  oracle takes no step on either (3 and 27 calls, all feasible) and uses a
-  small share of the ticks. So calling the oracle changes the trajectory by
-  itself. ba-rdc4-fibo and pb06-30-30-4.5 also drop, but there the oracle
-  uses most of the budget. All four bounds are VeriPB-verified.
-- **Next:** find what a feasible oracle call changes (state reset, θ, the
-  stop) on domset-mw19-18, which solves in 0.1 s.
-- **Evidence:** the pinned bounds in `instances/regression/expected-oracle.tsv`.
+### The Farkas oracle and the tick budgets
+- **Status:** the loss without a step fixed 2026-11-07; two budget questions
+  open.
+- **Fixed:** restarts were budgeted on all ticks, the oracle's included, so a
+  restarted run that called the oracle was abandoned or capped before VAC had
+  used its share. They are now budgeted on the solver's ticks less the
+  oracle's (`runs.rs`, `solver_ticks`). domset-mw19-18/19 and PB06 factor
+  131·277 now stop at the bounds they reach without the oracle; n3div36 rises
+  to 553.47 (VeriPB-verified). `NOTEBOOK.md`, "The oracle and the restart
+  budget".
+- **Open:**
+  - The restart cap (5 × the first run) stops oracle runs that still gain:
+    mitre reaches −67 636 capped and 4 912 uncapped (LP optimum 7 652), in
+    2.4·10^10 ticks of which 97 % are the oracle's.
+  - `--oracle-budget 100` lets the oracle take 99 % of the budget before the
+    first run ends: PB06-30:70 stops at −74.75 against −60.65 for the first
+    run without the oracle and −36.43 with restarts.
 
 ### Learned rows get priority for one pass only
 - **Status:** a loss in restart mode, seen and not fixed.
