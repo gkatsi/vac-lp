@@ -9139,3 +9139,18 @@ On the 13 targets, all VAC-consistent: PB09 5 up (250-8000 −210.53 →
 −204.52), 1 down (250-1000 −206.81 → −208.18), 3 unchanged; PB06 30:70 up by
 about 1, 30:30:0.95 down (−15.18 → −17.63, below `always`). VeriPB verifies
 4 proofs. Corpus sweep against `always`: see below.
+
+Corpus sweep (cluster jobs 3136916 and 3137009, `experiments/2026-11-clause-minimization/compare-deg.py`),
+`step` against `always` in the same task, and against the first sweep's `step`
+(bounds are deterministic; the `always` bounds of the two sweeps are identical):
+
+| corpus | new `step` vs `always`: up / down | ceil up / down | ticks | wall | old `step` vs `always`: up / down | wall | new vs old `step`: up / down |
+|---|---|---|---:|---:|---|---:|---|
+| MaxSAT 2024 (503) | 95 / 55 | 87 / 45 | ×1.11 | ×1.07 | 91 / 60 | ×1.06 | 64 / 22 |
+| PB25 (404) | 60 / 45 | 41 / 21 | ×1.24 | ×1.16 | 53 / 50 | ×1.22 | 58 / 13 |
+| RoundingSat dumps (333) | 48 / 44 | 29 / 23 | ×1.14 | ×1.08 | 43 / 57 | ×1.15 | 48 / 14 |
+
+Finding more rows is better as well as cheaper: 170 bounds up and 49 down
+against the first version. What wall time `step` still costs is mostly not
+minimization (0.2–1.3 % of the profile) but the different, longer trajectory
+the learned rows lead to: the tick ratio is as large as the wall ratio.
