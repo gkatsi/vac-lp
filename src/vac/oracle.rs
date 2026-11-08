@@ -43,6 +43,10 @@ pub struct OracleStats {
     pub discarded: u64,
     pub abandoned: u64,
     pub simplex_iterations: u64,
+    /// The two quantities the ticks charge for HiGHS: matrix entries of the
+    /// LPs handed to it, and simplex iterations × (LP rows + columns).
+    pub lp_entries: u64,
+    pub simplex_work: u64,
     /// Second certificates computed (`--oracle-certificate l1|iis`), and how
     /// many failed, so that the simplex ray was used instead.
     pub refined: u64,
@@ -607,6 +611,8 @@ fn run_lp(
     *spent += cost;
     stats.ticks += cost;
     stats.simplex_iterations += iterations;
+    stats.lp_entries += entries;
+    stats.simplex_work += work;
     if outcome == Outcome::IterationLimit {
         stats.budget_stops += 1;
     }

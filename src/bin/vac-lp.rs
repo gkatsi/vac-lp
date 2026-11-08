@@ -2167,7 +2167,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         {
             let o = &ctx.stats.oracle;
             format!(
-                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{}}}",
+                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"lp_entries\":{},\"simplex_work\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{}}}",
                 o.calls,
                 o.feasible,
                 o.infeasible,
@@ -2178,6 +2178,8 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
                 o.discarded,
                 o.abandoned,
                 o.simplex_iterations,
+                o.lp_entries,
+                o.simplex_work,
                 o.refined,
                 o.refine_fallback,
                 o.ticks,
