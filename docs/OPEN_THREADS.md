@@ -59,6 +59,13 @@ Other queues, not repeated here:
   - `--oracle-budget 100` lets the oracle take 99 % of the budget before the
     first run ends: PB06-30:70 stops at −74.75 against −60.65 for the first
     run without the oracle and −36.43 with restarts.
+  - Tuning sweep (2026-11-08): budget 10 keeps most of budget 100's gains on
+    PB25 and the RS dumps with a p90 run length 6–7× shorter; on MaxSAT 2024
+    the oracle loses as often as it gains. The oracle's ticks are priced
+    about 5× too high against wall time (1.2 against 6.2 ns/tick), so the
+    tick budget starves oracle runs. Next: recalibrate the oracle's tick
+    price, then consider defaulting `--oracle-budget` to 10. `NOTEBOOK.md`,
+    "Tuning the oracle: budget and minimum θ".
 
 ### Learned rows get priority for one pass only
 - **Status:** a loss in restart mode, seen and not fixed.
