@@ -32,10 +32,11 @@ Two consequences bound every use of them:
 we cannot meter. The run stays deterministic: HiGHS's simplex is deterministic
 with one thread, and the oracle charges, per LP, `ORACLE_SETUP_ALPHA` per
 matrix entry plus one tick per `ORACLE_SIMPLEX_ITEMS_PER_TICK` simplex
-iterations × LP rows and columns, from the iteration count HiGHS reports. These
-prices are fitted to HiGHS's wall time on 50 cluster runs, converted to ticks
-at each instance's own ns/tick without the oracle (per-run error 3.4×,
-geometric; `NOTEBOOK.md`, "Recalibrating the oracle's ticks"), and HiGHS
+iterations × matrix entries, from the iteration count HiGHS reports. These
+prices are fitted to HiGHS's wall time per call (`--oracle-call-log`) on 171
+cluster instances, summed per instance and converted to ticks at each
+instance's own ns/tick without the oracle (per-instance error 2.8×, geometric;
+`NOTEBOOK.md`, "A cost model for HiGHS from its calls"), and HiGHS
 dominates such runs. **With the oracle on,
 ticks are not a realistic proxy for CPU time**: compare such runs by wall time,
 and do not use them to calibrate anything else. The prices also set the

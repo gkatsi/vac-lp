@@ -68,8 +68,11 @@ Other queues, not repeated here:
     the oracle's ticks"). At about 10 minutes (1.2·10^11 ticks) the oracle
     gains more and loses less than at 3·10^10, budget 10 about as well as
     100, but 104–149 oracle runs exceed 1 500 s: on some instances HiGHS's
-    time per iteration is ~40× the price (PB07-matrix_5x3_6). Open: a cost
-    model that bounds these, from per-call measurements. `NOTEBOOK.md`,
+    time per iteration is ~40× the price (PB07-matrix_5x3_6). Refitted from
+    per-call timings: iterations × matrix entries (15 per entry, ½ per
+    iteration × entry), 2.8× per instance and at worst 7× under, against 83×
+    before (`NOTEBOOK.md`, "A cost model for HiGHS from its calls"). Open: rerun
+    the 10-minute grid to see whether the tick budget now bounds oracle runs. `NOTEBOOK.md`,
     "The oracle at about 10 minutes". `NOTEBOOK.md`,
     "Tuning the oracle: budget and minimum θ".
 

@@ -9330,3 +9330,40 @@ about 40× what ½ tick per iteration × size charges. So the per-iteration
 cost varies with something other than rows + columns, and the time per tick
 grows as the run goes on (learned rows enlarge the LP). The fit's 3.4× error
 was geometric; this is its tail.
+
+### A cost model for HiGHS from its calls (2026-11-08)
+
+`--oracle-call-log` (Tooling, 37b82cbd) writes one line per LP handed to
+HiGHS: rows, columns, entries, iteration limit, iterations, outcome, and the
+wall time of loading and of running. Cluster job
+`experiments/2026-11-oracle-tuning/calib/deploy-calls.sh` (EPYC 9754,
+3·10^10 ticks, budget 100): the 162 instances killed in the 10-minute run and
+161 others where the oracle took over 30 % of the ticks; 17 045 calls. Loading
+is negligible (PB07-matrix_5x3_6: 0.025 s of 20 s). HiGHS presolve is off, so
+the logged sizes are the sizes it iterates on.
+
+A fit per call is dominated by thousands of small calls and underprices the
+large ones 20–40× per instance; what a budget needs is the total, so the
+models are fitted to each instance's summed HiGHS time in its own solver
+ticks, on log error (171 instances with over 10^6 ticks of HiGHS):
+
+| model | prices | error (geometric) | p10 | p90 | worst under |
+|---|---|---:|---:|---:|---:|
+| entries + iterations × (rows + columns), as fitted before | 60, ½ | | | 13.5 | 83× |
+| entries + iterations × (rows + columns), refitted | 140, 1.5 | 3.3× | 0.12 | 4.6 | 29× |
+| entries + iterations × entries | 15, ½ | 2.8× | 0.13 | 3.7 | 7× |
+| entries + iterations × entries^0.8 | 28, 7 | 2.7× | 0.13 | 3.9 | 5.9× |
+| (call, iterations, rows and columns separately, √, ^1.5) | | 3.0–4.4× | | | 23–30× |
+
+(ratio = HiGHS's time / charge). Kept iterations × entries at 15 per entry
+and ½ per iteration × entry: the exponent buys little. Fitting nanoseconds
+instead of ticks gives the same 2.8×, so the spread is HiGHS's own, not the
+conversion. The overpriced end (up to 50×) is one or a few calls on LPs of
+1.8–2.3 M rows and columns (switching-activity, synplicate, metro), where the
+dual simplex is hyper-sparse; overpricing only stops the oracle sooner there.
+The underpriced end (5–8×) is RS dumps and PB06-f1000 with hundreds of
+mid-sized calls. These nodes ran the solver at 5–20 ns/tick (median 12).
+
+Oracle manifest re-pinned: pb06-30-30-4.5 4.84 → 3.51, ba-rdc4-fibo
+−78 204 → −78 630 (both VeriPB-verified; HiGHS now costs more of the same
+budget). Without the oracle nothing changes.

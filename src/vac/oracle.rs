@@ -44,7 +44,7 @@ pub struct OracleStats {
     pub abandoned: u64,
     pub simplex_iterations: u64,
     /// The two quantities the ticks charge for HiGHS: matrix entries of the
-    /// LPs handed to it, and simplex iterations × (LP rows + columns).
+    /// LPs handed to it, and simplex iterations × matrix entries.
     pub lp_entries: u64,
     pub simplex_work: u64,
     /// Second certificates computed (`--oracle-certificate l1|iis`), and how
@@ -405,7 +405,7 @@ impl Oracle {
     ///
     /// HiGHS's deletion filter solves an LP per row it tries to drop, and
     /// reports no iteration count; it is priced as one simplex iteration per
-    /// row of the ray it starts from and row and column of the LP, a guess.
+    /// row of the ray it starts from and matrix entry of the LP, a guess.
     #[cfg(feature = "highs")]
     fn irreducible_certificate(
         &mut self,
@@ -419,7 +419,7 @@ impl Oracle {
         let lp = &self.lp;
         // Already done inside HiGHS, so not limited by the budget, only charged.
         let support = self.ray.iter().filter(|y| **y != 0.0).count() as u64;
-        let work = support * (lp.row_lower.len() + lp.col_lower.len()) as u64;
+        let work = support * lp.value.len() as u64;
         charge_span!(
             ticks,
             oracle_simplex_ticks(work),
@@ -571,8 +571,8 @@ impl Oracle {
 }
 
 /// Hand `lp` to HiGHS under the budget `left` (ticks; `None`: no limit) and
-/// charge for it: loading per matrix entry, then per simplex iteration and LP
-/// row or column. The iteration limit is what the budget leaves after
+/// charge for it: loading per matrix entry, then per simplex iteration and
+/// matrix entry. The iteration limit is what the budget leaves after
 /// loading. `None` if the budget cannot pay for loading the LP.
 #[cfg(feature = "highs")]
 fn run_lp(
@@ -590,7 +590,7 @@ fn run_lp(
         ORACLE_SETUP_ALPHA, ORACLE_SIMPLEX_ITEMS_PER_TICK, oracle_simplex_ticks,
     };
     let entries = lp.value.len() as u64;
-    let size = (lp.row_lower.len() + lp.col_lower.len()).max(1) as u64;
+    let size = entries.max(1);
     let setup = ORACLE_SETUP_ALPHA * entries;
     lp.iteration_limit = match left {
         None => None,

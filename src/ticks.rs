@@ -506,16 +506,19 @@ pub mod costs {
     /// Each LP handed to HiGHS: α per matrix entry, for loading, scaling and
     /// the first factorization. With `ORACLE_SIMPLEX_ITEMS_PER_TICK`, a
     /// deterministic guess at HiGHS's time, not a measurement of our code:
-    /// fitted to HiGHS's wall time on 50 oracle runs on the cluster, each
-    /// converted to ticks at its instance's ns/tick without the oracle
-    /// (per-run error 3.4×, geometric; `NOTEBOOK.md`, "Recalibrating the
-    /// oracle's ticks"). Ticks are realistic only with the oracle off
+    /// fitted to HiGHS's wall time per call (`--oracle-call-log`) on 171
+    /// instances on the cluster, summed per instance and converted to ticks
+    /// at the instance's ns/tick without the oracle (per-instance error 2.8×,
+    /// geometric, at worst 7× under; `NOTEBOOK.md`, "A cost model for HiGHS
+    /// from its calls"). Ticks are realistic only with the oracle off
     /// (`docs/TICKS.md`).
-    pub const ORACLE_SETUP_ALPHA: u64 = 60;
-    /// HiGHS's simplex: one tick per this many (iteration × LP row or
-    /// column), rounded up. See `ORACLE_SETUP_ALPHA`.
+    pub const ORACLE_SETUP_ALPHA: u64 = 15;
+    /// HiGHS's simplex: one tick per this many (iteration × matrix entry),
+    /// rounded up. Per entry rather than per row and column: an iteration's
+    /// cost follows the matrix, and rows + columns underprice dense LPs up
+    /// to 29×. See `ORACLE_SETUP_ALPHA`.
     pub const ORACLE_SIMPLEX_ITEMS_PER_TICK: u64 = 2;
-    /// Ticks for `work` simplex items (iteration × LP row or column).
+    /// Ticks for `work` simplex items (iteration × matrix entry).
     pub const fn oracle_simplex_ticks(work: u64) -> u64 {
         work.div_ceil(ORACLE_SIMPLEX_ITEMS_PER_TICK)
     }
