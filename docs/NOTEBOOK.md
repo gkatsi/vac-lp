@@ -9412,3 +9412,53 @@ enough to give a rate) have a `none` rate that puts the full budget under
 1 000 s; they are the tail of the 2–4× above (judgment-aggregation, RBAC,
 PB24 maxcut). To compare configurations without kills, give the next grid
 a wall limit of about 3 000 s per configuration or half the budget.
+
+### HiGHS against vac-lp, with and without the oracle and cuts, on one node (2026-11-08)
+
+Job `oracle-highs-20261108-194653-f2b36bc4` (`vac-highs.sh`, f2b36bc4 tree,
+oracle binary 572fce6d): on each of the 923 MaxSAT 2024 and PB25 instances,
+HiGHS dual simplex on the LP relaxation (presolve on and off, one thread),
+then vac-lp with cuts off (`off`) or `--cut-mode always` (`none`), each with
+and without the oracle at budget 10 (`q10off`, `q10`). Every run had
+1.2·10^11 ticks or 1 800 s; all on EPYC 9754
+(`experiments/2026-11-oracle-tuning/same-node.py`). The LP optimum is HiGHS's
+objective; HiGHS's time is the faster presolve setting that reached it. HiGHS
+reached it on 883 instances (no optimum on 40: 25 time-outs with presolve,
+8 infeasible relaxations, the rest failures).
+
+On the 883, bound against the LP optimum (above after rounding both up in
+brackets) and wall time over HiGHS's:
+
+| config | no bound | above | at | below | gap below, median | time median | p90 | p99 | max | faster |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| off | 0 | 2 (0) | 481 | 400 | 0.034 | 0.0017 | 0.082 | 0.80 | 5.7 | 875 |
+| none | 0 | 343 (312) | 339 | 201 | 0.078 | 0.0030 | 0.22 | 3.9 | 28 | 851 |
+| q10off | 10 | 2 (0) | 527 | 344 | 0.018 | 0.0067 | 0.68 | 8.8 | 31 | 817 |
+| q10 | 30 | 389 (350) | 347 | 117 | 0.058 | 0.012 | 1.8 | 20 | 80 | 752 |
+
+(Gap is relative to max(1, |LP optimum|). "No bound" is a run killed at
+1 800 s.) By corpus, q10 is below the optimum on 14 of 481 MaxSAT instances
+(30 for `none`) and on 103 of 402 PB25 (171).
+
+- **Without the oracle vac-lp is far faster than HiGHS:** median 1/600 of its
+  time without cuts, 1/330 with; slower on 8 instances without cuts (at worst
+  5.7×). But without cuts it stops below the LP optimum on 400 of 883.
+- **Without cuts the oracle rarely closes that gap.** `off` → `q10off`: 46 of
+  the 400 reach the optimum (at a median 0.003 of HiGHS's time, at worst
+  1.3×); 344 stay below, though the median gap halves (0.034 → 0.018); 10 are
+  killed. The oracle runs that stay below take a median 0.027 of HiGHS's time
+  but 2.7× at p90, so on these instances HiGHS gives the LP optimum sooner
+  than the oracle gets near it.
+- **With cuts it does more.** `none` → `q10`: of the 201 below the optimum, 52
+  end above it and 10 at it (median 0.08 of HiGHS's time, p90 0.9); 115 stay
+  below and 24 are killed. Of the 343 already above, 6 are killed and 2 drop
+  below. Two `at` instances go above.
+- **Cuts are what beats the LP relaxation:** 343 (`none`) and 389 (`q10`)
+  bounds exceed the LP optimum, 312 and 350 after rounding up; HiGHS's LP
+  solve cannot give those.
+
+So against an LP solver: vac-lp without the oracle is two to three orders of
+magnitude faster at the median but often below the optimum; the oracle at
+budget 10 buys 46 optima without cuts and 62 with, and makes the slowest 10 %
+of runs slower than HiGHS (0.7× → p90 1.8× with cuts). HiGHS's own LP is the
+cheaper way to the LP optimum on the instances the oracle does not close.

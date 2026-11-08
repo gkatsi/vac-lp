@@ -75,7 +75,12 @@ Other queues, not repeated here:
     minutes: oracle ns/tick over the solver's is now 0.7 geometric, at worst
     6.6× (was 28×); killed runs 104 → 64 (q10), 149 → 113 (q100), most because
     1.2·10^11 ticks exceeds 1 500 s at those instances' own rate. The budget
-    now bounds HiGHS about as well as it bounds the solver. Open: whether the
+    now bounds HiGHS about as well as it bounds the solver. Against HiGHS on
+    the same node (`NOTEBOOK.md`, "HiGHS against vac-lp, with and without the
+    oracle and cuts, on one node"): without cuts the oracle brings 46 of the
+    400 instances below the LP optimum to it and leaves 344 below, and on those
+    HiGHS reaches the optimum sooner at p90; with cuts it lifts 62 of 201, and
+    its p90 time is 1.8× HiGHS's (vac-lp without it: 0.2×). Open: whether the
     oracle earns a place (q10: +93/−28 MaxSAT, +126/−10 PB25, +100/−7 RS dumps,
     at 5× the wall time). `NOTEBOOK.md`, "The oracle at about 10 minutes, with
     HiGHS priced per entry", "The oracle at about 10 minutes". `NOTEBOOK.md`,
