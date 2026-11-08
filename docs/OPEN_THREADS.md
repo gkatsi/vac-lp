@@ -122,6 +122,18 @@ Other queues, not repeated here:
   large-coefficient reason in the conflict. Small-coefficient corpora
   (MaxSAT, WCSP) cannot hit it.
 
+### A Lagrangian step as a direction
+- **Status:** idea, unmeasured (2026-11-08).
+- **What:** the reduced costs and row multipliers define a reformulation of
+  the instance. One iteration of a Lagrangian method on it (relax the rows,
+  minimize over the box at the current multipliers, take the subgradient,
+  i.e. the rows' violations at that minimizer) gives a direction in the
+  multipliers. If it improves the bound, follow it; if not, it is no worse
+  than the random perturbations used now to leave a fixpoint.
+- **Note:** at a fixpoint many reduced costs are 0, so the minimizer and the
+  subgradient depend on how ties are broken; that choice is the design
+  question.
+
 ### Lowering a multiplier ("two-sided F∅IC")
 - **Status:** idea, unmeasured.
 - **What:** after the knapsack-dual fix, almost every row the Farkas oracle
