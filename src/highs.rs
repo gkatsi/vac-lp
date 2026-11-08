@@ -5,7 +5,63 @@
 //! The ray is floating point. Nothing in the solver trusts it: the caller
 //! rounds it, rebuilds the direction exactly and checks it like any other.
 
+use std::cell::Cell;
 use std::ffi::{CStr, c_char, c_void};
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::sync::Mutex;
+use std::time::Instant;
+
+/// Tooling (`--oracle-call-log`): where to write one line per LP the oracle
+/// hands to HiGHS, with the wall time HiGHS took, for fitting the oracle's
+/// tick prices (`docs/TICKS.md`). Off unless the binary sets it; wall times
+/// never reach the solver.
+static CALL_LOG: Mutex<Option<BufWriter<File>>> = Mutex::new(None);
+
+thread_local! {
+    /// Wall time of the last `solve`, loading and running (ns), while the
+    /// call log is on.
+    static LAST_NS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// Start the call log at `path`, with its header line.
+pub fn set_call_log(path: &str) -> io::Result<()> {
+    let mut w = BufWriter::new(File::create(path)?);
+    writeln!(
+        w,
+        "solver_ticks\trows\tcols\tentries\titeration_limit\titerations\toutcome\tload_ns\trun_ns"
+    )?;
+    *CALL_LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
+    Ok(())
+}
+
+/// Write the pending lines of the call log.
+pub fn flush_call_log() {
+    if let Some(w) = CALL_LOG.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let _ = w.flush();
+    }
+}
+
+fn call_log_on() -> bool {
+    CALL_LOG.lock().map(|g| g.is_some()).unwrap_or(false)
+}
+
+/// Append a line for the LP just solved, if the call log is on.
+pub fn log_call(lp: &FeasibilityLp, solver_ticks: u64, iterations: u64, outcome: Outcome) {
+    let mut guard = CALL_LOG.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(w) = guard.as_mut() else { return };
+    let (load, run) = LAST_NS.with(Cell::get);
+    let _ = writeln!(
+        w,
+        "{solver_ticks}\t{}\t{}\t{}\t{}\t{iterations}\t{outcome:?}\t{load}\t{run}",
+        lp.row_lower.len(),
+        lp.col_lower.len(),
+        lp.value.len(),
+        lp.iteration_limit.map_or(-1, |l| l as i64),
+    );
+    // Flushed per line: the runs worth logging are often the ones killed.
+    let _ = w.flush();
+}
 
 type HighsInt = i32;
 
@@ -170,6 +226,8 @@ pub fn solve(lp: &FeasibilityLp, out: &mut Vec<f64>, iis: Option<&mut Vec<i32>>)
             let limit = limit.min(HighsInt::MAX as u64) as HighsInt;
             Highs_setIntOptionValue(h, opt(c"simplex_iteration_limit"), limit);
         }
+        let timing = call_log_on();
+        let start = timing.then(Instant::now);
         Highs_passLp(
             h,
             num_col as HighsInt,
@@ -191,7 +249,12 @@ pub fn solve(lp: &FeasibilityLp, out: &mut Vec<f64>, iis: Option<&mut Vec<i32>>)
             lp.index.as_ptr(),
             lp.value.as_ptr(),
         );
+        let loaded = timing.then(Instant::now);
         Highs_run(h);
+        if let (Some(start), Some(loaded)) = (start, loaded) {
+            let ns = |d: std::time::Duration| d.as_nanos() as u64;
+            LAST_NS.with(|c| c.set((ns(loaded - start), ns(loaded.elapsed()))));
+        }
         let mut iterations: HighsInt = 0;
         Highs_getIntInfoValue(h, opt(c"simplex_iteration_count"), &mut iterations);
         let outcome = match Highs_getModelStatus(h) {

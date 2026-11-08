@@ -1174,6 +1174,20 @@ fn main() {
                     }
                 };
             }
+            "--oracle-call-log" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    eprintln!("error: --oracle-call-log requires a path");
+                    process::exit(1);
+                };
+                #[cfg(feature = "highs")]
+                if let Err(e) = vac_lp::highs::set_call_log(path) {
+                    eprintln!("error: --oracle-call-log {path}: {e}");
+                    process::exit(1);
+                }
+                #[cfg(not(feature = "highs"))]
+                let _ = path;
+            }
             "--oracle-certificate" => {
                 i += 1;
                 oracle.certificate = match args.get(i).map(String::as_str) {
@@ -1418,6 +1432,8 @@ fn main() {
             eprintln!(
                 "  --oracle-budget <q>|none  Oracle ticks at most q times the rest (default 100)"
             );
+            eprintln!("  --oracle-call-log <path>  Tooling: one line per LP handed to HiGHS, with");
+            eprintln!("                        its size, iterations and wall time (for pricing)");
             eprintln!("  --oracle-certificate ray|l1|iis  The oracle's direction: the simplex ray");
             eprintln!("                        (default), a least-L1 certificate, or the");
             eprintln!("                        certificate of an irreducible infeasible subset");
@@ -2051,6 +2067,8 @@ fn main() {
             print_json(&json);
         }
     }
+    #[cfg(feature = "highs")]
+    vac_lp::highs::flush_call_log();
 }
 
 struct JsonOutputContext<'a> {

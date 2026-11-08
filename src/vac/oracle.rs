@@ -601,6 +601,12 @@ fn run_lp(
         Some(l) => Some(((l - setup).saturating_mul(ORACLE_SIMPLEX_ITEMS_PER_TICK) / size).max(1)),
     };
     let (outcome, iterations) = solve(lp, out, iis);
+    crate::highs::log_call(
+        lp,
+        ticks.elapsed().saturating_sub(*spent),
+        iterations,
+        outcome,
+    );
     let work = iterations * size;
     charge_span!(ticks, setup, "oracle_setup", items = entries);
     charge_span!(

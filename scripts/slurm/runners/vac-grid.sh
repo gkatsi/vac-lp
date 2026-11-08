@@ -10,7 +10,8 @@
 #   runner.sh INSTANCE OUTDIR      (BIN_DIR, TIME_LIMIT from deploy.sh)
 # Each configuration gets CONFIG_LIMIT seconds (default: TIME_LIMIT split
 # evenly), so give deploy.sh --time-limit = (configurations + 1) * CONFIG_LIMIT.
-# Extra vac-lp arguments for every run: VACLP_ARGS. A configuration already
+# Extra vac-lp arguments for every run: VACLP_ARGS. In flags, @OUT@ becomes
+# OUTDIR and @ID@ the configuration id (e.g. --oracle-call-log @OUT@/@ID@.tsv). A configuration already
 # in results.tsv is skipped, so a rerun of OUTDIR resumes.
 # Before the first configuration, a warm-up run of it is made and discarded:
 # the first run on an instance is otherwise 6-8% slower, which biases any
@@ -33,6 +34,7 @@ while IFS= read -r line; do
   id=$(cut -sf1 <<<"$line") flags=$(cut -sf2 <<<"$line") bin=$(cut -sf3 <<<"$line")
   [[ -z "$id" || "$id" == \#* ]] && continue
   grep -q "^$id	" "$out/results.tsv" 2>/dev/null && continue
+  flags=${flags//@OUT@/$out} flags=${flags//@ID@/$id}
   read -r -a f <<<"$flags"
   if [[ "$warmup" == 1 ]]; then
     warmup=0
