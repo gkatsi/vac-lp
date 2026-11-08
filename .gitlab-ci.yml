@@ -173,7 +173,7 @@ dyadic-soundness:
 oracle:
   stage: regression
   before_script:
-    - apt-get update -qq && apt-get install -y -qq g++ cmake git-lfs xz-utils
+    - apt-get update -qq && apt-get install -y -qq g++ cmake git-lfs xz-utils libboost-dev
     - rustup component add clippy
     - git lfs install
     - git lfs pull

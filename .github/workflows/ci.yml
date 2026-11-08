@@ -242,7 +242,7 @@ jobs:
     container: rust:1.98.0
     steps:
       # git-lfs must be in the container before checkout can pull LFS objects.
-      - run: apt-get update -qq && apt-get install -y -qq g++ cmake git-lfs xz-utils
+      - run: apt-get update -qq && apt-get install -y -qq g++ cmake git-lfs xz-utils libboost-dev
       - uses: actions/checkout@v4
         with:
           lfs: true
