@@ -65,9 +65,12 @@ Other queues, not repeated here:
     about 5× too high against wall time (1.2 against 6.2 ns/tick), so the
     tick budget starves oracle runs. Recalibrated 2026-11-08 (60 per entry,
     ½ per iteration × size; error 11× → 3.4×, `NOTEBOOK.md`, "Recalibrating
-    the oracle's ticks"); a rerun at about 10 minutes (1.2·10^11 ticks) is
-    under way to see whether the short budget flattered the oracle. Then
-    consider defaulting `--oracle-budget` to 10. `NOTEBOOK.md`,
+    the oracle's ticks"). At about 10 minutes (1.2·10^11 ticks) the oracle
+    gains more and loses less than at 3·10^10, budget 10 about as well as
+    100, but 104–149 oracle runs exceed 1 500 s: on some instances HiGHS's
+    time per iteration is ~40× the price (PB07-matrix_5x3_6). Open: a cost
+    model that bounds these, from per-call measurements. `NOTEBOOK.md`,
+    "The oracle at about 10 minutes". `NOTEBOOK.md`,
     "Tuning the oracle: budget and minimum θ".
 
 ### Learned rows get priority for one pass only

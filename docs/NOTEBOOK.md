@@ -9296,3 +9296,37 @@ solver's own spread across instances.
 Oracle manifest re-pinned: pb06-30-30-4.5 rises from −1.27 to 4.84
 (VeriPB-verified), ba-rdc4-fibo from −79 453 to −78 204 (VeriPB-verified);
 the other six are unchanged. Without the oracle nothing changes.
+
+### The oracle at about 10 minutes (2026-11-08)
+
+The tuning grid again at 1.2·10^11 ticks (3·10^10 took a median 160 s), with
+the recalibrated prices (7367b9d5), 1 500 s per configuration
+(`experiments/2026-11-oracle-tuning/deploy-long.sh`). "Killed" runs hit the
+1 500 s limit and return no bound; they are not in the up/down counts.
+
+| corpus | config | up | down | wall gm | p90 | budget | killed |
+|---|---|---:|---:|---:|---:|---:|---:|
+| MaxSAT 2024 | none | | | 1 | 1 | 4 | 2 |
+| | q100 | 84 | 21 | 16.5 | 276 | 14 | 73 |
+| | q10 | 85 | 23 | 6.5 | 39 | 11 | 48 |
+| PB25 | none | | | 1 | 1 | 10 | 0 |
+| | q100 | 134 | 7 | 7.6 | 212 | 6 | 45 |
+| | q10 | 124 | 7 | 5.5 | 45 | 9 | 33 |
+| RS dumps | none | | | 1 | 1 | 4 | 0 |
+| | q100 | 99 | 8 | 6.3 | 119 | 4 | 34 |
+| | q10 | 102 | 5 | 6.0 | 82 | 2 | 26 |
+
+The short budget did not flatter the oracle; it starved it. Without the
+oracle nearly every run now converges inside the budget, and most of the
+short run's losses go (MaxSAT at budget 100: 120 down → 21). Budget 10 gains
+about as much as 100 at a shorter median and tail.
+
+But the tick budget does not bound oracle runs: 104 (q10) and 149 (q100)
+runs exceed 1 500 s, some on instances that take 0.1 s without the oracle.
+PB07-matrix_5x3_6 at q10, locally: 10^9 ticks in 20 s and 4·10^9 in 123 s
+(about 20–30 ns/tick, against about 1 locally for the solver), 80 LPs of
+about 26 000 rows and columns, 3 100 iterations each, 0.5 ms per iteration:
+about 40× what ½ tick per iteration × size charges. So the per-iteration
+cost varies with something other than rows + columns, and the time per tick
+grows as the run goes on (learned rows enlarge the LP). The fit's 3.4× error
+was geometric; this is its tail.
