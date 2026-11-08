@@ -9218,3 +9218,52 @@ this. Left open: on mitre the cap still stops restarts that gain (uncapped,
 9 restarts reach 4 912 in 2.4·10^10 ticks, 97 % of them the oracle's), and on
 PB06-30:70 the oracle's budget of 100 × the solver's takes 99 % of the ticks
 before the first run ends (the first run alone reaches −60.65 without it).
+
+### Tuning the oracle: budget and minimum θ (2026-11-08)
+
+Cluster grid (`experiments/2026-11-oracle-tuning`, commit 8236d760,
+EPYC 9754 only, `--cut-mode always`, 3·10^10 ticks, 300 s per
+configuration): no oracle against `--oracle-budget` 100 and 10, each with
+`--oracle-min-theta` 2⁻¹⁰ (default) and 2⁻⁴. Bounds against no oracle; ticks
+and wall time as ratios to the run without the oracle on the same instance
+(same node), geometric mean and 90th percentile; "budget" counts runs that
+stopped on the tick budget.
+
+| corpus | config | up | down | ⌈⌉+ | ⌈⌉− | ticks gm | p90 | wall gm | p90 | wall sum (s) | budget | killed |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| MaxSAT 2024 (510) | none | | | | | 1 | 1 | 1 | 1 | 8 753 | 32 | 0 |
+| | q100 | 74 | 120 | 73 | 115 | 29.0 | 101 | 4.14 | 25.1 | 9 081 | 163 | 2 |
+| | q10 | 67 | 70 | 64 | 64 | 8.1 | 11.0 | 2.00 | 3.6 | 9 055 | 81 | 1 |
+| | q100t4 | 74 | 120 | 73 | 114 | 28.7 | 101 | 4.07 | 23.9 | 9 333 | 163 | 2 |
+| | q10t4 | 65 | 70 | 65 | 62 | 8.1 | 11.0 | 1.98 | 3.8 | 9 243 | 79 | 1 |
+| PB25 (413) | none | | | | | 1 | 1 | 1 | 1 | 6 194 | 9 | 6 |
+| | q100 | 120 | 23 | 116 | 17 | 16.4 | 102 | 4.59 | 43.6 | 9 518 | 65 | 25 |
+| | q10 | 106 | 16 | 100 | 12 | 6.4 | 11.9 | 2.14 | 6.0 | 6 756 | 31 | 15 |
+| | q100t4 | 121 | 19 | 117 | 15 | 15.2 | 101 | 4.27 | 37.4 | 8 697 | 58 | 27 |
+| | q10t4 | 104 | 15 | 100 | 11 | 6.2 | 11.7 | 2.09 | 6.2 | 7 739 | 29 | 13 |
+| RS dumps (336) | none | | | | | 1 | 1 | 1 | 1 | 3 109 | 6 | 2 |
+| | q100 | 105 | 17 | 101 | 14 | 15.5 | 107 | 5.27 | 57.0 | 7 968 | 56 | 13 |
+| | q10 | 86 | 17 | 81 | 11 | 6.4 | 12.7 | 2.41 | 11.3 | 5 107 | 30 | 7 |
+| | q100t4 | 106 | 17 | 101 | 15 | 14.6 | 128 | 5.06 | 73.9 | 7 940 | 43 | 13 |
+| | q10t4 | 85 | 15 | 81 | 8 | 6.2 | 12.3 | 2.36 | 10.8 | 5 388 | 23 | 7 |
+
+- **The oracle takes almost all the ticks.** Its median share of a run's
+  ticks is 0.99 / 0.95 / 0.94 at budget 100 and 0.90 at budget 10. Most
+  losses are runs that the oracle drove into the tick budget (MaxSAT q100:
+  80 of 120 downs; q10: 31 of 70).
+- **Oracle ticks are overpriced about 5×.** Median 6.2 ns/tick for runs
+  without the oracle, 1.2 ns/tick for runs where the oracle has over 90 % of
+  the ticks. So the tick ratios (29× at q100) overstate the wall-time cost
+  (4×), and the 3·10^10 budget cuts oracle runs short in wall time.
+- **Budget 10 against 100.** On PB25 and the RS dumps it keeps 85–90 % of the
+  gains (106 vs 120, 86 vs 105 up) with half the wall time at the geometric
+  mean and a tail 6–7× shorter (p90 6.0 vs 43.6, 11.3 vs 57.0). On MaxSAT the
+  oracle loses more than it gains at 100 (74 up, 120 down) and is even at 10.
+- **Minimum θ 2⁻⁴ is a wash**: within a few instances of 2⁻¹⁰ on bounds,
+  slightly fewer budget stops, no consistent change in time.
+- **Killed runs** (300 s) are mostly at budget 100 on PB25 (25 against 6
+  without the oracle).
+
+Not adopted as a default (the oracle stays opt-in). If it is used,
+`--oracle-budget 10` is the better setting. Recalibrating the oracle's tick
+price would let the tick budget compare it fairly.
