@@ -9367,3 +9367,48 @@ mid-sized calls. These nodes ran the solver at 5–20 ns/tick (median 12).
 Oracle manifest re-pinned: pb06-30-30-4.5 4.84 → 3.51, ba-rdc4-fibo
 −78 204 → −78 630 (both VeriPB-verified; HiGHS now costs more of the same
 budget). Without the oracle nothing changes.
+
+### The oracle at about 10 minutes, with HiGHS priced per entry (2026-11-08)
+
+The 10-minute grid of "The oracle at about 10 minutes" rerun with the prices
+of "A cost model for HiGHS from its calls" (572fce6d), same corpora, nodes
+(EPYC 9754) and 1 500 s per configuration
+(`experiments/2026-11-oracle-tuning/results-long-v2.txt`; old prices in
+brackets):
+
+| corpus | config | up | down | wall gm | p90 | budget | killed |
+|---|---|---:|---:|---:|---:|---:|---:|
+| MaxSAT 2024 | none | | | 1 | 1 | 3 | 3 (2) |
+| | q100 | 87 (84) | 31 (21) | 13.4 (16.5) | 135 (276) | 34 | 51 (73) |
+| | q10 | 93 (85) | 28 (23) | 5.6 (6.5) | 21 (39) | 22 | 28 (48) |
+| PB25 | none | | | 1 | 1 | 9 | 1 (0) |
+| | q100 | 136 (134) | 11 (7) | 7.2 (7.6) | 146 (212) | 14 | 35 (45) |
+| | q10 | 126 (124) | 10 (7) | 4.7 (5.5) | 33 (45) | 10 | 18 (33) |
+| RS dumps | none | | | 1 | 1 | 3 | 1 (0) |
+| | q100 | 105 (99) | 9 (8) | 6.6 (6.3) | 101 (119) | 12 | 27 (34) |
+| | q10 | 100 (102) | 7 (5) | 5.0 (6.0) | 46 (82) | 5 | 18 (26) |
+
+Killed oracle runs: 104 → 64 at budget 10, 149 → 113 at budget 100; the
+wall-time tails halve. More runs now stop on the budget, and the extra
+losses are mostly among them (the oracle takes ticks VAC would have used).
+
+How well the budget bounds HiGHS, read directly: an oracle run's ns/tick over
+the `none` run's on the same instance and node (`rate.py`; runs over 10^8
+ticks and 1 s; >1 means the oracle is underpriced):
+
+| prices | config | gm | p90 | p99 | worst |
+|---|---|---:|---:|---:|---:|
+| old (7367b9d5) | q10 | 0.98 | 4.2 | 8.7 | 28 |
+| | q100 | 1.06 | 4.3 | 11.8 | 18 |
+| new (572fce6d) | q10 | 0.71 | 2.1 | 3.7 | 6.6 |
+| | q100 | 0.58 | 2.0 | 4.1 | 5.0 |
+
+So the tick budget now bounds oracle runs to within the solver's own
+cross-instance spread (about 3×). Most of the remaining kills are not the
+oracle's: these instances run at 9–22 ns/tick without it, so 1.2·10^11 ticks
+would take 1 000–2 700 s and a run that uses its budget cannot fit in
+1 500 s. 24 of the 58 killed q10 runs (on instances where `none` ran long
+enough to give a rate) have a `none` rate that puts the full budget under
+1 000 s; they are the tail of the 2–4× above (judgment-aggregation, RBAC,
+PB24 maxcut). To compare configurations without kills, give the next grid
+a wall limit of about 3 000 s per configuration or half the budget.

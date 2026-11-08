@@ -71,9 +71,14 @@ Other queues, not repeated here:
     time per iteration is ~40× the price (PB07-matrix_5x3_6). Refitted from
     per-call timings: iterations × matrix entries (15 per entry, ½ per
     iteration × entry), 2.8× per instance and at worst 7× under, against 83×
-    before (`NOTEBOOK.md`, "A cost model for HiGHS from its calls"). Open: rerun
-    the 10-minute grid to see whether the tick budget now bounds oracle runs. `NOTEBOOK.md`,
-    "The oracle at about 10 minutes". `NOTEBOOK.md`,
+    before (`NOTEBOOK.md`, "A cost model for HiGHS from its calls"). Rerun at 10
+    minutes: oracle ns/tick over the solver's is now 0.7 geometric, at worst
+    6.6× (was 28×); killed runs 104 → 64 (q10), 149 → 113 (q100), most because
+    1.2·10^11 ticks exceeds 1 500 s at those instances' own rate. The budget
+    now bounds HiGHS about as well as it bounds the solver. Open: whether the
+    oracle earns a place (q10: +93/−28 MaxSAT, +126/−10 PB25, +100/−7 RS dumps,
+    at 5× the wall time). `NOTEBOOK.md`, "The oracle at about 10 minutes, with
+    HiGHS priced per entry", "The oracle at about 10 minutes". `NOTEBOOK.md`,
     "Tuning the oracle: budget and minimum θ".
 
 ### Learned rows get priority for one pass only
