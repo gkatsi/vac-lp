@@ -3,11 +3,11 @@
 # Columns as in expected.tsv. af-synthesis, judgment-aggregation and problem.lp
 # are left out for time (33 s to over 2 min). On domset-mw19-18/19 the oracle
 # takes no step and the bounds equal those without it.
-ba-rdc4-fibo.lp.xz	budget-exhausted	-174718387264034143	2199023255552	--oracle-directions --tick-budget 3000000000
+ba-rdc4-fibo.lp.xz	budget-exhausted	-171973122381159647	2199023255552	--oracle-directions --tick-budget 3000000000
 domset-mw19-18.lp.xz	VAC-consistent	8468989555981151531	72057594037927936	--oracle-directions --tick-budget 3000000000
 domset-mw19-19.lp.xz	VAC-consistent	8514353952842759509	72057594037927936	--oracle-directions --tick-budget 3000000000
 n3div36.lp.xz	VAC-consistent	1246296126792027079	2251799813685248	--oracle-directions --tick-budget 3000000000
-pb06-30-30-4.5.lp.xz	budget-exhausted	-2800307986837	2199023255552	--oracle-directions --tick-budget 3000000000
+pb06-30-30-4.5.lp.xz	budget-exhausted	42576760083547	8796093022208	--oracle-directions --tick-budget 3000000000
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6253711325	8388608	--oracle-directions --tick-budget 3000000000
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	952860935	524288	--oracle-directions --tick-budget 3000000000
 very-long-running.lp.xz	VAC-consistent	30566	1	--oracle-directions --tick-budget 3000000000

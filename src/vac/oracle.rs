@@ -415,19 +415,19 @@ impl Oracle {
     ) {
         use crate::charge_span;
         use crate::highs::Outcome;
-        use crate::ticks::costs::ORACLE_SIMPLEX_ALPHA;
+        use crate::ticks::costs::oracle_simplex_ticks;
         let lp = &self.lp;
         // Already done inside HiGHS, so not limited by the budget, only charged.
         let support = self.ray.iter().filter(|y| **y != 0.0).count() as u64;
         let work = support * (lp.row_lower.len() + lp.col_lower.len()) as u64;
         charge_span!(
             ticks,
-            ORACLE_SIMPLEX_ALPHA * work,
+            oracle_simplex_ticks(work),
             "oracle_iis",
             items = work
         );
-        self.spent += ORACLE_SIMPLEX_ALPHA * work;
-        stats.ticks += ORACLE_SIMPLEX_ALPHA * work;
+        self.spent += oracle_simplex_ticks(work);
+        stats.ticks += oracle_simplex_ticks(work);
         let left = self.budget_left(opts, ticks);
         stats.refined += 1;
         if self.iis.is_empty() {
@@ -586,7 +586,9 @@ fn run_lp(
 ) -> Option<crate::highs::Outcome> {
     use crate::charge_span;
     use crate::highs::{Outcome, solve};
-    use crate::ticks::costs::{ORACLE_SETUP_ALPHA, ORACLE_SIMPLEX_ALPHA};
+    use crate::ticks::costs::{
+        ORACLE_SETUP_ALPHA, ORACLE_SIMPLEX_ITEMS_PER_TICK, oracle_simplex_ticks,
+    };
     let entries = lp.value.len() as u64;
     let size = (lp.row_lower.len() + lp.col_lower.len()).max(1) as u64;
     let setup = ORACLE_SETUP_ALPHA * entries;
@@ -596,18 +598,18 @@ fn run_lp(
             stats.budget_skips += 1;
             return None;
         }
-        Some(l) => Some(((l - setup) / (ORACLE_SIMPLEX_ALPHA * size)).max(1)),
+        Some(l) => Some(((l - setup).saturating_mul(ORACLE_SIMPLEX_ITEMS_PER_TICK) / size).max(1)),
     };
     let (outcome, iterations) = solve(lp, out, iis);
     let work = iterations * size;
     charge_span!(ticks, setup, "oracle_setup", items = entries);
     charge_span!(
         ticks,
-        ORACLE_SIMPLEX_ALPHA * work,
+        oracle_simplex_ticks(work),
         "oracle_simplex",
         items = work
     );
-    let cost = setup + ORACLE_SIMPLEX_ALPHA * work;
+    let cost = setup + oracle_simplex_ticks(work);
     *spent += cost;
     stats.ticks += cost;
     stats.simplex_iterations += iterations;

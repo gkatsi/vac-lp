@@ -9267,3 +9267,32 @@ stopped on the tick budget.
 Not adopted as a default (the oracle stays opt-in). If it is used,
 `--oracle-budget 10` is the better setting. Recalibrating the oracle's tick
 price would let the tick budget compare it fairly.
+
+### Recalibrating the oracle's ticks (2026-11-08)
+
+The tuning sweep above read 1.2 ns per oracle tick against 6.2 per solver tick.
+Per instance, the gap is wider and uneven: taking the solver's ns/tick from the
+same instance without the oracle and subtracting the solver's share from an
+oracle run's wall time, HiGHS took 0.02× (p10), 0.14× (median) and 0.88× (p90)
+of the time its ticks priced. A single factor would leave the spread, so the
+oracle stats now count the two priced quantities separately (`lp_entries`,
+`simplex_work`), and a cluster job (`experiments/2026-11-oracle-tuning/calib`,
+eb6ab012, EPYC 9754, 3·10^10 ticks) ran 160 instances where the oracle had
+taken over 30 % of the ticks, without it and at budget 100. On the 50 runs with
+over 1 s of HiGHS time, HiGHS's time in solver ticks against what was charged:
+
+| prices (per entry, per iteration × size) | p10 | median | p90 | error (geometric) |
+|---|---:|---:|---:|---:|
+| 400, 5 (before) | 0.015 | 0.11 | 0.59 | 11.1× |
+| 60, ½ (now) | | 1.03 | | 3.4× |
+
+The error is flat for 30–100 per entry at ½ per iteration × size; ½ is one
+tick per two items (`ORACLE_SIMPLEX_ITEMS_PER_TICK`). A local `vac-calibrate`
+on five instances read the old prices 2.3× high (median per trace), not 9×: the
+ratio of HiGHS's speed to the solver's depends on the machine, and the
+cluster's is the one the experiments run on. The 3.4× residual is about the
+solver's own spread across instances.
+
+Oracle manifest re-pinned: pb06-30-30-4.5 rises from −1.27 to 4.84
+(VeriPB-verified), ba-rdc4-fibo from −79 453 to −78 204 (VeriPB-verified);
+the other six are unchanged. Without the oracle nothing changes.

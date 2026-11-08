@@ -63,8 +63,11 @@ Other queues, not repeated here:
     PB25 and the RS dumps with a p90 run length 6–7× shorter; on MaxSAT 2024
     the oracle loses as often as it gains. The oracle's ticks are priced
     about 5× too high against wall time (1.2 against 6.2 ns/tick), so the
-    tick budget starves oracle runs. Next: recalibrate the oracle's tick
-    price, then consider defaulting `--oracle-budget` to 10. `NOTEBOOK.md`,
+    tick budget starves oracle runs. Recalibrated 2026-11-08 (60 per entry,
+    ½ per iteration × size; error 11× → 3.4×, `NOTEBOOK.md`, "Recalibrating
+    the oracle's ticks"); a rerun at about 10 minutes (1.2·10^11 ticks) is
+    under way to see whether the short budget flattered the oracle. Then
+    consider defaulting `--oracle-budget` to 10. `NOTEBOOK.md`,
     "Tuning the oracle: budget and minimum θ".
 
 ### Learned rows get priority for one pass only
