@@ -80,7 +80,11 @@ Other queues, not repeated here:
     oracle and cuts, on one node"): without cuts the oracle brings 46 of the
     400 instances below the LP optimum to it and leaves 344 below, and on those
     HiGHS reaches the optimum sooner at p90; with cuts it lifts 62 of 201, and
-    its p90 time is 1.8× HiGHS's (vac-lp without it: 0.2×). Open: whether the
+    its p90 time is 1.8× HiGHS's (vac-lp without it: 0.2×). Against the LP
+    optimum with its own learned rows and fixings, a run with cuts is at it
+    on about 60 % of instances; the oracle halves the mean gap (0.14 → 0.06)
+    and learns stronger rows on 130 instances, weaker on 45 (`NOTEBOOK.md`,
+    "The bound against the LP optimum with the run's own learned rows"). Open: whether the
     oracle earns a place (q10: +93/−28 MaxSAT, +126/−10 PB25, +100/−7 RS dumps,
     at 5× the wall time). `NOTEBOOK.md`, "The oracle at about 10 minutes, with
     HiGHS priced per entry", "The oracle at about 10 minutes". `NOTEBOOK.md`,

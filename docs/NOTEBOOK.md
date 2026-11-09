@@ -9462,3 +9462,37 @@ magnitude faster at the median but often below the optimum; the oracle at
 budget 10 buys 46 optima without cuts and 62 with, and makes the slowest 10 %
 of runs slower than HiGHS (0.7× → p90 1.8× with cuts). HiGHS's own LP is the
 cheaper way to the LP optimum on the instances the oracle does not close.
+
+### The bound against the LP optimum with the run's own learned rows (2026-11-09)
+
+Job `oracle-lpcuts-20261108-232204-a3e1ee7f` (`experiments/2026-11-oracle-tuning/lp-cuts.sh`,
+analysis `lp-cuts.py`): `none` and `q10` as above (same binary, budget and node
+type; all 1 846 bounds identical to the previous job), each with
+`--write-mip`, then HiGHS dual simplex on the LP relaxation of the written file:
+the model plus the rows that run learned plus its root fixings. Each
+configuration learns different rows, so each has its own reference. HiGHS
+reached it on 871 (`none`) and 853 (`q10`); 46 and 31 timed out at 1 800 s, 35
+`q10` runs were killed before writing, and the 4 instances vac-lp proves
+infeasible give infeasible LPs.
+
+No bound is above its own reference. Gap = (reference − bound) / max(1, |reference|),
+on the 838 instances where both configurations and the plain LP have an optimum:
+
+| | own rows lift the plain LP, median / p90 | at own reference | gap median | p90 | mean |
+|---|---:|---:|---:|---:|---:|
+| `none` all | 0 / 1.0 | 508 of 871 | 0 | 0.12 | 0.14 |
+| `q10` all | 0.0001 / 1.0 | 540 of 853 | 0 | 0.057 | 0.062 |
+| `none` MaxSAT | 0.009 / 1.7 | 316 of 474 | 0 | 0.040 | 0.015 |
+| `q10` MaxSAT | 0.009 / 1.7 | 326 of 463 | 0 | 0.019 | 0.006 |
+| `none` PB25 | 0 / 0.098 | 192 of 397 | 0.00001 | 0.60 | 0.28 |
+| `q10` PB25 | 0 / 0.13 | 214 of 390 | 0 | 0.16 | 0.13 |
+
+- **With cuts, vac-lp usually reaches the LP optimum of its own rows**: about
+  60 % of runs are at it, and the median gap is 0 with or without the oracle.
+- **The oracle halves the remaining gap** (mean 0.14 → 0.06, p90 0.12 → 0.06);
+  on PB25 p90 drops from 0.60 to 0.16.
+- **The oracle also learns stronger rows, but not often:** its reference is
+  higher than `none`'s on 130 instances and lower on 45. Its bound is higher
+  on 215 and lower on 34.
+- The one local test before the job (PB09-50-250-false-45-90-4-1000opt at
+  2·10^9 ticks: `q10` 8.4 below its reference, `none` 2.6) was not typical.
