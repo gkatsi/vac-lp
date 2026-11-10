@@ -759,15 +759,28 @@ impl SpanStats {
         // `ns/item` that fitted no constant in it.
         // No intercept: the region is entered many times, and a constant term
         // would just absorb the per-call cost.
-        let beta = solve_normal_equations(&w.xtx, &w.xty, w.n)?;
+        //
+        // A charge point that reported no items in this region (it charged a
+        // flat amount, or its work never happened on this workload) has an
+        // all-zero column. It says nothing about the others, so it is left out
+        // of the system and of the result rather than making it singular.
+        let keep: Vec<usize> = (0..w.xty.len())
+            .filter(|&i| i == 0 || w.xtx[i][i] > 0.0)
+            .collect();
+        let xtx: Vec<Vec<f64>> = keep
+            .iter()
+            .map(|&i| keep.iter().map(|&j| w.xtx[i][j]).collect())
+            .collect();
+        let xty: Vec<f64> = keep.iter().map(|&i| w.xty[i]).collect();
+        let beta = solve_normal_equations(&xtx, &xty, w.n)?;
 
         let per_call = beta[0];
-        let per_point: Vec<(String, f64)> = w
-            .points
+        let per_point: Vec<(String, f64)> = keep[1..]
             .iter()
-            .cloned()
             .zip(beta[1..].iter().copied())
+            .map(|(&i, c)| (w.points[i - 1].clone(), c))
             .collect();
+        let kept_items: Vec<f64> = keep[1..].iter().map(|&i| w.items[i - 1]).collect();
         // The pooled per-item figure stays meaningful only where there is one
         // charge point to pool; with several it is the blend this fit exists to
         // replace, so it is reported as the weighted mean and the caller is
@@ -779,7 +792,7 @@ impl SpanStats {
             if total > 0.0 {
                 per_point
                     .iter()
-                    .zip(&w.items)
+                    .zip(&kept_items)
                     .map(|((_, c), items)| c * items / total)
                     .sum()
             } else {
@@ -790,9 +803,9 @@ impl SpanStats {
         // Residual sum of squares from the normal equations:
         // ‖y − Xβ‖² = yᵀy − 2βᵀXᵀy + βᵀXᵀXβ.
         let k = beta.len();
-        let bxty: f64 = (0..k).map(|i| beta[i] * w.xty[i]).sum();
+        let bxty: f64 = (0..k).map(|i| beta[i] * xty[i]).sum();
         let bxtxb: f64 = (0..k)
-            .map(|i| beta[i] * (0..k).map(|j| w.xtx[i][j] * beta[j]).sum::<f64>())
+            .map(|i| beta[i] * (0..k).map(|j| xtx[i][j] * beta[j]).sum::<f64>())
             .sum();
         let ss_res = (w.yy - 2.0 * bxty + bxtxb).max(0.0);
         let r2 = if w.yy > 0.0 { 1.0 - ss_res / w.yy } else { 0.0 };
@@ -813,7 +826,10 @@ impl SpanStats {
     /// invites the wrong conclusion.
     pub fn fit_is_meaningful(&self) -> bool {
         const MIN_MEAN_OCCURRENCE_NS: u64 = 10_000;
-        self.calls > 0 && self.total_ns / self.calls as u64 >= MIN_MEAN_OCCURRENCE_NS
+        // Samples, not occurrences: with pooling (`--pool`) one sample sums
+        // several occurrences, and its length is what the timer measures.
+        let samples = self.tick_samples.n.max(1);
+        self.calls > 0 && self.total_ns / samples >= MIN_MEAN_OCCURRENCE_NS
     }
 
     /// This region's measured cost of one charged tick. `None` when it charges
@@ -1213,6 +1229,63 @@ struct PathAcc {
     self_items: u64,
     ticks_by_charge: Vec<(u32, u64, u64)>,
     per_trace: Vec<(u64, u64)>,
+    /// Consecutive occurrences summed into one fit sample (see
+    /// [`Analyzer::set_pool`]): duration, self time, subtree ticks, charge
+    /// calls and per-point items, flushed once it holds the pool's number of
+    /// occurrences.
+    pool: Pool,
+}
+
+#[derive(Default)]
+struct Pool {
+    occurrences: u64,
+    duration: u64,
+    self_ns: u64,
+    subtree_ticks: u64,
+    calls: u64,
+    charges: Vec<OpenCharge>,
+}
+
+impl Pool {
+    fn add(
+        &mut self,
+        duration: u64,
+        self_ns: u64,
+        subtree_ticks: u64,
+        calls: u64,
+        by: &[OpenCharge],
+    ) {
+        self.occurrences += 1;
+        self.duration += duration;
+        self.self_ns += self_ns;
+        self.subtree_ticks += subtree_ticks;
+        self.calls += calls;
+        for c in by {
+            match self.charges.iter_mut().find(|p| p.point == c.point) {
+                Some(p) => {
+                    p.ticks += c.ticks;
+                    p.calls += c.calls;
+                    p.items += c.items;
+                }
+                None => self.charges.push(*c),
+            }
+        }
+    }
+
+    /// Push the pooled sample into the fits and empty the pool.
+    fn flush(&mut self, tick_samples: &mut OnlineRegression, work: &mut WorkAcc) {
+        if self.occurrences == 0 {
+            return;
+        }
+        tick_samples.push(self.subtree_ticks as f64, self.duration as f64);
+        work.push(self.calls as f64, &self.charges, self.self_ns as f64);
+        self.occurrences = 0;
+        self.duration = 0;
+        self.self_ns = 0;
+        self.subtree_ticks = 0;
+        self.calls = 0;
+        self.charges.clear();
+    }
 }
 
 /// One charge point's accumulators for the per-instant regression.
@@ -1257,6 +1330,8 @@ pub struct Analyzer {
     unattributed_ticks: u64,
     truncated_spans: usize,
     unmatched_ends: usize,
+    /// Occurrences per fit sample; see [`set_pool`](Self::set_pool).
+    pool: u64,
 }
 
 /// What [`Analyzer::read_trace`] found in one trace.
@@ -1272,6 +1347,29 @@ pub struct TraceSummary {
 impl Analyzer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sum every `n` consecutive occurrences of a region into one fit sample
+    /// (0 or 1, the default, fits every occurrence on its own). A region whose
+    /// occurrences are shorter than the timer can resolve is otherwise never
+    /// fitted (see [`SpanStats::fit_is_meaningful`]); pooled, its samples are
+    /// long enough to measure, and the counts its charge points report still
+    /// vary against each other from one sample to the next. Pools never span
+    /// traces.
+    ///
+    /// The pool closes on a count, never on a duration: closing on the time
+    /// measured would choose samples by the dependent variable, make every
+    /// sample last about as long as every other, and leave the fit (and its
+    /// uncentred R²) describing the threshold rather than the work. Compare
+    /// the fitted constants at two pool sizes before trusting them.
+    pub fn set_pool(&mut self, n: u64) {
+        self.pool = n;
+    }
+
+    fn flush_pools(&mut self) {
+        for p in &mut self.paths {
+            p.pool.flush(&mut p.tick_samples, &mut p.work);
+        }
     }
 
     pub fn begin_trace(&mut self) {
@@ -1291,6 +1389,7 @@ impl Analyzer {
             self.truncated_spans += 1;
             self.close_top(self.last_ts);
         }
+        self.flush_pools();
         self.traces += 1;
         self.root_ns - self.trace_root_start
     }
@@ -1376,6 +1475,7 @@ impl Analyzer {
                             self_items: 0,
                             ticks_by_charge: Vec::new(),
                             per_trace: Vec::new(),
+                            pool: Pool::default(),
                         });
                         self.path_ids.insert(self.path_buf.clone(), p);
                         p
@@ -1424,16 +1524,18 @@ impl Analyzer {
         entry.child_ns += closed.child_ns;
         entry.self_ticks += closed.self_ticks;
         entry.subtree_ticks += closed.subtree_ticks;
-        entry
-            .tick_samples
-            .push(closed.subtree_ticks as f64, duration as f64);
         entry.self_charge_calls += closed.self_charge_calls;
         entry.self_items += closed.self_items;
-        entry.work.push(
-            closed.self_charge_calls as f64,
+        entry.pool.add(
+            duration,
+            self_ns,
+            closed.subtree_ticks,
+            closed.self_charge_calls,
             &closed.charges,
-            self_ns as f64,
         );
+        if entry.pool.occurrences >= self.pool {
+            entry.pool.flush(&mut entry.tick_samples, &mut entry.work);
+        }
         for c in &closed.charges {
             match entry.ticks_by_charge.iter_mut().find(|t| t.0 == c.point) {
                 Some(t) => {
@@ -2087,7 +2189,7 @@ fn usage() {
     eprintln!(
         "Usage: vac-calibrate [--binary <path>] [--threshold <f64>] \
          [--gap-threshold <f64>] [--min-gap-ms <f64>] [--rate-threshold <f64>] \
-         [--trace-dir <dir>] [--keep-traces] <instances...>"
+         [--trace-dir <dir>] [--keep-traces] [--pool <n>] <instances...>"
     );
     eprintln!("  --binary <path>       Path to vac-lp binary [default: vac-lp]");
     eprintln!("  --threshold <f>       R² threshold for WARN status [default: 0.85]");
@@ -2112,6 +2214,12 @@ fn usage() {
     );
     eprintln!("  --keep-traces         Keep the traces written for each solve");
     eprintln!(
+        "  --pool <n>            Sum every n consecutive occurrences of a region\n\
+         \x20                       into one fit sample [default: 1]. Fits regions\n\
+         \x20                       whose occurrences are too short to time (under\n\
+         \x20                       10 us); compare the fit at two values of n."
+    );
+    eprintln!(
         "  An instance ending in .pftrace is a recorded trace: it is analysed\n\
          \x20 without running anything, and has no process time."
     );
@@ -2132,6 +2240,7 @@ fn main() {
     let mut instances: Vec<PathBuf> = Vec::new();
     let mut trace_dir: PathBuf = std::env::temp_dir();
     let mut keep_traces = false;
+    let mut pool = 0u64;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -2194,6 +2303,16 @@ fn main() {
                 }));
             }
             "--keep-traces" => keep_traces = true,
+            "--pool" => {
+                let Some(v) = args.next() else {
+                    eprintln!("--pool requires a value");
+                    std::process::exit(2);
+                };
+                pool = v.parse().unwrap_or_else(|_| {
+                    eprintln!("--pool must be an integer");
+                    std::process::exit(2);
+                });
+            }
             "--help" | "-h" => {
                 usage();
                 return;
@@ -2233,6 +2352,7 @@ fn main() {
     // only after its solve has exited: parsing while the next instance runs
     // would compete with the solve it is timing.
     let mut analyzer = Analyzer::new();
+    analyzer.set_pool(pool);
     // (instance, process wall time, traced wall time) for the process-coverage
     // table. A recorded trace has no process time.
     let mut process_rows: Vec<(String, Option<u64>, u64)> = Vec::new();
@@ -2853,6 +2973,56 @@ mod tests {
         };
         assert!((by("sort") - 5.0).abs() < 1e-6, "sort: {}", by("sort"));
         assert!((by("scan") - 2.0).abs() < 1e-6, "scan: {}", by("scan"));
+    }
+
+    #[test]
+    fn pooled_short_occurrences_are_fitted_to_their_own_costs() {
+        // Occurrences of a few hundred nanoseconds are withheld one by one as
+        // timer noise; pooled by count, the same costs (5 and 2 ns/item) are
+        // recovered, and a charge point that never reports items is left out
+        // of the system instead of making it singular.
+        let shapes = [
+            (10u64, 1u64),
+            (10, 90),
+            (80, 5),
+            (30, 30),
+            (5, 100),
+            (90, 10),
+            (7, 3),
+        ];
+        let mut trace = vec![begin("solve", 0)];
+        let mut t = 0u64;
+        for i in 0..700 {
+            let (sort_items, scan_items) = shapes[i % shapes.len()];
+            trace.push(begin("sweep", t));
+            trace.push(work("sort", t + 1, 1, sort_items));
+            trace.push(work("scan", t + 2, 1, scan_items));
+            trace.push(work("flat", t + 3, 1, 0));
+            t += 5 * sort_items + 2 * scan_items;
+            trace.push(end("sweep", t));
+        }
+        trace.push(end("solve", t));
+
+        let report = analyze_spans(std::slice::from_ref(&trace));
+        assert!(span(&report, &["solve", "sweep"]).work_fit().is_none());
+
+        let mut analyzer = Analyzer::new();
+        analyzer.set_pool(100);
+        analyzer.feed(&trace);
+        let report = analyzer.finish(0.0).1;
+        let region = span(&report, &["solve", "sweep"]);
+        let fit = region
+            .work_fit()
+            .expect("pooled samples long enough to fit");
+        let by = |n: &str| {
+            fit.per_point_ns
+                .iter()
+                .find(|(name, _)| name == n)
+                .map(|(_, v)| *v)
+        };
+        assert!((by("sort").unwrap() - 5.0).abs() < 1e-6);
+        assert!((by("scan").unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(by("flat"), None, "a point reporting no items is not fitted");
     }
 
     #[test]
