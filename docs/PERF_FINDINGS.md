@@ -202,13 +202,32 @@ filter takes a row's remaining required coverage from them (ALGORITHM.md
 clausal rows (unit coefficients, right-hand side 1), which dominate MaxSAT
 and WCSP inputs, and counting for the rest.
 
-**Measure first, in the papers' own terms.** Count per pass the row loads
-`on_fix` performs, the forcing scans the gate lets through, and the scans that
-force something; split by row kind (clausal, cardinality, general, learned).
-The share of `on_fix` loads on clausal rows bounds what watches can save; the
-share of gated scans that force nothing, on rows with spread coefficients,
-bounds the significant-literal gate. Profile with learned rows on as well
-(`--cut-mode`): they add propagation load of their own.
+**Measured on 10 November 2026** (`NOTEBOOK.md`, "Row loads and forcing scans
+by row kind"; 16 instances, so a first reading and not a corpus result):
+
+- **Watches for clausal rows are worth building for MaxSAT and PB input.** Row
+  propagation with its undo is about 60% of solve time on three MaxSAT 2024
+  instances, and 82–100% of the row loads there are on clausal rows. Half of
+  all loads are the undo at the end of each pass and another 19–29% are a
+  literal becoming true in a row; a watched clause does neither. 57–86% of the
+  row visits find the gate closed.
+- **The clauses are short** (2.4–3.5 literals on average after the root
+  fixings are removed), so a watched clause is still visited on most
+  falsifications. The saving is the undo, the satisfied-literal loads and the
+  closed-gate visits, not skipped falsifications.
+- **Nothing on weighted CSP input:** with tables on, the linear rows are the
+  exactly-one rows of the variables and their propagation is under 2% of time.
+- **The significant-literal gate has no support yet.** On the rows with spread
+  coefficients in this sample, a scan the gate lets through forces something
+  47% (PB06 bogr_16, where the gate opens on 0.7% of visits) and 100% (PB25
+  dobutsu) of the time. Only three instances here have such rows; a PB25 sweep
+  restricted to large coefficients is needed before dropping it.
+- **Rebuilding the row counters at each θ level** is 72% of the row loads on
+  PB25 dobutsu and 31% on PB06 bogr_16, and negligible elsewhere.
+
+Next: watched clauses for rows with unit coefficients and degree 1, counting
+for the rest. What the watched rows still have to answer is listed above (the
+knapsack filter, the `<=` side, the per-pass enqueue scan).
 
 ## 9. Knapsack step — off by default, with a trigger
 

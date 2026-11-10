@@ -9496,3 +9496,75 @@ on the 838 instances where both configurations and the plain LP have an optimum:
   on 215 and lower on 34.
 - The one local test before the job (PB09-50-250-false-45-90-4-1000opt at
   2·10^9 ticks: `q10` 8.4 below its reference, `none` 2.6) was not typical.
+
+## Row loads and forcing scans by row kind (2026-11-10)
+
+The measurement `PERF_FINDINGS.md` §8 asks for before choosing between watched
+and counting propagation. A throwaway build counted every row touched by
+`on_fix` / `on_unfix` and every call of the forcing scan, by the kind of the
+row in the working matrix (root fixings removed): clause (unit coefficients,
+degree 1), exactly-one (the same as an equality), other unit rows, general,
+and rows added during the run. Default configuration, 10^10 ticks, dyadic
+build; counts are deterministic. Time shares are from `perf` on the
+uninstrumented build, one run each, as a share of the time in `solve`.
+
+Row loads, as a share of all loads of the run:
+
+| instance | rows | clausal | undo | literal made true | literal made false | at θ-level rebuild |
+|---|---|---:|---:|---:|---:|---:|
+| MaxSAT af-synthesis 50_100_4 | 237 k clauses, length 3.5 | 100% | 50% | 19% | 31% | 0% |
+| MaxSAT metro 9_9_10 (2_1) | 739 k clauses, 2.7 | 99% | 39% | 28% | 33% | 0% |
+| MaxSAT css-refactoring ebay | 88 k clauses, 2.4 | 82% | 50% | 27% | 23% | 0.3% |
+| MaxSAT dalculus f49 B-3-1 | 36 k clauses, 2.4 | 86% | 49% | 29% | 22% | 0.4% |
+| PB09 50-250-…-1000opt | 63 k clauses, 3.0 | 100% | 50% | 18% | 32% | 0.6% |
+| the same, `--cut-mode always` | + 68 learned rows | 99.8% | 47% | 18% | 34% | 5.7% |
+| PB25 dobutsu-shogi | 637 k clauses, 174 k general (4.7) | 55% | 3% | 41% | 56% | 72% |
+| PB06 bogr_16 | 11 k general, 30.2 | 0% | 30% | 35% | 35% | 31% |
+| CELAR graph13 | 458 exactly-one, 38.4 | 100% | 50% | 1% | 49% | 0.1% |
+| 1UBI.13p.19aa | 13 exactly-one, 155 | 100% | 50% | 0.3% | 50% | 0.7% |
+
+Forcing scans:
+
+| instance, row kind | row visits | gate open | entries per scan | scans that force |
+|---|---:|---:|---:|---:|
+| af-synthesis, clause | 4.5 M | 14.5% | 2.0 | 63% |
+| metro, clause | 29.5 M | 33% | 2.6 | 33% |
+| css ebay, clause | 21.6 M | 27% | 2.2 | 71% |
+| dalculus, clause | 1.4 M | 43% | 2.1 | 60% |
+| PB09, clause | 0.66 M | 6% | 2.7 | 53% |
+| dobutsu, clause | 13 M | 29% | 2.2 | 52% |
+| dobutsu, general | 3.6 M | 89% | 4.7 | 100% |
+| bogr_16, general | 90 k | 0.7% | 23.6 | 47% |
+| graph13, exactly-one | 2.6 M | 24% | 37.5 | 50% |
+| 1UBI, exactly-one | 174 k | 10% | 60 | 22% |
+
+Share of the time in `solve`:
+
+| instance | bound propagation of rows, with `on_fix` | `on_fix` | `on_unfix` | θ-level rebuild |
+|---|---:|---:|---:|---:|
+| css ebay | 50% | 14% | 14% | 3% |
+| metro | 53% | 12% | 7% | 5% |
+| af-synthesis | 46% | 12% | 12% | 3% |
+| dobutsu | 21% | 13% | 0.5% | 18% |
+| 1UBI | 0% | 1.7% | 0% | 21% |
+
+- **On MaxSAT and clausal PB input, counting pays for work a watched clause
+  does not do.** Half of the loads are the undo at the end of a pass, 18–29%
+  a literal made true, and 57–94% of row visits find the gate closed.
+  Propagation of rows with its undo is about 60% of solve time (58–64%).
+- **The clauses are short**, so a watch is hit on most falsifications. The
+  saving to expect is the undo, the satisfied-literal loads and the closed
+  visits. The unit rows of other degree seen here (length 1–2, never forcing)
+  are rows the root fixings have satisfied.
+- **Weighted CSP input has nothing to gain**: 3·10^7 loads in 14 s on graph13.
+- **The significant-literal gate**: no wasted scans on dobutsu's general rows,
+  a few hundred on bogr_16. Three instances with spread coefficients are not
+  enough to drop it.
+- **θ-level rebuild.** On 1UBI its 19% of run time is the threshold test of
+  every column (12 points), the table base (6) and the row-counter updates of
+  the seeds (1). Watches remove at most the last; bucketing the columns by
+  reduced cost (`TOULBAR2_GAP.md`, C) is unchanged. On dobutsu the rebuild is
+  18% of solve time, 7 points of it row-counter updates, split between
+  clausal and general rows.
+
+Nothing retained in the code. The instrumentation was not committed.
