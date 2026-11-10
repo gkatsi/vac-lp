@@ -1228,6 +1228,15 @@ impl Solver {
         self.table_options.derived = enabled;
     }
 
+    /// Whether binary tables that derive liveness test supports through
+    /// bitsets (the default) or tuple by tuple. Both remove the same values in
+    /// the same order. Measurement switch; not written to the API trace.
+    ///
+    /// *Ablation*: `--no-table-bitsets`. docs/TOULBAR2_GAP.md, proposal B.
+    pub fn set_table_bitsets(&mut self, enabled: bool) {
+        self.table_options.bitsets = enabled;
+    }
+
     /// How tables explain a value removed for lack of support: through the row
     /// that removed each tuple (the default), or by a cover chosen among every
     /// removed value that kills a tuple. Measurement switch; not written to the

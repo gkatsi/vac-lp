@@ -9568,3 +9568,86 @@ Share of the time in `solve`:
   clausal and general rows.
 
 Nothing retained in the code. The instrumentation was not committed.
+
+
+## Bitset supports for binary tables (2026-11-10)
+
+Proposal B of `TOULBAR2_GAP.md`. At arity 2 the support test of a cost
+function that derives liveness went entry → tuple indicator on the trail →
+other row → value indicator on the trail → blocked flag, for every tuple tested;
+`TableGroups::live` alone was 26% self time on graph13. It is now the AND of a
+bitset per member row (base state, kept with the supports) with a mask per
+domain (pass state, built from the trail on first use in a pass, cleared by
+`notify`) and an overlay of blocked rows (pass state, usually empty).
+ALGORITHM.md §7.5, "Bitset supports". Retained, default on;
+`--no-table-bitsets` keeps the old test for comparison.
+
+Two designs were tried before this one, on the same build otherwise:
+
+- **Masks per group and scope position**, cleared from `notify` per watch. The
+  support tests fell from 60% to 7% of graph13's time, but `notify` rose from
+  4% to 11% (inclusive): each removal touched the record of every member row
+  over that value, one cache miss per watch. A mask per domain is cleared once
+  per removal. `notify` is 5% now, and iterations in 30 s on graph13 went from
+  2.2× to 2.4× the old path.
+- **Domains as "positions with the same value indicators"** left every group
+  with a value that has no member row (all its tuples forbidden) on the old
+  path. On 1UBI that was 87 k support searches in a 3·10^9-tick run. Domains are
+  now the classes of value indicators that share a position (union-find), so a
+  position may cover part of its domain.
+
+Default configuration, dyadic, two runs at a time on separate pinned cores,
+each against `--no-table-bitsets`:
+
+| instance | measure | bitsets | old test | ratio |
+|---|---|---:|---:|---:|
+| CELAR graph13_r | iterations in 30 s | 4379 | 1892 | 2.3× |
+| | to toulbar2 `-C 1` (9176) | 2.9 s | 5.8 s | 2.0× |
+| CELAR scen07_r | iterations in 30 s | 5793 | 2723 | 2.1× |
+| | to toulbar2 `-C 1` (28499) | 4.0 s | 7.7 s | 1.9× |
+| | to toulbar2 `-C 1e6` (28885) | 5.0 s | 9.8 s | 1.9× |
+| ProteinDesign 1UBI | whole run, converged | 44.0 s | 65.5 s | 1.5× |
+| | to toulbar2 `-C 1` (372956) | 8.3 s | 14.4 s | 1.7× |
+| CVPR GeomSurf-7 gm100 | whole run | 0.17 s | 0.29 s | 1.7× |
+| CFN Pedigree moissac2 | whole run | 0.66 s | 1.02 s | 1.5× |
+
+The seconds are from a machine at load 1–4 and are not comparable with
+`TOULBAR2_GAP.md`'s; the ratios are.
+
+- **Same trajectory.** Converged bounds and iteration counts are identical on
+  1UBI, gm100 (GeomSurf-3 and -7), pedigree44 and moissac2. The `--verb`
+  step lines of graph13 and scen07 are identical over the shorter run's length
+  (1756 and 2767 lines). `wcsp_tests::binary_table_bitsets_follow_the_same_trajectory`
+  checks bound, steps and θ levels on 200 random instances. Debug builds check
+  every bitset test against the tuple-by-tuple one and every mask bit against
+  the trail; no disagreement on the random instances or on the instances
+  above. No run here blocked a row, so the overlay path is checked only by
+  construction.
+- **Ticks.** Four new constants. Their first values were set by hand. A
+  `vac-calibrate` run at 3·10^9 ticks on graph13, scen07 and 1UBI gave
+  1.17–1.36 ns/tick per instance and flagged no table region, but fitted none
+  of the new constants: the table regions average about 0.5 µs per occurrence,
+  under the tool's 10 µs floor. A new `vac-calibrate --pool n` option sums
+  every `n` occurrences into one sample, and new `table_masked_sweep` and
+  `table_mask_build` regions separate the constants from `table_propagate`.
+  Fits at pools of 50, 200 and 800 (1.07 ns/tick on average):
+
+  | constant | fitted (ns/item) | was | now |
+  |---|---|---:|---:|
+  | `TABLE_DERIVED_SWEEP_ALPHA` (masked sweep) | 3.9–4.1 | 4 | 4 |
+  | `TABLE_MASK_TEST_ALPHA` | 2.0–2.8 | 2 | 2 |
+  | `TABLE_MASK_BUILD_ALPHA` | 1.1–1.3 | 3 | 1 |
+  | `TABLE_BASE_BITS_ALPHA` (unpooled) | 4.0–4.1 | 3 | 4 |
+
+  `TABLE_BLOCKED_SYNC_ALPHA` stays unfitted, since no run blocked a row.
+  `replay` stays withheld at every pool size, because `replay_batch` dominates
+  it and moves with every other point. A first version closed pools on a
+  duration (50 µs). That selects samples by the measured time and inflates R²;
+  its fits happened to agree with the count-based ones here, but the option
+  now closes pools on a count only (`docs/TICKS.md`). The old path charged too little for its time, so the tick count of
+  a converged 1UBI run hardly moved (33.5 G against 34.0 G) while its time fell
+  by a third. A tick-budgeted WCSP run now buys about 1.5–2× the work it did.
+- **Where the time goes now** (graph13, `perf`): conflict analysis 23%, guided
+  replay 22% (table replay 17%, of which the support test is small; the rest
+  is `force` and its notifications), table propagation 11%, `bin_supported`
+  3.5%. The next item is proposal A.

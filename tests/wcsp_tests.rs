@@ -383,6 +383,31 @@ fn local_polytope_bound_never_exceeds_the_optimum() {
     assert!(feasible > 100, "only {feasible} feasible instances");
 }
 
+/// Bitset supports remove the same values in the same order as the
+/// tuple-by-tuple test, so the solve is the same; only its ticks differ.
+#[test]
+fn binary_table_bitsets_follow_the_same_trajectory() {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    for case in 0..200 {
+        let text = random_wcsp(&mut rng);
+        let solve = |bitsets: bool| {
+            let (_, model, polytope) = encode(&text);
+            // Unbudgeted: the two paths charge different ticks.
+            let mut solver = Solver::from_model_with_budget(model, u64::MAX);
+            solver.set_table_bitsets(bitsets);
+            declare_tables(&mut solver, &polytope);
+            let result = solver.solve();
+            (
+                format!("{result:?}"),
+                solver.lower_bound(),
+                solver.stats().ept_steps,
+                solver.stats().theta_levels,
+            )
+        };
+        assert_eq!(solve(true), solve(false), "case {case}\n{text}");
+    }
+}
+
 // ── Table groups ────────────────────────────────────────────────────────────
 
 fn declare_tables(solver: &mut Solver, polytope: &LocalPolytope) {

@@ -39,6 +39,9 @@ pub struct ReducedCosts {
     /// theta phase during conflict analysis because it introduced a
     /// rounding-zero blocker into the direction.
     blocked_constraint: Vec<bool>,
+    /// The constraints set blocked since the flags were last reset. One
+    /// unblocked since may still be listed, or listed twice if blocked again.
+    blocked_list: Vec<ConstraintId>,
     /// Optional objective ceiling used to clamp objective coefficients before
     /// they are converted into signed reduced costs.
     objective_ceiling: Option<ActiveScalar>,
@@ -69,6 +72,7 @@ impl ReducedCosts {
             delta_zero: ActiveScalar::zero(),
             rounding_zero: vec![false; obj.len()],
             blocked_constraint: vec![false; num_constraints],
+            blocked_list: Vec::new(),
             objective_ceiling,
         }
     }
@@ -144,6 +148,13 @@ impl ReducedCosts {
 
     pub fn num_vars(&self) -> usize {
         self.rc.len()
+    }
+
+    /// The constraints set blocked since the flags were last reset, with
+    /// possibly some since unblocked or repeated: a superset of the blocked
+    /// constraints.
+    pub fn blocked_candidates(&self) -> &[ConstraintId] {
+        &self.blocked_list
     }
 
     pub fn num_blocked_constraints(&self) -> usize {
@@ -271,7 +282,11 @@ impl ReducedCosts {
     }
 
     pub fn set_blocked_constraint(&mut self, i: ConstraintId, flag: bool) {
-        self.blocked_constraint[i.0 as usize] = flag;
+        let slot = &mut self.blocked_constraint[i.0 as usize];
+        if flag && !*slot {
+            self.blocked_list.push(i);
+        }
+        *slot = flag;
     }
 
     pub fn set_objective_ceiling(&mut self, objective_ceiling: Option<ActiveScalar>) {
@@ -291,6 +306,7 @@ impl ReducedCosts {
     /// Reset all blocked-constraint flags (called on theta decrease).
     pub fn reset_blocked_constraint_flags(&mut self) {
         self.blocked_constraint.iter_mut().for_each(|f| *f = false);
+        self.blocked_list.clear();
     }
 
     // ── EPT update with folded node-consistency projection ────────────────────

@@ -823,6 +823,24 @@ on the trail again for arity 3 and above, and
 `Solver::set_binary_tables(false)` (`--no-binary-tables`) does the same for
 arity 2, for measurement.
 
+**Bitset supports.** At arity 2 a cost function that derives liveness tests a
+support word-parallel. Each member row keeps a bitset with a bit per value of
+the other position, set when the tuple exists and no seed or root fixing
+removes it; it is base state, maintained with the residual supports at each θ
+level and after each step. The value indicators that share a position form a
+*domain* (the values of one variable), and each domain has a mask with a bit
+per value whose indicator is not 0, shared by every cost function over it. A
+row has a live tuple when its bitset meets the other position's mask, or the
+overlay of that position's blocked rows, whose values count as live. The masks
+and overlays are pass state: a mask is built from the trail the first time a
+pass reads it, and every fixing of a value indicator to 0 clears its bit; the
+overlays are read once per pass from the blocked constraints, whose flags
+change only between passes. A stamp per mask, advanced at every pass, makes
+undoing a pass free. The same values are removed in the same order as by the
+tuple-by-tuple test, so the trajectory is unchanged.
+`Solver::set_table_bitsets(false)` (`--no-table-bitsets`) restores that test,
+for measurement.
+
 **Directional arc consistency (DAC).** Before the row-by-row F∅IC, the table
 makes one DAC pass over its cost functions. Each cost function has a *target*: the scope position whose value
 indicators have the largest variable index. Cost functions are processed in

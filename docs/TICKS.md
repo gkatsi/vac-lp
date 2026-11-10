@@ -341,6 +341,34 @@ exactly as before. **Ask whether one occurrence can vary the counts against each
 other before reaching for more instances**; if it cannot, only splitting the
 region will do it, and that costs run time on the hot path.
 
+### Pool short occurrences by count, never by time
+
+A region whose occurrences average under 10 µs is not fitted: at that length
+the timer's granularity and read cost are a visible part of each sample. The
+table propagator's regions run for a few hundred nanoseconds apiece and were
+never fitted for that reason. `--pool n` sums every `n` consecutive occurrences
+of a region into one sample (self time, ticks, and each charge point's items),
+which makes the samples long enough to time, and the counts still vary against
+each other from one sample to the next.
+
+Close a pool on a count, never on a duration. A pool that closes when its time
+reaches a threshold selects samples by the dependent variable: every sample
+lasts about as long as the threshold, the time barely varies, and the
+uncentred R² the tool reports comes out near 1 whatever the constants are. A
+pooled fit is trusted when it agrees with itself at very different pool sizes.
+The bitset constants (2026-11-10) moved by under 0.2 ns/item between `--pool`
+50, 200 and 800.
+
+Pooling does not separate points whose counts move together within each
+occurrence: summing occurrences sums the collinearity too, and `replay` stays
+withheld at every pool size. Give such work its own region instead. A
+`trace_scope!` costs a few nanoseconds per entry, so put it where the work is
+done, not around each row test. `table_masked_sweep` and `table_mask_build`
+were added for this purpose. The fit also drops a charge point that reports no
+items in a region, such as a flat per-call charge or work that the workload
+never triggers, because it is an all-zero column and would make the system
+singular.
+
 ### Fit a region's points jointly, and distrust a negative cost
 
 `vac-calibrate` regresses a region's self time on one item count per charge

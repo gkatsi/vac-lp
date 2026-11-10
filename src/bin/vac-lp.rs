@@ -33,6 +33,7 @@
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
 //!   --no-derived-tables    Fix tuples to 0 above the root in tables of arity >= 3
+//!   --no-table-bitsets     Test the supports of binary tables tuple by tuple
 //!   --no-nested-rows       Do not propagate rows derived from nested supports
 //!   --count-near-nesting   Also count row pairs one or two literals short of nesting
 //!   --near-nesting <m>     Also derive rows from pairs up to m literals short of nesting
@@ -636,6 +637,7 @@ fn main() {
     let mut binary_tables = true;
     let mut table_explanation = TableExplanation::default();
     let mut derived_tables = true;
+    let mut table_bitsets = true;
     let mut fold_min: Option<usize> = None;
     let mut queue_seed: Option<u64> = Some(vac_lp::vac::DEFAULT_QUEUE_SEED);
     let mut queue_random_pick = false;
@@ -870,6 +872,9 @@ fn main() {
             }
             "--table-cover" => {
                 table_explanation = TableExplanation::Cover;
+            }
+            "--no-table-bitsets" => {
+                table_bitsets = false;
             }
             "--no-derived-tables" => {
                 derived_tables = false;
@@ -1369,6 +1374,7 @@ fn main() {
             eprintln!(
                 "  --no-derived-tables   Fix tuples to 0 above the root in tables of arity >= 3"
             );
+            eprintln!("  --no-table-bitsets    Test the supports of binary tables tuple by tuple");
             eprintln!(
                 "  --pure-lp             Solve the raw LP relaxation: no rc-fixing, no BC-forcing"
             );
@@ -1636,6 +1642,7 @@ fn main() {
     solver.set_binary_tables(binary_tables);
     solver.set_table_explanation(table_explanation);
     solver.set_derived_tables(derived_tables);
+    solver.set_table_bitsets(table_bitsets);
     if let Some(p) = &polytope {
         for table in &p.tables {
             if let Err(e) = solver.declare_table_group(&table.marginal_rows) {

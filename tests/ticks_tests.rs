@@ -120,6 +120,10 @@ fn cost_constants_nonzero() {
     assert!(costs::TABLE_DERIVED_SWEEP_ALPHA > 0);
     assert!(costs::TABLE_DERIVED_SUPPORT_ALPHA > 0);
     assert!(costs::TABLE_BIN_EXPLAIN_ALPHA > 0);
+    assert!(costs::TABLE_MASK_TEST_ALPHA > 0);
+    assert!(costs::TABLE_MASK_BUILD_ALPHA > 0);
+    assert!(costs::TABLE_BASE_BITS_ALPHA > 0);
+    assert!(costs::TABLE_BLOCKED_SYNC_ALPHA > 0);
     assert!(costs::TABLE_REPLAY_ALPHA > 0);
     assert!(costs::TABLE_VALIDATE_ALPHA > 0);
     assert!(costs::TABLE_REMOVE_ALPHA > 0);

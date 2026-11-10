@@ -76,9 +76,10 @@ use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{
-        TABLE_BASE_ALPHA, TABLE_BIN_EXPLAIN_ALPHA, TABLE_BUILD_ALPHA, TABLE_COVER_ALPHA,
-        TABLE_DAC_ALPHA, TABLE_DERIVED_SUPPORT_ALPHA, TABLE_DERIVED_SWEEP_ALPHA,
-        TABLE_EXPLAIN_ALPHA, TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA,
+        TABLE_BASE_ALPHA, TABLE_BASE_BITS_ALPHA, TABLE_BIN_EXPLAIN_ALPHA, TABLE_BLOCKED_SYNC_ALPHA,
+        TABLE_BUILD_ALPHA, TABLE_COVER_ALPHA, TABLE_DAC_ALPHA, TABLE_DERIVED_SUPPORT_ALPHA,
+        TABLE_DERIVED_SWEEP_ALPHA, TABLE_EXPLAIN_ALPHA, TABLE_MASK_BUILD_ALPHA,
+        TABLE_MASK_TEST_ALPHA, TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA,
         TABLE_REPLAY_ALPHA, TABLE_SUPPORT_ALPHA, TABLE_SWEEP_ALPHA, TABLE_TUPLE_ALPHA,
     },
 };
@@ -177,6 +178,12 @@ pub struct TableOptions {
     /// *Ablation*: `--no-derived-tables`. docs/NOTEBOOK.md, "Covering explanations,
     /// derived liveness at every arity, reason payloads"; made the default.
     pub derived: bool,
+    /// Tables of arity 2 that derive liveness test a support as the AND of a
+    /// bitset of the row's tuples with a mask of the other position's values
+    /// (see [`TableGroups::bin_supported`]), rather than tuple by tuple.
+    ///
+    /// *Ablation*: `--no-table-bitsets`. docs/TOULBAR2_GAP.md, proposal B.
+    pub bitsets: bool,
     pub explanation: TableExplanation,
 }
 
@@ -185,9 +192,33 @@ impl Default for TableOptions {
         Self {
             binary: true,
             derived: true,
+            bitsets: true,
             explanation: TableExplanation::default(),
         }
     }
+}
+
+/// The bitset of a member row of a binary group that derives liveness: a bit
+/// per value of the other position, set when the tuple of the row with that
+/// value exists and neither a seed nor the root closure removes it.
+#[derive(Clone, Copy, Default)]
+struct BinRow {
+    /// First word in `row_bits`.
+    bits: u32,
+    /// Number of words, those of the other position's mask.
+    words: u32,
+    /// Mask slot (`2g + k`) of the row's own position and of the other.
+    own_slot: u32,
+    other_slot: u32,
+    /// Bit of the row's value in its own position's mask.
+    own_bit: u32,
+}
+
+const WORD_BITS: usize = u64::BITS as usize;
+
+#[inline]
+fn words_for(n: usize) -> usize {
+    n.div_ceil(WORD_BITS)
 }
 
 /// The declared tables of a model, their virtual base and their propagation
@@ -239,6 +270,47 @@ pub struct TableGroups {
     /// otherwise).
     entry_var: Vec<VarId>,
     entry_other_row: Vec<u32>,
+
+    // ── Bitsets (binary groups that derive liveness) ─────────────────────────
+    /// Whether each group tests supports through bitsets.
+    group_masked: Vec<bool>,
+    /// Per row of such a group, its bitset (all zero for other rows).
+    bin_row: Vec<BinRow>,
+    /// Per entry of such a row: its bit, the index of the tuple's value at the
+    /// other position.
+    entry_bit: Vec<u32>,
+    /// The row bitsets. Base state: kept with the support by `rebuild_base`
+    /// and `patch_base`, never written in a pass.
+    row_bits: Vec<u64>,
+    /// The domain of each value indicator of such a group (`NONE` for other
+    /// variables) and its bit there. Positions over the same value indicators
+    /// share one domain, so a removal clears one bit for every group.
+    var_domain: Vec<u32>,
+    var_bit: Vec<u32>,
+    /// `domain_var_start[d]..domain_var_start[d+1]`: the value indicators of
+    /// domain `d`, in bit order.
+    domain_var_start: Vec<u32>,
+    domain_vars: Vec<VarId>,
+    /// First word of each domain's mask, and the pass it was built in.
+    domain_word: Vec<u32>,
+    domain_stamp: Vec<u32>,
+    /// Pass state: a bit per value whose indicator is not 0. Built from the
+    /// trail on first use in a pass, then cleared by `notify` as values are
+    /// removed. A mask is valid only when its stamp equals `mask_epoch`, which
+    /// every pass and root closure advances, so undoing a pass needs no work.
+    domain_mask: Vec<u64>,
+    mask_epoch: u32,
+    /// Per mask slot `2g + k` (group `g`, position `k`): its domain, and the
+    /// first word of its overlay.
+    slot_domain: Vec<u32>,
+    slot_word: Vec<u32>,
+    /// Pass state: the values of the slot whose member row is blocked, which
+    /// count as live (a blocked row removes no tuple). Valid when the slot's
+    /// stamp equals `mask_epoch`, otherwise empty; read from the blocked
+    /// constraints once per pass.
+    overlay: Vec<u64>,
+    slot_overlay_stamp: Vec<u32>,
+    overlay_epoch: u32,
 
     // ── Base ─────────────────────────────────────────────────────────────────
     /// Residual support of each row: an entry whose tuple is not removed, or
@@ -466,6 +538,7 @@ impl TableGroups {
                 s.entry_other_row[e1] = s.entry_row[e0];
             }
         }
+        s.build_bitsets(num_vars, options.bitsets);
 
         let num_groups = s.num_groups();
         let num_tuples = s.tuple_var.len();
@@ -495,6 +568,328 @@ impl TableGroups {
             items = scanned
         );
         s
+    }
+
+    /// Lay out the row bitsets, domains and overlays of the binary groups
+    /// that derive liveness, all zero; `rebuild_base` fills the bitsets. A
+    /// domain is a class of value indicators that share a position somewhere
+    /// (the values of one variable), so a position may cover part of its
+    /// domain: a value with no tuple has no member row.
+    fn build_bitsets(&mut self, num_vars: usize, enabled: bool) {
+        let num_groups = self.num_groups();
+        self.group_masked = (0..num_groups as u32)
+            .map(|g| enabled && self.group_derived[g as usize] && self.group_arity(g) == 2)
+            .collect();
+        self.bin_row = vec![BinRow::default(); self.num_rows()];
+        self.entry_bit = vec![0; self.entry_tuple.len()];
+        self.var_domain = vec![NONE; num_vars];
+        self.var_bit = vec![0; num_vars];
+        self.slot_domain = vec![NONE; 2 * num_groups];
+        self.slot_word = vec![0; 2 * num_groups];
+        self.slot_overlay_stamp = vec![0; 2 * num_groups];
+        self.mask_epoch = 1;
+
+        // Classes of value indicators that share a position.
+        let mut parent: Vec<u32> = (0..num_vars as u32).collect();
+        fn find(parent: &mut [u32], mut x: u32) -> u32 {
+            while parent[x as usize] != x {
+                parent[x as usize] = parent[parent[x as usize] as usize];
+                x = parent[x as usize];
+            }
+            x
+        }
+        let masked_rows = |s: &Self| -> Vec<usize> {
+            (0..num_groups as u32)
+                .filter(|&g| s.group_masked[g as usize])
+                .flat_map(|g| s.group_rows(g))
+                .collect()
+        };
+        let rows = masked_rows(self);
+        for w in rows.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if self.row_group[a] == self.row_group[b]
+                && self.row_position[a] == self.row_position[b]
+            {
+                let ra = find(&mut parent, self.row_value_var[a].0);
+                let rb = find(&mut parent, self.row_value_var[b].0);
+                parent[ra as usize] = rb;
+            }
+        }
+        // Number the classes in order of first appearance, and each value
+        // indicator within its class.
+        let mut class_domain = vec![NONE; num_vars];
+        let mut sizes: Vec<u32> = Vec::new();
+        for &r in &rows {
+            let x = self.row_value_var[r].0 as usize;
+            if self.var_domain[x] != NONE {
+                continue;
+            }
+            let root = find(&mut parent, x as u32) as usize;
+            if class_domain[root] == NONE {
+                class_domain[root] = sizes.len() as u32;
+                sizes.push(0);
+            }
+            let d = class_domain[root];
+            self.var_domain[x] = d;
+            self.var_bit[x] = sizes[d as usize];
+            sizes[d as usize] += 1;
+        }
+        self.domain_var_start = Vec::with_capacity(sizes.len() + 1);
+        self.domain_var_start.push(0);
+        for &n in &sizes {
+            let last = *self.domain_var_start.last().expect("non-empty");
+            self.domain_var_start.push(last + n);
+        }
+        self.domain_vars =
+            vec![VarId(0); *self.domain_var_start.last().expect("non-empty") as usize];
+        for x in 0..num_vars {
+            let d = self.var_domain[x];
+            if d != NONE {
+                let slot = self.domain_var_start[d as usize] + self.var_bit[x];
+                self.domain_vars[slot as usize] = VarId(x as u32);
+            }
+        }
+
+        for g in 0..num_groups as u32 {
+            if !self.group_masked[g as usize] {
+                continue;
+            }
+            let rows = self.group_rows(g);
+            let split = rows
+                .clone()
+                .find(|&r| self.row_position[r] == 1)
+                .unwrap_or(rows.end);
+            let bounds = [(rows.start, split), (split, rows.end)];
+            let domains = bounds.map(|(lo, _)| self.var_domain[self.row_value_var[lo].0 as usize]);
+            let words = domains.map(|d| words_for(self.domain_len(d)));
+            for k in 0..2 {
+                let slot = 2 * g as usize + k;
+                self.slot_domain[slot] = domains[k];
+                self.slot_word[slot] = self.overlay.len() as u32;
+                self.overlay.resize(self.overlay.len() + words[k], 0);
+            }
+            for (k, &(lo, hi)) in bounds.iter().enumerate() {
+                let other = 1 - k;
+                for r in lo..hi {
+                    self.bin_row[r] = BinRow {
+                        bits: self.row_bits.len() as u32,
+                        words: words[other] as u32,
+                        own_slot: 2 * g + k as u32,
+                        other_slot: 2 * g + other as u32,
+                        own_bit: self.var_bit[self.row_value_var[r].0 as usize],
+                    };
+                    self.row_bits.resize(self.row_bits.len() + words[other], 0);
+                    for e in self.row_entries(r as u32) {
+                        let x = self.row_value_var[self.entry_other_row[e] as usize];
+                        self.entry_bit[e] = self.var_bit[x.0 as usize];
+                    }
+                }
+            }
+        }
+        let num_domains = sizes.len();
+        self.domain_word = Vec::with_capacity(num_domains);
+        let mut words = 0;
+        for d in 0..num_domains as u32 {
+            self.domain_word.push(words as u32);
+            words += words_for(self.domain_len(d));
+        }
+        self.domain_mask = vec![0; words];
+        self.domain_stamp = vec![0; num_domains];
+    }
+
+    #[inline]
+    fn domain_len(&self, d: u32) -> usize {
+        (self.domain_var_start[d as usize + 1] - self.domain_var_start[d as usize]) as usize
+    }
+
+    /// Set or clear the bits of tuple `t` in the bitsets of its two rows.
+    #[inline]
+    fn set_tuple_bits(&mut self, t: u32, present: bool) {
+        for i in self.tuple_entry_range(t) {
+            let e = self.tuple_entries[i] as usize;
+            let row = self.bin_row[self.entry_row[e] as usize];
+            let bit = self.entry_bit[e] as usize;
+            let word = &mut self.row_bits[row.bits as usize + bit / WORD_BITS];
+            let mask = 1u64 << (bit % WORD_BITS);
+            if present {
+                *word |= mask;
+            } else {
+                *word &= !mask;
+            }
+        }
+    }
+
+    /// Advance the mask epoch: every domain mask and overlay built so far
+    /// becomes stale.
+    fn retire_masks(&mut self) {
+        if self.mask_epoch == u32::MAX {
+            self.domain_stamp.fill(0);
+            self.slot_overlay_stamp.fill(0);
+            self.overlay_epoch = 0;
+            self.mask_epoch = 1;
+        } else {
+            self.mask_epoch += 1;
+        }
+    }
+
+    /// Build the mask of domain `d` from the trail, unless it is already
+    /// valid in this pass.
+    fn ensure_domain(&mut self, d: u32, trail: &Trail, ticks: &mut TickCounter) {
+        let di = d as usize;
+        if self.domain_stamp[di] == self.mask_epoch {
+            return;
+        }
+        self.domain_stamp[di] = self.mask_epoch;
+        crate::trace_scope!("table_mask_build");
+        let base = self.domain_word[di] as usize;
+        let vars = self.domain_var_start[di] as usize..self.domain_var_start[di + 1] as usize;
+        let items = vars.len() as u64;
+        for (w, chunk) in self.domain_vars[vars].chunks(WORD_BITS).enumerate() {
+            let mut word = 0u64;
+            for (bit, &x) in chunk.iter().enumerate() {
+                word |= u64::from(trail.value(x) != Some(false)) << bit;
+            }
+            self.domain_mask[base + w] = word;
+        }
+        charge_span!(
+            ticks,
+            TABLE_MASK_BUILD_ALPHA * items,
+            "table_mask_build",
+            items = items
+        );
+    }
+
+    /// Record the blocked member rows of the groups with bitsets in their
+    /// slots' overlays, once per pass. The flags change only between passes.
+    fn sync_blocked(&mut self, rc: &ReducedCosts, ticks: &mut TickCounter) {
+        if self.overlay_epoch == self.mask_epoch {
+            return;
+        }
+        self.overlay_epoch = self.mask_epoch;
+        crate::trace_scope!("table_blocked_sync");
+        let candidates = rc.blocked_candidates();
+        for &c in candidates {
+            let Some(&r) = self.row_of_constraint.get(c.0 as usize) else {
+                continue;
+            };
+            if r == NONE || self.bin_row[r as usize].words == 0 || !rc.blocked_constraint(c) {
+                continue;
+            }
+            let row = self.bin_row[r as usize];
+            let slot = row.own_slot as usize;
+            let base = self.slot_word[slot] as usize;
+            if self.slot_overlay_stamp[slot] != self.mask_epoch {
+                self.slot_overlay_stamp[slot] = self.mask_epoch;
+                let words = words_for(self.domain_len(self.slot_domain[slot]));
+                self.overlay[base..base + words].fill(0);
+            }
+            let bit = row.own_bit as usize;
+            self.overlay[base + bit / WORD_BITS] |= 1u64 << (bit % WORD_BITS);
+        }
+        let items = candidates.len() as u64;
+        charge_span!(
+            ticks,
+            TABLE_BLOCKED_SYNC_ALPHA * items,
+            "table_blocked_sync",
+            items = items
+        );
+    }
+
+    /// Make the masks member row `r` reads valid: the domain of its other
+    /// position (and of its own with `own`) and the overlays.
+    #[inline]
+    fn ensure_row_masks(&mut self, r: u32, own: bool, io: &mut Io<'_>) {
+        let row = self.bin_row[r as usize];
+        self.sync_blocked(io.rc, io.ticks);
+        self.ensure_domain(
+            self.slot_domain[row.other_slot as usize],
+            io.trail,
+            io.ticks,
+        );
+        if own {
+            self.ensure_domain(self.slot_domain[row.own_slot as usize], io.trail, io.ticks);
+        }
+    }
+
+    /// Word `w` of the overlay of `slot`, zero when it has none this pass.
+    #[inline]
+    fn overlay_word(&self, slot: u32, w: usize) -> u64 {
+        if self.slot_overlay_stamp[slot as usize] == self.mask_epoch {
+            self.overlay[self.slot_word[slot as usize] as usize + w]
+        } else {
+            0
+        }
+    }
+
+    /// Clear value indicator `j`, just fixed to 0, from its domain's mask when
+    /// that mask is valid in this pass.
+    #[inline]
+    fn clear_value_bit(&mut self, j: VarId) {
+        let Some(&d) = self.var_domain.get(j.0 as usize) else {
+            return;
+        };
+        if d == NONE || self.domain_stamp[d as usize] != self.mask_epoch {
+            return;
+        }
+        let bit = self.var_bit[j.0 as usize] as usize;
+        let w = self.domain_word[d as usize] as usize + bit / WORD_BITS;
+        self.domain_mask[w] &= !(1u64 << (bit % WORD_BITS));
+    }
+
+    /// Whether the value of member row `r` is removed: at 0 through a row
+    /// that is not blocked. Its own domain's mask must be valid.
+    #[inline]
+    fn bin_removed(&self, r: u32) -> bool {
+        let row = self.bin_row[r as usize];
+        let bit = row.own_bit as usize;
+        let (w, mask) = (bit / WORD_BITS, 1u64 << (bit % WORD_BITS));
+        let d = self.slot_domain[row.own_slot as usize] as usize;
+        debug_assert_eq!(self.domain_stamp[d], self.mask_epoch);
+        let live =
+            self.domain_mask[self.domain_word[d] as usize + w] | self.overlay_word(row.own_slot, w);
+        live & mask == 0
+    }
+
+    /// Whether member row `r` of a group with bitsets has a live tuple: the
+    /// AND of its bitset with the other position's domain mask and overlay,
+    /// which must be valid. Adds to `tested` the words examined.
+    #[inline]
+    fn bin_supported(&self, r: u32, tested: &mut u64) -> bool {
+        let row = self.bin_row[r as usize];
+        let d = self.slot_domain[row.other_slot as usize] as usize;
+        debug_assert_eq!(self.domain_stamp[d], self.mask_epoch);
+        debug_assert_eq!(self.overlay_epoch, self.mask_epoch);
+        let bits = &self.row_bits[row.bits as usize..(row.bits + row.words) as usize];
+        let base = self.domain_word[d] as usize;
+        let mask = &self.domain_mask[base..base + row.words as usize];
+        let mut examined = 0;
+        let found = if self.slot_overlay_stamp[row.other_slot as usize] == self.mask_epoch {
+            let over = self.slot_word[row.other_slot as usize] as usize;
+            let over = &self.overlay[over..over + row.words as usize];
+            (0..bits.len()).any(|i| {
+                examined += 1;
+                bits[i] & (mask[i] | over[i]) != 0
+            })
+        } else {
+            bits.iter().zip(mask).any(|(&b, &m)| {
+                examined += 1;
+                b & m != 0
+            })
+        };
+        *tested += examined;
+        found
+    }
+
+    /// Debug check of [`bin_supported`](Self::bin_supported) against the
+    /// tuple-by-tuple liveness test.
+    #[cfg(debug_assertions)]
+    fn check_bin_supported(&self, r: u32, found: bool, trail: &Trail, rc: &ReducedCosts) {
+        let expected = self.find_live_support(r, NONE, trail, rc, &mut 0) != NONE;
+        debug_assert_eq!(
+            found, expected,
+            "bitset support of C{} disagrees with the trail",
+            self.row_constraint[r as usize].0
+        );
     }
 
     pub fn num_groups(&self) -> usize {
@@ -593,6 +988,11 @@ impl TableGroups {
     ///   where it may leave a single tuple to fix to 1.
     #[inline]
     fn notify(&mut self, j: VarId, value: bool, watches: &[Watch], queue: &mut PropQueue) {
+        // A domain mask follows every removal, the running group's own
+        // included.
+        if !value {
+            self.clear_value_bit(j);
+        }
         for w in watches {
             if queue.is_running(w.prop) {
                 continue;
@@ -664,6 +1064,7 @@ impl TableGroups {
     fn reset_events(&mut self) {
         self.pending_valid.clear();
         self.pass_start.clear();
+        self.retire_masks();
     }
 
     /// Start a root closure pass. With `all`, every group is scheduled for a
@@ -1125,11 +1526,17 @@ impl TableGroups {
                 self.list_group(self.row_group[ri]);
             }
         }
+        let mut bit_tuples: u64 = 0;
         for t in 0..self.num_tuples() {
             if seeds[self.tuple_var[t].0 as usize] == SEED_ONE {
                 self.in_one[t] = true;
                 self.one_tuples[self.tuple_group[t] as usize].push(t as u32);
                 self.list_group(self.tuple_group[t]);
+            }
+            if self.group_masked[self.tuple_group[t] as usize] {
+                bit_tuples += 1;
+                let present = !self.base_removed(t as u32, root_trail, seeds);
+                self.set_tuple_bits(t as u32, present);
             }
         }
         let items = visited + self.num_tuples() as u64;
@@ -1138,6 +1545,12 @@ impl TableGroups {
             TABLE_BASE_ALPHA * items,
             "table_base_rebuild",
             items = items
+        );
+        charge_span!(
+            ticks,
+            TABLE_BASE_BITS_ALPHA * bit_tuples,
+            "table_base_bits",
+            items = bit_tuples
         );
     }
 
@@ -1183,6 +1596,13 @@ impl TableGroups {
                             self.support[r] = e;
                         }
                     }
+                }
+                if self.group_masked[self.tuple_group[t as usize] as usize]
+                    && (new == SEED_ZERO || old == SEED_ZERO)
+                {
+                    touched += 2;
+                    let present = !self.base_removed(t, root_trail, seeds);
+                    self.set_tuple_bits(t, present);
                 }
                 if new == SEED_ONE && !self.in_one[t as usize] {
                     self.in_one[t as usize] = true;
@@ -1335,6 +1755,9 @@ impl TableGroups {
             self.fix_tuple_values(entry & !TUPLE_BIT, io)?;
         }
 
+        if self.group_masked[gi] {
+            return self.sweep_masked(g, io);
+        }
         let rows = self.group_rows(g);
         let visited = rows.len() as u64;
         let mut tested: u64 = 0;
@@ -1383,6 +1806,67 @@ impl TableGroups {
         result
     }
 
+    /// The support sweep of [`run_derived`](Self::run_derived) for a binary
+    /// group with bitsets: a row whose value is neither 0 nor blocked is
+    /// supported when its bitset meets the other position's mask.
+    fn sweep_masked(
+        &mut self,
+        g: u32,
+        io: &mut Io<'_>,
+    ) -> Result<(), (ConstraintId, ConflictKind)> {
+        crate::trace_scope!("table_masked_sweep");
+        self.sync_blocked(io.rc, io.ticks);
+        for slot in [2 * g, 2 * g + 1] {
+            self.ensure_domain(self.slot_domain[slot as usize], io.trail, io.ticks);
+        }
+        let rows = self.group_rows(g);
+        let visited = rows.len() as u64;
+        let mut tested: u64 = 0;
+        let mut result = Ok(());
+        for r in rows.map(|r| r as u32) {
+            // At 0, or blocked: nothing to remove. A blocked value counts as
+            // live in the overlay whatever its indicator.
+            let removed = self.bin_removed(r);
+            let blocked = self.blocked(io.rc, r);
+            debug_assert_eq!(
+                removed,
+                io.trail.value(self.row_value_var[r as usize]) == Some(false) && !blocked,
+                "mask of the value of C{} disagrees with the trail",
+                self.row_constraint[r as usize].0
+            );
+            if removed || blocked {
+                continue;
+            }
+            let found = self.bin_supported(r, &mut tested);
+            #[cfg(debug_assertions)]
+            self.check_bin_supported(r, found, io.trail, io.rc);
+            if found {
+                continue;
+            }
+            let x = self.row_value_var[r as usize];
+            if io.trail.value(x).is_none() {
+                let end = io.trail_end();
+                self.force(io, x, false, r, DERIVED_SUPPORT, end);
+            } else {
+                result = Err((self.row_constraint[r as usize], DERIVED_NO_SUPPORT));
+                break;
+            }
+        }
+        charge_span!(
+            io.ticks,
+            TABLE_DERIVED_SWEEP_ALPHA * visited,
+            "table_derived_sweep",
+            items = visited
+        );
+        charge_span!(
+            io.ticks,
+            TABLE_MASK_TEST_ALPHA * tested,
+            "table_mask_test",
+            items = tested
+        );
+        result
+    }
+
     /// Re-run a [`DERIVED_SUPPORT`] propagation on row `c`.
     fn replay_derived_support(
         &mut self,
@@ -1398,6 +1882,30 @@ impl TableGroups {
         let v = io.trail.value(x);
         if v == Some(false) {
             return None;
+        }
+        if self.group_masked[self.row_group[r as usize] as usize] {
+            self.ensure_row_masks(r, false, io);
+            let mut tested = 0;
+            let found = self.bin_supported(r, &mut tested);
+            #[cfg(debug_assertions)]
+            self.check_bin_supported(r, found, io.trail, io.rc);
+            charge_span!(
+                io.ticks,
+                TABLE_MASK_TEST_ALPHA * tested,
+                "table_mask_test",
+                items = tested
+            );
+            if found {
+                return None;
+            }
+            return match v {
+                None => {
+                    let end = io.trail_end();
+                    self.force(io, x, false, r, DERIVED_SUPPORT, end);
+                    None
+                }
+                _ => Some((c, DERIVED_NO_SUPPORT)),
+            };
         }
         let mut s = self.support[r as usize];
         let mut tested = u64::from(s == NONE);

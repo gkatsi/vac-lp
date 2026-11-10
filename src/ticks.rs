@@ -395,8 +395,10 @@ pub mod costs {
     pub const TABLE_COVER_ALPHA: u64 = 5;
     /// Support sweep with derived liveness: α per member row visited, a
     /// lookup of its value indicator and, for its residual support, of the
-    /// tuple indicator and of one other position's value indicator.
-    /// Uncalibrated.
+    /// tuple indicator and of one other position's value indicator. Also
+    /// prices the bitset sweep's visit of a row (its value and blocked bits);
+    /// fitted there at 3.9–4.1 ns/row, region `table_masked_sweep`, pooled
+    /// (`vac-calibrate --pool`, 50 to 800). The unmasked sweep is uncalibrated.
     pub const TABLE_DERIVED_SWEEP_ALPHA: u64 = 4;
     /// Support search with derived liveness: α per other position looked up
     /// (one per tuple entry tested at arity 2), with the tuple indicator.
@@ -406,6 +408,22 @@ pub mod costs {
     /// Binary explanation: α per tuple of a row examined for cancellation
     /// against the row of the other position's removed value. Uncalibrated.
     pub const TABLE_BIN_EXPLAIN_ALPHA: u64 = 5;
+    /// Bitset support test (binary tables): α per 64-bit word of a row's
+    /// bitset ANDed with the other position's mask. Fitted at 2.0–2.8 ns/word
+    /// in `table_masked_sweep` (pooled, 50 to 800).
+    pub const TABLE_MASK_TEST_ALPHA: u64 = 2;
+    /// Domain mask built from the trail, once per pass and domain: α per
+    /// value, a lookup of its indicator. Fitted at 1.1–1.3 ns/value, region
+    /// `table_mask_build` (pooled, 50 to 800).
+    pub const TABLE_MASK_BUILD_ALPHA: u64 = 1;
+    /// Row bitsets rebuilt with the base: α per tuple of a binary table, its
+    /// base status written to its two rows. Fitted at 4.0–4.1 ns/tuple in
+    /// `table_base_rebuild`, jointly with `TABLE_BASE_ALPHA`.
+    pub const TABLE_BASE_BITS_ALPHA: u64 = 4;
+    /// Blocked rows recorded in the bitset overlays, once per pass: α per
+    /// blocked constraint listed. Uncalibrated: no calibration workload
+    /// blocked a row.
+    pub const TABLE_BLOCKED_SYNC_ALPHA: u64 = 3;
     /// Guided replay of a value or a tuple fixed to 1: α per tuple entry of the
     /// reason row scanned for a tuple fixed to 1, or for the one tuple left.
     pub const TABLE_REPLAY_ALPHA: u64 = 2;
