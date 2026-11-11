@@ -9583,8 +9583,9 @@ ordinary variables on the trail. Four proposals came out of it:
   binary tables", below);
 - **C**, columns bucketed by reduced-cost magnitude: retained ("Lowering θ
   by a patch", below);
-- **D**, tuple reduced costs computed from row multipliers: open,
-  `PERF_FINDINGS.md`, §10.
+- **D**, tuple reduced costs computed from row multipliers: not pursued, with
+  the second part of A ("Factored tuple coefficients: sized, not pursued",
+  below).
 
 **Method.** vac-lp with default options, built with frame pointers into
 `target/perf-fp`, 60 s time limit, `perf record -F 499 --call-graph fp`.
@@ -9869,7 +9870,8 @@ skipping the expansion, the reset and the gather. Every reader of the dense
 direction would have to accept the factored form: the EPT gather and its users,
 the variables a step introduces and the seed update of touched columns, the
 Farkas oracle and the direction log. Estimated 5–10% on CELAR for an invasive
-change; not attempted (`PERF_FINDINGS.md`, §10).
+change; not attempted ("Factored tuple coefficients: sized, not pursued",
+below).
 
 Reverted; nothing retained in the code.
 
@@ -9952,3 +9954,48 @@ at the restart's tick cap in at least one of the two settings, and with cheaper
 0.123, where the rebuilt run was capped, to 0.062). `docs/TICKS.md` said tick
 constants could not move the corpus; corrected.
 
+
+## Factored tuple coefficients: sized, not pursued (2026-11-11)
+
+The two changes left from "The gap to toulbar2 on weighted CSP input", both
+resting on a tuple indicator's coefficient being the sum of the multipliers of
+its marginalization rows:
+
+- **The step from the factored rows** (A, second part): never form the dense
+  direction; read breakpoints from the factored rows, skipping the
+  expansion, `Direction::reset` and `gather`. Every reader of the dense
+  direction changes (the EPT gather and its users, the variables a step
+  introduces, the seed update of touched columns, the Farkas oracle, the
+  direction log).
+- **Tuple reduced costs from row multipliers** (D): `ReducedCosts` returns a
+  tuple indicator's reduced cost as its objective coefficient minus the
+  multipliers of its rows, and a step writes the multipliers only.
+
+**Ceiling.** Profiles of the default after C (`perf record -F 499 --call-graph
+fp`, P-cores; graph13 and scen07 for 60 s, 1UBI to convergence), inclusive
+shares of the work the two changes would remove at most:
+
+| | graph13 | scen07 | 1UBI |
+|---|---:|---:|---:|
+| `add_row` | 8.3% | 13.2% | 13.6% |
+| `Direction::reset` | 2.3% | 3.7% | 4.9% |
+| `gather` | 4.1% | 7.4% | 7.3% |
+| `write_prechecked` | 1.1% | 1.9% | 2.8% |
+| total | 15.8% | 26.2% | 28.5% |
+| speedup if all of it went | 1.19× | 1.35× | 1.40× |
+
+That is a ceiling, not an estimate: `add_row` still writes the value
+indicators' coefficients, and every tuple read gains `arity` loads, which is
+what made A's first part 2–3% slower. What stays: the breakpoint pass
+(`structural_step`, 9–16%, the reads toulbar2 pays too), the representability
+check (`precheck_ept`, 5–10%) and the seed update of touched columns
+(`update_virtual_base_dirty`, 7–14%), since a tuple's reduced cost still moves
+at every step. Removing those as well needs toulbar2's threshold as a
+comparison at read time (its difference 4), a third redesign; the ceiling with
+it is 1.40×, 1.85× and 2.09×.
+
+**Not pursued.** Both changes serve cost function networks only, and D puts a
+branch or `arity` loads on every reduced-cost read the solver makes, on every
+input. A realistic gain of perhaps half the ceiling on CELAR does not pay for
+that, and on 1UBI the gap to toulbar2 is the iterations EDAC saves it, which
+neither change touches.
