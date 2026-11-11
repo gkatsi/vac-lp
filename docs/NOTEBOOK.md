@@ -9794,8 +9794,12 @@ only the direction.
   checks bound, steps and θ levels on 200 random instances. Debug builds check
   every bitset test against the tuple-by-tuple one and every mask bit against
   the trail; no disagreement on the random instances or on the instances
-  above. No run here blocked a row, so the overlay path is checked only by
-  construction.
+  above. No run here blocked a row, so the overlay path is covered by a unit
+  test instead (`table::tests::bitset_supports_count_blocked_rows_values_as_live`,
+  added 2026-11-11): on two cost functions that share a 70-value domain, with
+  random removals and blocked rows, the bitset test and the mask of removed
+  values agree with the tuple-by-tuple test, including rows that only a
+  blocked row keeps supported.
 - **Ticks.** Four new constants. Their first values were set by hand. A
   `vac-calibrate` run at 3·10^9 ticks on graph13, scen07 and 1UBI gave
   1.17–1.36 ns/tick per instance and flagged no table region, but fitted none

@@ -2816,3 +2816,160 @@ impl PropagatorKind for TableGroups {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ModelBuilder;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn chance(&mut self, percent: u64) -> bool {
+            self.next() % 100 < percent
+        }
+    }
+
+    /// Two binary cost functions over (X, Y) and (Y, Z) with |X| = 3,
+    /// |Y| = 70 (a mask of two words, shared by both) and |Z| = 4, each with a
+    /// random subset of the tuples. Returns the model, the groups and the
+    /// tuple indicators.
+    fn two_tables(rng: &mut Rng) -> (crate::model::Model, Vec<Vec<Vec<ConstraintId>>>, Vec<VarId>) {
+        let sizes = [3usize, 70, 4];
+        let mut b = ModelBuilder::new();
+        let values: Vec<Vec<VarId>> = sizes
+            .iter()
+            .map(|&d| (0..d).map(|_| b.add_variable(0)).collect())
+            .collect();
+        let mut groups = Vec::new();
+        let mut tuples = Vec::new();
+        for (p, q) in [(0usize, 1usize), (1, 2)] {
+            let mut by_first = vec![Vec::new(); sizes[p]];
+            let mut by_second = vec![Vec::new(); sizes[q]];
+            for row in by_first.iter_mut() {
+                for col in by_second.iter_mut() {
+                    if rng.chance(30) {
+                        let y = b.add_variable(1);
+                        tuples.push(y);
+                        row.push((y, 1));
+                        col.push((y, 1));
+                    }
+                }
+            }
+            let mut positions = Vec::new();
+            for (k, lists) in [(p, by_first), (q, by_second)] {
+                let mut rows = Vec::new();
+                for (a, mut terms) in lists.into_iter().enumerate() {
+                    // A value with no tuple has no member row.
+                    if terms.is_empty() {
+                        continue;
+                    }
+                    terms.push((values[k][a], -1));
+                    rows.push(b.add_constraint(&terms, 0, true).expect("valid row"));
+                }
+                positions.push(rows);
+            }
+            groups.push(positions);
+        }
+        (b.build(), groups, tuples)
+    }
+
+    /// The bitset support test and the mask of removed values agree with the
+    /// tuple-by-tuple test when member rows are blocked: a value removed
+    /// through a blocked row counts as live, in its own position and as the
+    /// other end of a tuple.
+    #[test]
+    fn bitset_supports_count_blocked_rows_values_as_live() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut ticks = TickCounter::unlimited();
+        // Rows a block kept supported, and rows unsupported despite blocks.
+        let (mut rescued, mut unsupported) = (0u32, 0u32);
+        for _ in 0..20 {
+            let (model, groups, tuples) = two_tables(&mut rng);
+            let nv = model.num_vars;
+            let mut s = TableGroups::build(
+                &model.matrix,
+                nv,
+                &groups,
+                TableOptions::default(),
+                &mut ticks,
+            );
+            assert!(s.group_masked.iter().all(|&m| m));
+            let members: Vec<ConstraintId> = groups.iter().flatten().flatten().copied().collect();
+
+            for _ in 0..50 {
+                // Base: no root fixing, a few tuples seeded to 0.
+                let mut seeds = vec![0i8; nv];
+                let mut trail = Trail::new(nv);
+                for &y in &tuples {
+                    if rng.chance(10) {
+                        seeds[y.0 as usize] = SEED_ZERO;
+                        trail.push_virtual(y, false);
+                    }
+                }
+                let root = Trail::new(nv);
+                s.rebuild_base(&root, &seeds, &mut ticks);
+
+                // Pass: values removed before the masks are built.
+                let mut later = Vec::new();
+                for r in 0..s.num_rows() {
+                    let x = s.row_value_var[r];
+                    if trail.value(x).is_none() && rng.chance(50) {
+                        if rng.chance(80) {
+                            trail.push_virtual(x, false);
+                        } else {
+                            later.push(x);
+                        }
+                    }
+                }
+                // Blocked rows, some listed twice and some unblocked again.
+                let mut rc = ReducedCosts::new(&model.obj, model.num_constraints);
+                for &c in &members {
+                    if rng.chance(15) {
+                        rc.set_blocked_constraint(c, true);
+                        if rng.chance(20) {
+                            rc.set_blocked_constraint(c, false);
+                            if rng.chance(50) {
+                                rc.set_blocked_constraint(c, true);
+                            }
+                        }
+                    }
+                }
+                let unblocked = ReducedCosts::new(&model.obj, model.num_constraints);
+
+                s.reset_events();
+                let mut check = |s: &mut TableGroups, trail: &Trail| {
+                    s.sync_blocked(&rc, &mut ticks);
+                    for slot in 0..2 * s.num_groups() {
+                        s.ensure_domain(s.slot_domain[slot], trail, &mut ticks);
+                    }
+                    for r in 0..s.num_rows() as u32 {
+                        let x = s.row_value_var[r as usize];
+                        let blocked = s.blocked(&rc, r);
+                        assert_eq!(s.bin_removed(r), trail.value(x) == Some(false) && !blocked);
+                        let expected = s.find_live_support(r, NONE, trail, &rc, &mut 0) != NONE;
+                        assert_eq!(s.bin_supported(r, &mut 0), expected);
+                        let without =
+                            s.find_live_support(r, NONE, trail, &unblocked, &mut 0) != NONE;
+                        rescued += u32::from(expected && !without);
+                        unsupported += u32::from(!expected);
+                    }
+                };
+                check(&mut s, &trail);
+                // Values removed once the masks are valid clear their bits.
+                for x in later {
+                    trail.push_virtual(x, false);
+                    s.clear_value_bit(x);
+                }
+                check(&mut s, &trail);
+            }
+        }
+        assert!(rescued > 100, "only {rescued} rows kept by a blocked row");
+        assert!(unsupported > 100, "only {unsupported} rows without support");
+    }
+}
