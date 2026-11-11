@@ -85,6 +85,13 @@ pub struct ScheduleOptions {
     /// *Experimental* parameter (`--theta-divisor`); default 2. docs/NOTEBOOK.md,
     /// "The θ divisor and restarts on MaxSAT Evaluation 2018".
     pub theta_divisor: i64,
+    /// Keep the columns bucketed by reduced-cost magnitude, so that lowering
+    /// θ patches the seed base from the columns between the two thresholds
+    /// instead of reading every column (docs/ALGORITHM.md §6.3, "Lowering θ").
+    /// Same levels and the same steps either way.
+    ///
+    /// *Ablation*: `--no-theta-buckets`; default on.
+    pub theta_buckets: bool,
     /// See [`DEFAULT_TOLERANCE`].
     pub tolerance: Rational,
     /// `None` runs the schedule once.
@@ -97,6 +104,7 @@ impl Default for ScheduleOptions {
     fn default() -> Self {
         Self {
             theta_divisor: DEFAULT_THETA_DIVISOR,
+            theta_buckets: true,
             tolerance: DEFAULT_TOLERANCE,
             restart: DEFAULT_RESTART,
             perturb: None,

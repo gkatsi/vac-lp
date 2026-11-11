@@ -427,9 +427,15 @@ interleaving showed to be drift (*Memory footprint*), and single-direction
 batches have disagreed with interleaved ones on a ~3% effect. Quiesce the
 machine first; interleaving is what remains when you cannot.
 
-**The regression corpus runs unbudgeted**, so tick constants cannot move it.
-Passing it confirms bounds are unaffected; it is *not* evidence that a budgeted
-run is unaffected. Nothing in CI depends on a budget.
+**The regression corpus runs without a tick budget, but not without ticks.**
+Run control counts in ticks: a run that has not raised the bound is abandoned,
+and a restart is capped, after a number of ticks (`RunControl`,
+`src/vac/runs.rs`). So a change to the constants, or code that charges less
+for the same work, can move a pinned bound wherever a run ends `capped` or
+`abandoned`: cheaper levels fit more iterations under the cap. Read the
+`Restarts:` line before treating a moved bound as a change in reasoning;
+`--no-restart` takes run control out and should leave the bound where it was.
+Passing the corpus is *not* evidence that a budgeted run is unaffected.
 
 ## What a change to the constants breaks
 

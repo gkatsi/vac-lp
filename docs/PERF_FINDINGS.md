@@ -250,6 +250,29 @@ needs the sweep again: `experiments/2026-10-knapsack-off/recheck/deploy.sh`
 with `../summary.txt`, weighing bounds gained against wall time as the
 default-flip decision did.
 
+## 10. Factored tuple coefficients in the step and the reduced costs
+
+From "The gap to toulbar2 on weighted CSP input" (`NOTEBOOK.md`,
+2026-11-10), its differences 1–3. Two invasive changes, both
+resting on a tuple indicator's coefficient being the sum of the multipliers of
+its marginalization rows:
+
+- **The step from the factored rows.** Keeping member rows factored during
+  resolution and expanding them before the step was 2–3% *slower*
+  (`NOTEBOOK.md`, "Factored member rows in conflict analysis"): a member row
+  enters a resolution about once, so deferring its coefficients saves no
+  writes. The saving needs the dense direction never formed: breakpoints read
+  from the factored rows directly, skipping the expansion, `Direction::reset`
+  and `gather`. Every reader of the dense direction changes (the EPT gather
+  and its users, the variables a step introduces, the seed update of touched
+  columns, the Farkas oracle, the direction log). Estimate 5–10% on CELAR.
+- **Tuple reduced costs from row multipliers.** `ReducedCosts` would return a
+  tuple indicator's reduced cost as its objective coefficient minus the
+  multipliers of its rows, and a step would write the multipliers only. Every
+  read gains `arity` loads, and the breakpoint pass still reads each tuple, so
+  the saving is the write pass (`write_prechecked`, 2%) and part of the seed
+  update. Worth it only together with the first bullet.
+
 ## Recommended next experiment
 
 Item 4 — the largest single upper-bound cost, but it now buys bandwidth rather

@@ -213,6 +213,10 @@ pub trait PropagatorKind {
         ticks: &mut TickCounter,
     );
 
+    /// Leave the base in the state [`Self::rebuild_base`] would, where a patch
+    /// left it in another order. Nothing by default.
+    fn relist_base(&mut self, _root_trail: &Trail, _seeds: &[i8], _ticks: &mut TickCounter) {}
+
     /// Start a pass above the root on `trail`, which holds the root closure
     /// and the virtual seeds, and enqueue the instances that need running.
     /// `problem` is the model (not the folded working matrix), and
@@ -627,6 +631,12 @@ impl Propagators {
     pub fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
         for kind in &mut self.families.kinds {
             kind.rebuild_base(root_trail, seeds, ticks);
+        }
+    }
+
+    pub fn relist_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
+        for kind in &mut self.families.kinds {
+            kind.relist_base(root_trail, seeds, ticks);
         }
     }
 

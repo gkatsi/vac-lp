@@ -240,6 +240,14 @@ pub(super) struct RootClosureCache {
     /// Rows joined the matrix during the run (§9.5): the next pass refolds the
     /// working matrix and rebuilds every slack.
     pub(super) rows_added: bool,
+    /// Columns by reduced-cost magnitude, kept with the seed base when
+    /// `theta_buckets` is set, so that lowering θ patches the base instead of
+    /// rebuilding it (see [`Self::lower_theta`]).
+    pub(super) buckets: MagnitudeBuckets,
+    /// See [`ScheduleOptions::theta_buckets`].
+    pub(super) theta_buckets: bool,
+    /// The columns a lowering of θ may seed: scratch for [`Self::lower_theta`].
+    pub(super) lowered: Vec<VarId>,
 
     // ── Permanent constraint fold behind the wall (§2.2) ──────────────────────
     // The below-wall crisp closure (rc-fixed ∪ BC-forced) is permanent, so we
@@ -291,6 +299,14 @@ pub(super) struct RootClosureCache {
 /// for `judgment-aggregation` (about 740k) in the 2026-07-17 screening.
 /// Recalibrate this workload cutoff when propagation behavior changes
 /// materially.
+/// Column fan-outs of the seeds a patch changed: `patched` for the slack
+/// updates, `counted` for the seeded-row updates.
+#[derive(Default)]
+struct PatchedColumns {
+    patched: u64,
+    counted: u64,
+}
+
 pub(super) const MAX_INCREMENTAL_SLACK_ROLLBACK_LITERALS: usize = 1 << 16;
 
 /// Log the BC-forced (`Propagated`) literals in `root_trail[from..]` into
@@ -391,6 +407,9 @@ impl RootClosureCache {
             le_suppressed: false,
             pure_lp,
             rows_added: false,
+            buckets: MagnitudeBuckets::default(),
+            theta_buckets: false,
+            lowered: Vec::new(),
             folded_matrix,
             folded_csc,
             folded_len: 0,
@@ -863,8 +882,14 @@ impl RootClosureCache {
         self.seeded_rows.clear();
         self.seeded_rows.grow(nc as usize);
         let mut seeded_columns: u64 = 0;
+        if self.theta_buckets {
+            self.buckets.clear(nv);
+        }
         for j_idx in 0..nv {
             let j = VarId(j_idx as u32);
+            if self.theta_buckets {
+                self.buckets.insert(j, rc.rc_magnitude(j));
+            }
             if let Some(v) = virtual_seed_value(&self.root_trail, rc, theta, j) {
                 self.seed_value[j_idx] = if v { SEED_ONE } else { SEED_ZERO };
                 seeded_columns += self.folded_csc.degree(j);
@@ -900,36 +925,192 @@ impl RootClosureCache {
         if !groups.is_empty() {
             groups.rebuild_base(&self.root_trail, &self.seed_value, ticks);
         }
-        {
-            crate::trace_scope!("le_allowance_rebuild");
-            let rows = self.le_span.len() as u64;
-            let mut priced = 0u64;
-            for i in 0..self.le_allowance.len() {
-                let c = ConstraintId(i as u32);
-                if !self.le_suppressed && self.le_span[i] > 0 && rc.rc_slack(c) > azero() {
-                    priced += 1;
-                }
-                self.le_allowance[i] = self.allowance_of(rc, theta, c);
-                self.quiet
-                    .le_rows
-                    .set(i, self.le_allowance[i] != NO_LE_SIDE);
-            }
-            charge_span!(
-                ticks,
-                rows * LE_ALLOWANCE_SCAN_ALPHA,
-                "le_allowance_scan",
-                items = rows
-            );
-            charge_span!(
-                ticks,
-                priced * LE_ALLOWANCE_EVAL_ALPHA,
-                "le_allowance_eval",
-                items = priced
-            );
-        }
+        self.rebuild_le_allowance(rc, theta, ticks);
         self.vbase_valid = true;
         self.vbase_theta = Some(theta);
         self.vbase_rc_fixed_len = self.rc_fixed_len;
+    }
+
+    /// Recompute every row's `≤` allowance at `theta`.
+    fn rebuild_le_allowance(
+        &mut self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        ticks: &mut TickCounter,
+    ) {
+        crate::trace_scope!("le_allowance_rebuild");
+        let rows = self.le_span.len() as u64;
+        let mut priced = 0u64;
+        for i in 0..self.le_allowance.len() {
+            let c = ConstraintId(i as u32);
+            if !self.le_suppressed && self.le_span[i] > 0 && rc.rc_slack(c) > azero() {
+                priced += 1;
+            }
+            self.le_allowance[i] = self.allowance_of(rc, theta, c);
+            self.quiet
+                .le_rows
+                .set(i, self.le_allowance[i] != NO_LE_SIDE);
+        }
+        charge_span!(
+            ticks,
+            rows * LE_ALLOWANCE_SCAN_ALPHA,
+            "le_allowance_scan",
+            items = rows
+        );
+        charge_span!(
+            ticks,
+            priced * LE_ALLOWANCE_EVAL_ALPHA,
+            "le_allowance_eval",
+            items = priced
+        );
+    }
+
+    /// Re-evaluate the seed of `j` at `theta` and, if it changed, patch the
+    /// seeded slack, the seeded rows and the lists of changes.
+    #[inline]
+    fn patch_seed(
+        &mut self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        j: VarId,
+        n: &mut PatchedColumns,
+    ) {
+        let new = match virtual_seed_value(&self.root_trail, rc, theta, j) {
+            Some(true) => SEED_ONE,
+            Some(false) => SEED_ZERO,
+            None => 0,
+        };
+        let old = self.seed_value[j.0 as usize];
+        if new == old {
+            return;
+        }
+        if old != 0 {
+            n.patched += self.folded_csc.degree(j);
+            self.vbase_slack.on_unfix(&self.folded_csc, j, old == 1);
+        }
+        if new != 0 {
+            n.patched += self.folded_csc.degree(j);
+            self.vbase_slack.on_fix(&self.folded_csc, j, new == 1);
+        }
+        // A seed that only changes value stays in its rows.
+        if (old == 0) != (new == 0) {
+            n.counted += self.folded_csc.degree(j);
+            for c in self.folded_csc.constraints_of(j) {
+                let seeded =
+                    new != 0 || self.vbase_slack.lhs_range(c) != self.root_slack.lhs_range(c);
+                self.seeded_rows.set(c.0 as usize, seeded);
+            }
+        }
+        self.seed_value[j.0 as usize] = new;
+        self.virtual_changes.push(j);
+        self.group_changes.push((j, old));
+    }
+
+    /// Whether the seed base can follow θ down from `theta` by a patch: it is
+    /// valid for `theta` and the current root closure, and the buckets were
+    /// kept with it.
+    pub(super) fn lowering_ready(&self, theta: ActiveScalar, rc_fixed_len: usize) -> bool {
+        self.theta_buckets
+            && self.vbase_valid
+            && self.vbase_theta == Some(theta)
+            && self.vbase_rc_fixed_len == self.rc_fixed_len
+            && rc_fixed_len == self.rc_fixed_len
+    }
+
+    /// The largest reduced-cost magnitude below `theta`, read from the
+    /// buckets. Requires [`Self::lowering_ready`].
+    pub(super) fn largest_rc_below(
+        &mut self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        ticks: &mut TickCounter,
+    ) -> Option<ActiveScalar> {
+        crate::trace_scope!("theta_buckets_scan");
+        let mut visited = 0u64;
+        let best = self.buckets.largest_below(rc, theta, &mut visited);
+        charge_span!(
+            ticks,
+            visited * BUCKET_READ_ALPHA,
+            "theta_buckets_scan",
+            items = visited
+        );
+        #[cfg(debug_assertions)]
+        {
+            self.buckets.assert_consistent(rc);
+            let scan = (0..self.seed_value.len())
+                .map(|j| rc.rc_magnitude(VarId(j as u32)))
+                .filter(|&m| m > azero() && m < theta)
+                .max();
+            debug_assert_eq!(
+                best, scan,
+                "bucketed theta scan disagrees with the full scan"
+            );
+        }
+        best
+    }
+
+    /// First half of lowering θ from `old` to `new`, before the rounding-zero
+    /// flags are reset: list the columns the lower threshold may seed. Those
+    /// are the columns of magnitude in `[new, old)` and the ones the flags kept
+    /// out. Every seed at `old` stays one at `new`.
+    pub(super) fn begin_lowering(
+        &mut self,
+        rc: &ReducedCosts,
+        old: ActiveScalar,
+        new: ActiveScalar,
+        ticks: &mut TickCounter,
+    ) {
+        crate::trace_scope!("theta_buckets_collect");
+        self.lowered.clear();
+        self.lowered
+            .extend_from_slice(rc.rounding_zero_candidates());
+        let mut visited = 0u64;
+        self.buckets
+            .collect_between(rc, new, old, &mut self.lowered, &mut visited);
+        charge_span!(
+            ticks,
+            visited * BUCKET_READ_ALPHA,
+            "theta_buckets_collect",
+            items = visited
+        );
+    }
+
+    /// Second half of lowering θ, after the flags are reset: seed the listed
+    /// columns at `theta` and patch the base, the group propagators' bases and
+    /// the `≤` allowances, so that the next pass finds the base current.
+    pub(super) fn lower_theta(
+        &mut self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        ticks: &mut TickCounter,
+        groups: &mut Propagators,
+    ) {
+        crate::trace_scope!("virtual_base_lower");
+        let mut n = PatchedColumns::default();
+        self.group_changes.clear();
+        let lowered = std::mem::take(&mut self.lowered);
+        for &j in &lowered {
+            self.patch_seed(rc, theta, j, &mut n);
+        }
+        let evaluated = lowered.len() as u64;
+        self.lowered = lowered;
+        charge_span!(
+            ticks,
+            evaluated * VSEED_PATCH_ALPHA
+                + n.patched * FIX_COLUMN_ALPHA
+                + n.counted * SEED_ROW_COUNT_ALPHA,
+            "virtual_base_lower",
+            items = evaluated
+        );
+        groups.patch_base(
+            &self.group_changes,
+            &self.root_trail,
+            &self.seed_value,
+            ticks,
+        );
+        groups.relist_base(&self.root_trail, &self.seed_value, ticks);
+        self.rebuild_le_allowance(rc, theta, ticks);
+        self.vbase_theta = Some(theta);
     }
 
     /// Patch the seed base for the variables an EPT step dirtied. An EPT changes
@@ -958,40 +1139,28 @@ impl RootClosureCache {
         if self.vbase_theta.as_ref() != Some(&theta) {
             return;
         }
-        let mut patched_columns: u64 = 0;
-        let mut counted_columns: u64 = 0;
+        let mut patched = PatchedColumns::default();
         self.group_changes.clear();
         for &j in dirty {
-            let new = match virtual_seed_value(&self.root_trail, rc, theta, j) {
-                Some(true) => SEED_ONE,
-                Some(false) => SEED_ZERO,
-                None => 0,
-            };
-            let old = self.seed_value[j.0 as usize];
-            if new == old {
-                continue;
+            if self.theta_buckets {
+                self.buckets.update(j, rc.rc_magnitude(j));
             }
-            if old != 0 {
-                patched_columns += self.folded_csc.degree(j);
-                self.vbase_slack.on_unfix(&self.folded_csc, j, old == 1);
-            }
-            if new != 0 {
-                patched_columns += self.folded_csc.degree(j);
-                self.vbase_slack.on_fix(&self.folded_csc, j, new == 1);
-            }
-            // A seed that only changes value stays in its rows.
-            if (old == 0) != (new == 0) {
-                counted_columns += self.folded_csc.degree(j);
-                for c in self.folded_csc.constraints_of(j) {
-                    let seeded =
-                        new != 0 || self.vbase_slack.lhs_range(c) != self.root_slack.lhs_range(c);
-                    self.seeded_rows.set(c.0 as usize, seeded);
-                }
-            }
-            self.seed_value[j.0 as usize] = new;
-            self.virtual_changes.push(j);
-            self.group_changes.push((j, old));
+            self.patch_seed(rc, theta, j, &mut patched);
         }
+        if self.theta_buckets && self.buckets.needs_compact() {
+            crate::trace_scope!("theta_buckets_relist");
+            let relisted = self.buckets.compact();
+            charge_span!(
+                ticks,
+                relisted * BUCKET_RELIST_ALPHA,
+                "theta_buckets_relist",
+                items = relisted
+            );
+        }
+        let PatchedColumns {
+            patched: patched_columns,
+            counted: counted_columns,
+        } = patched;
         let evaluated = dirty.len() as u64;
         charge_span!(
             ticks,

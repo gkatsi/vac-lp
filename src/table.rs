@@ -79,8 +79,9 @@ use crate::ticks::{
         TABLE_BASE_ALPHA, TABLE_BASE_BITS_ALPHA, TABLE_BIN_EXPLAIN_ALPHA, TABLE_BLOCKED_SYNC_ALPHA,
         TABLE_BUILD_ALPHA, TABLE_COVER_ALPHA, TABLE_DAC_ALPHA, TABLE_DERIVED_SUPPORT_ALPHA,
         TABLE_DERIVED_SWEEP_ALPHA, TABLE_EXPLAIN_ALPHA, TABLE_MASK_BUILD_ALPHA,
-        TABLE_MASK_TEST_ALPHA, TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_REMOVE_ALPHA,
-        TABLE_REPLAY_ALPHA, TABLE_SUPPORT_ALPHA, TABLE_SWEEP_ALPHA, TABLE_TUPLE_ALPHA,
+        TABLE_MASK_TEST_ALPHA, TABLE_PASS_ALPHA, TABLE_PATCH_ALPHA, TABLE_RELIST_ALPHA,
+        TABLE_REMOVE_ALPHA, TABLE_REPLAY_ALPHA, TABLE_SUPPORT_ALPHA, TABLE_SWEEP_ALPHA,
+        TABLE_TUPLE_ALPHA,
     },
 };
 use crate::trail::{PropagationKind, Reason, Trail};
@@ -182,7 +183,7 @@ pub struct TableOptions {
     /// bitset of the row's tuples with a mask of the other position's values
     /// (see [`TableGroups::bin_supported`]), rather than tuple by tuple.
     ///
-    /// *Ablation*: `--no-table-bitsets`. docs/TOULBAR2_GAP.md, proposal B.
+    /// *Ablation*: `--no-table-bitsets`. docs/ALGORITHM.md §7.5, "Bitset supports".
     pub bitsets: bool,
     pub explanation: TableExplanation,
 }
@@ -328,6 +329,9 @@ pub struct TableGroups {
     /// Groups whose lists may be non-empty, so a pass visits these rather than
     /// every group.
     listed_groups: Vec<u32>,
+    /// Scratch for [`Self::relist_base`]: per listed group, whether it lists
+    /// a row, its first entry, and the group.
+    relist_order: Vec<(bool, u32, u32)>,
     group_listed: Vec<bool>,
 
     // ── Events ───────────────────────────────────────────────────────────────
@@ -1631,6 +1635,73 @@ impl TableGroups {
         );
     }
 
+    /// Leave the base lists as [`Self::rebuild_base`] would: only the entries
+    /// it lists, in index order, and the groups in the order it lists them
+    /// (those with a row listed, by first row, then those with only tuples,
+    /// by first tuple; rows and tuples are numbered group by group). A patch
+    /// appends instead, and the order of the lists is the order in which a
+    /// pass fixes and removes; after a patch that seeds many columns at once
+    /// (a lower θ) this keeps the passes on the rebuild's trajectory.
+    fn relist_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
+        if self.listed_groups.is_empty() {
+            return;
+        }
+        crate::trace_scope!("table_base_relist");
+        let mut read: u64 = 0;
+        self.relist_order.clear();
+        for &g in &self.listed_groups {
+            let gi = g as usize;
+            self.group_listed[gi] = false;
+            read += (self.zero_rows[gi].len()
+                + self.one_tuples[gi].len()
+                + self.seed_rows[gi].len()) as u64;
+            let (support, row_value_var) = (&self.support, &self.row_value_var);
+            let in_zero = &mut self.in_zero;
+            self.zero_rows[gi].retain(|&r| {
+                let keep = support[r as usize] == NONE
+                    && root_trail.value(row_value_var[r as usize]) != Some(false);
+                in_zero[r as usize] = keep;
+                keep
+            });
+            self.zero_rows[gi].sort_unstable();
+            let (tuple_var, in_one) = (&self.tuple_var, &mut self.in_one);
+            self.one_tuples[gi].retain(|&t| {
+                let keep = seeds[tuple_var[t as usize].0 as usize] == SEED_ONE;
+                in_one[t as usize] = keep;
+                keep
+            });
+            self.one_tuples[gi].sort_unstable();
+            let in_seed = &mut self.in_seed;
+            self.seed_rows[gi].retain(|&r| {
+                let keep = seeds[row_value_var[r as usize].0 as usize] == SEED_ZERO;
+                in_seed[r as usize] = keep;
+                keep
+            });
+            self.seed_rows[gi].sort_unstable();
+            let first_row = match (self.zero_rows[gi].first(), self.seed_rows[gi].first()) {
+                (Some(&a), Some(&b)) => Some(a.min(b)),
+                (a, b) => a.or(b).copied(),
+            };
+            if let Some(r) = first_row {
+                self.relist_order.push((false, r, g));
+            } else if let Some(&t) = self.one_tuples[gi].first() {
+                self.relist_order.push((true, t, g));
+            }
+        }
+        self.relist_order.sort_unstable();
+        self.listed_groups.clear();
+        for &(_, _, g) in &self.relist_order {
+            self.group_listed[g as usize] = true;
+            self.listed_groups.push(g);
+        }
+        charge_span!(
+            ticks,
+            TABLE_RELIST_ALPHA * read,
+            "table_base_relist",
+            items = read
+        );
+    }
+
     // ── Supports ─────────────────────────────────────────────────────────────
 
     /// A support of row `r`: an entry whose tuple indicator is not fixed to 0,
@@ -2653,6 +2724,10 @@ impl PropagatorKind for TableGroups {
         ticks: &mut TickCounter,
     ) {
         TableGroups::patch_base(self, changes, root_trail, seeds, ticks)
+    }
+
+    fn relist_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
+        TableGroups::relist_base(self, root_trail, seeds, ticks)
     }
 
     fn begin_pass(

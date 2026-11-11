@@ -9563,16 +9563,168 @@ Share of the time in `solve`:
 - **θ-level rebuild.** On 1UBI its 19% of run time is the threshold test of
   every column (12 points), the table base (6) and the row-counter updates of
   the seeds (1). Watches remove at most the last; bucketing the columns by
-  reduced cost (`TOULBAR2_GAP.md`, C) is unchanged. On dobutsu the rebuild is
+  reduced cost ("Lowering θ by a patch", below) is unchanged. On dobutsu the rebuild is
   18% of solve time, 7 points of it row-counter updates, split between
   clausal and general rows.
 
 Nothing retained in the code. The instrumentation was not committed.
 
 
+## The gap to toulbar2 on weighted CSP input (2026-11-10)
+
+Where vac-lp was slower than toulbar2's VAC on the `evalgm` corpus at commit
+41e25180, what toulbar2 does differently, and which differences can be closed
+while conflict analysis stays a resolution over rows and tuple indicators stay
+ordinary variables on the trail. Four proposals came out of it:
+
+- **A**, member rows in factored form during conflict analysis: tried,
+  rejected ("Factored member rows in conflict analysis", below);
+- **B**, bitset supports for binary tables: retained ("Bitset supports for
+  binary tables", below);
+- **C**, columns bucketed by reduced-cost magnitude: retained ("Lowering θ
+  by a patch", below);
+- **D**, tuple reduced costs computed from row multipliers: open,
+  `PERF_FINDINGS.md`, §10.
+
+**Method.** vac-lp with default options, built with frame pointers into
+`target/perf-fp`, 60 s time limit, `perf record -F 499 --call-graph fp`.
+toulbar2 (`ca-for-vac/toulbar2`, the build of the September comparison) with
+`-A -bt=0 -e=0 -dee=0`, with and without `-C=1000000`; its time is the
+preprocessing time it reports. One pinned core per run, 10 GB memory cap, two
+instances at a time on separate physical cores, so the ratios are reliable and
+the seconds are not. "Time to toulbar2's bound" is the first vac-lp iteration
+whose bound exceeds toulbar2's minus 1 (costs are integers).
+
+```bash
+RUSTFLAGS="-C force-frame-pointers=yes -g" \
+    cargo build --release -p vac-lp --bin vac-lp --target-dir target/perf-fp
+I=evalgm/CFN/CELAR/graph13_r.wcsp.xz
+( ulimit -v 10000000
+  taskset -c 0 toulbar2 $I -A -bt=0 -e=0 -dee=0
+  taskset -c 0 toulbar2 $I -A -bt=0 -e=0 -dee=0 -C=1000000
+  taskset -c 0 perf record -F 499 --call-graph fp -o graph13.perf \
+      target/perf-fp/release/vac-lp --time-limit 60 --verb $I > graph13.vac )
+perf report -i graph13.perf --children --stdio -g none --percent-limit 4
+```
+
+**Where we stood** (before B; `--no-theta-buckets --no-table-bitsets` on a
+later build, which follows the same trajectory), and **where we stand** after B
+and C (default options). Both from the rerun of 2026-11-11: the two physical
+performance cores of a hybrid machine, two repetitions, 60 s limit:
+
+| instance | toulbar2 `-C 1` | before | ratio | now | ratio |
+|---|---:|---:|---:|---:|---:|
+| CELAR graph13_r | 9176, 2.66 s | 6.5–6.9 s | 2.5× | 3.8–4.5 s | 1.4–1.7× |
+| CELAR scen07_r | 28499, 2.88 s | 5.5 s | 1.9× | 4.4–4.5 s | 1.5× |
+| ProteinDesign 1UBI.13p.19aa | 372956, 1.60 s | 9.2–9.4 s | 5.8× | 8.5 s | 5.3× |
+
+| instance | toulbar2 `-C 1e6` | before | ratio | now | ratio |
+|---|---:|---:|---:|---:|---:|
+| CELAR graph13_r | 9342, 32.6 s | not in 60 s | > 1.8× | 51.9–54.6 s | 1.6–1.7× |
+| CELAR scen07_r | 28885, 13.3 s | 8.7–8.9 s | 0.66× | 7.1–7.2 s | 0.54× |
+| ProteinDesign 1UBI.13p.19aa | 372962, 2.17 s | 9.2–9.4 s | 4.3× | 8.5 s | 3.9× |
+
+Small instances show no gap worth pursuing (toulbar2 `-C 1`, then the whole
+vac-lp run before and now): CVPR GeomSurf-7 gm100 0.057 s, 0.19 s, 0.13 s; MRF
+Linkage pedigree44 0.018 s, 0.011 s, 0.009 s; CFN Pedigree moissac2 (bound 0 on
+both) 0.91 s, 0.19 s, 0.19 s. vac-lp bounds at 60 s: graph13 9338.1–9339.5
+before and 9347.4–9348.2 now, scen07 29787.0–29787.3 and 29788.2; 1UBI
+converges to 373150.82 in 39.6 s before and 25 s now. On 1UBI the time to
+toulbar2's bound hardly moved: it is spent before θ gets fine, in iterations
+that EDAC saves toulbar2 (item 6 below).
+
+A first version of these tables, from runs at load 1–4 that did not keep both
+runs on performance cores, read 1.9×, 2.2× and 6.2× to `-C 1` and 1.45×, 0.57×
+and 4.8× to `-C 1e6`.
+
+**Where vac-lp's time went**, inclusive shares of the 60 s run, before B:
+
+| | graph13 | scen07 | 1UBI |
+|---|---:|---:|---:|
+| table support tests (propagation and guided replay) | 60% | 39% | 12% |
+|  of which `TableGroups::live`, self | 26% | 20% | 5% |
+| conflict analysis, with candidate scoring | 19% | 35% | 29% |
+|  of which table `explain` | 7% | 13% | 10% |
+|  of which `ReasonRows::add_row` | 6% | 11% | 9% |
+|  of which `structural_step` | 7% | 13% | 11% |
+| passes over all columns at each θ level | – | – | 30% |
+|  `next_theta`, self | – | – | 10% |
+|  `rebuild_virtual_base`, with its callees | – | – | 19% |
+|   of which the threshold test of every column | – | – | 12% |
+|   of which table `rebuild_base` | – | – | 6% |
+|   of which row-counter updates of the seeds | – | – | 1% |
+| `update_virtual_base_dirty` (seeds of the columns a step touched) | – | 6% | 7% |
+
+| per iteration | graph13 | scen07 | 1UBI |
+|---|---:|---:|---:|
+| iterations in the run | 6242 | 8958 | 2690 |
+| θ levels | 28 | 42 | 372 (8 restarts) |
+| time | 9.5 ms | 6.7 ms | 12 ms |
+| direction columns | 28.7 k | 34.4 k | 61.6 k |
+| direction rows | 866 | 986 | 430 |
+| resolutions | 395 | 411 | 234 |
+
+toulbar2 `-C 1e6` takes 5.6 ms per iteration on graph13 and 1.8 ms on scen07,
+and its count includes passes that only lower the threshold. It spends 70–80%
+of an iteration in pass 1 (arc consistency with killers recorded) and under
+10% in passes 2 and 3 ("Where the time goes on CFN tables"). Splitting both by those
+shares: propagation is ~4.4 ms against ~5.7 ms on graph13 and ~1.3 against
+~2.6 ms on scen07, within 1.3–2×; the direction, step and its application are
+~0.4 against ~3 ms and ~0.15 against ~3.5 ms, 10–20× more in vac-lp. The
+toulbar2 figures come from shares of a different run: an order of magnitude.
+
+**What toulbar2 does differently** (`core/tb2vac.cpp`, `core/tb2vacutils.cpp`,
+`core/tb2binconstr.hpp`):
+
+1. *Tuple costs are never written.* A binary cost is `costs[a,b] − δx[a] −
+   δy[b]` (`BinaryConstraint::getCost`); `VACproject` and `VACextend` add to
+   one `δ` entry, so a step costs O(1) per row. vac-lp rewrites the reduced
+   cost of every tuple indicator the direction touches.
+2. *The direction is one integer per value.* Pass 2 (`enforcePass2`) walks back
+   from the wiped-out variable through one killer per removed value, keeping a
+   counter `k` per value: the multiplier of the value's marginalization row. It
+   never forms a coefficient on a tuple. vac-lp's resolution writes `d` tuple
+   coefficients per row added and gathers them again.
+3. *The step falls out of the same walk.* λ is the running minimum of
+   `cost / k`, in integer arithmetic. No breakpoint list, precheck or search
+   for a representable step; vac-lp makes three passes over the direction's
+   columns (breakpoints, precheck, write).
+4. *The threshold is a comparison, not state.* `getVACCost` returns 0 for a
+   cost below it; nothing is rebuilt when θ changes or after a step. Variables
+   are queued per level from buckets by cost magnitude (`getNCBucket`). vac-lp
+   keeps the seeds as trail literals, re-evaluates every column at each θ level
+   and every touched column after each step.
+5. *Propagation reads less per test.* `revise` iterates over the live values of
+   the other variable only, reads a contiguous `d×d` array, and a removal is a
+   timestamp. B closed most of this.
+6. *A stronger pass before VAC.* On 1UBI, EDAC reaches 371615 before VAC
+   starts; vac-lp's DAC and F∅IC give 367567, and 216 VAC iterations (about
+   2.5 s of 7.2 s) go to reaching 371615. EDAC is specific to cost function
+   networks and was not proposed.
+
+What toulbar2 gives up for this: VAC on binary cost functions only, the first
+breakpoint as the step (the optimum on these instances; "Stopping at the first
+breakpoint"), and integer division that loses precision, which is why it needs
+`-C 1e6` for the stronger bounds. What vac-lp keeps whatever is done: one pass
+per step over the tuple indicators of the direction's rows to find the step
+(toulbar2 pays the same reads in pass 2), exact arithmetic with the fit check,
+and the per-step update of the seeds of touched columns. The estimate with A–C
+was 1.2–1.5× of toulbar2 on CELAR and 2–3× on protein design. A has since
+failed; with B and C, vac-lp is at 1.4–1.7× on CELAR and 5.3× on 1UBI to
+toulbar2's `-C 1` bound (table above).
+
+**Tuple indicators on the trail.** The default does not write tuple indicators
+to 0 above the root; their liveness is read from the value indicators.
+Writing every one (`--no-binary-tables`) is about 4× slower to toulbar2's
+bound: graph13 to 9176 in 21.5 s against 4.85 s, scen07 to 28499 in 18.0 s
+against 5.3 s. If a later application reads tuple indicators from the trail,
+the affordable form is the one left open in "Materializing derived zeros":
+write the zeros only for the tuples another constraint watches.
+
+
 ## Bitset supports for binary tables (2026-11-10)
 
-Proposal B of `TOULBAR2_GAP.md`. At arity 2 the support test of a cost
+Proposal B of "The gap to toulbar2 on weighted CSP input", above. At arity 2 the support test of a cost
 function that derives liveness went entry → tuple indicator on the trail →
 other row → value indicator on the trail → blocked flag, for every tuple tested;
 `TableGroups::live` alone was 26% self time on graph13. It is now the AND of a
@@ -9596,23 +9748,43 @@ Two designs were tried before this one, on the same build otherwise:
   now the classes of value indicators that share a position (union-find), so a
   position may cover part of its domain.
 
-Default configuration, dyadic, two runs at a time on separate pinned cores,
-each against `--no-table-bitsets`:
+Dyadic, two runs at a time on the two physical performance cores (CPUs 0 and
+2 of a hybrid machine), two repetitions, each against `--no-table-bitsets`. The
+first block is the configuration of this commit (θ rebuilt at every level),
+the second the default after "Lowering θ by a patch", below. "To iteration n"
+is the time of the same iteration of the same trajectory:
 
 | instance | measure | bitsets | old test | ratio |
 |---|---|---:|---:|---:|
-| CELAR graph13_r | iterations in 30 s | 4379 | 1892 | 2.3× |
-| | to toulbar2 `-C 1` (9176) | 2.9 s | 5.8 s | 2.0× |
-| CELAR scen07_r | iterations in 30 s | 5793 | 2723 | 2.1× |
-| | to toulbar2 `-C 1` (28499) | 4.0 s | 7.7 s | 1.9× |
-| | to toulbar2 `-C 1e6` (28885) | 5.0 s | 9.8 s | 1.9× |
-| ProteinDesign 1UBI | whole run, converged | 44.0 s | 65.5 s | 1.5× |
-| | to toulbar2 `-C 1` (372956) | 8.3 s | 14.4 s | 1.7× |
-| CVPR GeomSurf-7 gm100 | whole run | 0.17 s | 0.29 s | 1.7× |
-| CFN Pedigree moissac2 | whole run | 0.66 s | 1.02 s | 1.5× |
+| *rebuild at every level* | | | | |
+| CELAR graph13_r | to iteration 4837 | 36.2–37.5 s | 52.7–55.1 s | 1.47× |
+| | to toulbar2 `-C 1` (9176) | 4.4–5.2 s | 6.5–6.9 s | 1.3–1.6× |
+| CELAR scen07_r | to iteration 8125 | 42.6–43.0 s | 52.9–53.2 s | 1.24× |
+| | to toulbar2 `-C 1` (28499) | 4.7 s | 5.5 s | 1.17× |
+| | to toulbar2 `-C 1e6` (28885) | 7.4 s | 8.7–8.9 s | 1.19× |
+| ProteinDesign 1UBI | whole run, converged | 43.1–43.3 s | 39.6–39.7 s | 0.92× |
+| | to toulbar2 `-C 1` (372956) | 9.1 s | 9.2–9.4 s | 1.02× |
+| CVPR GeomSurf-7 gm100 | whole run | 0.20–0.22 s | 0.19 s | 0.9× |
+| CFN Pedigree moissac2 | whole run | 0.19 s | 0.19–0.20 s | 1.0× |
+| *θ lowered by a patch* | | | | |
+| CELAR graph13_r | to iteration 4837 | 34.9–36.6 s | 50.7–57.5 s | 1.4–1.6× |
+| CELAR scen07_r | to iteration 8125 | 42.9–44.3 s | 49.5–58.1 s | 1.1–1.35× |
+| ProteinDesign 1UBI | whole run, converged | 24.9–25.6 s | 28.4–30.2 s | 1.1–1.2× |
+| CVPR GeomSurf-7 gm100 | whole run | 0.12–0.13 s | 0.12–0.13 s | 1.0× |
+| CFN Pedigree moissac2 | whole run | 0.19 s | 0.19–0.20 s | 1.0× |
 
-The seconds are from a machine at load 1–4 and are not comparable with
-`TOULBAR2_GAP.md`'s; the ratios are.
+The bitsets pay on CELAR, where support tests dominate. On 1UBI they cost time
+as long as the table base is rebuilt at each of its 372 θ levels, presumably
+building the bitsets in each rebuild (not profiled); once θ is lowered by a
+patch they gain 1.1–1.2× there too. The second repetition of the old test
+under the patch ran 13–17% slower than the first on CELAR, hence the wide
+ranges.
+
+A first measurement read 2.3× iterations in 30 s on graph13, 1.9–2.1× on
+scen07, 1.5–1.7× on 1UBI, 1.7× on gm100 and 1.5× on moissac2, at load 1–4 and
+without keeping both runs on performance cores. It is replaced by the table
+above; the per-design comparisons below come from the same setting and give
+only the direction.
 
 - **Same trajectory.** Converged bounds and iteration counts are identical on
   1UBI, gm100 (GeomSurf-3 and -7), pedigree44 and moissac2. The `--verb`
@@ -9644,10 +9816,139 @@ The seconds are from a machine at load 1–4 and are not comparable with
   it and moves with every other point. A first version closed pools on a
   duration (50 µs). That selects samples by the measured time and inflates R²;
   its fits happened to agree with the count-based ones here, but the option
-  now closes pools on a count only (`docs/TICKS.md`). The old path charged too little for its time, so the tick count of
-  a converged 1UBI run hardly moved (33.5 G against 34.0 G) while its time fell
-  by a third. A tick-budgeted WCSP run now buys about 1.5–2× the work it did.
+  now closes pools on a count only (`docs/TICKS.md`). The tick count of a
+  converged 1UBI run hardly moved (33.5 G against 34.0 G), and neither did its
+  time on performance cores. On graph13 the ticks per iteration fell by 1.4×
+  (15.6 G against 21.9 G at iteration 3022), in line with the time, so a
+  tick-budgeted run on CELAR buys about 1.2–1.5× the work it did.
 - **Where the time goes now** (graph13, `perf`): conflict analysis 23%, guided
   replay 22% (table replay 17%, of which the support test is small; the rest
   is `force` and its notifications), table propagation 11%, `bin_supported`
   3.5%. The next item is proposal A.
+
+
+## Factored member rows in conflict analysis (2026-11-11) — rejected
+
+Proposal A of "The gap to toulbar2 on weighted CSP input". A tuple indicator
+occurs only in the marginalization rows of its cost function, so its
+coefficient in a direction is the sum of the multipliers of those rows. The
+first part of the proposal kept member rows factored during resolution:
+`add_row` on a member row recorded the row's multiplier and the dense
+coefficient of the value indicator only, a tuple indicator's coefficient was
+read as its dense part plus the multipliers of its rows (`arity` loads), and the
+tuple coefficients were expanded into the dense direction once per candidate,
+before the step. Learned and nested-support rows that mention a tuple indicator
+kept writing dense coefficients, and the two parts were summed wherever a
+coefficient was read. Ablation flag `--no-factored-rows`; the expansion had its
+own region and constant.
+
+**Same trajectory**: the `--verb` step lines matched `--no-factored-rows` on
+graph13, scen07 and 1UBI.
+
+**2–3% slower.** Cycles over a full run, `perf stat -e cycles`, `taskset -c 2`,
+two runs each:
+
+| instance | factored | dense | ratio |
+|---|---:|---:|---:|
+| CELAR scen07_r | 534.0 G, 530.1 G | 516.5 G, 516.1 G | 1.034, 1.027 |
+| CELAR graph13_r | 1564.4 G, 1565.3 G | 1532.9 G, 1539.8 G | 1.021, 1.017 |
+| ProteinDesign 1UBI | 146.9 G, 147.8 G | 142.4 G, 143.9 G | 1.032, 1.027 |
+
+The profile on scen07 shows why. `add_row`'s self time fell from 13.4% to
+1.4%, but the expansion took 9.2% (inclusive), the factored part of coefficient
+reads 4.8% and `ReasonRows::coeff` 6.6%, while `set_coeff_with_source` (3.6%),
+`Direction::reset` (3.0%) and `gather` (5.3%) stayed. A member row enters a
+resolution about once per analysis, so deferring its coefficients saves no
+writes: the expansion writes every entry `add_row` used to, and each read of a
+tuple coefficient during resolution pays the extra loads on top.
+
+**What would be needed instead.** The gain is only there if the dense
+direction is never formed: the step built from the factored rows directly
+(breakpoints from `cost / multiplier sums` as toulbar2 does in its pass 2),
+skipping the expansion, the reset and the gather. Every reader of the dense
+direction would have to accept the factored form: the EPT gather and its users,
+the variables a step introduces and the seed update of touched columns, the
+Farkas oracle and the direction log. Estimated 5–10% on CELAR for an invasive
+change; not attempted (`PERF_FINDINGS.md`, §10).
+
+Reverted; nothing retained in the code.
+
+
+## Lowering θ by a patch (2026-11-11)
+
+Proposal C of "The gap to toulbar2 on weighted CSP input". Each θ level began
+with two passes over every column: `next_theta` for the largest reduced cost
+below θ, and the rebuild of the seed base, which re-tests every column against
+the threshold and rebuilds the table base (supports, bitsets, lists) from all
+tuples. On 1UBI after B that was 45% of the run: `rebuild_virtual_base` 33%
+(table base 20%, seed test 13%) and `next_theta` 10%, over 372 levels.
+
+Lowering θ only adds seeds, so the base can follow θ down by the same patch a
+step uses. Columns are bucketed by `⌊log2 |rc|⌋`; a step moves the columns it
+changes, the largest reduced cost below θ is read downward from θ's bucket, and
+the new seeds are the bucketed columns in `[θ_new, θ_old)` plus those the
+rounding-zero flags kept out. ALGORITHM.md §6.3, "Lowering θ". Retained,
+default on; `--no-theta-buckets` rebuilds at every level.
+
+**Same trajectory, but only with the table lists in rebuild order.** The first
+version patched the table base and diverged at the fifth level of 1UBI (one
+more step at θ = 529.6). Patching appends to the per-group lists a pass starts
+from (rows without support, tuples seeded to 1, rows seeded to 0), and their
+order is the order of the first fixings of the pass. A full table rebuild after
+the patch restored the trajectory; so does `relist_base`, which filters and
+sorts only the listed groups' lists and orders the groups as a rebuild does.
+The order of the virtual literals on the trail did not matter.
+`wcsp_tests::theta_buckets_follow_the_same_trajectory` checks bound, steps,
+levels and restarts on 1000 random instances (about a quarter lower θ). Debug
+builds check the bucketed θ against the full scan and every bucket key at each
+lowering; no disagreement in the tests or in 3·10^9-tick runs of graph13,
+scen07 and 1UBI with the `release-debug` profile.
+
+**Measurements.** Full runs to convergence, dyadic, on and off concurrently on
+two physical P-cores (CPUs 0 and 2), swapped for the second round; P-core
+cycles from `perf stat`:
+
+| instance | levels (restarts) | on | off | off / on | ticks on | ticks off |
+|---|---:|---:|---:|---:|---:|---:|
+| ProteinDesign 1UBI | 372 (8) | 97.4 G, 89.8 G | 152.7 G, 146.3 G | 1.57, 1.63 | 18.3 G | 34.2 G |
+| CELAR scen07_r | 1797 (55) | 336.5 G, 335.1 G | 516.7 G, 519.0 G | 1.54, 1.55 | 86.9 G | 134.8 G |
+| CELAR graph13_r | 2835 (98) | 931.8 G, 922.6 G | 1537.6 G, 1544.3 G | 1.65, 1.67 | 205.5 G | 361.0 G |
+
+Identical bounds (373150.815276, 29788.727720, 9356.342691) and iteration
+counts. Wall time 24 s against 38 s on 1UBI, 110 s against 156 s on scen07, 300
+s against 456 s on graph13. The gain on CELAR was not expected: the 60 s
+profiles that sized C saw 28–42 levels, but a run to convergence restarts 55
+and 98 times, and every restart goes through the levels again from the top.
+A first measurement pinned the second run to CPU 4, an efficiency core, and
+read 1.4–2.0×; the ratio above is from P-cores only. Over the first 60 s of
+graph13 and scen07, C changes the time per iteration by less than 5% (the
+rerun in "The gap to toulbar2", above): at 28–42 levels the rebuilds were a
+small share, and the gain comes from the restarts of the convergence tail.
+
+**Ticks.** Three new constants, each with its own region
+(`theta_buckets_scan`, `theta_buckets_collect`, `theta_buckets_relist`,
+`table_base_relist`). `vac-calibrate` at 3·10^9 ticks on graph13, scen07, 1UBI,
+domset-mw19-19, ba-rdc4-fibo and problem.lp (1.18–2.77 ns/tick per instance,
+1.33 on average) fitted them unpooled, the occurrences being long enough:
+
+| constant | fitted (ns/item) | R² | was | now |
+|---|---|---:|---:|---:|
+| `BUCKET_READ_ALPHA` (scan, collect) | 9.2–9.8 | 0.95–1.00 | 10 | 10 |
+| `BUCKET_RELIST_ALPHA` | 1.5 | 1.00 | 2 | 2 |
+| `TABLE_RELIST_ALPHA` | 6.1 | 1.00 | 4 | 6 |
+
+The tick ratios on and off (1.55–1.87) are close to the cycle ratios, so the
+budget still tracks the work.
+
+**Regression corpus re-pinned.** Three dyadic rows (domset-mw19-19,
+ba-rdc4-fibo with and without `--knapsack`) and seven rational rows
+(very-long-running, problem.lp unbounded and at `--upper-bound` 148000, 150000
+and 200000, ba-rdc4-fibo twice) moved: 8 up, the two rational ba-rdc4-fibo
+rows down by under 10^-7. All ten are VeriPB-verified. The reasoning did not
+change: with `--no-restart` every one of them gives the same bound on and off.
+They move because run control counts in ticks: each of these solves ends a run
+at the restart's tick cap in at least one of the two settings, and with cheaper
+θ levels more iterations fit under the cap (domset-mw19-19 continues from θ ≈
+0.123, where the rebuilt run was capped, to 0.062). `docs/TICKS.md` said tick
+constants could not move the corpus; corrected.
+

@@ -11,6 +11,13 @@
 # Re-pinned 2026-10-21 for the vary-on-stall queue default: 12 rows moved, all
 # up, and every moved row was VeriPB-verified at its new bound.
 #
+# Re-pinned 2026-11-11 for θ lowered by a patch (columns bucketed by
+# reduced-cost magnitude): 3 rows moved, all up, every one VeriPB-verified.
+# The reasoning is unchanged (`--no-restart` gives the same bound with and
+# without `--no-theta-buckets`); in each row one of the two ends a run at the
+# restart's tick cap, and cheaper θ levels fit more iterations under it
+# (docs/TICKS.md).
+#
 # Columns (tab-separated):
 #   file              compressed instance under instances/regression/
 #   stop_reason       expected SolveResult: VAC-consistent | infeasible | budget-exhausted
@@ -86,7 +93,7 @@ pebbling-layeredfan-r22.lp.xz	VAC-consistent	952860935	524288
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	1025743835	524288	--knapsack
 domset-mw19-18.lp.xz	VAC-consistent	8468989555981151531	72057594037927936
 domset-mw19-18.lp.xz	VAC-consistent	1909539457550995779	18014398509481984	--knapsack
-domset-mw19-19.lp.xz	VAC-consistent	8514353952842759509	72057594037927936
+domset-mw19-19.lp.xz	VAC-consistent	8567125598349277771	72057594037927936
 domset-mw19-19.lp.xz	VAC-consistent	2102181091609245917	18014398509481984	--knapsack
 pb06-30-30-4.5.lp.xz	VAC-consistent	-6393206505607	35184372088832
 pb06-30-30-4.5.lp.xz	VAC-consistent	-45265595443281	35184372088832	--knapsack
@@ -94,5 +101,5 @@ n3div36.lp.xz	VAC-consistent	7386360299227307023	18014398509481984
 n3div36.lp.xz	VAC-consistent	1995348204837471571	4503599627370496	--knapsack
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6253711325	8388608
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6259761145	8388608	--knapsack
-ba-rdc4-fibo.lp.xz	VAC-consistent	-171333480196690143	2199023255552
-ba-rdc4-fibo.lp.xz	VAC-consistent	-171333480196690143	2199023255552	--knapsack
+ba-rdc4-fibo.lp.xz	VAC-consistent	-171323550232301791	2199023255552
+ba-rdc4-fibo.lp.xz	VAC-consistent	-171323550232301791	2199023255552	--knapsack

@@ -316,6 +316,21 @@ representable half, whatever its magnitude. The second rule alone already
 decreases `theta` strictly, so it is used on its own when the halving is not
 representable.
 
+**Lowering θ.** The virtual seeds of step 2 are kept as a base: rebuilt from
+every column when the root closure changes, and patched for the columns a step
+changed. Lowering θ only adds seeds, since a column at or above the old
+threshold is at or above the new one, so the base follows θ down by a patch as
+well. Columns are bucketed by `⌊log2 |rc|⌋` (`src/vac/buckets.rs`), the bucket
+of a column moved when a step changes its reduced cost. The largest reduced
+cost below θ is read from the buckets downward from θ's, and the new seeds are
+the columns of the buckets between the two thresholds whose magnitude lies in
+`[θ_new, θ_old)`, plus the ones `rounding_zero` kept out. The family bases
+(§7.4) are patched for those seeds and their lists put in the order a rebuild
+gives them, so the levels and steps are those of a rebuild. Raising θ (a
+restart or a perturbation of the dual solution) still rebuilds.
+`ScheduleOptions::theta_buckets` (`--no-theta-buckets`) rebuilds at every
+level, for measurement.
+
 ### 6.4 Convergence Tolerance
 
 The loop stops when `theta` falls to the configured tolerance, and also when a
@@ -679,8 +694,11 @@ combination of original rows. The contract, in the order the VAC loop uses it:
   reason, since the root closure is recorded, priced and logged for the proof
   as bound consistency on rows.
 - **Base.** A family may keep state in step with the virtual seeds. It is
-  rebuilt when θ or the root closure changes, and patched for the variables
-  whose seed an EPT step changed.
+  rebuilt when the root closure changes or θ rises, and patched for the
+  variables whose seed an EPT step or a lower θ changed. After the patch for
+  a lower θ the family is asked to leave its base as a rebuild would
+  (`relist_base`): the table family filters and sorts the lists a pass starts
+  from, whose order is the order its first fixings take (§6.3).
 - **Propagation above the root.** At the start of a pass the family enqueues
   what needs running, and then its instances run as they are dequeued. A
   propagation has kind `Family { rule, data }`. `rule` is the family's own tag.
@@ -839,7 +857,37 @@ change only between passes. A stamp per mask, advanced at every pass, makes
 undoing a pass free. The same values are removed in the same order as by the
 tuple-by-tuple test, so the trajectory is unchanged.
 `Solver::set_table_bitsets(false)` (`--no-table-bitsets`) restores that test,
-for measurement.
+for measurement. Explanations read trail positions against the cutoff, not
+masks, and guided replay is forward propagation at the start of a pass, so
+neither needs a mask for an earlier trail position.
+
+*Inside a branch-and-bound search* (not implemented; recorded for whoever
+builds one), the propagated assignment of a node plays the part of the root,
+and there are two levels of undo.
+
+- Within a node, each pass is undone to the node's root and the masks and
+  overlays are rebuilt on first use in the next pass; nothing changes. A node
+  change is followed by a pass, so masks and overlays need nothing between
+  nodes either.
+- The base (row bitsets, supports, the lists of rows without support, of
+  tuples seeded to 1 and of values seeded to 0) is a function of the node's
+  root closure and its seeds. Going down only adds root fixings, which
+  `patch_base` handles. Going up removes them, which nothing handles today:
+  `rebuild_base` assumes the root closure only grows, and a rebuild per node
+  costs O(tuples). Depth-first search wants an undo log for the base, tagged
+  with the depth and restored on backtrack (a cleared bit is restored by
+  setting it, a list by truncating it); supports need none, since a support at
+  a child is still one at its parent. Best-first search undoes to the common
+  ancestor with the log and re-applies the target's decisions downward.
+- The seeds are a function of the reduced costs. If a node restores its duals
+  through the same undo log, the base follows; if from a snapshot or a warm
+  start, the seeds change wholesale and the base has to be patched from the
+  difference in seeds, or rebuilt. The blocked-constraint list is reset with
+  the flags.
+- Backtracking above a node's root before the end of a pass (none in the
+  present solver) would need an undo hook that sets the mask bit of each value
+  indicator unfixed from 0 when the mask's stamp is current, or invalidation
+  of the domains whose value indicators were undone.
 
 **Directional arc consistency (DAC).** Before the row-by-row F∅IC, the table
 makes one DAC pass over its cost functions. Each cost function has a *target*: the scope position whose value

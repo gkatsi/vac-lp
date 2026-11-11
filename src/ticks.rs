@@ -285,6 +285,14 @@ pub mod costs {
     /// the current theta. Measured 6.57 ns: two reduced-cost reads, a max and
     /// three comparisons, over an array too large for L2.
     pub const THETA_SCAN_ALPHA: u64 = 7;
+    /// Reduced-cost buckets of the θ schedule: α per bucket entry read when
+    /// lowering θ (a key and a reduced cost, both reached at random).
+    /// Fitted 9.2–9.8 ns/entry (2026-11-11).
+    pub const BUCKET_READ_ALPHA: u64 = 10;
+    /// Reduced-cost buckets: α per column when the lists are rebuilt from
+    /// the keys, a sequential read and a push. Fitted 1.5 ns/column
+    /// (2026-11-11).
+    pub const BUCKET_RELIST_ALPHA: u64 = 2;
     /// Perturbation: α per row scanned for a nonzero multiplier. Not fitted.
     pub const PERTURB_SCAN_ALPHA: u64 = 2;
     /// Perturbation: α per nonzero of a row whose multiplier is moved, an
@@ -371,6 +379,10 @@ pub mod costs {
     /// changed (and per entry its support search tests), and per row of a value
     /// indicator seeded to 0.
     pub const TABLE_PATCH_ALPHA: u64 = 8;
+    /// Table base: α per list entry when the lists of the listed groups are
+    /// filtered and sorted into the order a rebuild gives them. Fitted
+    /// 6.1 ns/entry (2026-11-11).
+    pub const TABLE_RELIST_ALPHA: u64 = 6;
     /// Pass start: α per listed row or tuple filtered and acted on, and in a
     /// full root closure per tuple and row of a group scanned for a fixing.
     pub const TABLE_PASS_ALPHA: u64 = 2;

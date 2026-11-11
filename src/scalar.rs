@@ -454,6 +454,30 @@ pub type ActiveScalar = Rational;
 #[cfg(feature = "dyadic")]
 pub type ActiveScalar = Dyadic;
 
+/// `⌊log2 x⌋` for `x > 0`, `None` otherwise. Monotone in `x`, which is all
+/// the θ schedule's buckets need of it.
+#[cfg(feature = "dyadic")]
+pub fn log2_floor(x: ActiveScalar) -> Option<i32> {
+    let base = x.base();
+    (base > 0).then(|| i32::from(x.exp()) + 63 - base.leading_zeros() as i32)
+}
+
+/// `⌊log2 x⌋` for `x > 0`, `None` otherwise. Monotone in `x`, which is all
+/// the θ schedule's buckets need of it.
+#[cfg(not(feature = "dyadic"))]
+pub fn log2_floor(x: ActiveScalar) -> Option<i32> {
+    let (n, d) = (*x.numer(), *x.denom());
+    if n <= 0 || d <= 0 {
+        return None;
+    }
+    // The difference of the bit lengths is ⌊log2⌋ or one more.
+    let bits = |v: i64| 64 - v.leading_zeros() as i32;
+    let k = bits(n) - bits(d);
+    let (n, d) = (i128::from(n), i128::from(d));
+    let reaches = if k >= 0 { n >= d << k } else { n << -k >= d };
+    Some(if reaches { k } else { k - 1 })
+}
+
 /// Name of the backend this build selected, for anything that reports which
 /// binary it is looking at.
 ///

@@ -408,6 +408,32 @@ fn binary_table_bitsets_follow_the_same_trajectory() {
     }
 }
 
+#[test]
+fn theta_buckets_follow_the_same_trajectory() {
+    // Most random instances end within one θ level; 1000 give a few hundred
+    // that lower it.
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for case in 0..1000 {
+        let text = random_wcsp(&mut rng);
+        let solve = |buckets: bool| {
+            let (_, model, polytope) = encode(&text);
+            // Unbudgeted: the two paths charge different ticks.
+            let mut solver = Solver::from_model_with_budget(model, u64::MAX);
+            solver.set_theta_buckets(buckets);
+            declare_tables(&mut solver, &polytope);
+            let result = solver.solve();
+            (
+                format!("{result:?}"),
+                solver.lower_bound(),
+                solver.stats().ept_steps,
+                solver.stats().theta_levels,
+                solver.stats().restarts,
+            )
+        };
+        assert_eq!(solve(true), solve(false), "case {case}\n{text}");
+    }
+}
+
 // ── Table groups ────────────────────────────────────────────────────────────
 
 fn declare_tables(solver: &mut Solver, polytope: &LocalPolytope) {

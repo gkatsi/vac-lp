@@ -34,6 +34,7 @@
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
 //!   --no-derived-tables    Fix tuples to 0 above the root in tables of arity >= 3
 //!   --no-table-bitsets     Test the supports of binary tables tuple by tuple
+//!   --no-theta-buckets     Read every column when theta is lowered
 //!   --no-nested-rows       Do not propagate rows derived from nested supports
 //!   --count-near-nesting   Also count row pairs one or two literals short of nesting
 //!   --near-nesting <m>     Also derive rows from pairs up to m literals short of nesting
@@ -638,6 +639,7 @@ fn main() {
     let mut table_explanation = TableExplanation::default();
     let mut derived_tables = true;
     let mut table_bitsets = true;
+    let mut theta_buckets = true;
     let mut fold_min: Option<usize> = None;
     let mut queue_seed: Option<u64> = Some(vac_lp::vac::DEFAULT_QUEUE_SEED);
     let mut queue_random_pick = false;
@@ -875,6 +877,9 @@ fn main() {
             }
             "--no-table-bitsets" => {
                 table_bitsets = false;
+            }
+            "--no-theta-buckets" => {
+                theta_buckets = false;
             }
             "--no-derived-tables" => {
                 derived_tables = false;
@@ -1375,6 +1380,7 @@ fn main() {
                 "  --no-derived-tables   Fix tuples to 0 above the root in tables of arity >= 3"
             );
             eprintln!("  --no-table-bitsets    Test the supports of binary tables tuple by tuple");
+            eprintln!("  --no-theta-buckets    Read every column when theta is lowered");
             eprintln!(
                 "  --pure-lp             Solve the raw LP relaxation: no rc-fixing, no BC-forcing"
             );
@@ -1643,6 +1649,7 @@ fn main() {
     solver.set_table_explanation(table_explanation);
     solver.set_derived_tables(derived_tables);
     solver.set_table_bitsets(table_bitsets);
+    solver.set_theta_buckets(theta_buckets);
     if let Some(p) = &polytope {
         for table in &p.tables {
             if let Err(e) = solver.declare_table_group(&table.marginal_rows) {

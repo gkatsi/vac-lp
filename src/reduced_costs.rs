@@ -35,6 +35,9 @@ pub struct ReducedCosts {
     /// solve/theta phase because an attempted EPT would make its rc
     /// unrepresentable.
     rounding_zero: Vec<bool>,
+    /// The variables set rounding-zero since the flags were last reset. One
+    /// cleared since may still be listed, or listed twice if set again.
+    rounding_zero_list: Vec<VarId>,
     /// Set when a constraint should be ignored for the remainder of the current
     /// theta phase during conflict analysis because it introduced a
     /// rounding-zero blocker into the direction.
@@ -71,6 +74,7 @@ impl ReducedCosts {
             unit_multiplier: vec![ActiveScalar::zero(); obj.len()],
             delta_zero: ActiveScalar::zero(),
             rounding_zero: vec![false; obj.len()],
+            rounding_zero_list: Vec::new(),
             blocked_constraint: vec![false; num_constraints],
             blocked_list: Vec::new(),
             objective_ceiling,
@@ -140,6 +144,12 @@ impl ReducedCosts {
 
     pub fn blocked_constraint(&self, i: ConstraintId) -> bool {
         self.blocked_constraint[i.0 as usize]
+    }
+
+    /// The variables set rounding-zero since the flags were last reset, with
+    /// possibly some since cleared or repeated: a superset of them.
+    pub fn rounding_zero_candidates(&self) -> &[VarId] {
+        &self.rounding_zero_list
     }
 
     pub fn num_rounding_zero_vars(&self) -> usize {
@@ -278,7 +288,11 @@ impl ReducedCosts {
     }
 
     pub fn set_rounding_zero(&mut self, j: VarId, flag: bool) {
-        self.rounding_zero[j.0 as usize] = flag;
+        let slot = &mut self.rounding_zero[j.0 as usize];
+        if flag && !*slot {
+            self.rounding_zero_list.push(j);
+        }
+        *slot = flag;
     }
 
     pub fn set_blocked_constraint(&mut self, i: ConstraintId, flag: bool) {
@@ -300,7 +314,10 @@ impl ReducedCosts {
 
     /// Reset all rounding-zero flags (called on θ decrease).
     pub fn reset_rounding_zero_flags(&mut self) {
-        self.rounding_zero.iter_mut().for_each(|f| *f = false);
+        for &j in &self.rounding_zero_list {
+            self.rounding_zero[j.0 as usize] = false;
+        }
+        self.rounding_zero_list.clear();
     }
 
     /// Reset all blocked-constraint flags (called on theta decrease).

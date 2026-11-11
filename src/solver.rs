@@ -630,6 +630,8 @@ pub struct Solver {
     /// Factor theta falls by between levels; see
     /// [`set_theta_divisor`](Self::set_theta_divisor).
     theta_divisor: i64,
+    /// See [`set_theta_buckets`](Self::set_theta_buckets).
+    theta_buckets: bool,
     /// Whether and how the theta schedule is rerun from the top once it ends.
     /// Defaults to [`vac::DEFAULT_RESTART`]; see [`set_restart`](Self::set_restart).
     restart: Option<RestartOptions>,
@@ -793,6 +795,7 @@ impl Solver {
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
             theta_divisor: DEFAULT_THETA_DIVISOR,
+            theta_buckets: true,
             restart: DEFAULT_RESTART,
             perturb: None,
             collect_certificate: false,
@@ -919,6 +922,7 @@ impl Solver {
             objective_offset: 0,
             tolerance: DEFAULT_TOLERANCE,
             theta_divisor: DEFAULT_THETA_DIVISOR,
+            theta_buckets: true,
             restart: DEFAULT_RESTART,
             perturb: None,
             collect_certificate: false,
@@ -1232,7 +1236,7 @@ impl Solver {
     /// bitsets (the default) or tuple by tuple. Both remove the same values in
     /// the same order. Measurement switch; not written to the API trace.
     ///
-    /// *Ablation*: `--no-table-bitsets`. docs/TOULBAR2_GAP.md, proposal B.
+    /// *Ablation*: `--no-table-bitsets`. docs/ALGORITHM.md §7.5, "Bitset supports".
     pub fn set_table_bitsets(&mut self, enabled: bool) {
         self.table_options.bitsets = enabled;
     }
@@ -1619,6 +1623,7 @@ impl Solver {
                 fold_min: self.fold_min,
                 schedule: ScheduleOptions {
                     theta_divisor: self.theta_divisor,
+                    theta_buckets: self.theta_buckets,
                     tolerance: self.tolerance,
                     restart: self.restart,
                     perturb: self.perturb,
@@ -2358,6 +2363,16 @@ impl Solver {
     /// The theta divisor in force.
     pub fn theta_divisor(&self) -> i64 {
         self.theta_divisor
+    }
+
+    /// Whether lowering theta patches the seed base from columns bucketed by
+    /// reduced-cost magnitude (the default) or rebuilds it from every column.
+    /// Same levels and steps either way. Measurement switch; not written to
+    /// the API trace.
+    ///
+    /// *Ablation*: `--no-theta-buckets`. docs/ALGORITHM.md §6.3, "Lowering θ".
+    pub fn set_theta_buckets(&mut self, enabled: bool) {
+        self.theta_buckets = enabled;
     }
 
     /// Set whether the theta schedule is rerun from its initial level once a

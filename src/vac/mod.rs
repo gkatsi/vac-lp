@@ -47,21 +47,22 @@ use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{
-        BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA,
-        ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA, ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA,
-        F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA,
-        LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA,
-        PERTURB_AVERAGE_ALPHA, PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA, PERTURB_SCAN_ALPHA,
-        QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA,
-        RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA,
-        ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA,
-        SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
-        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, BUCKET_READ_ALPHA, BUCKET_RELIST_ALPHA,
+        CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA, ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA,
+        ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA,
+        FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA,
+        LE_ALLOWANCE_SCAN_ALPHA, PERTURB_AVERAGE_ALPHA, PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA,
+        PERTURB_SCAN_ALPHA, QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA,
+        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
+        REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA,
+        SEEDED_ROW_SCAN_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
+        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
 use fixedbitset::FixedBitSet;
 
+mod buckets;
 mod cert;
 mod closure;
 mod foic;
@@ -85,6 +86,7 @@ use oracle::{Oracle, OracleSite};
 /// The source reported for a direction from the oracle (`src/vac/oracle.rs`)
 /// in the direction log, in place of a conflicting row.
 const ORACLE_DIRECTION: ConstraintId = ConstraintId(u32::MAX);
+use buckets::MagnitudeBuckets;
 use perturb::*;
 pub use prooflog_emit::*;
 use rc_fix::*;
@@ -401,15 +403,12 @@ fn block_rounding_introducers(
     );
 }
 
-/// The theta of the next level: the smaller of `theta / divisor` and the
-/// largest reduced cost strictly below `theta`. The division ensures geometric
-/// convergence; the jump skips levels where no variable would be newly fixed.
-/// `None` when no reduced cost is left below `theta`.
-fn next_theta(
+/// The largest reduced-cost magnitude strictly below `theta`, by a scan of
+/// every column. `None` when there is none.
+fn largest_rc_below(
     nv: usize,
     rc: &ReducedCosts,
     theta: ActiveScalar,
-    divisor: i64,
     ticks: &mut TickCounter,
 ) -> Option<ActiveScalar> {
     charge_span!(
@@ -427,18 +426,23 @@ fn next_theta(
             best_rc = m;
         }
     }
-    if best_rc <= zero {
-        return None;
-    }
+    (best_rc > zero).then_some(best_rc)
+}
+
+/// The theta of the next level: the smaller of `theta / divisor` and
+/// `best_rc`, the largest reduced cost strictly below `theta`. The division
+/// ensures geometric convergence; the jump skips levels where no variable
+/// would be newly fixed.
+fn next_theta(theta: ActiveScalar, best_rc: ActiveScalar, divisor: i64) -> ActiveScalar {
     // The division is only the accelerator, and it is not always
     // available: a backend value at the bottom of its representable
     // range has no representable quotient. The rc jump alone still
     // decreases theta strictly (`best_rc < theta` by construction), so
     // fall back to it rather than treating the missing half as fatal.
-    Some(match theta.checked_div_int(divisor) {
+    match theta.checked_div_int(divisor) {
         Some(lower_theta) => lower_theta.min(best_rc),
         None => best_rc,
-    })
+    }
 }
 
 /// Record the propagations of a pass above `from` for guided replay in the
@@ -677,6 +681,7 @@ pub fn vac_with_stats(
         RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups);
     root_cache.quiet.enabled = propagation.quiet_rows;
     root_cache.quiet.knapsack_runs = knapsack_propagation;
+    root_cache.theta_buckets = schedule.theta_buckets;
     let mut out_crisp = out_crisp;
     // The caller's convergence tolerance, floored at zero: a negative one would
     // mean "never stop", which no schedule below is written to survive.
@@ -1707,16 +1712,33 @@ pub fn vac_with_stats(
                         rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
                     }
                     root_cache.wake_all_rows();
+                    // The move changed reduced costs outside any step.
+                    root_cache.invalidate_virtual_base();
                 }
                 crate::trace_scope!("theta_schedule");
-                let Some(lower) = next_theta(nv, rc, theta, theta_divisor, ticks) else {
+                // A seed base current at this theta follows it down by a
+                // patch; otherwise the next pass rebuilds it.
+                let lowering = root_cache.lowering_ready(theta, rc_fixed.len());
+                let below = if lowering {
+                    root_cache.largest_rc_below(rc, theta, ticks)
+                } else {
+                    largest_rc_below(nv, rc, theta, ticks)
+                };
+                let Some(best_rc) = below else {
                     stats.last_run_end = RunEnd::NoReducedCost;
                     break;
                 };
+                let lower = next_theta(theta, best_rc, theta_divisor);
+                if lowering {
+                    root_cache.begin_lowering(rc, theta, lower, ticks);
+                }
                 theta = lower;
                 rc.reset_rounding_zero_flags();
                 rc.reset_blocked_constraint_flags();
                 root_cache.clear_le_suppression();
+                if lowering {
+                    root_cache.lower_theta(rc, theta, ticks, groups);
+                }
             }
         }
         if runs.restart(rc, ticks, stats, &mut order) {

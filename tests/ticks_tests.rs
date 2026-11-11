@@ -107,10 +107,13 @@ fn cost_constants_nonzero() {
     assert!(costs::ENQUEUE_SCAN_ALPHA > 0);
     assert!(costs::SEED_ROW_COUNT_ALPHA > 0);
     assert!(costs::THETA_SCAN_ALPHA > 0);
+    assert!(costs::BUCKET_READ_ALPHA > 0);
+    assert!(costs::BUCKET_RELIST_ALPHA > 0);
     assert!(costs::TRAIL_POP_ALPHA > 0);
     assert!(costs::TABLE_BUILD_ALPHA > 0);
     assert!(costs::TABLE_BASE_ALPHA > 0);
     assert!(costs::TABLE_PATCH_ALPHA > 0);
+    assert!(costs::TABLE_RELIST_ALPHA > 0);
     assert!(costs::TABLE_PASS_ALPHA > 0);
     assert!(costs::TABLE_SWEEP_ALPHA > 0);
     assert!(costs::TABLE_SUPPORT_ALPHA > 0);
