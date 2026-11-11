@@ -10209,6 +10209,13 @@ Time ratios are against the first default run, over converged runs.
   went from 0.83 to 1.11. Of 145 runs that end on the budget, the bound is
   higher with bitsets on 36, lower on 6 and equal on 103 (the 100 ChineseChars
   instances no longer build bitsets). They stay on by default.
+  *Caveat:* `no-bitsets` ran first here, and the order check above compares
+  the second and fourth runs only. In the first run the configuration that
+  ran first was about 4% slower than every later one, warm-up run or not. So
+  part of the 1.07 may be the first position: read the gain as 3–7%, the
+  families near 1.05 (GeomSurf-7) as possibly flat, and those at 1.10 and
+  above as real. The same position favoured bitsets-off in the first run, so
+  the two runs bracket the effect.
 - *θ buckets:* without them 1.34× (geometric mean 1.37; CFN 1.60, MRF 1.57,
   CVPR 1.33, MaxCSP 1.00), and the bound is higher with them on all 157 runs
   that end on the budget. ChineseChars now takes 102 s for 3·10^10 ticks with
@@ -10217,6 +10224,14 @@ Time ratios are against the first default run, over converged runs.
   buckets against 61.5 s without for 387.8143 against 387.8142. That is the
   restart rule (docs/OPEN_THREADS.md, "Restarts that gain almost nothing").
 
-**Not looked at:** 299 instances (mostly WPMS) exit with status 1 under every
-configuration, and one MRF/ObjectDetection instance converges to different
+**The 299 instances that exit with status 1** are all in WPMS (Haplotyping
+100, Upgradeability 100, PackupWeighted 68, PlanningWithPref 22, TimeTabling 8,
+MIPLib 1) and all stop in the reader: a cost function needs more than
+`max_tuples_per_function` = 10⁷ tuple indicators. They are clauses of 24 to 127
+Boolean variables written as a table with default cost 0 and one listed tuple,
+so the full table has 2^24 to 2^127 tuples. This is the known limit of "`WPMS/*`
+is skipped" above, not a defect. Reading a cost function with default cost 0
+and few listed tuples as one row per listed tuple would admit them.
+
+**Not looked at:** one MRF/ObjectDetection instance converges to different
 bounds with and without bitsets.
