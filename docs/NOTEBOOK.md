@@ -10122,7 +10122,7 @@ is the default against each one off on the whole `evalgm` corpus (3008
 instances, `--no-table-bitsets`, `--no-theta-buckets`, and both; 3·10^10
 ticks, one node type, all four runs of an instance in one task), and the
 default against `--no-theta-buckets` on PB25, MaxSAT 2024 and the RoundingSat
-dumps (1254 instances). `experiments/2026-11-wcsp-bitsets-buckets`, commit
+dumps (1259 instances). `experiments/2026-11-wcsp-bitsets-buckets`, commit
 ebc43f1c.
 
 The switches change what a run is charged, so an equal budget is not equal
@@ -10140,8 +10140,8 @@ side: see ChineseChars below.
 
 **θ buckets, LP input.** Time is flat: buckets off takes 0.99× on MaxSAT 2024
 and PB25 and 0.97× on the RoundingSat dumps, for 3% more ticks. Bounds are
-better with buckets on 26 converged instances and worse on 2, and better on 13
-of the 15 a budget ends. The speed-up belongs to tables; on rows alone the
+better with buckets on 26 converged instances and worse on 2, and better on 15
+of the 17 a budget ends. The speed-up belongs to tables; on rows alone the
 rebuild it replaces is a small part of a level.
 
 **Two losses of the buckets, with different causes.**
@@ -10194,10 +10194,28 @@ geometric mean, with MRF/DBN at 0.83×.
   same work under both settings to tell them apart. Local cycle counts could
   not resolve it: two identical runs of 3–10 s differed by up to 15%.
 
-A second run of the corpus with both fixes is under way, with the default
-listed twice and `--no-table-bitsets` first, to measure the order effect and
-to confirm the two fixes at scale. The per-family verdict on bitsets waits for
-it.
+**Second run, with both fixes** (`wcspbb2-20261111-204600-ebc43f1c-dirty`, the
+code of b5b0dd36; order `no-bitsets`, `default`, `no-buckets`, `default` again).
+Time ratios are against the first default run, over converged runs.
+
+- *Order effect:* the second default run takes 0.98 of the first (sum and
+  geometric mean, 2513 instances, identical bounds). So about 2% of the 4% in
+  the first run was the order; the rest was the small-domain cost.
+- *Bitsets are now a gain:* without them 1.07× (sum and geometric mean over
+  362 runs ≥ 0.5 s), bounds the same on 2511 of 2512. By family: MRF 1.13
+  (Segmentation 1.17, ObjectDetection 1.13, DBN 1.11, ProteinFolding 1.10),
+  CFN 1.09 (Warehouse 1.11, ProteinDesign 1.09), CVPR/GeomSurf-7 1.05, WPMS
+  1.01, CP 1.00, MaxCSP 0.96 (62 s in total, within the order effect). MRF/DBN
+  went from 0.83 to 1.11. Of 145 runs that end on the budget, the bound is
+  higher with bitsets on 36, lower on 6 and equal on 103 (the 100 ChineseChars
+  instances no longer build bitsets). They stay on by default.
+- *θ buckets:* without them 1.34× (geometric mean 1.37; CFN 1.60, MRF 1.57,
+  CVPR 1.33, MaxCSP 1.00), and the bound is higher with them on all 157 runs
+  that end on the budget. ChineseChars now takes 102 s for 3·10^10 ticks with
+  buckets against 99 s without (169 s against 106 s before the flat lists).
+- *CP/VRP is the one family that loses* (0.81): `P-n51-k10` takes 82.6 s with
+  buckets against 61.5 s without for 387.8143 against 387.8142. That is the
+  restart rule (docs/OPEN_THREADS.md, "Restarts that gain almost nothing").
 
 **Not looked at:** 299 instances (mostly WPMS) exit with status 1 under every
 configuration, and one MRF/ObjectDetection instance converges to different
