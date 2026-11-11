@@ -9763,9 +9763,9 @@ is the time of the same iteration of the same trajectory:
 | CELAR scen07_r | to iteration 8125 | 42.6–43.0 s | 52.9–53.2 s | 1.24× |
 | | to toulbar2 `-C 1` (28499) | 4.7 s | 5.5 s | 1.17× |
 | | to toulbar2 `-C 1e6` (28885) | 7.4 s | 8.7–8.9 s | 1.19× |
-| ProteinDesign 1UBI | whole run, converged | 43.1–43.3 s | 39.6–39.7 s | 0.92× |
+| ProteinDesign 1UBI | whole run, converged | 43.1–43.3 s | 39.6–39.7 s | 0.92× (cycles 0.93–0.94×, below) |
 | | to toulbar2 `-C 1` (372956) | 9.1 s | 9.2–9.4 s | 1.02× |
-| CVPR GeomSurf-7 gm100 | whole run | 0.20–0.22 s | 0.19 s | 0.9× |
+| CVPR GeomSurf-7 gm100 | whole run | 0.20–0.22 s | 0.19 s | 0.9× (cycles 0.97×, below) |
 | CFN Pedigree moissac2 | whole run | 0.19 s | 0.19–0.20 s | 1.0× |
 | *θ lowered by a patch* | | | | |
 | CELAR graph13_r | to iteration 4837 | 34.9–36.6 s | 50.7–57.5 s | 1.4–1.6× |
@@ -9775,11 +9775,47 @@ is the time of the same iteration of the same trajectory:
 | CFN Pedigree moissac2 | whole run | 0.19 s | 0.19–0.20 s | 1.0× |
 
 The bitsets pay on CELAR, where support tests dominate. On 1UBI they cost time
-as long as the table base is rebuilt at each of its 372 θ levels, presumably
-building the bitsets in each rebuild (not profiled); once θ is lowered by a
-patch they gain 1.1–1.2× there too. The second repetition of the old test
+as long as the table base is rebuilt at each of its 372 θ levels; once θ is
+lowered by a patch they gain there too. The second repetition of the old test
 under the patch ran 13–17% slower than the first on CELAR, hence the wide
-ranges.
+ranges. The seconds of this table depend on the clock, which depends on what
+the other core runs and for how long ("Lowering θ by a patch", below); the
+cycle counts that follow do not.
+
+**Why the bitsets lose with θ rebuilt at every level** (measured 2026-11-11 at
+ebc43f1c). Cycles of whole 1UBI runs, `perf stat -e cycles`, the two
+configurations side by side on CPUs 0 and 2, swapped for the second round:
+
+| 1UBI, whole run | bitsets | old test | ratio |
+|---|---:|---:|---:|
+| θ rebuilt (`--no-theta-buckets`) | 146.5 G, 145.1 G | 135.7 G, 137.1 G | 0.93×, 0.94× |
+| default (θ lowered by a patch) | 90.2 G, 88.9 G | 96.6 G, 96.8 G | 1.07×, 1.09× |
+
+Profiles of the first pair (`perf record -F 499 --call-graph fp`, the
+frame-pointer build of "The gap to toulbar2", CPUs 0 and 2 side by side;
+151.9 G against 140.9 G cycles sampled) put the whole loss, and more, in
+`TableGroups::rebuild_base`: 28.5 G cycles inclusive (18.8%) against 9.5 G
+(6.8%). Of the extra 19.0 G, `set_tuple_bits` is 14.9 G (9.8% of the run, self)
+and the rest is `rebuild_base`'s own time, up from 9.4 G to 14.3 G, which is
+the base test (`base_removed`: tuple indicator, seed, trail) that the bitset
+rebuild makes on every tuple of a binary table. The run rebuilds the base 353
+times over 2.05 M tuples, 722 M tuples written, about 26 cycles each: a
+tuple's two bits sit in the bitsets of two rows, reached through the entry,
+its row and its bit position, and the second row is a stride away. Against
+that, the support tests fall by about 8 G: `TableGroups::live` (7.2 G self)
+is gone, and table replay, its main caller, falls from 9.1 G to 1.9 G
+inclusive. Net +11.0 G, 7.8%.
+gm100 shows the same: `rebuild_base` 8.2% of 0.70 G cycles inclusive against
+4.5% of 0.67 G. Its whole run measures 689–699 M cycles with bitsets against
+670–682 M without (six runs each, θ rebuilt), 0.97×, not the 0.9× of the
+table; in the default 477–486 M against 477–493 M, 1.0×.
+
+In the default the rebuilds are rare (9 on 1UBI, at the restarts) and
+`rebuild_base` is 0.6% of the cycles; all bitset writes together
+(`set_tuple_bits`, from the patches of a lowered θ and of a step as well as
+the rebuilds) are 1.2%. A cheaper rebuild of the bits, row by row with one
+word assembled per 64 entries, or only for the tuples whose base status
+changed, would save at most that 1% in the default. Not done.
 
 A first measurement read 2.3× iterations in 30 s on graph13, 1.9–2.1× on
 scen07, 1.5–1.7× on 1UBI, 1.7× on gm100 and 1.5× on moissac2, at load 1–4 and
@@ -9931,6 +9967,32 @@ graph13 and scen07, C changes the time per iteration by less than 5% (the
 rerun in "The gap to toulbar2", above): at 28–42 levels the rebuilds were a
 small share, and the gain comes from the restarts of the convergence tail.
 
+**Seconds depend on the partner run.** The 38 s above and the 43.1–43.3 s of
+the bitsets table ("Bitset supports for binary tables", above) are the same
+1UBI configuration (bitsets on, θ rebuilt at every level), and both are right
+for their conditions. Remeasured 2026-11-11 at ebc43f1c, 1UBI to convergence,
+the `Time:` line and `perf stat -e cycles`, two configurations at a time on
+CPUs 0 and 2, swapped for the second round, or one alone on CPU 0:
+
+| configuration | other core runs | wall | cycles |
+|---|---|---:|---:|
+| θ rebuilt | the default (24 s) | 38.0 s, 40.6 s | 151.2 G, 147.5 G |
+| θ rebuilt | θ rebuilt, old support test (42.6–44.2 s) | 47.3 s, 44.7 s | 146.5 G, 145.1 G |
+| θ rebuilt | nothing | 34.2 s | 141.5 G |
+| default | θ rebuilt | 24.0 s, 24.8 s | 96.4 G, 91.1 G |
+| default | default, old support test (27 s) | 25.9 s, 25.1 s | 90.2 G, 88.9 G |
+| default | nothing | 18.2 s | 91.7 G |
+
+Cycles move by under 9% across these conditions, wall time by up to 1.4×. The
+cycles per second of the `Time:` line say the clock moves: 3.6–4.0 GHz for
+the θ-rebuilt run beside the short default run and 3.1–3.2 GHz beside a run of
+its own length.
+Presumably (not measured further) the machine holds a higher clock with one
+P-core busy than with two, and beside the default run the θ-rebuilt run is
+alone for its last 14 s. So the 38 s comes from a pairing with the short run
+and the 43 s from a pairing with a long one. Off against on by cycles: 1.57
+and 1.62 side by side, 1.54 alone, as in the table above.
+
 **Ticks.** Three new constants, each with its own region
 (`theta_buckets_scan`, `theta_buckets_collect`, `theta_buckets_relist`,
 `table_base_relist`). `vac-calibrate` at 3·10^9 ticks on graph13, scen07, 1UBI,
@@ -9943,8 +10005,57 @@ domset-mw19-19, ba-rdc4-fibo and problem.lp (1.18–2.77 ns/tick per instance,
 | `BUCKET_RELIST_ALPHA` | 1.5 | 1.00 | 2 | 2 |
 | `TABLE_RELIST_ALPHA` | 6.1 | 1.00 | 4 | 6 |
 
-The tick ratios on and off (1.55–1.87) are close to the cycle ratios, so the
-budget still tracks the work.
+Off against on, the tick ratio matches the cycle ratio on scen07 (1.55
+against 1.54–1.55) and is 6% over it on graph13 (1.76 against 1.65–1.67), but
+15–20% over it on 1UBI (1.87 against 1.54–1.63). The patch path is not what is
+underpriced there. `vac-calibrate` on 1UBI to convergence, alone on CPU 0,
+traces kept, read 1.019 ns/tick for the run with buckets and 1.034 without
+(18.65 s against 35.41 s traced, 1.90×), but the second run was at a lower
+clock: regions doing identical work in both (`ept_step_size`,
+`ept_structural_step`, `ca_resolve_group`, `ca_reset`, `ept_apply_step`, and
+`table_dac` and `foic_pass` before the first θ level) ran 1.09–1.19× slower
+in it. In the run with buckets, the regions on the patch path are at or
+below the run's average of 1.004 ns/tick, except the small
+`le_allowance_rebuild`: `theta_buckets_scan` 0.80, `theta_buckets_collect`
+1.03, `virtual_base_lower` 0.91, its `table_base_patch` 0.76,
+`table_base_relist` 0.92, `le_allowance_rebuild` 1.47 (32 ms in all),
+`virtual_base_update` 0.95. What the run without buckets
+has and the other does not is priced high: `theta_scan` (`next_theta`'s scan
+of every column, 4.93 G ticks, 14% of that run) at 0.73 ns/tick against the
+run's 1.025, and the rebuild (`virtual_base_rebuild` 1.09, `table_base_rebuild`
+0.95; 11.6 G ticks, a third of the run) below the shared regions, which ran at
+1.09–1.19× their rate in the other run. The `perf record` cycle profiles of
+the two configurations (side by side, from "Bitset supports" above) agree:
+`next_theta`'s scan takes 2.8 cycles per tick and the rebuild 4.1, against the
+run's 4.4. A scan at 0.6–0.7× its run's rate over 14% of the ticks and a
+rebuild at 0.8–0.9× over a third account for most of the gap. Both are on
+the ablation path, and both are inside the 3× band.
+
+The one piece of work with no charge is the bucket update of each dirty
+column in `virtual_base_update`, which rides on `VSEED_PATCH_ALPHA`. Cycles
+inclusive in `update_virtual_base_dirty`: 14.3 G with buckets and 10.7 G
+without, over about 174 M dirty columns, so about 20 cycles a column, 3–4%
+of the run with buckets. The fitted cost per dirty column says the same:
+13.4–13.9 ns with buckets against 10.0–11.5 without on 1UBI, 8.3–9.6 against
+6.6–9.5 on CELAR. `VSEED_PATCH_ALPHA` (14) is above every one of these fits,
+so the region prices at its run's rate on 1UBI (0.95 against 1.00) and below
+it on CELAR. A charge for the update alone would push the region further from
+the average, and refitting it with `VSEED_PATCH_ALPHA` is a change of a few
+percent. Left as it is.
+
+Per-instance rates at 3·10^9 ticks (process ns/tick; charged-region average),
+one at a time on CPU 0, with buckets and without: 1UBI 1.175 (1.108) and
+1.115 (1.047); scen07 1.027 (0.982) and 0.992 (0.950); graph13 1.353 (1.256)
+and 1.508 (1.397). At that budget the runs see 18–20 θ levels and no restart,
+so the two configurations do almost the same work, and the gap between them
+on graph13 is again the clock: the shared regions ran 1.1–1.35× slower in the
+second run. With buckets, the patch path's regions against their run's
+average: `virtual_base_update` 0.64–0.99, `table_base_patch` under it
+1.23–1.95 (R² 0.46–0.60, and the same without buckets, 1.16–1.93), under
+`virtual_base_lower` 0.50–0.88, `theta_buckets_scan` 0.78–1.05,
+`theta_buckets_collect` 0.63–1.05, `table_base_relist` 1.09–1.41. The
+largest departure is that `table_base_patch` on scen07, 1.95 against 0.98,
+51 ms of 3.1 s, with or without buckets. No constant changed.
 
 **Regression corpus re-pinned.** Three dyadic rows (domset-mw19-19,
 ba-rdc4-fibo with and without `--knapsack`) and seven rational rows
@@ -10003,3 +10114,91 @@ branch or `arity` loads on every reduced-cost read the solver makes, on every
 input. A realistic gain of perhaps half the ceiling on CELAR does not pay for
 that, and on 1UBI the gap to toulbar2 is the iterations EDAC saves it, which
 neither change touches.
+
+## Bitsets and θ buckets on the corpora (2026-11-11)
+
+Both switches were measured on three instances when they were committed. This
+is the default against each one off on the whole `evalgm` corpus (3008
+instances, `--no-table-bitsets`, `--no-theta-buckets`, and both; 3·10^10
+ticks, one node type, all four runs of an instance in one task), and the
+default against `--no-theta-buckets` on PB25, MaxSAT 2024 and the RoundingSat
+dumps (1254 instances). `experiments/2026-11-wcsp-bitsets-buckets`, commit
+ebc43f1c.
+
+The switches change what a run is charged, so an equal budget is not equal
+work. Times are compared where both runs converge; where a budget ends a run,
+only the bound is, and it is read with the ns/tick of each run beside it.
+
+**θ buckets, tables.** Where both converge (2500 instances), buckets off
+takes 1.28× the time in total and 1.27× by geometric mean over the 376 runs
+of at least 0.5 s: CFN 1.35×, MRF 1.37×, CVPR 1.28×, MaxCSP 0.97×. Bounds
+differ on 181 instances, 103 better with buckets and 78 worse (149 of them in
+CVPR/GeomSurf-7), which is another fixpoint reached through a different
+sequence of restarts. On the 156 instances a budget ends, the bound with
+buckets is higher on all of them, but that reading is unfair to the other
+side: see ChineseChars below.
+
+**θ buckets, LP input.** Time is flat: buckets off takes 0.99× on MaxSAT 2024
+and PB25 and 0.97× on the RoundingSat dumps, for 3% more ticks. Bounds are
+better with buckets on 26 converged instances and worse on 2, and better on 13
+of the 15 a budget ends. The speed-up belongs to tables; on rows alone the
+rebuild it replaces is a small part of a level.
+
+**Two losses of the buckets, with different causes.**
+
+- *CVPR/ChineseChars* (100 instances, none converges): 3·10^10 ticks take
+  169 s with buckets and 106 s without (5.5 against 3.7 ns/tick), for the same
+  number of levels and iterations. The time is in `table_begin_pass`: 13.3 ns
+  per listed row against 5.5, and 77% of it is the load of the list itself.
+  The per-group lists of seeded rows were one `Vec` per group. A rebuild fills
+  them in row order, so their buffers are allocated in group order; the patch
+  adds rows in order of reduced cost, so the buffers end up wherever the
+  allocator put them and the scan over the groups misses the cache on each.
+  **Fixed:** the three per-group lists are slices of one array each
+  (`GroupLists`; a group lists a row at most once, so its slice is as long as
+  its range of rows). Locally at 3·10^9 ticks the solve takes 8.2 s instead of
+  10.6 s, against 8.0 s with buckets off; bounds and ticks are unchanged.
+- *CP/VRP* (`P-n51-k10`: 114 s against 71 s, bound 387.8143 against
+  387.8142). A restarted run is abandoned when it uses its tick allowance
+  without raising the bound. Lowering θ by a patch costs fewer ticks, so the
+  restarted runs now finish inside the allowance: 8 restarts and 280 levels
+  against 1 abandoned restart and 65 levels. The flat lists do not change
+  this. It is the restart rule that needs another look (`OPEN_THREADS.md`,
+  "Restarts that gain almost nothing").
+
+**Memory.** Buckets add 40 MB to 6.9 GB on `A-n33-k6` (0.6%). The default
+lost 4 more instances than buckets-off to the memory cap, all of them within
+that margin of it.
+
+**Bitsets.** Where both converge the bounds are the same on 2511 of 2512
+instances. Bitsets off takes 1.06× the time in total, from
+MRF/ObjectDetection (1.19×) and CFN/ProteinDesign (1.06×), and 0.96× by
+geometric mean, with MRF/DBN at 0.83×.
+
+- *MRF/DBN*: domains of one or two values. A value's one or two tuples are
+  tested directly in less time than its mask is built and kept: 2.31 G cycles
+  with bitsets against 2.07 G without on `rus_100_200_1_1`, the difference in
+  `propagate` and `ensure_domain`, with `bin_supported` no cheaper than the
+  `live` it replaces. **Fixed:** a binary cost function gets bitsets only when
+  the values of one of its variables have at least 3 tuples each on average
+  (`BITSET_MIN_TUPLES_PER_ROW`). DBN then does the same work as with bitsets
+  off (2.03 G cycles).
+- *ChineseChars* (domain 2): at the budget the bound with bitsets is lower on
+  95 of 100 instances. The time per iteration is the same (45.0 against
+  45.4 ms); bitsets are charged about 15% more ticks for it. The rule above
+  switches them off there too.
+- *The 0.96 everywhere else* is not established as a cost of the bitsets.
+  Every configuration that ran after the default was about 4% faster in every
+  family (`neither` against `no-buckets` is 0.94 as well), which is what an
+  effect of the order of the runs would look like, and no instance does the
+  same work under both settings to tell them apart. Local cycle counts could
+  not resolve it: two identical runs of 3–10 s differed by up to 15%.
+
+A second run of the corpus with both fixes is under way, with the default
+listed twice and `--no-table-bitsets` first, to measure the order effect and
+to confirm the two fixes at scale. The per-family verdict on bitsets waits for
+it.
+
+**Not looked at:** 299 instances (mostly WPMS) exit with status 1 under every
+configuration, and one MRF/ObjectDetection instance converges to different
+bounds with and without bitsets.

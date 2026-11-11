@@ -318,13 +318,13 @@ pub struct TableGroups {
     /// `NONE` when the root closure and the seeds remove every tuple of the row.
     support: Vec<u32>,
     /// Rows with no tuple left over the seeds, per group. Filtered lazily.
-    zero_rows: Vec<Vec<u32>>,
+    zero_rows: GroupLists,
     in_zero: Vec<bool>,
     /// Tuples seeded to 1, per group. Filtered lazily.
-    one_tuples: Vec<Vec<u32>>,
+    one_tuples: GroupLists,
     in_one: Vec<bool>,
     /// Rows whose value indicator is seeded to 0, per group. Filtered lazily.
-    seed_rows: Vec<Vec<u32>>,
+    seed_rows: GroupLists,
     in_seed: Vec<bool>,
     /// Groups whose lists may be non-empty, so a pass visits these rather than
     /// every group.
@@ -372,6 +372,88 @@ pub struct TableGroups {
     /// in `cover_candidates`.
     cover_tuples: Vec<(ActiveScalar, u32)>,
     cover_candidates: Vec<u32>,
+}
+
+/// A binary cost function gets bitset supports when the values of one of its
+/// two variables have at least this many tuples each, on average. Below it a
+/// row's few tuples are tested directly in less time than its mask is built
+/// and kept: on domains of one or two values the bitsets cost about 10% of a
+/// run (docs/NOTEBOOK.md, "Bitsets and θ buckets on the corpora").
+const BITSET_MIN_TUPLES_PER_ROW: usize = 3;
+
+/// One list of rows (or tuples) per group, stored side by side in one array.
+///
+/// A group's list holds each of its rows at most once, so it fits in a slice
+/// as long as the group's range of rows, and the slices lie in group order
+/// however the lists are filled. Separately allocated lists end up wherever
+/// the allocator puts them: filled in an order unrelated to the groups (as
+/// when θ is lowered by a patch), a scan over the groups then misses the
+/// cache on every list.
+#[derive(Default)]
+struct GroupLists {
+    /// `start[g]..start[g + 1]` is the slice reserved for group `g`.
+    start: Vec<u32>,
+    len: Vec<u32>,
+    data: Vec<u32>,
+}
+
+impl GroupLists {
+    /// Empty lists, group `g` with room for `start[g + 1] - start[g]` items.
+    fn new(start: &[u32]) -> Self {
+        Self {
+            start: start.to_vec(),
+            len: vec![0; start.len().saturating_sub(1)],
+            data: vec![0; start.last().copied().unwrap_or(0) as usize],
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, g: usize, item: u32) {
+        let at = (self.start[g] + self.len[g]) as usize;
+        debug_assert!(at < self.start[g + 1] as usize, "an item listed twice");
+        self.data[at] = item;
+        self.len[g] += 1;
+    }
+
+    #[inline]
+    fn clear(&mut self, g: usize) {
+        self.len[g] = 0;
+    }
+
+    #[inline]
+    fn slice_mut(&mut self, g: usize) -> &mut [u32] {
+        let s = self.start[g] as usize;
+        &mut self.data[s..s + self.len[g] as usize]
+    }
+
+    /// Keep the items `keep` accepts, in order; it is called once per item.
+    #[inline]
+    fn retain(&mut self, g: usize, mut keep: impl FnMut(&u32) -> bool) {
+        let list = self.slice_mut(g);
+        let mut kept = 0;
+        for i in 0..list.len() {
+            let item = list[i];
+            if keep(&item) {
+                list[kept] = item;
+                kept += 1;
+            }
+        }
+        self.len[g] = kept as u32;
+    }
+
+    #[inline]
+    fn sort(&mut self, g: usize) {
+        self.slice_mut(g).sort_unstable();
+    }
+}
+
+impl std::ops::Index<usize> for GroupLists {
+    type Output = [u32];
+    #[inline]
+    fn index(&self, g: usize) -> &[u32] {
+        let s = self.start[g] as usize;
+        &self.data[s..s + self.len[g] as usize]
+    }
 }
 
 impl TableGroups {
@@ -548,11 +630,11 @@ impl TableGroups {
         let num_tuples = s.tuple_var.len();
         assert!(num_tuples < TUPLE_BIT as usize, "too many tuples");
         s.support = vec![NONE; num_rows];
-        s.zero_rows = vec![Vec::new(); num_groups];
+        s.zero_rows = GroupLists::new(&s.group_row_start);
         s.in_zero = vec![false; num_rows];
-        s.one_tuples = vec![Vec::new(); num_groups];
+        s.one_tuples = GroupLists::new(&s.group_tuple_start);
         s.in_one = vec![false; num_tuples];
-        s.seed_rows = vec![Vec::new(); num_groups];
+        s.seed_rows = GroupLists::new(&s.group_row_start);
         s.in_seed = vec![false; num_rows];
         s.group_listed = vec![false; num_groups];
         s.pending = vec![Vec::new(); num_groups];
@@ -582,7 +664,15 @@ impl TableGroups {
     fn build_bitsets(&mut self, num_vars: usize, enabled: bool) {
         let num_groups = self.num_groups();
         self.group_masked = (0..num_groups as u32)
-            .map(|g| enabled && self.group_derived[g as usize] && self.group_arity(g) == 2)
+            .map(|g| {
+                if !(enabled && self.group_derived[g as usize] && self.group_arity(g) == 2) {
+                    return false;
+                }
+                let rows = self.group_rows(g);
+                let first = rows.clone().filter(|&r| self.row_position[r] == 0).count();
+                let fewer = first.min(rows.len() - first);
+                self.group_tuples(g).len() >= BITSET_MIN_TUPLES_PER_ROW * fewer
+            })
             .collect();
         self.bin_row = vec![BinRow::default(); self.num_rows()];
         self.entry_bit = vec![0; self.entry_tuple.len()];
@@ -1100,21 +1190,21 @@ impl TableGroups {
                 as u64;
             let support = &self.support;
             let in_zero = &mut self.in_zero;
-            self.zero_rows[g].retain(|&r| {
+            self.zero_rows.retain(g, |&r| {
                 let keep = support[r as usize] == NONE;
                 in_zero[r as usize] = keep;
                 keep
             });
             let tuple_var = &self.tuple_var;
             let in_one = &mut self.in_one;
-            self.one_tuples[g].retain(|&t| {
+            self.one_tuples.retain(g, |&t| {
                 let keep = trail.value(tuple_var[t as usize]) == Some(true);
                 in_one[t as usize] = keep;
                 keep
             });
             let row_value_var = &self.row_value_var;
             let in_seed = &mut self.in_seed;
-            self.seed_rows[g].retain(|&r| {
+            self.seed_rows.retain(g, |&r| {
                 let keep = trail.value(row_value_var[r as usize]) == Some(false);
                 in_seed[r as usize] = keep;
                 keep
@@ -1482,7 +1572,7 @@ impl TableGroups {
         let ri = r as usize;
         if !self.in_zero[ri] && root_trail.value(self.row_value_var[ri]) != Some(false) {
             self.in_zero[ri] = true;
-            self.zero_rows[self.row_group[ri] as usize].push(r);
+            self.zero_rows.push(self.row_group[ri] as usize, r);
             self.list_group(self.row_group[ri]);
         }
     }
@@ -1497,15 +1587,15 @@ impl TableGroups {
             for &r in &self.zero_rows[g] {
                 self.in_zero[r as usize] = false;
             }
-            self.zero_rows[g].clear();
+            self.zero_rows.clear(g);
             for &t in &self.one_tuples[g] {
                 self.in_one[t as usize] = false;
             }
-            self.one_tuples[g].clear();
+            self.one_tuples.clear(g);
             for &r in &self.seed_rows[g] {
                 self.in_seed[r as usize] = false;
             }
-            self.seed_rows[g].clear();
+            self.seed_rows.clear(g);
         }
         self.listed_groups.clear();
         let mut visited: u64 = 0;
@@ -1526,7 +1616,7 @@ impl TableGroups {
             }
             if seeds[self.row_value_var[ri].0 as usize] == SEED_ZERO {
                 self.in_seed[ri] = true;
-                self.seed_rows[self.row_group[ri] as usize].push(r);
+                self.seed_rows.push(self.row_group[ri] as usize, r);
                 self.list_group(self.row_group[ri]);
             }
         }
@@ -1534,7 +1624,7 @@ impl TableGroups {
         for t in 0..self.num_tuples() {
             if seeds[self.tuple_var[t].0 as usize] == SEED_ONE {
                 self.in_one[t] = true;
-                self.one_tuples[self.tuple_group[t] as usize].push(t as u32);
+                self.one_tuples.push(self.tuple_group[t] as usize, t as u32);
                 self.list_group(self.tuple_group[t]);
             }
             if self.group_masked[self.tuple_group[t] as usize] {
@@ -1610,7 +1700,8 @@ impl TableGroups {
                 }
                 if new == SEED_ONE && !self.in_one[t as usize] {
                     self.in_one[t as usize] = true;
-                    self.one_tuples[self.tuple_group[t as usize] as usize].push(t);
+                    self.one_tuples
+                        .push(self.tuple_group[t as usize] as usize, t);
                     self.list_group(self.tuple_group[t as usize]);
                 }
             } else if new == SEED_ZERO && idx + 1 < self.value_row_start.len() {
@@ -1621,7 +1712,7 @@ impl TableGroups {
                     let r = self.value_rows[i];
                     if !self.in_seed[r as usize] {
                         self.in_seed[r as usize] = true;
-                        self.seed_rows[self.row_group[r as usize] as usize].push(r);
+                        self.seed_rows.push(self.row_group[r as usize] as usize, r);
                         self.list_group(self.row_group[r as usize]);
                     }
                 }
@@ -1657,27 +1748,27 @@ impl TableGroups {
                 + self.seed_rows[gi].len()) as u64;
             let (support, row_value_var) = (&self.support, &self.row_value_var);
             let in_zero = &mut self.in_zero;
-            self.zero_rows[gi].retain(|&r| {
+            self.zero_rows.retain(gi, |&r| {
                 let keep = support[r as usize] == NONE
                     && root_trail.value(row_value_var[r as usize]) != Some(false);
                 in_zero[r as usize] = keep;
                 keep
             });
-            self.zero_rows[gi].sort_unstable();
+            self.zero_rows.sort(gi);
             let (tuple_var, in_one) = (&self.tuple_var, &mut self.in_one);
-            self.one_tuples[gi].retain(|&t| {
+            self.one_tuples.retain(gi, |&t| {
                 let keep = seeds[tuple_var[t as usize].0 as usize] == SEED_ONE;
                 in_one[t as usize] = keep;
                 keep
             });
-            self.one_tuples[gi].sort_unstable();
+            self.one_tuples.sort(gi);
             let in_seed = &mut self.in_seed;
-            self.seed_rows[gi].retain(|&r| {
+            self.seed_rows.retain(gi, |&r| {
                 let keep = seeds[row_value_var[r as usize].0 as usize] == SEED_ZERO;
                 in_seed[r as usize] = keep;
                 keep
             });
-            self.seed_rows[gi].sort_unstable();
+            self.seed_rows.sort(gi);
             let first_row = match (self.zero_rows[gi].first(), self.seed_rows[gi].first()) {
                 (Some(&a), Some(&b)) => Some(a.min(b)),
                 (a, b) => a.or(b).copied(),

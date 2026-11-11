@@ -227,6 +227,23 @@ Other queues, not repeated here:
 
 ## Defaults and experiments
 
+### Restarts that gain almost nothing
+- **Status:** seen, not fixed (2026-11-11). On CP/VRP `P-n51-k10` the default
+  makes 8 restarts over 280 θ levels and takes 114 s for a bound of 387.8143;
+  with one abandoned restart (`--no-theta-buckets`) it takes 71 s for
+  387.8142. `A-n33-k6` is the same at a smaller scale, and WPMS/MIPLib
+  `cracpb1` runs 14 to 24 restarts.
+- **What:** a restarted run is abandoned only when it spends its tick
+  allowance without raising the bound at all (`RunControl::abandon_after`,
+  `src/vac/runs.rs`). Any gain, however small, renews it, and lowering θ by a
+  patch made each run cheap enough to finish inside the allowance.
+- **Evidence:** `NOTEBOOK.md`, "Bitsets and θ buckets on the corpora".
+- **Next:** make the rule compare what a restart gained with what it cost,
+  e.g. stop when the last run raised the bound by less than some share of
+  what the first one did per tick, or by less than the tolerance scaled by
+  the bound. Measure on evalgm and the LP corpora: restarts are where the
+  bound improvements on PB and MaxSAT come from.
+
 ### θ divisor 8 instead of 2
 - **Status:** undecided.
 - **MSE18 result:** d8 runs ×0.93 wall time, and bounds move both ways
