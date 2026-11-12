@@ -284,7 +284,8 @@ pub struct SlackDefinition<R = RowRef> {
 
 /// One resolved reason of a derivation: `(base · row + Σ times · extra + Σ
 /// amount · literal + Σ amount · slack bound) / pivot`, where `row` is the cited
-/// row's `≥` side, or its `≤` side (an equality's) when `le_side`. With
+/// row's `≥` side, or its `≤` side (an equality's) when `le_side`, and so is
+/// each row of `extra`, with its own side. With
 /// `saturate_row` the rows are saturated before the axioms are added, and with
 /// `saturate` the quotient is saturated. The slack records say how each
 /// saturation and the division treated the slack terms.
@@ -293,8 +294,8 @@ pub struct DerivationStep<R = RowRef> {
     pub row: R,
     pub le_side: bool,
     pub base: i64,
-    /// Rows added to `row`, with multipliers.
-    pub extra: Vec<(R, i64)>,
+    /// Rows added to `row`, with their sides and multipliers.
+    pub extra: Vec<(R, bool, i64)>,
     pub saturate_row: bool,
     pub row_saturation: Saturation<R>,
     /// Literal axioms `x ≥ 0` (`true`) or `~x ≥ 0` (`false`), with multipliers.
@@ -563,7 +564,7 @@ impl<R: Copy> Derivation<R> {
                     row: f(s.row),
                     le_side: s.le_side,
                     base: s.base,
-                    extra: map_list(&s.extra, f),
+                    extra: s.extra.iter().map(|&(r, le, t)| (f(r), le, t)).collect(),
                     saturate_row: s.saturate_row,
                     row_saturation: map_saturation(&s.row_saturation, f),
                     axioms: s.axioms.clone(),
@@ -665,7 +666,7 @@ impl<R: Copy> Derivation<R> {
             if step.base > 0 {
                 f(step.row);
             }
-            step.extra.iter().for_each(|&(r, _)| f(r));
+            step.extra.iter().for_each(|&(r, _, _)| f(r));
         }
         if let Some((r, _)) = self.conflict {
             f(r);
@@ -702,7 +703,9 @@ impl<R: Copy + BitName> Derivation<R> {
                     step.base,
                 ));
             }
-            add_rows(&mut rpn, &step.extra, row_id)?;
+            for &(r, le, times) in &step.extra {
+                rpn.add(&scaled(row_id(r, le)?.to_string(), times));
+            }
             if step.saturate_row {
                 step.row_saturation.apply(&mut rpn);
             }
@@ -1011,6 +1014,71 @@ struct ReasonSlack {
     bits: usize,
 }
 
+/// A propagator's explanation of a propagation, summed apart from the
+/// resolvent: like a row that propagated, it is weakened and divided by the
+/// pivot's coefficient before it is added (see [`resolve_entry`]). Added
+/// as it stands, scaled to cancel the pivot, it can leave the resolvent no
+/// longer in conflict.
+#[derive(Default)]
+struct ReasonSum {
+    /// Whether [`CutBuffers::add_reason_row`] adds to the sum rather than
+    /// to the resolvent.
+    active: bool,
+    coeff: Vec<i128>,
+    dirty: Vec<VarId>,
+    in_dirty: StampSet<u32>,
+    /// Its slack terms `g·s`, as `(row, g)`.
+    slacks: Vec<(ConstraintId, i128)>,
+    rhs: i128,
+    /// The rows summed, with their sides and multipliers, when recording.
+    rows: Vec<(CutRow, bool, i64)>,
+}
+
+impl ReasonSum {
+    /// Empty the sum and direct the explanation's rows to it.
+    fn start(&mut self, num_vars: usize) {
+        if self.coeff.len() < num_vars {
+            self.coeff.resize(num_vars, 0);
+            self.in_dirty.resize(num_vars);
+        }
+        for &j in &self.dirty {
+            self.coeff[j.0 as usize] = 0;
+        }
+        self.dirty.clear();
+        self.in_dirty.clear();
+        self.slacks.clear();
+        self.rhs = 0;
+        self.rows.clear();
+        self.active = true;
+    }
+
+    fn add(&mut self, j: VarId, c: i128) -> Option<()> {
+        if self.in_dirty.insert(j.0 as usize) {
+            self.dirty.push(j);
+        }
+        let slot = &mut self.coeff[j.0 as usize];
+        *slot = bounded(slot.checked_add(c)?)?;
+        Some(())
+    }
+
+    fn add_slack(&mut self, e: ConstraintId, g: i128) -> Option<()> {
+        match self.slacks.iter_mut().find(|t| t.0 == e) {
+            Some(t) => t.1 = bounded(t.1.checked_add(g)?)?,
+            None => self.slacks.push((e, g)),
+        }
+        Some(())
+    }
+
+    /// The coefficient of `j`, 0 when no explanation is being summed.
+    fn coeff(&self, j: VarId) -> i128 {
+        if self.active {
+            self.coeff.get(j.0 as usize).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+}
+
 /// Reusable buffers: the derived constraint `Σ c_j x_j + Σ g_i s_i ≥ rhs`.
 #[derive(Default)]
 pub(crate) struct CutBuffers {
@@ -1050,6 +1118,8 @@ pub(crate) struct CutBuffers {
     pub(crate) learned_reasons: u64,
     /// Clause minimization's state.
     pub(crate) minimizer: Minimizer,
+    /// A propagator's explanation of the entry being resolved.
+    sum: ReasonSum,
     /// The slack form of the last learned row, when it has slack terms
     /// (see [`crate::slack_rows`]).
     pub(crate) slack_form: Option<SlackForm>,
@@ -1223,10 +1293,12 @@ impl CutBuffers {
         self.slack_violated = false;
     }
 
-    /// The coefficient of `j`, for a propagator's explanation.
+    /// The coefficient of `j`, for a propagator's explanation: the
+    /// resolvent's, with what the explanation has added so far.
     pub(crate) fn coeff_scalar(&self, j: VarId) -> ActiveScalar {
+        let c = self.coeff.get(j.0 as usize).copied().unwrap_or(0) + self.sum.coeff(j);
         // Every coefficient is below `MAX_MAGNITUDE`, so fits an `i64`.
-        ActiveScalar::from(self.coeff.get(j.0 as usize).copied().unwrap_or(0) as i64)
+        ActiveScalar::from(c as i64)
     }
 
     /// The log position of the definition of row `e`'s slack (its `≥` side;
@@ -1286,7 +1358,8 @@ impl CutBuffers {
         }
     }
 
-    /// Add `weight` times row `c`, for a propagator's explanation. `None` when
+    /// Add `weight` times row `c`, for a propagator's explanation: to the
+    /// resolvent, or to the reason being summed. `None` when
     /// the weight is not an integer or overflows. A negative weight on an
     /// inequality adds `|weight|` times its slack's `≤` side `s − a·x ≥ −b`, so
     /// its slack enters with coefficient `−weight`.
@@ -1302,22 +1375,41 @@ impl CutBuffers {
             return None;
         }
         let w = i128::from(w);
+        let summing = self.sum.active;
         let mut top = 0i128;
         for (k, a) in matrix.row(c) {
-            self.add(k, w.checked_mul(i128::from(a))?)?;
+            let term = w.checked_mul(i128::from(a))?;
+            if summing {
+                self.sum.add(k, term)?;
+            } else {
+                self.add(k, term)?;
+            }
             top += i128::from(a.max(0));
         }
-        self.add_rhs(w.checked_mul(i128::from(matrix.rhs(c)))?)?;
+        let rhs = w.checked_mul(i128::from(matrix.rhs(c)))?;
+        if summing {
+            self.sum.rhs = bounded(self.sum.rhs.checked_add(rhs)?)?;
+        } else {
+            self.add_rhs(rhs)?;
+        }
         let mut row = (CutRow::Row(c), w < 0);
         if w < 0 && !matrix.is_equality(c) {
             let bound = bounded(top - i128::from(matrix.rhs(c))).filter(|&u| u >= 0)?;
             let bits = self.slack_bits(c, bound, matrix, known);
-            self.add_slack(c, -w, bound, bits)?;
+            if summing {
+                self.sum.add_slack(c, -w)?;
+            } else {
+                self.add_slack(c, -w, bound, bits)?;
+            }
             row = (Self::definition_row(bits, true), false);
         }
         if self.record {
-            self.explained
-                .push(DerivationStep::of_row(row.0, row.1, w.abs() as i64));
+            if summing {
+                self.sum.rows.push((row.0, row.1, w.abs() as i64));
+            } else {
+                self.explained
+                    .push(DerivationStep::of_row(row.0, row.1, w.abs() as i64));
+            }
         }
         Some(())
     }
@@ -1555,6 +1647,36 @@ impl CutBuffers {
         Some(explain)
     }
 
+    /// Append the slack term `g·s` of row `i` to the reason in `rslacks`, as
+    /// `|g|·(U − s)` when `g < 0`, which adds `|g|·U` to its degree `b`. Its
+    /// most is read on the trail before `end`. Returns the slack's definition
+    /// position, or `None` on overflow or when the row cannot hold.
+    fn push_reason_slack(
+        &mut self,
+        ctx: &CutContext<'_>,
+        i: ConstraintId,
+        g: i128,
+        end: usize,
+        b: &mut i128,
+        read: &mut u64,
+    ) -> Option<usize> {
+        let bound = slack_bound(ctx.matrix, i, read)?;
+        let (lb, ub) = slack_range_before(ctx, i, bound, end, read);
+        let bits = self.slack_bits(i, bound, ctx.matrix, ctx.slack_defs);
+        if g < 0 {
+            *b = bounded(*b + g.abs().checked_mul(bound)?)?;
+        }
+        self.rslacks.push(ReasonSlack {
+            row: i,
+            complement: g < 0,
+            coeff: g.abs(),
+            bound,
+            max: if g > 0 { ub } else { bound - lb },
+            bits,
+        });
+        Some(bits)
+    }
+
     /// Add `m` times the reason prepared in `lits` and `rslacks`, of degree
     /// `b`.
     fn add_reason(&mut self, m: i128, b: i128) -> Option<()> {
@@ -1697,20 +1819,31 @@ fn resolvable(
     })
 }
 
+/// Where [`prepare_reason`] reads the reason.
+#[derive(Clone, Copy)]
+enum ReasonInput<'a> {
+    /// A side of the row, with its slack when that side read a slack bound.
+    Row,
+    /// The slack form a family holds for the row.
+    Form(SlackFormRef<'a>),
+    /// A propagator's explanation, summed in `buf.sum`.
+    Sum,
+}
+
 /// Read the reason row `e` gives for `pivot` into `buf.lits` and
 /// `buf.rslacks` in normal form `Σ w ℓ + Σ g ŝ ≥ B`, where `ŝ` is a slack or
 /// its complement `U − s`, then weaken it and divide it by the pivot's
 /// coefficient. The reason is a side of row `e` (with its slack when that side
 /// read a slack bound: `s − a·x ≥ −b` for a `≤` side, `a·x − s ≥ b` for a `≥`
-/// side that read a lower bound) or, with `form`, the slack form a family
-/// holds for it. `Some(None)` when the reason, divided, no longer implies the
+/// side that read a lower bound), the slack form a family holds for it, or
+/// the rows a propagator explained the pivot with, as `input` says. `Some(None)` when the reason, divided, no longer implies the
 /// pivot; `None` when the side is a `≤` side with no bound on its slack, the
 /// pivot is not in the reason, or a value overflows.
 #[allow(clippy::too_many_arguments)]
 fn prepare_reason(
     pivot: Pivot,
     e: ConstraintId,
-    form: Option<SlackFormRef<'_>>,
+    input: ReasonInput<'_>,
     antecedent_end: u32,
     times: i128,
     rules: Rules,
@@ -1727,8 +1860,8 @@ fn prepare_reason(
     buf.learned_reasons += u64::from(e.0 >= ctx.first_learned_row);
     let mut step = DerivationStep::of_row(CutRow::Row(e), false, times as i64);
     let mut b: i128;
-    match form {
-        Some(form) => {
+    match input {
+        ReasonInput::Form(form) => {
             *read += (form.terms.len() + form.slacks.len()) as u64;
             step.base = form.scale;
             b = i128::from(form.rhs);
@@ -1739,26 +1872,41 @@ fn prepare_reason(
                 buf.lits.push((k, c < 0, i128::from(c.abs())));
             }
             for &(i, g) in form.slacks {
-                let bound = slack_bound(matrix, i, read)?;
-                let (lb, ub) = slack_range_before(ctx, i, bound, end, read);
-                let bits = buf.slack_bits(i, bound, matrix, ctx.slack_defs);
-                let g_abs = i128::from(g.abs());
-                if g < 0 {
-                    b = bounded(b + g_abs * bound)?;
-                }
-                buf.rslacks.push(ReasonSlack {
-                    row: i,
-                    complement: g < 0,
-                    coeff: g_abs,
-                    bound,
-                    max: if g > 0 { ub } else { bound - lb },
-                    bits,
-                });
+                let bits = buf.push_reason_slack(ctx, i, i128::from(g), end, &mut b, read)?;
                 step.extra
-                    .push((CutBuffers::definition_row(bits, g > 0), g.abs()));
+                    .push((CutBuffers::definition_row(bits, g > 0), false, g.abs()));
             }
         }
-        None => {
+        ReasonInput::Sum => {
+            // The rows summed hold the slack terms already.
+            let sum = std::mem::take(&mut buf.sum);
+            *read += (sum.dirty.len() + sum.slacks.len()) as u64;
+            step.base = 0;
+            if ctx.record {
+                step.extra.extend_from_slice(&sum.rows);
+            }
+            b = sum.rhs;
+            for &k in &sum.dirty {
+                let c = sum.coeff[k.0 as usize];
+                if c < 0 {
+                    b -= c;
+                }
+                if c != 0 {
+                    buf.lits.push((k, c < 0, c.abs()));
+                }
+            }
+            let mut pushed = Some(());
+            for &(i, g) in &sum.slacks {
+                if g != 0 && pushed.is_some() {
+                    pushed = buf
+                        .push_reason_slack(ctx, i, g, end, &mut b, read)
+                        .map(|_| ());
+                }
+            }
+            buf.sum = sum;
+            pushed?;
+        }
+        ReasonInput::Row => {
             let Pivot::Lit(j, v) = pivot else {
                 return None;
             };
@@ -2047,15 +2195,17 @@ fn resolve_entry(
     read: &mut u64,
 ) -> Option<Option<Vec<DerivationStep<CutRow>>>> {
     let m = r.coeff.abs();
-    let form = match (r.source, groups) {
+    let input = match (r.source, groups) {
         (Source::Explained(family, rule, data), Some(groups)) => {
             let Pivot::Lit(j, _) = r.pivot else {
                 return None;
             };
             // The propagator's rows, chosen against the resolvent as it
-            // stands, cancel `j`; a value indicator's coefficient in its row
-            // is −1, so there is nothing to divide.
+            // stands, cancel `j`. They are summed apart and prepared as a
+            // reason row would be: added as they stand, their sum can have
+            // slack under the assignment and leave the resolvent satisfiable.
             let pivot = Some((j, ActiveScalar::from(r.coeff as i64)));
+            buf.sum.start(buf.coeff.len());
             let explained = explain(
                 r.row,
                 (family, rule, data),
@@ -2067,24 +2217,27 @@ fn resolve_entry(
                 ticks,
                 read,
             );
+            buf.sum.active = false;
             if explained.is_none() {
                 crate::debug_eprintln!("[CUT] the explanation of x{} is not integral", j.0);
                 return None;
             }
-            if buf.coeff[j.0 as usize] != 0 {
+            if buf.coeff[j.0 as usize] + buf.sum.coeff[j.0 as usize] != 0 {
                 debug_assert!(false, "the explanation must cancel the pivot");
                 return None;
             }
-            return Some(Some(std::mem::take(&mut buf.explained)));
+            ReasonInput::Sum
         }
-        (Source::Form(family), Some(groups)) => Some(groups.slack_form(family, r.row)?),
-        (Source::Row, _) => None,
+        (Source::Form(family), Some(groups)) => {
+            ReasonInput::Form(groups.slack_form(family, r.row)?)
+        }
+        (Source::Row, _) => ReasonInput::Row,
         _ => return None,
     };
     let Some(reason) = prepare_reason(
         r.pivot,
         r.row,
-        form,
+        input,
         r.antecedent_end,
         m,
         rules,
@@ -2940,6 +3093,9 @@ fn resolve(
         let Some(entry) = resolve_entry(r, rules, ctx, buf, Some(groups), ticks, read)? else {
             continue;
         };
+        // Each reason, weakened and divided, propagates its pivot, so adding
+        // it keeps the resolvent in conflict.
+        debug_assert!(buf.conflicting(ctx, read), "resolution keeps the conflict");
         let mut steps = std::mem::take(&mut seed_steps);
         steps.extend(entry);
         if ctx.minimize == ClauseMinimization::Step {
