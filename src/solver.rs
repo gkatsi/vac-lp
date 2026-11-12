@@ -437,6 +437,8 @@ pub struct SolveStats {
     pub nested: crate::nested::NestedStats,
     /// Learned rows propagated in slack form.
     pub slack_rows: crate::slack_rows::SlackRowStats,
+    /// Watched clauses (`set_watched_clauses`).
+    pub clauses: crate::clauses::ClauseStats,
     /// Directions from the oracle LP ([`Solver::set_oracle`]).
     pub oracle: crate::vac::OracleStats,
     /// Number of conflict analyses attempted inside VAC.
@@ -747,6 +749,9 @@ pub struct Solver {
     /// Whether declared tables are propagated as tables (see
     /// [`set_table_propagation`](Self::set_table_propagation)).
     table_propagation: bool,
+    /// Whether clauses are propagated with watched literals (see
+    /// [`set_watched_clauses`](Self::set_watched_clauses)).
+    watched_clauses: bool,
     /// How declared tables are propagated above the root (see
     /// [`set_binary_tables`](Self::set_binary_tables),
     /// [`set_derived_tables`](Self::set_derived_tables) and
@@ -829,6 +834,7 @@ impl Solver {
             table_declared_rows: HashSet::new(),
             var_degree: Vec::new(),
             table_propagation: true,
+            watched_clauses: false,
             table_options: TableOptions::default(),
             nested_rows: Some(DetectLimits::default()),
         }
@@ -956,6 +962,7 @@ impl Solver {
             table_declared_rows: HashSet::new(),
             var_degree,
             table_propagation: true,
+            watched_clauses: false,
             table_options: TableOptions::default(),
             nested_rows: Some(DetectLimits::default()),
         }
@@ -1214,6 +1221,17 @@ impl Solver {
     /// cost functions"; retained.
     pub fn set_table_propagation(&mut self, enabled: bool) {
         self.table_propagation = enabled;
+    }
+
+    /// Whether the model's clauses (unit coefficients, degree 1) are
+    /// propagated with two watched literals instead of running sums. A clause
+    /// so propagated has no `≤` side, and a learned row's slack form over it
+    /// is not propagated.
+    ///
+    /// *Experimental*, off by default (`--watched-clauses`).
+    /// docs/WATCHED_PROPAGATION_PLAN.md.
+    pub fn set_watched_clauses(&mut self, enabled: bool) {
+        self.watched_clauses = enabled;
     }
 
     /// Whether tables of arity 2 are propagated as binary cost functions above
@@ -1515,6 +1533,28 @@ impl Solver {
                 limits,
             )));
         }
+        if self.watched_clauses {
+            crate::trace_scope!("watched_clauses_build");
+            let mut taken = propagators.owned_rows().to_vec();
+            taken.resize(self.matrix.num_constraints(), false);
+            let rows_end = self
+                .learned_entries
+                .iter()
+                .find_map(|entry| entry.internal)
+                .map_or(self.matrix.num_constraints(), |c| c.0 as usize);
+            let clauses =
+                crate::clauses::WatchedClauses::new(&self.matrix, self.obj.len(), rows_end, &taken);
+            let nnz = self.matrix.nnz() as u64;
+            charge_span!(
+                ticks,
+                crate::ticks::costs::CLAUSE_BASE_ALPHA * nnz,
+                "watched_clauses_build",
+                items = nnz
+            );
+            if !clauses.is_empty() {
+                propagators.push(Box::new(clauses));
+            }
+        }
         // Rows learned inside conflict analysis keep their slacks, propagated
         // by a family of their own.
         if self.cut_mode.in_analysis() {
@@ -1683,6 +1723,7 @@ impl Solver {
             last_run_end: vac_stats.last_run_end,
             nested: vac_stats.nested,
             slack_rows: vac_stats.slack_rows,
+            clauses: vac_stats.clauses,
             oracle: vac_stats.oracle,
             conflict_analyses: vac_stats.conflict_analyses,
             learned_rows: self.num_learned_rows() as u64,

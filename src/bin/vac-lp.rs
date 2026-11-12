@@ -29,6 +29,7 @@
 //!   --perturb-each-level <p> At the end of every theta level, the random move by at most theta, up to a loss of p% of theta
 //!   --queue-random-pick    In the varied order, pop a random row of the lowest level each time
 //!   --queue-adaptive       Choose the default or the varied order each pass, by bound per tick
+//!   --watched-clauses      Experimental: propagate clauses with two watched literals (no <= side)
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
@@ -634,6 +635,7 @@ fn main() {
     let mut replay = true;
     let mut quiet_rows = true;
     let mut table_propagation = true;
+    let mut watched_clauses = false;
     let mut nested_rows = Some(DetectLimits::default());
     let mut binary_tables = true;
     let mut table_explanation = TableExplanation::default();
@@ -773,6 +775,9 @@ fn main() {
             }
             "--no-quiet-rows" => {
                 quiet_rows = false;
+            }
+            "--watched-clauses" => {
+                watched_clauses = true;
             }
             "--no-tables" => {
                 table_propagation = false;
@@ -1325,6 +1330,9 @@ fn main() {
                 "  --queue-adaptive      Choose the default or the varied order each pass, by bound per tick"
             );
             eprintln!(
+                "  --watched-clauses     Experimental: propagate clauses with two watched literals (no <= side)"
+            );
+            eprintln!(
                 "  --no-tables           Propagate a .wcsp file's marginalization rows row by row"
             );
             eprintln!(
@@ -1644,6 +1652,7 @@ fn main() {
         },
     ));
     solver.set_table_propagation(table_propagation);
+    solver.set_watched_clauses(watched_clauses);
     solver.set_nested_rows(nested_rows);
     solver.set_binary_tables(binary_tables);
     solver.set_table_explanation(table_explanation);
@@ -1975,6 +1984,23 @@ fn main() {
                         s.rows, s.violated, s.conflicts, s.forcings, s.bounds
                     );
                 }
+                let w = &stats.clauses;
+                if w.clauses > 0 {
+                    println!(
+                        "Watched clauses: clauses={} visits={} moves={} forcings={} conflicts={} base_visits={} le_clauses={} le_checks={} le_forcings={} le_conflicts={} released={}",
+                        w.clauses,
+                        w.visits,
+                        w.moves,
+                        w.forcings,
+                        w.conflicts,
+                        w.base_visits,
+                        w.le_clauses,
+                        w.le_checks,
+                        w.le_forcings,
+                        w.le_conflicts,
+                        w.released
+                    );
+                }
                 println!(
                     "Conflict diagnostics: resolutions={} rounded={} selected_directions={} direction_vars={} direction_rows={}",
                     stats.conflict_resolutions,
@@ -2196,6 +2222,23 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.slack_rows.forcings,
             ctx.stats.slack_rows.bounds
         ),
+        {
+            let w = &ctx.stats.clauses;
+            format!(
+                "\"watched_clauses\":[{},{},{},{},{},{},{},{},{},{},{}]",
+                w.clauses,
+                w.visits,
+                w.moves,
+                w.forcings,
+                w.conflicts,
+                w.base_visits,
+                w.le_clauses,
+                w.le_checks,
+                w.le_forcings,
+                w.le_conflicts,
+                w.released
+            )
+        },
         {
             let o = &ctx.stats.oracle;
             format!(

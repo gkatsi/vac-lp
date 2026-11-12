@@ -2972,11 +2972,12 @@ fn resolve(
         crate::debug_eprintln!("[CUT] the row is a linear combination: {:?}", finished.row);
         return None;
     }
-    // A slack of a row a propagator owns has no implied bound to read.
+    // A slack of a row a propagator owns has no implied bound to read. A
+    // family that can give the row back does so when the form is adopted.
     if buf
         .slack_form
         .as_ref()
-        .is_some_and(|form| form.slacks.iter().any(|&(e, _)| groups.is_owned(e)))
+        .is_some_and(|form| form.slacks.iter().any(|&(e, _)| !groups.releasable(e)))
     {
         buf.slack_form = None;
     }

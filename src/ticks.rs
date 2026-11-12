@@ -401,6 +401,26 @@ pub mod costs {
     /// Explanation: α per tuple indicator of a row examined for cancellation
     /// against the reason of its removal.
     pub const TABLE_EXPLAIN_ALPHA: u64 = 4;
+
+    // ── Watched clauses (docs/WATCHED_PROPAGATION_PLAN.md) ───────────────────
+    //
+    // Uncalibrated: set from the per-entry constants of the row propagator
+    // until a `vac-calibrate` fit says otherwise.
+
+    /// A watcher visited when its literal is made false: α per watcher, a
+    /// trail lookup of its blocker and, past it, a load of the clause's watches.
+    pub const CLAUSE_WATCH_ALPHA: u64 = 13;
+    /// Search for a replacement watch: α per literal of the clause read.
+    pub const CLAUSE_SEARCH_ALPHA: u64 = 9;
+    /// Watches chosen against the base (rebuild, patch, pass start): α per
+    /// literal read.
+    pub const CLAUSE_BASE_ALPHA: u64 = 2;
+    /// `≤` side of a clause: α per literal read when counting its true
+    /// literals.
+    pub const CLAUSE_LE_ALPHA: u64 = 2;
+    /// Indexing the clauses with a `≤` side by literal at the start of a
+    /// pass: α per literal indexed.
+    pub const CLAUSE_LE_INDEX_ALPHA: u64 = 4;
     /// Covering explanation: α per scope position of a charged tuple looked up
     /// as a candidate row (its value indicator, position and row), plus the
     /// greedy's pass over the candidates. Uncalibrated.

@@ -230,6 +230,9 @@ pub(super) struct RootClosureCache {
     /// leaves the `≤` side nothing to rule out. `i64::MIN` for rows that never
     /// get a `≤` side: equalities, and rows a group propagator owns.
     pub(super) le_span: Vec<i64>,
+    /// Rows whose `≤` side a group propagator owns (see
+    /// [`Propagators::owns_le_side`]): the enqueue scan leaves them to it.
+    pub(super) le_owned: FixedBitSet,
     /// Every `≤` side is switched off until theta next changes, because a
     /// conflict through one yielded no improving direction (see the abort
     /// handling in [`vac_with_stats`]).
@@ -334,7 +337,7 @@ pub(super) fn log_bc_forced(
 /// `i64::MIN` for a row that never gets a `≤` side (see
 /// [`RootClosureCache::le_span`]).
 pub(super) fn le_span(matrix: &ConstraintMatrix, c: ConstraintId, groups: &Propagators) -> i64 {
-    if matrix.is_equality(c) || groups.is_owned(c) {
+    if matrix.is_equality(c) || groups.is_owned(c) && !groups.owns_le_side(c) {
         return i64::MIN;
     }
     matrix
@@ -342,6 +345,17 @@ pub(super) fn le_span(matrix: &ConstraintMatrix, c: ConstraintId, groups: &Propa
         .try_fold(0i64, |sum, (_, a)| sum.checked_add(a.max(0)))
         .and_then(|max| max.checked_sub(matrix.rhs(c)))
         .unwrap_or(i64::MIN)
+}
+
+/// The rows whose `≤` side a group propagator owns.
+fn le_owned_rows(nc: usize, groups: &Propagators) -> FixedBitSet {
+    let mut set = FixedBitSet::with_capacity(nc);
+    for i in 0..nc {
+        if groups.owns_le_side(ConstraintId(i as u32)) {
+            set.insert(i);
+        }
+    }
+    set
 }
 
 impl RootClosureCache {
@@ -358,8 +372,30 @@ impl RootClosureCache {
         self.le_span
             .extend((old..nc).map(|i| le_span(matrix, ConstraintId(i as u32), groups)));
         self.le_allowance.resize(nc, NO_LE_SIDE);
+        self.le_owned = le_owned_rows(nc, groups);
         self.quiet.resize(nc);
         self.queue = groups.new_queue();
+        self.rows_added = true;
+    }
+
+    /// Take back row `c`, which a group propagator has just released
+    /// ([`Propagators::release`]): the next pass refolds it into the working
+    /// matrix and rebuilds every slack, and schedules it like a new row. The
+    /// family kept it closed at the root, so the root closure stands.
+    pub(super) fn release_row(
+        &mut self,
+        matrix: &ConstraintMatrix,
+        c: ConstraintId,
+        groups: &Propagators,
+    ) {
+        let i = c.0 as usize;
+        self.le_span[i] = le_span(matrix, c, groups);
+        self.le_owned.set(i, false);
+        self.quiet.bc.remove(i);
+        self.quiet.knapsack.remove(i);
+        self.quiet.pending.insert(i);
+        // Its range, read from the emptied row, is stale.
+        self.root_range.truncate(self.root_range.len().min(i));
         self.rows_added = true;
     }
 
@@ -404,6 +440,7 @@ impl RootClosureCache {
             le_span: (0..matrix.num_constraints())
                 .map(|i| le_span(matrix, ConstraintId(i as u32), groups))
                 .collect(),
+            le_owned: le_owned_rows(matrix.num_constraints(), groups),
             le_suppressed: false,
             pure_lp,
             rows_added: false,
@@ -1329,6 +1366,7 @@ impl RootClosureCache {
             root_slack,
             seeded_rows,
             le_allowance,
+            le_owned,
             pure_lp,
             ..
         } = self;
@@ -1374,7 +1412,7 @@ impl RootClosureCache {
                 // A `≤` side can be violated by the closure alone,
                 // which no seed wakes, so every row that has one
                 // is scheduled.
-                if le_allowance[c_idx] != NO_LE_SIDE {
+                if le_allowance[c_idx] != NO_LE_SIDE && !le_owned.contains(c_idx) {
                     enqueue_bc_le(queue, c_id);
                 }
             });

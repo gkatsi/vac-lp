@@ -294,6 +294,8 @@ pub struct VacStats {
     pub nested: crate::nested::NestedStats,
     /// Learned rows propagated in slack form.
     pub slack_rows: crate::slack_rows::SlackRowStats,
+    /// Clauses propagated with watched literals.
+    pub clauses: crate::clauses::ClauseStats,
     /// Directions from the oracle LP at fixpoints.
     pub oracle: OracleStats,
 }
@@ -903,6 +905,9 @@ pub fn vac_with_stats(
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
     let mut cut_buffers = CutBuffers::default();
     let mut cut_chain = Vec::new();
+    // Owned rows whose slack an adopted slack form reads, given back to the
+    // linear rows at the start of the next pass.
+    let mut to_release: Vec<ConstraintId> = Vec::new();
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
     let mut replay = Vec::<ReplayEntry>::new();
@@ -942,6 +947,11 @@ pub fn vac_with_stats(
 
                 // Rows learned in the last analysis join the per-row state.
                 root_cache.add_rows(current(&grown, problem).matrix, groups);
+                for e in to_release.drain(..) {
+                    if groups.release(e) {
+                        root_cache.release_row(current(&grown, problem).matrix, e, groups);
+                    }
+                }
                 let root_len = match root_cache.prepare_pass(
                     &current(&grown, problem),
                     rc,
@@ -982,6 +992,14 @@ pub fn vac_with_stats(
                     groups.begin_pass(
                         problem,
                         &root_cache.trail,
+                        &root_cache.le_allowance,
+                        ticks,
+                        &mut queue,
+                    );
+                }
+                if !groups.is_empty() {
+                    groups.begin_le_pass(
+                        &root_cache.quiet.le_rows,
                         &root_cache.le_allowance,
                         ticks,
                         &mut queue,
@@ -1161,6 +1179,10 @@ pub fn vac_with_stats(
                 }
 
                 drop(_propagation_scope);
+                #[cfg(debug_assertions)]
+                if conflict.is_none() && std::env::var_os("VACLP_CHECK_GROUP_CLOSURE").is_some() {
+                    groups.check_root_closure(trail, rc);
+                }
 
                 // Shadow validation (§1.1): the incrementally-maintained slack must
                 // still match a fresh recomputation from the (folded) trail, conflict
@@ -1410,6 +1432,14 @@ pub fn vac_with_stats(
                                 {
                                     stats.slack_rows.violated +=
                                         u64::from(cut_buffers.slack_violated);
+                                    // The form reads its slacks' rows: a family
+                                    // owning one gives it back to the rows.
+                                    to_release.extend(
+                                        form.slacks
+                                            .iter()
+                                            .map(|&(e, _)| e)
+                                            .filter(|&e| groups.is_owned(e)),
+                                    );
                                 }
                                 groups.layout(nc, nv);
                                 queue = groups.new_queue();

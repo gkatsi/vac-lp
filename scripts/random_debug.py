@@ -114,6 +114,27 @@ def generate(rng):
     return obj, rows
 
 
+def generate_clausal(rng):
+    """A random instance made mostly of clauses (unit coefficients, degree 1
+    once negated literals are counted), with a few general rows beside them."""
+    nv = rng.randint(3, 12)
+    obj = [rng.choice([0] + list(range(1, 10)) * 3 + list(range(-5, 0))) for _ in range(nv)]
+    rows = []
+    for _ in range(rng.randint(2, 12)):
+        k = rng.randint(1, min(nv, 5))
+        vs = rng.sample(range(nv), k)
+        if rng.random() < 0.8:
+            cs = [1 if rng.random() < 0.6 else -1 for _ in vs]
+            rows.append((list(zip(cs, vs)), ">=", 1 - sum(c < 0 for c in cs)))
+        else:
+            cs = [rng.choice([1, 2, 3]) * (1 if rng.random() < 0.8 else -1) for _ in vs]
+            lo = sum(min(c, 0) for c in cs)
+            hi = sum(max(c, 0) for c in cs)
+            op = rng.choices([">=", "<=", "="], weights=[6, 2, 1])[0]
+            rows.append((list(zip(cs, vs)), op, rng.randint(lo, hi)))
+    return obj, rows
+
+
 def write_lp(obj, rows):
     nv = len(obj)
     term = lambda c, j: f"{'+' if c >= 0 else '-'} {abs(c)} x{j}"
@@ -176,6 +197,10 @@ def main():
                     help="tick budget per run (default 10^7, about a second)")
     ap.add_argument("--timeout", type=float, default=30, help="seconds per run (default 30)")
     ap.add_argument("--failures", default="target/random-debug-failures")
+    ap.add_argument("--flags", default="",
+                    help="extra flags appended to every configuration")
+    ap.add_argument("--clausal", action="store_true",
+                    help="generate instances made mostly of clauses")
     opts = ap.parse_args()
 
     for b in opts.binary:
@@ -186,7 +211,7 @@ def main():
     path = os.path.join(opts.failures, f"current-{opts.seed}.lp")
     start, failures, runs, i = time.monotonic(), 0, 0, 0
     while i < opts.runs and time.monotonic() - start < opts.max_seconds:
-        obj, rows = generate(rng)
+        obj, rows = (generate_clausal if opts.clausal else generate)(rng)
         text = write_lp(obj, rows)
         with open(path, "w") as f:
             f.write(text)
@@ -197,6 +222,7 @@ def main():
                     if opt is None:
                         continue
                     flags = [str(opt + 1) if f == "UB" else f for f in flags]
+                flags = list(flags) + opts.flags.split()
                 runs += 1
                 what, stderr = check(b, flags, path, opt, opts.ticks, opts.timeout)
                 if what is None:

@@ -231,6 +231,29 @@ pub trait PropagatorKind {
         queue: &mut PropQueue,
     );
 
+    /// Whether the family propagates the `≤` sides of the inequalities it
+    /// owns: the rows then keep their allowance inside a theta level, and the
+    /// family is handed the rows that have one at the start of each pass
+    /// ([`begin_le_pass`](Self::begin_le_pass)). A `≤`-side forcing is pushed
+    /// with kind [`PropagationKind::Bound`](crate::trail::PropagationKind::Bound),
+    /// which conflict analysis reads on the side it forces, and is replayed
+    /// through [`replay`](Self::replay) with rule [`LE_REPLAY_RULE`].
+    fn le_side(&self) -> bool {
+        false
+    }
+
+    /// After [`begin_pass`](Self::begin_pass), for a family with
+    /// [`le_side`](Self::le_side): `le_rows` holds every row whose allowance
+    /// in `le_allowance` may be finite (a superset).
+    fn begin_le_pass(
+        &mut self,
+        _le_rows: &fixedbitset::FixedBitSet,
+        _le_allowance: &[i64],
+        _ticks: &mut TickCounter,
+        _queue: &mut PropQueue,
+    ) {
+    }
+
     /// Run instance `p`. Returns the first conflict found.
     fn propagate(&mut self, p: PropId, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)>;
 
@@ -299,6 +322,18 @@ pub trait PropagatorKind {
         None
     }
 
+    /// Whether [`release`](Self::release) can give rows back.
+    fn releasable(&self) -> bool {
+        false
+    }
+
+    /// Give owned row `c` back to the linear rows for the rest of the solve:
+    /// the family stops propagating it, and the caller restores the row in
+    /// the working matrix. Returns whether it did. Called between passes.
+    fn release(&mut self, _c: ConstraintId) -> bool {
+        false
+    }
+
     /// The slack form this family propagates for row `c`, if it propagates
     /// one: cutting-planes analysis reads it as the reason of what it forced.
     fn slack_form(&self, _c: ConstraintId) -> Option<crate::slack_rows::SlackFormRef<'_>> {
@@ -329,6 +364,13 @@ pub struct Watch {
 }
 
 const NO_GROUP: u32 = u32::MAX;
+
+/// The rule a `Bound` propagation on an owned row is replayed with: the
+/// family re-runs every side of the row.
+pub const LE_REPLAY_RULE: u8 = u8::MAX;
+
+/// No family owns the row.
+const NO_OWNER: u8 = u8::MAX;
 
 /// Which instances each fixing wakes, for every family but the linear rows
 /// (which use the column index of their matrix). Two indexes over variables:
@@ -504,6 +546,8 @@ pub struct Families {
     kind: Vec<u8>,
     /// Whether each constraint is owned by some family.
     owned: Vec<bool>,
+    /// The family owning each constraint, [`NO_OWNER`] for none.
+    owner: Vec<u8>,
     /// The families notified of every fixing
     /// ([`PropagatorKind::notified_of_every_fixing`]).
     every_fixing: Vec<u8>,
@@ -523,11 +567,13 @@ impl Propagators {
         let mask = kind.owned_rows();
         if f.owned.len() < mask.len() {
             f.owned.resize(mask.len(), false);
+            f.owner.resize(mask.len(), NO_OWNER);
         }
         for (c, &owned) in mask.iter().enumerate() {
             if owned {
                 assert!(!f.owned[c], "row C{c} owned by two propagator families");
                 f.owned[c] = true;
+                f.owner[c] = index as u8;
             }
         }
         if kind.notified_of_every_fixing() {
@@ -611,6 +657,60 @@ impl Propagators {
             .get(c.0 as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// The family owning row `c`, if one does.
+    #[inline]
+    pub fn owner_of(&self, c: ConstraintId) -> Option<u8> {
+        match self.families.owner.get(c.0 as usize) {
+            Some(&f) if f != NO_OWNER => Some(f),
+            _ => None,
+        }
+    }
+
+    /// Whether row `c` is free of the families or can be given back to the
+    /// linear rows ([`release`](Self::release)).
+    #[inline]
+    pub fn releasable(&self, c: ConstraintId) -> bool {
+        self.owner_of(c)
+            .is_none_or(|f| self.families.kinds[f as usize].releasable())
+    }
+
+    /// Give owned row `c` back to the linear rows for the rest of the solve
+    /// ([`PropagatorKind::release`]). Returns whether it was owned and given
+    /// back.
+    pub fn release(&mut self, c: ConstraintId) -> bool {
+        let Some(f) = self.owner_of(c) else {
+            return false;
+        };
+        if !self.families.kinds[f as usize].release(c) {
+            return false;
+        }
+        self.families.owned[c.0 as usize] = false;
+        self.families.owner[c.0 as usize] = NO_OWNER;
+        true
+    }
+
+    /// Whether a family owns row `c` and propagates its `≤` side.
+    #[inline]
+    pub fn owns_le_side(&self, c: ConstraintId) -> bool {
+        self.owner_of(c)
+            .is_some_and(|f| self.families.kinds[f as usize].le_side())
+    }
+
+    /// Hand the rows with a `≤` side to the families that propagate them.
+    pub fn begin_le_pass(
+        &mut self,
+        le_rows: &fixedbitset::FixedBitSet,
+        le_allowance: &[i64],
+        ticks: &mut TickCounter,
+        queue: &mut PropQueue,
+    ) {
+        for kind in &mut self.families.kinds {
+            if kind.le_side() {
+                kind.begin_le_pass(le_rows, le_allowance, ticks, queue);
+            }
+        }
     }
 
     /// `j` was fixed to `value` by a linear row (or a seed): wake its watchers.
