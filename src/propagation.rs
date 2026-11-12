@@ -1179,13 +1179,14 @@ fn check_bound_feasibility(
 ) -> Result<(), PropResult> {
     charge_span!(ticks, PROP_BETA, "constraint_prop");
 
-    let residual = slack.residual(c_id) + lb;
-    if slack.lhs_max(c_id) < residual {
+    let residual = slack.residual(c_id);
+    if slack.lhs_max(c_id) < residual + lb {
         return Err(PropResult::Conflict {
             constraint: c_id,
             kind: ConflictKind::Undershoot,
         });
     }
+    // The `≤` side is `a·x ≤ b + ub`: the lower bound does not shift it.
     if le_allowance.is_some_and(|u| slack.lhs_min(c_id) > residual.saturating_add(u)) {
         return Err(PropResult::Conflict {
             constraint: c_id,
