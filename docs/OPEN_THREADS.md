@@ -235,6 +235,14 @@ Other queues, not repeated here:
 - **Where:** the plan edits are uncommitted in the `integer-variables`
   worktree.
 - **Also open:** the Grid loss from slack forms on learned rows.
+- **Possible simplification:** with slacks as integer variables, a change to
+  a slack's bound would be a literal on the trail with its own reason.
+  Cutting-planes analysis could then resolve on it, so `cuts.rs` would no
+  longer have to evaluate slack bounds at a past trail position, or find the
+  row literal that tightened one and substitute the row there. This holds
+  only if every bound a row's literals imply is pushed to the trail, which the
+  stage F principle (the trail holds only what rows did) rules out today; it
+  costs trail entries.
 - **Evidence:** `SLACK_VARIABLES_PLAN.md`.
 
 ### Early stop on the distance to the next integer
