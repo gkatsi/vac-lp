@@ -10202,3 +10202,200 @@ it.
 **Not looked at:** 299 instances (mostly WPMS) exit with status 1 under every
 configuration, and one MRF/ObjectDetection instance converges to different
 bounds with and without bitsets.
+
+## Watched clauses (2026-11-11)
+
+`WATCHED_PROPAGATION_PLAN.md` stages A–C, branch `watched-propagation` (base
+b5b0dd36), behind `--watched-clauses` (`Solver::set_watched_clauses`,
+*Experimental*, default off). A family (`src/clauses.rs`) owns every input
+inequality with unit coefficients and degree 1 and propagates both its sides;
+the rows are emptied in the working matrix, so the running sums no longer
+touch them. `experiments/2026-11-watched-clauses`.
+
+**Stage A: what reads a clause besides its `≥` side.** A throwaway
+instrumented build, default configuration, 10^10 ticks:
+
+| instance | `≥` visits | finite allowance | a true literal | gate open | `≤` visits (u = 0) | `≤` forcings |
+|---|---:|---:|---:|---:|---:|---:|
+| af-synthesis 50_100_4 | 4.47 M | 0.3% | 68% | 14.5% | 48 k (46 k) | 1049 |
+| metro 9_9_10 | 29.4 M | 0.2% | 66% | 33% | 97 k | 257 |
+| css-refactoring ebay | 14.25 M | 11.9% | 62% | 30% | 7.36 M (7.31 M) | 853 k |
+| dalculus f49 | 1.27 M | 2.8% | 55% | — | 92 k | 4341 |
+| PB09-50-250 | 634 k | 1.5% | — | — | 26 k | 1835 |
+
+A slack bound on the trail, or a finite slack upper bound, is met on ≈0% of
+visits; only `--cut-mode always` pushes slack bounds (PB09: 23 pushes, 11 on
+clauses; 684 slack-form runs read 1217 slack terms, 995 of them on clauses).
+
+**Ownership is static per solve,** so the plan's stage B (rows with a finite
+allowance stay with running sums) cannot be built: the allowance changes with
+every step. A slack form over an owned row is dropped (`cuts.rs`), and clause
+minimization skips owned rows, so a zeroed running sum is never read. That is
+a loss of slack-form reasoning under cuts, not a soundness risk.
+
+**`≥` side only is not enough.** With the `≤` side of clauses switched off in
+both builds the bounds agree (dalc 828.7 M either way), but the default
+reaches 933.5 M: the `≤` side carries bound on MaxSAT. Stage C was built
+before any measurement of B: at the start of a pass the clauses with a finite
+allowance are indexed by literal and checked once, and each literal made true
+re-checks the clauses that contain it (`1 + u` true literals force the others
+false; more is a conflict). A `≤`-side forcing has kind `Bound`, which
+conflict analysis reads on the forced side, and guided replay routes a `Bound`
+entry on an owned row to the owning family.
+
+**Checks.** `scripts/random_debug.py` gained `--flags` and `--clausal` (an
+instance generator that is mostly clauses; the default random stream is
+unchanged): 12,399 instances and 416 k runs over both generators and every
+configuration with `--watched-clauses`, `release-debug`, with a check of
+both sides of every clause at each quiet fixpoint (`VACLP_CHECK_GROUP_CLOSURE`,
+debug builds only): no failure. VeriPB verifies four MaxSAT instances and PB09
+with and without `--cut-mode always` locally, and every bound the sweep below
+raised (194 on the cluster: 187 in one job, then the 7 largest one per task
+with a longer limit, all "VERIFIED BOUNDS"). The regression suite (default configuration) is unchanged.
+
+**Cycles,** CPU 2, 10^10 ticks; every run converges before the budget, two
+repeats within 3%:
+
+| instance | default | watched | ratio | iterations | bound |
+|---|---:|---:|---:|---|---|
+| af-synthesis 50_100_4 | 4.20 G | 2.08 G | 2.02× | 58 → 51 | 9.4435 → 9.5993 |
+| metro 9_9_10 | 14.79 G | 7.89 G | 1.87× | 21 → 21 | 3.7851 → 3.7773 |
+| css-refactoring ebay | 9.41 G | 5.64 G | 1.67× | 2664 → 2923 | 111901 → 111962 |
+| dalculus f49 | 0.75 G | 0.55 G | 1.35× | 143 → 110 | 933.5 M → 881.8 M |
+| PB09-50-250 | 0.59 G | 0.43 G | 1.37× | 95 → 67 | −259.79 → −260.79 |
+
+The tick constants of the family were uncalibrated here (`CLAUSE_*` in
+`ticks.rs`); af read 14 cycles/tick by default and 19 watched. Calibrated
+below.
+
+**Sweep,** PB25 OPT-LIN (413) and MaxSAT 2024 (510), 3·10^10 ticks,
+`epyc-9754`, the default run before and after the watched run in each task
+(`wclause-20261111-224308`). The two default runs agree on every bound and
+differ by 0.97× in time, so the order effect is small.
+
+| corpus | converged | same | higher watched | lower watched | time, sum | time, geo. mean (runs ≥ 0.5 s) |
+|---|---:|---:|---:|---:|---:|---:|
+| MaxSAT 2024 | 492 | 289 | 125 | 78 | 0.26× | 0.43× (137) |
+| PB25 | 410 | 273 | 53 | 84 | 0.58× | 0.57× (80) |
+
+On the 21 instances where a budget ends at least one run, the watched bound is
+higher on 16 and lower on 5. Moves beyond 1% of the bound: MaxSAT 56 up and 28
+down, PB25 15 up and 36 down (many on PB06 instances whose bound is near 0).
+
+**Why bounds move.** Most moves keep the run's end reason (99 up and 88 down
+both end at the θ floor), and on the instances tried the default itself moves
+as much under switches that leave inference unchanged: PB06-10:10 reaches
+−0.59 by default, −0.0004 with `--no-replay` and −1.37 with
+`--no-quiet-rows`; dalc reaches 830 M with `--no-quiet-rows`, and the watched
+build reaches 933.5 M on dalc with `--no-replay` or `--no-theta-buckets`. The
+`≤` side is closed at every quiet fixpoint (checked), so these are other
+fixpoints (the VAC fixpoint is not unique), not lost
+propagation. The family runs its queue to a fixpoint before the rows see its
+fixings, unlike the rows' FIFO; processing one batch of literals per call does
+not bring the bounds back (PB06-10:10 −0.69, PB10-randf794d2 2642 against 3136
+by default), so the order is not the whole cause either.
+
+One mechanism is identified. On PB11-mul_8_11 the watched run stops after 10
+iterations at 29 (the default reaches 37.06 in 8841): every variable's
+reduced cost is zero, and the θ schedule lowers θ from variable reduced costs
+only, so the run ends (`no-reduced-cost`) while row multipliers are still
+positive and their `≤` sides, which a lower θ would open, are never tried.
+This is not specific to watched clauses; it ends 14 of the moved runs on one
+side or the other. Recorded in `OPEN_THREADS.md`.
+
+**Under `--cut-mode always` (2026-11-12).** 3·10^10 ticks; every run
+converged except watched ebay before release (budget):
+
+| instance | default | watched, forms dropped | watched, release |
+|---|---:|---:|---:|
+| dalc | 977.2 M (161 learned) | 933.5 M (55) | 933.5 M (55), 0 released |
+| af | 32.44 (1431) | 31.50 (16) | 31.50 (16), 0 released |
+| ebay | 117399 | 113114 | 118309, 2279 released |
+| PB09 | −231.13 | −226.10 | −215.28 (909 learned), 190 released |
+| metro | 6 | 6 | 6 |
+
+A first count of "clauses whose slack enters a learned slack form" read the
+grown matrix and so counted learned clauses too; on dalc every such slack is
+on a learned row (row ≥ 59323), which the family never owns. Dropping forms
+over every clause in the default build does give the watched dalc and af
+bounds, but that drops forms over learned clauses, which the watched build
+keeps, so it does not explain the watched loss. Neither does the early
+`no-reduced-cost` stop (halving θ instead leaves af, dalc and metro
+unchanged), nor the owned-row skips in clausal reasons and clause
+minimization (removing them leaves the ticks identical). On dalc and af the
+watched run settles at another fixpoint, as without cuts.
+
+**Release** (built): when a learned row's slack form is adopted, each input
+clause whose slack it reads is given back to the linear rows at the start of
+the next pass (`PropagatorKind::release`, `RootClosureCache::release_row`:
+the row is refolded into the working matrix, its slacks rebuilt, its `≤`
+side scheduled by the rows). The family drops the clause's watchers when it
+meets them. Released: PB09 190 of 62994 clauses, ebay 2279 of 135121
+(1.7%), dalc and af none. PB09 rises from −226.10 to −215.28 (VeriPB:
+verified), at 12× the default's ticks (909 learned rows against 68).
+
+Checks of release: `random_debug.py`, `release-debug`, `--watched-clauses`,
+`VACLP_CHECK_GROUP_CLOSURE=1`: seed 501 `--clausal` 17,036 instances and
+584 k runs, seed 502 17,789 instances and 587 k runs, no failure.
+
+**Where dalc and af part.** Both builds converge (VAC-consistent) on both
+instances. On dalc (`--direction-log`) the two runs learn different rows
+from the first iteration with equal gains; at iteration 10 the watched run
+combines two learned rows at multiplier 0.5 and gains 51.7 M (879.7 → 931.4 M)
+where the default gains 25.9 M, θ then falls to 89523, and the watched run
+stalls at 933.5 M with gains of 1–7 while the default climbs to 977 M.
+`--queue-seed` 1–8 does not move dalc. Switches that change only scheduling
+spread the default as widely as the watched build: dalc by default 977.2 M,
+`--no-replay` 977.3, `--no-quiet-rows` 933.5, `--learned-rows-first` 933.5;
+watched 933.5 under each except `--learned-rows-first` 881.8. af by default
+32.44 / 31.71 / 31.13 / 32.00 (none, `--no-quiet-rows`, `--no-replay`,
+`--learned-rows-first`), watched 31.50 / 31.50 / 33.01 / 32.20. Another
+fixpoint, selected by propagation order.
+
+**Calibration** (`vac-calibrate`, CPU 2, 10^10 ticks, the five instances).
+Watched `propagation` read 18.4 ns/tick, 4.8× the mean of 3.84 (MISPRICED).
+A `trace_scope!("clause_run")` on `WatchedClauses::run` isolated it: 17.6
+ns/tick, R² 0.94, so the right shape at the wrong scale. `CLAUSE_WATCH_ALPHA`
+3 → 13, `CLAUSE_SEARCH_ALPHA` 2 → 9, `CLAUSE_LE_INDEX_ALPHA` 2 → 4
+(`CLAUSE_BASE_ALPHA`, `CLAUSE_LE_ALPHA` stay 2). After: `clause_run` 4.97
+ns/tick against a mean of 3.48 (1.4×, R² 0.95), `clause_le` 4.1,
+`clause_le_index` 3.9, `clause_base` 4.0; per-instance spread watched
+2.83–4.44 (1.57×), default 3.30–6.25 (1.9×). Still uncharged: the per-fixing
+`notify` and the bit scan of `begin_le_pass`, both small. The cluster sweeps
+below ran the binary before this change, so a budget gave watched runs more
+work than its ticks said.
+
+**Cycles under `--cut-mode always`** (CPU 2, after the calibration, 3·10^10
+ticks): af 223.6 G → 3.0 G, metro 8.8 → 7.1 G, dalc 3.9 → 1.2 G, ebay
+142.8 → 297.1 G, PB09 1.6 → 13.5 G (default → watched; ebay and PB09 reach
+a higher bound watched). Cycles per tick agree across builds (9–18); with
+cuts the time follows how much the run learns, that is the trajectory, more
+than the propagation cost.
+
+**Sweep under `--cut-mode always`** (`wccuts-20261112-140037`, same 923
+instances, budget and node type as above; `cuts`, then watched with release,
+then `cuts` again in each task). The two default runs agree on every
+converged bound, at 0.97× in time. Watched against default:
+
+| corpus | converged | same | higher default | higher watched | time, sum | time, geo. mean |
+|---|---:|---:|---:|---:|---:|---:|
+| MaxSAT 2024 | 474 | 346 | 67 | 61 | 0.63× | 0.71× |
+| PB25 | 399 | 277 | 69 | 53 | 0.72× | 0.75× |
+
+Where a budget ends at least one run (50), the watched bound is higher on 32
+and lower on 17. Release fires on 300 instances, 81,696 clauses in all.
+
+The four configurations over both sweeps, against the default without cuts
+(time over the 863 instances converged in all four; the two sweeps were
+separate jobs, so time across them is rougher than within):
+
+| configuration | converged | higher / lower than default | best of four | time, sum | time, geo. mean |
+|---|---:|---:|---:|---:|---:|
+| default | 907 | — | 473 | 1070 s | 1.00 |
+| watched | 917 | 194 / 167 | 455 | 454 s | 0.55 |
+| cuts | 879 | 403 / 137 | 703 | 4660 s | 3.16 |
+| cuts, watched | 889 | 395 / 151 | 680 | 3073 s | 2.41 |
+
+**Not done.** Whether the remaining bound moves under cuts are other
+fixpoints or lost inference, instance by instance; the default stays off
+until then.

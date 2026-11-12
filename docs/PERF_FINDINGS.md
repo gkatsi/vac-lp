@@ -182,16 +182,22 @@ coefficient. Recent PB-solver work bears on both halves:
   coefficients can gain (PB, knapsack rows, learned rows after division);
   clausal MaxSAT and WCSP rows have `max_abs = 1` and cannot.
 - **Watched versus counting.** Nieuwenhuis, Oliveras, Rodríguez-Carbonell &
-  Zhao, *Using Execution Logs for Improving Pseudo-Boolean Propagation*,
-  Artificial Intelligence, December 2025: on the 2025 RoundingSat,
-  watch-based propagation clearly beats counting, which loads many more
-  constraints, and hybrids beat either alone. Müßig & Johannsen, arXiv
+  Zhao, *Speeding up Pseudo-Boolean Propagation*, SAT 2024 (the journal
+  version, *Using Execution Logs for Improving Pseudo-Boolean Propagation*,
+  Artificial Intelligence, December 2025, was not found on 11 November 2026
+  and its claims are unchecked): in RoundingSat's own code watch-based
+  propagation beats counting; once both keep what the common case needs
+  outside the constraint (counting then loads the constraint on 6% of visits)
+  the two are comparable, and a per-constraint hybrid beats the better of the
+  two chosen per instance. Müßig & Johannsen, arXiv
   2511.21417 (November 2025), replace RoundingSat's hybrid rule (count when
   the watch set would hold at least 30% of the literals) by coefficient rules
   (count if `a_1 > c`, or if `a_1 > c + a_2`), which do much better on the PB25
   instances with a coefficient of at least 100, the additive rule with
-  `c = 500` best. Their SAT 2025 paper also reports that the earlier hybrid
-  mode lost instances on PB24, so the hybrid result is not uniformly robust.
+  `c = 500` best (in run time; the solved counts are 96–97 against 96). Their
+  Pragmatics of SAT 2025 paper also reports that the earlier hybrid mode lost
+  instances on the PB24 decision track, so the hybrid result is not uniformly
+  robust.
 
 What does not carry over directly: watches pay most under backtracking
 search, where they need no undo. Here the trail is rolled back each pass, and
@@ -228,6 +234,17 @@ by row kind"; 16 instances, so a first reading and not a corpus result):
 Next: watched clauses for rows with unit coefficients and degree 1, counting
 for the rest. What the watched rows still have to answer is listed above (the
 knapsack filter, the `<=` side, the per-pass enqueue scan).
+`WATCHED_PROPAGATION_PLAN.md` has the plan, the papers' proposals in more
+detail, and what bounds on slack variables need from a watched clause.
+
+**Built, 11 November 2026** (`--watched-clauses`, default off; `NOTEBOOK.md`,
+"Watched clauses"): both sides of every clause watched or counted by a
+family. On PB25 and MaxSAT 2024 at 3·10^10 ticks the converged runs take
+0.26× (MaxSAT) and 0.58× (PB25) of the default's time in total; bounds move
+both ways (MaxSAT 125 up / 78 down, PB25 53 up / 84 down), every raised bound
+VeriPB-checked. Under `--cut-mode always` (clauses released to the rows when
+a learned slack form reads them) 0.63× and 0.72×; `CLAUSE_*` calibrated.
+Open before it can be the default: which bound moves are other fixpoints.
 
 ## 9. Knapsack step — off by default, with a trigger
 

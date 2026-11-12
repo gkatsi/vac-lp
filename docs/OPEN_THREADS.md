@@ -12,6 +12,27 @@ Other queues, not repeated here:
 
 ## Bound quality
 
+### The θ schedule stops on variable reduced costs alone
+- **Status:** observed 2026-11-11 (`NOTEBOOK.md`, "Watched clauses").
+- **What:** when no variable has a positive reduced cost below θ, the run ends
+  (`no-reduced-cost`, `vac/mod.rs`, `largest_rc_below`), although rows may
+  still have positive multipliers whose `≤` sides a lower θ would open. On
+  PB11-mul_8_11 with `--watched-clauses` the run ends after 10 iterations at
+  29; the default reaches 37.06.
+- **Next:** let the schedule lower θ from the row multipliers of inequalities
+  with a `≤` side as well, and count how many runs on the corpora end this way
+  with a positive multiplier left.
+
+### Watched clauses
+- **Status:** built, branch `watched-propagation` (`--watched-clauses`,
+  experimental, default off); `NOTEBOOK.md`, "Watched clauses". 0.26× time
+  on MaxSAT 2024, 0.58× on PB25; bounds move both ways. Under
+  `--cut-mode always`, with clauses released to the rows when a learned slack
+  form reads them: 0.63× / 0.72×, bounds still move both ways. `CLAUSE_*`
+  calibrated.
+- **Next:** sort the bound moves into other fixpoints and lost inference;
+  decide on the default.
+
 ### Fixpoint nesting: a cheaper detection
 - **Status:** idea. A smaller share of the ticks does not help
   (`NOTEBOOK.md`, "A smaller detection budget"): at 5% with one free
