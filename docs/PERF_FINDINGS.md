@@ -244,7 +244,8 @@ family. On PB25 and MaxSAT 2024 at 3·10^10 ticks the converged runs take
 both ways (MaxSAT 125 up / 78 down, PB25 53 up / 84 down), every raised bound
 VeriPB-checked. Under `--cut-mode always` (clauses released to the rows when
 a learned slack form reads them) 0.63× and 0.72×; `CLAUSE_*` calibrated.
-Open before it can be the default: which bound moves are other fixpoints.
+The lower bounds are other fixpoints: the closure check passes at every
+quiet fixpoint on all 245 instances where watched ends lower.
 
 ## 9. Knapsack step — off by default, with a trigger
 

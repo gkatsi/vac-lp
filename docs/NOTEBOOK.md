@@ -10396,6 +10396,55 @@ separate jobs, so time across them is rougher than within):
 | cuts | 879 | 403 / 137 | 703 | 4660 s | 3.16 |
 | cuts, watched | 889 | 395 / 151 | 680 | 3073 s | 2.41 |
 
-**Not done.** Whether the remaining bound moves under cuts are other
-fixpoints or lost inference, instance by instance; the default stays off
-until then.
+**Continuation: are the lower watched bounds fixpoints of the rows too?**
+(2026-11-12, `wccont-20261112-154336`, control `wcsame-20261112-155208`.) A
+throwaway hook in the binary (`VACLP_CONTINUE`; not committed, its diff is `continue-hook.diff` in the experiment directory) calls `solve()`
+a second time from the endpoint, with the clauses on the rows (`0`) or with
+the same inference (`same`). The propagation closure at a θ does not depend
+on order, so if the rows gain nothing from the watched endpoint, that
+endpoint is closed under their inference. It does not show that the path
+there lost nothing: a propagation missed at some level can steer the run to
+a fixpoint that is closed under both. A second solve also gains by itself
+(below), so the rows' gain is compared with the watched continuation's.
+Instances where the watched run converged below the default, 245 in all:
+
+| | instances | rows gain nothing | rows gain no more than watched | rows gain more | more by ≥ 10% of the loss |
+|---|---:|---:|---:|---:|---:|
+| without cuts | 152 | 108 | 33 | 11 | 3 |
+| `--cut-mode always` | 133 | 43 | 54 | 36 | 9 |
+
+(13 more did not start below the default on this binary, whose re-priced
+ticks move tick-driven decisions under cuts.) dalc and af are in the first
+column both ways. Of the three without cuts, dobutsu-shogi ends at 512 in
+both builds and every continuation gains (rows 1024, watched 795, default
+634: restart budgets, below); Charlotte-mini-24-2 reaches 14100 by the rows
+against 8959 watched, but the default's own continuation also climbs, 11047
+→ 15157; Charlotte-06-2 reaches 4569 by the rows against 4414 watched and
+4732 by default. Under cuts the rows' extra gain may come from learning
+rather than propagation: with the rows every clause's slack can enter a
+learned row from the start. All 245 go to the closure check
+(`VACLP_CHECK_GROUP_CLOSURE` at every quiet fixpoint, `release-debug`): the
+47 with an extra gain in `wcclos-20261112-160924`, the other 198 in
+`wcclosr-20261112-161301`, since an endpoint the rows cannot improve may
+still have been reached by a path that lost propagation. No failure in 490
+runs (245 instances, without and with `--cut-mode always`; 480 converge, 10
+end on the budget), each at the same bound as the release build, so the
+same path: both sides of every watched clause are closed at every quiet
+fixpoint. With the rows' running sums complete for a clause, the two
+closures agree at each such fixpoint, and the bound moves come from the
+order of propagation, the reasons it leaves to conflict analysis, and what
+is learned from them, not from lost propagation.
+
+**A second solve gains where the restarts stopped.** The `same` control
+gains by ≥ 1% on 4 of the 245 instances by default without cuts and 26
+under cuts (≥ 10%: 3 and 12), as much with watched clauses; examples and
+the questions it raises are in `OPEN_THREADS.md`, "Restarts that gain almost
+nothing".
+
+A heavier check, not built: every propagator produces, for each value of
+each unfixed variable, a witness that its constraint can be satisfied with
+that value, and an independent routine checks the witnesses. It would catch
+missed propagation anywhere along the path, at a cost in code and run time
+that is not justified yet.
+
+**Not done.** Whether `--watched-clauses` becomes the default.

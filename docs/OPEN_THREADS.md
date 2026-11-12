@@ -30,8 +30,10 @@ Other queues, not repeated here:
   `--cut-mode always`, with clauses released to the rows when a learned slack
   form reads them: 0.63× / 0.72×, bounds still move both ways. `CLAUSE_*`
   calibrated.
-- **Next:** sort the bound moves into other fixpoints and lost inference;
-  decide on the default.
+  On all 245 instances where watched ends lower, both sides of every watched
+  clause are closed at every quiet fixpoint (`release-debug` closure check):
+  the moves are other fixpoints, not lost propagation.
+- **Next:** decide on the default.
 
 ### Fixpoint nesting: a cheaper detection
 - **Status:** idea. A smaller share of the ticks does not help
@@ -264,6 +266,20 @@ Other queues, not repeated here:
   what the first one did per tick, or by less than the tolerance scaled by
   the bound. Measure on evalgm and the LP corpora: restarts are where the
   bound improvements on PB and MaxSAT come from.
+- **The opposite effect** (2026-11-12): a second `solve()` from the endpoint,
+  with the same inference, gains where the solve's own restarts had stopped.
+  On 245 PB25/MaxSAT 2024 instances (`NOTEBOOK.md`, "Watched clauses",
+  continuation), the default gains ≥ 1% on 4 without cuts and 26 under
+  `--cut-mode always` (≥ 10%: 3 and 12): Charlotte-mini-24-2 11047 → 15157,
+  dobutsu-shogi 512 → 634, autocorr_bern60-45 −4.03 M → −3.73 M, PB06-10:10
+  −1.65 → −0.88 (cuts). The first solves ended by the restart rule: θ floor
+  with the last restart gaining no more than the tolerance (autocorr,
+  Charlotte), an abandoned restart (dobutsu, the 30% allowance), or the 5×
+  cap. A fresh solve differs from an in-solve restart in its budgets (new
+  allowance and cap) and in the state it rebuilds (F∅IC, reduced-cost fixing,
+  the bound-consistency closure, the root cache, the queue order); which of
+  these gives the gain is not known. Find it before retuning the rule: if it
+  is the rebuilt state, a restart should rebuild it too.
 
 ### θ divisor 8 instead of 2
 - **Status:** undecided.
