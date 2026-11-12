@@ -2344,16 +2344,16 @@ fn resolvent_degree(buf: &CutBuffers) -> Option<i128> {
 /// that a literal the propagation did not need never enters (in `3x + 3y + z
 /// + w ≥ 5`, `x = 0` alone forces `y`). Appends the variables of the set to
 /// `out` (each literal is the false one of its variable) and returns the row
-/// and whether it is its `≤` side, or `None` when the row is a propagator's,
-/// the side is an inequality's `≤` side, or the row alone does not propagate
-/// `j`.
-#[allow(clippy::too_many_arguments)]
+/// and whether it is its `≤` side, or `None` when the side is an inequality's
+/// `≤` side or the row alone does not propagate `j`. A row a propagator owns
+/// is read like any other: `ctx.matrix` keeps it in full, and a propagator
+/// records the trail end at its fixing as a row does, so the test that the
+/// row alone propagates `j` holds for its fixings too.
 fn clausal_reason(
     j: VarId,
     degree: i128,
     ctx: &CutContext<'_>,
     buf: &CutBuffers,
-    groups: &Propagators,
     scratch: &mut Vec<(i128, bool, VarId)>,
     out: &mut Vec<VarId>,
     read: &mut u64,
@@ -2366,9 +2366,6 @@ fn clausal_reason(
     else {
         return None;
     };
-    if groups.is_owned(e) {
-        return None;
-    }
     let v = ctx.trail.value(j)?;
     let matrix = ctx.matrix;
     *read += matrix.row_len(e) as u64;
@@ -2492,7 +2489,6 @@ impl Minimizer {
         top: VarId,
         ctx: &CutContext<'_>,
         buf: &CutBuffers,
-        groups: &Propagators,
         read: &mut u64,
     ) -> bool {
         if self.redundant.contains(top.0 as usize) {
@@ -2509,7 +2505,6 @@ impl Minimizer {
             self.degree,
             ctx,
             buf,
-            groups,
             &mut self.scratch,
             &mut self.arena,
             read,
@@ -2546,7 +2541,6 @@ impl Minimizer {
                     self.degree,
                     ctx,
                     buf,
-                    groups,
                     &mut self.scratch,
                     &mut self.arena,
                     read,
@@ -2590,7 +2584,6 @@ impl Minimizer {
 fn minimize(
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
-    groups: &Propagators,
     steps: &mut Vec<DerivationStep<CutRow>>,
     read: &mut u64,
 ) -> Option<bool> {
@@ -2599,9 +2592,9 @@ fn minimize(
     };
     let mut m = std::mem::take(&mut buf.minimizer);
     m.degree = degree;
-    let along_reasons = minimize_with(&mut m, ctx, buf, groups, steps, read);
+    let along_reasons = minimize_with(&mut m, ctx, buf, steps, read);
     let along_rows = along_reasons.and_then(|r| {
-        let s = remove_through_rows(&mut m, ctx, buf, groups, steps, read)?;
+        let s = remove_through_rows(&mut m, ctx, buf, steps, read)?;
         Some(r | s)
     });
     buf.minimizer = m;
@@ -2619,7 +2612,6 @@ fn remove_through_rows(
     m: &mut Minimizer,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
-    groups: &Propagators,
     steps: &mut Vec<DerivationStep<CutRow>>,
     read: &mut u64,
 ) -> Option<bool> {
@@ -2646,9 +2638,6 @@ fn remove_through_rows(
         let negative = buf.coeff[t.0 as usize] < 0;
         *read += ctx.var_index.degree(t);
         for (e, a) in ctx.var_index.constraints_of_with_coeff(t) {
-            if groups.is_owned(e) {
-                continue;
-            }
             for side in [1i128, -1] {
                 if (side < 0 && !matrix.is_equality(e)) || negative != (side * i128::from(a) < 0) {
                     continue;
@@ -2780,7 +2769,6 @@ fn minimize_with(
     m: &mut Minimizer,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
-    groups: &Propagators,
     steps: &mut Vec<DerivationStep<CutRow>>,
     read: &mut u64,
 ) -> Option<bool> {
@@ -2796,7 +2784,7 @@ fn minimize_with(
         let Some(pos) = ctx.trail.position(j) else {
             continue;
         };
-        if m.is_redundant(j, ctx, buf, groups, read) && m.queued.insert(j.0 as usize) {
+        if m.is_redundant(j, ctx, buf, read) && m.queued.insert(j.0 as usize) {
             m.heap.push((pos, j));
         }
     }
@@ -2904,7 +2892,7 @@ fn resolve(
         let mut steps = std::mem::take(&mut seed_steps);
         steps.extend(entry);
         if ctx.minimize == ClauseMinimization::Step {
-            minimize(ctx, buf, groups, &mut steps, read)?;
+            minimize(ctx, buf, &mut steps, read)?;
             debug_assert!(
                 buf.conflicting(ctx, read),
                 "minimization keeps the conflict"
@@ -2937,7 +2925,7 @@ fn resolve(
     }
     if resolved > 0 && ctx.minimize == ClauseMinimization::Final {
         let mut steps = Vec::new();
-        if minimize(ctx, buf, groups, &mut steps, read)? {
+        if minimize(ctx, buf, &mut steps, read)? {
             debug_assert!(
                 buf.conflicting(ctx, read),
                 "minimization keeps the conflict"
