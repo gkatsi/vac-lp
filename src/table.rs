@@ -2127,7 +2127,11 @@ impl TableGroups {
                 continue;
             }
             let trail = reason.trail();
-            if trail.value(y) == Some(false) {
+            // Kept when removed before the cutoff; one fixed after it, or set
+            // to 1 by another row, is dead by its value at the other position
+            // (see `explain_cover`).
+            if trail.value(y) == Some(false) && trail.position(y).is_some_and(|p| p < end as usize)
+            {
                 continue;
             }
             let other = self.entry_other_row[e];
@@ -2356,11 +2360,7 @@ impl TableGroups {
                     ..
                 } => constraint,
                 // Kept as a false literal; see `explain_cover`.
-                Reason::Propagated { .. } if reason.is_cut() => continue,
-                Reason::Propagated { .. } => {
-                    debug_assert!(false, "tuple {} fixed above the wall by a row", y.0);
-                    return None;
-                }
+                Reason::Propagated { .. } => continue,
             };
             reason.add_row(row, -d, true)?;
         }
@@ -2418,17 +2418,15 @@ impl TableGroups {
             }
             let trail = reason.trail();
             // The row that fixed the tuple to 0, or `NONE` when its liveness
-            // is derived and it is dead by its values alone.
-            let removed_by = if trail.value(y).is_some() {
-                let position = trail.position(y);
-                debug_assert!(
-                    trail.value(y) == Some(false) && position.is_some_and(|p| p < cutoff),
-                    "tuple {} of C{} is not removed before the cutoff",
-                    y.0,
-                    c.0
-                );
-                let position = position?;
-                if position < wall || position >= cutoff {
+            // is derived and it is dead by its values alone. Such a tuple may
+            // be fixed after the cutoff, or set to 1 by another row (a learned
+            // one) while a value of it is 0, on the way to a conflict the
+            // group has not reported yet; the rows of its values cancel its
+            // charge all the same.
+            let removed = trail.value(y) == Some(false);
+            let fixed = trail.position(y).filter(|&p| removed && p < cutoff);
+            let removed_by = if let Some(position) = fixed {
+                if position < wall {
                     continue;
                 }
                 match trail.reason(y) {
@@ -2438,14 +2436,12 @@ impl TableGroups {
                         kind: REMOVE,
                         ..
                     } => self.row_of_constraint[constraint.0 as usize],
-                    // Without a wall, a tuple fixed at the root by another
-                    // row stays in the learned row as a false literal; the
-                    // analysis resolves it through that row in turn.
-                    Reason::Propagated { .. } if reason.is_cut() => continue,
-                    Reason::Propagated { .. } => {
-                        debug_assert!(false, "tuple {} fixed above the wall by a row", y.0);
-                        return None;
-                    }
+                    // A tuple fixed by another row (a learned row, or a row
+                    // at the root when there is no wall) stays charged as a
+                    // false literal. It is earlier on the trail than the
+                    // pivot, so the analysis resolves it through that row in
+                    // turn.
+                    Reason::Propagated { .. } => continue,
                 }
             } else {
                 NONE
