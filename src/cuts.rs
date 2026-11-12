@@ -2807,6 +2807,12 @@ fn minimize_with(
     m.removed += removed as u64;
     buf.rounded = true;
     while let Some((_, l)) = m.heap.pop() {
+        // A literal queued from another's reason need not be a false literal
+        // of the resolvent: its other polarity may be there already, and the
+        // reasons added since can cancel it or leave it true. It then stays.
+        if !false_in_resolvent(ctx, buf, l) {
+            continue;
+        }
         let times = buf.coeff[l.0 as usize].abs();
         let v = ctx.trail.value(l)?;
         let (start, len, e, le_side) = m.reason_of[l.0 as usize];
