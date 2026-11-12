@@ -1137,11 +1137,38 @@ fn slack_bound(matrix: &ConstraintMatrix, e: ConstraintId, read: &mut u64) -> Op
 /// The bounds of row `e`'s slack on the trail: what its row implies through
 /// the literals, its `≤`-side allowance, and the bounds pushed for it.
 fn slack_range(ctx: &CutContext<'_>, e: ConstraintId, bound: i128, read: &mut u64) -> (i128, i128) {
+    slack_range_until(ctx, e, bound, None, read)
+}
+
+/// The bounds of row `e`'s slack as they stood before trail position `end`,
+/// as [`slack_range`] reads them: a reason is read on what was known when it
+/// propagated, not on what the trail learned since.
+fn slack_range_before(
+    ctx: &CutContext<'_>,
+    e: ConstraintId,
+    bound: i128,
+    end: usize,
+    read: &mut u64,
+) -> (i128, i128) {
+    slack_range_until(ctx, e, bound, Some(end), read)
+}
+
+fn slack_range_until(
+    ctx: &CutContext<'_>,
+    e: ConstraintId,
+    bound: i128,
+    end: Option<usize>,
+    read: &mut u64,
+) -> (i128, i128) {
     *read += ctx.matrix.row_len(e) as u64;
     let (mut lo, mut hi) = (0i128, 0i128);
     for (j, a) in ctx.matrix.row(e) {
         let a = i128::from(a);
-        match value(ctx, j) {
+        let known = match (end, ctx.trail.position(j)) {
+            (Some(end), Some(pos)) => pos < end,
+            _ => true,
+        };
+        match value(ctx, j).filter(|_| known) {
             Some(true) => {
                 lo += a;
                 hi += a;
@@ -1160,8 +1187,15 @@ fn slack_range(ctx: &CutContext<'_>, e: ConstraintId, bound: i128, read: &mut u6
     {
         ub = ub.min(i128::from(u));
     }
-    ub = ub.min(i128::from(ctx.trail.slack_ub(e)));
-    let lb = (lo - rhs).max(0).max(i128::from(ctx.trail.slack_lb(e)));
+    let (pushed_lb, pushed_ub) = match end {
+        Some(end) => (
+            ctx.trail.slack_bound_before(e, true, end),
+            ctx.trail.slack_bound_before(e, false, end),
+        ),
+        None => (ctx.trail.slack_lb(e), ctx.trail.slack_ub(e)),
+    };
+    ub = ub.min(i128::from(pushed_ub));
+    let lb = (lo - rhs).max(0).max(i128::from(pushed_lb));
     (lb, ub)
 }
 
@@ -1565,11 +1599,11 @@ struct Rules {
 }
 
 /// What a reason propagated: a literal (its variable and value) or a bound on
-/// a slack (its row, and whether a lower bound).
+/// a slack (its row, whether a lower bound, and the bound).
 #[derive(Clone, Copy, Debug)]
 enum Pivot {
     Lit(VarId, bool),
-    Slack(ConstraintId, bool),
+    Slack(ConstraintId, bool, i128),
 }
 
 /// A reason prepared in `buf.lits` and `buf.rslacks`: its degree, and the step
@@ -1624,7 +1658,7 @@ fn resolvable(
                 return None;
             }
             (
-                Pivot::Slack(bound.row, bound.lower),
+                Pivot::Slack(bound.row, bound.lower, i128::from(bound.value)),
                 g,
                 ctx.trail.bound_reason(pos).clone(),
             )
@@ -1706,7 +1740,7 @@ fn prepare_reason(
             }
             for &(i, g) in form.slacks {
                 let bound = slack_bound(matrix, i, read)?;
-                let (lb, ub) = slack_range(ctx, i, bound, read);
+                let (lb, ub) = slack_range_before(ctx, i, bound, end, read);
                 let bits = buf.slack_bits(i, bound, matrix, ctx.slack_defs);
                 let g_abs = i128::from(g.abs());
                 if g < 0 {
@@ -1817,7 +1851,7 @@ fn prepare_reason(
             .iter()
             .find(|&&(k, neg, _)| k == j && neg != v)
             .map(|&(_, _, w)| w)?,
-        Pivot::Slack(t, lower) => buf
+        Pivot::Slack(t, lower, _) => buf
             .rslacks
             .iter()
             .find(|r| r.row == t && r.complement != lower)
@@ -1861,7 +1895,7 @@ fn prepare_reason(
     while i < buf.rslacks.len() {
         let r = buf.rslacks[i];
         let pivot_term =
-            matches!(pivot, Pivot::Slack(t, lower) if t == r.row && r.complement != lower);
+            matches!(pivot, Pivot::Slack(t, lower, _) if t == r.row && r.complement != lower);
         let rem = r.coeff % p;
         let removed = if pivot_term || rem == 0 || rem * (r.bound - r.max) > (p - rem) * r.max {
             0
@@ -1897,7 +1931,11 @@ fn prepare_reason(
     let degree = ceil_div(b, p);
     // Literals lose no propagation strength above, but a slack term the
     // trail bounds strictly inside its range loses some either way, and the
-    // reason can stop implying the pivot. Then the pivot is not resolved.
+    // reason can stop implying the pivot, or imply a weaker bound on a slack
+    // than the one propagated: dividing by the pivot's coefficient, rounding
+    // a slack term up loses what rounding the propagated bound up gained.
+    // Then the pivot is not resolved, since the resolvent, which reads the
+    // bound propagated, would stop being in conflict.
     if slack_terms {
         *read += (buf.lits.len() + buf.rslacks.len()) as u64;
         let mut others = 0i128;
@@ -1909,11 +1947,24 @@ fn prepare_reason(
             }
         }
         for r in &buf.rslacks {
-            if !matches!(pivot, Pivot::Slack(t, lower) if t == r.row && r.complement != lower) {
+            if !matches!(pivot, Pivot::Slack(t, lower, _) if t == r.row && r.complement != lower) {
                 others = bounded(others + r.coeff * r.max)?;
             }
         }
-        if others >= degree {
+        // The pivot's term `c·ℓ` (or `c·ŝ`, `ŝ` the slack or its complement)
+        // must reach `v` (1 for a literal): `degree − others > c·(v − 1)`.
+        let need = match pivot {
+            Pivot::Lit(..) => 1,
+            Pivot::Slack(t, lower, value) => {
+                let r = buf
+                    .rslacks
+                    .iter()
+                    .find(|r| r.row == t && r.complement != lower)?;
+                let v = if lower { value } else { r.bound - value };
+                bounded(r.coeff.checked_mul(v - 1)? + 1)?
+            }
+        };
+        if degree - others < need {
             crate::debug_eprintln!("[CUT] the reason C{} divided does not propagate", e.0);
             buf.rounded = rounded;
             buf.learned_reasons -= u64::from(e.0 >= ctx.first_learned_row);
@@ -2048,7 +2099,7 @@ fn resolve_entry(
     debug_assert!(
         match r.pivot {
             Pivot::Lit(j, _) => buf.coeff[j.0 as usize] == 0,
-            Pivot::Slack(t, _) => buf.slacks.iter().all(|s| s.row != t || s.coeff == 0),
+            Pivot::Slack(t, ..) => buf.slacks.iter().all(|s| s.row != t || s.coeff == 0),
         },
         "pivot must cancel"
     );
