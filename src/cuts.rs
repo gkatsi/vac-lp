@@ -1116,6 +1116,10 @@ pub(crate) struct CutBuffers {
     pub(crate) shape: (RowShape, u64),
     /// Learned rows read as reasons, over all analyses.
     pub(crate) learned_reasons: u64,
+    /// Analyses whose resolvent stopped being in conflict, so that they
+    /// learned nothing: each resolution step should keep the conflict, so
+    /// this counts a fault in a reason's preparation.
+    pub(crate) lost_conflicts: u64,
     /// Clause minimization's state.
     pub(crate) minimizer: Minimizer,
     /// A propagator's explanation of the entry being resolved.
@@ -2326,6 +2330,7 @@ fn derive(
         }
     }
     if !buf.conflicting(ctx, read) {
+        buf.lost_conflicts += 1;
         return None;
     }
     let finished = finish(buf, ctx, read)?;
@@ -3152,11 +3157,12 @@ fn resolve(
             }
         }
     }
-    if resolved == 0 || !buf.conflicting(ctx, read) {
-        crate::debug_eprintln!(
-            "[CUT] {resolved} resolved, violated: {}",
-            buf.conflicting(ctx, read)
-        );
+    if resolved == 0 {
+        return None;
+    }
+    if !buf.conflicting(ctx, read) {
+        crate::debug_eprintln!("[CUT] {resolved} resolved, no longer violated");
+        buf.lost_conflicts += 1;
         return None;
     }
     let hypothesis = buf.slacks.iter().any(|t| {
