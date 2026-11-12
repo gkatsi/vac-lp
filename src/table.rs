@@ -281,8 +281,12 @@ pub struct TableGroups {
     /// other position.
     entry_bit: Vec<u32>,
     /// The row bitsets. Base state: kept with the support by `rebuild_base`
-    /// and `patch_base`, never written in a pass.
+    /// and `patch_base`. A pass clears the bits of a tuple whose indicator
+    /// another row fixes to 0 (a learned row, say) and lists it in
+    /// `pass_removed`; the next pass, or a change to the base, sets them again.
     row_bits: Vec<u64>,
+    /// Tuples of groups with bitsets whose bits this pass cleared.
+    pass_removed: Vec<u32>,
     /// The domain of each value indicator of such a group (`NONE` for other
     /// variables) and its bit there. Positions over the same value indicators
     /// share one domain, so a removal clears one bit for every group.
@@ -930,6 +934,34 @@ impl TableGroups {
         self.domain_mask[w] &= !(1u64 << (bit % WORD_BITS));
     }
 
+    /// Clear the bits of tuple indicator `j`, just fixed to 0 above the root,
+    /// from the row bitsets for the rest of the pass. The group fixes no tuple
+    /// to 0 there, but another row over the indicator can: a learned row, or a
+    /// row combination. At the root the base takes the fixing in.
+    #[inline]
+    fn clear_tuple_bits(&mut self, j: VarId) {
+        if self.root_mode {
+            return;
+        }
+        let Some(&t) = self.tuple_of_var.get(j.0 as usize) else {
+            return;
+        };
+        if t == NONE || !self.group_masked[self.tuple_group[t as usize] as usize] {
+            return;
+        }
+        self.set_tuple_bits(t, false);
+        self.pass_removed.push(t);
+    }
+
+    /// Set again the bits a pass cleared, before the base changes or the next
+    /// pass starts. The tuples were live in the base, which has not changed
+    /// since.
+    fn restore_tuple_bits(&mut self) {
+        while let Some(t) = self.pass_removed.pop() {
+            self.set_tuple_bits(t, true);
+        }
+    }
+
     /// Whether the value of member row `r` is removed: at 0 through a row
     /// that is not blocked. Its own domain's mask must be valid.
     #[inline]
@@ -1083,9 +1115,10 @@ impl TableGroups {
     #[inline]
     fn notify(&mut self, j: VarId, value: bool, watches: &[Watch], queue: &mut PropQueue) {
         // A domain mask follows every removal, the running group's own
-        // included.
+        // included, and so do the row bitsets.
         if !value {
             self.clear_value_bit(j);
+            self.clear_tuple_bits(j);
         }
         for w in watches {
             if queue.is_running(w.prop) {
@@ -1156,6 +1189,7 @@ impl TableGroups {
     /// Forget the work scheduled in the previous pass, in O(1). Its queue
     /// entries were discarded with the queue.
     fn reset_events(&mut self) {
+        self.restore_tuple_bits();
         self.pending_valid.clear();
         self.pass_start.clear();
         self.retire_masks();
@@ -1581,6 +1615,7 @@ impl TableGroups {
     /// (indexed by variable, [`SEED_ONE`]/[`SEED_ZERO`]/0).
     fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
         crate::trace_scope!("table_base_rebuild");
+        self.restore_tuple_bits();
         for &g in &self.listed_groups {
             let g = g as usize;
             self.group_listed[g] = false;
@@ -1661,6 +1696,7 @@ impl TableGroups {
             return;
         }
         crate::trace_scope!("table_base_patch");
+        self.restore_tuple_bits();
         let mut touched: u64 = 0;
         for &(j, old) in changes {
             let idx = j.0 as usize;
@@ -1823,8 +1859,9 @@ impl TableGroups {
     // 0. A tuple removed only because a value of another position is 0 is a
     // function of those values, so the group reads the values instead of a
     // trail literal it would have had to write first. Tuple indicators fixed
-    // to 0 on the trail are then exactly those of the seeds and the root
-    // closure.
+    // to 0 on the trail are then those of the seeds and the root closure, and
+    // those another row fixes: a learned row, or a row combination, can read
+    // a tuple indicator.
 
     /// Whether the tuple of entry `e` is live as seen from the entry's row: its
     /// indicator is not 0 (by a seed or the root closure), and the value at
@@ -2969,7 +3006,8 @@ mod tests {
     /// The bitset support test and the mask of removed values agree with the
     /// tuple-by-tuple test when member rows are blocked: a value removed
     /// through a blocked row counts as live, in its own position and as the
-    /// other end of a tuple.
+    /// other end of a tuple. They also agree when another row fixes a tuple
+    /// indicator to 0 in a pass, and again in the next pass, without it.
     #[test]
     fn bitset_supports_count_blocked_rows_values_as_live() {
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
@@ -3054,6 +3092,23 @@ mod tests {
                     s.clear_value_bit(x);
                 }
                 check(&mut s, &trail);
+                // Tuples another row fixes to 0 in the pass clear their bits.
+                for &y in &tuples {
+                    if trail.value(y).is_none() && rng.chance(20) {
+                        trail.push_virtual(y, false);
+                        s.notify(y, false, &[], &mut PropQueue::new(0, 1));
+                    }
+                }
+                check(&mut s, &trail);
+                // The next pass starts from the base again.
+                s.reset_events();
+                let mut base = Trail::new(nv);
+                for &y in &tuples {
+                    if seeds[y.0 as usize] == SEED_ZERO {
+                        base.push_virtual(y, false);
+                    }
+                }
+                check(&mut s, &base);
             }
         }
         assert!(rescued > 100, "only {rescued} rows kept by a blocked row");
