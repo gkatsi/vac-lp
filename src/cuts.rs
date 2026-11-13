@@ -54,7 +54,7 @@
 use crate::conflict::ReasonRows;
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::{ConflictKind, NO_LE_SIDE};
-use crate::propagator::Propagators;
+use crate::propagator::{ImplicitZeros, Propagators};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::slack_rows::{SlackForm, SlackFormRef};
@@ -973,6 +973,9 @@ pub(crate) struct CutContext<'a> {
     pub(crate) rc: &'a ReducedCosts,
     /// Values fixed below the wall and folded out of the working matrix.
     pub(crate) crisp: &'a [Option<bool>],
+    /// Variables off the trail that are 0 through a cause on it, read as
+    /// fixed where their first cause is (see [`placed`]).
+    pub(crate) implicit: Option<&'a dyn ImplicitZeros>,
     /// The `≤`-side allowance of each row at this theta.
     pub(crate) le_allowance: &'a [i64],
     /// The walk resolves entries above this trail position only.
@@ -984,6 +987,9 @@ pub(crate) struct CutContext<'a> {
     /// When to minimize a clausal resolvent
     /// ([`PropagationOptions::cut_minimize`](crate::vac::options::PropagationOptions::cut_minimize)).
     pub(crate) minimize: ClauseMinimization,
+    /// Whether implicit zeros are resolved through their row weakened to a
+    /// clause ([`PropagationOptions::cut_implicit_clause`](crate::vac::options::PropagationOptions::cut_implicit_clause)).
+    pub(crate) implicit_clause: bool,
     /// Whether to record the derivation.
     pub(crate) record: bool,
     /// The slacks the proof has defined ([`LearnedRows::slack_defs`]).
@@ -1129,6 +1135,14 @@ pub(crate) struct CutBuffers {
     /// lost the conflict.
     pub(crate) explained_prepared: u64,
     pub(crate) explained_unchanged: u64,
+    /// Implicit zeros resolved through their cause's row, over all analyses.
+    pub(crate) implicit_resolved: u64,
+    /// The implicit zeros of the resolvent ([`ImplicitZeros`]) as `(position
+    /// of the first cause, its row, the cause, the variable)`, latest first:
+    /// the walk resolves each at that position. The first `filed` entries of
+    /// `dirty` have been looked at.
+    implicit: std::collections::BinaryHeap<(usize, u32, u32, u32)>,
+    filed: usize,
     /// Clause minimization's state.
     pub(crate) minimizer: Minimizer,
     /// A propagator's explanation of the entry being resolved.
@@ -1286,9 +1300,9 @@ fn slack_range_before(
     end: usize,
     read: &mut u64,
 ) -> (i128, i128) {
-    let value_of = |j: VarId| match ctx.trail.position(j) {
-        Some(pos) if pos >= end => None,
-        _ => value(ctx, j),
+    let value_of = |j: VarId| match placed(ctx, j)? {
+        (Some(pos), _) if pos >= end => None,
+        (_, v) => Some(v),
     };
     let pushed = (
         ctx.trail.slack_bound_before(e, true, end),
@@ -1328,14 +1342,135 @@ impl CutBuffers {
         self.kept_bounds.clear();
         self.slack_vars.clear();
         self.slack_marked = 0;
+        self.implicit.clear();
+        self.filed = 0;
+    }
+
+    /// File the implicit zeros among the variables the resolvent gained
+    /// since the last call, by the position of their first cause; one whose
+    /// cause is below the wall at position 0, which no entry follows. A
+    /// zero a propagator also pushed on the trail is filed when its cause
+    /// comes first: [`placed`] places it there, so the walk must resolve it
+    /// there, before the entry that makes it false is passed.
+    fn file_implicit(&mut self, ctx: &CutContext<'_>, read: &mut u64) {
+        while self.filed < self.dirty.len() {
+            let j = self.dirty[self.filed];
+            self.filed += 1;
+            let causes = ctx.implicit.map_or(0, |implicit| implicit.num_causes(j));
+            if causes == 0 || ctx.crisp[j.0 as usize].is_some() {
+                continue;
+            }
+            let on_trail = ctx.trail.position(j);
+            if on_trail.is_some() && ctx.trail.value(j) != Some(false) {
+                continue;
+            }
+            *read += causes as u64;
+            if let Some((pos, z, c)) = implicit_cause(ctx, j)
+                && !on_trail.is_some_and(|p| pos.is_some_and(|q| q >= p))
+            {
+                self.implicit.push((pos.unwrap_or(0), c.0, z.0, j.0));
+            }
+        }
+    }
+
+    /// Resolve the implicit zeros filed at trail position `at`, whose cause
+    /// is the literal there, or with `below` those filed before it, each
+    /// still a false literal of the resolvent. One filed after the walk
+    /// passed its position was not false there, and is dropped.
+    /// For the tuples `y` of row `c`, `Σ y − z = 0`, with coefficients `k_y`,
+    /// and `M` the largest, it adds `M·(z − Σ y ≥ 0) + Σ (M − k_y)·(y ≥ 0)`,
+    /// which is `M·z − Σ k_y·y ≥ 0`: every `y` cancels, and since `z` is 0
+    /// the sum forces them all to 0, so the resolvent stays in conflict.
+    /// Appends the steps to `steps`; returns whether it resolved any, or
+    /// `None` when a value overflows.
+    fn resolve_implicit_at(
+        &mut self,
+        at: usize,
+        below: bool,
+        ctx: &CutContext<'_>,
+        steps: &mut Vec<DerivationStep<CutRow>>,
+        read: &mut u64,
+    ) -> Option<bool> {
+        let mut any = false;
+        while let Some(&(pos, c, z, _)) = self.implicit.peek() {
+            if pos < at && !below {
+                break;
+            }
+            if (pos > at && !below) || (pos >= at && below) {
+                self.implicit.pop();
+                continue;
+            }
+            self.lits.clear();
+            while let Some(&(p, c2, _, y)) = self.implicit.peek() {
+                if p != pos || c2 != c {
+                    break;
+                }
+                self.implicit.pop();
+                let k = self.coeff[y as usize];
+                if k > 0 {
+                    self.lits.push((VarId(y), false, k));
+                }
+            }
+            if self.lits.is_empty() {
+                continue;
+            }
+            let (c, z) = (ConstraintId(c), VarId(z));
+            let big = self.lits.iter().map(|l| l.2).max()?;
+            *read += self.lits.len() as u64;
+            if self.record {
+                let mut step = DerivationStep::of_row(CutRow::Row(c), true, 1);
+                step.base = i64::try_from(big).ok()?;
+                self.lits.sort_unstable_by_key(|l| l.0);
+                *read += ctx.matrix.row_len(c) as u64;
+                for (t, a) in ctx.matrix.row(c) {
+                    if t == z {
+                        debug_assert_eq!(a, -1, "a value has coefficient −1 in its row");
+                        continue;
+                    }
+                    debug_assert_eq!(a, 1, "a tuple has coefficient 1 in its row");
+                    let k = match self.lits.binary_search_by_key(&t, |l| l.0) {
+                        Ok(i) => self.lits[i].2,
+                        Err(_) => 0,
+                    };
+                    let amount = big.checked_mul(i128::from(a))? - k;
+                    if amount > 0 {
+                        step.axioms.push((t, true, i64::try_from(amount).ok()?));
+                    }
+                }
+                steps.push(step);
+            }
+            if !ctx.implicit_clause {
+                // The whole row: `−M` on the value's other tuples, as when
+                // each tuple is on the trail and resolved through its row.
+                if let Some(step) = steps.last_mut().filter(|_| self.record) {
+                    step.axioms.clear();
+                }
+                *read += ctx.matrix.row_len(c) as u64;
+                for (t, a) in ctx.matrix.row(c) {
+                    self.add(t, -big * i128::from(a))?;
+                }
+                debug_assert!(self.lits.iter().all(|l| self.coeff[l.0.0 as usize] <= 0));
+                self.implicit_resolved += self.lits.len() as u64;
+                any = true;
+                continue;
+            }
+            for i in 0..self.lits.len() {
+                let (y, _, k) = self.lits[i];
+                self.add(y, -k)?;
+            }
+            self.add(z, big)?;
+            self.implicit_resolved += self.lits.len() as u64;
+            any = true;
+        }
+        Some(any)
     }
 
     /// The value of `j` in the resolvent's past: assigned before the cursor,
     /// or kept by the walk.
     fn known(&self, ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
-        match ctx.trail.position(j) {
-            Some(pos) if pos >= self.cursor && !self.kept.contains(j.0 as usize) => None,
-            _ => value(ctx, j),
+        match placed(ctx, j)? {
+            (Some(pos), _) if pos >= self.cursor && !self.kept.contains(j.0 as usize) => None,
+            (_, v) => Some(v),
         }
     }
 
@@ -1679,7 +1814,7 @@ impl CutBuffers {
         let mut derivation = Derivation::default();
         let explain = match kind {
             ConflictKind::LpDual => return None,
-            ConflictKind::Family { family, .. } => {
+            ConflictKind::Family { family, rule, .. } => {
                 if let Some(form) = groups?.slack_form(family, conflict_c) {
                     self.rounded = true;
                     *read += (form.terms.len() + form.slacks.len()) as u64;
@@ -1702,7 +1837,7 @@ impl CutBuffers {
                     self.derivation = self.record.then_some(derivation);
                     return Some(false);
                 }
-                true
+                !groups?.implied_by_row(family, rule)
             }
             _ => false,
         };
@@ -1816,13 +1951,21 @@ impl CutBuffers {
     }
 
     /// Mark the variables of the rows of the slack terms added since the
-    /// last call.
+    /// last call, and the causes of the implicit zeros among them, which
+    /// fix those where the causes are on the trail.
     fn mark_slack_rows(&mut self, ctx: &CutContext<'_>, read: &mut u64) {
         while self.slack_marked < self.slacks.len() {
             let e = self.slacks[self.slack_marked].row;
             *read += ctx.matrix.row_len(e) as u64;
             for (k, _) in ctx.matrix.row(e) {
                 self.slack_vars.insert(k.0 as usize);
+                if let Some(implicit) = ctx.implicit {
+                    let causes = implicit.num_causes(k);
+                    *read += causes as u64;
+                    for i in 0..causes {
+                        self.slack_vars.insert(implicit.cause(k, i).0.0 as usize);
+                    }
+                }
             }
             self.slack_marked += 1;
         }
@@ -1831,7 +1974,8 @@ impl CutBuffers {
     /// Before the walk moves its cursor past trail position `pos`, which it
     /// is at (the cursor is `pos + 1`): substitute out by its row each slack
     /// term whose bound the resolvent reads is one the literal at `pos`
-    /// tightened through the row. Out of the past, the literal no longer
+    /// tightened through the row, itself or through the implicit zeros it
+    /// causes there. Out of the past, the literal no longer
     /// bounds the slack, and the resolvent would lose what it gave; written
     /// out, the row holds the literal, false in the resolvent, which the walk
     /// then resolves or keeps. The substitution is exact: the bound read was
@@ -1859,7 +2003,13 @@ impl CutBuffers {
                 continue;
             }
             *read += matrix.row_len(t.row) as u64;
-            if !matrix.row(t.row).any(|(k, _)| k == x) {
+            // A loose test: whether the range moves at `pos` decides.
+            let caused = |k: VarId| {
+                ctx.implicit.is_some_and(|implicit| {
+                    (0..implicit.num_causes(k)).any(|i| implicit.cause(k, i).0 == x)
+                })
+            };
+            if !matrix.row(t.row).any(|(k, _)| k == x || caused(k)) {
                 continue;
             }
             let (lb, ub) = self.slack_range(ctx, t.row, t.bound, read);
@@ -1917,7 +2067,64 @@ impl CutBuffers {
 }
 
 fn value(ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
-    ctx.trail.value(j).or(ctx.crisp[j.0 as usize])
+    placed(ctx, j).map(|(_, v)| v)
+}
+
+/// Where `j` is fixed, and to what: its trail position, `None` below the
+/// wall. An implicit zero ([`ImplicitZeros`]) is placed with its first cause
+/// at 0, right after it, or on the trail if a propagator pushed it there
+/// first; `None` when `j` is not fixed.
+#[inline]
+fn placed(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
+    if let Some(v) = ctx.crisp[j.0 as usize] {
+        return Some((None, v));
+    }
+    let on_trail = ctx.trail.position(j);
+    if ctx.implicit.is_none() {
+        return Some((Some(on_trail?), ctx.trail.value(j)?));
+    }
+    let implicit = || implicit_cause(ctx, j).map(|(pos, ..)| pos);
+    match on_trail {
+        Some(pos) if ctx.trail.value(j) == Some(false) => {
+            let first = implicit().map_or(Some(pos), |p| p.map(|p| p.min(pos)));
+            Some((first, false))
+        }
+        Some(pos) => Some((Some(pos), ctx.trail.value(j)?)),
+        None => implicit().map(|pos| (pos, false)),
+    }
+}
+
+/// For `j` off the trail, its first cause at 0 ([`ImplicitZeros`]): where
+/// the cause is fixed (`None` below the wall), the cause and its row.
+fn implicit_cause(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, VarId, ConstraintId)> {
+    let implicit = ctx.implicit?;
+    let mut first: Option<(usize, VarId, ConstraintId)> = None;
+    for i in 0..implicit.num_causes(j) {
+        let (z, c) = implicit.cause(j, i);
+        let pos = match ctx.trail.position(z) {
+            Some(pos) if ctx.trail.value(z) == Some(false) => pos,
+            None if ctx.crisp[z.0 as usize] == Some(false) => return Some((None, z, c)),
+            _ => continue,
+        };
+        if first.is_none_or(|(p, ..)| pos < p) {
+            first = Some((pos, z, c));
+        }
+    }
+    first.map(|(pos, z, c)| (Some(pos), z, c))
+}
+
+/// Whether `j` was fixed before trail position `end`: below the wall, or at
+/// a position (an implicit zero's, see [`placed`]) under `end`.
+fn fixed_before(ctx: &CutContext<'_>, j: VarId, end: usize) -> bool {
+    placed(ctx, j).is_some_and(|(pos, _)| pos.is_none_or(|pos| pos < end))
+}
+
+/// The order of `j` on the trail, for a walk from its end: twice its
+/// position, plus one for an implicit zero, which follows its cause. `None`
+/// below the wall or when not fixed.
+fn trail_rank(ctx: &CutContext<'_>, j: VarId) -> Option<usize> {
+    let pos = placed(ctx, j)?.0?;
+    Some(2 * pos + usize::from(ctx.trail.position(j) != Some(pos)))
 }
 
 /// How a reason is prepared before it is added.
@@ -2013,7 +2220,7 @@ fn resolvable(
                 Source::Form(family)
             } else if !matches!(pivot, Pivot::Lit(..)) {
                 return None;
-            } else if groups.explained(family, rule) {
+            } else if groups.explained(family, rule) && !groups.implied_by_row(family, rule) {
                 Source::Explained(family, rule, data)
             } else {
                 // The row alone implies what the family forced.
@@ -2221,10 +2428,7 @@ fn prepare_reason(
     };
     // Weaken the literals the division would round up and that were not
     // false when `e` propagated: dividing then keeps the reason propagating.
-    let before = |k: VarId| match ctx.trail.position(k) {
-        Some(pos) => pos < end,
-        None => ctx.crisp[k.0 as usize].is_some(),
-    };
+    let before = |k: VarId| fixed_before(ctx, k, end);
     let slack_terms = !buf.rslacks.is_empty();
     let mut i = 0;
     while i < buf.lits.len() {
@@ -2619,9 +2823,21 @@ fn derive(
         saturate: false,
     };
     let mut steps = Vec::new();
-    for pos in (ctx.walk_from.min(ctx.trail.len())..ctx.trail.len()).rev() {
-        buf.cursor = pos + 1;
-        buf.substitute_at(pos, ctx, &mut steps, read)?;
+    let from = ctx.walk_from.min(ctx.trail.len());
+    let positions = (from..ctx.trail.len()).rev().map(Some);
+    for at in positions.chain(std::iter::once(None)) {
+        buf.cursor = at.map_or(from, |pos| pos + 1);
+        if let Some(pos) = at {
+            buf.substitute_at(pos, ctx, &mut steps, read)?;
+        }
+        buf.file_implicit(ctx, read);
+        buf.resolve_implicit_at(at.unwrap_or(from), at.is_none(), ctx, &mut steps, read)?;
+        let Some(pos) = at else {
+            if let Some(derivation) = &mut buf.derivation {
+                derivation.steps.append(&mut steps);
+            }
+            break;
+        };
         let resolved = match resolvable(pos, buf, ctx, None) {
             Some(r) => resolve_entry(r, rules, ctx, buf, None, ticks, read)?,
             None => None,
@@ -2874,15 +3090,24 @@ fn clausal_reason(
     out: &mut Vec<VarId>,
     read: &mut u64,
 ) -> Option<(ConstraintId, bool)> {
-    let Reason::Propagated {
-        constraint: e,
-        antecedent_end,
-        ..
-    } = ctx.trail.reason(j)
-    else {
-        return None;
+    // An implicit zero propagates from its cause, through the cause's row,
+    // unless a propagator pushed it to the trail first.
+    let pos = placed(ctx, j)?.0?;
+    let (e, antecedent_end) = if ctx.trail.position(j) == Some(pos) {
+        let Reason::Propagated {
+            constraint,
+            antecedent_end,
+            ..
+        } = ctx.trail.reason(j)
+        else {
+            return None;
+        };
+        (constraint, antecedent_end as usize)
+    } else {
+        let (_, _, c) = implicit_cause(ctx, j)?;
+        (c, pos + 1)
     };
-    let v = ctx.trail.value(j)?;
+    let v = value(ctx, j)?;
     let matrix = ctx.matrix;
     *read += matrix.row_len(e) as u64;
     let a_j = matrix.row(e).find(|&(k, _)| k == j)?.1;
@@ -2890,7 +3115,7 @@ fn clausal_reason(
     if side < 0 && !matrix.is_equality(e) {
         return None;
     }
-    let end = antecedent_end as usize;
+    let end = antecedent_end;
     let mut b = side * i128::from(matrix.rhs(e));
     let mut others = 0i128;
     scratch.clear();
@@ -2903,11 +3128,7 @@ fn clausal_reason(
             continue;
         }
         others += d.abs();
-        let before = match ctx.trail.position(k) {
-            Some(pos) => pos < end,
-            None => ctx.crisp[k.0 as usize].is_some(),
-        };
-        if before && buf.known(ctx, k) == Some(d < 0) {
+        if fixed_before(ctx, k, end) && buf.known(ctx, k) == Some(d < 0) {
             scratch.push((d.abs(), at_degree(ctx, buf, k, degree), k));
         }
     }
@@ -3049,7 +3270,7 @@ impl Minimizer {
                 continue;
             }
             let start = self.arena.len();
-            let row = if self.failed.contains(k.0 as usize) || ctx.trail.position(k).is_none() {
+            let row = if self.failed.contains(k.0 as usize) || trail_rank(ctx, k).is_none() {
                 None
             } else {
                 clausal_reason(
@@ -3220,7 +3441,7 @@ fn remove_through_rows(
                     m.arena.push(k);
                 }
                 debug_assert!(sum > excess, "the row implies the literal");
-                let v = ctx.trail.value(l).or(ctx.crisp[l.0 as usize])?;
+                let v = value(ctx, l)?;
                 let times = buf.coeff[l.0 as usize].abs();
                 buf.lits.clear();
                 buf.rslacks.clear();
@@ -3299,11 +3520,11 @@ fn minimize_with(
             continue;
         }
         literals += 1;
-        let Some(pos) = ctx.trail.position(j) else {
+        let Some(rank) = trail_rank(ctx, j) else {
             continue;
         };
         if m.is_redundant(j, ctx, buf, read) && m.queued.insert(j.0 as usize) {
-            m.heap.push((pos, j));
+            m.heap.push((rank, j));
         }
     }
     let removed = m.heap.len();
@@ -3320,7 +3541,7 @@ fn minimize_with(
             continue;
         }
         let times = buf.coeff[l.0 as usize].abs();
-        let v = ctx.trail.value(l)?;
+        let v = value(ctx, l)?;
         let (start, len, e, le_side) = m.reason_of[l.0 as usize];
         let set = &m.sets[start as usize..(start + len) as usize];
         // The clause `ℓ' ∨ S`, `ℓ'` the literal on `l` the row propagated.
@@ -3333,7 +3554,7 @@ fn minimize_with(
             buf.lits.push((k, negated, 1));
             m.in_reason.insert(k.0 as usize);
             if m.redundant.contains(k.0 as usize) && m.queued.insert(k.0 as usize) {
-                m.heap.push((ctx.trail.position(k)?, k));
+                m.heap.push((trail_rank(ctx, k)?, k));
             }
         }
         buf.add_reason(times, 1)?;
@@ -3404,27 +3625,46 @@ fn resolve(
     // The walk reads the resolvent in its past: the trail before the entry
     // it is at, and the entries it kept. Resolving the entry at `pos` keeps
     // the resolvent in conflict there, without it.
-    for pos in (ctx.walk_from.min(ctx.trail.len())..ctx.trail.len()).rev() {
-        buf.cursor = pos + 1;
-        let substituted = buf.substitute_at(pos, ctx, &mut pending, read)?;
+    // Past the last entry, `None`: the implicit zeros whose cause is below
+    // the walk, each resolved into its cause.
+    let from = ctx.walk_from.min(ctx.trail.len());
+    let positions = (from..ctx.trail.len()).rev().map(Some);
+    for at in positions.chain(std::iter::once(None)) {
+        buf.cursor = at.map_or(from, |pos| pos + 1);
+        if let Some(pos) = at {
+            let substituted = buf.substitute_at(pos, ctx, &mut pending, read)?;
+            debug_assert!(
+                !substituted || buf.conflicting(ctx, read),
+                "substitution keeps the conflict"
+            );
+        }
+        // The implicit zeros the entry caused follow it: resolved first.
+        buf.file_implicit(ctx, read);
+        let mut implicit = Vec::new();
+        let implicit_here =
+            buf.resolve_implicit_at(at.unwrap_or(from), at.is_none(), ctx, &mut implicit, read)?;
         debug_assert!(
-            !substituted || buf.conflicting(ctx, read),
-            "substitution keeps the conflict"
+            !implicit_here || buf.conflicting(ctx, read),
+            "resolving implicit zeros keeps the conflict"
         );
-        let resolved_here = match resolvable(pos, buf, ctx, Some(groups)) {
+        let resolved_here = match at.and_then(|pos| resolvable(pos, buf, ctx, Some(groups))) {
             Some(r) => resolve_entry(r, rules, ctx, buf, Some(groups), ticks, read)?,
             None => None,
         };
-        let Some(entry) = resolved_here else {
-            buf.keep_at(pos, ctx);
+        match (resolved_here.is_some(), at) {
+            (true, Some(pos)) => buf.cursor = pos,
+            (false, Some(pos)) => buf.keep_at(pos, ctx),
+            _ => {}
+        }
+        if resolved_here.is_none() && !implicit_here {
             continue;
-        };
-        buf.cursor = pos;
+        }
         // Each reason, weakened and divided, propagates its pivot, so adding
         // it keeps the resolvent in conflict.
         debug_assert!(buf.conflicting(ctx, read), "resolution keeps the conflict");
         let mut steps = std::mem::take(&mut pending);
-        steps.extend(entry);
+        steps.extend(implicit);
+        steps.extend(resolved_here.into_iter().flatten());
         if ctx.minimize == ClauseMinimization::Step {
             minimize(ctx, buf, &mut steps, read)?;
             debug_assert!(

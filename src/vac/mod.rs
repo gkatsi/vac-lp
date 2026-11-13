@@ -36,7 +36,7 @@ use crate::propagation::{
     propagate_bounds_split_with_buffers, propagate_constraint_with_buffers,
     propagate_knapsack_split_with_buffers, row_prop, row_queue,
 };
-use crate::propagator::{Io, Propagators, SEED_ONE, SEED_ZERO};
+use crate::propagator::{ImplicitZeros, Io, Propagators, SEED_ONE, SEED_ZERO};
 use crate::queue::PropQueue;
 use crate::rational::Rational;
 use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
@@ -248,10 +248,14 @@ pub struct VacStats {
     /// added unchanged.
     pub cut_explained_prepared: u64,
     pub cut_explained_unchanged: u64,
-    /// Table tuples some learned row contains, and the fixings to 0 of such
-    /// tuples that groups deriving liveness pushed above the root.
+    /// Variables off the trail (a table's dead tuples) that integer conflict
+    /// analysis resolved through the row of their first value at 0.
+    pub cut_implicit_resolved: u64,
+    /// Table tuples some learned row contains, and the fixings to 0 and to 1
+    /// of such tuples that groups deriving liveness pushed above the root.
     pub table_observed_tuples: u64,
     pub table_observed_fixed: u64,
+    pub table_observed_ones: u64,
     /// Literals clause minimization removed from integer conflict analysis's resolvents.
     pub cut_minimized_literals: u64,
     /// Number of successful EPT steps applied.
@@ -566,6 +570,7 @@ struct CutSite<'a> {
     walk_from: usize,
     linear: bool,
     minimize: ClauseMinimization,
+    implicit_clause: bool,
 }
 
 impl<'a> CutSite<'a> {
@@ -575,6 +580,7 @@ impl<'a> CutSite<'a> {
         problem: Problem<'a>,
         first_learned_row: u32,
         learned: &'a LearnedRows,
+        implicit: Option<&'a dyn ImplicitZeros>,
     ) -> CutContext<'a> {
         CutContext {
             rc,
@@ -582,11 +588,13 @@ impl<'a> CutSite<'a> {
             var_index: problem.var_index,
             trail: self.trail,
             crisp: self.crisp,
+            implicit,
             le_allowance: self.le_allowance,
             walk_from: self.walk_from,
             first_learned_row,
             linear: self.linear,
             minimize: self.minimize,
+            implicit_clause: self.implicit_clause,
             record: learned.record,
             slack_defs: &learned.slack_defs,
         }
@@ -1384,6 +1392,7 @@ pub fn vac_with_stats(
                     walk_from: root_len.max(replay_start),
                     linear: propagation.linear_cuts,
                     minimize: propagation.cut_minimize,
+                    implicit_clause: propagation.cut_implicit_clause,
                 };
                 stats.conflict_analyses += 1;
                 if last_learned == Some(conflict_c) {
@@ -1401,11 +1410,13 @@ pub fn vac_with_stats(
                 // when nothing new is learned.
                 macro_rules! integer_analysis {
                     () => {{
+                        let implicit = groups.implicit_zeros();
                         let cut_ctx = site.context(
                             rc,
                             current(&grown, problem),
                             groups.first_learned_row(),
                             learned,
+                            implicit.as_deref(),
                         );
                         let cut = analyze_integer(
                             conflict_c,
@@ -1535,14 +1546,17 @@ pub fn vac_with_stats(
                 stats.cut_lost_conflicts = cut_buffers.lost_conflicts;
                 stats.cut_explained_prepared = cut_buffers.explained_prepared;
                 stats.cut_explained_unchanged = cut_buffers.explained_unchanged;
+                stats.cut_implicit_resolved = cut_buffers.implicit_resolved;
                 stats.cut_minimized_literals = cut_buffers.minimizer.removed;
                 if matches!(ca_result, ConflictAnalysisResult::Abort) {
                     if propagation.cuts.learns_and_stops() {
+                        let implicit = groups.implicit_zeros();
                         let cut_ctx = site.context(
                             rc,
                             current(&grown, problem),
                             groups.first_learned_row(),
                             learned,
+                            implicit.as_deref(),
                         );
                         let first = learned.next_index();
                         if learn_cut(
@@ -1631,11 +1645,13 @@ pub fn vac_with_stats(
                         let (total_vars, slack_info) = report_discard(&dir, rc, problem.var_names);
                         stats.discarded_directions += 1;
                         if propagation.cuts.learns_and_stops() {
+                            let implicit = groups.implicit_zeros();
                             let cut_ctx = site.context(
                                 rc,
                                 current(&grown, problem),
                                 groups.first_learned_row(),
                                 learned,
+                                implicit.as_deref(),
                             );
                             let first = learned.next_index();
                             if learn_cut(

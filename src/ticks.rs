@@ -398,6 +398,11 @@ pub mod costs {
     /// walked, a trail lookup of its tuple indicator and, for a free one, a
     /// push. Uncalibrated.
     pub const TABLE_OBSERVED_REMOVE_ALPHA: u64 = 4;
+    /// The observed tuples of a row whose value indicator is fixed to 1 above
+    /// the root, in a group that derives liveness: α per list node walked and
+    /// per value indicator of its tuple looked up, to find a tuple whose
+    /// values are all 1. Uncalibrated.
+    pub const TABLE_OBSERVED_ONE_ALPHA: u64 = 3;
     /// Support sweep: α per member row visited, a lookup of its value
     /// indicator and of its support's tuple indicator. Uncalibrated.
     pub const TABLE_SWEEP_ALPHA: u64 = 3;

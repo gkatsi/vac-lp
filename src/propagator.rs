@@ -58,6 +58,13 @@
 //!   the cutoff. For a propagation, the rows must cancel the pivot. For a
 //!   conflict, conflict analysis has already added the conflict row with
 //!   σ = +1.
+//! - **Implicit zeros.** A family may leave variables off the trail that its
+//!   rows fix to 0, listing each with its causes
+//!   ([`implicit_zeros`](PropagatorKind::implicit_zeros)). Cutting-planes
+//!   analysis reads such a variable as 0 from the first trail position at
+//!   which a cause is 0, and resolves it through the cause's row there; a
+//!   propagation that relies on it is then
+//!   [implied by its row](PropagatorKind::implied_by_row) alone.
 
 use crate::conflict::{Direction, ReasonRows};
 use crate::constraint_slack::ConstraintSlack;
@@ -71,6 +78,19 @@ use crate::sparse::VariableIndex;
 use crate::ticks::TickCounter;
 use crate::trail::{Entry, Trail};
 use crate::vac::{DualSteps, VacStats};
+
+/// Variables a family leaves off the trail although its rows fix them to 0.
+/// Each has *causes*, pairs `(z, c)`: once `z` is 0, row `c` alone implies
+/// the variable is 0, its other terms aside (a table's tuple and the
+/// marginalization rows of its values). The variable is 0 from the first
+/// trail position at which a cause is 0. The family shares the index it
+/// keeps anyway.
+pub trait ImplicitZeros {
+    /// The number of causes of `j`: 0 for a variable kept on the trail.
+    fn num_causes(&self, j: VarId) -> usize;
+    /// Cause `i` of `j`.
+    fn cause(&self, j: VarId, i: usize) -> (VarId, ConstraintId);
+}
 
 /// Virtual seed encoding shared with the VAC loop: fixed to 1.
 pub const SEED_ONE: i8 = 1;
@@ -284,6 +304,21 @@ pub trait PropagatorKind {
     /// row alone does not imply it. Otherwise conflict analysis resolves it
     /// through the row, as a bound-consistency propagation.
     fn explained(&self, rule: u8) -> bool;
+
+    /// Whether cutting-planes analysis, which reads the family's
+    /// [implicit zeros](Self::implicit_zeros) as fixed, finds a propagation or
+    /// conflict by `rule` implied by its row alone, although
+    /// [`explain`](Self::explain) explains it to LP analysis.
+    fn implied_by_row(&self, _rule: u8) -> bool {
+        false
+    }
+
+    /// The variables this family leaves off the trail although its rows fix
+    /// them to 0 ([`ImplicitZeros`]). Asked once, when the family is added;
+    /// one family at most has them.
+    fn implicit_zeros(&self) -> Option<std::sync::Arc<dyn ImplicitZeros>> {
+        None
+    }
 
     /// An EPT step of size `step` (approximately) applied `dir`, the direction
     /// built by the last conflict analysis of the pass.
@@ -547,6 +582,7 @@ pub struct Propagators {
     registry: Registry,
     /// The first learned row (§9.5), if any.
     first_learned_row: Option<u32>,
+    implicit: Option<std::sync::Arc<dyn ImplicitZeros>>,
 }
 
 /// The families themselves, apart from the watch index so that a running
@@ -602,6 +638,14 @@ impl Propagators {
         if kind.notified_of_every_fixing() {
             f.every_fixing.push(index as u8);
         }
+        if let Some(implicit) = kind.implicit_zeros() {
+            assert!(
+                self.implicit.is_none(),
+                "two families leave variables off the trail"
+            );
+            self.implicit = Some(implicit);
+        }
+        let f = &mut self.families;
         f.kinds.push(kind);
         f.first.push(0);
     }
@@ -843,6 +887,18 @@ impl Propagators {
     /// See [`PropagatorKind::explains_against_resolvent`].
     pub fn explains_against_resolvent(&self, family: u8) -> bool {
         self.families.kinds[family as usize].explains_against_resolvent()
+    }
+
+    /// See [`PropagatorKind::implied_by_row`].
+    pub fn implied_by_row(&self, family: u8, rule: u8) -> bool {
+        self.families.kinds[family as usize].implied_by_row(rule)
+    }
+
+    /// The variables a family leaves off the trail although fixed to 0
+    /// ([`ImplicitZeros`]); shared, so that an analysis can read them while it
+    /// holds the families mutably.
+    pub fn implicit_zeros(&self) -> Option<std::sync::Arc<dyn ImplicitZeros>> {
+        self.implicit.clone()
     }
 
     #[allow(clippy::too_many_arguments)]
