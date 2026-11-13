@@ -2513,6 +2513,8 @@ fn resolve_against_resolvent(
     let (rounded, learned_reasons) = (buf.rounded, buf.learned_reasons);
     // The resolvent must stay in conflict on the trail before the entry.
     let in_conflict = |buf: &mut CutBuffers, read: &mut u64| {
+        // `conflicting` reads every literal of the resolvent.
+        *read += buf.dirty.len() as u64;
         let cursor = std::mem::replace(&mut buf.cursor, r.pos);
         let conflicting = buf.conflicting(ctx, read);
         buf.cursor = cursor;
