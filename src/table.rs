@@ -420,6 +420,9 @@ pub struct TableGroups {
     /// and is emptied lazily when its group first gets work in a pass.
     pending: Vec<Vec<u32>>,
     pending_valid: StampSet<u32>,
+    /// Per group, the tuples fixed to 1 that its pending list holds; valid
+    /// with the list. See [`replay`](Propagator::replay).
+    pending_ones: Vec<u32>,
     /// The groups whose next run starts from their virtual base (in the root
     /// closure, from the whole trail).
     pass_start: StampSet<u32>,
@@ -735,6 +738,7 @@ impl TableGroups {
         s.group_listed = vec![false; num_groups];
         s.pending = vec![Vec::new(); num_groups];
         s.pending_valid = StampSet::new(num_groups);
+        s.pending_ones = vec![0; num_groups];
         s.pass_start = StampSet::new(num_groups);
         s.dac_tuple_cost = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
         s.dac_rest = vec![<ActiveScalar as Scalar>::zero(); num_tuples];
@@ -1193,6 +1197,7 @@ impl TableGroups {
     fn enqueue_group(&mut self, g: u32, queue: &mut PropQueue) {
         if self.pending_valid.insert(g as usize) {
             self.pending[g as usize].clear();
+            self.pending_ones[g as usize] = 0;
         }
         queue.enqueue(PropId(self.first_prop + g), GROUP_LEVEL);
     }
@@ -1227,6 +1232,7 @@ impl TableGroups {
                 if value {
                     let t = self.links.tuple_of_var[j.0 as usize];
                     self.pending[g as usize].push(t | TUPLE_BIT);
+                    self.pending_ones[g as usize] += 1;
                 }
             } else if !value {
                 self.enqueue_group(g, queue);
@@ -1384,6 +1390,7 @@ impl TableGroups {
         debug_assert!(self.pending_valid.contains(g as usize));
         let result = self.run_group(g, io);
         self.pending[g as usize].clear();
+        self.pending_ones[g as usize] = 0;
         let waiting = std::mem::take(&mut self.one_waiting);
         self.pending[g as usize].extend_from_slice(&waiting);
         self.one_waiting = waiting;
@@ -3333,6 +3340,27 @@ impl PropagatorKind for TableGroups {
         _data: u32,
         io: &mut Io<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
+        // A group that derives liveness tests a tuple through its values, so
+        // it first fixes to 1 the values of its tuples at 1. Until it has run
+        // for those fixed since its last run (or seeded to 1, at the start of
+        // a pass), a tuple at 1 whose value another group removed reads as
+        // dead, and a replayed rule would act on a trail that is already in
+        // conflict without reporting it. The group is queued; its run finds
+        // the conflict.
+        let r = self
+            .row_of_constraint
+            .get(c.0 as usize)
+            .copied()
+            .unwrap_or(NONE);
+        if r != NONE && !self.root_mode {
+            let g = self.row_group[r as usize] as usize;
+            if self.group_derived[g]
+                && (self.pass_start.contains(g) && !self.one_tuples[g].is_empty()
+                    || self.pending_valid.contains(g) && self.pending_ones[g] > 0)
+            {
+                return None;
+            }
+        }
         match rule {
             RULE_REMOVE => self.replay_remove(c, io),
             RULE_SUPPORT => self.replay_support(c, io),
