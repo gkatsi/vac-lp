@@ -389,6 +389,15 @@ pub mod costs {
     /// Tuple removal: α per tuple entry of a row whose value indicator is fixed
     /// to 0, a trail lookup and, for a free tuple, a trail push.
     pub const TABLE_REMOVE_ALPHA: u64 = 3;
+    /// A learned row joins the matrix: α per term looked up as a tuple
+    /// indicator, and per member row a newly observed tuple is listed under.
+    /// Uncalibrated.
+    pub const TABLE_OBSERVE_ALPHA: u64 = 3;
+    /// Removal of the observed tuples of a row whose value indicator is fixed
+    /// to 0 above the root, in a group that derives liveness: α per list node
+    /// walked, a trail lookup of its tuple indicator and, for a free one, a
+    /// push. Uncalibrated.
+    pub const TABLE_OBSERVED_REMOVE_ALPHA: u64 = 4;
     /// Support sweep: α per member row visited, a lookup of its value
     /// indicator and of its support's tuple indicator. Uncalibrated.
     pub const TABLE_SWEEP_ALPHA: u64 = 3;

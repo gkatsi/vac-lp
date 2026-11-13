@@ -229,6 +229,51 @@ Other queues, not repeated here:
 - **Evidence:** `NOTEBOOK.md`, "Integer conflict analysis on the corpora";
   `BOUND_QUALITY.md` §2.
 
+### Tuple literals for learned rows and for analysis
+- **Status:** part 1 built (2026-11-13), being measured; part 2 planned.
+  Before part 1 the state was e07f3adc: table explanations read against the
+  resolvent, prepared as a reason or added unchanged.
+- **Problem:** a table removes a value once every tuple of it is dead
+  through another value. The tuple indicators stay off the trail. So a
+  learned row containing a tuple literal cannot propagate on it, and a
+  table explanation is not a reason on its own. Its unassigned tuples have
+  to be cancelled through value rows (the cover), which on CELAR made
+  learned rows of ~18k literals.
+- **Part 1, observed tuples on the trail:** a table group pushes `y = 0`
+  for every dead tuple that some learned row contains. Learned rows are
+  never removed, so a tuple stays observed once a row contains it; each
+  member row lists its observed tuples, and a value fixed to 0 walks only
+  that list. Unobserved tuples stay off the trail. Counters
+  `table_observed_tuples` and `table_observed_fixed`. Spot checks (cuts,
+  3·10^9 ticks, against c584e442): scen06 3.21 → 4.21, pedigree33 3700 →
+  3735; 404 74.49 → 72.43, pedigree30 6828 → 6796, 408 and 5 about level;
+  ticks to convergence 2–4× fewer on 404, 408, pedigree30.
+- **Watch the cost of the walks:** a value at 0 walks every observed tuple
+  of its row, already fixed ones included, and the list only grows. A
+  learned row's terms are each looked up as a tuple when it is added. Both
+  are traced (`table_remove_observed`, `table_observe`). If either shows in
+  a profile, give it a lookup instead, e.g. skip the walk when the row's
+  observed tuples are all at 0 already, or index the terms by table.
+- **Part 2, implicit tuple literals in analysis:** a tuple is implicitly
+  false from the earliest trail position at which one of its values became
+  0. Its reason is that value's row, `z_q − Σ y_·q ≥ 0`, which then has
+  slack 0. This is computed on demand in O(arity), so nothing needs undoing
+  on backtrack. The explanation of a support removal is the value's row
+  alone, a reason with slack 0. The walk resolves a tuple through its value
+  row when it reaches that value's position, if the resolvent still holds
+  the tuple. This replaces `explain_cover`, the against-resolvent reading
+  and its fallback, and the per-step conflict check.
+- **Alternative rejected for now:** pushing every tuple to the trail costs
+  (domain size)^(arity−1) entries per value removal, far slower than a
+  dedicated WCSP solver.
+- **For future propagators:** once part 2 exists, the same mechanism serves
+  any propagator that must choose whether to push a large number of
+  internal literals to the trail: leave them implicit, give each a position
+  and a reason computed on demand, and push to the trail only those a
+  learned row contains (part 1).
+- **Decide on:** the third WCSP grid (cutfixw3): how often the fallback
+  fires, the tick cost of the check, and the size of learned rows.
+
 ### Slack variables, stage F
 - **Status:** planned, paused (2026-10-10).
 - **Goal:** division without losing propagation.

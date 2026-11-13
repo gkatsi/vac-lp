@@ -464,6 +464,10 @@ pub struct SolveStats {
     /// added unchanged.
     pub cut_explained_prepared: u64,
     pub cut_explained_unchanged: u64,
+    /// Table tuples some learned row contains, and the fixings to 0 of such
+    /// tuples that groups deriving liveness pushed above the root.
+    pub table_observed_tuples: u64,
+    pub table_observed_fixed: u64,
     /// Literals clause minimization removed from integer conflict analysis's resolvents.
     pub cut_minimized_literals: u64,
     /// Number of successful EPT steps applied.
@@ -1743,6 +1747,8 @@ impl Solver {
             cut_lost_conflicts: vac_stats.cut_lost_conflicts,
             cut_explained_prepared: vac_stats.cut_explained_prepared,
             cut_explained_unchanged: vac_stats.cut_explained_unchanged,
+            table_observed_tuples: vac_stats.table_observed_tuples,
+            table_observed_fixed: vac_stats.table_observed_fixed,
             cut_minimized_literals: vac_stats.cut_minimized_literals,
             ept_steps: vac_stats.ept_steps,
             blocked_epts: vac_stats.blocked_epts,

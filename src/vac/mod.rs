@@ -248,6 +248,10 @@ pub struct VacStats {
     /// added unchanged.
     pub cut_explained_prepared: u64,
     pub cut_explained_unchanged: u64,
+    /// Table tuples some learned row contains, and the fixings to 0 of such
+    /// tuples that groups deriving liveness pushed above the root.
+    pub table_observed_tuples: u64,
+    pub table_observed_fixed: u64,
     /// Literals clause minimization removed from integer conflict analysis's resolvents.
     pub cut_minimized_literals: u64,
     /// Number of successful EPT steps applied.
@@ -1429,6 +1433,7 @@ pub fn vac_with_stats(
                                     items = entries
                                 );
                                 rc.push_constraint();
+                                groups.row_learned(c, &row.terms, ticks);
                                 nc += 1;
                                 dir.grow_constraints(nc);
                                 conflict_buffers.grow_constraints(nc);

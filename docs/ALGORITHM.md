@@ -834,8 +834,16 @@ dead, so one run is still the fixpoint. Step 4's deduction is not lost when no
 row is blocked: once the normalization rows leave one value at each position
 but the last, every other value of the last position has no live tuple, and its
 normalization row fixes the remaining value to 1. The path relies on no other
-constraint reading the tuple indicators, which the declaration guarantees. At
-arity 2 the liveness test is one lookup, of the value at the other position.
+constraint reading the tuple indicators. The declaration guarantees it for the
+model's rows, but a row learned by integer conflict analysis (§9.5) can
+contain one. Such a tuple is *observed*: when the row is learned, each of its
+tuples not yet observed is listed under the member rows of its values, and a
+value fixed to 0 above the root, by the sweep, by another constraint or by a
+seed, fixes its free observed tuples to 0 by rule `REMOVE`, through the row of
+that value, so the learned rows propagate on them. Learned rows are never
+removed, so the lists only grow, and the tuples no learned row contains stay
+off the trail. At arity 2 the liveness test is one lookup, of the value at the
+other position.
 `Solver::set_derived_tables(false)` (`--no-derived-tables`) puts removed tuples
 on the trail again for arity 3 and above, and
 `Solver::set_binary_tables(false)` (`--no-binary-tables`) does the same for

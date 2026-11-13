@@ -333,6 +333,12 @@ pub trait PropagatorKind {
         None
     }
 
+    /// Conflict analysis learned row `c`, `Σ terms ≥ rhs`, which joins the
+    /// working matrix. A family that keeps some of its variables off the
+    /// trail can start pushing those the row contains.
+    fn row_learned(&mut self, _c: ConstraintId, _terms: &[(VarId, i64)], _ticks: &mut TickCounter) {
+    }
+
     /// Whether [`release`](Self::release) can give rows back.
     fn releasable(&self) -> bool {
         false
@@ -857,6 +863,18 @@ impl Propagators {
             .kinds
             .iter_mut()
             .any(|kind| kind.add_slack_form(row, form, matrix))
+    }
+
+    /// See [`PropagatorKind::row_learned`].
+    pub fn row_learned(
+        &mut self,
+        c: ConstraintId,
+        terms: &[(VarId, i64)],
+        ticks: &mut TickCounter,
+    ) {
+        for kind in &mut self.families.kinds {
+            kind.row_learned(c, terms, ticks);
+        }
     }
 
     /// An EPT step of size `step` (approximately) applied `dir`.

@@ -2286,6 +2286,14 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             "\"cut_explained_unchanged\":{}",
             ctx.stats.cut_explained_unchanged
         ),
+        format!(
+            "\"table_observed_tuples\":{}",
+            ctx.stats.table_observed_tuples
+        ),
+        format!(
+            "\"table_observed_fixed\":{}",
+            ctx.stats.table_observed_fixed
+        ),
         format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),
         format!("\"time_secs\":{:.6}", ctx.stats.elapsed.as_secs_f64()),
         format!("\"blocked_epts\":{}", ctx.stats.blocked_epts),
