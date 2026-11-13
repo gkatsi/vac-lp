@@ -186,14 +186,33 @@ Other queues, not repeated here:
   `BOUND_QUALITY.md` §1.4.
 
 ### One small step ends the solve (tolerance stop)
-- **Status:** idea (2026-11-06), unmeasured.
+- **Status:** to rethink together with the restart rule ("Restarts that gain
+  almost nothing", below), 2026-11-13. Constraint from the user: the answer
+  must not buy a 0.1% better bound with 10× the run time. A stop rule that
+  is only less eager (a finer tolerance, more runs) is not it.
 - **Problem:** a single step gaining bound but no more than the tolerance
-  ends the run. `--fixpoint-nesting-equivalent` triggers it early:
-  PB06-30:30:4.5:0.95:98 stops at 1.19 at 2^-20 and reaches 3.86 at 2^-24
-  (`NOTEBOOK.md`, "Nesting modulo equivalences at fixpoints"). Of the oracle
-  refutations VAC misses, 45 of 95 were already tolerance stops.
-- **Idea:** stop only after 5–10 steps *in a row* gain no more than the
-  tolerance, as a `RunControl` policy.
+  ends the run; with no restart left, the solve. `--fixpoint-nesting-equivalent`
+  triggers it early: PB06-30:30:4.5:0.95:98 stops at 1.19 at 2^-20 and
+  reaches 3.86 at 2^-24 (`NOTEBOOK.md`, "Nesting modulo equivalences at
+  fixpoints"). Of the oracle refutations VAC misses, 45 of 95 were already
+  tolerance stops.
+- **Mechanism, found on Linkage (2026-11-13):** a step of non-dyadic length
+  (16/3, 53/3) is rounded down and leaves residues of about 2^-31 in some
+  reduced costs. A later direction bottlenecked by such a residue gains
+  2^-31, then 2^-33, 2^-35: each counts as convergence and ends a run. The
+  next real step recovers the residues (pedigree19: k = 12 + 2^-31 + 2^-33).
+  So the stop says "a residue was hit", not "the bound converged". Whether a
+  solve ends early depends on when such steps fall, which any change to the
+  direction order moves: table observed tuples (a10340aa) moved pedigree19
+  3582 → 3285 (three tiny steps exhaust the runs after 32 steps instead of
+  140), pedigree39 11174 → 11007, pedigree40 5759 → 6008. Tolerance 2^-30
+  changes nothing on pedigree19; 2^-40 runs both builds ~4× longer, to
+  3624 and 3671 (`NOTEBOOK.md`, "Cut fixes, rounds 1–4").
+- **Ideas:** do not count a step whose length is set by a sub-tolerance
+  residue (detect at the step: bottleneck value ≤ tolerance); stop only
+  after several steps in a row gain no more than the tolerance; decide the
+  stop on a whole θ level's gain. Pair with a restart rule that weighs gain
+  against cost, and measure bound *and* ticks on evalgm and the LP corpora.
 - **Evidence to come:** the `nesteq` sweep runs both tolerances
   (`experiments/2026-11-nesting-equivalent`).
 
@@ -230,9 +249,10 @@ Other queues, not repeated here:
   `BOUND_QUALITY.md` §2.
 
 ### Tuple literals for learned rows and for analysis
-- **Status:** part 1 built (2026-11-13), being measured; part 2 planned.
-  Before part 1 the state was e07f3adc: table explanations read against the
-  resolvent, prepared as a reason or added unchanged.
+- **Status:** part 1 committed (a10340aa, 2026-11-13) and measured; part 2
+  is next (user, 2026-11-13: it simplifies the analysis a lot). Before part
+  1 the state was e07f3adc: table explanations read against the resolvent,
+  prepared as a reason or added unchanged.
 - **Problem:** a table removes a value once every tuple of it is dead
   through another value. The tuple indicators stay off the trail. So a
   learned row containing a tuple literal cannot propagate on it, and a
@@ -247,13 +267,20 @@ Other queues, not repeated here:
   `table_observed_tuples` and `table_observed_fixed`. Spot checks (cuts,
   3·10^9 ticks, against c584e442): scen06 3.21 → 4.21, pedigree33 3700 →
   3735; 404 74.49 → 72.43, pedigree30 6828 → 6796, 408 and 5 about level;
-  ticks to convergence 2–4× fewer on 404, 408, pedigree30.
+  ticks to convergence 2–4× fewer on 404, 408, pedigree30. WCSP grid
+  cutfixw4 against c584e442: CELAR 5 up / 0 down (scen06 3.22 → 4.94, scen08
+  24.8 → 28.0), SPOT5 8/7, Linkage 5/7 (losses are tolerance stops, see "One
+  small step ends the solve"), the rest within ±0.15%; 0 lost conflicts.
+  On CELAR graph13 1.08 M tuples are observed and 20.4 M fixings pushed.
 - **Watch the cost of the walks:** a value at 0 walks every observed tuple
   of its row, already fixed ones included, and the list only grows. A
   learned row's terms are each looked up as a tuple when it is added. Both
   are traced (`table_remove_observed`, `table_observe`). If either shows in
   a profile, give it a lookup instead, e.g. skip the walk when the row's
-  observed tuples are all at 0 already, or index the terms by table.
+  observed tuples are all at 0 already, or index the terms by table. On
+  CELAR scen08 (5·10^9 ticks) the walk is 1.1% of samples, and the bitset
+  clearing and restoring it causes adds about 1.7 points to
+  `set_tuple_bits` (6.5% → 8.2%): about 3% in all.
 - **Part 2, implicit tuple literals in analysis:** a tuple is implicitly
   false from the earliest trail position at which one of its values became
   0. Its reason is that value's row, `z_q − Σ y_·q ≥ 0`, which then has
@@ -271,8 +298,8 @@ Other queues, not repeated here:
   internal literals to the trail: leave them implicit, give each a position
   and a reason computed on demand, and push to the trail only those a
   learned row contains (part 1).
-- **Decide on:** the third WCSP grid (cutfixw3): how often the fallback
-  fires, the tick cost of the check, and the size of learned rows.
+- **Measure part 2 against:** a10340aa, on the WCSP grid (`grid4-wcsp.tsv`
+  shape) and the MaxSAT/PB grid; learned-row size, ticks, bounds.
 
 ### Slack variables, stage F
 - **Status:** planned, paused (2026-10-10).
@@ -304,7 +331,9 @@ Other queues, not repeated here:
 ## Defaults and experiments
 
 ### Restarts that gain almost nothing
-- **Status:** seen, not fixed (2026-11-11). On CP/VRP `P-n51-k10` the default
+- **Status:** seen, not fixed (2026-11-11). To rethink together with the
+  tolerance stop ("One small step ends the solve", above), under the same
+  constraint: no 10× run time for a 0.1% bound. On CP/VRP `P-n51-k10` the default
   makes 8 restarts over 280 θ levels and takes 114 s for a bound of 387.8143;
   with one abandoned restart (`--no-theta-buckets`) it takes 71 s for
   387.8142. `A-n33-k6` is the same at a smaller scale, and WPMS/MIPLib

@@ -268,6 +268,27 @@ needs the sweep again: `experiments/2026-10-knapsack-off/recheck/deploy.sh`
 with `../summary.txt`, weighing bounds gained against wall time as the
 default-flip decision did.
 
+## 10. Add a learned row without rebuilding the column index
+
+Each row that integer conflict analysis learns rebuilds the whole column index
+of the grown matrix: `build_csc_into` (`src/sparse.rs`) recounts and refills
+every column, O(nnz of the model plus every learned row), where the new row
+adds only its own terms. On CELAR scen08 under `--cut-mode always` (5·10^9
+ticks, a10340aa and c584e442, 2026-11-13) it is the top symbol of a flat
+profile, 16–18 % of samples, more than all of the table propagator's
+observed-tuple work. Other per-row rebuilds sit beside it: the
+watch layout (`Registry::finish`, 2.7 %, from `groups.layout`) and
+`recompute_static_from` (1.3 %).
+
+Options: keep the learned rows in a second, appendable column index (a
+per-column overflow list, or a row-major tail the column walks also visit)
+and merge it into the main index only every few hundred rows; or grow the
+index in place by giving each column slack capacity. Either changes no
+trajectory if the order in which a column lists its rows is kept, so it can be
+checked bit-identical on the WCSP and PB grids. Matters wherever many rows are
+learned (CELAR, SPOT5 learn hundreds to thousands per run); `CUT_ADD_ROW_ALPHA`
+prices the rebuild per entry and must follow the new shape.
+
 ## Recommended next experiment
 
 Item 4 — the largest single upper-bound cost, but it now buys bandwidth rather

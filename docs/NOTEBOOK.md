@@ -6416,6 +6416,10 @@ from them, and come out at or below `restart`. On 250-2000, `retry` ends below
 
 ### Integer conflict analysis on the corpora (2026-10-06, 36d02fc7)
 
+> **Stale (2026-11-13):** every cuts result measured before the cut fixes of
+> 2026-11-12/13 (f359965d onward) is stale; see "Cut fixes, rounds 1–4" at
+> the end of this file.
+
 **Sweep** (`experiments/2026-10-directions/learn-cuts/analysis`, runs
 `cuts-lp`/`cuts-wcsp-20261006-*`). Each `--cut-mode` gets 600 s on PB25,
 MaxSAT 2024 and `evalgm` without WPMS, beside HiGHS's dual simplex on the
@@ -10448,3 +10452,114 @@ missed propagation anywhere along the path, at a cost in code and run time
 that is not justified yet.
 
 **Not done.** Whether `--watched-clauses` becomes the default.
+
+## Cut fixes, rounds 1–4 (2026-11-12/13)
+
+Integer (cutting-planes) conflict analysis, `--cut-mode always`, had bugs
+that made it lose conflicts (an analysis ending with no learned row) or
+learn weak rows. Four rounds of fixes, each measured on the cluster at
+3·10^10 ticks per run, on one node type, after a warm-up: PB25 OPT-LIN
+(413) and MaxSAT 2024 (510) for rounds 1–2, and 168 WCSP instances
+(CFN/SPOT5, CELAR, Pedigree, MRF/Linkage, every sixth of CVPR/GeomSurf-3
+and -7) for all four. Scripts and grids:
+`experiments/2026-11-cut-fixes` (`deploy*.sh`, `grid*.tsv`, `analyze.py`).
+Every cuts result before round 1 is stale. Counts below are instances
+with a higher / lower bound.
+
+**Round 1** (f359965d..76375f81; runs `cutfix-`, `cutfixw-20261112-1940*`).
+Minimization skips a queued literal no longer false and reads owned rows
+like any other; a slack bound is resolved only through a reason that still
+implies it; a propagator's explanation is prepared as a reason (weakened,
+divided by the pivot's coefficient) before it is added; a counter of lost
+conflicts, `cut_lost_conflicts`. Against the code before (`c0`, 768b2329
+plus the counter): MaxSAT/PB 58 / 56, lost conflicts 1 on 1 instance
+against 46 on 15; WCSP 29 / 31, but lost conflicts *rose* to 472 on 37
+instances (95 on 9 before): the table explanations were not reasons on
+their own.
+
+**Round 2** (48db7894..f3103f02; `cutfix2-`, `cutfixw2-20261112-2203*`).
+A table explains a fixing through a tuple's values when no earlier row
+removed it; slack bounds are read as they stood at each step of the walk; a
+slack row whose literals violate it is reported as the conflict; the
+`≤`-side feasibility test no longer shifts by the slack's lower bound
+(isolated as `cle`: 1 / 3 on MaxSAT/PB, none on WCSP). Lost conflicts 0
+everywhere. MaxSAT/PB: cuts against round 1 104 / 99; cuts against the
+default 400 / 124 (36 runs hit the wall clock, no crash). WCSP: cuts
+against round 1 25 / 68, cuts against the default 45 / 49 (round 1: 55 /
+24). The cause was 8ecdf5da's reading of the table cover: it read the
+explanation alone, so every tuple of the propagating row was cancelled
+through value rows even where the resolvent already offset it. Learned rows
+grew to ~18k literals and steps to almost nothing; CELAR scen06 went from
+3.22 to about 0.
+
+**Bitset fix** (c089b0b6): row bitsets follow tuples another row (a learned
+row) fixes to 0 in a pass. Small on its own: 10 / 10, SPOT5 only.
+
+**Round 3** (e07f3adc, c584e442; `cutfixw3-20261113-153405`). A table
+explanation is read against the resolvent (resolvent plus explanation
+sum), as non-cut analysis reads the direction: it is prepared as a reason
+if that keeps the conflict, else added unchanged, else the entry is kept
+(counters `cut_explained_prepared`, `cut_explained_unchanged`).
+`PropagatorKind::explains_against_resolvent`, tables only. c584e442 then
+charges the conflict check its ticks. Against the round-2 code with the
+bitset fix (`cb`): 69 / 23. CELAR 7 / 0 (scen06 0 → 3.2, scen07 18,696 →
+26,589, scen08 5.9 → 25.7); SPOT5 12 / 6 (about ±2% median, +13.5% /
+−4.2% at the ends); Pedigree 6 / 0 and GeomSurf-7 38 / 5, all negligible;
+Linkage 6 / 12 (median −1.7%, worst pedigree38 2717 → 2491). Cuts against
+the default 56 / 23. Lost conflicts 0. Ticks c/cb geometric mean 0.78,
+CELAR 1.41. CELAR runs that hit the budget fall back to adding the
+explanation unchanged 288–736 times, and their learned rows stay ~27k
+literals. Cluster ns/tick looked 10–25% higher for the new code, but
+locally gm182 takes the same cycles in both builds (~2.61·10^9): a
+run-order or node effect, so ticks are representative.
+VeriPB on the cluster: CELAR scen06 at 3·10^8 and 10^9 ticks, and 24 grid
+instances whose bound rose and that added an explanation unchanged (7
+CELAR, 4 Pedigree, 11 GeomSurf-7, Linkage pedigree18 and 37): all
+verified. Local soaks clean (WCSP debug build 154k runs, VeriPB 126k, WCSP
+with VeriPB 95k of which 1,256 took the fallback, `random_debug` 368k).
+
+**Round 4: observed tuples on the trail** (d09395b1, a10340aa;
+`cutfixw4-20261113-173321`). A table that derives liveness leaves its dead
+tuples off the trail above the root, so a learned row containing a tuple
+literal could not propagate on it. Now each tuple a learned row contains is
+listed under the member rows of its values (`PropagatorKind::row_learned`),
+and a value fixed to 0 above the root fixes its listed tuples to 0
+(ALGORITHM.md §7, "Derived liveness"). d09395b1 fixes a bug the change
+exposed: a table fixing tuples to 0 wrote them to the trail alone, so a
+learned row containing one kept a stale slack; reachable only with
+`--no-binary-tables --no-derived-tables` (240 to 138k times per spot run),
+never in the default configuration, with or without `--wcsp-ub`. Against
+c584e442 (`cb`): CELAR 5 / 0 (scen06 3.22 → 4.94, scen08 24.8 → 28.0,
+scen07 +0.9%); SPOT5 8 / 7 (gains +0.6% to +6.1%, on 1401/1405/1407 with
+4–5× the learned rows and ticks; losses mostly tiny, 404 −2.8%, 54
+−5.1%); Linkage 5 / 7 (pedigree40 +4.3%, pedigree19 −8.3%); Pedigree and
+GeomSurf within ±0.15%. Lost conflicts 0; the default (`d`) identical to
+round 3. CELAR graph13 observes 1.08 M tuples and pushes 20.4 M fixings.
+Profile of CELAR scen08 (5·10^9 ticks, `perf`, one core): the walk over
+observed tuples is 1.1% of samples, and the bitset clearing and restoring
+it causes takes `set_tuple_bits` from 6.5% to 8.2%: about 3% in all. The
+top symbol in both builds is `build_csc_into` (16–18%), which rebuilds the
+column index for every learned row (PERF_FINDINGS.md, item 10). Soaks
+clean: WCSP 168k runs, with VeriPB 74k, with tables fixing their tuples
+171k, `random_debug` 408k.
+
+**The Linkage losses are tolerance stops.** On pedigree19 a step of
+non-dyadic length (16/3, 53/3) is rounded down and leaves residues of about
+2^-31 in some reduced costs; a later direction bottlenecked by one gains
+2^-31, 2^-33, 2^-35, and each such step counts as convergence and ends a
+run. c584e442 takes two, then a step of 12 + 2^-31 + 2^-33 recovers them
+and it goes on to 3582 in 140 steps; part 1 takes three, which uses up its
+runs, and stops at 3285 after 32. Steps below 10^-6 occur on every Linkage
+instance looked at, in both builds (pedigree39 0 → 3, ending 11174 →
+11007; pedigree40 9 → 16 but ending 5759 → 6008). Tolerance 2^-30 changes
+nothing on pedigree19; at 2^-40 both run ~4× longer and end at 3624
+(c584e442) and 3671 (part 1). So these losses say when a residue was hit,
+not that the bound converged lower. To rethink with the restart rule, without
+paying 10× the run time for 0.1% of bound (OPEN_THREADS.md, "One small
+step ends the solve" and "Restarts that gain almost nothing").
+
+**Retained:** all four rounds. **Next:** implicit tuple literals in
+analysis (OPEN_THREADS.md, "Tuple literals for learned rows and for
+analysis", part 2), measured against a10340aa; it replaces the cover, the
+against-resolvent reading, its fallback and the conflict check. Also to
+revisit under the fixed analysis: nesting under cuts.
