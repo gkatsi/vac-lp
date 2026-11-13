@@ -1522,13 +1522,16 @@ impl TableGroups {
                     return Err((self.row_constraint[r as usize], ConflictKind::Overshoot));
                 }
                 None => {
-                    // A tuple indicator has no column in the working matrix
-                    // (no slack to patch, no row to enqueue), and the group
-                    // is the only one watching it.
-                    debug_assert_eq!(io.var_index.degree(y), 0);
                     let kind = self.kind(REMOVE);
-                    io.trail
-                        .push_propagated(y, false, self.row_constraint[r as usize], kind, end);
+                    let c = self.row_constraint[r as usize];
+                    if io.var_index.degree(y) == 0 {
+                        // No learned row contains the tuple: it has no column
+                        // in the working matrix (no slack to patch, no row to
+                        // enqueue), and the group is the only one watching it.
+                        io.trail.push_propagated(y, false, c, kind, end);
+                    } else {
+                        io.push(y, false, c, kind, end);
+                    }
                 }
             }
         }

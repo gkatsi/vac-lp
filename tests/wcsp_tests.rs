@@ -617,8 +617,21 @@ const HALF_GAP: &str = "half 3 3 5 1000
 2 1 1";
 
 fn solve_with_cuts(text: &str, mode: vac_lp::cuts::CutMode, linear: bool) -> (Solver, Rational) {
+    solve_with_cuts_derived(text, mode, linear, true)
+}
+
+/// As [`solve_with_cuts`]; with `derived` false, every table fixes its dead
+/// tuples to 0 above the root rather than deriving their liveness.
+fn solve_with_cuts_derived(
+    text: &str,
+    mode: vac_lp::cuts::CutMode,
+    linear: bool,
+    derived: bool,
+) -> (Solver, Rational) {
     let (_, model, polytope) = encode(text);
     let mut solver = Solver::from_model_with_budget(model, u64::MAX);
+    solver.set_binary_tables(derived);
+    solver.set_derived_tables(derived);
     declare_tables(&mut solver, &polytope);
     solver.set_cut_mode(mode);
     solver.set_learn_linear_cuts(linear);
@@ -724,6 +737,37 @@ fn integer_analysis_of_tables_stays_below_the_optimum() {
                         "case {case}, linear {linear}: veripb rejects the proof\n{text}"
                     );
                 }
+            }
+        }
+    }
+    assert!(learned > 0, "no case learned a row");
+}
+
+/// Tables that fix their dead tuples to 0 above the root, under integer
+/// analysis: a learned row may contain a tuple indicator, so a table's fixing
+/// of it must patch that row's slack and wake it like any other fixing. (It
+/// once wrote the tuple to the trail alone, which debug builds caught.) The
+/// bound stays below the optimum and the proof checks.
+#[test]
+fn tables_fixing_tuples_update_the_learned_rows_containing_them() {
+    use vac_lp::cuts::CutMode;
+    let mut rng = Rng(0x5DEE_CE66_D1CE_4E5B);
+    let mut learned = 0;
+    for case in 0..200 {
+        let text = random_wcsp(&mut rng);
+        let (wcsp, _, _) = encode(&text);
+        let Some(optimum) = brute_force_optimum(&wcsp) else {
+            continue;
+        };
+        let (solver, bound) = solve_with_cuts_derived(&text, CutMode::Always, true, false);
+        assert!(
+            bound <= Rational::from(optimum),
+            "case {case}: bound {bound} above optimum {optimum}\n{text}"
+        );
+        if solver.num_learned_rows() > 0 {
+            learned += 1;
+            if let Some(ok) = veripb_verifies(&solver) {
+                assert!(ok, "case {case}: veripb rejects the proof\n{text}");
             }
         }
     }
