@@ -10563,3 +10563,96 @@ analysis (OPEN_THREADS.md, "Tuple literals for learned rows and for
 analysis", part 2), measured against a10340aa; it replaces the cover, the
 against-resolvent reading, its fallback and the conflict check. Also to
 revisit under the fixed analysis: nesting under cuts.
+
+## Implicit tuple literals in analysis; learned rows added incrementally (2026-11-13)
+
+Part 2 of OPEN_THREADS.md, "Tuple literals for learned rows and for
+analysis", and the speed it needed. Three commits on top of 140795dd (part 1):
+1dc1a763 (learned rows added incrementally), e1061ab0 (implicit zeros in
+cutting-planes analysis), 485412a6 (guided replay and tuples at 1). Grid:
+`experiments/2026-11-13-cut-tuples` (`deploy-wcsp.sh`, `grid-wcsp.tsv`,
+`analyze.py`), run `cuttup-20261113-213523`, the same 168 WCSP instances as
+the cut fixes, 3·10^10 ticks, one node type, after a warm-up. Baselines: B1 =
+`--no-tables`, B2 = `--no-binary-tables --no-derived-tables`.
+
+**Part 2.** A table that derives liveness leaves its dead tuples off the
+trail; cutting-planes analysis now reads each as 0 from the first trail
+position at which one of its values is 0 and resolves it through that value's
+member row (ALGORITHM.md §9.5). The tuple index is shared through an `Arc`, not
+copied (memory on the cluster). LP analysis keeps the cover and support
+explanations. Also: observed tuples fixed to 1 when their row's value is 1 and
+no other tuple of the row is live (`table_observed_ones`), including rows
+whose value was seeded to 1 at the start of a pass (`seed_one_rows`; it never
+fired on the spot instances, but a debug check of observed tuples,
+`VACLP_CHECK_GROUP_CLOSURE=1`, now covers it). `--cut-implicit-clause`
+resolves an implicit zero through a clause instead (*Experimental*).
+
+**The first build was slow per iteration.** All configurations took 40–58 ms
+per iteration on CELAR scen06. The cause was the per-learned-row rebuilds
+(PERF_FINDINGS.md item 10 of the earlier list): the column index, the working
+matrix refold with its three slacks, and the propagator layout. 1dc1a763 adds
+a row to each in place (ALGORITHM.md §9.5, end). It is exact: a build that
+does the old rebuilds with the new charges reproduces the previous trajectory
+bit for bit. Ticks fall 2–12× on the spot instances, and that alone moves the
+trajectory, through the tick-based restart cap (on SPOT5 404 the old build was
+capped after 2 restarts, the new one runs 5 to the θ floor) and the
+tick-budgeted nested-row detection. Afterwards (ms per iteration, cuts on;
+full row / B2 / B1 / clause): scen06 14.3 / 24.4 / 31.5 / 28.0, SPOT5 404
+0.074 / 0.184 / 0.138 / 0.254, 28 1.51 / 1.90 / 1.01 / 6.58, 408 0.22 / 0.33 /
+0.48 / 0.88, 5 2.64 / 2.82 / 4.96 / 7.81, Linkage pedigree33 0.56 / 0.85 /
+0.41 / 0.69, pedigree30 0.35 / 0.40 / 0.71 / 0.46. What a learned row still
+costs is PERF_FINDINGS.md item 10.
+
+**Bugs found on the way** (debug builds on the seven spot instances, all four
+configurations):
+- `file_implicit` skipped a tuple on the trail, but analysis places a tuple at
+  the earlier of its trail position and its cause's; a tuple fixed to 0 after
+  its cause was never resolved and the resolvent lost the conflict.
+- `substitute_at` substituted a slack only when its row contained the trail
+  variable itself; an implicit zero that variable causes tightens the slack's
+  range too.
+- Guided replay could run a derived-support rule before the cost function
+  had fixed the values of its tuples at 1 (seeded to 1 at the start of the
+  pass). A tuple at 1 whose value another cost function had removed read as
+  dead, so the rule acted on a trail already in conflict without reporting
+  it, and analysis failed "resolution keeps the conflict" (pedigree30).
+  Replay now skips such a cost function's rules until it has run. Not
+  cut-specific: without cuts pedigree30 goes 6342.94 → 6342.88, the other spot
+  instances are unchanged.
+- In the incremental fold, after a large restart the working slack is a copy
+  of the seed base, which already holds seed changes the trail has yet to
+  receive; a new row took the trail's state and drifted (scen06, B1 and B2).
+
+Checks: tests and clippy on both backends; debug runs of the spot set clean
+in all four configurations; VeriPB verifies full-row proofs of SPOT5 404, 28,
+5, 408 and Linkage pedigree30 (6842 ≤ obj), pedigree33, and the clause proof
+of 404.
+
+**Grid** (higher / lower bounds; time = geometric mean of the wall-time ratio
+over runs of ≥ 0.5 s where both converge):
+
+| pair | CELAR | Pedigree | SPOT5 | GS-3 | GS-7 | Linkage | all | time |
+|---|---|---|---|---|---|---|---|---|
+| full row vs part 1 (`c`/`cb`) | 3/3 | 2/1 | 7/8 | 0/0 | 21/17 | 9/4 | 42/33 | 0.21 |
+| B2 vs B2 on part 1 | 4/1 | 2/0 | 5/6 | 0/0 | 8/20 | 5/5 | 24/32 | 0.41 |
+| clause vs full row | 5/1 | 0/4 | 7/10 | 0/1 | 2/37 | 3/13 | 17/66 | 2.39 |
+| full row vs B2 | 4/2 | 3/1 | 9/9 | 0/0 | 13/19 | 6/7 | 35/38 | 0.65 |
+| full row vs B1 | 1/6 | 1/2 | 8/11 | 0/0 | 0/30 | 11/5 | 21/54 | 0.53 |
+| full row vs cuts off | 1/5 | 2/1 | 20/0 | 1/0 | 14/19 | 17/0 | 55/25 | 2.37 |
+| B1 cuts vs B1 off | 3/2 | 1/0 | 20/0 | 0/0 | 1/0 | 17/0 | 42/2 | 1.36 |
+| tables vs B1, cuts off | 5/2 | 2/2 | 1/14 | 0/1 | 0/31 | 8/10 | 16/60 | 0.29 |
+
+ms per iteration (geometric mean, runs of ≥ 20 iterations), cuts on, full row
+/ part 1 / B2 / B1: CELAR 127 / 296 / 137 / 161, Pedigree 29 / 51 / 39 / 41,
+SPOT5 1.7 / 5.0 / 2.9 / 3.1, GeomSurf-3 1.0 / 2.2 / 1.7 / 0.7, GeomSurf-7
+2.0 / 10.1 / 3.4 / 2.4, Linkage 0.65 / 0.98 / 0.67 / 0.96. One run failed:
+gm247 under the clause variant hit the 240 s per-configuration wall clock.
+
+Reading: the full-row variant is 4.8× faster than part 1 and the fastest per
+iteration except on GeomSurf-3. Its bounds are even against part 1 and B2.
+Against B1 it loses, mostly on GeomSurf-7 (0 / 30), but tables lose there
+without cuts too (0 / 31), so that is the table propagators, not part 2.
+The clause variant is worse on bounds (17 / 66) and 5× slower on GeomSurf-7.
+
+**Retained:** all three commits; the full-row resolution is the default in
+cut mode, the clause variant stays an experimental flag.

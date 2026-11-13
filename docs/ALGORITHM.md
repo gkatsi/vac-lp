@@ -840,9 +840,14 @@ contain one. Such a tuple is *observed*: when the row is learned, each of its
 tuples not yet observed is listed under the member rows of its values, and a
 value fixed to 0 above the root, by the sweep, by another constraint or by a
 seed, fixes its free observed tuples to 0 by rule `REMOVE`, through the row of
-that value, so the learned rows propagate on them. Learned rows are never
-removed, so the lists only grow, and the tuples no learned row contains stay
-off the trail. At arity 2 the liveness test is one lookup, of the value at the
+that value, so the learned rows propagate on them. Likewise a value fixed to
+1 above the root, or seeded to 1, fixes to 1 an observed tuple of its row whose
+values are all 1 when no other tuple of the row is live (rule `TUPLE_FIXED`).
+Learned rows are never removed, so the lists only grow, and the tuples no
+learned row contains stay off the trail. A tuple at 1 has its values fixed to 1
+when its cost function runs; until then, a tuple at 1 whose value another
+constraint removed would read as dead, so guided replay runs none of the cost
+function's rules while it holds such tuples. At arity 2 the liveness test is one lookup, of the value at the
 other position.
 `Solver::set_derived_tables(false)` (`--no-derived-tables`) puts removed tuples
 on the trail again for arity 3 and above, and
@@ -1302,6 +1307,21 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   value literals, or the resolvent charges the tuple as free and stops being
   violated. A tuple a row other than the table fixed at the root stays in as a
   false literal and is resolved through that row in turn.
+- A table that derives liveness (§7) leaves its dead tuples off the trail.
+  Cutting-planes analysis reads such a tuple as an *implicit zero*: 0 from the
+  first trail position at which one of its values is 0 (its cause), forced
+  there by that value's member row `x − Σ y = 0` with slack 0. When the walk
+  reaches that position and the resolvent still holds the tuple, it is
+  resolved through that row. A tuple on the trail whose cause comes before its
+  own position is read the same way. A value removed for lack of support
+  (`DERIVED_SUPPORT`) is then implied by its member row alone and is resolved
+  like a bound propagation; the cover explanation serves LP analysis only. A
+  slack is also substituted at a position when its row holds a tuple that the
+  variable there makes an implicit zero, since that zero tightens the slack's
+  range too. The table shares its tuple index with the analysis
+  (`PropagatorKind::implicit_zeros`) rather than copying it.
+  `--cut-implicit-clause` (*Experimental*) resolves an implicit zero through a
+  clause instead of the row; it learns weaker rows (NOTEBOOK.md).
 - A row's slack `s = a·x − b` is an integer variable in `[0, U]`,
   `U = Σ max(a, 0) − b` (§9.6). A `<=` side reads an upper bound on it: the
   allowance `u` inside the theta level (the row exceeds its right-hand side by
@@ -1356,6 +1376,15 @@ saturation is treated the same way. A connected proof tracer receives
 each learned row, under a public id, with that derivation (VERIPB.md, "Proof
 tracing"). Modifying or decomposing a model row removes every learned row,
 whose derivations cite the rows as they were.
+
+A learned row joins the instance without rebuilding it. Each column of the
+column index keeps spare room; a full column moves to the end with room for
+twice its length, and the arrays are compacted once more than half of them is
+unused. The row is folded into the working matrix alone, with its slack under
+the root closure, under the root closure and the seeds, and under the working
+trail, so the seed base stays valid. The family instances are laid out with
+room for an eighth more rows, and are laid out again only when the rows
+outgrow it or a family gains instances (a slack form).
 
 Two designs share this analysis, chosen by the cut mode:
 

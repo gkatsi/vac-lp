@@ -249,57 +249,32 @@ Other queues, not repeated here:
   `BOUND_QUALITY.md` §2.
 
 ### Tuple literals for learned rows and for analysis
-- **Status:** part 1 committed (a10340aa, 2026-11-13) and measured; part 2
-  is next (user, 2026-11-13: it simplifies the analysis a lot). Before part
-  1 the state was e07f3adc: table explanations read against the resolvent,
-  prepared as a reason or added unchanged.
-- **Problem:** a table removes a value once every tuple of it is dead
-  through another value. The tuple indicators stay off the trail. So a
-  learned row containing a tuple literal cannot propagate on it, and a
-  table explanation is not a reason on its own. Its unassigned tuples have
-  to be cancelled through value rows (the cover), which on CELAR made
-  learned rows of ~18k literals.
-- **Part 1, observed tuples on the trail:** a table group pushes `y = 0`
-  for every dead tuple that some learned row contains. Learned rows are
-  never removed, so a tuple stays observed once a row contains it; each
-  member row lists its observed tuples, and a value fixed to 0 walks only
-  that list. Unobserved tuples stay off the trail. Counters
-  `table_observed_tuples` and `table_observed_fixed`. Spot checks (cuts,
-  3·10^9 ticks, against c584e442): scen06 3.21 → 4.21, pedigree33 3700 →
-  3735; 404 74.49 → 72.43, pedigree30 6828 → 6796, 408 and 5 about level;
-  ticks to convergence 2–4× fewer on 404, 408, pedigree30. WCSP grid
-  cutfixw4 against c584e442: CELAR 5 up / 0 down (scen06 3.22 → 4.94, scen08
-  24.8 → 28.0), SPOT5 8/7, Linkage 5/7 (losses are tolerance stops, see "One
-  small step ends the solve"), the rest within ±0.15%; 0 lost conflicts.
-  On CELAR graph13 1.08 M tuples are observed and 20.4 M fixings pushed.
+- **Status:** part 1 (a10340aa) and part 2 (e1061ab0, with 1dc1a763 and
+  485412a6) committed 2026-11-13 and measured (NOTEBOOK.md, "Implicit tuple
+  literals in analysis; learned rows added incrementally"). Full-row
+  resolution: 4.8× faster than part 1, bounds even against part 1 and B2
+  (`--no-binary-tables --no-derived-tables`), behind B1 (`--no-tables`) by
+  21 / 54.
+- **Open: GeomSurf-7 loses to `--no-tables`** (0 / 30 with cuts, 0 / 31
+  without). The table propagators, not the analysis; look at which deduction
+  B1's rows make there that the tables do not, and at the step sizes.
+- **Open: the clause variant** (`--cut-implicit-clause`) is worse on bounds
+  (17 / 66 against the full row) and slower on GeomSurf-7; remove it unless a
+  use turns up.
 - **Watch the cost of the walks:** a value at 0 walks every observed tuple
-  of its row, already fixed ones included, and the list only grows. A
-  learned row's terms are each looked up as a tuple when it is added. Both
-  are traced (`table_remove_observed`, `table_observe`). If either shows in
-  a profile, give it a lookup instead, e.g. skip the walk when the row's
-  observed tuples are all at 0 already, or index the terms by table. On
-  CELAR scen08 (5·10^9 ticks) the walk is 1.1% of samples, and the bitset
-  clearing and restoring it causes adds about 1.7 points to
-  `set_tuple_bits` (6.5% → 8.2%): about 3% in all.
-- **Part 2, implicit tuple literals in analysis:** a tuple is implicitly
-  false from the earliest trail position at which one of its values became
-  0. Its reason is that value's row, `z_q − Σ y_·q ≥ 0`, which then has
-  slack 0. This is computed on demand in O(arity), so nothing needs undoing
-  on backtrack. The explanation of a support removal is the value's row
-  alone, a reason with slack 0. The walk resolves a tuple through its value
-  row when it reaches that value's position, if the resolvent still holds
-  the tuple. This replaces `explain_cover`, the against-resolvent reading
-  and its fallback, and the per-step conflict check.
-- **Alternative rejected for now:** pushing every tuple to the trail costs
-  (domain size)^(arity−1) entries per value removal, far slower than a
-  dedicated WCSP solver.
-- **For future propagators:** once part 2 exists, the same mechanism serves
-  any propagator that must choose whether to push a large number of
-  internal literals to the trail: leave them implicit, give each a position
-  and a reason computed on demand, and push to the trail only those a
-  learned row contains (part 1).
-- **Measure part 2 against:** a10340aa, on the WCSP grid (`grid4-wcsp.tsv`
-  shape) and the MaxSAT/PB grid; learned-row size, ticks, bounds.
+  of its row, already fixed ones included, and the list only grows. Traced as
+  `table_remove_observed` and `table_observe`; on CELAR scen06 after part 2,
+  `remove_observed` is 3 % of samples. If it grows, skip the walk when the
+  row's observed tuples are all at 0 already, or index the terms by table.
+- **Per learned row** what is left is PERF_FINDINGS.md item 10 (slack-form
+  relayout, the known-row hash).
+- **For future propagators:** the same mechanism serves any propagator that
+  must choose whether to push many internal literals to the trail: leave them
+  implicit, give each a position and a reason computed on demand
+  (`PropagatorKind::implicit_zeros`), and push to the trail only those a
+  learned row contains.
+- **Still to measure:** the MaxSAT/PB grid (no tables, so it checks only
+  1dc1a763's effect there).
 
 ### Slack variables, stage F
 - **Status:** planned, paused (2026-10-10).
