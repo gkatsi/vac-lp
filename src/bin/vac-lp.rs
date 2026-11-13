@@ -2278,6 +2278,14 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.cut_minimized_literals
         ),
         format!("\"cut_lost_conflicts\":{}", ctx.stats.cut_lost_conflicts),
+        format!(
+            "\"cut_explained_prepared\":{}",
+            ctx.stats.cut_explained_prepared
+        ),
+        format!(
+            "\"cut_explained_unchanged\":{}",
+            ctx.stats.cut_explained_unchanged
+        ),
         format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),
         format!("\"time_secs\":{:.6}", ctx.stats.elapsed.as_secs_f64()),
         format!("\"blocked_epts\":{}", ctx.stats.blocked_epts),

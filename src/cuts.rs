@@ -1032,6 +1032,10 @@ struct ReasonSum {
     rhs: i128,
     /// The rows summed, with their sides and multipliers, when recording.
     rows: Vec<(CutRow, bool, i64)>,
+    /// Whether the propagator reads the resolvent plus the sum, leaving in
+    /// the sum what the resolvent offsets (see
+    /// [`PropagatorKind::explains_against_resolvent`](crate::propagator::PropagatorKind::explains_against_resolvent)).
+    against_resolvent: bool,
 }
 
 impl ReasonSum {
@@ -1120,6 +1124,11 @@ pub(crate) struct CutBuffers {
     /// learned nothing: each resolution step should keep the conflict, so
     /// this counts a fault in a reason's preparation.
     pub(crate) lost_conflicts: u64,
+    /// Explanations read against the resolvent, over all analyses: prepared
+    /// as a reason, and added unchanged because the prepared one would have
+    /// lost the conflict.
+    pub(crate) explained_prepared: u64,
+    pub(crate) explained_unchanged: u64,
     /// Clause minimization's state.
     pub(crate) minimizer: Minimizer,
     /// A propagator's explanation of the entry being resolved.
@@ -1360,18 +1369,21 @@ impl CutBuffers {
         slack_range_with(ctx, e, bound, |j| self.known(ctx, j), (lb, ub), read)
     }
 
-    /// The coefficient of `j`, for a propagator's explanation: in the
+    /// The coefficient of `j`, for a propagator's explanation. In the
     /// explanation of a propagation, what the explanation has added so far,
-    /// so that the reason is the propagation's alone, as a row's is (a
-    /// charge the resolvent holds on a tuple is no charge of the
-    /// explanation's to cancel, and the tuple need not even be false); in
-    /// the explanation of a conflict, the resolvent's, which is the
+    /// so that the reason is the propagation's alone, as a row's is; or,
+    /// for a family that explains against the resolvent, the resolvent's
+    /// plus that, so that what the resolvent already offsets is left to it.
+    /// In the explanation of a conflict, the resolvent's, which is the
     /// conflict's row.
     pub(crate) fn coeff_scalar(&self, j: VarId) -> ActiveScalar {
-        let c = if self.sum.active {
-            self.sum.coeff(j)
+        let resolvent = || self.coeff.get(j.0 as usize).copied().unwrap_or(0);
+        let c = if !self.sum.active {
+            resolvent()
+        } else if self.sum.against_resolvent {
+            resolvent() + self.sum.coeff(j)
         } else {
-            self.coeff.get(j.0 as usize).copied().unwrap_or(0)
+            self.sum.coeff(j)
         };
         // Every coefficient is below `MAX_MAGNITUDE`, so fits an `i64`.
         ActiveScalar::from(c as i64)
@@ -1781,6 +1793,28 @@ impl CutBuffers {
         Some(())
     }
 
+    /// Add `sign` (±1) times the explanation summed in `self.sum` as it
+    /// stands, as LP conflict analysis adds it to a direction. `None` when it
+    /// has slack terms or a value overflows.
+    fn add_sum(&mut self, sign: i128) -> Option<()> {
+        if self.sum.slacks.iter().any(|&(_, g)| g != 0) {
+            return None;
+        }
+        let sum = std::mem::take(&mut self.sum);
+        let mut added = Some(());
+        for &k in &sum.dirty {
+            let c = sum.coeff[k.0 as usize];
+            if c != 0 && added.is_some() {
+                added = self.add(k, sign * c);
+            }
+        }
+        if added.is_some() {
+            added = self.add_rhs(sign * sum.rhs);
+        }
+        self.sum = sum;
+        added
+    }
+
     /// Mark the variables of the rows of the slack terms added since the
     /// last call.
     fn mark_slack_rows(&mut self, ctx: &CutContext<'_>, read: &mut u64) {
@@ -1926,6 +1960,8 @@ enum Source {
 /// in the resolvent, the row that propagated it, the trail position its reason
 /// reads up to, and where the reason comes from.
 struct Resolvable {
+    /// The entry's trail position.
+    pos: usize,
     pivot: Pivot,
     coeff: i128,
     row: ConstraintId,
@@ -1987,6 +2023,7 @@ fn resolvable(
         _ => return None,
     };
     Some(Resolvable {
+        pos,
         pivot,
         coeff,
         row: e,
@@ -2387,17 +2424,20 @@ fn resolve_entry(
             return Some(None);
         }
     }
+    let mut against_resolvent = false;
     let input = match (r.source, groups) {
         (Source::Explained(family, rule, data), Some(groups)) => {
             let Pivot::Lit(j, _) = r.pivot else {
                 return None;
             };
-            // The propagator's rows, chosen against the resolvent as it
-            // stands, cancel `j`. They are summed apart and prepared as a
-            // reason row would be: added as they stand, their sum can have
-            // slack under the assignment and leave the resolvent satisfiable.
+            // The propagator's rows cancel `j`. They are summed apart and
+            // prepared as a reason row would be: added as they stand, their
+            // sum can have slack under the assignment and leave the
+            // resolvent satisfiable.
             let pivot = Some((j, ActiveScalar::from(r.coeff as i64)));
             buf.sum.start(buf.coeff.len());
+            against_resolvent = groups.explains_against_resolvent(family);
+            buf.sum.against_resolvent = against_resolvent;
             let explained = explain(
                 r.row,
                 (family, rule, data),
@@ -2426,6 +2466,9 @@ fn resolve_entry(
         (Source::Row, _) => ReasonInput::Row,
         _ => return None,
     };
+    if against_resolvent {
+        return resolve_against_resolvent(&r, rules, ctx, buf, read);
+    }
     let Some(reason) = prepare_reason(
         r.pivot,
         r.row,
@@ -2449,6 +2492,73 @@ fn resolve_entry(
         "pivot must cancel"
     );
     Some(Some(reason.step.into_iter().collect()))
+}
+
+/// Resolve entry `r` through the explanation summed in `buf.sum`, which the
+/// propagator built against the resolvent: it leaves the charges the
+/// resolvent offsets, so on its own it need not imply the pivot. Prepared as
+/// a reason, its weakening drops those charges and its division rounds what
+/// is left; that keeps the conflict when the charges left on unassigned
+/// literals are below the pivot's coefficient. Otherwise the sum is added as
+/// it stands, its charges then cancelling against the resolvent's, and when
+/// even that leaves the resolvent satisfiable the entry is kept.
+fn resolve_against_resolvent(
+    r: &Resolvable,
+    rules: Rules,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    read: &mut u64,
+) -> Option<Option<Vec<DerivationStep<CutRow>>>> {
+    let m = r.coeff.abs();
+    let (rounded, learned_reasons) = (buf.rounded, buf.learned_reasons);
+    // The resolvent must stay in conflict on the trail before the entry.
+    let in_conflict = |buf: &mut CutBuffers, read: &mut u64| {
+        let cursor = std::mem::replace(&mut buf.cursor, r.pos);
+        let conflicting = buf.conflicting(ctx, read);
+        buf.cursor = cursor;
+        conflicting
+    };
+    let prepared = prepare_reason(
+        r.pivot,
+        r.row,
+        ReasonInput::Sum,
+        r.antecedent_end,
+        m,
+        rules,
+        ctx,
+        buf,
+        read,
+    );
+    if let Some(Some(reason)) = prepared {
+        buf.add_reason(m, reason.degree)?;
+        if in_conflict(buf, read) {
+            buf.explained_prepared += 1;
+            return Some(Some(reason.step.into_iter().collect()));
+        }
+        buf.add_reason(-m, reason.degree)?;
+    }
+    buf.rounded = rounded;
+    buf.learned_reasons = learned_reasons;
+    if buf.sum.slacks.iter().any(|&(_, g)| g != 0) {
+        return Some(None);
+    }
+    buf.add_sum(1)?;
+    if !in_conflict(buf, read) {
+        crate::debug_eprintln!("[CUT] the explanation of C{} leaves no conflict", r.row.0);
+        buf.add_sum(-1)?;
+        return Some(None);
+    }
+    buf.explained_unchanged += 1;
+    let steps = if ctx.record {
+        buf.sum
+            .rows
+            .iter()
+            .map(|&(row, le_side, times)| DerivationStep::of_row(row, le_side, times))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some(Some(steps))
 }
 
 /// Derive a learned row from the conflict on `conflict_c` and return it, or

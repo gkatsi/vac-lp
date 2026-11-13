@@ -460,6 +460,10 @@ pub struct SolveStats {
     pub learned_reasons_cuts: u64,
     /// Integer conflict analyses whose resolvent stopped being in conflict.
     pub cut_lost_conflicts: u64,
+    /// Explanations read against the resolvent: prepared as a reason, and
+    /// added unchanged.
+    pub cut_explained_prepared: u64,
+    pub cut_explained_unchanged: u64,
     /// Literals clause minimization removed from integer conflict analysis's resolvents.
     pub cut_minimized_literals: u64,
     /// Number of successful EPT steps applied.
@@ -1737,6 +1741,8 @@ impl Solver {
             learned_reasons_lp: vac_stats.learned_reasons_lp,
             learned_reasons_cuts: vac_stats.learned_reasons_cuts,
             cut_lost_conflicts: vac_stats.cut_lost_conflicts,
+            cut_explained_prepared: vac_stats.cut_explained_prepared,
+            cut_explained_unchanged: vac_stats.cut_explained_unchanged,
             cut_minimized_literals: vac_stats.cut_minimized_literals,
             ept_steps: vac_stats.ept_steps,
             blocked_epts: vac_stats.blocked_epts,

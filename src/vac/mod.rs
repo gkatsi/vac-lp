@@ -244,6 +244,10 @@ pub struct VacStats {
     pub learned_reasons_cuts: u64,
     /// Integer conflict analyses whose resolvent stopped being in conflict.
     pub cut_lost_conflicts: u64,
+    /// Explanations read against the resolvent: prepared as a reason, and
+    /// added unchanged.
+    pub cut_explained_prepared: u64,
+    pub cut_explained_unchanged: u64,
     /// Literals clause minimization removed from integer conflict analysis's resolvents.
     pub cut_minimized_literals: u64,
     /// Number of successful EPT steps applied.
@@ -1520,6 +1524,8 @@ pub fn vac_with_stats(
                 stats.learned_reasons_lp = diagnostics.learned_reasons;
                 stats.learned_reasons_cuts = cut_buffers.learned_reasons;
                 stats.cut_lost_conflicts = cut_buffers.lost_conflicts;
+                stats.cut_explained_prepared = cut_buffers.explained_prepared;
+                stats.cut_explained_unchanged = cut_buffers.explained_unchanged;
                 stats.cut_minimized_literals = cut_buffers.minimizer.removed;
                 if matches!(ca_result, ConflictAnalysisResult::Abort) {
                     if propagation.cuts.learns_and_stops() {

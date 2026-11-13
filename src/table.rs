@@ -2916,6 +2916,13 @@ impl PropagatorKind for TableGroups {
         rule == RULE_SUPPORT || rule == RULE_DERIVED_SUPPORT
     }
 
+    /// The explanation sums value rows, equalities; a value row of a value
+    /// that is 0 is tight whatever its tuples, so the explanation's slack is
+    /// on the unassigned tuples of the pivot's row alone.
+    fn explains_against_resolvent(&self) -> bool {
+        true
+    }
+
     fn explain(
         &mut self,
         c: ConstraintId,

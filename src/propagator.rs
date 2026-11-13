@@ -305,6 +305,17 @@ pub trait PropagatorKind {
         reason: &mut ReasonRows<'_>,
     ) -> Option<()>;
 
+    /// Whether cutting-planes conflict analysis lets [`explain`](Self::explain)
+    /// read the resolvent plus the explanation, leaving to the resolvent what
+    /// it already offsets, rather than the explanation alone. The analysis
+    /// then prepares the explanation as a reason when that keeps the
+    /// conflict, and adds it unchanged otherwise. Meant for explanations
+    /// summed from sides of equalities, which the assignment leaves tight but
+    /// at unassigned literals.
+    fn explains_against_resolvent(&self) -> bool {
+        false
+    }
+
     /// Explain a bound on the slack of row `slack_row` that the propagation
     /// `Family { rule, data }` on row `c` pushed, given the slack's
     /// coefficient `sigma` in the direction, which the rows added must cancel.
@@ -786,6 +797,11 @@ impl Propagators {
     /// Whether `family` explains its propagations by `rule`.
     pub fn explained(&self, family: u8, rule: u8) -> bool {
         self.families.kinds[family as usize].explained(rule)
+    }
+
+    /// See [`PropagatorKind::explains_against_resolvent`].
+    pub fn explains_against_resolvent(&self, family: u8) -> bool {
+        self.families.kinds[family as usize].explains_against_resolvent()
     }
 
     #[allow(clippy::too_many_arguments)]
