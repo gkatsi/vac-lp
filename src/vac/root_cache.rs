@@ -2,6 +2,7 @@
 //! base, the folded working matrix and the rows known quiet.
 
 use super::*;
+use crate::sparse::build_csc_into;
 
 /// The root closure's slack, with each row's range taken from it when the
 /// closure last moved. Fixing a variable only narrows a row's range, so
@@ -243,6 +244,14 @@ pub(super) struct RootClosureCache {
     /// Rows joined the matrix during the run (§9.5): the next pass refolds the
     /// working matrix and rebuilds every slack.
     pub(super) rows_added: bool,
+    /// A group propagator gave rows back (see [`Self::release_row`]): the
+    /// next pass refolds the whole working matrix.
+    pub(super) rows_released: bool,
+    /// The layout `queue` was built over ([`Propagators::layout_generation`]).
+    pub(super) queue_generation: u64,
+    /// Rows whose `≤` allowance has been computed: those past it were added
+    /// since the last full computation.
+    pub(super) le_fresh: usize,
     /// Columns by reduced-cost magnitude, kept with the seed base when
     /// `theta_buckets` is set, so that lowering θ patches the base instead of
     /// rebuilding it (see [`Self::lower_theta`]).
@@ -361,7 +370,7 @@ fn le_owned_rows(nc: usize, groups: &Propagators) -> FixedBitSet {
 impl RootClosureCache {
     /// Take in the rows appended to `matrix` since the cache last saw it (rows
     /// learned during the run, §9.5): size the per-row state for them, and
-    /// have the next pass refold the working matrix and rebuild every slack.
+    /// have the next pass fold them into the working matrix and its slacks.
     /// The root closure stays as it is; the rows join it when it next grows.
     pub(super) fn add_rows(&mut self, matrix: &ConstraintMatrix, groups: &Propagators) {
         let nc = matrix.num_constraints();
@@ -374,7 +383,10 @@ impl RootClosureCache {
         self.le_allowance.resize(nc, NO_LE_SIDE);
         self.le_owned = le_owned_rows(nc, groups);
         self.quiet.resize(nc);
-        self.queue = groups.new_queue();
+        if self.queue_generation != groups.layout_generation() {
+            self.queue = groups.new_queue();
+            self.queue_generation = groups.layout_generation();
+        }
         self.rows_added = true;
     }
 
@@ -396,7 +408,7 @@ impl RootClosureCache {
         self.quiet.pending.insert(i);
         // Its range, read from the emptied row, is stale.
         self.root_range.truncate(self.root_range.len().min(i));
-        self.rows_added = true;
+        self.rows_released = true;
     }
 
     pub(super) fn new(
@@ -421,6 +433,7 @@ impl RootClosureCache {
             root_slack: ConstraintSlack::new(&folded_matrix),
             slack: ConstraintSlack::new(&folded_matrix),
             queue: groups.new_queue(),
+            queue_generation: groups.layout_generation(),
             propagation_buffers: PropagationBuffers::default(),
             valid: false,
             rc_fixed_len: 0,
@@ -444,6 +457,8 @@ impl RootClosureCache {
             le_suppressed: false,
             pure_lp,
             rows_added: false,
+            rows_released: false,
+            le_fresh: 0,
             buckets: MagnitudeBuckets::default(),
             theta_buckets: false,
             lowered: Vec::new(),
@@ -690,11 +705,10 @@ impl RootClosureCache {
         // re-derive the folded static slack base. In pure-LP mode `root_len`
         // stays 0, so the fold never fires.
         let folding = self.fold_min != usize::MAX;
-        if (folding
+        let fold_due = folding
             && ((self.folded_len == 0 && self.root_len > 0)
-                || self.root_len >= 2 * self.folded_len.max(self.fold_min)))
-            || self.rows_added
-        {
+                || self.root_len >= 2 * self.folded_len.max(self.fold_min));
+        if fold_due || self.rows_released {
             let nv = crisp_set.len();
             let nnz = problem.matrix.nnz() as u64;
             charge_span!(
@@ -716,17 +730,26 @@ impl RootClosureCache {
             self.root_slack.recompute_static_from(&self.folded_matrix);
             self.slack.recompute_static_from(&self.folded_matrix);
             self.vbase_slack.recompute_static_from(&self.folded_matrix);
-            if self.rows_added {
+            if self.rows_added || self.rows_released {
                 // A fold to rebuild the slack for new rows covers the closure
                 // only when folding is on; replaying it is right either way.
                 self.root_slack
                     .rebuild_from_trail(&self.folded_csc, &self.root_trail);
                 self.rows_added = false;
+                self.rows_released = false;
             }
             if folding {
                 self.folded_len = self.root_len;
             }
             self.invalidate_virtual_base();
+        } else if self.rows_added {
+            self.fold_new_rows(
+                problem.matrix,
+                if folding { crisp_set } else { &[] },
+                groups,
+                ticks,
+            );
+            self.rows_added = false;
         }
 
         if ticks.budget_exceeded() {
@@ -735,6 +758,59 @@ impl RootClosureCache {
 
         self.queue.clear();
         Ok(self.root_len)
+    }
+
+    /// Fold the rows of `original` past the working matrix into it, its
+    /// column index and the three slacks, each row taking the state of the
+    /// trail its slack follows: the root trail, the root trail with the
+    /// virtual seeds, and the working trail. The rest of the working matrix
+    /// stays folded as it was, so the seed base remains valid.
+    fn fold_new_rows(
+        &mut self,
+        original: &ConstraintMatrix,
+        crisp: &[Option<bool>],
+        groups: &Propagators,
+        ticks: &mut TickCounter,
+    ) {
+        let first = self.folded_matrix.num_constraints();
+        let nc = original.num_constraints();
+        let (mut read, mut written) = (0u64, 0u64);
+        self.seeded_rows.grow(nc);
+        for i in first..nc {
+            let c = ConstraintId(i as u32);
+            let removed = groups.owned_rows().get(i).copied().unwrap_or(false);
+            self.folded_matrix
+                .push_folded_row(original, c, crisp, removed);
+            read += original.row_len(c) as u64;
+            let row = &self.folded_matrix;
+            written += self.folded_csc.append_row(c, row.row(c));
+            let (root, trail, seeds) = (&self.root_trail, &self.trail, &self.seed_value);
+            let seed = |j: VarId| match seeds[j.0 as usize] {
+                SEED_ONE => Some(true),
+                SEED_ZERO => Some(false),
+                _ => None,
+            };
+            self.root_slack.push_row(row, c, |j| root.value(j));
+            self.vbase_slack
+                .push_row(row, c, |j| root.value(j).or_else(|| seed(j)));
+            // A working slack restored from the seed base already holds the
+            // seed changes the trail is still to receive.
+            if self.slack_matches_vbase {
+                self.slack
+                    .push_row(row, c, |j| root.value(j).or_else(|| seed(j)));
+            } else {
+                self.slack.push_row(row, c, |j| trail.value(j));
+            }
+            if row.row(c).any(|(j, _)| seeds[j.0 as usize] != 0) {
+                self.seeded_rows.insert(i);
+            }
+        }
+        charge_span!(
+            ticks,
+            read * FOLD_ALPHA + written * CUT_ADD_ROW_ALPHA,
+            "fold_new_rows",
+            items = read
+        );
     }
 
     /// Apply the virtual phase to the working trail/slack (§2.1). Equivalent to
@@ -771,6 +847,25 @@ impl RootClosureCache {
                 self.quiet.clear_knapsack();
                 self.quiet.clear_bc();
             }
+        }
+        // The `≤` allowances of rows added since they were last computed.
+        let nc = self.le_allowance.len();
+        if self.le_fresh < nc {
+            for i in self.le_fresh..nc {
+                let c = ConstraintId(i as u32);
+                self.le_allowance[i] = self.allowance_of(rc, theta, c);
+                self.quiet
+                    .le_rows
+                    .set(i, self.le_allowance[i] != NO_LE_SIDE);
+            }
+            let rows = (nc - self.le_fresh) as u64;
+            charge_span!(
+                ticks,
+                rows * LE_ALLOWANCE_PATCH_ALPHA,
+                "le_allowance_new_rows",
+                items = rows
+            );
+            self.le_fresh = nc;
         }
 
         // Take the range of rows the closure has not seen: all of them after a
@@ -977,6 +1072,7 @@ impl RootClosureCache {
     ) {
         crate::trace_scope!("le_allowance_rebuild");
         let rows = self.le_span.len() as u64;
+        self.le_fresh = self.le_allowance.len();
         let mut priced = 0u64;
         for i in 0..self.le_allowance.len() {
             let c = ConstraintId(i as u32);

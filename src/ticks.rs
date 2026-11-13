@@ -556,8 +556,9 @@ pub mod costs {
     /// Integer conflict analysis: α per entry of the conflicting row, of each
     /// reason resolved, and of each surplus substituted back. Uncalibrated.
     pub const CUT_ALPHA: u64 = 4;
-    /// Adding a row learned inside conflict analysis to the matrix during the
-    /// run: α per matrix entry, for rebuilding the column index. Uncalibrated.
+    /// Adding a row learned inside conflict analysis to a column index during
+    /// the run: α per entry written, the row's own and those of the columns
+    /// moved or compacted to make room. Uncalibrated.
     pub const CUT_ADD_ROW_ALPHA: u64 = 2;
     /// Building the oracle's restricted LP: α per matrix entry and column
     /// read. Uncalibrated.

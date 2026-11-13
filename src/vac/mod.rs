@@ -42,7 +42,7 @@ use crate::rational::Rational;
 use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
-use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
+use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc};
 use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
@@ -1424,8 +1424,7 @@ pub fn vac_with_stats(
                                 });
                                 let c = ConstraintId(matrix.num_constraints() as u32);
                                 matrix.push_row(&row.terms, row.rhs, false);
-                                build_csc_into(var_index, matrix, nv);
-                                let entries = matrix.nnz() as u64;
+                                let entries = var_index.append_row(c, matrix.row(c));
                                 charge_span!(
                                     ticks,
                                     CUT_ADD_ROW_ALPHA * entries,
@@ -1438,9 +1437,11 @@ pub fn vac_with_stats(
                                 dir.grow_constraints(nc);
                                 conflict_buffers.grow_constraints(nc);
                                 // Its slack form, propagated by its own family.
+                                let mut form_added = false;
                                 if let Some(form) = cut_buffers.slack_form.take()
                                     && groups.add_slack_form(c, &form, matrix)
                                 {
+                                    form_added = true;
                                     stats.slack_rows.violated +=
                                         u64::from(cut_buffers.slack_violated);
                                     // The form reads its slacks' rows: a family
@@ -1452,8 +1453,11 @@ pub fn vac_with_stats(
                                             .filter(|&e| groups.is_owned(e)),
                                     );
                                 }
-                                groups.layout(nc, nv);
-                                queue = groups.new_queue();
+                                if groups.rows_added(nc, nv, form_added) {
+                                    queue = groups.new_queue();
+                                } else {
+                                    queue.clear();
+                                }
                                 // The new row propagates first in the next
                                 // pass, for the conflict it causes.
                                 queue.set_learned_last(propagation.learned_last, c.0);

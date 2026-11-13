@@ -34,11 +34,20 @@ pub struct ConstraintMatrix {
 }
 
 /// CSC index: for each 0/1 variable, which constraints contain it.
+///
+/// Each column lists its rows in increasing order. A built index stores its
+/// columns back to back with no spare room; [`append_row`](Self::append_row)
+/// adds a row after the existing ones by moving a full column to the end of
+/// the arrays with room to grow, and compacts once moved-out space exceeds
+/// the live entries.
 #[derive(Clone)]
 pub struct VariableIndex {
-    /// `col_start[j]..col_start[j+1]` is the range in `row_idx` for
-    /// variable `j`. Length = num_vars + 1.
-    col_start: Vec<u32>,
+    /// `col[j] = [start, end]`: the range in `row_idx` for variable `j`.
+    col: Vec<[u32; 2]>,
+    /// The end of the room reserved for each column, `≥ col[j][1]`. Empty
+    /// until the first [`append_row`](Self::append_row): a built index has
+    /// no spare room.
+    cap_end: Vec<u32>,
     /// Constraint indices for each entry.
     row_idx: Vec<u32>,
     /// Coefficient `a_{i,j}` for each entry, parallel to `row_idx`. Lets a
@@ -46,6 +55,8 @@ pub struct VariableIndex {
     /// constraints without re-scanning the CSR row (needed for incremental
     /// per-constraint slack maintenance, §1.1).
     coeff: Vec<i64>,
+    /// Entries left behind by moved columns.
+    garbage: usize,
 }
 
 /// A single constraint entry used as input to `build`.
@@ -77,9 +88,11 @@ pub fn build(
 /// `num_vars` must cover every variable index stored in `matrix`.
 pub fn build_csc(matrix: &ConstraintMatrix, num_vars: usize) -> VariableIndex {
     let mut csc = VariableIndex {
-        col_start: Vec::new(),
+        col: Vec::new(),
+        cap_end: Vec::new(),
         row_idx: Vec::new(),
         coeff: Vec::new(),
+        garbage: 0,
     };
     build_csc_into(&mut csc, matrix, num_vars);
     csc
@@ -101,13 +114,16 @@ pub fn build_csc_into(dst: &mut VariableIndex, matrix: &ConstraintMatrix, num_va
         col_count[j as usize] += 1;
     }
 
-    // Prefix sum to get col_start (reusing dst's buffer).
-    dst.col_start.clear();
-    dst.col_start.reserve(nv + 1);
-    dst.col_start.push(0u32);
+    // Prefix sum to get each column's range (reusing dst's buffer).
+    dst.col.clear();
+    dst.col.reserve(nv);
+    let mut next = 0u32;
     for &c in &col_count {
-        dst.col_start.push(dst.col_start.last().unwrap() + c);
+        dst.col.push([next, next + c]);
+        next += c;
     }
+    dst.cap_end.clear();
+    dst.garbage = 0;
 
     // Fill row_idx and the parallel coefficient array (reusing dst's buffers).
     let nnz = matrix.col_idx.len();
@@ -115,7 +131,7 @@ pub fn build_csc_into(dst: &mut VariableIndex, matrix: &ConstraintMatrix, num_va
     dst.row_idx.resize(nnz, 0u32);
     dst.coeff.clear();
     dst.coeff.resize(nnz, 0i64);
-    let mut fill_pos = dst.col_start[..nv].to_vec();
+    let mut fill_pos: Vec<u32> = dst.col.iter().map(|c| c[0]).collect();
 
     for i in 0..nc {
         let start = matrix.row_start[i] as usize;
@@ -196,30 +212,43 @@ impl ConstraintMatrix {
         self.rhs.clear();
         self.is_equality.clear();
         self.row_start.push(0);
-        let nc = original.num_constraints();
-        for i in 0..nc {
-            let c = ConstraintId(i as u32);
-            if removed.get(i).copied().unwrap_or(false) {
-                self.row_start.push(self.col_idx.len() as u32);
-                self.rhs.push(0);
-                self.is_equality.push(original.is_equality(c));
-                continue;
-            }
-            let mut rhs = original.rhs(c);
-            for (j, a) in original.row(c) {
-                match crisp.get(j.0 as usize).copied().flatten() {
-                    Some(true) => rhs -= a, // fold a·1 into the RHS
-                    Some(false) => {}       // a·0 = 0: drop the entry
-                    None => {
-                        self.col_idx.push(j.0);
-                        self.coeff.push(a);
-                    }
+        for i in 0..original.num_constraints() {
+            let removed = removed.get(i).copied().unwrap_or(false);
+            self.push_folded_row(original, ConstraintId(i as u32), crisp, removed);
+        }
+    }
+
+    /// Append row `c` of `original` folded as by
+    /// [`fold_below_wall_masked_into`](Self::fold_below_wall_masked_into):
+    /// empty with RHS 0 when `removed`, otherwise without the variables
+    /// `crisp` fixes, the ones at 1 moved into the RHS.
+    pub fn push_folded_row(
+        &mut self,
+        original: &ConstraintMatrix,
+        c: ConstraintId,
+        crisp: &[Option<bool>],
+        removed: bool,
+    ) {
+        if removed {
+            self.row_start.push(self.col_idx.len() as u32);
+            self.rhs.push(0);
+            self.is_equality.push(original.is_equality(c));
+            return;
+        }
+        let mut rhs = original.rhs(c);
+        for (j, a) in original.row(c) {
+            match crisp.get(j.0 as usize).copied().flatten() {
+                Some(true) => rhs -= a, // fold a·1 into the RHS
+                Some(false) => {}       // a·0 = 0: drop the entry
+                None => {
+                    self.col_idx.push(j.0);
+                    self.coeff.push(a);
                 }
             }
-            self.row_start.push(self.col_idx.len() as u32);
-            self.rhs.push(rhs);
-            self.is_equality.push(original.is_equality(c));
         }
+        self.row_start.push(self.col_idx.len() as u32);
+        self.rhs.push(rhs);
+        self.is_equality.push(original.is_equality(c));
     }
 
     /// Number of constraints.
@@ -269,36 +298,142 @@ impl ConstraintMatrix {
 impl VariableIndex {
     /// Number of variables indexed.
     pub fn num_vars(&self) -> usize {
-        self.col_start.len().saturating_sub(1)
+        self.col.len()
     }
 
-    /// Iterate over `ConstraintId`s that contain variable `j`.
+    /// Add row `c`, which must come after every row already indexed, with
+    /// its `(VarId, coeff)` entries. Each entry goes after the rows its
+    /// column already lists, so every column stays in increasing row order,
+    /// as [`build_csc`] would leave it. Returns the number of entries
+    /// written, counting those of the columns moved to make room.
+    pub fn append_row(
+        &mut self,
+        c: ConstraintId,
+        entries: impl Iterator<Item = (VarId, i64)>,
+    ) -> u64 {
+        if self.cap_end.is_empty() {
+            self.cap_end.extend(self.col.iter().map(|c| c[1]));
+        }
+        let mut written = 0u64;
+        for (j, a) in entries {
+            let j = j.0 as usize;
+            let [start, end] = self.col[j];
+            if end == self.cap_end[j] {
+                // Move the column to the end with room for as many again.
+                let len = (end - start) as usize;
+                let room = (2 * len).max(4);
+                let at = self.row_idx.len();
+                self.row_idx
+                    .extend_from_within(start as usize..end as usize);
+                self.coeff.extend_from_within(start as usize..end as usize);
+                self.row_idx.resize(at + room, 0);
+                self.coeff.resize(at + room, 0);
+                self.garbage += (self.cap_end[j] - start) as usize;
+                let at = u32::try_from(at).expect("CSC entries must fit in u32");
+                let cap = u32::try_from(at as usize + room).expect("CSC entries must fit in u32");
+                self.col[j] = [at, at + len as u32];
+                self.cap_end[j] = cap;
+                written += len as u64;
+            }
+            let e = self.col[j][1] as usize;
+            self.row_idx[e] = c.0;
+            self.coeff[e] = a;
+            self.col[j][1] += 1;
+            written += 1;
+        }
+        if self.garbage > self.row_idx.len() / 2 {
+            written += self.compact();
+        }
+        written
+    }
+
+    /// Store the columns back to back again, keeping the room each moved
+    /// column has. Returns the number of entries copied.
+    fn compact(&mut self) -> u64 {
+        let mut row_idx = Vec::with_capacity(self.row_idx.len() - self.garbage);
+        let mut coeff = Vec::with_capacity(row_idx.capacity());
+        for (j, span) in self.col.iter_mut().enumerate() {
+            let [start, end] = *span;
+            let at = row_idx.len();
+            row_idx.extend_from_slice(&self.row_idx[start as usize..end as usize]);
+            coeff.extend_from_slice(&self.coeff[start as usize..end as usize]);
+            let room = (self.cap_end[j] - end) as usize;
+            row_idx.resize(row_idx.len() + room, 0);
+            coeff.resize(coeff.len() + room, 0);
+            *span = [at as u32, (at + (end - start) as usize) as u32];
+            self.cap_end[j] = row_idx.len() as u32;
+        }
+        self.row_idx = row_idx;
+        self.coeff = coeff;
+        self.garbage = 0;
+        self.row_idx.len() as u64
+    }
+
     /// Number of constraints containing variable `j` (its column degree), in
     /// O(1). Fixing `j` costs O(degree) twice over — once to patch the slack of
     /// every affected row, once to re-enqueue them — so this is the item count
     /// for the column-indexed charge points.
+    #[inline]
     pub fn degree(&self, j: VarId) -> u64 {
-        let start = self.col_start[j.0 as usize];
-        let end = self.col_start[j.0 as usize + 1];
+        let [start, end] = self.col[j.0 as usize];
         (end - start) as u64
     }
 
+    /// Iterate over `ConstraintId`s that contain variable `j`.
+    #[inline]
     pub fn constraints_of(&self, j: VarId) -> impl Iterator<Item = ConstraintId> + '_ {
-        let start = self.col_start[j.0 as usize] as usize;
-        let end = self.col_start[j.0 as usize + 1] as usize;
-        (start..end).map(|k| ConstraintId(self.row_idx[k]))
+        let [start, end] = self.col[j.0 as usize];
+        self.row_idx[start as usize..end as usize]
+            .iter()
+            .map(|&i| ConstraintId(i))
     }
 
     /// Iterate over `(ConstraintId, coeff)` pairs for the constraints that
     /// contain variable `j`, where `coeff` is `a_{i,j}`. Used to apply the
     /// incremental slack delta to each affected constraint when `j` is
     /// fixed or unfixed (§1.1).
+    #[inline]
     pub fn constraints_of_with_coeff(
         &self,
         j: VarId,
     ) -> impl Iterator<Item = (ConstraintId, i64)> + '_ {
-        let start = self.col_start[j.0 as usize] as usize;
-        let end = self.col_start[j.0 as usize + 1] as usize;
-        (start..end).map(|k| (ConstraintId(self.row_idx[k]), self.coeff[k]))
+        let [start, end] = self.col[j.0 as usize];
+        let (start, end) = (start as usize, end as usize);
+        self.row_idx[start..end]
+            .iter()
+            .zip(&self.coeff[start..end])
+            .map(|(&i, &a)| (ConstraintId(i), a))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Appending rows one at a time gives the same columns as building the
+    /// index from the whole matrix, through moves and compactions.
+    #[test]
+    fn append_row_matches_build() {
+        let nv = 7;
+        let mut matrix = ConstraintMatrix::empty();
+        matrix.push_row(&[(VarId(0), 1), (VarId(3), 2)], 1, false);
+        matrix.push_row(&[(VarId(3), -1), (VarId(5), 4)], 0, true);
+        let mut csc = build_csc(&matrix, nv);
+        for k in 0..60u32 {
+            let terms: Vec<(VarId, i64)> = (0..nv as u32)
+                .filter(|j| (k * 7 + j * 3) % 5 < 2 || *j == 3)
+                .map(|j| (VarId(j), i64::from(k) - i64::from(j)))
+                .collect();
+            matrix.push_row(&terms, 0, false);
+            let c = ConstraintId(matrix.num_constraints() as u32 - 1);
+            csc.append_row(c, matrix.row(c));
+            let fresh = build_csc(&matrix, nv);
+            for j in 0..nv as u32 {
+                let got: Vec<_> = csc.constraints_of_with_coeff(VarId(j)).collect();
+                let want: Vec<_> = fresh.constraints_of_with_coeff(VarId(j)).collect();
+                assert_eq!(got, want, "column {j} after row {k}");
+                assert_eq!(csc.degree(VarId(j)), fresh.degree(VarId(j)));
+            }
+        }
     }
 }

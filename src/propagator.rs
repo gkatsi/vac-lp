@@ -558,6 +558,12 @@ pub struct Families {
     /// `0..rows_end`.
     first: Vec<u32>,
     rows_end: u32,
+    /// The rows `0..rows_end` has instances for: the rows laid out, and
+    /// room for rows learned later (see [`Propagators::rows_added`]).
+    row_capacity: usize,
+    /// Incremented by every layout, so that a holder of a queue can tell
+    /// whether the instances it was built over have moved.
+    generation: u64,
     num_props: usize,
     /// The family of each instance from `rows_end` on.
     kind: Vec<u8>,
@@ -608,8 +614,37 @@ impl Propagators {
     /// build the watch index over `num_vars` variables. Once per solve, before
     /// any queue is built.
     pub fn layout(&mut self, num_rows: usize, num_vars: usize) {
+        self.families.row_capacity = num_rows;
+        self.relayout(num_vars);
+    }
+
+    /// Take in rows learned up to `num_rows`, and, with `families_grew`, new
+    /// instances of some family. Lays the instances out again only when the
+    /// families grew or the rows outgrew the room left for them, which the
+    /// new layout makes an eighth of the rows: the rows come before the
+    /// families, so a row past the room moves every family's instances.
+    /// Returns whether it laid them out again.
+    pub fn rows_added(&mut self, num_rows: usize, num_vars: usize, families_grew: bool) -> bool {
         let f = &mut self.families;
-        let mut next = u32::try_from(ROW_PROPS * num_rows).expect("PropIds must fit in u32");
+        if num_rows > f.row_capacity {
+            f.row_capacity = num_rows + (num_rows / 8).max(64);
+        } else if !families_grew {
+            return false;
+        }
+        self.relayout(num_vars);
+        true
+    }
+
+    /// Changes whenever the instances are laid out again: a queue built
+    /// before then must be rebuilt.
+    pub fn layout_generation(&self) -> u64 {
+        self.families.generation
+    }
+
+    fn relayout(&mut self, num_vars: usize) {
+        let f = &mut self.families;
+        f.generation += 1;
+        let mut next = u32::try_from(ROW_PROPS * f.row_capacity).expect("PropIds must fit in u32");
         f.rows_end = next;
         f.kind.clear();
         for (k, (kind, first)) in f.kinds.iter_mut().zip(&mut f.first).enumerate() {
