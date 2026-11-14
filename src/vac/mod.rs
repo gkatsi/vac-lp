@@ -646,6 +646,10 @@ pub fn vac_with_stats(
         oracle: oracle_opts,
     } = opts;
     let knapsack_propagation = propagation.knapsack;
+    // Debug builds: check the rows' closure after every propagator run, not
+    // only at the end of each pass (`check_pass_closure`). Slow.
+    #[cfg(debug_assertions)]
+    let check_every_run = std::env::var_os("VACLP_CHECK_EVERY_RUN").is_some();
     let mut order = QueueOrder::new(&propagation);
     let mut nc = problem.matrix.num_constraints();
     let nv = problem.var_index.num_vars();
@@ -1079,7 +1083,25 @@ pub fn vac_with_stats(
                         p
                     }
                 };
+                // The propagator that ran last, and whether to check the rows
+                // after every run rather than at the end of the pass.
+                #[cfg(debug_assertions)]
+                let mut last_prop: Option<crate::queue::PropId> = None;
                 while conflict.is_none() {
+                    #[cfg(debug_assertions)]
+                    if check_every_run {
+                        check_pass_closure(
+                            current(&grown, problem).matrix,
+                            trail,
+                            rc,
+                            le_allowance,
+                            groups,
+                            &queue,
+                            None,
+                            None,
+                            pure_lp,
+                        );
+                    }
                     let Some(p) = dequeue(&mut queue, ticks).or_else(|| {
                         offer_knapsacks(
                             &mut knapsack_offers,
@@ -1098,6 +1120,10 @@ pub fn vac_with_stats(
                         break;
                     };
                     stats.ordinary_propagator_calls += 1;
+                    #[cfg(debug_assertions)]
+                    {
+                        last_prop = Some(p);
+                    }
                     if !groups.is_row_prop(p) {
                         let (families, watches) = groups.split();
                         let mut io = Io {
@@ -1196,8 +1222,21 @@ pub fn vac_with_stats(
 
                 drop(_propagation_scope);
                 #[cfg(debug_assertions)]
-                if conflict.is_none() && std::env::var_os("VACLP_CHECK_GROUP_CLOSURE").is_some() {
-                    groups.check_root_closure(trail, rc);
+                {
+                    if conflict.is_none() {
+                        groups.check_root_closure(trail, rc);
+                    }
+                    check_pass_closure(
+                        current(&grown, problem).matrix,
+                        trail,
+                        rc,
+                        le_allowance,
+                        groups,
+                        &queue,
+                        conflict.and(last_prop),
+                        conflict.map(|(c, _)| c),
+                        pure_lp,
+                    );
                 }
 
                 // Shadow validation (§1.1): the incrementally-maintained slack must

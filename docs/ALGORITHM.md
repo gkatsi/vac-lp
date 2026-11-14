@@ -776,27 +776,26 @@ the whole trail), and
 3. sweeps every row whose value is not 0, looking for a new support circularly
    from the old one when that tuple is removed, and fixes `x_{k,a}` to 0 when
    its row has none left (rule `SUPPORT`, explained), or reports an explained
-   conflict if it is already 1;
-4. when every value left has the same support `t` and no row is blocked, `t`
-   is the only tuple left: if a row of `t` has its value at 1, fixes `y_t` to 1
-   (rule `TUPLE_FIXED`, reason: that row, whose other tuples are all 0) and
-   applies step 1 to it.
+   conflict if it is already 1; in a row whose value is 1 and whose support
+   `t` is free, it looks for a second support, and when there is none fixes
+   `y_t` to 1 (rule `TUPLE_FIXED`, reason: that row, whose other tuples are all
+   0) and applies step 1 to it.
 
 A value is removed in step 3 only when all its tuples are already removed, so a
-run removes no tuple another row relies on, and one run is the cost function's
-fixpoint: the run ignores its own fixings. In the root closure every fixing is
+run removes no tuple another row relies on, and a tuple fixed to 1 there sets
+to 1 only values whose rows it then satisfies, so one run is the cost
+function's fixpoint: the run ignores its own fixings. A value fixed to 1 wakes
+the cost function, and so does one seeded to 1 at the start of a pass. In the root closure every fixing is
 recorded as bound consistency on its reason row, and a value with no support at
 1 is an undershoot of its row. A cost function whose positions lack the
 normalization rows `Σ_a x_{v,a} = 1` is propagated row by row: with them, the
 table deduces everything bound consistency on the marginalization rows deduces,
-and a debug build checks this after every root closure. Above the root, step 4
-changes no value (the normalization rows force them all); it names the one
-tuple left.
+and a debug build checks this after every root closure.
 
 The seeds change only for the variables an EPT step touches. The table keeps,
 in step with them, each row's support over the root closure and the seeds, the
 rows with no support, the tuples seeded to 1 and the rows whose value indicator
-is seeded to 0. A pass starts from these lists. No count of supports is kept.
+is seeded to 0 or to 1. A pass starts from these lists. No count of supports is kept.
 
 A support fixing is explained by the member row with weight `c_j` for the value
 indicator (whose coefficient is −1), followed by rows that cancel its tuples

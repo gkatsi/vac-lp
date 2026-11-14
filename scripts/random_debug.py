@@ -27,7 +27,10 @@ tick budget (--ticks). A run fails when it
   - reports a lower bound above the integer optimum, found by enumeration;
   - reports the instance infeasible when an assignment satisfies it.
 
-Running out of ticks is not a failure. Without an upper bound VAC cannot stop
+Every run sets VACLP_CHECK_EVERY_RUN, so a debug build checks after each
+propagator run, not only at the end of each pass, that no row is left with a
+conflict or a forcing that propagation missed (`--no-check-every-run` keeps
+the end-of-pass check only). Running out of ticks is not a failure. Without an upper bound VAC cannot stop
 on every infeasible LP: its propagation detects integer infeasibility, not LP
 infeasibility, and where it cannot refute the instance the dual is unbounded
 (as under --pure-lp, which skips the propagation at the root). The solver
@@ -168,12 +171,12 @@ def optimum(obj, rows):
     return best
 
 
-def check(binary, flags, path, opt, ticks, timeout):
+def check(binary, flags, path, opt, ticks, timeout, env):
     """None when the run is fine, else a one-line description of the failure."""
     cmd = [binary, "--quiet", "--output-format", "json", "--tick-budget", str(ticks),
            *flags, path]
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return f"timeout after {timeout}s", ""
     if p.returncode != 0:
@@ -207,7 +210,12 @@ def main():
                     help="extra flags appended to every configuration")
     ap.add_argument("--clausal", action="store_true",
                     help="generate instances made mostly of clauses")
+    ap.add_argument("--no-check-every-run", action="store_true",
+                    help="check for missed propagation at the end of each pass only")
     opts = ap.parse_args()
+    env = dict(os.environ)
+    if not opts.no_check_every_run:
+        env["VACLP_CHECK_EVERY_RUN"] = "1"
 
     for b in opts.binary:
         v = subprocess.run([b, "--version"], capture_output=True, text=True).stdout.strip()
@@ -230,7 +238,7 @@ def main():
                     flags = [str(opt + 1) if f == "UB" else f for f in flags]
                 flags = list(flags) + opts.flags.split()
                 runs += 1
-                what, stderr = check(b, flags, path, opt, opts.ticks, opts.timeout)
+                what, stderr = check(b, flags, path, opt, opts.ticks, opts.timeout, env)
                 if what is None:
                     continue
                 failures += 1

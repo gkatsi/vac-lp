@@ -10964,3 +10964,95 @@ VeriPB −77689.
 The review's unfetched runs (`mpcuts-20261113-222145`,
 `mse18cuts-20261113-222225`) were fetched and analysed the same day; the
 runs above replace their MSE18 numbers.
+
+## A check for missed propagation (2026-11-14)
+
+The review of the watched-propagation branch asked for an independent check
+after every missed-propagation bug of the cut fixes and the tuple literals
+had been found through a moved bound or a lost conflict. Built in debug
+builds (`src/vac/closure.rs`, `check_row_closure`): every unblocked row,
+input or learned, whoever propagates it, is recomputed from scratch in i128
+from the trail, the slack bounds and the `≤` allowances, and must be
+satisfiable with no free variable forced. Variables a table keeps off the
+trail take their value from their causes (0 once one value is 0, 1 once all
+are 1). A row is skipped while its propagation is pending: a side queued,
+the row a conflict cut short, a row of a family with an instance queued or
+cut short, and under `--pure-lp` a row no fixing has touched (as the
+`called_quiet` assertion already does). It runs at the end of every pass,
+conflict or not, and of the root closure; `VACLP_CHECK_EVERY_RUN` also runs
+it before every propagator run. Fault injection (dropping the `≥`-side
+forcings of rows ≡ 0 mod 7) is caught on domset and pb06.
+
+**What it found** (all fixed; four solver bugs, one check refinement):
+
+1. *Learned rows and the root closure.* An incremental extension of the
+   root closure woke only the rows of the new fixings, so learned rows
+   folded in after the last rebuild were never run against the closure, and
+   a rebuild and an extension reached different closures. The extension now
+   also enqueues the rows added since the closure was last built or
+   extended. Found under `--wcsp-ub --cut-mode always`.
+2. *Pure LP with watched clauses.* Under `--pure-lp` the clause family's
+   first run fell in a working pass, where its initial rewatch rebuilt the
+   base from propagated literals: a clause unit at the base was lost for
+   later passes. `rebuild_base` now resets the initial state.
+3. *A learned row the fold empties.* A cut over closure literals only (here
+   the parity refutation `x3 ≥ 2` with `x3` fixed by the closure) folds to
+   `0 ≥ 1`, and the enqueue scan dropped empty folded rows unread, so under
+   `--cut-mode retry` or `level` the conflict was never seen. An empty row
+   the closure violates is now enqueued; the run stops infeasible, and
+   VeriPB verifies the refutation in all three cut modes.
+4. *Tables: the only tuple left in a row at 1.* Bound consistency on a
+   member row whose value is 1 fixes its only remaining tuple to 1. Tables
+   that do not derive liveness did so only when one tuple supported every
+   value left (old step 4), and a value fixed to 1 woke a table only in the
+   root closure, so `--no-binary-tables` missed it (the table family's own
+   check, `VACLP_CHECK_GROUP_CLOSURE`, failed on the committed code too).
+   The support sweep now tests, for a row at 1 whose support is free,
+   whether a second support exists, and fixes the support to 1
+   (`RULE_TUPLE_FIXED`, whose replay already did exactly this) then its
+   values; it subsumes old step 4, which is removed. A value fixed to 1
+   wakes its table, and a value seeded to 1 schedules it at the start of a
+   pass. Tables that derive liveness are unchanged.
+5. *Check refinement.* A table that derives liveness leaves the only tuple
+   left in a row to the normalization rows, so between two propagator runs
+   it is legitimately not yet implied; while row propagators are queued,
+   the per-run check does not report a forcing of a variable kept off the
+   trail.
+
+The table family's own end-of-pass check, behind `VACLP_CHECK_GROUP_CLOSURE`
+until now, runs in every debug build: the test suite passes with it.
+
+**Validation.** `random_debug.py` now sets `VACLP_CHECK_EVERY_RUN` for every
+run (`--no-check-every-run` to turn it off), so the scheduled soak runs the
+per-run check. Seeds 7002 and 7003 (clausal), 900 s each: 377 938 and
+375 262 runs, 0 failures. 2000 random WCSPs × 11 configurations with both
+checks: 0 failures. VeriPB on 150 of them × 3 configurations: 450/450
+verified (`RULE_TUPLE_FIXED` fires in 30 of the 150). Both test suites,
+both regression manifests and the oracle smoke pass unchanged: no pinned
+bound moved.
+
+**Cost on WCSP:** cluster job 3355565
+(`experiments/2026-11-14-table-last-tuple`, `analyze.py`): the 168
+instances of 2026-11-13, 3·10^10 ticks, against 1c79902e on the same node.
+The diff holds fixes 1–4: with cuts off only the table rule (4) can move a
+bound or a tick count; with cuts on, fixes 1 and 3 (learned rows) can too,
+so the table rule is judged from the cuts-off pairs. Ratios are geometric
+means over instances where both converge.
+
+| pair | bound up / down / same | ticks | iterations |
+|---|---|---:|---:|
+| default (`d`/`db`) | 0 / 0 / 168 | 1.000 | 1.000 |
+| B2, no derived liveness (`dB2`/`dB2b`) | 5 / 5 / 158 | 1.022 | 1.018 |
+| cuts (`c`/`cb`) | 0 / 0 / 167 | 1.000 | 1.000 |
+| cuts, B2 (`cB2`/`cB2b`) | 12 / 14 / 142 | 1.010 | 1.004 |
+
+In the default configuration every group derives liveness above the root,
+so the rule changes nothing: same bounds, ticks and iterations on every
+instance. Without derived liveness it moves 10 bounds (another fixpoint,
+5 up and 5 down, 7 of them on Linkage, whose ticks follow its iterations,
+1.13 and 1.14); ticks per iteration rise 0.4%. The cluster's wall-time
+ratio read 1.14 in the default pair although the work was identical; on
+three of its instances (berrichon1, gm144, SPOT5 1407) the two static
+binaries take the same cycles locally (`perf stat`, pinned to a P-core,
+±2%, either order), so that reading is the node, not the code. As the user
+expected, the rule is rare enough to cost nothing measurable.

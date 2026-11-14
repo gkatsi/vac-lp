@@ -248,6 +248,9 @@ pub(super) struct RootClosureCache {
     /// Rows joined the matrix during the run (§9.5): the next pass refolds the
     /// working matrix and rebuilds every slack.
     pub(super) rows_added: bool,
+    /// The rows of the working matrix the root closure was last built or
+    /// extended over; rows past it are enqueued by the next extension.
+    closure_rows: usize,
     /// A group propagator gave rows back (see [`Self::release_row`]): the
     /// next pass refolds the whole working matrix.
     pub(super) rows_released: bool,
@@ -462,6 +465,7 @@ impl RootClosureCache {
             le_suppressed: false,
             pure_lp,
             rows_added: false,
+            closure_rows: 0,
             rows_released: false,
             le_fresh: 0,
             buckets: MagnitudeBuckets::default(),
@@ -589,6 +593,7 @@ impl RootClosureCache {
             }
             self.valid = true;
             self.rc_fixed_len = rc_fixed.len();
+            self.closure_rows = self.folded_matrix.num_constraints();
             self.trail.reset_from(&self.root_trail);
             self.root_len = self.trail.len();
             self.virtual_end = self.root_len;
@@ -608,6 +613,7 @@ impl RootClosureCache {
                 rc,
                 ticks,
                 &rc_fixed[self.rc_fixed_len..],
+                self.closure_rows,
                 &mut self.root_trail,
                 &mut self.root_slack,
                 &mut self.queue,
@@ -616,6 +622,7 @@ impl RootClosureCache {
             )
             .is_some();
             self.rc_fixed_len = rc_fixed.len();
+            self.closure_rows = self.folded_matrix.num_constraints();
             let mut patched: u64 = 0;
             for (j, v) in self.root_trail.entries_from(prev_root_len) {
                 crisp_set[j.0 as usize] = Some(v);
@@ -1521,6 +1528,13 @@ impl RootClosureCache {
                         quiet.pending.remove(c_idx);
                     }
                 } else {
+                    // A row the fold emptied is a constant: one the closure
+                    // violates (a learned row over closure literals) is a
+                    // conflict that no fixing will wake.
+                    let residual = root_slack.residual(c_id);
+                    if residual > 0 || residual < 0 && folded_matrix.is_equality(c_id) {
+                        enqueue_bc(queue, c_id);
+                    }
                     quiet.pending.remove(c_idx);
                 }
                 // A `≤` side can be violated by the closure alone,

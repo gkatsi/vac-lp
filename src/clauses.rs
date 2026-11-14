@@ -776,6 +776,11 @@ impl PropagatorKind for WatchedClauses {
     fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
         crate::trace_scope!("clause_base");
         let searched = self.rewatch_all(|j| base_value(root_trail, seeds, j));
+        // The watches are chosen afresh against the base. Without a root
+        // closure (pure LP) the first run is a working pass, whose trail
+        // holds propagated literals: choosing them again there would leave
+        // out of `pending_base` a clause those literals satisfy.
+        self.init = false;
         crate::charge_span!(
             ticks,
             CLAUSE_BASE_ALPHA * searched,

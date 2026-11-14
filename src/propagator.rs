@@ -734,6 +734,28 @@ impl Propagators {
         p.0 < self.families.rows_end
     }
 
+    /// The family of non-row instance `p`.
+    pub fn family_of_prop(&self, p: PropId) -> u8 {
+        self.families.family_of(p) as u8
+    }
+
+    /// Debug checks: which families have an instance queued, one entry per
+    /// family in `out`; returns the number of family instances queued.
+    /// Linear in the number of instances.
+    pub fn pending_families(&self, queue: &PropQueue, out: &mut Vec<bool>) -> usize {
+        let f = &self.families;
+        out.clear();
+        out.resize(f.kinds.len(), false);
+        let mut queued = 0;
+        for p in f.rows_end..f.num_props as u32 {
+            if queue.contains(PropId(p)) {
+                out[f.family_of(PropId(p))] = true;
+                queued += 1;
+            }
+        }
+        queued
+    }
+
     /// The families, and the watch index to build their [`Io`] with.
     #[inline]
     pub fn split(&mut self) -> (&mut Families, &WatchIndex) {

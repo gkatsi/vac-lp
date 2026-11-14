@@ -28,15 +28,14 @@
 //! 3. sweeps every row, and fixes a value indicator to 0 when its row has no
 //!    support left ([`RULE_SUPPORT`], explained; reason: the row plus, for each
 //!    tuple removed above the root, the reason row of its removal, so that the
-//!    tuples cancel);
-//! 4. when every value left has the same support, which is then the only
-//!    tuple left, fixes it to 1 through a row whose value is 1
-//!    ([`RULE_TUPLE_FIXED`]; reason: that row, whose other tuples are 0), and
-//!    applies step 1 to it.
+//!    tuples cancel), and fixes to 1 the only tuple left in a row whose value
+//!    is 1 ([`RULE_TUPLE_FIXED`]; reason: that row, whose other tuples are 0),
+//!    applying step 1 to it.
 //!
-//! Step 3 removes a value only when all its tuples are already removed, so one
-//! run is the group's fixpoint, and the group ignores its own fixings while it
-//! runs. In the root closure every fixing is recorded as bound consistency on
+//! Step 3 removes a value only when all its tuples are already removed, and a
+//! tuple it fixes to 1 sets to 1 only values whose rows it then satisfies, so
+//! one run is the group's fixpoint, and the group ignores its own fixings while
+//! it runs. In the root closure every fixing is recorded as bound consistency on
 //! its reason row. Together with the normalization rows `Σ_a x_{v,a} = 1`,
 //! which the solver requires of a group, these rules deduce everything bound
 //! consistency on the marginalization rows deduces; a debug build checks it
@@ -56,7 +55,7 @@
 //! **Base.** The virtual seeds change only for the variables an EPT step
 //! touches, so the group keeps, in step with them, each row's support over the
 //! seeds alone, the rows with none, the tuples seeded to 1 and the rows whose
-//! value indicator is seeded to 0. A pass starts from these lists rather than
+//! value indicator is seeded to 0 or to 1. A pass starts from these lists rather than
 //! from the seeds.
 //!
 //! The member rows are removed from the working matrix that the row-by-row
@@ -1211,9 +1210,9 @@ impl TableGroups {
     /// - a value indicator fixed to 0 is recorded (above the root, a group that
     ///   derives liveness only wakes, since its sweep reads the value, unless
     ///   the row lists observed tuples to fix to 0);
-    /// - a value indicator fixed to 1 wakes the group in the root closure,
-    ///   where it may leave a single tuple to fix to 1, and above the root a
-    ///   group that derives liveness when its row lists observed tuples.
+    /// - a value indicator fixed to 1 wakes the group, since its row may have
+    ///   a single tuple left to fix to 1; above the root, a group that derives
+    ///   liveness only when its row lists observed tuples.
     #[inline]
     fn notify(&mut self, j: VarId, value: bool, watches: &[Watch], queue: &mut PropQueue) {
         // A domain mask follows every removal, the running group's own
@@ -1239,9 +1238,9 @@ impl TableGroups {
                 if self.root_mode || !self.group_derived[g as usize] || self.has_observed(w.data) {
                     self.pending[g as usize].push(w.data);
                 }
-            } else if self.root_mode {
+            } else if self.root_mode || !self.group_derived[g as usize] {
                 self.enqueue_group(g, queue);
-            } else if self.group_derived[g as usize] && self.has_observed(w.data) {
+            } else if self.has_observed(w.data) {
                 self.enqueue_group(g, queue);
                 self.pending[g as usize].push(w.data | ONE_BIT);
             }
@@ -1317,7 +1316,10 @@ impl TableGroups {
 
     /// Start a working propagation pass on `trail`, which holds the root
     /// closure and the virtual seeds. Schedules the groups whose base lists a
-    /// row without tuples, a tuple seeded to 1 or a value indicator seeded to 0.
+    /// row without tuples, a tuple seeded to 1 or a value indicator seeded to 0,
+    /// and those with a value indicator seeded to 1, which may leave its row a
+    /// single tuple (in a group that derives liveness, only a row listing
+    /// observed tuples).
     fn begin_pass(&mut self, trail: &Trail, ticks: &mut TickCounter, queue: &mut PropQueue) {
         crate::trace_scope!("table_begin_pass");
         self.reset_events();
@@ -1349,14 +1351,17 @@ impl TableGroups {
                 in_seed[r as usize] = keep;
                 keep
             });
-            // Rows at 1 call for a pass only when they list observed tuples.
+            // Rows at 1 call for a pass, in a group that derives liveness only
+            // when they list observed tuples.
             listed += self.seed_one_rows[g].len() as u64;
             let (in_seed_one, observed_head) = (&mut self.in_seed_one, &self.observed_head);
             let mut observed = false;
+            let any_row = !self.group_derived[g];
             self.seed_one_rows.retain(g, |&r| {
                 let keep = trail.value(row_value_var[r as usize]) == Some(true);
                 in_seed_one[r as usize] = keep;
-                observed |= keep && observed_head.get(r as usize).is_some_and(|&h| h != NONE);
+                observed |=
+                    keep && (any_row || observed_head.get(r as usize).is_some_and(|&h| h != NONE));
                 keep
             });
             if !self.zero_rows[g].is_empty()
@@ -1495,19 +1500,16 @@ impl TableGroups {
             }
         }
 
-        // 3. One sweep over the rows: a value with no tuple left is fixed to 0.
-        //    `single` stays true while every value left has the same support.
+        // 3. One sweep over the rows: a value with no tuple left is fixed to 0,
+        //    and the only tuple left in a row whose value is 1 is fixed to 1,
+        //    then its values. Those values' rows then hold a tuple at 1, so
+        //    the rows already swept need no second look.
         let rows = self.group_rows(g);
         let visited = rows.len() as u64;
         let mut tested: u64 = 0;
-        let mut single = true;
-        let mut last = NONE;
         let mut result = Ok(());
         for r in rows.map(|r| r as u32) {
             if self.blocked(io.rc, r) {
-                // A blocked row removes no tuple, so a tuple left may not be
-                // the only one.
-                single = false;
                 continue;
             }
             let ri = r as usize;
@@ -1541,10 +1543,17 @@ impl TableGroups {
                 self.support[ri] = s;
             }
             let t = self.entry_tuple[s as usize];
-            if last != NONE && t != last {
-                single = false;
+            if v == Some(true)
+                && io.trail.value(self.tuple_var[t as usize]).is_none()
+                && self.find_support(r, s, io.trail, &mut tested) == NONE
+            {
+                let end = io.trail_end();
+                self.force(io, self.tuple_var[t as usize], true, r, TUPLE_FIXED, end);
+                if let Err(conflict) = self.fix_tuple_values(t, io) {
+                    result = Err(conflict);
+                    break;
+                }
             }
-            last = t;
         }
         charge_span!(
             io.ticks,
@@ -1560,29 +1569,6 @@ impl TableGroups {
         );
         result?;
 
-        // 4. A tuple that supports every value left is the only tuple left: fix
-        //    it to 1 through a row whose value is already 1, then its values.
-        if single && last != NONE && io.trail.value(self.tuple_var[last as usize]).is_none() {
-            let reason = self
-                .tuple_entry_range(last)
-                .map(|i| self.links.entry_row[self.links.tuple_entries[i] as usize])
-                .find(|&r| io.trail.value(self.links.row_value_var[r as usize]) == Some(true));
-            if let Some(r) = reason {
-                debug_assert!(
-                    self.row_entries(r)
-                        .filter(|&e| self.entry_tuple[e] != last)
-                        .all(
-                            |e| io.trail.value(self.tuple_var[self.entry_tuple[e] as usize])
-                                == Some(false)
-                        ),
-                    "a tuple of C{} other than the last is not removed",
-                    self.links.row_constraint[r as usize].0
-                );
-                let end = io.trail_end();
-                self.force(io, self.tuple_var[last as usize], true, r, TUPLE_FIXED, end);
-                self.fix_tuple_values(last, io)?;
-            }
-        }
         Ok(())
     }
 
@@ -1935,7 +1921,7 @@ impl TableGroups {
                 self.in_seed[ri] = true;
                 self.seed_rows.push(self.row_group[ri] as usize, r);
                 self.list_group(self.row_group[ri]);
-            } else if seed == SEED_ONE && self.group_derived[self.row_group[ri] as usize] {
+            } else if seed == SEED_ONE {
                 self.in_seed_one[ri] = true;
                 self.seed_one_rows.push(self.row_group[ri] as usize, r);
                 self.list_group(self.row_group[ri]);
@@ -2044,9 +2030,6 @@ impl TableGroups {
                 for i in rows {
                     let r = self.value_rows[i];
                     let g = self.row_group[r as usize];
-                    if !self.group_derived[g as usize] {
-                        continue;
-                    }
                     touched += 1;
                     if !self.in_seed_one[r as usize] {
                         self.in_seed_one[r as usize] = true;

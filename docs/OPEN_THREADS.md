@@ -70,16 +70,10 @@ Other queues, not repeated here:
   conflicts?) and whether a cheaper perturbation gives the same.
 
 ### A check for missed propagation
-- **Status:** not built (2026-11-13). Every missed-propagation bug of the
-  cut fixes and of the tuple literals was found through a moved bound or a
-  lost conflict (`NOTEBOOK.md`, "Review of the watched-propagation branch",
-  for what they share). The closure check (`VACLP_CHECK_GROUP_CLOSURE`) runs
-  only on passes that end without a conflict and does not cover learned rows
-  over tuple literals.
-- **Next:** the witness check of `NOTEBOOK.md`, "Watched clauses" (each
-  propagator gives, for each value of each unfixed variable, a witness that
-  an independent routine checks), in debug builds, wired into the soaks; and
-  pass `--watched-clauses` in one soak configuration.
+- **Status:** built (2026-11-14), in debug builds and in the soak
+  (`NOTEBOOK.md`, "A check for missed propagation").
+- **Next:** the check does not cover the knapsack step's reduced-cost
+  fixings, which are not bound consistency.
 
 ### Fixpoint nesting: a cheaper detection
 - **Status:** idea. A smaller share of the ticks does not help
