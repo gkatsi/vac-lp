@@ -24,8 +24,11 @@ Other queues, not repeated here:
   with a positive multiplier left.
 
 ### Watched clauses
-- **Status:** built, branch `watched-propagation` (`--watched-clauses`,
-  experimental, default off); `NOTEBOOK.md`, "Watched clauses". 0.26× time
+- **Status:** the default since 2026-11-14 (`--no-watched-clauses` turns
+  it off): on MaxSAT 2018 at the committed code, 0.68× time per iteration at
+  equal bounds, bounds 255 up / 181 down (`NOTEBOOK.md`, "Near and watched
+  clauses as the default"). Built on branch `watched-propagation`;
+  `NOTEBOOK.md`, "Watched clauses". 0.26× time
   on MaxSAT 2024, 0.58× on PB25; bounds move both ways. Under
   `--cut-mode always`, with clauses released to the rows when a learned slack
   form reads them: 0.63× / 0.72×, bounds still move both ways. `CLAUSE_*`
@@ -40,12 +43,31 @@ Other queues, not repeated here:
   iteration) on MaxSAT, 0.83× / 0.85× under cuts. The sweeps predate the
   calibration and the cut fixes. On ebay a third of the watched run is the
   `≤` index rebuilt and rechecked at every pass.
-- **Next, in order:** keep the `≤` index across passes and patch it from the
-  rows a step touches; build the enqueue test for counting on main
-  (`PERF_FINDINGS.md` §8) so that watches are compared with a tuned baseline;
-  rerun the sweep on the committed code, with time per iteration and the
-  equal-bound subset; then decide on the default. Also: `--knapsack` with
-  watched clauses drops the knapsack level on owned clauses without saying so.
+- **Next:** keep the `≤` index across passes and patch it from the rows a
+  step touches; build the enqueue test for counting (`PERF_FINDINGS.md` §8),
+  which also speeds up the rows that are not clauses, and compare watches
+  against it; rerun PB25 and MaxSAT 2024 on the committed code (only MSE18
+  was rerun). Also: `--knapsack` with watched clauses drops the knapsack
+  level on owned clauses without saying so.
+
+### The interior step rule under cuts
+- **Status:** measured, open (2026-11-14). Near is the default again; under
+  `--cut-mode always` on MaxSAT 2018, `--step-rule interior` ends higher on
+  157 instances (median +2.8%, integer bound up on 133) and lower on 88,
+  at 1.27× ticks (geometric mean). The gains come from a few families at
+  4–12× the ticks: spot5 21 / 1, af 21 / 2, auc 15 / 0, css 11 / 0,
+  kbtree 8 / 0. Near converges there, so these are other fixpoints.
+  Without cuts the two rules are even. On cluster expansion interior lets
+  F∅IC creep (35 passes, a lower bound, 10–60× the ticks).
+- **Evidence:** `NOTEBOOK.md`, "Near and watched clauses as the default";
+  `experiments/2026-11-14-mse18-watched/interior-gain.py`.
+- **Next:** split the rule (`--step-rule interior-directions` /
+  `interior-rows`) on spot5, auc, kbtree and af under cuts. On IS17 the
+  row part loses the bound and the direction part only costs ticks; if the
+  direction part carries the cut-mode gains, interior directions with cuts
+  is a candidate default for cut mode. Otherwise find what the midpoint
+  gives the learned rows (fewer reduced costs at exactly zero, hence other
+  conflicts?) and whether a cheaper perturbation gives the same.
 
 ### A check for missed propagation
 - **Status:** not built (2026-11-13). Every missed-propagation bug of the
@@ -100,6 +122,13 @@ Other queues, not repeated here:
   to 553.47 (VeriPB-verified). `NOTEBOOK.md`, "The oracle and the restart
   budget".
 - **Open:**
+  - HiGHS time per priced unit still varies with the dual state: under the
+    near/watched default (2026-11-14) the oracle smoke row ba-rdc4-fibo takes
+    449 s for 3·10^9 ticks (95 % the oracle's, `HEkkDualRow::choosePossible`
+    and `chooseFinal` lead the profile) against 73 s with
+    `--no-watched-clauses`, at about the same iteration count: each
+    iteration costs 6× more, consistent with dual degeneracy (not checked).
+    The row now runs at 1.5·10^9 ticks (55 s, 3 oracle steps).
   - The restart cap (5 × the first run) stops oracle runs that still gain:
     mitre reaches −67 636 capped and 4 912 uncapped (LP optimum 7 652), in
     2.4·10^10 ticks of which 97 % are the oracle's.

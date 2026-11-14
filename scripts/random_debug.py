@@ -68,6 +68,8 @@ CONFIGS = [
     ["--queue-adaptive"],
     ["--pure-lp", "--verify-dual"],
     ["--step-rule", "interior"],
+    ["--no-watched-clauses"],
+    ["--no-watched-clauses", "--cut-mode", "always", "--step-rule", "interior"],
     ["--perturb-each-level", "100"],
     ["--perturb-on-stall", "6", "--perturb-average"],
     ["--perturb-on-stall", "6", "--perturb-mode", "both", "--perturb-average", "--cut-mode", "always"],
@@ -86,6 +88,7 @@ CONFIGS = [
     # strictly better than the incumbent: reduced-cost fixing runs, and a
     # bound above the optimum or an infeasible verdict is still wrong.
     ["--upper-bound", "UB"],
+    ["--upper-bound", "UB", "--no-watched-clauses"],
     ["--upper-bound", "UB", "--step-rule", "interior"],
     ["--upper-bound", "UB", "--step-rule", "random", "--perturb-on-stall", "3"],
     ["--upper-bound", "UB", "--perturb-each-level", "100"],

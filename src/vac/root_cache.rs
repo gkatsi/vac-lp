@@ -198,6 +198,10 @@ pub(super) struct RootClosureCache {
     /// Virtual decisions changed by the previous projection and awaiting a
     /// sparse update of the persistent working-trail segment.
     pub(super) virtual_changes: Vec<VarId>,
+    /// Set when θ was lowered by a patch: the next installation of the seed
+    /// segment puts it in variable order, as a rebuild would, so that
+    /// lowering by a patch follows the rebuild's trajectory.
+    pub(super) virtual_sort: bool,
     /// The decisions the last patch changed, with their previous value, for the
     /// group propagators' base.
     pub(super) group_changes: Vec<(VarId, i8)>,
@@ -442,6 +446,7 @@ impl RootClosureCache {
             slack_matches_vbase: false,
             seed_value: vec![0i8; num_vars],
             virtual_changes: Vec::new(),
+            virtual_sort: false,
             group_changes: Vec::new(),
             vbase_slack: ConstraintSlack::new(&folded_matrix),
             seeded_rows: FixedBitSet::new(),
@@ -977,7 +982,19 @@ impl RootClosureCache {
                 "virtual_seeds_apply",
                 items = applied
             );
+            if self.virtual_sort {
+                crate::trace_scope!("virtual_seeds_sort");
+                self.trail.sort_virtual(self.root_len, self.virtual_end);
+                let sorted = (self.virtual_end - self.root_len) as u64;
+                charge_span!(
+                    ticks,
+                    sorted * VSEED_SORT_ALPHA,
+                    "virtual_seeds_sort",
+                    items = sorted
+                );
+            }
         }
+        self.virtual_sort = false;
 
         #[cfg(debug_assertions)]
         self.assert_virtual_trail_matches_seeds();
@@ -1244,6 +1261,7 @@ impl RootClosureCache {
         groups.relist_base(&self.root_trail, &self.seed_value, ticks);
         self.rebuild_le_allowance(rc, theta, ticks);
         self.vbase_theta = Some(theta);
+        self.virtual_sort = true;
     }
 
     /// Patch the seed base for the variables an EPT step dirtied. An EPT changes

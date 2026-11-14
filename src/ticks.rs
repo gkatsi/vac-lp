@@ -293,6 +293,10 @@ pub mod costs {
     /// the keys, a sequential read and a push. Fitted 1.5 ns/column
     /// (2026-11-11).
     pub const BUCKET_RELIST_ALPHA: u64 = 2;
+    /// Seed segment put back in variable order after θ is lowered by a
+    /// patch: α per entry (a sort of small integers and a position write).
+    /// Uncalibrated.
+    pub const VSEED_SORT_ALPHA: u64 = 4;
     /// Perturbation: α per row scanned for a nonzero multiplier. Not fitted.
     pub const PERTURB_SCAN_ALPHA: u64 = 2;
     /// Perturbation: α per nonzero of a row whose multiplier is moved, an

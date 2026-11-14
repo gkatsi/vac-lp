@@ -848,7 +848,7 @@ impl Solver {
             table_declared_rows: HashSet::new(),
             var_degree: Vec::new(),
             table_propagation: true,
-            watched_clauses: false,
+            watched_clauses: true,
             table_options: TableOptions::default(),
             nested_rows: Some(DetectLimits::default()),
         }
@@ -976,7 +976,7 @@ impl Solver {
             table_declared_rows: HashSet::new(),
             var_degree,
             table_propagation: true,
-            watched_clauses: false,
+            watched_clauses: true,
             table_options: TableOptions::default(),
             nested_rows: Some(DetectLimits::default()),
         }
@@ -1242,8 +1242,8 @@ impl Solver {
     /// so propagated has no `≤` side, and a learned row's slack form over it
     /// is not propagated.
     ///
-    /// *Experimental*, off by default (`--watched-clauses`).
-    /// docs/WATCHED_PROPAGATION_PLAN.md.
+    /// On by default; *Ablation*: `--no-watched-clauses`. docs/NOTEBOOK.md,
+    /// "Watched clauses" and "Near and watched clauses as the default".
     pub fn set_watched_clauses(&mut self, enabled: bool) {
         self.watched_clauses = enabled;
     }

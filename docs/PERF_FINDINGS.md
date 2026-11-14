@@ -237,7 +237,9 @@ knapsack filter, the `<=` side, the per-pass enqueue scan).
 `WATCHED_PROPAGATION_PLAN.md` has the plan, the papers' proposals in more
 detail, and what bounds on slack variables need from a watched clause.
 
-**Built, 11 November 2026** (`--watched-clauses`, default off; `NOTEBOOK.md`,
+**Built, 11 November 2026; the default since 14 November** (0.68× time per
+iteration at equal bounds on MaxSAT 2018, `NOTEBOOK.md`, "Near and watched
+clauses as the default"; `--no-watched-clauses` turns it off; `NOTEBOOK.md`,
 "Watched clauses"): both sides of every clause watched or counted by a
 family. On PB25 and MaxSAT 2024 at 3·10^10 ticks the converged runs take
 0.26× (MaxSAT) and 0.58× (PB25) of the default's time in total; bounds move
@@ -267,8 +269,9 @@ the closure, hence the bounds, unchanged:
 - **The `≤` index of the clause family** kept across passes
   (`OPEN_THREADS.md`, "Watched clauses"): a third of the watched run on ebay.
 
-Build the first on main before deciding whether watched clauses become the
-default: it is the baseline they should be compared with.
+Watched clauses became the default before this was built (2026-11-14);
+build the first anyway: it applies to every row kind, and it is the
+baseline the watches should be compared with.
 
 ## 9. Knapsack step — off by default, with a trigger
 

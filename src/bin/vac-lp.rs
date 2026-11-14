@@ -29,7 +29,7 @@
 //!   --perturb-each-level <p> At the end of every theta level, the random move by at most theta, up to a loss of p% of theta
 //!   --queue-random-pick    In the varied order, pop a random row of the lowest level each time
 //!   --queue-adaptive       Choose the default or the varied order each pass, by bound per tick
-//!   --watched-clauses      Experimental: propagate clauses with two watched literals (no <= side)
+//!   --no-watched-clauses   Ablation: propagate clauses by running sums, not two watched literals
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
@@ -73,7 +73,7 @@
 //!   --print-non01-vars     Print the names of variables with normalized bounds
 //!   --clamp                Add missing bounds and restrict wider bounds to [0,1]
 //!   --refine-max-exp <N>   Dyadic finest-step exponent cap E (default: 30)
-//!   --step-rule <R>        interior (default), near, first or random: where a step stops
+//!   --step-rule <R>        near (default), interior, first or random: where a step stops
 //!   --step-random-power <N> Lean of the random rule toward the optimum (default 2)
 //!   --write-lp <path>      Write the model being solved in .lp format, then solve
 //!   --wcsp-ub              Use a .wcsp file's upper bound for reduced-cost fixing
@@ -635,7 +635,7 @@ fn main() {
     let mut replay = true;
     let mut quiet_rows = true;
     let mut table_propagation = true;
-    let mut watched_clauses = false;
+    let mut watched_clauses = true;
     let mut nested_rows = Some(DetectLimits::default());
     let mut binary_tables = true;
     let mut table_explanation = TableExplanation::default();
@@ -662,7 +662,7 @@ fn main() {
     let mut print_non01_vars = false;
     let mut clamp = false;
     let mut refine_max_exp: Option<u32> = None;
-    let mut step_rule = vac_lp::ept::StepRule::Interior;
+    let mut step_rule = vac_lp::ept::StepRule::Near;
     let mut step_random_power = 2u32;
     let mut prooflog = false;
     let mut proof_opb: Option<String> = None;
@@ -778,6 +778,9 @@ fn main() {
             }
             "--watched-clauses" => {
                 watched_clauses = true;
+            }
+            "--no-watched-clauses" => {
+                watched_clauses = false;
             }
             "--no-tables" => {
                 table_propagation = false;
@@ -1330,7 +1333,7 @@ fn main() {
                 "  --queue-adaptive      Choose the default or the varied order each pass, by bound per tick"
             );
             eprintln!(
-                "  --watched-clauses     Experimental: propagate clauses with two watched literals (no <= side)"
+                "  --no-watched-clauses  Propagate clauses by running sums, not two watched literals"
             );
             eprintln!(
                 "  --no-tables           Propagate a .wcsp file's marginalization rows row by row"
@@ -1410,10 +1413,10 @@ fn main() {
                 "  --refine-max-exp <N>  Dyadic finest-step exponent cap E (default 30; no effect"
             );
             eprintln!("                        on the exact rational backend)");
-            eprintln!("  --step-rule <R>       interior (default): the midpoint of a bounded flat");
             eprintln!(
-                "                        optimum; near: the optimum nearest the current dual;"
+                "  --step-rule <R>       near (default): the optimum nearest the current dual;"
             );
+            eprintln!("                        interior: the midpoint of a bounded flat optimum;");
             eprintln!("                        first: the first breakpoint of a direction;");
             eprintln!(
                 "                        random: a draw between the first breakpoint and the"

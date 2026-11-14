@@ -10802,3 +10802,132 @@ and `mse18cuts-20261113-222225` have an `.env` and no outputs.
 **Order proposed:** make the `≤` index persistent; build the enqueue test on
 main as the baseline; rerun the watched sweep on the committed code; then
 decide on the default.
+
+## Near and watched clauses as the default (2026-11-14)
+
+**Both defaults change:** `--step-rule near` again (interior since c26a015c,
+"Interior as the default"), and watched clauses on (`--no-watched-clauses`
+turns them off). Deliberately not bit-identical; manifests re-pinned below.
+`experiments/2026-11-14-mse18-watched` (`compare.py`, `interior-gain.py`,
+`summary.txt`).
+
+**The long tail on MaxSAT 2018.** Against the October binary (ee0cd11d), 18
+cluster-expansion instances (weights ≈10^13) took 10–44× the ticks and about
+60× the iterations for a lower bound, and 10 more reached the 900 s limit. A
+bisect on IS17 points at c26a015c. IS17 at 5b3c0d80, the interior rule split
+between directions and rows (`--step-rule interior-directions` /
+`interior-rows`):
+
+| step rule | bound | ticks | iterations | θ levels | F∅IC passes | rows stopped at the interval's end |
+|---|---|---:|---:|---:|---:|---:|
+| near | 7.042e13 | 1.98·10^9 | 2342 | 43 | 1 | 125 |
+| interior, directions | 7.001e13 | 4.1·10^9 | 7389 | 161 | 1 | 125 |
+| interior, rows | 6.589e13 | 9.4·10^9 | 18887 | 122 | 35 | 51585 |
+| interior (both) | 6.595e13 at 2·10^10 | 1.2·10^11 to converge | 32359 | 94 | 35 | — |
+
+The bound is lost in F∅IC: a midpoint step on a single row leaves the row
+short of its optimum, and F∅IC makes 35 passes of tiny steps to a lower
+fixpoint. Interior along directions costs ticks (more θ levels) and 0.6% of
+the bound.
+
+**MaxSAT 2018, 1189 instances, one node type** (`epyc-9754`, 900 s), all at
+5b3c0d80: jobs 3349187 (`mse18w`: D&W, the default and cuts with and
+without watched clauses, and the October binary), 3350102 (`mse18sn`, near)
+and 3350831 (`mse18snw`, near and watched). 1176 names match. Bounds as
+higher / lower; time and ticks as geometric means.
+
+| pair | bound | time | ticks | killed at 900 s |
+|---|---|---:|---:|---|
+| watched vs counting, default | 255 / 181 | 0.68 (sum 0.58) | 0.67 | 46 → 28 |
+| watched vs counting, cuts | 204 / 186 | 0.82 (sum 0.77) | 0.81 | 22 → 13 |
+| near vs interior, default | 108 / 128 | 0.95 (sum 0.61) | 0.91 | 46 → 37 |
+| near vs interior, cuts | 99 / 161 | 0.78 (sum 0.64) | 0.80 | 22 → 14 |
+| near + watched vs interior, default | 273 / 164 | 0.65 (sum 0.37) | 0.62 | 46 → 25 |
+| near + watched vs interior, cuts | 186 / 222 | 0.63 (sum 0.49) | 0.65 | 22 → 9 |
+
+Watched against counting split by how the bound moved (runs both finished;
+time per iteration over runs of at least 0.5 s in both), as the review of the
+branch asked:
+
+| | bound | n | time, sum | iterations, sum | time per iteration |
+|---|---|---:|---:|---:|---:|
+| near, default | same | 739 | 0.71 | 0.99 | 0.68 |
+| | watched higher | 254 | 0.40 | 0.62 | 0.58 |
+| | watched lower | 146 | 0.27 | 0.31 | 0.97 |
+| near, cuts | same | 804 | 0.68 | 0.99 | 0.76 |
+| | watched higher | 194 | 0.64 | 1.45 | 0.63 |
+| | watched lower | 161 | 0.86 | 1.06 | 0.76 |
+
+At equal bounds an iteration costs 0.68× (0.76× under cuts) on the committed
+code. Without cuts 593 instances reach the LP optimum with watched clauses,
+565 without.
+
+**What interior buys,** watched clauses on both sides, runs both finished;
+gain relative to the bound, "integer" when the ceiling of the bound moves:
+
+| | interior higher | median gain | integer | near higher | median gain | integer | interior ticks, geo (total) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| default | 94 | 0.07% | 48 | 82 | 0.16% | 52 | 1.10 (1.82) |
+| cuts | 157 | 2.8% | 133 | 88 | 1.3% | 68 | 1.27 (1.51) |
+
+Without cuts a wash, apart from cluster expansion (near higher on 19 of 20,
+interior 11.8× the ticks). Under cuts interior's gains come from a few
+families, at a multiple of the ticks: spot5 21 / 1 (7.0×), af 21 / 2 (4.3×),
+auc 15 / 0 (5.7×), css 11 / 0 (4.5×), kbtree 8 / 0 (12×); near wins tcp
+14 / 8, cluster 15 / 5, csg 5 / 1, mancoosi 5 / 1. The near runs converge,
+so these are other fixpoints, not runs cut short. Open thread: "The interior
+step rule under cuts".
+
+**Against D&W** (dw-inf, same job and node type): the default with interior
+227 / 252 at 1.89× time (sum 1.43); near + watched 266 / 204 at 1.24× (sum
+0.61); cuts, near + watched, 560 / 121 at 1.32× (sum 0.41). `dw-top` against
+`dw-inf`: 121 / 257, 0.37× time.
+
+**The October binary against 5b3c0d80,** default, same nodes: 192 / 162 on
+bounds, time 1.00× (sum 1.50, the cluster-expansion tail); with near, sum 0.96.
+
+**Lowering θ by a patch put the seeds in another order.** With near the
+default, `theta_buckets_follow_the_same_trajectory` failed on one random
+WCSP of 1000 (same bound, 7 against 9 θ levels; with derived tables only).
+The seed set was the same, but a rebuild pushes the virtual segment in
+variable order and a patch appends (and swap-removes), so conflict analysis
+read the seeds in another order and found another direction. Lowering θ by
+a patch now puts the segment back in variable order (`Trail::sort_virtual`,
+`VSEED_SORT_ALPHA`, uncalibrated), so the buckets keep the rebuild's
+trajectory again. The order within a θ level, where both paths patch, is
+unchanged.
+
+**Tests.** On `min 2r + q`, `4r + q ≥ 1`, `r + q ≤ 1` with a learned row the
+last direction's optimum is flat; near takes its end (the first row's
+multiplier at 1/3), which the dyadic backend rounds, and the bound stops
+2^-29 short of 1 (the rational backend reaches 1). Four tests re-pinned. The
+same problem with `3r + q ≥ 1`, a recorded dyadic loss under interior
+(7/9 in restart mode), now reaches 1 in every mode.
+
+**Regression manifests,** both re-pinned. Dyadic, default configuration:
+problem.lp 147908 → 147923, domset-mw19-18 117.53 → 119.90, -19 118.89 →
+121.74, n3div36 410.03 → 461.68 (`--knapsack` 443.06 → 449.46), judgment
+`--upper-bound 426` 421.59 → 422; down: af-synthesis-stb-50-200-5 10.80 →
+9.47 (watched clauses; the closure check passes, and with `--upper-bound 12`
+the run no longer ends infeasible, 11.64 → 9.88), pb06-30-30-4.5 −0.18 →
+−6.25 (near alone −5.57; interior took 25× the ticks there), ba-rdc4-fibo
+−77908.9 → −77980.3, judgment 421.643 → 421.625, domset `--knapsack` down
+by 1.3 and 0.06. The oracle backend moved mostly up (domset-mw19-19 88.7
+→ 99.9, very-long-running 30009 → 30564.5). VeriPB verifies all eight
+raised dyadic rows (domset-mw19-18 120, -19 122, n3div36 462 and 450,
+problem.lp 147923, `--upper-bound 148000` 147922 and `200000` 147914 under
+the upper-bound axiom, judgment `--upper-bound 426` 422).
+
+**Oracle manifest** (`expected-oracle.tsv`, `oracle_smoke.sh` on the HiGHS
+build): domset-mw19-18/19 119.90 / 121.74 (as without the oracle; VeriPB
+120 / 122), pb06-30-30-4.5 3.67 → 4 (VAC-consistent now; VeriPB 4),
+n3div36 553.47 → 524.01. ba-rdc4-fibo took 449 s for 3·10^9 ticks against
+73 s with `--no-watched-clauses` (62 s interior): about the same simplex
+iterations (46 k), each 6× dearer, with the dual ratio test
+(`HEkkDualRow::choosePossible`, `chooseFinal`) at about 40 % of samples.
+Its row now runs at 1.5·10^9 ticks: −77689.99 in 55 s, 3 oracle steps,
+VeriPB −77689.
+
+The review's unfetched runs (`mpcuts-20261113-222145`,
+`mse18cuts-20261113-222225`) were fetched and analysed the same day; the
+runs above replace their MSE18 numbers.

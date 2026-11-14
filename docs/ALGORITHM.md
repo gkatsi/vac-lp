@@ -419,6 +419,22 @@ fixing made by the other side has a reason that conflict analysis can resolve
 against (fixture `ca-alternating-reason-loop.lp`). The combined step of §7.2
 scans both sides from the row's entry state.
 
+**Clauses** (input inequalities with unit coefficients and degree 1) are not
+propagated by running sums but by two watched literals (`src/clauses.rs`;
+`--no-watched-clauses` turns this off). A clause watches two literals that are
+not false; only a watched literal made false wakes it, and the watch moves to
+another literal that is not false or, when none is left, the other one is
+forced. Literals made true and rollbacks cost nothing. The `<=` side, at most
+`1 + u` literals true, reacts to literals made true, so it is counted: at the
+start of a pass the clauses with a finite allowance are indexed by literal and
+checked, and each literal made true rechecks those that contain it. Its
+forcings are of kind `Bound`, as for the `<=` side of any row. A learned row's
+slack form reads the running sums of its rows, so a clause it reads is released
+to the linear rows for the rest of the solve. The knapsack level (`--knapsack`)
+does not see clauses the family owns. The watches gain no bound on their own;
+they change the order of propagation, hence the fixpoint, and make an
+iteration cheaper (NOTEBOOK.md, "Watched clauses").
+
 ### 7.2 LP-Based Propagation
 
 If simple bound propagation does not finish the row, the solver solves the
@@ -1571,17 +1587,18 @@ of two or more is usually a set of equal steps. On the `Ratio<i64>` backend the
 breakpoints are divided when formed, as before, and the same procedure applies.
 
 When the slope past the stop is exactly zero, the optimum along the direction
-is not a point but an interval, a *flat* optimum. By default
-(`--step-rule interior`) the step goes to the midpoint of a bounded flat
-optimum, the relative-interior rule of block-coordinate descent; F∅IC applies
-the same rule to a row's multiplier. Finding the far end of the interval takes
-one more pass over the breakpoints. `--step-rule near` keeps the near end, the
-least step that attains the optimum. The two rules give the same bounds on
-converged runs, in aggregate, and interior takes 7–17 % more ticks
-(NOTEBOOK.md, "Step rules: interior of a flat optimum"). Interior is the
-default as a guard: a step to the near end leaves some reduced cost at exactly
-zero, the configuration in which coordinate ascent can cycle without gaining
-bound.
+is not a point but an interval, a *flat* optimum. By default the step keeps
+the near end, the least step that attains the optimum. With
+`--step-rule interior` it goes to the midpoint of a bounded flat optimum, the
+relative-interior rule of block-coordinate descent, and F∅IC applies the same
+rule to a row's multiplier; finding the far end of the interval takes one more
+pass over the breakpoints. Interior guards against cycling, since a step to the
+near end leaves some reduced cost at exactly zero, but no cycle has been seen.
+It was the default for a while and was dropped: on MaxSAT 2018 it makes F∅IC
+creep on cluster-expansion instances (35 passes of tiny row steps and a lower
+bound, 10–60× the ticks), gains nothing in aggregate without cuts, and under
+`--cut-mode always` gains bound on a few families at 4–12× the ticks
+(NOTEBOOK.md, "Near and watched clauses as the default").
 
 ### 10.2 The Finest Representable Step
 

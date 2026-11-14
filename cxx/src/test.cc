@@ -575,7 +575,18 @@ static void test_proof_tracer() {
         tracer->throw_on_delete = true;
         solver->connect_proof_tracer(std::unique_ptr<vac_lp::ProofTracer>(std::move(tracer)));
         solver->solve();
-        assert_rational(solver->lower_bound(), 1, 1, "learned row passes the LP optimum");
+        // The LP optimum is 1/2 and the integer optimum 1. The last step's
+        // optimum is flat and the near step rule takes its end 1/3, which the
+        // dyadic backend rounds: the bound stops 2^-29 short of 1.
+        {
+            RationalFfi lb = solver->lower_bound();
+            __int128 num = lb.num, den = lb.den, tol = __int128(1) << 20;
+            if (!(num * tol >= (tol - 1) * den && num <= den)) {
+                std::fprintf(stderr, "FAIL [learned row passes the LP optimum]: got %lld/%lld\n",
+                             (long long)lb.num, (long long)lb.den);
+                std::abort();
+            }
+        }
         assert(!learned_rows.empty());
         Derived unstated;
         Opaque opaque;

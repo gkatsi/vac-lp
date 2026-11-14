@@ -1044,6 +1044,19 @@ fn a_row_derived_from_nested_supports_refutes_the_model() {
     assert_eq!(solve(false).0, SolveResult::VACConsistent);
 }
 
+/// The bound `min 2r + q` over `4r + q ≥ 1`, `r + q ≤ 1` reaches with the
+/// learned row `r + q ≥ 1`. The optimum along the last direction is flat
+/// (the first row's multiplier anywhere in [0, 1/3]); the near step rule
+/// takes the end 1/3, which the dyadic backend rounds, so the bound stops
+/// 2^-29 short of the integer optimum 1.
+fn learned_row_bound() -> vac_lp::rational::Rational {
+    if cfg!(feature = "dyadic") {
+        rat(536870911, 536870912)
+    } else {
+        r(1)
+    }
+}
+
 /// `min 2r + q` over `4r + q ≥ 1` and `r + q ≤ 1`: the LP optimum is 1/2 at
 /// `r = 1/4`, the integer optimum 1 at `q = 1`. Once `q = 0` is seeded, the
 /// `≥` side of the first row forces `r = 1` and its `≤` side fails: an integer
@@ -1079,22 +1092,18 @@ fn learned_cut_passes_the_lp_optimum() {
             let mut learning = build(mode, linear);
             let case = format!("{mode:?}, linear {linear}");
             assert_eq!(learning.solve(), SolveResult::VACConsistent, "{case}");
-            assert_eq!(learning.lower_bound(), r(1), "{case}");
+            assert_eq!(learning.lower_bound(), learned_row_bound(), "{case}");
             assert_eq!(learning.num_learned_rows(), 1, "{case}");
             assert_eq!(learning.stats().learned_rows, 1, "{case}");
         }
     }
 }
 
-/// The same problem with `3r + q ≥ 1`, whose LP optimum 2/3 is not dyadic: a
-/// known loss on the dyadic backend, kept as a record. F∅IC's step on the
-/// first row can only approach 2/3 and leaves `r` a reduced cost of 2^-29.
-/// Under `--cut-mode restart`, F∅IC on the learned row `r + q ≥ 1` then finds
-/// a flat optimum (every multiplier in [2^-29, 1/3] gains 2^-29), the
-/// interior step rule takes its midpoint 1/6, and no improving direction is
-/// left: the bound stops at 7/9. The rational backend, and the other modes,
-/// reach 1. If this test fails because restart reaches 1, the loss is gone:
-/// assert 1 for every mode.
+/// The same problem with `3r + q ≥ 1`, whose LP optimum 2/3 is not dyadic.
+/// Under the interior step rule the dyadic backend stopped at 7/9 in
+/// `--cut-mode restart` (F∅IC took the midpoint 1/6 of a flat optimum on the
+/// learned row and left no improving direction); the near rule reaches 1 in
+/// every mode, on both backends.
 #[test]
 fn learned_cut_non_dyadic_lp_optimum() {
     for mode in [
@@ -1112,12 +1121,7 @@ fn learned_cut_non_dyadic_lp_optimum() {
             .unwrap();
         solver.set_cut_mode(mode);
         assert_eq!(solver.solve(), SolveResult::VACConsistent, "{mode:?}");
-        let expected = if cfg!(feature = "dyadic") && mode == CutMode::Restart {
-            rat(417566265, 536870912) // just above 7/9
-        } else {
-            r(1)
-        };
-        assert_eq!(solver.lower_bound(), expected, "{mode:?}");
+        assert_eq!(solver.lower_bound(), r(1), "{mode:?}");
     }
 }
 
