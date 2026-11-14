@@ -10687,3 +10687,118 @@ order). Spot instances keep their bounds and learned rows; ticks rise by
 under 0.01 % (tuples at 1 now read their causes). Test
 `a_tuple_both_zero_and_one_reads_as_falsifying`, from the two smallest
 instances, one for each order.
+
+## Review of the watched-propagation branch (2026-11-13)
+
+A review of f9302311..472bd70a plus the uncommitted removal of
+`--cut-implicit-clause`: correctness, whether the performance claims above
+were measured soundly, the missed-propagation bugs, and simpler options.
+Nothing in the code was changed. Scripts:
+`experiments/2026-11-watched-clauses/by-bound-move.py` and `per-iteration.py`
+(`RUN_DIR BASE CONFIG`).
+
+**Correctness: no bug found.** The watch invariants of `src/clauses.rs` hold
+by reading at the root (a literal false at the root is watched only when the
+clause has fewer than two literals not false there), under the seed base and
+within a pass. Release, the routing of replay and the cuts are consistent:
+only `slack_rows.rs` reads running sums, and only of released rows. The
+soaks of rounds 3 and 4 and of part 2 did not pass `--watched-clauses`, so
+the family had not run against 1dc1a763 (learned rows added incrementally).
+Two `random_debug.py` soaks of 15 minutes on the `release-debug` build,
+`--flags=--watched-clauses`, `VACLP_CHECK_GROUP_CLOSURE=1`, seeds 9101
+(`--clausal`) and 9102: 16,660 instances, 610 k runs, no failure. Not done:
+the test suite on the uncommitted removal, which reads as equivalent to the
+former full-row branch. `--knapsack --watched-clauses` never offers an owned
+clause to the knapsack level (the plan's open question), silently.
+
+**The sweep's time ratios mix speed with trajectory.** `wclause-20261111-224308`
+split by how the bound moved (converged runs; geometric means over runs of at
+least 0.5 s in both configurations):
+
+| corpus | bound | n | time, sum | iterations, sum | time per iteration, geo. mean |
+|---|---|---:|---:|---:|---:|
+| PB25 | same | 273 | 0.87× | 1.00× | 0.86× |
+| PB25 | watched higher | 53 | 0.67× | 1.12× | 0.47× |
+| PB25 | watched lower | 84 | 0.48× | 0.69× | 0.75× |
+| MaxSAT 2024 | same | 289 | 0.39× | 0.99× | 0.64× |
+| MaxSAT 2024 | watched higher | 125 | 0.22× | 1.40× | 0.30× |
+| MaxSAT 2024 | watched lower | 78 | 0.20× | 0.57× | 0.40× |
+
+On PB25 with an unchanged bound the gain is 13%; much of the 0.58× is runs
+that end earlier at a lower bound (PB11-mul_8_11: 8841 → 10 iterations,
+37.06 → 29, 24.9 → 6.7 s). On MaxSAT the gain per iteration is real (0.35×
+over all converged runs, 0.64× at equal bounds), but the 0.26× sum is led by
+trajectory changes (CSG150-150-55: 2294 → 62 iterations, 191 → 3.4 s). Under
+`--cut-mode always` (`wccuts-20261112-140037`) the time at equal bounds is
+0.83× on MaxSAT (n = 119) and 0.85× on PB25 (n = 47), against the 0.63× and
+0.72× quoted. Report time per iteration and the equal-bound subset from now
+on.
+
+**The sweeps are of a binary that is not the committed one.** Both ran before
+the `CLAUSE_*` calibration, which moves the tick-driven restart decisions, and
+the cuts sweep ran before the cut fixes (stale by the note at the top of
+"Watched clauses"). No sweep of `--watched-clauses` on the committed code
+exists.
+
+**The `≤` side of the family is rebuilt and rechecked at every pass.**
+css-refactoring ebay, `--watched-clauses`, 10^10 ticks (`perf`, CPU 2, with
+soaks running on other cores, so shares only): `begin_le_pass` 22% of
+samples, `le_check` 11%, the family's `replay` 9%, `propagate` 9%. Counters:
+`le_clauses` 13.7 M over 2923 iterations (about 4700 clauses indexed per
+pass), `le_checks` 15.3 M, so 13.7 M of them are the check of every clause at
+the start of a pass and 1.6 M follow a literal made true; watcher visits
+6.7 M. On af-synthesis the family's `propagate` is 2.8% and the `≤` side
+negligible (`le_clauses` 35 k). The allowance changes only on the rows a step
+touches (`dirty_rows` in the base patch) and when θ moves, so the index can be
+kept across passes and patched. Not built.
+
+**Watched clauses were measured against counting as it stands.** Stage D of
+the plan (the layout of the running sums) was skipped. In the default build a
+fixing walks its column twice, once to update the sums and once to enqueue
+every row, and the forcing test is made when the row is dequeued; 57–94% of
+those visits find nothing to force ("Row loads and forcing scans by row
+kind"). Profile of the default build, same conditions: af-synthesis
+`propagate_bounds_side` 23%, `on_fix` 10%, `on_unfix` 10%; ebay 32%, 12%,
+12%. The papers' point is that counting done carefully is level with watches.
+See PERF_FINDINGS.md §8, "Counting, done carefully".
+
+**Part 2's 4.8× is mostly 1dc1a763.** `cuttup-20261113-213523` has no
+configuration that separates implicit zeros (e1061ab0) from learned rows
+added incrementally. The one pair without implicit zeros on either side,
+`cB2` against `cB2b`, is already 0.41×, against 0.21× for `c` against `cb`.
+Part 2 also raises the fixings of observed tuples from 109 M (`cb`) to 366 M
+(`c`) over the 168 instances (observed tuples 5.1 M → 7.3 M): resolving
+through the whole row puts more tuples into learned rows.
+
+**The round-3 fallback is dead.** In that grid `cut_explained_unchanged` is 0
+in every current configuration (515 in `cb` only), and
+`cut_explained_prepared` is 0 in `c` and positive only under
+`--no-binary-tables --no-derived-tables` (970 k). The "added unchanged"
+branch and its conflict check can be removed.
+
+**Tables with cuts against rows with cuts.** `c` against `cB1` is 21 / 54 at
+0.53× time; 30 of the 54 are GeomSurf-7, where tables lose 0 / 31 without
+cuts too (sizes not checked here). Without GeomSurf-7 it is 21 / 24: the
+table and tuple code under cuts buys about 1.9× in time and no bound.
+Weakening tuple terms to value indicators, which would keep learned rows free
+of tuples, is what the removed clause variant did (17 / 66), so it is not a
+missed option.
+
+**What the missed-propagation bugs share.** (1) State kept off the trail
+(dead tuples, slack bounds, implicit zeros), which a reader of the trail
+alone misses: d09395b1, a10340aa, `file_implicit`, `substitute_at`. (2)
+Several copies of one state, each patched incrementally (three slacks, row
+bitsets, base lists): c089b0b6, the fold drift after a large restart. (3)
+Guided replay running a propagator before those it depends on: 485412a6.
+Each was found through a moved bound or a lost conflict, not by a check. The
+closure check runs only on passes that end without a conflict and covers the
+families, not learned rows over tuple literals; the witness check described
+under "Watched clauses" is the missing piece. Still open of this kind: the θ
+schedule that stops on variable reduced costs alone (OPEN_THREADS.md).
+
+**Not fetched:** `mpcuts-20261113-222145` (the MaxSAT/PB check of 1dc1a763)
+and `mse18cuts-20261113-222225` have an `.env` and no outputs.
+
+**Order proposed:** make the `≤` index persistent; build the enqueue test on
+main as the baseline; rerun the watched sweep on the committed code; then
+decide on the default.

@@ -247,6 +247,29 @@ a learned slack form reads them) 0.63× and 0.72×; `CLAUSE_*` calibrated.
 The lower bounds are other fixpoints: the closure check passes at every
 quiet fixpoint on all 245 instances where watched ends lower.
 
+**Counting, done carefully (untried; from the review of 13 November 2026,**
+`NOTEBOOK.md`, "Review of the watched-propagation branch"). Watches were
+measured against counting as it stands, and gain 13% on PB25 at equal bounds,
+where rows are not clauses. Three changes apply to every row kind and leave
+the closure, hence the bounds, unchanged:
+
+- **Test at enqueue.** A fixing walks its column twice (update the sums,
+  then enqueue every row) and the forcing test is made at dequeue, where
+  57–94% of visits find nothing to force. One walk that updates the sums and
+  enqueues a row only when its test can fire removes the second walk and
+  those visits; a literal made true cannot open a `≥` side, nor a literal
+  made false a `≤` side. The knapsack offers and the quiet-row bookkeeping
+  hang off the same visit and must be kept. `propagate_bounds_side` is
+  23–32% of samples on af-synthesis and ebay, `on_fix` 10–12%.
+- **Undo by copy more often.** `on_unfix` is 10–12% there. The large-restart
+  path already restores the sums from the seeded snapshot; choose it by the
+  summed degree of the popped columns, not by their number.
+- **The `≤` index of the clause family** kept across passes
+  (`OPEN_THREADS.md`, "Watched clauses"): a third of the watched run on ebay.
+
+Build the first on main before deciding whether watched clauses become the
+default: it is the baseline they should be compared with.
+
 ## 9. Knapsack step — off by default, with a trigger
 
 **Nothing to do here now.** The knapsack step of propagation (`--knapsack`) has

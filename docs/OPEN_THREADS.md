@@ -33,7 +33,31 @@ Other queues, not repeated here:
   On all 245 instances where watched ends lower, both sides of every watched
   clause are closed at every quiet fixpoint (`release-debug` closure check):
   the moves are other fixpoints, not lost propagation.
-- **Next:** decide on the default.
+- **Review, 2026-11-13** (`NOTEBOOK.md`, "Review of the watched-propagation
+  branch"): no bug found, and a soak with `--watched-clauses` after the
+  incremental learned rows is clean. The time ratios above mix speed with
+  trajectory: at equal bounds 0.87× on PB25 and 0.39× (sum; 0.64× per
+  iteration) on MaxSAT, 0.83× / 0.85× under cuts. The sweeps predate the
+  calibration and the cut fixes. On ebay a third of the watched run is the
+  `≤` index rebuilt and rechecked at every pass.
+- **Next, in order:** keep the `≤` index across passes and patch it from the
+  rows a step touches; build the enqueue test for counting on main
+  (`PERF_FINDINGS.md` §8) so that watches are compared with a tuned baseline;
+  rerun the sweep on the committed code, with time per iteration and the
+  equal-bound subset; then decide on the default. Also: `--knapsack` with
+  watched clauses drops the knapsack level on owned clauses without saying so.
+
+### A check for missed propagation
+- **Status:** not built (2026-11-13). Every missed-propagation bug of the
+  cut fixes and of the tuple literals was found through a moved bound or a
+  lost conflict (`NOTEBOOK.md`, "Review of the watched-propagation branch",
+  for what they share). The closure check (`VACLP_CHECK_GROUP_CLOSURE`) runs
+  only on passes that end without a conflict and does not cover learned rows
+  over tuple literals.
+- **Next:** the witness check of `NOTEBOOK.md`, "Watched clauses" (each
+  propagator gives, for each value of each unfixed variable, a witness that
+  an independent routine checks), in debug builds, wired into the soaks; and
+  pass `--watched-clauses` in one soak configuration.
 
 ### Fixpoint nesting: a cheaper detection
 - **Status:** idea. A smaller share of the ticks does not help
@@ -258,6 +282,12 @@ Other queues, not repeated here:
 - **Open: GeomSurf-7 loses to `--no-tables`** (0 / 30 with cuts, 0 / 31
   without). The table propagators, not the analysis; look at which deduction
   B1's rows make there that the tables do not, and at the step sizes.
+- **Dead after part 2:** the round-3 fallback that adds an explanation
+  unchanged, and its conflict check, fire in no current configuration of
+  the 168-instance grid; remove them. The 4.8× of part 2 is not separated
+  from 1dc1a763 (`cB2` against `cB2b`, without implicit zeros, is 0.41×),
+  and part 2 raises observed-tuple fixings 109 M → 366 M
+  (`NOTEBOOK.md`, "Review of the watched-propagation branch").
 - **Removed: the clause variant** (`--cut-implicit-clause`), worse on bounds
   (17 / 66 against the full row) and slower on GeomSurf-7, though it won on
   CELAR (5 / 1); NOTEBOOK.md has the numbers.
