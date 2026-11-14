@@ -10584,8 +10584,9 @@ explanations. Also: observed tuples fixed to 1 when their row's value is 1 and
 no other tuple of the row is live (`table_observed_ones`), including rows
 whose value was seeded to 1 at the start of a pass (`seed_one_rows`; it never
 fired on the spot instances, but a debug check of observed tuples,
-`VACLP_CHECK_GROUP_CLOSURE=1`, now covers it). `--cut-implicit-clause`
-resolves an implicit zero through a clause instead (*Experimental*).
+`VACLP_CHECK_GROUP_CLOSURE=1`, now covers it). A variant resolved an
+implicit zero through its row weakened to a clause instead
+(`--cut-implicit-clause`, since removed; see below).
 
 **The first build was slow per iteration.** All configurations took 40–58 ms
 per iteration on CELAR scen06. The cause was the per-learned-row rebuilds
@@ -10655,4 +10656,11 @@ without cuts too (0 / 31), so that is the table propagators, not part 2.
 The clause variant is worse on bounds (17 / 66) and 5× slower on GeomSurf-7.
 
 **Retained:** all three commits; the full-row resolution is the default in
-cut mode, the clause variant stays an experimental flag.
+cut mode.
+
+**Clause variant removed (2026-11-14).** Its learned rows are much shorter
+(SPOT5 404: 74 literals against 400; pedigree30: 5.3 k against 79 k), and it
+won on CELAR (5 / 1; scen06 7.61 against 3.82), but it lost 17 / 66 overall
+and was 5× slower on GeomSurf-7. The flag, the option and the clause branch
+of the resolution are gone; full-row bounds are unchanged. Not tried: choosing
+per row by length, clause where the full row is long.

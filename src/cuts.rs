@@ -987,9 +987,6 @@ pub(crate) struct CutContext<'a> {
     /// When to minimize a clausal resolvent
     /// ([`PropagationOptions::cut_minimize`](crate::vac::options::PropagationOptions::cut_minimize)).
     pub(crate) minimize: ClauseMinimization,
-    /// Whether implicit zeros are resolved through their row weakened to a
-    /// clause ([`PropagationOptions::cut_implicit_clause`](crate::vac::options::PropagationOptions::cut_implicit_clause)).
-    pub(crate) implicit_clause: bool,
     /// Whether to record the derivation.
     pub(crate) record: bool,
     /// The slacks the proof has defined ([`LearnedRows::slack_defs`]).
@@ -1378,9 +1375,9 @@ impl CutBuffers {
     /// still a false literal of the resolvent. One filed after the walk
     /// passed its position was not false there, and is dropped.
     /// For the tuples `y` of row `c`, `Σ y − z = 0`, with coefficients `k_y`,
-    /// and `M` the largest, it adds `M·(z − Σ y ≥ 0) + Σ (M − k_y)·(y ≥ 0)`,
-    /// which is `M·z − Σ k_y·y ≥ 0`: every `y` cancels, and since `z` is 0
-    /// the sum forces them all to 0, so the resolvent stays in conflict.
+    /// and `M` the largest, it adds `M·(z − Σ y ≥ 0)`: every false `y`
+    /// cancels, the row's other tuples get `−M`, and since `z` is 0 they are
+    /// all 0, so the resolvent stays in conflict.
     /// Appends the steps to `steps`; returns whether it resolved any, or
     /// `None` when a value overflows.
     fn resolve_implicit_at(
@@ -1416,49 +1413,19 @@ impl CutBuffers {
             }
             let (c, z) = (ConstraintId(c), VarId(z));
             let big = self.lits.iter().map(|l| l.2).max()?;
-            *read += self.lits.len() as u64;
             if self.record {
                 let mut step = DerivationStep::of_row(CutRow::Row(c), true, 1);
                 step.base = i64::try_from(big).ok()?;
-                self.lits.sort_unstable_by_key(|l| l.0);
-                *read += ctx.matrix.row_len(c) as u64;
-                for (t, a) in ctx.matrix.row(c) {
-                    if t == z {
-                        debug_assert_eq!(a, -1, "a value has coefficient −1 in its row");
-                        continue;
-                    }
-                    debug_assert_eq!(a, 1, "a tuple has coefficient 1 in its row");
-                    let k = match self.lits.binary_search_by_key(&t, |l| l.0) {
-                        Ok(i) => self.lits[i].2,
-                        Err(_) => 0,
-                    };
-                    let amount = big.checked_mul(i128::from(a))? - k;
-                    if amount > 0 {
-                        step.axioms.push((t, true, i64::try_from(amount).ok()?));
-                    }
-                }
                 steps.push(step);
             }
-            if !ctx.implicit_clause {
-                // The whole row: `−M` on the value's other tuples, as when
-                // each tuple is on the trail and resolved through its row.
-                if let Some(step) = steps.last_mut().filter(|_| self.record) {
-                    step.axioms.clear();
-                }
-                *read += ctx.matrix.row_len(c) as u64;
-                for (t, a) in ctx.matrix.row(c) {
-                    self.add(t, -big * i128::from(a))?;
-                }
-                debug_assert!(self.lits.iter().all(|l| self.coeff[l.0.0 as usize] <= 0));
-                self.implicit_resolved += self.lits.len() as u64;
-                any = true;
-                continue;
+            // The whole row: `−M` on the value's other tuples as well, as
+            // when each tuple is on the trail and resolved through its row.
+            *read += self.lits.len() as u64 + ctx.matrix.row_len(c) as u64;
+            for (t, a) in ctx.matrix.row(c) {
+                debug_assert!(t != z || a == -1, "a value has coefficient −1 in its row");
+                self.add(t, -big * i128::from(a))?;
             }
-            for i in 0..self.lits.len() {
-                let (y, _, k) = self.lits[i];
-                self.add(y, -k)?;
-            }
-            self.add(z, big)?;
+            debug_assert!(self.lits.iter().all(|l| self.coeff[l.0.0 as usize] <= 0));
             self.implicit_resolved += self.lits.len() as u64;
             any = true;
         }

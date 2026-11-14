@@ -50,8 +50,6 @@
 //!                          nothing (a combination of rows the LP implies)
 //!   --cut-minimize <when>  In cutting-plane analysis, minimize a resolvent that
 //!                          is a clause: off, final (the last one), or step (each)
-//!   --cut-implicit-clause  In cutting-plane analysis, resolve a table's dead
-//!                          tuples off the trail through a clause (experimental)
 //!   --learned-rows-first   Propagate learned rows before the model's rows (by
 //!                          default they follow them, except the row just learned)
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
@@ -633,7 +631,6 @@ fn main() {
     let mut cut_mode = vac_lp::cuts::CutMode::Off;
     let mut linear_cuts = true;
     let mut cut_minimize = vac_lp::cuts::ClauseMinimization::Off;
-    let mut cut_implicit_clause = false;
     let mut learned_last = true;
     let mut replay = true;
     let mut quiet_rows = true;
@@ -813,7 +810,6 @@ fn main() {
                 };
                 cut_minimize = when;
             }
-            "--cut-implicit-clause" => cut_implicit_clause = true,
             "--learned-rows-first" => learned_last = false,
             "--cut-mode" => {
                 i += 1;
@@ -1368,9 +1364,6 @@ fn main() {
                 "  --cut-minimize <when> In cutting-plane analysis, minimize a clausal resolvent: off, final (the last), or step (each)"
             );
             eprintln!(
-                "  --cut-implicit-clause In cutting-plane analysis, resolve a table's dead tuples off the trail through a clause"
-            );
-            eprintln!(
                 "  --learned-rows-first  Propagate learned rows before the model's rows (by default they follow them, except the row just learned)"
             );
             eprintln!(
@@ -1634,7 +1627,6 @@ fn main() {
     solver.set_cut_mode(cut_mode);
     solver.set_learn_linear_cuts(linear_cuts);
     solver.set_cut_minimize(cut_minimize);
-    solver.set_cut_implicit_clause(cut_implicit_clause);
     solver.set_time_limit(time_limit.map(std::time::Duration::from_secs_f64));
     solver.set_learned_rows_last(learned_last);
     solver.set_replay(replay);

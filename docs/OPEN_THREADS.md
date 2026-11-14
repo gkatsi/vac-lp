@@ -258,9 +258,9 @@ Other queues, not repeated here:
 - **Open: GeomSurf-7 loses to `--no-tables`** (0 / 30 with cuts, 0 / 31
   without). The table propagators, not the analysis; look at which deduction
   B1's rows make there that the tables do not, and at the step sizes.
-- **Open: the clause variant** (`--cut-implicit-clause`) is worse on bounds
-  (17 / 66 against the full row) and slower on GeomSurf-7; remove it unless a
-  use turns up.
+- **Removed: the clause variant** (`--cut-implicit-clause`), worse on bounds
+  (17 / 66 against the full row) and slower on GeomSurf-7, though it won on
+  CELAR (5 / 1); NOTEBOOK.md has the numbers.
 - **Watch the cost of the walks:** a value at 0 walks every observed tuple
   of its row, already fixed ones included, and the list only grows. Traced as
   `table_remove_observed` and `table_observe`; on CELAR scen06 after part 2,

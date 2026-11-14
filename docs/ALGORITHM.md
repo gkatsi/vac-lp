@@ -1320,8 +1320,6 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   variable there makes an implicit zero, since that zero tightens the slack's
   range too. The table shares its tuple index with the analysis
   (`PropagatorKind::implicit_zeros`) rather than copying it.
-  `--cut-implicit-clause` (*Experimental*) resolves an implicit zero through a
-  clause instead of the row; it learns weaker rows (NOTEBOOK.md).
 - A row's slack `s = a·x − b` is an integer variable in `[0, U]`,
   `U = Σ max(a, 0) − b` (§9.6). A `<=` side reads an upper bound on it: the
   allowance `u` inside the theta level (the row exceeds its right-hand side by

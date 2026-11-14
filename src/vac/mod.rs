@@ -570,7 +570,6 @@ struct CutSite<'a> {
     walk_from: usize,
     linear: bool,
     minimize: ClauseMinimization,
-    implicit_clause: bool,
 }
 
 impl<'a> CutSite<'a> {
@@ -594,7 +593,6 @@ impl<'a> CutSite<'a> {
             first_learned_row,
             linear: self.linear,
             minimize: self.minimize,
-            implicit_clause: self.implicit_clause,
             record: learned.record,
             slack_defs: &learned.slack_defs,
         }
@@ -1392,7 +1390,6 @@ pub fn vac_with_stats(
                     walk_from: root_len.max(replay_start),
                     linear: propagation.linear_cuts,
                     minimize: propagation.cut_minimize,
-                    implicit_clause: propagation.cut_implicit_clause,
                 };
                 stats.conflict_analyses += 1;
                 if last_learned == Some(conflict_c) {

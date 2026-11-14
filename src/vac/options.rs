@@ -203,14 +203,6 @@ pub struct PropagationOptions {
     ///
     /// *Experimental*, off by default (`--cut-minimize`).
     pub cut_minimize: ClauseMinimization,
-    /// Whether integer conflict analysis resolves a table's implicit zeros
-    /// (the dead tuples a group that derives liveness leaves off the trail)
-    /// through the row of their value weakened to a clause, rather than
-    /// through the whole row, which keeps `−y` terms on the value's other
-    /// tuples as resolving tuples on the trail does.
-    ///
-    /// *Experimental*, off by default (`--cut-implicit-clause`).
-    pub cut_implicit_clause: bool,
     /// Whether learned rows propagate after the model's rows and the groups,
     /// except the row just learned, which propagates first in the pass that
     /// follows it.
@@ -273,7 +265,6 @@ impl Default for PropagationOptions {
             cuts: CutMode::Off,
             linear_cuts: true,
             cut_minimize: ClauseMinimization::Off,
-            cut_implicit_clause: false,
             learned_last: true,
             quiet_rows: true,
             queue_seed: Some(DEFAULT_QUEUE_SEED),

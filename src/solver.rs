@@ -612,8 +612,6 @@ pub struct Solver {
     linear_cuts: bool,
     /// When integer conflict analysis minimizes a clausal resolvent.
     cut_minimize: ClauseMinimization,
-    /// Whether implicit zeros are resolved through a clause.
-    cut_implicit_clause: bool,
     /// Whether learned rows propagate after the model's rows.
     learned_last: bool,
     /// Whether the last run learned a row to restart with.
@@ -800,7 +798,6 @@ impl Solver {
             cut_mode: CutMode::Off,
             linear_cuts: true,
             cut_minimize: ClauseMinimization::Off,
-            cut_implicit_clause: false,
             learned_last: true,
             restart_learned: false,
             learned: LearnedRows::default(),
@@ -929,7 +926,6 @@ impl Solver {
             cut_mode: CutMode::Off,
             linear_cuts: true,
             cut_minimize: ClauseMinimization::Off,
-            cut_implicit_clause: false,
             learned_last: true,
             restart_learned: false,
             learned: LearnedRows::default(),
@@ -1671,7 +1667,6 @@ impl Solver {
                     cuts: self.cut_mode,
                     linear_cuts: self.linear_cuts,
                     cut_minimize: self.cut_minimize,
-                    cut_implicit_clause: self.cut_implicit_clause,
                     learned_last: self.learned_last,
                     quiet_rows: self.quiet_rows,
                     queue_seed: self.queue_seed,
@@ -2083,13 +2078,6 @@ impl Solver {
     /// clauses (off by default). *Experimental*.
     pub fn set_cut_minimize(&mut self, when: ClauseMinimization) {
         self.cut_minimize = when;
-    }
-
-    /// Resolve a table's implicit zeros through a clause in integer conflict
-    /// analysis. *Experimental*; see
-    /// [`PropagationOptions::cut_implicit_clause`](crate::vac::options::PropagationOptions::cut_implicit_clause).
-    pub fn set_cut_implicit_clause(&mut self, on: bool) {
-        self.cut_implicit_clause = on;
     }
 
     /// End each `solve()` once `limit` of wall-clock time has passed, as an
