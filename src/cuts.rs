@@ -1348,7 +1348,8 @@ impl CutBuffers {
     /// cause is below the wall at position 0, which no entry follows. A
     /// zero a propagator also pushed on the trail is filed when its cause
     /// comes first: [`placed`] places it there, so the walk must resolve it
-    /// there, before the entry that makes it false is passed.
+    /// there, before the entry that makes it false is passed. A tuple at 1 on
+    /// the trail is filed whatever the order ([`Self::known`]).
     fn file_implicit(&mut self, ctx: &CutContext<'_>, read: &mut u64) {
         while self.filed < self.dirty.len() {
             let j = self.dirty[self.filed];
@@ -1358,12 +1359,10 @@ impl CutBuffers {
                 continue;
             }
             let on_trail = ctx.trail.position(j);
-            if on_trail.is_some() && ctx.trail.value(j) != Some(false) {
-                continue;
-            }
+            let at_one = on_trail.is_some() && ctx.trail.value(j) == Some(true);
             *read += causes as u64;
             if let Some((pos, z, c)) = implicit_cause(ctx, j)
-                && !on_trail.is_some_and(|p| pos.is_some_and(|q| q >= p))
+                && (at_one || !on_trail.is_some_and(|p| pos.is_some_and(|q| q >= p)))
             {
                 self.implicit.push((pos.unwrap_or(0), c.0, z.0, j.0));
             }
@@ -1434,10 +1433,27 @@ impl CutBuffers {
 
     /// The value of `j` in the resolvent's past: assigned before the cursor,
     /// or kept by the walk.
+    ///
+    /// A tuple a row propagated to 1 on the trail may also be an implicit
+    /// zero, since rows do not see those: the past holds whichever of the
+    /// two came before the cursor. Where it holds both, it is contradictory,
+    /// and each reason in it read one of them; the term reads as the one
+    /// that falsifies it. The walk resolves the later of the two where it
+    /// passes it, the trail entry as any other and the zero at its cause
+    /// ([`Self::file_implicit`]).
     fn known(&self, ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
-        match placed(ctx, j)? {
-            (Some(pos), _) if pos >= self.cursor && !self.kept.contains(j.0 as usize) => None,
-            (_, v) => Some(v),
+        let (pos, v) = placed(ctx, j)?;
+        let on_trail = pos.is_none_or(|pos| pos < self.cursor) || self.kept.contains(j.0 as usize);
+        if !v || pos.is_none() || ctx.implicit.is_none() {
+            return on_trail.then_some(v);
+        }
+        let zero =
+            implicit_cause(ctx, j).is_some_and(|(at, ..)| at.is_none_or(|at| at < self.cursor));
+        match (on_trail, zero) {
+            (true, true) => Some(self.coeff[j.0 as usize] < 0),
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            (false, false) => None,
         }
     }
 

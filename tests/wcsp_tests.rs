@@ -707,6 +707,236 @@ fn integer_analysis_resolves_table_conflicts() {
     assert_eq!(solver.num_learned_rows(), 0);
 }
 
+/// A tuple dead because its other value is 0 is an implicit zero there, and
+/// a row may still propagate the tuple to 1 on the trail, since rows do not
+/// see the zero. Where the past holds both, analysis reads the tuple's term
+/// as the value that falsifies it, and resolves the later of the two where
+/// the walk passes it. Each instance once left the resolvent out of conflict,
+/// which debug builds caught: in the first, the zero comes first and a value
+/// removed for lack of support read it (the tuple read as unassigned there);
+/// in the second, under step minimization, the 1 comes first and a value
+/// propagated to 1 by its row read it (the tuple read as 0 there).
+const DEAD_TUPLE_THEN_ONE: &str = "\
+random 2 4 4 100
+3 4
+2 0 1 0 12
+0 0 3
+0 1 3
+0 2 0
+0 3 1
+1 0 9
+1 1 2
+1 2 100
+1 3 4
+2 0 3
+2 1 1
+2 2 5
+2 3 100
+1 0 0 3
+0 2
+1 0
+2 7
+2 0 1 9 10
+1 0 1
+2 0 3
+2 3 4
+2 2 5
+0 1 0
+0 0 6
+1 2 1
+2 1 1
+0 3 0
+0 2 2
+1 0 0 3
+0 9
+1 4
+2 8";
+
+const ONE_THEN_DEAD_TUPLE: &str = "\
+random 4 4 11 100
+4 3 3 3
+1 2 0 3
+0 4
+1 2
+2 9
+2 3 2 0 9
+0 0 6
+0 1 3
+0 2 0
+1 0 7
+1 1 7
+1 2 9
+2 0 7
+2 1 1
+2 2 6
+2 3 0 0 12
+0 0 9
+0 1 1
+0 2 100
+0 3 1
+1 0 3
+1 1 0
+1 2 9
+1 3 100
+2 0 9
+2 1 6
+2 2 100
+2 3 100
+2 2 0 0 12
+0 0 9
+0 1 9
+0 2 3
+0 3 4
+1 0 0
+1 1 9
+1 2 4
+1 3 5
+2 0 2
+2 1 2
+2 2 1
+2 3 2
+2 3 1 0 9
+0 0 5
+0 1 0
+0 2 6
+1 0 5
+1 1 5
+1 2 7
+2 0 2
+2 1 7
+2 2 1
+3 3 1 2 0 20
+0 1 1 100
+2 1 2 9
+0 1 0 7
+1 1 2 7
+1 2 2 3
+2 2 2 0
+0 0 2 4
+2 1 0 8
+1 0 2 100
+1 1 0 7
+0 0 1 100
+1 2 1 100
+1 0 1 0
+1 2 0 100
+0 2 0 4
+0 2 2 100
+2 0 2 1
+0 0 0 7
+1 0 0 8
+2 0 0 6
+2 2 1 0 9
+0 0 8
+0 1 2
+0 2 8
+1 0 8
+1 1 1
+1 2 8
+2 0 9
+2 1 3
+2 2 3
+2 0 2 0 12
+0 0 100
+0 1 4
+0 2 5
+1 0 7
+1 1 9
+1 2 100
+2 0 5
+2 1 0
+2 2 100
+3 0 100
+3 1 7
+3 2 100
+2 1 2 0 9
+0 0 9
+0 1 5
+0 2 1
+1 0 100
+1 1 1
+1 2 4
+2 0 2
+2 1 6
+2 2 8
+2 2 0 0 12
+0 0 5
+0 1 100
+0 2 100
+0 3 7
+1 0 100
+1 1 0
+1 2 100
+1 3 5
+2 0 100
+2 1 0
+2 2 2
+2 3 8
+3 3 0 2 0 36
+0 0 0 3
+0 0 1 4
+0 0 2 6
+0 1 0 5
+0 1 1 9
+0 1 2 3
+0 2 0 8
+0 2 1 7
+0 2 2 4
+0 3 0 0
+0 3 1 0
+0 3 2 5
+1 0 0 0
+1 0 1 9
+1 0 2 0
+1 1 0 0
+1 1 1 9
+1 1 2 2
+1 2 0 7
+1 2 1 9
+1 2 2 5
+1 3 0 6
+1 3 1 9
+1 3 2 3
+2 0 0 1
+2 0 1 6
+2 0 2 9
+2 1 0 9
+2 1 1 0
+2 1 2 3
+2 2 0 7
+2 2 1 0
+2 2 2 9
+2 3 0 6
+2 3 1 2
+2 3 2 4";
+
+#[test]
+fn a_tuple_both_zero_and_one_reads_as_falsifying() {
+    use vac_lp::cuts::{ClauseMinimization, CutMode};
+    for (text, minimize) in [
+        (DEAD_TUPLE_THEN_ONE, ClauseMinimization::Off),
+        (ONE_THEN_DEAD_TUPLE, ClauseMinimization::Step),
+    ] {
+        let (wcsp, model, polytope) = encode(text);
+        let optimum = brute_force_optimum(&wcsp).expect("feasible");
+        let mut solver = Solver::from_model_with_budget(model, 10_000_000);
+        declare_tables(&mut solver, &polytope);
+        solver.set_cut_mode(CutMode::Always);
+        solver.set_cut_minimize(minimize);
+        solver.set_collect_certificate(true);
+        solver.solve();
+        let bound = solver.lower_bound() + Rational::from(polytope.objective_offset);
+        assert!(
+            bound <= Rational::from(optimum),
+            "bound {bound} above optimum {optimum}"
+        );
+        assert!(solver.num_learned_rows() > 0);
+        if let Some(ok) = veripb_verifies(&solver) {
+            assert!(ok, "veripb must verify the learned rows and the bound");
+        }
+    }
+}
+
 /// Integer analysis of table conflicts never takes the bound above the
 /// optimum, and its proof checks, with linear cuts or without. (Without
 /// them, these small instances learn nothing: a table's rows enter with

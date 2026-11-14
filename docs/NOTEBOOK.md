@@ -10664,3 +10664,26 @@ won on CELAR (5 / 1; scen06 7.61 against 3.82), but it lost 17 / 66 overall
 and was 5× slower on GeomSurf-7. The flag, the option and the clause branch
 of the resolution are gone; full-row bounds are unchanged. Not tried: choosing
 per row by length, clause where the full row is long.
+
+**A tuple both 0 and 1 (2026-11-14).** The first WCSP soaks after part 2
+failed the debug assertion "resolution keeps the conflict" on 15 of about
+100 k random instances (98 runs; 472bd70a too, so part 2 itself), always with
+binary tables. A tuple is an implicit zero from the position where its other
+value is 0, but no propagator writes it on the trail, so a row that does not
+see the zero may still propagate the tuple to 1. Past the later of the two,
+the trail is contradictory, and reasons there read either value: the binary
+table removed a value whose tuples were all 0, while a value row propagated
+its value to 1 from the same tuple at 1. The analysis read the trail entry
+alone, so the tuple was unassigned where the first kind of reason needed a 0.
+
+A first fix placed the tuple at its zero everywhere. It cleared all 15, and
+the next soak failed the same assertion on a new instance under
+`--cut-minimize step`, where the 1 came first and a value row's propagation
+needed it. The fix kept: where the resolvent's past holds both, the term
+reads as the value that falsifies it; where it holds one, that one. The walk
+resolves the later where it passes it: the trail entry as any other, the
+zero at its cause (a tuple at 1 is filed as an implicit zero whatever the
+order). Spot instances keep their bounds and learned rows; ticks rise by
+under 0.01 % (tuples at 1 now read their causes). Test
+`a_tuple_both_zero_and_one_reads_as_falsifying`, from the two smallest
+instances, one for each order.
