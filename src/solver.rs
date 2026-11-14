@@ -437,6 +437,8 @@ pub struct SolveStats {
     pub nested: crate::nested::NestedStats,
     /// Learned rows propagated in slack form.
     pub slack_rows: crate::slack_rows::SlackRowStats,
+    /// Watched clauses (`set_watched_clauses`).
+    pub clauses: crate::clauses::ClauseStats,
     /// Directions from the oracle LP ([`Solver::set_oracle`]).
     pub oracle: crate::vac::OracleStats,
     /// Number of conflict analyses attempted inside VAC.
@@ -456,6 +458,20 @@ pub struct SolveStats {
     /// Learned rows used as reasons in LP and in integer conflict analysis.
     pub learned_reasons_lp: u64,
     pub learned_reasons_cuts: u64,
+    /// Integer conflict analyses whose resolvent stopped being in conflict.
+    pub cut_lost_conflicts: u64,
+    /// Explanations read against the resolvent: prepared as a reason, and
+    /// added unchanged.
+    pub cut_explained_prepared: u64,
+    pub cut_explained_unchanged: u64,
+    /// Variables off the trail (a table's dead tuples) that integer conflict
+    /// analysis resolved through the row of their first value at 0.
+    pub cut_implicit_resolved: u64,
+    /// Table tuples some learned row contains, and the fixings to 0 and to 1
+    /// of such tuples that groups deriving liveness pushed above the root.
+    pub table_observed_tuples: u64,
+    pub table_observed_fixed: u64,
+    pub table_observed_ones: u64,
     /// Literals clause minimization removed from integer conflict analysis's resolvents.
     pub cut_minimized_literals: u64,
     /// Number of successful EPT steps applied.
@@ -747,6 +763,9 @@ pub struct Solver {
     /// Whether declared tables are propagated as tables (see
     /// [`set_table_propagation`](Self::set_table_propagation)).
     table_propagation: bool,
+    /// Whether clauses are propagated with watched literals (see
+    /// [`set_watched_clauses`](Self::set_watched_clauses)).
+    watched_clauses: bool,
     /// How declared tables are propagated above the root (see
     /// [`set_binary_tables`](Self::set_binary_tables),
     /// [`set_derived_tables`](Self::set_derived_tables) and
@@ -829,6 +848,7 @@ impl Solver {
             table_declared_rows: HashSet::new(),
             var_degree: Vec::new(),
             table_propagation: true,
+            watched_clauses: true,
             table_options: TableOptions::default(),
             nested_rows: Some(DetectLimits::default()),
         }
@@ -956,6 +976,7 @@ impl Solver {
             table_declared_rows: HashSet::new(),
             var_degree,
             table_propagation: true,
+            watched_clauses: true,
             table_options: TableOptions::default(),
             nested_rows: Some(DetectLimits::default()),
         }
@@ -1214,6 +1235,17 @@ impl Solver {
     /// cost functions"; retained.
     pub fn set_table_propagation(&mut self, enabled: bool) {
         self.table_propagation = enabled;
+    }
+
+    /// Whether the model's clauses (unit coefficients, degree 1) are
+    /// propagated with two watched literals instead of running sums. A clause
+    /// so propagated has no `≤` side, and a learned row's slack form over it
+    /// is not propagated.
+    ///
+    /// On by default; *Ablation*: `--no-watched-clauses`. docs/NOTEBOOK.md,
+    /// "Watched clauses" and "Near and watched clauses as the default".
+    pub fn set_watched_clauses(&mut self, enabled: bool) {
+        self.watched_clauses = enabled;
     }
 
     /// Whether tables of arity 2 are propagated as binary cost functions above
@@ -1515,6 +1547,28 @@ impl Solver {
                 limits,
             )));
         }
+        if self.watched_clauses {
+            crate::trace_scope!("watched_clauses_build");
+            let mut taken = propagators.owned_rows().to_vec();
+            taken.resize(self.matrix.num_constraints(), false);
+            let rows_end = self
+                .learned_entries
+                .iter()
+                .find_map(|entry| entry.internal)
+                .map_or(self.matrix.num_constraints(), |c| c.0 as usize);
+            let clauses =
+                crate::clauses::WatchedClauses::new(&self.matrix, self.obj.len(), rows_end, &taken);
+            let nnz = self.matrix.nnz() as u64;
+            charge_span!(
+                ticks,
+                crate::ticks::costs::CLAUSE_BASE_ALPHA * nnz,
+                "watched_clauses_build",
+                items = nnz
+            );
+            if !clauses.is_empty() {
+                propagators.push(Box::new(clauses));
+            }
+        }
         // Rows learned inside conflict analysis keep their slacks, propagated
         // by a family of their own.
         if self.cut_mode.in_analysis() {
@@ -1683,6 +1737,7 @@ impl Solver {
             last_run_end: vac_stats.last_run_end,
             nested: vac_stats.nested,
             slack_rows: vac_stats.slack_rows,
+            clauses: vac_stats.clauses,
             oracle: vac_stats.oracle,
             conflict_analyses: vac_stats.conflict_analyses,
             learned_rows: self.num_learned_rows() as u64,
@@ -1693,6 +1748,13 @@ impl Solver {
             conflicts_on_old_row: vac_stats.conflicts_on_old_row,
             learned_reasons_lp: vac_stats.learned_reasons_lp,
             learned_reasons_cuts: vac_stats.learned_reasons_cuts,
+            cut_lost_conflicts: vac_stats.cut_lost_conflicts,
+            cut_explained_prepared: vac_stats.cut_explained_prepared,
+            cut_explained_unchanged: vac_stats.cut_explained_unchanged,
+            cut_implicit_resolved: vac_stats.cut_implicit_resolved,
+            table_observed_tuples: vac_stats.table_observed_tuples,
+            table_observed_fixed: vac_stats.table_observed_fixed,
+            table_observed_ones: vac_stats.table_observed_ones,
             cut_minimized_literals: vac_stats.cut_minimized_literals,
             ept_steps: vac_stats.ept_steps,
             blocked_epts: vac_stats.blocked_epts,

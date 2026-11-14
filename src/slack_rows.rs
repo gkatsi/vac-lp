@@ -235,6 +235,25 @@ impl SlackRows {
         let mut explicit = 0u32;
         self.bound.clear();
         for (t, &(i, g)) in self.slacks[inst.slacks.clone()].iter().enumerate() {
+            // Row `i` violated by its own literals and slack bounds leaves its
+            // slack an empty range, and any bound read from it is meaningless.
+            // Its own propagation may not have run yet: report it here, as it
+            // would.
+            if !io.rc.blocked_constraint(i) {
+                let residual = io.slack.residual(i);
+                if io.slack.lhs_max(i) < residual + io.trail.slack_lb(i) {
+                    self.stats.conflicts += 1;
+                    return Some((i, ConflictKind::Undershoot));
+                }
+                let ub = match io.le_allowance.get(i.0 as usize) {
+                    Some(&u) if u != NO_LE_SIDE => u.min(io.trail.slack_ub(i)),
+                    _ => io.trail.slack_ub(i),
+                };
+                if ub != NO_SLACK_BOUND && io.slack.lhs_min(i) > residual.saturating_add(ub) {
+                    self.stats.conflicts += 1;
+                    return Some((i, ConflictKind::Overshoot));
+                }
+            }
             // A blocked row may not enter a direction, and an explicit bound
             // would put it in the explanation; read its slack at the bound
             // its literals imply, which the substituted row already carries.

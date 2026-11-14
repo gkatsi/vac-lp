@@ -58,6 +58,13 @@
 //!   the cutoff. For a propagation, the rows must cancel the pivot. For a
 //!   conflict, conflict analysis has already added the conflict row with
 //!   σ = +1.
+//! - **Implicit zeros.** A family may leave variables off the trail that its
+//!   rows fix to 0, listing each with its causes
+//!   ([`implicit_zeros`](PropagatorKind::implicit_zeros)). Cutting-planes
+//!   analysis reads such a variable as 0 from the first trail position at
+//!   which a cause is 0, and resolves it through the cause's row there; a
+//!   propagation that relies on it is then
+//!   [implied by its row](PropagatorKind::implied_by_row) alone.
 
 use crate::conflict::{Direction, ReasonRows};
 use crate::constraint_slack::ConstraintSlack;
@@ -71,6 +78,19 @@ use crate::sparse::VariableIndex;
 use crate::ticks::TickCounter;
 use crate::trail::{Entry, Trail};
 use crate::vac::{DualSteps, VacStats};
+
+/// Variables a family leaves off the trail although its rows fix them to 0.
+/// Each has *causes*, pairs `(z, c)`: once `z` is 0, row `c` alone implies
+/// the variable is 0, its other terms aside (a table's tuple and the
+/// marginalization rows of its values). The variable is 0 from the first
+/// trail position at which a cause is 0. The family shares the index it
+/// keeps anyway.
+pub trait ImplicitZeros {
+    /// The number of causes of `j`: 0 for a variable kept on the trail.
+    fn num_causes(&self, j: VarId) -> usize;
+    /// Cause `i` of `j`.
+    fn cause(&self, j: VarId, i: usize) -> (VarId, ConstraintId);
+}
 
 /// Virtual seed encoding shared with the VAC loop: fixed to 1.
 pub const SEED_ONE: i8 = 1;
@@ -231,6 +251,29 @@ pub trait PropagatorKind {
         queue: &mut PropQueue,
     );
 
+    /// Whether the family propagates the `≤` sides of the inequalities it
+    /// owns: the rows then keep their allowance inside a theta level, and the
+    /// family is handed the rows that have one at the start of each pass
+    /// ([`begin_le_pass`](Self::begin_le_pass)). A `≤`-side forcing is pushed
+    /// with kind [`PropagationKind::Bound`](crate::trail::PropagationKind::Bound),
+    /// which conflict analysis reads on the side it forces, and is replayed
+    /// through [`replay`](Self::replay) with rule [`LE_REPLAY_RULE`].
+    fn le_side(&self) -> bool {
+        false
+    }
+
+    /// After [`begin_pass`](Self::begin_pass), for a family with
+    /// [`le_side`](Self::le_side): `le_rows` holds every row whose allowance
+    /// in `le_allowance` may be finite (a superset).
+    fn begin_le_pass(
+        &mut self,
+        _le_rows: &fixedbitset::FixedBitSet,
+        _le_allowance: &[i64],
+        _ticks: &mut TickCounter,
+        _queue: &mut PropQueue,
+    ) {
+    }
+
     /// Run instance `p`. Returns the first conflict found.
     fn propagate(&mut self, p: PropId, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)>;
 
@@ -262,6 +305,21 @@ pub trait PropagatorKind {
     /// through the row, as a bound-consistency propagation.
     fn explained(&self, rule: u8) -> bool;
 
+    /// Whether cutting-planes analysis, which reads the family's
+    /// [implicit zeros](Self::implicit_zeros) as fixed, finds a propagation or
+    /// conflict by `rule` implied by its row alone, although
+    /// [`explain`](Self::explain) explains it to LP analysis.
+    fn implied_by_row(&self, _rule: u8) -> bool {
+        false
+    }
+
+    /// The variables this family leaves off the trail although its rows fix
+    /// them to 0 ([`ImplicitZeros`]). Asked once, when the family is added;
+    /// one family at most has them.
+    fn implicit_zeros(&self) -> Option<std::sync::Arc<dyn ImplicitZeros>> {
+        None
+    }
+
     /// An EPT step of size `step` (approximately) applied `dir`, the direction
     /// built by the last conflict analysis of the pass.
     fn direction_applied(&mut self, _dir: &Direction, _step: f64) {}
@@ -282,6 +340,17 @@ pub trait PropagatorKind {
         reason: &mut ReasonRows<'_>,
     ) -> Option<()>;
 
+    /// Whether cutting-planes conflict analysis lets [`explain`](Self::explain)
+    /// read the resolvent plus the explanation, leaving to the resolvent what
+    /// it already offsets, rather than the explanation alone. The analysis
+    /// then prepares the explanation as a reason when that keeps the
+    /// conflict, and adds it unchanged otherwise. Meant for explanations
+    /// summed from sides of equalities, which the assignment leaves tight but
+    /// at unassigned literals.
+    fn explains_against_resolvent(&self) -> bool {
+        false
+    }
+
     /// Explain a bound on the slack of row `slack_row` that the propagation
     /// `Family { rule, data }` on row `c` pushed, given the slack's
     /// coefficient `sigma` in the direction, which the rows added must cancel.
@@ -297,6 +366,24 @@ pub trait PropagatorKind {
         _reason: &mut ReasonRows<'_>,
     ) -> Option<()> {
         None
+    }
+
+    /// Conflict analysis learned row `c`, `Σ terms ≥ rhs`, which joins the
+    /// working matrix. A family that keeps some of its variables off the
+    /// trail can start pushing those the row contains.
+    fn row_learned(&mut self, _c: ConstraintId, _terms: &[(VarId, i64)], _ticks: &mut TickCounter) {
+    }
+
+    /// Whether [`release`](Self::release) can give rows back.
+    fn releasable(&self) -> bool {
+        false
+    }
+
+    /// Give owned row `c` back to the linear rows for the rest of the solve:
+    /// the family stops propagating it, and the caller restores the row in
+    /// the working matrix. Returns whether it did. Called between passes.
+    fn release(&mut self, _c: ConstraintId) -> bool {
+        false
     }
 
     /// The slack form this family propagates for row `c`, if it propagates
@@ -329,6 +416,13 @@ pub struct Watch {
 }
 
 const NO_GROUP: u32 = u32::MAX;
+
+/// The rule a `Bound` propagation on an owned row is replayed with: the
+/// family re-runs every side of the row.
+pub const LE_REPLAY_RULE: u8 = u8::MAX;
+
+/// No family owns the row.
+const NO_OWNER: u8 = u8::MAX;
 
 /// Which instances each fixing wakes, for every family but the linear rows
 /// (which use the column index of their matrix). Two indexes over variables:
@@ -488,6 +582,7 @@ pub struct Propagators {
     registry: Registry,
     /// The first learned row (§9.5), if any.
     first_learned_row: Option<u32>,
+    implicit: Option<std::sync::Arc<dyn ImplicitZeros>>,
 }
 
 /// The families themselves, apart from the watch index so that a running
@@ -499,11 +594,19 @@ pub struct Families {
     /// `0..rows_end`.
     first: Vec<u32>,
     rows_end: u32,
+    /// The rows `0..rows_end` has instances for: the rows laid out, and
+    /// room for rows learned later (see [`Propagators::rows_added`]).
+    row_capacity: usize,
+    /// Incremented by every layout, so that a holder of a queue can tell
+    /// whether the instances it was built over have moved.
+    generation: u64,
     num_props: usize,
     /// The family of each instance from `rows_end` on.
     kind: Vec<u8>,
     /// Whether each constraint is owned by some family.
     owned: Vec<bool>,
+    /// The family owning each constraint, [`NO_OWNER`] for none.
+    owner: Vec<u8>,
     /// The families notified of every fixing
     /// ([`PropagatorKind::notified_of_every_fixing`]).
     every_fixing: Vec<u8>,
@@ -523,16 +626,26 @@ impl Propagators {
         let mask = kind.owned_rows();
         if f.owned.len() < mask.len() {
             f.owned.resize(mask.len(), false);
+            f.owner.resize(mask.len(), NO_OWNER);
         }
         for (c, &owned) in mask.iter().enumerate() {
             if owned {
                 assert!(!f.owned[c], "row C{c} owned by two propagator families");
                 f.owned[c] = true;
+                f.owner[c] = index as u8;
             }
         }
         if kind.notified_of_every_fixing() {
             f.every_fixing.push(index as u8);
         }
+        if let Some(implicit) = kind.implicit_zeros() {
+            assert!(
+                self.implicit.is_none(),
+                "two families leave variables off the trail"
+            );
+            self.implicit = Some(implicit);
+        }
+        let f = &mut self.families;
         f.kinds.push(kind);
         f.first.push(0);
     }
@@ -545,8 +658,37 @@ impl Propagators {
     /// build the watch index over `num_vars` variables. Once per solve, before
     /// any queue is built.
     pub fn layout(&mut self, num_rows: usize, num_vars: usize) {
+        self.families.row_capacity = num_rows;
+        self.relayout(num_vars);
+    }
+
+    /// Take in rows learned up to `num_rows`, and, with `families_grew`, new
+    /// instances of some family. Lays the instances out again only when the
+    /// families grew or the rows outgrew the room left for them, which the
+    /// new layout makes an eighth of the rows: the rows come before the
+    /// families, so a row past the room moves every family's instances.
+    /// Returns whether it laid them out again.
+    pub fn rows_added(&mut self, num_rows: usize, num_vars: usize, families_grew: bool) -> bool {
         let f = &mut self.families;
-        let mut next = u32::try_from(ROW_PROPS * num_rows).expect("PropIds must fit in u32");
+        if num_rows > f.row_capacity {
+            f.row_capacity = num_rows + (num_rows / 8).max(64);
+        } else if !families_grew {
+            return false;
+        }
+        self.relayout(num_vars);
+        true
+    }
+
+    /// Changes whenever the instances are laid out again: a queue built
+    /// before then must be rebuilt.
+    pub fn layout_generation(&self) -> u64 {
+        self.families.generation
+    }
+
+    fn relayout(&mut self, num_vars: usize) {
+        let f = &mut self.families;
+        f.generation += 1;
+        let mut next = u32::try_from(ROW_PROPS * f.row_capacity).expect("PropIds must fit in u32");
         f.rows_end = next;
         f.kind.clear();
         for (k, (kind, first)) in f.kinds.iter_mut().zip(&mut f.first).enumerate() {
@@ -611,6 +753,60 @@ impl Propagators {
             .get(c.0 as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// The family owning row `c`, if one does.
+    #[inline]
+    pub fn owner_of(&self, c: ConstraintId) -> Option<u8> {
+        match self.families.owner.get(c.0 as usize) {
+            Some(&f) if f != NO_OWNER => Some(f),
+            _ => None,
+        }
+    }
+
+    /// Whether row `c` is free of the families or can be given back to the
+    /// linear rows ([`release`](Self::release)).
+    #[inline]
+    pub fn releasable(&self, c: ConstraintId) -> bool {
+        self.owner_of(c)
+            .is_none_or(|f| self.families.kinds[f as usize].releasable())
+    }
+
+    /// Give owned row `c` back to the linear rows for the rest of the solve
+    /// ([`PropagatorKind::release`]). Returns whether it was owned and given
+    /// back.
+    pub fn release(&mut self, c: ConstraintId) -> bool {
+        let Some(f) = self.owner_of(c) else {
+            return false;
+        };
+        if !self.families.kinds[f as usize].release(c) {
+            return false;
+        }
+        self.families.owned[c.0 as usize] = false;
+        self.families.owner[c.0 as usize] = NO_OWNER;
+        true
+    }
+
+    /// Whether a family owns row `c` and propagates its `≤` side.
+    #[inline]
+    pub fn owns_le_side(&self, c: ConstraintId) -> bool {
+        self.owner_of(c)
+            .is_some_and(|f| self.families.kinds[f as usize].le_side())
+    }
+
+    /// Hand the rows with a `≤` side to the families that propagate them.
+    pub fn begin_le_pass(
+        &mut self,
+        le_rows: &fixedbitset::FixedBitSet,
+        le_allowance: &[i64],
+        ticks: &mut TickCounter,
+        queue: &mut PropQueue,
+    ) {
+        for kind in &mut self.families.kinds {
+            if kind.le_side() {
+                kind.begin_le_pass(le_rows, le_allowance, ticks, queue);
+            }
+        }
     }
 
     /// `j` was fixed to `value` by a linear row (or a seed): wake its watchers.
@@ -688,6 +884,23 @@ impl Propagators {
         self.families.kinds[family as usize].explained(rule)
     }
 
+    /// See [`PropagatorKind::explains_against_resolvent`].
+    pub fn explains_against_resolvent(&self, family: u8) -> bool {
+        self.families.kinds[family as usize].explains_against_resolvent()
+    }
+
+    /// See [`PropagatorKind::implied_by_row`].
+    pub fn implied_by_row(&self, family: u8, rule: u8) -> bool {
+        self.families.kinds[family as usize].implied_by_row(rule)
+    }
+
+    /// The variables a family leaves off the trail although fixed to 0
+    /// ([`ImplicitZeros`]); shared, so that an analysis can read them while it
+    /// holds the families mutably.
+    pub fn implicit_zeros(&self) -> Option<std::sync::Arc<dyn ImplicitZeros>> {
+        self.implicit.clone()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn explain(
         &mut self,
@@ -741,6 +954,18 @@ impl Propagators {
             .kinds
             .iter_mut()
             .any(|kind| kind.add_slack_form(row, form, matrix))
+    }
+
+    /// See [`PropagatorKind::row_learned`].
+    pub fn row_learned(
+        &mut self,
+        c: ConstraintId,
+        terms: &[(VarId, i64)],
+        ticks: &mut TickCounter,
+    ) {
+        for kind in &mut self.families.kinds {
+            kind.row_learned(c, terms, ticks);
+        }
     }
 
     /// An EPT step of size `step` (approximately) applied `dir`.

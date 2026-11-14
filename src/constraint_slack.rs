@@ -151,6 +151,41 @@ impl ConstraintSlack {
         self.base_lhs_min.extend_from_slice(&self.lhs_min);
     }
 
+    /// Track row `c` of `matrix`, the next one, with `value` giving the
+    /// variables fixed in this state. O(row length).
+    pub fn push_row(
+        &mut self,
+        matrix: &ConstraintMatrix,
+        c: ConstraintId,
+        value: impl Fn(VarId) -> Option<bool>,
+    ) {
+        debug_assert_eq!(c.0 as usize, self.residual.len());
+        let rhs = matrix.rhs(c);
+        let (mut lmax, mut lmin, mut mabs) = (0i64, 0i64, 0i64);
+        let (mut residual, mut live_max, mut live_min) = (rhs, 0i64, 0i64);
+        for (j, a) in matrix.row(c) {
+            if a > 0 {
+                lmax += a;
+            } else if a < 0 {
+                lmin += a;
+            }
+            mabs = mabs.max(a.abs());
+            match value(j) {
+                Some(true) => residual -= a,
+                Some(false) => {}
+                None if a > 0 => live_max += a,
+                None => live_min += a,
+            }
+        }
+        self.base_residual.push(rhs);
+        self.base_lhs_max.push(lmax);
+        self.base_lhs_min.push(lmin);
+        self.max_abs.push(mabs);
+        self.residual.push(residual);
+        self.lhs_max.push(live_max);
+        self.lhs_min.push(live_min);
+    }
+
     /// Number of constraints tracked.
     pub fn num_constraints(&self) -> usize {
         self.residual.len()

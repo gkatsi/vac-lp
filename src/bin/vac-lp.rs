@@ -29,6 +29,7 @@
 //!   --perturb-each-level <p> At the end of every theta level, the random move by at most theta, up to a loss of p% of theta
 //!   --queue-random-pick    In the varied order, pop a random row of the lowest level each time
 //!   --queue-adaptive       Choose the default or the varied order each pass, by bound per tick
+//!   --no-watched-clauses   Ablation: propagate clauses by running sums, not two watched literals
 //!   --no-tables            Propagate a .wcsp file's marginalization rows row by row
 //!   --no-binary-tables     Propagate binary tables with the general table algorithm
 //!   --table-cover          Explain a table's removed value by a cover of its tuples
@@ -72,7 +73,7 @@
 //!   --print-non01-vars     Print the names of variables with normalized bounds
 //!   --clamp                Add missing bounds and restrict wider bounds to [0,1]
 //!   --refine-max-exp <N>   Dyadic finest-step exponent cap E (default: 30)
-//!   --step-rule <R>        interior (default), near, first or random: where a step stops
+//!   --step-rule <R>        near (default), interior, first or random: where a step stops
 //!   --step-random-power <N> Lean of the random rule toward the optimum (default 2)
 //!   --write-lp <path>      Write the model being solved in .lp format, then solve
 //!   --wcsp-ub              Use a .wcsp file's upper bound for reduced-cost fixing
@@ -634,6 +635,7 @@ fn main() {
     let mut replay = true;
     let mut quiet_rows = true;
     let mut table_propagation = true;
+    let mut watched_clauses = true;
     let mut nested_rows = Some(DetectLimits::default());
     let mut binary_tables = true;
     let mut table_explanation = TableExplanation::default();
@@ -660,7 +662,7 @@ fn main() {
     let mut print_non01_vars = false;
     let mut clamp = false;
     let mut refine_max_exp: Option<u32> = None;
-    let mut step_rule = vac_lp::ept::StepRule::Interior;
+    let mut step_rule = vac_lp::ept::StepRule::Near;
     let mut step_random_power = 2u32;
     let mut prooflog = false;
     let mut proof_opb: Option<String> = None;
@@ -773,6 +775,12 @@ fn main() {
             }
             "--no-quiet-rows" => {
                 quiet_rows = false;
+            }
+            "--watched-clauses" => {
+                watched_clauses = true;
+            }
+            "--no-watched-clauses" => {
+                watched_clauses = false;
             }
             "--no-tables" => {
                 table_propagation = false;
@@ -1325,6 +1333,9 @@ fn main() {
                 "  --queue-adaptive      Choose the default or the varied order each pass, by bound per tick"
             );
             eprintln!(
+                "  --no-watched-clauses  Propagate clauses by running sums, not two watched literals"
+            );
+            eprintln!(
                 "  --no-tables           Propagate a .wcsp file's marginalization rows row by row"
             );
             eprintln!(
@@ -1402,10 +1413,10 @@ fn main() {
                 "  --refine-max-exp <N>  Dyadic finest-step exponent cap E (default 30; no effect"
             );
             eprintln!("                        on the exact rational backend)");
-            eprintln!("  --step-rule <R>       interior (default): the midpoint of a bounded flat");
             eprintln!(
-                "                        optimum; near: the optimum nearest the current dual;"
+                "  --step-rule <R>       near (default): the optimum nearest the current dual;"
             );
+            eprintln!("                        interior: the midpoint of a bounded flat optimum;");
             eprintln!("                        first: the first breakpoint of a direction;");
             eprintln!(
                 "                        random: a draw between the first breakpoint and the"
@@ -1644,6 +1655,7 @@ fn main() {
         },
     ));
     solver.set_table_propagation(table_propagation);
+    solver.set_watched_clauses(watched_clauses);
     solver.set_nested_rows(nested_rows);
     solver.set_binary_tables(binary_tables);
     solver.set_table_explanation(table_explanation);
@@ -1975,6 +1987,23 @@ fn main() {
                         s.rows, s.violated, s.conflicts, s.forcings, s.bounds
                     );
                 }
+                let w = &stats.clauses;
+                if w.clauses > 0 {
+                    println!(
+                        "Watched clauses: clauses={} visits={} moves={} forcings={} conflicts={} base_visits={} le_clauses={} le_checks={} le_forcings={} le_conflicts={} released={}",
+                        w.clauses,
+                        w.visits,
+                        w.moves,
+                        w.forcings,
+                        w.conflicts,
+                        w.base_visits,
+                        w.le_clauses,
+                        w.le_checks,
+                        w.le_forcings,
+                        w.le_conflicts,
+                        w.released
+                    );
+                }
                 println!(
                     "Conflict diagnostics: resolutions={} rounded={} selected_directions={} direction_vars={} direction_rows={}",
                     stats.conflict_resolutions,
@@ -2197,6 +2226,23 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.slack_rows.bounds
         ),
         {
+            let w = &ctx.stats.clauses;
+            format!(
+                "\"watched_clauses\":[{},{},{},{},{},{},{},{},{},{},{}]",
+                w.clauses,
+                w.visits,
+                w.moves,
+                w.forcings,
+                w.conflicts,
+                w.base_visits,
+                w.le_clauses,
+                w.le_checks,
+                w.le_forcings,
+                w.le_conflicts,
+                w.released
+            )
+        },
+        {
             let o = &ctx.stats.oracle;
             format!(
                 "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"lp_entries\":{},\"simplex_work\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{}}}",
@@ -2234,6 +2280,28 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             "\"cut_minimized_literals\":{}",
             ctx.stats.cut_minimized_literals
         ),
+        format!("\"cut_lost_conflicts\":{}", ctx.stats.cut_lost_conflicts),
+        format!(
+            "\"cut_explained_prepared\":{}",
+            ctx.stats.cut_explained_prepared
+        ),
+        format!(
+            "\"cut_explained_unchanged\":{}",
+            ctx.stats.cut_explained_unchanged
+        ),
+        format!(
+            "\"cut_implicit_resolved\":{}",
+            ctx.stats.cut_implicit_resolved
+        ),
+        format!(
+            "\"table_observed_tuples\":{}",
+            ctx.stats.table_observed_tuples
+        ),
+        format!(
+            "\"table_observed_fixed\":{}",
+            ctx.stats.table_observed_fixed
+        ),
+        format!("\"table_observed_ones\":{}", ctx.stats.table_observed_ones),
         format!("\"vac_successful_iterations\":{}", ctx.stats.ept_steps),
         format!("\"time_secs\":{:.6}", ctx.stats.elapsed.as_secs_f64()),
         format!("\"blocked_epts\":{}", ctx.stats.blocked_epts),

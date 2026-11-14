@@ -419,6 +419,22 @@ fixing made by the other side has a reason that conflict analysis can resolve
 against (fixture `ca-alternating-reason-loop.lp`). The combined step of §7.2
 scans both sides from the row's entry state.
 
+**Clauses** (input inequalities with unit coefficients and degree 1) are not
+propagated by running sums but by two watched literals (`src/clauses.rs`;
+`--no-watched-clauses` turns this off). A clause watches two literals that are
+not false; only a watched literal made false wakes it, and the watch moves to
+another literal that is not false or, when none is left, the other one is
+forced. Literals made true and rollbacks cost nothing. The `<=` side, at most
+`1 + u` literals true, reacts to literals made true, so it is counted: at the
+start of a pass the clauses with a finite allowance are indexed by literal and
+checked, and each literal made true rechecks those that contain it. Its
+forcings are of kind `Bound`, as for the `<=` side of any row. A learned row's
+slack form reads the running sums of its rows, so a clause it reads is released
+to the linear rows for the rest of the solve. The knapsack level (`--knapsack`)
+does not see clauses the family owns. The watches gain no bound on their own;
+they change the order of propagation, hence the fixpoint, and make an
+iteration cheaper (NOTEBOOK.md, "Watched clauses").
+
 ### 7.2 LP-Based Propagation
 
 If simple bound propagation does not finish the row, the solver solves the
@@ -834,8 +850,21 @@ dead, so one run is still the fixpoint. Step 4's deduction is not lost when no
 row is blocked: once the normalization rows leave one value at each position
 but the last, every other value of the last position has no live tuple, and its
 normalization row fixes the remaining value to 1. The path relies on no other
-constraint reading the tuple indicators, which the declaration guarantees. At
-arity 2 the liveness test is one lookup, of the value at the other position.
+constraint reading the tuple indicators. The declaration guarantees it for the
+model's rows, but a row learned by integer conflict analysis (§9.5) can
+contain one. Such a tuple is *observed*: when the row is learned, each of its
+tuples not yet observed is listed under the member rows of its values, and a
+value fixed to 0 above the root, by the sweep, by another constraint or by a
+seed, fixes its free observed tuples to 0 by rule `REMOVE`, through the row of
+that value, so the learned rows propagate on them. Likewise a value fixed to
+1 above the root, or seeded to 1, fixes to 1 an observed tuple of its row whose
+values are all 1 when no other tuple of the row is live (rule `TUPLE_FIXED`).
+Learned rows are never removed, so the lists only grow, and the tuples no
+learned row contains stay off the trail. A tuple at 1 has its values fixed to 1
+when its cost function runs; until then, a tuple at 1 whose value another
+constraint removed would read as dead, so guided replay runs none of the cost
+function's rules while it holds such tuples. At arity 2 the liveness test is one lookup, of the value at the
+other position.
 `Solver::set_derived_tables(false)` (`--no-derived-tables`) puts removed tuples
 on the trail again for arity 3 and above, and
 `Solver::set_binary_tables(false)` (`--no-binary-tables`) does the same for
@@ -1294,6 +1323,19 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   value literals, or the resolvent charges the tuple as free and stops being
   violated. A tuple a row other than the table fixed at the root stays in as a
   false literal and is resolved through that row in turn.
+- A table that derives liveness (§7) leaves its dead tuples off the trail.
+  Cutting-planes analysis reads such a tuple as an *implicit zero*: 0 from the
+  first trail position at which one of its values is 0 (its cause), forced
+  there by that value's member row `x − Σ y = 0` with slack 0. When the walk
+  reaches that position and the resolvent still holds the tuple, it is
+  resolved through that row. A tuple on the trail whose cause comes before its
+  own position is read the same way. A value removed for lack of support
+  (`DERIVED_SUPPORT`) is then implied by its member row alone and is resolved
+  like a bound propagation; the cover explanation serves LP analysis only. A
+  slack is also substituted at a position when its row holds a tuple that the
+  variable there makes an implicit zero, since that zero tightens the slack's
+  range too. The table shares its tuple index with the analysis
+  (`PropagatorKind::implicit_zeros`) rather than copying it.
 - A row's slack `s = a·x − b` is an integer variable in `[0, U]`,
   `U = Σ max(a, 0) − b` (§9.6). A `<=` side reads an upper bound on it: the
   allowance `u` inside the theta level (the row exceeds its right-hand side by
@@ -1348,6 +1390,15 @@ saturation is treated the same way. A connected proof tracer receives
 each learned row, under a public id, with that derivation (VERIPB.md, "Proof
 tracing"). Modifying or decomposing a model row removes every learned row,
 whose derivations cite the rows as they were.
+
+A learned row joins the instance without rebuilding it. Each column of the
+column index keeps spare room; a full column moves to the end with room for
+twice its length, and the arrays are compacted once more than half of them is
+unused. The row is folded into the working matrix alone, with its slack under
+the root closure, under the root closure and the seeds, and under the working
+trail, so the seed base stays valid. The family instances are laid out with
+room for an eighth more rows, and are laid out again only when the rows
+outgrow it or a family gains instances (a slack form).
 
 Two designs share this analysis, chosen by the cut mode:
 
@@ -1536,17 +1587,18 @@ of two or more is usually a set of equal steps. On the `Ratio<i64>` backend the
 breakpoints are divided when formed, as before, and the same procedure applies.
 
 When the slope past the stop is exactly zero, the optimum along the direction
-is not a point but an interval, a *flat* optimum. By default
-(`--step-rule interior`) the step goes to the midpoint of a bounded flat
-optimum, the relative-interior rule of block-coordinate descent; F∅IC applies
-the same rule to a row's multiplier. Finding the far end of the interval takes
-one more pass over the breakpoints. `--step-rule near` keeps the near end, the
-least step that attains the optimum. The two rules give the same bounds on
-converged runs, in aggregate, and interior takes 7–17 % more ticks
-(NOTEBOOK.md, "Step rules: interior of a flat optimum"). Interior is the
-default as a guard: a step to the near end leaves some reduced cost at exactly
-zero, the configuration in which coordinate ascent can cycle without gaining
-bound.
+is not a point but an interval, a *flat* optimum. By default the step keeps
+the near end, the least step that attains the optimum. With
+`--step-rule interior` it goes to the midpoint of a bounded flat optimum, the
+relative-interior rule of block-coordinate descent, and F∅IC applies the same
+rule to a row's multiplier; finding the far end of the interval takes one more
+pass over the breakpoints. Interior guards against cycling, since a step to the
+near end leaves some reduced cost at exactly zero, but no cycle has been seen.
+It was the default for a while and was dropped: on MaxSAT 2018 it makes F∅IC
+creep on cluster-expansion instances (35 passes of tiny row steps and a lower
+bound, 10–60× the ticks), gains nothing in aggregate without cuts, and under
+`--cut-mode always` gains bound on a few families at 4–12× the ticks
+(NOTEBOOK.md, "Near and watched clauses as the default").
 
 ### 10.2 The Finest Representable Step
 

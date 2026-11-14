@@ -36,13 +36,13 @@ use crate::propagation::{
     propagate_bounds_split_with_buffers, propagate_constraint_with_buffers,
     propagate_knapsack_split_with_buffers, row_prop, row_queue,
 };
-use crate::propagator::{Io, Propagators, SEED_ONE, SEED_ZERO};
+use crate::propagator::{ImplicitZeros, Io, Propagators, SEED_ONE, SEED_ZERO};
 use crate::queue::PropQueue;
 use crate::rational::Rational;
 use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
-use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc, build_csc_into};
+use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc};
 use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
@@ -56,7 +56,7 @@ use crate::ticks::{
         RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
         REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA,
         SEEDED_ROW_SCAN_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
-        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -242,6 +242,20 @@ pub struct VacStats {
     /// Learned rows used as reasons in LP and in integer conflict analysis.
     pub learned_reasons_lp: u64,
     pub learned_reasons_cuts: u64,
+    /// Integer conflict analyses whose resolvent stopped being in conflict.
+    pub cut_lost_conflicts: u64,
+    /// Explanations read against the resolvent: prepared as a reason, and
+    /// added unchanged.
+    pub cut_explained_prepared: u64,
+    pub cut_explained_unchanged: u64,
+    /// Variables off the trail (a table's dead tuples) that integer conflict
+    /// analysis resolved through the row of their first value at 0.
+    pub cut_implicit_resolved: u64,
+    /// Table tuples some learned row contains, and the fixings to 0 and to 1
+    /// of such tuples that groups deriving liveness pushed above the root.
+    pub table_observed_tuples: u64,
+    pub table_observed_fixed: u64,
+    pub table_observed_ones: u64,
     /// Literals clause minimization removed from integer conflict analysis's resolvents.
     pub cut_minimized_literals: u64,
     /// Number of successful EPT steps applied.
@@ -294,6 +308,8 @@ pub struct VacStats {
     pub nested: crate::nested::NestedStats,
     /// Learned rows propagated in slack form.
     pub slack_rows: crate::slack_rows::SlackRowStats,
+    /// Clauses propagated with watched literals.
+    pub clauses: crate::clauses::ClauseStats,
     /// Directions from the oracle LP at fixpoints.
     pub oracle: OracleStats,
 }
@@ -563,6 +579,7 @@ impl<'a> CutSite<'a> {
         problem: Problem<'a>,
         first_learned_row: u32,
         learned: &'a LearnedRows,
+        implicit: Option<&'a dyn ImplicitZeros>,
     ) -> CutContext<'a> {
         CutContext {
             rc,
@@ -570,6 +587,7 @@ impl<'a> CutSite<'a> {
             var_index: problem.var_index,
             trail: self.trail,
             crisp: self.crisp,
+            implicit,
             le_allowance: self.le_allowance,
             walk_from: self.walk_from,
             first_learned_row,
@@ -903,6 +921,9 @@ pub fn vac_with_stats(
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
     let mut cut_buffers = CutBuffers::default();
     let mut cut_chain = Vec::new();
+    // Owned rows whose slack an adopted slack form reads, given back to the
+    // linear rows at the start of the next pass.
+    let mut to_release: Vec<ConstraintId> = Vec::new();
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
     let mut replay = Vec::<ReplayEntry>::new();
@@ -942,6 +963,11 @@ pub fn vac_with_stats(
 
                 // Rows learned in the last analysis join the per-row state.
                 root_cache.add_rows(current(&grown, problem).matrix, groups);
+                for e in to_release.drain(..) {
+                    if groups.release(e) {
+                        root_cache.release_row(current(&grown, problem).matrix, e, groups);
+                    }
+                }
                 let root_len = match root_cache.prepare_pass(
                     &current(&grown, problem),
                     rc,
@@ -982,6 +1008,14 @@ pub fn vac_with_stats(
                     groups.begin_pass(
                         problem,
                         &root_cache.trail,
+                        &root_cache.le_allowance,
+                        ticks,
+                        &mut queue,
+                    );
+                }
+                if !groups.is_empty() {
+                    groups.begin_le_pass(
+                        &root_cache.quiet.le_rows,
                         &root_cache.le_allowance,
                         ticks,
                         &mut queue,
@@ -1161,6 +1195,10 @@ pub fn vac_with_stats(
                 }
 
                 drop(_propagation_scope);
+                #[cfg(debug_assertions)]
+                if conflict.is_none() && std::env::var_os("VACLP_CHECK_GROUP_CLOSURE").is_some() {
+                    groups.check_root_closure(trail, rc);
+                }
 
                 // Shadow validation (§1.1): the incrementally-maintained slack must
                 // still match a fresh recomputation from the (folded) trail, conflict
@@ -1369,11 +1407,13 @@ pub fn vac_with_stats(
                 // when nothing new is learned.
                 macro_rules! integer_analysis {
                     () => {{
+                        let implicit = groups.implicit_zeros();
                         let cut_ctx = site.context(
                             rc,
                             current(&grown, problem),
                             groups.first_learned_row(),
                             learned,
+                            implicit.as_deref(),
                         );
                         let cut = analyze_integer(
                             conflict_c,
@@ -1392,8 +1432,7 @@ pub fn vac_with_stats(
                                 });
                                 let c = ConstraintId(matrix.num_constraints() as u32);
                                 matrix.push_row(&row.terms, row.rhs, false);
-                                build_csc_into(var_index, matrix, nv);
-                                let entries = matrix.nnz() as u64;
+                                let entries = var_index.append_row(c, matrix.row(c));
                                 charge_span!(
                                     ticks,
                                     CUT_ADD_ROW_ALPHA * entries,
@@ -1401,18 +1440,32 @@ pub fn vac_with_stats(
                                     items = entries
                                 );
                                 rc.push_constraint();
+                                groups.row_learned(c, &row.terms, ticks);
                                 nc += 1;
                                 dir.grow_constraints(nc);
                                 conflict_buffers.grow_constraints(nc);
                                 // Its slack form, propagated by its own family.
+                                let mut form_added = false;
                                 if let Some(form) = cut_buffers.slack_form.take()
                                     && groups.add_slack_form(c, &form, matrix)
                                 {
+                                    form_added = true;
                                     stats.slack_rows.violated +=
                                         u64::from(cut_buffers.slack_violated);
+                                    // The form reads its slacks' rows: a family
+                                    // owning one gives it back to the rows.
+                                    to_release.extend(
+                                        form.slacks
+                                            .iter()
+                                            .map(|&(e, _)| e)
+                                            .filter(|&e| groups.is_owned(e)),
+                                    );
                                 }
-                                groups.layout(nc, nv);
-                                queue = groups.new_queue();
+                                if groups.rows_added(nc, nv, form_added) {
+                                    queue = groups.new_queue();
+                                } else {
+                                    queue.clear();
+                                }
                                 // The new row propagates first in the next
                                 // pass, for the conflict it causes.
                                 queue.set_learned_last(propagation.learned_last, c.0);
@@ -1487,14 +1540,20 @@ pub fn vac_with_stats(
                 stats.candidates = diagnostics.candidates;
                 stats.learned_reasons_lp = diagnostics.learned_reasons;
                 stats.learned_reasons_cuts = cut_buffers.learned_reasons;
+                stats.cut_lost_conflicts = cut_buffers.lost_conflicts;
+                stats.cut_explained_prepared = cut_buffers.explained_prepared;
+                stats.cut_explained_unchanged = cut_buffers.explained_unchanged;
+                stats.cut_implicit_resolved = cut_buffers.implicit_resolved;
                 stats.cut_minimized_literals = cut_buffers.minimizer.removed;
                 if matches!(ca_result, ConflictAnalysisResult::Abort) {
                     if propagation.cuts.learns_and_stops() {
+                        let implicit = groups.implicit_zeros();
                         let cut_ctx = site.context(
                             rc,
                             current(&grown, problem),
                             groups.first_learned_row(),
                             learned,
+                            implicit.as_deref(),
                         );
                         let first = learned.next_index();
                         if learn_cut(
@@ -1583,11 +1642,13 @@ pub fn vac_with_stats(
                         let (total_vars, slack_info) = report_discard(&dir, rc, problem.var_names);
                         stats.discarded_directions += 1;
                         if propagation.cuts.learns_and_stops() {
+                            let implicit = groups.implicit_zeros();
                             let cut_ctx = site.context(
                                 rc,
                                 current(&grown, problem),
                                 groups.first_learned_row(),
                                 learned,
+                                implicit.as_deref(),
                             );
                             let first = learned.next_index();
                             if learn_cut(

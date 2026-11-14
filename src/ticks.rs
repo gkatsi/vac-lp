@@ -293,6 +293,10 @@ pub mod costs {
     /// the keys, a sequential read and a push. Fitted 1.5 ns/column
     /// (2026-11-11).
     pub const BUCKET_RELIST_ALPHA: u64 = 2;
+    /// Seed segment put back in variable order after θ is lowered by a
+    /// patch: α per entry (a sort of small integers and a position write).
+    /// Uncalibrated.
+    pub const VSEED_SORT_ALPHA: u64 = 4;
     /// Perturbation: α per row scanned for a nonzero multiplier. Not fitted.
     pub const PERTURB_SCAN_ALPHA: u64 = 2;
     /// Perturbation: α per nonzero of a row whose multiplier is moved, an
@@ -389,6 +393,20 @@ pub mod costs {
     /// Tuple removal: α per tuple entry of a row whose value indicator is fixed
     /// to 0, a trail lookup and, for a free tuple, a trail push.
     pub const TABLE_REMOVE_ALPHA: u64 = 3;
+    /// A learned row joins the matrix: α per term looked up as a tuple
+    /// indicator, and per member row a newly observed tuple is listed under.
+    /// Uncalibrated.
+    pub const TABLE_OBSERVE_ALPHA: u64 = 3;
+    /// Removal of the observed tuples of a row whose value indicator is fixed
+    /// to 0 above the root, in a group that derives liveness: α per list node
+    /// walked, a trail lookup of its tuple indicator and, for a free one, a
+    /// push. Uncalibrated.
+    pub const TABLE_OBSERVED_REMOVE_ALPHA: u64 = 4;
+    /// The observed tuples of a row whose value indicator is fixed to 1 above
+    /// the root, in a group that derives liveness: α per list node walked and
+    /// per value indicator of its tuple looked up, to find a tuple whose
+    /// values are all 1. Uncalibrated.
+    pub const TABLE_OBSERVED_ONE_ALPHA: u64 = 3;
     /// Support sweep: α per member row visited, a lookup of its value
     /// indicator and of its support's tuple indicator. Uncalibrated.
     pub const TABLE_SWEEP_ALPHA: u64 = 3;
@@ -401,6 +419,26 @@ pub mod costs {
     /// Explanation: α per tuple indicator of a row examined for cancellation
     /// against the reason of its removal.
     pub const TABLE_EXPLAIN_ALPHA: u64 = 4;
+
+    // ── Watched clauses (docs/WATCHED_PROPAGATION_PLAN.md) ───────────────────
+    //
+    // Uncalibrated: set from the per-entry constants of the row propagator
+    // until a `vac-calibrate` fit says otherwise.
+
+    /// A watcher visited when its literal is made false: α per watcher, a
+    /// trail lookup of its blocker and, past it, a load of the clause's watches.
+    pub const CLAUSE_WATCH_ALPHA: u64 = 13;
+    /// Search for a replacement watch: α per literal of the clause read.
+    pub const CLAUSE_SEARCH_ALPHA: u64 = 9;
+    /// Watches chosen against the base (rebuild, patch, pass start): α per
+    /// literal read.
+    pub const CLAUSE_BASE_ALPHA: u64 = 2;
+    /// `≤` side of a clause: α per literal read when counting its true
+    /// literals.
+    pub const CLAUSE_LE_ALPHA: u64 = 2;
+    /// Indexing the clauses with a `≤` side by literal at the start of a
+    /// pass: α per literal indexed.
+    pub const CLAUSE_LE_INDEX_ALPHA: u64 = 4;
     /// Covering explanation: α per scope position of a charged tuple looked up
     /// as a candidate row (its value indicator, position and row), plus the
     /// greedy's pass over the candidates. Uncalibrated.
@@ -527,8 +565,9 @@ pub mod costs {
     /// Integer conflict analysis: α per entry of the conflicting row, of each
     /// reason resolved, and of each surplus substituted back. Uncalibrated.
     pub const CUT_ALPHA: u64 = 4;
-    /// Adding a row learned inside conflict analysis to the matrix during the
-    /// run: α per matrix entry, for rebuilding the column index. Uncalibrated.
+    /// Adding a row learned inside conflict analysis to a column index during
+    /// the run: α per entry written, the row's own and those of the columns
+    /// moved or compacted to make room. Uncalibrated.
     pub const CUT_ADD_ROW_ALPHA: u64 = 2;
     /// Building the oracle's restricted LP: α per matrix entry and column
     /// read. Uncalibrated.

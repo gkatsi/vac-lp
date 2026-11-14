@@ -79,6 +79,25 @@ pub(super) fn replay_productive_propagators(
         let trail_len_before = trail.len();
         stats.replay_calls += 1;
         let result = match first.kind {
+            PropagationKind::Bound if groups.owner_of(c_id).is_some() => {
+                let family = groups.owner_of(c_id).expect("checked");
+                let (families, watches) = groups.split();
+                let mut io = Io {
+                    trail,
+                    slack,
+                    var_index: problem.var_index,
+                    queue,
+                    rc,
+                    ticks,
+                    watches,
+                    le_allowance,
+                    family,
+                };
+                match families.replay(c_id, family, crate::propagator::LE_REPLAY_RULE, 0, &mut io) {
+                    None => PropResult::Ok,
+                    Some((constraint, kind)) => PropResult::Conflict { constraint, kind },
+                }
+            }
             PropagationKind::Bound => {
                 // The batch came from one side; which one is not recorded, so
                 // both run, each as its own call.

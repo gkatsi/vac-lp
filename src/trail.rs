@@ -158,6 +158,16 @@ impl Trail {
         self.literals.push(Self::encode(var, value));
     }
 
+    /// Put the virtual entries in `start..end` in variable order, the order
+    /// in which a full rebuild of the segment pushes them.
+    pub fn sort_virtual(&mut self, start: usize, end: usize) {
+        self.literals[start..end].sort_unstable_by_key(|&lit| lit.unsigned_abs());
+        for pos in start..end {
+            let (j, _) = Self::decode(self.literals[pos]);
+            self.position[j.0 as usize] = pos as u32;
+        }
+    }
+
     /// Push a propagated assignment.
     pub fn push_propagated(
         &mut self,

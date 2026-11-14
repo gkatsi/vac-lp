@@ -12,6 +12,75 @@ Other queues, not repeated here:
 
 ## Bound quality
 
+### The θ schedule stops on variable reduced costs alone
+- **Status:** observed 2026-11-11 (`NOTEBOOK.md`, "Watched clauses").
+- **What:** when no variable has a positive reduced cost below θ, the run ends
+  (`no-reduced-cost`, `vac/mod.rs`, `largest_rc_below`), although rows may
+  still have positive multipliers whose `≤` sides a lower θ would open. On
+  PB11-mul_8_11 with `--watched-clauses` the run ends after 10 iterations at
+  29; the default reaches 37.06.
+- **Next:** let the schedule lower θ from the row multipliers of inequalities
+  with a `≤` side as well, and count how many runs on the corpora end this way
+  with a positive multiplier left.
+
+### Watched clauses
+- **Status:** the default since 2026-11-14 (`--no-watched-clauses` turns
+  it off): on MaxSAT 2018 at the committed code, 0.68× time per iteration at
+  equal bounds, bounds 255 up / 181 down (`NOTEBOOK.md`, "Near and watched
+  clauses as the default"). Built on branch `watched-propagation`;
+  `NOTEBOOK.md`, "Watched clauses". 0.26× time
+  on MaxSAT 2024, 0.58× on PB25; bounds move both ways. Under
+  `--cut-mode always`, with clauses released to the rows when a learned slack
+  form reads them: 0.63× / 0.72×, bounds still move both ways. `CLAUSE_*`
+  calibrated.
+  On all 245 instances where watched ends lower, both sides of every watched
+  clause are closed at every quiet fixpoint (`release-debug` closure check):
+  the moves are other fixpoints, not lost propagation.
+- **Review, 2026-11-13** (`NOTEBOOK.md`, "Review of the watched-propagation
+  branch"): no bug found, and a soak with `--watched-clauses` after the
+  incremental learned rows is clean. The time ratios above mix speed with
+  trajectory: at equal bounds 0.87× on PB25 and 0.39× (sum; 0.64× per
+  iteration) on MaxSAT, 0.83× / 0.85× under cuts. The sweeps predate the
+  calibration and the cut fixes. On ebay a third of the watched run is the
+  `≤` index rebuilt and rechecked at every pass.
+- **Next:** keep the `≤` index across passes and patch it from the rows a
+  step touches; build the enqueue test for counting (`PERF_FINDINGS.md` §8),
+  which also speeds up the rows that are not clauses, and compare watches
+  against it; rerun PB25 and MaxSAT 2024 on the committed code (only MSE18
+  was rerun). Also: `--knapsack` with watched clauses drops the knapsack
+  level on owned clauses without saying so.
+
+### The interior step rule under cuts
+- **Status:** measured, open (2026-11-14). Near is the default again; under
+  `--cut-mode always` on MaxSAT 2018, `--step-rule interior` ends higher on
+  157 instances (median +2.8%, integer bound up on 133) and lower on 88,
+  at 1.27× ticks (geometric mean). The gains come from a few families at
+  4–12× the ticks: spot5 21 / 1, af 21 / 2, auc 15 / 0, css 11 / 0,
+  kbtree 8 / 0. Near converges there, so these are other fixpoints.
+  Without cuts the two rules are even. On cluster expansion interior lets
+  F∅IC creep (35 passes, a lower bound, 10–60× the ticks).
+- **Evidence:** `NOTEBOOK.md`, "Near and watched clauses as the default";
+  `experiments/2026-11-14-mse18-watched/interior-gain.py`.
+- **Next:** split the rule (`--step-rule interior-directions` /
+  `interior-rows`) on spot5, auc, kbtree and af under cuts. On IS17 the
+  row part loses the bound and the direction part only costs ticks; if the
+  direction part carries the cut-mode gains, interior directions with cuts
+  is a candidate default for cut mode. Otherwise find what the midpoint
+  gives the learned rows (fewer reduced costs at exactly zero, hence other
+  conflicts?) and whether a cheaper perturbation gives the same.
+
+### A check for missed propagation
+- **Status:** not built (2026-11-13). Every missed-propagation bug of the
+  cut fixes and of the tuple literals was found through a moved bound or a
+  lost conflict (`NOTEBOOK.md`, "Review of the watched-propagation branch",
+  for what they share). The closure check (`VACLP_CHECK_GROUP_CLOSURE`) runs
+  only on passes that end without a conflict and does not cover learned rows
+  over tuple literals.
+- **Next:** the witness check of `NOTEBOOK.md`, "Watched clauses" (each
+  propagator gives, for each value of each unfixed variable, a witness that
+  an independent routine checks), in debug builds, wired into the soaks; and
+  pass `--watched-clauses` in one soak configuration.
+
 ### Fixpoint nesting: a cheaper detection
 - **Status:** idea. A smaller share of the ticks does not help
   (`NOTEBOOK.md`, "A smaller detection budget"): at 5% with one free
@@ -53,6 +122,13 @@ Other queues, not repeated here:
   to 553.47 (VeriPB-verified). `NOTEBOOK.md`, "The oracle and the restart
   budget".
 - **Open:**
+  - HiGHS time per priced unit still varies with the dual state: under the
+    near/watched default (2026-11-14) the oracle smoke row ba-rdc4-fibo takes
+    449 s for 3·10^9 ticks (95 % the oracle's, `HEkkDualRow::choosePossible`
+    and `chooseFinal` lead the profile) against 73 s with
+    `--no-watched-clauses`, at about the same iteration count: each
+    iteration costs 6× more, consistent with dual degeneracy (not checked).
+    The row now runs at 1.5·10^9 ticks (55 s, 3 oracle steps).
   - The restart cap (5 × the first run) stops oracle runs that still gain:
     mitre reaches −67 636 capped and 4 912 uncapped (LP optimum 7 652), in
     2.4·10^10 ticks of which 97 % are the oracle's.
@@ -163,14 +239,33 @@ Other queues, not repeated here:
   `BOUND_QUALITY.md` §1.4.
 
 ### One small step ends the solve (tolerance stop)
-- **Status:** idea (2026-11-06), unmeasured.
+- **Status:** to rethink together with the restart rule ("Restarts that gain
+  almost nothing", below), 2026-11-13. Constraint from the user: the answer
+  must not buy a 0.1% better bound with 10× the run time. A stop rule that
+  is only less eager (a finer tolerance, more runs) is not it.
 - **Problem:** a single step gaining bound but no more than the tolerance
-  ends the run. `--fixpoint-nesting-equivalent` triggers it early:
-  PB06-30:30:4.5:0.95:98 stops at 1.19 at 2^-20 and reaches 3.86 at 2^-24
-  (`NOTEBOOK.md`, "Nesting modulo equivalences at fixpoints"). Of the oracle
-  refutations VAC misses, 45 of 95 were already tolerance stops.
-- **Idea:** stop only after 5–10 steps *in a row* gain no more than the
-  tolerance, as a `RunControl` policy.
+  ends the run; with no restart left, the solve. `--fixpoint-nesting-equivalent`
+  triggers it early: PB06-30:30:4.5:0.95:98 stops at 1.19 at 2^-20 and
+  reaches 3.86 at 2^-24 (`NOTEBOOK.md`, "Nesting modulo equivalences at
+  fixpoints"). Of the oracle refutations VAC misses, 45 of 95 were already
+  tolerance stops.
+- **Mechanism, found on Linkage (2026-11-13):** a step of non-dyadic length
+  (16/3, 53/3) is rounded down and leaves residues of about 2^-31 in some
+  reduced costs. A later direction bottlenecked by such a residue gains
+  2^-31, then 2^-33, 2^-35: each counts as convergence and ends a run. The
+  next real step recovers the residues (pedigree19: k = 12 + 2^-31 + 2^-33).
+  So the stop says "a residue was hit", not "the bound converged". Whether a
+  solve ends early depends on when such steps fall, which any change to the
+  direction order moves: table observed tuples (a10340aa) moved pedigree19
+  3582 → 3285 (three tiny steps exhaust the runs after 32 steps instead of
+  140), pedigree39 11174 → 11007, pedigree40 5759 → 6008. Tolerance 2^-30
+  changes nothing on pedigree19; 2^-40 runs both builds ~4× longer, to
+  3624 and 3671 (`NOTEBOOK.md`, "Cut fixes, rounds 1–4").
+- **Ideas:** do not count a step whose length is set by a sub-tolerance
+  residue (detect at the step: bottleneck value ≤ tolerance); stop only
+  after several steps in a row gain no more than the tolerance; decide the
+  stop on a whole θ level's gain. Pair with a restart rule that weighs gain
+  against cost, and measure bound *and* ticks on evalgm and the LP corpora.
 - **Evidence to come:** the `nesteq` sweep runs both tolerances
   (`experiments/2026-11-nesting-equivalent`).
 
@@ -206,12 +301,54 @@ Other queues, not repeated here:
 - **Evidence:** `NOTEBOOK.md`, "Integer conflict analysis on the corpora";
   `BOUND_QUALITY.md` §2.
 
+### Tuple literals for learned rows and for analysis
+- **Status:** part 1 (a10340aa) and part 2 (e1061ab0, with 1dc1a763 and
+  485412a6) committed 2026-11-13 and measured (NOTEBOOK.md, "Implicit tuple
+  literals in analysis; learned rows added incrementally"). Full-row
+  resolution: 4.8× faster than part 1, bounds even against part 1 and B2
+  (`--no-binary-tables --no-derived-tables`), behind B1 (`--no-tables`) by
+  21 / 54.
+- **Open: GeomSurf-7 loses to `--no-tables`** (0 / 30 with cuts, 0 / 31
+  without). The table propagators, not the analysis; look at which deduction
+  B1's rows make there that the tables do not, and at the step sizes.
+- **Dead after part 2:** the round-3 fallback that adds an explanation
+  unchanged, and its conflict check, fire in no current configuration of
+  the 168-instance grid; remove them. The 4.8× of part 2 is not separated
+  from 1dc1a763 (`cB2` against `cB2b`, without implicit zeros, is 0.41×),
+  and part 2 raises observed-tuple fixings 109 M → 366 M
+  (`NOTEBOOK.md`, "Review of the watched-propagation branch").
+- **Removed: the clause variant** (`--cut-implicit-clause`), worse on bounds
+  (17 / 66 against the full row) and slower on GeomSurf-7, though it won on
+  CELAR (5 / 1); NOTEBOOK.md has the numbers.
+- **Watch the cost of the walks:** a value at 0 walks every observed tuple
+  of its row, already fixed ones included, and the list only grows. Traced as
+  `table_remove_observed` and `table_observe`; on CELAR scen06 after part 2,
+  `remove_observed` is 3 % of samples. If it grows, skip the walk when the
+  row's observed tuples are all at 0 already, or index the terms by table.
+- **Per learned row** what is left is PERF_FINDINGS.md item 10 (slack-form
+  relayout, the known-row hash).
+- **For future propagators:** the same mechanism serves any propagator that
+  must choose whether to push many internal literals to the trail: leave them
+  implicit, give each a position and a reason computed on demand
+  (`PropagatorKind::implicit_zeros`), and push to the trail only those a
+  learned row contains.
+- **Still to measure:** the MaxSAT/PB grid (no tables, so it checks only
+  1dc1a763's effect there).
+
 ### Slack variables, stage F
 - **Status:** planned, paused (2026-10-10).
 - **Goal:** division without losing propagation.
 - **Where:** the plan edits are uncommitted in the `integer-variables`
   worktree.
 - **Also open:** the Grid loss from slack forms on learned rows.
+- **Possible simplification:** with slacks as integer variables, a change to
+  a slack's bound would be a literal on the trail with its own reason.
+  Cutting-planes analysis could then resolve on it, so `cuts.rs` would no
+  longer have to evaluate slack bounds at a past trail position, or find the
+  row literal that tightened one and substitute the row there. This holds
+  only if every bound a row's literals imply is pushed to the trail, which the
+  stage F principle (the trail holds only what rows did) rules out today; it
+  costs trail entries.
 - **Evidence:** `SLACK_VARIABLES_PLAN.md`.
 
 ### Early stop on the distance to the next integer
@@ -228,7 +365,9 @@ Other queues, not repeated here:
 ## Defaults and experiments
 
 ### Restarts that gain almost nothing
-- **Status:** seen, not fixed (2026-11-11). On CP/VRP `P-n51-k10` the default
+- **Status:** seen, not fixed (2026-11-11). To rethink together with the
+  tolerance stop ("One small step ends the solve", above), under the same
+  constraint: no 10× run time for a 0.1% bound. On CP/VRP `P-n51-k10` the default
   makes 8 restarts over 280 θ levels and takes 114 s for a bound of 387.8143;
   with one abandoned restart (`--no-theta-buckets`) it takes 71 s for
   387.8142. `A-n33-k6` is the same at a smaller scale, and WPMS/MIPLib
@@ -243,6 +382,20 @@ Other queues, not repeated here:
   what the first one did per tick, or by less than the tolerance scaled by
   the bound. Measure on evalgm and the LP corpora: restarts are where the
   bound improvements on PB and MaxSAT come from.
+- **The opposite effect** (2026-11-12): a second `solve()` from the endpoint,
+  with the same inference, gains where the solve's own restarts had stopped.
+  On 245 PB25/MaxSAT 2024 instances (`NOTEBOOK.md`, "Watched clauses",
+  continuation), the default gains ≥ 1% on 4 without cuts and 26 under
+  `--cut-mode always` (≥ 10%: 3 and 12): Charlotte-mini-24-2 11047 → 15157,
+  dobutsu-shogi 512 → 634, autocorr_bern60-45 −4.03 M → −3.73 M, PB06-10:10
+  −1.65 → −0.88 (cuts). The first solves ended by the restart rule: θ floor
+  with the last restart gaining no more than the tolerance (autocorr,
+  Charlotte), an abandoned restart (dobutsu, the 30% allowance), or the 5×
+  cap. A fresh solve differs from an in-solve restart in its budgets (new
+  allowance and cap) and in the state it rebuilds (F∅IC, reduced-cost fixing,
+  the bound-consistency closure, the root cache, the queue order); which of
+  these gives the gain is not known. Find it before retuning the rule: if it
+  is the rebuilt state, a restart should rebuild it too.
 
 ### θ divisor 8 instead of 2
 - **Status:** undecided.

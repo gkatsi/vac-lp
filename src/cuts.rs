@@ -54,7 +54,7 @@
 use crate::conflict::ReasonRows;
 use crate::model::{ConstraintId, VarId};
 use crate::propagation::{ConflictKind, NO_LE_SIDE};
-use crate::propagator::Propagators;
+use crate::propagator::{ImplicitZeros, Propagators};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::slack_rows::{SlackForm, SlackFormRef};
@@ -284,7 +284,8 @@ pub struct SlackDefinition<R = RowRef> {
 
 /// One resolved reason of a derivation: `(base · row + Σ times · extra + Σ
 /// amount · literal + Σ amount · slack bound) / pivot`, where `row` is the cited
-/// row's `≥` side, or its `≤` side (an equality's) when `le_side`. With
+/// row's `≥` side, or its `≤` side (an equality's) when `le_side`, and so is
+/// each row of `extra`, with its own side. With
 /// `saturate_row` the rows are saturated before the axioms are added, and with
 /// `saturate` the quotient is saturated. The slack records say how each
 /// saturation and the division treated the slack terms.
@@ -293,8 +294,8 @@ pub struct DerivationStep<R = RowRef> {
     pub row: R,
     pub le_side: bool,
     pub base: i64,
-    /// Rows added to `row`, with multipliers.
-    pub extra: Vec<(R, i64)>,
+    /// Rows added to `row`, with their sides and multipliers.
+    pub extra: Vec<(R, bool, i64)>,
     pub saturate_row: bool,
     pub row_saturation: Saturation<R>,
     /// Literal axioms `x ≥ 0` (`true`) or `~x ≥ 0` (`false`), with multipliers.
@@ -563,7 +564,7 @@ impl<R: Copy> Derivation<R> {
                     row: f(s.row),
                     le_side: s.le_side,
                     base: s.base,
-                    extra: map_list(&s.extra, f),
+                    extra: s.extra.iter().map(|&(r, le, t)| (f(r), le, t)).collect(),
                     saturate_row: s.saturate_row,
                     row_saturation: map_saturation(&s.row_saturation, f),
                     axioms: s.axioms.clone(),
@@ -665,7 +666,7 @@ impl<R: Copy> Derivation<R> {
             if step.base > 0 {
                 f(step.row);
             }
-            step.extra.iter().for_each(|&(r, _)| f(r));
+            step.extra.iter().for_each(|&(r, _, _)| f(r));
         }
         if let Some((r, _)) = self.conflict {
             f(r);
@@ -702,7 +703,9 @@ impl<R: Copy + BitName> Derivation<R> {
                     step.base,
                 ));
             }
-            add_rows(&mut rpn, &step.extra, row_id)?;
+            for &(r, le, times) in &step.extra {
+                rpn.add(&scaled(row_id(r, le)?.to_string(), times));
+            }
             if step.saturate_row {
                 step.row_saturation.apply(&mut rpn);
             }
@@ -970,6 +973,9 @@ pub(crate) struct CutContext<'a> {
     pub(crate) rc: &'a ReducedCosts,
     /// Values fixed below the wall and folded out of the working matrix.
     pub(crate) crisp: &'a [Option<bool>],
+    /// Variables off the trail that are 0 through a cause on it, read as
+    /// fixed where their first cause is (see [`placed`]).
+    pub(crate) implicit: Option<&'a dyn ImplicitZeros>,
     /// The `≤`-side allowance of each row at this theta.
     pub(crate) le_allowance: &'a [i64],
     /// The walk resolves entries above this trail position only.
@@ -1011,6 +1017,75 @@ struct ReasonSlack {
     bits: usize,
 }
 
+/// A propagator's explanation of a propagation, summed apart from the
+/// resolvent: like a row that propagated, it is weakened and divided by the
+/// pivot's coefficient before it is added (see [`resolve_entry`]). Added
+/// as it stands, scaled to cancel the pivot, it can leave the resolvent no
+/// longer in conflict.
+#[derive(Default)]
+struct ReasonSum {
+    /// Whether [`CutBuffers::add_reason_row`] adds to the sum rather than
+    /// to the resolvent.
+    active: bool,
+    coeff: Vec<i128>,
+    dirty: Vec<VarId>,
+    in_dirty: StampSet<u32>,
+    /// Its slack terms `g·s`, as `(row, g)`.
+    slacks: Vec<(ConstraintId, i128)>,
+    rhs: i128,
+    /// The rows summed, with their sides and multipliers, when recording.
+    rows: Vec<(CutRow, bool, i64)>,
+    /// Whether the propagator reads the resolvent plus the sum, leaving in
+    /// the sum what the resolvent offsets (see
+    /// [`PropagatorKind::explains_against_resolvent`](crate::propagator::PropagatorKind::explains_against_resolvent)).
+    against_resolvent: bool,
+}
+
+impl ReasonSum {
+    /// Empty the sum and direct the explanation's rows to it.
+    fn start(&mut self, num_vars: usize) {
+        if self.coeff.len() < num_vars {
+            self.coeff.resize(num_vars, 0);
+            self.in_dirty.resize(num_vars);
+        }
+        for &j in &self.dirty {
+            self.coeff[j.0 as usize] = 0;
+        }
+        self.dirty.clear();
+        self.in_dirty.clear();
+        self.slacks.clear();
+        self.rhs = 0;
+        self.rows.clear();
+        self.active = true;
+    }
+
+    fn add(&mut self, j: VarId, c: i128) -> Option<()> {
+        if self.in_dirty.insert(j.0 as usize) {
+            self.dirty.push(j);
+        }
+        let slot = &mut self.coeff[j.0 as usize];
+        *slot = bounded(slot.checked_add(c)?)?;
+        Some(())
+    }
+
+    fn add_slack(&mut self, e: ConstraintId, g: i128) -> Option<()> {
+        match self.slacks.iter_mut().find(|t| t.0 == e) {
+            Some(t) => t.1 = bounded(t.1.checked_add(g)?)?,
+            None => self.slacks.push((e, g)),
+        }
+        Some(())
+    }
+
+    /// The coefficient of `j`, 0 when no explanation is being summed.
+    fn coeff(&self, j: VarId) -> i128 {
+        if self.active {
+            self.coeff.get(j.0 as usize).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+}
+
 /// Reusable buffers: the derived constraint `Σ c_j x_j + Σ g_i s_i ≥ rhs`.
 #[derive(Default)]
 pub(crate) struct CutBuffers {
@@ -1048,14 +1123,48 @@ pub(crate) struct CutBuffers {
     pub(crate) shape: (RowShape, u64),
     /// Learned rows read as reasons, over all analyses.
     pub(crate) learned_reasons: u64,
+    /// Analyses whose resolvent stopped being in conflict, so that they
+    /// learned nothing: each resolution step should keep the conflict, so
+    /// this counts a fault in a reason's preparation.
+    pub(crate) lost_conflicts: u64,
+    /// Explanations read against the resolvent, over all analyses: prepared
+    /// as a reason, and added unchanged because the prepared one would have
+    /// lost the conflict.
+    pub(crate) explained_prepared: u64,
+    pub(crate) explained_unchanged: u64,
+    /// Implicit zeros resolved through their cause's row, over all analyses.
+    pub(crate) implicit_resolved: u64,
+    /// The implicit zeros of the resolvent ([`ImplicitZeros`]) as `(position
+    /// of the first cause, its row, the cause, the variable)`, latest first:
+    /// the walk resolves each at that position. The first `filed` entries of
+    /// `dirty` have been looked at.
+    implicit: std::collections::BinaryHeap<(usize, u32, u32, u32)>,
+    filed: usize,
     /// Clause minimization's state.
     pub(crate) minimizer: Minimizer,
+    /// A propagator's explanation of the entry being resolved.
+    sum: ReasonSum,
     /// The slack form of the last learned row, when it has slack terms
     /// (see [`crate::slack_rows`]).
     pub(crate) slack_form: Option<SlackForm>,
     /// Whether the trail that produced the last learned row violates its
     /// slack form.
     pub(crate) slack_violated: bool,
+    /// The past the resolvent is read on: the trail before position
+    /// `cursor`, with the entries the walk left unresolved. `usize::MAX`
+    /// outside the walk, which reads the whole trail.
+    cursor: usize,
+    /// Literals the walk passed while the resolvent held them false, and
+    /// which it did not resolve: they stay in the resolvent, so in its past.
+    kept: StampSet<u32>,
+    /// Slack bounds the walk passed while the resolvent read them, and which
+    /// it did not resolve: row, whether a lower bound, the bound.
+    kept_bounds: Vec<(ConstraintId, bool, i64)>,
+    /// The variables of the rows of the resolvent's slack terms, which can
+    /// bound a slack through its row; the first `slack_marked` slack terms
+    /// have their rows marked.
+    slack_vars: StampSet<u32>,
+    slack_marked: usize,
 }
 
 /// Bits classifying a learned row, for the solve's statistics.
@@ -1134,14 +1243,27 @@ fn slack_bound(matrix: &ConstraintMatrix, e: ConstraintId, read: &mut u64) -> Op
     bounded(top - i128::from(matrix.rhs(e))).filter(|&u| u >= 0)
 }
 
-/// The bounds of row `e`'s slack on the trail: what its row implies through
-/// the literals, its `≤`-side allowance, and the bounds pushed for it.
-fn slack_range(ctx: &CutContext<'_>, e: ConstraintId, bound: i128, read: &mut u64) -> (i128, i128) {
+/// The bounds of row `e`'s slack, its values read through `value_of` and
+/// its pushed bounds `pushed` (lower, upper): what its row implies through
+/// the literals, its `≤`-side allowance, and the bounds pushed for it, each
+/// kept inside the slack's domain `[0, U]`. A trail that violates the row
+/// itself puts its upper bound below 0 (or its lower bound above `U`); read
+/// as it stands, such a term counts below what any slack value gives, so
+/// saturating it raises the constraint's left side and it reads as in
+/// conflict through the row's literals, which it does not hold.
+fn slack_range_with(
+    ctx: &CutContext<'_>,
+    e: ConstraintId,
+    bound: i128,
+    value_of: impl Fn(VarId) -> Option<bool>,
+    (pushed_lb, pushed_ub): (i64, i64),
+    read: &mut u64,
+) -> (i128, i128) {
     *read += ctx.matrix.row_len(e) as u64;
     let (mut lo, mut hi) = (0i128, 0i128);
     for (j, a) in ctx.matrix.row(e) {
         let a = i128::from(a);
-        match value(ctx, j) {
+        match value_of(j) {
             Some(true) => {
                 lo += a;
                 hi += a;
@@ -1160,9 +1282,30 @@ fn slack_range(ctx: &CutContext<'_>, e: ConstraintId, bound: i128, read: &mut u6
     {
         ub = ub.min(i128::from(u));
     }
-    ub = ub.min(i128::from(ctx.trail.slack_ub(e)));
-    let lb = (lo - rhs).max(0).max(i128::from(ctx.trail.slack_lb(e)));
+    ub = ub.min(i128::from(pushed_ub)).max(0);
+    let lb = (lo - rhs).max(0).max(i128::from(pushed_lb)).min(bound);
     (lb, ub)
+}
+
+/// The bounds of row `e`'s slack as they stood before trail position `end`:
+/// a reason is read on what was known when it propagated, not on what the
+/// trail learned since.
+fn slack_range_before(
+    ctx: &CutContext<'_>,
+    e: ConstraintId,
+    bound: i128,
+    end: usize,
+    read: &mut u64,
+) -> (i128, i128) {
+    let value_of = |j: VarId| match placed(ctx, j)? {
+        (Some(pos), _) if pos >= end => None,
+        (_, v) => Some(v),
+    };
+    let pushed = (
+        ctx.trail.slack_bound_before(e, true, end),
+        ctx.trail.slack_bound_before(e, false, end),
+    );
+    slack_range_with(ctx, e, bound, value_of, pushed, read)
 }
 
 impl CutBuffers {
@@ -1187,12 +1330,181 @@ impl CutBuffers {
         self.rounded = false;
         self.slack_form = None;
         self.slack_violated = false;
+        self.cursor = usize::MAX;
+        if self.kept.len() < num_vars {
+            self.kept.resize(num_vars);
+            self.slack_vars.resize(num_vars);
+        }
+        self.kept.clear();
+        self.kept_bounds.clear();
+        self.slack_vars.clear();
+        self.slack_marked = 0;
+        self.implicit.clear();
+        self.filed = 0;
     }
 
-    /// The coefficient of `j`, for a propagator's explanation.
+    /// File the implicit zeros among the variables the resolvent gained
+    /// since the last call, by the position of their first cause; one whose
+    /// cause is below the wall at position 0, which no entry follows. A
+    /// zero a propagator also pushed on the trail is filed when its cause
+    /// comes first: [`placed`] places it there, so the walk must resolve it
+    /// there, before the entry that makes it false is passed. A tuple at 1 on
+    /// the trail is filed whatever the order ([`Self::known`]).
+    fn file_implicit(&mut self, ctx: &CutContext<'_>, read: &mut u64) {
+        while self.filed < self.dirty.len() {
+            let j = self.dirty[self.filed];
+            self.filed += 1;
+            let causes = ctx.implicit.map_or(0, |implicit| implicit.num_causes(j));
+            if causes == 0 || ctx.crisp[j.0 as usize].is_some() {
+                continue;
+            }
+            let on_trail = ctx.trail.position(j);
+            let at_one = on_trail.is_some() && ctx.trail.value(j) == Some(true);
+            *read += causes as u64;
+            if let Some((pos, z, c)) = implicit_cause(ctx, j)
+                && (at_one || !on_trail.is_some_and(|p| pos.is_some_and(|q| q >= p)))
+            {
+                self.implicit.push((pos.unwrap_or(0), c.0, z.0, j.0));
+            }
+        }
+    }
+
+    /// Resolve the implicit zeros filed at trail position `at`, whose cause
+    /// is the literal there, or with `below` those filed before it, each
+    /// still a false literal of the resolvent. One filed after the walk
+    /// passed its position was not false there, and is dropped.
+    /// For the tuples `y` of row `c`, `Σ y − z = 0`, with coefficients `k_y`,
+    /// and `M` the largest, it adds `M·(z − Σ y ≥ 0)`: every false `y`
+    /// cancels, the row's other tuples get `−M`, and since `z` is 0 they are
+    /// all 0, so the resolvent stays in conflict.
+    /// Appends the steps to `steps`; returns whether it resolved any, or
+    /// `None` when a value overflows.
+    fn resolve_implicit_at(
+        &mut self,
+        at: usize,
+        below: bool,
+        ctx: &CutContext<'_>,
+        steps: &mut Vec<DerivationStep<CutRow>>,
+        read: &mut u64,
+    ) -> Option<bool> {
+        let mut any = false;
+        while let Some(&(pos, c, z, _)) = self.implicit.peek() {
+            if pos < at && !below {
+                break;
+            }
+            if (pos > at && !below) || (pos >= at && below) {
+                self.implicit.pop();
+                continue;
+            }
+            self.lits.clear();
+            while let Some(&(p, c2, _, y)) = self.implicit.peek() {
+                if p != pos || c2 != c {
+                    break;
+                }
+                self.implicit.pop();
+                let k = self.coeff[y as usize];
+                if k > 0 {
+                    self.lits.push((VarId(y), false, k));
+                }
+            }
+            if self.lits.is_empty() {
+                continue;
+            }
+            let (c, z) = (ConstraintId(c), VarId(z));
+            let big = self.lits.iter().map(|l| l.2).max()?;
+            if self.record {
+                let mut step = DerivationStep::of_row(CutRow::Row(c), true, 1);
+                step.base = i64::try_from(big).ok()?;
+                steps.push(step);
+            }
+            // The whole row: `−M` on the value's other tuples as well, as
+            // when each tuple is on the trail and resolved through its row.
+            *read += self.lits.len() as u64 + ctx.matrix.row_len(c) as u64;
+            for (t, a) in ctx.matrix.row(c) {
+                debug_assert!(t != z || a == -1, "a value has coefficient −1 in its row");
+                self.add(t, -big * i128::from(a))?;
+            }
+            debug_assert!(self.lits.iter().all(|l| self.coeff[l.0.0 as usize] <= 0));
+            self.implicit_resolved += self.lits.len() as u64;
+            any = true;
+        }
+        Some(any)
+    }
+
+    /// The value of `j` in the resolvent's past: assigned before the cursor,
+    /// or kept by the walk.
+    ///
+    /// A tuple a row propagated to 1 on the trail may also be an implicit
+    /// zero, since rows do not see those: the past holds whichever of the
+    /// two came before the cursor. Where it holds both, it is contradictory,
+    /// and each reason in it read one of them; the term reads as the one
+    /// that falsifies it. The walk resolves the later of the two where it
+    /// passes it, the trail entry as any other and the zero at its cause
+    /// ([`Self::file_implicit`]).
+    fn known(&self, ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
+        let (pos, v) = placed(ctx, j)?;
+        let on_trail = pos.is_none_or(|pos| pos < self.cursor) || self.kept.contains(j.0 as usize);
+        if !v || pos.is_none() || ctx.implicit.is_none() {
+            return on_trail.then_some(v);
+        }
+        let zero =
+            implicit_cause(ctx, j).is_some_and(|(at, ..)| at.is_none_or(|at| at < self.cursor));
+        match (on_trail, zero) {
+            (true, true) => Some(self.coeff[j.0 as usize] < 0),
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            (false, false) => None,
+        }
+    }
+
+    /// The bounds of row `e`'s slack in the resolvent's past (see
+    /// [`slack_range_with`]).
+    fn slack_range(
+        &self,
+        ctx: &CutContext<'_>,
+        e: ConstraintId,
+        bound: i128,
+        read: &mut u64,
+    ) -> (i128, i128) {
+        let trail = ctx.trail;
+        let (mut lb, mut ub) = if self.cursor == usize::MAX {
+            (trail.slack_lb(e), trail.slack_ub(e))
+        } else {
+            (
+                trail.slack_bound_before(e, true, self.cursor),
+                trail.slack_bound_before(e, false, self.cursor),
+            )
+        };
+        for &(row, lower, v) in &self.kept_bounds {
+            if row == e {
+                if lower {
+                    lb = lb.max(v);
+                } else {
+                    ub = ub.min(v);
+                }
+            }
+        }
+        slack_range_with(ctx, e, bound, |j| self.known(ctx, j), (lb, ub), read)
+    }
+
+    /// The coefficient of `j`, for a propagator's explanation. In the
+    /// explanation of a propagation, what the explanation has added so far,
+    /// so that the reason is the propagation's alone, as a row's is; or,
+    /// for a family that explains against the resolvent, the resolvent's
+    /// plus that, so that what the resolvent already offsets is left to it.
+    /// In the explanation of a conflict, the resolvent's, which is the
+    /// conflict's row.
     pub(crate) fn coeff_scalar(&self, j: VarId) -> ActiveScalar {
+        let resolvent = || self.coeff.get(j.0 as usize).copied().unwrap_or(0);
+        let c = if !self.sum.active {
+            resolvent()
+        } else if self.sum.against_resolvent {
+            resolvent() + self.sum.coeff(j)
+        } else {
+            self.sum.coeff(j)
+        };
         // Every coefficient is below `MAX_MAGNITUDE`, so fits an `i64`.
-        ActiveScalar::from(self.coeff.get(j.0 as usize).copied().unwrap_or(0) as i64)
+        ActiveScalar::from(c as i64)
     }
 
     /// The log position of the definition of row `e`'s slack (its `≥` side;
@@ -1252,7 +1564,8 @@ impl CutBuffers {
         }
     }
 
-    /// Add `weight` times row `c`, for a propagator's explanation. `None` when
+    /// Add `weight` times row `c`, for a propagator's explanation: to the
+    /// resolvent, or to the reason being summed. `None` when
     /// the weight is not an integer or overflows. A negative weight on an
     /// inequality adds `|weight|` times its slack's `≤` side `s − a·x ≥ −b`, so
     /// its slack enters with coefficient `−weight`.
@@ -1268,22 +1581,41 @@ impl CutBuffers {
             return None;
         }
         let w = i128::from(w);
+        let summing = self.sum.active;
         let mut top = 0i128;
         for (k, a) in matrix.row(c) {
-            self.add(k, w.checked_mul(i128::from(a))?)?;
+            let term = w.checked_mul(i128::from(a))?;
+            if summing {
+                self.sum.add(k, term)?;
+            } else {
+                self.add(k, term)?;
+            }
             top += i128::from(a.max(0));
         }
-        self.add_rhs(w.checked_mul(i128::from(matrix.rhs(c)))?)?;
+        let rhs = w.checked_mul(i128::from(matrix.rhs(c)))?;
+        if summing {
+            self.sum.rhs = bounded(self.sum.rhs.checked_add(rhs)?)?;
+        } else {
+            self.add_rhs(rhs)?;
+        }
         let mut row = (CutRow::Row(c), w < 0);
         if w < 0 && !matrix.is_equality(c) {
             let bound = bounded(top - i128::from(matrix.rhs(c))).filter(|&u| u >= 0)?;
             let bits = self.slack_bits(c, bound, matrix, known);
-            self.add_slack(c, -w, bound, bits)?;
+            if summing {
+                self.sum.add_slack(c, -w)?;
+            } else {
+                self.add_slack(c, -w, bound, bits)?;
+            }
             row = (Self::definition_row(bits, true), false);
         }
         if self.record {
-            self.explained
-                .push(DerivationStep::of_row(row.0, row.1, w.abs() as i64));
+            if summing {
+                self.sum.rows.push((row.0, row.1, w.abs() as i64));
+            } else {
+                self.explained
+                    .push(DerivationStep::of_row(row.0, row.1, w.abs() as i64));
+            }
         }
         Some(())
     }
@@ -1333,13 +1665,13 @@ impl CutBuffers {
         Some(())
     }
 
-    /// Whether no completion of the assignment satisfies the constraint, each
-    /// slack within its bounds on the trail.
+    /// Whether no completion of the assignment in the resolvent's past
+    /// satisfies the constraint, each slack within its bounds there.
     fn conflicting(&self, ctx: &CutContext<'_>, read: &mut u64) -> bool {
         let mut max: i128 = 0;
         for &j in &self.dirty {
             let c = self.coeff[j.0 as usize];
-            match value(ctx, j) {
+            match self.known(ctx, j) {
                 Some(true) => max += c,
                 Some(false) => {}
                 None => max += c.max(0),
@@ -1347,7 +1679,7 @@ impl CutBuffers {
         }
         for t in &self.slacks {
             if t.coeff != 0 {
-                let (lb, ub) = slack_range(ctx, t.row, t.bound, read);
+                let (lb, ub) = self.slack_range(ctx, t.row, t.bound, read);
                 max += t.coeff * if t.coeff > 0 { ub } else { lb };
             }
         }
@@ -1465,7 +1797,7 @@ impl CutBuffers {
         let mut derivation = Derivation::default();
         let explain = match kind {
             ConflictKind::LpDual => return None,
-            ConflictKind::Family { family, .. } => {
+            ConflictKind::Family { family, rule, .. } => {
                 if let Some(form) = groups?.slack_form(family, conflict_c) {
                     self.rounded = true;
                     *read += (form.terms.len() + form.slacks.len()) as u64;
@@ -1488,7 +1820,7 @@ impl CutBuffers {
                     self.derivation = self.record.then_some(derivation);
                     return Some(false);
                 }
-                true
+                !groups?.implied_by_row(family, rule)
             }
             _ => false,
         };
@@ -1521,6 +1853,36 @@ impl CutBuffers {
         Some(explain)
     }
 
+    /// Append the slack term `g·s` of row `i` to the reason in `rslacks`, as
+    /// `|g|·(U − s)` when `g < 0`, which adds `|g|·U` to its degree `b`. Its
+    /// most is read on the trail before `end`. Returns the slack's definition
+    /// position, or `None` on overflow or when the row cannot hold.
+    fn push_reason_slack(
+        &mut self,
+        ctx: &CutContext<'_>,
+        i: ConstraintId,
+        g: i128,
+        end: usize,
+        b: &mut i128,
+        read: &mut u64,
+    ) -> Option<usize> {
+        let bound = slack_bound(ctx.matrix, i, read)?;
+        let (lb, ub) = slack_range_before(ctx, i, bound, end, read);
+        let bits = self.slack_bits(i, bound, ctx.matrix, ctx.slack_defs);
+        if g < 0 {
+            *b = bounded(*b + g.abs().checked_mul(bound)?)?;
+        }
+        self.rslacks.push(ReasonSlack {
+            row: i,
+            complement: g < 0,
+            coeff: g.abs(),
+            bound,
+            max: if g > 0 { ub } else { bound - lb },
+            bits,
+        });
+        Some(bits)
+    }
+
     /// Add `m` times the reason prepared in `lits` and `rslacks`, of degree
     /// `b`.
     fn add_reason(&mut self, m: i128, b: i128) -> Option<()> {
@@ -1548,10 +1910,204 @@ impl CutBuffers {
         }
         Some(())
     }
+
+    /// Add `sign` (±1) times the explanation summed in `self.sum` as it
+    /// stands, as LP conflict analysis adds it to a direction. `None` when it
+    /// has slack terms or a value overflows.
+    fn add_sum(&mut self, sign: i128) -> Option<()> {
+        if self.sum.slacks.iter().any(|&(_, g)| g != 0) {
+            return None;
+        }
+        let sum = std::mem::take(&mut self.sum);
+        let mut added = Some(());
+        for &k in &sum.dirty {
+            let c = sum.coeff[k.0 as usize];
+            if c != 0 && added.is_some() {
+                added = self.add(k, sign * c);
+            }
+        }
+        if added.is_some() {
+            added = self.add_rhs(sign * sum.rhs);
+        }
+        self.sum = sum;
+        added
+    }
+
+    /// Mark the variables of the rows of the slack terms added since the
+    /// last call, and the causes of the implicit zeros among them, which
+    /// fix those where the causes are on the trail.
+    fn mark_slack_rows(&mut self, ctx: &CutContext<'_>, read: &mut u64) {
+        while self.slack_marked < self.slacks.len() {
+            let e = self.slacks[self.slack_marked].row;
+            *read += ctx.matrix.row_len(e) as u64;
+            for (k, _) in ctx.matrix.row(e) {
+                self.slack_vars.insert(k.0 as usize);
+                if let Some(implicit) = ctx.implicit {
+                    let causes = implicit.num_causes(k);
+                    *read += causes as u64;
+                    for i in 0..causes {
+                        self.slack_vars.insert(implicit.cause(k, i).0.0 as usize);
+                    }
+                }
+            }
+            self.slack_marked += 1;
+        }
+    }
+
+    /// Before the walk moves its cursor past trail position `pos`, which it
+    /// is at (the cursor is `pos + 1`): substitute out by its row each slack
+    /// term whose bound the resolvent reads is one the literal at `pos`
+    /// tightened through the row, itself or through the implicit zeros it
+    /// causes there. Out of the past, the literal no longer
+    /// bounds the slack, and the resolvent would lose what it gave; written
+    /// out, the row holds the literal, false in the resolvent, which the walk
+    /// then resolves or keeps. The substitution is exact: the bound read was
+    /// the row's, which the literals of the row give in full. Appends the
+    /// steps that derive it, and returns whether it substituted any.
+    fn substitute_at(
+        &mut self,
+        pos: usize,
+        ctx: &CutContext<'_>,
+        steps: &mut Vec<DerivationStep<CutRow>>,
+        read: &mut u64,
+    ) -> Option<bool> {
+        let Entry::Lit(x, _) = ctx.trail.entry_at(pos) else {
+            return Some(false);
+        };
+        self.mark_slack_rows(ctx, read);
+        if !self.slack_vars.contains(x.0 as usize) {
+            return Some(false);
+        }
+        let matrix = ctx.matrix;
+        let mut any = false;
+        for i in 0..self.slacks.len() {
+            let t = self.slacks[i];
+            if t.coeff == 0 {
+                continue;
+            }
+            *read += matrix.row_len(t.row) as u64;
+            // A loose test: whether the range moves at `pos` decides.
+            let caused = |k: VarId| {
+                ctx.implicit.is_some_and(|implicit| {
+                    (0..implicit.num_causes(k)).any(|i| implicit.cause(k, i).0 == x)
+                })
+            };
+            if !matrix.row(t.row).any(|(k, _)| k == x || caused(k)) {
+                continue;
+            }
+            let (lb, ub) = self.slack_range(ctx, t.row, t.bound, read);
+            self.cursor = pos;
+            let (lb_before, ub_before) = self.slack_range(ctx, t.row, t.bound, read);
+            self.cursor = pos + 1;
+            let tightened = if t.coeff > 0 {
+                ub < ub_before
+            } else {
+                lb > lb_before
+            };
+            if !tightened {
+                continue;
+            }
+            // `g·s = g·(a·x − b)`.
+            for (k, a) in matrix.row(t.row) {
+                self.add(k, t.coeff.checked_mul(i128::from(a))?)?;
+            }
+            self.add_rhs(t.coeff.checked_mul(i128::from(matrix.rhs(t.row)))?)?;
+            self.slacks[i].coeff = 0;
+            any = true;
+            if self.record {
+                steps.push(DerivationStep::of_row(
+                    Self::definition_row(t.bits, t.coeff < 0),
+                    false,
+                    t.coeff.abs() as i64,
+                ));
+            }
+        }
+        Some(any)
+    }
+
+    /// The walk passes trail position `pos` without resolving it: a literal
+    /// the resolvent holds false, or a slack bound it reads, stays in its
+    /// past.
+    fn keep_at(&mut self, pos: usize, ctx: &CutContext<'_>) {
+        match ctx.trail.entry_at(pos) {
+            Entry::Lit(j, v) => {
+                let c = self.coeff[j.0 as usize];
+                if (v && c < 0) || (!v && c > 0) {
+                    self.kept.insert(j.0 as usize);
+                }
+            }
+            Entry::Bound(b) => {
+                if self
+                    .slacks
+                    .iter()
+                    .any(|t| t.row == b.row && t.coeff != 0 && (t.coeff < 0) == b.lower)
+                {
+                    self.kept_bounds.push((b.row, b.lower, b.value));
+                }
+            }
+        }
+    }
 }
 
 fn value(ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
-    ctx.trail.value(j).or(ctx.crisp[j.0 as usize])
+    placed(ctx, j).map(|(_, v)| v)
+}
+
+/// Where `j` is fixed, and to what: its trail position, `None` below the
+/// wall. An implicit zero ([`ImplicitZeros`]) is placed with its first cause
+/// at 0, right after it, or on the trail if a propagator pushed it there
+/// first; `None` when `j` is not fixed.
+#[inline]
+fn placed(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
+    if let Some(v) = ctx.crisp[j.0 as usize] {
+        return Some((None, v));
+    }
+    let on_trail = ctx.trail.position(j);
+    if ctx.implicit.is_none() {
+        return Some((Some(on_trail?), ctx.trail.value(j)?));
+    }
+    let implicit = || implicit_cause(ctx, j).map(|(pos, ..)| pos);
+    match on_trail {
+        Some(pos) if ctx.trail.value(j) == Some(false) => {
+            let first = implicit().map_or(Some(pos), |p| p.map(|p| p.min(pos)));
+            Some((first, false))
+        }
+        Some(pos) => Some((Some(pos), ctx.trail.value(j)?)),
+        None => implicit().map(|pos| (pos, false)),
+    }
+}
+
+/// For `j` off the trail, its first cause at 0 ([`ImplicitZeros`]): where
+/// the cause is fixed (`None` below the wall), the cause and its row.
+fn implicit_cause(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, VarId, ConstraintId)> {
+    let implicit = ctx.implicit?;
+    let mut first: Option<(usize, VarId, ConstraintId)> = None;
+    for i in 0..implicit.num_causes(j) {
+        let (z, c) = implicit.cause(j, i);
+        let pos = match ctx.trail.position(z) {
+            Some(pos) if ctx.trail.value(z) == Some(false) => pos,
+            None if ctx.crisp[z.0 as usize] == Some(false) => return Some((None, z, c)),
+            _ => continue,
+        };
+        if first.is_none_or(|(p, ..)| pos < p) {
+            first = Some((pos, z, c));
+        }
+    }
+    first.map(|(pos, z, c)| (Some(pos), z, c))
+}
+
+/// Whether `j` was fixed before trail position `end`: below the wall, or at
+/// a position (an implicit zero's, see [`placed`]) under `end`.
+fn fixed_before(ctx: &CutContext<'_>, j: VarId, end: usize) -> bool {
+    placed(ctx, j).is_some_and(|(pos, _)| pos.is_none_or(|pos| pos < end))
+}
+
+/// The order of `j` on the trail, for a walk from its end: twice its
+/// position, plus one for an implicit zero, which follows its cause. `None`
+/// below the wall or when not fixed.
+fn trail_rank(ctx: &CutContext<'_>, j: VarId) -> Option<usize> {
+    let pos = placed(ctx, j)?.0?;
+    Some(2 * pos + usize::from(ctx.trail.position(j) != Some(pos)))
 }
 
 /// How a reason is prepared before it is added.
@@ -1565,11 +2121,11 @@ struct Rules {
 }
 
 /// What a reason propagated: a literal (its variable and value) or a bound on
-/// a slack (its row, and whether a lower bound).
+/// a slack (its row, whether a lower bound, and the bound).
 #[derive(Clone, Copy, Debug)]
 enum Pivot {
     Lit(VarId, bool),
-    Slack(ConstraintId, bool),
+    Slack(ConstraintId, bool, i128),
 }
 
 /// A reason prepared in `buf.lits` and `buf.rslacks`: its degree, and the step
@@ -1594,6 +2150,8 @@ enum Source {
 /// in the resolvent, the row that propagated it, the trail position its reason
 /// reads up to, and where the reason comes from.
 struct Resolvable {
+    /// The entry's trail position.
+    pos: usize,
     pivot: Pivot,
     coeff: i128,
     row: ConstraintId,
@@ -1624,7 +2182,7 @@ fn resolvable(
                 return None;
             }
             (
-                Pivot::Slack(bound.row, bound.lower),
+                Pivot::Slack(bound.row, bound.lower, i128::from(bound.value)),
                 g,
                 ctx.trail.bound_reason(pos).clone(),
             )
@@ -1645,7 +2203,7 @@ fn resolvable(
                 Source::Form(family)
             } else if !matches!(pivot, Pivot::Lit(..)) {
                 return None;
-            } else if groups.explained(family, rule) {
+            } else if groups.explained(family, rule) && !groups.implied_by_row(family, rule) {
                 Source::Explained(family, rule, data)
             } else {
                 // The row alone implies what the family forced.
@@ -1655,6 +2213,7 @@ fn resolvable(
         _ => return None,
     };
     Some(Resolvable {
+        pos,
         pivot,
         coeff,
         row: e,
@@ -1663,20 +2222,31 @@ fn resolvable(
     })
 }
 
+/// Where [`prepare_reason`] reads the reason.
+#[derive(Clone, Copy)]
+enum ReasonInput<'a> {
+    /// A side of the row, with its slack when that side read a slack bound.
+    Row,
+    /// The slack form a family holds for the row.
+    Form(SlackFormRef<'a>),
+    /// A propagator's explanation, summed in `buf.sum`.
+    Sum,
+}
+
 /// Read the reason row `e` gives for `pivot` into `buf.lits` and
 /// `buf.rslacks` in normal form `Σ w ℓ + Σ g ŝ ≥ B`, where `ŝ` is a slack or
 /// its complement `U − s`, then weaken it and divide it by the pivot's
 /// coefficient. The reason is a side of row `e` (with its slack when that side
 /// read a slack bound: `s − a·x ≥ −b` for a `≤` side, `a·x − s ≥ b` for a `≥`
-/// side that read a lower bound) or, with `form`, the slack form a family
-/// holds for it. `Some(None)` when the reason, divided, no longer implies the
+/// side that read a lower bound), the slack form a family holds for it, or
+/// the rows a propagator explained the pivot with, as `input` says. `Some(None)` when the reason, divided, no longer implies the
 /// pivot; `None` when the side is a `≤` side with no bound on its slack, the
 /// pivot is not in the reason, or a value overflows.
 #[allow(clippy::too_many_arguments)]
 fn prepare_reason(
     pivot: Pivot,
     e: ConstraintId,
-    form: Option<SlackFormRef<'_>>,
+    input: ReasonInput<'_>,
     antecedent_end: u32,
     times: i128,
     rules: Rules,
@@ -1693,8 +2263,8 @@ fn prepare_reason(
     buf.learned_reasons += u64::from(e.0 >= ctx.first_learned_row);
     let mut step = DerivationStep::of_row(CutRow::Row(e), false, times as i64);
     let mut b: i128;
-    match form {
-        Some(form) => {
+    match input {
+        ReasonInput::Form(form) => {
             *read += (form.terms.len() + form.slacks.len()) as u64;
             step.base = form.scale;
             b = i128::from(form.rhs);
@@ -1705,26 +2275,41 @@ fn prepare_reason(
                 buf.lits.push((k, c < 0, i128::from(c.abs())));
             }
             for &(i, g) in form.slacks {
-                let bound = slack_bound(matrix, i, read)?;
-                let (lb, ub) = slack_range(ctx, i, bound, read);
-                let bits = buf.slack_bits(i, bound, matrix, ctx.slack_defs);
-                let g_abs = i128::from(g.abs());
-                if g < 0 {
-                    b = bounded(b + g_abs * bound)?;
-                }
-                buf.rslacks.push(ReasonSlack {
-                    row: i,
-                    complement: g < 0,
-                    coeff: g_abs,
-                    bound,
-                    max: if g > 0 { ub } else { bound - lb },
-                    bits,
-                });
+                let bits = buf.push_reason_slack(ctx, i, i128::from(g), end, &mut b, read)?;
                 step.extra
-                    .push((CutBuffers::definition_row(bits, g > 0), g.abs()));
+                    .push((CutBuffers::definition_row(bits, g > 0), false, g.abs()));
             }
         }
-        None => {
+        ReasonInput::Sum => {
+            // The rows summed hold the slack terms already.
+            let sum = std::mem::take(&mut buf.sum);
+            *read += (sum.dirty.len() + sum.slacks.len()) as u64;
+            step.base = 0;
+            if ctx.record {
+                step.extra.extend_from_slice(&sum.rows);
+            }
+            b = sum.rhs;
+            for &k in &sum.dirty {
+                let c = sum.coeff[k.0 as usize];
+                if c < 0 {
+                    b -= c;
+                }
+                if c != 0 {
+                    buf.lits.push((k, c < 0, c.abs()));
+                }
+            }
+            let mut pushed = Some(());
+            for &(i, g) in &sum.slacks {
+                if g != 0 && pushed.is_some() {
+                    pushed = buf
+                        .push_reason_slack(ctx, i, g, end, &mut b, read)
+                        .map(|_| ());
+                }
+            }
+            buf.sum = sum;
+            pushed?;
+        }
+        ReasonInput::Row => {
             let Pivot::Lit(j, v) = pivot else {
                 return None;
             };
@@ -1755,10 +2340,11 @@ fn prepare_reason(
                         _ if ub == i128::from(NO_SLACK_BOUND) => return None,
                         _ => ub,
                     };
-                    Some((false, max.min(bound)))
+                    // Inside the slack's domain, as `slack_range` reads it.
+                    Some((false, max.min(bound).max(0)))
                 } else {
                     let lb = i128::from(trail.slack_bound_before(e, true, end));
-                    (lb > 0).then_some((true, bound - lb))
+                    (lb > 0).then_some((true, (bound - lb).max(0)))
                 };
                 if let Some((complement, max)) = slack {
                     if complement {
@@ -1817,7 +2403,7 @@ fn prepare_reason(
             .iter()
             .find(|&&(k, neg, _)| k == j && neg != v)
             .map(|&(_, _, w)| w)?,
-        Pivot::Slack(t, lower) => buf
+        Pivot::Slack(t, lower, _) => buf
             .rslacks
             .iter()
             .find(|r| r.row == t && r.complement != lower)
@@ -1825,10 +2411,7 @@ fn prepare_reason(
     };
     // Weaken the literals the division would round up and that were not
     // false when `e` propagated: dividing then keeps the reason propagating.
-    let before = |k: VarId| match ctx.trail.position(k) {
-        Some(pos) => pos < end,
-        None => ctx.crisp[k.0 as usize].is_some(),
-    };
+    let before = |k: VarId| fixed_before(ctx, k, end);
     let slack_terms = !buf.rslacks.is_empty();
     let mut i = 0;
     while i < buf.lits.len() {
@@ -1861,7 +2444,7 @@ fn prepare_reason(
     while i < buf.rslacks.len() {
         let r = buf.rslacks[i];
         let pivot_term =
-            matches!(pivot, Pivot::Slack(t, lower) if t == r.row && r.complement != lower);
+            matches!(pivot, Pivot::Slack(t, lower, _) if t == r.row && r.complement != lower);
         let rem = r.coeff % p;
         let removed = if pivot_term || rem == 0 || rem * (r.bound - r.max) > (p - rem) * r.max {
             0
@@ -1897,7 +2480,11 @@ fn prepare_reason(
     let degree = ceil_div(b, p);
     // Literals lose no propagation strength above, but a slack term the
     // trail bounds strictly inside its range loses some either way, and the
-    // reason can stop implying the pivot. Then the pivot is not resolved.
+    // reason can stop implying the pivot, or imply a weaker bound on a slack
+    // than the one propagated: dividing by the pivot's coefficient, rounding
+    // a slack term up loses what rounding the propagated bound up gained.
+    // Then the pivot is not resolved, since the resolvent, which reads the
+    // bound propagated, would stop being in conflict.
     if slack_terms {
         *read += (buf.lits.len() + buf.rslacks.len()) as u64;
         let mut others = 0i128;
@@ -1909,11 +2496,24 @@ fn prepare_reason(
             }
         }
         for r in &buf.rslacks {
-            if !matches!(pivot, Pivot::Slack(t, lower) if t == r.row && r.complement != lower) {
+            if !matches!(pivot, Pivot::Slack(t, lower, _) if t == r.row && r.complement != lower) {
                 others = bounded(others + r.coeff * r.max)?;
             }
         }
-        if others >= degree {
+        // The pivot's term `c·ℓ` (or `c·ŝ`, `ŝ` the slack or its complement)
+        // must reach `v` (1 for a literal): `degree − others > c·(v − 1)`.
+        let need = match pivot {
+            Pivot::Lit(..) => 1,
+            Pivot::Slack(t, lower, value) => {
+                let r = buf
+                    .rslacks
+                    .iter()
+                    .find(|r| r.row == t && r.complement != lower)?;
+                let v = if lower { value } else { r.bound - value };
+                bounded(r.coeff.checked_mul(v - 1)? + 1)?
+            }
+        };
+        if degree - others < need {
             crate::debug_eprintln!("[CUT] the reason C{} divided does not propagate", e.0);
             buf.rounded = rounded;
             buf.learned_reasons -= u64::from(e.0 >= ctx.first_learned_row);
@@ -1996,15 +2596,35 @@ fn resolve_entry(
     read: &mut u64,
 ) -> Option<Option<Vec<DerivationStep<CutRow>>>> {
     let m = r.coeff.abs();
-    let form = match (r.source, groups) {
+    // The resolvent reads the slack's bound in its past, which a bound kept
+    // above the entry, or the row's literals before it, can make tighter
+    // than the one this entry pushed. Its reason implies this entry's bound
+    // only, so the resolvent would lose the difference: the entry is kept.
+    if let Pivot::Slack(t, lower, v) = r.pivot {
+        let bound = buf.slacks.iter().find(|s| s.row == t)?.bound;
+        let (lb, ub) = buf.slack_range(ctx, t, bound, read);
+        if (lower && lb > v) || (!lower && ub < v) {
+            crate::debug_eprintln!(
+                "[CUT] the bound on the slack of C{} is tighter than its entry",
+                t.0
+            );
+            return Some(None);
+        }
+    }
+    let mut against_resolvent = false;
+    let input = match (r.source, groups) {
         (Source::Explained(family, rule, data), Some(groups)) => {
             let Pivot::Lit(j, _) = r.pivot else {
                 return None;
             };
-            // The propagator's rows, chosen against the resolvent as it
-            // stands, cancel `j`; a value indicator's coefficient in its row
-            // is −1, so there is nothing to divide.
+            // The propagator's rows cancel `j`. They are summed apart and
+            // prepared as a reason row would be: added as they stand, their
+            // sum can have slack under the assignment and leave the
+            // resolvent satisfiable.
             let pivot = Some((j, ActiveScalar::from(r.coeff as i64)));
+            buf.sum.start(buf.coeff.len());
+            against_resolvent = groups.explains_against_resolvent(family);
+            buf.sum.against_resolvent = against_resolvent;
             let explained = explain(
                 r.row,
                 (family, rule, data),
@@ -2016,24 +2636,30 @@ fn resolve_entry(
                 ticks,
                 read,
             );
+            buf.sum.active = false;
             if explained.is_none() {
                 crate::debug_eprintln!("[CUT] the explanation of x{} is not integral", j.0);
                 return None;
             }
-            if buf.coeff[j.0 as usize] != 0 {
+            if buf.coeff[j.0 as usize] + buf.sum.coeff[j.0 as usize] != 0 {
                 debug_assert!(false, "the explanation must cancel the pivot");
                 return None;
             }
-            return Some(Some(std::mem::take(&mut buf.explained)));
+            ReasonInput::Sum
         }
-        (Source::Form(family), Some(groups)) => Some(groups.slack_form(family, r.row)?),
-        (Source::Row, _) => None,
+        (Source::Form(family), Some(groups)) => {
+            ReasonInput::Form(groups.slack_form(family, r.row)?)
+        }
+        (Source::Row, _) => ReasonInput::Row,
         _ => return None,
     };
+    if against_resolvent {
+        return resolve_against_resolvent(&r, rules, ctx, buf, read);
+    }
     let Some(reason) = prepare_reason(
         r.pivot,
         r.row,
-        form,
+        input,
         r.antecedent_end,
         m,
         rules,
@@ -2048,11 +2674,80 @@ fn resolve_entry(
     debug_assert!(
         match r.pivot {
             Pivot::Lit(j, _) => buf.coeff[j.0 as usize] == 0,
-            Pivot::Slack(t, _) => buf.slacks.iter().all(|s| s.row != t || s.coeff == 0),
+            Pivot::Slack(t, ..) => buf.slacks.iter().all(|s| s.row != t || s.coeff == 0),
         },
         "pivot must cancel"
     );
     Some(Some(reason.step.into_iter().collect()))
+}
+
+/// Resolve entry `r` through the explanation summed in `buf.sum`, which the
+/// propagator built against the resolvent: it leaves the charges the
+/// resolvent offsets, so on its own it need not imply the pivot. Prepared as
+/// a reason, its weakening drops those charges and its division rounds what
+/// is left; that keeps the conflict when the charges left on unassigned
+/// literals are below the pivot's coefficient. Otherwise the sum is added as
+/// it stands, its charges then cancelling against the resolvent's, and when
+/// even that leaves the resolvent satisfiable the entry is kept.
+fn resolve_against_resolvent(
+    r: &Resolvable,
+    rules: Rules,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    read: &mut u64,
+) -> Option<Option<Vec<DerivationStep<CutRow>>>> {
+    let m = r.coeff.abs();
+    let (rounded, learned_reasons) = (buf.rounded, buf.learned_reasons);
+    // The resolvent must stay in conflict on the trail before the entry.
+    let in_conflict = |buf: &mut CutBuffers, read: &mut u64| {
+        // `conflicting` reads every literal of the resolvent.
+        *read += buf.dirty.len() as u64;
+        let cursor = std::mem::replace(&mut buf.cursor, r.pos);
+        let conflicting = buf.conflicting(ctx, read);
+        buf.cursor = cursor;
+        conflicting
+    };
+    let prepared = prepare_reason(
+        r.pivot,
+        r.row,
+        ReasonInput::Sum,
+        r.antecedent_end,
+        m,
+        rules,
+        ctx,
+        buf,
+        read,
+    );
+    if let Some(Some(reason)) = prepared {
+        buf.add_reason(m, reason.degree)?;
+        if in_conflict(buf, read) {
+            buf.explained_prepared += 1;
+            return Some(Some(reason.step.into_iter().collect()));
+        }
+        buf.add_reason(-m, reason.degree)?;
+    }
+    buf.rounded = rounded;
+    buf.learned_reasons = learned_reasons;
+    if buf.sum.slacks.iter().any(|&(_, g)| g != 0) {
+        return Some(None);
+    }
+    buf.add_sum(1)?;
+    if !in_conflict(buf, read) {
+        crate::debug_eprintln!("[CUT] the explanation of C{} leaves no conflict", r.row.0);
+        buf.add_sum(-1)?;
+        return Some(None);
+    }
+    buf.explained_unchanged += 1;
+    let steps = if ctx.record {
+        buf.sum
+            .rows
+            .iter()
+            .map(|&(row, le_side, times)| DerivationStep::of_row(row, le_side, times))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Some(Some(steps))
 }
 
 /// Derive a learned row from the conflict on `conflict_c` and return it, or
@@ -2110,18 +2805,38 @@ fn derive(
         full_weakening: true,
         saturate: false,
     };
-    for pos in (ctx.walk_from.min(ctx.trail.len())..ctx.trail.len()).rev() {
-        let Some(r) = resolvable(pos, buf, ctx, None) else {
-            continue;
-        };
-        let Some(steps) = resolve_entry(r, rules, ctx, buf, None, ticks, read)? else {
-            continue;
-        };
-        if let Some(derivation) = &mut buf.derivation {
-            derivation.steps.extend(steps);
+    let mut steps = Vec::new();
+    let from = ctx.walk_from.min(ctx.trail.len());
+    let positions = (from..ctx.trail.len()).rev().map(Some);
+    for at in positions.chain(std::iter::once(None)) {
+        buf.cursor = at.map_or(from, |pos| pos + 1);
+        if let Some(pos) = at {
+            buf.substitute_at(pos, ctx, &mut steps, read)?;
         }
+        buf.file_implicit(ctx, read);
+        buf.resolve_implicit_at(at.unwrap_or(from), at.is_none(), ctx, &mut steps, read)?;
+        let Some(pos) = at else {
+            if let Some(derivation) = &mut buf.derivation {
+                derivation.steps.append(&mut steps);
+            }
+            break;
+        };
+        let resolved = match resolvable(pos, buf, ctx, None) {
+            Some(r) => resolve_entry(r, rules, ctx, buf, None, ticks, read)?,
+            None => None,
+        };
+        match resolved {
+            Some(entry) => steps.extend(entry),
+            None => buf.keep_at(pos, ctx),
+        }
+        if let Some(derivation) = &mut buf.derivation {
+            derivation.steps.append(&mut steps);
+        }
+        steps.clear();
     }
+    buf.cursor = usize::MAX;
     if !buf.conflicting(ctx, read) {
+        buf.lost_conflicts += 1;
         return None;
     }
     let finished = finish(buf, ctx, read)?;
@@ -2315,7 +3030,7 @@ pub(crate) fn analyze_integer(
 fn false_in_resolvent(ctx: &CutContext<'_>, buf: &CutBuffers, k: VarId) -> bool {
     let c = buf.coeff[k.0 as usize];
     // A positive coefficient is the literal `x_k`, false at 0.
-    c != 0 && value(ctx, k) == Some(c < 0)
+    c != 0 && buf.known(ctx, k) == Some(c < 0)
 }
 
 /// Whether the resolvent's literal on `k` is false and its coefficient is at
@@ -2344,32 +3059,38 @@ fn resolvent_degree(buf: &CutBuffers) -> Option<i128> {
 /// that a literal the propagation did not need never enters (in `3x + 3y + z
 /// + w ≥ 5`, `x = 0` alone forces `y`). Appends the variables of the set to
 /// `out` (each literal is the false one of its variable) and returns the row
-/// and whether it is its `≤` side, or `None` when the row is a propagator's,
-/// the side is an inequality's `≤` side, or the row alone does not propagate
-/// `j`.
-#[allow(clippy::too_many_arguments)]
+/// and whether it is its `≤` side, or `None` when the side is an inequality's
+/// `≤` side or the row alone does not propagate `j`. A row a propagator owns
+/// is read like any other: `ctx.matrix` keeps it in full, and a propagator
+/// records the trail end at its fixing as a row does, so the test that the
+/// row alone propagates `j` holds for its fixings too.
 fn clausal_reason(
     j: VarId,
     degree: i128,
     ctx: &CutContext<'_>,
     buf: &CutBuffers,
-    groups: &Propagators,
     scratch: &mut Vec<(i128, bool, VarId)>,
     out: &mut Vec<VarId>,
     read: &mut u64,
 ) -> Option<(ConstraintId, bool)> {
-    let Reason::Propagated {
-        constraint: e,
-        antecedent_end,
-        ..
-    } = ctx.trail.reason(j)
-    else {
-        return None;
+    // An implicit zero propagates from its cause, through the cause's row,
+    // unless a propagator pushed it to the trail first.
+    let pos = placed(ctx, j)?.0?;
+    let (e, antecedent_end) = if ctx.trail.position(j) == Some(pos) {
+        let Reason::Propagated {
+            constraint,
+            antecedent_end,
+            ..
+        } = ctx.trail.reason(j)
+        else {
+            return None;
+        };
+        (constraint, antecedent_end as usize)
+    } else {
+        let (_, _, c) = implicit_cause(ctx, j)?;
+        (c, pos + 1)
     };
-    if groups.is_owned(e) {
-        return None;
-    }
-    let v = ctx.trail.value(j)?;
+    let v = value(ctx, j)?;
     let matrix = ctx.matrix;
     *read += matrix.row_len(e) as u64;
     let a_j = matrix.row(e).find(|&(k, _)| k == j)?.1;
@@ -2377,7 +3098,7 @@ fn clausal_reason(
     if side < 0 && !matrix.is_equality(e) {
         return None;
     }
-    let end = antecedent_end as usize;
+    let end = antecedent_end;
     let mut b = side * i128::from(matrix.rhs(e));
     let mut others = 0i128;
     scratch.clear();
@@ -2390,11 +3111,7 @@ fn clausal_reason(
             continue;
         }
         others += d.abs();
-        let before = match ctx.trail.position(k) {
-            Some(pos) => pos < end,
-            None => ctx.crisp[k.0 as usize].is_some(),
-        };
-        if before && value(ctx, k) == Some(d < 0) {
+        if fixed_before(ctx, k, end) && buf.known(ctx, k) == Some(d < 0) {
             scratch.push((d.abs(), at_degree(ctx, buf, k, degree), k));
         }
     }
@@ -2492,7 +3209,6 @@ impl Minimizer {
         top: VarId,
         ctx: &CutContext<'_>,
         buf: &CutBuffers,
-        groups: &Propagators,
         read: &mut u64,
     ) -> bool {
         if self.redundant.contains(top.0 as usize) {
@@ -2509,7 +3225,6 @@ impl Minimizer {
             self.degree,
             ctx,
             buf,
-            groups,
             &mut self.scratch,
             &mut self.arena,
             read,
@@ -2538,7 +3253,7 @@ impl Minimizer {
                 continue;
             }
             let start = self.arena.len();
-            let row = if self.failed.contains(k.0 as usize) || ctx.trail.position(k).is_none() {
+            let row = if self.failed.contains(k.0 as usize) || trail_rank(ctx, k).is_none() {
                 None
             } else {
                 clausal_reason(
@@ -2546,7 +3261,6 @@ impl Minimizer {
                     self.degree,
                     ctx,
                     buf,
-                    groups,
                     &mut self.scratch,
                     &mut self.arena,
                     read,
@@ -2590,7 +3304,6 @@ impl Minimizer {
 fn minimize(
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
-    groups: &Propagators,
     steps: &mut Vec<DerivationStep<CutRow>>,
     read: &mut u64,
 ) -> Option<bool> {
@@ -2599,9 +3312,9 @@ fn minimize(
     };
     let mut m = std::mem::take(&mut buf.minimizer);
     m.degree = degree;
-    let along_reasons = minimize_with(&mut m, ctx, buf, groups, steps, read);
+    let along_reasons = minimize_with(&mut m, ctx, buf, steps, read);
     let along_rows = along_reasons.and_then(|r| {
-        let s = remove_through_rows(&mut m, ctx, buf, groups, steps, read)?;
+        let s = remove_through_rows(&mut m, ctx, buf, steps, read)?;
         Some(r | s)
     });
     buf.minimizer = m;
@@ -2619,7 +3332,6 @@ fn remove_through_rows(
     m: &mut Minimizer,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
-    groups: &Propagators,
     steps: &mut Vec<DerivationStep<CutRow>>,
     read: &mut u64,
 ) -> Option<bool> {
@@ -2646,9 +3358,6 @@ fn remove_through_rows(
         let negative = buf.coeff[t.0 as usize] < 0;
         *read += ctx.var_index.degree(t);
         for (e, a) in ctx.var_index.constraints_of_with_coeff(t) {
-            if groups.is_owned(e) {
-                continue;
-            }
             for side in [1i128, -1] {
                 if (side < 0 && !matrix.is_equality(e)) || negative != (side * i128::from(a) < 0) {
                     continue;
@@ -2677,7 +3386,7 @@ fn remove_through_rows(
                     }
                     // Both false: the same literal; opposite: the row's true.
                     let same = (c < 0) == (d < 0);
-                    if value(ctx, k) != Some(c < 0) {
+                    if buf.known(ctx, k) != Some(c < 0) {
                         continue;
                     }
                     if same {
@@ -2698,7 +3407,8 @@ fn remove_through_rows(
                 m.scratch.clear();
                 for (k, a) in matrix.row(e) {
                     let d = side * i128::from(a);
-                    if d != 0 && value(ctx, k) == Some(d < 0) && at_degree(ctx, buf, k, degree) {
+                    if d != 0 && buf.known(ctx, k) == Some(d < 0) && at_degree(ctx, buf, k, degree)
+                    {
                         m.scratch.push((d.abs(), true, k));
                     }
                 }
@@ -2714,7 +3424,7 @@ fn remove_through_rows(
                     m.arena.push(k);
                 }
                 debug_assert!(sum > excess, "the row implies the literal");
-                let v = ctx.trail.value(l).or(ctx.crisp[l.0 as usize])?;
+                let v = value(ctx, l)?;
                 let times = buf.coeff[l.0 as usize].abs();
                 buf.lits.clear();
                 buf.rslacks.clear();
@@ -2722,7 +3432,8 @@ fn remove_through_rows(
                 m.in_reason.clear();
                 for i in 0..m.arena.len() {
                     let k = m.arena[i];
-                    buf.lits.push((k, value(ctx, k) == Some(true), 1));
+                    let negated = buf.known(ctx, k) == Some(true);
+                    buf.lits.push((k, negated, 1));
                     m.in_reason.insert(k.0 as usize);
                 }
                 buf.add_reason(times, 1)?;
@@ -2780,7 +3491,6 @@ fn minimize_with(
     m: &mut Minimizer,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
-    groups: &Propagators,
     steps: &mut Vec<DerivationStep<CutRow>>,
     read: &mut u64,
 ) -> Option<bool> {
@@ -2793,11 +3503,11 @@ fn minimize_with(
             continue;
         }
         literals += 1;
-        let Some(pos) = ctx.trail.position(j) else {
+        let Some(rank) = trail_rank(ctx, j) else {
             continue;
         };
-        if m.is_redundant(j, ctx, buf, groups, read) && m.queued.insert(j.0 as usize) {
-            m.heap.push((pos, j));
+        if m.is_redundant(j, ctx, buf, read) && m.queued.insert(j.0 as usize) {
+            m.heap.push((rank, j));
         }
     }
     let removed = m.heap.len();
@@ -2807,8 +3517,14 @@ fn minimize_with(
     m.removed += removed as u64;
     buf.rounded = true;
     while let Some((_, l)) = m.heap.pop() {
+        // A literal queued from another's reason need not be a false literal
+        // of the resolvent: its other polarity may be there already, and the
+        // reasons added since can cancel it or leave it true. It then stays.
+        if !false_in_resolvent(ctx, buf, l) {
+            continue;
+        }
         let times = buf.coeff[l.0 as usize].abs();
-        let v = ctx.trail.value(l)?;
+        let v = value(ctx, l)?;
         let (start, len, e, le_side) = m.reason_of[l.0 as usize];
         let set = &m.sets[start as usize..(start + len) as usize];
         // The clause `ℓ' ∨ S`, `ℓ'` the literal on `l` the row propagated.
@@ -2817,10 +3533,11 @@ fn minimize_with(
         buf.lits.push((l, !v, 1));
         m.in_reason.clear();
         for &k in set {
-            buf.lits.push((k, value(ctx, k) == Some(true), 1));
+            let negated = buf.known(ctx, k) == Some(true);
+            buf.lits.push((k, negated, 1));
             m.in_reason.insert(k.0 as usize);
             if m.redundant.contains(k.0 as usize) && m.queued.insert(k.0 as usize) {
-                m.heap.push((ctx.trail.position(k)?, k));
+                m.heap.push((trail_rank(ctx, k)?, k));
             }
         }
         buf.add_reason(times, 1)?;
@@ -2872,7 +3589,7 @@ fn resolve(
             return None;
         }
     }
-    let mut seed_steps = std::mem::take(&mut buf.explained);
+    let mut pending = std::mem::take(&mut buf.explained);
     if !buf.conflicting(ctx, read) {
         crate::debug_eprintln!("[CUT] the conflict is not violated");
         return None;
@@ -2888,17 +3605,51 @@ fn resolve(
     };
     let mut previous: Option<(CutRow, bool)> = None;
     let mut resolved = 0usize;
-    for pos in (ctx.walk_from.min(ctx.trail.len())..ctx.trail.len()).rev() {
-        let Some(r) = resolvable(pos, buf, ctx, Some(groups)) else {
-            continue;
+    // The walk reads the resolvent in its past: the trail before the entry
+    // it is at, and the entries it kept. Resolving the entry at `pos` keeps
+    // the resolvent in conflict there, without it.
+    // Past the last entry, `None`: the implicit zeros whose cause is below
+    // the walk, each resolved into its cause.
+    let from = ctx.walk_from.min(ctx.trail.len());
+    let positions = (from..ctx.trail.len()).rev().map(Some);
+    for at in positions.chain(std::iter::once(None)) {
+        buf.cursor = at.map_or(from, |pos| pos + 1);
+        if let Some(pos) = at {
+            let substituted = buf.substitute_at(pos, ctx, &mut pending, read)?;
+            debug_assert!(
+                !substituted || buf.conflicting(ctx, read),
+                "substitution keeps the conflict"
+            );
+        }
+        // The implicit zeros the entry caused follow it: resolved first.
+        buf.file_implicit(ctx, read);
+        let mut implicit = Vec::new();
+        let implicit_here =
+            buf.resolve_implicit_at(at.unwrap_or(from), at.is_none(), ctx, &mut implicit, read)?;
+        debug_assert!(
+            !implicit_here || buf.conflicting(ctx, read),
+            "resolving implicit zeros keeps the conflict"
+        );
+        let resolved_here = match at.and_then(|pos| resolvable(pos, buf, ctx, Some(groups))) {
+            Some(r) => resolve_entry(r, rules, ctx, buf, Some(groups), ticks, read)?,
+            None => None,
         };
-        let Some(entry) = resolve_entry(r, rules, ctx, buf, Some(groups), ticks, read)? else {
+        match (resolved_here.is_some(), at) {
+            (true, Some(pos)) => buf.cursor = pos,
+            (false, Some(pos)) => buf.keep_at(pos, ctx),
+            _ => {}
+        }
+        if resolved_here.is_none() && !implicit_here {
             continue;
-        };
-        let mut steps = std::mem::take(&mut seed_steps);
-        steps.extend(entry);
+        }
+        // Each reason, weakened and divided, propagates its pivot, so adding
+        // it keeps the resolvent in conflict.
+        debug_assert!(buf.conflicting(ctx, read), "resolution keeps the conflict");
+        let mut steps = std::mem::take(&mut pending);
+        steps.extend(implicit);
+        steps.extend(resolved_here.into_iter().flatten());
         if ctx.minimize == ClauseMinimization::Step {
-            minimize(ctx, buf, groups, &mut steps, read)?;
+            minimize(ctx, buf, &mut steps, read)?;
             debug_assert!(
                 buf.conflicting(ctx, read),
                 "minimization keeps the conflict"
@@ -2929,9 +3680,22 @@ fn resolve(
         }
         resolved += 1;
     }
+    buf.cursor = usize::MAX;
+    // Substitutions after the last resolution.
+    if resolved > 0 && ctx.record && !pending.is_empty() {
+        let derivation = Derivation {
+            conflict: previous,
+            steps: pending,
+            ..Derivation::default()
+        };
+        buf.flush_defs(chain);
+        previous = Some((CutRow::Learned(buf.log_len), false));
+        buf.log_len += 1;
+        chain.push((None, Some(derivation)));
+    }
     if resolved > 0 && ctx.minimize == ClauseMinimization::Final {
         let mut steps = Vec::new();
-        if minimize(ctx, buf, groups, &mut steps, read)? {
+        if minimize(ctx, buf, &mut steps, read)? {
             debug_assert!(
                 buf.conflicting(ctx, read),
                 "minimization keeps the conflict"
@@ -2951,11 +3715,12 @@ fn resolve(
             }
         }
     }
-    if resolved == 0 || !buf.conflicting(ctx, read) {
-        crate::debug_eprintln!(
-            "[CUT] {resolved} resolved, violated: {}",
-            buf.conflicting(ctx, read)
-        );
+    if resolved == 0 {
+        return None;
+    }
+    if !buf.conflicting(ctx, read) {
+        crate::debug_eprintln!("[CUT] {resolved} resolved, no longer violated");
+        buf.lost_conflicts += 1;
         return None;
     }
     let hypothesis = buf.slacks.iter().any(|t| {
@@ -2972,11 +3737,12 @@ fn resolve(
         crate::debug_eprintln!("[CUT] the row is a linear combination: {:?}", finished.row);
         return None;
     }
-    // A slack of a row a propagator owns has no implied bound to read.
+    // A slack of a row a propagator owns has no implied bound to read. A
+    // family that can give the row back does so when the form is adopted.
     if buf
         .slack_form
         .as_ref()
-        .is_some_and(|form| form.slacks.iter().any(|&(e, _)| groups.is_owned(e)))
+        .is_some_and(|form| form.slacks.iter().any(|&(e, _)| !groups.releasable(e)))
     {
         buf.slack_form = None;
     }

@@ -1134,14 +1134,17 @@ pub fn refine_max_exp() -> u32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum StepRule {
     /// The optimum nearest the current dual: the near end of a flat optimum.
-    ///
-    /// *Ablation*: `--step-rule near`, the default before c26a015c.
-    /// docs/NOTEBOOK.md, "Interior as the default; θ from free columns; targeted
-    /// perturbation".
+    /// The default (again, after `Interior` from c26a015c): docs/NOTEBOOK.md,
+    /// "Near and watched clauses as the default".
+    #[default]
     Near,
     /// The midpoint of a bounded flat optimum (the relative-interior rule of
     /// block-coordinate descent), else as `Near`.
-    #[default]
+    ///
+    /// *Experimental*: `--step-rule interior`. Gains bound under
+    /// `--cut-mode always` on some families at several times the ticks, and
+    /// lets F∅IC creep on cluster-expansion MaxSAT instances: docs/NOTEBOOK.md,
+    /// "Near and watched clauses as the default".
     Interior,
     /// `Interior` along directions only; rows in F∅IC take the `Near` step.
     ///
@@ -1169,7 +1172,7 @@ pub enum StepRule {
     Random,
 }
 
-static STEP_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+static STEP_RULE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Set the [`StepRule`]. Process-global, like [`set_refine_max_exp`]: it
 /// affects subsequent steps on every solver.
