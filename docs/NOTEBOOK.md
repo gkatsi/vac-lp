@@ -11116,5 +11116,27 @@ to (`≤` forcings on ebay 1.07 M → 64 k). On the same 151 instances, 10^9
 ticks: by default 6 bounds up, 22 down, 119 same (the four synplicate
 instances 118.17 → 117; PB07 five down); under `--cut-mode always` 4 up,
 3 down. Ticks per iteration 1.003 and 1.000 (geometric means): outside ebay
-it saves nothing. A cluster sweep on MaxSAT 2024 and PB25 was launched to
-settle the bound moves; see below.
+it saves nothing.
+
+**The variant on the cluster: rejected.** Job 3357304
+(`experiments/2026-11-15-le-pending`, `analyze.py`): PB25 OPT-LIN (413) and
+MaxSAT 2024 (510), 3·10^10 ticks, the variant (uncommitted diff) against
+90ac29aa on the same node. Ratios are geometric means over instances where
+both converge; ticks per iteration over all.
+
+| pair | bound up / down / same | integer bound up / down | ticks | iterations | ticks/iteration |
+|---|---|---|---:|---:|---:|
+| default, MaxSAT 2024 | 38 / 101 / 371 | 10 / 75 | 0.972 | 0.956 | 1.007 |
+| default, PB25 | 29 / 57 / 327 | 13 / 28 | 0.981 | 0.988 | 0.982 |
+| cuts, MaxSAT 2024 | 27 / 23 / 460 | 23 / 19 | 1.002 | 1.004 | 0.997 |
+| cuts, PB25 | 21 / 19 / 373 | 9 / 12 | 1.003 | 0.996 | 1.010 |
+
+Without cuts the variant ends lower far more often than higher, and across
+families rather than in one: causal-discovery 0 up / 11 down (iterations
+0.36: it stops early, lower), ParametricRBACMaintenance 3 / 11,
+css-refactoring 1 / 10, PB06 8 / 17, PB07 2 / 15, mpe 0 / 5. The tick saving
+is fewer iterations, not cheaper ones (ticks per iteration 0.997). Under
+cuts the moves are even. So the order matters here: checking at the start of
+a pass the `≤` sides the replayed literals tighten, before the watches see
+those literals, reaches better fixpoints than leaving them to the literal
+visits. Not retained; the committed start check keeps that order.

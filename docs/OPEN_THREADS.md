@@ -46,8 +46,8 @@ Other queues, not repeated here:
 - **`≤` index kept across passes, 2026-11-15** (`NOTEBOOK.md`, "The `≤`
   index of the watched clauses kept across passes"): same trajectory, ebay
   −9% cycles. The variant that checks only the clauses pending under the base
-  moves bounds (locally 6 up / 22 down by default); a cluster sweep on MaxSAT
-  2024 and PB25 decides it.
+  was rejected: on MaxSAT 2024 and PB25 by default 67 bounds up, 158 down
+  (integer 23 / 103), even under cuts.
 - **Next:** build the enqueue test for counting (`PERF_FINDINGS.md` §8),
   which also speeds up the rows that are not clauses, and compare watches
   against it; rerun PB25 and MaxSAT 2024 on the committed code (only MSE18
