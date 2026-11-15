@@ -48,9 +48,16 @@ Other queues, not repeated here:
   −9% cycles. The variant that checks only the clauses pending under the base
   was rejected: on MaxSAT 2024 and PB25 by default 67 bounds up, 158 down
   (integer 23 / 103), even under cuts.
-- **Next:** build the enqueue test for counting (`PERF_FINDINGS.md` §8),
-  which also speeds up the rows that are not clauses, and compare watches
-  against it; rerun PB25 and MaxSAT 2024 on the committed code (only MSE18
+- **Counted rows re-profiled, 2026-11-15** (`NOTEBOOK.md`, "Counted rows
+  re-profiled; the restart's undo chosen by columns"): under 8% of cycles on
+  10 of the 11 longest PB25/MaxSAT 2024 runs, so the enqueue test is parked
+  (`PERF_FINDINGS.md` §8, with a trigger). The restart now copies the slack
+  snapshot when the columns to undo outweigh the rows: autocorr −17%
+  cycles per iteration, insurance −5%. The watched clauses are 40–60% of
+  cycles on most of those runs; `WatchedClauses::replay` alone 7–23%.
+- **Next:** size the replay of the watched clauses (on wolfram80_8 nearly
+  every literal of each pass is re-derived by replay, one clause call per
+  literal); rerun PB25 and MaxSAT 2024 on the committed code (only MSE18
   was rerun). Also: `--knapsack` with watched clauses drops the knapsack
   level on owned clauses without saying so.
 

@@ -2,14 +2,15 @@
 # scripts/oracle_smoke.sh through scripts/regression.sh — dyadic backend.
 # Columns as in expected.tsv. af-synthesis, judgment-aggregation and problem.lp
 # are left out for time (33 s to over 2 min). On domset-mw19-18/19 the oracle
-# takes no step and the bounds equal those without it.
+# takes no step and the bounds equal those without it (re-pinned with
+# expected.tsv on 2026-11-15, VeriPB-verified).
 # ba-rdc4-fibo runs at half the budget of the other rows: under the near step
 # rule and watched clauses (2026-11-14) its later oracle LPs cost HiGHS about 6x
 # more time per simplex iteration (the dual ratio test leads the profile), and
 # 3e9 ticks took 450-600 s, near the 900 s guard. 1.5e9 takes ~55 s and still
 # makes 3 oracle steps.
 ba-rdc4-fibo.lp.xz	budget-exhausted	-333675953434521	4294967296	--oracle-directions --tick-budget 1500000000
-domset-mw19-18.lp.xz	VAC-consistent	8639421014365854629	72057594037927936	--oracle-directions --tick-budget 3000000000
+domset-mw19-18.lp.xz	VAC-consistent	8660019283321113559	72057594037927936	--oracle-directions --tick-budget 3000000000
 domset-mw19-19.lp.xz	VAC-consistent	274140466223879727	2251799813685248	--oracle-directions --tick-budget 3000000000
 n3div36.lp.xz	VAC-consistent	2304619106271447	4398046511104	--oracle-directions --tick-budget 3000000000
 pb06-30-30-4.5.lp.xz	VAC-consistent	4	1	--oracle-directions --tick-budget 3000000000

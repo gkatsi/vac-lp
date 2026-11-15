@@ -249,30 +249,34 @@ a learned slack form reads them) 0.63× and 0.72×; `CLAUSE_*` calibrated.
 The lower bounds are other fixpoints: the closure check passes at every
 quiet fixpoint on all 245 instances where watched ends lower.
 
-**Counting, done carefully (untried; from the review of 13 November 2026,**
+**Counting, done carefully (from the review of 13 November 2026,**
 `NOTEBOOK.md`, "Review of the watched-propagation branch"). Watches were
 measured against counting as it stands, and gain 13% on PB25 at equal bounds,
 where rows are not clauses. Three changes apply to every row kind and leave
 the closure, hence the bounds, unchanged:
 
-- **Test at enqueue.** A fixing walks its column twice (update the sums,
-  then enqueue every row) and the forcing test is made at dequeue, where
-  57–94% of visits find nothing to force. One walk that updates the sums and
-  enqueues a row only when its test can fire removes the second walk and
-  those visits; a literal made true cannot open a `≥` side, nor a literal
-  made false a `≤` side. The knapsack offers and the quiet-row bookkeeping
-  hang off the same visit and must be kept. `propagate_bounds_side` is
-  23–32% of samples on af-synthesis and ebay, `on_fix` 10–12%.
-- **Undo by copy more often.** `on_unfix` is 10–12% there. The large-restart
-  path already restores the sums from the seeded snapshot; choose it by the
-  summed degree of the popped columns, not by their number.
+- **Test at enqueue — parked, with a trigger.** A fixing walks its column
+  twice (update the sums, then enqueue every row) and the forcing test is
+  made at dequeue, where 57–94% of visits find nothing to force. One walk
+  that updates the sums and enqueues a row only when its test can fire
+  removes the second walk and those visits; a literal made true cannot open
+  a `≥` side, nor a literal made false a `≤` side. The knapsack offers and
+  the quiet-row bookkeeping hang off the same visit and must be kept.
+  Re-profiled 2026-11-15 (`NOTEBOOK.md`, "Counted rows re-profiled"): with
+  clauses watched, counted rows are under 8% of cycles on 10 of the 11
+  longest PB25/MaxSAT 2024 runs and under 3% on ebay and af-synthesis; only
+  PB15eval autocorr (68%) spends its time there, and there mostly in the sum
+  updates this keeps. **Trigger:** a corpus where counted rows are a large
+  share of the solve (PB with long rows, or cuts that keep many learned
+  rows). Forcing on the spot during the walk saves more but reorders
+  propagation past the queue's levels and needs coefficient-sorted rows
+  first.
+- ~~**Undo by copy more often**~~: done 2026-11-15 (same entry). The restart
+  copies the snapshot when the column entries to undo outweigh the rows;
+  autocorr −17% cycles per iteration, insurance −5%.
 - ~~**The `≤` index of the clause family** kept across passes~~: done
   2026-11-15 (`NOTEBOOK.md`, "The `≤` index of the watched clauses kept
   across passes"), ebay −9% cycles.
-
-Watched clauses became the default before this was built (2026-11-14);
-build the first anyway: it applies to every row kind, and it is the
-baseline the watches should be compared with.
 
 ## 9. Knapsack step — off by default, with a trigger
 

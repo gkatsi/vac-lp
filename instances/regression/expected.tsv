@@ -18,6 +18,11 @@
 # restart's tick cap, and cheaper θ levels fit more iterations under it
 # (docs/TICKS.md).
 #
+# Re-pinned 2026-11-15 for the restart's choice between undoing the pass and
+# copying the slack snapshot by the column entries to undo: domset-mw19-18
+# moved up, VeriPB-verified. Every pass is the same; the run ends at the
+# restart's tick cap one pass later.
+#
 # Columns (tab-separated):
 #   file              compressed instance under instances/regression/
 #   stop_reason       expected SolveResult: VAC-consistent | infeasible | budget-exhausted
@@ -91,7 +96,7 @@ problem.lp.xz	VAC-consistent	81316271557986095	549755813888	--upper-bound 200000
 #
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	952860935	524288
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	1025743835	524288	--knapsack
-domset-mw19-18.lp.xz	VAC-consistent	8639421014365854629	72057594037927936
+domset-mw19-18.lp.xz	VAC-consistent	8660019283321113559	72057594037927936
 domset-mw19-18.lp.xz	VAC-consistent	3772791389615680085	36028797018963968	--knapsack
 domset-mw19-19.lp.xz	VAC-consistent	274140466223879727	2251799813685248
 domset-mw19-19.lp.xz	VAC-consistent	262646187802110873	2251799813685248	--knapsack

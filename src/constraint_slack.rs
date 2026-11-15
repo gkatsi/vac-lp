@@ -55,6 +55,11 @@ pub struct ConstraintSlack {
     base_lhs_max: Vec<i64>,
     /// The empty-trail base state of `lhs_min`.
     base_lhs_min: Vec<i64>,
+    /// Column entries applied by `on_fix` less those reversed by `on_unfix`
+    /// (wrapping), since the last reset. The difference between two readings
+    /// prices undoing the fixings made in between; it informs a choice only,
+    /// never a result.
+    entries: u64,
 }
 
 impl ConstraintSlack {
@@ -98,6 +103,7 @@ impl ConstraintSlack {
             lhs_max,
             lhs_min,
             max_abs,
+            entries: 0,
         }
     }
 
@@ -122,6 +128,7 @@ impl ConstraintSlack {
         self.lhs_min.resize(nc, 0);
         self.max_abs.clear();
         self.max_abs.resize(nc, 0);
+        self.entries = 0;
 
         for i in 0..nc {
             let c = ConstraintId(i as u32);
@@ -244,6 +251,7 @@ impl ConstraintSlack {
         self.residual.copy_from_slice(&self.base_residual);
         self.lhs_max.copy_from_slice(&self.base_lhs_max);
         self.lhs_min.copy_from_slice(&self.base_lhs_min);
+        self.entries = 0;
     }
 
     /// Overwrite this state with a snapshot of `other`, O(num_constraints) and
@@ -257,12 +265,20 @@ impl ConstraintSlack {
         self.residual.copy_from_slice(&other.residual);
         self.lhs_max.copy_from_slice(&other.lhs_max);
         self.lhs_min.copy_from_slice(&other.lhs_min);
+        self.entries = other.entries;
+    }
+
+    /// The running count of applied column entries; see the field.
+    #[inline]
+    pub fn entries(&self) -> u64 {
+        self.entries
     }
 
     /// Apply the effect of fixing variable `j` to `value`, updating every
     /// constraint that contains `j`. O(degree of `j`).
     #[inline]
     pub fn on_fix(&mut self, csc: &VariableIndex, j: VarId, value: bool) {
+        self.entries = self.entries.wrapping_add(csc.degree(j));
         for (c, a) in csc.constraints_of_with_coeff(j) {
             let i = c.0 as usize;
             if value {
@@ -279,6 +295,7 @@ impl ConstraintSlack {
     /// Reverse the effect of fixing `j` to `value` (i.e. unfix it). O(degree).
     #[inline]
     pub fn on_unfix(&mut self, csc: &VariableIndex, j: VarId, value: bool) {
+        self.entries = self.entries.wrapping_sub(csc.degree(j));
         for (c, a) in csc.constraints_of_with_coeff(j) {
             let i = c.0 as usize;
             if value {

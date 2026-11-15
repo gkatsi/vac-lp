@@ -16,6 +16,11 @@
 # restart's tick cap, and cheaper θ levels fit more iterations under it
 # (docs/TICKS.md).
 #
+# Re-pinned 2026-11-15 for the restart's choice between undoing the pass and
+# copying the slack snapshot by the column entries to undo: 2 rows moved, both
+# up, VeriPB-verified. Both end a run at the restart's tick cap and are
+# unchanged under `--no-restart`.
+#
 # Columns (tab-separated):
 #   file              compressed instance under instances/regression/
 #   stop_reason       expected SolveResult: VAC-consistent | infeasible | budget-exhausted
@@ -67,7 +72,7 @@ very-long-running.lp.xz	VAC-consistent	30566	1	--upper-bound 40000
 af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	2030671829941626962	205641769854646125	--upper-bound 12
 judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	422	1	--upper-bound 426
 problem.lp.xz	VAC-consistent	239749124601288593	1620850176000	--upper-bound 148000
-problem.lp.xz	VAC-consistent	1446624892789098011	9782083584000	--upper-bound 150000
+problem.lp.xz	VAC-consistent	723312464781371939	4891041792000	--upper-bound 150000
 problem.lp.xz	VAC-consistent	210401198345986981	1422489600000	--upper-bound 200000
 #
 # ── Knapsack rows ───────────────────────────────────────────────────────────
@@ -95,7 +100,7 @@ domset-mw19-19.lp.xz	VAC-consistent	8576669506464538082	84552121951171875	--knap
 pb06-30-30-4.5.lp.xz	VAC-consistent	-13107201	2097152
 pb06-30-30-4.5.lp.xz	VAC-consistent	-6553603	1048576	--knapsack
 n3div36.lp.xz	VAC-consistent	266780058533	536699520
-n3div36.lp.xz	VAC-consistent	225346394847497057	454775179622400	--knapsack
+n3div36.lp.xz	VAC-consistent	18027712033304293	36382014369792	--knapsack
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6253711325	8388608
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6259761145	8388608	--knapsack
 ba-rdc4-fibo.lp.xz	VAC-consistent	-285966718885435169	3669129203870

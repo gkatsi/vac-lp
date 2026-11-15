@@ -11140,3 +11140,94 @@ cuts the moves are even. So the order matters here: checking at the start of
 a pass the `≤` sides the replayed literals tighten, before the watches see
 those literals, reaches better fixpoints than leaving them to the literal
 visits. Not retained; the committed start check keeps that order.
+
+## Counted rows re-profiled; the restart's undo chosen by columns (2026-11-15)
+
+`PERF_FINDINGS.md` §8 proposed testing a counted row at enqueue (one column
+walk that updates the sums and enqueues only the rows whose test can fire),
+or forcing on the spot during that walk. Its profile (`propagate_bounds_side`
+23–32%, `on_fix` 10–12% on af-synthesis and ebay) predates watched clauses
+as the default, which took the clausal rows out of the counted ones.
+
+**Re-profile on 92861dc9** (`perf record`, cycles, CPU 2, 5·10^9 ticks; the
+longest runs of the last cluster sweep). "Counted rows" sums `on_fix`,
+`on_unfix`, `propagate_bounds_side`, `bound_consistency`, `apply_forcings`
+and the enqueue.
+
+| instance | counted rows | watched clauses | parsing |
+|---|---:|---:|---:|
+| PB15eval autocorr_bern60-45 | 67.9% | 3.6% | 1.1% |
+| causal insurance_8_10000 | 7.7% | 61.1% | 2.6% |
+| PB12-NG unif | 4.8% | 46.6% | 8.5% |
+| PB12-NG fibo | 4.0% | 39.2% | 11.8% |
+| drmx wolfram80_8 | 3.8% | 44.8% | 4.8% |
+| PB11 opm2-z9-s14 | 3.5% | 56.7% | 0.8% |
+| PB25 dobutsu-noopt | 1.1% | 28.2% | 21.6% |
+| RBAC, PB07 matrix, rc-3, kemeny | ≤ 0.7% | 17–60% | 4–15% |
+
+ebay, af-synthesis 50_100_4 (with and without cuts), bogr_16 and PB09 converge
+quickly and are under 3% on counted rows. Only autocorr (2 of 413 PB25
+instances; the other converges in 1.6 s) spends its time there: `on_unfix`
+25.7%, `on_fix` 25.5%, `propagate_bounds_side` 14.6%. Testing at enqueue
+removes the second walk and the closed-gate visits, at most 15–20% there, and
+neither sum update. **Not built**; forcing on the spot would also reorder
+propagation (depth-first along the trail, past the queue's levels) and scan a
+long row once per literal that opens it.
+
+**The undo (retained).** At a restart the working slack went back to the
+start of the pass by undoing the propagated suffix column by column, unless
+the suffix held over 2^16 literals, when it copied the seeded snapshot (three
+dense arrays). The cutoff counted literals, not the column entries undone
+(2026-07-17, above). Per restart, at 2·10^9 ticks:
+
+| instance | restarts | suffix literals | column entries | rows |
+|---|---:|---:|---:|---:|
+| autocorr | 2969 | 55 | 93 386 | 87 258 |
+| insurance | 302 | 66 384 | 10 448 | 425 575 |
+| PB12-NG unif | 93 | 213 486 | 218 891 | 402 763 |
+| opm2 | 2575 | 2068 | 16 541 | 100 680 |
+| wolfram80_8 | 954 | 21 861 | 0 | 101 840 |
+
+On autocorr 55 literals carry 93 k entries, more than there are rows. Clause
+literals have no entries at all, since the owned rows are out of the folded
+matrix. The restart now copies when `FIX_COLUMN_ALPHA` × entries exceeds
+`SLACK_RESTORE_ALPHA` × rows. The entries come from a running count in
+`ConstraintSlack` (`on_fix` adds the column's length, `on_unfix` subtracts
+it, a copy carries it), read at the end of the virtual phase and at the
+restart. A first version scanned the suffix for the degrees and cost 1.5% on
+wolfram's 22 k degree-0 literals per restart. Either branch leaves the same
+slack; the count only chooses. The copy branch now also charges the
+truncation (`TRAIL_POP_ALPHA` per literal, `restart_truncate`), which unassigns
+every literal as the pop does and was uncharged.
+
+**Cycles** (CPU 2, 2·10^9 ticks, three interleaved runs each; per VAC
+iteration, since the runs stop on the budget): autocorr 3.72 M → 3.08 M
+(−17%), insurance 63.4 M → 60.2 M (−5%), opm2 −1.4%, ebay and wolfram within
+±1.5% (wolfram takes the same branch throughout, and its profile moves across
+unrelated functions: layout). PB12-NG unif +3.7% per iteration, at 82 against
+89 iterations; it sits on the boundary (2 × 219 k entries against 403 k rows).
+
+**Trajectory.** The bound is unchanged unless the ticks decide: 151 instances
+× 3 configurations (as for the `≤` index above), 10^9 ticks: 446 of 453
+identical, 6 that end on the budget, all higher (pebbling layeredfan
+1728 → 1765 by default, 1370 → 1417 under cuts; the PB24 domset hexgrid
+under cuts by 0.02), and domset-mw19-18, whose run ends at
+the restart's tick cap one pass later. Per-pass fingerprints
+(trail and slack after the virtual phase) agree pass for pass. The regression
+manifests moved on four such rows (domset-mw19-18, by default and with the
+oracle, which takes no step there; rational problem.lp `--upper-bound 150000`
+and n3div36 `--knapsack`), all up, all unchanged under `--no-restart`, all
+VeriPB-verified at the new bound.
+
+**Validation.** Both test suites (586 and 650) and both clippy
+configurations pass; regression and oracle manifests pass after the re-pins.
+`release-debug` soaks, seed 7103, 900 s: dyadic 454 544 runs, rational
+443 994 runs, 0 failures (the copy branch now runs on most small instances,
+under the debug check that the working slack matches the trail).
+
+**The replay of the watched clauses**, next on the list (7–23% of cycles in
+`WatchedClauses::replay`): on wolfram80_8 each iteration re-derives about
+21.9 k literals by replay, one clause call per literal and no conflict, and
+the ordinary queue then finds the conflict in one call
+(`replay_calls` 20.83 M over 951 iterations, `ordinary_propagator_calls`
+952). The time is the propagation itself, not the replay's bookkeeping.

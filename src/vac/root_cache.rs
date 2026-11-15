@@ -185,6 +185,10 @@ pub(super) struct RootClosureCache {
     /// Whether working slack was restored from the already-patched virtual
     /// snapshot on the current restart.
     pub(super) slack_matches_vbase: bool,
+    /// The working slack's count of applied column entries
+    /// ([`ConstraintSlack::entries`]) when the pass started, so that a
+    /// restart knows what undoing the pass's fixings would cost.
+    pass_entries: u64,
 
     // ── Incremental virtual-phase base (§2.1) ─────────────────────────────────
     // The virtual seed set (root closure + variables fixed by the virtual phase)
@@ -315,14 +319,6 @@ pub(super) struct RootClosureCache {
     pub(super) bc_logged: Vec<bool>,
 }
 
-/// Largest propagated suffix rolled back through variable incidences.
-///
-/// Beyond this point, scattered CSC updates lose to copying the three dense
-/// slack arrays. `2^16` leaves a wide margin above the small-suffix `problem`
-/// workload (about 14k literals per restart) while selecting dense restoration
-/// for `judgment-aggregation` (about 740k) in the 2026-07-17 screening.
-/// Recalibrate this workload cutoff when propagation behavior changes
-/// materially.
 /// Column fan-outs of the seeds a patch changed: `patched` for the slack
 /// updates, `counted` for the seeded-row updates.
 #[derive(Default)]
@@ -330,8 +326,6 @@ struct PatchedColumns {
     patched: u64,
     counted: u64,
 }
-
-pub(super) const MAX_INCREMENTAL_SLACK_ROLLBACK_LITERALS: usize = 1 << 16;
 
 /// Log the BC-forced (`Propagated`) literals in `root_trail[from..]` into
 /// `bc_log` at `prefix` (their forcing rc-fixed prefix length), skipping rc-fixed
@@ -452,6 +446,7 @@ impl RootClosureCache {
             root_len: 0,
             virtual_end: 0,
             slack_matches_vbase: false,
+            pass_entries: 0,
             seed_value: vec![0i8; num_vars],
             virtual_changes: Vec::new(),
             virtual_sort: false,
@@ -672,9 +667,21 @@ impl RootClosureCache {
         } else {
             crate::trace_scope!("restart");
             let propagated_len = self.trail.len() - self.virtual_end;
-            if propagated_len <= MAX_INCREMENTAL_SLACK_ROLLBACK_LITERALS {
-                // Small restart: pop and undo the suffix in one pass. Working
-                // slack then describes the old persistent virtual prefix.
+            // Undo the suffix column by column, or copy the three dense slack
+            // arrays of the seeded snapshot, whichever touches fewer entries:
+            // a few dense columns can cost more than every row. The slack
+            // counts the column entries the pass applied; the count is a
+            // price, and either branch is exact.
+            let nc = self.slack.num_constraints() as u64;
+            let copy_cost = nc * SLACK_RESTORE_ALPHA;
+            let undo_cost = self
+                .slack
+                .entries()
+                .wrapping_sub(self.pass_entries)
+                .saturating_mul(FIX_COLUMN_ALPHA);
+            if undo_cost <= copy_cost {
+                // Pop and undo the suffix in one pass. Working slack then
+                // describes the old persistent virtual prefix.
                 let mut popped_columns: u64 = 0;
                 while self.trail.len() > self.virtual_end {
                     let entry = self.trail.pop().expect("propagated suffix is non-empty");
@@ -686,7 +693,7 @@ impl RootClosureCache {
                 self.slack_matches_vbase = false;
                 // The two restart branches are separate charge points: one is
                 // column fan-out over the popped suffix, the other a dense copy
-                // over constraints, and which runs depends on the suffix length.
+                // over constraints, and which runs depends on the columns to undo.
                 charge_span!(
                     ticks,
                     propagated_len as u64 * TRAIL_POP_ALPHA + popped_columns * FIX_COLUMN_ALPHA,
@@ -694,17 +701,18 @@ impl RootClosureCache {
                     items = propagated_len as u64
                 );
             } else {
-                // Large restart: the seeded snapshot already contains virtual
-                // changes recorded after the preceding EPT.
+                // Copy: the seeded snapshot already contains virtual changes
+                // recorded after the preceding EPT. The truncation unassigns
+                // each literal as the pop does.
                 self.slack.restore_from(&self.vbase_slack);
                 self.trail.truncate(self.virtual_end);
                 self.slack_matches_vbase = true;
-                let nc = self.slack.num_constraints() as u64;
+                charge_span!(ticks, copy_cost, "restart_restore", items = nc);
                 charge_span!(
                     ticks,
-                    nc * SLACK_RESTORE_ALPHA,
-                    "restart_restore",
-                    items = nc
+                    propagated_len as u64 * TRAIL_POP_ALPHA,
+                    "restart_truncate",
+                    items = propagated_len as u64
                 );
             }
         }
@@ -1023,6 +1031,7 @@ impl RootClosureCache {
         #[cfg(debug_assertions)]
         self.slack
             .assert_consistent(&self.folded_matrix, &self.trail);
+        self.pass_entries = self.slack.entries();
     }
 
     /// Full rebuild of the seed base from a fresh `nv` scan.
