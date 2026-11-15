@@ -55,9 +55,11 @@ Other queues, not repeated here:
   snapshot when the columns to undo outweigh the rows: autocorr −17%
   cycles per iteration, insurance −5%. The watched clauses are 40–60% of
   cycles on most of those runs; `WatchedClauses::replay` alone 7–23%.
-- **Next:** size the replay of the watched clauses (on wolfram80_8 nearly
-  every literal of each pass is re-derived by replay, one clause call per
-  literal); rerun PB25 and MaxSAT 2024 on the committed code (only MSE18
+- **Replay sized, 2026-11-15:** each pass re-derives 94–99.9% of the
+  previous trail, but keeps its order only briefly where the trail is long;
+  retracting the dependents of what a step changed is recorded as a
+  direction (`PERF_FINDINGS.md` §3).
+- **Next:** rerun PB25 and MaxSAT 2024 on the committed code (only MSE18
   was rerun). Also: `--knapsack` with watched clauses drops the knapsack
   level on owned clauses without saying so.
 

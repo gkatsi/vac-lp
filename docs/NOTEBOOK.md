@@ -11231,3 +11231,27 @@ under the debug check that the working slack matches the trail).
 the ordinary queue then finds the conflict in one call
 (`replay_calls` 20.83 M over 951 iterations, `ordinary_propagator_calls`
 952). The time is the propagation itself, not the replay's bookkeeping.
+
+**How much of a pass survives the step** (temporary instrumentation at the
+restart: the previous pass's propagated suffix against the current one,
+10^9 ticks, mean per restart):
+
+| instance | restarts | suffix literals | same prefix | reappear | seed changes |
+|---|---:|---:|---:|---:|---:|
+| wolfram80_8 | 457 | 22 424 | 0.7% | 99.8% | 2 |
+| causal insurance | 144 | 66 991 | 2.4% | 94.7% | 11 |
+| PB07 matrix_5x3_4 | 90 | 93 777 | 0.4% | 98.5% | 130 |
+| PB12-NG unif | 35 | 242 244 | 15.9% | 93.3% | 2113 |
+| RBAC 0.5_7 | 58 | 74 774 | 10.7% | 99.8% | 657 |
+| ebay | 1562 | 2726 | 29.8% | 97.1% | 6 |
+| opm2 | 1635 | 1763 | 53.7% | 98.5% | 9 |
+| kemeny 00051-11 | 409 | 2960 | 79.0% | 99.1% | 14 |
+| relational rc-3 | 1278 | 6433 | 99.5% | 99.9% | 396 |
+| autocorr | 1670 | 56 | 9.3% | 88.2% | 3 |
+
+Nearly every literal comes back, but the order breaks early wherever the
+suffix is long, even after two seed changes (wolfram). Undoing to the first
+change and keeping the rest would save little there; keeping the trail and
+retracting the dependents of what changed would save most of the replay.
+Recorded in `PERF_FINDINGS.md` §3.
+

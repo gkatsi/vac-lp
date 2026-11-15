@@ -54,6 +54,23 @@ solver trajectory:
   `alpha < 1`;
 - tune the dyadic exponent cap adaptively (bound quality is not monotone in step
   granularity).
+- **retract instead of replaying** (sized 2026-11-15, `NOTEBOOK.md`, "Counted
+  rows re-profiled; the restart's undo chosen by columns"): each pass
+  re-derives nearly the whole previous trail (94–99.9% of its literals
+  reappear on ten long PB25/MaxSAT 2024 runs), at about the cost of the first
+  derivation (`WatchedClauses::replay` 7–23% of cycles). Keeping the trail
+  across a step and retracting only the literals that depend on a removed or
+  flipped seed, or on a `≤` side whose allowance shrank, would cost in
+  proportion to the change: walk the columns of each retracted literal and
+  retract the literals whose reason is one of those rows and that came
+  later. Chronological reuse does not do it: the next pass reproduces the
+  old trail *in order* only for 0.4–2.4% of it on wolfram80_8, PB07 matrix
+  and causal insurance (53–99.5% on opm2, kemeny and relational rc-3).
+  Needs reasons for every family (tables, nested rows) and changes which
+  conflict is found first. Some steps change much (PB12-NG unif: 2113 seed
+  changes per restart), so retracting must give way to undoing and
+  replaying past a calibrated share of the trail, priced like the restart's
+  choice between undoing and copying.
 - θ divisor 8 instead of 2 (`--theta-divisor 8`): on MSE18 ×0.93 wall time,
   bounds neutral (a different fixpoint, NOTEBOOK.md 2026-10-14). Measure on
   PB25, the RoundingSat dumps and evalgm before changing the default.
