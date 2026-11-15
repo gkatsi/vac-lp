@@ -525,5 +525,3 @@ Other queues, not repeated here:
   search on top.
 - `perturb-variants` (1 commit, 2026-10-23): targeted perturbation, and
   perturbation from the dual reached.
-- `backup-before-fix` (2026-11-05): a backup taken before a rebase; all 43
-  of its commits are in `main` as rebased copies, so it can be deleted.
