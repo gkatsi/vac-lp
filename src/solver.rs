@@ -439,6 +439,8 @@ pub struct SolveStats {
     pub slack_rows: crate::slack_rows::SlackRowStats,
     /// Watched clauses (`set_watched_clauses`).
     pub clauses: crate::clauses::ClauseStats,
+    /// Passes that kept the trail across a step (`set_retract`).
+    pub retract: crate::vac::RetractStats,
     /// Directions from the oracle LP ([`Solver::set_oracle`]).
     pub oracle: crate::vac::OracleStats,
     /// Number of conflict analyses attempted inside VAC.
@@ -624,6 +626,8 @@ pub struct Solver {
     /// Whether propagation replays the previous iteration's productive
     /// propagator calls first (§7.3).
     replay: bool,
+    /// Whether a step keeps the trail and retracts what it invalidates.
+    retract: bool,
     /// Whether the enqueue scan skips rows known quiet (§7.2).
     quiet_rows: bool,
     queue_seed: Option<u64>,
@@ -804,6 +808,7 @@ impl Solver {
             learned_entries: Vec::new(),
             proof_tracer: None,
             replay: true,
+            retract: false,
             quiet_rows: true,
             queue_seed: Some(crate::vac::DEFAULT_QUEUE_SEED),
             queue_random_pick: false,
@@ -932,6 +937,7 @@ impl Solver {
             learned_entries: Vec::new(),
             proof_tracer: None,
             replay: true,
+            retract: false,
             quiet_rows: true,
             queue_seed: Some(crate::vac::DEFAULT_QUEUE_SEED),
             queue_random_pick: false,
@@ -1664,6 +1670,7 @@ impl Solver {
                 propagation: PropagationOptions {
                     knapsack: self.knapsack_propagation,
                     replay: self.replay,
+                    retract: self.retract,
                     cuts: self.cut_mode,
                     linear_cuts: self.linear_cuts,
                     cut_minimize: self.cut_minimize,
@@ -1738,6 +1745,7 @@ impl Solver {
             nested: vac_stats.nested,
             slack_rows: vac_stats.slack_rows,
             clauses: vac_stats.clauses,
+            retract: vac_stats.retract,
             oracle: vac_stats.oracle,
             conflict_analyses: vac_stats.conflict_analyses,
             learned_rows: self.num_learned_rows() as u64,
@@ -2304,6 +2312,12 @@ impl Solver {
     /// same reason as [`set_knapsack_propagation`](Self::set_knapsack_propagation).
     pub fn set_replay(&mut self, enabled: bool) {
         self.replay = enabled;
+    }
+
+    /// Keep the trail across a step and retract only what the step
+    /// invalidates (*Experimental*, default off). Measurement switch.
+    pub fn set_retract(&mut self, enabled: bool) {
+        self.retract = enabled;
     }
 
     /// Enable or disable skipping the rows known quiet at the start of a

@@ -260,6 +260,63 @@ pub trait PropagatorKind {
         queue: &mut PropQueue,
     );
 
+    /// Whether the family can keep its state across a step that keeps the
+    /// trail and retracts only some of its entries (*Experimental*,
+    /// [`LoopOptions`](crate::vac::LoopOptions) `retract`): it is then told
+    /// of each retracted literal ([`retracted`](Self::retracted)) and the
+    /// pass starts with [`begin_kept_pass`](Self::begin_kept_pass). Each of
+    /// its propagations that it does not [explain](Self::explained) itself
+    /// must be implied by its row alone and the entries before it; the
+    /// others are always retracted.
+    fn supports_retract(&self) -> bool {
+        false
+    }
+
+    /// A literal fixed to `value` was taken off the trail, which may keep
+    /// entries pushed after it. Only for a family that
+    /// [supports retraction](Self::supports_retract).
+    fn retracted(&mut self, _j: VarId, _value: bool) {}
+
+    /// Charge what the [`retracted`](Self::retracted) calls of one
+    /// retraction read, inside the region that read it.
+    fn charge_retracted(&mut self, _ticks: &mut TickCounter) {}
+
+    /// The entries [`Self::retracted`] would read for the literal `j =
+    /// value`, to weigh retracting it against replaying it.
+    fn retract_cost(&self, _j: VarId, _value: bool) -> u64 {
+        0
+    }
+
+    /// The entries propagating the literal `j = value` afresh would read.
+    fn replay_cost(&self, _j: VarId, _value: bool) -> u64 {
+        0
+    }
+
+    /// At the start of a kept pass, for each retracted variable `j`: queue
+    /// what may now force it for another reason.
+    fn wake_retracted(&mut self, _j: VarId, _queue: &mut PropQueue) {}
+
+    /// Row `c` must be checked again at the start of the next kept pass: it
+    /// found the last conflict, which the step may not have removed.
+    fn recheck_row(&mut self, _c: ConstraintId, _queue: &mut PropQueue) {}
+
+    /// [`begin_pass`](Self::begin_pass) for a pass that starts from the
+    /// previous pass's trail with some entries retracted, rather than from
+    /// the base, which is its first `base_len` entries. The default is
+    /// `begin_pass`, right for a family whose state does not depend on the
+    /// trail between passes.
+    fn begin_kept_pass(
+        &mut self,
+        problem: &Problem<'_>,
+        trail: &Trail,
+        _base_len: usize,
+        le_allowance: &[i64],
+        ticks: &mut TickCounter,
+        queue: &mut PropQueue,
+    ) {
+        self.begin_pass(problem, trail, le_allowance, ticks, queue);
+    }
+
     /// Whether the family propagates the `≤` sides of the inequalities it
     /// owns: the rows then keep their allowance inside a theta level, and the
     /// family is handed the rows that have one at the start of each pass
@@ -901,6 +958,76 @@ impl Propagators {
     ) {
         for kind in &mut self.families.kinds {
             kind.begin_pass(problem, trail, le_allowance, ticks, queue);
+        }
+    }
+
+    pub fn num_families(&self) -> usize {
+        self.families.kinds.len()
+    }
+
+    /// Whether every family can keep its state across a retraction
+    /// ([`PropagatorKind::supports_retract`]).
+    pub fn supports_retract(&self) -> bool {
+        self.families.kinds.iter().all(|k| k.supports_retract())
+    }
+
+    pub fn retracted(&mut self, j: VarId, value: bool) {
+        for kind in &mut self.families.kinds {
+            kind.retracted(j, value);
+        }
+    }
+
+    pub fn charge_retracted(&mut self, ticks: &mut TickCounter) {
+        for kind in &mut self.families.kinds {
+            kind.charge_retracted(ticks);
+        }
+    }
+
+    pub fn retract_cost(&self, j: VarId, value: bool) -> u64 {
+        self.families
+            .kinds
+            .iter()
+            .map(|k| k.retract_cost(j, value))
+            .sum()
+    }
+
+    pub fn replay_cost(&self, j: VarId, value: bool) -> u64 {
+        self.families
+            .kinds
+            .iter()
+            .map(|k| k.replay_cost(j, value))
+            .sum()
+    }
+
+    pub fn wake_retracted(&mut self, j: VarId, queue: &mut PropQueue) {
+        for kind in &mut self.families.kinds {
+            kind.wake_retracted(j, queue);
+        }
+    }
+
+    /// Give row `c`, which found the last conflict, back to its owner to
+    /// check again. Returns whether a family owns it.
+    pub fn recheck_row(&mut self, c: ConstraintId, queue: &mut PropQueue) -> bool {
+        match self.owner_of(c) {
+            Some(k) => {
+                self.families.kinds[k as usize].recheck_row(c, queue);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn begin_kept_pass(
+        &mut self,
+        problem: &Problem<'_>,
+        trail: &Trail,
+        base_len: usize,
+        le_allowance: &[i64],
+        ticks: &mut TickCounter,
+        queue: &mut PropQueue,
+    ) {
+        for kind in &mut self.families.kinds {
+            kind.begin_kept_pass(problem, trail, base_len, le_allowance, ticks, queue);
         }
     }
 

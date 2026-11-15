@@ -313,6 +313,34 @@ impl Trail {
         Some(Entry::Lit(j, value))
     }
 
+    /// The entries from position `from` on.
+    pub(crate) fn suffix(&self, from: usize) -> &[i32] {
+        &self.literals[from..]
+    }
+
+    /// Take the entries from `from` on off the trail, leaving them assigned
+    /// for [`Self::unassign_detached`] or [`Self::reattach`].
+    pub(crate) fn truncate_detached(&mut self, from: usize) {
+        debug_assert!(self.literals[from..].iter().all(|&code| code < BOUND_TAG));
+        self.literals.truncate(from);
+    }
+
+    /// Unassign a detached variable.
+    pub(crate) fn unassign_detached(&mut self, var: VarId) {
+        self.position[var.0 as usize] = NOT_ON_TRAIL;
+        self.assigned[var.0 as usize] = UNASSIGNED;
+    }
+
+    /// Push a detached propagation back, its reason cutoff moved to `end`.
+    pub(crate) fn reattach(&mut self, code: i32, end: u32) {
+        let (var, _) = Self::decode(code);
+        self.position[var.0 as usize] = self.literals.len() as u32;
+        self.literals.push(code);
+        if let Reason::Propagated { antecedent_end, .. } = &mut self.reason[var.0 as usize] {
+            *antecedent_end = end;
+        }
+    }
+
     /// Change the value of an existing virtual assignment in place.
     pub(crate) fn update_virtual(&mut self, var: VarId, value: bool) {
         let pos = self.position(var).expect("virtual assignment is on trail");
@@ -413,6 +441,12 @@ impl Trail {
         let code = self.literals[pos];
         debug_assert!(code >= BOUND_TAG, "a literal is not a slack bound");
         &self.bounds[(code - BOUND_TAG) as usize].reason
+    }
+
+    /// The reason `var` was fixed, by reference (valid only if `is_fixed`).
+    #[inline]
+    pub fn reason_ref(&self, var: VarId) -> &Reason {
+        &self.reason[var.0 as usize]
     }
 
     /// Return the reason `var` was fixed (valid only if `is_fixed`).

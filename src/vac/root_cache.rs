@@ -3,6 +3,9 @@
 
 use super::*;
 use crate::sparse::build_csc_into;
+use crate::ticks::costs::{
+    RETRACT_KEEP_ALPHA, RETRACT_RECHECK_ALPHA, RETRACT_SWEEP_ALPHA, RETRACT_TAINT_ALPHA,
+};
 
 /// The root closure's slack, with each row's range taken from it when the
 /// closure last moved. Fixing a variable only narrows a row's range, so
@@ -189,6 +192,45 @@ pub(super) struct RootClosureCache {
     /// ([`ConstraintSlack::entries`]) when the pass started, so that a
     /// restart knows what undoing the pass's fixings would cost.
     pass_entries: u64,
+
+    // ── Retraction (*Experimental*, `PropagationOptions::retract`) ───────────
+    /// The last pass ended with a step, and the next keeps its trail,
+    /// retracting only what the step invalidated. Set by the main loop.
+    pub(super) keep_suffix: bool,
+    /// The working trail still holds the last pass's propagations when
+    /// [`Self::apply_virtual_seeds`] runs.
+    suffix_on_trail: bool,
+    /// This pass starts from the last pass's trail.
+    pub(super) kept: bool,
+    /// Variables retracted or whose seed changed, and rows holding one (or
+    /// whose allowance changed): an entry whose reason is such a row is
+    /// retracted too.
+    retract_vars: StampSet<u32>,
+    retract_rows: StampSet<u32>,
+    /// The literals the last retraction took off the trail.
+    pub(super) retracted: Vec<VarId>,
+    /// The columns whose seed the patch after a retraction changes; each may
+    /// free a literal that a kept propagation forces.
+    reseeded: Vec<VarId>,
+    /// A moving average of the ticks a pass that did not keep the trail
+    /// spent up to its conflict: what retracting is weighed against.
+    replay_pass_ticks: u64,
+    /// The suffix taken off the trail, `0` for a retracted entry, and the
+    /// number kept.
+    detached: Vec<i32>,
+    kept_count: usize,
+    /// Per family and rule: 0 unknown, 1 when the row on the trail is the
+    /// whole reason, 2 when the family explains it.
+    explained_cache: Vec<u8>,
+    /// For each position of the old suffix, the kept entries before it.
+    kept_before: Vec<u32>,
+    pub(super) retract_stats: RetractStats,
+    /// Whether a fallback records the kept suffix for guided replay (set by
+    /// the main loop from `PropagationOptions::replay`), the record, and
+    /// whether the last fallback made one.
+    pub(super) replay_on_fallback: bool,
+    pub(super) fallback_replay: Vec<ReplayEntry>,
+    pub(super) fallback_replay_ready: bool,
 
     // ── Incremental virtual-phase base (§2.1) ─────────────────────────────────
     // The virtual seed set (root closure + variables fixed by the virtual phase)
@@ -447,6 +489,22 @@ impl RootClosureCache {
             virtual_end: 0,
             slack_matches_vbase: false,
             pass_entries: 0,
+            keep_suffix: false,
+            suffix_on_trail: false,
+            kept: false,
+            retract_vars: StampSet::new(num_vars),
+            retract_rows: StampSet::new(matrix.num_constraints()),
+            retracted: Vec::new(),
+            reseeded: Vec::new(),
+            replay_pass_ticks: 0,
+            detached: Vec::new(),
+            kept_count: 0,
+            explained_cache: Vec::new(),
+            kept_before: Vec::new(),
+            retract_stats: RetractStats::default(),
+            replay_on_fallback: false,
+            fallback_replay: Vec::new(),
+            fallback_replay_ready: false,
             seed_value: vec![0i8; num_vars],
             virtual_changes: Vec::new(),
             virtual_sort: false,
@@ -507,6 +565,15 @@ impl RootClosureCache {
         groups: &mut Propagators,
     ) -> Result<usize, StopReason> {
         crate::trace_scope!("prepare_pass");
+        let keep_suffix = std::mem::take(&mut self.keep_suffix);
+        self.suffix_on_trail = false;
+        // Only the restart branch below keeps the suffix; the others reset
+        // the trail.
+        if keep_suffix && (!self.valid || rc_fixed.len() != self.rc_fixed_len) {
+            self.retract_stats.fallbacks += 1;
+            self.retract_stats.fallback_closure += 1;
+            self.record_fallback_replay(ticks);
+        }
         // BC-closure propagation runs on the *folded* working matrix (of the
         // current epoch): the crisp members discovered here are not yet folded
         // (they still have live rows/columns), and the folded rows carry the
@@ -664,57 +731,18 @@ impl RootClosureCache {
             self.trail.reset_from(&self.root_trail);
             self.root_len = self.trail.len();
             self.virtual_end = self.root_len;
+        } else if keep_suffix && !self.rows_added && !self.rows_released {
+            // Keep the suffix: `apply_virtual_seeds` retracts what the step
+            // invalidated, or rolls it back if the base is rebuilt.
+            self.suffix_on_trail = true;
+            self.slack_matches_vbase = false;
         } else {
-            crate::trace_scope!("restart");
-            let propagated_len = self.trail.len() - self.virtual_end;
-            // Undo the suffix column by column, or copy the three dense slack
-            // arrays of the seeded snapshot, whichever touches fewer entries:
-            // a few dense columns can cost more than every row. The slack
-            // counts the column entries the pass applied; the count is a
-            // price, and either branch is exact.
-            let nc = self.slack.num_constraints() as u64;
-            let copy_cost = nc * SLACK_RESTORE_ALPHA;
-            let undo_cost = self
-                .slack
-                .entries()
-                .wrapping_sub(self.pass_entries)
-                .saturating_mul(FIX_COLUMN_ALPHA);
-            if undo_cost <= copy_cost {
-                // Pop and undo the suffix in one pass. Working slack then
-                // describes the old persistent virtual prefix.
-                let mut popped_columns: u64 = 0;
-                while self.trail.len() > self.virtual_end {
-                    let entry = self.trail.pop().expect("propagated suffix is non-empty");
-                    if let Entry::Lit(j, value) = entry {
-                        popped_columns += self.folded_csc.degree(j);
-                        self.slack.on_unfix(&self.folded_csc, j, value);
-                    }
-                }
-                self.slack_matches_vbase = false;
-                // The two restart branches are separate charge points: one is
-                // column fan-out over the popped suffix, the other a dense copy
-                // over constraints, and which runs depends on the columns to undo.
-                charge_span!(
-                    ticks,
-                    propagated_len as u64 * TRAIL_POP_ALPHA + popped_columns * FIX_COLUMN_ALPHA,
-                    "restart_pop",
-                    items = propagated_len as u64
-                );
-            } else {
-                // Copy: the seeded snapshot already contains virtual changes
-                // recorded after the preceding EPT. The truncation unassigns
-                // each literal as the pop does.
-                self.slack.restore_from(&self.vbase_slack);
-                self.trail.truncate(self.virtual_end);
-                self.slack_matches_vbase = true;
-                charge_span!(ticks, copy_cost, "restart_restore", items = nc);
-                charge_span!(
-                    ticks,
-                    propagated_len as u64 * TRAIL_POP_ALPHA,
-                    "restart_truncate",
-                    items = propagated_len as u64
-                );
+            if keep_suffix {
+                self.retract_stats.fallbacks += 1;
+                self.retract_stats.fallback_closure += 1;
+                self.record_fallback_replay(ticks);
             }
+            self.roll_back_suffix(ticks);
         }
         // The working trail now contains the root closure and, when the root did
         // not change, the persistent virtual segment. Working slack now matches
@@ -787,6 +815,326 @@ impl RootClosureCache {
         Ok(self.root_len)
     }
 
+    /// Roll the working trail back to the seeds: undo the suffix column by
+    /// column, or copy the seeded snapshot, whichever costs less.
+    fn roll_back_suffix(&mut self, ticks: &mut TickCounter) {
+        crate::trace_scope!("restart");
+        let propagated_len = self.trail.len() - self.virtual_end;
+        // Undo the suffix column by column, or copy the three dense slack
+        // arrays of the seeded snapshot, whichever touches fewer entries:
+        // a few dense columns can cost more than every row. The slack
+        // counts the column entries the pass applied; the count is a
+        // price, and either branch is exact.
+        let nc = self.slack.num_constraints() as u64;
+        let copy_cost = nc * SLACK_RESTORE_ALPHA;
+        let undo_cost = self
+            .slack
+            .entries()
+            .wrapping_sub(self.pass_entries)
+            .saturating_mul(FIX_COLUMN_ALPHA);
+        if undo_cost <= copy_cost {
+            // Pop and undo the suffix in one pass. Working slack then
+            // describes the old persistent virtual prefix.
+            let mut popped_columns: u64 = 0;
+            while self.trail.len() > self.virtual_end {
+                let entry = self.trail.pop().expect("propagated suffix is non-empty");
+                if let Entry::Lit(j, value) = entry {
+                    popped_columns += self.folded_csc.degree(j);
+                    self.slack.on_unfix(&self.folded_csc, j, value);
+                }
+            }
+            self.slack_matches_vbase = false;
+            // The two restart branches are separate charge points: one is
+            // column fan-out over the popped suffix, the other a dense copy
+            // over constraints, and which runs depends on the columns to undo.
+            charge_span!(
+                ticks,
+                propagated_len as u64 * TRAIL_POP_ALPHA + popped_columns * FIX_COLUMN_ALPHA,
+                "restart_pop",
+                items = propagated_len as u64
+            );
+        } else {
+            // Copy: the seeded snapshot already contains virtual changes
+            // recorded after the preceding EPT. The truncation unassigns
+            // each literal as the pop does.
+            self.slack.restore_from(&self.vbase_slack);
+            self.trail.truncate(self.virtual_end);
+            self.slack_matches_vbase = true;
+            charge_span!(ticks, copy_cost, "restart_restore", items = nc);
+            charge_span!(
+                ticks,
+                propagated_len as u64 * TRAIL_POP_ALPHA,
+                "restart_truncate",
+                items = propagated_len as u64
+            );
+        }
+    }
+
+    /// The suffix is about to be rolled back after all: record it for guided
+    /// replay, as the step would have without retraction.
+    fn record_fallback_replay(&mut self, ticks: &mut TickCounter) {
+        if self.replay_on_fallback {
+            collect_replay(
+                &self.trail,
+                self.virtual_end,
+                &mut self.fallback_replay,
+                ticks,
+            );
+            self.fallback_replay_ready = true;
+        }
+    }
+
+    /// Whether the kept trail can be retracted rather than rolled back: every
+    /// family keeps its state across a retraction, no knapsack runs, every
+    /// allowance did not move at once, and no slack bound is on the trail.
+    fn can_retract(&self, groups: &Propagators) -> bool {
+        groups.supports_retract()
+            && !self.quiet.knapsack_runs
+            && !self.le_changed_all
+            && !self.trail.has_slack_bounds()
+    }
+
+    /// Take off the kept suffix every propagation the step may have
+    /// invalidated, keeping the rest in `detached` with the working slack
+    /// still counting it. A propagation is invalidated when its variable's
+    /// seed changed, or when its reason row holds a changed seed or a
+    /// retracted variable, or had its allowance changed: otherwise every
+    /// entry of the row fixed before it is still fixed to the same value,
+    /// under the same allowance, and the row still forces it. `csc` is the
+    /// column index of the whole model, the rows the families own included.
+    ///
+    /// The suffix is classified before anything changes. When retracting
+    /// would cost more ticks than a pass propagating from the base has
+    /// lately cost (a literal made true with many more watchers than the
+    /// literals such a pass makes false, say), the trail is left as it was
+    /// and `false` returned, for the caller to roll the suffix back.
+    fn retract_suffix(
+        &mut self,
+        csc: &VariableIndex,
+        num_rows: usize,
+        groups: &mut Propagators,
+        ticks: &mut TickCounter,
+    ) -> bool {
+        crate::trace_scope!("retract");
+        let ve = self.virtual_end;
+        if self.retract_vars.len() < self.seed_value.len() {
+            self.retract_vars.resize(self.seed_value.len());
+        }
+        if self.retract_rows.len() < num_rows {
+            self.retract_rows.resize(num_rows);
+        }
+        self.retract_vars.clear();
+        self.retract_rows.clear();
+        self.retracted.clear();
+        self.reseeded.clear();
+        self.kept_before.clear();
+        let families = 256 * groups.num_families();
+        self.explained_cache.clear();
+        self.explained_cache.resize(families, 0);
+        let mut walked: u64 = 0;
+        // What retracting reads beyond the sweep: the families' entries for
+        // each literal taken off or reseeded, and two fan-outs of its column
+        // (the slack and the rows woken).
+        let mut retract_cost: u64 = 0;
+        for &j in &self.virtual_changes {
+            if let Some(value) = self.trail.value(j) {
+                retract_cost += groups.retract_cost(j, value);
+            }
+            self.retract_vars.insert(j.0 as usize);
+            for c in csc.constraints_of(j) {
+                self.retract_rows.insert(c.0 as usize);
+            }
+            walked += csc.degree(j);
+        }
+        for &c in &self.le_changed {
+            self.retract_rows.insert(c.0 as usize);
+        }
+        self.detached.clear();
+        self.detached.extend_from_slice(self.trail.suffix(ve));
+        // A family entry is priced as a recheck of a short clause, a column
+        // entry as a fixing's; the classification stops once the estimate
+        // passes what a pass from the base has lately cost.
+        let budget = self.replay_pass_ticks;
+        let estimate = |swept: u64, walked: u64, cost: u64| {
+            swept * RETRACT_SWEEP_ALPHA
+                + walked * RETRACT_TAINT_ALPHA
+                + cost * RETRACT_RECHECK_ALPHA
+        };
+        let mut kept: u32 = 0;
+        let mut swept: u64 = 0;
+        let mut over = false;
+        for p in 0..self.detached.len() {
+            swept += 1;
+            self.kept_before.push(kept);
+            let code = self.detached[p];
+            let (j, value) = Trail::decode(code);
+            let Reason::Propagated {
+                constraint, kind, ..
+            } = *self.trail.reason_ref(j)
+            else {
+                unreachable!("only propagated entries occur above virtual_end")
+            };
+            let row_reason = match kind {
+                PropagationKind::Bound => true,
+                PropagationKind::Knapsack => false,
+                PropagationKind::Family { family, rule, .. } => {
+                    let slot = &mut self.explained_cache[family as usize * 256 + rule as usize];
+                    if *slot == 0 {
+                        *slot = 1 + groups.explained(family, rule) as u8;
+                    }
+                    *slot == 1
+                }
+            };
+            if row_reason
+                && !self.retract_vars.contains(j.0 as usize)
+                && !self.retract_rows.contains(constraint.0 as usize)
+            {
+                kept += 1;
+                continue;
+            }
+            self.detached[p] = 0;
+            self.retracted.push(j);
+            self.retract_vars.insert(j.0 as usize);
+            for c in csc.constraints_of(j) {
+                self.retract_rows.insert(c.0 as usize);
+            }
+            walked += csc.degree(j);
+            retract_cost += groups.retract_cost(j, value) + 2 * self.folded_csc.degree(j);
+            if budget > 0 && estimate(swept, walked, retract_cost) > budget {
+                over = true;
+                break;
+            }
+        }
+        self.kept_before.push(kept);
+        charge_span!(
+            ticks,
+            swept * RETRACT_SWEEP_ALPHA,
+            "retract_sweep",
+            items = swept
+        );
+        charge_span!(
+            ticks,
+            walked * RETRACT_TAINT_ALPHA,
+            "retract_taint",
+            items = walked
+        );
+        if over || budget > 0 && estimate(swept, walked, retract_cost) > budget {
+            self.retracted.clear();
+            return false;
+        }
+        // Commit: take the suffix off and the retracted entries with it.
+        self.trail.truncate_detached(ve);
+        for &j in &self.virtual_changes {
+            if let Some(value) = self.trail.value(j) {
+                groups.retracted(j, value);
+            }
+        }
+        self.reseeded.extend_from_slice(&self.virtual_changes);
+        let mut unfixed_columns: u64 = 0;
+        for &j in &self.retracted {
+            let value = self.trail.value(j).expect("a retracted entry is assigned");
+            self.trail.unassign_detached(j);
+            unfixed_columns += self.folded_csc.degree(j);
+            self.slack.on_unfix(&self.folded_csc, j, value);
+            groups.retracted(j, value);
+        }
+        groups.charge_retracted(ticks);
+        self.kept_count = kept as usize;
+        self.retract_stats.passes += 1;
+        self.retract_stats.kept += kept as u64;
+        self.retract_stats.retracted += self.retracted.len() as u64;
+        charge_span!(
+            ticks,
+            unfixed_columns * FIX_COLUMN_ALPHA,
+            "retract_unfix",
+            items = unfixed_columns
+        );
+        true
+    }
+
+    /// Push the kept propagations back above the patched seeds, each reason
+    /// cutoff moved to the same entries. `old_ve` is where the suffix
+    /// started before the patch.
+    fn repush_kept(&mut self, old_ve: usize, ticks: &mut TickCounter) {
+        let ve = self.virtual_end;
+        for p in 0..self.detached.len() {
+            let code = self.detached[p];
+            if code == 0 {
+                continue;
+            }
+            let (j, _) = Trail::decode(code);
+            let Reason::Propagated { antecedent_end, .. } = *self.trail.reason_ref(j) else {
+                unreachable!("only propagated entries occur above virtual_end")
+            };
+            let end = antecedent_end as usize;
+            debug_assert!(end >= old_ve, "a propagation's cutoff is above the seeds");
+            let end = ve + self.kept_before[end - old_ve] as usize;
+            self.trail.reattach(code, end as u32);
+        }
+        let kept = self.kept_count as u64;
+        charge_span!(
+            ticks,
+            kept * RETRACT_KEEP_ALPHA,
+            "retract_keep",
+            items = kept
+        );
+    }
+
+    /// Fold the ticks of a pass that propagated from the base into the
+    /// average retraction is weighed against (weight 1/4 for the newest).
+    pub(super) fn note_replay_pass(&mut self, spent: u64) {
+        self.replay_pass_ticks = if self.replay_pass_ticks == 0 {
+            spent
+        } else {
+            (3 * self.replay_pass_ticks + spent) / 4
+        };
+    }
+
+    /// Whether row `c` is called quiet and holds only closure literals on the
+    /// working trail, so that its `≥` side deduces nothing.
+    pub(super) fn bc_quiet_now(&self, c: ConstraintId) -> bool {
+        let i = c.0 as usize;
+        !self.pure_lp
+            && self.quiet.enabled
+            && self.quiet.bc.contains(i)
+            && !self.seeded_rows.contains(i)
+            && self.root_range.get(i) == Some(&self.slack.lhs_range(c))
+    }
+
+    /// Schedule the rows holding a retracted variable, and what the
+    /// families wake for it: one may now force it for another reason. A row
+    /// called quiet that is left with only closure literals fixed deduces
+    /// nothing by its `≥` side, as in the enqueue scan.
+    pub(super) fn enqueue_retracted(
+        &self,
+        queue: &mut PropQueue,
+        groups: &mut Propagators,
+        ticks: &mut TickCounter,
+    ) {
+        let mut walked: u64 = 0;
+        for &j in self.retracted.iter().chain(&self.reseeded) {
+            groups.wake_retracted(j, queue);
+            for c in self.folded_csc.constraints_of(j) {
+                let i = c.0 as usize;
+                if !self.bc_quiet_now(c) {
+                    enqueue_bc(queue, c);
+                }
+                if self.le_allowance.get(i).is_some_and(|&u| u != NO_LE_SIDE)
+                    && !self.le_owned.contains(i)
+                {
+                    enqueue_bc_le(queue, c);
+                }
+            }
+            walked += self.folded_csc.degree(j);
+        }
+        charge_span!(
+            ticks,
+            walked * FIX_COLUMN_ALPHA,
+            "retract_enqueue",
+            items = walked
+        );
+    }
+
     /// Fold the rows of `original` past the working matrix into it, its
     /// column index and the three slacks, each row taking the state of the
     /// trail its slack follows: the root trail, the root trail with the
@@ -853,12 +1201,15 @@ impl RootClosureCache {
     /// dense restore already installed or patch slack alongside the trail.
     pub(super) fn apply_virtual_seeds(
         &mut self,
+        model: &Problem<'_>,
         rc: &ReducedCosts,
         theta: ActiveScalar,
         ticks: &mut TickCounter,
         groups: &mut Propagators,
     ) {
         crate::trace_scope!("virtual_seeds");
+        let suffix_on_trail = std::mem::take(&mut self.suffix_on_trail);
+        self.kept = false;
         // Bound consistency with only closure literals fixed reads no reduced
         // cost and no theta, and a knapsack mark holds at every theta for a
         // row whose range is still the root's. So only a grown closure clears
@@ -929,9 +1280,14 @@ impl RootClosureCache {
         );
 
         if rebuild {
+            if suffix_on_trail {
+                self.retract_stats.fallbacks += 1;
+                self.retract_stats.fallback_rebuild += 1;
+                self.record_fallback_replay(ticks);
+            }
             // Root/theta/fold changes invalidate the relationship between the
             // working state and the old seed base, so install the rebuilt dense
-            // snapshot.
+            // snapshot. The truncation below drops a kept suffix.
             self.slack.restore_from(&self.vbase_slack);
             self.slack_matches_vbase = true;
             // Theta/root changes rebuild the complete segment. Sparse projection
@@ -956,6 +1312,31 @@ impl RootClosureCache {
                 items = scanned
             );
         } else {
+            let old_ve = self.virtual_end;
+            let retract = suffix_on_trail
+                && self.can_retract(groups)
+                && self.retract_suffix(
+                    model.var_index,
+                    model.matrix.num_constraints(),
+                    groups,
+                    ticks,
+                );
+            if !retract && suffix_on_trail {
+                let costly = self.can_retract(groups);
+                let s = &mut self.retract_stats;
+                s.fallbacks += 1;
+                if costly {
+                    s.fallback_cost += 1;
+                } else if !groups.supports_retract() {
+                    s.fallback_family += 1;
+                } else if self.le_changed_all {
+                    s.fallback_le_all += 1;
+                } else {
+                    s.fallback_other += 1;
+                }
+                self.record_fallback_replay(ticks);
+                self.roll_back_suffix(ticks);
+            }
             // Each change patches the trail and, when working slack has drifted
             // from the base, one or two column fan-outs.
             let applied = self.virtual_changes.len() as u64;
@@ -1015,6 +1396,10 @@ impl RootClosureCache {
                     "virtual_seeds_sort",
                     items = sorted
                 );
+            }
+            if retract {
+                self.repush_kept(old_ve, ticks);
+                self.kept = true;
             }
         }
         self.virtual_sort = false;
@@ -1653,14 +2038,20 @@ impl RootClosureCache {
     /// Validate the sparse trail patch against the dense seed representation.
     #[cfg(debug_assertions)]
     pub(super) fn assert_virtual_trail_matches_seeds(&self) {
-        assert_eq!(self.trail.len(), self.virtual_end);
+        // A kept trail holds propagations above the seeds.
+        assert!(self.kept || self.trail.len() == self.virtual_end);
         for (j_idx, &seed) in self.seed_value.iter().enumerate() {
             let j = VarId(j_idx as u32);
             if self.root_trail.is_fixed(j) {
                 continue;
             }
             match seed {
-                0 => assert!(!self.trail.is_fixed(j), "stale virtual assignment at {j:?}"),
+                0 => assert!(
+                    self.trail
+                        .position(j)
+                        .is_none_or(|pos| pos >= self.virtual_end),
+                    "stale virtual assignment at {j:?}"
+                ),
                 1 | 2 => {
                     let pos = self
                         .trail

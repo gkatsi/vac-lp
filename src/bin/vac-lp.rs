@@ -17,6 +17,7 @@
 //!   --knapsack             Run the knapsack LP step of propagation (off by default)
 //!   --no-knapsack          Propagate bound consistency only (the default)
 //!   --no-replay            Do not replay the previous iteration's productive propagations
+//!   --retract              Keep the trail across a step; retract what it invalidates
 //!   --no-quiet-rows        Schedule every row every pass, quiet or not
 //!   --queue-seed <n>       Seed of the varied queue order, shuffled within each level (default 1)
 //!   --no-queue-seed        Keep the default queue order in every pass
@@ -633,6 +634,7 @@ fn main() {
     let mut cut_minimize = vac_lp::cuts::ClauseMinimization::Off;
     let mut learned_last = true;
     let mut replay = true;
+    let mut retract = false;
     let mut quiet_rows = true;
     let mut table_propagation = true;
     let mut watched_clauses = true;
@@ -772,6 +774,9 @@ fn main() {
             }
             "--no-replay" => {
                 replay = false;
+            }
+            "--retract" => {
+                retract = true;
             }
             "--no-quiet-rows" => {
                 quiet_rows = false;
@@ -1300,6 +1305,9 @@ fn main() {
             eprintln!(
                 "  --no-replay           Do not replay the previous iteration's productive propagations"
             );
+            eprintln!(
+                "  --retract             Keep the trail across a step; retract what it invalidates"
+            );
             eprintln!("  --no-quiet-rows       Schedule every row every pass, quiet or not");
             eprintln!(
                 "  --queue-seed <n>      Seed of the varied queue order, shuffled within each level (default 1)"
@@ -1633,6 +1641,7 @@ fn main() {
     solver.set_time_limit(time_limit.map(std::time::Duration::from_secs_f64));
     solver.set_learned_rows_last(learned_last);
     solver.set_replay(replay);
+    solver.set_retract(retract);
     solver.set_quiet_rows(quiet_rows);
     if (queue_random_pick || queue_adaptive) && queue_seed.is_none() {
         eprintln!("error: --queue-random-pick and --queue-adaptive need a queue seed");
@@ -1987,6 +1996,23 @@ fn main() {
                         s.rows, s.violated, s.conflicts, s.forcings, s.bounds
                     );
                 }
+                let r = &stats.retract;
+                if r.eligible > 0 && (r.passes > 0 || r.fallbacks > 0) {
+                    println!(
+                        "Retract: eligible={} passes={} fallbacks={} (closure={} rebuild={} family={} le_all={} other={} cost={}) kept={} retracted={}",
+                        r.eligible,
+                        r.passes,
+                        r.fallbacks,
+                        r.fallback_closure,
+                        r.fallback_rebuild,
+                        r.fallback_family,
+                        r.fallback_le_all,
+                        r.fallback_other,
+                        r.fallback_cost,
+                        r.kept,
+                        r.retracted
+                    );
+                }
                 let w = &stats.clauses;
                 if w.clauses > 0 {
                     println!(
@@ -2225,6 +2251,23 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.slack_rows.forcings,
             ctx.stats.slack_rows.bounds
         ),
+        {
+            let r = &ctx.stats.retract;
+            format!(
+                "\"retract\":[{},{},{},{},{},{},{},{},{},{},{}]",
+                r.eligible,
+                r.passes,
+                r.fallbacks,
+                r.fallback_closure,
+                r.fallback_rebuild,
+                r.fallback_family,
+                r.fallback_le_all,
+                r.fallback_other,
+                r.kept,
+                r.retracted,
+                r.fallback_cost
+            )
+        },
         {
             let w = &ctx.stats.clauses;
             format!(

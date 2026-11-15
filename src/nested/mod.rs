@@ -910,6 +910,17 @@ impl PropagatorKind for NestedRows {
         true
     }
 
+    /// Without equivalence classes or detection at fixpoints it keeps no
+    /// state between passes. Its propagations are explained by several rows,
+    /// so a retraction always takes them off.
+    fn supports_retract(&self) -> bool {
+        self.equiv.is_none() && self.fixpoint_equiv.is_none() && self.limits.fixpoint_percent == 0
+    }
+
+    fn wake_retracted(&mut self, j: VarId, queue: &mut PropQueue) {
+        self.enqueue_heads_of(j, queue);
+    }
+
     fn notify(&mut self, j: VarId, _value: bool, _watches: &[Watch], queue: &mut PropQueue) {
         if !self.root_mode {
             self.enqueue_heads_of(j, queue);

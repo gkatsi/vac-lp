@@ -185,6 +185,33 @@ impl RunEnd {
     }
 }
 
+/// What keeping the trail across a step did (*Experimental*
+/// [`PropagationOptions::retract`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RetractStats {
+    /// Passes after a step, the ones that could keep the trail.
+    pub eligible: u64,
+    /// Passes that kept the trail and retracted part of it.
+    pub passes: u64,
+    /// Passes after a step that rolled back instead: a rebuilt base, or a
+    /// family, knapsack, slack bound or allowance change that does not
+    /// allow a retraction.
+    pub fallbacks: u64,
+    /// The fallbacks by cause: the root closure grew or rows joined; the seed
+    /// base was rebuilt (θ moved); a family cannot retract; every
+    /// allowance moved; knapsack or a slack bound; retracting would have
+    /// read more entries than replaying (the last cause, `fallback_cost`).
+    pub fallback_closure: u64,
+    pub fallback_rebuild: u64,
+    pub fallback_family: u64,
+    pub fallback_le_all: u64,
+    pub fallback_other: u64,
+    /// Propagations kept and retracted, summed over the retracting passes.
+    pub kept: u64,
+    pub retracted: u64,
+    pub fallback_cost: u64,
+}
+
 /// Aggregate counters from a single VAC solve.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct VacStats {
@@ -310,6 +337,8 @@ pub struct VacStats {
     pub slack_rows: crate::slack_rows::SlackRowStats,
     /// Clauses propagated with watched literals.
     pub clauses: crate::clauses::ClauseStats,
+    /// Passes that kept the trail across a step (*Experimental* `retract`).
+    pub retract: RetractStats,
     /// Directions from the oracle LP at fixpoints.
     pub oracle: OracleStats,
 }
@@ -701,6 +730,7 @@ pub fn vac_with_stats(
     groups.layout(nc, nv);
     let mut root_cache =
         RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups);
+    root_cache.replay_on_fallback = propagation.replay;
     root_cache.quiet.enabled = propagation.quiet_rows;
     root_cache.quiet.knapsack_runs = knapsack_propagation;
     root_cache.theta_buckets = schedule.theta_buckets;
@@ -933,6 +963,11 @@ pub fn vac_with_stats(
     let mut replay = Vec::<ReplayEntry>::new();
     let mut oracle = Oracle::default();
     let mut replay_pending = false;
+    // The row of the conflict the last step came from (`retract`).
+    let mut last_conflict_row: Option<ConstraintId> = None;
+    // The ticks the last pass that propagated from the base spent up to its
+    // conflict, handed to the cache before the next pass.
+    let mut replay_spent: Option<u64> = None;
 
     runs.begin(rc, stats);
     let mut last_learned: Option<ConstraintId> = None;
@@ -972,6 +1007,10 @@ pub fn vac_with_stats(
                         root_cache.release_row(current(&grown, problem).matrix, e, groups);
                     }
                 }
+                if let Some(spent) = replay_spent.take() {
+                    root_cache.note_replay_pass(spent);
+                }
+                let pass_start = ticks.elapsed();
                 let root_len = match root_cache.prepare_pass(
                     &current(&grown, problem),
                     rc,
@@ -998,24 +1037,43 @@ pub fn vac_with_stats(
                 // than resolving it.
 
                 // ── Phase 1: Virtual phase (incremental seed base, §2.1) ───────
-                root_cache.apply_virtual_seeds(rc, theta, ticks, groups);
+                root_cache.apply_virtual_seeds(&current(&grown, problem), rc, theta, ticks, groups);
+                // A pass that kept the last trail carries over its queue and
+                // has nothing to replay.
+                let kept = root_cache.kept;
+                if root_cache.fallback_replay_ready {
+                    root_cache.fallback_replay_ready = false;
+                    std::mem::swap(&mut replay, &mut root_cache.fallback_replay);
+                    replay_pending = !replay.is_empty();
+                }
                 let replay_start = root_cache.virtual_end;
                 // The queue is drained empty when propagation reaches a fixpoint,
                 // but a conflict breaks out of the loop below with whatever it had
                 // left — up to one occurrence per instance. Retiring a generation
                 // resets that in O(1); see `PropQueue::clear`.
-                {
+                if !kept {
                     crate::trace_scope!("queue_clear");
                     queue.clear();
                 }
                 if !groups.is_empty() {
-                    groups.begin_pass(
-                        problem,
-                        &root_cache.trail,
-                        &root_cache.le_allowance,
-                        ticks,
-                        &mut queue,
-                    );
+                    if kept {
+                        groups.begin_kept_pass(
+                            problem,
+                            &root_cache.trail,
+                            root_cache.virtual_end,
+                            &root_cache.le_allowance,
+                            ticks,
+                            &mut queue,
+                        );
+                    } else {
+                        groups.begin_pass(
+                            problem,
+                            &root_cache.trail,
+                            &root_cache.le_allowance,
+                            ticks,
+                            &mut queue,
+                        );
+                    }
                 }
                 if !groups.is_empty() {
                     groups.begin_le_pass(
@@ -1032,6 +1090,25 @@ pub fn vac_with_stats(
                 root_cache.le_changed.clear();
                 root_cache.le_changed_all = false;
                 root_cache.enqueue_scan(rc, &mut queue, &mut knapsack_offers, ticks);
+                if kept {
+                    root_cache.enqueue_retracted(&mut queue, groups, ticks);
+                    // The step may have left the last conflict standing.
+                    if let Some(c) = last_conflict_row
+                        && !groups.recheck_row(c, &mut queue)
+                    {
+                        if !root_cache.bc_quiet_now(c) {
+                            enqueue_bc(&mut queue, c);
+                        }
+                        if root_cache
+                            .le_allowance
+                            .get(c.0 as usize)
+                            .is_some_and(|&u| u != NO_LE_SIDE)
+                        {
+                            enqueue_bc_le(&mut queue, c);
+                        }
+                    }
+                }
+                stats.retract = root_cache.retract_stats;
                 // This pass's queue order; a varied one shuffles the queue and
                 // the knapsack offers before the replay below adds to the queue.
                 let mut pick_rng =
@@ -1190,11 +1267,21 @@ pub fn vac_with_stats(
                         ),
                         RowPart::Foic => unreachable!("F∅IC runs at the root only"),
                     };
+                    // The feasibility test of the `≥` side also reads the `≤`
+                    // side, whose allowance a step moves under a quiet row: an
+                    // overshoot there is the `≤` side's, which the scan
+                    // schedules every pass. A pass that keeps the trail keeps
+                    // the queue, and with it the `≥` side of a row since
+                    // called quiet.
                     #[cfg(debug_assertions)]
                     debug_assert!(
                         !called_quiet
                             || trail.len() == trail_before
-                                && !matches!(result, PropResult::Conflict { .. }),
+                                && !matches!(
+                                    result,
+                                    PropResult::Conflict { kind, .. }
+                                        if kind != ConflictKind::Overshoot
+                                ),
                         "row {} was quiet but deduced at theta {}",
                         c_id.0,
                         theta
@@ -1343,8 +1430,17 @@ pub fn vac_with_stats(
                         } else {
                             trail.len()
                         };
-                        collect_replay(trail, replay_from, &mut replay, ticks);
-                        replay_pending = !replay.is_empty();
+                        if propagation.retract {
+                            // The suffix stays on the trail; a fallback
+                            // records it for replay then.
+                            root_cache.keep_suffix = true;
+                            root_cache.retract_stats.eligible += 1;
+                            last_conflict_row = conflict.map(|(c, _)| c);
+                            replay_pending = false;
+                        } else {
+                            collect_replay(trail, replay_from, &mut replay, ticks);
+                            replay_pending = !replay.is_empty();
+                        }
                         root_cache.update_virtual_base_dirty(
                             rc,
                             theta,
@@ -1425,6 +1521,11 @@ pub fn vac_with_stats(
                     break;
                 }
 
+                // What propagating from the base cost, for weighing a
+                // retraction against it.
+                if !kept {
+                    replay_spent = Some(ticks.elapsed() - pass_start);
+                }
                 let (mut conflict_c, mut kind) = conflict.unwrap();
                 // From here on the pass only reads the trail.
                 let trail: &Trail = trail;

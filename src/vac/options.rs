@@ -184,6 +184,14 @@ pub struct PropagationOptions {
     /// *Ablation*: `--no-replay`. docs/NOTEBOOK.md, "Guided propagation replay";
     /// retained.
     pub replay: bool,
+    /// Keep the trail across a step and retract only the propagations that
+    /// depend on a changed seed or `≤` allowance, instead of rolling back to
+    /// the seeds and replaying. Falls back to the rollback whenever a family
+    /// that cannot retract is present or the base is rebuilt.
+    ///
+    /// *Experimental*, off by default (`--retract`). docs/NOTEBOOK.md,
+    /// "Retracting instead of replaying".
+    pub retract: bool,
     /// When integer conflict analysis learns cutting planes (§9.5).
     ///
     /// *Experimental*, off by default (`--cut-mode`, `--learn-cuts`).
@@ -262,6 +270,7 @@ impl Default for PropagationOptions {
         Self {
             knapsack: false,
             replay: true,
+            retract: false,
             cuts: CutMode::Off,
             linear_cuts: true,
             cut_minimize: ClauseMinimization::Off,

@@ -80,7 +80,7 @@ use crate::stamp::StampSet;
 use crate::ticks::TickCounter;
 use crate::ticks::costs::{
     CLAUSE_BASE_ALPHA, CLAUSE_LE_ALPHA, CLAUSE_LE_CANDIDATE_ALPHA, CLAUSE_LE_INDEX_ALPHA,
-    CLAUSE_SEARCH_ALPHA, CLAUSE_WATCH_ALPHA,
+    CLAUSE_LE_QUEUED_ALPHA, CLAUSE_LE_SEED_ALPHA, CLAUSE_SEARCH_ALPHA, CLAUSE_WATCH_ALPHA,
 };
 use crate::trail::{PropagationKind, Trail};
 use crate::vac::VacStats;
@@ -205,11 +205,30 @@ pub struct WatchedClauses {
     /// Literals made false that the running pass has yet to visit.
     queue: Vec<Lit>,
     head: usize,
+    /// The entries of `queue` before this one had every clause with a `≤`
+    /// side that contains the literal they make true checked by a start
+    /// check: their visit need not check them again, nor a later start check
+    /// of a pass that keeps the trail.
+    le_done: usize,
+    /// Clauses to check under the trail at the start of a pass that kept the
+    /// previous trail ([`PropagatorKind::begin_kept_pass`]): those a base
+    /// patch rewatched under the base, and those that watched a literal a
+    /// retraction made free. Cleared by an ordinary pass, which starts
+    /// from the base.
+    recheck: Vec<u32>,
+    recheck_head: usize,
+    /// Watchers read by [`PropagatorKind::retracted`] since the last pass.
+    retract_walked: u64,
+    /// `≤` candidates read by `retracted` since the last pass began.
+    retract_le_walked: u64,
     /// State 3 of the module documentation.
     pending_base: Vec<u32>,
     in_pending_base: Vec<bool>,
     /// The pass has yet to visit `pending_base`.
     visit_base: bool,
+    /// The last pass visited every clause of `pending_base`, so that a pass
+    /// keeping its trail need not: what changed since is in `recheck`.
+    base_settled: bool,
     /// Watches are to be chosen afresh against the trail of the next run.
     init: bool,
     /// The `≤` side; see "The `≤` side" in the module documentation.
@@ -442,6 +461,7 @@ impl WatchedClauses {
             if self.released[k] || !self.watches_lit(k, l) {
                 continue;
             }
+            self.recheck.push(k as u32);
             if self.rewatch(k, value, &mut searched) != State::Watched {
                 self.add_pending_base(k);
             }
@@ -585,12 +605,23 @@ impl WatchedClauses {
         self.le_pending_set.clear();
         // The literals made true since the base, by the replay or another
         // family, before this family ran.
-        for q in self.head..self.queue.len() {
+        let seeded = self.queue.len();
+        let from = self.head.max(self.le_done);
+        for q in from..seeded {
             walked += self.le_seed_heap(self.queue[q] ^ 1, 0);
         }
+        let seeds = seeded.saturating_sub(from) as u64;
+        crate::charge_span!(
+            io.ticks,
+            CLAUSE_LE_SEED_ALPHA * seeds,
+            "clause_le_seeds",
+            items = seeds
+        );
         let mut read = 0u64;
+        let mut queued = 0u64;
         let mut conflict = None;
         while let Some(Reverse(k)) = self.le_heap.pop() {
+            queued += 1;
             self.stats.le_clauses += 1;
             let before = self.queue.len();
             let (c, hit) = self.le_check(k as usize, io, &mut read, self.le_base);
@@ -609,9 +640,19 @@ impl WatchedClauses {
         }
         // Cut short by a conflict: the candidates left wait for the next pass.
         while let Some(Reverse(k)) = self.le_heap.pop() {
+            queued += 1;
             self.le_pend(k);
         }
+        // A literal a forcing above made true had only the clauses after the
+        // forcing's checked: its visit checks the rest.
+        self.le_done = seeded;
         crate::charge_span!(io.ticks, CLAUSE_LE_ALPHA * read, "clause_le", items = read);
+        crate::charge_span!(
+            io.ticks,
+            CLAUSE_LE_QUEUED_ALPHA * queued,
+            "clause_le_queued",
+            items = queued
+        );
         crate::charge_span!(
             io.ticks,
             CLAUSE_LE_CANDIDATE_ALPHA * walked,
@@ -843,6 +884,7 @@ impl WatchedClauses {
         }
         if self.visit_base {
             self.visit_base = false;
+            self.base_settled = false;
             let mut searched = 0u64;
             for b in 0..self.pending_base.len() {
                 let k = self.pending_base[b] as usize;
@@ -859,6 +901,7 @@ impl WatchedClauses {
                 "clause_search",
                 items = searched
             );
+            self.base_settled = true;
         }
         if self.le_visit_all {
             self.le_visit_all = false;
@@ -866,18 +909,54 @@ impl WatchedClauses {
                 return Some(conflict);
             }
         }
+        if self.recheck_head < self.recheck.len() {
+            let mut searched = 0u64;
+            let mut conflict = None;
+            while self.recheck_head < self.recheck.len() {
+                let k = self.recheck[self.recheck_head] as usize;
+                self.recheck_head += 1;
+                if self.released[k] {
+                    continue;
+                }
+                let trail: &Trail = io.trail;
+                let state = self.rewatch(k, |j| trail.value(j), &mut searched);
+                conflict = self.settle(k, state, io);
+                if conflict.is_some() {
+                    break;
+                }
+            }
+            crate::charge_span!(
+                io.ticks,
+                CLAUSE_SEARCH_ALPHA * searched,
+                "clause_recheck",
+                items = searched
+            );
+            if conflict.is_some() {
+                return conflict;
+            }
+            self.recheck.clear();
+            self.recheck_head = 0;
+        }
         while self.head < self.queue.len() {
             let l = self.queue[self.head];
             self.head += 1;
+            // A pass that kept the trail carries over the literals the last
+            // one had yet to visit; a retraction may have freed some.
+            if lit_value(l, io.trail.value(lit_var(l))) != Some(false) {
+                continue;
+            }
             if let Some(conflict) = self.visit(l, io) {
                 return Some(conflict);
             }
-            if let Some(conflict) = self.le_visit(l ^ 1, io) {
+            if self.head > self.le_done
+                && let Some(conflict) = self.le_visit(l ^ 1, io)
+            {
                 return Some(conflict);
             }
         }
         self.queue.clear();
         self.head = 0;
+        self.le_done = 0;
         None
     }
 
@@ -888,6 +967,7 @@ impl WatchedClauses {
     fn reset_events(&mut self) {
         self.queue.clear();
         self.head = 0;
+        self.le_done = 0;
     }
 }
 
@@ -932,6 +1012,8 @@ impl PropagatorKind for WatchedClauses {
 
     fn begin_root(&mut self, all: bool, queue: &mut PropQueue) {
         self.reset_events();
+        self.recheck.clear();
+        self.recheck_head = 0;
         self.le_active = false;
         self.le_visit_all = false;
         self.root_mode = true;
@@ -946,6 +1028,7 @@ impl PropagatorKind for WatchedClauses {
         crate::trace_scope!("clause_base");
         let searched = self.rewatch_all(|j| base_value(root_trail, seeds, j));
         self.le_rebuild = true;
+        self.base_settled = false;
         // The watches are chosen afresh against the base. Without a root
         // closure (pure LP) the first run is a working pass, whose trail
         // holds propagated literals: choosing them again there would leave
@@ -1019,6 +1102,10 @@ impl PropagatorKind for WatchedClauses {
     ) {
         crate::trace_scope!("clause_begin_pass");
         self.reset_events();
+        self.recheck.clear();
+        self.recheck_head = 0;
+        self.retract_walked = 0;
+        self.retract_le_walked = 0;
         self.le_base = trail.len();
         self.root_mode = false;
         // Settle what the base allows: drop the clauses it now leaves with two
@@ -1040,6 +1127,7 @@ impl PropagatorKind for WatchedClauses {
             "clause_begin_pass",
             items = searched
         );
+        self.base_settled = self.pending_base.is_empty();
         if !self.pending_base.is_empty() {
             self.visit_base = true;
             self.enqueue(queue);
@@ -1048,6 +1136,102 @@ impl PropagatorKind for WatchedClauses {
 
     fn le_side(&self) -> bool {
         true
+    }
+
+    fn supports_retract(&self) -> bool {
+        true
+    }
+
+    /// A clause whose true watch was the literal `j = value` made true may
+    /// now hold a false watch and a free one. A clause containing the literal
+    /// it made false, which is now free, may hold `1 + u` true literals and
+    /// so force it false again by its `≤` side.
+    fn retracted(&mut self, j: VarId, value: bool) {
+        let f = falsified(j, value);
+        let list = &self.watches[(f ^ 1) as usize];
+        self.retract_walked += list.len() as u64;
+        for w in list {
+            self.recheck.push(w.clause);
+        }
+        if self.le_active && !self.le_rebuild {
+            self.retract_le_walked += self.le_occ[f as usize].len() as u64;
+            for b in 0..self.le_occ[f as usize].len() {
+                let k = self.le_occ[f as usize][b];
+                self.le_pend(k);
+            }
+        }
+    }
+
+    fn charge_retracted(&mut self, ticks: &mut TickCounter) {
+        crate::charge_span!(
+            ticks,
+            CLAUSE_WATCH_ALPHA * self.retract_walked,
+            "clause_retracted",
+            items = self.retract_walked
+        );
+        self.retract_walked = 0;
+        crate::charge_span!(
+            ticks,
+            CLAUSE_LE_CANDIDATE_ALPHA * self.retract_le_walked,
+            "clause_retracted_le",
+            items = self.retract_le_walked
+        );
+        self.retract_le_walked = 0;
+    }
+
+    fn retract_cost(&self, j: VarId, value: bool) -> u64 {
+        let f = falsified(j, value);
+        let le = if self.le_active && !self.le_rebuild {
+            self.le_occ[f as usize].len()
+        } else {
+            0
+        };
+        (self.watches[(f ^ 1) as usize].len() + le) as u64
+    }
+
+    /// A literal made false visits its watchers.
+    fn replay_cost(&self, j: VarId, value: bool) -> u64 {
+        self.watches[falsified(j, value) as usize].len() as u64
+    }
+
+    fn recheck_row(&mut self, c: ConstraintId, queue: &mut PropQueue) {
+        if let Some(&k) = self.clause_of_row.get(c.0 as usize)
+            && k != NONE
+        {
+            self.recheck.push(k);
+            self.le_pend(k);
+            self.enqueue(queue);
+        }
+    }
+
+    /// The trail is the last pass's, with the retracted literals taken off
+    /// and the changed seeds patched. What the last pass left undone carries
+    /// over: the literals it had yet to visit (with the one whose visit a
+    /// conflict cut short), the clauses left in `pending_base` and the
+    /// candidates of the `≤` start check. `pending_base` is not settled
+    /// against this trail, which holds more than the base.
+    fn begin_kept_pass(
+        &mut self,
+        _problem: &Problem<'_>,
+        _trail: &Trail,
+        base_len: usize,
+        _le_allowance: &[i64],
+        _ticks: &mut TickCounter,
+        queue: &mut PropQueue,
+    ) {
+        crate::trace_scope!("clause_begin_kept_pass");
+        let from = self.head.saturating_sub(1);
+        self.queue.drain(..from);
+        self.head = 0;
+        self.le_done = self.le_done.saturating_sub(from);
+        self.le_base = base_len;
+        self.root_mode = false;
+        // A clause of `pending_base` that the last pass settled stays settled
+        // unless a retraction or a base patch put it in `recheck`.
+        self.visit_base = !self.base_settled && !self.pending_base.is_empty();
+        if self.visit_base || !self.queue.is_empty() || self.recheck_head < self.recheck.len() {
+            self.enqueue(queue);
+        }
     }
 
     fn begin_le_pass(

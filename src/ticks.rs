@@ -104,6 +104,16 @@ pub mod costs {
     /// from `REPLAY_ALPHA` because the two differ by ~7× — copying a trail entry is
     /// not re-running a propagator, and one constant cannot price both.
     pub const REPLAY_COLLECT_ALPHA: u64 = 4;
+    /// Retraction (*Experimental* `retract`): α per suffix entry
+    /// tested, per column entry of a retracted or changed variable marked,
+    /// and per kept entry pushed back.
+    pub const RETRACT_SWEEP_ALPHA: u64 = 1;
+    pub const RETRACT_TAINT_ALPHA: u64 = 1;
+    pub const RETRACT_KEEP_ALPHA: u64 = 1;
+    /// Not a charge point: the price the decision to retract puts on each
+    /// family entry a retraction will read, a watcher walked and a short
+    /// clause searched (`CLAUSE_WATCH_ALPHA + 2 * CLAUSE_SEARCH_ALPHA`).
+    pub const RETRACT_RECHECK_ALPHA: u64 = CLAUSE_WATCH_ALPHA + 2 * CLAUSE_SEARCH_ALPHA;
 
     // ── Conflict analysis, outside the resolution steps ──────────────────────
     //
@@ -434,19 +444,30 @@ pub mod costs {
     /// literal read.
     pub const CLAUSE_BASE_ALPHA: u64 = 2;
     /// `≤` side of a clause: α per literal read when counting its true
-    /// literals.
-    pub const CLAUSE_LE_ALPHA: u64 = 2;
+    /// literals. Fitted at 14.7 ns per literal (2026-11-15, nine MaxSAT/PB
+    /// instances, default configuration, at 2.2 ns/tick).
+    pub const CLAUSE_LE_ALPHA: u64 = 6;
     /// Indexing the clauses with a `≤` side by literal (rebuilt with θ or the
     /// base, extended after a step): α per literal indexed.
     pub const CLAUSE_LE_INDEX_ALPHA: u64 = 4;
     /// Reading the `≤` index of a literal for the clauses to check at the
     /// start of a pass (a literal made true by a base patch, since the base,
-    /// or by the start check): α per entry read, with a stamp test and,
-    /// for an entry not yet queued, a heap push and pop. Fitted at 26 ns per
-    /// entry on the five watched-clause instances (2026-11-15), about 10
-    /// ticks; left at 4 because ebay, where nearly all of it is spent, already
-    /// reads the lowest ns/tick of the five (2.06 against 2.06–3.03).
-    pub const CLAUSE_LE_CANDIDATE_ALPHA: u64 = 4;
+    /// or by the start check): α per entry read, with a stamp test. Fitted
+    /// at 10.6 ns per entry once the clauses queued are priced apart
+    /// (`CLAUSE_LE_QUEUED_ALPHA`); before that split the fit read 26–39 ns
+    /// per entry and no constant suited ebay and the rest at once.
+    pub const CLAUSE_LE_CANDIDATE_ALPHA: u64 = 5;
+    /// A clause queued by the start check: α per heap push and pop and per
+    /// call of the `≤` check, beyond the literals it reads. Fitted at 19.2 ns
+    /// per clause.
+    pub const CLAUSE_LE_QUEUED_ALPHA: u64 = 9;
+    /// A literal on the propagation queue that the start check looks up in
+    /// the `≤` index (made true since the base): α per literal, whether or
+    /// not its list is empty. Fitted at about 3.4 ns per literal on wolfram,
+    /// where a pass's replay leaves some 17 000 on the queue and nearly all
+    /// their lists are empty; unpriced, this walk read 10× its instance's
+    /// average rate.
+    pub const CLAUSE_LE_SEED_ALPHA: u64 = 2;
     /// Covering explanation: α per scope position of a charged tuple looked up
     /// as a candidate row (its value indicator, position and row), plus the
     /// greedy's pass over the candidates. Uncalibrated.
