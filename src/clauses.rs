@@ -15,12 +15,28 @@
 //! Inside a θ level a clause may also have a `≤` side, at most `1 + u` of its
 //! literals true ([`crate::propagation::PropagationContext::le_allowance`]).
 //! It reacts to literals made true, which the watches ignore, so it is
-//! propagated by counting: at the start of each pass the clauses with a finite
-//! allowance are indexed by literal, all of them are checked once, and each
-//! literal made true re-checks the clauses that contain it. With `1 + u`
-//! literals true the others are forced false; with more the row is violated.
-//! These forcings have kind [`PropagationKind::Bound`], which conflict
-//! analysis reads on the side the forced value implies.
+//! propagated by counting: the clauses with a finite allowance are indexed by
+//! literal, each is checked at the start of a pass, and each literal made true
+//! re-checks the clauses that contain it. With `1 + u` literals true the others
+//! are forced false; with more the row is violated. These forcings have kind
+//! [`PropagationKind::Bound`], which conflict analysis reads on the side the
+//! forced value implies.
+//!
+//! The index outlives the pass. It is rebuilt when every allowance may have
+//! moved (θ changes) or the base is rebuilt. Otherwise it gains the clauses
+//! a step gave an allowance, and keeps those that lost one, which the check
+//! skips. The start check behaves as if it read every clause with an
+//! allowance, in clause order, but reads only those that can deduce
+//! anything there:
+//!
+//! - those that may hold `1 + u` true literals under the base (`le_pending`):
+//!   those whose base did, those blocked, those whose allowance changed, and
+//!   those a base patch gave a literal made true;
+//! - those holding a literal made true since the base, and those holding
+//!   one that a check earlier in the order made true.
+//!
+//! Every other clause holds as many true literals as under the base, and
+//! fewer than `1 + u`.
 //!
 //! Each clause watches two of its literals, kept in its first two positions.
 //! Only a watched literal made false wakes the clause: the watch moves to
@@ -48,19 +64,23 @@
 //! literals a seed stopped making true: those are the only clauses whose state
 //! can change.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
 use crate::conflict::ReasonRows;
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::NO_LE_SIDE;
 use crate::propagation::{BC_LEVEL, ConflictKind};
-use crate::propagator::{Io, PropagatorKind, Registry, SEED_ONE, SEED_ZERO, Watch};
+use crate::propagator::{Io, LeChanges, PropagatorKind, Registry, SEED_ONE, SEED_ZERO, Watch};
 use crate::queue::{PropId, PropQueue};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::ActiveScalar;
 use crate::sparse::ConstraintMatrix;
+use crate::stamp::StampSet;
 use crate::ticks::TickCounter;
 use crate::ticks::costs::{
-    CLAUSE_BASE_ALPHA, CLAUSE_LE_ALPHA, CLAUSE_LE_INDEX_ALPHA, CLAUSE_SEARCH_ALPHA,
-    CLAUSE_WATCH_ALPHA,
+    CLAUSE_BASE_ALPHA, CLAUSE_LE_ALPHA, CLAUSE_LE_CANDIDATE_ALPHA, CLAUSE_LE_INDEX_ALPHA,
+    CLAUSE_SEARCH_ALPHA, CLAUSE_WATCH_ALPHA,
 };
 use crate::trail::{PropagationKind, Trail};
 use crate::vac::VacStats;
@@ -192,15 +212,36 @@ pub struct WatchedClauses {
     visit_base: bool,
     /// Watches are to be chosen afresh against the trail of the next run.
     init: bool,
-    /// Clauses with a `≤` side in this pass.
-    le_list: Vec<u32>,
-    le_u: Vec<i64>,
-    /// The clauses of `le_list` containing each literal; the literals with a
-    /// non-empty list are in `le_touched`.
+    /// The `≤` side; see "The `≤` side" in the module documentation.
+    /// Clauses in the index (`le_indexed` as a set and as a list): a superset
+    /// of those with a finite allowance.
+    le_indexed: Vec<bool>,
+    le_indexed_list: Vec<u32>,
+    /// Clauses with a finite allowance, and their number.
+    le_live: Vec<bool>,
+    le_live_count: usize,
+    /// The indexed clauses containing each literal, in clause order; the
+    /// literals with a non-empty list are in `le_touched`.
     le_occ: Vec<Vec<u32>>,
     le_touched: Vec<Lit>,
-    /// The pass has yet to check every clause of `le_list`.
+    /// The index is to be rebuilt from the rows with an allowance, and every
+    /// one of them checked, at the start of the next pass.
+    le_rebuild: bool,
+    /// Clauses to check at the start of the next pass (`le_pending_set` as a
+    /// set); with the clauses holding a literal made true since the base,
+    /// a superset of those whose check can deduce anything.
+    le_pending: Vec<u32>,
+    le_pending_set: StampSet<u32>,
+    /// Outside the root closure: the `≤` sides are propagated.
+    le_active: bool,
+    /// The pass has yet to make its start check.
     le_visit_all: bool,
+    /// The length of the base, the trail at the start of the pass.
+    le_base: usize,
+    /// The start check's candidates, in clause order, and the set of those
+    /// queued or checked.
+    le_heap: BinaryHeap<Reverse<u32>>,
+    le_seen: StampSet<u32>,
     root_mode: bool,
     first_prop: u32,
     stats: ClauseStats,
@@ -240,6 +281,11 @@ impl WatchedClauses {
         }
         f.in_pending_base = vec![false; f.row.len()];
         f.released = vec![false; f.row.len()];
+        f.le_indexed = vec![false; f.row.len()];
+        f.le_live = vec![false; f.row.len()];
+        f.le_pending_set = StampSet::new(f.row.len());
+        f.le_seen = StampSet::new(f.row.len());
+        f.le_rebuild = true;
         f.stats.clauses = f.row.len() as u64;
         f
     }
@@ -438,39 +484,54 @@ impl WatchedClauses {
     }
 
     /// Check the `≤` side of clause `k`, at most `1 + u` literals true.
-    /// `read` counts the literals read.
+    /// `read` counts the literals read. Returns, with any conflict, whether
+    /// the clause must be checked at the start of the next pass if neither
+    /// its allowance nor the base changes: it is blocked, or the first `base`
+    /// entries of the trail (the base, at the start check) make `1 + u` of
+    /// its literals true. With `base` 0 the answer is meaningless.
     fn le_check(
         &mut self,
         k: usize,
         io: &mut Io<'_>,
         read: &mut u64,
-    ) -> Option<(ConstraintId, ConflictKind)> {
+        base: usize,
+    ) -> (Option<(ConstraintId, ConflictKind)>, bool) {
+        if self.released[k] {
+            return (None, false);
+        }
         let c = self.row[k];
         let u = match io.le_allowance.get(c.0 as usize) {
             Some(&u) if u != NO_LE_SIDE => u,
-            _ => return None,
+            _ => return (None, false),
         };
         if io.rc.blocked_constraint(c) {
-            return None;
+            return (None, true);
         }
         self.stats.le_checks += 1;
         let (s, e) = self.span(k);
         *read += (e - s) as u64;
         let mut true_count = 0i64;
+        let mut base_true = 0i64;
         let mut free = 0usize;
         for &l in &self.lits[s..e] {
             match lit_value(l, io.trail.value(lit_var(l))) {
-                Some(true) => true_count += 1,
+                Some(true) => {
+                    true_count += 1;
+                    if base > 0 && io.trail.position(lit_var(l)).is_some_and(|p| p < base) {
+                        base_true += 1;
+                    }
+                }
                 None => free += 1,
                 Some(false) => {}
             }
         }
+        let hit = base_true > u;
         if true_count > 1 + u {
             self.stats.le_conflicts += 1;
-            return Some((c, ConflictKind::Overshoot));
+            return (Some((c, ConflictKind::Overshoot)), hit);
         }
         if true_count < 1 + u || free == 0 {
-            return None;
+            return (None, hit);
         }
         let end = io.trail_end();
         for i in s..e {
@@ -480,19 +541,19 @@ impl WatchedClauses {
                 self.stats.le_forcings += 1;
             }
         }
-        None
+        (None, hit)
     }
 
     /// Check the `≤` side of every clause containing `l`, just made true.
     fn le_visit(&mut self, l: Lit, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
-        if self.le_occ[l as usize].is_empty() {
+        if !self.le_active || self.le_occ[l as usize].is_empty() {
             return None;
         }
         let list = std::mem::take(&mut self.le_occ[l as usize]);
         let mut read = 0u64;
         let mut conflict = None;
         for &k in &list {
-            conflict = self.le_check(k as usize, io, &mut read);
+            conflict = self.le_check(k as usize, io, &mut read, 0).0;
             if conflict.is_some() {
                 break;
             }
@@ -502,14 +563,132 @@ impl WatchedClauses {
         conflict
     }
 
-    fn clear_le(&mut self) {
+    /// The start check of a pass: the `≤` side of every clause that can
+    /// deduce anything, in clause order, as if every clause with a finite
+    /// allowance were checked in that order. A clause neither pending nor
+    /// holding a literal made true since the base, nor one made true by a
+    /// check earlier in this order, holds as many true literals as under the
+    /// base, where (by `le_pending`) it holds fewer than `1 + u`.
+    fn le_start_check(&mut self, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
+        crate::trace_scope!("clause_le");
+        self.le_seen.clear();
+        self.le_heap.clear();
+        let mut walked = 0u64;
+        let pending = std::mem::take(&mut self.le_pending);
+        for &k in &pending {
+            if self.le_seen.insert(k as usize) {
+                self.le_heap.push(Reverse(k));
+            }
+        }
+        self.le_pending = pending;
+        self.le_pending.clear();
+        self.le_pending_set.clear();
+        // The literals made true since the base, by the replay or another
+        // family, before this family ran.
+        for q in self.head..self.queue.len() {
+            walked += self.le_seed_heap(self.queue[q] ^ 1, 0);
+        }
+        let mut read = 0u64;
+        let mut conflict = None;
+        while let Some(Reverse(k)) = self.le_heap.pop() {
+            self.stats.le_clauses += 1;
+            let before = self.queue.len();
+            let (c, hit) = self.le_check(k as usize, io, &mut read, self.le_base);
+            if hit {
+                self.le_pend(k);
+            }
+            if c.is_some() {
+                conflict = c;
+                break;
+            }
+            // A clause later in the order that a forcing gives a literal
+            // made true is checked in its place.
+            for q in before..self.queue.len() {
+                walked += self.le_seed_heap(self.queue[q] ^ 1, k + 1);
+            }
+        }
+        // Cut short by a conflict: the candidates left wait for the next pass.
+        while let Some(Reverse(k)) = self.le_heap.pop() {
+            self.le_pend(k);
+        }
+        crate::charge_span!(io.ticks, CLAUSE_LE_ALPHA * read, "clause_le", items = read);
+        crate::charge_span!(
+            io.ticks,
+            CLAUSE_LE_CANDIDATE_ALPHA * walked,
+            "clause_le_candidates",
+            items = walked
+        );
+        conflict
+    }
+
+    /// Queue for the start check the indexed clauses from `min` on that
+    /// contain `l`. Returns the entries read.
+    fn le_seed_heap(&mut self, l: Lit, min: u32) -> u64 {
+        let list = &self.le_occ[l as usize];
+        let from = list.partition_point(|&k| k < min);
+        for &k in &list[from..] {
+            if self.le_seen.insert(k as usize) {
+                self.le_heap.push(Reverse(k));
+            }
+        }
+        list.len() as u64
+    }
+
+    fn le_pend(&mut self, k: u32) {
+        if self.le_pending_set.insert(k as usize) {
+            self.le_pending.push(k);
+        }
+    }
+
+    /// Put clause `k` in the index, keeping each literal's list in clause
+    /// order. Returns the literals indexed.
+    fn le_index(&mut self, k: u32) -> u64 {
+        if self.le_indexed[k as usize] {
+            return 0;
+        }
+        self.le_indexed[k as usize] = true;
+        self.le_indexed_list.push(k);
+        let (s, e) = self.span(k as usize);
+        for i in s..e {
+            let l = self.lits[i];
+            let list = &mut self.le_occ[l as usize];
+            if list.is_empty() {
+                self.le_touched.push(l);
+            }
+            match list.last() {
+                Some(&last) if last > k => {
+                    let at = list.partition_point(|&x| x < k);
+                    list.insert(at, k);
+                }
+                _ => list.push(k),
+            }
+        }
+        (e - s) as u64
+    }
+
+    /// Empty the index.
+    fn le_clear_index(&mut self) {
         for &l in &self.le_touched {
             self.le_occ[l as usize].clear();
         }
         self.le_touched.clear();
-        self.le_list.clear();
-        self.le_u.clear();
-        self.le_visit_all = false;
+        for &k in &self.le_indexed_list {
+            self.le_indexed[k as usize] = false;
+            self.le_live[k as usize] = false;
+        }
+        self.le_indexed_list.clear();
+        self.le_live_count = 0;
+    }
+
+    fn le_set_live(&mut self, k: u32, live: bool) {
+        if self.le_live[k as usize] != live {
+            self.le_live[k as usize] = live;
+            if live {
+                self.le_live_count += 1;
+            } else {
+                self.le_live_count -= 1;
+            }
+        }
     }
 
     /// Act on what [`Self::rewatch`] found for clause `k` under the trail.
@@ -682,20 +861,9 @@ impl WatchedClauses {
             );
         }
         if self.le_visit_all {
-            crate::trace_scope!("clause_le");
             self.le_visit_all = false;
-            let mut read = 0u64;
-            let mut conflict = None;
-            for b in 0..self.le_list.len() {
-                let k = self.le_list[b] as usize;
-                conflict = self.le_check(k, io, &mut read);
-                if conflict.is_some() {
-                    break;
-                }
-            }
-            crate::charge_span!(io.ticks, CLAUSE_LE_ALPHA * read, "clause_le", items = read);
-            if conflict.is_some() {
-                return conflict;
+            if let Some(conflict) = self.le_start_check(io) {
+                return Some(conflict);
             }
         }
         while self.head < self.queue.len() {
@@ -764,7 +932,8 @@ impl PropagatorKind for WatchedClauses {
 
     fn begin_root(&mut self, all: bool, queue: &mut PropQueue) {
         self.reset_events();
-        self.clear_le();
+        self.le_active = false;
+        self.le_visit_all = false;
         self.root_mode = true;
         self.visit_base = false;
         if all {
@@ -776,6 +945,7 @@ impl PropagatorKind for WatchedClauses {
     fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
         crate::trace_scope!("clause_base");
         let searched = self.rewatch_all(|j| base_value(root_trail, seeds, j));
+        self.le_rebuild = true;
         // The watches are chosen afresh against the base. Without a root
         // closure (pure LP) the first run is a working pass, whose trail
         // holds propagated literals: choosing them again there would leave
@@ -799,6 +969,7 @@ impl PropagatorKind for WatchedClauses {
         crate::trace_scope!("clause_base_patch");
         let value = |j: VarId| base_value(root_trail, seeds, j);
         let mut searched = 0u64;
+        let mut walked = 0u64;
         for &(j, old) in changes {
             let new = seeds[j.0 as usize];
             if new == old {
@@ -811,9 +982,25 @@ impl PropagatorKind for WatchedClauses {
             }
             // The literal the new seed makes false.
             if new == SEED_ONE || new == SEED_ZERO {
-                searched += self.rewatch_list_at_base(falsified(j, new == SEED_ONE), value);
+                let l = falsified(j, new == SEED_ONE);
+                searched += self.rewatch_list_at_base(l, value);
+                // The clauses of the literal it makes true may now hold
+                // `1 + u` true under the base.
+                if !self.le_rebuild {
+                    for b in 0..self.le_occ[(l ^ 1) as usize].len() {
+                        let k = self.le_occ[(l ^ 1) as usize][b];
+                        self.le_pend(k);
+                    }
+                    walked += self.le_occ[(l ^ 1) as usize].len() as u64;
+                }
             }
         }
+        crate::charge_span!(
+            ticks,
+            CLAUSE_LE_CANDIDATE_ALPHA * walked,
+            "clause_le_candidates",
+            items = walked
+        );
         crate::charge_span!(
             ticks,
             CLAUSE_BASE_ALPHA * searched,
@@ -832,6 +1019,7 @@ impl PropagatorKind for WatchedClauses {
     ) {
         crate::trace_scope!("clause_begin_pass");
         self.reset_events();
+        self.le_base = trail.len();
         self.root_mode = false;
         // Settle what the base allows: drop the clauses it now leaves with two
         // watches or a true one.
@@ -866,42 +1054,59 @@ impl PropagatorKind for WatchedClauses {
         &mut self,
         le_rows: &fixedbitset::FixedBitSet,
         le_allowance: &[i64],
+        changed: LeChanges<'_>,
         ticks: &mut TickCounter,
         queue: &mut PropQueue,
     ) {
         crate::trace_scope!("clause_le_index");
-        self.clear_le();
+        self.le_active = true;
         let mut indexed = 0u64;
-        for c in le_rows.ones() {
-            let k = match self.clause_of_row.get(c) {
-                Some(&k) if k != NONE => k,
-                _ => continue,
-            };
-            let u = match le_allowance.get(c) {
-                Some(&u) if u != NO_LE_SIDE => u,
-                _ => continue,
-            };
-            self.le_list.push(k);
-            self.le_u.push(u);
-            let (s, e) = self.span(k as usize);
-            for i in s..e {
-                let l = self.lits[i];
-                if self.le_occ[l as usize].is_empty() {
-                    self.le_touched.push(l);
-                }
-                self.le_occ[l as usize].push(k);
+        let clause = |c: usize, clause_of_row: &[u32]| match clause_of_row.get(c) {
+            Some(&k) if k != NONE => {
+                Some((k, le_allowance.get(c).is_some_and(|&u| u != NO_LE_SIDE)))
             }
-            indexed += (e - s) as u64;
+            _ => None,
+        };
+        if self.le_rebuild || changed.all {
+            // Every allowance may have moved, or the base: index the rows with
+            // one afresh and check them all.
+            self.le_rebuild = false;
+            self.le_clear_index();
+            self.le_pending.clear();
+            self.le_pending_set.clear();
+            for c in le_rows.ones() {
+                if let Some((k, true)) = clause(c, &self.clause_of_row) {
+                    indexed += self.le_index(k);
+                    self.le_set_live(k, true);
+                    self.le_pend(k);
+                }
+            }
+        } else {
+            // A clause whose allowance a step changed: index it if it now has
+            // one, and check it. An allowance that grew or went makes the
+            // check deduce nothing, which costs only the check.
+            for &c in changed.rows {
+                match clause(c.0 as usize, &self.clause_of_row) {
+                    Some((k, true)) => {
+                        indexed += self.le_index(k);
+                        self.le_set_live(k, true);
+                        self.le_pend(k);
+                    }
+                    Some((k, false)) => self.le_set_live(k, false),
+                    None => {}
+                }
+            }
         }
-        self.stats.le_clauses += self.le_list.len() as u64;
         crate::charge_span!(
             ticks,
             CLAUSE_LE_INDEX_ALPHA * indexed,
             "clause_le_index",
             items = indexed
         );
-        if !self.le_list.is_empty() {
-            self.le_visit_all = true;
+        // With no clause to check the family is not queued, so that it runs
+        // where its first fixing queues it.
+        self.le_visit_all = self.le_live_count > 0;
+        if self.le_visit_all {
             self.enqueue(queue);
         }
     }
@@ -935,27 +1140,7 @@ impl PropagatorKind for WatchedClauses {
                 self.row[k].0
             );
         }
-        for (b, &k) in self.le_list.iter().enumerate() {
-            let k = k as usize;
-            if rc.blocked_constraint(self.row[k]) {
-                continue;
-            }
-            let (s, e) = self.span(k);
-            let (mut t, mut free) = (0i64, 0);
-            for &l in &self.lits[s..e] {
-                match lit_value(l, trail.value(lit_var(l))) {
-                    Some(true) => t += 1,
-                    None => free += 1,
-                    Some(false) => {}
-                }
-            }
-            let u = self.le_u[b];
-            assert!(
-                t < 1 + u || t == 1 + u && free == 0,
-                "clause on row {} not closed on its ≤ side: {t} true, {free} free, u = {u}",
-                self.row[k].0
-            );
-        }
+        // The `≤` sides are checked with every row by the pass closure check.
     }
 
     fn replay(
@@ -978,7 +1163,7 @@ impl PropagatorKind for WatchedClauses {
         let mut conflict = self.settle(k, state, io);
         if conflict.is_none() {
             let mut read = 0u64;
-            conflict = self.le_check(k, io, &mut read);
+            conflict = self.le_check(k, io, &mut read, 0).0;
             crate::charge_span!(io.ticks, CLAUSE_LE_ALPHA * read, "clause_le", items = read);
         }
         if self.queue.len() > start {
@@ -1004,6 +1189,7 @@ impl PropagatorKind for WatchedClauses {
         self.owned[i] = false;
         self.clause_of_row[i] = NONE;
         self.released[k] = true;
+        self.le_set_live(k as u32, false);
         if self.in_pending_base[k] {
             self.in_pending_base[k] = false;
             let b = self

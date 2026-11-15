@@ -436,9 +436,17 @@ pub mod costs {
     /// `≤` side of a clause: α per literal read when counting its true
     /// literals.
     pub const CLAUSE_LE_ALPHA: u64 = 2;
-    /// Indexing the clauses with a `≤` side by literal at the start of a
-    /// pass: α per literal indexed.
+    /// Indexing the clauses with a `≤` side by literal (rebuilt with θ or the
+    /// base, extended after a step): α per literal indexed.
     pub const CLAUSE_LE_INDEX_ALPHA: u64 = 4;
+    /// Reading the `≤` index of a literal for the clauses to check at the
+    /// start of a pass (a literal made true by a base patch, since the base,
+    /// or by the start check): α per entry read, with a stamp test and,
+    /// for an entry not yet queued, a heap push and pop. Fitted at 26 ns per
+    /// entry on the five watched-clause instances (2026-11-15), about 10
+    /// ticks; left at 4 because ebay, where nearly all of it is spent, already
+    /// reads the lowest ns/tick of the five (2.06 against 2.06–3.03).
+    pub const CLAUSE_LE_CANDIDATE_ALPHA: u64 = 4;
     /// Covering explanation: α per scope position of a charged tuple looked up
     /// as a candidate row (its value indicator, position and row), plus the
     /// greedy's pass over the candidates. Uncalibrated.

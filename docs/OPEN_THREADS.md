@@ -41,10 +41,14 @@ Other queues, not repeated here:
   incremental learned rows is clean. The time ratios above mix speed with
   trajectory: at equal bounds 0.87× on PB25 and 0.39× (sum; 0.64× per
   iteration) on MaxSAT, 0.83× / 0.85× under cuts. The sweeps predate the
-  calibration and the cut fixes. On ebay a third of the watched run is the
+  calibration and the cut fixes. On ebay a third of the watched run was the
   `≤` index rebuilt and rechecked at every pass.
-- **Next:** keep the `≤` index across passes and patch it from the rows a
-  step touches; build the enqueue test for counting (`PERF_FINDINGS.md` §8),
+- **`≤` index kept across passes, 2026-11-15** (`NOTEBOOK.md`, "The `≤`
+  index of the watched clauses kept across passes"): same trajectory, ebay
+  −9% cycles. The variant that checks only the clauses pending under the base
+  moves bounds (locally 6 up / 22 down by default); a cluster sweep on MaxSAT
+  2024 and PB25 decides it.
+- **Next:** build the enqueue test for counting (`PERF_FINDINGS.md` §8),
   which also speeds up the rows that are not clauses, and compare watches
   against it; rerun PB25 and MaxSAT 2024 on the committed code (only MSE18
   was rerun). Also: `--knapsack` with watched clauses drops the knapsack

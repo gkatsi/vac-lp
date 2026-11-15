@@ -171,6 +171,15 @@ impl Io<'_> {
     }
 }
 
+/// The rows whose `≤` allowance may have changed since a family last saw
+/// them ([`PropagatorKind::begin_le_pass`]): every row when `all`, else
+/// those in `rows` (possibly repeated).
+#[derive(Debug, Clone, Copy)]
+pub struct LeChanges<'a> {
+    pub all: bool,
+    pub rows: &'a [ConstraintId],
+}
+
 /// A family of propagators over rows it owns. See the module documentation
 /// for the contract.
 pub trait PropagatorKind {
@@ -264,11 +273,13 @@ pub trait PropagatorKind {
 
     /// After [`begin_pass`](Self::begin_pass), for a family with
     /// [`le_side`](Self::le_side): `le_rows` holds every row whose allowance
-    /// in `le_allowance` may be finite (a superset).
+    /// in `le_allowance` may be finite (a superset), and `changed` the rows
+    /// whose allowance may have changed since the last call.
     fn begin_le_pass(
         &mut self,
         _le_rows: &fixedbitset::FixedBitSet,
         _le_allowance: &[i64],
+        _changed: LeChanges<'_>,
         _ticks: &mut TickCounter,
         _queue: &mut PropQueue,
     ) {
@@ -821,12 +832,13 @@ impl Propagators {
         &mut self,
         le_rows: &fixedbitset::FixedBitSet,
         le_allowance: &[i64],
+        changed: LeChanges<'_>,
         ticks: &mut TickCounter,
         queue: &mut PropQueue,
     ) {
         for kind in &mut self.families.kinds {
             if kind.le_side() {
-                kind.begin_le_pass(le_rows, le_allowance, ticks, queue);
+                kind.begin_le_pass(le_rows, le_allowance, changed, ticks, queue);
             }
         }
     }

@@ -425,9 +425,14 @@ propagated by running sums but by two watched literals (`src/clauses.rs`;
 not false; only a watched literal made false wakes it, and the watch moves to
 another literal that is not false or, when none is left, the other one is
 forced. Literals made true and rollbacks cost nothing. The `<=` side, at most
-`1 + u` literals true, reacts to literals made true, so it is counted: at the
-start of a pass the clauses with a finite allowance are indexed by literal and
-checked, and each literal made true rechecks those that contain it. Its
+`1 + u` literals true, reacts to literals made true, so it is counted: the
+clauses with a finite allowance are indexed by literal and checked at the start
+of a pass, and each literal made true rechecks those that contain it. The index
+is kept across passes, rebuilt when θ moves or the base is rebuilt, and
+otherwise extended by the clauses a step gives an allowance. The start check
+reads only the clauses that can deduce something, in the order a check of all
+of them would: those that may hold `1 + u` true literals under the base, and
+those holding a literal made true since. Its
 forcings are of kind `Bound`, as for the `<=` side of any row. A learned row's
 slack form reads the running sums of its rows, so a clause it reads is released
 to the linear rows for the rest of the solve. The knapsack level (`--knapsack`)

@@ -230,6 +230,11 @@ pub(super) struct RootClosureCache {
     /// (see [`PropagationContext::le_allowance`]). Rebuilt with the seed base
     /// and patched for the rows whose multiplier a step changed.
     pub(super) le_allowance: Vec<i64>,
+    /// The rows whose allowance may have changed since the families last saw
+    /// the allowances (every row when `le_changed_all`); see
+    /// [`crate::propagator::LeChanges`].
+    pub(super) le_changed: Vec<ConstraintId>,
+    pub(super) le_changed_all: bool,
     /// Static per row: the most an inequality row's left-hand side can exceed
     /// its right-hand side, `sum_j max(a_j, 0) - b`. An allowance this large
     /// leaves the `≤` side nothing to rule out. `i64::MIN` for rows that never
@@ -458,6 +463,8 @@ impl RootClosureCache {
             vbase_theta: None,
             vbase_rc_fixed_len: usize::MAX,
             le_allowance: vec![NO_LE_SIDE; matrix.num_constraints()],
+            le_changed: Vec::new(),
+            le_changed_all: true,
             le_span: (0..matrix.num_constraints())
                 .map(|i| le_span(matrix, ConstraintId(i as u32), groups))
                 .collect(),
@@ -869,6 +876,7 @@ impl RootClosureCache {
                 self.quiet
                     .le_rows
                     .set(i, self.le_allowance[i] != NO_LE_SIDE);
+                self.le_changed.push(c);
             }
             let rows = (nc - self.le_fresh) as u64;
             charge_span!(
@@ -1097,6 +1105,7 @@ impl RootClosureCache {
         crate::trace_scope!("le_allowance_rebuild");
         let rows = self.le_span.len() as u64;
         self.le_fresh = self.le_allowance.len();
+        self.le_changed_all = true;
         let mut priced = 0u64;
         for i in 0..self.le_allowance.len() {
             let c = ConstraintId(i as u32);
@@ -1346,6 +1355,7 @@ impl RootClosureCache {
                 self.quiet
                     .le_rows
                     .set(c.0 as usize, self.le_allowance[c.0 as usize] != NO_LE_SIDE);
+                self.le_changed.push(c);
             }
             let rows = dirty_rows.len() as u64;
             charge_span!(
@@ -1375,6 +1385,7 @@ impl RootClosureCache {
     /// whether any side was still on.
     pub(super) fn suppress_le_sides(&mut self) -> bool {
         self.le_suppressed = true;
+        self.le_changed_all = true;
         let mut any = false;
         for allowance in &mut self.le_allowance {
             any |= *allowance != NO_LE_SIDE;

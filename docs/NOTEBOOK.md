@@ -11056,3 +11056,65 @@ three of its instances (berrichon1, gm144, SPOT5 1407) the two static
 binaries take the same cycles locally (`perf stat`, pinned to a P-core,
 ±2%, either order), so that reading is the node, not the code. As the user
 expected, the rule is rare enough to cost nothing measurable.
+
+## The `≤` index of the watched clauses kept across passes (2026-11-15)
+
+The review of 2026-11-13 found a third of the watched run on ebay in the `≤`
+side: every pass rebuilt the literal index of the clauses with a finite
+allowance (`begin_le_pass`) and checked every one of them. Re-profiled on
+e15079f9 (css-refactoring ebay, `perf record`, CPU 2, flat: call graphs are
+not available here): `begin_le_pass` 15.1% of cycles, `le_check` 10.6%.
+
+**Change (retained).** The index outlives the pass. It is rebuilt when every
+allowance may have moved (θ changes, the `≤` sides are suppressed) or the
+base is rebuilt; otherwise it gains the clauses whose allowance a step
+changed, which the root cache now records (`le_changed`, handed over as
+`LeChanges`). A clause that lost its allowance stays indexed, and the check
+skips it. The start check reads, in clause order as before, only the clauses
+that can deduce something: those that may hold `1 + u` true literals under
+the base (whose base did at the last check, blocked, allowance changed, or
+given a true literal by a base patch), those holding a literal made true
+since the base, and those given one by a check earlier in the order. Every
+other clause holds as many true literals as under the base, and fewer than
+`1 + u`. The family is queued at the start of a pass only when a clause has
+an allowance, as before (a count of such clauses), since queuing it earlier
+moves it in the queue.
+
+**The trajectory is unchanged.** 151 instances (the regression corpus, 80
+MaxSAT 2024 and 60 PB25 drawn from the smaller half; 4 regression files need
+`--clamp` and failed on both sides), 10^9 ticks, default, `--no-restart`, and
+`--no-restart --cut-mode always`: 444 of 453 pairs identical but for ticks
+and the `≤` counters. The other nine: eight end on the budget, where the new
+build runs more iterations and ends at an equal or higher bound; PB24-mitre
+by default restarts 18 times instead of 19 (its restarts are capped by
+ticks) and is identical under `--no-restart`.
+
+**Cost.** ebay to convergence: same bound, 1525 iterations; ticks 526 M →
+478 M; clauses read by the start check 4.97 M → 1.72 M; cycles (CPU 2, three
+runs each, interleaved) 2.78 G → 2.52 G (−9%). af-synthesis 50_100_4, metro
+9_9_10, dalculus f49 and PB09-50-250 are unchanged within noise (dalculus
+307.5 M against 308.6 M over eight runs each).
+
+**Calibration** (`vac-calibrate`, CPU 2, the same five, to convergence):
+per-instance rates 2.06–3.03 ns/tick, mean 2.48; no clause region flagged.
+The new charge `CLAUSE_LE_CANDIDATE_ALPHA` (index entries read to find the
+clauses to check) fits at 26 ns per entry, about 10 ticks, but stays at 4:
+nearly all of it is spent on ebay, already the lowest ns/tick of the five.
+
+**Validation.** `release-debug` soaks with the per-run closure check (which
+covers every row's `≤` side): seed 7101 clausal, both backends, 900 s,
+416 996 runs; seed 7102, 900 s, 415 254 runs; 0 failures. Both test suites
+and both clippy configurations pass.
+
+**What remains, and a variant not retained.** Of the 1.72 M clauses the start
+check reads on ebay, 1.56 M come from literals made true before the family
+first runs (mostly the replay), and are checked again when the family visits
+those literals. Reading only the clauses pending under the base, and leaving
+the rest to those visits, cuts ebay to 384 M ticks but changes the
+trajectory: the watched `≥` sides now force first what the start check used
+to (`≤` forcings on ebay 1.07 M → 64 k). On the same 151 instances, 10^9
+ticks: by default 6 bounds up, 22 down, 119 same (the four synplicate
+instances 118.17 → 117; PB07 five down); under `--cut-mode always` 4 up,
+3 down. Ticks per iteration 1.003 and 1.000 (geometric means): outside ebay
+it saves nothing. A cluster sweep on MaxSAT 2024 and PB25 was launched to
+settle the bound moves; see below.

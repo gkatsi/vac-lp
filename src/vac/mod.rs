@@ -1021,10 +1021,16 @@ pub fn vac_with_stats(
                     groups.begin_le_pass(
                         &root_cache.quiet.le_rows,
                         &root_cache.le_allowance,
+                        crate::propagator::LeChanges {
+                            all: root_cache.le_changed_all,
+                            rows: &root_cache.le_changed,
+                        },
                         ticks,
                         &mut queue,
                     );
                 }
+                root_cache.le_changed.clear();
+                root_cache.le_changed_all = false;
                 root_cache.enqueue_scan(rc, &mut queue, &mut knapsack_offers, ticks);
                 // This pass's queue order; a varied one shuffles the queue and
                 // the knapsack offers before the replay below adds to the queue.

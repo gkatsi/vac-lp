@@ -266,8 +266,9 @@ the closure, hence the bounds, unchanged:
 - **Undo by copy more often.** `on_unfix` is 10–12% there. The large-restart
   path already restores the sums from the seeded snapshot; choose it by the
   summed degree of the popped columns, not by their number.
-- **The `≤` index of the clause family** kept across passes
-  (`OPEN_THREADS.md`, "Watched clauses"): a third of the watched run on ebay.
+- ~~**The `≤` index of the clause family** kept across passes~~: done
+  2026-11-15 (`NOTEBOOK.md`, "The `≤` index of the watched clauses kept
+  across passes"), ebay −9% cycles.
 
 Watched clauses became the default before this was built (2026-11-14);
 build the first anyway: it applies to every row kind, and it is the
