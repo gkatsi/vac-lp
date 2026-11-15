@@ -11297,3 +11297,81 @@ counted and runs 198 s to the budget watched, with a bound of 10.3875
 against 10.3848.
 
 **Retained:** watched clauses stay the default under both modes.
+
+## One column walk per fixing (2026-11-15, rejected)
+
+The idea is that of a PB solver's counting propagation. A fixing walks its
+column once, updates each row's sums and tests at once whether the row can
+force anything. Main walks the column twice (update the sums, then enqueue
+every row) and tests at dequeue. Built on branch `single-walk` (stashed,
+not committed: the trajectory changes and the regression manifests were
+not re-pinned) on 1d62b62b. The diffs and the timing script are in
+`experiments/2026-11-15-single-walk/`. Cycles are `cpu_core/cycles/u` on
+CPU 2 at 10^9 ticks, two or three rounds each, against main.
+
+**What was built.**
+- Rows stored by decreasing `|a|` (`ConstraintMatrix::push_row`), and a
+  bound-consistency scan that stops at the first coefficient the row's
+  margin covers.
+- A gate in the walk: a side is enqueued only if its scan could force a
+  variable or find the row violated (`--no-row-gate` enqueues every row;
+  the gate is always off with `--knapsack`, which offers every row).
+
+**First form: the gate rebuilds each side's margin from separate arrays.**
+After each update it read `residual`, `lhs_max`/`lhs_min`, `max_abs`, the
+equality flag, the `≤` allowance and the slack bounds. On autocorr it cost
++34% cycles per iteration, and up to +8% elsewhere; a gated
+`release-debug` soak (seed 7104, 900 s, 300 814 runs) found no failure.
+Two side results:
+- Updating the sums and enqueueing in one loop cost 1.85·10^9 more
+  instructions on autocorr than two tight loops doing the same work
+  (register spills).
+- One 32-byte record per row instead of separate arrays cost +10% on
+  autocorr, from larger snapshot copies and twice the last-level misses.
+- On autocorr the early stop does remove the scan, but most of the old
+  `propagate_bounds_side` time had been the enqueue walk inlined into it.
+
+**Second form: the slack kept as margins.** The slack is stored as the
+residual and the two margins, `ge = lhs_max − residual` and
+`le = residual − lhs_min`. A fixing lowers exactly one of them, by `|a|`:
+`ge` for `x = 0` with `a > 0` or `x = 1` with `a < 0`, `le` otherwise. Only
+that side can open, so the test is one compare against `max_abs`, made on
+the value just written. The `≤` side looks up its allowance only when its
+margin is below `max_abs`; allowances are never negative. Same arrays, so
+the snapshot copies cost the same. Cycles per iteration against main:
+
+| instance | margin gate | no gate (sorted rows, early stop) |
+|---|---:|---:|
+| PB15eval autocorr | +16% | +0.5% |
+| PB07 matrix_5x3_4 | +14% | +14% |
+| dobutsu, ebay | +3% | +2–3% |
+| opm2 | +1% | +4% |
+| wolfram | 0% | +3% |
+| causal insurance | −5% | −4% |
+| kemeny | −3% | 0% |
+| NG unif, relational rc-3 | +1% | +2–3% |
+| RBAC 0.5_7 | −7% | −7% |
+
+The rbac, insurance and matrix rows run a different number of iterations,
+so part of their change is trajectory. Matrix is +14% with or without the
+gate, so its cost is the sorting.
+
+**Why the gate filters nothing.** Counted on autocorr (temporary
+instrumentation, removed):
+- Fixings visit 160.3 M (fixing, row) pairs. On every one, the margin the
+  fixing lowered is below the row's largest coefficient, so the test
+  passes.
+- The queue's duplicate check collapses them to 31.6 M enqueues, so a row
+  hit by many fixings is scanned once.
+- Counting propagation as RoundingSat runs it applies the same test and
+  scans the row on every passing visit: up to 160 M scans here.
+
+The batching through the queue is what makes this solver cheap on the one
+long run where counted rows dominate. A test that filters would need the
+largest *unfixed* coefficient: a cursor into the sorted row, reset when the
+restart undoes fixings. Alternatively, watched propagation for PB rows
+visits only the rows where a watched literal is fixed. That is untested
+(`PERF_FINDINGS.md` §8).
+
+**Rejected.** Main is unchanged. The branch is kept as a stash for
+reference.

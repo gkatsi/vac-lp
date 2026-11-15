@@ -272,22 +272,26 @@ measured against counting as it stands, and gain 13% on PB25 at equal bounds,
 where rows are not clauses. Three changes apply to every row kind and leave
 the closure, hence the bounds, unchanged:
 
-- **Test at enqueue — parked, with a trigger.** A fixing walks its column
-  twice (update the sums, then enqueue every row) and the forcing test is
-  made at dequeue, where 57–94% of visits find nothing to force. One walk
-  that updates the sums and enqueues a row only when its test can fire
-  removes the second walk and those visits; a literal made true cannot open
-  a `≥` side, nor a literal made false a `≤` side. The knapsack offers and
-  the quiet-row bookkeeping hang off the same visit and must be kept.
-  Re-profiled 2026-11-15 (`NOTEBOOK.md`, "Counted rows re-profiled"): with
-  clauses watched, counted rows are under 8% of cycles on 10 of the 11
-  longest PB25/MaxSAT 2024 runs and under 3% on ebay and af-synthesis; only
-  PB15eval autocorr (68%) spends its time there, and there mostly in the sum
-  updates this keeps. **Trigger:** a corpus where counted rows are a large
-  share of the solve (PB with long rows, or cuts that keep many learned
-  rows). Forcing on the spot during the walk saves more but reorders
-  propagation past the queue's levels and needs coefficient-sorted rows
-  first.
+- ~~**Test at enqueue**~~: tried and rejected 2026-11-15 (`NOTEBOOK.md`,
+  "One column walk per fixing"). Rows sorted by decreasing `|a|`, a scan
+  that stops early, and a gate in the column walk that tests the one side a
+  fixing can open. The cheapest form of the test keeps each side's margin
+  and compares it with the row's largest coefficient. On autocorr, the one
+  long run where counted rows dominate, that test passes on all 160 M
+  (fixing, row) visits, so it filters nothing (+16% cycles per iteration).
+  The queue's duplicate check is what keeps that run cheap: it collapses
+  those visits to 31.6 M enqueues. Counting propagation that scans on every
+  passing visit, as RoundingSat's counting mode does, would lose that
+  batching. Sorting the rows costs 14% on PB07 matrix. Code on branch
+  `single-walk` (stashed) and in `experiments/2026-11-15-single-walk/`.
+- **Watched propagation for PB rows — untested.** A test that filters has
+  to compare against the largest *unfixed* coefficient, or visit only the
+  rows where a watched literal is fixed. Watching literals until their
+  coefficients cover the row's margin (the clause family's scheme,
+  generalized) changes which rows a fixing visits rather than what a visit
+  costs. Each watched row would also have to carry its `≤` allowance and
+  slack bounds. Worth it only on a corpus where counted rows dominate,
+  which is autocorr alone among the long runs so far.
 - ~~**Undo by copy more often**~~: done 2026-11-15 (same entry). The restart
   copies the snapshot when the column entries to undo outweigh the rows;
   autocorr −17% cycles per iteration, insurance −5%.

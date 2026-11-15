@@ -65,6 +65,12 @@ Other queues, not repeated here:
   0.32× / 0.83× under cuts; ticks per iteration 0.59× / 0.84× and 0.61× /
   1.02×. Bounds by default 135 up / 76 down on MaxSAT, 52 / 77 on PB25;
   under cuts 71 / 76 and 60 / 70.
+- **One column walk per fixing, 2026-11-15** (`NOTEBOOK.md`, "One column
+  walk per fixing"): rejected. A gate on each side's margin passes on all
+  160 M (fixing, row) visits on autocorr, where the queue's duplicate check
+  collapses them to 31.6 M enqueues; +16% cycles there. Branch
+  `single-walk` (stashed). Watched PB propagation is the untested
+  alternative (`PERF_FINDINGS.md` §8).
 - **Next:** `--knapsack` with watched clauses drops the knapsack level on
   owned clauses without saying so. The replay is the largest remaining cost
   (`PERF_FINDINGS.md` §3).
