@@ -71,6 +71,16 @@ Other queues, not repeated here:
   collapses them to 31.6 M enqueues; +16% cycles there. Branch
   `single-walk` (stashed). Watched PB propagation is the untested
   alternative (`PERF_FINDINGS.md` §8).
+- **Review of the above, 2026-11-15** (`NOTEBOOK.md`, "The single column
+  walk reviewed; the trail that survives a step sized"): the rejection
+  stands, but an exact gate passes on 96% of those visits too, and only 338
+  of 19.5 k enqueued rows per pass are dequeued before the conflict. A PB
+  solver's row propagation can move a few percent outside autocorr. The
+  larger cost is re-deriving the trail: 51–100% of a pass's literals are
+  still forced after the step on ten of eleven long runs (`≥` sides only).
+  Keeping the trail is the direction (`PERF_FINDINGS.md` §3). Probes in
+  worktrees `single-walk-eval` and `main-eval`, uncommitted there; diffs in
+  `experiments/2026-11-15-single-walk-eval/`.
 - **Next:** `--knapsack` with watched clauses drops the knapsack level on
   owned clauses without saying so. The replay is the largest remaining cost
   (`PERF_FINDINGS.md` §3).

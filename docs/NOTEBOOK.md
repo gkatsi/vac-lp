@@ -11356,8 +11356,10 @@ The rbac, insurance and matrix rows run a different number of iterations,
 so part of their change is trajectory. Matrix is +14% with or without the
 gate, so its cost is the sorting.
 
-**Why the gate filters nothing.** Counted on autocorr (temporary
-instrumentation, removed):
+**Why the gate filters nothing.** (The explanation below is corrected in
+the next entry: an exact gate passes as well, the rows are rarely dequeued,
+and the count of scans attributed to RoundingSat does not hold.) Counted on
+autocorr (temporary instrumentation, removed):
 - Fixings visit 160.3 M (fixing, row) pairs. On every one, the margin the
   fixing lowered is below the row's largest coefficient, so the test
   passes.
@@ -11375,3 +11377,141 @@ visits only the rows where a watched literal is fixed. That is untested
 
 **Rejected.** Main is unchanged. The branch is kept as a stash for
 reference.
+
+## The single column walk reviewed; the trail that survives a step sized (2026-11-15)
+
+A second reading of the entry above, and of the wider question it stood for:
+what a propagation engine built as in a PB solver (RoundingSat) would gain
+here. Nothing in the solver was changed. Probes and the profile script:
+`experiments/2026-11-15-single-walk-eval/` (`gate-probe.diff` on branch
+`single-walk`, `survive-probe.diff` and `prof.sh` on 1d62b62b). Twelve of
+the long PB25 / MaxSAT 2024 runs, 2·10^9 ticks. Counts are deterministic.
+The profiles are flat `perf` on CPU 2 with builds running on other cores,
+so shares only.
+
+**The rejection stands; its explanation does not.** The branch keeps the
+row queue and the eager sum updates and adds a test against the row's
+static largest coefficient, so it tests that gate and not a PB solver's
+propagation. On autocorr (3643 iterations):
+
+| per (fixing, row) visit | count | per pass |
+|---|---:|---:|
+| visits | 333.8 M | 91.6 k |
+| the fixed literal is true in a row with no `≤` side | 167.7 M | 46.0 k |
+| pass the static gate | 160.4 M | 44.0 k |
+| pass an exact gate (an unfixed coefficient above the margin, or a violated row) | 153.7 M | 42.2 k |
+| new enqueues | 71.0 M | 19.5 k |
+| rows dequeued | 1.23 M | 338 |
+| scans | 0.48 M | 132 |
+| scans that force a variable | 0.089 M | 24 |
+
+- The largest *unfixed* coefficient does not filter either: 96% of the
+  visits that pass the static gate pass the exact one. The rows are
+  `−k·z + Σ x_i ≥ 0` with `k ≤ 4`, each `x_i` is in about 1700 of them,
+  and `x_i = 0` forces `z = 0` in every one where `z` is unfixed. The
+  visits are real forcings. So neither a cursor into the sorted row nor
+  significant literals would help here.
+- The duplicate check is not what keeps the run cheap. Of 19.5 k rows
+  enqueued in a pass, 338 are dequeued: the conflict is found first, and
+  the rest of the queue is dropped. (The entry above counted 31.6 M
+  enqueues; this probe counts 71.0 M, each side of a row separately. Either
+  way they are not dequeued.)
+- "Up to 160 M scans" for counting as RoundingSat runs it was wrong as a
+  cost: its scan starts at a cursor and reads only coefficients above the
+  slack. The real cost of forcing during the walk is that it carries out
+  those forcings, up to 42 k per pass where the queue reaches 24 forcing
+  scans. Forcing on the spot would probably lose on autocorr for that
+  reason. Not measured.
+- Half of the visits are a literal made true in a row with no `≤` side.
+  They maintain the `≤` margin of a side that does not exist. A `≥` slack
+  with a column list per literal polarity would not make them. That is the
+  one saving a PB solver's counting has on this instance, about half of
+  `on_fix` and `on_unfix`.
+
+**Where the cycles are** (1d62b62b, share of cycles, the default and
+`--cut-mode always`):
+
+| instance | counted rows | watched clauses | counted, cuts | watched, cuts |
+|---|---:|---:|---:|---:|
+| PB15eval autocorr | 56.0% | 4.4% | 40.1% | 5.3% |
+| causal insurance | 13.9% | 53.1% | 14.5% | 44.2% |
+| PB12-NG unif | 8.1% | 26.1% | 8.1% | 22.6% |
+| drmx wolfram80_8 | 6.5% | 38.4% | 4.9% | 29.2% |
+| PB11 opm2 | 5.7% | 56.0% | 0.8% | 2.3% |
+| PB07 matrix_5x3_4 | 4.6% | 60.2% | (5 iterations) | |
+| css-refactoring ebay | 3.9% | 43.4% | 5.6% | 18.6% |
+| PB24 domset hexgrid 430 | 3.5% | 66.1% | 22.7% | 8.9% |
+| relational rc-3 | 2.2% | 39.3% | 1.4% | 29.3% |
+| RBAC 0.5_7 | 1.3% | 33.8% | 2.3% | 28.5% |
+| kemeny 00051-7 | 0.0% | 13.1% | 0.0% | 8.6% |
+
+"Counted rows" is `ConstraintSlack`, `propagate_bounds_side` and
+`Io::push`. The runs are short, so parsing is 4–25% of several; af-synthesis
+50_100_4 converges in 0.26 s and is left out. Under cuts opm2 is 86% in the
+cut code (`CutBuffers::known`, `cuts::placed`, `slack_range`, `saturate`)
+and kemeny 18% in `le_owned_rows`; on kemeny by default the nested-row
+detector is 39%. Neither is propagation.
+
+- Counted rows are under 9% on nine of the eleven by default. Counting or
+  watching general rows as a PB solver does can move a few percent of the
+  solve outside autocorr (2 of 413 PB25 instances) and, under cuts,
+  hexgrid.
+- The clause family is already two watched literals. Its rate is that of a
+  CDCL solver: wolfram makes 20.9 M clause forcings in 1.27 s of run time,
+  parsing included, and insurance 19.6 M in 4.1 s. No multiple is left in
+  the cost of one propagation.
+
+**What a pass re-derives.** `WatchedClauses::replay` and `propagate`
+together are 28–49% of cycles on insurance, wolfram, opm2 and hexgrid, and
+each pass derives the previous trail again (94–99.9% of its literals
+reappear, "Counted rows re-profiled"). The probe asks how much of that was
+still valid. At the start of each pass it walks the previous pass's
+propagated suffix in order. A literal survives if the `≥` side of its
+reason row, read in the original matrix, still forces it from the new base
+(root closure and new seeds) and the earlier survivors.
+
+| instance | suffix literals per pass | survive | lost, clause or other family | lost, `Bound` |
+|---|---:|---:|---:|---:|
+| drmx wolfram80_8 | 21 931 | 100.0% | 0.0% | 0.0% |
+| relational rc-3 | 7 539 | 100.0% | 0.0% | 0.0% |
+| PB12-NG unif | 221 089 | 96.4% | 3.5% | 0.1% |
+| kemeny 00051-7 | 2 580 | 93.4% | 2.1% | 4.4% |
+| RBAC 0.5_7 | 81 668 | 84.5% | 8.6% | 6.9% |
+| causal insurance | 67 226 | 80.4% | 18.9% | 0.7% |
+| css-refactoring ebay | 2 764 | 71.8% | 2.9% | 25.3% |
+| PB07 matrix_5x3_4 | 96 973 | 54.0% | 43.2% | 2.8% |
+| PB11 opm2 | 2 066 | 52.1% | 12.0% | 35.9% |
+| PB15eval autocorr | 55 | 51.3% | 16.0% | 30.9% |
+| PB24 domset hexgrid 430 | 1 838 | 13.3% | 23.8% | 62.8% |
+
+- This is a lower bound. A `≤`-side forcing has kind `Bound` and is counted
+  as lost, since the probe does not read the allowance; so are the literals
+  that depend on one. The `Bound` column is large exactly where the `≤` side
+  forces much (ebay, opm2, hexgrid).
+- On rc-3 the whole suffix survives in 2098 of 2451 passes. On wolfram all
+  but a handful of 21 931 literals do, in every pass.
+- The check reads 2.0–7.0 row entries per literal. That is itself a cost
+  in proportion to the trail, though with no watch lists walked, nothing
+  enqueued and no trail entry written. Retracting only the dependents of
+  what changed would cost in proportion to the change.
+
+**A ceiling for keeping the trail.** Propagation, replay, the queue and the
+trail are 40–77% of cycles on these runs (kemeny 13%). If the surviving
+share of that were free: about 2.3× on wolfram and insurance, 1.5–1.8× on
+rc-3, NG unif, ebay, matrix and opm2, 1.1× on hexgrid. Those are ceilings.
+Retraction is not free, guided replay already re-derives more cheaply than
+the first derivation, and a kept trail changes which conflict is found
+first, hence the bounds.
+
+**Conclusions.**
+- `single-walk` stays rejected.
+- Watched or counted propagation of general rows as in a PB solver is not
+  worth building for the present loop: a few percent outside autocorr, and
+  a likely loss there if it forces during the walk.
+- What a CDCL engine has and this solver lacks is the trail kept across a
+  conflict. `PERF_FINDINGS.md` §3, "retract instead of replaying", now has
+  a size, and the clause family on wolfram and rc-3 is where to try it
+  first.
+- All of this is for the loop that restarts every pass. Under search with
+  backtracking the undo of the running sums weighs differently, and the
+  question should be asked again.

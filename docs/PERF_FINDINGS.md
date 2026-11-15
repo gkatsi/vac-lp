@@ -66,6 +66,16 @@ solver trajectory:
   later. Chronological reuse does not do it: the next pass reproduces the
   old trail *in order* only for 0.4–2.4% of it on wolfram80_8, PB07 matrix
   and causal insurance (53–99.5% on opm2, kemeny and relational rc-3).
+  **Sized 2026-11-15** (`NOTEBOOK.md`, "The single column walk reviewed;
+  the trail that survives a step sized"): counting `≥` sides only, 100% of
+  the previous suffix is still forced after the step on wolfram80_8 and
+  relational rc-3 (the whole suffix in 2098 of 2451 passes on rc-3), 96% on
+  PB12-NG unif, 80–93% on insurance, RBAC and kemeny, 51–72% on ebay,
+  matrix, opm2 and autocorr, 13% on PB24 hexgrid; a lower bound, since
+  `≤`-side forcings are counted as lost. Ceiling if that share of
+  propagation were free: about 2.3× on wolfram and insurance, 1.5–1.8× on
+  five others, 1.1× on hexgrid. Try the clause family on wolfram and rc-3
+  first.
   Needs reasons for every family (tables, nested rows) and changes which
   conflict is found first. Some steps change much (PB12-NG unif: 2113 seed
   changes per restart), so retracting must give way to undoing and
@@ -279,19 +289,23 @@ the closure, hence the bounds, unchanged:
   and compares it with the row's largest coefficient. On autocorr, the one
   long run where counted rows dominate, that test passes on all 160 M
   (fixing, row) visits, so it filters nothing (+16% cycles per iteration).
-  The queue's duplicate check is what keeps that run cheap: it collapses
-  those visits to 31.6 M enqueues. Counting propagation that scans on every
-  passing visit, as RoundingSat's counting mode does, would lose that
-  batching. Sorting the rows costs 14% on PB07 matrix. Code on branch
+  A test against the largest *unfixed* coefficient passes on 96% of them
+  too: the visits are real forcings (`NOTEBOOK.md`, "The single column walk
+  reviewed"). The run is cheap because the conflict is found after 338 of
+  the 19.5 k rows enqueued in a pass are dequeued; forcing during the walk
+  would carry out the forcings the queue never reaches. Sorting the rows
+  costs 14% on PB07 matrix. Code on branch
   `single-walk` (stashed) and in `experiments/2026-11-15-single-walk/`.
-- **Watched propagation for PB rows — untested.** A test that filters has
-  to compare against the largest *unfixed* coefficient, or visit only the
-  rows where a watched literal is fixed. Watching literals until their
-  coefficients cover the row's margin (the clause family's scheme,
-  generalized) changes which rows a fixing visits rather than what a visit
-  costs. Each watched row would also have to carry its `≤` allowance and
-  slack bounds. Worth it only on a corpus where counted rows dominate,
-  which is autocorr alone among the long runs so far.
+- **Watched or one-sided counted propagation for PB rows — parked, with a
+  trigger.** Reviewed 2026-11-15 (same entry): counted rows are under 9% of
+  cycles on nine of eleven long runs by default (autocorr 56%, insurance
+  14%; hexgrid 23% under cuts), so a PB solver's row propagation can move a
+  few percent. On autocorr the rows are `−k·z + Σ x_i ≥ 0`, which a watched
+  scheme must watch in full. What would save there is a `≥` slack with a
+  column list per literal polarity: half of the visits are a literal made
+  true in a row with no `≤` side. Each such row would still have to carry
+  its `≤` allowance and slack bounds when it has them. **Trigger:** a
+  corpus where counted rows dominate, or search with backtracking.
 - ~~**Undo by copy more often**~~: done 2026-11-15 (same entry). The restart
   copies the snapshot when the column entries to undo outweigh the rows;
   autocorr −17% cycles per iteration, insurance −5%.
