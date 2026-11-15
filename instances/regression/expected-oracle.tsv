@@ -9,11 +9,13 @@
 # more time per simplex iteration (the dual ratio test leads the profile), and
 # 3e9 ticks took 450-600 s, near the 900 s guard. 1.5e9 takes ~55 s and still
 # makes 3 oracle steps.
-ba-rdc4-fibo.lp.xz	budget-exhausted	-333675953434521	4294967296	--oracle-directions --tick-budget 1500000000
-domset-mw19-18.lp.xz	VAC-consistent	8660019283321113559	72057594037927936	--oracle-directions --tick-budget 3000000000
-domset-mw19-19.lp.xz	VAC-consistent	274140466223879727	2251799813685248	--oracle-directions --tick-budget 3000000000
+# Re-pinned 2026-11-15 for retraction as the default: 6 rows moved, every
+# row VeriPB-verified (docs/NOTEBOOK.md, "Retracting instead of replaying").
+ba-rdc4-fibo.lp.xz	budget-exhausted	-1330741791170939	17179869184	--oracle-directions --tick-budget 1500000000
+domset-mw19-18.lp.xz	VAC-consistent	8813372122844181999	72057594037927936	--oracle-directions --tick-budget 3000000000
+domset-mw19-19.lp.xz	VAC-consistent	9083217909514226019	72057594037927936	--oracle-directions --tick-budget 3000000000
 n3div36.lp.xz	VAC-consistent	2304619106271447	4398046511104	--oracle-directions --tick-budget 3000000000
-pb06-30-30-4.5.lp.xz	VAC-consistent	4	1	--oracle-directions --tick-budget 3000000000
-pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6253711325	8388608	--oracle-directions --tick-budget 3000000000
-pebbling-layeredfan-r22.lp.xz	VAC-consistent	952860935	524288	--oracle-directions --tick-budget 3000000000
+pb06-30-30-4.5.lp.xz	VAC-consistent	6640975	2097152	--oracle-directions --tick-budget 3000000000
+pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	5573923095	8388608	--oracle-directions --tick-budget 3000000000
+pebbling-layeredfan-r22.lp.xz	VAC-consistent	8065388235	4194304	--oracle-directions --tick-budget 3000000000
 very-long-running.lp.xz	VAC-consistent	30566	1	--oracle-directions --tick-budget 3000000000

@@ -66,8 +66,9 @@ Other queues, not repeated here:
   1.02×. Bounds by default 135 up / 76 down on MaxSAT, 52 / 77 on PB25;
   under cuts 71 / 76 and 60 / 70.
 - **One column walk per fixing, 2026-11-15** (`NOTEBOOK.md`, "One column
-  walk per fixing"): rejected. A gate on each side's margin passes on all
-  160 M (fixing, row) visits on autocorr, where the queue's duplicate check
+  walk per fixing"): rejected. A gate on each side's margin passes on 160.4 M
+  of the 166.1 M (fixing, row) visits that can open a side on autocorr
+  (333.8 M visits in all), where the queue's duplicate check
   collapses them to 31.6 M enqueues; +16% cycles there. Branch
   `single-walk` (stashed). Watched PB propagation is the untested
   alternative (`PERF_FINDINGS.md` §8).
@@ -78,12 +79,29 @@ Other queues, not repeated here:
   solver's row propagation can move a few percent outside autocorr. The
   larger cost is re-deriving the trail: 51–100% of a pass's literals are
   still forced after the step on ten of eleven long runs (`≥` sides only).
-  Keeping the trail is the direction (`PERF_FINDINGS.md` §3). Probes in
+  Keeping the trail is the direction (now built: "Retraction" below). Probes in
   worktrees `single-walk-eval` and `main-eval`, uncommitted there; diffs in
   `experiments/2026-11-15-single-walk-eval/`.
 - **Next:** `--knapsack` with watched clauses drops the knapsack level on
-  owned clauses without saying so. The replay is the largest remaining cost
-  (`PERF_FINDINGS.md` §3).
+  owned clauses without saying so.
+
+### Retraction (keeping the trail across a step)
+- **Status:** the default since 2026-11-15 (`--no-retract` turns it off;
+  `NOTEBOOK.md`, "Retracting instead of replaying"). On PB25 + MaxSAT 2024,
+  0.74× wall time per iteration, and bounds about even (135 up, 154 down).
+  Where a bound moves, the move depends on the order in which conflicts are
+  found: shuffled instances flip its sign. VeriPB verified 326 runs.
+- **Open:**
+  - Tables cannot undo out of order, so every WCSP pass falls back
+    (`PERF_FINDINGS.md` §3).
+  - Explained propagations (nested rows, table support rules) always come
+    off. Their dependencies could be computed lazily, through `explain()` at
+    sweep time, instead of being recorded.
+  - An abandoned guard sweep has no backoff and is not counted separately.
+  - On WCSP, where every pass falls back, ticks still differ by about 10^4
+    in 3·10^10 on three instances. Unexplained.
+  - `clause_begin_kept_pass` is an 11 ms uncharged gap (the queue drain).
+  - Instances over 5 MB were never shuffled.
 
 ### The interior step rule under cuts
 - **Status:** measured, open (2026-11-14). Near is the default again; under

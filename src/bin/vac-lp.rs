@@ -17,7 +17,7 @@
 //!   --knapsack             Run the knapsack LP step of propagation (off by default)
 //!   --no-knapsack          Propagate bound consistency only (the default)
 //!   --no-replay            Do not replay the previous iteration's productive propagations
-//!   --retract              Keep the trail across a step; retract what it invalidates
+//!   --no-retract           Ablation: roll back to the seeds and replay after every step, not retract
 //!   --no-quiet-rows        Schedule every row every pass, quiet or not
 //!   --queue-seed <n>       Seed of the varied queue order, shuffled within each level (default 1)
 //!   --no-queue-seed        Keep the default queue order in every pass
@@ -634,7 +634,7 @@ fn main() {
     let mut cut_minimize = vac_lp::cuts::ClauseMinimization::Off;
     let mut learned_last = true;
     let mut replay = true;
-    let mut retract = false;
+    let mut retract = true;
     let mut quiet_rows = true;
     let mut table_propagation = true;
     let mut watched_clauses = true;
@@ -777,6 +777,9 @@ fn main() {
             }
             "--retract" => {
                 retract = true;
+            }
+            "--no-retract" => {
+                retract = false;
             }
             "--no-quiet-rows" => {
                 quiet_rows = false;
@@ -1306,7 +1309,7 @@ fn main() {
                 "  --no-replay           Do not replay the previous iteration's productive propagations"
             );
             eprintln!(
-                "  --retract             Keep the trail across a step; retract what it invalidates"
+                "  --no-retract          Roll back to the seeds and replay after every step, not retract"
             );
             eprintln!("  --no-quiet-rows       Schedule every row every pass, quiet or not");
             eprintln!(

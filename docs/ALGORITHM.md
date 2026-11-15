@@ -630,6 +630,38 @@ iteration then propagates from the queues alone. The fixpoint of each
 propagation is the same, but the order it is reached in, and so the conflict
 found and the trajectory, can differ.
 
+**Retraction.** By default a step does not roll the trail back to the seeds.
+The previous pass's trail is kept, and only the propagations the step may have
+invalidated are taken off it. A propagation is invalidated when its variable's
+seed changed, or when its reason row holds a changed seed or a retracted
+variable, or had its `≤` allowance changed. Otherwise every entry of the row
+fixed before it is still fixed to the same value under the same allowance, and
+the row still forces it. The rest of the suffix stays on the trail, and the
+pass starts from it: each family is told which literals were retracted and
+rechecks what watched them (`begin_kept_pass`). A propagation that its family
+explains itself (`explained(rule)` true) has no single reason row, and it is
+always retracted.
+
+Retraction falls back to the rollback and guided replay in four cases:
+- a family that cannot undo out of order is present (tables, and the knapsack
+  level);
+- the base is rebuilt (a θ change);
+- every allowance moved at once;
+- a slack bound is on the trail.
+
+It also falls back when retracting would cost more than replaying. The suffix
+is classified before anything changes, by a read-only sweep that estimates the
+ticks retracting and rechecking would take. The sweep stops as soon as the
+estimate passes a moving average of what recent passes from the base cost, and
+the step then rolls back. An abandoned sweep therefore costs less than the
+replay it gave way to.
+
+A pass without a conflict reaches the same fixpoint either way. A kept trail
+finds conflicts in a different order, though, and so often a different one.
+Bounds move in both directions as a result
+(docs/NOTEBOOK.md, "Retracting instead of replaying"). `--no-retract`
+(`Solver::set_retract`) turns retraction off, as an ablation.
+
 ### 7.4 Propagators and the Queue
 
 A propagator *instance* (`PropId`) is one filtering algorithm on one

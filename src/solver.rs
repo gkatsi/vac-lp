@@ -808,7 +808,7 @@ impl Solver {
             learned_entries: Vec::new(),
             proof_tracer: None,
             replay: true,
-            retract: false,
+            retract: true,
             quiet_rows: true,
             queue_seed: Some(crate::vac::DEFAULT_QUEUE_SEED),
             queue_random_pick: false,
@@ -937,7 +937,7 @@ impl Solver {
             learned_entries: Vec::new(),
             proof_tracer: None,
             replay: true,
-            retract: false,
+            retract: true,
             quiet_rows: true,
             queue_seed: Some(crate::vac::DEFAULT_QUEUE_SEED),
             queue_random_pick: false,
@@ -2315,7 +2315,8 @@ impl Solver {
     }
 
     /// Keep the trail across a step and retract only what the step
-    /// invalidates (*Experimental*, default off). Measurement switch.
+    /// invalidates (default on). Off, every step rolls back to the seeds and
+    /// replays (*Ablation*).
     pub fn set_retract(&mut self, enabled: bool) {
         self.retract = enabled;
     }

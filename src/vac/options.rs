@@ -189,8 +189,8 @@ pub struct PropagationOptions {
     /// the seeds and replaying. Falls back to the rollback whenever a family
     /// that cannot retract is present or the base is rebuilt.
     ///
-    /// *Experimental*, off by default (`--retract`). docs/NOTEBOOK.md,
-    /// "Retracting instead of replaying".
+    /// *Ablation*: `--no-retract`. docs/NOTEBOOK.md, "Retracting instead of
+    /// replaying"; retained.
     pub retract: bool,
     /// When integer conflict analysis learns cutting planes (§9.5).
     ///
@@ -270,7 +270,7 @@ impl Default for PropagationOptions {
         Self {
             knapsack: false,
             replay: true,
-            retract: false,
+            retract: true,
             cuts: CutMode::Off,
             linear_cuts: true,
             cut_minimize: ClauseMinimization::Off,

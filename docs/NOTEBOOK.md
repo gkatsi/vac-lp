@@ -11515,3 +11515,173 @@ first, hence the bounds.
 - All of this is for the loop that restarts every pass. Under search with
   backtracking the undo of the running sums weighs differently, and the
   question should be asked again.
+
+## Retracting instead of replaying (2026-11-15) — retained, the default
+
+A step no longer rolls the trail back to the seeds and replays it. The
+previous pass's trail is kept, and only the propagations the step may have
+invalidated come off: those whose variable's seed changed, and those whose
+reason row holds a changed seed or a retracted variable, or had its `≤`
+allowance changed. The pass then starts from that trail, and each family
+rechecks what watched a retracted literal (`begin_kept_pass`). Propagations a
+family explains itself (nested rows, table support rules) have no single
+reason row and always come off. A pass falls back to the rollback and guided
+replay when a family that cannot undo out of order is present (tables, the
+knapsack level), when the base is rebuilt, when every allowance moved at once,
+or when a slack bound is on the trail. `--no-retract` is the ablation.
+`ALGORITHM.md` §7.3. Scripts: `experiments/2026-11-15-retract/` (first run),
+`2026-11-15-retract-guard/` (guard, shuffles, VeriPB, WCSP),
+`2026-11-15-retract-default/` (the final build).
+
+**First run, without a guard.** PB25 OPT-LIN and MaxSAT 2024 (923), 3·10^10
+ticks, against the replay: bounds 128 higher, 189 lower; wall time per
+iteration 0.889× (geometric mean). Two problems: some passes cost much more
+than a replay, and bounds drifted down.
+
+**The cost guard.** Before anything changes, a read-only sweep classifies the
+suffix and estimates the ticks that retracting and rechecking would take. It
+stops once the estimate passes a moving average of the ticks of recent passes
+from the base, and the step rolls back instead. The waste on an abandoned
+sweep is the sweep and taint work done, never the recheck it priced, so an
+abandoned pass costs under twice a replay, and that only where the recheck is
+cheap. On rna k100-14-38 the overhead of abandoned sweeps is about 1% of ticks
+(4.70·10^8 against 4.65·10^8). Abandoned sweeps are not counted separately.
+
+**The drift is the order of conflicts, not stale state.** On maxcut nvert_90,
+kept passes are complete (a temporary check found no stale entries) and both
+runs end at genuine θ = 1 fixpoints. The default makes 263 steps there at
+0.97 bound per step, retraction 162 at 0.75. In a kept pass the `≤` start
+check runs before the retracted entries are derived again, so a different
+conflict is found first: row 9019's literal on variable 165 is derived again
+through clause 10257 in the default, not through its old reason 10256.
+Orderings of a kept pass on maxcut (default −2191.4):
+
+| variant | order | bound |
+|---|---|---:|
+| A (kept) | start check first | −2224.7 |
+| B | recheck first | −2257.7 |
+| C | falsified clauses held back | −2228.4 |
+| D | A, then the retracted entries replayed through their reasons | −2220.2 |
+
+D on the whole corpus against A: 119 higher, 106 lower, wall time per
+iteration 0.999×. Rejected.
+
+**Shuffles: luck, not a systematic loss.** 60 instances under 5 MB
+(`shuffle-sample.txt`), each in its original order and in two random orders
+(`shuffle_lp.py`: rows, terms and variable names permuted), retraction
+against replay:
+
+| order | bound higher / lower / equal | integer bound higher / lower |
+|---|---|---|
+| original | 15 / 5 / 40 | 10 / 4 |
+| shuffle 1 | 8 / 12 / 40 | 5 / 8 |
+| shuffle 2 | 9 / 10 / 41 | 7 / 6 |
+
+The sign of the difference agrees between the original order and a shuffle
+in 21 cases and is opposite in 14. Which way a bound moves depends on the
+order. Neither propagation order has an advantage.
+
+**With the guard** (run `retract-guard-20261115-190139`), retraction against
+replay:
+
+| | bounds h/l/e | integer h/l | ticks (converged) | time (converged) | iterations | ticks/it | time at = bound | total time | s/it |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| all 923 | 140/146/637 | 95/105 | 0.890 | 0.906 | 1.077 | 0.784 | 0.866 | 0.936 | 0.723 |
+
+Wall time per iteration is 0.776× on MaxSAT 2024 and 0.640× on PB25. 284 k of
+365 k eligible passes retracted; the 81 k fallbacks are all for cost, across
+436 instances; 567 instances retract at least once. Of 163 runs long enough
+to time, 134 are faster per iteration; the slower ones are short runs.
+
+**Soundness.** VeriPB on 326 runs (job 3362514): the 286 instances where
+retraction's bound differs from the replay's, and 40 random instances that
+retract. All VERIFIED, each at least the ceiling of the claimed bound.
+
+**WCSP** (`evalgm`, 168 instances, run `retract-wcsp-20261115-201352`). Tables
+cannot undo out of order, so every eligible pass falls back (55 042, cause
+`family`). Bounds are identical. Ticks are identical on 165 and differ by a
+few 10^4 in 3·10^10 on graph11, graph13 and scen07, so the fallback is not
+quite free. Unexplained. Under `--cut-mode always`: bounds identical, ticks
+differ on 4, fallbacks 46 715 (closure 44 266, family 2 449). graph11_r times
+out under cuts with and without retraction.
+
+**Ticks.** `vac-calibrate` on nine instances (`target/calib-set.txt`):
+- Retraction constants: `RETRACT_SWEEP_ALPHA` and `RETRACT_KEEP_ALPHA` went
+  from 4 to 1. The `retract` region went from 1.20 to 2.15 ns/tick (average
+  2.72), and its spread over five instances from 3.7× to 2.3×.
+- What clauses read on a retraction is now charged where it happens
+  (`charge_retracted`), not at the next pass.
+- The `≤` start check now prices heap pops apart (`CLAUSE_LE_QUEUED_ALPHA` = 9,
+  fitted at 19.2 ns per clause). `CLAUSE_LE_ALPHA` went from 2 to 6 (14.7 ns
+  per literal) and `CLAUSE_LE_CANDIDATE_ALPHA` from 4 to 5 (10.6 ns per entry).
+  The `clause_le` region went from 7.37 to 2.40 ns/tick by default (R² 0.88 to
+  0.91, spread 2.9× to 2.2×). ebay's `clause_le` against its own average went
+  from 3.0× to 1.13×.
+- Wolfram still read `clause_le` at 10.3× its own average by default. Its start
+  check walks the propagation queue, about 17 400 literals a pass after the
+  replay, and looks up each one's `≤` list, nearly all empty. Only the entries
+  read were charged. That walk is now priced (`CLAUSE_LE_SEED_ALPHA` = 2,
+  about 3.4 ns per literal under tracing). Committed with the rest as
+  a9b5ead0.
+- `clause_begin_kept_pass` is an 11 ms uncharged gap (the queue drain).
+
+**Rejected: start-check candidates from the index instead of the queue.**
+When the index holds fewer literals than the queue (about 990 against 18 400
+on wolfram), the start check can take the indexed literals made true since
+the base instead of walking the queue. The candidates are the same: a
+temporary assert held on 80 corpus instances, over 4 651 passes by default
+and 517 with retraction. Cycles (P-core counter, CPU 2, median of 5,
+interleaved), converged runs:
+
+| instance | default | retraction |
+|---|---:|---:|
+| wolfram72_0 | −0.6% | −0.1% |
+| RBAC role_domino 0.4_1 | −0.2% | +0.9% |
+| rna k100-44-65 | +0.0% | +0.5% |
+| correlation clustering Protein2 N120 | +0.6% | +0.5% |
+| mancoosi i4000 | +0.2% | +0.5% |
+
+All but wolfram's default are inside the run-to-run spread (1–6%). On
+wolfram's first 2·10^9 ticks the saving is 23 µs per pass (4.27 M to 4.16 M
+cycles per iteration). Under tracing it read 44 µs, since the calibration
+traces inflate it. With retraction the start check rarely walks a long queue.
+Not worth its code; the patch is
+`experiments/2026-11-15-retract-default/le-seed-from-index.patch` (on a9b5ead0).
+
+**The final build** (retraction the default, run
+`retract-default-20261115-221912`, a9b5ead0 plus the default flip), 3·10^10
+ticks. Both configurations were rerun, since the tick constants changed;
+the new default (t) against `--no-retract` (r):
+
+| | bounds h/l/e | integer h/l | ticks (converged) | time (converged) | iterations | ticks/it | time at = bound | total time | s/it |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| MaxSAT 2024 (509) | 66/84/359 | 36/56 | 0.865 | 0.925 | 1.039 | 0.792 | 0.877 | 0.949 | 0.774 |
+| PB25 (413) | 69/69/275 | 52/52 | 0.863 | 0.879 | 1.124 | 0.703 | 0.842 | 0.732 | 0.671 |
+| all (922) | 135/153/634 | 88/108 | 0.864 | 0.910 | 1.072 | 0.756 | 0.872 | 0.895 | 0.735 |
+
+- causal_Diabetes_8_1000 is missing from the table. The deploy script gave
+  the instance 360 s, where three runs at 240 s need 720 s, so t was killed
+  after the warm-up and r. Run locally at the same budget, t ends at 8.29·10^6
+  against r's 9.01·10^6: one more lower bound.
+- 278 k of 346 k eligible passes retracted. The 69 k fallbacks are all for
+  cost, on 424 instances; 568 instances retract at least once.
+- Of the moved bounds, 22 rose by more than 5% and 15 fell by more than 5%.
+  The median change is −0.003%.
+  - Largest rises: dobutsu-shogi-master 512 → 1086, Charlotte-mini-24-2
+    8730 → 16 909, and the PB06-30 family by 55–60%.
+  - Largest falls: the opm2 instances (PB24 z7-s2 and PB11 z9-s14) by
+    about 30%, causal Horse by 20%, a layered-fan pebbling instance by 20%,
+    and causal Mildew by 16%.
+- Agrees with the guard run: there, bounds 140/146 and 0.723 s/it.
+
+The regression manifests were re-pinned: 16 dyadic rows (8 up, 8 down), 17
+rational rows (10 up, 7 down) and 6 oracle rows (4 up, 2 down) moved, and
+the rational `ept-overflow.lp` fixture went from 22 952 to 22 633. Every
+moved row is VeriPB-verified. The `--knapsack` rows fall back to the replay
+and do not move.
+
+**Open.** Tables cannot take part: they would need out-of-order undo.
+Explained propagations could be kept if their dependencies were computed
+lazily, through `explain()` at sweep time, rather than recorded eagerly.
+Abandoned sweeps have no backoff. The tick differences on WCSP fallbacks are
+unexplained. `clause_begin_kept_pass` is uncharged.

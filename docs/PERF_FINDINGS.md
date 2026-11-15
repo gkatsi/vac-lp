@@ -54,33 +54,12 @@ solver trajectory:
   `alpha < 1`;
 - tune the dyadic exponent cap adaptively (bound quality is not monotone in step
   granularity).
-- **retract instead of replaying** (sized 2026-11-15, `NOTEBOOK.md`, "Counted
-  rows re-profiled; the restart's undo chosen by columns"): each pass
-  re-derives nearly the whole previous trail (94–99.9% of its literals
-  reappear on ten long PB25/MaxSAT 2024 runs), at about the cost of the first
-  derivation (`WatchedClauses::replay` 7–23% of cycles). Keeping the trail
-  across a step and retracting only the literals that depend on a removed or
-  flipped seed, or on a `≤` side whose allowance shrank, would cost in
-  proportion to the change: walk the columns of each retracted literal and
-  retract the literals whose reason is one of those rows and that came
-  later. Chronological reuse does not do it: the next pass reproduces the
-  old trail *in order* only for 0.4–2.4% of it on wolfram80_8, PB07 matrix
-  and causal insurance (53–99.5% on opm2, kemeny and relational rc-3).
-  **Sized 2026-11-15** (`NOTEBOOK.md`, "The single column walk reviewed;
-  the trail that survives a step sized"): counting `≥` sides only, 100% of
-  the previous suffix is still forced after the step on wolfram80_8 and
-  relational rc-3 (the whole suffix in 2098 of 2451 passes on rc-3), 96% on
-  PB12-NG unif, 80–93% on insurance, RBAC and kemeny, 51–72% on ebay,
-  matrix, opm2 and autocorr, 13% on PB24 hexgrid; a lower bound, since
-  `≤`-side forcings are counted as lost. Ceiling if that share of
-  propagation were free: about 2.3× on wolfram and insurance, 1.5–1.8× on
-  five others, 1.1× on hexgrid. Try the clause family on wolfram and rc-3
-  first.
-  Needs reasons for every family (tables, nested rows) and changes which
-  conflict is found first. Some steps change much (PB12-NG unif: 2113 seed
-  changes per restart), so retracting must give way to undoing and
-  replaying past a calibrated share of the trail, priced like the restart's
-  choice between undoing and copying.
+- out-of-order undo for the table family, so that WCSP passes can keep the
+  trail too. Retraction is the default since 2026-11-15 (`NOTEBOOK.md`,
+  "Retracting instead of replaying"), but every eligible pass on `evalgm`
+  falls back for want of it (55 042 of 55 042 on 168 instances). Measure
+  first how much of a WCSP pass a kept trail would leave standing, as the
+  survival probe did for clauses;
 - θ divisor 8 instead of 2 (`--theta-divisor 8`): on MSE18 ×0.93 wall time,
   bounds neutral (a different fixpoint, NOTEBOOK.md 2026-10-14). Measure on
   PB25, the RoundingSat dumps and evalgm before changing the default.
@@ -287,8 +266,9 @@ the closure, hence the bounds, unchanged:
   that stops early, and a gate in the column walk that tests the one side a
   fixing can open. The cheapest form of the test keeps each side's margin
   and compares it with the row's largest coefficient. On autocorr, the one
-  long run where counted rows dominate, that test passes on all 160 M
-  (fixing, row) visits, so it filters nothing (+16% cycles per iteration).
+  long run where counted rows dominate, that test passes on 160.4 M of the
+  166.1 M (fixing, row) visits that can open a side (333.8 M visits in
+  all), so it filters almost nothing (+16% cycles per iteration).
   A test against the largest *unfixed* coefficient passes on 96% of them
   too: the visits are real forcings (`NOTEBOOK.md`, "The single column walk
   reviewed"). The run is cheap because the conflict is found after 338 of
