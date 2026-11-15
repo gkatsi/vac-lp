@@ -59,9 +59,15 @@ Other queues, not repeated here:
   previous trail, but keeps its order only briefly where the trail is long;
   retracting the dependents of what a step changed is recorded as a
   direction (`PERF_FINDINGS.md` §3).
-- **Next:** rerun PB25 and MaxSAT 2024 on the committed code (only MSE18
-  was rerun). Also: `--knapsack` with watched clauses drops the knapsack
-  level on owned clauses without saying so.
+- **Rerun on the committed code, 2026-11-15** (`NOTEBOOK.md`, "Watched
+  clauses against counted rows, rerun on the committed code"): summed time
+  over converged pairs 0.26× on MaxSAT 2024 and 0.57× on PB25 by default,
+  0.32× / 0.83× under cuts; ticks per iteration 0.59× / 0.84× and 0.61× /
+  1.02×. Bounds by default 135 up / 76 down on MaxSAT, 52 / 77 on PB25;
+  under cuts 71 / 76 and 60 / 70.
+- **Next:** `--knapsack` with watched clauses drops the knapsack level on
+  owned clauses without saying so. The replay is the largest remaining cost
+  (`PERF_FINDINGS.md` §3).
 
 ### The interior step rule under cuts
 - **Status:** measured, open (2026-11-14). Near is the default again; under

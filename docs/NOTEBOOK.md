@@ -11255,3 +11255,45 @@ change and keeping the rest would save little there; keeping the trail and
 retracting the dependents of what changed would save most of the replay.
 Recorded in `PERF_FINDINGS.md` §3.
 
+
+## Watched clauses against counted rows, rerun on the committed code (2026-11-15)
+
+PB25 OPT-LIN (413) and MaxSAT 2024 (510) at 4184df25 (calibrated `CLAUSE_*`,
+the cut fixes, the `≤` index kept across passes, the restart's undo chosen
+by columns): watched clauses (the default) against `--no-watched-clauses`,
+by default and under `--cut-mode always`, 3·10^10 ticks or 240 s each, one
+node type, after a warm-up. Job 3359417, `wrerun-20261115-135443-4184df25`;
+`experiments/2026-11-15-watched-rerun` (`analyze.py`, `summary.txt`). All
+3692 runs exited normally.
+
+Bounds as higher / lower watched (integer bound in brackets); ratios
+watched / counted; time sum over pairs that both converge; geometric
+means of wall time over converged pairs of at least 0.5 s (all, and at
+equal bounds) and of ticks per iteration over all pairs:
+
+| corpus | mode | higher | lower | same | time, sum | time, geo. | time, geo. at equal bounds | ticks/iteration |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| MaxSAT 2024 | default | 135 (86) | 76 (47) | 299 | 0.26× | 0.43× | 0.65× | 0.59× |
+| PB25 | default | 52 (31) | 77 (56) | 284 | 0.57× | 0.62× | 0.92× | 0.84× |
+| MaxSAT 2024 | cuts | 71 (68) | 76 (73) | 363 | 0.32× | 0.55× | 0.75× | 0.61× |
+| PB25 | cuts | 60 (50) | 70 (60) | 283 | 0.83× | 0.85× | 0.92× | 1.02× |
+
+By default the picture is that of the first sweep (0.26× / 0.58× summed
+time, "Watched clauses"): calibration and the later changes left it in
+place. Under cuts the MaxSAT gain is larger than first measured, and PB25
+is near even per iteration. Budget-ended runs, watched / counted: 6 / 8
+(MaxSAT) and 2 / 3 (PB25) by default, 6 / 12 and 7 / 6 under cuts.
+
+Summed over every pair, budget-ended runs included, PB25 under cuts reads
+1.19× (wall time). That comes from trajectory, not speed: PB24 domset
+hexgrid ncols 430 converges in 14 s and 12 392 iterations counted, and runs
+to the budget at 37 364 iterations watched (bound 1987.22 → 1990.22);
+dobutsu-shogi-master reaches the budget in both, at a higher bound watched
+(3567 → 4853). The largest single moves by default are of the same kind in
+both directions: causal n6_i2_N500 runs to the budget watched (215 s against
+41 s, lower bound) while causal Water, hailfinder and Horse run to the budget
+counted (141–156 s against 20–37 s); PB07 matrix_5x3_4 converges in 13 s
+counted and runs 198 s to the budget watched, with a bound of 10.3875
+against 10.3848.
+
+**Retained:** watched clauses stay the default under both modes.
