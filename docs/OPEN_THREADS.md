@@ -397,8 +397,8 @@ Other queues, not repeated here:
   leaves unresolved on PB25 and 85 % on MaxSAT 2024, and need at most 249
   literals on an instance, so each literal is a column with two defining
   rows (`NOTEBOOK.md`, "Slack terms that division cannot handle, by corpus").
-- **Also open:** the Grid loss from slack forms on learned rows; how the
-  literal's fixing inside a θ level is priced.
+- **Also open:** the Grid loss from slack forms on learned rows. The pricing
+  of the literal (a multiplier on its defining row) is argued on paper only.
 - **Evidence:** `SLACK_VARIABLES_PLAN.md`.
 
 ### Early stop on the distance to the next integer

@@ -220,13 +220,16 @@ is virtual in 99 % and 85 % of the entries left unresolved (NOTEBOOK.md,
 `ℓ` is a 0/1 column of the model, created when an analysis first divides on
 that slack at that bound, with two rows that define it:
 
-`ŝ ≤ u + (U−u)·ℓ`  and  `ŝ ≥ (u+1)·ℓ`.
+`ŝ ≤ u + (U−u)·ℓ`  and  `ŝ ≥ (u+1)·ℓ`,
+
+and an ordering row to each neighbouring literal of the same slack.
 
 - With `ŝ` written as `a·x − b`, both are rows over `x` and `ℓ`. They need no
   slack column and no special propagator, so this part does not wait for the
   slack columns.
-- Inside the θ level `ℓ` is virtually fixed to 0, as the virtual bound it
-  stands for, and analysis treats it as a seed.
+- Inside the θ level `ℓ` is virtually fixed to 0 by the ordinary rule, on its
+  reduced cost ("Pricing the literal" below), and analysis treats it as a
+  seed.
 - Thresholds come only from virtual bounds, and `u` depends only on θ. So a
   slack gets at most one literal per θ level, and only where an analysis
   divides on it. Measured: at most 249 literals on an instance, median 15
@@ -237,6 +240,42 @@ that slack at that bound, with two rows that define it:
 - A learned row containing `ℓ` need not be violated in the LP under the
   virtual bound. It acts through propagation in the pass that follows, as a
   learned row that read a virtual bound does today.
+
+**Pricing the literal.** Write `ℓ_t = [ŝ ≥ t]`, with its rows
+(A) `ŝ ≥ t·ℓ_t` and (B) `ŝ ≤ (t−1) + (U−t+1)·ℓ_t`. The coefficient `t` in (A)
+stands for the `t` units below the threshold, so no unary decomposition of
+the slack is needed: a slack of any range costs two rows per literal it
+actually gets.
+
+A multiplier `λ` on (A) lowers `rc(ŝ)` by `λ` and gives `ℓ_t` the reduced cost
+`t·λ`. Its right-hand side is 0, so the bound does not change. With slack
+columns this is setting the multiplier of (A); today, where the reduced cost
+of the slack is its row's multiplier and (A) is written over `x`, the same
+step takes `λ` off row `i`.
+
+A slack has one virtual bound `ŝ ≤ u` at a time, so one literal carries the
+cost:
+
+- The lowest existing literal with `t ≥ u+1` gets `λ = θ/t`, the least that
+  fixes it, and the rest stays on the slack. When `t = u+1` that is nearly all
+  of `rc(ŝ)`, and `ŝ ≤ u` then follows from (B) by propagation, with `ℓ_t = 0`
+  as its reason.
+- A higher literal is 0 through the ordering row `ℓ_t′ ≤ ℓ_t` between
+  neighbouring thresholds of the slack, as a propagation. The ordering rows
+  carry no multiplier.
+- A lower literal keeps reduced cost 0 and stays unfixed: reaching it costs
+  less than θ. A learned row that needs it at 0 is not in conflict at this
+  level, which is right, since it was derived under a tighter bound.
+- When no literal sits at `u+1` and the lowest above it is much higher, the
+  slack keeps almost all of its reduced cost and its own virtual bound, which
+  `λ = θ/t` can loosen by a unit. With slack columns no multiplier is needed
+  there: (A) reads `ŝ ≤ u` and propagates `ℓ_t = 0`.
+- Where the slack has no literal at or above its bound, nothing changes: the
+  virtual bound is a seed, as today.
+
+The multipliers are set when the level's virtual bounds are, and reset when
+the bound moves; both leave the bound unchanged. This is an argument on
+paper, to be checked on instances in stage V.
 
 Constraint programming solvers usually keep such a literal implicit, as a
 view of the variable's bounds, to keep the number of variables down. The
@@ -291,7 +330,8 @@ M. Done: the measurement above.
 
 V. **Virtual-bound literals** as columns with their two defining rows,
    written over `x`. The reason's term on a virtually bounded slack is
-   replaced by the literal before the division. Accepted when the entries
+   replaced by the literal before the division, and the literal at a level's
+   virtual bound is priced through its defining row. Accepted when the entries
    left unresolved are those whose bounds all have a reason, lost conflicts
    stay 0, the debug soak is clean and VeriPB accepts the moved instances.
    Bounds move both ways and are not the criterion. With cuts off nothing
@@ -317,11 +357,6 @@ E. (Later.) General integer variables in the model, on G's dual side.
 ## Open questions
 
 - Knapsack fixing and F∅IC on a row with integer terms.
-- How the virtual fixing of a virtual-bound literal is priced. A candidate:
-  the row `ŝ ≥ (u+1)·ℓ` takes row `i`'s multiplier `p`, which leaves the bound
-  and every other reduced cost unchanged and gives `ℓ` the reduced cost
-  `(u+1)·p ≥ θ`, so that the ordinary rule fixes it. To check: several
-  literals of one slack across θ levels.
 - Whether a negative reduced cost on a slack column is ever worth taking:
   its upper bound `U_i` is implied by its row, so it adds nothing at the LP
   optimum.
