@@ -382,20 +382,23 @@ Other queues, not repeated here:
 - **Still to measure:** the MaxSAT/PB grid (no tables, so it checks only
   1dc1a763's effect there).
 
-### Slack variables, stage F
-- **Status:** planned, paused (2026-10-10).
-- **Goal:** division without losing propagation.
-- **Where:** the plan edits are uncommitted in the `integer-variables`
-  worktree.
-- **Also open:** the Grid loss from slack forms on learned rows.
-- **Possible simplification:** with slacks as integer variables, a change to
-  a slack's bound would be a literal on the trail with its own reason.
-  Cutting-planes analysis could then resolve on it, so `cuts.rs` would no
-  longer have to evaluate slack bounds at a past trail position, or find the
-  row literal that tightened one and substitute the row there. This holds
-  only if every bound a row's literals imply is pushed to the trail, which the
-  stage F principle (the trail holds only what rows did) rules out today; it
-  costs trail entries.
+### Slack variables: to the final state
+- **Status:** planned to the final state and measured (2026-11-16), on
+  branch `integer-variables`; next is stage V, the literal for a bound that
+  holds only inside a θ level.
+- **Goal:** slacks as integer columns of the matrix, every bound change a
+  trail entry with a reason, division without losing propagation, and a 0/1
+  literal for a bound that holds only inside a θ level.
+- **Decided:** a row pushes the bounds its literals imply on its slack, for
+  slacks that occur in another row. This is what removes the reading of slack
+  bounds at a past trail position from `cuts.rs`. "The trail holds only what
+  rows did" forbids a ladder of bound literals, not these entries.
+- **Measured:** such bounds are behind 99 % of the trail entries analysis
+  leaves unresolved on PB25 and 85 % on MaxSAT 2024, and need at most 249
+  literals on an instance, so each literal is a column with two defining
+  rows (`NOTEBOOK.md`, "Slack terms that division cannot handle, by corpus").
+- **Also open:** the Grid loss from slack forms on learned rows; how the
+  literal's fixing inside a θ level is priced.
 - **Evidence:** `SLACK_VARIABLES_PLAN.md`.
 
 ### Early stop on the distance to the next integer

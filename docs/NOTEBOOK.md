@@ -11685,3 +11685,60 @@ Explained propagations could be kept if their dependencies were computed
 lazily, through `explain()` at sweep time, rather than recorded eagerly.
 Abandoned sweeps have no backoff. The tick differences on WCSP fallbacks are
 unexplained. `clause_begin_kept_pass` is uncharged.
+
+## Slack terms that division cannot handle, by corpus (2026-11-16)
+
+Stage M of `SLACK_VARIABLES_PLAN.md`. Counters only (uncommitted probe,
+`experiments/2026-11-16-slack-probe/probe.diff`), b5f899b7, `--cut-mode
+always`, 3·10^10 ticks, cluster run `slackprobe-20261116-212515`: PB25 (413),
+MaxSAT 2024 (510) and the 147 WCSP instances of the 345-instance sample. All
+1070 runs finished (1053 converged, 13 at the budget, 4 infeasible); 267
+ran no integer analysis. `analyze.py` in the same directory prints the tables.
+
+**Entries left unresolved.** Almost all at one site: the reason, divided, no
+longer forces its pivot (`prepare_reason`). The resolvent reading a tighter
+bound than the entry fired once in the whole run, and an explanation that
+loses the conflict never. A slack bound as the pivot is 172 of 122,295.
+
+| corpus | analyses | with an unresolved entry | entries | reason reads a virtual bound | all bounds have a reason |
+|---|---:|---:|---:|---:|---:|
+| MaxSAT 2024 | 262,584 | 39,902 (15 %) | 76,532 | 65,434 | 11,098 |
+| PB25 | 213,748 | 3,805 (1.8 %) | 42,285 | 42,003 | 282 |
+| Auction | 36,954 | 1,801 (4.9 %) | 2,067 | 1,352 | 715 |
+| SPOT5 | 4,467 | 220 | 265 | 121 | 144 |
+| AMaze | 1,725 | 247 | 497 | 469 | 28 |
+| Grid | 5,891 | 388 | 389 | 8 | 381 |
+| DBN | 7,478 | 247 | 260 | 21 | 239 |
+
+A virtual bound is the `≤`-side bound `s ≤ ⌈θ/p⌉ − 1` of a θ level, which
+has no reason. Grid and DBN are the exception, not the rule: on PB25 and
+MaxSAT the bound is virtual in 99 % and 85 % of the entries. 97 % of the
+analyses with an unresolved entry still learn a row. The entries are
+concentrated: five instances hold 93 % of MaxSAT's virtual ones (one
+`judgment-aggregation` instance 57,442 of 65,434) and 90 % of PB25's
+(`opm2-z7-s2` 20,283, `BA_RDC4 fibo_10` 14,151).
+
+**Literals a virtual bound would need.** Distinct (slack, bound) pairs among
+slack terms whose division is not free: 2,413 on MaxSAT over 79 instances
+(median 15, most 249 on 127 slacks), 1,809 on PB25 over 62 (median 14, most
+150), 817 on Auction over 71 (most 108), under 50 in every other family. The
+instance with 57,442 unresolved entries needs 2 literals. So one column and two
+rows per pair would add at most a few hundred of each to an instance. Counted
+on today's trajectory; rows that contain such literals would change it.
+
+**Slack forms** (learned rows that read a slack bound and are propagated with
+their slack terms): 45 % of learned rows on MaxSAT and PB25, 28 % on Auction,
+14 % on Grid. Bound with forms against a build that keeps only the
+substituted row (`VAC_PROBE_NO_FORMS`), higher / lower: MaxSAT 131 / 12 (mean
++1.0 %), PB25 89 / 36 (+2.1 %), Auction 72 / 19 (+2.5 %), SPOT5 7 / 2
+(+1.9 %), Grid 6 / 4 (+6.5 %), DBN 9 / 1 (+0.05 %), AMaze 3 / 2, Pedigree
+0 / 1. So a learned row the trail does not violate once substituted costs
+most, per instance, on Auction and PB25, and on the most instances on MaxSAT.
+
+**Watches.** The forms watch every literal of their slacks' rows: 24.8 M
+watched variables for 62,420 forms on PB25 (about 400 a form), 5.9 M for
+92,829 on MaxSAT. Their slacks are 31,466 and 35,921 distinct rows, which is
+what two watch lists per slack would hold. A form's run found an implied
+bound of one of its slacks moved once in 14 runs on PB25 and once in 8 on
+MaxSAT (a lower estimate of the trail entries their rows would push, since it
+sees a move only when a form runs).
