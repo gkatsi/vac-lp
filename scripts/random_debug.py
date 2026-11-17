@@ -4,6 +4,7 @@ anything a debug assertion, a hang, or a brute-forced optimum can catch.
 
     random_debug.py --binary BIN [--binary BIN ...] [--seed N]
                     [--max-seconds S] [--runs N] [--failures DIR]
+                    [--clausal | --tables]
 
 Meant for a build with debug assertions and overflow checks (the
 `release-debug` profile), on each backend:
@@ -41,6 +42,12 @@ the direction enumeration can refute; certifying a bound is VeriPB's job
 (`--prooflog`). Each failure is saved as DIR/<seed>-<i>.lp with a .txt
 beside it holding the binary, the flags, and the tail of stderr; shrink it
 with scripts/lp_minimize.py. Exits 1 when any run failed.
+
+--tables generates small weighted CSPs instead (.wcsp, read as their local
+polytope, with the cost functions declared as tables) and adds hard linear
+constraints over their values (toulbar2's `knapsackp`), so the table
+propagator runs beside general inequalities; TABLE_CONFIGS run on them too.
+A failing .wcsp is not an LP file, so lp_minimize.py cannot shrink it.
 """
 import argparse
 import itertools
@@ -100,6 +107,18 @@ CONFIGS = [
     ["--upper-bound", "UB", "--perturb-on-stall", "3", "--perturb-mode", "both", "--perturb-grid", "2"],
 ]
 
+# Run on --tables instances besides CONFIGS.
+TABLE_CONFIGS = [
+    ["--no-tables"],
+    ["--no-tables", "--cut-mode", "always"],
+    ["--no-binary-tables"],
+    ["--table-cover"],
+    ["--table-cover", "--cut-mode", "always"],
+    ["--no-table-bitsets"],
+    ["--no-derived-tables"],
+    ["--no-derived-tables", "--cut-mode", "always"],
+]
+
 
 def generate(rng):
     """A random instance: (objective, rows), rows as (terms, op, rhs)."""
@@ -142,6 +161,54 @@ def generate_clausal(rng):
             op = rng.choices([">=", "<=", "="], weights=[6, 2, 1])[0]
             rows.append((list(zip(cs, vs)), op, rng.randint(lo, hi)))
     return obj, rows
+
+
+def generate_tables(rng):
+    """A random weighted CSP with hard linear constraints: (text, optimum),
+    the optimum None when no assignment is allowed."""
+    top = 1000
+    n = rng.randint(2, 5)
+    dom = [rng.randint(2, 3) for _ in range(n)]
+    cost = lambda: top if rng.random() < 0.08 else rng.randint(0, 9)
+    functions = []  # (scope, {tuple: cost})
+    for v in range(n):
+        if rng.random() < 0.5:
+            functions.append(([v], {(a,): cost() for a in range(dom[v])}))
+    for _ in range(rng.randint(1, 4)):
+        scope = rng.sample(range(n), 3 if n >= 3 and rng.random() < 0.25 else 2)
+        tuples = itertools.product(*(range(dom[v]) for v in scope))
+        functions.append((scope, {t: cost() for t in tuples}))
+    linear = []  # ({(v, a): weight}, capacity)
+    for _ in range(rng.randint(1, 4)):
+        weights = {}
+        for v in rng.sample(range(n), rng.randint(1, min(n, 4))):
+            for a in rng.sample(range(dom[v]), rng.randint(1, dom[v] - 1)):
+                weights[(v, a)] = rng.choice([-3, -2, -1, 1, 1, 2, 3, 4])
+        vs = sorted({v for v, _ in weights})
+        lo = sum(min([0] + [w for (u, _), w in weights.items() if u == v]) for v in vs)
+        hi = sum(max([0] + [w for (u, _), w in weights.items() if u == v]) for v in vs)
+        linear.append((weights, rng.randint(lo + 1, hi) if hi > lo else hi))
+
+    lines = [f"random {n} {max(dom)} {len(functions) + len(linear)} {top}",
+             " ".join(map(str, dom))]
+    for scope, table in functions:
+        lines.append(f"{len(scope)} {' '.join(map(str, scope))} 0 {len(table)}")
+        lines += [" ".join(map(str, t)) + f" {c}" for t, c in table.items()]
+    for weights, capacity in linear:
+        vs = sorted({v for v, _ in weights})
+        per_var = [[(a, w) for (u, a), w in sorted(weights.items()) if u == v] for v in vs]
+        params = " ".join(f"{len(p)} " + " ".join(f"{a} {w}" for a, w in p) for p in per_var)
+        lines.append(f"{len(vs)} {' '.join(map(str, vs))} -1 knapsackp {capacity} {params} 0 0 0")
+
+    best = None
+    for x in itertools.product(*(range(d) for d in dom)):
+        total = sum(table[tuple(x[v] for v in scope)] for scope, table in functions)
+        if total >= top:
+            continue
+        if all(sum(w for (v, a), w in weights.items() if x[v] == a) >= capacity
+               for weights, capacity in linear):
+            best = total if best is None else min(best, total)
+    return "\n".join(lines) + "\n", best
 
 
 def write_lp(obj, rows):
@@ -208,8 +275,11 @@ def main():
     ap.add_argument("--failures", default="target/random-debug-failures")
     ap.add_argument("--flags", default="",
                     help="extra flags appended to every configuration")
-    ap.add_argument("--clausal", action="store_true",
-                    help="generate instances made mostly of clauses")
+    kind = ap.add_mutually_exclusive_group()
+    kind.add_argument("--clausal", action="store_true",
+                      help="generate instances made mostly of clauses")
+    kind.add_argument("--tables", action="store_true",
+                      help="generate weighted CSPs with linear constraints")
     ap.add_argument("--no-check-every-run", action="store_true",
                     help="check for missed propagation at the end of each pass only")
     opts = ap.parse_args()
@@ -222,16 +292,20 @@ def main():
         print(f"{b}: {v}", flush=True)
     os.makedirs(opts.failures, exist_ok=True)
     rng = random.Random(opts.seed)
-    path = os.path.join(opts.failures, f"current-{opts.seed}.lp")
+    ext = ".wcsp" if opts.tables else ".lp"
+    configs = CONFIGS + TABLE_CONFIGS if opts.tables else CONFIGS
+    path = os.path.join(opts.failures, f"current-{opts.seed}{ext}")
     start, failures, runs, i = time.monotonic(), 0, 0, 0
     while i < opts.runs and time.monotonic() - start < opts.max_seconds:
-        obj, rows = (generate_clausal if opts.clausal else generate)(rng)
-        text = write_lp(obj, rows)
+        if opts.tables:
+            text, opt = generate_tables(rng)
+        else:
+            obj, rows = (generate_clausal if opts.clausal else generate)(rng)
+            text, opt = write_lp(obj, rows), optimum(obj, rows)
         with open(path, "w") as f:
             f.write(text)
-        opt = optimum(obj, rows)
         for b in opts.binary:
-            for flags in CONFIGS:
+            for flags in configs:
                 if "UB" in flags:
                     if opt is None:
                         continue
@@ -243,11 +317,11 @@ def main():
                     continue
                 failures += 1
                 stem = os.path.join(opts.failures, f"{opts.seed}-{i}")
-                with open(stem + ".lp", "w") as f:
+                with open(stem + ext, "w") as f:
                     f.write(text)
                 with open(stem + ".txt", "a") as f:
                     f.write(f"{b} {' '.join(flags)}: {what}\n{stderr[-3000:]}\n")
-                print(f"FAIL {stem}.lp: {b} {' '.join(flags)}: {what}", flush=True)
+                print(f"FAIL {stem}{ext}: {b} {' '.join(flags)}: {what}", flush=True)
         i += 1
     os.remove(path)
     print(f"{i} instances, {runs} runs, {failures} failures "

@@ -343,3 +343,35 @@ jobs:
           path: target/random-debug-failures/
           if-no-files-found: ignore
           retention-days: 90
+
+  # The same on random weighted CSPs with linear constraints (--tables): the
+  # table propagator beside general inequalities. A separate job, so a red
+  # one does not hide what the job above finds.
+  random-debug-tables:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.soak)
+    needs: [regression, regression-rational, dyadic-soundness]
+    runs-on: ubuntu-latest
+    container: rust:1.98.0
+    timeout-minutes: 40
+    env:
+      RANDOM_DEBUG_SECONDS: ${{ vars.RANDOM_DEBUG_TABLES_SECONDS || '1200' }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: apt-get update -qq && apt-get install -y -qq python3
+      - run: cargo build --profile release-debug -p vac-lp --bin vac-lp
+      - run: >-
+          cargo build --profile release-debug --no-default-features
+          --target-dir target/rational -p vac-lp --bin vac-lp
+      - run: >-
+          python3 scripts/random_debug.py --tables
+          --binary target/release-debug/vac-lp
+          --binary target/rational/release-debug/vac-lp
+          --seed "${{ github.run_id }}" --max-seconds "$RANDOM_DEBUG_SECONDS"
+          --failures target/random-debug-tables-failures
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: random-debug-tables-failures
+          path: target/random-debug-tables-failures/
+          if-no-files-found: ignore
+          retention-days: 90

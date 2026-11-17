@@ -226,7 +226,9 @@ for the resulting 0/1 problem.
 
 A `.wcsp` file (toulbar2's weighted CSP format, extensional cost functions of
 any arity) is read as its local polytope: value and tuple indicators,
-normalization and marginalization rows. Each cost function is then propagated
+normalization and marginalization rows. The hard linear constraints
+`knapsack`, `knapsackp` and `knapsackv` become inequality rows over the value
+indicators; other cost functions in intension are rejected. Each cost function is then propagated
 by the table propagator rather than row by row (docs/ALGORITHM.md §7.5).
 `--wcsp-ub` uses the file's upper bound for reduced-cost fixing, `--no-tables`
 propagates the rows one by one, and `--no-derived-tables`,

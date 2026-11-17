@@ -260,3 +260,29 @@ random-debug:
     paths:
       - target/random-debug-failures/
     expire_in: 90 days
+
+# The same on random weighted CSPs with linear constraints (--tables): the
+# table propagator beside general inequalities. A separate job, so a red one
+# does not hide what the job above finds. RANDOM_DEBUG_TABLES_SECONDS (default
+# 1200) is the limit.
+random-debug-tables:
+  stage: soak
+  timeout: 40m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq python3
+  script:
+    - cargo build --profile release-debug -p vac-lp --bin vac-lp
+    - cargo build --profile release-debug --no-default-features
+      --target-dir target/rational -p vac-lp --bin vac-lp
+    - python3 scripts/random_debug.py --tables
+      --binary target/release-debug/vac-lp
+      --binary target/rational/release-debug/vac-lp
+      --seed "${CI_PIPELINE_ID:-0}" --max-seconds "${RANDOM_DEBUG_TABLES_SECONDS:-1200}"
+      --failures target/random-debug-tables-failures
+  artifacts:
+    when: always
+    paths:
+      - target/random-debug-tables-failures/
+    expire_in: 90 days
