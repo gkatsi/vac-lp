@@ -90,6 +90,11 @@ pub(crate) struct SlackLiterals {
     priced: HashMap<ConstraintId, (SlackLiteral, i64)>,
     /// Scratch: the multipliers of a slack's rows (A) before a repricing.
     before: Vec<ActiveScalar>,
+    /// For each row, the slack whose literals it bears on: the slack's own
+    /// row and its literals' rows (A) and (B).
+    slack_of_row: Vec<Option<ConstraintId>>,
+    /// Scratch: the slacks a step touched ([`Self::touched`]).
+    touched: Vec<ConstraintId>,
 }
 
 /// The neighbours of a literal just inserted among its slack's literals: the
@@ -124,6 +129,13 @@ impl SlackLiterals {
             self.of_var.resize(j + 1, None);
         }
         self.of_var[j] = Some((e, t));
+        for c in [e, literal.rows[0], literal.rows[1]] {
+            let i = c.0 as usize;
+            if self.slack_of_row.len() <= i {
+                self.slack_of_row.resize(i + 1, None);
+            }
+            self.slack_of_row[i] = Some(e);
+        }
         let previous = self.by_threshold.insert((e, t), literal);
         debug_assert!(previous.is_none(), "a literal is created once");
         let list = self.by_slack.entry(e).or_insert_with(|| {
@@ -136,6 +148,55 @@ impl SlackLiterals {
             at.checked_sub(1).map(|k| list[k]),
             list.get(at + 1).copied(),
         ]
+    }
+
+    /// The slacks with literals whose multipliers or reduced costs a step
+    /// that changed `rows` and `vars` may have moved, each once, in the
+    /// order found.
+    pub fn touched(&mut self, rows: &[ConstraintId], vars: &[VarId]) -> &[ConstraintId] {
+        self.touched.clear();
+        let of_row = rows
+            .iter()
+            .filter_map(|c| self.slack_of_row.get(c.0 as usize).copied().flatten());
+        let of_var = vars
+            .iter()
+            .filter_map(|j| self.of_var.get(j.0 as usize).copied().flatten())
+            .map(|(e, _)| e);
+        for e in of_row.chain(of_var) {
+            // Few slacks have literals: a scan beats a stamp.
+            if !self.touched.contains(&e) {
+                self.touched.push(e);
+            }
+        }
+        &self.touched
+    }
+
+    /// Whether the slack of row `e` can reach its priced literal's threshold
+    /// under θ: `t·c < θ` for its whole cost `c = p_e + min(μ_A, rc1(ℓ)/t)`.
+    /// The literal is then no longer the lowest the slack cannot reach, and
+    /// gives its multiplier back.
+    pub fn priced_reachable(
+        &self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        e: ConstraintId,
+    ) -> bool {
+        let Some((l, t)) = self.priced(e) else {
+            return false;
+        };
+        let zero = ActiveScalar::zero();
+        let mu = rc.rc_slack(l.rows[0]).max(zero);
+        let back = match mu.checked_mul_int(t) {
+            Some(through_a) if rc.rc1(l.var) >= through_a => Some(mu),
+            _ => rc
+                .rc1(l.var)
+                .max(zero)
+                .checked_div_toward_zero(ActiveScalar::from(t), PRICE_BITS),
+        };
+        match back.and_then(|g| rc.rc_slack(e).max(zero).checked_add(g)) {
+            Some(c) => c.cmp_scaled(t, theta, 1) == Ordering::Less,
+            None => false,
+        }
     }
 
     /// The literals on the slack of row `e`, by increasing threshold.

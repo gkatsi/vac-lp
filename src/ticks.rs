@@ -610,6 +610,9 @@ pub mod costs {
     /// given back (two multipliers and one reduced cost written), and the
     /// lowest unreachable literal priced. α per literal. Uncalibrated.
     pub const SLACK_LITERAL_PRICE_ALPHA: u64 = 8;
+    /// After a step (`--slack-literals`), each row and column the step changed
+    /// looked up for a slack with literals. α per entry. Uncalibrated.
+    pub const SLACK_LITERAL_TOUCH_ALPHA: u64 = 1;
     /// Before an LP conflict analysis, each priced literal's share of its
     /// row's weight read from the two multipliers; and in the analysis, each
     /// weight on such a row shared with the literal's defining row. α per

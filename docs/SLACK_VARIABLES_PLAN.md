@@ -543,11 +543,32 @@ V. **Virtual-bound literals** as columns with their two defining rows,
       proofs (proof fuzz, 85210 runs, 540 with literals; six PB25
       instances at 3·10^8 ticks with 116 ordering rows between them). The
       debug soak (both backends, seed 9, 600 s) is clean.
-      Not yet done: the step through (B), the reset on a step, the
-      registry across solves, moving multipliers back when rows are
-      dropped, the Farkas oracle's directions (not shared), the
-      acceptance debug assertion, and calibrating
-      `SLACK_LITERAL_PRICE_ALPHA` and `SLACK_SPLIT_ALPHA`.
+      The reset on a step: after each step, a slack whose row, whose
+      literals' rows (A) or (B), or whose literals the step changed
+      (`SlackLiterals::touched`) is repriced when the slack can now reach
+      its priced literal, `t·c < θ` (`SlackLiterals::priced_reachable`),
+      and the root cache is patched for the rows and columns that moved,
+      in the same patch as the step's. Repricing every slack the step
+      touched would also top a priced literal back up to `θ/t` after a
+      share of the step went through its (A), keeping it false within the
+      level. On the 27 of the 200 smallest PB25 instances that create
+      literals (3·10^8 ticks), against no reset on a step, that rule
+      raises the bound on 15 and lowers it on 10; the rule kept raises
+      it on 14 and lowers it on 9; between the two, 13 against 11. The
+      wider rule reprices five times as often (median 466 a run against
+      71), so the plan's rule is kept. Both gain most on
+      PB24-mult_diagcomm_opt_less_teq_nbits_08 (−18297.9 to −8202.2
+      and −7642.5). VeriPB checks the written proofs (proof fuzz, 84629
+      runs, 540 with literals, and the six PB25 instances above), and the
+      debug soak (both backends, seed 11, 600 s) is clean. Its first
+      version patched the root cache in a second call after the step's,
+      which queued a column changed by both twice: the soak found it as
+      "virtual assignment is on trail".
+      Not yet done: the step through (B), the registry across solves,
+      moving multipliers back when rows are dropped, the Farkas oracle's
+      directions (not shared), the acceptance debug assertion, and
+      calibrating `SLACK_LITERAL_PRICE_ALPHA`, `SLACK_LITERAL_TOUCH_ALPHA`
+      and `SLACK_SPLIT_ALPHA`.
 
 F1. **Row `i` pushes its slack's bounds**, for slacks that occur in a learned
    row; rows wake on bound events. Cutting-planes analysis drops the reading

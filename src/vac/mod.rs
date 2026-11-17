@@ -57,9 +57,9 @@ use crate::ticks::{
         PERTURB_SCAN_ALPHA, QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA,
         RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
         REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA,
-        SEEDED_ROW_SCAN_ALPHA, SLACK_LITERAL_PRICE_ALPHA, SLACK_RESTORE_ALPHA, SLACK_SPLIT_ALPHA,
-        THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
-        VSEED_SORT_ALPHA,
+        SEEDED_ROW_SCAN_ALPHA, SLACK_LITERAL_PRICE_ALPHA, SLACK_LITERAL_TOUCH_ALPHA,
+        SLACK_RESTORE_ALPHA, SLACK_SPLIT_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
+        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -295,6 +295,8 @@ pub struct VacStats {
     /// ordering rows added between literals of one slack.
     pub literal_repricings: u64,
     pub ordering_rows: u64,
+    /// Slacks repriced after a step that reached their literals.
+    pub step_repricings: u64,
     /// Explanations read against the resolvent: prepared as a reason, and
     /// added unchanged.
     pub cut_explained_prepared: u64,
@@ -794,6 +796,11 @@ pub fn vac_with_stats(
     let mut repriced_in_pass: Vec<ConstraintId> = Vec::new();
     let mut ordering: Vec<(ConstraintId, VarId, LearnedRow, Derivation<CutRow>)> = Vec::new();
     let mut ordering_at: Vec<ConstraintId> = Vec::new();
+    // Scratch for the repricing after a step: the slacks it touched, and the
+    // rows and columns the repricing then moved, for the root cache.
+    let mut touched_slacks: Vec<ConstraintId> = Vec::new();
+    let mut repriced_rows: Vec<ConstraintId> = Vec::new();
+    let mut repriced_vars: Vec<VarId> = Vec::new();
     let mut nv = problem.var_index.num_vars();
     // Rows learned inside conflict analysis join the matrix during the run
     // (§9.5); the first copies the matrix and its column index here. The
@@ -1596,14 +1603,87 @@ pub fn vac_with_stats(
                             collect_replay(trail, replay_from, &mut replay, ticks);
                             replay_pending = !replay.is_empty();
                         }
-                        root_cache.update_virtual_base_dirty(
-                            rc,
-                            theta,
-                            dir.dirty_vars(),
-                            dir.dirty_slacks(),
-                            ticks,
-                            groups,
-                        );
+                        repriced_rows.clear();
+                        repriced_vars.clear();
+                        // A slack whose literals the step reached, and whose
+                        // whole cost it lowered so far that the slack can reach
+                        // its priced literal, is repriced
+                        // (docs/SLACK_VARIABLES_PLAN.md, "The reset"). A priced
+                        // literal that a share of the step through its (A)
+                        // left short of θ is topped up at the next θ change,
+                        // not here: doing it after every step changed the
+                        // trajectory without a consistent gain.
+                        if let Some(registry) = slack_literals.as_mut()
+                            && !registry.slacks().is_empty()
+                        {
+                            crate::trace_scope!("slack_literal_step_reprice");
+                            let scanned =
+                                (dir.dirty_vars().len() + dir.dirty_slacks().len()) as u64;
+                            touched_slacks.clear();
+                            touched_slacks.extend_from_slice(
+                                registry.touched(dir.dirty_slacks(), dir.dirty_vars()),
+                            );
+                            charge_span!(
+                                ticks,
+                                scanned * SLACK_LITERAL_TOUCH_ALPHA,
+                                "slack_literal_touch",
+                                items = scanned
+                            );
+                            let mut literals = 0u64;
+                            for &e in &touched_slacks {
+                                literals += registry.literals_of(e).len() as u64;
+                                if !registry.priced_reachable(rc, theta, e) {
+                                    continue;
+                                }
+                                let repriced = registry.reprice(rc, theta, e);
+                                if !repriced.changed {
+                                    continue;
+                                }
+                                stats.step_repricings += 1;
+                                root_cache.set_priced(e, priced_entry(registry, e));
+                                conflict_buffers
+                                    .splits
+                                    .set(e, repriced.priced.map(|(l, t)| (l.rows[0], l.var, t)));
+                                repriced_rows.push(e);
+                                for &(_, l) in registry.literals_of(e) {
+                                    repriced_rows.push(l.rows[0]);
+                                    repriced_vars.push(l.var);
+                                    if let Some(scan) = rc_fix_scan_state.as_mut() {
+                                        scan.changed(l.var, rc);
+                                    }
+                                }
+                            }
+                            charge_span!(
+                                ticks,
+                                SLACK_LITERAL_PRICE_ALPHA * literals,
+                                "slack_literal_price",
+                                items = literals
+                            );
+                        }
+                        // One patch for the step and the repricing: a column
+                        // patched twice, by two calls, would have its change
+                        // queued twice.
+                        if repriced_vars.is_empty() {
+                            root_cache.update_virtual_base_dirty(
+                                rc,
+                                theta,
+                                dir.dirty_vars(),
+                                dir.dirty_slacks(),
+                                ticks,
+                                groups,
+                            );
+                        } else {
+                            repriced_vars.extend_from_slice(dir.dirty_vars());
+                            repriced_rows.extend_from_slice(dir.dirty_slacks());
+                            root_cache.update_virtual_base_dirty(
+                                rc,
+                                theta,
+                                &repriced_vars,
+                                &repriced_rows,
+                                ticks,
+                                groups,
+                            );
+                        }
                     }};
                 }
                 if conflict.is_none() {
