@@ -4,7 +4,7 @@
 //! Supports incremental use: `add_constraint`, `decompose_slack`,
 //! `modify_constraint`, and repeated `solve()` calls.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -2252,12 +2252,6 @@ impl Solver {
         self.csc_dirty = true;
     }
 
-    /// Log the constraints a solve learned, in order, under fresh public ids:
-    /// add each row to the model (one added during the run already has its
-    /// multiplier; one learned to restart with gets multiplier 0), keep each
-    /// proof-only constraint outside it, and tell the proof tracer, which
-    /// hears of each added column (`columns`, by the index of the first row
-    /// after it) before the rows that mention it.
     /// Give the incumbent the value its defining rows force on each column
     /// the solve added.
     fn extend_incumbent(&mut self, columns: &[(usize, VarId)]) {
@@ -2272,13 +2266,18 @@ impl Solver {
     /// an assignment satisfying that row fixes, so exactly one value
     /// satisfies its definitions; a retired column, in no row, is 0.
     fn define_columns(&self, assignment: &mut [bool], columns: impl IntoIterator<Item = VarId>) {
+        let columns: Vec<VarId> = columns.into_iter().collect();
+        let mut definitions: HashMap<VarId, Vec<ConstraintId>> =
+            columns.iter().map(|&j| (j, Vec::new())).collect();
+        for e in self.learned_entries.iter().filter(|e| e.live) {
+            if let (Some((j, _)), Some(c)) = (e.defines, e.internal)
+                && let Some(rows) = definitions.get_mut(&j)
+            {
+                rows.push(c);
+            }
+        }
         for j in columns {
-            let rows: Vec<ConstraintId> = self
-                .learned_entries
-                .iter()
-                .filter(|e| e.live && e.defines.is_some_and(|(v, _)| v == j))
-                .filter_map(|e| e.internal)
-                .collect();
+            let rows = &definitions[&j];
             let holds = |assignment: &[bool]| {
                 rows.iter().all(|c| {
                     let data = &self.constraints[c.0 as usize];
@@ -2298,6 +2297,12 @@ impl Solver {
         }
     }
 
+    /// Log the constraints a solve learned, in order, under fresh public ids:
+    /// add each row to the model (one added during the run already has its
+    /// multiplier; one learned to restart with gets multiplier 0), keep each
+    /// proof-only constraint outside it, and tell the proof tracer, which
+    /// hears of each added column (`columns`, by the index of the first row
+    /// after it) before the rows that mention it.
     fn log_learned(&mut self, pending: Vec<PendingRow>, columns: &[(usize, VarId)]) {
         let first = self.learned_entries.len();
         for PendingRow {

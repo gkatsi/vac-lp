@@ -11768,7 +11768,8 @@ for the conflicting model row after a learned row, used by nothing:
 - VeriPB accepts the proofs on `pb06-30-30-4.5` and `n3div36`
   (`--cut-mode always`, up to 200 columns), and 78885 proofs of random LPs
   (6599 with columns) under eight cut configurations, three of them with an
-  upper bound and perturbation.
+  upper bound and perturbation
+  (`experiments/2026-11-16-test-columns/proof_fuzz.py`).
 - `random_debug.py --flags "--test-columns 6"`, both backends, about 2100
   instances, clean; again with `--cut-mode always` added to every
   configuration, which puts columns under the upper-bound and perturbation

@@ -47,17 +47,17 @@ use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{
-        ADD_COLUMN_ALPHA, BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, BUCKET_READ_ALPHA,
-        BUCKET_RELIST_ALPHA, CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA, ENQUEUE_SCAN_ALPHA,
-        ENQUEUE_WITNESS_ALPHA, ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA,
-        FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, GROW_COLUMN_ALPHA, LE_ALLOWANCE_EVAL_ALPHA,
-        LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA,
-        PERTURB_AVERAGE_ALPHA, PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA, PERTURB_SCAN_ALPHA,
-        QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA,
-        RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA,
-        ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA,
-        SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
-        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
+        ADD_COLUMN_ALPHA, ADD_COLUMN_OBJ_ALPHA, BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA,
+        BUCKET_READ_ALPHA, BUCKET_RELIST_ALPHA, CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA,
+        ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA, ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA,
+        F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, GROW_COLUMN_ALPHA,
+        LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA,
+        LE_ALLOWANCE_SCAN_ALPHA, PERTURB_AVERAGE_ALPHA, PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA,
+        PERTURB_SCAN_ALPHA, QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA,
+        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
+        REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA,
+        SEEDED_ROW_SCAN_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
+        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -711,6 +711,8 @@ fn push_run_column(
     let g = grow_model(grown, problem);
     if g.obj.len() < problem.obj.len() {
         g.obj.extend_from_slice(problem.obj);
+        let n = problem.obj.len() as u64;
+        charge_span!(ticks, ADD_COLUMN_OBJ_ALPHA * n, "add_column_obj", items = n);
     }
     let j = VarId(g.var_index.num_vars() as u32);
     g.obj.push(0);
@@ -1620,13 +1622,6 @@ pub fn vac_with_stats(
                 queue.set_learned_last(propagation.learned_last, u32::MAX);
 
                 // ── Phase 3: Conflict analysis ─────────────────────────────────
-                // Cutting-planes analysis of this conflict (§9.5): the last
-                // resolvent joins the matrix and the dual as a row, and the
-                // direction is analysed from it as the conflicting row. `None`
-                // when nothing new is learned.
-                // `--test-columns`: a column `ℓ = [s_e ≥ t]` for the slack of
-                // model row `e`, with its two defining rows, each introduced
-                // in the proof by redundance on `ℓ`.
                 // The per-column state of the loop takes in the columns the
                 // last analysis added. Only where the pass ends right after:
                 // the trail and the closure are borrowed until then, and a
@@ -1654,6 +1649,9 @@ pub fn vac_with_stats(
                         }
                     }};
                 }
+                // `--test-columns`: a column `ℓ = [s_e ≥ t]` for the slack of
+                // model row `e`, with its two defining rows, each introduced
+                // in the proof by redundance on `ℓ`.
                 macro_rules! test_column {
                     ($e:expr, $definition:expr) => {{
                         let (e, definition): (ConstraintId, [test_columns::DefiningRow; 2]) =
@@ -1696,6 +1694,10 @@ pub fn vac_with_stats(
                         }
                     }};
                 }
+                // Cutting-planes analysis of this conflict (§9.5): the last
+                // resolvent joins the matrix and the dual as a row, and the
+                // direction is analysed from it as the conflicting row. `None`
+                // when nothing new is learned.
                 macro_rules! integer_analysis {
                     () => {{
                         let implicit = groups.implicit_zeros();

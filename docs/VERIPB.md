@@ -237,9 +237,9 @@ removes the other learned rows, but the definition still holds over the rows
 as they now are. Editing or decomposing `e` retires the column: its
 definitions are removed like any learned row, and the column stays, in no row,
 its id never reused. A column is a function of the others, so the solver
-sets it in an incumbent, whatever a caller's says. The `--test-columns <n>` hook (*Tooling*) adds such
-columns on conflicting rows' slacks, with nothing using them, to test this
-path.
+sets it in an incumbent, whatever a caller's says. The `--test-columns <n>`
+hook (*Tooling*) adds such columns on conflicting rows' slacks, with nothing
+using them, to test this path.
 
 ## Proof tracing
 

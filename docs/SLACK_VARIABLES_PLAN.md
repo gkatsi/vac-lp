@@ -363,13 +363,13 @@ would have to break the pass's borrow of it. The cost: a learned row
 violated in the pass that learned it is analysed at once today, and takes one
 more propagation pass when its analysis added a column. A row over `ℓ` is
 rarely violated then, since `ℓ` is unassigned on that pass's trail and the
-row must fail at both its values. To the user a literal and its rows are no different from a learned
-row: the literal takes the next `VarId`, so a later `add_variable` gets the
-one after, and its rows are learned rows. A proof tracer is told of the
-column (`ProofTracer::variable_added`, and its counterpart over the C++
-bridge) before the first row that mentions it, and the defining rows reach it
-as learned rows whose derivation is a `red` step introducing that variable.
-They stay across solves. When a
+row must fail at both its values. To the user a literal and its rows are no
+different from a learned row: the literal takes the next `VarId`, so a later
+`add_variable` gets the one after, and its rows are learned rows. A proof
+tracer is told of the column (`ProofTracer::variable_added`, and its
+counterpart over the C++ bridge) before the first row that mentions it, and
+the defining rows reach it as learned rows whose derivation is a `red` step
+introducing that variable. They stay across solves. When a
 model row changes and the learned rows are dropped, a literal's defining and
 ordering rows are kept, with their multipliers moved back to row `i`: they
 define the literal and follow from no other row. The exception is a change to
