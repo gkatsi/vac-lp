@@ -351,8 +351,9 @@ pub trait PropagatorKind {
     fn idempotent(&self, p: PropId) -> bool;
 
     /// Debug builds: check that the root closure on `trail` is closed under
-    /// bound consistency on every owned row that is not blocked.
-    fn check_root_closure(&self, _trail: &Trail, _rc: &ReducedCosts) {}
+    /// bound consistency on every owned row that is not blocked, nor left open
+    /// by a blocked row of `matrix` ([`rows_open_under_blocking`](Self::rows_open_under_blocking)).
+    fn check_root_closure(&self, _matrix: &ConstraintMatrix, _trail: &Trail, _rc: &ReducedCosts) {}
 
     /// Re-run a recorded propagation `Family { rule, data }` on row `c`.
     fn replay(
@@ -379,6 +380,27 @@ pub trait PropagatorKind {
     /// [`explain`](Self::explain) explains it to LP analysis.
     fn implied_by_row(&self, _rule: u8) -> bool {
         false
+    }
+
+    /// Whether the family's rows reach their bound-consistency fixpoint only
+    /// together with rows it does not own (a table's rows with the
+    /// normalization rows of its variables). The debug closure check then
+    /// leaves them unchecked while such a row's propagation is pending.
+    fn closed_with_outside_rows(&self) -> bool {
+        false
+    }
+
+    /// Debug builds: push to `out` the family's rows that a blocked row can
+    /// leave short of their bound-consistency fixpoint, because the family
+    /// makes a deduction of theirs through the blocked row. The closure check
+    /// leaves them unchecked.
+    #[cfg(debug_assertions)]
+    fn rows_open_under_blocking(
+        &self,
+        _matrix: &ConstraintMatrix,
+        _rc: &ReducedCosts,
+        _out: &mut Vec<ConstraintId>,
+    ) {
     }
 
     /// The variables this family leaves off the trail although its rows fix
@@ -1032,10 +1054,10 @@ impl Propagators {
     }
 
     /// Debug builds: check every family's root closure on `trail`.
-    pub fn check_root_closure(&self, trail: &Trail, rc: &ReducedCosts) {
+    pub fn check_root_closure(&self, matrix: &ConstraintMatrix, trail: &Trail, rc: &ReducedCosts) {
         if cfg!(debug_assertions) {
             for kind in &self.families.kinds {
-                kind.check_root_closure(trail, rc);
+                kind.check_root_closure(matrix, trail, rc);
             }
         }
     }
@@ -1043,6 +1065,25 @@ impl Propagators {
     /// Whether `family` explains its propagations by `rule`.
     pub fn explained(&self, family: u8, rule: u8) -> bool {
         self.families.kinds[family as usize].explained(rule)
+    }
+
+    /// See [`PropagatorKind::closed_with_outside_rows`].
+    pub fn closed_with_outside_rows(&self, family: u8) -> bool {
+        self.families.kinds[family as usize].closed_with_outside_rows()
+    }
+
+    /// See [`PropagatorKind::rows_open_under_blocking`]; every family's rows.
+    #[cfg(debug_assertions)]
+    pub fn rows_open_under_blocking(
+        &self,
+        matrix: &ConstraintMatrix,
+        rc: &ReducedCosts,
+    ) -> Vec<ConstraintId> {
+        let mut out = Vec::new();
+        for kind in &self.families.kinds {
+            kind.rows_open_under_blocking(matrix, rc, &mut out);
+        }
+        out
     }
 
     /// See [`PropagatorKind::explains_against_resolvent`].

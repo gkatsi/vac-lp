@@ -471,42 +471,28 @@ Other queues, not repeated here:
 
 ## Engineering
 
-### Missed propagation with tables beside inequalities
-
-Three binary tables over one-hot domains, plus a few random inequalities over
-the value indicators, built through the API (about 20 variables): about 1 in
-500 models fails the debug check in `closure.rs` ("missed conflict on row 4 …
-after conflict true", sometimes "missed propagation"), under every cut mode
-and with cuts off, on `main` too. Tables alone (no inequalities) never fail
-in 100000 solves. Whether propagation or the check is wrong is not known.
-Found by a review on 2026-11-17 (generator in
-`experiments/2026-11-17-table-closure/`; seeds 48, 323, 481 fail with cuts
-off). `random_debug.py --tables` writes such models as `.wcsp` files with
-`knapsackp` constraints and finds it far more often: 182 of 3491 instances
-(seed 1, 600 s, dyadic), every failure this check, in the default
-configuration too. The scheduled `random-debug-tables` job stays red until
-this is fixed.
-
 ### The API fuzzer's tables are narrow
 
 `tools/api-fuzz` generates tables of arity 1 or 2 over binary domains, often
 over fresh value indicators, in programs a planted witness keeps feasible. A
 five-minute `release-debug` run with `VACLP_CHECK_EVERY_RUN=1` (2026-11-17,
-10599 runs) never reached the missed propagation above, which
-`random_debug.py --tables` finds in 5% of instances. Why is not established.
+10599 runs) never reached the false alarms of the table closure check that
+`random_debug.py --tables` found in 5% of instances (NOTEBOOK.md, "False
+alarms of the table closure check"). Why is not established.
 Widening the generator (domains of 3, arity 3, tables sharing value
 indicators, inequalities over them) would let the fuzzer replay and minimize
 such failures, and check their proofs.
 
 ### Tiny table models that run to the time limit
 
-In the same generator, about a dozen of 100000 solves ran into a 5-second
+In the tables-plus-inequalities generator of
+`experiments/2026-11-17-table-closure/`, about a dozen of 100000 solves ran into a 5-second
 time limit, with cuts on, on `main` code (seed 1074 with
 `--cut-mode restart`, 2803, 10202, 12095, …). A model this small should finish
 in milliseconds, so this may be a loop that charges ticks without progress
 rather than slowness; not looked at. `random_debug.py` stops each run at a
 tick budget and does not count running out of ticks as a failure, so it would
-not flag this. Look at it before deciding on any fix of the entry above.
+not flag this.
 
 ### Proof logging under an upper bound with a negative objective
 

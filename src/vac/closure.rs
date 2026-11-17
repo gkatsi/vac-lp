@@ -240,7 +240,7 @@ pub(super) fn propagate_BC_to_fixpoint(
             PropResult::Conflict { constraint, kind } => return Some((constraint, kind)),
         }
     }
-    groups.check_root_closure(trail, rc);
+    groups.check_root_closure(problem.matrix, trail, rc);
     #[cfg(debug_assertions)]
     check_row_closure(
         problem.matrix,
@@ -336,20 +336,29 @@ pub(super) fn check_row_closure(
         waits: implicit_waits,
     } = off_trail;
     // A variable a family keeps off the trail is 0 once one of its causes is
-    // (a tuple, once one of its values is), and 1 once all of them are.
+    // (a tuple, once one of its values is), through a row that is not
+    // blocked, since a blocked row implies nothing. It is 1 once all of them
+    // are 1 and no row is queued: a tuple whose values are all 1 is the only
+    // one left in its rows once the normalization rows have removed the other
+    // values, and until then two values of one variable can both be 1.
     let value = |j: VarId| {
         trail.value(j).or_else(|| {
             let implicit = implicit?;
             let n = implicit.num_causes(j);
             let mut all_one = n > 0;
             for i in 0..n {
-                match trail.value(implicit.cause(j, i).0) {
+                let (z, row) = implicit.cause(j, i);
+                if rc.blocked_constraint(row) {
+                    all_one = false;
+                    continue;
+                }
+                match trail.value(z) {
                     Some(false) => return Some(false),
                     Some(true) => {}
                     None => all_one = false,
                 }
             }
-            all_one.then_some(true)
+            (all_one && !implicit_waits).then_some(true)
         })
     };
     for i in 0..matrix.num_constraints() {
@@ -438,6 +447,19 @@ pub(super) fn check_pass_closure(
     if let Some(f) = conflict.and_then(|c| groups.owner_of(c)) {
         families[f as usize] = true;
     }
+    // A row outside the families is queued, cut short or in conflict: the
+    // rows of a family that reaches its fixpoint only with such rows are not
+    // checked.
+    let outside_pending =
+        rows_queued || cut_row.is_some() || conflict.is_some_and(|c| groups.owner_of(c).is_none());
+    // A family makes some deductions of its rows through a single row; the
+    // rows it leaves open while such a row is blocked are not checked.
+    let mut open = vec![false; matrix.num_constraints()];
+    for c in groups.rows_open_under_blocking(matrix, rc) {
+        if let Some(o) = open.get_mut(c.0 as usize) {
+            *o = true;
+        }
+    }
     // A family pushes to the trail, when it runs, the variables it keeps off
     // it that other rows contain; until then a row with such a variable is
     // not checked.
@@ -461,7 +483,11 @@ pub(super) fn check_pass_closure(
                 || pure_lp && matrix.row(c).all(|(j, _)| trail.value(j).is_none())
                 || queue.contains(bc_prop(c, Side::Ge))
                 || queue.contains(bc_prop(c, Side::Le))
-                || groups.owner_of(c).is_some_and(|f| families[f as usize])
+                || groups.owner_of(c).is_some_and(|f| {
+                    families[f as usize]
+                        || outside_pending && groups.closed_with_outside_rows(f)
+                })
+                || open[c.0 as usize]
         },
         |c| {
             format!(

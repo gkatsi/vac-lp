@@ -11685,3 +11685,55 @@ Explained propagations could be kept if their dependencies were computed
 lazily, through `explain()` at sweep time, rather than recorded eagerly.
 Abandoned sweeps have no backoff. The tick differences on WCSP fallbacks are
 unexplained. `clause_begin_kept_pass` is uncharged.
+
+## False alarms of the table closure check (2026-11-17) — check corrected
+
+`random_debug.py --tables` failed the debug closure check in `closure.rs` on
+about 5% of instances, in every configuration, on both backends. The
+tables-plus-inequalities generator of `experiments/2026-11-17-table-closure/`
+(built through the API, end-of-pass check only) failed it 12 times in 600 seeds.
+Instances shrunk to 9–76 lines by deleting cost functions, tuples and
+weights fall into four kinds. The table propagation was right in all of them;
+the check demanded more than the table's design promises.
+
+1. **A normalization row pending.** The table rules are complete only with the
+   normalization rows `Σ_a x_{v,a} = 1`. Two tuples of one row seeded to 1 set
+   two values of a variable to 1, a conflict their normalization row finds.
+   The check read the table's rows while that row was queued, or was the
+   conflict a pass stopped on. The largest group, with or without derived
+   liveness.
+2. **An off-trail tuple read as 1 too early.** The check took a tuple kept off
+   the trail as 1 once all its values were 1. That holds only once the
+   normalization rows have removed the other values.
+3. **A zero through a blocked row.** The check took a tuple as 0 through a
+   cause whose row was blocked; the table counts it live.
+4. **A blocked row on the table's route.** The table makes each deduction
+   through one row (a tuple's removal through its removed value's row, the
+   last value through its normalization row). When that row is blocked, the
+   deduction is lost, although another, unblocked, member row's bound
+   consistency implies it. Both with derived liveness and without. A loss of
+   inference only, and rare; accepted rather than given a second path.
+
+A suspected fifth kind turned out to be kind 1. With derived liveness, a value
+at 1 whose row has one live tuple, the others dead by a seed or never encoded,
+does not fix that tuple's values directly. But the normalization row of its
+position removes the position's other values, every other value of the
+tuple's other positions is then left with no live tuple and removed, and the
+normalization rows set the tuple's values to 1, as ALGORITHM.md §7.5 says.
+The instances that showed it were all stopped on a conflict of that
+normalization row.
+
+The check now (`check_pass_closure`) skips the rows of a family that reaches
+its fixpoint only with outside rows (`PropagatorKind::closed_with_outside_rows`,
+true for tables) while a row outside the families is queued, cut short or in
+conflict. It reads an off-trail tuple as 1 only when no row is queued, and
+ignores causes through blocked rows. Both it and the table's own check
+(`check_root_closure`, which now takes the matrix) skip every row of a cost
+function with a blocked member row or a blocked normalization row over one of
+its values (`TableGroups::groups_open_under_blocking`). The end-of-pass check
+with no conflict, the queue empty, still checks every other row.
+
+After: `random_debug.py --tables`, seed 3, 300 s, dyadic: 0 failures in 1430
+instances, and 0 in 1540 with `--no-binary-tables --no-derived-tables`. The
+API generator: 0 of 3000 seeds × 5 cut modes. Debug-only change: release
+bounds and ticks are untouched.

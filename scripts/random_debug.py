@@ -47,7 +47,7 @@ with scripts/lp_minimize.py. Exits 1 when any run failed.
 polytope, with the cost functions declared as tables) and adds hard linear
 constraints over their values (toulbar2's `knapsackp`), so the table
 propagator runs beside general inequalities; TABLE_CONFIGS run on them too.
-A failing .wcsp is not an LP file, so lp_minimize.py cannot shrink it.
+A failing .wcsp is not an LP file; shrink it with scripts/wcsp_minimize.py.
 """
 import argparse
 import itertools

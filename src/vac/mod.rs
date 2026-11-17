@@ -1317,7 +1317,7 @@ pub fn vac_with_stats(
                 #[cfg(debug_assertions)]
                 {
                     if conflict.is_none() {
-                        groups.check_root_closure(trail, rc);
+                        groups.check_root_closure(current(&grown, problem).matrix, trail, rc);
                     }
                     check_pass_closure(
                         current(&grown, problem).matrix,
