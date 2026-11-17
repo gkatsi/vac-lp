@@ -286,6 +286,16 @@ pub(super) struct RootClosureCache {
     /// leaves the `≤` side nothing to rule out. `i64::MIN` for rows that never
     /// get a `≤` side: equalities, and rows a group propagator owns.
     pub(super) le_span: Vec<i64>,
+    /// Per row, the priced literal `ℓ = [s_i ≥ t]` on its slack
+    /// (`--slack-literals`, docs/SLACK_VARIABLES_PLAN.md, "Pricing the
+    /// literal"), with its defining row (A) and threshold, whose cost the
+    /// allowance counts; and per column and per defining row, the row of the
+    /// priced literal it belongs to. Empty until a literal is priced.
+    priced_by_row: Vec<Option<(VarId, ConstraintId, i64)>>,
+    priced_row_of_var: Vec<Option<ConstraintId>>,
+    priced_row_of_defining: Vec<Option<ConstraintId>>,
+    /// Scratch: the rows of the priced literals a step touched.
+    priced_dirty: Vec<ConstraintId>,
     /// Rows whose `≤` side a group propagator owns (see
     /// [`Propagators::owns_le_side`]): the enqueue scan leaves them to it.
     pub(super) le_owned: FixedBitSet,
@@ -536,6 +546,10 @@ impl RootClosureCache {
             vbase_theta: None,
             vbase_rc_fixed_len: usize::MAX,
             le_allowance: vec![NO_LE_SIDE; matrix.num_constraints()],
+            priced_by_row: Vec::new(),
+            priced_row_of_var: Vec::new(),
+            priced_row_of_defining: Vec::new(),
+            priced_dirty: Vec::new(),
             le_changed: Vec::new(),
             le_changed_all: true,
             le_span: (0..matrix.num_constraints())
@@ -1759,7 +1773,23 @@ impl RootClosureCache {
         );
         {
             crate::trace_scope!("le_allowance_patch");
-            for &c in dirty_rows {
+            // A priced literal's cost is in its row's allowance.
+            let mut priced_rows = std::mem::take(&mut self.priced_dirty);
+            priced_rows.clear();
+            if !self.priced_row_of_var.is_empty() {
+                priced_rows.extend(
+                    dirty.iter().filter_map(|j| {
+                        self.priced_row_of_var.get(j.0 as usize).copied().flatten()
+                    }),
+                );
+                priced_rows.extend(dirty_rows.iter().filter_map(|a| {
+                    self.priced_row_of_defining
+                        .get(a.0 as usize)
+                        .copied()
+                        .flatten()
+                }));
+            }
+            for &c in dirty_rows.iter().chain(&priced_rows) {
                 // A row learned in this pass joins the per-row state at the
                 // next one, which rebuilds the base.
                 if c.0 as usize >= self.le_span.len() {
@@ -1771,7 +1801,8 @@ impl RootClosureCache {
                     .set(c.0 as usize, self.le_allowance[c.0 as usize] != NO_LE_SIDE);
                 self.le_changed.push(c);
             }
-            let rows = dirty_rows.len() as u64;
+            let rows = (dirty_rows.len() + priced_rows.len()) as u64;
+            self.priced_dirty = priced_rows;
             charge_span!(
                 ticks,
                 rows * LE_ALLOWANCE_PATCH_ALPHA + LE_ALLOWANCE_PATCH_BETA,
@@ -1792,7 +1823,68 @@ impl RootClosureCache {
         if self.le_suppressed {
             return NO_LE_SIDE;
         }
-        le_allowance_at(rc.rc_slack(c), theta, self.le_span[c.0 as usize])
+        let span = self.le_span[c.0 as usize];
+        let p = rc.rc_slack(c);
+        let own = le_allowance_at(p, theta, span);
+        let Some(&Some((var, defining, t))) = self.priced_by_row.get(c.0 as usize) else {
+            return own;
+        };
+        // The value `v ≥ t` also sets the literal, through its row (B): it
+        // costs `v·p + rc1(ℓ)`. Only values at least `t` change. Only the part
+        // of `rc1(ℓ)` that row (A) can give back is counted, `t·μ_A` at most:
+        // LP analysis reads this bound through (A), and a step lowers `μ_A`
+        // with `rc1(ℓ)` (docs/SLACK_VARIABLES_PLAN.md, "Analysis of that
+        // bound"). The rest would need the step through (B).
+        // A blocked (A) takes no share of a step (`conflict::Splits`), which
+        // then has nothing to take the bound down with. A block rebuilds the
+        // allowances.
+        if t > span || (own != NO_LE_SIDE && own < t) || rc.blocked_constraint(defining) {
+            return own;
+        }
+        let zero = <ActiveScalar as Scalar>::zero();
+        let mu = rc.rc_slack(defining).max(zero);
+        let literal = match mu.checked_mul_int(t) {
+            Some(through_a) => rc.rc1(var).min(through_a),
+            None => rc.rc1(var),
+        };
+        if literal <= zero {
+            return own;
+        }
+        if p.cmp_scaled(t, theta, 1) != std::cmp::Ordering::Less || literal >= theta {
+            return t - 1;
+        }
+        match p.checked_mul_int(t).and_then(|tp| tp.checked_add(literal)) {
+            Some(cost) if cost >= theta => t - 1,
+            Some(_) => match theta.checked_sub(literal) {
+                Some(rest) => le_allowance_at(p, rest, span),
+                None => own,
+            },
+            None => t - 1,
+        }
+    }
+
+    /// Count the cost of the priced literal `var = [s_c ≥ t]` in the
+    /// allowance of row `c` from now on.
+    pub(super) fn set_priced(
+        &mut self,
+        c: ConstraintId,
+        var: VarId,
+        defining: ConstraintId,
+        t: i64,
+    ) {
+        let (i, j, a) = (c.0 as usize, var.0 as usize, defining.0 as usize);
+        if self.priced_row_of_defining.len() <= a {
+            self.priced_row_of_defining.resize(a + 1, None);
+        }
+        self.priced_row_of_defining[a] = Some(c);
+        if self.priced_by_row.len() <= i {
+            self.priced_by_row.resize(i + 1, None);
+        }
+        if self.priced_row_of_var.len() <= j {
+            self.priced_row_of_var.resize(j + 1, None);
+        }
+        self.priced_by_row[i] = Some((var, defining, t));
+        self.priced_row_of_var[j] = Some(c);
     }
 
     /// Switch off every `≤` side until [`Self::clear_le_suppression`]. Returns

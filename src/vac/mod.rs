@@ -57,8 +57,9 @@ use crate::ticks::{
         PERTURB_SCAN_ALPHA, QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA,
         RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
         REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA,
-        SEEDED_ROW_SCAN_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
-        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
+        SEEDED_ROW_SCAN_ALPHA, SLACK_LITERAL_PRICE_ALPHA, SLACK_RESTORE_ALPHA, SLACK_SPLIT_ALPHA,
+        THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA,
+        VSEED_SORT_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -283,6 +284,13 @@ pub struct VacStats {
     pub cut_unresolved_virtual: u64,
     /// Reason terms on a slack replaced by a literal (`--slack-literals`).
     pub cut_literal_substitutions: u64,
+    /// Literals on slacks priced when created, so that their reduced cost
+    /// reaches theta; priced short of it (the row's multiplier was too
+    /// small); and left unpriced (their slack already had a priced literal,
+    /// or nothing could move).
+    pub literals_priced: u64,
+    pub literals_underpriced: u64,
+    pub literals_unpriced: u64,
     /// Explanations read against the resolvent: prepared as a reason, and
     /// added unchanged.
     pub cut_explained_prepared: u64,
@@ -770,6 +778,8 @@ pub fn vac_with_stats(
     // chain positions of the rows defining those an analysis creates.
     let mut slack_literals = propagation.slack_literals.then(SlackLiterals::default);
     let mut defining: Vec<(usize, ConstraintId, VarId, ConstraintId)> = Vec::new();
+    // The literals priced in this pass, for the root cache where it ends.
+    let mut priced_in_pass: Vec<(ConstraintId, VarId, ConstraintId, i64)> = Vec::new();
     let mut nv = problem.var_index.num_vars();
     // Rows learned inside conflict analysis join the matrix during the run
     // (§9.5); the first copies the matrix and its column index here. The
@@ -1661,6 +1671,14 @@ pub fn vac_with_stats(
                                 items = added as u64
                             );
                         }
+                        // The literals priced in the pass: the allowances count
+                        // their cost, and the seeds read the moved multipliers.
+                        if !priced_in_pass.is_empty() {
+                            for (e, j, a, t) in priced_in_pass.drain(..) {
+                                root_cache.set_priced(e, j, a, t);
+                            }
+                            root_cache.invalidate_virtual_base();
+                        }
                     }};
                 }
                 // `--test-columns`: a column `ℓ = [s_e ≥ t]` for the slack of
@@ -1781,11 +1799,41 @@ pub fn vac_with_stats(
                                         ));
                                     }
                                     if let Some(registry) = slack_literals.as_mut() {
-                                        registry.insert(
-                                            literal.e,
-                                            literal.t,
-                                            SlackLiteral { var: j, rows },
-                                        );
+                                        let created = SlackLiteral { var: j, rows };
+                                        registry.insert(literal.e, literal.t, created);
+                                        // Its reduced cost makes it false
+                                        // inside the level, at once: else the
+                                        // learned row over it would neither
+                                        // conflict nor propagate for the rest
+                                        // of the level. One per slack.
+                                        if registry.priced(literal.e).is_none()
+                                            && crate::slack_literals::price(
+                                                rc, theta, literal.e, created, literal.t,
+                                            )
+                                            .is_some()
+                                        {
+                                            registry.set_priced(literal.e, created, literal.t);
+                                            priced_in_pass.push((literal.e, j, rows[0], literal.t));
+                                            conflict_buffers.splits.add(crate::conflict::Split {
+                                                row: literal.e,
+                                                defining: rows[0],
+                                                var: j,
+                                                t: literal.t,
+                                                alpha: <ActiveScalar as Scalar>::zero(),
+                                            });
+                                            charge_span!(
+                                                ticks,
+                                                SLACK_LITERAL_PRICE_ALPHA,
+                                                "slack_literal_price"
+                                            );
+                                            if rc.rc1(j) >= theta {
+                                                stats.literals_priced += 1;
+                                            } else {
+                                                stats.literals_underpriced += 1;
+                                            }
+                                        } else {
+                                            stats.literals_unpriced += 1;
+                                        }
                                     }
                                 }
                                 let c = push_run_row(
@@ -1864,6 +1912,18 @@ pub fn vac_with_stats(
                     stats.conflicts_on_new_row += 1;
                 }
                 let integer_tried = integer_first;
+                // The priced literals' shares of their rows' weights, from
+                // the multipliers as they stand.
+                if !conflict_buffers.splits.is_empty() {
+                    crate::trace_scope!("slack_split");
+                    let shares = conflict_buffers.splits.refresh(rc);
+                    charge_span!(
+                        ticks,
+                        shares * SLACK_SPLIT_ALPHA,
+                        "slack_split_refresh",
+                        items = shares
+                    );
+                }
                 let ca_result = {
                     let mut conflict_ctx = ConflictContext {
                         matrix: current(&grown, problem).matrix,
@@ -1885,6 +1945,15 @@ pub fn vac_with_stats(
                         &mut conflict_buffers,
                     )
                 };
+                if conflict_buffers.splits.visited > 0 {
+                    let shared = std::mem::take(&mut conflict_buffers.splits.visited);
+                    charge_span!(
+                        ticks,
+                        shared * SLACK_SPLIT_ALPHA,
+                        "slack_split_apply",
+                        items = shared
+                    );
+                }
                 // No LP direction: analyse the same conflict by cutting planes.
                 if matches!(ca_result, ConflictAnalysisResult::Abort)
                     && in_analysis

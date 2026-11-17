@@ -12,10 +12,14 @@
 //! replaced by `u + (U−u)·ℓ`, `t = u+1`, a constant and a literal that the
 //! virtual bound makes false.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::cuts::LearnedRow;
 use crate::model::{ConstraintId, VarId};
+use crate::reduced_costs::ReducedCosts;
+#[allow(unused_imports)]
+use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
 
 /// One side of a literal's definition, and the value of the literal at
@@ -76,6 +80,9 @@ pub(crate) struct SlackLiterals {
     by_threshold: HashMap<(ConstraintId, i64), SlackLiteral>,
     /// For each column, the slack and threshold of the literal it is.
     of_var: Vec<Option<(ConstraintId, i64)>>,
+    /// The literal on each slack that carries part of its row's multiplier
+    /// ([`price`]), with its threshold: at most one per slack.
+    priced: HashMap<ConstraintId, (SlackLiteral, i64)>,
 }
 
 impl SlackLiterals {
@@ -98,4 +105,58 @@ impl SlackLiterals {
         self.of_var[j] = Some((e, t));
         self.by_threshold.insert((e, t), literal);
     }
+
+    /// The priced literal on the slack of row `e`, if any.
+    pub fn priced(&self, e: ConstraintId) -> Option<(SlackLiteral, i64)> {
+        self.priced.get(&e).copied()
+    }
+
+    pub fn set_priced(&mut self, e: ConstraintId, literal: SlackLiteral, t: i64) {
+        self.priced.insert(e, (literal, t));
+    }
+}
+
+/// Significant bits of `θ/t` when the backend cannot hold it.
+const PRICE_BITS: u32 = 40;
+
+/// Price the literal `ℓ = [s_e ≥ t]` (docs/SLACK_VARIABLES_PLAN.md, "Pricing
+/// the literal"): move `λ = min(p_e, θ/t)` of row `e`'s multiplier `p_e` to
+/// the literal's row (A) `a·x − t·ℓ ≥ b`, which has the same terms over `x`
+/// and the same right-hand side, so that only `ℓ`'s reduced cost changes: by
+/// `t·λ ≥ θ`, the cost of `ℓ = 1`, which makes it virtually false at `θ`. The
+/// bound does not change. `θ/t` is rounded up, so that the cost reaches `θ`;
+/// `λ = p_e` reaches it too when `t ≥ ⌈θ/p_e⌉`, as for a literal created at
+/// `e`'s allowance plus one. Returns `λ`, or `None` when nothing moved.
+pub(crate) fn price(
+    rc: &mut ReducedCosts,
+    theta: ActiveScalar,
+    e: ConstraintId,
+    literal: SlackLiteral,
+    t: i64,
+) -> Option<ActiveScalar> {
+    let zero = ActiveScalar::zero();
+    let p = rc.rc_slack(e);
+    if p <= zero || t <= 0 {
+        return None;
+    }
+    let mut lambda = theta.checked_div_toward_zero(ActiveScalar::from(t), PRICE_BITS)?;
+    if lambda.cmp_scaled(t, theta, 1) == Ordering::Less {
+        // Rounded down: one unit in the last place up.
+        let ulp = lambda.checked_div_int(1 << (PRICE_BITS - 1))?;
+        lambda = lambda.checked_add(ulp)?;
+        if lambda.cmp_scaled(t, theta, 1) == Ordering::Less {
+            return None;
+        }
+    }
+    let lambda = lambda.min(p);
+    let defining = literal.rows[0];
+    let new_p = p.checked_sub(lambda)?;
+    let new_mu = rc.rc_slack(defining).checked_add(lambda)?;
+    let new_s = rc
+        .rc_signed(literal.var)
+        .checked_sub(lambda.checked_mul_int(t)?)?;
+    rc.set_rc_slack(e, new_p);
+    rc.set_rc_slack(defining, new_mu);
+    rc.set_signed(literal.var, new_s);
+    Some(lambda)
 }

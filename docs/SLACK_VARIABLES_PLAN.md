@@ -325,11 +325,20 @@ paper, to be checked on instances in stage V. What it needs in detail:
   replaces the reason's slack term through (B) as for a virtual bound. Where
   `ℓ_t` is virtually false, LP analysis must not take the step through (B)
   alone: its cap is `rc0(ℓ_t)/(U−t+1)`, against `p_i` for the step on row `i`
-  it stands in for, shorter whenever `t < (U+1)/2`. The step it takes lowers
-  the multiplier of (A), which changes the reduced costs of `x` as lowering
-  row `i`'s does and lowers `rc(ℓ_t)` by `t` per unit, with cap
-  `min(λ_A, rc0(ℓ_t)/t)`; the residual multiplier of row `i` follows when
-  that is exhausted.
+  it stands in for, shorter whenever `t < (U+1)/2`. The step lowers the
+  multiplier of (A) as well, which changes the reduced costs of `x` as
+  lowering row `i`'s does and lowers `rc(ℓ_t)` by `t` per unit, with
+  capacity `E = min(λ_A, rc0(ℓ_t)/t)`. A step moves along one direction, so
+  the two cannot be taken in turn: a candidate direction's weight `w` on row
+  `i` is shared, `w·E/(E+p_i)` on (A) and the rest on row `i`, which keeps
+  the cap `(E+p_i)/w` of the step before the move. The share is applied to
+  each candidate as it is scored, after resolution, which cancels weights
+  against the rows that carry them and would be redirected by a share
+  applied as weights are added. A defining row blocked after a step through
+  it failed to round takes no share. Without the step through (B), the
+  slack's bound counts only `t·E` of `rc0(ℓ_t)`, the part (A) gives back:
+  where other rows over `ℓ_t` have lowered its reduced cost, or (A)'s
+  multiplier has gone, a bound read from the rest would have no step.
 - **The reset.** The priced literal is the lowest with `t ≥ u+1`, for `u`
   computed from the whole cost `c` above, so the test does not read the
   multiplier the move itself reduced. Two events change it. A step that
@@ -494,6 +503,31 @@ V. **Virtual-bound literals** as columns with their two defining rows,
       creation and at each level, the virtual bound counting the literals'
       costs, the resets, the rule in LP analysis, the ordering rows, and the
       registry kept across solves.
+      In progress (2026-11-17), first part: the first literal created on a
+      slack is priced at creation (`slack_literals::price`); the slack's
+      allowance counts its cost through (A) (`RootCache::allowance_of`); and
+      LP analysis shares each candidate's weight on the row with (A)
+      (`conflict::Splits`, "Analysis of that bound"). Further literals on a
+      slack stay unpriced (`literals_unpriced`). On PB24-opm2-z7-s2
+      (3·10^9 ticks) 18 literals replace 42 terms (14 priced) and 10 entries
+      stay unresolved, against 33, 118 and 90 in V1; all 10 read a virtual
+      bound. VeriPB checks the written proofs (proof fuzz, 225612 runs, 1490
+      with literals). Default bounds and ticks are unchanged. The debug soak
+      (both backends, seed 6, 1200 s) is clean but for one closure-check
+      failure that `main` has too, without the flag
+      (`experiments/2026-11-17-slack-literals/closure-missed-propagation.lp`).
+      Before that, the soak found
+      three ways for the bound to be read with no step to take it down, each
+      a `k = 0` panic: a share applied as weights were added, which slack
+      resolution then redirected; the allowance counting cost of `ℓ` that
+      (A) cannot give back; and a share lost to a blocked (A) or to a
+      division the rational backend cannot form.
+      Not yet done: the step through (B), the resets (on a step, on a θ
+      change), more than one priced literal per slack, the ordering rows,
+      the registry across solves, moving multipliers back when rows are
+      dropped, the Farkas oracle's directions (not shared), the acceptance
+      debug assertion, and calibrating `SLACK_LITERAL_PRICE_ALPHA` and
+      `SLACK_SPLIT_ALPHA`.
 
 F1. **Row `i` pushes its slack's bounds**, for slacks that occur in a learned
    row; rows wake on bound events. Cutting-planes analysis drops the reading
@@ -522,6 +556,8 @@ E. (Later.) General integer variables in the model, on G's dual side.
 - Before slack columns, whether a literal above the virtual bound
   (`t > u+1`) is priced, which loosens the slack's bound, or is left
   unpriced and treated as virtually false through (A), which keeps the bound
-  and needs a rule of its own in LP analysis. Stage V measures the first.
+  and needs a rule of its own in LP analysis. Stage V2 prices it: a literal
+  with reduced cost 0 is never virtually false, so without a propagation
+  rule that sets it to 0 from the slack's virtual bound, nothing does.
 - cMIR instead of division for literals (Mexi et al. 2025, §4.2), which
   dominates it.

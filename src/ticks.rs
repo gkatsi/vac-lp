@@ -605,6 +605,14 @@ pub mod costs {
     /// The run's first added column copying the model's objective, which it
     /// then extends: α per entry copied. Uncalibrated.
     pub const ADD_COLUMN_OBJ_ALPHA: u64 = 1;
+    /// Pricing a literal on a slack when it is created (`--slack-literals`):
+    /// two multipliers and one reduced cost written. Flat. Uncalibrated.
+    pub const SLACK_LITERAL_PRICE_ALPHA: u64 = 8;
+    /// Before an LP conflict analysis, each priced literal's share of its
+    /// row's weight read from the two multipliers; and in the analysis, each
+    /// weight on such a row shared with the literal's defining row. α per
+    /// share. Uncalibrated.
+    pub const SLACK_SPLIT_ALPHA: u64 = 4;
     /// The loop's per-column state taking in the added columns before the
     /// next pass (closure, trails, rc-fixing scan, root cache), α per column.
     /// Uncalibrated.

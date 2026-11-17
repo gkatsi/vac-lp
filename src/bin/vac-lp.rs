@@ -2028,6 +2028,12 @@ fn main() {
                         stats.cut_literal_substitutions
                     );
                 }
+                if stats.columns_added > 0 && stats.cut_literal_substitutions > 0 {
+                    println!(
+                        "Slack literals: {} priced, {} priced short of theta, {} unpriced",
+                        stats.literals_priced, stats.literals_underpriced, stats.literals_unpriced
+                    );
+                }
                 let s = &stats.slack_rows;
                 if s.rows > 0 {
                     println!(
@@ -2373,6 +2379,12 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             "\"cut_literal_substitutions\":{}",
             ctx.stats.cut_literal_substitutions
         ),
+        format!("\"literals_priced\":{}", ctx.stats.literals_priced),
+        format!(
+            "\"literals_underpriced\":{}",
+            ctx.stats.literals_underpriced
+        ),
+        format!("\"literals_unpriced\":{}", ctx.stats.literals_unpriced),
         format!(
             "\"cut_explained_prepared\":{}",
             ctx.stats.cut_explained_prepared

@@ -472,6 +472,11 @@ pub struct SolveStats {
     pub cut_unresolved_virtual: u64,
     /// Reason terms on a slack replaced by a literal (`--slack-literals`).
     pub cut_literal_substitutions: u64,
+    /// Literals on slacks priced when created, priced short of theta, and
+    /// left unpriced (`--slack-literals`).
+    pub literals_priced: u64,
+    pub literals_underpriced: u64,
+    pub literals_unpriced: u64,
     /// Explanations read against the resolvent: prepared as a reason, and
     /// added unchanged.
     pub cut_explained_prepared: u64,
@@ -1794,6 +1799,9 @@ impl Solver {
             cut_unresolved: vac_stats.cut_unresolved,
             cut_unresolved_virtual: vac_stats.cut_unresolved_virtual,
             cut_literal_substitutions: vac_stats.cut_literal_substitutions,
+            literals_priced: vac_stats.literals_priced,
+            literals_underpriced: vac_stats.literals_underpriced,
+            literals_unpriced: vac_stats.literals_unpriced,
             cut_explained_prepared: vac_stats.cut_explained_prepared,
             cut_explained_unchanged: vac_stats.cut_explained_unchanged,
             cut_implicit_resolved: vac_stats.cut_implicit_resolved,
