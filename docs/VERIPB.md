@@ -90,6 +90,10 @@ The `.pbp` mirrors the data the VAC solver actually produced:
    them all. A `pol` per fixing, flooring the other columns, made the proof
    O(fixings × columns): 68 GB and growing on `problem.lp --upper-bound 148000`,
    98 MB with one per group.
+   A group's multipliers are the dual at the step that made its fixings,
+   taken before the next step changes it. A step that may lower the bound
+   (each row of a perturbation move) makes this binding: a dual taken after
+   the whole move may no longer justify a fixing made partway through it.
 3. Replay bound-consistency consequences as `rup` units when they are needed by
    later groups or by the final folded bound.
 4. Emit a final `pol` deriving `obj >= ceil(delta_zero)` from the converged dual
