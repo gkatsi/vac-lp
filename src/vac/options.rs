@@ -266,6 +266,16 @@ pub struct PropagationOptions {
     ///
     /// *Tooling*: `--test-columns`.
     pub test_columns: u32,
+    /// In cutting-planes analysis during a run, replace a reason's term on a
+    /// slack bounded by its `≤` side's allowance, when dividing the reason
+    /// would lose it, by the literal `ℓ = [s ≥ u+1]` (`u` the bound), a 0/1
+    /// column the run adds with its two defining rows `s ≥ (u+1)·ℓ` and
+    /// `s ≤ u + (U−u)·ℓ` (SLACK_VARIABLES_PLAN.md, stage V, without the
+    /// pricing of the literal). The run keeps the literals it added and
+    /// reuses each at the same bound.
+    ///
+    /// *Experimental*: `--slack-literals`, off by default.
+    pub slack_literals: bool,
 }
 
 /// The default seed of the varied queue order (`PropagationOptions::queue_seed`).
@@ -291,6 +301,7 @@ impl Default for PropagationOptions {
             queue_adaptive: false,
             queue_vary_on_stall: true,
             test_columns: 0,
+            slack_literals: false,
         }
     }
 }

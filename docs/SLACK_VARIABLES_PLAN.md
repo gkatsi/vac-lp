@@ -466,6 +466,34 @@ V. **Virtual-bound literals** as columns with their two defining rows,
    apart from them: a step whose direction reads the bound of a priced slack
    is no shorter than the step on row `i` with the multiplier moved back
    (a debug assertion during the soak). With cuts off nothing changes.
+   In two steps:
+
+   V1. **The literal, unpriced.** `--slack-literals`
+      (`PropagationOptions::slack_literals`, *Experimental*). When a reason
+      divided no longer forces its pivot and a term on a slack under a
+      virtual bound is what it lost, the reason is prepared again with each
+      such term replaced by its literal, which the run's registry
+      (`slack_literals.rs`) supplies or the analysis creates; the run adds
+      the column and its rows before the learned row and ends the pass. The
+      analysis reads a literal as 0 below the wall when the slack's virtual
+      bound is below its threshold. The registry lasts one run.
+      Done (2026-11-17), without pricing, so a literal's reduced cost is 0:
+      a learned row over it does not conflict while the literal is open, and
+      may force it to 1 (below). VeriPB checks the written proofs (108756
+      proofs of random LPs, 715 with literals substituted, under the cut
+      configurations of V0; `experiments/2026-11-17-slack-literals`); the
+      tracer test checks the order. The debug soak (`random_debug.py`, both
+      backends, `--slack-literals --cut-mode always`) is clean. Default
+      bounds and ticks match `main`. On PB24-opm2-z7-s2 (3·10^9 ticks), 33
+      literals replace 118 terms, and the 90 entries left unresolved all
+      read a virtual bound: a learned row had forced the run's literal to 1.
+      A table explanation sums equalities, so a reason read against the
+      resolvent never substitutes (a debug assertion).
+
+   V2. **Pricing**, as in "Pricing the literal": the multiplier on (A) at
+      creation and at each level, the virtual bound counting the literals'
+      costs, the resets, the rule in LP analysis, the ordering rows, and the
+      registry kept across solves.
 
 F1. **Row `i` pushes its slack's bounds**, for slacks that occur in a learned
    row; rows wake on bound events. Cutting-planes analysis drops the reading

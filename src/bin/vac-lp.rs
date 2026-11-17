@@ -51,6 +51,8 @@
 //!                          nothing (a combination of rows the LP implies)
 //!   --cut-minimize <when>  In cutting-plane analysis, minimize a resolvent that
 //!                          is a clause: off, final (the last one), or step (each)
+//!   --slack-literals       In cutting-plane analysis, replace a slack term under a
+//!                          virtual bound by a literal on the slack, added as a column
 //!   --learned-rows-first   Propagate learned rows before the model's rows (by
 //!                          default they follow them, except the row just learned)
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
@@ -647,6 +649,7 @@ fn main() {
     let mut theta_buckets = true;
     let mut fold_min: Option<usize> = None;
     let mut test_columns: u32 = 0;
+    let mut slack_literals = false;
     let mut queue_seed: Option<u64> = Some(vac_lp::vac::DEFAULT_QUEUE_SEED);
     let mut queue_random_pick = false;
     let mut queue_adaptive = false;
@@ -825,6 +828,7 @@ fn main() {
             }
             "--learn-cuts" => cut_mode = vac_lp::cuts::CutMode::Restart,
             "--no-linear-cuts" => linear_cuts = false,
+            "--slack-literals" => slack_literals = true,
             "--cut-minimize" => {
                 i += 1;
                 let Some(when) = args.get(i).and_then(|m| m.parse().ok()) else {
@@ -1390,6 +1394,9 @@ fn main() {
                 "  --cut-minimize <when> In cutting-plane analysis, minimize a clausal resolvent: off, final (the last), or step (each)"
             );
             eprintln!(
+                "  --slack-literals      In cutting-plane analysis, replace a slack term under a virtual bound by a literal on the slack"
+            );
+            eprintln!(
                 "  --learned-rows-first  Propagate learned rows before the model's rows (by default they follow them, except the row just learned)"
             );
             eprintln!(
@@ -1653,6 +1660,7 @@ fn main() {
     let mut solver = Solver::from_model_with_budget(model, tick_budget);
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
     solver.set_test_columns(test_columns);
+    solver.set_slack_literals(slack_literals);
     solver.set_pure_lp(pure_lp);
     solver.set_knapsack_propagation(knapsack_propagation);
     solver.set_cut_mode(cut_mode);
@@ -2012,6 +2020,14 @@ fn main() {
                 if stats.columns_added > 0 {
                     println!("Columns added: {}", stats.columns_added);
                 }
+                if stats.cut_unresolved > 0 || stats.cut_literal_substitutions > 0 {
+                    println!(
+                        "Cut reasons: {} unresolved ({} under a virtual bound), {} slack terms replaced by literals",
+                        stats.cut_unresolved,
+                        stats.cut_unresolved_virtual,
+                        stats.cut_literal_substitutions
+                    );
+                }
                 let s = &stats.slack_rows;
                 if s.rows > 0 {
                     println!(
@@ -2348,6 +2364,15 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.cut_minimized_literals
         ),
         format!("\"cut_lost_conflicts\":{}", ctx.stats.cut_lost_conflicts),
+        format!("\"cut_unresolved\":{}", ctx.stats.cut_unresolved),
+        format!(
+            "\"cut_unresolved_virtual\":{}",
+            ctx.stats.cut_unresolved_virtual
+        ),
+        format!(
+            "\"cut_literal_substitutions\":{}",
+            ctx.stats.cut_literal_substitutions
+        ),
         format!(
             "\"cut_explained_prepared\":{}",
             ctx.stats.cut_explained_prepared

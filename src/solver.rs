@@ -465,6 +465,13 @@ pub struct SolveStats {
     pub learned_reasons_cuts: u64,
     /// Integer conflict analyses whose resolvent stopped being in conflict.
     pub cut_lost_conflicts: u64,
+    /// Entries cutting-planes analysis left unresolved because the reason,
+    /// divided, no longer forced its pivot, and those of them whose reason
+    /// read a virtual bound no literal replaced (`--slack-literals`).
+    pub cut_unresolved: u64,
+    pub cut_unresolved_virtual: u64,
+    /// Reason terms on a slack replaced by a literal (`--slack-literals`).
+    pub cut_literal_substitutions: u64,
     /// Explanations read against the resolvent: prepared as a reason, and
     /// added unchanged.
     pub cut_explained_prepared: u64,
@@ -642,6 +649,8 @@ pub struct Solver {
     queue_vary_on_stall: bool,
     /// See [`PropagationOptions::test_columns`].
     test_columns: u32,
+    /// See [`PropagationOptions::slack_literals`].
+    slack_literals: bool,
     oracle: OracleOptions,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
@@ -825,6 +834,7 @@ impl Solver {
             queue_adaptive: false,
             queue_vary_on_stall: true,
             test_columns: 0,
+            slack_literals: false,
             oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -956,6 +966,7 @@ impl Solver {
             queue_adaptive: false,
             queue_vary_on_stall: true,
             test_columns: 0,
+            slack_literals: false,
             oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -1695,6 +1706,7 @@ impl Solver {
                     queue_adaptive: self.queue_adaptive,
                     queue_vary_on_stall: self.queue_vary_on_stall,
                     test_columns: self.test_columns,
+                    slack_literals: self.slack_literals,
                 },
                 fold_min: self.fold_min,
                 schedule: ScheduleOptions {
@@ -1779,6 +1791,9 @@ impl Solver {
             learned_reasons_lp: vac_stats.learned_reasons_lp,
             learned_reasons_cuts: vac_stats.learned_reasons_cuts,
             cut_lost_conflicts: vac_stats.cut_lost_conflicts,
+            cut_unresolved: vac_stats.cut_unresolved,
+            cut_unresolved_virtual: vac_stats.cut_unresolved_virtual,
+            cut_literal_substitutions: vac_stats.cut_literal_substitutions,
             cut_explained_prepared: vac_stats.cut_explained_prepared,
             cut_explained_unchanged: vac_stats.cut_explained_unchanged,
             cut_implicit_resolved: vac_stats.cut_implicit_resolved,
@@ -2503,6 +2518,15 @@ impl Solver {
     /// a trace replays to the same ids under the same settings.
     pub fn set_test_columns(&mut self, n: u32) {
         self.test_columns = n;
+    }
+
+    /// In cutting-planes analysis during a solve, replace a reason's term on
+    /// a slack under its `≤` side's allowance by a literal on the slack, a
+    /// column the solve adds with its defining rows
+    /// ([`PropagationOptions::slack_literals`]). *Experimental*, off by
+    /// default; not recorded in an API trace, like [`Solver::set_cut_mode`].
+    pub fn set_slack_literals(&mut self, enabled: bool) {
+        self.slack_literals = enabled;
     }
 
     /// Enable or disable pure-LP mode: solve the raw LP relaxation with no

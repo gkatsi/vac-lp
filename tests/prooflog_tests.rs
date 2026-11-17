@@ -1649,6 +1649,88 @@ fn columns_added_during_a_solve_are_proved_and_traced() {
     }
 }
 
+/// Columns announced to a tracer, and the variables of each row it is told
+/// of, in order.
+#[derive(Default)]
+struct Announced {
+    events: Vec<Result<vac_lp::model::VarId, Vec<vac_lp::model::VarId>>>,
+}
+
+struct ColumnRecorder(std::rc::Rc<std::cell::RefCell<Announced>>);
+
+impl vac_lp::cuts::ProofTracer for ColumnRecorder {
+    fn learned(&mut self, row: &vac_lp::cuts::LearnedConstraint<'_>) {
+        let vars = row.terms.iter().map(|&(j, _)| j).collect();
+        self.0.borrow_mut().events.push(Err(vars));
+    }
+
+    fn variable_added(&mut self, j: vac_lp::model::VarId) {
+        self.0.borrow_mut().events.push(Ok(j));
+    }
+}
+
+/// `--slack-literals`: a reason's term on a slack under a virtual bound,
+/// which the division would lose, is replaced by a literal on the slack, a
+/// column the solve adds with its two defining rows. The proof checks, and a
+/// tracer hears of each column before any row that mentions it. Without the
+/// option, nothing is added. (A random LP of `random_debug.py`; optimum 10.)
+#[test]
+fn slack_literals_are_added_proved_and_traced() {
+    for literals in [false, true] {
+        let announced = std::rc::Rc::new(std::cell::RefCell::new(Announced::default()));
+        let mut s = Solver::new();
+        let x: Vec<_> = [2, 3, 1, 8]
+            .iter()
+            .map(|&c| s.add_variable(c).unwrap())
+            .collect();
+        let row = |t: &[(usize, i64)]| -> Vec<_> { t.iter().map(|&(j, a)| (x[j], a)).collect() };
+        s.add_constraint(&row(&[(1, 2), (2, -2), (3, 2), (0, -1)]), 1, true)
+            .unwrap();
+        s.add_constraint(&row(&[(0, 2), (2, 1), (1, 2), (3, -1)]), 0, false)
+            .unwrap();
+        s.add_constraint(&row(&[(3, 3), (2, 1), (0, 1)]), 2, false)
+            .unwrap();
+        s.add_constraint(&row(&[(3, 3), (2, 2), (0, 1), (1, 3)]), 2, false)
+            .unwrap();
+        s.add_constraint(&row(&[(1, -3), (3, -1), (2, -1)]), -4, false)
+            .unwrap();
+        s.set_cut_mode(CutMode::Always);
+        s.set_slack_literals(literals);
+        s.set_collect_certificate(true);
+        s.connect_proof_tracer(Box::new(ColumnRecorder(announced.clone())));
+        s.solve();
+        assert!(s.lower_bound() <= r(10), "{literals}: below the optimum");
+        let stats = s.stats();
+        if !literals {
+            assert_eq!(stats.columns_added, 0);
+            assert_eq!(stats.cut_literal_substitutions, 0);
+            continue;
+        }
+        assert!(stats.columns_added >= 1, "a literal is added");
+        assert!(stats.cut_literal_substitutions >= 1, "a term is replaced");
+        let (opb, pbp, _) = write_proof(&s);
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(ok, "veripb must verify the proof:\n{pbp}");
+        }
+        let mut known = x.len();
+        let mut columns = 0;
+        for event in &announced.borrow().events {
+            match event {
+                Ok(j) => {
+                    assert_eq!(j.0 as usize, known, "columns are announced in order");
+                    known += 1;
+                    columns += 1;
+                }
+                Err(vars) => assert!(
+                    vars.iter().all(|j| (j.0 as usize) < known),
+                    "a row mentions only announced columns: {vars:?}"
+                ),
+            }
+        }
+        assert_eq!(columns, stats.columns_added);
+    }
+}
+
 /// Editing a model row removes the learned rows, except the definitions of
 /// columns on the other rows' slacks: those stay, and the column stays. A
 /// column on the edited row's slack is retired: its definitions go, the

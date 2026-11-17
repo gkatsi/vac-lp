@@ -22,6 +22,7 @@ pub mod queue;
 pub mod rational;
 pub mod reduced_costs;
 pub mod scalar;
+pub(crate) mod slack_literals;
 pub mod slack_rows;
 pub mod solver;
 pub mod sparse;

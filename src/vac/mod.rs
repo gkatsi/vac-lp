@@ -42,6 +42,7 @@ use crate::rational::Rational;
 use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
+use crate::slack_literals::{SlackLiteral, SlackLiterals};
 use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc};
 use crate::stamp::StampSet;
 use crate::ticks::{
@@ -275,6 +276,13 @@ pub struct VacStats {
     pub learned_reasons_cuts: u64,
     /// Integer conflict analyses whose resolvent stopped being in conflict.
     pub cut_lost_conflicts: u64,
+    /// Entries cutting-planes analysis left unresolved because the reason,
+    /// divided, no longer forced its pivot, and those of them whose reason
+    /// read a virtual bound no literal replaced (`--slack-literals`).
+    pub cut_unresolved: u64,
+    pub cut_unresolved_virtual: u64,
+    /// Reason terms on a slack replaced by a literal (`--slack-literals`).
+    pub cut_literal_substitutions: u64,
     /// Explanations read against the resolvent: prepared as a reason, and
     /// added unchanged.
     pub cut_explained_prepared: u64,
@@ -613,6 +621,7 @@ impl<'a> CutSite<'a> {
         first_learned_row: u32,
         learned: &'a LearnedRows,
         implicit: Option<&'a dyn ImplicitZeros>,
+        literals: Option<&'a SlackLiterals>,
     ) -> CutContext<'a> {
         CutContext {
             rc,
@@ -628,6 +637,7 @@ impl<'a> CutSite<'a> {
             minimize: self.minimize,
             record: learned.record,
             slack_defs: &learned.slack_defs,
+            literals,
         }
     }
 }
@@ -756,6 +766,10 @@ pub fn vac_with_stats(
     // The rows of the model, before any learned row (`--test-columns`).
     let model_rows = nc.min(groups.first_learned_row() as usize);
     let mut hook = test_columns::TestColumns::new(propagation.test_columns);
+    // `--slack-literals`: the literals on slacks the run added, and the
+    // chain positions of the rows defining those an analysis creates.
+    let mut slack_literals = propagation.slack_literals.then(SlackLiterals::default);
+    let mut defining: Vec<(usize, ConstraintId, VarId, ConstraintId)> = Vec::new();
     let mut nv = problem.var_index.num_vars();
     // Rows learned inside conflict analysis join the matrix during the run
     // (§9.5); the first copies the matrix and its column index here. The
@@ -1654,32 +1668,36 @@ pub fn vac_with_stats(
                 // in the proof by redundance on `ℓ`.
                 macro_rules! test_column {
                     ($e:expr, $definition:expr) => {{
-                        let (e, definition): (ConstraintId, [test_columns::DefiningRow; 2]) =
-                            ($e, $definition);
+                        let (e, definition): (
+                            ConstraintId,
+                            [crate::slack_literals::DefiningRow; 2],
+                        ) = ($e, $definition);
                         let j = push_run_column(&mut grown, problem, rc, ticks);
+                        debug_assert_eq!(j.0 as usize, nv, "the column defined is the next");
                         nv += 1;
                         dir.grow_vars(nv);
                         conflict_buffers.grow_vars(nv);
                         groups.columns_added(nv);
                         learned.add_column(j);
                         stats.columns_added += 1;
-                        for row in definition {
-                            let mut terms = row.terms;
-                            terms.push((j, row.coefficient));
+                        for side in definition {
                             let c = push_run_row(
-                                &mut grown, problem, &terms, row.rhs, rc, groups, ticks,
+                                &mut grown,
+                                problem,
+                                &side.row.terms,
+                                side.row.rhs,
+                                rc,
+                                groups,
+                                ticks,
                             );
                             nc += 1;
                             dir.grow_constraints(nc);
                             conflict_buffers.grow_constraints(nc);
                             learned.add_introduced(
-                                crate::cuts::LearnedRow {
-                                    terms,
-                                    rhs: row.rhs,
-                                },
+                                side.row,
                                 crate::cuts::Introduction {
                                     var: j,
-                                    value: row.value,
+                                    value: side.value,
                                 },
                                 e,
                                 c,
@@ -1707,6 +1725,7 @@ pub fn vac_with_stats(
                             groups.first_learned_row(),
                             learned,
                             implicit.as_deref(),
+                            slack_literals.as_ref(),
                         );
                         let cut = analyze_integer(
                             conflict_c,
@@ -1720,6 +1739,55 @@ pub fn vac_with_stats(
                         );
                         match cut {
                             Some(row) if !learned.is_known(&row) => {
+                                // The literals on slacks the analysis created:
+                                // their columns, then their defining rows,
+                                // which precede the learned row in the chain.
+                                defining.clear();
+                                for literal in cut_buffers.new_literals.drain(..) {
+                                    let j = push_run_column(&mut grown, problem, rc, ticks);
+                                    debug_assert_eq!(
+                                        j, literal.var,
+                                        "the column the analysis named"
+                                    );
+                                    assert!(
+                                        literal.chain_at != usize::MAX,
+                                        "its rows are in the chain"
+                                    );
+                                    nv += 1;
+                                    dir.grow_vars(nv);
+                                    conflict_buffers.grow_vars(nv);
+                                    groups.columns_added(nv);
+                                    learned.add_column(j);
+                                    stats.columns_added += 1;
+                                    let mut rows = [ConstraintId(0); 2];
+                                    for (side, defining_row) in literal.rows.iter().enumerate() {
+                                        rows[side] = push_run_row(
+                                            &mut grown,
+                                            problem,
+                                            &defining_row.row.terms,
+                                            defining_row.row.rhs,
+                                            rc,
+                                            groups,
+                                            ticks,
+                                        );
+                                        nc += 1;
+                                        dir.grow_constraints(nc);
+                                        conflict_buffers.grow_constraints(nc);
+                                        defining.push((
+                                            literal.chain_at + side,
+                                            rows[side],
+                                            j,
+                                            literal.e,
+                                        ));
+                                    }
+                                    if let Some(registry) = slack_literals.as_mut() {
+                                        registry.insert(
+                                            literal.e,
+                                            literal.t,
+                                            SlackLiteral { var: j, rows },
+                                        );
+                                    }
+                                }
                                 let c = push_run_row(
                                     &mut grown, problem, &row.terms, row.rhs, rc, groups, ticks,
                                 );
@@ -1755,16 +1823,19 @@ pub fn vac_with_stats(
                                 // The new row propagates first in the next
                                 // pass, for the conflict it causes.
                                 queue.set_learned_last(propagation.learned_last, c.0);
-                                learned.add_chain(cut_chain.drain(..), c);
+                                learned.add_chain(cut_chain.drain(..), c, &defining);
                                 stats.learned_rows += 1;
                                 stats.learned_kinds[cut_buffers.kind as usize] += 1;
                                 let (shape, len) = cut_buffers.shape;
                                 stats.learned_shapes[shape as usize] += 1;
                                 stats.learned_shape_literals[shape as usize] += len;
                                 last_learned = Some(c);
-                                if let Some(definition) =
-                                    hook.column_for(problem.matrix, conflict_c, model_rows)
-                                {
+                                if let Some(definition) = hook.column_for(
+                                    problem.matrix,
+                                    conflict_c,
+                                    model_rows,
+                                    VarId(nv as u32),
+                                ) {
                                     test_column!(conflict_c, definition);
                                 }
                                 true
@@ -1835,6 +1906,9 @@ pub fn vac_with_stats(
                 stats.learned_reasons_lp = diagnostics.learned_reasons;
                 stats.learned_reasons_cuts = cut_buffers.learned_reasons;
                 stats.cut_lost_conflicts = cut_buffers.lost_conflicts;
+                stats.cut_unresolved = cut_buffers.unresolved;
+                stats.cut_unresolved_virtual = cut_buffers.unresolved_virtual;
+                stats.cut_literal_substitutions = cut_buffers.literal_substitutions;
                 stats.cut_explained_prepared = cut_buffers.explained_prepared;
                 stats.cut_explained_unchanged = cut_buffers.explained_unchanged;
                 stats.cut_implicit_resolved = cut_buffers.implicit_resolved;
@@ -1848,6 +1922,7 @@ pub fn vac_with_stats(
                             groups.first_learned_row(),
                             learned,
                             implicit.as_deref(),
+                            None,
                         );
                         let first = learned.next_index();
                         if learn_cut(
@@ -1944,6 +2019,7 @@ pub fn vac_with_stats(
                                 groups.first_learned_row(),
                                 learned,
                                 implicit.as_deref(),
+                                None,
                             );
                             let first = learned.next_index();
                             if learn_cut(

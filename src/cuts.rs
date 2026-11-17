@@ -57,6 +57,7 @@ use crate::propagation::{ConflictKind, NO_LE_SIDE};
 use crate::propagator::{ImplicitZeros, Propagators};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
+use crate::slack_literals::{DefiningRow, SlackLiterals, defining_rows};
 use crate::slack_rows::{SlackForm, SlackFormRef};
 use crate::sparse::{ConstraintMatrix, VariableIndex};
 use crate::stamp::StampSet;
@@ -908,7 +909,35 @@ pub struct PendingRow {
 
 /// A chain of constraints one analysis recorded, in order: slack definitions,
 /// resolvents kept for the proof, and the learned row last.
-pub type Chain = Vec<(Option<LearnedRow>, Option<Derivation<CutRow>>)>;
+pub type Chain = Vec<ChainEntry>;
+
+/// One constraint of a [`Chain`]: the row, when it is one over the
+/// variables, and its derivation when recorded.
+pub type ChainEntry = (Option<LearnedRow>, Option<Derivation<CutRow>>);
+
+/// A literal on a slack that an analysis created, for the loop to add to
+/// the model with the row learned: `var = [s_e ≥ t]`, its rows (A) and (B),
+/// their position in the log, and the index in the chain of (A), which (B)
+/// follows.
+/// The lengths and counts of [`CutBuffers`] before a reason's preparation.
+struct PreparationMark {
+    new_defs: usize,
+    defs: usize,
+    new_literals: usize,
+    log_len: usize,
+    literal_substitutions: u64,
+    rounded: bool,
+    learned_reasons: u64,
+}
+
+pub(crate) struct NewLiteral {
+    pub(crate) e: ConstraintId,
+    pub(crate) t: i64,
+    pub(crate) var: VarId,
+    pub(crate) rows: [DefiningRow; 2],
+    position: usize,
+    pub(crate) chain_at: usize,
+}
 
 /// The constraints a solve learned, which the solver logs once it returns, and
 /// every row learned before, so that the same row is not learned twice.
@@ -1001,14 +1030,24 @@ impl LearnedRows {
     }
 
     /// Record the chain of one analysis, in order; the last was added to the
-    /// matrix as row `c`, the others are kept for the proof.
-    pub fn add_chain(
+    /// matrix as row `c`, the others are kept for the proof, except the rows
+    /// in `defining`: `(index in the chain, row of the matrix, the column it
+    /// defines, the model row whose slack that column reads)`.
+    pub(crate) fn add_chain(
         &mut self,
         chain: impl IntoIterator<Item = (Option<LearnedRow>, Option<Derivation<CutRow>>)>,
         c: ConstraintId,
+        defining: &[(usize, ConstraintId, VarId, ConstraintId)],
     ) {
         let start = self.pending.len();
         self.push_chain(chain);
+        for &(at, row, var, slack_of) in defining {
+            let entry = &mut self.pending[start + at];
+            entry.placement = Placement::Row(row);
+            entry.defines = Some((var, slack_of));
+            self.seen
+                .insert(entry.row.clone().expect("a defining row is a row"));
+        }
         let last = self.pending.last_mut().expect("a chain has a resolvent");
         last.placement = Placement::Row(c);
         self.seen
@@ -1077,6 +1116,34 @@ pub(crate) struct CutContext<'a> {
     pub(crate) record: bool,
     /// The slacks the proof has defined ([`LearnedRows::slack_defs`]).
     pub(crate) slack_defs: &'a std::collections::HashMap<ConstraintId, usize>,
+    /// The literals on slacks the run has added, when the analysis may add
+    /// them ([`PropagationOptions::slack_literals`](crate::vac::options::PropagationOptions::slack_literals)).
+    pub(crate) literals: Option<&'a SlackLiterals>,
+}
+
+impl CutContext<'_> {
+    /// Whether `j` is a column this analysis created, which the trail and
+    /// the column index do not hold yet.
+    #[inline]
+    fn is_new(&self, j: VarId) -> bool {
+        j.0 as usize >= self.crisp.len()
+    }
+
+    /// The `≤`-side allowance of row `e`, when it has one.
+    fn allowance(&self, e: ConstraintId) -> Option<i64> {
+        self.le_allowance
+            .get(e.0 as usize)
+            .copied()
+            .filter(|&u| u != NO_LE_SIDE)
+    }
+
+    /// Whether `j` is a literal `[s_e ≥ t]` of the run that the virtual
+    /// bound `s_e ≤ u < t` makes false.
+    fn virtually_false(&self, j: VarId) -> bool {
+        self.literals
+            .and_then(|l| l.threshold_of(j))
+            .is_some_and(|(e, t)| self.allowance(e).is_some_and(|u| u < t))
+    }
 }
 
 /// A slack term of the derived constraint: `coeff` times the slack of row
@@ -1092,7 +1159,8 @@ struct SlackTerm {
 
 /// A slack term of a reason in normal form: `coeff > 0` times `s`, or times
 /// `U − s` when `complement`; `max` is the most that variable could be when
-/// the reason propagated, as far as the analysis knows.
+/// the reason propagated, as far as the analysis knows, and `virtual_max`
+/// whether that is the row's `≤`-side allowance, a bound with no reason.
 #[derive(Clone, Copy, Debug)]
 struct ReasonSlack {
     row: ConstraintId,
@@ -1100,6 +1168,7 @@ struct ReasonSlack {
     coeff: i128,
     bound: i128,
     max: i128,
+    virtual_max: bool,
     bits: usize,
 }
 
@@ -1196,8 +1265,23 @@ pub(crate) struct CutBuffers {
     log_len: usize,
     /// The slacks this analysis defined: row, position of its definition.
     defs: Vec<(ConstraintId, usize)>,
-    /// Their definitions, not yet in the chain.
-    new_defs: Vec<Derivation<CutRow>>,
+    /// Their definitions, and the rows defining the literals it created
+    /// (with the literal's index in `new_literals` on its first row), not
+    /// yet in the chain.
+    new_defs: Vec<(ChainEntry, Option<usize>)>,
+    /// The literals on slacks this analysis created
+    /// ([`crate::slack_literals`]), in the order of their columns.
+    pub(crate) new_literals: Vec<NewLiteral>,
+    /// Whether the reason last prepared kept a term on a slack whose bound
+    /// is virtual, other than its pivot's.
+    virtual_left: bool,
+    /// Entries left unresolved because the reason, divided, no longer forces
+    /// its pivot, over all analyses; and those of them whose reason read a
+    /// virtual bound that no literal replaced.
+    pub(crate) unresolved: u64,
+    pub(crate) unresolved_virtual: u64,
+    /// Reason terms on a slack replaced by a literal, over all analyses.
+    pub(crate) literal_substitutions: u64,
     /// Whether the derivation so far rounds: a division with a remainder on
     /// the degree, a saturation that lowers a coefficient, or a learned row.
     /// Without any, the constraint is a non-negative combination of the
@@ -1336,7 +1420,9 @@ fn slack_bound(matrix: &ConstraintMatrix, e: ConstraintId, read: &mut u64) -> Op
 /// itself puts its upper bound below 0 (or its lower bound above `U`); read
 /// as it stands, such a term counts below what any slack value gives, so
 /// saturating it raises the constraint's left side and it reads as in
-/// conflict through the row's literals, which it does not hold.
+/// conflict through the row's literals, which it does not hold. Also
+/// whether the upper bound is the allowance alone (a virtual bound), below
+/// every other.
 fn slack_range_with(
     ctx: &CutContext<'_>,
     e: ConstraintId,
@@ -1344,7 +1430,7 @@ fn slack_range_with(
     value_of: impl Fn(VarId) -> Option<bool>,
     (pushed_lb, pushed_ub): (i64, i64),
     read: &mut u64,
-) -> (i128, i128) {
+) -> (i128, i128, bool) {
     *read += ctx.matrix.row_len(e) as u64;
     let (mut lo, mut hi) = (0i128, 0i128);
     for (j, a) in ctx.matrix.row(e) {
@@ -1362,15 +1448,12 @@ fn slack_range_with(
         }
     }
     let rhs = i128::from(ctx.matrix.rhs(e));
-    let mut ub = (hi - rhs).min(bound);
-    if let Some(&u) = ctx.le_allowance.get(e.0 as usize)
-        && u != NO_LE_SIDE
-    {
-        ub = ub.min(i128::from(u));
-    }
-    ub = ub.min(i128::from(pushed_ub)).max(0);
+    let others = (hi - rhs).min(bound).min(i128::from(pushed_ub));
+    let allowance = ctx.allowance(e).map(i128::from);
+    let virtual_ub = allowance.is_some_and(|u| u >= 0 && u < others);
+    let ub = allowance.map_or(others, |u| others.min(u)).max(0);
     let lb = (lo - rhs).max(0).max(i128::from(pushed_lb)).min(bound);
-    (lb, ub)
+    (lb, ub, virtual_ub)
 }
 
 /// The bounds of row `e`'s slack as they stood before trail position `end`:
@@ -1382,7 +1465,7 @@ fn slack_range_before(
     bound: i128,
     end: usize,
     read: &mut u64,
-) -> (i128, i128) {
+) -> (i128, i128, bool) {
     let value_of = |j: VarId| match placed(ctx, j)? {
         (Some(pos), _) if pos >= end => None,
         (_, v) => Some(v),
@@ -1413,6 +1496,7 @@ impl CutBuffers {
         self.log_len = first;
         self.defs.clear();
         self.new_defs.clear();
+        self.new_literals.clear();
         self.rounded = false;
         self.slack_form = None;
         self.slack_violated = false;
@@ -1440,6 +1524,9 @@ impl CutBuffers {
         while self.filed < self.dirty.len() {
             let j = self.dirty[self.filed];
             self.filed += 1;
+            if ctx.is_new(j) {
+                continue;
+            }
             let causes = ctx.implicit.map_or(0, |implicit| implicit.num_causes(j));
             if causes == 0 || ctx.crisp[j.0 as usize].is_some() {
                 continue;
@@ -1570,7 +1657,8 @@ impl CutBuffers {
                 }
             }
         }
-        slack_range_with(ctx, e, bound, |j| self.known(ctx, j), (lb, ub), read)
+        let (lb, ub, _) = slack_range_with(ctx, e, bound, |j| self.known(ctx, j), (lb, ub), read);
+        (lb, ub)
     }
 
     /// The coefficient of `j`, for a propagator's explanation. In the
@@ -1617,23 +1705,117 @@ impl CutBuffers {
             bound: bound as i64,
         };
         for le_side in [false, true] {
-            self.new_defs
-                .push(Derivation::of_definition(SlackDefinition {
-                    row: CutRow::Row(e),
-                    terms: terms.clone(),
-                    rhs: matrix.rhs(e),
-                    le_side,
-                    slack,
-                }));
+            let definition = Derivation::of_definition(SlackDefinition {
+                row: CutRow::Row(e),
+                terms: terms.clone(),
+                rhs: matrix.rhs(e),
+                le_side,
+                slack,
+            });
+            self.new_defs.push(((None, Some(definition)), None));
         }
         self.log_len += 2;
         self.defs.push((e, k));
         k
     }
 
+    /// What a reason's preparation appends to, to undo it with
+    /// [`Self::undo_preparation`] when the reason is not used.
+    fn preparation_mark(&self) -> PreparationMark {
+        PreparationMark {
+            new_defs: self.new_defs.len(),
+            defs: self.defs.len(),
+            new_literals: self.new_literals.len(),
+            log_len: self.log_len,
+            literal_substitutions: self.literal_substitutions,
+            rounded: self.rounded,
+            learned_reasons: self.learned_reasons,
+        }
+    }
+
+    /// Undo what was prepared since `mark`: the slack definitions and
+    /// literals, which are only ever appended, their log positions, and the
+    /// counts.
+    fn undo_preparation(&mut self, mark: &PreparationMark) {
+        self.new_defs.truncate(mark.new_defs);
+        self.defs.truncate(mark.defs);
+        self.new_literals.truncate(mark.new_literals);
+        self.log_len = mark.log_len;
+        self.literal_substitutions = mark.literal_substitutions;
+        self.rounded = mark.rounded;
+        self.learned_reasons = mark.learned_reasons;
+    }
+
     /// Move the definitions made since the last call into `chain`.
     fn flush_defs(&mut self, chain: &mut Chain) {
-        chain.extend(self.new_defs.drain(..).map(|d| (None, Some(d))));
+        for (entry, literal) in self.new_defs.drain(..) {
+            if let Some(k) = literal {
+                self.new_literals[k].chain_at = chain.len();
+            }
+            chain.push(entry);
+        }
+    }
+
+    /// The literal `ℓ = [s_e ≥ t]` (`U` the slack's upper bound) that
+    /// replaces a reason's term on `s_e` under the virtual bound `t − 1`,
+    /// and its row (B) `s_e ≤ (t−1) + (U−t+1)·ℓ` as a derivation cites it.
+    /// The run's literal if it has one and it was false before trail
+    /// position `end`; otherwise one this analysis created, with its two
+    /// rows defined in the proof here. `None` when the run's is not false
+    /// there or a number does not fit.
+    fn slack_literal(
+        &mut self,
+        ctx: &CutContext<'_>,
+        e: ConstraintId,
+        t: i128,
+        upper: i128,
+        end: usize,
+        read: &mut u64,
+    ) -> Option<(VarId, CutRow)> {
+        let (t, upper) = (i64::try_from(t).ok()?, i64::try_from(upper).ok()?);
+        if let Some(l) = ctx.literals.and_then(|l| l.get(e, t)) {
+            let false_before = fixed_before(ctx, l.var, end) && value(ctx, l.var) == Some(false);
+            return false_before.then_some((l.var, CutRow::Row(l.rows[1])));
+        }
+        if let Some(n) = self.new_literals.iter().find(|n| n.e == e && n.t == t) {
+            return Some((n.var, CutRow::Learned(n.position + 1)));
+        }
+        let var = VarId(u32::try_from(ctx.crisp.len() + self.new_literals.len()).ok()?);
+        *read += 2 * ctx.matrix.row_len(e) as u64;
+        let rows = defining_rows(ctx.matrix, e, var, t, upper)?;
+        let n = var.0 as usize + 1;
+        if self.coeff.len() < n {
+            self.coeff.resize(n, 0);
+            self.in_dirty.resize(n);
+        }
+        if self.kept.len() < n {
+            self.kept.resize(n);
+            self.slack_vars.resize(n);
+        }
+        let position = self.log_len;
+        self.log_len += 2;
+        let k = self.new_literals.len();
+        for (side, defining) in rows.iter().enumerate() {
+            let derivation = self.record.then(|| {
+                Derivation::of_introduction(Introduction {
+                    var,
+                    value: defining.value,
+                })
+            });
+            self.new_defs.push((
+                (Some(defining.row.clone()), derivation),
+                (side == 0).then_some(k),
+            ));
+        }
+        self.new_literals.push(NewLiteral {
+            e,
+            t,
+            var,
+            rows,
+            position,
+            chain_at: usize::MAX,
+        });
+        Some((var, CutRow::Learned(position + 1)))
     }
 
     /// The slack row `e` as a derivation cites it, of the slack term whose
@@ -1953,7 +2135,7 @@ impl CutBuffers {
         read: &mut u64,
     ) -> Option<usize> {
         let bound = slack_bound(ctx.matrix, i, read)?;
-        let (lb, ub) = slack_range_before(ctx, i, bound, end, read);
+        let (lb, ub, virtual_ub) = slack_range_before(ctx, i, bound, end, read);
         let bits = self.slack_bits(i, bound, ctx.matrix, ctx.slack_defs);
         if g < 0 {
             *b = bounded(*b + g.abs().checked_mul(bound)?)?;
@@ -1964,6 +2146,7 @@ impl CutBuffers {
             coeff: g.abs(),
             bound,
             max: if g > 0 { ub } else { bound - lb },
+            virtual_max: g > 0 && virtual_ub,
             bits,
         });
         Some(bits)
@@ -2142,13 +2325,21 @@ fn value(ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
 /// Where `j` is fixed, and to what: its trail position, `None` below the
 /// wall. An implicit zero ([`ImplicitZeros`]) is placed with its first cause
 /// at 0, right after it, or on the trail if a propagator pushed it there
-/// first; `None` when `j` is not fixed.
+/// first; `None` when `j` is not fixed. A literal on a slack that the slack's
+/// virtual bound makes false, off the trail or created by this analysis, is
+/// 0 below the wall, as a seed is: the bound holds for the whole level.
 #[inline]
 fn placed(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
+    if ctx.is_new(j) {
+        return Some((None, false));
+    }
     if let Some(v) = ctx.crisp[j.0 as usize] {
         return Some((None, v));
     }
     let on_trail = ctx.trail.position(j);
+    if on_trail.is_none() && ctx.virtually_false(j) {
+        return Some((None, false));
+    }
     if ctx.implicit.is_none() {
         return Some((Some(on_trail?), ctx.trail.value(j)?));
     }
@@ -2308,6 +2499,74 @@ fn resolvable(
     })
 }
 
+/// The terms of the reason in `buf.rslacks` on a slack under a virtual bound
+/// `u` that the division by the pivot's coefficient would round, other than
+/// the pivot's: with `substitute` (the trail position the reason reads up
+/// to), each `c·s` is replaced by `c·u +
+/// c·(U−u)·ℓ`, `ℓ = [s ≥ u+1]` false (adding `c` times the slack's
+/// definition `a·x − s ≥ b` and `c` times the literal's row (B)), where a
+/// literal can be had; otherwise kept, and `buf.virtual_left` set. `None` on
+/// overflow or when the pivot is not in the reason.
+fn substitute_literals(
+    pivot: Pivot,
+    substitute: Option<usize>,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    step: &mut DerivationStep<CutRow>,
+    b: &mut i128,
+    read: &mut u64,
+) -> Option<()> {
+    buf.virtual_left = false;
+    if !buf.rslacks.iter().any(|r| r.virtual_max) {
+        return Some(());
+    }
+    let p = match pivot {
+        Pivot::Lit(j, v) => buf
+            .lits
+            .iter()
+            .find(|&&(k, neg, _)| k == j && neg != v)
+            .map(|&(_, _, w)| w)?,
+        Pivot::Slack(t, lower, _) => buf
+            .rslacks
+            .iter()
+            .find(|r| r.row == t && r.complement != lower)
+            .map(|r| r.coeff)?,
+    };
+    let mut i = 0;
+    while i < buf.rslacks.len() {
+        let r = buf.rslacks[i];
+        let pivot_term =
+            matches!(pivot, Pivot::Slack(t, lower, _) if t == r.row && r.complement != lower);
+        if !r.virtual_max || r.complement || pivot_term || r.coeff % p == 0 {
+            i += 1;
+            continue;
+        }
+        let literal =
+            substitute.and_then(|end| buf.slack_literal(ctx, r.row, r.max + 1, r.bound, end, read));
+        // The literal joins the reason's term on it, if it has one with the
+        // same sign; with the opposite, the term is kept.
+        let at = literal.and_then(|(l, _)| buf.lits.iter().position(|&(k, ..)| k == l));
+        let Some((l, le_row)) = literal.filter(|_| at.is_none_or(|a| !buf.lits[a].1)) else {
+            buf.virtual_left = true;
+            i += 1;
+            continue;
+        };
+        let w = bounded(r.coeff.checked_mul(r.bound - r.max)?)?;
+        *b = bounded(*b - r.coeff.checked_mul(r.max)?)?;
+        match at {
+            Some(a) => buf.lits[a].2 = bounded(buf.lits[a].2 + w)?,
+            None => buf.lits.push((l, false, w)),
+        }
+        let c = i64::try_from(r.coeff).ok()?;
+        step.extra
+            .push((CutBuffers::definition_row(r.bits, false), false, c));
+        step.extra.push((le_row, false, c));
+        buf.literal_substitutions += 1;
+        buf.rslacks.swap_remove(i);
+    }
+    Some(())
+}
+
 /// Where [`prepare_reason`] reads the reason.
 #[derive(Clone, Copy)]
 enum ReasonInput<'a> {
@@ -2325,9 +2584,16 @@ enum ReasonInput<'a> {
 /// coefficient. The reason is a side of row `e` (with its slack when that side
 /// read a slack bound: `s − a·x ≥ −b` for a `≤` side, `a·x − s ≥ b` for a `≥`
 /// side that read a lower bound), the slack form a family holds for it, or
-/// the rows a propagator explained the pivot with, as `input` says. `Some(None)` when the reason, divided, no longer implies the
-/// pivot; `None` when the side is a `≤` side with no bound on its slack, the
-/// pivot is not in the reason, or a value overflows.
+/// the rows a propagator explained the pivot with, as `input` says.
+/// `Some(None)` when the reason, divided, no longer implies the pivot;
+/// `None` when the side is a `≤` side with no bound on its slack, the pivot
+/// is not in the reason, or a value overflows.
+///
+/// When the run may add literals on slacks (`ctx.literals`) and a term on a
+/// slack under a virtual bound is what the division lost, the reason is
+/// prepared again with those terms replaced by literals
+/// ([`crate::slack_literals`]). What that second preparation created is
+/// undone if it fails as well.
 #[allow(clippy::too_many_arguments)]
 fn prepare_reason(
     pivot: Pivot,
@@ -2336,6 +2602,45 @@ fn prepare_reason(
     antecedent_end: u32,
     times: i128,
     rules: Rules,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    read: &mut u64,
+) -> Option<Option<Prepared>> {
+    let args = (pivot, e, input, antecedent_end, times, rules);
+    let first = prepare_reason_once(args, false, ctx, buf, read)?;
+    if first.is_some() {
+        return Some(first);
+    }
+    if ctx.literals.is_some() && buf.virtual_left {
+        let mark = buf.preparation_mark();
+        match prepare_reason_once(args, true, ctx, buf, read) {
+            Some(Some(prepared)) => return Some(Some(prepared)),
+            again => {
+                buf.undo_preparation(&mark);
+                if again.is_none() {
+                    buf.virtual_left = true;
+                }
+            }
+        }
+    }
+    buf.unresolved += 1;
+    buf.unresolved_virtual += u64::from(buf.virtual_left);
+    Some(None)
+}
+
+/// [`prepare_reason`] once, replacing the terms on slacks under a virtual
+/// bound by literals when `substitute`.
+#[allow(clippy::type_complexity)]
+fn prepare_reason_once(
+    (pivot, e, input, antecedent_end, times, rules): (
+        Pivot,
+        ConstraintId,
+        ReasonInput<'_>,
+        u32,
+        i128,
+        Rules,
+    ),
+    substitute: bool,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
     read: &mut u64,
@@ -2421,18 +2726,20 @@ fn prepare_reason(
                 let slack = if side < 0 {
                     // A `≤` side propagates only under a bound on its slack.
                     let ub = i128::from(trail.slack_bound_before(e, false, end));
-                    let max = match ctx.le_allowance.get(e.0 as usize) {
-                        Some(&u) if u != NO_LE_SIDE => ub.min(i128::from(u)),
+                    let allowance = ctx.allowance(e).map(i128::from);
+                    let max = match allowance {
+                        Some(u) => ub.min(u),
                         _ if ub == i128::from(NO_SLACK_BOUND) => return None,
                         _ => ub,
                     };
+                    let virtual_max = allowance.is_some_and(|u| u >= 0 && u < ub.min(bound));
                     // Inside the slack's domain, as `slack_range` reads it.
-                    Some((false, max.min(bound).max(0)))
+                    Some((false, max.min(bound).max(0), virtual_max))
                 } else {
                     let lb = i128::from(trail.slack_bound_before(e, true, end));
-                    (lb > 0).then_some((true, (bound - lb).max(0)))
+                    (lb > 0).then_some((true, (bound - lb).max(0), false))
                 };
-                if let Some((complement, max)) = slack {
+                if let Some((complement, max, virtual_max)) = slack {
                     if complement {
                         b = bounded(b + bound)?;
                     }
@@ -2443,6 +2750,7 @@ fn prepare_reason(
                         coeff: 1,
                         bound,
                         max,
+                        virtual_max,
                         bits,
                     });
                     step.row = CutBuffers::definition_row(bits, !complement);
@@ -2451,6 +2759,8 @@ fn prepare_reason(
             }
         }
     }
+    let substitute = substitute.then_some(end);
+    substitute_literals(pivot, substitute, ctx, buf, &mut step, &mut b, read)?;
     // Saturate the reason as it stands.
     if rules.saturate {
         if b <= 0 {
@@ -2783,7 +3093,7 @@ fn resolve_against_resolvent(
     read: &mut u64,
 ) -> Option<Option<Vec<DerivationStep<CutRow>>>> {
     let m = r.coeff.abs();
-    let (rounded, learned_reasons) = (buf.rounded, buf.learned_reasons);
+    let mark = buf.preparation_mark();
     // The resolvent must stay in conflict on the trail before the entry.
     let in_conflict = |buf: &mut CutBuffers, read: &mut u64| {
         // `conflicting` reads every literal of the resolvent.
@@ -2812,8 +3122,17 @@ fn resolve_against_resolvent(
         }
         buf.add_reason(-m, reason.degree)?;
     }
-    buf.rounded = rounded;
-    buf.learned_reasons = learned_reasons;
+    // Only table explanations are read against the resolvent, and they sum
+    // equalities: the reason has no slack term, so no literal replaced one.
+    // A family whose explanation sums inequalities would break this, and a
+    // reason not used would then leave its literals behind, their rows cited
+    // by nothing: undo with `undo_preparation(&mark)` instead.
+    debug_assert_eq!(
+        buf.literal_substitutions, mark.literal_substitutions,
+        "a reason read against the resolvent replaced a slack term by a literal"
+    );
+    buf.rounded = mark.rounded;
+    buf.learned_reasons = mark.learned_reasons;
     if buf.sum.slacks.iter().any(|&(_, g)| g != 0) {
         return Some(None);
     }
@@ -3435,7 +3754,8 @@ fn remove_through_rows(
     *read += buf.dirty.len() as u64;
     for i in 0..buf.dirty.len() {
         let k = buf.dirty[i];
-        if at_degree(ctx, buf, k, degree) {
+        // A column this analysis created is in no row of the index yet.
+        if !ctx.is_new(k) && at_degree(ctx, buf, k, degree) {
             m.candidates.push(k);
         }
     }
@@ -3849,7 +4169,21 @@ fn resolve(
         RowShape::of(&row),
         row.terms.iter().filter(|&&(_, c)| c != 0).count() as u64,
     );
-    if let Some((last, Some(derivation))) = chain.last_mut() {
+    // Recording, each resolvent's derivation took the definitions made
+    // before it; any made since (by a reason left unresolved) are cited by
+    // nothing. Not recording, the rows defining the literals the analysis
+    // created precede the row learned.
+    if ctx.record {
+        debug_assert!(
+            buf.new_defs.iter().all(|(_, literal)| literal.is_none()),
+            "a literal's rows precede the derivation citing them"
+        );
+    } else {
+        buf.flush_defs(chain);
+    }
+    if ctx.record
+        && let Some((last, Some(derivation))) = chain.last_mut()
+    {
         *last = Some(row.clone());
         derivation.divisor = finished.divisor;
         derivation.substitution = finished.substitution;
