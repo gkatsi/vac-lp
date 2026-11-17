@@ -345,9 +345,14 @@ pub(super) fn conclude_infeasible(
 /// objective's constant term and added to every bound the conclusion states,
 /// and nothing else sees it. `eff_obj`
 /// is the solver's internal objective the dual is consistent with — they differ
-/// when the upper-bound ceiling clamps a coefficient (`eff_obj_k <= obj_k`). The
-/// gap is bridged with `(obj_k - eff_obj_k)·(x_k >= 0)` axioms so the bound,
-/// derived in `eff_obj` space, lifts to the real objective.
+/// when the upper-bound ceiling clamps a coefficient toward 0, which lowers the
+/// cost of the literal that carries it (`x_k` for a positive coefficient,
+/// `~x_k` for a negative one). The gap is bridged with `(obj_k − eff_obj_k)·
+/// (x_k >= 0)` axioms for a positive coefficient and `(eff_obj_k − obj_k)·
+/// (~x_k >= 0)` for a negative one, so the bound, derived in `eff_obj` space,
+/// lifts to the real objective. The second costs `eff_obj_k − obj_k` on the
+/// right-hand side: the two objectives' constants (the sums of their negative
+/// coefficients) differ by that much.
 ///
 /// On error, `opb` and `pbp` may already hold a partially written stream (the
 /// `.opb` is written in full up front, but the `.pbp` can fail midway through
@@ -379,8 +384,12 @@ pub fn emit_prooflog(
     let nv = obj.len();
     let nc = matrix.num_constraints();
     debug_assert!(
-        obj.iter().zip(eff_obj).all(|(&o, &e)| o >= e),
-        "bridge requires eff_obj <= obj componentwise"
+        obj.iter().zip(eff_obj).all(|(&o, &e)| if o >= 0 {
+            (0..=o).contains(&e)
+        } else {
+            (o..=0).contains(&e)
+        }),
+        "bridge requires eff_obj between 0 and obj componentwise"
     );
 
     // ---- OPB: the LP as a 0/1 ILP ----
@@ -449,12 +458,14 @@ pub fn emit_prooflog(
             rows.le_id[i].map(|le| (le, cterms[i].neg_coeffs.clone(), cterms[i].neg_rhs.clone()))
         })
         .collect();
-    // Bridge effective-objective coefficients up to the real objective with
-    // `(obj_k - eff_obj_k)·(x_k >= 0)` (valid: obj_k >= eff_obj_k, x_k >= 0).
+    // Bridge effective-objective coefficients up to the real objective: a
+    // positive gap `obj_k − eff_obj_k` by `x_k >= 0`, a negative one (a negative
+    // coefficient clamped toward 0) by `~x_k >= 0`, i.e. `−x_k >= −1`, so every
+    // multiplier is non-negative.
     let add_bridge = |b: &mut PolBuilder, d: &BigInt| {
         for k in 0..nv {
             let gap = obj[k] - eff_obj[k];
-            if gap != 0 {
+            if gap > 0 {
                 let co = [(k, BigInt::from(1))];
                 let t = Term {
                     token: format!("x{}", k + 1),
@@ -462,6 +473,14 @@ pub fn emit_prooflog(
                     rhs: BigInt::zero(),
                 };
                 b.add(&t, &(d * BigInt::from(gap)));
+            } else if gap < 0 {
+                let co = [(k, BigInt::from(-1))];
+                let t = Term {
+                    token: format!("~x{}", k + 1),
+                    coeffs: &co,
+                    rhs: BigInt::from(-1),
+                };
+                b.add(&t, &(d * BigInt::from(-gap)));
             }
         }
     };

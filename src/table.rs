@@ -1756,11 +1756,59 @@ impl TableGroups {
             .is_some_and(|&h| h != NONE)
     }
 
+    /// A group sends each deduction through one row: a tuple's removal
+    /// through the row of its removed value, the last value of a position
+    /// through its normalization row. When that row is blocked, the
+    /// deduction is lost, although bound consistency on another, unblocked,
+    /// row of the group still makes it (ALGORITHM.md §7.5). So every row of a
+    /// group with a blocked member row, or a blocked normalization row (an
+    /// equality `Σ x = 1` the group does not own) over one of its values, is
+    /// left open: the groups returned, by index. For the debug checks only.
+    fn groups_open_under_blocking(
+        &self,
+        matrix: &ConstraintMatrix,
+        rc: &ReducedCosts,
+    ) -> Vec<bool> {
+        let mut open = vec![false; self.num_groups()];
+        for &c in rc.blocked_candidates() {
+            if !rc.blocked_constraint(c) {
+                continue;
+            }
+            if let Some(&r) = self.row_of_constraint.get(c.0 as usize)
+                && r != NONE
+            {
+                open[self.row_group[r as usize] as usize] = true;
+                continue;
+            }
+            if c.0 as usize >= matrix.num_constraints()
+                || !matrix.is_equality(c)
+                || matrix.rhs(c) != 1
+                || matrix.row(c).any(|(_, a)| a != 1)
+            {
+                continue;
+            }
+            for (j, _) in matrix.row(c) {
+                let idx = j.0 as usize;
+                if idx + 1 >= self.value_row_start.len() {
+                    continue;
+                }
+                let rows =
+                    self.value_row_start[idx] as usize..self.value_row_start[idx + 1] as usize;
+                for &r in &self.value_rows[rows] {
+                    open[self.row_group[r as usize] as usize] = true;
+                }
+            }
+        }
+        open
+    }
+
     /// Debug check after a root closure without conflict: bound consistency on
-    /// any unblocked member row deduces nothing more.
-    fn check_root_closure(&self, trail: &Trail, rc: &ReducedCosts) {
+    /// any unblocked member row deduces nothing more, except in a group a
+    /// blocked row leaves open ([`Self::groups_open_under_blocking`]).
+    fn check_root_closure(&self, matrix: &ConstraintMatrix, trail: &Trail, rc: &ReducedCosts) {
+        let open = self.groups_open_under_blocking(matrix, rc);
         for r in 0..self.num_rows() as u32 {
-            if self.blocked(rc, r) {
+            if self.blocked(rc, r) || open[self.row_group[r as usize] as usize] {
                 continue;
             }
             if !self.root_mode && self.group_derived[self.row_group[r as usize] as usize] {
@@ -3313,8 +3361,8 @@ impl PropagatorKind for TableGroups {
         TableGroups::propagate(self, p, io)
     }
 
-    fn check_root_closure(&self, trail: &Trail, rc: &ReducedCosts) {
-        TableGroups::check_root_closure(self, trail, rc)
+    fn check_root_closure(&self, matrix: &ConstraintMatrix, trail: &Trail, rc: &ReducedCosts) {
+        TableGroups::check_root_closure(self, matrix, trail, rc)
     }
 
     fn replay(
@@ -3381,6 +3429,29 @@ impl PropagatorKind for TableGroups {
     /// implicitly: its row alone then implies the removal.
     fn implied_by_row(&self, rule: u8) -> bool {
         rule == RULE_DERIVED_SUPPORT
+    }
+
+    /// A group leaves to the normalization rows what follows from them: two
+    /// tuples at 1 in one row put two values of a variable at 1, a conflict
+    /// the normalization row finds; and with derived liveness, the values of
+    /// the only tuple left in a row.
+    fn closed_with_outside_rows(&self) -> bool {
+        true
+    }
+
+    /// The rows of the groups a blocked row leaves open
+    /// ([`TableGroups::groups_open_under_blocking`]).
+    #[cfg(debug_assertions)]
+    fn rows_open_under_blocking(
+        &self,
+        matrix: &ConstraintMatrix,
+        rc: &ReducedCosts,
+        out: &mut Vec<ConstraintId>,
+    ) {
+        let open = self.groups_open_under_blocking(matrix, rc);
+        for g in (0..self.num_groups() as u32).filter(|&g| open[g as usize]) {
+            out.extend(self.group_rows(g).map(|r| self.links.row_constraint[r]));
+        }
     }
 
     /// The explanation sums value rows, equalities; a value row of a value

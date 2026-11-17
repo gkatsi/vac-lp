@@ -25,13 +25,17 @@ tick budget (--ticks). A run fails when it
   - exits non-zero (a panic, a debug assertion, an overflow);
   - takes longer than --timeout seconds, which a run that charges its ticks
     cannot do inside the budget, so a loop that charges none;
+  - runs out of ticks on a feasible instance, and again with ten times the
+    budget (a run that learns rows or takes steps without end; a slow one
+    finishes under the larger budget);
   - reports a lower bound above the integer optimum, found by enumeration;
   - reports the instance infeasible when an assignment satisfies it.
 
 Every run sets VACLP_CHECK_EVERY_RUN, so a debug build checks after each
 propagator run, not only at the end of each pass, that no row is left with a
 conflict or a forcing that propagation missed (`--no-check-every-run` keeps
-the end-of-pass check only). Running out of ticks is not a failure. Without an upper bound VAC cannot stop
+the end-of-pass check only). Running out of ticks on an infeasible instance is
+not a failure. Without an upper bound VAC cannot stop
 on every infeasible LP: its propagation detects integer infeasibility, not LP
 infeasibility, and where it cannot refute the instance the dual is unbounded
 (as under --pure-lp, which skips the propagation at the root). The solver
@@ -47,7 +51,7 @@ with scripts/lp_minimize.py. Exits 1 when any run failed.
 polytope, with the cost functions declared as tables) and adds hard linear
 constraints over their values (toulbar2's `knapsackp`), so the table
 propagator runs beside general inequalities; TABLE_CONFIGS run on them too.
-A failing .wcsp is not an LP file, so lp_minimize.py cannot shrink it.
+A failing .wcsp is not an LP file; shrink it with scripts/wcsp_minimize.py.
 """
 import argparse
 import itertools
@@ -63,6 +67,7 @@ CONFIGS = [
     [],
     ["--cut-mode", "always"],
     ["--cut-mode", "retry"],
+    ["--cut-mode", "restart"],
     ["--cut-mode", "always", "--knapsack"],
     ["--knapsack"],
     ["--no-quiet-rows"],
@@ -238,7 +243,7 @@ def optimum(obj, rows):
     return best
 
 
-def check(binary, flags, path, opt, ticks, timeout, env):
+def check(binary, flags, path, opt, ticks, timeout, env, retry=True):
     """None when the run is fine, else a one-line description of the failure."""
     cmd = [binary, "--quiet", "--output-format", "json", "--tick-budget", str(ticks),
            *flags, path]
@@ -258,6 +263,12 @@ def check(binary, flags, path, opt, ticks, timeout, env):
             return f"reported infeasible, optimum is {opt}", p.stderr
     elif opt is not None and lb > opt:
         return f"lower bound {lb} above the optimum {opt}", p.stderr
+    if out.get("stop_reason") == "budget-exhausted" and opt is not None:
+        # A slow run finishes under ten times the budget; one that learns or
+        # steps without end does not.
+        if retry:
+            return check(binary, flags, path, opt, ticks * 10, timeout * 10, env, retry=False)
+        return f"ran out of {ticks} ticks on a feasible instance", p.stderr
     return None, ""
 
 

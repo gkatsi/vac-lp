@@ -109,6 +109,9 @@ pub(super) struct Fixings<'a> {
     pub(super) crisp_set: &'a [Option<bool>],
     pub(super) set: &'a mut [Option<bool>],
     pub(super) list: &'a mut Vec<(VarId, bool)>,
+    /// Takes the certificate of each fixing as the move makes it: a later
+    /// row of the same move may lower the bound below what justified it.
+    pub(super) cert: &'a mut CertLog,
 }
 
 /// Restarts of the theta schedule ([`RestartOptions`]) and the moves of the
@@ -230,7 +233,7 @@ impl RunControl {
         matrix: &ConstraintMatrix,
         rc: &mut ReducedCosts,
         theta: ActiveScalar,
-        fix: Fixings<'_>,
+        mut fix: Fixings<'_>,
         ticks: &mut TickCounter,
         stats: &mut VacStats,
     ) -> u64 {
@@ -261,10 +264,7 @@ impl RunControl {
             &mut self.rng,
             matrix,
             rc,
-            fix.upper_bound,
-            fix.crisp_set,
-            fix.set,
-            fix.list,
+            &mut fix,
             &mut self.rows,
             ticks,
             budget,
@@ -321,7 +321,7 @@ impl RunControl {
         &mut self,
         matrix: &ConstraintMatrix,
         rc: &mut ReducedCosts,
-        fix: Fixings<'_>,
+        mut fix: Fixings<'_>,
         ticks: &mut TickCounter,
         stats: &mut VacStats,
     ) -> Option<u64> {
@@ -360,10 +360,7 @@ impl RunControl {
                 &mut self.rng,
                 matrix,
                 rc,
-                fix.upper_bound,
-                fix.crisp_set,
-                fix.set,
-                fix.list,
+                &mut fix,
                 &mut self.rows,
                 ticks,
             )

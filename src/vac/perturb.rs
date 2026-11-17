@@ -175,10 +175,7 @@ pub(super) fn perturb_dual(
     rng: &mut crate::queue::QueueRng,
     matrix: &ConstraintMatrix,
     rc: &mut ReducedCosts,
-    upper_bound: Option<Rational>,
-    crisp_set: &[Option<bool>],
-    rc_fixed_set: &mut [Option<bool>],
-    rc_fixed: &mut Vec<(VarId, bool)>,
+    fix: &mut Fixings<'_>,
     rows: &mut Vec<ConstraintId>,
     ticks: &mut TickCounter,
 ) -> u64 {
@@ -211,13 +208,14 @@ pub(super) fn perturb_dual(
                 matrix,
                 k,
                 rc,
-                upper_bound,
-                crisp_set,
-                rc_fixed_set,
-                rc_fixed,
+                fix.upper_bound,
+                fix.crisp_set,
+                fix.set,
+                fix.list,
                 true,
             ) {
                 moved += 1;
+                fix.cert.record(rc, matrix.num_constraints(), fix.list);
             }
         }
     }
@@ -230,19 +228,7 @@ pub(super) fn perturb_dual(
         };
         let budget = checked_mul_wide(scale, Rational::new(i64::from(opts.loss_ppm), 1_000_000))
             .unwrap_or(scale);
-        moved += perturb_random(
-            rng,
-            matrix,
-            rc,
-            upper_bound,
-            crisp_set,
-            rc_fixed_set,
-            rc_fixed,
-            rows,
-            ticks,
-            budget,
-            None,
-        );
+        moved += perturb_random(rng, matrix, rc, fix, rows, ticks, budget, None);
     }
     moved
 }
@@ -255,10 +241,7 @@ pub(super) fn perturb_random(
     rng: &mut crate::queue::QueueRng,
     matrix: &ConstraintMatrix,
     rc: &mut ReducedCosts,
-    upper_bound: Option<Rational>,
-    crisp_set: &[Option<bool>],
-    rc_fixed_set: &mut [Option<bool>],
-    rc_fixed: &mut Vec<(VarId, bool)>,
+    fix: &mut Fixings<'_>,
     rows: &mut [ConstraintId],
     ticks: &mut TickCounter,
     budget: Rational,
@@ -293,13 +276,15 @@ pub(super) fn perturb_random(
             matrix,
             k,
             rc,
-            upper_bound,
-            crisp_set,
-            rc_fixed_set,
-            rc_fixed,
+            fix.upper_bound,
+            fix.crisp_set,
+            fix.set,
+            fix.list,
             true,
         ) {
             moved += 1;
+            // Before the next row moves the dual: see `CertLog::record`.
+            fix.cert.record(rc, matrix.num_constraints(), fix.list);
         }
         if checked_add_wide(start, -to_r(rc.delta_zero())).is_none_or(|loss| loss >= budget) {
             break;

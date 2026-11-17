@@ -373,6 +373,11 @@ fn regression_test_instances_match_expected_bounds() {
             r(2),
         ),
         (
+            "prooflog-perturb-level-fixing.lp",
+            SolveResult::VACConsistent,
+            r(23),
+        ),
+        (
             "prooflog-root-forced-bc-covariable.lp",
             SolveResult::VACConsistent,
             r(3),

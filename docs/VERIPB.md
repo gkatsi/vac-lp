@@ -50,6 +50,15 @@ ceiling `ub' = ub − Σ min(obj,0)`, **not** the raw incumbent ub — comparing
 complement-space `δ_∅` to the raw ub over-fixes (bank a spurious fixing VeriPB
 rejects). For a non-negative objective `ub' = ub`, so this is a no-op there.
 
+Under an upper bound the solver also clamps every objective coefficient into
+`[−⌊ub'⌋, ⌊ub'⌋]`, which lowers the cost of the literal that carries it:
+`x_k` for a positive coefficient, `~x_k` for a negative one. The final bound
+is derived for the clamped objective and lifted to the real one by
+`(obj_k − eff_k)·(x_k ≥ 0)` for a positive coefficient and
+`(eff_k − obj_k)·(~x_k ≥ 0)` for a negative one. The second costs
+`eff_k − obj_k` on the right-hand side, the difference between the two
+objectives' constants, so the lifted bound is the one the solver reports.
+
 The final bound `pol` prices the complement axiom (`~x_k`) for a negative
 `d·obj_k`, and `PolBuilder::finish` performs its ceiling division on the
 literal-normalized form, so a negative accumulated coefficient divides with
@@ -98,6 +107,10 @@ The `.pbp` mirrors the data the VAC solver actually produced:
    them all. A `pol` per fixing, flooring the other columns, made the proof
    O(fixings × columns): 68 GB and growing on `problem.lp --upper-bound 148000`,
    98 MB with one per group.
+   A group's multipliers are the dual at the step that made its fixings,
+   taken before the next step changes it. A step that may lower the bound
+   (each row of a perturbation move) makes this binding: a dual taken after
+   the whole move may no longer justify a fixing made partway through it.
 3. Replay bound-consistency consequences as `rup` units when they are needed by
    later groups or by the final folded bound.
 4. Emit a final `pol` deriving `obj >= ceil(delta_zero)` from the converged dual

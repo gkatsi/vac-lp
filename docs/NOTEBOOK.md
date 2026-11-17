@@ -11786,3 +11786,105 @@ coefficient, `emit_prooflog`'s debug assertion `eff_obj <= obj` fails
 
 `ADD_COLUMN_ALPHA` and `GROW_COLUMN_ALPHA` (16 each) are uncalibrated: no
 default run adds a column.
+
+## False alarms of the table closure check (2026-11-17) — check corrected
+
+`random_debug.py --tables` failed the debug closure check in `closure.rs` on
+about 5% of instances, in every configuration, on both backends. The
+tables-plus-inequalities generator of `experiments/2026-11-17-table-closure/`
+(built through the API, end-of-pass check only) failed it 12 times in 600 seeds.
+Instances shrunk to 9–76 lines by deleting cost functions, tuples and
+weights fall into four kinds. The table propagation was right in all of them;
+the check demanded more than the table's design promises.
+
+1. **A normalization row pending.** The table rules are complete only with the
+   normalization rows `Σ_a x_{v,a} = 1`. Two tuples of one row seeded to 1 set
+   two values of a variable to 1, a conflict their normalization row finds.
+   The check read the table's rows while that row was queued, or was the
+   conflict a pass stopped on. The largest group, with or without derived
+   liveness.
+2. **An off-trail tuple read as 1 too early.** The check took a tuple kept off
+   the trail as 1 once all its values were 1. That holds only once the
+   normalization rows have removed the other values.
+3. **A zero through a blocked row.** The check took a tuple as 0 through a
+   cause whose row was blocked; the table counts it live.
+4. **A blocked row on the table's route.** The table makes each deduction
+   through one row (a tuple's removal through its removed value's row, the
+   last value through its normalization row). When that row is blocked, the
+   deduction is lost, although another, unblocked, member row's bound
+   consistency implies it. Both with derived liveness and without. A loss of
+   inference only, and rare; accepted rather than given a second path.
+
+A suspected fifth kind turned out to be kind 1. With derived liveness, a value
+at 1 whose row has one live tuple, the others dead by a seed or never encoded,
+does not fix that tuple's values directly. But the normalization row of its
+position removes the position's other values, every other value of the
+tuple's other positions is then left with no live tuple and removed, and the
+normalization rows set the tuple's values to 1, as ALGORITHM.md §7.5 says.
+The instances that showed it were all stopped on a conflict of that
+normalization row.
+
+The check now (`check_pass_closure`) skips the rows of a family that reaches
+its fixpoint only with outside rows (`PropagatorKind::closed_with_outside_rows`,
+true for tables) while a row outside the families is queued, cut short or in
+conflict. It reads an off-trail tuple as 1 only when no row is queued, and
+ignores causes through blocked rows. Both it and the table's own check
+(`check_root_closure`, which now takes the matrix) skip every row of a cost
+function with a blocked member row or a blocked normalization row over one of
+its values (`TableGroups::groups_open_under_blocking`). The end-of-pass check
+with no conflict, the queue empty, still checks every other row.
+
+After: `random_debug.py --tables`, seed 3, 300 s, dyadic: 0 failures in 1430
+instances, and 0 in 1540 with `--no-binary-tables --no-derived-tables`. The
+API generator: 0 of 3000 seeds × 5 cut modes. Debug-only change: release
+bounds and ticks are untouched.
+
+## Restart mode learned rows without end (2026-11-17) — stall limit added
+
+In the tables-plus-inequalities generator of
+`experiments/2026-11-17-table-closure/`, about a dozen of 100000 solves ran
+into a 5-second time limit (docs/OPEN_THREADS.md, "Tiny table models that run
+to the time limit"). All were `--cut-mode restart`, and all charged ticks
+(about 2·10^9 in the 5 s), so a tick budget stops them. Under `off`,
+`retry`, `level` and `always` the same models finish in 2–9·10^4 ticks.
+
+In the restart mode a run that learns a row ends, and `Solver::solve_impl`
+solves again while each run learns a row not seen before (`seen` compares
+rows syntactically). After a few rounds the bound stops moving (9.975, 8.0,
+14.18, 8.31 on seeds 1074, 2803, 10202, 12095; `always` reaches 12, 9.5,
+14.88, 10.99) and every round learns the previous row plus one fixed row R.
+On seed 1074 the k-th row is `−x0 + 4k x1 − (16k−1) x3 + 20k x19 ≥ 8k+1`,
+R = `4x1 − 16x3 + 20x19 ≥ 8`: the conflict at the stalled fixpoint takes the
+newest row as a reason and resolves it against the same rows again. A ±1
+coefficient keeps the gcd at 1, so nothing divides; the rows approach a
+stronger limit row (on 10202, about `x2 + x3 + ~x4 + ~x5 ≥ 2`) and never get
+there. Each is new, and none adds anything to what the solver has.
+
+Fix: the solve ends after `RESTART_STALL_ROUNDS` = 50 runs in a row that
+learn rows without raising the bound. Chosen on the generator, 20000 seeds in
+the restart mode, budget 10^7 (`experiments/2026-11-17-endless-learning/`):
+
+| stall limit | seeds below the unlimited bound | largest loss | budget exhausted | total ticks |
+|---|---:|---:|---:|---:|
+| none | — | — | 6 | 3.13·10^8 |
+| 2 | 84 | 22.9 | 0 | 2.41·10^8 |
+| 3 | 34 | 3.18 | 0 | 2.44·10^8 |
+| 5 | 16 | 3.18 | 0 | 2.47·10^8 |
+| 10 | 5 | 3.18 | 0 | 2.50·10^8 |
+| 20 | 1 | 3.18 | 0 | 2.54·10^8 |
+| 50 | 0 | — | 0 | 2.67·10^8 |
+
+No limit raised a bound. Seed 6042 gains after a stall of 21–50 runs. The
+default configuration (cuts off) and the other cut modes are untouched.
+
+`random_debug.py` ran no `restart` configuration and did not count running
+out of ticks, so it could not see this. It now runs `--cut-mode restart`, and
+fails a run that exhausts the budget on a feasible instance and again with
+ten times the budget (one instance finished at 1.03·10^7 ticks, just past the
+default 10^7). With that, 240 s per generator (dyadic release, no per-run
+check): 0 failures in 71003 LP and 70566 clausal runs; with `--tables`,
+1 in 97536 runs (seed 3) and 8 in 88514 (seed 4), all under
+`--cut-mode always`, on three instances. There, too, the learned rows grow
+(730 → 2730 between 10^7 and 10^8 ticks) while the bound stays where it is,
+inside a single run, where the stall limit does not reach (OPEN_THREADS.md,
+"Endless learning in `--cut-mode always` on table models").

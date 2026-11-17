@@ -829,6 +829,19 @@ normalization rows `Σ_a x_{v,a} = 1` is propagated row by row: with them, the
 table deduces everything bound consistency on the marginalization rows deduces,
 and a debug build checks this after every root closure.
 
+Two conditions limit this. First, the table relies on the normalization rows to
+make some deductions: two tuples at 1 in one row set two values of a variable
+to 1, a conflict their normalization row finds. So a debug build checks the
+member rows only when no row outside the families is queued, cut short or in
+conflict. Second, the table sends each deduction through one row: a tuple's
+removal through the row of its removed value, the last value of a position
+through its normalization row. A blocked row (§5.1) propagates nothing, so
+that deduction is lost, although bound consistency on another, unblocked,
+member row still implies it. The table accepts this loss, since a row is
+blocked rarely and only until θ decreases: the debug checks skip every row of
+a cost function with a blocked member row, or a blocked normalization row over
+one of its values.
+
 The seeds change only for the variables an EPT step touches. The table keeps,
 in step with them, each row's support over the root closure and the seeds, the
 rows with no support, the tuples seeded to 1 and the rows whose value indicator
@@ -1442,7 +1455,10 @@ Two designs share this analysis, chosen by the cut mode:
   learns only the final resolvent. A learned row ends the VAC run. The solver
   adds it to the model as an internal `>=` row with multiplier 0, which leaves
   the dual state feasible, and solves again from that state within the
-  remaining budget.
+  remaining budget. It stops after 50 runs in a row that learn rows without
+  raising the bound (`RESTART_STALL_ROUNDS`): the analysis can learn, run
+  after run, the previous row plus one fixed row, new each time but never
+  stronger.
 - **`retry`**, **`level`** and **`always`** resolve as RoundingSat does. At
   each step the reason is saturated, weakened only by the remainder on
   non-falsified literals the pivot's coefficient does not divide, divided and

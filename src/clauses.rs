@@ -1311,7 +1311,7 @@ impl PropagatorKind for WatchedClauses {
         true
     }
 
-    fn check_root_closure(&self, trail: &Trail, rc: &ReducedCosts) {
+    fn check_root_closure(&self, _matrix: &ConstraintMatrix, trail: &Trail, rc: &ReducedCosts) {
         for k in 0..self.row.len() {
             if self.released[k] || rc.blocked_constraint(self.row[k]) {
                 continue;

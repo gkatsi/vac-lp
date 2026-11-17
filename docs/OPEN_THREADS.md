@@ -384,8 +384,8 @@ Other queues, not repeated here:
 
 ### Slack variables: to the final state
 - **Status:** planned to the final state and measured (2026-11-16), on
-  branch `integer-variables`; next is stage V, the literal for a bound that
-  holds only inside a θ level.
+  branch `integer-variables`; stages V0 and V1 done, V2 (pricing the
+  literal) in progress (2026-11-17).
 - **Goal:** slacks as integer columns of the matrix, every bound change a
   trail entry with a reason, division without losing propagation, and a 0/1
   literal for a bound that holds only inside a θ level.
@@ -398,7 +398,8 @@ Other queues, not repeated here:
   literals on an instance, so each literal is a column with two defining
   rows (`NOTEBOOK.md`, "Slack terms that division cannot handle, by corpus").
 - **Also open:** the Grid loss from slack forms on learned rows. The pricing
-  of the literal (a multiplier on its defining row) is argued on paper only.
+  of the literal (a multiplier on its defining row) is partly built: see
+  the plan's stage V2.
 - **Evidence:** `SLACK_VARIABLES_PLAN.md`.
 
 ### Early stop on the distance to the next integer
@@ -474,53 +475,61 @@ Other queues, not repeated here:
 
 ## Engineering
 
-### Missed propagation with tables beside inequalities
-
-Three binary tables over one-hot domains, plus a few random inequalities over
-the value indicators, built through the API (about 20 variables): about 1 in
-500 models fails the debug check in `closure.rs` ("missed conflict on row 4 …
-after conflict true", sometimes "missed propagation"), under every cut mode
-and with cuts off, on `main` too. Tables alone (no inequalities) never fail
-in 100000 solves. Whether propagation or the check is wrong is not known.
-Found by a review on 2026-11-17 (generator in
-`experiments/2026-11-17-table-closure/`; seeds 48, 323, 481 fail with cuts
-off). `random_debug.py --tables` writes such models as `.wcsp` files with
-`knapsackp` constraints and finds it far more often: 182 of 3491 instances
-(seed 1, 600 s, dyadic), every failure this check, in the default
-configuration too. The scheduled `random-debug-tables` job stays red until
-this is fixed.
-
 ### The API fuzzer's tables are narrow
 
 `tools/api-fuzz` generates tables of arity 1 or 2 over binary domains, often
 over fresh value indicators, in programs a planted witness keeps feasible. A
 five-minute `release-debug` run with `VACLP_CHECK_EVERY_RUN=1` (2026-11-17,
-10599 runs) never reached the missed propagation above, which
-`random_debug.py --tables` finds in 5% of instances. Why is not established.
+10599 runs) never reached the false alarms of the table closure check that
+`random_debug.py --tables` found in 5% of instances (NOTEBOOK.md, "False
+alarms of the table closure check"). Why is not established.
 Widening the generator (domains of 3, arity 3, tables sharing value
 indicators, inequalities over them) would let the fuzzer replay and minimize
 such failures, and check their proofs.
 
-### Tiny table models that run to the time limit
+### Endless learning in `--cut-mode always` on table models
+On three of about 3900 `random_debug.py --tables` instances (seeds 3 and 4),
+`--cut-mode always` learns rows without end while the bound stays where it
+is: 730 learned rows at 10^7 ticks, 2730 at 10^8, the same bound; one ran
+10^9 ticks through 9 theta levels. Without cuts they finish in 1.4·10^4–1.2·10^5
+ticks. It is the shape the restart mode had (NOTEBOOK.md, "Restart mode
+learned rows without end", where the rows learned were the previous one plus
+a fixed row), but inside one run, where `RESTART_STALL_ROUNDS` does not
+reach. The instances and failing flags are in
+`experiments/2026-11-17-endless-learning/`.
 
-In the same generator, about a dozen of 100000 solves ran into a 5-second
-time limit, with cuts on and independent of `--test-columns` (seed 1074 with
-`--cut-mode restart`, 2803, 10202, 12095, …). A model this small should finish
-in milliseconds, so this may be a loop that charges ticks without progress
-rather than slowness; not looked at. `random_debug.py` stops each run at a
-tick budget and does not count running out of ticks as a failure, so it would
-not flag this. Look at it before deciding on any fix of the entry above.
+Looked at 2026-11-17 (`--debug`). All three follow the same progression as the
+restart mode: each round learns the previous row plus a fixed row; on
+`always-4-519` the k-th row is `−k x6 − x8 + x20 + x23 ≥ 0`. In each round
+the conflict is a row's `≤` side under its allowance (an `Overshoot`, a
+virtual bound), the newest learned row is a reason, and a reason "divided
+does not propagate" twice and is left unresolved. 98–99% of the rows are
+`ROUNDED | HYPOTHESIS` (`learned_kinds[3]`): their derivation keeps a slack
+under a virtual bound, and once it is substituted out the trail does not
+violate them.
 
-### Proof logging under an upper bound with a negative objective
-
-With `--upper-bound` and a negative objective coefficient, `emit_prooflog`
-fails its debug assertion `eff_obj <= obj` ("bridge requires eff_obj <= obj
-componentwise"): the ceiling clamps a coefficient into `[-cap, cap]`, which
-raises a negative one. Release builds skip the assertion, and whether VeriPB
-then accepts the proof is unchecked. Found by a proof fuzz on 2026-11-16;
-reproduces on `main` without cuts, on `min −3 x0 + 2 x1`, `x0 ≥ 1`, `x2 ≥ 1`,
-`--upper-bound -2`. `random_debug.py` does not write proofs, so it never
-reaches this.
+The `--slack-literals` stage of the `integer-variables` worktree (uncommitted,
+built from it on 2026-11-17) ends the loop on two of them, with higher
+bounds: `always-4-755` 19.98 → 24.35 in 1.5·10^6 ticks, `always-3-933`
+22.21 → 22.91 in 3.4·10^6. On `always-4-519` (only with
+`--perturb-each-level 400 --step-rule interior`) it changes nothing, and
+cannot: the slack bound there has a reason, so it is stage F2 of
+`SLACK_VARIABLES_PLAN.md` ("The reduction, for a bound with a reason"), not
+V1. C18 is `2x1_0 − 3x2_1 + x2_2 − x3_0 − 2x3_1 ≥ 1`, slack range U = 2, and
+a learned row has pushed its slack to `s ≥ 1` (`ŝ = U − s ≤ 1`), under which
+C18 forces both `x1_0 = 1` and `x3_1 = 0`. Preparing either pivot
+(coefficient 2) leaves `2x1_0 + 2~x2_1 + 2~x3_1 + ŝ ≥ 6`, which still forces
+it; dividing loses that either way: weakening `ŝ` gives
+`x1_0 + ~x2_1 + ~x3_1 ≥ 2`, rounding it up gives
+`x1_0 + ~x2_1 + ~x3_1 + ŝ ≥ 3`, and with the other pivot open neither forces
+anything. Both entries are left unresolved by design, and the conflict on C18
+learns the next row of the progression. F2 would cancel `ŝ` with the divided
+reason of `s ≥ 1` (here a learned row, so the recursion is needed) and leave
+only literals, which divide without loss. Whether a guard against the
+progression itself is needed beside F2 is open.
+`random_debug.py --tables` now fails on them (budget exhausted twice on a
+feasible instance), so the scheduled `random-debug-tables` job will too until
+this is fixed or the check is relaxed.
 
 ### Memory on very large MaxSAT instances
 - **Status:** open.

@@ -86,9 +86,8 @@ runs it on both backends (`target/release-debug`,
 `target/rational/release-debug`); its failures are inputs for
 `lp_minimize.py`. With `--tables` it generates small weighted CSPs with linear
 constraints instead (`.wcsp`, tables beside inequalities), run by the
-scheduled `random-debug-tables` job; `lp_minimize.py` cannot shrink those. With `--tables` it generates small weighted CSPs with linear
-constraints instead (`.wcsp`, tables beside inequalities), run by the
-scheduled `random-debug-tables` job; `lp_minimize.py` cannot shrink those.
+scheduled `random-debug-tables` job; `scripts/wcsp_minimize.py` shrinks
+those, with the same command-line form as `lp_minimize.py`.
 
 ## Performance work
 
