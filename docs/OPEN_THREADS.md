@@ -508,12 +508,21 @@ The `--slack-literals` stage of the `integer-variables` worktree (uncommitted,
 built from it on 2026-11-17) ends the loop on two of them, with higher
 bounds: `always-4-755` 19.98 → 24.35 in 1.5·10^6 ticks, `always-3-933`
 22.21 → 22.91 in 3.4·10^6. On `always-4-519` (only with
-`--perturb-each-level 400 --step-rule interior`) it changes nothing: the
-reason that does not divide is C18's `≥` side, which has no slack term, so
-the second preparation with literals never runs. Why that division loses
-propagation is not established (C18 is `2x1_0 + x2_2 − x3_0 − 2x3_1 ≥ 1`,
-pivot coefficient 2, with `x2_2` true), nor whether a guard against the
-progression itself is needed beside the slack literals.
+`--perturb-each-level 400 --step-rule interior`) it changes nothing, and
+cannot: the slack bound there has a reason, so it is stage F2 of
+`SLACK_VARIABLES_PLAN.md` ("The reduction, for a bound with a reason"), not
+V1. C18 is `2x1_0 − 3x2_1 + x2_2 − x3_0 − 2x3_1 ≥ 1`, slack range U = 2, and
+a learned row has pushed its slack to `s ≥ 1` (`ŝ = U − s ≤ 1`), under which
+C18 forces both `x1_0 = 1` and `x3_1 = 0`. Preparing either pivot
+(coefficient 2) leaves `2x1_0 + 2~x2_1 + 2~x3_1 + ŝ ≥ 6`, which still forces
+it; dividing loses that either way: weakening `ŝ` gives
+`x1_0 + ~x2_1 + ~x3_1 ≥ 2`, rounding it up gives
+`x1_0 + ~x2_1 + ~x3_1 + ŝ ≥ 3`, and with the other pivot open neither forces
+anything. Both entries are left unresolved by design, and the conflict on C18
+learns the next row of the progression. F2 would cancel `ŝ` with the divided
+reason of `s ≥ 1` (here a learned row, so the recursion is needed) and leave
+only literals, which divide without loss. Whether a guard against the
+progression itself is needed beside F2 is open.
 `random_debug.py --tables` now fails on them (budget exhausted twice on a
 feasible instance), so the scheduled `random-debug-tables` job will too until
 this is fixed or the check is relaxed.
