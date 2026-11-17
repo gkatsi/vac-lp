@@ -392,6 +392,13 @@ fn regression_test_instances_match_expected_bounds() {
             SolveResult::VACConsistent,
             rat(5, 2),
         ),
+        // Default options; the failure it was saved for needs the options of
+        // `tests/released_clause_tests.rs`.
+        (
+            "released-clause-root-closure.lp",
+            SolveResult::VACConsistent,
+            rat(-2, 3),
+        ),
         (
             "repeated-offenders.lp",
             SolveResult::VACConsistent,

@@ -514,8 +514,8 @@ V. **Virtual-bound literals** as columns with their two defining rows,
       bound. VeriPB checks the written proofs (proof fuzz, 225612 runs, 1490
       with literals). Default bounds and ticks are unchanged. The debug soak
       (both backends, seed 6, 1200 s) is clean but for one closure-check
-      failure that `main` has too, without the flag
-      (`experiments/2026-11-17-slack-literals/closure-missed-propagation.lp`).
+      failure that `main` had too, without the flag, fixed there by
+      463911cc and merged.
       Before that, the soak found
       three ways for the bound to be read with no step to take it down, each
       a `k = 0` panic: a share applied as weights were added, which slack
