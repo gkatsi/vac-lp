@@ -1455,7 +1455,10 @@ Two designs share this analysis, chosen by the cut mode:
   learns only the final resolvent. A learned row ends the VAC run. The solver
   adds it to the model as an internal `>=` row with multiplier 0, which leaves
   the dual state feasible, and solves again from that state within the
-  remaining budget.
+  remaining budget. It stops after 50 runs in a row that learn rows without
+  raising the bound (`RESTART_STALL_ROUNDS`): the analysis can learn, run
+  after run, the previous row plus one fixed row, new each time but never
+  stronger.
 - **`retry`**, **`level`** and **`always`** resolve as RoundingSat does. At
   each step the reason is saturated, weakened only by the remainder on
   non-falsified literals the pivot's coefficient does not divide, divided and

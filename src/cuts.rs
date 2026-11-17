@@ -83,7 +83,9 @@ pub enum CutMode {
     #[default]
     Off,
     /// After a conflict with no LP direction, learn a row from it and stop the
-    /// solve; the solve is repeated with the row added.
+    /// solve; the solve is repeated with the row added, until
+    /// [`RESTART_STALL_ROUNDS`](crate::solver::RESTART_STALL_ROUNDS) repeats
+    /// in a row leave the bound where it was.
     Restart,
     /// After a conflict with no LP direction, analyse the same conflict again
     /// by cutting planes; the direction starts from the cut.

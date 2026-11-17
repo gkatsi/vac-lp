@@ -11737,3 +11737,53 @@ After: `random_debug.py --tables`, seed 3, 300 s, dyadic: 0 failures in 1430
 instances, and 0 in 1540 with `--no-binary-tables --no-derived-tables`. The
 API generator: 0 of 3000 seeds × 5 cut modes. Debug-only change: release
 bounds and ticks are untouched.
+
+## Restart mode learned rows without end (2026-11-17) — stall limit added
+
+In the tables-plus-inequalities generator of
+`experiments/2026-11-17-table-closure/`, about a dozen of 100000 solves ran
+into a 5-second time limit (docs/OPEN_THREADS.md, "Tiny table models that run
+to the time limit"). All were `--cut-mode restart`, and all charged ticks
+(about 2·10^9 in the 5 s), so a tick budget stops them. Under `off`,
+`retry`, `level` and `always` the same models finish in 2–9·10^4 ticks.
+
+In the restart mode a run that learns a row ends, and `Solver::solve_impl`
+solves again while each run learns a row not seen before (`seen` compares
+rows syntactically). After a few rounds the bound stops moving (9.975, 8.0,
+14.18, 8.31 on seeds 1074, 2803, 10202, 12095; `always` reaches 12, 9.5,
+14.88, 10.99) and every round learns the previous row plus one fixed row R.
+On seed 1074 the k-th row is `−x0 + 4k x1 − (16k−1) x3 + 20k x19 ≥ 8k+1`,
+R = `4x1 − 16x3 + 20x19 ≥ 8`: the conflict at the stalled fixpoint takes the
+newest row as a reason and resolves it against the same rows again. A ±1
+coefficient keeps the gcd at 1, so nothing divides; the rows approach a
+stronger limit row (on 10202, about `x2 + x3 + ~x4 + ~x5 ≥ 2`) and never get
+there. Each is new, and none adds anything to what the solver has.
+
+Fix: the solve ends after `RESTART_STALL_ROUNDS` = 50 runs in a row that
+learn rows without raising the bound. Chosen on the generator, 20000 seeds in
+the restart mode, budget 10^7 (`experiments/2026-11-17-endless-learning/`):
+
+| stall limit | seeds below the unlimited bound | largest loss | budget exhausted | total ticks |
+|---|---:|---:|---:|---:|
+| none | — | — | 6 | 3.13·10^8 |
+| 2 | 84 | 22.9 | 0 | 2.41·10^8 |
+| 3 | 34 | 3.18 | 0 | 2.44·10^8 |
+| 5 | 16 | 3.18 | 0 | 2.47·10^8 |
+| 10 | 5 | 3.18 | 0 | 2.50·10^8 |
+| 20 | 1 | 3.18 | 0 | 2.54·10^8 |
+| 50 | 0 | — | 0 | 2.67·10^8 |
+
+No limit raised a bound. Seed 6042 gains after a stall of 21–50 runs. The
+default configuration (cuts off) and the other cut modes are untouched.
+
+`random_debug.py` ran no `restart` configuration and did not count running
+out of ticks, so it could not see this. It now runs `--cut-mode restart`, and
+fails a run that exhausts the budget on a feasible instance and again with
+ten times the budget (one instance finished at 1.03·10^7 ticks, just past the
+default 10^7). With that, 240 s per generator (dyadic release, no per-run
+check): 0 failures in 71003 LP and 70566 clausal runs; with `--tables`,
+1 in 97536 runs (seed 3) and 8 in 88514 (seed 4), all under
+`--cut-mode always`, on three instances. There, too, the learned rows grow
+(730 → 2730 between 10^7 and 10^8 ticks) while the bound stays where it is,
+inside a single run, where the stall limit does not reach (OPEN_THREADS.md,
+"Endless learning in `--cut-mode always` on table models").

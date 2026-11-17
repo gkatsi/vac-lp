@@ -572,6 +572,15 @@ struct EmbeddedGroup {
     unit_multipliers: Vec<Option<Rational>>,
 }
 
+/// Runs in a row that learn rows in the restart cut mode ([`CutMode::Restart`])
+/// without raising the bound, after which the solve ends. Without it the
+/// solve can go on until the budget: on small table models the analysis
+/// learns, round after round, the previous row plus one fixed row, a row
+/// never seen before that adds nothing (docs/NOTEBOOK.md, "Restart mode
+/// learned rows without end"). In 20000 such models one gained after a stall
+/// of more than 20 runs, none after more than 50.
+pub const RESTART_STALL_ROUNDS: u32 = 50;
+
 pub struct Solver {
     /// Objective coefficients for each Boolean variable.
     obj: Vec<i64>,
@@ -1466,17 +1475,26 @@ impl Solver {
     }
 
     /// Solve, and while a run learns rows, add them and solve again within
-    /// what is left of the budget.
+    /// what is left of the budget, until [`RESTART_STALL_ROUNDS`] runs in a
+    /// row end without raising the bound.
     fn solve_impl<F: FnMut(IterationInfo)>(&mut self, mut on_iter: F) -> SolveResult {
         let budget = self.budget;
         let start = Instant::now();
         self.deadline = self.time_limit.map(|d| start + d);
         let mut spent = 0u64;
+        let mut best = self.lower_bound();
+        let mut stalled = 0u32;
         loop {
             let result = self.solve_once(&mut on_iter);
             spent = spent.saturating_add(self.last_ticks);
             let late = self.deadline.is_some_and(|d| Instant::now() >= d);
-            if !self.restart_learned || spent >= budget || late {
+            if self.lower_bound() > best {
+                best = self.lower_bound();
+                stalled = 0;
+            } else {
+                stalled += 1;
+            }
+            if !self.restart_learned || spent >= budget || late || stalled >= RESTART_STALL_ROUNDS {
                 self.budget = budget;
                 self.last_ticks = spent;
                 self.last_stats.elapsed = start.elapsed();

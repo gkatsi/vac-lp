@@ -483,16 +483,19 @@ Widening the generator (domains of 3, arity 3, tables sharing value
 indicators, inequalities over them) would let the fuzzer replay and minimize
 such failures, and check their proofs.
 
-### Tiny table models that run to the time limit
-
-In the tables-plus-inequalities generator of
-`experiments/2026-11-17-table-closure/`, about a dozen of 100000 solves ran into a 5-second
-time limit, with cuts on, on `main` code (seed 1074 with
-`--cut-mode restart`, 2803, 10202, 12095, …). A model this small should finish
-in milliseconds, so this may be a loop that charges ticks without progress
-rather than slowness; not looked at. `random_debug.py` stops each run at a
-tick budget and does not count running out of ticks as a failure, so it would
-not flag this.
+### Endless learning in `--cut-mode always` on table models
+On three of about 3900 `random_debug.py --tables` instances (seeds 3 and 4),
+`--cut-mode always` learns rows without end while the bound stays where it
+is: 730 learned rows at 10^7 ticks, 2730 at 10^8, the same bound; one ran
+10^9 ticks through 9 theta levels. Without cuts they finish in 1.4·10^4–1.2·10^5
+ticks. It is the shape the restart mode had (NOTEBOOK.md, "Restart mode
+learned rows without end", where the rows learned were the previous one plus
+a fixed row), but inside one run, where `RESTART_STALL_ROUNDS` does not
+reach; whether the rows follow the same progression is not checked. The
+instances and failing flags are in `experiments/2026-11-17-endless-learning/`.
+`random_debug.py --tables` now fails on them (budget exhausted twice on a
+feasible instance), so the scheduled `random-debug-tables` job will too until
+this is fixed or the check is relaxed.
 
 ### Proof logging under an upper bound with a negative objective
 
