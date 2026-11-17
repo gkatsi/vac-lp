@@ -143,6 +143,21 @@ impl Equivalences {
         }
     }
 
+    /// Cover columns up to `num_vars` (columns added during a run), each in
+    /// no equivalence.
+    pub fn grow_vars(&mut self, num_vars: usize) {
+        if self.root.len() >= num_vars {
+            return;
+        }
+        self.root.resize(num_vars, NONE);
+        self.depth.resize(num_vars, 0);
+        self.parity.resize(num_vars, false);
+        self.parent_edge.resize(num_vars, NONE);
+        self.run_start.resize(num_vars, 0);
+        self.run_end.resize(num_vars, 0);
+        self.acc.resize(num_vars, 0);
+    }
+
     fn excluded(&self, c: usize) -> bool {
         self.excluded.get(c).copied().unwrap_or(false)
     }

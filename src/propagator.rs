@@ -442,6 +442,11 @@ pub trait PropagatorKind {
     fn row_learned(&mut self, _c: ConstraintId, _terms: &[(VarId, i64)], _ticks: &mut TickCounter) {
     }
 
+    /// Columns were added during the run, up to `num_vars`. They are in none
+    /// of the family's instances, but every hook that takes a variable may now
+    /// be called with one, so per-variable state must cover them.
+    fn columns_added(&mut self, _num_vars: usize) {}
+
     /// Whether [`release`](Self::release) can give rows back.
     fn releasable(&self) -> bool {
         false
@@ -1126,6 +1131,14 @@ impl Propagators {
     ) {
         for kind in &mut self.families.kinds {
             kind.row_learned(c, terms, ticks);
+        }
+    }
+
+    /// See [`PropagatorKind::columns_added`]. Call before the rows over the
+    /// new columns are learned.
+    pub fn columns_added(&mut self, num_vars: usize) {
+        for kind in &mut self.families.kinds {
+            kind.columns_added(num_vars);
         }
     }
 

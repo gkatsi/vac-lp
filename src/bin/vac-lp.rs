@@ -64,6 +64,7 @@
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
 //!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
+//!   --test-columns <n>     Test: add up to n slack-threshold columns during the run (cut modes)
 //!   --no-verify-dual       Disable dual verification (default)
 //!   --output-format <fmt>  text (default) or json
 //!   --trace <path>         Write Perfetto trace to <path>
@@ -645,6 +646,7 @@ fn main() {
     let mut table_bitsets = true;
     let mut theta_buckets = true;
     let mut fold_min: Option<usize> = None;
+    let mut test_columns: u32 = 0;
     let mut queue_seed: Option<u64> = Some(vac_lp::vac::DEFAULT_QUEUE_SEED);
     let mut queue_random_pick = false;
     let mut queue_adaptive = false;
@@ -759,6 +761,16 @@ fn main() {
             }
             "--verify-dual" => {
                 verify_dual_each_iteration = true;
+            }
+            "--test-columns" => {
+                i += 1;
+                match args.get(i).map(|a| a.parse::<u32>()) {
+                    Some(Ok(n)) => test_columns = n,
+                    _ => {
+                        eprintln!("error: --test-columns requires a count");
+                        process::exit(1);
+                    }
+                }
             }
             "--no-verify-dual" => {
                 verify_dual_each_iteration = false;
@@ -1410,6 +1422,9 @@ fn main() {
                 "  --verify-dual         Verify the dual after every iteration (needs --pure-lp)"
             );
             eprintln!("  --no-verify-dual      Disable dual verification (default)");
+            eprintln!(
+                "  --test-columns <n>    Test: add up to n slack-threshold columns during the run (cut modes)"
+            );
             eprintln!("  --output-format <fmt> text (default) or json");
             eprintln!("  -q, --quiet           Only output the bound value");
             eprintln!("  --verb                Print one line per VAC/F0IC iteration");
@@ -1636,6 +1651,7 @@ fn main() {
     // Build solver from model.
     let mut solver = Solver::from_model_with_budget(model, tick_budget);
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
+    solver.set_test_columns(test_columns);
     solver.set_pure_lp(pure_lp);
     solver.set_knapsack_propagation(knapsack_propagation);
     solver.set_cut_mode(cut_mode);
@@ -1992,6 +2008,9 @@ fn main() {
                 if stats.learned_rows > 0 {
                     println!("Learned rows: {}", stats.learned_rows);
                 }
+                if stats.columns_added > 0 {
+                    println!("Columns added: {}", stats.columns_added);
+                }
                 let s = &stats.slack_rows;
                 if s.rows > 0 {
                     println!(
@@ -2240,6 +2259,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         ),
         format!("\"vac_iterations\":{}", ctx.stats.conflict_analyses),
         format!("\"learned_rows\":{}", ctx.stats.learned_rows),
+        format!("\"columns_added\":{}", ctx.stats.columns_added),
         format!("\"learned_kinds\":{:?}", ctx.stats.learned_kinds),
         format!("\"learned_shapes\":{:?}", ctx.stats.learned_shapes),
         format!(

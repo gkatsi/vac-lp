@@ -361,15 +361,23 @@ impl<'a> PbpWriter<'a> {
     /// the claim, and only then adds `obj <= value - 1` to the database. That
     /// constraint is what [`axiom`](Self::axiom) would otherwise assert
     /// unchecked, which is the whole point of preferring this.
+    ///
+    /// `named` assigns the variables the proof introduced (a slack's bits),
+    /// which the formula's propagation does not fix.
     pub(crate) fn solution_improving(
         &mut self,
         assignment: &[bool],
+        named: &[(String, bool)],
         value: &BigInt,
     ) -> io::Result<usize> {
         write!(self.w, "soli")?;
         for (j, &value) in assignment.iter().enumerate() {
             let negation = if value { "" } else { "~" };
             write!(self.w, " {negation}x{}", j + 1)?;
+        }
+        for (name, value) in named {
+            let negation = if *value { "" } else { "~" };
+            write!(self.w, " {negation}{name}")?;
         }
         writeln!(self.w, " : {value} ;")?;
         self.next_id += 1;

@@ -447,6 +447,9 @@ pub struct SolveStats {
     pub conflict_analyses: u64,
     /// Rows learned by integer conflict analysis (§9.5), over the whole solve.
     pub learned_rows: u64,
+    /// Columns the solve added (each a literal defined by learned rows), over
+    /// the whole solve.
+    pub columns_added: u64,
     /// Rows learned in the last VAC run by kind, indexed by the bits of
     /// `cuts::LearnedKind`.
     pub learned_kinds: [u64; 8],
@@ -564,6 +567,9 @@ struct LearnedEntry {
     derivation: Option<Derivation<CutRow>>,
     /// False once removed: the row is then `0 ≥ 0` and is never cited again.
     live: bool,
+    /// For a row that defines a column added during a solve, the column and
+    /// the model row whose slack it reads ([`PendingRow::defines`]).
+    defines: Option<(VarId, ConstraintId)>,
 }
 
 /// High-level VAC solver.
@@ -634,6 +640,8 @@ pub struct Solver {
     queue_random_pick: bool,
     queue_adaptive: bool,
     queue_vary_on_stall: bool,
+    /// See [`PropagationOptions::test_columns`].
+    test_columns: u32,
     oracle: OracleOptions,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
@@ -764,6 +772,8 @@ pub struct Solver {
     table_declared_rows: HashSet<ConstraintId>,
     /// Number of matrix rows each variable occurs in.
     var_degree: Vec<u32>,
+    /// Columns solves have added ([`SolveStats::columns_added`]).
+    columns_added: u64,
     /// Whether declared tables are propagated as tables (see
     /// [`set_table_propagation`](Self::set_table_propagation)).
     table_propagation: bool,
@@ -814,6 +824,7 @@ impl Solver {
             queue_random_pick: false,
             queue_adaptive: false,
             queue_vary_on_stall: true,
+            test_columns: 0,
             oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -852,6 +863,7 @@ impl Solver {
             table_groups: Vec::new(),
             table_declared_rows: HashSet::new(),
             var_degree: Vec::new(),
+            columns_added: 0,
             table_propagation: true,
             watched_clauses: true,
             table_options: TableOptions::default(),
@@ -943,6 +955,7 @@ impl Solver {
             queue_random_pick: false,
             queue_adaptive: false,
             queue_vary_on_stall: true,
+            test_columns: 0,
             oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -981,6 +994,7 @@ impl Solver {
             table_groups: Vec::new(),
             table_declared_rows: HashSet::new(),
             var_degree,
+            columns_added: 0,
             table_propagation: true,
             watched_clauses: true,
             table_options: TableOptions::default(),
@@ -1680,6 +1694,7 @@ impl Solver {
                     queue_random_pick: self.queue_random_pick,
                     queue_adaptive: self.queue_adaptive,
                     queue_vary_on_stall: self.queue_vary_on_stall,
+                    test_columns: self.test_columns,
                 },
                 fold_min: self.fold_min,
                 schedule: ScheduleOptions {
@@ -1705,8 +1720,14 @@ impl Solver {
         // Rows learned during the run are already in its dual state; log them
         // before anything reads the model's size.
         let pending = std::mem::take(&mut self.learned.pending);
+        let columns = std::mem::take(&mut self.learned.columns);
         self.restart_learned = pending.iter().any(|p| p.placement == Placement::Restart);
-        self.log_learned(pending);
+        for &(_, j) in &columns {
+            self.absorb_column(j);
+        }
+        debug_assert_eq!(self.rc.num_vars(), self.obj.len());
+        self.log_learned(pending, &columns);
+        self.extend_incumbent(&columns);
 
         // Scalar-backend study: scan the final dual state for dyadic
         // representability (pure measurement; the solve ran on `Ratio<i64>`).
@@ -1749,6 +1770,7 @@ impl Solver {
             oracle: vac_stats.oracle,
             conflict_analyses: vac_stats.conflict_analyses,
             learned_rows: self.num_learned_rows() as u64,
+            columns_added: self.columns_added,
             learned_kinds: vac_stats.learned_kinds,
             learned_shapes: vac_stats.learned_shapes,
             learned_shape_literals: vac_stats.learned_shape_literals,
@@ -1949,6 +1971,9 @@ impl Solver {
     /// probe of a binary search, say — has nothing to log here and should call
     /// [`try_set_upper_bound`](Self::try_set_upper_bound).
     ///
+    /// The columns solves added ([`SolveStats::columns_added`]) are set by
+    /// the solver from the rows that define them, whatever `incumbent` says.
+    ///
     /// The assignment is checked against the model once, here. Afterwards it is
     /// the caller's standing claim: columns the solver introduces are extended
     /// into it, but a row added later that the incumbent violates is not
@@ -1970,6 +1995,14 @@ impl Solver {
             }
             assignment[var.0 as usize] = true;
         }
+        // The columns solves added are functions of the other columns: the
+        // solver sets them, whatever `incumbent` says.
+        let added: Vec<VarId> = self
+            .learned_entries
+            .iter()
+            .filter_map(|e| e.defines.map(|(j, _)| j))
+            .collect();
+        self.define_columns(&mut assignment, added);
         if let Some(row) = self.unsatisfied_row(&assignment) {
             return Err(MisuseError::IncumbentInfeasible { row });
         }
@@ -2168,12 +2201,16 @@ impl Solver {
         self.learned_entries.iter().any(|entry| entry.public == c)
     }
 
-    /// Remove every learned row: a model row they may follow from is about to
-    /// change. Each becomes `0 ≥ 0` with multiplier 0, keeping its id; the
-    /// caller rebuilds the matrix and the warm start.
-    fn drop_learned_rows(&mut self) {
+    /// Remove the learned rows, because model row `edited` changed or was
+    /// decomposed and their derivations cite it as it was. Each becomes
+    /// `0 ≥ 0` with multiplier 0, keeping its id; the caller rebuilds the
+    /// matrix and the warm start. The rows that define a column stay, since
+    /// they follow from no other row, unless they read the slack of `edited`:
+    /// the column is then retired, an unused column with objective 0 whose id
+    /// is not reused.
+    fn drop_learned_rows(&mut self, edited: ConstraintId) {
         for entry in &mut self.learned_entries {
-            if !entry.live {
+            if !entry.live || entry.defines.is_some_and(|(_, e)| e != edited) {
                 continue;
             }
             entry.live = false;
@@ -2199,16 +2236,75 @@ impl Solver {
         self.warm_start_dirty = true;
     }
 
+    /// A column added during the solve, which `rc` already holds: the rest
+    /// of the model's per-column state takes it in, as `add_variable` would
+    /// with objective 0.
+    fn absorb_column(&mut self, j: VarId) {
+        assert_eq!(j.0 as usize, self.obj.len(), "columns join in order");
+        self.obj.push(0);
+        self.columns_added += 1;
+        if let Some(incumbent) = &mut self.incumbent {
+            // Set once its defining rows are in ([`Solver::extend_incumbent`]).
+            incumbent.push(false);
+        }
+        self.var_degree.push(0);
+        self.unit_row_for_var.push([None; 2]);
+        self.csc_dirty = true;
+    }
+
     /// Log the constraints a solve learned, in order, under fresh public ids:
     /// add each row to the model (one added during the run already has its
     /// multiplier; one learned to restart with gets multiplier 0), keep each
-    /// proof-only constraint outside it, and tell the proof tracer.
-    fn log_learned(&mut self, pending: Vec<PendingRow>) {
+    /// proof-only constraint outside it, and tell the proof tracer, which
+    /// hears of each added column (`columns`, by the index of the first row
+    /// after it) before the rows that mention it.
+    /// Give the incumbent the value its defining rows force on each column
+    /// the solve added.
+    fn extend_incumbent(&mut self, columns: &[(usize, VarId)]) {
+        if let Some(mut incumbent) = self.incumbent.take() {
+            self.define_columns(&mut incumbent, columns.iter().map(|&(_, j)| j));
+            self.incumbent = Some(incumbent);
+        }
+    }
+
+    /// Set each of `columns` in `assignment` to the value its live defining
+    /// rows force. A column is a function of the slack of a model row, which
+    /// an assignment satisfying that row fixes, so exactly one value
+    /// satisfies its definitions; a retired column, in no row, is 0.
+    fn define_columns(&self, assignment: &mut [bool], columns: impl IntoIterator<Item = VarId>) {
+        for j in columns {
+            let rows: Vec<ConstraintId> = self
+                .learned_entries
+                .iter()
+                .filter(|e| e.live && e.defines.is_some_and(|(v, _)| v == j))
+                .filter_map(|e| e.internal)
+                .collect();
+            let holds = |assignment: &[bool]| {
+                rows.iter().all(|c| {
+                    let data = &self.constraints[c.0 as usize];
+                    let lhs: i128 = data
+                        .terms
+                        .iter()
+                        .filter(|&&(k, _)| assignment[k.0 as usize])
+                        .map(|&(_, a)| i128::from(a))
+                        .sum();
+                    lhs >= i128::from(data.rhs)
+                })
+            };
+            assignment[j.0 as usize] = false;
+            if !holds(assignment) {
+                assignment[j.0 as usize] = true;
+            }
+        }
+    }
+
+    fn log_learned(&mut self, pending: Vec<PendingRow>, columns: &[(usize, VarId)]) {
         let first = self.learned_entries.len();
         for PendingRow {
             row,
             derivation,
             placement,
+            defines,
         } in pending
         {
             let public = ConstraintId(self.public_to_internal_constraint.len() as u32);
@@ -2253,14 +2349,24 @@ impl Solver {
                 public,
                 derivation,
                 live: true,
+                defines,
             });
         }
-        if self.proof_tracer.is_none() || first == self.learned_entries.len() {
+        if self.proof_tracer.is_none()
+            || (first == self.learned_entries.len() && columns.is_empty())
+        {
             return;
         }
+        let mut columns = columns.iter().peekable();
         let refs = self.internal_row_refs();
         let publics: Vec<ConstraintId> = self.learned_entries.iter().map(|e| e.public).collect();
         for index in first..self.learned_entries.len() {
+            // The columns added before this constraint was learned.
+            while let Some(&(_, j)) = columns.next_if(|&&(at, _)| at <= index - first) {
+                if let Some(tracer) = self.proof_tracer.as_mut() {
+                    tracer.variable_added(j);
+                }
+            }
             let entry = &self.learned_entries[index];
             let derivation = entry
                 .derivation
@@ -2282,6 +2388,11 @@ impl Solver {
             };
             if let Some(tracer) = self.proof_tracer.as_mut() {
                 tracer.learned(&row);
+            }
+        }
+        for &(_, j) in columns {
+            if let Some(tracer) = self.proof_tracer.as_mut() {
+                tracer.variable_added(j);
             }
         }
     }
@@ -2378,6 +2489,15 @@ impl Solver {
 
     pub fn set_queue_vary_on_stall(&mut self, enabled: bool) {
         self.queue_vary_on_stall = enabled;
+    }
+
+    /// Add up to `n` slack-threshold columns, with their defining rows,
+    /// during each solve ([`PropagationOptions::test_columns`]). *Tooling*.
+    /// Like [`Solver::set_cut_mode`] it is not recorded in an API trace,
+    /// though the columns take `VarId`s as learned rows take constraint ids:
+    /// a trace replays to the same ids under the same settings.
+    pub fn set_test_columns(&mut self, n: u32) {
+        self.test_columns = n;
     }
 
     /// Enable or disable pure-LP mode: solve the raw LP relaxation with no
@@ -3087,7 +3207,7 @@ impl Solver {
         }
 
         // Learned rows cite the row as it was.
-        self.drop_learned_rows();
+        self.drop_learned_rows(internal_c);
 
         // Modify original constraint: becomes equality, order vars replace slack.
         {
@@ -3205,8 +3325,8 @@ impl Solver {
             return Ok(());
         }
         self.invalidate_fixing_ledger();
-        self.drop_learned_rows();
         let internal_c = self.public_to_internal_constraint[index].expect("resolved above");
+        self.drop_learned_rows(internal_c);
         // If decomposed, revert: the order/excess vars are removed.
         // Full reset is conservative but safe.
         if self.constraints[internal_c.0 as usize]

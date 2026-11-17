@@ -49,6 +49,14 @@ impl MagnitudeBuckets {
         self.pushed = 0;
     }
 
+    /// Make room for columns up to `nv` (columns added during a run), unlisted
+    /// until their magnitude is next updated. Nothing to do before a build.
+    pub(super) fn grow(&mut self, nv: usize) {
+        if !self.lists.is_empty() && self.key.len() < nv {
+            self.key.resize(nv, NO_KEY);
+        }
+    }
+
     /// List column `j`, of magnitude `m`, during a build.
     #[inline]
     pub(super) fn insert(&mut self, j: VarId, m: ActiveScalar) {

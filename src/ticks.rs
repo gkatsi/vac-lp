@@ -598,6 +598,14 @@ pub mod costs {
     /// the run: α per entry written, the row's own and those of the columns
     /// moved or compacted to make room. Uncalibrated.
     pub const CUT_ADD_ROW_ALPHA: u64 = 2;
+    /// Adding a 0/1 column during the run to the model's state: the
+    /// objective, the column index, the reduced costs, the direction and
+    /// analysis buffers, the propagators. Flat per column. Uncalibrated.
+    pub const ADD_COLUMN_ALPHA: u64 = 16;
+    /// The loop's per-column state taking in the added columns before the
+    /// next pass (closure, trails, rc-fixing scan, root cache), α per column.
+    /// Uncalibrated.
+    pub const GROW_COLUMN_ALPHA: u64 = 16;
     /// Building the oracle's restricted LP: α per matrix entry and column
     /// read. Uncalibrated.
     pub const ORACLE_BUILD_ALPHA: u64 = 2;

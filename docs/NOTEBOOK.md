@@ -11742,3 +11742,46 @@ what two watch lists per slack would hold. A form's run found an implied
 bound of one of its slacks moved once in 14 runs on PB25 and once in 8 on
 MaxSAT (a lower estimate of the trail entries their rows would push, since it
 sees a move only when a form runs).
+
+## Columns added during a run (2026-11-16) — stage V0, retained
+
+Stage V0 of docs/SLACK_VARIABLES_PLAN.md: a run can add a 0/1 column with
+objective 0, and rows over it, and go on. The analysis that adds a column
+adds it to the model state at once (matrix, reduced costs, direction and
+analysis buffers, propagators) and ends its pass; there the loop's
+per-column state (trail, closure, rc-fixing scan, root cache) takes it in,
+so every per-column vector of the loop has one length outside that window,
+and nothing reads the column inside it. A first version grew the loop's
+state at the start of the next pass and made the trail's readers tolerate a
+column past their end; review found a reader it had missed
+(`RcFixScan::new`, after a level that ended before the next pass). The dual
+snapshots that restarts and perturbation restore are given the new columns
+with reduced cost 0, which their rows' multipliers of 0 make exact. After the
+run the solver takes the columns into its model, tells a proof tracer of each
+(`ProofTracer::variable_added`) before the first row that mentions it, and
+sets each in the incumbent to the value its definition forces. The defining
+rows are learned rows stated by their `red` line.
+
+Tested through `--test-columns <n>` (*Tooling*), which adds `[s_e ≥ ⌈U/2⌉]`
+for the conflicting model row after a learned row, used by nothing:
+
+- VeriPB accepts the proofs on `pb06-30-30-4.5` and `n3div36`
+  (`--cut-mode always`, up to 200 columns), and 78885 proofs of random LPs
+  (6599 with columns) under eight cut configurations, three of them with an
+  upper bound and perturbation.
+- `random_debug.py --flags "--test-columns 6"`, both backends, about 2100
+  instances, clean; again with `--cut-mode always` added to every
+  configuration, which puts columns under the upper-bound and perturbation
+  configurations, clean.
+- With the hook off, bounds and ticks equal `main`'s on three instances in two
+  modes, and `regression.sh` passes 25/25.
+
+Two bugs on `main` turned up on the way. A logged solution (`soli`) was
+rejected once the proof held a slack's binary definition, since it left the
+slack bits unassigned; the line now gives each bit its value at the solution
+(fixed here, with a test). And with `--upper-bound` and a negative objective
+coefficient, `emit_prooflog`'s debug assertion `eff_obj <= obj` fails
+(release builds skip it), with or without cuts; not fixed here.
+
+`ADD_COLUMN_ALPHA` and `GROW_COLUMN_ALPHA` (16 each) are uncalibrated: no
+default run adds a column.

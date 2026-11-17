@@ -438,6 +438,26 @@ impl RootClosureCache {
         self.rows_added = true;
     }
 
+    /// Take in columns added during the run, up to `num_vars`. They are in no
+    /// row the cache has folded, off both trails and unseeded: a new column's
+    /// reduced cost is zero until a step moves it, so the seed base stays
+    /// valid. Call before [`add_rows`](Self::add_rows) for rows over them.
+    pub(super) fn add_columns(&mut self, num_vars: usize) {
+        let old = self.seed_value.len();
+        if num_vars <= old {
+            return;
+        }
+        self.root_trail.grow_vars(num_vars);
+        self.trail.grow_vars(num_vars);
+        self.seed_value.resize(num_vars, 0);
+        self.bc_logged.resize(num_vars, false);
+        self.retract_vars.resize(num_vars);
+        self.buckets.grow(num_vars);
+        for _ in old..num_vars {
+            self.folded_csc.push_column();
+        }
+    }
+
     /// Take back row `c`, which a group propagator has just released
     /// ([`Propagators::release`]): the next pass refolds it into the working
     /// matrix and rebuilds every slack, and schedules it like a new row. The

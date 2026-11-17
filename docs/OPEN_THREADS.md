@@ -474,6 +474,17 @@ Other queues, not repeated here:
 
 ## Engineering
 
+### Proof logging under an upper bound with a negative objective
+
+With `--upper-bound` and a negative objective coefficient, `emit_prooflog`
+fails its debug assertion `eff_obj <= obj` ("bridge requires eff_obj <= obj
+componentwise"): the ceiling clamps a coefficient into `[-cap, cap]`, which
+raises a negative one. Release builds skip the assertion, and whether VeriPB
+then accepts the proof is unchecked. Found by a proof fuzz on 2026-11-16;
+reproduces on `main` without cuts, on `min −3 x0 + 2 x1`, `x0 ≥ 1`, `x2 ≥ 1`,
+`--upper-bound -2`. `random_debug.py` does not write proofs, so it never
+reaches this.
+
 ### Memory on very large MaxSAT instances
 - **Status:** open.
 - **What:** 9 MSE18 instances with ≥ 17 M clauses run out of memory at

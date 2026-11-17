@@ -301,6 +301,17 @@ impl VariableIndex {
         self.col.len()
     }
 
+    /// Add an empty column, the variable `num_vars()` (a column added during
+    /// a run). It has no room reserved: the first row that mentions it moves
+    /// it to the end, as [`append_row`](Self::append_row) moves a full column.
+    pub fn push_column(&mut self) {
+        let at = u32::try_from(self.row_idx.len()).expect("CSC entries must fit in u32");
+        self.col.push([at, at]);
+        if !self.cap_end.is_empty() {
+            self.cap_end.push(at);
+        }
+    }
+
     /// Add row `c`, which must come after every row already indexed, with
     /// its `(VarId, coeff)` entries. Each entry goes after the rows its
     /// column already lists, so every column stays in increasing row order,

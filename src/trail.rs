@@ -127,6 +127,20 @@ impl Trail {
         }
     }
 
+    /// Make room for variables up to `num_vars` (columns added during a
+    /// run), all off the trail.
+    pub fn grow_vars(&mut self, num_vars: usize) {
+        assert!(
+            num_vars < BOUND_TAG as usize,
+            "too many variables for the trail"
+        );
+        if num_vars > self.position.len() {
+            self.position.resize(num_vars, NOT_ON_TRAIL);
+            self.assigned.resize(num_vars, UNASSIGNED);
+            self.reason.resize(num_vars, Reason::Virtual);
+        }
+    }
+
     // ── Encoding helpers ──────────────────────────────────────────────────
 
     /// Encode `(var, value)` as a literal integer.

@@ -47,16 +47,17 @@ use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{
-        BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, BUCKET_READ_ALPHA, BUCKET_RELIST_ALPHA,
-        CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA, ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA,
-        ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA,
-        FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA,
-        LE_ALLOWANCE_SCAN_ALPHA, PERTURB_AVERAGE_ALPHA, PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA,
-        PERTURB_SCAN_ALPHA, QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA,
-        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
-        REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA,
-        SEEDED_ROW_SCAN_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
-        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
+        ADD_COLUMN_ALPHA, BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, BUCKET_READ_ALPHA,
+        BUCKET_RELIST_ALPHA, CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA, ENQUEUE_SCAN_ALPHA,
+        ENQUEUE_WITNESS_ALPHA, ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA,
+        FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, GROW_COLUMN_ALPHA, LE_ALLOWANCE_EVAL_ALPHA,
+        LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA,
+        PERTURB_AVERAGE_ALPHA, PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA, PERTURB_SCAN_ALPHA,
+        QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA,
+        RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA,
+        ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA,
+        SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA,
+        VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -74,6 +75,7 @@ mod rc_fix;
 mod replay;
 mod root_cache;
 mod runs;
+mod test_columns;
 mod verify;
 
 pub use cert::*;
@@ -257,6 +259,8 @@ pub struct VacStats {
     pub conflict_analyses: u64,
     /// Rows learned by integer conflict analysis (§9.5).
     pub learned_rows: u64,
+    /// Columns added during the run.
+    pub columns_added: u64,
     /// Learned rows by kind, indexed by the bits of `cuts::LearnedKind`.
     pub learned_kinds: [u64; 8],
     /// Learned rows that are clauses, cardinality rows, and general rows,
@@ -628,17 +632,28 @@ impl<'a> CutSite<'a> {
     }
 }
 
-/// The model the main loop works on: `problem` with the rows learned so far,
-/// once there are any (§9.5).
-fn current<'a>(
-    grown: &'a Option<(ConstraintMatrix, VariableIndex)>,
-    problem: &Problem<'a>,
-) -> Problem<'a> {
+/// The rows and columns a run added to its model (§9.5): a copy of the
+/// matrix and its column index, made when the first row is learned, and of
+/// the objective, made when the first column is added.
+struct Grown {
+    matrix: ConstraintMatrix,
+    var_index: VariableIndex,
+    /// Empty until a column is added; the model's objective until then.
+    obj: Vec<i64>,
+}
+
+/// The model the main loop works on: `problem` with the rows and columns
+/// added so far, once there are any (§9.5).
+fn current<'a>(grown: &'a Option<Grown>, problem: &Problem<'a>) -> Problem<'a> {
     match grown {
-        Some((matrix, var_index)) => Problem {
-            matrix,
-            var_index,
-            obj: problem.obj,
+        Some(g) => Problem {
+            matrix: &g.matrix,
+            var_index: &g.var_index,
+            obj: if g.obj.is_empty() {
+                problem.obj
+            } else {
+                &g.obj
+            },
             var_names: problem.var_names,
         },
         None => Problem {
@@ -648,6 +663,61 @@ fn current<'a>(
             var_names: problem.var_names,
         },
     }
+}
+
+/// The run's own copy of the model, made on the first row or column added.
+fn grow_model<'g>(grown: &'g mut Option<Grown>, problem: &Problem<'_>) -> &'g mut Grown {
+    grown.get_or_insert_with(|| Grown {
+        matrix: problem.matrix.clone(),
+        var_index: problem.var_index.clone(),
+        obj: Vec::new(),
+    })
+}
+
+/// Append `Σ terms ≥ rhs` to the run's model as a row with multiplier 0, and
+/// tell the families. Returns its id.
+fn push_run_row(
+    grown: &mut Option<Grown>,
+    problem: &Problem<'_>,
+    terms: &[(VarId, i64)],
+    rhs: i64,
+    rc: &mut ReducedCosts,
+    groups: &mut Propagators,
+    ticks: &mut TickCounter,
+) -> ConstraintId {
+    let g = grow_model(grown, problem);
+    let c = ConstraintId(g.matrix.num_constraints() as u32);
+    g.matrix.push_row(terms, rhs, false);
+    let entries = g.var_index.append_row(c, g.matrix.row(c));
+    charge_span!(
+        ticks,
+        CUT_ADD_ROW_ALPHA * entries,
+        "cut_add_row",
+        items = entries
+    );
+    rc.push_constraint();
+    groups.row_learned(c, terms, ticks);
+    c
+}
+
+/// Append a 0/1 column with objective 0 to the run's model and to the dual,
+/// with reduced cost 0. Returns its id.
+fn push_run_column(
+    grown: &mut Option<Grown>,
+    problem: &Problem<'_>,
+    rc: &mut ReducedCosts,
+    ticks: &mut TickCounter,
+) -> VarId {
+    let g = grow_model(grown, problem);
+    if g.obj.len() < problem.obj.len() {
+        g.obj.extend_from_slice(problem.obj);
+    }
+    let j = VarId(g.var_index.num_vars() as u32);
+    g.obj.push(0);
+    g.var_index.push_column();
+    rc.push_variable(0);
+    charge_span!(ticks, ADD_COLUMN_ALPHA, "add_column");
+    j
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -681,11 +751,14 @@ pub fn vac_with_stats(
     let check_every_run = std::env::var_os("VACLP_CHECK_EVERY_RUN").is_some();
     let mut order = QueueOrder::new(&propagation);
     let mut nc = problem.matrix.num_constraints();
-    let nv = problem.var_index.num_vars();
+    // The rows of the model, before any learned row (`--test-columns`).
+    let model_rows = nc.min(groups.first_learned_row() as usize);
+    let mut hook = test_columns::TestColumns::new(propagation.test_columns);
+    let mut nv = problem.var_index.num_vars();
     // Rows learned inside conflict analysis join the matrix during the run
     // (§9.5); the first copies the matrix and its column index here. The
     // propagator families keep the model they were built for, `problem`.
-    let mut grown: Option<(ConstraintMatrix, VariableIndex)> = None;
+    let mut grown: Option<Grown> = None;
 
     // Pure-LP mode: ignore the upper bound, which disables every reduced-cost
     // fixing path (the entry scan, FOIC's fixing, and the per-step fixing are all
@@ -1000,7 +1073,7 @@ pub fn vac_with_stats(
                     break 'levels;
                 }
 
-                // Rows learned in the last analysis join the per-row state.
+                debug_assert_eq!(crisp_set.len(), nv, "per-column state is in step");
                 root_cache.add_rows(current(&grown, problem).matrix, groups);
                 for e in to_release.drain(..) {
                     if groups.release(e) {
@@ -1365,7 +1438,7 @@ pub fn vac_with_stats(
                             };
                             verify_dual(
                                 current(&grown, problem).matrix,
-                                problem.obj,
+                                current(&grown, problem).obj,
                                 rc,
                                 &format!("{what} {} k={}", stats.ept_steps, k),
                             );
@@ -1551,6 +1624,78 @@ pub fn vac_with_stats(
                 // resolvent joins the matrix and the dual as a row, and the
                 // direction is analysed from it as the conflicting row. `None`
                 // when nothing new is learned.
+                // `--test-columns`: a column `ℓ = [s_e ≥ t]` for the slack of
+                // model row `e`, with its two defining rows, each introduced
+                // in the proof by redundance on `ℓ`.
+                // The per-column state of the loop takes in the columns the
+                // last analysis added. Only where the pass ends right after:
+                // the trail and the closure are borrowed until then, and a
+                // learned row over a new column propagates in the next pass.
+                macro_rules! sync_columns {
+                    () => {{
+                        let added = nv - crisp_set.len();
+                        if added > 0 {
+                            crate::trace_scope!("grow_columns");
+                            for j in crisp_set.len()..nv {
+                                crisp_set.push(None);
+                                rc_fixed_set.push(None);
+                                if let Some(scan) = rc_fix_scan_state.as_mut() {
+                                    scan.push_column(VarId(j as u32), rc);
+                                }
+                            }
+                            root_cache.add_columns(nv);
+                            runs.columns_added(nv);
+                            charge_span!(
+                                ticks,
+                                GROW_COLUMN_ALPHA * added as u64,
+                                "grow_columns",
+                                items = added as u64
+                            );
+                        }
+                    }};
+                }
+                macro_rules! test_column {
+                    ($e:expr, $definition:expr) => {{
+                        let (e, definition): (ConstraintId, [test_columns::DefiningRow; 2]) =
+                            ($e, $definition);
+                        let j = push_run_column(&mut grown, problem, rc, ticks);
+                        nv += 1;
+                        dir.grow_vars(nv);
+                        conflict_buffers.grow_vars(nv);
+                        groups.columns_added(nv);
+                        learned.add_column(j);
+                        stats.columns_added += 1;
+                        for row in definition {
+                            let mut terms = row.terms;
+                            terms.push((j, row.coefficient));
+                            let c = push_run_row(
+                                &mut grown, problem, &terms, row.rhs, rc, groups, ticks,
+                            );
+                            nc += 1;
+                            dir.grow_constraints(nc);
+                            conflict_buffers.grow_constraints(nc);
+                            learned.add_introduced(
+                                crate::cuts::LearnedRow {
+                                    terms,
+                                    rhs: row.rhs,
+                                },
+                                crate::cuts::Introduction {
+                                    var: j,
+                                    value: row.value,
+                                },
+                                e,
+                                c,
+                            );
+                        }
+                        if groups.rows_added(nc, nv, false) {
+                            queue = groups.new_queue();
+                            queue.set_learned_last(
+                                propagation.learned_last,
+                                last_learned.map_or(u32::MAX, |c| c.0),
+                            );
+                        }
+                    }};
+                }
                 macro_rules! integer_analysis {
                     () => {{
                         let implicit = groups.implicit_zeros();
@@ -1573,27 +1718,20 @@ pub fn vac_with_stats(
                         );
                         match cut {
                             Some(row) if !learned.is_known(&row) => {
-                                let (matrix, var_index) = grown.get_or_insert_with(|| {
-                                    (problem.matrix.clone(), problem.var_index.clone())
-                                });
-                                let c = ConstraintId(matrix.num_constraints() as u32);
-                                matrix.push_row(&row.terms, row.rhs, false);
-                                let entries = var_index.append_row(c, matrix.row(c));
-                                charge_span!(
-                                    ticks,
-                                    CUT_ADD_ROW_ALPHA * entries,
-                                    "cut_add_row",
-                                    items = entries
+                                let c = push_run_row(
+                                    &mut grown, problem, &row.terms, row.rhs, rc, groups, ticks,
                                 );
-                                rc.push_constraint();
-                                groups.row_learned(c, &row.terms, ticks);
                                 nc += 1;
                                 dir.grow_constraints(nc);
                                 conflict_buffers.grow_constraints(nc);
                                 // Its slack form, propagated by its own family.
                                 let mut form_added = false;
                                 if let Some(form) = cut_buffers.slack_form.take()
-                                    && groups.add_slack_form(c, &form, matrix)
+                                    && groups.add_slack_form(
+                                        c,
+                                        &form,
+                                        current(&grown, problem).matrix,
+                                    )
                                 {
                                     form_added = true;
                                     stats.slack_rows.violated +=
@@ -1622,6 +1760,11 @@ pub fn vac_with_stats(
                                 stats.learned_shapes[shape as usize] += 1;
                                 stats.learned_shape_literals[shape as usize] += len;
                                 last_learned = Some(c);
+                                if let Some(definition) =
+                                    hook.column_for(problem.matrix, conflict_c, model_rows)
+                                {
+                                    test_column!(conflict_c, definition);
+                                }
                                 true
                             }
                             _ => false,
@@ -1637,7 +1780,9 @@ pub fn vac_with_stats(
                 // the literal it would force. Propagate the pass again, learned
                 // rows first, for the conflict it causes.
                 if integer_first && integer_analysis!() {
-                    if cut_buffers.kind & LearnedKind::VIOLATED == 0 {
+                    // A row over a new column conflicts in the next pass.
+                    if cut_buffers.kind & LearnedKind::VIOLATED == 0 || crisp_set.len() < nv {
+                        sync_columns!();
                         continue;
                     }
                     conflict_c = last_learned.take().expect("a row was just learned");
@@ -1674,6 +1819,7 @@ pub fn vac_with_stats(
                 {
                     integer_level |= propagation.cuts.fallback_holds_for_level();
                     if integer_analysis!() {
+                        sync_columns!();
                         continue;
                     }
                 }
@@ -1766,6 +1912,7 @@ pub fn vac_with_stats(
                 {
                     integer_level |= propagation.cuts.fallback_holds_for_level();
                     if integer_analysis!() {
+                        sync_columns!();
                         continue;
                     }
                 }
@@ -2011,7 +2158,12 @@ pub fn vac_with_stats(
     // re-proven from its own stored multipliers. Collection-only callers (FFI
     // export) skip this self-check and just keep the collected groups.
     if verify_dual_each_iteration && let Some(ub) = upper_bound {
-        verify_rc_fix_certificate(&current(&grown, problem), problem.obj, ub, cert);
+        verify_rc_fix_certificate(
+            &current(&grown, problem),
+            current(&grown, problem).obj,
+            ub,
+            cert,
+        );
     }
 
     // Final dual verification. The identity is checked after every
@@ -2021,7 +2173,7 @@ pub fn vac_with_stats(
     if verify_dual_each_iteration {
         verify_dual(
             current(&grown, problem).matrix,
-            problem.obj,
+            current(&grown, problem).obj,
             rc,
             "converged",
         );

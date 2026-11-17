@@ -143,6 +143,11 @@ fn solver_ticks(ticks: &TickCounter, stats: &VacStats) -> u64 {
 }
 
 impl RunControl {
+    /// Columns were added during the run, up to `nv`.
+    pub(super) fn columns_added(&mut self, nv: usize) {
+        self.nv = nv;
+    }
+
     pub(super) fn new(schedule: &ScheduleOptions, tolerance: Rational, nv: usize) -> Self {
         let perturb = schedule.perturb;
         Self {

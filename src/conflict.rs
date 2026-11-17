@@ -96,6 +96,13 @@ impl Direction {
         self.eq_weight.resize(num_constraints, zero);
     }
 
+    /// Make room for `num_vars` variables (columns added during a run).
+    pub fn grow_vars(&mut self, num_vars: usize) {
+        self.coeff.resize(num_vars, ActiveScalar::zero());
+        self.in_dirty.resize(num_vars, false);
+        self.introduced_by.resize(num_vars, NO_INTRODUCER);
+    }
+
     /// Number of variables with a non-zero coefficient.
     pub fn nonzero_vars(&self) -> usize {
         self.nonzero_vars
@@ -470,6 +477,12 @@ impl ConflictBuffers {
     /// Make room for `num_constraints` constraints (rows added during a run).
     pub(crate) fn grow_constraints(&mut self, num_constraints: usize) {
         self.snapshot.grow_constraints(num_constraints);
+    }
+
+    /// Make room for `num_vars` variables (columns added during a run).
+    pub(crate) fn grow_vars(&mut self, num_vars: usize) {
+        self.snapshot.grow_vars(num_vars);
+        self.marked.resize(num_vars);
     }
 
     pub(crate) fn diagnostics(&self) -> ConflictDiagnostics {

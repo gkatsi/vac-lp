@@ -161,6 +161,7 @@ pub mod bridge {
             axioms: &[LiteralAxiomFfi],
         ) -> Result<()>;
         fn deleted(self: Pin<&mut ProofTracer>, id: u32) -> Result<()>;
+        fn variable_added(self: Pin<&mut ProofTracer>, var: u32) -> Result<()>;
     }
 
     extern "Rust" {
@@ -498,6 +499,15 @@ impl crate::cuts::ProofTracer for CxxTracer {
             return;
         }
         if let Err(error) = self.tracer.pin_mut().deleted(id.0) {
+            self.fail(error);
+        }
+    }
+
+    fn variable_added(&mut self, var: VarId) {
+        if !self.live() {
+            return;
+        }
+        if let Err(error) = self.tracer.pin_mut().variable_added(var.0) {
             self.fail(error);
         }
     }

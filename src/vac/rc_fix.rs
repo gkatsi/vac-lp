@@ -343,6 +343,14 @@ impl RcFixScan {
         Self { unfixed, bound_ub }
     }
 
+    /// Take in column `j`, added during the run after every column the scan
+    /// holds, so `unfixed` stays ascending.
+    pub(super) fn push_column(&mut self, j: VarId, rc: &ReducedCosts) {
+        debug_assert!(self.unfixed.last().is_none_or(|&k| k < j.0));
+        self.bound_ub = self.bound_ub.max(magnitude_ub(j, rc));
+        self.unfixed.push(j.0);
+    }
+
     /// Fix what the step made fixable, and re-tighten `bound_ub`.
     ///
     /// The scan and the re-tightening are one pass: a column that survives the

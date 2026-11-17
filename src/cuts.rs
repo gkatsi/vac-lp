@@ -270,6 +270,27 @@ impl<R> Default for Saturation<R> {
     }
 }
 
+/// How a row that defines a column added during a run is derived: by
+/// redundance with the witness `var = value`, under which the row holds,
+/// given the rows that defined `var` before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Introduction {
+    pub var: VarId,
+    pub value: bool,
+}
+
+impl Introduction {
+    /// The line that introduces the row `Σ terms ≥ rhs`; it states the row.
+    pub fn veripb_line(&self, terms: &[(VarId, i64)], rhs: i64) -> String {
+        format!(
+            "red {} : x{} -> {} ;",
+            veripb_row(terms, rhs),
+            self.var.0 + 1,
+            u8::from(self.value)
+        )
+    }
+}
+
 /// One side of the definition of the slack `s = a·x − b` of row `row`
 /// (`terms`, `rhs`), in binary: `a·x − s ≥ b`, or `s − a·x ≥ −b` when
 /// `le_side`. The `≥` side introduces the bits, and `slack.bits` is it.
@@ -336,7 +357,8 @@ impl<R> DerivationStep<R> {
 /// `saturate`, divided by `divisor`, plus the rows of `substitution`, which
 /// substitute out each slack, then saturated when `row_saturate` and divided
 /// by `row_divisor`. Or, when `definition` is set, one side of a
-/// slack's definition, which the proof introduces rather than derives.
+/// slack's definition, which the proof introduces rather than derives, and
+/// when `introduction` is set, a row defining a column added during a run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Derivation<R = RowRef> {
     /// The cited row, and whether its `≤` side (an equality's).
@@ -352,6 +374,7 @@ pub struct Derivation<R = RowRef> {
     pub row_saturate: bool,
     pub row_divisor: i64,
     pub definition: Option<SlackDefinition<R>>,
+    pub introduction: Option<Introduction>,
 }
 
 impl<R> Default for Derivation<R> {
@@ -369,6 +392,7 @@ impl<R> Default for Derivation<R> {
             row_saturate: false,
             row_divisor: 1,
             definition: None,
+            introduction: None,
         }
     }
 }
@@ -541,6 +565,14 @@ impl<R: Copy + BitName> SlackDefinition<R> {
 }
 
 impl<R: Copy> Derivation<R> {
+    /// The derivation of a row that defines a column added during a run.
+    pub fn of_introduction(introduction: Introduction) -> Self {
+        Derivation {
+            introduction: Some(introduction),
+            ..Derivation::default()
+        }
+    }
+
     /// The derivation of one side of a slack's definition.
     pub fn of_definition(definition: SlackDefinition<R>) -> Self {
         Derivation {
@@ -597,6 +629,7 @@ impl<R: Copy> Derivation<R> {
                 le_side: d.le_side,
                 slack: map_slack(&d.slack, f),
             }),
+            introduction: self.introduction,
         }
     }
 }
@@ -634,12 +667,13 @@ fn map_list<R: Copy, S>(rows: &[(R, i64)], f: &mut impl FnMut(R) -> S) -> Vec<(S
 }
 
 impl<R> Derivation<R> {
-    /// Whether the derivation reads a slack: defines one, or cites, rounds or
-    /// substitutes out a slack term. Only such a derivation needs
-    /// [`Derivation::veripb_lines`]'s binary encoding; the others are
-    /// combinations of rows and literal axioms.
+    /// Whether the derivation is more than a combination of rows and literal
+    /// axioms, so that only [`Derivation::veripb_lines`] describes it: it reads
+    /// a slack (defines one, or cites, rounds or substitutes out a slack term,
+    /// in the binary encoding), or introduces a column by redundance.
     pub fn has_slacks(&self) -> bool {
         self.definition.is_some()
+            || self.introduction.is_some()
             || !self.conflict_extra.is_empty()
             || !self.conflict_saturation.slacks.is_empty()
             || !self.saturation.slacks.is_empty()
@@ -659,7 +693,7 @@ impl<R: Copy> Derivation<R> {
     /// as it cites it. A slack's definition cites none: its lines introduce
     /// the slack.
     pub fn for_each_cited(&self, mut f: impl FnMut(R)) {
-        if self.definition.is_some() {
+        if self.definition.is_some() || self.introduction.is_some() {
             return;
         }
         for step in &self.steps {
@@ -683,14 +717,20 @@ impl<R: Copy + BitName> Derivation<R> {
     /// `pol` rather than a line of its own, so the checker stores one
     /// constraint per derivation, not one per reason as well.
     /// `row_id(row, le_side)` names a cited row's constraint in the caller's
-    /// proof. `None` when `row_id` has no id for a cited row; no line when
-    /// the constraint is the sum of nothing, `0 ≥ 0`.
+    /// proof. `None` when `row_id` has no id for a cited row, and for a
+    /// column's definition, whose line restates the row
+    /// ([`Introduction::veripb_line`]); no line when the constraint is the sum
+    /// of nothing, `0 ≥ 0`.
     pub fn veripb_lines<D: std::fmt::Display>(
         &self,
         mut row_id: impl FnMut(R, bool) -> Option<D>,
     ) -> Option<Vec<String>> {
         if let Some(definition) = &self.definition {
             return Some(definition.veripb_lines());
+        }
+        if self.introduction.is_some() {
+            // Its line restates the row: see [`Introduction::veripb_line`].
+            return None;
         }
         let row_id = &mut row_id;
         // Each step's expression, and its multiplier in the sum.
@@ -789,6 +829,9 @@ impl LearnedConstraint<'_> {
         &self,
         row_id: impl FnMut(RowRef, bool) -> Option<D>,
     ) -> Option<Vec<String>> {
+        if let Some(introduction) = &self.derivation.introduction {
+            return Some(vec![introduction.veripb_line(self.terms, self.rhs)]);
+        }
         let mut lines = self.derivation.veripb_lines(row_id)?;
         if !self.stated && !lines.is_empty() {
             return Some(lines);
@@ -820,6 +863,11 @@ pub trait ProofTracer {
     fn learned(&mut self, row: &LearnedConstraint<'_>);
     /// A learned row was removed from the model; it is never cited again.
     fn deleted(&mut self, _id: ConstraintId) {}
+    /// The solve added column `j`, a 0/1 variable with objective 0, before
+    /// any row that mentions it. Rows learned later may contain it, and the
+    /// first rows that do define it: their derivations introduce it by
+    /// redundance (`red`), so a proof must not have used the name before.
+    fn variable_added(&mut self, _j: VarId) {}
 }
 
 /// A learned constraint as the proof log reads it.
@@ -852,6 +900,10 @@ pub struct PendingRow {
     pub row: Option<LearnedRow>,
     pub derivation: Option<Derivation<CutRow>>,
     pub placement: Placement,
+    /// For a row that defines a column added during the solve, the column
+    /// and the model row whose slack it reads: the row stays while that row
+    /// is unchanged.
+    pub defines: Option<(VarId, ConstraintId)>,
 }
 
 /// A chain of constraints one analysis recorded, in order: slack definitions,
@@ -871,6 +923,10 @@ pub struct LearnedRows {
     /// The position in the solver's log of the definition of each slack the
     /// proof has defined (its `≥` side; the `≤` side follows it).
     pub(crate) slack_defs: std::collections::HashMap<ConstraintId, usize>,
+    /// The columns the solve added, in order, each with the number of
+    /// pending constraints before it: a constraint that mentions it comes
+    /// after it.
+    pub columns: Vec<(usize, VarId)>,
 }
 
 impl LearnedRows {
@@ -879,6 +935,35 @@ impl LearnedRows {
         self.pending.clear();
         self.seen.clear();
         self.slack_defs.clear();
+        self.columns.clear();
+    }
+
+    /// Record column `j`, added to the model during the solve.
+    pub fn add_column(&mut self, j: VarId) {
+        self.columns.push((self.pending.len(), j));
+    }
+
+    /// Record `row`, added to the model as row `c` during the solve, which
+    /// defines a column from the slack of model row `slack_of`: the proof
+    /// introduces it by redundance.
+    pub fn add_introduced(
+        &mut self,
+        row: LearnedRow,
+        introduction: Introduction,
+        slack_of: ConstraintId,
+        c: ConstraintId,
+    ) {
+        let defines = Some((introduction.var, slack_of));
+        let derivation = self
+            .record
+            .then(|| Derivation::of_introduction(introduction));
+        self.seen.insert(row.clone());
+        self.pending.push(PendingRow {
+            row: Some(row),
+            derivation,
+            placement: Placement::Row(c),
+            defines,
+        });
     }
 
     /// The position in the solver's log the next constraint will take.
@@ -940,6 +1025,7 @@ impl LearnedRows {
                 row,
                 derivation,
                 placement: Placement::ProofOnly,
+                defines: None,
             });
         }
     }
