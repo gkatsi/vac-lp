@@ -69,6 +69,52 @@ fn shared_cost_functions_are_reused_by_occurrence_number() {
     assert_eq!(wcsp.functions[2].scope, vec![1, 2]);
 }
 
+/// The examples of toulbar2's format documentation (`tb2reader.cpp`), each
+/// with its delta-cost list written out (`0 0 0`) or ended by the line.
+#[test]
+fn reads_the_knapsack_constraints() {
+    let header = "k 4 3 1 100\n3 3 3 3\n";
+    let boolean = "k 4 2 1 100\n2 2 2 2\n4 0 1 2 3 -1 knapsack 10 2 3 4 5";
+    let p = "4 0 1 2 3 -1 knapsackp 10 1 0 2 1 1 3 1 2 4 2 0 5 1 5";
+    let v = "4 0 1 2 3 -1 knapsackv 10 5 0 0 2 1 1 3 2 2 4 3 0 5 3 1 5";
+    let expected_p = vec![(0, 0, 2), (1, 1, 3), (2, 2, 4), (3, 0, 5), (3, 1, 5)];
+    for trailer in ["", " 0 0 0"] {
+        let w = parse_wcsp(&format!("{boolean}{trailer}")).unwrap();
+        assert!(w.functions.is_empty());
+        assert_eq!(w.linear[0].capacity, 10);
+        assert_eq!(
+            w.linear[0].terms,
+            vec![(0, 1, 2), (1, 1, 3), (2, 1, 4), (3, 1, 5)]
+        );
+        for text in [p, v] {
+            let w = parse_wcsp(&format!("{header}{text}{trailer}")).unwrap();
+            assert_eq!(w.linear[0].terms, expected_p);
+        }
+    }
+    // A cost function after one on the same line is not read as delta costs.
+    let next = parse_wcsp("k 2 2 2 100\n2 2\n2 0 1 -1 knapsack 1 1 1\n1 0 0 1 1 5").unwrap();
+    assert_eq!(next.linear.len(), 1);
+    assert_eq!(next.functions[0].listed_tuple(0), (&[1u32][..], 5));
+}
+
+#[test]
+fn a_knapsack_is_a_row_over_the_value_indicators() {
+    // 2·[x0 = 0] + 3·[x1 = 1] + 1·[x1 = 1] − 1·[x0 = 2] ≥ 2, with a table
+    // beside it; the repeated pair is summed.
+    let (_, model, polytope) = encode(
+        "k 2 3 2 100
+         3 3
+         2 0 1 0 1 0 0 1
+         2 0 1 -1 knapsackv 2 4 0 0 2 1 1 3 1 1 1 0 2 -1 0 0 0",
+    );
+    let x = &polytope.value_vars;
+    assert_eq!(polytope.tables.len(), 1);
+    let (terms, rhs, equality) = row(&model, polytope.linear_rows[0]);
+    let mut expected = vec![(x[0][0], 2), (x[1][1], 4), (x[0][2], -1)];
+    expected.sort();
+    assert_eq!((terms, rhs, equality), (expected, 2, false));
+}
+
 #[test]
 fn upper_bound_beyond_i64_saturates() {
     let wcsp = parse_wcsp("big 1 1 0 99999999999999999999999\n1").unwrap();
@@ -79,6 +125,12 @@ fn upper_bound_beyond_i64_saturates() {
 fn rejects_what_it_does_not_support() {
     let intension = parse_wcsp("p 2 5 1 10\n5 5\n2 0 1 -1 >= 0 3");
     assert!(matches!(intension, Err(WcspError::Unsupported(_))));
+    let deltas = parse_wcsp("p 2 2 1 10\n2 2\n2 0 1 -1 knapsack 1 1 1 1 0 1 3 0 0");
+    assert!(matches!(deltas, Err(WcspError::Unsupported(_))));
+    let not_boolean = parse_wcsp("p 2 3 1 10\n3 2\n2 0 1 -1 knapsack 1 1 1");
+    assert!(matches!(not_boolean, Err(WcspError::Invalid(_))));
+    let outside = parse_wcsp("p 3 2 1 10\n2 2 2\n2 0 1 -1 knapsackv 1 1 2 0 1");
+    assert!(matches!(outside, Err(WcspError::Invalid(_))));
     let interval = parse_wcsp("p 1 5 0 10\n-5");
     assert!(matches!(interval, Err(WcspError::Unsupported(_))));
     let repeated = parse_wcsp("p 1 2 1 10\n2\n2 0 0 0 0");

@@ -84,7 +84,11 @@ speed) under every cut mode and propagation switch. It fails on a panic, a hang,
 or a bound above the enumerated optimum. The scheduled `random-debug` CI job
 runs it on both backends (`target/release-debug`,
 `target/rational/release-debug`); its failures are inputs for
-`lp_minimize.py`.
+`lp_minimize.py`. With `--tables` it generates small weighted CSPs with linear
+constraints instead (`.wcsp`, tables beside inequalities), run by the
+scheduled `random-debug-tables` job; `lp_minimize.py` cannot shrink those. With `--tables` it generates small weighted CSPs with linear
+constraints instead (`.wcsp`, tables beside inequalities), run by the
+scheduled `random-debug-tables` job; `lp_minimize.py` cannot shrink those.
 
 ## Performance work
 

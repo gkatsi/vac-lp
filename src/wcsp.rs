@@ -1,8 +1,9 @@
 //! Weighted CSP input: the `.wcsp` reader and the local polytope encoding.
 //!
 //! The reader accepts the toulbar2 `.wcsp` text format restricted to cost
-//! functions in extension, of any arity, including shared cost functions.
-//! Cost functions in intension and interval domains are rejected.
+//! functions in extension, of any arity, including shared cost functions,
+//! and the hard linear constraints `knapsack`, `knapsackp` and `knapsackv`.
+//! Other cost functions in intension and interval domains are rejected.
 //!
 //! The encoding is the local polytope relaxation (Schlesinger's LP) as a 0/1
 //! program over
@@ -18,7 +19,8 @@
 //! constant [`LocalPolytope::objective_offset`]. A cost at or above the
 //! problem's upper bound `top` is forbidden: a forbidden tuple has no tuple
 //! indicator, and a forbidden value keeps its indicator but gets the unit row
-//! `−x_{v,a} ≥ 0`.
+//! `−x_{v,a} ≥ 0`. A linear constraint `Σ w·[v = a] ≥ capacity` becomes the
+//! row `Σ w·x_{v,a} ≥ capacity` over the value indicators.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -35,6 +37,19 @@ pub struct Wcsp {
     /// The problem's upper bound: a solution must cost strictly less.
     pub top: i64,
     pub functions: Vec<CostFunction>,
+    /// The hard linear constraints, in order of appearance.
+    pub linear: Vec<LinearConstraint>,
+}
+
+/// A hard linear constraint `Σ weight·[variable = value] ≥ capacity`, from a
+/// `knapsack`, `knapsackp` or `knapsackv` cost function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinearConstraint {
+    /// Position of the cost function in the file, counting every kind.
+    pub position: usize,
+    /// `(variable, value, weight)`, a pair possibly repeated.
+    pub terms: Vec<(u32, u32, i64)>,
+    pub capacity: i64,
 }
 
 /// A cost function in extension: `default_cost` for every tuple not listed.
@@ -114,19 +129,39 @@ impl fmt::Display for WcspError {
 impl std::error::Error for WcspError {}
 
 struct Tokens<'a> {
-    iter: std::str::SplitWhitespace<'a>,
+    lines: std::str::Lines<'a>,
+    line: std::str::SplitWhitespace<'a>,
     index: usize,
 }
 
 impl<'a> Tokens<'a> {
+    fn new(input: &'a str) -> Self {
+        Tokens {
+            lines: input.lines(),
+            line: "".split_whitespace(),
+            index: 0,
+        }
+    }
+
     fn next_str(&mut self, expected: &'static str) -> Result<(usize, &'a str), WcspError> {
-        let token = self
-            .iter
-            .next()
-            .ok_or(WcspError::UnexpectedEof { expected })?;
+        let token = loop {
+            if let Some(token) = self.line.next() {
+                break token;
+            }
+            let line = self
+                .lines
+                .next()
+                .ok_or(WcspError::UnexpectedEof { expected })?;
+            self.line = line.split_whitespace();
+        };
         let index = self.index;
         self.index += 1;
         Ok((index, token))
+    }
+
+    /// Whether the line of the last token read has no more tokens.
+    fn at_line_end(&self) -> bool {
+        self.line.clone().next().is_none()
     }
 
     fn next_i128(&mut self, expected: &'static str) -> Result<i128, WcspError> {
@@ -171,10 +206,7 @@ impl<'a> Tokens<'a> {
 
 /// Parse a `.wcsp` document.
 pub fn parse_wcsp(input: &str) -> Result<Wcsp, WcspError> {
-    let mut t = Tokens {
-        iter: input.split_whitespace(),
-        index: 0,
-    };
+    let mut t = Tokens::new(input);
     let (_, name) = t.next_str("problem name")?;
     let n = t.next_u32("number of variables")? as usize;
     let _max_domain = t.next_i64("maximum domain size")?;
@@ -215,6 +247,7 @@ pub fn parse_wcsp(input: &str) -> Result<Wcsp, WcspError> {
     // Shared cost functions, numbered from 1 in order of definition.
     let mut shared: Vec<usize> = Vec::new();
     let mut functions: Vec<CostFunction> = Vec::with_capacity(num_functions);
+    let mut linear: Vec<LinearConstraint> = Vec::new();
     for f in 0..num_functions {
         let arity = t.next_i64("arity")?;
         let is_shared = arity < 0;
@@ -234,7 +267,17 @@ pub fn parse_wcsp(input: &str) -> Result<Wcsp, WcspError> {
             }
             scope.push(v);
         }
-        let default_cost = t.next_i64("default cost")?;
+        let (token, default_cost) = t.next_str("default cost")?;
+        if default_cost == "-1" && !is_shared {
+            let (_, keyword) = t.next_str("global cost function keyword")?;
+            linear.push(read_linear(&mut t, f, keyword, &scope, &domain_sizes)?);
+            continue;
+        }
+        let default_cost: i64 = default_cost.parse().map_err(|_| WcspError::InvalidToken {
+            token,
+            expected: "default cost",
+            found: default_cost.to_string(),
+        })?;
         if default_cost < 0 {
             return Err(WcspError::Unsupported(format!(
                 "cost function {f} in intension (default cost {default_cost})"
@@ -297,6 +340,94 @@ pub fn parse_wcsp(input: &str) -> Result<Wcsp, WcspError> {
         domain_sizes,
         top,
         functions,
+        linear,
+    })
+}
+
+/// Global cost function `f`, `keyword` over `scope`: its parameters, then
+/// the optional list of delta costs, which must be empty.
+fn read_linear(
+    t: &mut Tokens<'_>,
+    f: usize,
+    keyword: &str,
+    scope: &[u32],
+    domain_sizes: &[u32],
+) -> Result<LinearConstraint, WcspError> {
+    let check_value = |v: u32, a: u32| {
+        if a < domain_sizes[v as usize] {
+            Ok(())
+        } else {
+            Err(WcspError::Invalid(format!(
+                "cost function {f}: value {a} out of the domain of variable {v}"
+            )))
+        }
+    };
+    if !matches!(keyword, "knapsack" | "knapsackp" | "knapsackv") {
+        return Err(WcspError::Unsupported(format!(
+            "cost function {f} in intension ({keyword})"
+        )));
+    }
+    let capacity = t.next_i64("capacity")?;
+    let mut terms = Vec::new();
+    match keyword {
+        "knapsack" => {
+            for &v in scope {
+                if domain_sizes[v as usize] != 2 {
+                    return Err(WcspError::Invalid(format!(
+                        "cost function {f}: knapsack over variable {v}, which is not Boolean"
+                    )));
+                }
+                terms.push((v, 1, t.next_i64("weight")?));
+            }
+        }
+        "knapsackp" => {
+            for &v in scope {
+                let count = t.next_u32("number of values")?;
+                for _ in 0..count {
+                    let a = t.next_u32("value")?;
+                    check_value(v, a)?;
+                    terms.push((v, a, t.next_i64("weight")?));
+                }
+            }
+        }
+        "knapsackv" => {
+            let count = t.next_u32("number of triplets")?;
+            for _ in 0..count {
+                let v = t.next_u32("variable")?;
+                if !scope.contains(&v) {
+                    return Err(WcspError::Invalid(format!(
+                        "cost function {f}: variable {v} is not in the scope"
+                    )));
+                }
+                let a = t.next_u32("value")?;
+                check_value(v, a)?;
+                terms.push((v, a, t.next_i64("weight")?));
+            }
+        }
+        _ => unreachable!("checked above"),
+    }
+    // A line that ends here has no delta costs; otherwise they follow, with
+    // the projected lower bound and the assigned delta costs, all written by
+    // a solver that has already propagated the constraint.
+    if !t.at_line_end() {
+        let deltas = t.next_u32("number of delta costs")?;
+        if deltas != 0 {
+            return Err(WcspError::Unsupported(format!(
+                "cost function {f}: {keyword} with delta costs"
+            )));
+        }
+        let lb = t.next_i64("lower bound")?;
+        let assigned = t.next_i64("assigned delta costs")?;
+        if lb != 0 || assigned != 0 {
+            return Err(WcspError::Unsupported(format!(
+                "cost function {f}: {keyword} with a projected lower bound"
+            )));
+        }
+    }
+    Ok(LinearConstraint {
+        position: f,
+        terms,
+        capacity,
     })
 }
 
@@ -354,6 +485,8 @@ pub struct LocalPolytope {
     pub normalization_rows: Vec<ConstraintId>,
     /// Unit rows `−x_{v,a} ≥ 0` forbidding values whose unary cost reaches `top`.
     pub forbidden_value_rows: Vec<ConstraintId>,
+    /// The row of each of [`Wcsp::linear`], in order.
+    pub linear_rows: Vec<ConstraintId>,
     pub tables: Vec<TableEncoding>,
     /// Total arity-0 cost, added to every solution's cost.
     pub objective_offset: i64,
@@ -488,6 +621,33 @@ pub fn encode_local_polytope(
         }
     }
 
+    let mut linear_rows = Vec::with_capacity(wcsp.linear.len());
+    for c in &wcsp.linear {
+        // One term per value indicator, repeats summed.
+        let mut weights: Vec<((u32, u32), i64)> =
+            c.terms.iter().map(|&(v, a, w)| ((v, a), w)).collect();
+        weights.sort_unstable_by_key(|&(key, _)| key);
+        let mut terms: Vec<(VarId, i64)> = Vec::with_capacity(weights.len());
+        let mut last = None;
+        for ((v, a), w) in weights {
+            let x = value_vars[v as usize][a as usize];
+            if last == Some(x) {
+                let sum = terms.last_mut().expect("a term was pushed for `last`");
+                sum.1 = sum.1.checked_add(w).ok_or_else(|| {
+                    WcspError::Invalid(format!(
+                        "cost function {}: weights overflow i64",
+                        c.position
+                    ))
+                })?;
+            } else {
+                terms.push((x, w));
+                last = Some(x);
+            }
+        }
+        terms.retain(|&(_, w)| w != 0);
+        linear_rows.push(add_row(&mut builder, &terms, c.capacity, false));
+    }
+
     let mut model = builder.build();
     model.var_names = var_names;
     Ok((
@@ -496,6 +656,7 @@ pub fn encode_local_polytope(
             value_vars,
             normalization_rows,
             forbidden_value_rows,
+            linear_rows,
             tables,
             objective_offset,
             top,

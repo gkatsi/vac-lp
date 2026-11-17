@@ -1555,11 +1555,12 @@ fn main() {
             Ok((model, polytope, wcsp)) => {
                 if !quiet && matches!(output_format, OutputFormat::Text) {
                     println!(
-                        "WCSP: name={} vars={} cost_functions={} value_indicators={} \
-                         tuple_indicators={} offset={} top={}",
+                        "WCSP: name={} vars={} cost_functions={} linear={} \
+                         value_indicators={} tuple_indicators={} offset={} top={}",
                         wcsp.name,
                         wcsp.domain_sizes.len(),
                         wcsp.functions.len(),
+                        wcsp.linear.len(),
                         polytope.value_vars.iter().map(Vec::len).sum::<usize>(),
                         polytope.num_tuple_vars(),
                         polytope.objective_offset,
