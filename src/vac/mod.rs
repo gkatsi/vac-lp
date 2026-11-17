@@ -2598,9 +2598,32 @@ mod replay_tests {
 
 #[cfg(test)]
 mod le_allowance_tests {
-    use super::le_allowance_at;
+    use super::{le_allowance_at, le_allowance_with_literal};
     use crate::propagation::NO_LE_SIDE;
     use crate::scalar::{a, ar};
+
+    #[test]
+    fn a_priced_literal_counts_its_cost_from_its_threshold() {
+        let theta = a(1);
+        // p = 1/8: four units cost 1/2; with a literal at 3 of cost 1/2,
+        // three cost 7/8 and four reach 1.
+        assert_eq!(le_allowance_at(ar(1, 8), theta, 10), 7);
+        assert_eq!(
+            le_allowance_with_literal(ar(1, 8), theta, 10, 3, ar(1, 2)),
+            3
+        );
+        // A literal that reaches theta on its own bounds the slack below it.
+        assert_eq!(le_allowance_with_literal(ar(1, 8), theta, 10, 3, a(1)), 2);
+        // A threshold above the allowance changes nothing.
+        assert_eq!(le_allowance_with_literal(ar(1, 8), theta, 10, 9, a(1)), 7);
+        // `3·2^-62 + 2` does not fit: the cost at 3 is below theta = 4, so the
+        // literal is not counted rather than counted as reaching it.
+        let tiny = ar(1, 1 << 62);
+        assert_eq!(
+            le_allowance_with_literal(tiny, a(4), 10, 3, a(2)),
+            le_allowance_at(tiny, a(4), 10)
+        );
+    }
 
     #[test]
     fn le_allowance_is_the_most_excess_that_costs_under_theta() {

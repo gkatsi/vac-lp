@@ -139,15 +139,12 @@ pub(crate) fn price(
     if p <= zero || t <= 0 {
         return None;
     }
-    let mut lambda = theta.checked_div_toward_zero(ActiveScalar::from(t), PRICE_BITS)?;
-    if lambda.cmp_scaled(t, theta, 1) == Ordering::Less {
-        // Rounded down: one unit in the last place up.
-        let ulp = lambda.checked_div_int(1 << (PRICE_BITS - 1))?;
-        lambda = lambda.checked_add(ulp)?;
-        if lambda.cmp_scaled(t, theta, 1) == Ordering::Less {
-            return None;
-        }
-    }
+    let lambda = theta.checked_div_away_from_zero(ActiveScalar::from(t), PRICE_BITS)?;
+    debug_assert_ne!(
+        lambda.cmp_scaled(t, theta, 1),
+        Ordering::Less,
+        "t·λ reaches θ"
+    );
     let lambda = lambda.min(p);
     let defining = literal.rows[0];
     let new_p = p.checked_sub(lambda)?;
@@ -159,4 +156,31 @@ pub(crate) fn price(
     rc.set_rc_slack(defining, new_mu);
     rc.set_signed(literal.var, new_s);
     Some(lambda)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scalar::{a, ar};
+
+    /// `θ/t` is not dyadic for `t = 3`; the price is rounded up on the
+    /// quotient's own grid, so that `t·λ` reaches θ.
+    #[test]
+    fn the_price_reaches_theta() {
+        let mut rc = ReducedCosts::new(&[0, 0], 2);
+        let (e, defining) = (ConstraintId(0), ConstraintId(1));
+        rc.set_rc_slack(e, ar(3, 8));
+        let literal = SlackLiteral {
+            var: VarId(1),
+            rows: [defining, ConstraintId(1)],
+        };
+        let lambda = price(&mut rc, a(1), e, literal, 3).expect("a price");
+        assert_ne!(lambda.cmp_scaled(3, a(1), 1), Ordering::Less);
+        assert!(lambda <= ar(3, 8));
+        assert!(rc.rc1(VarId(1)) >= a(1), "the literal is virtually false");
+        assert_eq!(
+            rc.rc_slack(e).checked_add(rc.rc_slack(defining)),
+            Some(ar(3, 8))
+        );
+    }
 }

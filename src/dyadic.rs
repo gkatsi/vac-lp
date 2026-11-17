@@ -222,6 +222,31 @@ impl Dyadic {
         Self::from_parts(q, self.exp as i32 - rhs.exp as i32 - shift)
     }
 
+    /// `self / rhs` rounded away from zero to `bits` significant bits (on the
+    /// grid of [`Self::checked_div_toward_zero`]), or the exact quotient when
+    /// it is dyadic. `None` on division by zero or when the result is not
+    /// representable.
+    pub fn checked_div_away_from_zero(self, rhs: Self, bits: u32) -> Option<Self> {
+        if let Some(q) = self.checked_div(rhs) {
+            return Some(q);
+        }
+        if rhs.base == 0 {
+            return None;
+        }
+        let len = |b: i64| 64 - b.unsigned_abs().leading_zeros() as i32;
+        let shift = (bits as i32 + len(rhs.base) - len(self.base)).clamp(0, 62);
+        let num = (self.base as i128) << shift;
+        let den = rhs.base as i128;
+        let mut q = num / den;
+        if num % den != 0 {
+            q += if (num < 0) == (den < 0) { 1 } else { -1 };
+        }
+        Self::from_parts(
+            i64::try_from(q).ok()?,
+            self.exp as i32 - rhs.exp as i32 - shift,
+        )
+    }
+
     /// Exact conversion to `Ratio<i64>`. Values constructed through the public
     /// API always fit; the `Option` is retained for the scalar-backend contract.
     pub fn to_rational(self) -> Option<Rational> {

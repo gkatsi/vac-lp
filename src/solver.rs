@@ -2246,12 +2246,52 @@ impl Solver {
     /// decomposed and their derivations cite it as it was. Each becomes
     /// `0 ≥ 0` with multiplier 0, keeping its id; the caller rebuilds the
     /// matrix and the warm start. The rows that define a column stay, since
-    /// they follow from no other row, unless they read the slack of `edited`:
-    /// the column is then retired, an unused column with objective 0 whose id
-    /// is not reused.
+    /// they follow from no other row, unless they read the slack of a row that
+    /// goes: `edited`, a learned row, or a defining row that goes. The column
+    /// is then retired, an unused column with objective 0 whose id is not
+    /// reused. (Kept, the definition `a·x − t·ℓ ≥ b` of a literal on a dropped
+    /// row would still impose `a·x ≥ b`.)
     fn drop_learned_rows(&mut self, edited: ConstraintId) {
-        for entry in &mut self.learned_entries {
-            if !entry.live || entry.defines.is_some_and(|(_, e)| e != edited) {
+        // The internal rows that go, by id: `edited` and every learned row
+        // that defines no column, then the definitions over those, to a
+        // fixpoint.
+        let mut gone = vec![false; self.constraints.len()];
+        gone[edited.0 as usize] = true;
+        for entry in &self.learned_entries {
+            if entry.live
+                && entry.defines.is_none()
+                && let Some(internal) = entry.internal
+            {
+                gone[internal.0 as usize] = true;
+            }
+        }
+        let mut drop = vec![false; self.learned_entries.len()];
+        loop {
+            let mut changed = false;
+            for (k, entry) in self.learned_entries.iter().enumerate() {
+                if !entry.live || drop[k] {
+                    continue;
+                }
+                let goes = match entry.defines {
+                    None => true,
+                    Some((_, e)) => gone.get(e.0 as usize).copied().unwrap_or(false),
+                };
+                if goes {
+                    drop[k] = true;
+                    if let Some(internal) = entry.internal
+                        && !gone[internal.0 as usize]
+                    {
+                        gone[internal.0 as usize] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (k, entry) in self.learned_entries.iter_mut().enumerate() {
+            if !drop[k] {
                 continue;
             }
             entry.live = false;

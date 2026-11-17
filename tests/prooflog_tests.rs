@@ -1863,6 +1863,100 @@ fn editing_a_row_retires_only_the_columns_on_its_slack() {
     }
 }
 
+/// A literal on the slack of a learned row goes with that row when a model
+/// row is edited: its definition `a·x − t·ℓ ≥ b` still imposes the learned
+/// row `a·x ≥ b`, which the edit may no longer imply. Here the edit relaxes
+/// row 0 to nothing, and the next bound stays at most the new optimum.
+#[test]
+fn editing_a_row_retires_the_literals_on_learned_rows() {
+    let objective = [9, 5, 7, 4, 0, 1, 8];
+    let rows: [(&[(usize, i64)], i64); 3] = [
+        (&[(0, 3), (3, 1), (4, 3), (5, 1), (6, 3)], 8),
+        (&[(3, -2), (5, -1), (6, 2)], 0),
+        (&[(0, -2), (2, -1), (6, 1)], -1),
+    ];
+    let mut s = Solver::new();
+    let x: Vec<_> = objective
+        .iter()
+        .map(|&c| s.add_variable(c).unwrap())
+        .collect();
+    let terms = |t: &[(usize, i64)]| -> Vec<_> { t.iter().map(|&(j, a)| (x[j], a)).collect() };
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|&(t, b)| s.add_constraint(&terms(t), b, false).unwrap())
+        .collect();
+    s.set_cut_mode(CutMode::Always);
+    s.set_slack_literals(true);
+    s.set_collect_certificate(true);
+    s.solve();
+    let row = |s: &Solver, c: vac_lp::model::ConstraintId| {
+        let mut t: Vec<_> = (0..s.constraint_num_terms(c))
+            .map(|i| s.constraint_term(c, i))
+            .collect();
+        t.sort();
+        (t, s.constraint_metadata(c).0)
+    };
+    // The definitions (A) `a·x − t·ℓ ≥ b` whose `a·x ≥ b` is a learned row.
+    let learned = s.live_learned_rows();
+    let on_learned: Vec<_> = learned
+        .iter()
+        .copied()
+        .filter(|&c| {
+            let (t, b) = row(&s, c);
+            let Some(&(lit, _)) = t.iter().find(|&&(v, a)| v.0 as usize >= x.len() && a < 0) else {
+                return false;
+            };
+            let rest: Vec<_> = t.into_iter().filter(|&(v, _)| v != lit).collect();
+            learned
+                .iter()
+                .any(|&l| l != c && row(&s, l) == (rest.clone(), b))
+        })
+        .collect();
+    assert!(
+        !on_learned.is_empty(),
+        "a literal is defined on a learned row's slack"
+    );
+
+    s.modify_constraint(ids[0], &terms(rows[0].0), 0, false)
+        .unwrap();
+    let live = s.live_learned_rows();
+    for c in &on_learned {
+        assert!(
+            !live.contains(c),
+            "definition {c:?} goes with its learned row"
+        );
+    }
+    s.solve();
+    let optimum = (0..1u32 << x.len())
+        .filter(|&m| {
+            rows.iter().enumerate().all(|(i, &(t, b))| {
+                let b = if i == 0 { 0 } else { b };
+                t.iter()
+                    .filter(|&&(j, _)| m >> j & 1 == 1)
+                    .map(|&(_, a)| a)
+                    .sum::<i64>()
+                    >= b
+            })
+        })
+        .map(|m| {
+            (0..x.len())
+                .filter(|&j| m >> j & 1 == 1)
+                .map(|j| objective[j])
+                .sum::<i64>()
+        })
+        .min()
+        .unwrap();
+    assert!(
+        s.lower_bound() <= r(optimum),
+        "bound {} above the optimum {optimum} after the edit",
+        s.lower_bound()
+    );
+    let (opb, pbp, _) = write_proof(&s);
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify after the edit:\n{pbp}");
+    }
+}
+
 /// A logged solution after a learned row whose derivation defines a slack in
 /// binary: the `soli` line also gives the slack's bits their values at the
 /// solution, which propagating the formula does not fix, so VeriPB accepts it.

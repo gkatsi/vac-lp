@@ -1875,20 +1875,7 @@ impl RootClosureCache {
             Some(through_a) => rc.rc1(var).min(through_a),
             None => rc.rc1(var),
         };
-        if literal <= zero {
-            return own;
-        }
-        if p.cmp_scaled(t, theta, 1) != std::cmp::Ordering::Less || literal >= theta {
-            return t - 1;
-        }
-        match p.checked_mul_int(t).and_then(|tp| tp.checked_add(literal)) {
-            Some(cost) if cost >= theta => t - 1,
-            Some(_) => match theta.checked_sub(literal) {
-                Some(rest) => le_allowance_at(p, rest, span),
-                None => own,
-            },
-            None => t - 1,
-        }
+        le_allowance_with_literal(p, theta, span, t, literal)
     }
 
     /// Count the cost of the priced literal `var = [s_c ≥ t]` in the
@@ -2266,6 +2253,36 @@ pub(super) fn virtual_seed_value(
 /// theta is. [`NO_LE_SIDE`] when nothing is ruled out: a zero multiplier, or an
 /// allowance of at least `span`, the most the row can be exceeded by. Also when
 /// the quotient cannot be formed, which only forgoes deductions.
+/// The allowance of a row with multiplier `p` whose slack has a literal
+/// `[s ≥ t]` of counted cost `literal` (`RootCache::allowance_of`): the value
+/// `v ≥ t` costs `v·p + literal`, a value below `t` costs `v·p`. Falls back to
+/// the allowance without the literal when a cost cannot be formed.
+pub(super) fn le_allowance_with_literal(
+    p: ActiveScalar,
+    theta: ActiveScalar,
+    span: i64,
+    t: i64,
+    literal: ActiveScalar,
+) -> i64 {
+    let own = le_allowance_at(p, theta, span);
+    if t > span || (own != NO_LE_SIDE && own < t) || literal <= <ActiveScalar as Scalar>::zero() {
+        return own;
+    }
+    if p.cmp_scaled(t, theta, 1) != std::cmp::Ordering::Less || literal >= theta {
+        return t - 1;
+    }
+    match p.checked_mul_int(t).and_then(|tp| tp.checked_add(literal)) {
+        Some(cost) if cost >= theta => t - 1,
+        Some(_) => match theta.checked_sub(literal) {
+            Some(rest) => le_allowance_at(p, rest, span),
+            None => own,
+        },
+        // The cost at `t` cannot be formed, so it may be below θ: the
+        // literal's cost is not counted.
+        None => own,
+    }
+}
+
 pub(super) fn le_allowance_at(p: ActiveScalar, theta: ActiveScalar, span: i64) -> i64 {
     use std::cmp::Ordering::Less;
     if span <= 0 || p <= azero() {

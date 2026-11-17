@@ -381,9 +381,12 @@ the defining rows reach it as learned rows whose derivation is a `red` step
 introducing that variable. They stay across solves. When a
 model row changes and the learned rows are dropped, a literal's defining and
 ordering rows are kept, with their multipliers moved back to row `i`: they
-define the literal and follow from no other row. The exception is a change to
-row `i` itself (`modify_constraint`, `decompose_slack`): the rows over the old
-`a_i·x − b_i` no longer describe the slack, so the literal is retired. Its
+define the literal and follow from no other row. The exceptions are a change
+to row `i` itself (`modify_constraint`, `decompose_slack`), where the rows over
+the old `a_i·x − b_i` no longer describe the slack, and a row `i` that goes
+with the learned rows, a learned row or a defining row of a literal retired in
+turn, whose (A) `a_i·x − t·ℓ ≥ b_i` would still impose the dropped
+`a_i·x ≥ b_i` at either value of `ℓ`. The literal is then retired. Its
 rows are dropped with the learned rows, all of which go, its column stays as
 an unused 0/1 column with objective 0, and its `VarId` is not reused. Removing
 literals no row needs is a possible later garbage collection.
