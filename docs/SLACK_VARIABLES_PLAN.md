@@ -525,12 +525,29 @@ V. **Virtual-bound literals** as columns with their two defining rows,
       resolution then redirected; the allowance counting cost of `ℓ` that
       (A) cannot give back; and a share lost to a blocked (A) or to a
       division the rational backend cannot form.
-      Not yet done: the step through (B), the resets (on a step, on a θ
-      change), more than one priced literal per slack, the ordering rows,
-      the registry across solves, moving multipliers back when rows are
-      dropped, the Farkas oracle's directions (not shared), the acceptance
-      debug assertion, and calibrating `SLACK_LITERAL_PRICE_ALPHA` and
-      `SLACK_SPLIT_ALPHA`.
+      Second part (2026-11-17): a slack may have several literals, with
+      an ordering row between neighbouring thresholds, added after the
+      row learned with the new literal and derived as in "A virtual
+      bound" above (`slack_literals::ordering_row`). The price is reassigned
+      (`SlackLiterals::reprice`) when a literal is created and after
+      every θ change (lowering, restart, and the move of a perturbed
+      run): each literal of the slack gives back what `min(μ_A,
+      rc1(ℓ)/t)` allows, from all of them, since a restored dual
+      solution may hold multipliers where the registry no longer prices,
+      and the lowest literal with `t·p_i ≥ θ` takes `θ/t`. A new literal
+      at the virtual bound plus one is that literal, and takes the price
+      from a higher one, which its ordering row keeps false. A literal
+      that rows over it have given a cost at 0 (`rc0(ℓ) > 0`) is not
+      priced: the move would lower a cost counted in the bound (the
+      debug soak's `--verify-dual` found this). VeriPB checks the written
+      proofs (proof fuzz, 85210 runs, 540 with literals; six PB25
+      instances at 3·10^8 ticks with 116 ordering rows between them). The
+      debug soak (both backends, seed 9, 600 s) is clean.
+      Not yet done: the step through (B), the reset on a step, the
+      registry across solves, moving multipliers back when rows are
+      dropped, the Farkas oracle's directions (not shared), the
+      acceptance debug assertion, and calibrating
+      `SLACK_LITERAL_PRICE_ALPHA` and `SLACK_SPLIT_ALPHA`.
 
 F1. **Row `i` pushes its slack's bounds**, for slacks that occur in a learned
    row; rows wake on bound events. Cutting-planes analysis drops the reading

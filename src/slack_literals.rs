@@ -15,7 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use crate::cuts::LearnedRow;
+use crate::cuts::{CutRow, Derivation, DerivationStep, LearnedRow};
 use crate::model::{ConstraintId, VarId};
 use crate::reduced_costs::ReducedCosts;
 #[allow(unused_imports)]
@@ -78,11 +78,31 @@ pub(crate) struct SlackLiteral {
 #[derive(Default)]
 pub(crate) struct SlackLiterals {
     by_threshold: HashMap<(ConstraintId, i64), SlackLiteral>,
+    /// Each slack's literals, by increasing threshold.
+    by_slack: HashMap<ConstraintId, Vec<(i64, SlackLiteral)>>,
+    /// The slacks with literals, in the order of their first, so that a pass
+    /// over them does not depend on hashing.
+    slacks: Vec<ConstraintId>,
     /// For each column, the slack and threshold of the literal it is.
     of_var: Vec<Option<(ConstraintId, i64)>>,
     /// The literal on each slack that carries part of its row's multiplier
-    /// ([`price`]), with its threshold: at most one per slack.
+    /// ([`Self::reprice`]), with its threshold: at most one per slack.
     priced: HashMap<ConstraintId, (SlackLiteral, i64)>,
+    /// Scratch: the multipliers of a slack's rows (A) before a repricing.
+    before: Vec<ActiveScalar>,
+}
+
+/// The neighbours of a literal just inserted among its slack's literals: the
+/// literal with the next lower threshold and the one with the next higher.
+pub(crate) type Neighbours = [Option<(i64, SlackLiteral)>; 2];
+
+/// What [`SlackLiterals::reprice`] did on one slack.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Repricing {
+    /// Whether any multiplier moved.
+    pub changed: bool,
+    /// The literal priced now, with its threshold.
+    pub priced: Option<(SlackLiteral, i64)>,
 }
 
 impl SlackLiterals {
@@ -97,13 +117,35 @@ impl SlackLiterals {
         self.of_var.get(j.0 as usize).copied().flatten()
     }
 
-    pub fn insert(&mut self, e: ConstraintId, t: i64, literal: SlackLiteral) {
+    /// Add `literal = [s_e ≥ t]`, new; returns its neighbours on the slack.
+    pub fn insert(&mut self, e: ConstraintId, t: i64, literal: SlackLiteral) -> Neighbours {
         let j = literal.var.0 as usize;
         if self.of_var.len() <= j {
             self.of_var.resize(j + 1, None);
         }
         self.of_var[j] = Some((e, t));
-        self.by_threshold.insert((e, t), literal);
+        let previous = self.by_threshold.insert((e, t), literal);
+        debug_assert!(previous.is_none(), "a literal is created once");
+        let list = self.by_slack.entry(e).or_insert_with(|| {
+            self.slacks.push(e);
+            Vec::new()
+        });
+        let at = list.partition_point(|&(s, _)| s < t);
+        list.insert(at, (t, literal));
+        [
+            at.checked_sub(1).map(|k| list[k]),
+            list.get(at + 1).copied(),
+        ]
+    }
+
+    /// The literals on the slack of row `e`, by increasing threshold.
+    pub fn literals_of(&self, e: ConstraintId) -> &[(i64, SlackLiteral)] {
+        self.by_slack.get(&e).map_or(&[], Vec::as_slice)
+    }
+
+    /// The slacks with literals, in a fixed order.
+    pub fn slacks(&self) -> &[ConstraintId] {
+        &self.slacks
     }
 
     /// The priced literal on the slack of row `e`, if any.
@@ -111,9 +153,118 @@ impl SlackLiterals {
         self.priced.get(&e).copied()
     }
 
-    pub fn set_priced(&mut self, e: ConstraintId, literal: SlackLiteral, t: i64) {
-        self.priced.insert(e, (literal, t));
+    /// Give the multiplier of the priced literal on the slack of row `e`
+    /// back to row `e`, as far as the literal's reduced cost allows, then
+    /// price the lowest literal `ℓ_t` with `t·p_e ≥ θ`
+    /// (docs/SLACK_VARIABLES_PLAN.md, "Pricing the literal"): it is the
+    /// lowest threshold the slack cannot reach under θ, with `p_e` the whole
+    /// multiplier moved back. A higher literal is false through the ordering
+    /// rows, and a lower one is reachable and stays open. The bound does not
+    /// change.
+    pub fn reprice(
+        &mut self,
+        rc: &mut ReducedCosts,
+        theta: ActiveScalar,
+        e: ConstraintId,
+    ) -> Repricing {
+        let before = rc.rc_slack(e);
+        let old = self.priced.remove(&e);
+        let Some(list) = self.by_slack.get(&e) else {
+            return Repricing::default();
+        };
+        self.before.clear();
+        self.before
+            .extend(list.iter().map(|&(_, l)| rc.rc_slack(l.rows[0])));
+        // Every literal of the slack, not only the one priced: a dual solution
+        // restored from before the last repricing may hold multipliers on others.
+        for &(t, literal) in list {
+            give_back(rc, e, literal, t);
+        }
+        let p = rc.rc_slack(e);
+        let target = (p > ActiveScalar::zero())
+            .then(|| {
+                list.iter()
+                    .find(|&&(t, _)| p.cmp_scaled(t, theta, 1) != Ordering::Less)
+                    .copied()
+            })
+            .flatten();
+        let mut priced = None;
+        if let Some((t, literal)) = target
+            && price(rc, theta, e, literal, t).is_some()
+        {
+            self.priced.insert(e, (literal, t));
+            priced = Some((literal, t));
+        }
+        let same = old.map(|(l, _)| l.var) == priced.map(|(l, _)| l.var)
+            && rc.rc_slack(e) == before
+            && list
+                .iter()
+                .zip(&self.before)
+                .all(|(&(_, l), &mu)| rc.rc_slack(l.rows[0]) == mu);
+        Repricing {
+            changed: !same,
+            priced,
+        }
     }
+}
+
+/// Move back to row `e` the multiplier of `literal`'s row (A), as much of it
+/// as `ℓ`'s reduced cost pays for: `min(μ_A, rc1(ℓ)/t)`, rounded down, so that
+/// `rc1(ℓ)` stays nonnegative. Nothing moves when a number does not fit.
+fn give_back(rc: &mut ReducedCosts, e: ConstraintId, literal: SlackLiteral, t: i64) {
+    let zero = ActiveScalar::zero();
+    let defining = literal.rows[0];
+    let (mu, cost) = (rc.rc_slack(defining), rc.rc1(literal.var));
+    if mu <= zero || cost <= zero {
+        return;
+    }
+    let g = match mu.checked_mul_int(t) {
+        Some(through_a) if cost >= through_a => Some(mu),
+        _ => cost.checked_div_toward_zero(ActiveScalar::from(t), PRICE_BITS),
+    };
+    let Some(g) = g.filter(|&g| g > zero) else {
+        return;
+    };
+    let moved = (|| {
+        let new_p = rc.rc_slack(e).checked_add(g)?;
+        let new_mu = mu.checked_sub(g)?;
+        let new_s = rc
+            .rc_signed(literal.var)
+            .checked_add(g.checked_mul_int(t)?)?;
+        Some((new_p, new_mu, new_s))
+    })();
+    if let Some((new_p, new_mu, new_s)) = moved {
+        rc.set_rc_slack(e, new_p);
+        rc.set_rc_slack(defining, new_mu);
+        rc.set_signed(literal.var, new_s);
+    }
+}
+
+/// The ordering row `ℓ_t − ℓ_t′ ≥ 0` between two literals of one slack,
+/// `lower = (t, ℓ_t)` and `higher = (t′, ℓ_t′)` with `t < t′`: `ℓ_t′ = 1`
+/// says `s ≥ t′`, which makes `ℓ_t = 1`. It is the sum of (A) of `ℓ_t′`,
+/// `a·x − t′·ℓ_t′ ≥ b`, and (B) of `ℓ_t`, `−a·x + (U−t+1)·ℓ_t ≥ −b − (t−1)`,
+/// in which `a·x` cancels, divided by `t′` and saturated. Unit propagation on
+/// the two rows does not find it.
+pub(crate) fn ordering_row(
+    lower: (i64, SlackLiteral),
+    higher: (i64, SlackLiteral),
+) -> (LearnedRow, Derivation<CutRow>) {
+    let ((t, low), (t_high, high)) = (lower, higher);
+    debug_assert!(t < t_high, "ordered thresholds");
+    let row = LearnedRow {
+        terms: vec![(low.var, 1), (high.var, -1)],
+        rhs: 0,
+    };
+    let mut step = DerivationStep::of_row(CutRow::Row(high.rows[0]), false, 1);
+    step.extra.push((CutRow::Row(low.rows[1]), false, 1));
+    step.pivot = t_high;
+    step.saturate = true;
+    let derivation = Derivation {
+        steps: vec![step],
+        ..Derivation::default()
+    };
+    (row, derivation)
 }
 
 /// Significant bits of `θ/t` when the backend cannot hold it.
@@ -136,7 +287,10 @@ pub(crate) fn price(
 ) -> Option<ActiveScalar> {
     let zero = ActiveScalar::zero();
     let p = rc.rc_slack(e);
-    if p <= zero || t <= 0 {
+    // A literal that rows over it have made cost something at 0 is not
+    // priced: the move would lower that cost, which is in the bound, and so
+    // change the bound, which a repricing must not.
+    if p <= zero || t <= 0 || rc.rc0(literal.var) > zero {
         return None;
     }
     let lambda = theta.checked_div_away_from_zero(ActiveScalar::from(t), PRICE_BITS)?;
@@ -182,5 +336,68 @@ mod tests {
             rc.rc_slack(e).checked_add(rc.rc_slack(defining)),
             Some(ar(3, 8))
         );
+    }
+
+    /// The lowest literal the slack cannot reach under θ carries the price;
+    /// when θ is lowered, a lower literal becomes that one and takes it.
+    #[test]
+    fn lowering_theta_moves_the_price_to_a_lower_literal() {
+        let mut rc = ReducedCosts::new(&[0, 0, 0], 5);
+        let e = ConstraintId(0);
+        rc.set_rc_slack(e, ar(1, 4));
+        let (four, eight) = (
+            SlackLiteral {
+                var: VarId(1),
+                rows: [ConstraintId(1), ConstraintId(2)],
+            },
+            SlackLiteral {
+                var: VarId(2),
+                rows: [ConstraintId(3), ConstraintId(4)],
+            },
+        );
+        let mut registry = SlackLiterals::default();
+        assert!(matches!(registry.insert(e, 8, eight), [None, None]));
+        // θ = 2: four units cost 1, eight cost 2.
+        let at_two = registry.reprice(&mut rc, a(2), e);
+        assert!(at_two.changed);
+        assert_eq!(at_two.priced.map(|(l, t)| (l.var, t)), Some((eight.var, 8)));
+        assert!(rc.rc1(eight.var) >= a(2));
+        let neighbours = registry.insert(e, 4, four);
+        assert!(matches!(neighbours, [None, Some((8, l))] if l == eight));
+        // θ = 1: four units reach it, so `[s ≥ 4]` is the lowest unreachable.
+        let at_one = registry.reprice(&mut rc, a(1), e);
+        assert!(at_one.changed);
+        assert_eq!(at_one.priced.map(|(l, t)| (l.var, t)), Some((four.var, 4)));
+        assert!(rc.rc1(four.var) >= a(1));
+        assert_eq!(rc.rc1(eight.var), a(0), "the price was given back");
+        let total = [e, ConstraintId(1), ConstraintId(3)]
+            .iter()
+            .try_fold(a(0), |sum, &c| sum.checked_add(rc.rc_slack(c)));
+        assert_eq!(total, Some(ar(1, 4)), "multipliers only moved");
+        assert!(!registry.reprice(&mut rc, a(1), e).changed, "a fixpoint");
+    }
+
+    /// The ordering row between two literals of one slack is (A) of the
+    /// higher plus (B) of the lower, divided by the higher threshold and
+    /// saturated.
+    #[test]
+    fn the_ordering_row_cites_the_two_defining_rows() {
+        let (low, high) = (
+            SlackLiteral {
+                var: VarId(5),
+                rows: [ConstraintId(1), ConstraintId(2)],
+            },
+            SlackLiteral {
+                var: VarId(6),
+                rows: [ConstraintId(3), ConstraintId(4)],
+            },
+        );
+        let (row, derivation) = ordering_row((2, low), (5, high));
+        assert_eq!(row.terms, vec![(low.var, 1), (high.var, -1)]);
+        assert_eq!(row.rhs, 0);
+        let step = &derivation.steps[0];
+        assert_eq!(step.row, CutRow::Row(high.rows[0]));
+        assert_eq!(step.extra, vec![(CutRow::Row(low.rows[1]), false, 1)]);
+        assert_eq!((step.pivot, step.saturate), (5, true));
     }
 }

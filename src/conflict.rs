@@ -123,6 +123,43 @@ impl Splits {
         });
     }
 
+    /// Share row `row`'s weights with the defining row of the literal priced
+    /// on its slack now, `(defining, var, t)`, in place of the one before;
+    /// with `None`, with none.
+    pub(crate) fn set(&mut self, row: ConstraintId, priced: Option<(ConstraintId, VarId, i64)>) {
+        let i = row.0 as usize;
+        match (
+            self.split_of.get(i).copied().filter(|&k| k != NO_SPLIT),
+            priced,
+        ) {
+            (Some(k), Some((defining, var, t))) => {
+                self.splits[k as usize] = Split {
+                    row,
+                    defining,
+                    var,
+                    t,
+                    alpha: ActiveScalar::zero(),
+                };
+            }
+            (Some(k), None) => {
+                // Keep the indices of the others: swap the last into `k`.
+                self.splits.swap_remove(k as usize);
+                if let Some(moved) = self.splits.get(k as usize) {
+                    self.split_of[moved.row.0 as usize] = k;
+                }
+                self.split_of[i] = NO_SPLIT;
+            }
+            (None, Some((defining, var, t))) => self.add(Split {
+                row,
+                defining,
+                var,
+                t,
+                alpha: ActiveScalar::zero(),
+            }),
+            (None, None) => {}
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.splits.is_empty()
     }

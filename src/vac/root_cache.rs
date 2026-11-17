@@ -1879,14 +1879,23 @@ impl RootClosureCache {
     }
 
     /// Count the cost of the priced literal `var = [s_c ≥ t]` in the
-    /// allowance of row `c` from now on.
+    /// allowance of row `c` from now on, in place of the one priced before;
+    /// with `None`, no literal's.
     pub(super) fn set_priced(
         &mut self,
         c: ConstraintId,
-        var: VarId,
-        defining: ConstraintId,
-        t: i64,
+        priced: Option<(VarId, ConstraintId, i64)>,
     ) {
+        if let Some(Some((old_var, old_defining, _))) =
+            self.priced_by_row.get(c.0 as usize).copied()
+        {
+            self.priced_row_of_var[old_var.0 as usize] = None;
+            self.priced_row_of_defining[old_defining.0 as usize] = None;
+            self.priced_by_row[c.0 as usize] = None;
+        }
+        let Some((var, defining, t)) = priced else {
+            return;
+        };
         let (i, j, a) = (c.0 as usize, var.0 as usize, defining.0 as usize);
         if self.priced_row_of_defining.len() <= a {
             self.priced_row_of_defining.resize(a + 1, None);

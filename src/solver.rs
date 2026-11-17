@@ -477,6 +477,10 @@ pub struct SolveStats {
     pub literals_priced: u64,
     pub literals_underpriced: u64,
     pub literals_unpriced: u64,
+    /// θ changes after which literals were repriced, and ordering rows
+    /// between literals of one slack (`--slack-literals`).
+    pub literal_repricings: u64,
+    pub ordering_rows: u64,
     /// Explanations read against the resolvent: prepared as a reason, and
     /// added unchanged.
     pub cut_explained_prepared: u64,
@@ -1820,6 +1824,8 @@ impl Solver {
             literals_priced: vac_stats.literals_priced,
             literals_underpriced: vac_stats.literals_underpriced,
             literals_unpriced: vac_stats.literals_unpriced,
+            literal_repricings: vac_stats.literal_repricings,
+            ordering_rows: vac_stats.ordering_rows,
             cut_explained_prepared: vac_stats.cut_explained_prepared,
             cut_explained_unchanged: vac_stats.cut_explained_unchanged,
             cut_implicit_resolved: vac_stats.cut_implicit_resolved,

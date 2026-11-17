@@ -17,8 +17,8 @@ use crate::conflict::{
 };
 use crate::constraint_slack::ConstraintSlack;
 use crate::cuts::{
-    ClauseMinimization, CutBuffers, CutContext, CutMode, CutRow, LearnedKind, LearnedRows,
-    LoggedRow, analyze_integer, learn_cut, veripb_row,
+    ClauseMinimization, CutBuffers, CutContext, CutMode, CutRow, Derivation, LearnedKind,
+    LearnedRow, LearnedRows, LoggedRow, analyze_integer, learn_cut, veripb_row,
 };
 use crate::dyadic::Dyadic;
 use crate::ept::EptStepResult;
@@ -42,7 +42,7 @@ use crate::rational::Rational;
 use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
-use crate::slack_literals::{SlackLiteral, SlackLiterals};
+use crate::slack_literals::{SlackLiteral, SlackLiterals, ordering_row};
 use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc};
 use crate::stamp::StampSet;
 use crate::ticks::{
@@ -286,11 +286,15 @@ pub struct VacStats {
     pub cut_literal_substitutions: u64,
     /// Literals on slacks priced when created, so that their reduced cost
     /// reaches theta; priced short of it (the row's multiplier was too
-    /// small); and left unpriced (their slack already had a priced literal,
-    /// or nothing could move).
+    /// small); and left unpriced (a lower literal of the slack is the one
+    /// it cannot reach, or nothing could move).
     pub literals_priced: u64,
     pub literals_underpriced: u64,
     pub literals_unpriced: u64,
+    /// θ changes after which some slack's literals were repriced, and the
+    /// ordering rows added between literals of one slack.
+    pub literal_repricings: u64,
+    pub ordering_rows: u64,
     /// Explanations read against the resolvent: prepared as a reason, and
     /// added unchanged.
     pub cut_explained_prepared: u64,
@@ -718,6 +722,12 @@ fn push_run_row(
     c
 }
 
+/// The priced literal on the slack of row `e`, as the root cache reads it:
+/// its column, its row (A) and its threshold.
+fn priced_entry(registry: &SlackLiterals, e: ConstraintId) -> Option<(VarId, ConstraintId, i64)> {
+    registry.priced(e).map(|(l, t)| (l.var, l.rows[0], t))
+}
+
 /// Append a 0/1 column with objective 0 to the run's model and to the dual,
 /// with reduced cost 0. Returns its id.
 fn push_run_column(
@@ -778,8 +788,12 @@ pub fn vac_with_stats(
     // chain positions of the rows defining those an analysis creates.
     let mut slack_literals = propagation.slack_literals.then(SlackLiterals::default);
     let mut defining: Vec<(usize, ConstraintId, VarId, ConstraintId)> = Vec::new();
-    // The literals priced in this pass, for the root cache where it ends.
-    let mut priced_in_pass: Vec<(ConstraintId, VarId, ConstraintId, i64)> = Vec::new();
+    // The slacks repriced in this pass, for the root cache where it ends, and
+    // the ordering rows between a new literal and its neighbours, for the
+    // matrix after the row learned with it.
+    let mut repriced_in_pass: Vec<ConstraintId> = Vec::new();
+    let mut ordering: Vec<(ConstraintId, VarId, LearnedRow, Derivation<CutRow>)> = Vec::new();
+    let mut ordering_at: Vec<ConstraintId> = Vec::new();
     let mut nv = problem.var_index.num_vars();
     // Rows learned inside conflict analysis join the matrix during the run
     // (§9.5); the first copies the matrix and its column index here. The
@@ -1052,6 +1066,48 @@ pub fn vac_with_stats(
     // Pre-allocate reusable structures.
     let mut dir = Direction::new(nv, nc);
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
+    // θ changed: each slack with literals gives its multipliers back and
+    // prices the literal that is the lowest it cannot reach at the new θ
+    // (docs/SLACK_VARIABLES_PLAN.md, "The reset"). The bound does not change.
+    macro_rules! reprice_all {
+        () => {{
+            if let Some(registry) = slack_literals.as_mut()
+                && !registry.slacks().is_empty()
+            {
+                crate::trace_scope!("slack_literal_reprice");
+                let mut any = false;
+                let mut literals = 0u64;
+                for k in 0..registry.slacks().len() {
+                    let e = registry.slacks()[k];
+                    literals += registry.literals_of(e).len() as u64;
+                    let repriced = registry.reprice(rc, theta, e);
+                    if !repriced.changed {
+                        continue;
+                    }
+                    any = true;
+                    root_cache.set_priced(e, priced_entry(registry, e));
+                    conflict_buffers
+                        .splits
+                        .set(e, repriced.priced.map(|(l, t)| (l.rows[0], l.var, t)));
+                    if let Some(scan) = rc_fix_scan_state.as_mut() {
+                        for &(_, l) in registry.literals_of(e) {
+                            scan.changed(l.var, rc);
+                        }
+                    }
+                }
+                charge_span!(
+                    ticks,
+                    SLACK_LITERAL_PRICE_ALPHA * literals,
+                    "slack_literal_reprice",
+                    items = literals
+                );
+                if any {
+                    stats.literal_repricings += 1;
+                    root_cache.invalidate_virtual_base();
+                }
+            }
+        }};
+    }
     let mut cut_buffers = CutBuffers::default();
     let mut cut_chain = Vec::new();
     // Owned rows whose slack an adopted slack form reads, given back to the
@@ -1671,11 +1727,13 @@ pub fn vac_with_stats(
                                 items = added as u64
                             );
                         }
-                        // The literals priced in the pass: the allowances count
-                        // their cost, and the seeds read the moved multipliers.
-                        if !priced_in_pass.is_empty() {
-                            for (e, j, a, t) in priced_in_pass.drain(..) {
-                                root_cache.set_priced(e, j, a, t);
+                        // The slacks repriced in the pass: the allowances
+                        // count their literals' costs, and the seeds read the
+                        // moved multipliers.
+                        if !repriced_in_pass.is_empty() {
+                            let registry = slack_literals.as_ref().expect("literals were priced");
+                            for e in repriced_in_pass.drain(..) {
+                                root_cache.set_priced(e, priced_entry(registry, e));
                             }
                             root_cache.invalidate_virtual_base();
                         }
@@ -1800,39 +1858,54 @@ pub fn vac_with_stats(
                                     }
                                     if let Some(registry) = slack_literals.as_mut() {
                                         let created = SlackLiteral { var: j, rows };
-                                        registry.insert(literal.e, literal.t, created);
+                                        let [lower, higher] =
+                                            registry.insert(literal.e, literal.t, created);
+                                        // The ordering rows to its neighbours,
+                                        // through which a false literal makes
+                                        // the higher ones false.
+                                        let this = (literal.t, created);
+                                        if let Some(lower) = lower {
+                                            let (row, derivation) = ordering_row(lower, this);
+                                            ordering.push((literal.e, j, row, derivation));
+                                        }
+                                        if let Some(higher) = higher {
+                                            let (row, derivation) = ordering_row(this, higher);
+                                            ordering.push((
+                                                literal.e,
+                                                higher.1.var,
+                                                row,
+                                                derivation,
+                                            ));
+                                        }
                                         // Its reduced cost makes it false
                                         // inside the level, at once: else the
                                         // learned row over it would neither
                                         // conflict nor propagate for the rest
-                                        // of the level. One per slack.
-                                        if registry.priced(literal.e).is_none()
-                                            && crate::slack_literals::price(
-                                                rc, theta, literal.e, created, literal.t,
-                                            )
-                                            .is_some()
-                                        {
-                                            registry.set_priced(literal.e, created, literal.t);
-                                            priced_in_pass.push((literal.e, j, rows[0], literal.t));
-                                            conflict_buffers.splits.add(crate::conflict::Split {
-                                                row: literal.e,
-                                                defining: rows[0],
-                                                var: j,
-                                                t: literal.t,
-                                                alpha: <ActiveScalar as Scalar>::zero(),
-                                            });
-                                            charge_span!(
-                                                ticks,
-                                                SLACK_LITERAL_PRICE_ALPHA,
-                                                "slack_literal_price"
+                                        // of the level. It takes the price
+                                        // from a higher literal of the slack.
+                                        let repriced = registry.reprice(rc, theta, literal.e);
+                                        let on_slack = registry.literals_of(literal.e).len() as u64;
+                                        charge_span!(
+                                            ticks,
+                                            SLACK_LITERAL_PRICE_ALPHA * on_slack,
+                                            "slack_literal_price",
+                                            items = on_slack
+                                        );
+                                        if repriced.changed {
+                                            repriced_in_pass.push(literal.e);
+                                            conflict_buffers.splits.set(
+                                                literal.e,
+                                                repriced.priced.map(|(l, t)| (l.rows[0], l.var, t)),
                                             );
-                                            if rc.rc1(j) >= theta {
+                                        }
+                                        match repriced.priced {
+                                            Some((l, _)) if l.var == j && rc.rc1(j) >= theta => {
                                                 stats.literals_priced += 1;
-                                            } else {
+                                            }
+                                            Some((l, _)) if l.var == j => {
                                                 stats.literals_underpriced += 1;
                                             }
-                                        } else {
-                                            stats.literals_unpriced += 1;
+                                            _ => stats.literals_unpriced += 1,
                                         }
                                     }
                                 }
@@ -1863,6 +1936,17 @@ pub fn vac_with_stats(
                                             .filter(|&e| groups.is_owned(e)),
                                     );
                                 }
+                                // The ordering rows of the literals created,
+                                // after the row learned with them.
+                                ordering_at.clear();
+                                for (_, _, row, _) in &ordering {
+                                    ordering_at.push(push_run_row(
+                                        &mut grown, problem, &row.terms, row.rhs, rc, groups, ticks,
+                                    ));
+                                    nc += 1;
+                                    dir.grow_constraints(nc);
+                                    conflict_buffers.grow_constraints(nc);
+                                }
                                 if groups.rows_added(nc, nv, form_added) {
                                     queue = groups.new_queue();
                                 } else {
@@ -1872,6 +1956,12 @@ pub fn vac_with_stats(
                                 // pass, for the conflict it causes.
                                 queue.set_learned_last(propagation.learned_last, c.0);
                                 learned.add_chain(cut_chain.drain(..), c, &defining);
+                                for ((e, var, row, derivation), &at) in
+                                    ordering.drain(..).zip(&ordering_at)
+                                {
+                                    learned.add_derived(row, derivation, at, (var, e));
+                                    stats.ordering_rows += 1;
+                                }
                                 stats.learned_rows += 1;
                                 stats.learned_kinds[cut_buffers.kind as usize] += 1;
                                 let (shape, len) = cut_buffers.shape;
@@ -2241,6 +2331,7 @@ pub fn vac_with_stats(
                 if lowering {
                     root_cache.lower_theta(rc, theta, ticks, groups);
                 }
+                reprice_all!();
             }
         }
         if runs.restart(rc, ticks, stats, &mut order) {
@@ -2252,6 +2343,7 @@ pub fn vac_with_stats(
             // at the theta the run ended at would not do, leaving the `≤`
             // sides of the suppression just cleared switched off.
             root_cache.invalidate_virtual_base();
+            reprice_all!();
             continue 'run;
         }
         // The restarts would end the solve here: move the dual solution and
@@ -2283,6 +2375,7 @@ pub fn vac_with_stats(
                 root_cache.clear_le_suppression();
                 root_cache.invalidate_virtual_base();
                 root_cache.wake_all_rows();
+                reprice_all!();
                 continue 'run;
             }
         }

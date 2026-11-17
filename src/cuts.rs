@@ -997,6 +997,26 @@ impl LearnedRows {
         });
     }
 
+    /// Record `row`, derived by `derivation` from rows that define columns
+    /// and added to the model as row `c` during the solve. Like those rows it
+    /// stays while model row `defines.1` is unchanged; `defines.0` is a
+    /// column it mentions.
+    pub(crate) fn add_derived(
+        &mut self,
+        row: LearnedRow,
+        derivation: Derivation<CutRow>,
+        c: ConstraintId,
+        defines: (VarId, ConstraintId),
+    ) {
+        self.seen.insert(row.clone());
+        self.pending.push(PendingRow {
+            row: Some(row),
+            derivation: self.record.then_some(derivation),
+            placement: Placement::Row(c),
+            defines: Some(defines),
+        });
+    }
+
     /// The position in the solver's log the next constraint will take.
     pub fn next_index(&self) -> usize {
         self.first_index + self.pending.len()
