@@ -491,8 +491,29 @@ is: 730 learned rows at 10^7 ticks, 2730 at 10^8, the same bound; one ran
 ticks. It is the shape the restart mode had (NOTEBOOK.md, "Restart mode
 learned rows without end", where the rows learned were the previous one plus
 a fixed row), but inside one run, where `RESTART_STALL_ROUNDS` does not
-reach; whether the rows follow the same progression is not checked. The
-instances and failing flags are in `experiments/2026-11-17-endless-learning/`.
+reach. The instances and failing flags are in
+`experiments/2026-11-17-endless-learning/`.
+
+Looked at 2026-11-17 (`--debug`). All three follow the same progression as the
+restart mode: each round learns the previous row plus a fixed row; on
+`always-4-519` the k-th row is `−k x6 − x8 + x20 + x23 ≥ 0`. In each round
+the conflict is a row's `≤` side under its allowance (an `Overshoot`, a
+virtual bound), the newest learned row is a reason, and a reason "divided
+does not propagate" twice and is left unresolved. 98–99% of the rows are
+`ROUNDED | HYPOTHESIS` (`learned_kinds[3]`): their derivation keeps a slack
+under a virtual bound, and once it is substituted out the trail does not
+violate them.
+
+The `--slack-literals` stage of the `integer-variables` worktree (uncommitted,
+built from it on 2026-11-17) ends the loop on two of them, with higher
+bounds: `always-4-755` 19.98 → 24.35 in 1.5·10^6 ticks, `always-3-933`
+22.21 → 22.91 in 3.4·10^6. On `always-4-519` (only with
+`--perturb-each-level 400 --step-rule interior`) it changes nothing: the
+reason that does not divide is C18's `≥` side, which has no slack term, so
+the second preparation with literals never runs. Why that division loses
+propagation is not established (C18 is `2x1_0 + x2_2 − x3_0 − 2x3_1 ≥ 1`,
+pivot coefficient 2, with `x2_2` true), nor whether a guard against the
+progression itself is needed beside the slack literals.
 `random_debug.py --tables` now fails on them (budget exhausted twice on a
 feasible instance), so the scheduled `random-debug-tables` job will too until
 this is fixed or the check is relaxed.
