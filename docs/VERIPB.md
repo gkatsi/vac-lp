@@ -50,6 +50,15 @@ ceiling `ub' = ub − Σ min(obj,0)`, **not** the raw incumbent ub — comparing
 complement-space `δ_∅` to the raw ub over-fixes (bank a spurious fixing VeriPB
 rejects). For a non-negative objective `ub' = ub`, so this is a no-op there.
 
+Under an upper bound the solver also clamps every objective coefficient into
+`[−⌊ub'⌋, ⌊ub'⌋]`, which lowers the cost of the literal that carries it:
+`x_k` for a positive coefficient, `~x_k` for a negative one. The final bound
+is derived for the clamped objective and lifted to the real one by
+`(obj_k − eff_k)·(x_k ≥ 0)` for a positive coefficient and
+`(eff_k − obj_k)·(~x_k ≥ 0)` for a negative one. The second costs
+`eff_k − obj_k` on the right-hand side, the difference between the two
+objectives' constants, so the lifted bound is the one the solver reports.
+
 The final bound `pol` prices the complement axiom (`~x_k`) for a negative
 `d·obj_k`, and `PolBuilder::finish` performs its ceiling division on the
 literal-normalized form, so a negative accumulated coefficient divides with

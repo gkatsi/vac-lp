@@ -674,6 +674,36 @@ fn prooflog_negative_objective_with_upper_bound_verifies() {
     }
 }
 
+/// The upper-bound ceiling clamps a negative objective coefficient toward 0
+/// (here `−3` to `−1`: `ub − Σ min(obj, 0) = −2 + 3 = 1`), lowering the cost of
+/// its complement literal. The final bound's bridge from the clamped objective
+/// to the real one must then use `~x0 >= 0`; it used `x0 >= 0` with a negative
+/// multiplier, which VeriPB does not parse. Found by a proof fuzz, 2026-11-16.
+#[test]
+fn prooflog_upper_bound_clamps_a_negative_coefficient() {
+    let mut s = Solver::new();
+    let x0 = add_var(&mut s, -3);
+    let _x1 = add_var(&mut s, 2);
+    let x2 = add_var(&mut s, 0);
+    s.add_constraint(&[(x0, 1)], 1, false).unwrap();
+    s.add_constraint(&[(x2, 1)], 1, false).unwrap();
+    s.set_upper_bound(r(-2));
+    s.set_collect_certificate(true);
+    s.solve();
+    assert_eq!(s.lower_bound(), r(-3));
+    let (opb, pbp, _) = write_proof(&s);
+    assert!(
+        pbp.contains("conclusion BOUNDS -3 INF"),
+        "the bound -3 must be certified:\n{pbp}"
+    );
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(
+            ok,
+            "veripb must verify the clamped negative-coefficient proof:\n{opb}\n---\n{pbp}"
+        );
+    }
+}
+
 /// Load a `.lp` fixture, set an incumbent upper bound, solve with certificate
 /// collection, and return the solver ready for proof emission.
 fn solve_fixture_with_ub(name: &str, ub: i64) -> Solver {
