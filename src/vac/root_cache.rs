@@ -302,9 +302,10 @@ pub(super) struct RootClosureCache {
     /// The rows of the working matrix the root closure was last built or
     /// extended over; rows past it are enqueued by the next extension.
     closure_rows: usize,
-    /// A group propagator gave rows back (see [`Self::release_row`]): the
-    /// next pass refolds the whole working matrix.
-    pub(super) rows_released: bool,
+    /// Rows a group propagator gave back (see [`Self::release_row`]) since
+    /// the last pass: the next pass refolds the whole working matrix and
+    /// propagates them over the root closure.
+    released_rows: Vec<ConstraintId>,
     /// The layout `queue` was built over ([`Propagators::layout_generation`]).
     pub(super) queue_generation: u64,
     /// Rows whose `≤` allowance has been computed: those past it were added
@@ -440,8 +441,11 @@ impl RootClosureCache {
 
     /// Take back row `c`, which a group propagator has just released
     /// ([`Propagators::release`]): the next pass refolds it into the working
-    /// matrix and rebuilds every slack, and schedules it like a new row. The
-    /// family kept it closed at the root, so the root closure stands.
+    /// matrix and rebuilds every slack, schedules it like a new row, and
+    /// propagates it over the root closure. The family kept it closed at the
+    /// root up to the release, but no longer propagates it, so the literals
+    /// the closure gains afterwards reach the row only through the working
+    /// matrix.
     pub(super) fn release_row(
         &mut self,
         matrix: &ConstraintMatrix,
@@ -456,7 +460,7 @@ impl RootClosureCache {
         self.quiet.pending.insert(i);
         // Its range, read from the emptied row, is stale.
         self.root_range.truncate(self.root_range.len().min(i));
-        self.rows_released = true;
+        self.released_rows.push(c);
     }
 
     pub(super) fn new(
@@ -526,7 +530,7 @@ impl RootClosureCache {
             pure_lp,
             rows_added: false,
             closure_rows: 0,
-            rows_released: false,
+            released_rows: Vec::new(),
             le_fresh: 0,
             buckets: MagnitudeBuckets::default(),
             theta_buckets: false,
@@ -569,7 +573,15 @@ impl RootClosureCache {
         self.suffix_on_trail = false;
         // Only the restart branch below keeps the suffix; the others reset
         // the trail.
-        if keep_suffix && (!self.valid || rc_fixed.len() != self.rc_fixed_len) {
+        // Released rows are propagated over the root closure below, by a
+        // rebuild or an extension: refold them into the working matrix first.
+        // A first build propagates every row and refolds after.
+        let refolded = self.valid && !self.released_rows.is_empty();
+        let release_due = refolded && !self.pure_lp;
+        if refolded {
+            self.refold(problem, crisp_set, groups, ticks);
+        }
+        if keep_suffix && (!self.valid || rc_fixed.len() != self.rc_fixed_len || release_due) {
             self.retract_stats.fallbacks += 1;
             self.retract_stats.fallback_closure += 1;
             self.record_fallback_replay(ticks);
@@ -670,7 +682,7 @@ impl RootClosureCache {
             // runs pre-F∅IC, and banking mutates `rc`, which would break the
             // unfolded dual identity F∅IC's accounting (and verification)
             // relies on. `vac_with_stats` banks it right after F∅IC instead.
-        } else if rc_fixed.len() != self.rc_fixed_len {
+        } else if rc_fixed.len() != self.rc_fixed_len || release_due {
             // `rc_fixed` grew (it only ever grows). Extend the existing closure
             // incrementally instead of rebuilding from scratch: seed only the
             // new fixings, propagate only their cascade. The new literals land at
@@ -683,6 +695,7 @@ impl RootClosureCache {
                 ticks,
                 &rc_fixed[self.rc_fixed_len..],
                 self.closure_rows,
+                &self.released_rows,
                 &mut self.root_trail,
                 &mut self.root_slack,
                 &mut self.queue,
@@ -731,7 +744,7 @@ impl RootClosureCache {
             self.trail.reset_from(&self.root_trail);
             self.root_len = self.trail.len();
             self.virtual_end = self.root_len;
-        } else if keep_suffix && !self.rows_added && !self.rows_released {
+        } else if keep_suffix && !self.rows_added {
             // Keep the suffix: `apply_virtual_seeds` retracts what the step
             // invalidated, or rolls it back if the base is rebuilt.
             self.suffix_on_trail = true;
@@ -763,40 +776,8 @@ impl RootClosureCache {
         let fold_due = folding
             && ((self.folded_len == 0 && self.root_len > 0)
                 || self.root_len >= 2 * self.folded_len.max(self.fold_min));
-        if fold_due || self.rows_released {
-            let nv = crisp_set.len();
-            let nnz = problem.matrix.nnz() as u64;
-            charge_span!(
-                ticks,
-                nnz * FOLD_ALPHA + FOLD_BETA,
-                "matrix_fold",
-                items = nnz
-            );
-            self.folded_matrix.fold_below_wall_masked_into(
-                problem.matrix,
-                if folding { crisp_set } else { &[] },
-                groups.owned_rows(),
-            );
-            build_csc_into(&mut self.folded_csc, &self.folded_matrix, nv);
-            // `restore_from` does not carry `max_abs`, so refresh the static base
-            // (incl. `max_abs`) on every slack whose forcing-scan gate reads the
-            // folded rows. The residual/lhs are reset to the folded base = full
-            // closure state; the working slack is re-seeded next iteration.
-            self.root_slack.recompute_static_from(&self.folded_matrix);
-            self.slack.recompute_static_from(&self.folded_matrix);
-            self.vbase_slack.recompute_static_from(&self.folded_matrix);
-            if self.rows_added || self.rows_released {
-                // A fold to rebuild the slack for new rows covers the closure
-                // only when folding is on; replaying it is right either way.
-                self.root_slack
-                    .rebuild_from_trail(&self.folded_csc, &self.root_trail);
-                self.rows_added = false;
-                self.rows_released = false;
-            }
-            if folding {
-                self.folded_len = self.root_len;
-            }
-            self.invalidate_virtual_base();
+        if fold_due || !refolded && !self.released_rows.is_empty() {
+            self.refold(problem, crisp_set, groups, ticks);
         } else if self.rows_added {
             self.fold_new_rows(
                 problem.matrix,
@@ -811,8 +792,55 @@ impl RootClosureCache {
             return Err(StopReason::BudgetExhausted);
         }
 
+        self.released_rows.clear();
         self.queue.clear();
         Ok(self.root_len)
+    }
+
+    /// Rewrite the working matrix against `crisp_set` (§2.2), with the rows
+    /// the families own emptied, and rebuild what reads it: the CSC, the
+    /// slacks' static bases, and the root slack when rows joined or were
+    /// given back.
+    fn refold(
+        &mut self,
+        problem: &Problem<'_>,
+        crisp_set: &[Option<bool>],
+        groups: &Propagators,
+        ticks: &mut TickCounter,
+    ) {
+        let folding = self.fold_min != usize::MAX;
+        let nv = crisp_set.len();
+        let nnz = problem.matrix.nnz() as u64;
+        charge_span!(
+            ticks,
+            nnz * FOLD_ALPHA + FOLD_BETA,
+            "matrix_fold",
+            items = nnz
+        );
+        self.folded_matrix.fold_below_wall_masked_into(
+            problem.matrix,
+            if folding { crisp_set } else { &[] },
+            groups.owned_rows(),
+        );
+        build_csc_into(&mut self.folded_csc, &self.folded_matrix, nv);
+        // `restore_from` does not carry `max_abs`, so refresh the static base
+        // (incl. `max_abs`) on every slack whose forcing-scan gate reads the
+        // folded rows. The residual/lhs are reset to the folded base = full
+        // closure state; the working slack is re-seeded next iteration.
+        self.root_slack.recompute_static_from(&self.folded_matrix);
+        self.slack.recompute_static_from(&self.folded_matrix);
+        self.vbase_slack.recompute_static_from(&self.folded_matrix);
+        if self.rows_added || !self.released_rows.is_empty() {
+            // A fold to rebuild the slack for new rows covers the closure
+            // only when folding is on; replaying it is right either way.
+            self.root_slack
+                .rebuild_from_trail(&self.folded_csc, &self.root_trail);
+            self.rows_added = false;
+        }
+        if folding {
+            self.folded_len = self.root_len;
+        }
+        self.invalidate_virtual_base();
     }
 
     /// Roll the working trail back to the seeds: undo the suffix column by
