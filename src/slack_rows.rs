@@ -201,8 +201,21 @@ impl SlackRows {
     }
 
     fn enqueue(&self, k: usize, queue: &mut PropQueue) {
-        let row = self.instances[k].row;
-        queue.enqueue(PropId(self.first_prop + k as u32), level(queue, row));
+        queue.enqueue(PropId(self.first_prop + k as u32), self.level_of(k, queue));
+    }
+
+    /// The queue level of instance `k`. A form that acts only on explicit
+    /// bounds states what a slack literal means, and runs ahead of the model's
+    /// rows even when learned rows run after them: otherwise a row goes on
+    /// propagating under a virtual bound that a literal fixed true already
+    /// contradicts, and integer analysis cannot resolve what it propagates.
+    fn level_of(&self, k: usize, queue: &PropQueue) -> usize {
+        let inst = &self.instances[k];
+        if inst.explicit_bounds_only {
+            LEARNED_LEVEL
+        } else {
+            level(queue, inst.row)
+        }
     }
 
     /// Wake the instances with a term on the slack of row `i`.
@@ -619,5 +632,32 @@ impl PropagatorKind for SlackRows {
         matrix: &ConstraintMatrix,
     ) -> bool {
         self.add(row, form, matrix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With learned rows run last, a learned row's form waits with them, and
+    /// a form stating a literal's meaning does not.
+    #[test]
+    fn literal_forms_run_ahead_of_late_learned_rows() {
+        let mut matrix = ConstraintMatrix::empty();
+        matrix.push_row(&[(VarId(0), 1)], 0, false);
+        let form = |explicit_bounds_only| SlackForm {
+            terms: vec![(VarId(1), 1)],
+            slacks: vec![(ConstraintId(0), 1)],
+            rhs: 0,
+            scale: 1,
+            explicit_bounds_only,
+        };
+        let mut rows = SlackRows::new();
+        assert!(rows.add(ConstraintId(1), &form(false), &matrix));
+        assert!(rows.add(ConstraintId(2), &form(true), &matrix));
+        let mut queue = PropQueue::new(2, crate::propagation::NUM_LEVELS);
+        queue.set_learned_last(true, u32::MAX);
+        assert_eq!(rows.level_of(0, &queue), LATE_LEARNED_LEVEL);
+        assert_eq!(rows.level_of(1, &queue), LEARNED_LEVEL);
     }
 }

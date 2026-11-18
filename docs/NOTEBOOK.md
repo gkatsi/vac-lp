@@ -12010,3 +12010,30 @@ later solve by rational seed 112 #67132, as before the change.
 
 What is left has not been reclassified. `css-refactoring` now has the most (401),
 and terms under a pushed bound are not touched by this change.
+
+## Literal forms ahead of the model's rows (2026-11-18) — retained
+
+With learned rows running after the model's rows, the forms that state what a
+slack literal means ran late too. A row then went on propagating under a virtual
+bound that a literal fixed true already contradicted, and integer analysis could
+not resolve what it propagated: of 94 such failures classified on 12 instances,
+78 had the literal fixed true. The forms acting only on explicit bounds now run
+at the first queue level.
+
+`--slack-literals --cut-mode always`, 3·10^10 ticks, PB25 and MaxSAT 2024 (923
+instances), against 96300abb (`experiments/2026-11-18-literal-form-order`):
+
+| | before | after |
+|---|---:|---:|
+| reasons unresolved | 1265 | 1918 |
+| under a virtual bound | 348 | 4 |
+| slack terms expanded | 2928 | 2303 |
+| learned rows | 355304 | 357759 |
+| ticks | 8.80·10^11 | 8.49·10^11 |
+| stopped by the tick budget | 10 | 10 |
+
+Bounds: 791 equal, 72 up, 60 down (sign test z = 1.04). The virtual-bound failures
+are gone, and the total rises: a 12-instance sample had suggested a fall (458 to
+368), the corpus does not. The rise is in terms under a pushed bound. VeriPB
+accepted all 300277 proofs of the sweep; two runs spent their budget in a later
+solve (dyadic seed 110 #75285, rational seed 119 #41767), not diagnosed.
