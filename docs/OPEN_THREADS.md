@@ -545,6 +545,53 @@ this is fixed or the check is relaxed.
   about 3× larger.
 - **Evidence:** `NOTEBOOK.md`, "Table propagation for WCSP cost functions".
 
+### One event path for propagation
+- **Status:** step 1 is done (31b1b8d7, 2026-11-18, bit-identical); steps 2 to 4
+  are open. `NOTEBOOK.md`, "One path for domain changes".
+- **Why:** the queue itself is conventional (priority levels, deduplication,
+  idempotent runs). What feeds it is not. A CP or SAT engine has one rule: every
+  change is a trail entry, and an empty queue with the cursor at the end of the
+  trail is a fixpoint. Here, what must run is worked out in several places, and
+  the scheduling bugs found so far are missed or misordered wake-ups in those
+  places, not faults in `queue.rs` (e15079f9, 463911cc, ea15f984, 485412a6,
+  72315244). Some of it cannot go: between passes, seeds come and go, and reduced
+  costs and `≤` allowances move both ways.
+- **Step 2, typed events (with stage F1 of `SLACK_VARIABLES_PLAN.md`):** add
+  literal false, literal true, lower bound moved and upper bound moved to
+  `DomainUpdate` (`src/assign.rs`), and let rows and families subscribe to them.
+  Slack bounds then reach other families, which today see only literals
+  (`notify_others`, `src/propagator.rs`). Keep rows statically dispatched, with
+  no virtual call in the column walk. The plan's watch thresholds are safe only
+  while a change to any other term also runs the row, so extend the debug closure
+  check to bound events first.
+- **Step 3, one change set per pass (after `integer-variables` is merged):**
+  compute once what changed in the base (seeds, `≤` allowances, rows touched by
+  reduced costs, rows added or released, retracted literals) and pass it to one
+  hook, replacing most of `begin_pass`, `begin_kept_pass`, `begin_le_pass`,
+  `patch_base`, `relist_base`, `retracted`, `wake_retracted`, `recheck_row` and
+  `root_closure_changed`. Keep today's order: families, `≤` sides, the scan,
+  retracted rows, the conflict row. This touches every family, `root_cache.rs`
+  and the main loop. Any slip in the order moves fixpoints, so it needs corpus
+  runs, re-pinned manifests and VeriPB. Do it only if the hooks keep growing or
+  the integer work needs it.
+- **Step 4, retraction with slack bounds:** retraction is refused while a slack
+  bound is on the trail (`has_slack_bounds`, `src/vac/root_cache.rs`), so cut
+  runs that push bounds fall back to the replay. Retraction gave 0.74× time per
+  iteration on PB25 and MaxSAT 2024 in the default configuration; its value here
+  is unmeasured. Decide after step 3.
+- **Later, optional:** make the replay a queue policy instead of running
+  propagators ahead of the queue, and move the learned-row policy out of
+  `PropQueue`. Knapsack offers can stay a side queue while knapsack is off by
+  default.
+- **Not worth doing:** rewriting `queue.rs`; SAT-style propagation driven from
+  the trail. The single column walk cost 16% more cycles on autocorr, and
+  deferring only the enqueue walk could save at most 2.5% (`NOTEBOOK.md`).
+- **Expect:** a correctness and maintenance gain, neutral speed. Only step 4 might
+  gain speed.
+- **Checks:** compare the JSON output against the previous binary across cut
+  modes, tables and clauses; `random_debug.py` with and without `--tables` runs
+  the closure check (it does not cover the knapsack step's reduced-cost fixings).
+
 ### Code-health items not done
 - **Status:** optional.
 - **What:**

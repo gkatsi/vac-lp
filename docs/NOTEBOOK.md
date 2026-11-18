@@ -11787,3 +11787,43 @@ check): 0 failures in 71003 LP and 70566 clausal runs; with `--tables`,
 (730 → 2730 between 10^7 and 10^8 ticks) while the bound stays where it is,
 inside a single run, where the stall limit does not reach (OPEN_THREADS.md,
 "Endless learning in `--cut-mode always` on table models").
+
+## One path for domain changes (2026-11-18) — retained; deferring the enqueue walk not worth building
+
+Three pieces of code applied a fixing (linear rows, `Io::push`, the root
+closure) and a fourth a slack bound. All now go through `DomainUpdate`
+(`src/assign.rs`, 31b1b8d7). The remaining steps are in `OPEN_THREADS.md`, "One
+event path for propagation".
+
+**The change is bit-identical.** 37 instances (regression, PB25, MaxSAT 2024,
+`evalgm`) under 7 configurations (default, `--knapsack`, `--no-retract`,
+`--no-watched-clauses`, `--cut-mode restart`, `level`, `always`) at 3·10^8 ticks:
+all 259 runs give the same JSON output as 463911cc, bounds and ticks included.
+Slack bounds were pushed in 14 of them. `cpu_core/cycles/u` on CPU 2, best of 5,
+new against old, on a machine that was not quiet: 0.991 to 1.001 on seven
+instances. PB11-opm2-z9-s14 read 1.014, and 0.996 when rerun with 9 runs each.
+
+**Deferring the enqueue walk (measured, not built).** A fixing would keep its
+eager activity update, and its rows would be enqueued only when the queue
+reaches that literal, skipping rows that have run since. The probe kept the
+exact FIFO order and counted what this would skip. It ignores the per-row "last
+run" stamp the idea needs, so the saving is an upper bound. Default configuration,
+2·10^9 ticks, cycle shares from `perf` on a machine that was not quiet; bounds
+equal to the unmodified binary on all 11.
+
+| instance | walks skipped | visits skipped | enqueue walk, % of cycles | saving, % of cycles |
+|---|---:|---:|---:|---:|
+| matrix_5x3_4 | 50.4% | 55.9% | 4.4 | 2.5 |
+| css ebay | 40.5% | 39.5% | 2.8 | 1.1 |
+| autocorr_bern60-45 | 11.0% | 31.3% | 2.4 | 0.8 |
+| causal insurance | 9.6% | 10.0% | 3.5 | 0.4 |
+| PB12-NG unif | 9.3% | 9.6% | 3.2 | 0.3 |
+| opm2-z9-s14 | 48.6% | 48.6% | 0.3 | 0.1 |
+| RBAC 0.5_7 | 32.2% | 0% | 2.5 | 0 |
+| hexgrid domset 430 | 1.2% | 0% | 1.7 | 0 |
+| kemeny 00051-7 | 0.5% | 0% | 0.1 | 0 |
+| wolfram80_8 | 0% | 0% | 0 | 0 |
+| relational rc-3 | 0% | 0% | 0 | 0 |
+
+At most 2.5%, before paying for the stamp, so it is not worth building. Cut modes
+were not measured. Scripts: `experiments/2026-11-18-domain-update/`.
