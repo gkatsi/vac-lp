@@ -1643,14 +1643,7 @@ impl TableGroups {
                 None => {
                     let kind = self.kind(REMOVE);
                     let c = self.links.row_constraint[r as usize];
-                    if io.var_index.degree(y) == 0 {
-                        // No learned row contains the tuple: it has no column
-                        // in the working matrix (no slack to patch, no row to
-                        // enqueue), and the group is the only one watching it.
-                        io.trail.push_propagated(y, false, c, kind, end);
-                    } else {
-                        io.push(y, false, c, kind, end);
-                    }
+                    io.push(y, false, c, kind, end);
                 }
             }
         }

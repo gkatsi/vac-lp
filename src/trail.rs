@@ -151,10 +151,16 @@ impl Trail {
 
     /// Push a virtual-phase assignment.
     pub fn push_virtual(&mut self, var: VarId, value: bool) {
+        self.push_fixing(var, value, Reason::Virtual);
+    }
+
+    /// Push an assignment with its reason.
+    #[inline]
+    pub fn push_fixing(&mut self, var: VarId, value: bool, reason: Reason) {
         let pos = self.literals.len() as u32;
         self.position[var.0 as usize] = pos;
         self.assigned[var.0 as usize] = assigned_byte(value);
-        self.reason[var.0 as usize] = Reason::Virtual;
+        self.reason[var.0 as usize] = reason;
         self.literals.push(Self::encode(var, value));
     }
 
@@ -177,15 +183,15 @@ impl Trail {
         kind: PropagationKind,
         antecedent_end: u32,
     ) {
-        let pos = self.literals.len() as u32;
-        self.position[var.0 as usize] = pos;
-        self.assigned[var.0 as usize] = assigned_byte(value);
-        self.reason[var.0 as usize] = Reason::Propagated {
-            constraint,
-            kind,
-            antecedent_end,
-        };
-        self.literals.push(Self::encode(var, value));
+        self.push_fixing(
+            var,
+            value,
+            Reason::Propagated {
+                constraint,
+                kind,
+                antecedent_end,
+            },
+        );
     }
 
     /// Push a bound on row `row`'s slack, tighter than its current one.
