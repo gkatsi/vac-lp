@@ -480,6 +480,12 @@ V. **Virtual-bound literals** as columns with their two defining rows,
    assertion during the soak). The gain is compared, not the step's length:
    where `ℓ`'s reduced cost runs out, the shared step ends earlier and can
    gain more. With cuts off nothing changes.
+   A reason that still loses its pivot is prepared a third time, with each
+   term the division would weaken and whose bound its own row's literals
+   imply replaced by the slack's definition (`expand_slack_terms`;
+   NOTEBOOK.md, "Expanding slack terms in reasons"). What then stays
+   unresolved has not been classified again; terms under a pushed bound are
+   among it.
    In two steps:
 
    V1. **The literal, unpriced.** `--slack-literals`

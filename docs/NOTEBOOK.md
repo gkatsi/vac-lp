@@ -11929,3 +11929,42 @@ gain assertion found four defects, all fixed:
   2, which aborted LP analysis on the dyadic backend. It now rounds as row
   resolution does; on a slack, so that the remainder is never positive, since a
   positive one spends a multiplier that may be 0.
+
+## Expanding slack terms in reasons (2026-11-18) — retained
+
+Of the 5340 reasons `--slack-literals --cut-mode always` left unresolved, 432 were
+under a virtual bound. To see what stopped the rest, every failure on five
+instances (1172 entries, 22 %) was classified. All are learned rows, and every one
+with a literal pivot (1155) propagated before the division by the pivot's
+coefficient and not after it: a slack term rounded away what the pivot needed. Of
+the 1345 terms that lost strength, 73 % were bounded by the literals of the slack's
+own row, 26 % by a lower bound pushed on the trail (88 % of the terms on
+`css-refactoring_wt-londonist`), and 1 % by the virtual bound. None had a literal
+stating its bound.
+
+A term of the first kind can go: `c·s` becomes `c·(a·x − b)`, by adding `c` times
+the slack's definition. Its literals read the same bound, so the reason is as
+strong, and a literal loses nothing in the division. It is a third preparation,
+tried only when the first two leave the entry unresolved, so `--slack-literals` off
+is unchanged. Against 4dc3f4b6, same corpus and budget (923 instances; scripts and
+data: `experiments/2026-11-18-slack-expansion`):
+
+| | before | after |
+|---|---:|---:|
+| reasons unresolved | 5340 | 1265 |
+| under a virtual bound | 432 | 348 |
+| instances with any | 120 | 92 |
+| slack terms expanded | 0 | 2928 |
+| learned rows | 359066 | 355304 |
+| ticks | 8.88·10^11 | 8.80·10^11 |
+| stopped by the tick budget | 11 | 10 |
+
+Bounds: 832 equal, 42 up, 49 down (sign test z = −0.73), mean relative change
++1.1·10^-4. **Three quarters of the unresolved entries go, at no cost in ticks, and
+the bound does not move**, as with the linearization. The extremes (+10.9 %, −5.0 %)
+were not rerun under queue seeds. The sweep with VeriPB (4·10^6 small models, 300255
+proofs, 123585 expansions) rejected none; its one failure is the budget spent in a
+later solve by rational seed 112 #67132, as before the change.
+
+What is left has not been reclassified. `css-refactoring` now has the most (401),
+and terms under a pushed bound are not touched by this change.

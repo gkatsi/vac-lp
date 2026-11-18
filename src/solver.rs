@@ -476,6 +476,8 @@ pub struct SolveStats {
     pub learning_stalls: u64,
     /// Reason terms on a slack replaced by a literal (`--slack-literals`).
     pub cut_literal_substitutions: u64,
+    /// Reason terms on a slack replaced by its definition (`--slack-literals`).
+    pub cut_slack_expansions: u64,
     /// Literals on slacks priced when created, priced short of theta, and
     /// left unpriced (`--slack-literals`).
     pub literals_priced: u64,
@@ -1828,6 +1830,7 @@ impl Solver {
             cut_unresolved_virtual: vac_stats.cut_unresolved_virtual,
             learning_stalls: vac_stats.learning_stalls,
             cut_literal_substitutions: vac_stats.cut_literal_substitutions,
+            cut_slack_expansions: vac_stats.cut_slack_expansions,
             literals_priced: vac_stats.literals_priced,
             literals_underpriced: vac_stats.literals_underpriced,
             literals_unpriced: vac_stats.literals_unpriced,

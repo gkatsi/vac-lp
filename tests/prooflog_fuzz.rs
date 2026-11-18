@@ -468,6 +468,8 @@ struct Across {
     retired: u64,
     /// Solves in which integer analysis stopped learning (`LEARN_STALL_ROWS`).
     stalled: u64,
+    /// Reason terms replaced by their slack's definition.
+    expansions: u64,
     /// Proofs VeriPB checked, and proofs it could not be run on.
     checked: u64,
     unchecked: u64,
@@ -520,6 +522,7 @@ fn run_across(
         let result = s.solve();
         out.solves += 1;
         out.stalled += u64::from(s.stats().learning_stalls > 0);
+        out.expansions += s.stats().cut_slack_expansions;
         if result == vac_lp::solver::SolveResult::BudgetExhausted {
             out.failure = Some(format!("round {round}: budget of {ticks} ticks exhausted"));
             return out;
@@ -647,6 +650,7 @@ fn slack_literals_across_solves() {
         total.added_later += found.added_later;
         total.retired += found.retired;
         total.stalled += found.stalled;
+        total.expansions += found.expansions;
         total.checked += found.checked;
         total.unchecked += found.unchecked;
         if let Some(what) = found.failure {
@@ -661,13 +665,14 @@ fn slack_literals_across_solves() {
     eprintln!(
         "seed={seed} count={count}: {defining} defining literals, {} solves, {} with \
          literals from an earlier solve, {} adding columns after the first, {} edits \
-         retiring literals, {} stopping learning, {} proofs checked, {} not checked, \
+         retiring literals, {} stopping learning, {} slack terms expanded, {} proofs checked, {} not checked, \
          {failures} failures",
         total.solves,
         total.kept,
         total.added_later,
         total.retired,
         total.stalled,
+        total.expansions,
         total.checked,
         total.unchecked
     );

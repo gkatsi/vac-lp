@@ -1729,6 +1729,49 @@ impl vac_lp::cuts::ProofTracer for ColumnRecorder {
     }
 }
 
+/// `--slack-literals`: a reason that the division by the pivot's coefficient
+/// would stop propagating, because of a slack term bounded by the literals of
+/// its own row, has that term replaced by the slack's definition. The bound
+/// stays below the enumerated optimum and the proof checks.
+#[test]
+fn slack_terms_are_expanded_and_proved() {
+    let obj = [2, -1, 4, 7, 8, 5, 2, 6, 5];
+    let rows: [(&[(usize, i64)], i64); 3] = [
+        (&[(0, 4), (1, -2), (2, -5), (4, -5), (5, 5)], 1),
+        (&[(0, 2), (2, -5), (6, 3), (7, -1)], 1),
+        (&[(5, 5), (6, 1), (7, 6), (8, 2)], 8),
+    ];
+    let optimum = (0u32..1 << obj.len())
+        .filter(|m| {
+            let at = |j: usize| i64::from(m >> j & 1);
+            rows.iter()
+                .all(|(t, b)| t.iter().map(|&(j, a)| a * at(j)).sum::<i64>() >= *b)
+        })
+        .map(|m| {
+            (0..obj.len())
+                .map(|j| obj[j] * i64::from(m >> j & 1))
+                .sum::<i64>()
+        })
+        .min()
+        .expect("the model is feasible");
+    let mut s = Solver::new();
+    let x: Vec<_> = obj.iter().map(|&c| s.add_variable(c).unwrap()).collect();
+    for (t, b) in rows {
+        let row: Vec<_> = t.iter().map(|&(j, a)| (x[j], a)).collect();
+        s.add_constraint(&row, b, false).unwrap();
+    }
+    s.set_cut_mode(CutMode::Always);
+    s.set_slack_literals(true);
+    s.set_collect_certificate(true);
+    s.solve();
+    assert!(s.stats().cut_slack_expansions >= 1, "a term is expanded");
+    assert!(s.lower_bound() <= r(optimum), "below the optimum");
+    let (opb, pbp, _) = write_proof(&s);
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the proof:\n{pbp}");
+    }
+}
+
 /// `--slack-literals`: a reason's term on a slack under a virtual bound,
 /// which the division would lose, is replaced by a literal on the slack, a
 /// column the solve adds with its two defining rows. The proof checks, and a
