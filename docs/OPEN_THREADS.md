@@ -598,6 +598,17 @@ cause, not yet shown).
 
 
 
+### A learned row can restate a model row
+- **Status:** seen, not looked into (2026-11-18).
+- **What:** integer analysis can learn a row with the same terms and
+  right-hand side as a model row (`slack_literals_across_solves`, seed 1
+  #42682, one solve). Nothing checks for it, so the solve carries a second
+  copy with its own slack, and `--slack-literals` can put literals on both.
+  Not a soundness question: it costs a row, and the analysis learned nothing
+  stronger than its input there.
+- **What would move it:** count how often it happens on a corpus run with
+  cuts, before deciding whether a check for duplicates when learning is worth it.
+
 ### One event path for propagation
 - **Status:** step 1 is done (31b1b8d7, 2026-11-18, bit-identical); steps 2 to 4
   are open. `NOTEBOOK.md`, "One path for domain changes".
