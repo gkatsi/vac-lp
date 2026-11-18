@@ -33,6 +33,7 @@ const LAMBDA_BITS: u32 = 24;
 ///
 /// Stores `Σ_j c_j × x_j + Σ_i d_i × s_i = R`. Uses dirty lists so the
 /// dense arrays can be reset in O(dirty) rather than O(all) time.
+#[derive(Clone)]
 pub struct Direction {
     /// Dense coefficient array indexed by VarId.
     coeff: Vec<ActiveScalar>,
@@ -221,6 +222,54 @@ impl Splits {
         Ok(())
     }
 
+    /// Check the last [`Self::apply`] against the step it stands for: the
+    /// shared direction `dir` gains at least what the unshared one gains with
+    /// each multiplier moved back from (A) to row `i`, its capacity
+    /// `E = min(μ_A, rc1(ℓ)/t)` (docs/SLACK_VARIABLES_PLAN.md, "Analysis of
+    /// that bound"). The gain is the quantity kept: where `ℓ`'s reduced cost
+    /// runs out, the shared step can end earlier and gain as much.
+    #[cfg(debug_assertions)]
+    pub(crate) fn assert_shares_lose_no_gain(
+        &self,
+        dir: &Direction,
+        rc: &ReducedCosts,
+        rc_fixed_set: &[Option<bool>],
+    ) {
+        if self.applied.is_empty() {
+            return;
+        }
+        let mut back = dir.clone();
+        let (mut rows, mut vars) = (Vec::new(), Vec::new());
+        // The share is rounded toward zero, which shortens row `i`'s cap by
+        // up to this much of its weight.
+        const ROUNDING: f64 = 1.0 / (1u64 << 28) as f64;
+        let mut limit = f64::INFINITY;
+        for &(k, shared) in self.applied.iter().rev() {
+            let split = &self.splits[k as usize];
+            Self::shift(&mut back, split, ActiveScalar::zero() - shared)
+                .expect("undoing a share that was applied");
+            let p = rc.rc_slack(split.row).to_f64().max(0.0);
+            let t = split.t as f64;
+            let capacity = rc
+                .rc_slack(split.defining)
+                .to_f64()
+                .min(rc.rc1(split.var).to_f64() / t);
+            rows.push((split.row, capacity));
+            rows.push((split.defining, -capacity));
+            vars.push((split.var, t * capacity));
+            if p > 0.0 {
+                let w = back.slack_coeff(split.row).to_f64();
+                limit = limit.min(p / (w * (p / (capacity + p)) + w * ROUNDING));
+            }
+        }
+        let shared = best_gain(dir, rc, rc_fixed_set, &[], &[], f64::INFINITY);
+        let moved = best_gain(&back, rc, rc_fixed_set, &rows, &vars, limit);
+        debug_assert!(
+            shared >= moved - 1e-9 * (1.0 + moved.abs()),
+            "a shared step gains {shared}, the step with the multipliers moved back {moved}"
+        );
+    }
+
     /// Undo the last [`Self::apply`].
     pub(crate) fn undo(&mut self, dir: &mut Direction) -> Result<(), crate::rational::Overflow> {
         let overflow = crate::rational::Overflow;
@@ -255,6 +304,66 @@ impl Splits {
         dir.set_coeff_with_source(j, coeff, Some(split.defining));
         Ok(())
     }
+}
+
+/// The most `dir` can gain, its piecewise-linear gain maximized up to `limit`
+/// and its rows' caps, with `rows` added to those rows' multipliers and `vars`
+/// to those columns' signed reduced costs. For debug assertions.
+#[cfg(debug_assertions)]
+fn best_gain(
+    dir: &Direction,
+    rc: &ReducedCosts,
+    rc_fixed_set: &[Option<bool>],
+    rows: &[(ConstraintId, f64)],
+    vars: &[(VarId, f64)],
+    limit: f64,
+) -> f64 {
+    let mut cap = limit;
+    for &i in dir.dirty_slacks() {
+        let d = dir.slack_coeff(i).to_f64();
+        if d > 0.0 {
+            let moved: f64 = rows.iter().filter(|r| r.0 == i).map(|r| r.1).sum();
+            cap = cap.min(((rc.rc_slack(i).to_f64() + moved) / d).max(0.0));
+        }
+    }
+    let mut slope = dir.rhs.to_f64();
+    let mut breakpoints = Vec::new();
+    for &j in dir.dirty_vars() {
+        let c = dir.coeff(j).to_f64();
+        if c == 0.0 {
+            continue;
+        }
+        match rc_fixed_set.get(j.0 as usize).copied().flatten() {
+            Some(true) => slope -= c,
+            Some(false) => {}
+            None => {
+                let moved: f64 = vars.iter().filter(|v| v.0 == j).map(|v| v.1).sum();
+                let s = rc.rc_signed(j).to_f64() + moved;
+                let budget = if c > 0.0 {
+                    (-s).max(0.0)
+                } else {
+                    slope -= c;
+                    s.max(0.0)
+                };
+                breakpoints.push((budget / c.abs(), c.abs()));
+            }
+        }
+    }
+    breakpoints.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut k, mut gain) = (0.0, 0.0);
+    for (at, drop) in breakpoints {
+        if slope <= 0.0 || k >= cap {
+            return gain;
+        }
+        let next = at.min(cap);
+        gain += slope * (next - k);
+        k = next;
+        slope -= drop;
+    }
+    if slope > 0.0 && k < cap {
+        gain += slope * (cap - k);
+    }
+    gain
 }
 
 impl Direction {
@@ -1347,6 +1456,10 @@ pub(crate) fn analyze_conflict_with_buffers(
         return ConflictAnalysisResult::Abort;
     }
     let score_first = buffers.score_candidate(dir, rc, rc_fixed_set, ticks);
+    #[cfg(debug_assertions)]
+    buffers
+        .splits
+        .assert_shares_lose_no_gain(dir, rc, rc_fixed_set);
     if score_first.is_some() {
         crate::trace_scope!("ca_snapshot");
         buffers.snapshot.copy_from_active(dir);
@@ -1745,7 +1858,12 @@ pub(crate) fn analyze_conflict_with_buffers(
         if buffers.splits.apply(dir).is_err() {
             return ConflictAnalysisResult::Abort;
         }
-        buffers.score_candidate(dir, rc, rc_fixed_set, ticks)
+        let score = buffers.score_candidate(dir, rc, rc_fixed_set, ticks);
+        #[cfg(debug_assertions)]
+        buffers
+            .splits
+            .assert_shares_lose_no_gain(dir, rc, rc_fixed_set);
+        score
     } else {
         None
     };

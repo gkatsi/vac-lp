@@ -475,9 +475,11 @@ V. **Virtual-bound literals** as columns with their two defining rows,
    left unresolved are those whose bounds all have a reason, lost conflicts
    stay 0, the debug soak is clean and VeriPB accepts the moved instances.
    Bounds move both ways and are not the criterion, so pricing is checked
-   apart from them: a step whose direction reads the bound of a priced slack
-   is no shorter than the step on row `i` with the multiplier moved back
-   (a debug assertion during the soak). With cuts off nothing changes.
+   apart from them: a direction that reads the bound of a priced slack gains
+   at least what it gains on row `i` with the multiplier moved back (a debug
+   assertion during the soak). The gain is compared, not the step's length:
+   where `ℓ`'s reduced cost runs out, the shared step ends earlier and can
+   gain more. With cuts off nothing changes.
    In two steps:
 
    V1. **The literal, unpriced.** `--slack-literals`
@@ -594,8 +596,19 @@ V. **Virtual-bound literals** as columns with their two defining rows,
       `LEARN_STALL_ROWS` (cuts.rs) stops the learning for now; it is removed
       or made an assertion failure before the branch is merged, once the
       cause is understood.
+      The acceptance assertion (2026-11-18,
+      `Splits::assert_shares_lose_no_gain`): each scored candidate with
+      shares gains at least what it gains unshared with the multipliers
+      moved back, up to the rounding of the share. It found that a share
+      had 12 to 22 significant bits instead of 30, because
+      `Dyadic::checked_div_toward_zero` limited its shift for a long
+      divisor; that cost up to 7.5·10^-5 of a step's gain and is fixed. The
+      debug soak (both backends, seed 21, 300 s, 88394 runs) and seven PB25
+      instances at 3·10^8 ticks hold it; halving the shares makes it fail.
+      Those instances still leave entries unresolved under a virtual bound
+      (36 of 46 on PB06-s3-3-3-1pb), which stage V does not accept.
       Not yet done: the step through (B), the Farkas oracle's
-      directions (not shared), the acceptance debug assertion, and
+      directions (not shared), and
       calibrating `SLACK_LITERAL_PRICE_ALPHA`, `SLACK_LITERAL_TOUCH_ALPHA`
       and `SLACK_SPLIT_ALPHA`.
 

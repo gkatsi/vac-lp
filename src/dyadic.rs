@@ -215,7 +215,8 @@ impl Dyadic {
         // |self.base| / |rhs.base| has about len(self) - len(rhs) bits; shift
         // the dividend so that the integer quotient has `bits` of them.
         let len = |b: i64| 64 - b.unsigned_abs().leading_zeros() as i32;
-        let shift = (bits as i32 + len(rhs.base) - len(self.base)).clamp(0, 62);
+        // The dividend is widened in an `i128`, so a long divisor keeps `bits`.
+        let shift = (bits as i32 + len(rhs.base) - len(self.base)).clamp(0, 126 - len(self.base));
         let num = (self.base as i128) << shift;
         // Integer division truncates toward zero.
         let q = i64::try_from(num / rhs.base as i128).ok()?;
@@ -234,7 +235,8 @@ impl Dyadic {
             return None;
         }
         let len = |b: i64| 64 - b.unsigned_abs().leading_zeros() as i32;
-        let shift = (bits as i32 + len(rhs.base) - len(self.base)).clamp(0, 62);
+        // The dividend is widened in an `i128`, so a long divisor keeps `bits`.
+        let shift = (bits as i32 + len(rhs.base) - len(self.base)).clamp(0, 126 - len(self.base));
         let num = (self.base as i128) << shift;
         let den = rhs.base as i128;
         let mut q = num / den;
@@ -615,5 +617,21 @@ impl Ord for Dyadic {
 impl PartialOrd for Dyadic {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+#[cfg(test)]
+mod rounded_division_tests {
+    use super::Dyadic;
+
+    #[test]
+    fn a_long_divisor_keeps_the_bits_asked_for() {
+        let one_eighth = Dyadic::from_parts(1, -3).unwrap();
+        // Just above 1/4, in 51 significant bits.
+        let divisor = Dyadic::from_parts((1 << 50) + 3, -52).unwrap();
+        let below = one_eighth.checked_div_toward_zero(divisor, 30).unwrap();
+        let above = one_eighth.checked_div_away_from_zero(divisor, 30).unwrap();
+        assert!(below.to_f64() < 0.5 && 0.5 - below.to_f64() < 1e-8);
+        assert_eq!(above.to_f64(), 0.5);
     }
 }
