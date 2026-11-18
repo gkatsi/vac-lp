@@ -2030,10 +2030,10 @@ fn main() {
                         stats.cut_unresolved_virtual,
                         stats.cut_literal_substitutions
                     );
-                    if stats.cut_slack_expansions > 0 {
+                    if stats.cut_slack_expansions + stats.cut_slack_reductions > 0 {
                         println!(
-                            "Cut reasons: {} slack terms replaced by their definitions",
-                            stats.cut_slack_expansions
+                            "Cut reasons: {} slack terms replaced by their definitions, {} cancelled with the reasons of their bounds",
+                            stats.cut_slack_expansions, stats.cut_slack_reductions
                         );
                     }
                 }
@@ -2391,8 +2391,10 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.cut_unresolved_virtual
         ),
         format!(
-            "\"cut_literal_substitutions\":{},\"cut_slack_expansions\":{}",
-            ctx.stats.cut_literal_substitutions, ctx.stats.cut_slack_expansions
+            "\"cut_literal_substitutions\":{},\"cut_slack_expansions\":{},\"cut_slack_reductions\":{}",
+            ctx.stats.cut_literal_substitutions,
+            ctx.stats.cut_slack_expansions,
+            ctx.stats.cut_slack_reductions
         ),
         format!("\"literals_priced\":{}", ctx.stats.literals_priced),
         format!(

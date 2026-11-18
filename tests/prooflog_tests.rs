@@ -1729,18 +1729,13 @@ impl vac_lp::cuts::ProofTracer for ColumnRecorder {
     }
 }
 
-/// `--slack-literals`: a reason that the division by the pivot's coefficient
-/// would stop propagating, because of a slack term bounded by the literals of
-/// its own row, has that term replaced by the slack's definition. The bound
-/// stays below the enumerated optimum and the proof checks.
-#[test]
-fn slack_terms_are_expanded_and_proved() {
-    let obj = [2, -1, 4, 7, 8, 5, 2, 6, 5];
-    let rows: [(&[(usize, i64)], i64); 3] = [
-        (&[(0, 4), (1, -2), (2, -5), (4, -5), (5, 5)], 1),
-        (&[(0, 2), (2, -5), (6, 3), (7, -1)], 1),
-        (&[(5, 5), (6, 1), (7, 6), (8, 2)], 8),
-    ];
+/// Solve a small model with `--slack-literals --cut-mode always`, check the
+/// bound against the enumerated optimum and the proof with VeriPB, and return
+/// the statistics.
+fn solve_with_slack_literals(
+    obj: &[i64],
+    rows: &[(&[(usize, i64)], i64)],
+) -> vac_lp::solver::SolveStats {
     let optimum = (0u32..1 << obj.len())
         .filter(|m| {
             let at = |j: usize| i64::from(m >> j & 1);
@@ -1758,18 +1753,49 @@ fn slack_terms_are_expanded_and_proved() {
     let x: Vec<_> = obj.iter().map(|&c| s.add_variable(c).unwrap()).collect();
     for (t, b) in rows {
         let row: Vec<_> = t.iter().map(|&(j, a)| (x[j], a)).collect();
-        s.add_constraint(&row, b, false).unwrap();
+        s.add_constraint(&row, *b, false).unwrap();
     }
     s.set_cut_mode(CutMode::Always);
     s.set_slack_literals(true);
     s.set_collect_certificate(true);
     s.solve();
-    assert!(s.stats().cut_slack_expansions >= 1, "a term is expanded");
     assert!(s.lower_bound() <= r(optimum), "below the optimum");
     let (opb, pbp, _) = write_proof(&s);
     if let Some(ok) = run_veripb(&opb, &pbp) {
         assert!(ok, "veripb must verify the proof:\n{pbp}");
     }
+    s.stats()
+}
+
+/// A reason that the division by the pivot's coefficient would stop
+/// propagating, because of a slack term bounded by the literals of its own
+/// row, has that term replaced by the slack's definition.
+#[test]
+fn slack_terms_are_expanded_and_proved() {
+    let stats = solve_with_slack_literals(
+        &[2, -1, 4, 7, 8, 5, 2, 6, 5],
+        &[
+            (&[(0, 4), (1, -2), (2, -5), (4, -5), (5, 5)], 1),
+            (&[(0, 2), (2, -5), (6, 3), (7, -1)], 1),
+            (&[(5, 5), (6, 1), (7, 6), (8, 2)], 8),
+        ],
+    );
+    assert!(stats.cut_slack_expansions >= 1, "a term is expanded");
+}
+
+/// The same, for a term whose bound a learned row pushed: it is cancelled
+/// with that row, divided by the slack's coefficient.
+#[test]
+fn slack_terms_are_reduced_and_proved() {
+    let stats = solve_with_slack_literals(
+        &[9, 0, 9, 2, 8, 5],
+        &[
+            (&[(0, 2), (5, 3)], 2),
+            (&[(1, -3), (2, -4), (4, 5), (5, 4)], -1),
+            (&[(0, 4), (1, 3), (2, 4), (4, 6)], 8),
+        ],
+    );
+    assert!(stats.cut_slack_reductions >= 1, "a term is reduced");
 }
 
 /// `--slack-literals`: a reason's term on a slack under a virtual bound,

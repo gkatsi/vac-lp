@@ -450,6 +450,21 @@ impl Trail {
         value
     }
 
+    /// The last bound pushed on row `row`'s slack on that side before trail
+    /// position `end`, with its reason. O(slack bounds pushed).
+    pub fn slack_bound_entry_before(
+        &self,
+        row: ConstraintId,
+        lower: bool,
+        end: usize,
+    ) -> Option<(i64, &Reason)> {
+        self.bounds
+            .iter()
+            .rev()
+            .find(|x| (x.pos as usize) < end && x.bound.row == row && x.bound.lower == lower)
+            .map(|x| (x.bound.value, &x.reason))
+    }
+
     /// Whether any slack bound is on the trail.
     #[inline]
     pub fn has_slack_bounds(&self) -> bool {

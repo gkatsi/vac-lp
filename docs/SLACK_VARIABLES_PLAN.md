@@ -483,9 +483,8 @@ V. **Virtual-bound literals** as columns with their two defining rows,
    A reason that still loses its pivot is prepared a third time, with each
    term the division would weaken and whose bound its own row's literals
    imply replaced by the slack's definition (`expand_slack_terms`;
-   NOTEBOOK.md, "Expanding slack terms in reasons"). What then stays
-   unresolved has not been classified again; terms under a pushed bound are
-   among it.
+   NOTEBOOK.md, "Expanding slack terms in reasons"). Terms under a
+   pushed bound are handled by the reduction of stage F2.
    In two steps:
 
    V1. **The literal, unpriced.** `--slack-literals`
@@ -640,6 +639,9 @@ F1. **Row `i` pushes its slack's bounds**, for slacks that occur in a learned
 F2. **The reduction** for bounds with a reason. Accepted when no entry is left
    unresolved except past a limit, with the checks of stage V. It matters on
    Grid and DBN.
+   Implemented (`reduce_slack_terms`; NOTEBOOK.md, "Cancelling slack terms with
+   the reasons of their bounds"), not yet accepted: 69 entries stay unresolved
+   on the 923-instance corpus and have not been classified.
 
 G. **Slack columns**: the single form of "The LP with slack columns". The two
    copies and the family go. `le_allowance` and "allowance" are renamed to the

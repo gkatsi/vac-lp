@@ -944,6 +944,7 @@ struct PreparationMark {
     log_len: usize,
     literal_substitutions: u64,
     slack_expansions: u64,
+    slack_reductions: u64,
     rounded: bool,
     learned_reasons: u64,
 }
@@ -1326,6 +1327,11 @@ pub(crate) struct CutBuffers {
     /// Reason terms on a slack replaced by the slack's definition, over all
     /// analyses.
     pub(crate) slack_expansions: u64,
+    /// Reason terms on a slack cancelled with the reason of the slack's
+    /// bound, over all analyses.
+    pub(crate) slack_reductions: u64,
+    /// The reasons set aside while the reason of a slack bound is prepared.
+    reduction_pool: Vec<SetAsideReason>,
     /// Where each literal of the reason being expanded is in `lits`; `u32::MAX`
     /// outside [`expand_slack_terms`].
     reason_at: Vec<u32>,
@@ -1780,6 +1786,7 @@ impl CutBuffers {
             log_len: self.log_len,
             literal_substitutions: self.literal_substitutions,
             slack_expansions: self.slack_expansions,
+            slack_reductions: self.slack_reductions,
             rounded: self.rounded,
             learned_reasons: self.learned_reasons,
         }
@@ -1795,8 +1802,35 @@ impl CutBuffers {
         self.log_len = mark.log_len;
         self.literal_substitutions = mark.literal_substitutions;
         self.slack_expansions = mark.slack_expansions;
+        self.slack_reductions = mark.slack_reductions;
         self.rounded = mark.rounded;
         self.learned_reasons = mark.learned_reasons;
+    }
+
+    /// Add `w` of literal `k` (`~k` when `neg`) to the indexed reason.
+    /// `u·ℓ + w·~ℓ = min(u, w) + (u − min)·ℓ + (w − min)·~ℓ`.
+    fn merge_reason_literal(&mut self, k: VarId, neg: bool, w: i128, b: &mut i128) -> Option<()> {
+        let at = self
+            .reason_at
+            .get(k.0 as usize)
+            .copied()
+            .unwrap_or(u32::MAX);
+        if at == u32::MAX {
+            self.index_reason_literal(k, self.lits.len() as u32);
+            self.lits.push((k, neg, w));
+            return Some(());
+        }
+        let lit = &mut self.lits[at as usize];
+        if lit.1 == neg {
+            lit.2 = bounded(lit.2 + w)?;
+        } else {
+            *b = bounded(*b - lit.2.min(w))?;
+            if w > lit.2 {
+                lit.1 = neg;
+            }
+            lit.2 = (lit.2 - w).abs();
+        }
+        Some(())
     }
 
     /// Record that literal `j` of the reason is at `at` in `lits`.
@@ -2739,23 +2773,7 @@ fn expand_slack_terms_indexed(
             if neg {
                 *b = bounded(*b + w)?;
             }
-            let at = buf.reason_at.get(k.0 as usize).copied().unwrap_or(u32::MAX);
-            if at == u32::MAX {
-                buf.index_reason_literal(k, buf.lits.len() as u32);
-                buf.lits.push((k, neg, w));
-                continue;
-            }
-            let lit = &mut buf.lits[at as usize];
-            if lit.1 == neg {
-                lit.2 = bounded(lit.2 + w)?;
-            } else {
-                // `u·ℓ + w·~ℓ = min(u, w) + (u − min)·ℓ + (w − min)·~ℓ`.
-                *b = bounded(*b - lit.2.min(w))?;
-                if w > lit.2 {
-                    lit.1 = neg;
-                }
-                lit.2 = (lit.2 - w).abs();
-            }
+            buf.merge_reason_literal(k, neg, w, b)?;
         }
         let times = i64::try_from(c).ok()?;
         step.extra.push((
@@ -2765,6 +2783,252 @@ fn expand_slack_terms_indexed(
         ));
         buf.slack_expansions += 1;
         buf.rslacks.swap_remove(i);
+    }
+    Some(())
+}
+
+/// How deep [`reduce_slack_terms`] follows a reason of a slack bound that
+/// needs a reduction of its own.
+const REDUCTION_DEPTH: u32 = 8;
+/// The most terms cancelled in one reason, and the most literals a reason
+/// reaches through them, past which the entry is left unresolved.
+const REDUCTIONS_PER_REASON: u32 = 64;
+const REDUCED_REASON_LITERALS: usize = 1 << 12;
+
+/// A reason held while the reason of one of its slack bounds is prepared.
+type SetAsideReason = (Vec<(VarId, bool, i128)>, Vec<ReasonSlack>);
+
+/// Cancel each term of the reason that the division by the pivot's
+/// coefficient would weaken and whose bound is on the trail, with the reason
+/// `Q` of that bound. `Q` is prepared with the slack as its pivot, so that it
+/// holds the slack with coefficient 1 and implies exactly that bound, and `c`
+/// times it is added for the term `c·ŝ`: the sum implies what the reason did,
+/// without the term (`docs/SLACK_VARIABLES_PLAN.md`, "The reduction, for a
+/// bound with a reason"). Terms `Q` brings are treated in turn; their bounds
+/// are earlier on the trail, so this ends. `None` when the pivot is lost, a
+/// value overflows or the reason outgrows the limits.
+#[allow(clippy::too_many_arguments)]
+fn reduce_slack_terms(
+    pivot: Pivot,
+    end: usize,
+    depth: u32,
+    rules: Rules,
+    groups: Option<&Propagators>,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    step: &mut DerivationStep<CutRow>,
+    b: &mut i128,
+    read: &mut u64,
+) -> Option<()> {
+    let Some(groups) = groups else {
+        return Some(());
+    };
+    let (mut i, mut reductions) = (0, 0);
+    while i < buf.rslacks.len() {
+        let r = buf.rslacks[i];
+        let p = pivot_weight(pivot, buf)?;
+        let pivot_term =
+            matches!(pivot, Pivot::Slack(t, lower, _) if t == r.row && r.complement != lower);
+        let rem = r.coeff % p;
+        if pivot_term
+            || r.virtual_max
+            || rem == 0
+            || (rem * (r.bound - r.max)).min((p - rem) * r.max) == 0
+        {
+            i += 1;
+            continue;
+        }
+        let lower = r.complement;
+        let Some((
+            value,
+            &Reason::Propagated {
+                constraint: q,
+                kind: PropagationKind::Family { family, .. },
+                antecedent_end,
+            },
+        )) = ctx.trail.slack_bound_entry_before(r.row, lower, end)
+        else {
+            i += 1;
+            continue;
+        };
+        let at_bound = i128::from(value);
+        let held = if lower { r.bound - at_bound } else { at_bound };
+        let Some(form) = groups.slack_form(family, q).filter(|_| held == r.max) else {
+            i += 1;
+            continue;
+        };
+        reductions += 1;
+        if reductions > REDUCTIONS_PER_REASON {
+            return None;
+        }
+        let bound_pivot = Pivot::Slack(r.row, lower, at_bound);
+        let args = (
+            bound_pivot,
+            q,
+            ReasonInput::Form(form),
+            antecedent_end,
+            1,
+            rules,
+        );
+        // Set this reason aside: preparing `Q` uses the same buffers.
+        let (mut lits, mut rslacks) = buf.reduction_pool.pop().unwrap_or_default();
+        std::mem::swap(&mut buf.lits, &mut lits);
+        std::mem::swap(&mut buf.rslacks, &mut rslacks);
+        let mark = buf.preparation_mark();
+        let mut prepared =
+            prepare_reason_once(args, SlackTerms::Kept, groups_of(groups), ctx, buf, read);
+        if depth > 0 && !matches!(prepared, Some(Some(_))) {
+            buf.undo_preparation(&mark);
+            prepared = prepare_reason_once(
+                args,
+                SlackTerms::Reduced(depth - 1),
+                groups_of(groups),
+                ctx,
+                buf,
+                read,
+            );
+        }
+        std::mem::swap(&mut buf.lits, &mut lits);
+        std::mem::swap(&mut buf.rslacks, &mut rslacks);
+        let merged = match prepared {
+            Some(Some(reason)) => {
+                add_bound_reason(&r, i, reason, &lits, &rslacks, end, ctx, buf, step, b, read)
+            }
+            _ => {
+                buf.undo_preparation(&mark);
+                Some(false)
+            }
+        };
+        lits.clear();
+        rslacks.clear();
+        buf.reduction_pool.push((lits, rslacks));
+        if merged? {
+            // The terms moved: read them again.
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+    Some(())
+}
+
+fn groups_of(groups: &Propagators) -> Option<&Propagators> {
+    Some(groups)
+}
+
+/// Add `r.coeff` times the prepared reason of `r`'s bound, in `lits` and
+/// `rslacks`, to the reason, cancelling term `i`, which is `r`. `Some(false)`
+/// when the bound's reason does not hold the slack with coefficient 1.
+#[allow(clippy::too_many_arguments)]
+fn add_bound_reason(
+    r: &ReasonSlack,
+    i: usize,
+    reason: Prepared,
+    lits: &[(VarId, bool, i128)],
+    rslacks: &[ReasonSlack],
+    end: usize,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    step: &mut DerivationStep<CutRow>,
+    b: &mut i128,
+    read: &mut u64,
+) -> Option<bool> {
+    let opposite = |t: &ReasonSlack| t.row == r.row && t.complement != r.complement;
+    if rslacks.iter().find(|t| opposite(t)).map(|t| t.coeff) != Some(1) {
+        return Some(false);
+    }
+    if buf.lits.len() + lits.len() > REDUCED_REASON_LITERALS {
+        return None;
+    }
+    let c = r.coeff;
+    let row = match reason.step {
+        Some(bound_step) => {
+            let at = buf.log_len;
+            buf.log_len += 1;
+            let derivation = Derivation {
+                steps: vec![bound_step],
+                ..Derivation::default()
+            };
+            buf.new_defs.push(((None, Some(derivation)), None));
+            CutRow::Learned(at)
+        }
+        None => CutRow::Learned(0),
+    };
+    step.extra.push((row, false, i64::try_from(c).ok()?));
+    // `c·ŝ + c·(U − ŝ) = c·U`.
+    *b = bounded(*b + c.checked_mul(reason.degree)? - c.checked_mul(r.bound)?)?;
+    buf.rslacks.swap_remove(i);
+    *read += (lits.len() + rslacks.len() + buf.lits.len()) as u64;
+    let merged = add_reason_literals(c, lits, buf, b);
+    for at in 0..buf.lits.len() {
+        let j = buf.lits[at].0;
+        if let Some(slot) = buf.reason_at.get_mut(j.0 as usize) {
+            *slot = u32::MAX;
+        }
+    }
+    merged?;
+    buf.lits.retain(|&(_, _, w)| w != 0);
+    for t in rslacks.iter().filter(|t| !opposite(t)) {
+        let g = c.checked_mul(t.coeff)?;
+        add_reason_slack(t, g, end, ctx, buf, b, read)?;
+    }
+    buf.slack_reductions += 1;
+    Some(true)
+}
+
+/// Add `c` times `lits` to the literals of the reason.
+fn add_reason_literals(
+    c: i128,
+    lits: &[(VarId, bool, i128)],
+    buf: &mut CutBuffers,
+    b: &mut i128,
+) -> Option<()> {
+    for at in 0..buf.lits.len() {
+        buf.index_reason_literal(buf.lits[at].0, at as u32);
+    }
+    for &(k, neg, w) in lits {
+        buf.merge_reason_literal(k, neg, bounded(c.checked_mul(w)?)?, b)?;
+    }
+    Some(())
+}
+
+/// Add `g` of the slack term `t` to the reason's terms, its range read before
+/// `end`, where this reason stands. Two terms on the two sides of a slack
+/// cancel: `u·ŝ + w·(U − ŝ) = min(u, w)·U + …`.
+fn add_reason_slack(
+    t: &ReasonSlack,
+    g: i128,
+    end: usize,
+    ctx: &CutContext<'_>,
+    buf: &mut CutBuffers,
+    b: &mut i128,
+    read: &mut u64,
+) -> Option<()> {
+    let (lb, ub, virtual_ub) = slack_range_before(ctx, t.row, t.bound, end, read);
+    let term = |complement: bool, coeff: i128| ReasonSlack {
+        complement,
+        coeff,
+        max: if complement { t.bound - lb } else { ub },
+        virtual_max: !complement && virtual_ub,
+        ..*t
+    };
+    let Some(at) = buf.rslacks.iter().position(|s| s.row == t.row) else {
+        buf.rslacks.push(term(t.complement, g));
+        return Some(());
+    };
+    let held = buf.rslacks[at];
+    if held.complement == t.complement {
+        buf.rslacks[at].coeff = bounded(held.coeff + g)?;
+        return Some(());
+    }
+    let common = held.coeff.min(g);
+    *b = bounded(*b - common.checked_mul(t.bound)?)?;
+    if held.coeff == g {
+        buf.rslacks.swap_remove(at);
+    } else if g > held.coeff {
+        buf.rslacks[at] = term(t.complement, g - common);
+    } else {
+        buf.rslacks[at].coeff = held.coeff - common;
     }
     Some(())
 }
@@ -2794,6 +3058,9 @@ enum SlackTerms {
     Literals,
     /// Also, those at the bound their row's literals imply are expanded.
     Expanded,
+    /// Also, those at a bound on the trail are cancelled with its reason,
+    /// following reasons that need the same to the given depth.
+    Reduced(u32),
 }
 
 /// Where [`prepare_reason`] reads the reason.
@@ -2823,8 +3090,9 @@ enum ReasonInput<'a> {
 /// prepared again with those terms replaced by literals
 /// ([`crate::slack_literals`]). If the reason still loses the pivot, it is
 /// prepared once more with the terms bounded by their own row's literals
-/// expanded ([`expand_slack_terms`]). What a failed preparation created is
-/// undone.
+/// expanded ([`expand_slack_terms`]), and then with the terms at a bound on
+/// the trail cancelled with that bound's reason ([`reduce_slack_terms`]). What
+/// a failed preparation created is undone.
 #[allow(clippy::too_many_arguments)]
 fn prepare_reason(
     pivot: Pivot,
@@ -2833,19 +3101,20 @@ fn prepare_reason(
     antecedent_end: u32,
     times: i128,
     rules: Rules,
+    groups: Option<&Propagators>,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
     read: &mut u64,
 ) -> Option<Option<Prepared>> {
     let args = (pivot, e, input, antecedent_end, times, rules);
-    let first = prepare_reason_once(args, SlackTerms::Kept, ctx, buf, read)?;
+    let first = prepare_reason_once(args, SlackTerms::Kept, groups, ctx, buf, read)?;
     if first.is_some() {
         return Some(first);
     }
     if ctx.literals.is_some() {
         if buf.virtual_left {
             let mark = buf.preparation_mark();
-            match prepare_reason_once(args, SlackTerms::Literals, ctx, buf, read) {
+            match prepare_reason_once(args, SlackTerms::Literals, groups, ctx, buf, read) {
                 Some(Some(prepared)) => return Some(Some(prepared)),
                 again => {
                     buf.undo_preparation(&mark);
@@ -2856,13 +3125,13 @@ fn prepare_reason(
             }
         }
         let virtual_left = buf.virtual_left;
-        let mark = buf.preparation_mark();
-        if let Some(Some(prepared)) =
-            prepare_reason_once(args, SlackTerms::Expanded, ctx, buf, read)
-        {
-            return Some(Some(prepared));
+        for terms in [SlackTerms::Expanded, SlackTerms::Reduced(REDUCTION_DEPTH)] {
+            let mark = buf.preparation_mark();
+            if let Some(Some(prepared)) = prepare_reason_once(args, terms, groups, ctx, buf, read) {
+                return Some(Some(prepared));
+            }
+            buf.undo_preparation(&mark);
         }
-        buf.undo_preparation(&mark);
         buf.virtual_left = virtual_left;
     }
     buf.unresolved += 1;
@@ -2882,6 +3151,7 @@ fn prepare_reason_once(
         Rules,
     ),
     terms: SlackTerms,
+    groups: Option<&Propagators>,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
     read: &mut u64,
@@ -3002,9 +3272,14 @@ fn prepare_reason_once(
     }
     let substitute = terms != SlackTerms::Kept;
     substitute_literals(pivot, end, substitute, ctx, buf, &mut step, &mut b, read)?;
-    let expansions = buf.slack_expansions;
-    if terms == SlackTerms::Expanded {
+    let rewrites = buf.slack_expansions + buf.slack_reductions;
+    if matches!(terms, SlackTerms::Expanded | SlackTerms::Reduced(_)) {
         expand_slack_terms(pivot, end, ctx, buf, &mut step, &mut b, read)?;
+    }
+    if let SlackTerms::Reduced(depth) = terms {
+        reduce_slack_terms(
+            pivot, end, depth, rules, groups, ctx, buf, &mut step, &mut b, read,
+        )?;
     }
     // Saturate the reason as it stands.
     if rules.saturate {
@@ -3053,9 +3328,10 @@ fn prepare_reason_once(
     // Weaken the literals the division would round up and that were not
     // false when `e` propagated: dividing then keeps the reason propagating.
     let before = |k: VarId| fixed_before(ctx, k, end);
-    // An expansion can change the pivot's own coefficient, so what it gives
-    // is checked as well.
-    let slack_terms = !buf.rslacks.is_empty() || buf.slack_expansions != expansions;
+    // Rewriting a term can change the pivot's own coefficient, so what it
+    // gives is checked as well.
+    let slack_terms =
+        !buf.rslacks.is_empty() || buf.slack_expansions + buf.slack_reductions != rewrites;
     let mut i = 0;
     while i < buf.lits.len() {
         let (k, neg, w) = buf.lits[i];
@@ -3255,8 +3531,10 @@ fn resolve_entry(
         }
     }
     let mut against_resolvent = false;
-    let input = match (r.source, groups) {
-        (Source::Explained(family, rule, data), Some(groups)) => {
+    let mut groups = groups;
+    let input = match r.source {
+        Source::Explained(family, rule, data) => {
+            let groups = groups.as_deref_mut()?;
             let Pivot::Lit(j, _) = r.pivot else {
                 return None;
             };
@@ -3290,11 +3568,8 @@ fn resolve_entry(
             }
             ReasonInput::Sum
         }
-        (Source::Form(family), Some(groups)) => {
-            ReasonInput::Form(groups.slack_form(family, r.row)?)
-        }
-        (Source::Row, _) => ReasonInput::Row,
-        _ => return None,
+        Source::Form(family) => ReasonInput::Form(groups.as_deref()?.slack_form(family, r.row)?),
+        Source::Row => ReasonInput::Row,
     };
     if against_resolvent {
         return resolve_against_resolvent(&r, rules, ctx, buf, read);
@@ -3306,6 +3581,7 @@ fn resolve_entry(
         r.antecedent_end,
         m,
         rules,
+        groups.as_deref(),
         ctx,
         buf,
         read,
@@ -3357,6 +3633,7 @@ fn resolve_against_resolvent(
         r.antecedent_end,
         m,
         rules,
+        None,
         ctx,
         buf,
         read,

@@ -1401,9 +1401,14 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   `r·(U − max) <= (p − r)·max` for a remainder `r` and the most `max` the
   slack could be, and rounded up by the division otherwise. Unlike a literal's,
   neither choice is free when the trail bounds the slack strictly inside its
-  range, and either can leave the divided reason no longer forcing its pivot;
-  that entry is then left unresolved, the resolvent unchanged, and the walk
-  goes on. Saturation reads a
+  range, and either can leave the divided reason no longer forcing its pivot.
+  With `--slack-literals` such a reason is prepared again: with terms under a
+  virtual bound replaced by literals, then with terms bounded by their own
+  row's literals replaced by the slack's definition, then with terms under a
+  bound on the trail cancelled with that bound's reason, itself prepared with
+  the slack as pivot so that the slack has coefficient 1. An entry that still
+  fails is left unresolved, the resolvent unchanged, and the walk goes on.
+  Saturation reads a
   negative slack coefficient `g` as `|g|·(U − s)`, so it caps it at the degree
   as it caps a negated literal.
 

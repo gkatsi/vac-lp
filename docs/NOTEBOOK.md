@@ -12037,3 +12037,62 @@ are gone, and the total rises: a 12-instance sample had suggested a fall (458 to
 368), the corpus does not. The rise is in terms under a pushed bound. VeriPB
 accepted all 300277 proofs of the sweep; two runs spent their budget in a later
 solve (dyadic seed 110 #75285, rational seed 119 #41767), not diagnosed.
+
+## Cancelling slack terms with the reasons of their bounds (2026-11-18) — retained
+
+Of 454 unresolved entries classified on 12 instances, each had exactly one term
+the division weakened, and 79 % of them had a lower bound pushed by a learned
+row's slack form. `reduce_slack_terms` is a fourth preparation of such a reason
+(stage F2 of `SLACK_VARIABLES_PLAN.md`): the reason `Q` of the bound is prepared
+with the slack as its pivot, which gives it coefficient 1, and `c` times it is
+added for the term `c·ŝ`. Terms `Q` brings are treated the same way, to depth 8,
+at most 64 cancellations and 4096 literals per reason; none of these limits was
+varied.
+
+`--slack-literals --cut-mode always`, 3·10^10 ticks, 923 instances
+(`experiments/2026-11-18-slack-reduction`, job 3426251; the middle column is the
+run of the previous entry):
+
+| | 96300abb | forms first | + reduction |
+|---|---:|---:|---:|
+| reasons unresolved | 1265 | 1918 | 69 |
+| under a virtual bound | 348 | 4 | 10 |
+| instances with any | 92 | 93 | 21 |
+| terms cancelled | 0 | 0 | 1109 |
+| ticks | 8.80·10^11 | 8.49·10^11 | 8.55·10^11 |
+| stopped by the tick budget | 10 | 10 | 11 |
+| learning stopped by the guard | 17 | 15 | 15 |
+
+Bounds against forms first: 835 equal, 49 up, 39 down (z = 1.07). Against
+96300abb: 785 equal, 76 up, 62 down (z = 1.19). On a 12-instance sample more went
+down than up (6 to 3); the corpus does not bear that out. No queue seeds were run,
+so the largest single changes (−14.7 %, +7.8 %) are not read as effects. Time
+against 96300abb, same job, 202 instances of at least 1 s: geometric mean ratio
+0.88, median 0.93, total 3149 s to 2808 s. A few instances cost far more ticks (5×
+on `PB25-Charlotte-06-2_c24`, 3.8× on a `dalculus` instance).
+
+Proofs: 300592 checked in the sweep, none rejected, none left unchecked, with
+161541 reductions. One budget spent in a later solve (rational seed 119 #41767).
+The sweep's solves stopped by the learning guard fell from 89 to 7.
+
+The 69 entries left have not been classified, so F2's acceptance criterion is not
+yet shown to hold.
+
+## Integer learning against main (2026-11-18)
+
+Branch at 96300abb against `main` at 90b519bd, 923 instances, 3·10^10 ticks, one
+node type, all configurations of an instance in one job
+(`experiments/2026-11-18-learning-vs-main`, job 3423692; before the two entries
+above).
+
+| | same | up | down | z | time ratio, geometric mean (≥ 1 s) |
+|---|---:|---:|---:|---:|---:|
+| no learning, branch vs main | 923 | 0 | 0 | 0 | 0.97 |
+| `always`, branch vs main | 801 | 66 | 56 | 0.91 | 0.90 |
+| `always` + literals vs main `always` | 777 | 69 | 77 | −0.66 | 1.07 |
+| literals vs none, on the branch | 785 | 63 | 75 | −1.02 | 1.19 |
+
+Literals do not yet pay on these corpora: 16 % more ticks than learning without
+them and no bound gain. Learning against no learning raises 404 bounds and lowers
+127, and 80 instances lose more than 1 %, mostly `PB06` and `PB24`; `main`'s
+learning shows the same (78).

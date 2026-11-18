@@ -549,6 +549,14 @@ merged it is removed or turned into an assertion failure, once it is
 understood why the analysis learns the progression (F2 is the candidate
 cause, not yet shown).
 
+With the reduction of F2, the solves of the sweep stopped by the guard fall from
+89 to 7 of 4·10^6 models, so F2 accounts for most of them. It does not account
+for all: 7 remain there, and on PB25 and MaxSAT 2024 the guard still engages on 5
+of 923 instances (`PB24-opm2-z7-s2`, `PB24-KE_610_007`, `PB11-opm2-z9-s14`, one
+`ParametricRBACMaintenance`, one `judgment-aggregation`), the first four running
+to the tick budget. Whether these are endless is not known, and the three table
+instances have not been rerun with F2.
+
 ### Memory on very large MaxSAT instances
 - **Status:** open.
 - **What:** 9 MSE18 instances with ≥ 17 M clauses run out of memory at

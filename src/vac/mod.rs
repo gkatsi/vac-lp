@@ -289,6 +289,9 @@ pub struct VacStats {
     pub cut_literal_substitutions: u64,
     /// Reason terms on a slack replaced by its definition (`--slack-literals`).
     pub cut_slack_expansions: u64,
+    /// Reason terms on a slack cancelled with the reason of the slack's bound
+    /// (`--slack-literals`).
+    pub cut_slack_reductions: u64,
     /// Literals on slacks priced when created, so that their reduced cost
     /// reaches theta; priced short of it (the row's multiplier was too
     /// small); and left unpriced (a lower literal of the slack is the one
@@ -2295,6 +2298,7 @@ pub fn vac_with_stats(
                 stats.cut_unresolved_virtual = cut_buffers.unresolved_virtual;
                 stats.cut_literal_substitutions = cut_buffers.literal_substitutions;
                 stats.cut_slack_expansions = cut_buffers.slack_expansions;
+                stats.cut_slack_reductions = cut_buffers.slack_reductions;
                 stats.cut_explained_prepared = cut_buffers.explained_prepared;
                 stats.cut_explained_unchanged = cut_buffers.explained_unchanged;
                 stats.cut_implicit_resolved = cut_buffers.implicit_resolved;
