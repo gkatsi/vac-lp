@@ -613,6 +613,10 @@ pub mod costs {
     /// After a step (`--slack-literals`), each row and column the step changed
     /// looked up for a slack with literals. α per entry. Uncalibrated.
     pub const SLACK_LITERAL_TOUCH_ALPHA: u64 = 1;
+    /// At the start of a solve (`--slack-literals`), each entry of a literal's
+    /// row (B) read for its coefficient, to give the literal its slack forms.
+    /// α per entry. Uncalibrated.
+    pub const SLACK_LITERAL_FORM_ALPHA: u64 = 1;
     /// Before an LP conflict analysis, each priced literal's share of its
     /// row's weight read from the two multipliers; and in the analysis, each
     /// weight on such a row shared with the literal's defining row. α per

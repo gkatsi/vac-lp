@@ -11888,3 +11888,44 @@ check): 0 failures in 71003 LP and 70566 clausal runs; with `--tables`,
 (730 → 2730 between 10^7 and 10^8 ticks) while the bound stays where it is,
 inside a single run, where the stall limit does not reach (OPEN_THREADS.md,
 "Endless learning in `--cut-mode always` on table models").
+
+## Linearizing slack literals (2026-11-18) — retained
+
+Each slack literal `ℓ = [s ≥ t]` now has the slack forms `s − t·ℓ ≥ 0` and
+`(U−t+1)·ℓ − s ≥ −(t−1)`, propagated on explicit bounds only, so a true literal
+under a virtual bound is a conflict rather than a contradiction nobody sees.
+Measured with `--slack-literals --cut-mode always`, 3·10^10 ticks, PB25 and MaxSAT
+2024 (923 instances), against cf93f36d (scripts and data:
+`experiments/2026-11-18-literal-linearization`):
+
+| | before | after |
+|---|---:|---:|
+| reasons unresolved under a virtual bound | 1697 | 432 |
+| reasons unresolved, all | 5554 | 5340 |
+| ticks | 9.14·10^11 | 8.88·10^11 |
+| stopped by the tick budget | 14 | 11 |
+
+Bounds: 780 equal, 64 up, 79 down (sign test z = −1.25), median change of those
+that moved −2.3·10^-5, mean +2.2·10^-3. **The change does what it was for and does
+not move the bound.** About 4900 unresolved reasons remain, none of them from a
+virtual bound: those are the larger target.
+
+Lesson: **do not read a corpus comparison's extremes as effects.** The largest
+losses (up to −10.6%) and gains (up to +24.7%) were rerun under 60 queue seeds with
+every pass varied. None differs (Mann-Whitney |z| ≤ 1.73; the largest gain, on
+`GolombRuler-a3v18-15_c18`, gives P(after beats before) = 0.507). With eight seeds,
+`network-7` seemed 6% lower; 300 seeds gave 0.490.
+
+The sweep with VeriPB (4·10^6 small models, 300278 proofs, none rejected) and the
+gain assertion found four defects, all fixed:
+
+- A literal fixed to 1 at the root kept taking shares of a step, which only cost
+  gain. Its slack is repriced before the pass.
+- Shares applied out of row order shortened a step when one literal's row (A) was
+  another priced literal's slack row.
+- A learned form read a blocked row's slack below 0, and forced what its reason,
+  read at 0, does not imply. The bound is now kept at 0.
+- A form's explanation divided exactly by a coefficient that is rarely a power of
+  2, which aborted LP analysis on the dyadic backend. It now rounds as row
+  resolution does; on a slack, so that the remainder is never positive, since a
+  positive one spends a multiplier that may be 0.

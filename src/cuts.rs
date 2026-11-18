@@ -2366,8 +2366,9 @@ fn value(ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
 /// wall. An implicit zero ([`ImplicitZeros`]) is placed with its first cause
 /// at 0, right after it, or on the trail if a propagator pushed it there
 /// first; `None` when `j` is not fixed. A literal on a slack that the slack's
-/// virtual bound makes false, off the trail or created by this analysis, is
-/// 0 below the wall, as a seed is: the bound holds for the whole level.
+/// virtual bound makes false, unless the trail has it true, or created by
+/// this analysis, is 0 below the wall, as a seed is: the bound holds for the
+/// whole level.
 #[inline]
 fn placed(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
     if ctx.is_new(j) {
@@ -2377,7 +2378,7 @@ fn placed(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
         return Some((None, v));
     }
     let on_trail = ctx.trail.position(j);
-    if on_trail.is_none() && ctx.virtually_false(j) {
+    if ctx.trail.value(j) != Some(true) && ctx.virtually_false(j) {
         return Some((None, false));
     }
     if ctx.implicit.is_none() {
@@ -2491,6 +2492,10 @@ fn resolvable(
             if c == 0 || (v && c > 0) || (!v && c < 0) {
                 return None;
             }
+            // False by the virtual bound, which has no reason: a seed.
+            if !v && ctx.virtually_false(j) {
+                return None;
+            }
             (Pivot::Lit(j, v), c, ctx.trail.reason(j))
         }
         Entry::Bound(bound) => {
@@ -2539,17 +2544,37 @@ fn resolvable(
     })
 }
 
-/// The terms of the reason in `buf.rslacks` on a slack under a virtual bound
-/// `u` that the division by the pivot's coefficient would round, other than
-/// the pivot's: with `substitute` (the trail position the reason reads up
-/// to), each `c·s` is replaced by `c·u +
-/// c·(U−u)·ℓ`, `ℓ = [s ≥ u+1]` false (adding `c` times the slack's
-/// definition `a·x − s ≥ b` and `c` times the literal's row (B)), where a
-/// literal can be had; otherwise kept, and `buf.virtual_left` set. `None` on
-/// overflow or when the pivot is not in the reason.
+/// The literal already assigned before trail position `end` that states the
+/// bound the reason reads `r` at, and the row linking the two: `[s ≥ max+1]`
+/// false with its row (B) for a term on `s`, `[s ≥ U−max]` true with its row
+/// (A) for a term on `U − s`.
+fn asserting_literal(ctx: &CutContext<'_>, r: &ReasonSlack, end: usize) -> Option<(VarId, CutRow)> {
+    let (t, holds, side) = if r.complement {
+        (r.bound - r.max, true, 0)
+    } else {
+        (r.max + 1, false, 1)
+    };
+    let l = ctx.literals?.get(r.row, i64::try_from(t).ok()?)?;
+    (fixed_before(ctx, l.var, end) && value(ctx, l.var) == Some(holds))
+        .then_some((l.var, CutRow::Row(l.rows[side])))
+}
+
+/// The terms of the reason in `buf.rslacks` that the division by the pivot's
+/// coefficient would round, other than the pivot's, on a slack under a
+/// virtual bound or at a bound a literal states. With `substitute`, each is
+/// replaced by what the literal's row gives: `c·s` by `c·u + c·(U−u)·ℓ`,
+/// `ℓ = [s ≥ u+1]` false (adding `c` times the slack's definition
+/// `a·x − s ≥ b` and `c` times row (B)), and `c·(U−s)` by
+/// `c·(U−v) + c·v·(1−ℓ)`, `ℓ = [s ≥ v]` true (adding `c` times
+/// `s − a·x ≥ −b` and `c` times row (A)). A term under a virtual bound may
+/// get a new literal. `buf.virtual_left` says, without `substitute`, that a
+/// term could be replaced, and with it, that one under a virtual bound was
+/// kept. `None` on overflow or when the pivot is not in the reason.
+#[allow(clippy::too_many_arguments)]
 fn substitute_literals(
     pivot: Pivot,
-    substitute: Option<usize>,
+    end: usize,
+    substitute: bool,
     ctx: &CutContext<'_>,
     buf: &mut CutBuffers,
     step: &mut DerivationStep<CutRow>,
@@ -2557,7 +2582,10 @@ fn substitute_literals(
     read: &mut u64,
 ) -> Option<()> {
     buf.virtual_left = false;
-    if !buf.rslacks.iter().any(|r| r.virtual_max) {
+    if ctx.literals.is_none() && !buf.rslacks.iter().any(|r| r.virtual_max) {
+        return Some(());
+    }
+    if buf.rslacks.is_empty() {
         return Some(());
     }
     let p = match pivot {
@@ -2577,17 +2605,25 @@ fn substitute_literals(
         let r = buf.rslacks[i];
         let pivot_term =
             matches!(pivot, Pivot::Slack(t, lower, _) if t == r.row && r.complement != lower);
-        if !r.virtual_max || r.complement || pivot_term || r.coeff % p == 0 {
+        let virtual_term = r.virtual_max && !r.complement;
+        let held = asserting_literal(ctx, &r, end);
+        if pivot_term || r.coeff % p == 0 || (!virtual_term && held.is_none()) {
             i += 1;
             continue;
         }
-        let literal =
-            substitute.and_then(|end| buf.slack_literal(ctx, r.row, r.max + 1, r.bound, end, read));
+        let literal = if !substitute {
+            None
+        } else if held.is_some() {
+            held
+        } else {
+            buf.slack_literal(ctx, r.row, r.max + 1, r.bound, end, read)
+        };
         // The literal joins the reason's term on it, if it has one with the
         // same sign; with the opposite, the term is kept.
         let at = literal.and_then(|(l, _)| buf.lits.iter().position(|&(k, ..)| k == l));
-        let Some((l, le_row)) = literal.filter(|_| at.is_none_or(|a| !buf.lits[a].1)) else {
-            buf.virtual_left = true;
+        let usable = literal.filter(|_| at.is_none_or(|a| buf.lits[a].1 == r.complement));
+        let Some((l, link)) = usable else {
+            buf.virtual_left |= !substitute || virtual_term;
             i += 1;
             continue;
         };
@@ -2595,12 +2631,12 @@ fn substitute_literals(
         *b = bounded(*b - r.coeff.checked_mul(r.max)?)?;
         match at {
             Some(a) => buf.lits[a].2 = bounded(buf.lits[a].2 + w)?,
-            None => buf.lits.push((l, false, w)),
+            None => buf.lits.push((l, r.complement, w)),
         }
         let c = i64::try_from(r.coeff).ok()?;
         step.extra
-            .push((CutBuffers::definition_row(r.bits, false), false, c));
-        step.extra.push((le_row, false, c));
+            .push((CutBuffers::definition_row(r.bits, r.complement), false, c));
+        step.extra.push((link, false, c));
         buf.literal_substitutions += 1;
         buf.rslacks.swap_remove(i);
     }
@@ -2799,8 +2835,7 @@ fn prepare_reason_once(
             }
         }
     }
-    let substitute = substitute.then_some(end);
-    substitute_literals(pivot, substitute, ctx, buf, &mut step, &mut b, read)?;
+    substitute_literals(pivot, end, substitute, ctx, buf, &mut step, &mut b, read)?;
     // Saturate the reason as it stands.
     if rules.saturate {
         if b <= 0 {
@@ -3420,6 +3455,7 @@ fn finish(buf: &mut CutBuffers, ctx: &CutContext<'_>, read: &mut u64) -> Option<
                 slacks,
                 rhs,
                 scale: row_divisor,
+                explicit_bounds_only: false,
             });
         }
     }

@@ -20,6 +20,7 @@ use crate::model::{ConstraintId, VarId};
 use crate::reduced_costs::ReducedCosts;
 #[allow(unused_imports)]
 use crate::scalar::{ActiveScalar, Scalar};
+use crate::slack_rows::SlackForm;
 use crate::sparse::ConstraintMatrix;
 
 /// One side of a literal's definition, and the value of the literal at
@@ -28,6 +29,32 @@ use crate::sparse::ConstraintMatrix;
 pub(crate) struct DefiningRow {
     pub row: LearnedRow,
     pub value: bool,
+}
+
+/// The slack forms of the rows (A) and (B) of `ℓ = [s_e ≥ t]`, the
+/// linearization of `ℓ ⇔ s_e ≥ t` over `s_e` itself: `s_e − t·ℓ ≥ 0` and
+/// `width·ℓ − s_e ≥ −(t−1)`, `width = U−t+1`. Bound consistency on them
+/// carries a literal's value to the slack's bounds and a bound, the virtual
+/// one included, to the literal; a slack left with no value is a conflict.
+/// The rows themselves propagate what the literals of row `e` imply, so the
+/// forms act only on explicit bounds.
+pub(crate) fn linearization(
+    e: ConstraintId,
+    literal: VarId,
+    t: i64,
+    width: i64,
+) -> Option<[SlackForm; 2]> {
+    let form = |c: i64, g: i64, rhs: i64| SlackForm {
+        terms: vec![(literal, c)],
+        slacks: vec![(e, g)],
+        rhs,
+        scale: 1,
+        explicit_bounds_only: true,
+    };
+    Some([
+        form(t.checked_neg()?, 1, 0),
+        form(width, -1, 1i64.checked_sub(t)?),
+    ])
 }
 
 /// The rows (A) and (B) defining `ℓ = [s_e ≥ t]`, over the variables of row
@@ -252,13 +279,15 @@ impl SlackLiterals {
     /// (docs/SLACK_VARIABLES_PLAN.md, "Pricing the literal"): it is the
     /// lowest threshold the slack cannot reach under θ, with `p_e` the whole
     /// multiplier moved back. A higher literal is false through the ordering
-    /// rows, and a lower one is reachable and stays open. The bound does not
-    /// change.
+    /// rows, and a lower one is reachable and stays open. If `ℓ_t` is fixed to
+    /// 1 (`fixed`), no literal is priced: a share of a step's weight on it
+    /// would only cost gain. The bound does not change.
     pub fn reprice(
         &mut self,
         rc: &mut ReducedCosts,
         theta: ActiveScalar,
         e: ConstraintId,
+        fixed: &[Option<bool>],
     ) -> Repricing {
         let before = rc.rc_slack(e);
         let old = self.priced.remove(&e);
@@ -280,7 +309,8 @@ impl SlackLiterals {
                     .find(|&&(t, _)| p.cmp_scaled(t, theta, 1) != Ordering::Less)
                     .copied()
             })
-            .flatten();
+            .flatten()
+            .filter(|&(_, l)| fixed.get(l.var.0 as usize) != Some(&Some(true)));
         let mut priced = None;
         if let Some((t, literal)) = target
             && price(rc, theta, e, literal, t).is_some()
@@ -410,6 +440,27 @@ mod tests {
     use super::*;
     use crate::scalar::{a, ar};
 
+    /// The two forms hold exactly where `ℓ = [s ≥ t]`, for every value of the
+    /// slack: no more (each would be redundant) and no less (each is valid).
+    #[test]
+    fn linearization_states_the_equivalence() {
+        let (e, l) = (ConstraintId(0), VarId(0));
+        for upper in 1..=6i64 {
+            for t in 1..=upper {
+                let forms = linearization(e, l, t, upper - t + 1).unwrap();
+                for s in 0..=upper {
+                    for value in [0, 1] {
+                        let holds = forms
+                            .iter()
+                            .all(|f| f.terms[0].1 * value + f.slacks[0].1 * s >= f.rhs);
+                        assert_eq!(holds, (value == 1) == (s >= t), "U={upper} t={t} s={s}");
+                    }
+                }
+                assert!(forms.iter().all(|f| f.explicit_bounds_only && f.scale == 1));
+            }
+        }
+    }
+
     /// `θ/t` is not dyadic for `t = 3`; the price is rounded up on the
     /// quotient's own grid, so that `t·λ` reaches θ.
     #[test]
@@ -451,14 +502,14 @@ mod tests {
         let mut registry = SlackLiterals::default();
         assert!(matches!(registry.insert(e, 8, eight), [None, None]));
         // θ = 2: four units cost 1, eight cost 2.
-        let at_two = registry.reprice(&mut rc, a(2), e);
+        let at_two = registry.reprice(&mut rc, a(2), e, &[]);
         assert!(at_two.changed);
         assert_eq!(at_two.priced.map(|(l, t)| (l.var, t)), Some((eight.var, 8)));
         assert!(rc.rc1(eight.var) >= a(2));
         let neighbours = registry.insert(e, 4, four);
         assert!(matches!(neighbours, [None, Some((8, l))] if l == eight));
         // θ = 1: four units reach it, so `[s ≥ 4]` is the lowest unreachable.
-        let at_one = registry.reprice(&mut rc, a(1), e);
+        let at_one = registry.reprice(&mut rc, a(1), e, &[]);
         assert!(at_one.changed);
         assert_eq!(at_one.priced.map(|(l, t)| (l.var, t)), Some((four.var, 4)));
         assert!(rc.rc1(four.var) >= a(1));
@@ -467,7 +518,10 @@ mod tests {
             .iter()
             .try_fold(a(0), |sum, &c| sum.checked_add(rc.rc_slack(c)));
         assert_eq!(total, Some(ar(1, 4)), "multipliers only moved");
-        assert!(!registry.reprice(&mut rc, a(1), e).changed, "a fixpoint");
+        assert!(
+            !registry.reprice(&mut rc, a(1), e, &[]).changed,
+            "a fixpoint"
+        );
     }
 
     /// The ordering row between two literals of one slack is (A) of the

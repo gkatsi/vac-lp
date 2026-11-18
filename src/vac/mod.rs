@@ -42,7 +42,7 @@ use crate::rational::Rational;
 use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
-use crate::slack_literals::{SlackLiteral, SlackLiterals, ordering_row};
+use crate::slack_literals::{SlackLiteral, SlackLiterals, linearization, ordering_row};
 use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc};
 use crate::stamp::StampSet;
 use crate::ticks::{
@@ -57,9 +57,9 @@ use crate::ticks::{
         PERTURB_SCAN_ALPHA, QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA,
         RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
         REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA,
-        SEEDED_ROW_SCAN_ALPHA, SLACK_LITERAL_PRICE_ALPHA, SLACK_LITERAL_TOUCH_ALPHA,
-        SLACK_RESTORE_ALPHA, SLACK_SPLIT_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
-        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
+        SEEDED_ROW_SCAN_ALPHA, SLACK_LITERAL_FORM_ALPHA, SLACK_LITERAL_PRICE_ALPHA,
+        SLACK_LITERAL_TOUCH_ALPHA, SLACK_RESTORE_ALPHA, SLACK_SPLIT_ALPHA, THETA_SCAN_ALPHA,
+        TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -974,6 +974,42 @@ pub fn vac_with_stats(
             });
         }
     }
+    // Owned rows whose slack an adopted slack form reads, given back to the
+    // linear rows at the start of the next pass.
+    let mut to_release: Vec<ConstraintId> = Vec::new();
+    // The propagators are built for each solve: the literals an earlier solve
+    // added get their `ℓ ⇔ s ≥ t` again.
+    if slack_literals_on && !learned.literals.slacks().is_empty() {
+        crate::trace_scope!("slack_literal_forms");
+        let matrix = problem.matrix;
+        let mut read = 0u64;
+        let mut any = false;
+        for &e in learned.literals.slacks() {
+            if !groups.releasable(e) {
+                continue;
+            }
+            for &(t, l) in learned.literals.literals_of(e) {
+                read += matrix.row_len(l.rows[1]) as u64;
+                let width = matrix.row(l.rows[1]).find(|&(k, _)| k == l.var);
+                let forms = width.and_then(|(_, w)| linearization(e, l.var, t, w));
+                for (form, row) in forms.into_iter().flatten().zip(l.rows) {
+                    any |= groups.add_slack_form(row, &form, matrix);
+                }
+            }
+            if groups.is_owned(e) {
+                to_release.push(e);
+            }
+        }
+        charge_span!(
+            ticks,
+            SLACK_LITERAL_FORM_ALPHA * read,
+            "slack_literal_forms",
+            items = read
+        );
+        if any {
+            groups.rows_added(nc, nv, true);
+        }
+    }
     let mut queue = groups.new_queue();
     // Rows holding a virtual seed, rebuilt by every pass's enqueue scan.
     // Rows the enqueue scan leaves for the knapsack alone, offered only if the
@@ -1094,7 +1130,7 @@ pub fn vac_with_stats(
                 for k in 0..registry.slacks().len() {
                     let e = registry.slacks()[k];
                     literals += registry.literals_of(e).len() as u64;
-                    let repriced = registry.reprice(rc, theta, e);
+                    let repriced = registry.reprice(rc, theta, e, &crisp_set);
                     if !repriced.changed && !$fresh {
                         continue;
                     }
@@ -1127,9 +1163,8 @@ pub fn vac_with_stats(
     reprice_all!(true);
     let mut cut_buffers = CutBuffers::default();
     let mut cut_chain = Vec::new();
-    // Owned rows whose slack an adopted slack form reads, given back to the
-    // linear rows at the start of the next pass.
-    let mut to_release: Vec<ConstraintId> = Vec::new();
+    let mut literal_forms: Vec<(crate::slack_rows::SlackForm, ConstraintId)> = Vec::new();
+    let mut fixed_true_slacks: Vec<ConstraintId> = Vec::new();
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
     let mut replay = Vec::<ReplayEntry>::new();
@@ -1205,6 +1240,46 @@ pub fn vac_with_stats(
                 if closure_seen != Some(root_len) {
                     groups.root_closure_changed(problem.matrix, &root_cache.root_trail, ticks);
                     closure_seen = Some(root_len);
+                }
+                // A priced literal the closure has fixed to 1 gives its
+                // multiplier back: a share of a step on it only costs gain.
+                if !conflict_buffers.splits.is_empty() {
+                    crate::trace_scope!("slack_split");
+                    fixed_true_slacks.clear();
+                    let read = conflict_buffers
+                        .splits
+                        .fixed_true_rows(&crisp_set, &mut fixed_true_slacks);
+                    charge_span!(
+                        ticks,
+                        read * SLACK_SPLIT_ALPHA,
+                        "slack_split_fixed",
+                        items = read
+                    );
+                    let registry = &mut learned.literals;
+                    let mut literals = 0u64;
+                    for &e in &fixed_true_slacks {
+                        literals += registry.literals_of(e).len() as u64;
+                        let repriced = registry.reprice(rc, theta, e, &crisp_set);
+                        root_cache.set_priced(e, priced_entry(registry, e));
+                        conflict_buffers
+                            .splits
+                            .set(e, repriced.priced.map(|(l, t)| (l.rows[0], l.var, t)));
+                        if let Some(scan) = rc_fix_scan_state.as_mut() {
+                            for &(_, l) in registry.literals_of(e) {
+                                scan.changed(l.var, rc);
+                            }
+                        }
+                    }
+                    if !fixed_true_slacks.is_empty() {
+                        charge_span!(
+                            ticks,
+                            SLACK_LITERAL_PRICE_ALPHA * literals,
+                            "slack_literal_reprice",
+                            items = literals
+                        );
+                        stats.literal_repricings += 1;
+                        root_cache.invalidate_virtual_base();
+                    }
                 }
                 // The whole crisp closure sits in `[0, root_len)`, so `root_len` is
                 // the CA wall: conflict analysis treats every closure literal as a
@@ -1648,7 +1723,7 @@ pub fn vac_with_stats(
                                 if !registry.priced_reachable(rc, theta, e) {
                                     continue;
                                 }
-                                let repriced = registry.reprice(rc, theta, e);
+                                let repriced = registry.reprice(rc, theta, e, &crisp_set);
                                 if !repriced.changed {
                                     continue;
                                 }
@@ -1967,6 +2042,21 @@ pub fn vac_with_stats(
                                             slack_literals_on.then_some(&mut learned.literals)
                                         {
                                             let created = SlackLiteral { var: j, rows };
+                                            let width = literal.rows[1]
+                                                .row
+                                                .terms
+                                                .iter()
+                                                .find(|&&(k, _)| k == j)
+                                                .map(|&(_, c)| c);
+                                            literal_forms.extend(
+                                                width
+                                                    .and_then(|w| {
+                                                        linearization(literal.e, j, literal.t, w)
+                                                    })
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .zip(rows),
+                                            );
                                             let [lower, higher] =
                                                 registry.insert(literal.e, literal.t, created);
                                             // The ordering rows to its neighbours,
@@ -1992,7 +2082,8 @@ pub fn vac_with_stats(
                                             // conflict nor propagate for the rest
                                             // of the level. It takes the price
                                             // from a higher literal of the slack.
-                                            let repriced = registry.reprice(rc, theta, literal.e);
+                                            let repriced =
+                                                registry.reprice(rc, theta, literal.e, &crisp_set);
                                             let on_slack =
                                                 registry.literals_of(literal.e).len() as u64;
                                             charge_span!(
@@ -2049,6 +2140,22 @@ pub fn vac_with_stats(
                                                 .map(|&(e, _)| e)
                                                 .filter(|&e| groups.is_owned(e)),
                                         );
+                                    }
+                                    // The literals' `ℓ ⇔ s ≥ t`, over their slacks.
+                                    for (form, row) in literal_forms.drain(..) {
+                                        let e = form.slacks[0].0;
+                                        if groups.releasable(e)
+                                            && groups.add_slack_form(
+                                                row,
+                                                &form,
+                                                current(&grown, problem).matrix,
+                                            )
+                                        {
+                                            form_added = true;
+                                            if groups.is_owned(e) {
+                                                to_release.push(e);
+                                            }
+                                        }
                                     }
                                     // The ordering rows of the literals created,
                                     // after the row learned with them.

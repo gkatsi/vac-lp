@@ -28,7 +28,7 @@
 //! [`MAX_SLACKS`] slack terms per row. Cutting-planes analysis reads `R`
 //! itself ([`SlackFormRef`]).
 
-use crate::conflict::ReasonRows;
+use crate::conflict::{ReasonRows, slack_multiplier};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{ConflictKind, LATE_LEARNED_LEVEL, LEARNED_LEVEL, NO_LE_SIDE, enqueue_bc};
 use crate::propagator::{Io, PropagatorKind, Registry, Watch, WatchIndex};
@@ -56,6 +56,10 @@ pub struct SlackForm {
     pub slacks: Vec<(ConstraintId, i64)>,
     pub rhs: i64,
     pub scale: i64,
+    /// Whether the form acts only on a slack bound that is explicit (the
+    /// allowance, or a bound on the trail), its learned row propagating what
+    /// the literals of the slack's row imply. It then does not wake on them.
+    pub explicit_bounds_only: bool,
 }
 
 /// A slack form as the family holds it.
@@ -96,6 +100,7 @@ struct Instance {
     watched: std::ops::Range<usize>,
     rhs: i64,
     scale: i64,
+    explicit_bounds_only: bool,
 }
 
 /// The family. See the module documentation.
@@ -155,7 +160,9 @@ impl SlackRows {
         let start = self.watched.len();
         self.watched.extend(form.terms.iter().map(|&(j, _)| j));
         for &(i, _) in &form.slacks {
-            self.watched.extend(matrix.row(i).map(|(j, _)| j));
+            if !form.explicit_bounds_only {
+                self.watched.extend(matrix.row(i).map(|(j, _)| j));
+            }
             let at = self.by_slack.partition_point(|&e| e < (i, k));
             self.by_slack.insert(at, (i, k));
         }
@@ -180,6 +187,7 @@ impl SlackRows {
             watched: start..n,
             rhs: form.rhs,
             scale: form.scale,
+            explicit_bounds_only: form.explicit_bounds_only,
         });
         self.stats.rows += 1;
         true
@@ -257,9 +265,13 @@ impl SlackRows {
             // A blocked row may not enter a direction, and an explicit bound
             // would put it in the explanation; read its slack at the bound
             // its literals imply, which the substituted row already carries.
+            // No propagation checks such a row, so its literals may violate
+            // it: the bound is then kept at 0, the slack's domain, as integer
+            // analysis reads it. Below 0 the form would force what its
+            // reason, read there, does not imply.
             let (bound, set) = if io.rc.blocked_constraint(i) {
                 if g > 0 {
-                    (io.slack.lhs_max(i) - io.slack.residual(i), false)
+                    ((io.slack.lhs_max(i) - io.slack.residual(i)).max(0), false)
                 } else {
                     (io.slack.lhs_min(i) - io.slack.residual(i), false)
                 }
@@ -283,6 +295,9 @@ impl SlackRows {
             }
             self.bound.push(bound);
             max += i128::from(g) * i128::from(bound);
+        }
+        if inst.explicit_bounds_only && explicit == 0 {
+            return None;
         }
         let rhs = i128::from(inst.rhs);
         if max < rhs {
@@ -437,11 +452,9 @@ impl SlackRows {
             .find(|&&(i, _)| i == slack_row)
             .map(|&(_, g)| g)?;
         // Subtracting `λ·g` of the row adds `λ·g` to its slack coefficient,
-        // and `g` has the sign opposite to `sigma`.
-        let lambda = (-sigma).checked_div_narrow(ActiveScalar::from(g))?;
-        if lambda <= ActiveScalar::zero() {
-            return None;
-        }
+        // and `g` has the sign opposite to `sigma`. On the dyadic backend `λ`
+        // may be inexact.
+        let lambda = slack_multiplier(sigma, g)?;
         self.add_combination(k, data, lambda, ActiveScalar::zero(), reason)?;
         let w = lambda.checked_mul_narrow(ActiveScalar::from(-g))?;
         reason.add_row(slack_row, w, true)
@@ -572,10 +585,7 @@ impl PropagatorKind for SlackRows {
                     }
                 }
                 let coeff = i64::try_from(coeff).ok().filter(|&a| a != 0)?;
-                let lambda = (-c_j).checked_div_narrow(ActiveScalar::from(coeff))?;
-                if lambda <= ActiveScalar::zero() {
-                    return None;
-                }
+                let lambda = reason.pivot_multiplier(c_j, coeff)?;
                 self.add_combination(k, data, lambda, ActiveScalar::zero(), reason)
             }
         }

@@ -101,6 +101,10 @@ const SPLIT_BITS: u32 = 30;
 pub(crate) struct Splits {
     /// By row: an index into `splits`, or [`NO_SPLIT`].
     split_of: Vec<u32>,
+    /// By increasing row. A literal's defining row comes after the row of its
+    /// slack, so a row that is another split's defining row is shared after
+    /// it, with the weight that split moved onto it: otherwise that weight
+    /// would fall on the row's multiplier alone and shorten the step.
     splits: Vec<Split>,
     /// The shares moved by the last [`Self::apply`]: split index and weight.
     applied: Vec<(u32, ActiveScalar)>,
@@ -117,11 +121,22 @@ impl Splits {
             self.split_of.resize(i + 1, NO_SPLIT);
         }
         debug_assert_eq!(self.split_of[i], NO_SPLIT, "one priced literal per slack");
-        self.split_of[i] = self.splits.len() as u32;
-        self.splits.push(Split {
-            alpha: ActiveScalar::zero(),
-            ..split
-        });
+        let at = self.splits.partition_point(|s| s.row < split.row);
+        self.splits.insert(
+            at,
+            Split {
+                alpha: ActiveScalar::zero(),
+                ..split
+            },
+        );
+        self.index_from(at);
+    }
+
+    /// Record the positions of the splits from `at` on.
+    fn index_from(&mut self, at: usize) {
+        for (k, split) in self.splits.iter().enumerate().skip(at) {
+            self.split_of[split.row.0 as usize] = k as u32;
+        }
     }
 
     /// Share row `row`'s weights with the defining row of the literal priced
@@ -143,12 +158,9 @@ impl Splits {
                 };
             }
             (Some(k), None) => {
-                // Keep the indices of the others: swap the last into `k`.
-                self.splits.swap_remove(k as usize);
-                if let Some(moved) = self.splits.get(k as usize) {
-                    self.split_of[moved.row.0 as usize] = k;
-                }
+                self.splits.remove(k as usize);
                 self.split_of[i] = NO_SPLIT;
+                self.index_from(k as usize);
             }
             (None, Some((defining, var, t))) => self.add(Split {
                 row,
@@ -163,6 +175,23 @@ impl Splits {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.splits.is_empty()
+    }
+
+    /// Append the rows whose priced literal `fixed` has at 1. What such a
+    /// literal receives is lost from a step's gain, so its slack is priced
+    /// again. Returns the number of splits read.
+    pub(crate) fn fixed_true_rows(
+        &self,
+        fixed: &[Option<bool>],
+        out: &mut Vec<ConstraintId>,
+    ) -> u64 {
+        out.extend(
+            self.splits
+                .iter()
+                .filter(|s| fixed.get(s.var.0 as usize) == Some(&Some(true)))
+                .map(|s| s.row),
+        );
+        self.splits.len() as u64
     }
 
     /// Set each split's share from the reduced costs as they stand, before an
@@ -258,7 +287,9 @@ impl Splits {
             rows.push((split.defining, -capacity));
             vars.push((split.var, t * capacity));
             if p > 0.0 {
-                let w = back.slack_coeff(split.row).to_f64();
+                // The weight the share was taken from, shares moved onto
+                // this row included.
+                let w = dir.slack_coeff(split.row).to_f64() + shared.to_f64();
                 limit = limit.min(p / (w * (p / (capacity + p)) + w * ROUNDING));
             }
         }
@@ -706,6 +737,8 @@ pub(crate) struct ConflictBuffers {
     /// conflict, or as the reason for a literal it resolved.
     read_le_side: bool,
     e_row: Vec<(VarId, i64)>,
+    /// Slacks an explanation left a rounding residual on, in this analysis.
+    residual_slacks: Vec<ConstraintId>,
     diagnostics: ConflictDiagnostics,
 }
 
@@ -773,6 +806,7 @@ impl ConflictBuffers {
             marked: StampSet::new(num_vars),
             read_le_side: false,
             e_row: Vec::new(),
+            residual_slacks: Vec::new(),
             diagnostics: ConflictDiagnostics::default(),
         }
     }
@@ -971,6 +1005,41 @@ pub struct ReasonRows<'a> {
     ticks: &'a mut TickCounter,
     /// Matrix entries added to the direction.
     entries: u64,
+    /// What the explanation leaves on the pivot: `c_j + λ·a` when `λ` was
+    /// rounded ([`Self::pivot_multiplier`]), otherwise 0.
+    pivot_residual: ActiveScalar,
+}
+
+/// The multiplier `λ = -c / a` that cancels a coefficient `c` through a
+/// combination holding `a`, rounded toward zero when it is not representable,
+/// and the residual `c + λ·a`, of `c`'s sign and at most `2^-LAMBDA_BITS·|c|`.
+fn rounded_multiplier(c: ActiveScalar, a: i64) -> Option<(ActiveScalar, ActiveScalar)> {
+    let lambda = (-c).checked_div_toward_zero(ActiveScalar::from(a), LAMBDA_BITS)?;
+    let residual = lambda
+        .checked_mul_narrow(ActiveScalar::from(a))
+        .and_then(|t| c.checked_add_narrow(t))?;
+    Some((lambda, residual))
+}
+
+/// The multiplier `λ > 0` that cancels the slack coefficient `sigma` through
+/// a term `g·s`, leaving `sigma + λ·g ≤ 0`: rounded so that what is left, if
+/// anything, is a little more weight on the slack's row. A positive remainder
+/// would spend the row's multiplier, which may be 0, and stop the step. `None`
+/// when `sigma` and `g` have the same sign or a number does not fit.
+pub(crate) fn slack_multiplier(sigma: ActiveScalar, g: i64) -> Option<ActiveScalar> {
+    let zero = ActiveScalar::zero();
+    let (lambda, left) = rounded_multiplier(sigma, g)?;
+    if lambda <= zero {
+        return None;
+    }
+    if left <= zero {
+        return Some(lambda);
+    }
+    // Twice a quotient rounded toward zero to several bits is above the
+    // quotient.
+    let g_abs = ActiveScalar::from(g.abs());
+    let half = left.checked_div_toward_zero(g_abs, 8)?;
+    lambda.checked_add_narrow(half.checked_add_narrow(half)?)
 }
 
 enum ReasonTarget<'a> {
@@ -1009,7 +1078,23 @@ impl<'a> ReasonRows<'a> {
             pivot: None,
             ticks,
             entries: 0,
+            pivot_residual: ActiveScalar::zero(),
         }
+    }
+
+    /// The multiplier that cancels the pivot's coefficient `c_j` through a
+    /// combination holding `a` of it, or `None` if there is none. In a
+    /// direction it is rounded as a row's is, and the pivot keeps the
+    /// residual; a learned row needs it exact.
+    pub fn pivot_multiplier(&mut self, c_j: ActiveScalar, a: i64) -> Option<ActiveScalar> {
+        let lambda = if self.is_cut() {
+            (-c_j).checked_div_narrow(ActiveScalar::from(a))?
+        } else {
+            let (lambda, residual) = rounded_multiplier(c_j, a)?;
+            self.pivot_residual = residual;
+            lambda
+        };
+        (lambda > ActiveScalar::zero()).then_some(lambda)
     }
 
     /// Matrix entries added so far.
@@ -1382,6 +1467,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     let nv = dir.coeff.len();
     buffers.prepare_for_conflict(matrix, nv);
     buffers.marked.clear();
+    buffers.residual_slacks.clear();
     buffers.read_le_side = kind.overshoot() && !matrix.is_equality(conflict_c);
     // The per-resolution `mark_reason` calls inside the loop below re-read the
     // explaining row that `RESOLUTION_ALPHA` already prices; this one marks the
@@ -1423,6 +1509,7 @@ pub(crate) fn analyze_conflict_with_buffers(
             pivot: None,
             ticks,
             entries: 0,
+            pivot_residual: zero,
         };
         let end = trail.len() as u32;
         let explained = groups.explain(conflict_c, family, rule, data, None, end, &mut reason);
@@ -1512,7 +1599,10 @@ pub(crate) fn analyze_conflict_with_buffers(
                 // bound under a positive one): resolve it through the rows
                 // that pushed it.
                 let sigma = dir.slack_coeff(bound.row);
-                if sigma == zero || (sigma < zero) != bound.lower {
+                if sigma == zero
+                    || (sigma < zero) != bound.lower
+                    || buffers.residual_slacks.contains(&bound.row)
+                {
                     continue;
                 }
                 let Reason::Propagated {
@@ -1549,6 +1639,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                     pivot: Some((VarId(u32::MAX), antecedent_end)),
                     ticks,
                     entries: 0,
+                    pivot_residual: zero,
                 };
                 let explained =
                     groups.explain_slack(e_id, family, rule, data, bound.row, sigma, &mut reason);
@@ -1562,7 +1653,14 @@ pub(crate) fn analyze_conflict_with_buffers(
                 if explained.is_none() {
                     return ConflictAnalysisResult::Abort;
                 }
-                debug_assert!(dir.slack_coeff(bound.row) == zero, "the slack must cancel");
+                // What a rounded multiplier leaves is weight on the row, which
+                // needs no bound on its slack: not resolved again.
+                let left = dir.slack_coeff(bound.row);
+                debug_assert!(left <= zero, "the slack must cancel");
+                if left != zero {
+                    buffers.residual_slacks.push(bound.row);
+                    buffers.diagnostics.rounded_resolutions += 1;
+                }
                 buffers.diagnostics.resolutions += 1;
                 resolution_progress = true;
                 continue;
@@ -1620,6 +1718,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                     pivot: Some((j, antecedent_end)),
                     ticks,
                     entries: 0,
+                    pivot_residual: zero,
                 };
                 let explained = groups.explain(
                     e_id,
@@ -1631,6 +1730,7 @@ pub(crate) fn analyze_conflict_with_buffers(
                     &mut reason,
                 );
                 let entries = reason.entries;
+                let residual = reason.pivot_residual;
                 charge_span!(
                     ticks,
                     RESOLUTION_ALPHA * entries + RESOLUTION_BETA,
@@ -1640,7 +1740,8 @@ pub(crate) fn analyze_conflict_with_buffers(
                 if explained.is_none() {
                     return ConflictAnalysisResult::Abort;
                 }
-                dir.set_coeff_with_source(j, zero, None);
+                dir.set_coeff_with_source(j, residual, None);
+                buffers.diagnostics.rounded_resolutions += u64::from(!residual.is_zero());
                 buffers.diagnostics.resolutions += 1;
                 resolution_progress = true;
                 crate::debug_eprintln!("[CA]   rhs: {}  dir: {}", dir.rhs, format_direction(dir));
@@ -1919,10 +2020,31 @@ pub(crate) fn analyze_conflict_with_buffers(
 
 #[cfg(test)]
 mod tests {
-    use super::Direction;
+    use super::{Direction, rounded_multiplier, slack_multiplier};
     use crate::model::{ConstraintId, VarId};
     use crate::reduced_costs::ReducedCosts;
+    use crate::scalar::Scalar;
     use crate::scalar::a as r;
+
+    /// A multiplier that cannot be exact leaves a small remainder: on a
+    /// variable, of the sign it had; on a slack, never positive.
+    #[test]
+    fn rounded_multipliers_leave_small_remainders() {
+        let half = r(1).checked_div_narrow(r(2)).unwrap();
+        for (c, a) in [(r(1), -3), (r(-1), 3), (r(218), -14), (r(7) * half, -90)] {
+            let (lambda, left) = rounded_multiplier(c, a).unwrap();
+            assert!(lambda > r(0));
+            assert!(left == r(0) || (left > r(0)) == (c > r(0)));
+            assert!(left.to_f64().abs() * 2f64.powi(20) <= c.to_f64().abs());
+        }
+        for (sigma, g) in [(r(1), -3), (r(-1), 3), (r(-1), 14), (r(7) * half, -90)] {
+            let lambda = slack_multiplier(sigma, g).unwrap();
+            let left = sigma + lambda * r(g);
+            assert!(lambda > r(0) && left <= r(0));
+            assert!(left.to_f64().abs() * 2f64.powi(20) <= sigma.to_f64().abs());
+        }
+        assert!(slack_multiplier(r(1), 3).is_none(), "the same sign");
+    }
 
     /// The live non-zero counters must equal what a filtered scan of the dirty
     /// lists would report, through cancellation and re-introduction. They

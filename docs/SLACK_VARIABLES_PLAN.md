@@ -607,10 +607,23 @@ V. **Virtual-bound literals** as columns with their two defining rows,
       instances at 3·10^8 ticks hold it; halving the shares makes it fail.
       Those instances still leave entries unresolved under a virtual bound
       (36 of 46 on PB06-s3-3-3-1pb), which stage V does not accept.
+      Most of those entries had `ℓ = [s ≥ u+1]` true on the trail with `s`
+      under the virtual bound `u`: a contradiction nothing detected. Each
+      literal now has the slack forms of (A) and (B), `s − t·ℓ ≥ 0` and
+      `(U−t+1)·ℓ − s ≥ −(t−1)`, the linearization of `ℓ ⇔ s ≥ t`, propagated
+      by the family of learned rows on explicit bounds only: a literal's
+      value moves the slack's bounds, a bound (the virtual one included)
+      fixes the literal, and a slack with no value left is a conflict. In
+      analysis, a literal false by the virtual bound is a seed, and a slack
+      term at a bound an assigned literal states is replaced by that literal,
+      on either side.
+      A slack form's explanation in LP analysis rounds its multiplier as row
+      resolution does: the threshold is rarely a power of 2, and an exact
+      quotient would abort the analysis on the dyadic backend.
       Not yet done: the step through (B), the Farkas oracle's
       directions (not shared), and
-      calibrating `SLACK_LITERAL_PRICE_ALPHA`, `SLACK_LITERAL_TOUCH_ALPHA`
-      and `SLACK_SPLIT_ALPHA`.
+      calibrating `SLACK_LITERAL_PRICE_ALPHA`, `SLACK_LITERAL_TOUCH_ALPHA`,
+      `SLACK_LITERAL_FORM_ALPHA` and `SLACK_SPLIT_ALPHA`.
 
 F1. **Row `i` pushes its slack's bounds**, for slacks that occur in a learned
    row; rows wake on bound events. Cutting-planes analysis drops the reading
@@ -639,8 +652,8 @@ E. (Later.) General integer variables in the model, on G's dual side.
 - Before slack columns, whether a literal above the virtual bound
   (`t > u+1`) is priced, which loosens the slack's bound, or is left
   unpriced and treated as virtually false through (A), which keeps the bound
-  and needs a rule of its own in LP analysis. Stage V2 prices it: a literal
-  with reduced cost 0 is never virtually false, so without a propagation
-  rule that sets it to 0 from the slack's virtual bound, nothing does.
+  and needs a rule of its own in LP analysis. Stage V2 prices it. The slack
+  form of (A) now also sets such a literal to 0 from the virtual bound, so
+  whether pricing it is still needed can be measured.
 - cMIR instead of division for literals (Mexi et al. 2025, §4.2), which
   dominates it.
