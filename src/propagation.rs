@@ -18,7 +18,7 @@ use crate::scalar::{ActiveScalar, Scalar};
 use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
-    costs::{FIX_COLUMN_ALPHA, KNAPSACK_INERT_ALPHA, PROP_ALPHA, PROP_BETA},
+    costs::{KNAPSACK_INERT_ALPHA, PROP_ALPHA, PROP_BETA},
 };
 use crate::trail::{PropagationKind, Trail};
 use std::fmt::Write;
@@ -684,9 +684,16 @@ fn apply_forcings(
         }
     }
 
+    let mut update = crate::assign::DomainUpdate {
+        trail,
+        slack,
+        var_index: problem.var_index,
+        queue,
+        ticks,
+    };
     for &(j, val, is_lp) in &buffers.ordered_forcings {
-        if trail.is_fixed(j) {
-            if trail.value(j) != Some(val) {
+        if update.trail.is_fixed(j) {
+            if update.trail.value(j) != Some(val) {
                 return PropResult::Conflict {
                     constraint: c_id,
                     kind: ConflictKind::Undershoot,
@@ -711,29 +718,12 @@ fn apply_forcings(
         } else {
             PropagationKind::Bound
         };
-        trail.push_propagated(j, val, c_id, kind, antecedent_end);
-
-        // Both loops below walk `j`'s column: the slack patch touches every row
-        // containing `j`, then the re-enqueue visits the same rows again — two
-        // passes, hence `2 · degree`.
-        let degree = problem.var_index.degree(j);
-        charge_span!(
-            ticks,
-            2 * FIX_COLUMN_ALPHA * degree,
-            "fix_column_update",
-            items = 2 * degree
-        );
-
-        slack.on_fix(problem.var_index, j, val);
-
-        for other_c in problem.var_index.constraints_of(j) {
-            if other_c != c_id {
-                enqueue_bc(queue, other_c);
-            }
-        }
-        if let Some(groups) = groups.as_deref_mut() {
-            groups.notify_fix(j, val, queue);
-        }
+        let reason = crate::trail::Reason::Propagated {
+            constraint: c_id,
+            kind,
+            antecedent_end,
+        };
+        update.fix_and_notify(j, val, reason, Some(c_id), groups.as_deref_mut());
     }
 
     buffers.forcings.clear();

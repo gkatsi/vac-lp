@@ -1,6 +1,7 @@
 //! The bound-consistency closure of the reduced-cost fixings at the root.
 
 use super::*;
+use crate::assign::DomainUpdate;
 #[cfg(debug_assertions)]
 use crate::queue::PropId;
 
@@ -50,18 +51,18 @@ pub(super) fn rebuild_BC_closure(
         return None;
     }
 
-    for &(j, v) in rc_fixed {
-        trail.push_virtual(j, v);
-        // One pass over the column: every row is enqueued unconditionally below,
-        // so unlike the propagation path there is no second walk to re-enqueue.
-        let degree = problem.var_index.degree(j);
-        charge_span!(
-            ticks,
-            FIX_COLUMN_ALPHA * degree,
-            "fix_column_update",
-            items = degree
-        );
-        slack.on_fix(problem.var_index, j, v);
+    {
+        // Every row is enqueued below, so the fixings schedule nothing.
+        let mut update = DomainUpdate {
+            trail: &mut *trail,
+            slack: &mut *slack,
+            var_index: problem.var_index,
+            queue: &mut *queue,
+            ticks: &mut *ticks,
+        };
+        for &(j, v) in rc_fixed {
+            update.fix_unscheduled(j, v, Reason::Virtual);
+        }
     }
     {
         crate::trace_scope!("bc_rebuild_enqueue");
@@ -134,20 +135,14 @@ pub(super) fn extend_BC_closure(
     for &(j, v) in new_fixings {
         match trail.value(j) {
             None => {
-                trail.push_virtual(j, v);
-                // Two passes over the column: slack patch, then enqueue.
-                let degree = problem.var_index.degree(j);
-                charge_span!(
-                    ticks,
-                    2 * FIX_COLUMN_ALPHA * degree,
-                    "fix_column_update",
-                    items = 2 * degree
-                );
-                slack.on_fix(problem.var_index, j, v);
-                for c_id in problem.var_index.constraints_of(j) {
-                    enqueue_bc(queue, c_id);
-                }
-                groups.notify_fix(j, v, queue);
+                let mut update = DomainUpdate {
+                    trail: &mut *trail,
+                    slack: &mut *slack,
+                    var_index: problem.var_index,
+                    queue: &mut *queue,
+                    ticks: &mut *ticks,
+                };
+                update.fix_and_notify(j, v, Reason::Virtual, None, Some(&mut *groups));
             }
             Some(existing) if existing == v => {
                 // Already forced to the same value by the existing closure; the

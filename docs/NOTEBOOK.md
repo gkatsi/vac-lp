@@ -11889,82 +11889,44 @@ check): 0 failures in 71003 LP and 70566 clausal runs; with `--tables`,
 inside a single run, where the stall limit does not reach (OPEN_THREADS.md,
 "Endless learning in `--cut-mode always` on table models").
 
-## Linearizing slack literals (2026-11-18) — retained
 
-Each slack literal `ℓ = [s ≥ t]` now has the slack forms `s − t·ℓ ≥ 0` and
-`(U−t+1)·ℓ − s ≥ −(t−1)`, propagated on explicit bounds only, so a true literal
-under a virtual bound is a conflict rather than a contradiction nobody sees.
-Measured with `--slack-literals --cut-mode always`, 3·10^10 ticks, PB25 and MaxSAT
-2024 (923 instances), against cf93f36d (scripts and data:
-`experiments/2026-11-18-literal-linearization`):
 
-| | before | after |
-|---|---:|---:|
-| reasons unresolved under a virtual bound | 1697 | 432 |
-| reasons unresolved, all | 5554 | 5340 |
-| ticks | 9.14·10^11 | 8.88·10^11 |
-| stopped by the tick budget | 14 | 11 |
+## One path for domain changes (2026-11-18) — retained; deferring the enqueue walk not worth building
 
-Bounds: 780 equal, 64 up, 79 down (sign test z = −1.25), median change of those
-that moved −2.3·10^-5, mean +2.2·10^-3. **The change does what it was for and does
-not move the bound.** About 4900 unresolved reasons remain, none of them from a
-virtual bound: those are the larger target.
+Three pieces of code applied a fixing (linear rows, `Io::push`, the root
+closure) and a fourth a slack bound. All now go through `DomainUpdate`
+(`src/assign.rs`, 31b1b8d7). The remaining steps are in `OPEN_THREADS.md`, "One
+event path for propagation".
 
-Lesson: **do not read a corpus comparison's extremes as effects.** The largest
-losses (up to −10.6%) and gains (up to +24.7%) were rerun under 60 queue seeds with
-every pass varied. None differs (Mann-Whitney |z| ≤ 1.73; the largest gain, on
-`GolombRuler-a3v18-15_c18`, gives P(after beats before) = 0.507). With eight seeds,
-`network-7` seemed 6% lower; 300 seeds gave 0.490.
+**The change is bit-identical.** 37 instances (regression, PB25, MaxSAT 2024,
+`evalgm`) under 7 configurations (default, `--knapsack`, `--no-retract`,
+`--no-watched-clauses`, `--cut-mode restart`, `level`, `always`) at 3·10^8 ticks:
+all 259 runs give the same JSON output as 463911cc, bounds and ticks included.
+Slack bounds were pushed in 14 of them. `cpu_core/cycles/u` on CPU 2, best of 5,
+new against old, on a machine that was not quiet: 0.991 to 1.001 on seven
+instances. PB11-opm2-z9-s14 read 1.014, and 0.996 when rerun with 9 runs each.
 
-The sweep with VeriPB (4·10^6 small models, 300278 proofs, none rejected) and the
-gain assertion found four defects, all fixed:
+**Deferring the enqueue walk (measured, not built).** A fixing would keep its
+eager activity update, and its rows would be enqueued only when the queue
+reaches that literal, skipping rows that have run since. The probe kept the
+exact FIFO order and counted what this would skip. It ignores the per-row "last
+run" stamp the idea needs, so the saving is an upper bound. Default configuration,
+2·10^9 ticks, cycle shares from `perf` on a machine that was not quiet; bounds
+equal to the unmodified binary on all 11.
 
-- A literal fixed to 1 at the root kept taking shares of a step, which only cost
-  gain. Its slack is repriced before the pass.
-- Shares applied out of row order shortened a step when one literal's row (A) was
-  another priced literal's slack row.
-- A learned form read a blocked row's slack below 0, and forced what its reason,
-  read at 0, does not imply. The bound is now kept at 0.
-- A form's explanation divided exactly by a coefficient that is rarely a power of
-  2, which aborted LP analysis on the dyadic backend. It now rounds as row
-  resolution does; on a slack, so that the remainder is never positive, since a
-  positive one spends a multiplier that may be 0.
+| instance | walks skipped | visits skipped | enqueue walk, % of cycles | saving, % of cycles |
+|---|---:|---:|---:|---:|
+| matrix_5x3_4 | 50.4% | 55.9% | 4.4 | 2.5 |
+| css ebay | 40.5% | 39.5% | 2.8 | 1.1 |
+| autocorr_bern60-45 | 11.0% | 31.3% | 2.4 | 0.8 |
+| causal insurance | 9.6% | 10.0% | 3.5 | 0.4 |
+| PB12-NG unif | 9.3% | 9.6% | 3.2 | 0.3 |
+| opm2-z9-s14 | 48.6% | 48.6% | 0.3 | 0.1 |
+| RBAC 0.5_7 | 32.2% | 0% | 2.5 | 0 |
+| hexgrid domset 430 | 1.2% | 0% | 1.7 | 0 |
+| kemeny 00051-7 | 0.5% | 0% | 0.1 | 0 |
+| wolfram80_8 | 0% | 0% | 0 | 0 |
+| relational rc-3 | 0% | 0% | 0 | 0 |
 
-## Expanding slack terms in reasons (2026-11-18) — retained
-
-Of the 5340 reasons `--slack-literals --cut-mode always` left unresolved, 432 were
-under a virtual bound. To see what stopped the rest, every failure on five
-instances (1172 entries, 22 %) was classified. All are learned rows, and every one
-with a literal pivot (1155) propagated before the division by the pivot's
-coefficient and not after it: a slack term rounded away what the pivot needed. Of
-the 1345 terms that lost strength, 73 % were bounded by the literals of the slack's
-own row, 26 % by a lower bound pushed on the trail (88 % of the terms on
-`css-refactoring_wt-londonist`), and 1 % by the virtual bound. None had a literal
-stating its bound.
-
-A term of the first kind can go: `c·s` becomes `c·(a·x − b)`, by adding `c` times
-the slack's definition. Its literals read the same bound, so the reason is as
-strong, and a literal loses nothing in the division. It is a third preparation,
-tried only when the first two leave the entry unresolved, so `--slack-literals` off
-is unchanged. Against 4dc3f4b6, same corpus and budget (923 instances; scripts and
-data: `experiments/2026-11-18-slack-expansion`):
-
-| | before | after |
-|---|---:|---:|
-| reasons unresolved | 5340 | 1265 |
-| under a virtual bound | 432 | 348 |
-| instances with any | 120 | 92 |
-| slack terms expanded | 0 | 2928 |
-| learned rows | 359066 | 355304 |
-| ticks | 8.88·10^11 | 8.80·10^11 |
-| stopped by the tick budget | 11 | 10 |
-
-Bounds: 832 equal, 42 up, 49 down (sign test z = −0.73), mean relative change
-+1.1·10^-4. **Three quarters of the unresolved entries go, at no cost in ticks, and
-the bound does not move**, as with the linearization. The extremes (+10.9 %, −5.0 %)
-were not rerun under queue seeds. The sweep with VeriPB (4·10^6 small models, 300255
-proofs, 123585 expansions) rejected none; its one failure is the budget spent in a
-later solve by rational seed 112 #67132, as before the change.
-
-What is left has not been reclassified. `css-refactoring` now has the most (401),
-and terms under a pushed bound are not touched by this change.
+At most 2.5%, before paying for the stamp, so it is not worth building. Cut modes
+were not measured. Scripts: `experiments/2026-11-18-domain-update/`.

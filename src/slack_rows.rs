@@ -30,7 +30,7 @@
 
 use crate::conflict::{ReasonRows, slack_multiplier};
 use crate::model::{ConstraintId, Problem, VarId};
-use crate::propagation::{ConflictKind, LATE_LEARNED_LEVEL, LEARNED_LEVEL, NO_LE_SIDE, enqueue_bc};
+use crate::propagation::{ConflictKind, LATE_LEARNED_LEVEL, LEARNED_LEVEL, NO_LE_SIDE};
 use crate::propagator::{Io, PropagatorKind, Registry, Watch, WatchIndex};
 use crate::queue::{PropId, PropQueue};
 use crate::scalar::{ActiveScalar, Scalar};
@@ -379,7 +379,7 @@ impl SlackRows {
                 kind,
                 antecedent_end: end,
             };
-            io.trail.push_slack_bound(
+            io.tighten_slack(
                 SlackBound {
                     row: i,
                     lower: g > 0,
@@ -388,7 +388,6 @@ impl SlackRows {
                 reason,
             );
             self.stats.bounds += 1;
-            enqueue_bc(io.queue, i);
             self.wake_slack(i, io.queue);
         }
         None

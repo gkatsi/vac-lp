@@ -69,7 +69,7 @@
 use crate::conflict::{Direction, ReasonRows};
 use crate::constraint_slack::ConstraintSlack;
 use crate::model::{ConstraintId, Problem, VarId};
-use crate::propagation::{ConflictKind, NUM_LEVELS, ROW_PROPS, enqueue_bc};
+use crate::propagation::{ConflictKind, NUM_LEVELS, ROW_PROPS};
 use crate::queue::{PropId, PropQueue};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::ActiveScalar;
@@ -121,6 +121,18 @@ pub struct Io<'a> {
 }
 
 impl Io<'_> {
+    /// The domain-changing part of this state.
+    #[inline(always)]
+    fn update(&mut self) -> crate::assign::DomainUpdate<'_> {
+        crate::assign::DomainUpdate {
+            trail: &mut *self.trail,
+            slack: &mut *self.slack,
+            var_index: self.var_index,
+            queue: &mut *self.queue,
+            ticks: &mut *self.ticks,
+        }
+    }
+
     /// Fix `j` to `value` on the trail as a propagation of row `c`, patch the
     /// working slack and enqueue bound consistency on the rows containing `j`.
     /// The caller delivers the fixing to its own family's watches; the engine
@@ -133,7 +145,6 @@ impl Io<'_> {
         kind: crate::trail::PropagationKind,
         antecedent_end: u32,
     ) {
-        use crate::ticks::costs::FIX_COLUMN_ALPHA;
         let kind = match kind {
             crate::trail::PropagationKind::Family { rule, data, .. } => {
                 crate::trail::PropagationKind::Family {
@@ -144,21 +155,18 @@ impl Io<'_> {
             }
             kind => kind,
         };
-        self.trail
-            .push_propagated(j, value, c, kind, antecedent_end);
-        // The same two column walks as a row propagator's fixing: slack patch,
-        // then re-enqueue.
-        let degree = self.var_index.degree(j);
-        crate::charge_span!(
-            self.ticks,
-            2 * FIX_COLUMN_ALPHA * degree,
-            "fix_column_update",
-            items = 2 * degree
-        );
-        self.slack.on_fix(self.var_index, j, value);
-        for other in self.var_index.constraints_of(j) {
-            enqueue_bc(self.queue, other);
-        }
+        let reason = crate::trail::Reason::Propagated {
+            constraint: c,
+            kind,
+            antecedent_end,
+        };
+        self.update().fix(j, value, reason, None);
+    }
+
+    /// Tighten a slack bound and enqueue bound consistency on its row. The
+    /// caller wakes its own family's instances over that slack.
+    pub fn tighten_slack(&mut self, bound: crate::trail::SlackBound, reason: crate::trail::Reason) {
+        self.update().tighten_slack(bound, reason);
     }
 
     /// The trail length, as a reason cutoff.
