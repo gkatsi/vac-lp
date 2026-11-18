@@ -337,3 +337,339 @@ fn prooflog_fuzz_sweep() {
         panic!("found a failing instance:\n{repro}");
     }
 }
+
+/// A literal's definition (A) `a·x − t·ℓ ≥ b`, as `(a, b, t)`.
+type Definition = (Vec<(u32, i64)>, i64, i64);
+
+/// The definitions (A) of the live literals on the slacks of rows over the
+/// first `n` columns: a row `a·x − t·ℓ ≥ b` followed by its (B), `−a·x +
+/// u·ℓ ≥ b'` over the same `ℓ`. A learned row with one literal in it is not
+/// one. Rows identify slacks by their content, so a content that two live
+/// rows have (a learned row may restate a model row) is left out: each has
+/// a slack of its own.
+fn literal_definitions(s: &Solver, n: usize) -> Vec<Definition> {
+    // Each live learned row over the first `n` columns and one more, `ℓ`:
+    // `(a, ℓ, its coefficient, b)`.
+    let shape = |c| {
+        let mut rest = Vec::new();
+        let mut added = Vec::new();
+        for i in 0..s.constraint_num_terms(c) {
+            let (v, a) = s.constraint_term(c, i);
+            if (v.0 as usize) < n {
+                rest.push((v.0, a));
+            } else {
+                added.push((v.0, a));
+            }
+        }
+        rest.sort();
+        match added[..] {
+            [(l, a)] => Some((rest, l, a, s.constraint_metadata(c).0)),
+            _ => None,
+        }
+    };
+    let live = s.live_learned_rows();
+    // The model and learned rows over the first `n` columns only, by content.
+    let mut contents = std::collections::HashMap::new();
+    let model = (0..s.num_constraints()).map(|i| s.constraint_id(i));
+    for c in model.chain(live.iter().copied()) {
+        let terms: Vec<_> = (0..s.constraint_num_terms(c))
+            .map(|i| s.constraint_term(c, i))
+            .collect();
+        if !terms.is_empty() && terms.iter().all(|&(v, _)| (v.0 as usize) < n) {
+            let mut terms: Vec<_> = terms.into_iter().map(|(v, a)| (v.0, a)).collect();
+            terms.sort();
+            *contents
+                .entry((terms, s.constraint_metadata(c).0))
+                .or_insert(0) += 1;
+        }
+    }
+    let mut found = Vec::new();
+    for (k, &c) in live.iter().enumerate() {
+        let Some((rest, l, a, b)) = shape(c) else {
+            continue;
+        };
+        if contents.get(&(rest.clone(), b)).is_some_and(|&m| m > 1) {
+            continue;
+        }
+        let Some(&next) = live.get(k + 1) else {
+            continue;
+        };
+        if a >= 0 || next.0 != c.0 + 1 {
+            continue;
+        }
+        let Some((other, m, u, _)) = shape(next) else {
+            continue;
+        };
+        let negated: Vec<_> = rest.iter().map(|&(v, x)| (v, -x)).collect();
+        if m == l && u > 0 && other == negated {
+            found.push((rest, b, -a));
+        }
+    }
+    found
+}
+
+/// The least objective over the 0/1 points of `rows`, or `None`.
+fn enumerate_optimum(obj: &[i64], rows: &[Constraint]) -> Option<i64> {
+    (0..1u32 << obj.len())
+        .filter(|&m| {
+            rows.iter().all(|(terms, rhs, eq)| {
+                let lhs: i64 = terms
+                    .iter()
+                    .filter(|&&(j, _)| m >> j & 1 == 1)
+                    .map(|&(_, a)| a)
+                    .sum();
+                if *eq { lhs == *rhs } else { lhs >= *rhs }
+            })
+        })
+        .map(|m| {
+            (0..obj.len())
+                .filter(|&j| m >> j & 1 == 1)
+                .map(|j| obj[j])
+                .sum()
+        })
+        .min()
+}
+
+fn gen_row(rng: &mut Rng, nv: usize) -> Constraint {
+    let mut terms = Vec::new();
+    for j in 0..nv {
+        if rng.chance(1, 2) {
+            let a = rng.range(-5, 6);
+            if a != 0 {
+                terms.push((j, a));
+            }
+        }
+    }
+    if terms.len() < 2 {
+        terms = vec![(0, 2), (nv - 1, 3)];
+    }
+    let positive: i64 = terms.iter().map(|&(_, a)| a.max(0)).sum();
+    (terms, rng.range(-1, positive.max(1)), false)
+}
+
+/// A change between two solves: a row added, or model row `k` replaced.
+#[derive(Debug, Clone)]
+enum Edit {
+    Add(Constraint),
+    Modify(usize, Constraint),
+}
+
+/// What one instance of [`slack_literals_across_solves`] found.
+#[derive(Default)]
+struct Across {
+    /// Whether its first solve defined a literal (else it stops there).
+    defining: bool,
+    solves: u64,
+    /// Solves that began with literals from an earlier solve.
+    kept: u64,
+    /// Later solves that added columns.
+    added_later: u64,
+    /// Changes after which fewer literals were defined.
+    retired: u64,
+    /// Solves in which integer analysis stopped learning (`LEARN_STALL_ROWS`).
+    stalled: u64,
+    /// Proofs VeriPB checked, and proofs it could not be run on.
+    checked: u64,
+    unchecked: u64,
+    failure: Option<String>,
+}
+
+/// Solve `rows` with `--slack-literals`, then once after each of `edits`.
+fn run_across(
+    obj: &[i64],
+    mut rows: Vec<Constraint>,
+    edits: &[Edit],
+    verify: bool,
+    ticks: u64,
+) -> Across {
+    use vac_lp::cuts::CutMode;
+    let nv = obj.len();
+    let mut out = Across::default();
+    // The budget is shared by the solves; they need far less of it, so the
+    // solve that spends it is one that does not end.
+    let mut s = Solver::with_budget(ticks);
+    let x: Vec<_> = obj.iter().map(|&c| s.add_variable(c).unwrap()).collect();
+    let map = |t: &[(usize, i64)]| -> Vec<_> { t.iter().map(|&(j, a)| (x[j], a)).collect() };
+    let mut ids: Vec<_> = rows
+        .iter()
+        .map(|(t, b, eq)| s.add_constraint(&map(t), *b, *eq).unwrap())
+        .collect();
+    s.set_cut_mode(CutMode::Always);
+    s.set_slack_literals(true);
+    s.set_collect_certificate(true);
+    let mut after = 0;
+    for round in 0..=edits.len() {
+        if round > 0 {
+            match &edits[round - 1] {
+                Edit::Add(row) => {
+                    ids.push(s.add_constraint(&map(&row.0), row.1, false).unwrap());
+                    rows.push(row.clone());
+                }
+                Edit::Modify(k, row) => {
+                    s.modify_constraint(ids[*k], &map(&row.0), row.1, false)
+                        .unwrap();
+                    rows[*k] = row.clone();
+                }
+            }
+        }
+        let before = literal_definitions(&s, nv).len();
+        if before < after {
+            out.retired += 1;
+        }
+        let columns = s.stats().columns_added;
+        let result = s.solve();
+        out.solves += 1;
+        out.stalled += u64::from(s.stats().learning_stalls > 0);
+        if result == vac_lp::solver::SolveResult::BudgetExhausted {
+            out.failure = Some(format!("round {round}: budget of {ticks} ticks exhausted"));
+            return out;
+        }
+        if round > 0 && before > 0 {
+            out.kept += 1;
+        }
+        if round > 0 && s.stats().columns_added > columns {
+            out.added_later += 1;
+        }
+        let mut found = literal_definitions(&s, nv);
+        let n = found.len();
+        after = n;
+        found.sort();
+        found.dedup();
+        if found.len() != n {
+            out.failure = Some(format!("round {round}: two literals at one threshold"));
+            return out;
+        }
+        if let Some(opt) = enumerate_optimum(obj, &rows)
+            && s.lower_bound() > r(opt)
+        {
+            out.failure = Some(format!(
+                "round {round}: bound {} above {opt}",
+                s.lower_bound()
+            ));
+            return out;
+        }
+        // An instance whose first solve defines no literal is the CLI's case:
+        // the proof fuzz covers it.
+        if round == 0 {
+            if n == 0 {
+                return out;
+            }
+            out.defining = true;
+        }
+        if verify {
+            let (mut opb, mut pbp) = (Vec::new(), Vec::new());
+            if s.write_prooflog(&mut opb, &mut pbp).is_ok() {
+                match veripb_ok(&opb, &pbp) {
+                    Some(true) => out.checked += 1,
+                    Some(false) => {
+                        out.failure = Some(format!("round {round}: veripb rejected"));
+                        return out;
+                    }
+                    None => out.unchecked += 1,
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `--slack-literals` over several solves of one model, with a row added or a
+/// model row changed between them: the literals stay across solves, so a later
+/// solve must not define a second literal at a threshold of a slack that has
+/// one, each bound stays at most the enumerated optimum, and each proof
+/// checks (`VACLP_FUZZ_VERIPB=1`). The CLI solves once and the API fuzzer
+/// sets no cut mode, so this is the only sweep that reaches a literal from an
+/// earlier solve. An instance whose first solve defines no literal stops
+/// there. One whose solves spend `VACLP_FUZZ_TICKS` (10^8; they need
+/// about 10^5) is a failure, and so is one that runs past
+/// `VACLP_FUZZ_TIMEOUT_MS`, a loop that charges no ticks. A
+/// failure prints the model and its changes. `VACLP_FUZZ_STEP_RULE=interior`
+/// takes the steps by the interior rule.
+///
+/// ```text
+/// VACLP_FUZZ_COUNT=100000 VACLP_FUZZ_VERIPB=1 \
+///     cargo test --profile release-debug --test prooflog_fuzz \
+///     slack_literals_across_solves -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "long-running randomized sweep; run explicitly"]
+fn slack_literals_across_solves() {
+    let seed = env_u64("VACLP_FUZZ_SEED", 1).max(1);
+    let count = env_u64("VACLP_FUZZ_COUNT", 2_000);
+    let verify = env_u64("VACLP_FUZZ_VERIPB", 0) != 0;
+    let ticks = env_u64("VACLP_FUZZ_TICKS", 100_000_000);
+    let timeout = std::time::Duration::from_millis(env_u64("VACLP_FUZZ_TIMEOUT_MS", 20_000));
+    // The step rule is process-global; the solves run one at a time.
+    if std::env::var("VACLP_FUZZ_STEP_RULE").as_deref() == Ok("interior") {
+        vac_lp::ept::set_step_rule(vac_lp::ept::StepRule::Interior);
+    }
+    let mut rng = Rng(seed);
+    let mut total = Across::default();
+    let (mut defining, mut failures) = (0u64, 0u64);
+    std::panic::set_hook(Box::new(|_| {}));
+    for idx in 0..count {
+        let nv = rng.range(6, 10) as usize;
+        let obj: Vec<i64> = (0..nv).map(|_| rng.range(-2, 9)).collect();
+        let rows: Vec<Constraint> = (0..rng.range(3, 6))
+            .map(|_| gen_row(&mut rng, nv))
+            .collect();
+        let mut n = rows.len();
+        let edits: Vec<Edit> = (0..rng.range(1, 4))
+            .map(|_| {
+                if rng.chance(1, 2) {
+                    n += 1;
+                    Edit::Add(gen_row(&mut rng, nv))
+                } else {
+                    let k = rng.range(0, n as i64 - 1) as usize;
+                    Edit::Modify(k, gen_row(&mut rng, nv))
+                }
+            })
+            .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (o, r_, e) = (obj.clone(), rows.clone(), edits.clone());
+        std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_across(&o, r_, &e, verify, ticks)
+            }));
+            let _ = tx.send(outcome.unwrap_or_else(|_| Across {
+                failure: Some("panic".to_string()),
+                ..Across::default()
+            }));
+        });
+        // A wedged solve cannot be cancelled: its thread is left behind.
+        let found = rx.recv_timeout(timeout).unwrap_or_else(|_| Across {
+            failure: Some(format!("timeout after {} ms", timeout.as_millis())),
+            ..Across::default()
+        });
+        defining += u64::from(found.defining);
+        total.solves += found.solves;
+        total.kept += found.kept;
+        total.added_later += found.added_later;
+        total.retired += found.retired;
+        total.stalled += found.stalled;
+        total.checked += found.checked;
+        total.unchecked += found.unchecked;
+        if let Some(what) = found.failure {
+            failures += 1;
+            eprintln!(
+                "FAIL #{idx} (seed {seed}): {what}\n    obj {obj:?}\n    rows {rows:?}\n    \
+                 edits {edits:?}"
+            );
+        }
+    }
+    let _ = std::panic::take_hook();
+    eprintln!(
+        "seed={seed} count={count}: {defining} defining literals, {} solves, {} with \
+         literals from an earlier solve, {} adding columns after the first, {} edits \
+         retiring literals, {} stopping learning, {} proofs checked, {} not checked, \
+         {failures} failures",
+        total.solves,
+        total.kept,
+        total.added_later,
+        total.retired,
+        total.stalled,
+        total.checked,
+        total.unchecked
+    );
+    assert_eq!(failures, 0);
+}

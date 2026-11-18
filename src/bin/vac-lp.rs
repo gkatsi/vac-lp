@@ -2017,6 +2017,9 @@ fn main() {
                 if stats.learned_rows > 0 {
                     println!("Learned rows: {}", stats.learned_rows);
                 }
+                if stats.learning_stalls > 0 {
+                    println!("Learning stalls: {}", stats.learning_stalls);
+                }
                 if stats.columns_added > 0 {
                     println!("Columns added: {}", stats.columns_added);
                 }
@@ -2376,6 +2379,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         ),
         format!("\"cut_lost_conflicts\":{}", ctx.stats.cut_lost_conflicts),
         format!("\"cut_unresolved\":{}", ctx.stats.cut_unresolved),
+        format!("\"learning_stalls\":{}", ctx.stats.learning_stalls),
         format!(
             "\"cut_unresolved_virtual\":{}",
             ctx.stats.cut_unresolved_virtual

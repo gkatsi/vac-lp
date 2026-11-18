@@ -199,6 +199,38 @@ impl SlackLiterals {
         }
     }
 
+    /// Forget literal `var`, whose defining rows were dropped
+    /// (`Solver::drop_learned_rows`); nothing when it is not a literal, or
+    /// was retired already.
+    pub fn retire(&mut self, var: VarId) {
+        let Some((e, t)) = self.threshold_of(var) else {
+            return;
+        };
+        self.of_var[var.0 as usize] = None;
+        self.by_threshold.remove(&(e, t));
+        if self.priced.get(&e).is_some_and(|&(l, _)| l.var == var) {
+            self.priced.remove(&e);
+        }
+        let Some(list) = self.by_slack.get_mut(&e) else {
+            return;
+        };
+        if let Some(at) = list.iter().position(|&(_, l)| l.var == var) {
+            let (_, literal) = list.remove(at);
+            for c in literal.rows {
+                if let Some(slot) = self.slack_of_row.get_mut(c.0 as usize) {
+                    *slot = None;
+                }
+            }
+        }
+        if list.is_empty() {
+            self.by_slack.remove(&e);
+            self.slacks.retain(|&s| s != e);
+            if let Some(slot) = self.slack_of_row.get_mut(e.0 as usize) {
+                *slot = None;
+            }
+        }
+    }
+
     /// The literals on the slack of row `e`, by increasing threshold.
     pub fn literals_of(&self, e: ConstraintId) -> &[(i64, SlackLiteral)] {
         self.by_slack.get(&e).map_or(&[], Vec::as_slice)

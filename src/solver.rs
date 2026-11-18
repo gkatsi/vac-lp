@@ -470,6 +470,10 @@ pub struct SolveStats {
     /// read a virtual bound no literal replaced (`--slack-literals`).
     pub cut_unresolved: u64,
     pub cut_unresolved_virtual: u64,
+    /// Times integer analysis stopped after
+    /// [`LEARN_STALL_ROWS`](crate::cuts::LEARN_STALL_ROWS) rows learned without
+    /// raising the bound.
+    pub learning_stalls: u64,
     /// Reason terms on a slack replaced by a literal (`--slack-literals`).
     pub cut_literal_substitutions: u64,
     /// Literals on slacks priced when created, priced short of theta, and
@@ -1822,6 +1826,7 @@ impl Solver {
             cut_lost_conflicts: vac_stats.cut_lost_conflicts,
             cut_unresolved: vac_stats.cut_unresolved,
             cut_unresolved_virtual: vac_stats.cut_unresolved_virtual,
+            learning_stalls: vac_stats.learning_stalls,
             cut_literal_substitutions: vac_stats.cut_literal_substitutions,
             literals_priced: vac_stats.literals_priced,
             literals_underpriced: vac_stats.literals_underpriced,
@@ -2304,6 +2309,10 @@ impl Solver {
                 continue;
             }
             entry.live = false;
+            // A literal whose slack went is retired; its column stays.
+            if let Some((var, _)) = entry.defines {
+                self.learned.literals.retire(var);
+            }
             match entry.internal {
                 Some(internal) => {
                     let data = &mut self.constraints[internal.0 as usize];

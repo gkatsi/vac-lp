@@ -564,8 +564,37 @@ V. **Virtual-bound literals** as columns with their two defining rows,
       version patched the root cache in a second call after the step's,
       which queued a column changed by both twice: the soak found it as
       "virtual assignment is on trail".
-      Not yet done: the step through (B), the registry across solves,
-      moving multipliers back when rows are dropped, the Farkas oracle's
+      The registry across solves (2026-11-18): the literals are kept
+      with the learned rows (`LearnedRows::literals`), so a later solve
+      reuses a literal at a threshold instead of defining a second one, and
+      a literal is retired with its defining rows when they are dropped
+      (`SlackLiterals::retire`); its column stays. Each solve starts by
+      repricing every slack, which moves back multipliers a change left on
+      (A) up to what `min(μ_A, rc1(ℓ)/t)` allows.
+      `slack_literals_are_kept_across_solves` (prooflog_tests.rs) fails
+      with a registry rebuilt at each solve. The sweep
+      `slack_literals_across_solves` (prooflog_fuzz.rs: 3 to 5 rows, then 1
+      to 3 rows added or changed, a solve after each) checks that no
+      threshold has two literals, that each bound is at most the
+      enumerated optimum, and each proof with VeriPB. On the cluster, 20
+      seeds of 10^5 instances per backend checked about 301000 proofs
+      (`experiments/2026-11-18-literals-across-solves/`); of its 169
+      failures 129 kept their reason, all budgets spent, and the first of
+      each task lost it to the runner. The rerun with the guard below and
+      the runner fixed checked 300190 proofs, none rejected and none left
+      unchecked, with no threshold holding two literals and no bound above
+      the optimum; its two failures are the F∅IC loops below. Of the
+      budgets spent in the first run, most are instances on which `--cut-mode always`
+      learns rows without end, the progression of OPEN_THREADS.md,
+      "Endless learning in `--cut-mode always` on table models", here
+      caused by the literals (the reason that does not propagate when
+      divided is a literal's (A)); the binary before this change does the
+      same. Others loop in F∅IC at the start of a later solve
+      (OPEN_THREADS.md, "F∅IC does not end after a change, with literals").
+      `LEARN_STALL_ROWS` (cuts.rs) stops the learning for now; it is removed
+      or made an assertion failure before the branch is merged, once the
+      cause is understood.
+      Not yet done: the step through (B), the Farkas oracle's
       directions (not shared), the acceptance debug assertion, and
       calibrating `SLACK_LITERAL_PRICE_ALPHA`, `SLACK_LITERAL_TOUCH_ALPHA`
       and `SLACK_SPLIT_ALPHA`.

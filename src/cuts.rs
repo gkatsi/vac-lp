@@ -77,6 +77,21 @@ pub struct LearnedRow {
     pub rhs: i64,
 }
 
+/// Rows a run learns by integer analysis without raising the bound, after
+/// which it learns none until the bound rises. Without it a run can go on
+/// until the budget: the analysis learns, conflict after conflict, the
+/// previous row plus one fixed row, new each time and never stronger, the
+/// shape the restart mode had across runs
+/// ([`RESTART_STALL_ROUNDS`](crate::solver::RESTART_STALL_ROUNDS)). In 200000
+/// generated models (`slack_literals_across_solves`, with and without
+/// `--slack-literals`), one gained after 95 rows learned without a gain,
+/// none after more.
+///
+/// Temporary: the progression is not yet understood (docs/OPEN_THREADS.md,
+/// "Endless learning in `--cut-mode always` on table models"); this is
+/// removed or made an assertion failure before `integer-variables` merges.
+pub const LEARN_STALL_ROWS: u32 = 200;
+
 /// When integer conflict analysis runs (docs/ALGORITHM.md §9.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CutMode {
@@ -958,6 +973,9 @@ pub struct LearnedRows {
     /// pending constraints before it: a constraint that mentions it comes
     /// after it.
     pub columns: Vec<(usize, VarId)>,
+    /// The literals on slacks the solves added (`--slack-literals`), kept
+    /// across solves with their defining rows; [`Self::forget`] keeps them.
+    pub(crate) literals: crate::slack_literals::SlackLiterals,
 }
 
 impl LearnedRows {

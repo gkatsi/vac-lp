@@ -17,8 +17,8 @@ use crate::conflict::{
 };
 use crate::constraint_slack::ConstraintSlack;
 use crate::cuts::{
-    ClauseMinimization, CutBuffers, CutContext, CutMode, CutRow, Derivation, LearnedKind,
-    LearnedRow, LearnedRows, LoggedRow, analyze_integer, learn_cut, veripb_row,
+    ClauseMinimization, CutBuffers, CutContext, CutMode, CutRow, Derivation, LEARN_STALL_ROWS,
+    LearnedKind, LearnedRow, LearnedRows, LoggedRow, analyze_integer, learn_cut, veripb_row,
 };
 use crate::dyadic::Dyadic;
 use crate::ept::EptStepResult;
@@ -282,6 +282,9 @@ pub struct VacStats {
     /// read a virtual bound no literal replaced (`--slack-literals`).
     pub cut_unresolved: u64,
     pub cut_unresolved_virtual: u64,
+    /// Times integer analysis stopped after [`LEARN_STALL_ROWS`] rows learned
+    /// without raising the bound, until it rose again.
+    pub learning_stalls: u64,
     /// Reason terms on a slack replaced by a literal (`--slack-literals`).
     pub cut_literal_substitutions: u64,
     /// Literals on slacks priced when created, so that their reduced cost
@@ -786,9 +789,10 @@ pub fn vac_with_stats(
     // The rows of the model, before any learned row (`--test-columns`).
     let model_rows = nc.min(groups.first_learned_row() as usize);
     let mut hook = test_columns::TestColumns::new(propagation.test_columns);
-    // `--slack-literals`: the literals on slacks the run added, and the
-    // chain positions of the rows defining those an analysis creates.
-    let mut slack_literals = propagation.slack_literals.then(SlackLiterals::default);
+    // `--slack-literals`: the literals on slacks are `learned.literals`, kept
+    // across solves; the chain positions of the rows defining those an
+    // analysis creates.
+    let slack_literals_on = propagation.slack_literals;
     let mut defining: Vec<(usize, ConstraintId, VarId, ConstraintId)> = Vec::new();
     // The slacks repriced in this pass, for the root cache where it ends, and
     // the ordering rows between a new literal and its neighbours, for the
@@ -1077,8 +1081,11 @@ pub fn vac_with_stats(
     // prices the literal that is the lowest it cannot reach at the new θ
     // (docs/SLACK_VARIABLES_PLAN.md, "The reset"). The bound does not change.
     macro_rules! reprice_all {
-        () => {{
-            if let Some(registry) = slack_literals.as_mut()
+        () => {
+            reprice_all!(false)
+        };
+        ($fresh:expr) => {{
+            if let Some(registry) = slack_literals_on.then_some(&mut learned.literals)
                 && !registry.slacks().is_empty()
             {
                 crate::trace_scope!("slack_literal_reprice");
@@ -1088,7 +1095,7 @@ pub fn vac_with_stats(
                     let e = registry.slacks()[k];
                     literals += registry.literals_of(e).len() as u64;
                     let repriced = registry.reprice(rc, theta, e);
-                    if !repriced.changed {
+                    if !repriced.changed && !$fresh {
                         continue;
                     }
                     any = true;
@@ -1115,6 +1122,9 @@ pub fn vac_with_stats(
             }
         }};
     }
+    // Literals an earlier solve added: priced at this solve's first θ, and
+    // given to the root cache and the analysis, which start empty.
+    reprice_all!(true);
     let mut cut_buffers = CutBuffers::default();
     let mut cut_chain = Vec::new();
     // Owned rows whose slack an adopted slack form reads, given back to the
@@ -1133,6 +1143,9 @@ pub fn vac_with_stats(
 
     runs.begin(rc, stats);
     let mut last_learned: Option<ConstraintId> = None;
+    // The bound when a row was last learned with a gain since, and the rows
+    // learned since then (`LEARN_STALL_ROWS`).
+    let mut learn_stall = (rc.delta_zero(), 0u32);
     'run: loop {
         stats.last_run_end = RunEnd::ThetaFloor;
         'levels: while to_r(theta) >= tolerance {
@@ -1613,7 +1626,7 @@ pub fn vac_with_stats(
                         // left short of θ is topped up at the next θ change,
                         // not here: doing it after every step changed the
                         // trajectory without a consistent gain.
-                        if let Some(registry) = slack_literals.as_mut()
+                        if let Some(registry) = slack_literals_on.then_some(&mut learned.literals)
                             && !registry.slacks().is_empty()
                         {
                             crate::trace_scope!("slack_literal_step_reprice");
@@ -1811,7 +1824,7 @@ pub fn vac_with_stats(
                         // count their literals' costs, and the seeds read the
                         // moved multipliers.
                         if !repriced_in_pass.is_empty() {
-                            let registry = slack_literals.as_ref().expect("literals were priced");
+                            let registry = &learned.literals;
                             for e in repriced_in_pass.drain(..) {
                                 root_cache.set_priced(e, priced_entry(registry, e));
                             }
@@ -1874,191 +1887,215 @@ pub fn vac_with_stats(
                 // when nothing new is learned.
                 macro_rules! integer_analysis {
                     () => {{
-                        let implicit = groups.implicit_zeros();
-                        let cut_ctx = site.context(
-                            rc,
-                            current(&grown, problem),
-                            groups.first_learned_row(),
-                            learned,
-                            implicit.as_deref(),
-                            slack_literals.as_ref(),
-                        );
-                        let cut = analyze_integer(
-                            conflict_c,
-                            kind,
-                            &cut_ctx,
-                            &mut cut_buffers,
-                            groups,
-                            ticks,
-                            learned.next_index(),
-                            &mut cut_chain,
-                        );
-                        match cut {
-                            Some(row) if !learned.is_known(&row) => {
-                                // The literals on slacks the analysis created:
-                                // their columns, then their defining rows,
-                                // which precede the learned row in the chain.
-                                defining.clear();
-                                for literal in cut_buffers.new_literals.drain(..) {
-                                    let j = push_run_column(&mut grown, problem, rc, ticks);
-                                    debug_assert_eq!(
-                                        j, literal.var,
-                                        "the column the analysis named"
-                                    );
-                                    assert!(
-                                        literal.chain_at != usize::MAX,
-                                        "its rows are in the chain"
-                                    );
-                                    nv += 1;
-                                    dir.grow_vars(nv);
-                                    conflict_buffers.grow_vars(nv);
-                                    groups.columns_added(nv);
-                                    learned.add_column(j);
-                                    stats.columns_added += 1;
-                                    let mut rows = [ConstraintId(0); 2];
-                                    for (side, defining_row) in literal.rows.iter().enumerate() {
-                                        rows[side] = push_run_row(
-                                            &mut grown,
-                                            problem,
-                                            &defining_row.row.terms,
-                                            defining_row.row.rhs,
-                                            rc,
-                                            groups,
-                                            ticks,
+                        let now = rc.delta_zero();
+                        if now > learn_stall.0 {
+                            learn_stall = (now, 0);
+                        }
+                        if learn_stall.1 >= LEARN_STALL_ROWS {
+                            // Rows learned without end, none raising the
+                            // bound: learn none until it rises.
+                            if learn_stall.1 == LEARN_STALL_ROWS {
+                                stats.learning_stalls += 1;
+                                learn_stall.1 += 1;
+                            }
+                            false
+                        } else {
+                            let implicit = groups.implicit_zeros();
+                            let cut_ctx = site.context(
+                                rc,
+                                current(&grown, problem),
+                                groups.first_learned_row(),
+                                learned,
+                                implicit.as_deref(),
+                                slack_literals_on.then_some(&learned.literals),
+                            );
+                            let cut = analyze_integer(
+                                conflict_c,
+                                kind,
+                                &cut_ctx,
+                                &mut cut_buffers,
+                                groups,
+                                ticks,
+                                learned.next_index(),
+                                &mut cut_chain,
+                            );
+                            match cut {
+                                Some(row) if !learned.is_known(&row) => {
+                                    // The literals on slacks the analysis created:
+                                    // their columns, then their defining rows,
+                                    // which precede the learned row in the chain.
+                                    defining.clear();
+                                    for literal in cut_buffers.new_literals.drain(..) {
+                                        let j = push_run_column(&mut grown, problem, rc, ticks);
+                                        debug_assert_eq!(
+                                            j, literal.var,
+                                            "the column the analysis named"
                                         );
-                                        nc += 1;
-                                        dir.grow_constraints(nc);
-                                        conflict_buffers.grow_constraints(nc);
-                                        defining.push((
-                                            literal.chain_at + side,
-                                            rows[side],
-                                            j,
-                                            literal.e,
-                                        ));
-                                    }
-                                    if let Some(registry) = slack_literals.as_mut() {
-                                        let created = SlackLiteral { var: j, rows };
-                                        let [lower, higher] =
-                                            registry.insert(literal.e, literal.t, created);
-                                        // The ordering rows to its neighbours,
-                                        // through which a false literal makes
-                                        // the higher ones false.
-                                        let this = (literal.t, created);
-                                        if let Some(lower) = lower {
-                                            let (row, derivation) = ordering_row(lower, this);
-                                            ordering.push((literal.e, j, row, derivation));
-                                        }
-                                        if let Some(higher) = higher {
-                                            let (row, derivation) = ordering_row(this, higher);
-                                            ordering.push((
+                                        assert!(
+                                            literal.chain_at != usize::MAX,
+                                            "its rows are in the chain"
+                                        );
+                                        nv += 1;
+                                        dir.grow_vars(nv);
+                                        conflict_buffers.grow_vars(nv);
+                                        groups.columns_added(nv);
+                                        learned.add_column(j);
+                                        stats.columns_added += 1;
+                                        let mut rows = [ConstraintId(0); 2];
+                                        for (side, defining_row) in literal.rows.iter().enumerate()
+                                        {
+                                            rows[side] = push_run_row(
+                                                &mut grown,
+                                                problem,
+                                                &defining_row.row.terms,
+                                                defining_row.row.rhs,
+                                                rc,
+                                                groups,
+                                                ticks,
+                                            );
+                                            nc += 1;
+                                            dir.grow_constraints(nc);
+                                            conflict_buffers.grow_constraints(nc);
+                                            defining.push((
+                                                literal.chain_at + side,
+                                                rows[side],
+                                                j,
                                                 literal.e,
-                                                higher.1.var,
-                                                row,
-                                                derivation,
                                             ));
                                         }
-                                        // Its reduced cost makes it false
-                                        // inside the level, at once: else the
-                                        // learned row over it would neither
-                                        // conflict nor propagate for the rest
-                                        // of the level. It takes the price
-                                        // from a higher literal of the slack.
-                                        let repriced = registry.reprice(rc, theta, literal.e);
-                                        let on_slack = registry.literals_of(literal.e).len() as u64;
-                                        charge_span!(
-                                            ticks,
-                                            SLACK_LITERAL_PRICE_ALPHA * on_slack,
-                                            "slack_literal_price",
-                                            items = on_slack
-                                        );
-                                        if repriced.changed {
-                                            repriced_in_pass.push(literal.e);
-                                            conflict_buffers.splits.set(
-                                                literal.e,
-                                                repriced.priced.map(|(l, t)| (l.rows[0], l.var, t)),
+                                        if let Some(registry) =
+                                            slack_literals_on.then_some(&mut learned.literals)
+                                        {
+                                            let created = SlackLiteral { var: j, rows };
+                                            let [lower, higher] =
+                                                registry.insert(literal.e, literal.t, created);
+                                            // The ordering rows to its neighbours,
+                                            // through which a false literal makes
+                                            // the higher ones false.
+                                            let this = (literal.t, created);
+                                            if let Some(lower) = lower {
+                                                let (row, derivation) = ordering_row(lower, this);
+                                                ordering.push((literal.e, j, row, derivation));
+                                            }
+                                            if let Some(higher) = higher {
+                                                let (row, derivation) = ordering_row(this, higher);
+                                                ordering.push((
+                                                    literal.e,
+                                                    higher.1.var,
+                                                    row,
+                                                    derivation,
+                                                ));
+                                            }
+                                            // Its reduced cost makes it false
+                                            // inside the level, at once: else the
+                                            // learned row over it would neither
+                                            // conflict nor propagate for the rest
+                                            // of the level. It takes the price
+                                            // from a higher literal of the slack.
+                                            let repriced = registry.reprice(rc, theta, literal.e);
+                                            let on_slack =
+                                                registry.literals_of(literal.e).len() as u64;
+                                            charge_span!(
+                                                ticks,
+                                                SLACK_LITERAL_PRICE_ALPHA * on_slack,
+                                                "slack_literal_price",
+                                                items = on_slack
                                             );
-                                        }
-                                        match repriced.priced {
-                                            Some((l, _)) if l.var == j && rc.rc1(j) >= theta => {
-                                                stats.literals_priced += 1;
+                                            if repriced.changed {
+                                                repriced_in_pass.push(literal.e);
+                                                conflict_buffers.splits.set(
+                                                    literal.e,
+                                                    repriced
+                                                        .priced
+                                                        .map(|(l, t)| (l.rows[0], l.var, t)),
+                                                );
                                             }
-                                            Some((l, _)) if l.var == j => {
-                                                stats.literals_underpriced += 1;
+                                            match repriced.priced {
+                                                Some((l, _))
+                                                    if l.var == j && rc.rc1(j) >= theta =>
+                                                {
+                                                    stats.literals_priced += 1;
+                                                }
+                                                Some((l, _)) if l.var == j => {
+                                                    stats.literals_underpriced += 1;
+                                                }
+                                                _ => stats.literals_unpriced += 1,
                                             }
-                                            _ => stats.literals_unpriced += 1,
                                         }
                                     }
-                                }
-                                let c = push_run_row(
-                                    &mut grown, problem, &row.terms, row.rhs, rc, groups, ticks,
-                                );
-                                nc += 1;
-                                dir.grow_constraints(nc);
-                                conflict_buffers.grow_constraints(nc);
-                                // Its slack form, propagated by its own family.
-                                let mut form_added = false;
-                                if let Some(form) = cut_buffers.slack_form.take()
-                                    && groups.add_slack_form(
-                                        c,
-                                        &form,
-                                        current(&grown, problem).matrix,
-                                    )
-                                {
-                                    form_added = true;
-                                    stats.slack_rows.violated +=
-                                        u64::from(cut_buffers.slack_violated);
-                                    // The form reads its slacks' rows: a family
-                                    // owning one gives it back to the rows.
-                                    to_release.extend(
-                                        form.slacks
-                                            .iter()
-                                            .map(|&(e, _)| e)
-                                            .filter(|&e| groups.is_owned(e)),
-                                    );
-                                }
-                                // The ordering rows of the literals created,
-                                // after the row learned with them.
-                                ordering_at.clear();
-                                for (_, _, row, _) in &ordering {
-                                    ordering_at.push(push_run_row(
+                                    let c = push_run_row(
                                         &mut grown, problem, &row.terms, row.rhs, rc, groups, ticks,
-                                    ));
+                                    );
                                     nc += 1;
                                     dir.grow_constraints(nc);
                                     conflict_buffers.grow_constraints(nc);
+                                    // Its slack form, propagated by its own family.
+                                    let mut form_added = false;
+                                    if let Some(form) = cut_buffers.slack_form.take()
+                                        && groups.add_slack_form(
+                                            c,
+                                            &form,
+                                            current(&grown, problem).matrix,
+                                        )
+                                    {
+                                        form_added = true;
+                                        stats.slack_rows.violated +=
+                                            u64::from(cut_buffers.slack_violated);
+                                        // The form reads its slacks' rows: a family
+                                        // owning one gives it back to the rows.
+                                        to_release.extend(
+                                            form.slacks
+                                                .iter()
+                                                .map(|&(e, _)| e)
+                                                .filter(|&e| groups.is_owned(e)),
+                                        );
+                                    }
+                                    // The ordering rows of the literals created,
+                                    // after the row learned with them.
+                                    ordering_at.clear();
+                                    for (_, _, row, _) in &ordering {
+                                        ordering_at.push(push_run_row(
+                                            &mut grown, problem, &row.terms, row.rhs, rc, groups,
+                                            ticks,
+                                        ));
+                                        nc += 1;
+                                        dir.grow_constraints(nc);
+                                        conflict_buffers.grow_constraints(nc);
+                                    }
+                                    if groups.rows_added(nc, nv, form_added) {
+                                        queue = groups.new_queue();
+                                    } else {
+                                        queue.clear();
+                                    }
+                                    // The new row propagates first in the next
+                                    // pass, for the conflict it causes.
+                                    queue.set_learned_last(propagation.learned_last, c.0);
+                                    learned.add_chain(cut_chain.drain(..), c, &defining);
+                                    for ((e, var, row, derivation), &at) in
+                                        ordering.drain(..).zip(&ordering_at)
+                                    {
+                                        learned.add_derived(row, derivation, at, (var, e));
+                                        stats.ordering_rows += 1;
+                                    }
+                                    stats.learned_rows += 1;
+                                    learn_stall.1 += 1;
+                                    stats.learned_kinds[cut_buffers.kind as usize] += 1;
+                                    let (shape, len) = cut_buffers.shape;
+                                    stats.learned_shapes[shape as usize] += 1;
+                                    stats.learned_shape_literals[shape as usize] += len;
+                                    last_learned = Some(c);
+                                    if let Some(definition) = hook.column_for(
+                                        problem.matrix,
+                                        conflict_c,
+                                        model_rows,
+                                        VarId(nv as u32),
+                                    ) {
+                                        test_column!(conflict_c, definition);
+                                    }
+                                    true
                                 }
-                                if groups.rows_added(nc, nv, form_added) {
-                                    queue = groups.new_queue();
-                                } else {
-                                    queue.clear();
-                                }
-                                // The new row propagates first in the next
-                                // pass, for the conflict it causes.
-                                queue.set_learned_last(propagation.learned_last, c.0);
-                                learned.add_chain(cut_chain.drain(..), c, &defining);
-                                for ((e, var, row, derivation), &at) in
-                                    ordering.drain(..).zip(&ordering_at)
-                                {
-                                    learned.add_derived(row, derivation, at, (var, e));
-                                    stats.ordering_rows += 1;
-                                }
-                                stats.learned_rows += 1;
-                                stats.learned_kinds[cut_buffers.kind as usize] += 1;
-                                let (shape, len) = cut_buffers.shape;
-                                stats.learned_shapes[shape as usize] += 1;
-                                stats.learned_shape_literals[shape as usize] += len;
-                                last_learned = Some(c);
-                                if let Some(definition) = hook.column_for(
-                                    problem.matrix,
-                                    conflict_c,
-                                    model_rows,
-                                    VarId(nv as u32),
-                                ) {
-                                    test_column!(conflict_c, definition);
-                                }
-                                true
+                                _ => false,
                             }
-                            _ => false,
                         }
                     }};
                 }

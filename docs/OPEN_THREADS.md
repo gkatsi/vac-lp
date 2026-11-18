@@ -112,6 +112,12 @@ Other queues, not repeated here:
   kbtree 8 / 0. Near converges there, so these are other fixpoints.
   Without cuts the two rules are even. On cluster expansion interior lets
   F∅IC creep (35 passes, a lower bound, 10–60× the ticks).
+  A counterpoint (2026-11-18, `integer-variables`, `--slack-literals`): in
+  the sweep `slack_literals_across_solves`, near loops on 1 in about 10^5
+  small models, in F∅IC at the start of a later solve; interior has no
+  failure in 4·10^5 (seeds 1, 103, 104, 105). On an infeasible LP it climbs
+  the same ascent with larger steps and reaches the objective's range sooner
+  ("F∅IC does not end after a change, with literals", below).
 - **Evidence:** `NOTEBOOK.md`, "Near and watched clauses as the default";
   `experiments/2026-11-14-mse18-watched/interior-gain.py`.
 - **Next:** split the rule (`--step-rule interior-directions` /
@@ -525,11 +531,23 @@ it; dividing loses that either way: weakening `ŝ` gives
 anything. Both entries are left unresolved by design, and the conflict on C18
 learns the next row of the progression. F2 would cancel `ŝ` with the divided
 reason of `s ≥ 1` (here a learned row, so the recursion is needed) and leave
-only literals, which divide without loss. Whether a guard against the
-progression itself is needed beside F2 is open.
-`random_debug.py --tables` now fails on them (budget exhausted twice on a
-feasible instance), so the scheduled `random-debug-tables` job will too until
-this is fixed or the check is relaxed.
+only literals, which divide without loss.
+
+Guarded 2026-11-18 (`integer-variables`): a run that learns
+`LEARN_STALL_ROWS` = 200 rows by integer analysis without raising the bound
+learns none until it rises (`learning_stalls` in the statistics). The
+sweep `slack_literals_across_solves` had found the same progression on 7 of
+10^5 small models with `--slack-literals` (one solve, 10 columns:
+#46482 of seed 1, which stayed at 2.4359 for 10^8 ticks). In 2·10^5 of these
+models, with and without the flag, one run gained after 95 rows learned
+without a gain and none after more. With the guard all three table instances
+and the 7 models end, and their proofs check (`always-4-519` at 1.9375 after
+206 rows, `always-4-755` at 26.45, `always-3-933` at 22.77; #46482 at
+2.7646); on the 10^5 models of seed 1 it engages on exactly those 7 and
+changes no other bound. The guard is temporary: before the branch is
+merged it is removed or turned into an assertion failure, once it is
+understood why the analysis learns the progression (F2 is the candidate
+cause, not yet shown).
 
 ### Memory on very large MaxSAT instances
 - **Status:** open.
@@ -537,6 +555,35 @@ this is fixed or the check is relaxed.
   24 GB. D&W solves them in about 70 s.
 - **Cause:** the solver's own matrix copies (working, folded, CSC). The
   parser part is fixed.
+
+### F∅IC does not end after a change, with literals
+- **Status:** seen 2026-11-18 on `integer-variables`, put off; not caused by
+  the literal registry kept across solves (the commit before it loops too).
+- **What:** in `slack_literals_across_solves` (`--cut-mode always
+  --slack-literals`), 1 in about 10^5 models loops in the first F∅IC of a
+  solve after a row is added or changed, so the root closure never runs.
+  Seed 104 #4432: the model with its learned rows has an infeasible LP, and
+  F∅IC climbs at a near-constant rate (9.88 to 22.24 in 72305 passes,
+  10^9 ticks), the ascent of "Pure-LP mode does not terminate on an
+  infeasible LP" below. Seed 103 #29150: the LP is feasible (optimum 15.54)
+  and the integer problem is not; each pass gains just above the tolerance,
+  and the solve ends infeasible after 15204 passes, 4·10^8 ticks. Without
+  literals both are refuted in 3·10^4 ticks, and a fresh solve of the same
+  rows and columns in under 6·10^5: the loop needs the warm-started dual.
+  Under `--step-rule interior` (which F∅IC's row knapsack follows) #29150
+  takes another path and ends at once, but #4432 still climbs: 1710
+  passes from 9.94 to 36.002, stopped by the objective's range (36) at
+  9.4·10^7 ticks. The sweep under that rule (`VACLP_FUZZ_STEP_RULE=interior`,
+  seeds 1, 103, 104, 105, 4·10^5 models) has no failure, and the learning
+  guard engages in 18 solves. The ascent itself is VAC's on an infeasible LP
+  and cannot be avoided; what can change is how soon the solve is refuted
+  (the root closure, the objective's range).
+- **What would move it:** compare the warm and the fresh F∅IC passes on
+  #4432. Candidate fixes: the root closure once before the first F∅IC of a
+  solve, or ending F∅IC on a run of small gains; either needs the default
+  bounds and ticks checked.
+- **Evidence:** the models are in `experiments/2026-11-18-literals-across-solves/`
+  (README).
 
 ### Pure-LP mode does not terminate on an infeasible LP
 - **Status:** known, unfixed.
@@ -548,6 +595,17 @@ this is fixed or the check is relaxed.
   modes. Table directions have a max coefficient on free tuple indicators
   about 3× larger.
 - **Evidence:** `NOTEBOOK.md`, "Table propagation for WCSP cost functions".
+
+### A learned row can restate a model row
+- **Status:** seen, not looked into (2026-11-18).
+- **What:** integer analysis can learn a row with the same terms and
+  right-hand side as a model row (`slack_literals_across_solves`, seed 1
+  #42682, one solve). Nothing checks for it, so the solve carries a second
+  copy with its own slack, and `--slack-literals` can put literals on both.
+  Not a soundness question: it costs a row, and the analysis learned nothing
+  stronger than its input there.
+- **What would move it:** count how often it happens on a corpus run with
+  cuts, before deciding whether a check for duplicates when learning is worth it.
 
 ### Code-health items not done
 - **Status:** optional.

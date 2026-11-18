@@ -1957,6 +1957,109 @@ fn editing_a_row_retires_the_literals_on_learned_rows() {
     }
 }
 
+/// The literals on slacks stay across solves: a later solve reprices and
+/// reuses them, and defines no second literal at a threshold of a slack that
+/// has one. Each proof checks. (Found by `slack_literals_across_solves` in
+/// `prooflog_fuzz.rs`, seed 1, with a registry made afresh for each solve:
+/// the fourth solve defined again the literal the third had.)
+#[test]
+fn slack_literals_are_kept_across_solves() {
+    let objective = [-1, 4, 5, 9, -1, -1, -1, 6];
+    type Row = (&'static [(usize, i64)], i64);
+    let rows: [Row; 5] = [
+        (&[(0, 2), (2, -1), (6, -3), (7, 3)], 1),
+        (&[(1, -3), (2, -3), (4, -3)], -1),
+        (&[(0, 4), (1, 2), (2, -3), (4, -3)], 2),
+        (&[(0, 2), (7, 3)], 3),
+        (&[(0, -1), (5, 1)], -1),
+    ];
+    let mut s = Solver::new();
+    let x: Vec<_> = objective
+        .iter()
+        .map(|&c| s.add_variable(c).unwrap())
+        .collect();
+    let terms = |t: &[(usize, i64)]| -> Vec<_> { t.iter().map(|&(j, a)| (x[j], a)).collect() };
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|&(t, b)| s.add_constraint(&terms(t), b, false).unwrap())
+        .collect();
+    s.set_cut_mode(CutMode::Always);
+    s.set_slack_literals(true);
+    s.set_collect_certificate(true);
+    // The definitions (A) `a·x − t·ℓ ≥ b` of the live literals on the slacks
+    // of model rows, as `(a, b, t)`: such a row followed by its (B), `−a·x +
+    // u·ℓ ≥ b'` over the same `ℓ`. A learned row with one literal is not one.
+    let shape = |s: &Solver, c| {
+        let mut rest = Vec::new();
+        let mut added = Vec::new();
+        for i in 0..s.constraint_num_terms(c) {
+            let (v, a) = s.constraint_term(c, i);
+            if (v.0 as usize) < x.len() {
+                rest.push((v, a));
+            } else {
+                added.push((v, a));
+            }
+        }
+        rest.sort();
+        match added[..] {
+            [(l, a)] => Some((rest, l, a, s.constraint_metadata(c).0)),
+            _ => None,
+        }
+    };
+    let definitions = |s: &Solver| {
+        let live = s.live_learned_rows();
+        let mut found = Vec::new();
+        for (k, &c) in live.iter().enumerate() {
+            let Some((rest, l, a, b)) = shape(s, c) else {
+                continue;
+            };
+            let Some(&next) = live.get(k + 1) else {
+                continue;
+            };
+            if a >= 0 || next.0 != c.0 + 1 {
+                continue;
+            }
+            let Some((other, m, u, _)) = shape(s, next) else {
+                continue;
+            };
+            let negated: Vec<_> = rest.iter().map(|&(v, y)| (v, -y)).collect();
+            if m == l && u > 0 && other == negated {
+                found.push((rest, b, -a));
+            }
+        }
+        found
+    };
+    let solve = |s: &mut Solver, step: &str| {
+        s.solve();
+        let mut found = definitions(s);
+        let n = found.len();
+        found.sort();
+        found.dedup();
+        assert_eq!(found.len(), n, "{step}: two literals at one threshold");
+        let (opb, pbp, _) = write_proof(s);
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(ok, "{step}: veripb must verify:\n{pbp}");
+        }
+        n
+    };
+    solve(&mut s, "first solve");
+    s.modify_constraint(ids[2], &terms(&[(0, -2), (1, 4), (2, 3), (7, 1)]), 2, false)
+        .unwrap();
+    solve(&mut s, "second solve");
+    s.modify_constraint(
+        ids[1],
+        &terms(&[(1, 1), (2, 2), (3, 4), (5, 4), (7, -3)]),
+        4,
+        false,
+    )
+    .unwrap();
+    assert_eq!(solve(&mut s, "third solve"), 1, "a literal is defined");
+    s.add_constraint(&terms(&[(0, 3), (1, 3), (2, -2), (5, -2)]), 2, false)
+        .unwrap();
+    // It is reused, not defined again.
+    assert_eq!(solve(&mut s, "fourth solve"), 1);
+}
+
 /// A logged solution after a learned row whose derivation defines a slack in
 /// binary: the `soli` line also gives the slack's bits their values at the
 /// solution, which propagating the formula does not fix, so VeriPB accepts it.
