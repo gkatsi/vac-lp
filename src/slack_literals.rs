@@ -152,6 +152,18 @@ impl SlackLiterals {
         self.by_threshold.get(&(e, t)).copied()
     }
 
+    /// Whether row `c` is a literal's row (A) or (B). Analysis puts no
+    /// literal on such a row's slack: `[s_A ≥ k]`, with `s_A = s_e − t·ℓ`, is
+    /// not a threshold on `s_e` when `k < t`, and a literal on it would open a
+    /// chain of literals each on the last one's row (A).
+    pub fn defines(&self, c: ConstraintId) -> bool {
+        self.slack_of_row
+            .get(c.0 as usize)
+            .copied()
+            .flatten()
+            .is_some_and(|e| e != c)
+    }
+
     /// The slack and threshold of literal `j`; `None` for any other column.
     #[inline]
     pub fn threshold_of(&self, j: VarId) -> Option<(ConstraintId, i64)> {

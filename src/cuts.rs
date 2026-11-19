@@ -1858,7 +1858,8 @@ impl CutBuffers {
     /// The run's literal if it has one and it was false before trail
     /// position `end`; otherwise one this analysis created, with its two
     /// rows defined in the proof here. `None` when the run's is not false
-    /// there or a number does not fit.
+    /// there, a number does not fit, or `e` is a literal's row (A) or (B)
+    /// ([`SlackLiterals::defines`]).
     fn slack_literal(
         &mut self,
         ctx: &CutContext<'_>,
@@ -1869,6 +1870,9 @@ impl CutBuffers {
         read: &mut u64,
     ) -> Option<(VarId, CutRow)> {
         let (t, upper) = (i64::try_from(t).ok()?, i64::try_from(upper).ok()?);
+        if ctx.literals.is_some_and(|l| l.defines(e)) {
+            return None;
+        }
         if let Some(l) = ctx.literals.and_then(|l| l.get(e, t)) {
             let false_before = fixed_before(ctx, l.var, end) && value(ctx, l.var) == Some(false);
             return false_before.then_some((l.var, CutRow::Row(l.rows[1])));
