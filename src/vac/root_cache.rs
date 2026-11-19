@@ -4,7 +4,8 @@
 use super::*;
 use crate::sparse::build_csc_into;
 use crate::ticks::costs::{
-    RETRACT_KEEP_ALPHA, RETRACT_RECHECK_ALPHA, RETRACT_SWEEP_ALPHA, RETRACT_TAINT_ALPHA,
+    LE_ALLOWANCE_LITERAL_ALPHA, RETRACT_KEEP_ALPHA, RETRACT_RECHECK_ALPHA, RETRACT_SWEEP_ALPHA,
+    RETRACT_TAINT_ALPHA,
 };
 
 /// The root closure's slack, with each row's range taken from it when the
@@ -294,6 +295,12 @@ pub(super) struct RootClosureCache {
     priced_by_row: Vec<Option<(VarId, ConstraintId, i64)>>,
     priced_row_of_var: Vec<Option<ConstraintId>>,
     priced_row_of_defining: Vec<Option<ConstraintId>>,
+    /// Per row, the rows (A) of every literal `[s_i ≥ t]` on its slack, with
+    /// their thresholds; and per row (A), the row of its slack. A row whose
+    /// allowance is below the threshold of a literal with a blocked (A) has
+    /// no virtual `≤` side ([`Self::allowance_of`]).
+    literal_rows: Vec<Vec<(ConstraintId, i64)>>,
+    slack_row_of_literal: Vec<Option<ConstraintId>>,
     /// Scratch: the rows of the priced literals a step touched.
     priced_dirty: Vec<ConstraintId>,
     /// Rows whose `≤` side a group propagator owns (see
@@ -553,6 +560,8 @@ impl RootClosureCache {
             priced_by_row: Vec::new(),
             priced_row_of_var: Vec::new(),
             priced_row_of_defining: Vec::new(),
+            literal_rows: Vec::new(),
+            slack_row_of_literal: Vec::new(),
             priced_dirty: Vec::new(),
             le_changed: Vec::new(),
             le_changed_all: true,
@@ -1291,14 +1300,16 @@ impl RootClosureCache {
         // The `≤` allowances of rows added since they were last computed.
         let nc = self.le_allowance.len();
         if self.le_fresh < nc {
+            let mut literal_reads = 0;
             for i in self.le_fresh..nc {
                 let c = ConstraintId(i as u32);
-                self.le_allowance[i] = self.allowance_of(rc, theta, c);
+                self.le_allowance[i] = self.allowance_of(rc, theta, c, &mut literal_reads);
                 self.quiet
                     .le_rows
                     .set(i, self.le_allowance[i] != NO_LE_SIDE);
                 self.le_changed.push(c);
             }
+            Self::charge_literal_reads(ticks, literal_reads);
             let rows = (nc - self.le_fresh) as u64;
             charge_span!(
                 ticks,
@@ -1563,16 +1574,18 @@ impl RootClosureCache {
         self.le_fresh = self.le_allowance.len();
         self.le_changed_all = true;
         let mut priced = 0u64;
+        let mut literal_reads = 0;
         for i in 0..self.le_allowance.len() {
             let c = ConstraintId(i as u32);
             if !self.le_suppressed && self.le_span[i] > 0 && rc.rc_slack(c) > azero() {
                 priced += 1;
             }
-            self.le_allowance[i] = self.allowance_of(rc, theta, c);
+            self.le_allowance[i] = self.allowance_of(rc, theta, c, &mut literal_reads);
             self.quiet
                 .le_rows
                 .set(i, self.le_allowance[i] != NO_LE_SIDE);
         }
+        Self::charge_literal_reads(ticks, literal_reads);
         charge_span!(
             ticks,
             rows * LE_ALLOWANCE_SCAN_ALPHA,
@@ -1817,18 +1830,31 @@ impl RootClosureCache {
                         .flatten()
                 }));
             }
+            // A row (A) blocked by the step can take its slack's virtual
+            // bound away.
+            if !self.slack_row_of_literal.is_empty() {
+                priced_rows.extend(dirty_rows.iter().filter_map(|a| {
+                    self.slack_row_of_literal
+                        .get(a.0 as usize)
+                        .copied()
+                        .flatten()
+                }));
+            }
+            let mut literal_reads = 0;
             for &c in dirty_rows.iter().chain(&priced_rows) {
                 // A row learned in this pass joins the per-row state at the
                 // next one, which rebuilds the base.
                 if c.0 as usize >= self.le_span.len() {
                     continue;
                 }
-                self.le_allowance[c.0 as usize] = self.allowance_of(rc, theta, c);
+                self.le_allowance[c.0 as usize] =
+                    self.allowance_of(rc, theta, c, &mut literal_reads);
                 self.quiet
                     .le_rows
                     .set(c.0 as usize, self.le_allowance[c.0 as usize] != NO_LE_SIDE);
                 self.le_changed.push(c);
             }
+            Self::charge_literal_reads(ticks, literal_reads);
             let rows = (dirty_rows.len() + priced_rows.len()) as u64;
             self.priced_dirty = priced_rows;
             charge_span!(
@@ -1847,10 +1873,88 @@ impl RootClosureCache {
         rc: &ReducedCosts,
         theta: ActiveScalar,
         c: ConstraintId,
+        literal_reads: &mut u64,
     ) -> i64 {
         if self.le_suppressed {
             return NO_LE_SIDE;
         }
+        let u = self.allowance_with_priced(rc, theta, c);
+        if self.virtual_read_unexplained(rc, c, u, literal_reads) {
+            return NO_LE_SIDE;
+        }
+        u
+    }
+
+    /// Whether row `c`'s virtual bound `s_c ≤ u` may contradict a literal
+    /// `ℓ = [s_c ≥ t]`, `t > u`, whose row (A) is blocked. Analysis explains
+    /// the bound by `ℓ` false, and nothing reports `ℓ` true against it while
+    /// (A) is blocked: the row then reads only its slack's explicit upper
+    /// bound, which has a reason.
+    fn virtual_read_unexplained(
+        &self,
+        rc: &ReducedCosts,
+        c: ConstraintId,
+        u: i64,
+        literal_reads: &mut u64,
+    ) -> bool {
+        if u == NO_LE_SIDE {
+            return false;
+        }
+        let Some(rows) = self.literal_rows.get(c.0 as usize) else {
+            return false;
+        };
+        for &(a, t) in rows {
+            *literal_reads += 1;
+            if u < t && rc.blocked_constraint(a) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Charge the literals [`Self::allowance_of`] read.
+    fn charge_literal_reads(ticks: &mut TickCounter, literal_reads: u64) {
+        if literal_reads > 0 {
+            charge_span!(
+                ticks,
+                literal_reads * LE_ALLOWANCE_LITERAL_ALPHA,
+                "le_allowance_literals",
+                items = literal_reads
+            );
+        }
+    }
+
+    /// Record the literal `[s_c ≥ t]` with row (A) `a`.
+    pub(super) fn add_literal(&mut self, c: ConstraintId, a: ConstraintId, t: i64) {
+        let (i, k) = (c.0 as usize, a.0 as usize);
+        if self.literal_rows.len() <= i {
+            self.literal_rows.resize(i + 1, Vec::new());
+        }
+        self.literal_rows[i].push((a, t));
+        if self.slack_row_of_literal.len() <= k {
+            self.slack_row_of_literal.resize(k + 1, None);
+        }
+        self.slack_row_of_literal[k] = Some(c);
+    }
+
+    /// Record every literal of `registry`, in place of those recorded before.
+    pub(super) fn set_literals(&mut self, registry: &crate::slack_literals::SlackLiterals) {
+        self.literal_rows.iter_mut().for_each(Vec::clear);
+        self.slack_row_of_literal.iter_mut().for_each(|r| *r = None);
+        for &c in registry.slacks() {
+            for &(t, l) in registry.literals_of(c) {
+                self.add_literal(c, l.rows[0], t);
+            }
+        }
+    }
+
+    /// [`Self::allowance_of`] before the check on blocked rows (A).
+    fn allowance_with_priced(
+        &self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        c: ConstraintId,
+    ) -> i64 {
         let span = self.le_span[c.0 as usize];
         let p = rc.rc_slack(c);
         let own = le_allowance_at(p, theta, span);
@@ -2145,7 +2249,7 @@ impl RootClosureCache {
             let c = ConstraintId(i as u32);
             debug_assert_eq!(
                 allowance,
-                self.allowance_of(rc, *theta, c),
+                self.allowance_of(rc, *theta, c, &mut 0),
                 "le allowance drift at {c:?} (theta={theta})"
             );
         }

@@ -438,11 +438,12 @@ Other queues, not repeated here:
   for `rc0(ℓ) > 0` and for a blocked (A). Defects found in this layer: the
   soak's three `k = 0` panics, the `--verify-dual` failure, the column the
   root cache queued twice, and two of the four of the linearization sweep.
-  Possibly also the defect of "Endless learning in `--cut-mode always` on
-  table models" (the two sweep models), not traced: shares put values of up
-  to 30 significant bits on (A), a rounding failure blocks the row that
-  introduced the column (`block_rounding_introducers`), and a blocked form
-  does not run.
+  Possibly also the cause of the defect of "Endless learning in `--cut-mode
+  always` on table models" (the two sweep models), not traced: shares put
+  values of up to 30 significant bits on (A), a rounding failure blocks the
+  row that introduced the column (`block_rounding_introducers`), and a
+  blocked form does not run. The defect itself is fixed (2026-11-19) whatever
+  blocks (A).
 
   Caveat: literal forms are added only for rows `groups.releasable` accepts,
   and a literal on another row would have no form to force it.
@@ -481,8 +482,8 @@ Other queues, not repeated here:
   integers (stage E) make unresolved entries common. It is not needed if it
   is only for completeness.
 - **Not affected:** the learning stalls. On the corpus they come with no
-  unresolved entry, and `main` has them too. The two sweep models may be the
-  exception, through step 1.
+  unresolved entry, and `main` has them too. The two sweep models were the
+  exception, and are fixed.
 - **Suggested order:**
   1. The pricing ablation above. It is cheap, and it decides whether the
      largest layer goes.
@@ -678,6 +679,14 @@ not traced directly. Blocks clear when θ falls, and θ does not fall while each
 conflict yields a learned row, so the state persists until the guard stops
 learning.
 
+**Fixed 2026-11-19** (option 1 below; `NOTEBOOK.md`, "A blocked row (A) takes
+its slack's virtual bound away"). A row whose `≤`-side allowance is below the
+threshold of a literal on its slack whose (A) is blocked has no virtual `≤`
+side, and reads only its slack's explicit upper bound. Both models finish
+without the guard; on the corpus the guard engages on 3 instances instead of
+5 (the three PB instances, unchanged), and in the proof sweep on 1 solve
+instead of 7.
+
 **Without the guard** (`--slack-literals --cut-mode always`, 3·10^10 ticks):
 
 | instance | bound, guard | bound, no guard | rows without a gain at the end, no guard |
@@ -695,16 +704,12 @@ the budget, and an assertion on the present count would fire on legitimate runs.
 **Decision open (the user's): is a permanent rule acceptable in place of removing
 the guard or making it an assertion?** The options:
 
-1. *Fix the defect above* (needed in any case). Not implemented, none tested:
-   (a) a row reads its virtual bound no lower than the threshold of a true literal
-   on its slack, which gives up only propagation that analysis cannot explain;
-   (b) do not block a literal's defining rows, or block another introducer, while
-   keeping the assertion in `block_rounding_introducers` that something new is
-   blocked; (c) let analysis learn nothing from such a conflict, so that the plain
-   direction proceeds and the level can end. (a) addresses the cause and is the
-   first to try. Check with `m51490` and `m95160` in `replay_stall.rs`. If
-   the block comes from a share on (A), step 1 of "Slack terms in
-   cutting-planes analysis: fewer special cases" removes it.
+1. *Fix the defect above.* Done 2026-11-19, as a variant of (a): with (A)
+   blocked, the row loses its virtual `≤` read, not its whole `≤` side. A
+   read raised to the threshold `t` would have no reason unless `t` is the
+   slack's domain maximum or `[s ≥ t+1]` is false; the explicit bound always
+   has one. Blocking row `i` whole, the first proposal, works too but loses its
+   `≥` side and its place in directions.
 2. *Replace the global count by a rule on the pattern* (recommended, untested):
    stop learning from a conflict row that recurs at the same θ without a gain, so
    the level can end and θ fall. It is per conflict row, reset on a gain and on a
@@ -721,16 +726,22 @@ the guard or making it an assertion?** The options:
    beats no guard on these five, but it stops all learning for the run until the
    bound rises, including on the non-loop `judgment-aggregation`.
 
-Suggested order: 1, then 3 for a bounded time on `ParametricRBACMaintenance`, then
-2 if the rows are not explained. Evaluate a change on the 923-instance comparison
+Suggested order: 3 for a bounded time, then 2 if the rows are not explained.
+`ParametricRBACMaintenance` no longer reaches the guard since the fix (its bound
+went 22986.5 → 22953.9), so take `PB24-KE_610_007` (4 distinct steps in two
+windows). Evaluate a change on the 923-instance comparison
 (`experiments/2026-11-18-slack-reduction/`, against the commit before it), the
 proof sweep (`experiments/2026-11-18-literals-across-solves/`), the three table
 instances with and without literals, and these five instances.
 
-Also open from the same work: the 69 entries F2 leaves unresolved on the corpus are
-not classified (10 are under a virtual bound; `SLACK_VARIABLES_PLAN.md`, F2, is
-not accepted until they are), and two sweep runs spent their budget in a later
-solve and are not diagnosed (dyadic seed 110 #75285, rational seed 119 #41767).
+Also open from the same work: the entries F2 leaves unresolved on the corpus are
+not classified (69 at c615c1d0, 10 under a virtual bound; 89 after the fix, 4
+virtual, 46 of them on one `correlation-clustering` instance;
+`SLACK_VARIABLES_PLAN.md`, F2, is not accepted until they are). The two sweep runs that
+spent their budget in a later solve (dyadic seed 110 #75285, rational seed 119
+#41767) do not fail in the sweep after the fix; not checked why. On `always-4-755`
+literals end at 21.69 against 26.61 without them, before and after the fix
+(`always-3-933`: 22.9996 against 22.999999), not explained.
 
 ### Memory on very large MaxSAT instances
 - **Status:** open.

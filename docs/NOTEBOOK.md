@@ -12096,3 +12096,67 @@ Literals do not yet pay on these corpora: 16 % more ticks than learning without
 them and no bound gain. Learning against no learning raises 404 bounds and lowers
 127, and 80 instances lose more than 1 %, mostly `PB06` and `PB24`; `main`'s
 learning shows the same (78).
+
+## A blocked row (A) takes its slack's virtual bound away (2026-11-19) — retained
+
+In two models of the proof sweep (seed 102 #51490, seed 103 #95160) a row went
+on reading its slack's virtual bound `s ≤ u` while a literal `ℓ = [s ≥ t]`,
+`t > u`, was true: its row (A) `s − t·ℓ ≥ 0` would have reported the conflict
+but was blocked, and the allowance of a priced literal with a blocked (A) falls
+back to the plain virtual bound. Analysis explains `s ≤ u` by `ℓ` false, finds it
+true, and leaves the entry unresolved; the run learned rows until the guard
+stopped it (OPEN_THREADS.md, "Endless learning in `--cut-mode always` on table
+models").
+
+The rule: a row whose allowance is below the threshold of a literal on its slack
+whose (A) is blocked has no virtual `≤` side (`RootClosureCache::allowance_of`),
+and reads only its slack's explicit upper bound, which has a reason. The root
+cache records every literal's (A), not only the priced one's; a step that blocks
+an (A) recomputes its slack row's allowance, and a rounding abandon rebuilds them
+all. Linear rows keep their `≤` side on an explicit bound (a new one wakes the
+`≥` side, which schedules the `≤` side); clauses and nested combinations read
+only the allowance, so they lose that side. Raising the read to `t` instead does
+not work in general: `s ≤ t` has a reason only when `t` is the domain maximum or
+`[s ≥ t+1]` is false. Blocking the whole row works too, but also drops its `≥`
+side and its place in directions. A new tick constant,
+`LE_ALLOWANCE_LITERAL_ALPHA`, prices each literal read; it was not calibrated.
+
+The two models (release-debug, 10^8 ticks):
+
+| model, solve | bound before | bound after | guard | unresolved (virtual) |
+|---|---:|---:|---|---|
+| #51490, 0 | 7.3196 | 7.3757 | 1 → 0 | 597 → 0 |
+| #51490, 1 | 6.9118 | 6.9336 | 0 → 0 | 0 → 0 |
+| #95160, 0 | 15.9926 | 15.9885 | 1 → 0 | 400 → 1 |
+| #95160, 1 | 20.5814 | 20.2548 | 0 → 0 | 0 → 0 |
+
+`--slack-literals --cut-mode always`, 3·10^10 ticks, 923 instances, before
+c615c1d0 and after in one job on one node type
+(`experiments/2026-11-19-blocked-literal-reads`, job 3436054):
+
+| | before | after |
+|---|---:|---:|
+| reasons unresolved | 69 | 89 |
+| under a virtual bound | 10 | 4 |
+| ticks | 8.55·10^11 | 8.63·10^11 |
+| stopped by the tick budget | 11 | 12 |
+| instances where the guard stops learning | 5 | 3 |
+
+Bounds: 820 equal, 49 up, 54 down (z = −0.49); 19 up and 22 down by more than
+10^-3, 4 and 5 by more than 10^-2 (largest −4.6 % on an `mpe` instance, +6.0 % on
+`correlation-clustering Protein4 N400`). No queue seeds were run. The rise in
+unresolved entries is mostly one instance (`correlation-clustering Orl N300`, 1 →
+46, none virtual). The guard no longer engages on `ParametricRBACMaintenance`
+(22986.5 → 22953.9, budget spent both times) or on `judgment-aggregation-00049`
+(497.768 → 497.754); on the three PB instances nothing changes.
+`judgment-aggregation-00051-00000009` now spends the budget (611.844 → 611.858).
+Time was not compared: the grid ran without a warm-up, so the first configuration
+pays the first-run penalty.
+
+The three table instances of `experiments/2026-11-17-endless-learning`, with and
+without literals: no bound changes.
+
+Proofs: 300609 checked in the sweep (`literals_across_solves`, job 3436431), none
+rejected, none left unchecked, no failures; the guard engaged in 1 solve
+(7 before). The test `slack_terms_are_expanded_and_proved` needed a new model: on
+the rational backend its old one no longer expands any term.

@@ -803,6 +803,8 @@ pub fn vac_with_stats(
     // the ordering rows between a new literal and its neighbours, for the
     // matrix after the row learned with it.
     let mut repriced_in_pass: Vec<ConstraintId> = Vec::new();
+    // The literals learned in the pass, for the allowances (`RootClosureCache::add_literal`).
+    let mut literals_added: Vec<(ConstraintId, ConstraintId, i64)> = Vec::new();
     let mut ordering: Vec<(ConstraintId, VarId, LearnedRow, Derivation<CutRow>)> = Vec::new();
     let mut ordering_at: Vec<ConstraintId> = Vec::new();
     // Scratch for the repricing after a step: the slacks it touched, and the
@@ -863,6 +865,9 @@ pub fn vac_with_stats(
     root_cache.quiet.enabled = propagation.quiet_rows;
     root_cache.quiet.knapsack_runs = knapsack_propagation;
     root_cache.theta_buckets = schedule.theta_buckets;
+    if slack_literals_on {
+        root_cache.set_literals(&learned.literals);
+    }
     let mut out_crisp = out_crisp;
     // The caller's convergence tolerance, floored at zero: a negative one would
     // mean "never stop", which no schedule below is written to survive.
@@ -1903,6 +1908,9 @@ pub fn vac_with_stats(
                         // The slacks repriced in the pass: the allowances
                         // count their literals' costs, and the seeds read the
                         // moved multipliers.
+                        for (e, a, t) in literals_added.drain(..) {
+                            root_cache.add_literal(e, a, t);
+                        }
                         if !repriced_in_pass.is_empty() {
                             let registry = &learned.literals;
                             for e in repriced_in_pass.drain(..) {
@@ -2064,6 +2072,7 @@ pub fn vac_with_stats(
                                             );
                                             let [lower, higher] =
                                                 registry.insert(literal.e, literal.t, created);
+                                            literals_added.push((literal.e, rows[0], literal.t));
                                             // The ordering rows to its neighbours,
                                             // through which a false literal makes
                                             // the higher ones false.

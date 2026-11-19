@@ -1504,7 +1504,10 @@ variable of propagation and conflict analysis (`src/slack_rows.rs`). Its upper
 bound is the tightest of the bound its row implies through its literals
 (`lhs_max − residual`, never stored), its `<=`-side allowance `u_i` inside the
 theta level (§9.4), and a bound on the trail; its lower bound is the larger of
-0, the implied one and a bound on the trail. Slack bounds share the trail's
+0, the implied one and a bound on the trail. With `--slack-literals` a row has
+no allowance while a literal `ℓ = [s_i ≥ t]`, `t > u_i`, has its defining row
+`s_i − t·ℓ ≥ 0` blocked: analysis explains `s_i ≤ u_i` by `ℓ` false, and with
+that row blocked nothing reports `ℓ` true against it. Slack bounds share the trail's
 chronology with literals: a slack may be bounded several times, and truncation
 restores the bound each entry replaced. Bound consistency on row `i` reads
 them: the `>=` side tests `a·x >= b + lb_i`, the `<=` side

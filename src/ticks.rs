@@ -237,6 +237,9 @@ pub mod costs {
     pub const LE_ALLOWANCE_PATCH_ALPHA: u64 = 10;
     /// `≤`-side allowance, sparse patch: β per call.
     pub const LE_ALLOWANCE_PATCH_BETA: u64 = 100;
+    /// `≤`-side allowance: α per literal on a row's slack read for a blocked
+    /// row (A) (`--slack-literals`), one scattered read of its block flag.
+    pub const LE_ALLOWANCE_LITERAL_ALPHA: u64 = 2;
     /// Virtual segment application: α per trail entry pushed, patched, or
     /// removed while installing the seed segment.
     pub const VSEED_APPLY_ALPHA: u64 = 2;
