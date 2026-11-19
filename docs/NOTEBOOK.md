@@ -12160,3 +12160,40 @@ Proofs: 300609 checked in the sweep (`literals_across_solves`, job 3436431), non
 rejected, none left unchecked, no failures; the guard engaged in 1 solve
 (7 before). The test `slack_terms_are_expanded_and_proved` needed a new model: on
 the rational backend its old one no longer expands any term.
+
+## Pricing the slack literals: ablation (2026-11-19) — open, option kept
+
+Step 1 of OPEN_THREADS.md, "Slack terms in cutting-planes analysis: fewer special
+cases": with the literals' forms running at the first queue level, is pricing (moving
+part of a row's multiplier to a literal's row (A)) still needed? The option
+`--no-slack-literal-pricing` (*Ablation*) makes `SlackLiterals::reprice` do nothing,
+give-back included, so a row (A) holds only what steps put on it. Scripts and runs:
+`experiments/2026-11-19-pricing-ablation/`.
+
+923 PB25 and MaxSAT 2024 instances, `--slack-literals --cut-mode always`, 3·10^10
+ticks, one binary (job 3440736), unpriced against priced:
+
+| | priced | unpriced |
+|---|---:|---:|
+| bound up / down / equal | | 77 / 65 / 781 (z = 1.01) |
+| ticks, geometric mean ratio | | 0.967 |
+| unresolved entries (virtual) | 89 (4) | 107 (69) |
+| rows learned | 354379 | 392754 |
+| columns added | 14194 | 27407 |
+| literal substitutions | 37730 | 55064 |
+| instances where the guard engaged | 3 | 3 |
+| budget spent | 12 | 9 |
+
+The 69 virtual entries are spread over 37 instances, at most 5 each.
+
+Proof sweep (`slack_literals_across_solves`, `VACLP_FUZZ_NO_PRICING=1`, job
+3440738): 300767 proofs, none rejected, none left unchecked, the guard engaged in no
+solve. 9 failures, all dyadic, where the priced sweep at the same commit has none: 7
+budgets spent and 2 panics `slack bottleneck forces k=0` (seed 110 #64831 on C10,
+seed 115 #2018 on C27). Both rows have literals on their own slack; C10 is also row
+(A) of another literal. Not diagnosed. The debug soak without pricing (seed 31,
+600 s, both backends, 524932 runs) is clean.
+
+So the bound does not need pricing, but the code does: removing it reopens the
+`k = 0` failures pricing was built around, and gives up the gain in virtual
+unresolved entries. Pricing stays until the two panics are explained.

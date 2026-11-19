@@ -122,6 +122,9 @@ pub(crate) struct SlackLiterals {
     slack_of_row: Vec<Option<ConstraintId>>,
     /// Scratch: the slacks a step touched ([`Self::touched`]).
     touched: Vec<ConstraintId>,
+    /// Whether [`Self::reprice`] does nothing
+    /// ([`PropagationOptions::slack_literal_pricing`](crate::vac::options::PropagationOptions::slack_literal_pricing) off).
+    unpriced: bool,
 }
 
 /// The neighbours of a literal just inserted among its slack's literals: the
@@ -138,6 +141,12 @@ pub(crate) struct Repricing {
 }
 
 impl SlackLiterals {
+    /// Price the literals or not
+    /// ([`PropagationOptions::slack_literal_pricing`](crate::vac::options::PropagationOptions::slack_literal_pricing)).
+    pub fn set_pricing(&mut self, pricing: bool) {
+        self.unpriced = !pricing;
+    }
+
     /// The literal `[s_e ≥ t]`, if the run has it.
     pub fn get(&self, e: ConstraintId, t: i64) -> Option<SlackLiteral> {
         self.by_threshold.get(&(e, t)).copied()
@@ -289,6 +298,9 @@ impl SlackLiterals {
         e: ConstraintId,
         fixed: &[Option<bool>],
     ) -> Repricing {
+        if self.unpriced {
+            return Repricing::default();
+        }
         let before = rc.rc_slack(e);
         let old = self.priced.remove(&e);
         let Some(list) = self.by_slack.get(&e) else {

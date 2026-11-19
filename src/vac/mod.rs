@@ -798,6 +798,9 @@ pub fn vac_with_stats(
     // across solves; the chain positions of the rows defining those an
     // analysis creates.
     let slack_literals_on = propagation.slack_literals;
+    learned
+        .literals
+        .set_pricing(propagation.slack_literal_pricing);
     let mut defining: Vec<(usize, ConstraintId, VarId, ConstraintId)> = Vec::new();
     // The slacks repriced in this pass, for the root cache where it ends, and
     // the ordering rows between a new literal and its neighbours, for the

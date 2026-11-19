@@ -409,8 +409,9 @@ Other queues, not repeated here:
 - **Evidence:** `SLACK_VARIABLES_PLAN.md`.
 
 ### Slack terms in cutting-planes analysis: fewer special cases
-- **Status:** review of 2026-11-19, of the branch at c615c1d0. Nothing built
-  or measured. The question: can the cases added for slack terms in reasons
+- **Status:** review of 2026-11-19, of the branch at c615c1d0, checked
+  against the code at 48f77e57. Step 1 run (2026-11-19): pricing is not
+  redundant as the code stands; see the result under 1. The question: can the cases added for slack terms in reasons
   (stages V1 and V2, the linearization, the expansion, F2) be fewer?
 - **What cannot be simpler.** A slack term that the division by the pivot's
   coefficient would weaken needs one of two things. Under a virtual bound,
@@ -446,9 +447,29 @@ Other queues, not repeated here:
   blocks (A).
 
   Caveat: literal forms are added only for rows `groups.releasable` accepts,
-  and a literal on another row would have no form to force it.
+  and only when `linearization` fits its numbers; a literal without them
+  has no form to force it.
 
-  Test: `price` returns `None`. Replay `m51490` and `m95160`, then run the
+  Test: no repricing at all, not only `price` returning `None`. `reprice`
+  gives back the multiplier of every literal's (A) before it prices, and
+  under the ablation that multiplier is what LP-analysis directions put on
+  (A): the move of the third point above, which repricing would undo on
+  each θ change, after a step and at each solve. With `reprice` doing
+  nothing, `priced_reachable` is false, the allowance is the row's own and
+  `Splits` holds nothing, so the rest of the layer is off with it. The
+  ablation is an option, so that one binary runs both.
+
+  **Result (2026-11-19, `--no-slack-literal-pricing`; `NOTEBOOK.md`,
+  "Pricing the slack literals: ablation").** Bounds do not move (77 up, 65
+  down, z = 1.01) and ticks fall 3 %, but virtual unresolved entries rise
+  from 4 to 69 and the columns added double. The proof sweep finds 9 failures
+  that pricing does not have, all dyadic: 7 budgets spent and 2 `k = 0`
+  panics, each on a row with literals on its own slack. Not explained: the
+  guess is a literal propagated false by its form, whose reason reads the
+  row's virtual bound, staying on the trail after a step took that row's
+  multiplier to 0 (with pricing the literal is fixed by its reduced cost
+  instead). Before the layer can go, the panics need a cause; the replays
+  are in `experiments/2026-11-19-pricing-ablation/`. Steps 2–4 wait on this. Replay `m51490` and `m95160`, then run the
   923-instance comparison, the proof sweep and the debug soak. This also
   answers the plan's open question on literals with `t > u+1`. If neither
   the bounds nor the unresolved entries move, the layer goes.
@@ -470,7 +491,10 @@ Other queues, not repeated here:
   read, then one pass that removes each term the division would weaken
   through that term's source. The order of the four was not measured. It was
   there to keep `--slack-literals` off unchanged, which the test on
-  `ctx.literals` already does.
+  `ctx.literals` already does. Not bit-identical with literals: `Kept`
+  wins today whenever the divided reason still implies the pivot, weakened
+  or not, and one pass over every term the division weakens changes those
+  learned rows too.
 - **The criterion behind the cases.** Each case was accepted because
   unresolved entries fell (5340, 1265, 1918, 69 on the 923 instances). Bounds
   did not move in any of those comparisons (sign test z from −1.25 to 1.19),

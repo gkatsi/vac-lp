@@ -680,6 +680,8 @@ pub struct Solver {
     test_columns: u32,
     /// See [`PropagationOptions::slack_literals`].
     slack_literals: bool,
+    /// See [`PropagationOptions::slack_literal_pricing`].
+    slack_literal_pricing: bool,
     oracle: OracleOptions,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
@@ -864,6 +866,7 @@ impl Solver {
             queue_vary_on_stall: true,
             test_columns: 0,
             slack_literals: false,
+            slack_literal_pricing: true,
             oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -996,6 +999,7 @@ impl Solver {
             queue_vary_on_stall: true,
             test_columns: 0,
             slack_literals: false,
+            slack_literal_pricing: true,
             oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -1745,6 +1749,7 @@ impl Solver {
                     queue_vary_on_stall: self.queue_vary_on_stall,
                     test_columns: self.test_columns,
                     slack_literals: self.slack_literals,
+                    slack_literal_pricing: self.slack_literal_pricing,
                 },
                 fold_min: self.fold_min,
                 schedule: ScheduleOptions {
@@ -2618,6 +2623,14 @@ impl Solver {
     /// default; not recorded in an API trace, like [`Solver::set_cut_mode`].
     pub fn set_slack_literals(&mut self, enabled: bool) {
         self.slack_literals = enabled;
+    }
+
+    /// Price the literals on slacks
+    /// ([`PropagationOptions::slack_literal_pricing`]). *Ablation*, on by
+    /// default; not recorded in an API trace, like
+    /// [`Solver::set_slack_literals`].
+    pub fn set_slack_literal_pricing(&mut self, enabled: bool) {
+        self.slack_literal_pricing = enabled;
     }
 
     /// Enable or disable pure-LP mode: solve the raw LP relaxation with no

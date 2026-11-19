@@ -276,6 +276,15 @@ pub struct PropagationOptions {
     ///
     /// *Experimental*: `--slack-literals`, off by default.
     pub slack_literals: bool,
+    /// With `slack_literals`, price the literals: move part of a slack's row
+    /// multiplier to a literal's row (A), so that the literal's reduced cost
+    /// makes it false at θ (SLACK_VARIABLES_PLAN.md, "Pricing the literal").
+    /// Off, no repricing runs at all, give-back included, and the multiplier
+    /// on a row (A) is only what steps put there.
+    ///
+    /// *Ablation*: `--no-slack-literal-pricing`. docs/OPEN_THREADS.md, "Slack
+    /// terms in cutting-planes analysis: fewer special cases", step 1.
+    pub slack_literal_pricing: bool,
 }
 
 /// The default seed of the varied queue order (`PropagationOptions::queue_seed`).
@@ -302,6 +311,7 @@ impl Default for PropagationOptions {
             queue_vary_on_stall: true,
             test_columns: 0,
             slack_literals: false,
+            slack_literal_pricing: true,
         }
     }
 }

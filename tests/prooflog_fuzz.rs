@@ -500,6 +500,9 @@ fn run_across(
         .collect();
     s.set_cut_mode(CutMode::Always);
     s.set_slack_literals(true);
+    // The ablation of pricing (OPEN_THREADS.md, "Slack terms in
+    // cutting-planes analysis: fewer special cases", step 1).
+    s.set_slack_literal_pricing(std::env::var_os("VACLP_FUZZ_NO_PRICING").is_none());
     s.set_collect_certificate(true);
     let mut after = 0;
     for round in 0..=edits.len() {

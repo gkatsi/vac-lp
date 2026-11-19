@@ -53,6 +53,8 @@
 //!                          is a clause: off, final (the last one), or step (each)
 //!   --slack-literals       In cutting-plane analysis, replace a slack term under a
 //!                          virtual bound by a literal on the slack, added as a column
+//!   --no-slack-literal-pricing  With --slack-literals, do not move multiplier to
+//!                          a literal's defining row (ablation)
 //!   --learned-rows-first   Propagate learned rows before the model's rows (by
 //!                          default they follow them, except the row just learned)
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
@@ -650,6 +652,7 @@ fn main() {
     let mut fold_min: Option<usize> = None;
     let mut test_columns: u32 = 0;
     let mut slack_literals = false;
+    let mut slack_literal_pricing = true;
     let mut queue_seed: Option<u64> = Some(vac_lp::vac::DEFAULT_QUEUE_SEED);
     let mut queue_random_pick = false;
     let mut queue_adaptive = false;
@@ -829,6 +832,7 @@ fn main() {
             "--learn-cuts" => cut_mode = vac_lp::cuts::CutMode::Restart,
             "--no-linear-cuts" => linear_cuts = false,
             "--slack-literals" => slack_literals = true,
+            "--no-slack-literal-pricing" => slack_literal_pricing = false,
             "--cut-minimize" => {
                 i += 1;
                 let Some(when) = args.get(i).and_then(|m| m.parse().ok()) else {
@@ -1397,6 +1401,9 @@ fn main() {
                 "  --slack-literals      In cutting-plane analysis, replace a slack term under a virtual bound by a literal on the slack"
             );
             eprintln!(
+                "  --no-slack-literal-pricing  With --slack-literals, do not move multiplier to a literal's defining row (ablation)"
+            );
+            eprintln!(
                 "  --learned-rows-first  Propagate learned rows before the model's rows (by default they follow them, except the row just learned)"
             );
             eprintln!(
@@ -1661,6 +1668,7 @@ fn main() {
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
     solver.set_test_columns(test_columns);
     solver.set_slack_literals(slack_literals);
+    solver.set_slack_literal_pricing(slack_literal_pricing);
     solver.set_pure_lp(pure_lp);
     solver.set_knapsack_propagation(knapsack_propagation);
     solver.set_cut_mode(cut_mode);
