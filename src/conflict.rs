@@ -1597,11 +1597,15 @@ pub(crate) fn analyze_conflict_with_buffers(
                 // A bound on a slack the direction reads at that bound (a
                 // lower bound under a negative slack coefficient, an upper
                 // bound under a positive one): resolve it through the rows
-                // that pushed it.
+                // that pushed it. A negative coefficient a rounded resolution
+                // left is weight on the row and is not resolved again; a
+                // positive one that later explanations put on the same row
+                // caps the step by the row's multiplier, which may be 0, and
+                // is resolved.
                 let sigma = dir.slack_coeff(bound.row);
                 if sigma == zero
                     || (sigma < zero) != bound.lower
-                    || buffers.residual_slacks.contains(&bound.row)
+                    || (sigma < zero && buffers.residual_slacks.contains(&bound.row))
                 {
                     continue;
                 }
