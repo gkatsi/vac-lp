@@ -473,6 +473,35 @@ Other queues, not repeated here:
   923-instance comparison, the proof sweep and the debug soak. This also
   answers the plan's open question on literals with `t > u+1`. If neither
   the bounds nor the unresolved entries move, the layer goes.
+
+  **The cascade (2026-11-19).** Without pricing, analysis puts literals on
+  the slacks of other literals' rows (A): on `s120-5153`, 684 of 1066
+  literals, against 40 of 77 priced. Such a literal is not a threshold on a
+  model row's slack. With `ℓ1 = [s_e ≥ t]` and `s_A1 = s_e − t·ℓ1`:
+  - for `k ≥ t`, `[s_A1 ≥ k] ⇔ [s_e ≥ t+k]`, a literal on `s_e` shifted by
+    `t` (405 of the 684);
+  - for `k < t`, `[s_A1 ≥ k]` is `k ≤ s_e ≤ t−1 or s_e ≥ t+k`, two
+    intervals (279 of the 684): `[s_e ≥ k] − ℓ1 + [s_e ≥ t+k]`.
+
+  Agreed (the user's): no literal on the slack of a row (A) or (B). For
+  `k ≥ t`, map the term to `ℓ' = [s_e ≥ t+k]`, linked to `s_A1` by
+  `s_A1 ≤ (k−1) + (U−t−k+1)·ℓ'` and `s_A1 ≥ k·ℓ'`. These are valid at every
+  0/1 point but are not a nonnegative combination of the defining rows (`ℓ1`
+  is open where 85 % of these terms are read). They are derived by `pbc`:
+  assume the negation, add `ℓ'`'s row (B), divide by `t` to get `ℓ1 = 0`,
+  contradict through the ordering row and `ℓ1`'s row (B). VeriPB deletes a
+  subproof's lines when it ends. Each link row is derived once, when the
+  mapping is made, kept as a learned row (a certificate cites rows), and
+  removed with `ℓ1`'s and `ℓ'`'s definitions when `e` is edited or
+  decomposed. For `k < t`, keep the term for now, and count the unresolved
+  entries that leaves.
+
+  **Wanted: a plain cutting-planes derivation of the link rows.** A brute
+  search (one combination of the defining rows and bound axioms, multipliers
+  ≤ 3, one division) finds one for `(U, t, k) = (5, 2, 3)`, `(B1 + B')/2`,
+  and none for `(5, 2, 2)`, `(7, 3, 3)`, `(9, 3, 4)`. A general derivation
+  with a fixed number of `pol` steps would replace the `pbc` and its
+  subproof.
 - **2. Expansion and reduction are one operation.** `expand_slack_terms` is
   `reduce_slack_terms` with `Q` the slack's definition, which has
   coefficient 1 on `s` and implies exactly the bound its row's literals imply
