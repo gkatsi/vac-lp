@@ -447,7 +447,11 @@ Other queues, not repeated here:
 - **Status:** review of 2026-11-19, of the branch at c615c1d0, checked
   against the code at 48f77e57. Steps 1 and 2 done (2026-11-20): pricing is
   removed (fab1aa2a), with three rules on chains of literals
-  (`NOTEBOOK.md`, "Pricing the slack literals: ablation"). Next: step 3.
+  (`NOTEBOOK.md`, "Pricing the slack literals: ablation"). Next: step 3
+  (F1, then one cancellation), compared against fab1aa2a on the 923
+  instances, the proof sweep and the debug soak. The θ-ramp experiment
+  ("Long runs of steps of about θ at one θ") goes on `main`, apart from
+  this branch, so as not to move the baselines of step 3.
   The question: can the cases added for slack terms in reasons
   (stages V1 and V2, the linearization, the expansion, F2) be fewer?
 - **What cannot be simpler.** A slack term that the division by the pivot's
@@ -579,10 +583,10 @@ Other queues, not repeated here:
   and literals cost 16–19 % more ticks than learning without them with no
   gain in bound (`NOTEBOOK.md`, "Integer learning against main"). An
   unresolved entry is not unsound: the learned row stays valid and violated,
-  with one propagated literal kept. **Decision open (the user's): must stages
-  V and F2 reach zero unresolved entries?** Zero is needed if general
-  integers (stage E) make unresolved entries common. It is not needed if it
-  is only for completeness.
+  with one propagated literal kept. **Decided (the user's, 2026-11-21): zero
+  unresolved entries is not required.** Blocking the rows of a chain
+  handles what an unresolved entry leaves behind, so step 3 is judged on
+  code removed with bounds unchanged; the count is reported, not a target.
 - **Not affected:** the learning stalls. On the corpus they come with no
   unresolved entry, and `main` has them too. The two sweep models were the
   exception, and are fixed.
