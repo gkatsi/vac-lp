@@ -69,334 +69,6 @@ pub struct Direction {
     nonzero_eq_weights: usize,
 }
 
-const NO_SPLIT: u32 = u32::MAX;
-
-/// A row `i` whose slack has a priced literal `ℓ = [s_i ≥ t]`
-/// (docs/SLACK_VARIABLES_PLAN.md, "Pricing the literal"). Part of row `i`'s
-/// multiplier sits on the literal's defining row (A) `a_i·x − t·ℓ ≥ b_i`,
-/// which has the same terms over `x` and the same right-hand side. A
-/// candidate direction that takes row `i`'s multiplier down shares that
-/// weight between the two rows in proportion to what each can give,
-/// `alpha` of it on (A), so that the step may take both down together, as far
-/// as it could take row `i`'s before the literal was priced. The share on (A)
-/// puts `t` times its weight on `ℓ`, whose reduced cost pays for it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Split {
-    pub row: ConstraintId,
-    pub defining: ConstraintId,
-    pub var: VarId,
-    pub t: i64,
-    /// `E / (E + p_i)` for `E = min(μ_A, rc1(ℓ)/t)`, rounded toward zero; 0
-    /// when not computed.
-    pub alpha: ActiveScalar,
-}
-
-/// Significant bits of a split's share (see [`Split`]).
-const SPLIT_BITS: u32 = 30;
-
-/// The rows whose slack has a priced literal, and the shares applied to the
-/// candidate being scored. Kept apart from [`Direction`], which is swapped
-/// with the snapshot.
-#[derive(Default)]
-pub(crate) struct Splits {
-    /// By row: an index into `splits`, or [`NO_SPLIT`].
-    split_of: Vec<u32>,
-    /// By increasing row. A literal's defining row comes after the row of its
-    /// slack, so a row that is another split's defining row is shared after
-    /// it, with the weight that split moved onto it: otherwise that weight
-    /// would fall on the row's multiplier alone and shorten the step.
-    splits: Vec<Split>,
-    /// The shares moved by the last [`Self::apply`]: split index and weight.
-    applied: Vec<(u32, ActiveScalar)>,
-    /// Splits visited since the count was last taken.
-    pub(crate) visited: u64,
-}
-
-impl Splits {
-    /// Share the weights a candidate puts on `split.row` with its literal's
-    /// defining row from now on. Its share is set by [`Self::refresh`].
-    pub(crate) fn add(&mut self, split: Split) {
-        let i = split.row.0 as usize;
-        if self.split_of.len() <= i {
-            self.split_of.resize(i + 1, NO_SPLIT);
-        }
-        debug_assert_eq!(self.split_of[i], NO_SPLIT, "one priced literal per slack");
-        let at = self.splits.partition_point(|s| s.row < split.row);
-        self.splits.insert(
-            at,
-            Split {
-                alpha: ActiveScalar::zero(),
-                ..split
-            },
-        );
-        self.index_from(at);
-    }
-
-    /// Record the positions of the splits from `at` on.
-    fn index_from(&mut self, at: usize) {
-        for (k, split) in self.splits.iter().enumerate().skip(at) {
-            self.split_of[split.row.0 as usize] = k as u32;
-        }
-    }
-
-    /// Share row `row`'s weights with the defining row of the literal priced
-    /// on its slack now, `(defining, var, t)`, in place of the one before;
-    /// with `None`, with none.
-    pub(crate) fn set(&mut self, row: ConstraintId, priced: Option<(ConstraintId, VarId, i64)>) {
-        let i = row.0 as usize;
-        match (
-            self.split_of.get(i).copied().filter(|&k| k != NO_SPLIT),
-            priced,
-        ) {
-            (Some(k), Some((defining, var, t))) => {
-                self.splits[k as usize] = Split {
-                    row,
-                    defining,
-                    var,
-                    t,
-                    alpha: ActiveScalar::zero(),
-                };
-            }
-            (Some(k), None) => {
-                self.splits.remove(k as usize);
-                self.split_of[i] = NO_SPLIT;
-                self.index_from(k as usize);
-            }
-            (None, Some((defining, var, t))) => self.add(Split {
-                row,
-                defining,
-                var,
-                t,
-                alpha: ActiveScalar::zero(),
-            }),
-            (None, None) => {}
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.splits.is_empty()
-    }
-
-    /// Append the rows whose priced literal `fixed` has at 1. What such a
-    /// literal receives is lost from a step's gain, so its slack is priced
-    /// again. Returns the number of splits read.
-    pub(crate) fn fixed_true_rows(
-        &self,
-        fixed: &[Option<bool>],
-        out: &mut Vec<ConstraintId>,
-    ) -> u64 {
-        out.extend(
-            self.splits
-                .iter()
-                .filter(|s| fixed.get(s.var.0 as usize) == Some(&Some(true)))
-                .map(|s| s.row),
-        );
-        self.splits.len() as u64
-    }
-
-    /// Set each split's share from the reduced costs as they stand, before an
-    /// analysis. Returns the number of splits.
-    pub(crate) fn refresh(&mut self, rc: &ReducedCosts) -> u64 {
-        let zero = ActiveScalar::zero();
-        for split in &mut self.splits {
-            let p = rc.rc_slack(split.row).max(zero);
-            let (mu, literal) = (rc.rc_slack(split.defining), rc.rc1(split.var));
-            // A defining row blocked after a step through it failed to round
-            // takes no share, or the next analysis would repeat that step.
-            split.alpha = if mu <= zero || literal <= zero || rc.blocked_constraint(split.defining)
-            {
-                zero
-            } else if p == zero {
-                // All of it, whatever the capacity: no division to fail.
-                ActiveScalar::from(1)
-            } else {
-                // `E = min(μ_A, rc1(ℓ)/t)`. A share that cannot be formed is
-                // 0, which leaves the step its cap `p_i/w` on row `i`.
-                let capacity = match mu.checked_mul_int(split.t) {
-                    Some(through_a) if literal >= through_a => Some(mu),
-                    _ => literal.checked_div_toward_zero(ActiveScalar::from(split.t), SPLIT_BITS),
-                };
-                capacity
-                    .filter(|&e| e > zero)
-                    .and_then(|e| {
-                        e.checked_add(p)
-                            .and_then(|sum| e.checked_div_toward_zero(sum, SPLIT_BITS))
-                    })
-                    .unwrap_or(zero)
-            };
-        }
-        self.splits.len() as u64
-    }
-
-    /// Move each split's share of the weight `dir` puts on its row, where
-    /// that weight takes the row's multiplier down (`d_i > 0`), to the
-    /// literal's defining row. [`Self::undo`] moves it back.
-    pub(crate) fn apply(&mut self, dir: &mut Direction) -> Result<(), crate::rational::Overflow> {
-        let overflow = crate::rational::Overflow;
-        let zero = ActiveScalar::zero();
-        self.applied.clear();
-        self.visited += self.splits.len() as u64;
-        for (k, split) in self.splits.iter().enumerate() {
-            let d = dir.slack_coeff(split.row);
-            if split.alpha == zero || d <= zero {
-                continue;
-            }
-            let shared = split.alpha.checked_mul_narrow(d).ok_or(overflow)?;
-            if shared == zero {
-                continue;
-            }
-            Self::shift(dir, split, shared)?;
-            self.applied.push((k as u32, shared));
-        }
-        Ok(())
-    }
-
-    /// Check the last [`Self::apply`] against the step it stands for: the
-    /// shared direction `dir` gains at least what the unshared one gains with
-    /// each multiplier moved back from (A) to row `i`, its capacity
-    /// `E = min(μ_A, rc1(ℓ)/t)` (docs/SLACK_VARIABLES_PLAN.md, "Analysis of
-    /// that bound"). The gain is the quantity kept: where `ℓ`'s reduced cost
-    /// runs out, the shared step can end earlier and gain as much.
-    #[cfg(debug_assertions)]
-    pub(crate) fn assert_shares_lose_no_gain(
-        &self,
-        dir: &Direction,
-        rc: &ReducedCosts,
-        rc_fixed_set: &[Option<bool>],
-    ) {
-        if self.applied.is_empty() {
-            return;
-        }
-        let mut back = dir.clone();
-        let (mut rows, mut vars) = (Vec::new(), Vec::new());
-        // The share is rounded toward zero, which shortens row `i`'s cap by
-        // up to this much of its weight.
-        const ROUNDING: f64 = 1.0 / (1u64 << 28) as f64;
-        let mut limit = f64::INFINITY;
-        for &(k, shared) in self.applied.iter().rev() {
-            let split = &self.splits[k as usize];
-            Self::shift(&mut back, split, ActiveScalar::zero() - shared)
-                .expect("undoing a share that was applied");
-            let p = rc.rc_slack(split.row).to_f64().max(0.0);
-            let t = split.t as f64;
-            let capacity = rc
-                .rc_slack(split.defining)
-                .to_f64()
-                .min(rc.rc1(split.var).to_f64() / t);
-            rows.push((split.row, capacity));
-            rows.push((split.defining, -capacity));
-            vars.push((split.var, t * capacity));
-            if p > 0.0 {
-                // The weight the share was taken from, shares moved onto
-                // this row included.
-                let w = dir.slack_coeff(split.row).to_f64() + shared.to_f64();
-                limit = limit.min(p / (w * (p / (capacity + p)) + w * ROUNDING));
-            }
-        }
-        let shared = best_gain(dir, rc, rc_fixed_set, &[], &[], f64::INFINITY);
-        let moved = best_gain(&back, rc, rc_fixed_set, &rows, &vars, limit);
-        debug_assert!(
-            shared >= moved - 1e-9 * (1.0 + moved.abs()),
-            "a shared step gains {shared}, the step with the multipliers moved back {moved}"
-        );
-    }
-
-    /// Undo the last [`Self::apply`].
-    pub(crate) fn undo(&mut self, dir: &mut Direction) -> Result<(), crate::rational::Overflow> {
-        let overflow = crate::rational::Overflow;
-        for &(k, shared) in self.applied.iter().rev() {
-            let split = &self.splits[k as usize];
-            Self::shift(
-                dir,
-                split,
-                ActiveScalar::zero().checked_sub(shared).ok_or(overflow)?,
-            )?;
-        }
-        self.applied.clear();
-        Ok(())
-    }
-
-    /// Move the weight `shared` from `split.row` to its defining row: the
-    /// weight `−shared` on (A) puts `t·shared` on `ℓ`.
-    fn shift(
-        dir: &mut Direction,
-        split: &Split,
-        shared: ActiveScalar,
-    ) -> Result<(), crate::rational::Overflow> {
-        let overflow = crate::rational::Overflow;
-        let on_var = shared.checked_mul_int(split.t).ok_or(overflow)?;
-        let j = split.var;
-        let coeff = dir.coeff(j).checked_add_narrow(on_var).ok_or(overflow)?;
-        dir.add_slack_coeff(
-            split.row,
-            ActiveScalar::zero().checked_sub(shared).ok_or(overflow)?,
-        )?;
-        dir.add_slack_coeff(split.defining, shared)?;
-        dir.set_coeff_with_source(j, coeff, Some(split.defining));
-        Ok(())
-    }
-}
-
-/// The most `dir` can gain, its piecewise-linear gain maximized up to `limit`
-/// and its rows' caps, with `rows` added to those rows' multipliers and `vars`
-/// to those columns' signed reduced costs. For debug assertions.
-#[cfg(debug_assertions)]
-fn best_gain(
-    dir: &Direction,
-    rc: &ReducedCosts,
-    rc_fixed_set: &[Option<bool>],
-    rows: &[(ConstraintId, f64)],
-    vars: &[(VarId, f64)],
-    limit: f64,
-) -> f64 {
-    let mut cap = limit;
-    for &i in dir.dirty_slacks() {
-        let d = dir.slack_coeff(i).to_f64();
-        if d > 0.0 {
-            let moved: f64 = rows.iter().filter(|r| r.0 == i).map(|r| r.1).sum();
-            cap = cap.min(((rc.rc_slack(i).to_f64() + moved) / d).max(0.0));
-        }
-    }
-    let mut slope = dir.rhs.to_f64();
-    let mut breakpoints = Vec::new();
-    for &j in dir.dirty_vars() {
-        let c = dir.coeff(j).to_f64();
-        if c == 0.0 {
-            continue;
-        }
-        match rc_fixed_set.get(j.0 as usize).copied().flatten() {
-            Some(true) => slope -= c,
-            Some(false) => {}
-            None => {
-                let moved: f64 = vars.iter().filter(|v| v.0 == j).map(|v| v.1).sum();
-                let s = rc.rc_signed(j).to_f64() + moved;
-                let budget = if c > 0.0 {
-                    (-s).max(0.0)
-                } else {
-                    slope -= c;
-                    s.max(0.0)
-                };
-                breakpoints.push((budget / c.abs(), c.abs()));
-            }
-        }
-    }
-    breakpoints.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (mut k, mut gain) = (0.0, 0.0);
-    for (at, drop) in breakpoints {
-        if slope <= 0.0 || k >= cap {
-            return gain;
-        }
-        let next = at.min(cap);
-        gain += slope * (next - k);
-        k = next;
-        slope -= drop;
-    }
-    if slope > 0.0 && k < cap {
-        gain += slope * (cap - k);
-    }
-    gain
-}
-
 impl Direction {
     /// Allocate a fresh direction buffer sized for `num_vars` variables and
     /// `num_constraints` constraints. Allocated once and reused via `reset`.
@@ -718,8 +390,6 @@ pub(crate) struct ConflictBuffers {
     /// candidate, so that selection can swap the winner back into the working
     /// direction.
     snapshot: Direction,
-    /// The priced literals' shares of their rows' weights.
-    pub(crate) splits: Splits,
     /// The candidate being scored, gathered, and the first candidate's while
     /// the resolution loop builds the second (kept with `snapshot`).
     vars: DirectionVars,
@@ -800,7 +470,6 @@ impl ConflictBuffers {
             snapshot: Direction::new(num_vars, num_constraints),
             vars: DirectionVars::default(),
             snapshot_vars: DirectionVars::default(),
-            splits: Splits::default(),
             sweep: SweepBuffers::default(),
             selected_step: None,
             marked: StampSet::new(num_vars),
@@ -1536,24 +1205,11 @@ pub(crate) fn analyze_conflict_with_buffers(
 
     // Score the first candidate (the pre-resolution direction) and preserve it,
     // since the resolution loop below mutates `dir` into the second candidate.
-    // Each candidate is scored, and kept, with the priced literals' shares
-    // moved to their defining rows; the resolution loop works on the unshared
-    // weights, which it cancels against the rows that carry them.
-    if buffers.splits.apply(dir).is_err() {
-        return ConflictAnalysisResult::Abort;
-    }
     let score_first = buffers.score_candidate(dir, rc, rc_fixed_set, ticks);
-    #[cfg(debug_assertions)]
-    buffers
-        .splits
-        .assert_shares_lose_no_gain(dir, rc, rc_fixed_set);
     if score_first.is_some() {
         crate::trace_scope!("ca_snapshot");
         buffers.snapshot.copy_from_active(dir);
         std::mem::swap(&mut buffers.vars, &mut buffers.snapshot_vars);
-    }
-    if buffers.splits.undo(dir).is_err() {
-        return ConflictAnalysisResult::Abort;
     }
 
     let _ = theta;
@@ -1960,23 +1616,10 @@ pub(crate) fn analyze_conflict_with_buffers(
     // Without resolution the working direction is still the first candidate,
     // already scored above.
     let score_second = if resolution_progress {
-        if buffers.splits.apply(dir).is_err() {
-            return ConflictAnalysisResult::Abort;
-        }
-        let score = buffers.score_candidate(dir, rc, rc_fixed_set, ticks);
-        #[cfg(debug_assertions)]
-        buffers
-            .splits
-            .assert_shares_lose_no_gain(dir, rc, rc_fixed_set);
-        score
+        buffers.score_candidate(dir, rc, rc_fixed_set, ticks)
     } else {
         None
     };
-    // With neither scored and no resolution, `dir` is the first candidate
-    // with its shares moved back: share them again, as it was scored.
-    if score_first.is_none() && !resolution_progress && buffers.splits.apply(dir).is_err() {
-        return ConflictAnalysisResult::Abort;
-    }
     let best = buffers.select_candidate(dir, score_first, score_second, resolution_progress);
     buffers.selected_step = best.map(|(_, step)| step);
     let best_score = best.map(|(score, _)| score);

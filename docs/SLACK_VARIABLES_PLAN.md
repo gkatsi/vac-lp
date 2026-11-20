@@ -256,7 +256,12 @@ and an ordering row to each neighbouring literal of the same slack.
   virtual bound. It acts through propagation in the pass that follows, as a
   learned row that read a virtual bound does today.
 
-**Pricing the literal.** Write `ℓ_t = [ŝ ≥ t]`, with its rows
+**Pricing the literal.** *Removed (2026-11-20).* Since the linearization
+the literal's form (A) forces `ℓ = 0` from the virtual bound, and the
+ablation found that pricing moved no bound (`NOTEBOOK.md`, "Pricing the slack
+literals: ablation"). The literal's multiplier is now only what steps put on
+its row (A), and the allowance is the row's own. The paragraph is kept for
+the derivations it records. Write `ℓ_t = [ŝ ≥ t]`, with its rows
 (A) `ŝ ≥ t·ℓ_t` and (B) `ŝ ≤ (t−1) + (U−t+1)·ℓ_t`. The coefficient `t` in (A)
 stands for the `t` units below the threshold, so no unary decomposition of
 the slack is needed: a slack of any range costs two rows per literal it
@@ -509,7 +514,7 @@ V. **Virtual-bound literals** as columns with their two defining rows,
       A table explanation sums equalities, so a reason read against the
       resolvent never substitutes (a debug assertion).
 
-   V2. **Pricing**, as in "Pricing the literal": the multiplier on (A) at
+   V2. **Pricing** (removed 2026-11-20; see "Pricing the literal"), as in "Pricing the literal": the multiplier on (A) at
       creation and at each level, the virtual bound counting the literals'
       costs, the resets, the rule in LP analysis, the ordering rows, and the
       registry kept across solves.

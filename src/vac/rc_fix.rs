@@ -351,12 +351,6 @@ impl RcFixScan {
         self.unfixed.push(j.0);
     }
 
-    /// Column `j`'s reduced cost changed outside a step: keep `bound_ub` an
-    /// over-estimate.
-    pub(super) fn changed(&mut self, j: VarId, rc: &ReducedCosts) {
-        self.bound_ub = self.bound_ub.max(magnitude_ub(j, rc));
-    }
-
     /// Fix what the step made fixable, and re-tighten `bound_ub`.
     ///
     /// The scan and the re-tightening are one pass: a column that survives the

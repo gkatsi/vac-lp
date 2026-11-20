@@ -1773,8 +1773,11 @@ fn solve_with_slack_literals(
 #[test]
 fn slack_terms_are_expanded_and_proved() {
     let stats = solve_with_slack_literals(
-        &[5, 4, 5, 6, 4],
-        &[(&[(0, 4), (2, 3), (3, 5)], 1), (&[(0, -2), (2, 4)], -1)],
+        &[9, 9, 7, 1, 4],
+        &[
+            (&[(0, 6), (1, 2), (3, 6)], 7),
+            (&[(0, 4), (1, 5), (2, 6)], 7),
+        ],
     );
     assert!(stats.cut_slack_expansions >= 1, "a term is expanded");
 }

@@ -276,15 +276,6 @@ pub struct PropagationOptions {
     ///
     /// *Experimental*: `--slack-literals`, off by default.
     pub slack_literals: bool,
-    /// With `slack_literals`, price the literals: move part of a slack's row
-    /// multiplier to a literal's row (A), so that the literal's reduced cost
-    /// makes it false at θ (SLACK_VARIABLES_PLAN.md, "Pricing the literal").
-    /// Off, no repricing runs at all, give-back included, and the multiplier
-    /// on a row (A) is only what steps put there.
-    ///
-    /// *Ablation*: `--no-slack-literal-pricing`. docs/OPEN_THREADS.md, "Slack
-    /// terms in cutting-planes analysis: fewer special cases", step 1.
-    pub slack_literal_pricing: bool,
     /// A blocked chain of literals stays blocked for the rest of the solve:
     /// re-blocked after each theta change, restart and perturbation, which
     /// clear every block. Off, it is blocked until theta changes, like a row
@@ -293,13 +284,6 @@ pub struct PropagationOptions {
     /// *Experimental*: `--persistent-chain-blocks`. docs/OPEN_THREADS.md,
     /// "Slack terms in cutting-planes analysis: fewer special cases".
     pub persistent_chain_blocks: bool,
-    /// A learned row whose analysis read a literal's row (A) or (B) joins
-    /// that literal's chain, at that row's depth: a literal on its slack is
-    /// one level deeper, and blocking the chain blocks it too. Off, a learned
-    /// row starts a chain of its own.
-    ///
-    /// *Experimental*: `--chains-through-learning`. As above.
-    pub chains_through_learning: bool,
 }
 
 /// The default seed of the varied queue order (`PropagationOptions::queue_seed`).
@@ -326,9 +310,7 @@ impl Default for PropagationOptions {
             queue_vary_on_stall: true,
             test_columns: 0,
             slack_literals: false,
-            slack_literal_pricing: true,
             persistent_chain_blocks: false,
-            chains_through_learning: false,
         }
     }
 }
