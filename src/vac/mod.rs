@@ -1635,8 +1635,11 @@ pub fn vac_with_stats(
                         // row: its bound consistency is inert until the closure
                         // grows, and with no knapsack offer left pending its
                         // knapsack is inert until a reduced cost in it moves.
+                        // A blocked row ran nothing, which says nothing of
+                        // the row once the block is cleared.
                         PropResult::Ok
                             if trail.len() == trail_before
+                                && !rc.blocked_constraint(c_id)
                                 && !queue.contains(bc_prop(c_id, Side::Ge))
                                 && !queue.contains(bc_prop(c_id, Side::Le))
                                 && root.matches(slack, c_id) =>
