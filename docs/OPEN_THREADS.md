@@ -322,6 +322,41 @@ Other queues, not repeated here:
 - **Evidence to come:** the `nesteq` sweep runs both tolerances
   (`experiments/2026-11-nesting-equivalent`).
 
+### Long runs of steps of about θ at one θ
+- **Status:** found 2026-11-20 on a sweep model (#47734, pricing ablation);
+  37 instances traced. The user's lead: θ should react to a run of small
+  gains.
+- **Problem:** θ is lowered only when a pass gains nothing, and a step
+  gaining more than the tolerance keeps the level. When something caps each
+  step's gain near θ, the level runs until the bound has crossed the
+  distance θ at a time:
+  - #47734 (`--slack-literals --cut-mode always`): each round puts a literal
+    on the slack of the row learned the round before, false at cost θ, and
+    the step gains θ: 3.002·θ per three rounds over 770 literals at θ =
+    5.0·10^-4, bound 3.889 when the budget ends, integer optimum 4.
+  - PB25-dobutsu-shogi-master-noopt (`--cut-mode always`, with or without
+    literals): 2519 steps at one θ (no θ level), gain/θ from 0.75 (p10) to
+    1.00 (p90), longest run within 3 % of θ 735 steps, budget spent. Without
+    cutting planes: median 4θ, converges.
+  - The three ParametricRBACMaintenance instances that spend the budget:
+    median 1.06–1.14θ, runs of 59–95.
+  - Not only with learning: F∅IC's 35 passes of tiny steps on IS17 and the
+    1710 passes of #4432 ("F∅IC does not end after a change, with literals") are
+    long runs of small gains at one θ.
+- **Exactly θ is not the signature.** On the 37 instances
+  (`experiments/2026-11-19-pricing-ablation/`, `ramp_analyze.py`) the median
+  gain is 0.25–1.2θ, p10–p90 roughly 0.1–2θ. A run of steps within 3 % of θ
+  ends mostly on a step of another size at the same θ, rarely on a θ change.
+  A test has to read a rate (the level's gain per step against θ, or per
+  tick), not equality with θ.
+- **Ideas:** a gain capped by θ says θ is the limit, not the model, so the
+  answer may be to raise θ (a schedule that moves both ways) rather than to
+  lower it or end the level; measure both. Trigger on a window of steps whose
+  mean gain stays within a band around θ. Determinism holds as long as the
+  trigger reads bounds and step counts, not time. Measure bound and ticks on
+  the 923 instances and evalgm; the budget-spent instances above are the
+  first targets.
+
 ### Nested-support rows: dynamic detection
 - **Status:** the structural version is on by default (bc37d7dd).
 - **Open:** PB06-30's pairs nest only after θ-level fixings, so they need
@@ -410,8 +445,10 @@ Other queues, not repeated here:
 
 ### Slack terms in cutting-planes analysis: fewer special cases
 - **Status:** review of 2026-11-19, of the branch at c615c1d0, checked
-  against the code at 48f77e57. Step 1 run (2026-11-19): pricing is not
-  redundant as the code stands; see the result under 1. The question: can the cases added for slack terms in reasons
+  against the code at 48f77e57. Steps 1 and 2 done (2026-11-20): pricing is
+  removed (fab1aa2a), with three rules on chains of literals
+  (`NOTEBOOK.md`, "Pricing the slack literals: ablation"). Next: step 3.
+  The question: can the cases added for slack terms in reasons
   (stages V1 and V2, the linearization, the expansion, F2) be fewer?
 - **What cannot be simpler.** A slack term that the division by the pivot's
   coefficient would weaken needs one of two things. Under a virtual bound,
@@ -469,10 +506,12 @@ Other queues, not repeated here:
   row's virtual bound, staying on the trail after a step took that row's
   multiplier to 0 (with pricing the literal is fixed by its reduced cost
   instead). Before the layer can go, the panics need a cause; the replays
-  are in `experiments/2026-11-19-pricing-ablation/`. Steps 2–4 wait on this. Replay `m51490` and `m95160`, then run the
-  923-instance comparison, the proof sweep and the debug soak. This also
-  answers the plan's open question on literals with `t > u+1`. If neither
-  the bounds nor the unresolved entries move, the layer goes.
+  are in `experiments/2026-11-19-pricing-ablation/`. *Since:* the panics
+  were not pricing but a rounded resolution's leftover (2ff37de1); the budget
+  failures were chains of literals on literals' rows, handled by the rules
+  below; and the layer is gone (fab1aa2a: grid 5 up, 0 down against the
+  ablation, 72 up, 70 down against priced, ticks ×0.963; sweep and soak
+  clean except #47734, next point).
 
   **The cascade (2026-11-19).** Without pricing, analysis puts literals on
   the slacks of other literals' rows (A): on `s120-5153`, 684 of 1066
@@ -495,6 +534,16 @@ Other queues, not repeated here:
   removed with `ℓ1`'s and `ℓ'`'s definitions when `e` is edited or
   decomposed. For `k < t`, keep the term for now, and count the unresolved
   entries that leaves.
+
+  **Done instead (2026-11-20):** no literal on the slack of a row (A) or (B)
+  (312207f0), then the user's depth cap 1 with blocks on a chain that wants
+  depth 2 (16775982), the rise test reading a quarter of the level's average
+  gain (7e3a9fd9). Unresolved entries on the 923 instances: 9858 at
+  fab1aa2a (89 priced before the rules). `--persistent-chain-blocks`
+  (*Experimental*) cuts them to 2143 with bounds 25 up, 37 down; it also
+  ends the one remaining sweep failure, #47734, but by trajectory: #47734 is
+  a θ ramp ("Long runs of steps of about θ at one θ"), not a cycle of
+  blocks. The link rows of the shifted literal are not built.
 
   **Wanted: a plain cutting-planes derivation of the link rows.** A brute
   search (one combination of the defining rows and bound axioms, multipliers
@@ -538,10 +587,8 @@ Other queues, not repeated here:
   unresolved entry, and `main` has them too. The two sweep models were the
   exception, and are fixed.
 - **Suggested order:**
-  1. The pricing ablation above. It is cheap, and it decides whether the
-     largest layer goes.
-  2. If it holds, delete pricing: `Splits`, the repricing, the literal's term
-     in the allowance, the give-back.
+  1. ~~The pricing ablation above.~~ Done.
+  2. ~~Delete pricing.~~ Done, fab1aa2a.
   3. F1, then one cancellation through the bound's source for the
      expansion, the literal's bound and the reduction.
   4. `prepare_reason` as the reason as read, then one pass.
@@ -554,7 +601,10 @@ Other queues, not repeated here:
 - **Status:** idea.
 - **What:** with an integer objective, stop when `⌈δ_∅⌉ − δ_∅ ≫ θ`.
 - **Gate:** only safe if steps much larger than θ are rare. Measure the step
-  size per pass relative to θ on the corpora before building it.
+  size per pass relative to θ on the corpora before building it. First data
+  (37 instances, "Long runs of steps of about θ at one θ"): gain/θ p90
+  roughly 2; the tail beyond it (the largest step per level) is not yet
+  measured.
 
 ### WCSP `top` as an upper bound
 - **Status:** deferred.

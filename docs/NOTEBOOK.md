@@ -12161,7 +12161,7 @@ rejected, none left unchecked, no failures; the guard engaged in 1 solve
 (7 before). The test `slack_terms_are_expanded_and_proved` needed a new model: on
 the rational backend its old one no longer expands any term.
 
-## Pricing the slack literals: ablation (2026-11-19) — open, option kept
+## Pricing the slack literals: ablation (2026-11-19) — pricing removed (fab1aa2a)
 
 Step 1 of OPEN_THREADS.md, "Slack terms in cutting-planes analysis: fewer special
 cases": with the literals' forms running at the first queue level, is pricing (moving
@@ -12194,6 +12194,76 @@ seed 115 #2018 on C27). Both rows have literals on their own slack; C10 is also 
 (A) of another literal. Not diagnosed. The debug soak without pricing (seed 31,
 600 s, both backends, 524932 runs) is clean.
 
-So the bound does not need pricing, but the code does: removing it reopens the
-`k = 0` failures pricing was built around, and gives up the gain in virtual
-unresolved entries. Pricing stays until the two panics are explained.
+So the bound does not need pricing. The rest of this entry is how the code was
+made not to need it either.
+
+**The `k = 0` panics (2ff37de1).** Not pricing: a rounded resolution of a slack
+bound left −1/2^26 on the row, which put it on `residual_slacks`; a later
+explanation added +11/4 there and the upper bound it read was skipped, leaving a
+positive slack coefficient on a row with multiplier 0. Fixed by skipping only the
+leftover's sign. The grid priced is bit-identical to 976521ca; the panics are gone
+unpriced, the 7 budget failures remain.
+
+**The budget failures: literals on the slacks of literals' rows.** On `s120-5153`
+unpriced, 684 of 1066 literals sit on the slack of another literal's row (A) (40 of
+77 priced). With `ℓ = [s_e ≥ t]`, `s_A = s_e − t·ℓ`, a literal `[s_A ≥ k]` is
+`[s_e ≥ t+k]` only for `k ≥ t`, and two intervals on `s_e` otherwise; at depth `d`
+of a chain, up to `2^d`. Three rules, each run on the grid and both sweeps
+(numbers in the experiments README):
+
+- *No literal on the slack of a row (A) or (B)* (312207f0): all nine replays
+  finish; unresolved entries 89 → 21972 priced (virtual, on 104 instances), the
+  guard engaging in 463 sweep solves instead of 1. Bounds 59 up, 46 down.
+- *Depth cap 1* (16775982): a literal may sit on the slack of a row (A) or (B) of
+  a depth-0 literal, no deeper; a chain that wants depth 2 has its top row and
+  the rows defining literals on it blocked (`set_blocked_constraint`), unless
+  the bound rose by the next analysis. Unresolved 21972 → 5868, guard in 4
+  solves. Bounds against 2ff37de1: 40 up, 41 down.
+- *The rise test reads the level* (7e3a9fd9): a rise counts only above the
+  tolerance and a quarter of the level's average step gain. Bounds 12 up, 11
+  down against 16775982. Two experimental options: `--persistent-chain-blocks`
+  (re-block after the reset at each θ change, restart and perturbation) and
+  `--chains-through-learning` (a learned row that read a literal's row joins its
+  chain). Neither moves the bound beyond noise (z from −1.84 to +1.59 over six
+  configurations); persistent blocks cut unresolved entries by ~3.5×.
+
+A sweep failure under `--chains-through-learning` (seed 103 #92881, "missed
+propagation on row 29") was a blocked row marked quiet: it returned from bound
+consistency having forced nothing, and after the block was cleared the mark kept
+the scan from scheduling it. Fixed in f931b804; regression suite and exact-tick
+tests unchanged.
+
+**Pricing removed (fab1aa2a).** 1240 lines: `conflict::Splits`, repricing, the
+literal's term in `allowance_of`, the give-back, the adoption. Chains through
+learned rows went with it (the option was noise). Grid against f931b804
+unpriced: default 5 up, 0 down, ticks ×1.000, unresolved 9849 → 9858;
+persistent 7 up, 0 down. Against priced: 72 up, 70 down (z = 0.17), ticks
+×0.963. Persistent against default: 25 up, 37 down (z = −1.52), unresolved
+9858 → 2143. Sweeps: default 300781 proofs, none rejected, 2 failures (#47734,
+seed 114, both backends, budget spent); persistent 300802 proofs, 0 failures.
+Debug soak with literals, 600 s, both backends: 417516 runs, clean. The
+regression set's bounds equal f931b804 unpriced except `domset-mw19-19`, equal
+there too under `--no-replay --queue-seed 0`: the varied queue order and
+replay read tick totals, and the removed charges lower them.
+
+**#47734 is a θ ramp, not a cycle, and the persistent sweep's clean run is
+trajectory.** At θ = 5.0·10^-4 each round puts a literal on the slack of the row
+learned the round before, false at cost θ, and the step gains θ: 3.002·θ per
+three rounds over 770 literals, bound 3.889 at the budget, integer optimum 4.
+Persistent blocks diverge at the first θ change, show the same pattern in shorter
+runs, and end at 3.346. Persistent blocks stay experimental.
+
+On 37 traced instances (the 30 adding most columns, the 7 spending the budget),
+steps within 3 % of θ are 5–8 % of steps where literals are many, in runs of 2–11.
+Long runs come where literals play no part: dobutsu-shogi-master-noopt 2192 of
+2519 steps at θ, run 735, with or without literals, and without cutting planes
+238 of 2109, converging; the three RBAC instances that spend the budget, runs
+59–95. Gain/θ across the 37: median 0.25–1.2, p10–p90 roughly 0.1–2;
+dobutsu-shogi 0.75–1.00 with no θ change at all. A run at θ ends mostly on a step
+of another size at the same θ. Open thread: "Long runs of steps of about θ at
+one θ".
+
+**Lessons.** A rule that fixes one sweep model under one option is one
+trajectory; check it on the corpus before calling it a cause. Two debug soaks
+with one seed share `target/random-debug-failures/current-<seed>.lp`: give each
+its own seed.
