@@ -474,6 +474,9 @@ pub struct SolveStats {
     /// [`LEARN_STALL_ROWS`](crate::cuts::LEARN_STALL_ROWS) rows learned without
     /// raising the bound.
     pub learning_stalls: u64,
+    /// Chains of literals blocked for wanting a literal at depth 2
+    /// (`--slack-literals`).
+    pub literal_family_blocks: u64,
     /// Reason terms on a slack replaced by a literal (`--slack-literals`).
     pub cut_literal_substitutions: u64,
     /// Reason terms on a slack replaced by its definition (`--slack-literals`).
@@ -1837,6 +1840,7 @@ impl Solver {
             cut_unresolved: vac_stats.cut_unresolved,
             cut_unresolved_virtual: vac_stats.cut_unresolved_virtual,
             learning_stalls: vac_stats.learning_stalls,
+            literal_family_blocks: vac_stats.literal_family_blocks,
             cut_literal_substitutions: vac_stats.cut_literal_substitutions,
             cut_slack_expansions: vac_stats.cut_slack_expansions,
             cut_slack_reductions: vac_stats.cut_slack_reductions,

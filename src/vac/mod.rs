@@ -285,6 +285,9 @@ pub struct VacStats {
     /// Times integer analysis stopped after [`LEARN_STALL_ROWS`] rows learned
     /// without raising the bound, until it rose again.
     pub learning_stalls: u64,
+    /// Chains of literals blocked: analysis wanted a literal at depth 2 on
+    /// one, and the bound had not risen by the next analysis.
+    pub literal_family_blocks: u64,
     /// Reason terms on a slack replaced by a literal (`--slack-literals`).
     pub cut_literal_substitutions: u64,
     /// Reason terms on a slack replaced by its definition (`--slack-literals`).
@@ -1194,6 +1197,11 @@ pub fn vac_with_stats(
     // The bound when a row was last learned with a gain since, and the rows
     // learned since then (`LEARN_STALL_ROWS`).
     let mut learn_stall = (rc.delta_zero(), 0u32);
+    // The chains of literals to block (see `literal_family_blocks`), with the
+    // bound when they were named; scratch for a chain's rows.
+    let mut family_blocks: (ActiveScalar, Vec<ConstraintId>) = (rc.delta_zero(), Vec::new());
+    let mut family_rows: Vec<ConstraintId> = Vec::new();
+    let mut to_block: Vec<ConstraintId> = Vec::new();
     'run: loop {
         stats.last_run_end = RunEnd::ThetaFloor;
         'levels: while to_r(theta) >= tolerance {
@@ -1215,6 +1223,19 @@ pub fn vac_with_stats(
                 crate::trace_scope!("vac_pass");
                 // The bound this pass starts from, to measure what a step gained.
                 let step_entry_bound = to_r(rc.delta_zero());
+                for root in to_block.drain(..) {
+                    if rc.blocked_constraint(root) {
+                        continue;
+                    }
+                    family_rows.clear();
+                    learned.literals.family(root, &mut family_rows);
+                    for &c in &family_rows {
+                        rc.set_blocked_constraint(c, true);
+                    }
+                    // A blocked row (A) changes its slack's allowance.
+                    root_cache.invalidate_virtual_base();
+                    stats.literal_family_blocks += 1;
+                }
                 stop_past_box!();
                 if ticks.budget_exceeded() {
                     finish!(StopReason::BudgetExhausted);
@@ -1979,6 +2000,15 @@ pub fn vac_with_stats(
                 macro_rules! integer_analysis {
                     () => {{
                         let now = rc.delta_zero();
+                        // The chains on which the last analysis wanted a
+                        // literal at depth 2: blocked, with every row defining
+                        // a literal on them, unless the bound rose since.
+                        if now > family_blocks.0 {
+                            family_blocks.1.clear();
+                        }
+                        // Blocked when the next pass starts, since the root
+                        // closure is in use until then.
+                        to_block.append(&mut family_blocks.1);
                         if now > learn_stall.0 {
                             learn_stall = (now, 0);
                         }
@@ -2010,6 +2040,8 @@ pub fn vac_with_stats(
                                 learned.next_index(),
                                 &mut cut_chain,
                             );
+                            family_blocks.0 = now;
+                            family_blocks.1.append(&mut cut_buffers.family_blocks);
                             match cut {
                                 Some(row) if !learned.is_known(&row) => {
                                     // The literals on slacks the analysis created:

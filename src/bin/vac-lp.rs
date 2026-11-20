@@ -2025,6 +2025,9 @@ fn main() {
                 if stats.learned_rows > 0 {
                     println!("Learned rows: {}", stats.learned_rows);
                 }
+                if stats.literal_family_blocks > 0 {
+                    println!("Literal chains blocked: {}", stats.literal_family_blocks);
+                }
                 if stats.learning_stalls > 0 {
                     println!("Learning stalls: {}", stats.learning_stalls);
                 }
@@ -2394,6 +2397,10 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"cut_lost_conflicts\":{}", ctx.stats.cut_lost_conflicts),
         format!("\"cut_unresolved\":{}", ctx.stats.cut_unresolved),
         format!("\"learning_stalls\":{}", ctx.stats.learning_stalls),
+        format!(
+            "\"literal_family_blocks\":{}",
+            ctx.stats.literal_family_blocks
+        ),
         format!(
             "\"cut_unresolved_virtual\":{}",
             ctx.stats.cut_unresolved_virtual

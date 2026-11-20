@@ -120,6 +120,8 @@ pub(crate) struct SlackLiterals {
     /// For each row, the slack whose literals it bears on: the slack's own
     /// row and its literals' rows (A) and (B).
     slack_of_row: Vec<Option<ConstraintId>>,
+    /// For each literal's row (A) or (B), the slack of the literal.
+    parent_of_row: Vec<Option<ConstraintId>>,
     /// Scratch: the slacks a step touched ([`Self::touched`]).
     touched: Vec<ConstraintId>,
     /// Whether [`Self::reprice`] does nothing
@@ -152,16 +154,47 @@ impl SlackLiterals {
         self.by_threshold.get(&(e, t)).copied()
     }
 
-    /// Whether row `c` is a literal's row (A) or (B). Analysis puts no
-    /// literal on such a row's slack: `[s_A ≥ k]`, with `s_A = s_e − t·ℓ`, is
-    /// not a threshold on `s_e` when `k < t`, and a literal on it would open a
-    /// chain of literals each on the last one's row (A).
-    pub fn defines(&self, c: ConstraintId) -> bool {
-        self.slack_of_row
-            .get(c.0 as usize)
-            .copied()
-            .flatten()
-            .is_some_and(|e| e != c)
+    /// The slack of the literal that row `c` defines, if `c` is a literal's
+    /// row (A) or (B).
+    fn parent(&self, c: ConstraintId) -> Option<ConstraintId> {
+        self.parent_of_row.get(c.0 as usize).copied().flatten()
+    }
+
+    /// How many literals lie between row `c` and a slack that is no
+    /// literal's row: 0 when `c` defines no literal, 1 for a row (A) or (B) of
+    /// a literal on such a slack, 2 one level further. `[s_A ≥ k]`, with
+    /// `s_A = s_e − t·ℓ`, is not a threshold on `s_e` when `k < t`, and a
+    /// chain of literals each on the last one's row (A) is a union of up to
+    /// `2^d` intervals of `s_e` at depth `d`.
+    pub fn depth(&self, mut c: ConstraintId) -> usize {
+        let mut d = 0;
+        while let Some(e) = self.parent(c) {
+            d += 1;
+            c = e;
+        }
+        d
+    }
+
+    /// The row at the top of `c`'s chain: `c` itself at depth 0.
+    pub fn root(&self, mut c: ConstraintId) -> ConstraintId {
+        while let Some(e) = self.parent(c) {
+            c = e;
+        }
+        c
+    }
+
+    /// Append row `root`, the rows defining the literals on its slack, those
+    /// defining the literals on their slacks, and so on, to `out`.
+    pub fn family(&self, root: ConstraintId, out: &mut Vec<ConstraintId>) {
+        let mut i = out.len();
+        out.push(root);
+        while i < out.len() {
+            let s = out[i];
+            i += 1;
+            for &(_, l) in self.literals_of(s) {
+                out.extend(l.rows);
+            }
+        }
     }
 
     /// The slack and threshold of literal `j`; `None` for any other column.
@@ -183,6 +216,13 @@ impl SlackLiterals {
                 self.slack_of_row.resize(i + 1, None);
             }
             self.slack_of_row[i] = Some(e);
+        }
+        for c in literal.rows {
+            let i = c.0 as usize;
+            if self.parent_of_row.len() <= i {
+                self.parent_of_row.resize(i + 1, None);
+            }
+            self.parent_of_row[i] = Some(e);
         }
         let previous = self.by_threshold.insert((e, t), literal);
         debug_assert!(previous.is_none(), "a literal is created once");
@@ -266,6 +306,9 @@ impl SlackLiterals {
             let (_, literal) = list.remove(at);
             for c in literal.rows {
                 if let Some(slot) = self.slack_of_row.get_mut(c.0 as usize) {
+                    *slot = None;
+                }
+                if let Some(slot) = self.parent_of_row.get_mut(c.0 as usize) {
                     *slot = None;
                 }
             }

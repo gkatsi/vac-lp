@@ -1314,6 +1314,9 @@ pub(crate) struct CutBuffers {
     /// The literals on slacks this analysis created
     /// ([`crate::slack_literals`]), in the order of their columns.
     pub(crate) new_literals: Vec<NewLiteral>,
+    /// The rows at the top of the chains on which analysis wanted a literal
+    /// at depth 2 ([`SlackLiterals::depth`]); the loop takes them.
+    pub(crate) family_blocks: Vec<ConstraintId>,
     /// Whether the reason last prepared kept a term on a slack whose bound
     /// is virtual, other than its pivot's.
     virtual_left: bool,
@@ -1858,8 +1861,9 @@ impl CutBuffers {
     /// The run's literal if it has one and it was false before trail
     /// position `end`; otherwise one this analysis created, with its two
     /// rows defined in the proof here. `None` when the run's is not false
-    /// there, a number does not fit, or `e` is a literal's row (A) or (B)
-    /// ([`SlackLiterals::defines`]).
+    /// there, a number does not fit, or the literal would be at depth 2
+    /// ([`SlackLiterals::depth`]), which also names `e`'s chain in
+    /// `family_blocks`.
     fn slack_literal(
         &mut self,
         ctx: &CutContext<'_>,
@@ -1870,7 +1874,10 @@ impl CutBuffers {
         read: &mut u64,
     ) -> Option<(VarId, CutRow)> {
         let (t, upper) = (i64::try_from(t).ok()?, i64::try_from(upper).ok()?);
-        if ctx.literals.is_some_and(|l| l.defines(e)) {
+        if let Some(l) = ctx.literals
+            && l.depth(e) >= 2
+        {
+            self.family_blocks.push(l.root(e));
             return None;
         }
         if let Some(l) = ctx.literals.and_then(|l| l.get(e, t)) {
