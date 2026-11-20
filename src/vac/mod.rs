@@ -421,6 +421,39 @@ fn azero() -> ActiveScalar {
     <ActiveScalar as Scalar>::zero()
 }
 
+/// A chain of literals that wanted a literal at depth 2 is blocked unless
+/// the bound rose, by the next analysis, by more than the tolerance and by at
+/// least this fraction of the average gain of a step in the theta level.
+const BLOCK_RISE_FRACTION: i64 = 4;
+
+/// Whether a rise of the bound from `before` to `now` counts as progress
+/// for [`BLOCK_RISE_FRACTION`]: more than `tolerance`, and at least
+/// `1/BLOCK_RISE_FRACTION` of the level's average step gain, `(now −
+/// level_entry) / level_steps`. An overflow counts as progress.
+fn block_rise_counts(
+    before: ActiveScalar,
+    now: ActiveScalar,
+    level_entry: Rational,
+    level_steps: i64,
+    tolerance: Rational,
+) -> bool {
+    let now = to_r(now);
+    let Some(rise) = checked_sub_wide(now, to_r(before)) else {
+        return true;
+    };
+    if rise <= tolerance {
+        return false;
+    }
+    if level_steps == 0 {
+        return true;
+    }
+    let scaled = checked_mul_wide(rise, Rational::from(level_steps * BLOCK_RISE_FRACTION));
+    match (scaled, checked_sub_wide(now, level_entry)) {
+        (Some(scaled), Some(gained)) => scaled >= gained,
+        _ => true,
+    }
+}
+
 fn step_gain_is_negligible(rc: &ReducedCosts, entry: Rational, tolerance: Rational) -> bool {
     checked_add_wide(to_r(rc.delta_zero()), -entry)
         .is_some_and(|gain| gain > rzero() && gain <= tolerance)
@@ -1202,6 +1235,10 @@ pub fn vac_with_stats(
     let mut family_blocks: (ActiveScalar, Vec<ConstraintId>) = (rc.delta_zero(), Vec::new());
     let mut family_rows: Vec<ConstraintId> = Vec::new();
     let mut to_block: Vec<ConstraintId> = Vec::new();
+    // The chains blocked so far, and whether blocks were cleared since they
+    // were last applied (`persistent_chain_blocks`).
+    let mut chain_roots: Vec<ConstraintId> = Vec::new();
+    let mut reblock_chains = false;
     'run: loop {
         stats.last_run_end = RunEnd::ThetaFloor;
         'levels: while to_r(theta) >= tolerance {
@@ -1212,6 +1249,9 @@ pub fn vac_with_stats(
 
             // The bound this theta level starts from, to measure what it gained.
             let level_entry_bound = to_r(rc.delta_zero());
+            // The steps that raised the bound in this level, for
+            // `block_rise_counts`.
+            let mut level_steps: i64 = 0;
             let mut improved = false;
             let mut theta_blocked = false;
             let mut consecutive_discards: u32 = 0;
@@ -1223,9 +1263,26 @@ pub fn vac_with_stats(
                 crate::trace_scope!("vac_pass");
                 // The bound this pass starts from, to measure what a step gained.
                 let step_entry_bound = to_r(rc.delta_zero());
+                // Blocks are cleared when theta changes: the chains blocked
+                // before, again (`persistent_chain_blocks`).
+                if std::mem::take(&mut reblock_chains) {
+                    for &root in &chain_roots {
+                        family_rows.clear();
+                        learned.literals.family(root, &mut family_rows);
+                        for &c in &family_rows {
+                            rc.set_blocked_constraint(c, true);
+                        }
+                    }
+                    if !chain_roots.is_empty() {
+                        root_cache.invalidate_virtual_base();
+                    }
+                }
                 for root in to_block.drain(..) {
                     if rc.blocked_constraint(root) {
                         continue;
+                    }
+                    if propagation.persistent_chain_blocks && !chain_roots.contains(&root) {
+                        chain_roots.push(root);
                     }
                     family_rows.clear();
                     learned.literals.family(root, &mut family_rows);
@@ -1664,6 +1721,7 @@ pub fn vac_with_stats(
                             source,
                         );
                         improved = true;
+                        level_steps += 1;
                         consecutive_discards = 0;
                         if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
                             scan.after_step(
@@ -2002,8 +2060,17 @@ pub fn vac_with_stats(
                         let now = rc.delta_zero();
                         // The chains on which the last analysis wanted a
                         // literal at depth 2: blocked, with every row defining
-                        // a literal on them, unless the bound rose since.
-                        if now > family_blocks.0 {
+                        // a literal on them, unless the bound rose since by
+                        // enough (`block_rise_counts`).
+                        if !family_blocks.1.is_empty()
+                            && block_rise_counts(
+                                family_blocks.0,
+                                now,
+                                level_entry_bound,
+                                level_steps,
+                                tolerance,
+                            )
+                        {
                             family_blocks.1.clear();
                         }
                         // Blocked when the next pass starts, since the root
@@ -2166,6 +2233,11 @@ pub fn vac_with_stats(
                                     let c = push_run_row(
                                         &mut grown, problem, &row.terms, row.rhs, rc, groups, ticks,
                                     );
+                                    if propagation.chains_through_learning
+                                        && let Some((_, parent)) = cut_buffers.chain_parent
+                                    {
+                                        learned.literals.adopt(c, parent);
+                                    }
                                     nc += 1;
                                     dir.grow_constraints(nc);
                                     conflict_buffers.grow_constraints(nc);
@@ -2602,6 +2674,7 @@ pub fn vac_with_stats(
                 theta = lower;
                 rc.reset_rounding_zero_flags();
                 rc.reset_blocked_constraint_flags();
+                reblock_chains = true;
                 root_cache.clear_le_suppression();
                 if lowering {
                     root_cache.lower_theta(rc, theta, ticks, groups);
@@ -2613,6 +2686,7 @@ pub fn vac_with_stats(
             theta = initial_theta(nv, rc, &crisp_set);
             rc.reset_rounding_zero_flags();
             rc.reset_blocked_constraint_flags();
+            reblock_chains = true;
             root_cache.clear_le_suppression();
             // The seed base is rebuilt when theta changes, which a restart
             // at the theta the run ended at would not do, leaving the `≤`
@@ -2647,6 +2721,7 @@ pub fn vac_with_stats(
                 theta = initial_theta(nv, rc, &crisp_set);
                 rc.reset_rounding_zero_flags();
                 rc.reset_blocked_constraint_flags();
+                reblock_chains = true;
                 root_cache.clear_le_suppression();
                 root_cache.invalidate_virtual_base();
                 root_cache.wake_all_rows();

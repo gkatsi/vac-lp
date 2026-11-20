@@ -1317,6 +1317,9 @@ pub(crate) struct CutBuffers {
     /// The rows at the top of the chains on which analysis wanted a literal
     /// at depth 2 ([`SlackLiterals::depth`]); the loop takes them.
     pub(crate) family_blocks: Vec<ConstraintId>,
+    /// The deepest literal's row (A) or (B) the analysis read, as its depth
+    /// and the slack of its literal ([`SlackLiterals::adopt`]).
+    pub(crate) chain_parent: Option<(usize, ConstraintId)>,
     /// Whether the reason last prepared kept a term on a slack whose bound
     /// is virtual, other than its pivot's.
     virtual_left: bool,
@@ -1557,6 +1560,7 @@ impl CutBuffers {
         self.defs.clear();
         self.new_defs.clear();
         self.new_literals.clear();
+        self.chain_parent = None;
         self.rounded = false;
         self.slack_form = None;
         self.slack_violated = false;
@@ -1923,6 +1927,17 @@ impl CutBuffers {
             chain_at: usize::MAX,
         });
         Some((var, CutRow::Learned(position + 1)))
+    }
+
+    /// Note that the analysis read row `c`, for [`Self::chain_parent`].
+    fn note_chain(&mut self, ctx: &CutContext<'_>, c: ConstraintId) {
+        let Some(l) = ctx.literals else {
+            return;
+        };
+        let depth = l.depth(c);
+        if depth > 0 && self.chain_parent.is_none_or(|(d, _)| depth > d) {
+            self.chain_parent = l.parent(c).map(|p| (depth, p));
+        }
     }
 
     /// The slack row `e` as a derivation cites it, of the slack term whose
@@ -3525,6 +3540,7 @@ fn resolve_entry(
     ticks: &mut TickCounter,
     read: &mut u64,
 ) -> Option<Option<Vec<DerivationStep<CutRow>>>> {
+    buf.note_chain(ctx, r.row);
     let m = r.coeff.abs();
     // The resolvent reads the slack's bound in its past, which a bound kept
     // above the entry, or the row's literals before it, can make tighter
@@ -4505,6 +4521,7 @@ fn resolve(
 ) -> Option<LearnedRow> {
     buf.reset(ctx.crisp.len(), first);
     buf.record = ctx.record;
+    buf.note_chain(ctx, conflict_c);
     let explain_seed = buf.seed(conflict_c, kind, ctx, Some(groups), read)?;
     // A propagator's conflict: its named row alone need not be violated, and
     // the propagator adds the rest of the violated combination. Those rows

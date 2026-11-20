@@ -120,8 +120,12 @@ pub(crate) struct SlackLiterals {
     /// For each row, the slack whose literals it bears on: the slack's own
     /// row and its literals' rows (A) and (B).
     slack_of_row: Vec<Option<ConstraintId>>,
-    /// For each literal's row (A) or (B), the slack of the literal.
+    /// For each literal's row (A) or (B), the slack of the literal; for a
+    /// learned row that joined a chain ([`Self::adopt`]), the slack it joined
+    /// under.
     parent_of_row: Vec<Option<ConstraintId>>,
+    /// The learned rows that joined a chain, by the slack they joined under.
+    adopted: HashMap<ConstraintId, Vec<ConstraintId>>,
     /// Scratch: the slacks a step touched ([`Self::touched`]).
     touched: Vec<ConstraintId>,
     /// Whether [`Self::reprice`] does nothing
@@ -156,7 +160,7 @@ impl SlackLiterals {
 
     /// The slack of the literal that row `c` defines, if `c` is a literal's
     /// row (A) or (B).
-    fn parent(&self, c: ConstraintId) -> Option<ConstraintId> {
+    pub fn parent(&self, c: ConstraintId) -> Option<ConstraintId> {
         self.parent_of_row.get(c.0 as usize).copied().flatten()
     }
 
@@ -173,6 +177,18 @@ impl SlackLiterals {
             c = e;
         }
         d
+    }
+
+    /// Learned row `c` joins the chain under slack `parent`, at the depth of
+    /// a row (A) or (B) of a literal on it
+    /// ([`PropagationOptions::chains_through_learning`](crate::vac::options::PropagationOptions::chains_through_learning)).
+    pub fn adopt(&mut self, c: ConstraintId, parent: ConstraintId) {
+        let i = c.0 as usize;
+        if self.parent_of_row.len() <= i {
+            self.parent_of_row.resize(i + 1, None);
+        }
+        self.parent_of_row[i] = Some(parent);
+        self.adopted.entry(parent).or_default().push(c);
     }
 
     /// The row at the top of `c`'s chain: `c` itself at depth 0.
@@ -193,6 +209,9 @@ impl SlackLiterals {
             i += 1;
             for &(_, l) in self.literals_of(s) {
                 out.extend(l.rows);
+            }
+            if let Some(rows) = self.adopted.get(&s) {
+                out.extend(rows);
             }
         }
     }

@@ -55,6 +55,10 @@
 //!                          virtual bound by a literal on the slack, added as a column
 //!   --no-slack-literal-pricing  With --slack-literals, do not move multiplier to
 //!                          a literal's defining row (ablation)
+//!   --persistent-chain-blocks  With --slack-literals, keep a blocked chain of
+//!                          literals blocked for the rest of the solve (experimental)
+//!   --chains-through-learning  With --slack-literals, a learned row that read a
+//!                          literal's defining row joins its chain (experimental)
 //!   --learned-rows-first   Propagate learned rows before the model's rows (by
 //!                          default they follow them, except the row just learned)
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
@@ -653,6 +657,8 @@ fn main() {
     let mut test_columns: u32 = 0;
     let mut slack_literals = false;
     let mut slack_literal_pricing = true;
+    let mut persistent_chain_blocks = false;
+    let mut chains_through_learning = false;
     let mut queue_seed: Option<u64> = Some(vac_lp::vac::DEFAULT_QUEUE_SEED);
     let mut queue_random_pick = false;
     let mut queue_adaptive = false;
@@ -833,6 +839,8 @@ fn main() {
             "--no-linear-cuts" => linear_cuts = false,
             "--slack-literals" => slack_literals = true,
             "--no-slack-literal-pricing" => slack_literal_pricing = false,
+            "--persistent-chain-blocks" => persistent_chain_blocks = true,
+            "--chains-through-learning" => chains_through_learning = true,
             "--cut-minimize" => {
                 i += 1;
                 let Some(when) = args.get(i).and_then(|m| m.parse().ok()) else {
@@ -1404,6 +1412,12 @@ fn main() {
                 "  --no-slack-literal-pricing  With --slack-literals, do not move multiplier to a literal's defining row (ablation)"
             );
             eprintln!(
+                "  --persistent-chain-blocks  With --slack-literals, keep a blocked chain of literals blocked for the rest of the solve (experimental)"
+            );
+            eprintln!(
+                "  --chains-through-learning  With --slack-literals, a learned row that read a literal's defining row joins its chain (experimental)"
+            );
+            eprintln!(
                 "  --learned-rows-first  Propagate learned rows before the model's rows (by default they follow them, except the row just learned)"
             );
             eprintln!(
@@ -1669,6 +1683,8 @@ fn main() {
     solver.set_test_columns(test_columns);
     solver.set_slack_literals(slack_literals);
     solver.set_slack_literal_pricing(slack_literal_pricing);
+    solver.set_persistent_chain_blocks(persistent_chain_blocks);
+    solver.set_chains_through_learning(chains_through_learning);
     solver.set_pure_lp(pure_lp);
     solver.set_knapsack_propagation(knapsack_propagation);
     solver.set_cut_mode(cut_mode);

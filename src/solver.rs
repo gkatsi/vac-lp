@@ -685,6 +685,10 @@ pub struct Solver {
     slack_literals: bool,
     /// See [`PropagationOptions::slack_literal_pricing`].
     slack_literal_pricing: bool,
+    /// See [`PropagationOptions::persistent_chain_blocks`].
+    persistent_chain_blocks: bool,
+    /// See [`PropagationOptions::chains_through_learning`].
+    chains_through_learning: bool,
     oracle: OracleOptions,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
@@ -870,6 +874,8 @@ impl Solver {
             test_columns: 0,
             slack_literals: false,
             slack_literal_pricing: true,
+            persistent_chain_blocks: false,
+            chains_through_learning: false,
             oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -1003,6 +1009,8 @@ impl Solver {
             test_columns: 0,
             slack_literals: false,
             slack_literal_pricing: true,
+            persistent_chain_blocks: false,
+            chains_through_learning: false,
             oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -1753,6 +1761,8 @@ impl Solver {
                     test_columns: self.test_columns,
                     slack_literals: self.slack_literals,
                     slack_literal_pricing: self.slack_literal_pricing,
+                    persistent_chain_blocks: self.persistent_chain_blocks,
+                    chains_through_learning: self.chains_through_learning,
                 },
                 fold_min: self.fold_min,
                 schedule: ScheduleOptions {
@@ -2635,6 +2645,20 @@ impl Solver {
     /// [`Solver::set_slack_literals`].
     pub fn set_slack_literal_pricing(&mut self, enabled: bool) {
         self.slack_literal_pricing = enabled;
+    }
+
+    /// Keep a blocked chain of literals blocked for the rest of the solve
+    /// ([`PropagationOptions::persistent_chain_blocks`]). *Experimental*, off
+    /// by default; not recorded in an API trace.
+    pub fn set_persistent_chain_blocks(&mut self, enabled: bool) {
+        self.persistent_chain_blocks = enabled;
+    }
+
+    /// Let a learned row join the chain of a literal whose defining row its
+    /// analysis read ([`PropagationOptions::chains_through_learning`]).
+    /// *Experimental*, off by default; not recorded in an API trace.
+    pub fn set_chains_through_learning(&mut self, enabled: bool) {
+        self.chains_through_learning = enabled;
     }
 
     /// Enable or disable pure-LP mode: solve the raw LP relaxation with no
