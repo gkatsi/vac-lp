@@ -603,9 +603,9 @@ V. **Virtual-bound literals** as columns with their two defining rows,
       divided is a literal's (A)); the binary before this change does the
       same. Others loop in F∅IC at the start of a later solve
       (OPEN_THREADS.md, "F∅IC does not end after a change, with literals").
-      `LEARN_STALL_ROWS` (cuts.rs) stops the learning for now; it is removed
-      or made an assertion failure before the branch is merged, once the
-      cause is understood.
+      `LEARN_STALL_ROWS` (cuts.rs) stops the learning. With literals no run
+      reaches it since 2026-11-21, and debug builds assert that none does;
+      without them it stays (OPEN_THREADS.md, the learning-stall thread).
       The acceptance assertion (2026-11-18,
       `Splits::assert_shares_lose_no_gain`): each scored candidate with
       shares gains at least what it gains unshared with the multipliers

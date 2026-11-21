@@ -845,8 +845,17 @@ models of the proof sweep that still reached the guard (dyadic seeds 103
 kemeny's shape: a blocked literal row at depth 2 reading its allowance `s ≤ 0`
 while the trail had `s ≥ 1`. With a blocked row given no allowance, the
 sweep has none (301429 proofs, none rejected), and nothing on the corpus or in
-the sweep reaches the guard. Turning the guard into an assertion is now
-possible; a debug soak with it would test that.
+the sweep reaches the guard.
+
+**With literals, an assertion (2026-11-21).** Debug builds assert that no run
+with `--slack-literals` reaches the guard. The soak found one that did, under
+`--perturb-on-stall`, and it was the count: a perturbation lowers the bound,
+and the rows learned while climbing back counted against the best bound
+before it. A perturbation that moves the dual solution now starts the count
+again (`NOTEBOOK.md`, "The learning-stall guard as an assertion"). **Without
+literals the guard stays** in all builds: `always-4-755` still reaches it, and
+`main` has the loop with no guard. What is left of this thread is that case,
+and the options below apply to it only.
 
 **Decision open (the user's): is a permanent rule acceptable in place of removing
 the guard or making it an assertion?** The options:

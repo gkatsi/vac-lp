@@ -1150,8 +1150,9 @@ pub fn vac_with_stats(
 
     runs.begin(rc, stats);
     let mut last_learned: Option<ConstraintId> = None;
-    // The bound when a row was last learned with a gain since, and the rows
-    // learned since then (`LEARN_STALL_ROWS`).
+    // The bound when a row was last learned with a gain since, or when a
+    // perturbation last moved the dual solution, and the rows learned since
+    // then (`LEARN_STALL_ROWS`).
     let mut learn_stall = (rc.delta_zero(), 0u32);
     // The chains of literals to block (see `literal_family_blocks`), with the
     // bound when they were named; scratch for a chain's rows.
@@ -1885,7 +1886,17 @@ pub fn vac_with_stats(
                         }
                         if learn_stall.1 >= LEARN_STALL_ROWS {
                             // Rows learned without end, none raising the
-                            // bound: learn none until it rises.
+                            // bound: learn none until it rises. Without
+                            // literals on slacks, a row violated only through
+                            // a slack's allowance cannot state it, and the
+                            // analysis can learn a progression of such rows.
+                            // With them it states every slack bound its
+                            // conflict rests on, and no run is known to get
+                            // here.
+                            debug_assert!(
+                                !slack_literals_on || learn_stall.1 > LEARN_STALL_ROWS,
+                                "{LEARN_STALL_ROWS} rows learned with slack literals, none raising the bound"
+                            );
                             if learn_stall.1 == LEARN_STALL_ROWS {
                                 stats.learning_stalls += 1;
                                 learn_stall.1 += 1;
@@ -2395,6 +2406,9 @@ pub fn vac_with_stats(
                         cert.record(rc, nc, rc_fixed);
                         rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
                     }
+                    // The move can lower the bound: count rows learned
+                    // without a gain from here.
+                    learn_stall = (rc.delta_zero(), 0);
                     root_cache.wake_all_rows();
                     // The move changed reduced costs outside any step.
                     root_cache.invalidate_virtual_base();
@@ -2460,6 +2474,7 @@ pub fn vac_with_stats(
                 rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
             }
             if moved > 0 {
+                learn_stall = (rc.delta_zero(), 0);
                 runs.begin_after_move(rc, ticks, stats);
                 theta = initial_theta(nv, rc, &crisp_set);
                 rc.reset_rounding_zero_flags();

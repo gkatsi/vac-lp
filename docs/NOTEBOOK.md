@@ -12444,3 +12444,34 @@ blocked row's own slack.
 - Regression suites (default configuration): 25/25 on both backends, no bound moved.
 - Debug soak: 177532 dyadic, 215580 rational, clean.
 
+
+## The learning-stall guard as an assertion (2026-11-21) — retained
+
+With the three fixes above nothing on the corpus or in the proof sweep reaches
+`LEARN_STALL_ROWS`, so debug builds now assert that no run with
+`--slack-literals` does. The release guard stays: without literals
+`always-4-755` still reaches it, and `main` has the same loop.
+
+The first debug soak with the assertion (dyadic seed 51, 235862 runs) failed
+on two random models, both under `--perturb-on-stall`:
+
+- `51-3199` (7 variables, 4 rows, optimum 1): the assertion fired. It was the
+  count, not the analysis. The count measured rows against the best bound of
+  the run, and a perturbation can lower the bound (`perturb.rs`). After the
+  best bound, each perturbation dropped the bound from 7.94 to about 5
+  (internal objective, offset 7); the run climbed back to 7.6–7.8 with about
+  50 rows learned and perturbed again. Four such climbs made 200 rows. Fix: a
+  perturbation that moves the dual solution (`perturb_level`, `perturb_run`)
+  starts the count again from the bound it leaves. The model then ends after
+  its 6 perturbations, at 1.7·10^7 ticks, with no stall.
+- `51-5961`: ran out of the soak's 10^8 ticks on a feasible model. Not the
+  guard: its longest window without a gain is 150 rows. With literals it is
+  slow: 1.03·10^8 ticks to 26.88 (`--perturb-on-stall 3 --cut-minimize
+  step`), against 3.4·10^5 ticks to 27.0 without literals and 1.6·10^7 ticks
+  to 26.846 at 609b23c5, before the three fixes. `51-3199` also ends lower
+  than at 609b23c5 (0.944 against 0.99999). Not looked into; VAC fixpoints are
+  not unique, and the corpus comparison of the fixes was neutral.
+
+VeriPB accepts the proof of `51-3199` (≥ 1). Debug soak with both changes:
+dyadic seed 53 (276207 runs), rational seed 54 (289655 runs), clean. The
+default configuration does not perturb, so its bounds and ticks are unchanged.
