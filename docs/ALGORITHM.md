@@ -1400,9 +1400,10 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   slack could be, and rounded up by the division otherwise. Unlike a literal's,
   neither choice is free when the trail bounds the slack strictly inside its
   range, and either can leave the divided reason no longer forcing its pivot.
-  With `--slack-literals` such a reason is prepared again: with terms under a
-  virtual bound replaced by literals, then with each term under a bound on
-  the trail cancelled through that bound's source, prepared with the slack as
+  With `--slack-literals` such a reason is prepared once more, each term the
+  division would weaken going through its bound's source: a term under a
+  virtual bound is replaced by a literal, a term under a bound on the trail
+  is cancelled with that bound's source, prepared with the slack as
   pivot so that the slack has coefficient 1: the slack's definition when the
   slack's own row recorded the bound (§9.6), the learned row's slack form
   when a family pushed it. An entry that still fails is left unresolved, the

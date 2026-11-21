@@ -606,7 +606,17 @@ Other queues, not repeated here:
   2. ~~Delete pricing.~~ Done, fab1aa2a.
   3. ~~F1, then one cancellation through the bound's source for the
      expansion, the literal's bound and the reduction.~~ Done (lazy F1).
-  4. `prepare_reason` as the reason as read, then one pass.
+  4. ~~`prepare_reason` as the reason as read, then one pass.~~ Done
+     (2026-11-21) as the reason as read and, only if it loses the pivot, one
+     pass for virtual and trail-bounded terms together. One pass over every
+     weakened term without the attempt as read (variant A) was measured and
+     not kept: it trades slack terms of learned rows for literals, gaining
+     where many literals are new (59 up, 29 down, ticks ×1.88) and losing
+     where none are (10 up, 29 down), since the rows' forms stop pushing
+     slack bounds (NOTEBOOK.md, "The reason as read, then one pass").
+
+  The steps are done. They removed less than hoped: the three operations
+  are one, but the attempt with the terms as read stays.
 
   Compare each step against the commit before it on the 923 instances, the
   proof sweep and the debug soak, counting unresolved entries and rows

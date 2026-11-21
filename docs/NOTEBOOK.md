@@ -12324,3 +12324,33 @@ Debug soak with `--slack-literals`, 600 s: 165901 runs dyadic (seed 37),
 **Lesson.** The seed-collision lesson above was not read before the soak: the
 first attempt shared seed 37 across backends and reported 44497 bound
 failures, all of them the other process's instance.
+
+## The reason as read, then one pass (2026-11-21) — retained (variant B)
+
+Step 4 of "Slack terms in cutting-planes analysis: fewer special cases".
+`prepare_reason` prepared a reason up to three times (`SlackTerms::Kept`,
+`Literals`, `Reduced`). Two readings, against step 3 (003e3e80) on the 923
+instances (`--slack-literals --cut-mode always`, 3·10^10 ticks;
+`experiments/2026-11-21-prepare-once`):
+
+- **B, retained:** the reason as read; only if it loses the pivot, one pass in
+  which virtual-bound terms become literals and trail-bounded terms are
+  cancelled through their source (`Literals` merged into `Reduced`). The
+  reduction's limits keep the remaining terms instead of failing the
+  reason. 914 equal, 5 up, 4 down; ticks ×1.000; unresolved 11244 → 11841.
+  Sweep 300827 proofs, none rejected, failures as at step 3 (#47734, #11166).
+  Soak clean (187233 dyadic, 217540 rational). −28 +19 lines.
+- **A, not kept:** one pass over every term the division would weaken, no
+  attempt as read. 93 up, 87 down (z = 0.45), ticks ×1.004, but columns
+  23271 → 59083, literal substitutions 43340 → 219474, stalls on 12
+  instances against 6. A probe (`probe-A.diff`) shows the pass never loses a
+  reason that resolved as read; on css-refactoring openstreetmap 80 % of its
+  substitutions are in reasons that resolved as read. Where A adds 100 or
+  more columns the bound gains (59 up, 29 down, ticks ×1.88); where it adds
+  none it loses (10 up, 29 down): the learned rows hold literals where they
+  held slack terms, and their forms stop pushing slack bounds (mul_8_11:
+  2488 → 0 slack bounds, 3448 → 61 rows, 39.57 → 34.83).
+
+**Lesson.** A slack term kept in a learned row is not only a weakening
+waiting to be removed: through the row's form it propagates bounds onto other
+rows' slacks, and that cascade is where much of the learning comes from.

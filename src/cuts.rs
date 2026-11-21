@@ -2565,8 +2565,8 @@ type SetAsideReason = (Vec<(VarId, bool, i128)>, Vec<ReasonSlack>);
 /// implies what the reason did, without the term
 /// (`docs/SLACK_VARIABLES_PLAN.md`, "The reduction, for a bound with a
 /// reason"). Terms `Q` brings are treated in turn; their bounds are earlier on
-/// the trail, so this ends. `None` when the pivot is lost, a value overflows
-/// or the reason outgrows the limits.
+/// the trail, so this ends. Past the limits the remaining terms are kept.
+/// `None` when the pivot is lost or a value overflows.
 #[allow(clippy::too_many_arguments)]
 fn reduce_slack_terms(
     pivot: Pivot,
@@ -2625,7 +2625,7 @@ fn reduce_slack_terms(
         let definition = matches!(input, ReasonInput::Definition);
         reductions += 1;
         if reductions > REDUCTIONS_PER_REASON {
-            return None;
+            break;
         }
         let bound_pivot = Pivot::Slack(r.row, lower, at_bound);
         let args = (bound_pivot, q, input, antecedent_end, 1, rules);
@@ -2634,12 +2634,15 @@ fn reduce_slack_terms(
         std::mem::swap(&mut buf.lits, &mut lits);
         std::mem::swap(&mut buf.rslacks, &mut rslacks);
         let mark = buf.preparation_mark();
+        // Whether this reason keeps a term under a virtual bound, not `Q`.
+        let virtual_left = buf.virtual_left;
         let mut prepared = prepare_reason_once(args, SlackTerms::Kept, groups, ctx, buf, read);
         if depth > 0 && !matches!(prepared, Some(Some(_))) {
             buf.undo_preparation(&mark);
             let terms = SlackTerms::Reduced(depth - 1);
             prepared = prepare_reason_once(args, terms, groups, ctx, buf, read);
         }
+        buf.virtual_left = virtual_left;
         std::mem::swap(&mut buf.lits, &mut lits);
         std::mem::swap(&mut buf.rslacks, &mut rslacks);
         let merged = match prepared {
@@ -2683,7 +2686,8 @@ struct BoundReason<'a> {
 /// Add `r.coeff` times the prepared reason of `r`'s bound, in `lits` and
 /// `rslacks` (the slack's definition when `definition`), to the reason,
 /// cancelling term `i`, which is `r`. `Some(false)` when the bound's reason
-/// does not hold the slack with coefficient 1.
+/// does not hold the slack with coefficient 1, or would take the reason past
+/// [`REDUCED_REASON_LITERALS`].
 #[allow(clippy::too_many_arguments)]
 fn add_bound_reason(
     r: &ReasonSlack,
@@ -2706,7 +2710,7 @@ fn add_bound_reason(
         return Some(false);
     }
     if buf.lits.len() + lits.len() > REDUCED_REASON_LITERALS {
-        return None;
+        return Some(false);
     }
     let c = r.coeff;
     let row = match reason.step {
@@ -2825,10 +2829,10 @@ fn pivot_weight(pivot: Pivot, buf: &CutBuffers) -> Option<i128> {
 enum SlackTerms {
     /// As the reason reads them.
     Kept,
-    /// Those under a virtual bound become literals.
-    Literals,
-    /// Also, those at a bound on the trail are cancelled with its reason,
-    /// following reasons that need the same to the given depth.
+    /// Each that the division would weaken goes through its bound's source:
+    /// under a virtual bound it becomes a literal, at a bound on the trail it
+    /// is cancelled with that bound's reason, following reasons that need the
+    /// same to the given depth.
     Reduced(u32),
 }
 
@@ -2858,13 +2862,12 @@ enum ReasonInput<'a> {
 /// `None` when the side is a `≤` side with no bound on its slack, the pivot
 /// is not in the reason, or a value overflows.
 ///
-/// When the run may add literals on slacks (`ctx.literals`) and a term on a
-/// slack under a virtual bound is what the division lost, the reason is
-/// prepared again with those terms replaced by literals
-/// ([`crate::slack_literals`]). If the reason still loses the pivot, it is
-/// prepared once more with the terms at a bound on the trail cancelled with
-/// that bound's reason ([`reduce_slack_terms`]). What a failed preparation
-/// created is undone.
+/// When the run may add literals on slacks (`ctx.literals`), each slack term
+/// the division would weaken goes, in the same preparation, through the
+/// source of its bound: a term under a virtual bound is replaced by a literal
+/// ([`substitute_literals`], [`crate::slack_literals`]), a term at a bound on
+/// the trail is cancelled with that bound's reason ([`reduce_slack_terms`]).
+/// What a failed preparation created is undone.
 #[allow(clippy::too_many_arguments)]
 fn prepare_reason(
     pivot: Pivot,
@@ -2884,18 +2887,6 @@ fn prepare_reason(
         return Some(first);
     }
     if ctx.literals.is_some() {
-        if buf.virtual_left {
-            let mark = buf.preparation_mark();
-            match prepare_reason_once(args, SlackTerms::Literals, groups, ctx, buf, read) {
-                Some(Some(prepared)) => return Some(Some(prepared)),
-                again => {
-                    buf.undo_preparation(&mark);
-                    if again.is_none() {
-                        buf.virtual_left = true;
-                    }
-                }
-            }
-        }
         let virtual_left = buf.virtual_left;
         let mark = buf.preparation_mark();
         let terms = SlackTerms::Reduced(REDUCTION_DEPTH);
