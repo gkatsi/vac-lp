@@ -1327,6 +1327,12 @@ pub(crate) struct CutBuffers {
     pub(crate) unresolved_virtual: u64,
     /// Reason terms on a slack replaced by a literal, over all analyses.
     pub(crate) literal_substitutions: u64,
+    /// Whether the last row learned left the trail satisfying it and no step
+    /// has been taken since. The next analysis then states through literals
+    /// the allowances its conflict rests on (`literals_for_allowances`):
+    /// kept as slack terms, they are substituted out and the conflict with
+    /// them, and the row learned again is satisfied again.
+    pub(crate) allowance_literals: bool,
     /// Reason terms on a slack replaced by the slack's definition, over all
     /// analyses.
     pub(crate) slack_expansions: u64,
@@ -1654,6 +1660,18 @@ impl CutBuffers {
     /// The bounds of row `e`'s slack in the resolvent's past (see
     /// [`slack_range_with`]).
     fn slack_range(&self, ctx: &CutContext<'_>, e: ConstraintId, bound: i128) -> (i128, i128) {
+        let (lb, ub, _) = self.slack_range_virtual(ctx, e, bound);
+        (lb, ub)
+    }
+
+    /// [`Self::slack_range`], and whether the upper bound is the row's
+    /// `≤`-side allowance, a bound with no reason.
+    fn slack_range_virtual(
+        &self,
+        ctx: &CutContext<'_>,
+        e: ConstraintId,
+        bound: i128,
+    ) -> (i128, i128, bool) {
         let trail = ctx.trail;
         let (mut lb, mut ub) = if self.cursor == usize::MAX {
             (trail.slack_lb(e), trail.slack_ub(e))
@@ -1672,8 +1690,84 @@ impl CutBuffers {
                 }
             }
         }
-        let (lb, ub, _) = slack_range_with(ctx, e, bound, (lb, ub));
-        (lb, ub)
+        slack_range_with(ctx, e, bound, (lb, ub))
+    }
+
+    /// The most the resolvent's left-hand side can be on the trail, each
+    /// slack at its upper bound there.
+    fn max_on_trail(&self, ctx: &CutContext<'_>) -> i128 {
+        let mut max: i128 = 0;
+        for &j in &self.dirty {
+            let c = self.coeff[j.0 as usize];
+            match self.known(ctx, j) {
+                Some(true) => max += c,
+                Some(false) => {}
+                None => max += c.max(0),
+            }
+        }
+        for t in &self.slacks {
+            if t.coeff != 0 {
+                let (lb, ub) = self.slack_range(ctx, t.row, t.bound);
+                max += t.coeff * if t.coeff > 0 { ub } else { lb };
+            }
+        }
+        max
+    }
+
+    /// Replace each slack term `c·s` of the resolvent, `c > 0`, that reads
+    /// the row's `≤`-side allowance (a bound with no reason) by what a
+    /// literal's row (B) gives, `c·(t−1) + c·(U−t+1)·ℓ` with `ℓ = [s ≥ t]`:
+    /// `c` times the slack's definition `a·x − s ≥ b` and `c` times (B). The
+    /// conflict rests on the allowance; substituting the definition would
+    /// drop it and leave a row the trail does not violate, while the literal
+    /// keeps it. `t` is the least value of `s` with which the rest of the
+    /// resolvent, at its most, would satisfy it: the row then states how far
+    /// the slack must rise, not only that it rises. A term without a usable
+    /// literal (depth 2, or the run's not false), or that no value of `s`
+    /// would satisfy, is kept. Returns the rows added, with their multipliers.
+    fn literals_for_allowances(
+        &mut self,
+        ctx: &CutContext<'_>,
+        read: &mut u64,
+    ) -> Option<Vec<(CutRow, i64)>> {
+        let mut added = Vec::new();
+        let end = ctx.trail.len();
+        let mut max = self.max_on_trail(ctx);
+        let mut i = 0;
+        while i < self.slacks.len() {
+            let t = self.slacks[i];
+            let (_, u, virtual_ub) = self.slack_range_virtual(ctx, t.row, t.bound);
+            if t.coeff <= 0 || !virtual_ub {
+                i += 1;
+                continue;
+            }
+            // `s` must reach `need` for the rest, at its most, to satisfy
+            // the resolvent; the resolvent is violated, so `need > u`.
+            let rest = max - t.coeff * u;
+            let need = ceil_div(self.rhs - rest, t.coeff);
+            debug_assert!(
+                need > u,
+                "the resolvent is violated with the term at its allowance"
+            );
+            if need > t.bound {
+                i += 1;
+                continue;
+            }
+            let Some((l, link)) = self.slack_literal(ctx, t.row, need, t.bound, end, read) else {
+                i += 1;
+                continue;
+            };
+            let c = i64::try_from(t.coeff).ok()?;
+            self.add(l, t.coeff.checked_mul(t.bound - need + 1)?)?;
+            self.add_rhs(-t.coeff.checked_mul(need - 1)?)?;
+            // The term is gone, its constant moved to the right-hand side.
+            max = rest;
+            added.push((Self::definition_row(t.bits, false), c));
+            added.push((link, c));
+            self.literal_substitutions += 1;
+            self.slacks.swap_remove(i);
+        }
+        Some(added)
     }
 
     /// The coefficient of `j`, for a propagator's explanation. In the
@@ -4401,6 +4495,7 @@ fn resolve(
                     ..Derivation::default()
                 };
                 buf.flush_defs(chain);
+                previous = Some((CutRow::Learned(buf.log_len), false));
                 buf.log_len += 1;
                 chain.push((None, Some(derivation)));
             }
@@ -4421,6 +4516,19 @@ fn resolve(
                 .get(t.row.0 as usize)
                 .is_some_and(|&u| u != NO_LE_SIDE)
     });
+    if ctx.literals.is_some() && buf.allowance_literals {
+        let added = buf.literals_for_allowances(ctx, read)?;
+        if ctx.record && !added.is_empty() {
+            let derivation = Derivation {
+                conflict: previous,
+                conflict_extra: added,
+                ..Derivation::default()
+            };
+            buf.flush_defs(chain);
+            buf.log_len += 1;
+            chain.push((None, Some(derivation)));
+        }
+    }
     let finished = finish(buf, ctx, read)?;
     // The LP implies a non-negative combination of its rows; its analysis
     // finds the same conflict without the row.

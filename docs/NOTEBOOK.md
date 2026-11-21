@@ -12354,3 +12354,44 @@ instances (`--slack-literals --cut-mode always`, 3·10^10 ticks;
 **Lesson.** A slack term kept in a learned row is not only a weakening
 waiting to be removed: through the row's form it propagates bounds onto other
 rows' slacks, and that cascade is where much of the learning comes from.
+
+## Allowances through literals after a satisfied learned row (2026-11-21) — retained (gated)
+
+The learning stalls left on the corpus (19, on 6 instances, at 609b23c5) come
+from learned rows violated only through slacks held at their allowance
+(`s ≤ u`, a virtual bound without a reason): the trail satisfies the row, the
+loop propagates again and finds the same conflict, and no EPT step is taken
+in between. On KE_610_007 each such row has 42 allowance terms, none with a
+literal; on KE_410_001 8, 4 of them with an existing false literal.
+
+Fix: replace a term `c·s` whose allowance the violation needs by
+`c(t−1) + c(U−t+1)·[s ≥ t]`, `t` the least threshold keeping the resolvent
+violated (`literals_for_allowances`, `src/cuts.rs`). On the 923 instances
+(`--slack-literals --cut-mode always`, 3·10^10 ticks;
+`experiments/2026-11-21-allowance-literals`), against 609b23c5:
+
+| | ungated (every analysis) | gated (retained) |
+|---|---|---|
+| bound up / down / equal | 71 / 283 / 569 (z = −11.27) | 63 / 77 / 783 (z = −1.18) |
+| ticks (geometric mean) | ×1.37 | ×1.002 |
+| columns added (23710 before) | 170256 | 50472 |
+| rows learned (411057) | 733527 | 453538 |
+| learning stalls, instances (19, 6) | 4, 4 | 3, 2 |
+| budget spent (10) | 3 | 8 |
+
+Ungated loses for the reason variant A did ("The reason as read, then one
+pass"): learned rows lose their slack terms, and with them the slack forms
+that pushed bounds onto other rows' slacks (z7-s2 −22853 → −44076 dyadic,
+−48229 rational). Using only literals that already exist leaves the stalls.
+Gated: literals only after a learned row left the trail satisfying it, until
+the next EPT step. Largest gains opm2-z9-s14 (+4998), opm2-z7-s2 (+4145);
+largest drops causal-discovery n7, dalculus, correlation-clustering Orl and
+Protein4. Proof sweep: 301424 proofs, none rejected or unchecked, no failure
+(#47734 and #11166 gone); its solves stopped by the guard 6 → 3. Debug soak:
+dyadic clean; rational's 4 failures (`--step-rule interior`, budget, one
+model) are the same at 609b23c5.
+
+A first version double-counted the constant moved to the right-hand side in
+the tracked maximum and asked for a threshold ≤ 0 (soak panic, "a threshold
+inside the slack's range"); fixed before the runs above.
+

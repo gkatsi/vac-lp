@@ -829,6 +829,15 @@ The guard gives the better bound on all five, without queue seeds. Long windows
 can end in a gain, so these runs are not shown to be endless, only unfinished at
 the budget, and an assertion on the present count would fire on legitimate runs.
 
+**Cause found 2026-11-21** for the PB instances (`NOTEBOOK.md`, "Allowances
+through literals after a satisfied learned row"): the learned rows are
+violated only through slacks held at their allowance, a virtual bound without
+a reason, so the trail satisfies each one and the same conflict comes back.
+Stating those allowances through literals while no step has been taken since
+the last satisfied learned row brings the corpus from 19 stalls on 6
+instances to 3 on 2 (`PB24-KE_410_001`, 1; `judgment-aggregation-...-00049`,
+2), and the proof sweep's from 6 to 3. Those remain to be explained.
+
 **Decision open (the user's): is a permanent rule acceptable in place of removing
 the guard or making it an assertion?** The options:
 
