@@ -485,6 +485,8 @@ V. **Virtual-bound literals** as columns with their two defining rows,
    assertion during the soak). The gain is compared, not the step's length:
    where `ℓ`'s reduced cost runs out, the shared step ends earlier and can
    gain more. With cuts off nothing changes.
+   Status (2026-11-21): the entries left under a virtual bound are only
+   those the depth cap on literal chains refuses (F2's counts).
    A reason that still loses its pivot is prepared a third time, with each
    term the division would weaken and whose bound its own row's literals
    imply replaced by the slack's definition (`expand_slack_terms`;
@@ -630,10 +632,13 @@ V. **Virtual-bound literals** as columns with their two defining rows,
       A slack form's explanation in LP analysis rounds its multiplier as row
       resolution does: the threshold is rarely a power of 2, and an exact
       quotient would abort the analysis on the dyadic backend.
-      Not yet done: the step through (B), the Farkas oracle's
-      directions (not shared), and
-      calibrating `SLACK_LITERAL_PRICE_ALPHA`, `SLACK_LITERAL_TOUCH_ALPHA`,
-      `SLACK_LITERAL_FORM_ALPHA` and `SLACK_SPLIT_ALPHA`.
+      The step through (B), the shares of the Farkas oracle's directions
+      and the pricing constants went with the pricing of literals
+      (fab1aa2a, NOTEBOOK.md, "Pricing the slack literals: ablation"); in
+      stage G (B) is a row of the LP and a step through it is an ordinary
+      step. Tick rates with literals were checked on 2026-11-21: inside
+      the band, nothing re-priced (NOTEBOOK.md, "Why reason entries stay
+      unresolved").
 
 F1. **Row `i` pushes its slack's bounds**, for slacks that occur in a learned
    row; rows wake on bound events. Cutting-planes analysis drops the reading
@@ -644,14 +649,20 @@ F1. **Row `i` pushes its slack's bounds**, for slacks that occur in a learned
    on the trail with its row as reason; analysis reads the trail only and
    cancels a term through its bound's source (NOTEBOOK.md, "One source per
    slack bound"). Rows do not push eagerly and nothing wakes on bound events,
-   so the watches are not saved.
+   so the watches are not saved; that remainder is left to stage G, where a
+   slack bound is a column bound and rows wake on it as on any other.
 
 F2. **The reduction** for bounds with a reason. Accepted when no entry is left
    unresolved except past a limit, with the checks of stage V. It matters on
    Grid and DBN.
    Implemented (`reduce_slack_terms`; NOTEBOOK.md, "Cancelling slack terms with
-   the reasons of their bounds"), not yet accepted: 69 entries stay unresolved
-   on the 923-instance corpus and have not been classified.
+   the reasons of their bounds"). **Accepted (2026-11-21, 16f37e53):** each
+   unresolved entry records its cause; on the 923-instance corpus every one
+   is past a limit: the depth cap on literal chains (13615 entries, 104
+   instances, 6 of them inside a bound's reason) or the 4096-literal cap
+   (57, 5). A bound's reason is weakened of its non-false literals before it
+   is added, and literals are substituted again after a reduction
+   (NOTEBOOK.md, "Why reason entries stay unresolved").
 
 G. **Slack columns**: the single form of "The LP with slack columns". The two
    copies and the family go. `le_allowance` and "allowance" are renamed to the

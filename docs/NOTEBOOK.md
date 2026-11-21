@@ -12475,3 +12475,76 @@ on two random models, both under `--perturb-on-stall`:
 VeriPB accepts the proof of `51-3199` (≥ 1). Debug soak with both changes:
 dyadic seed 53 (276207 runs), rational seed 54 (289655 runs), clean. The
 default configuration does not perturb, so its bounds and ticks are unchanged.
+
+## Why reason entries stay unresolved, and the bound's reason weakened (2026-11-21) — retained
+
+Stage F2 of `SLACK_VARIABLES_PLAN.md` is accepted when every entry left
+unresolved is past a limit. To see which are, each unresolved entry now
+records why, as bits (`unresolved_cause`, `cuts.rs`), counted in
+`cut_unresolved_causes` of the JSON output. On the 109 instances that left
+an entry unresolved (`--slack-literals --cut-mode always`, 3·10^10 ticks;
+`experiments/2026-11-21-unresolved-causes`), at 85dc42a7:
+
+| cause | entries / instances |
+|---|---|
+| depth 2: a literal on the slack of a literal's row | 14289 / 101 |
+| the literal is the pivot, with the other sign | 289 / 31 |
+| the bound's reason not added (all traced: over 4096 literals) | 88 / 5 |
+| the literal is not false before the entry | 55 / 36 |
+| none recorded | 18 / 6 |
+| the bound's reason fails | 2 / 1 |
+
+Four changes:
+
+- **The pivot with the other sign** (91c3e4ac). The literal for a slack term
+  was refused whenever it was the pivot's variable. It is now refused only
+  with the other sign, and a literal met with both signs is merged:
+  `w·ℓ + w′·~ℓ = min(w, w′) + |w − w′|·ℓ′`.
+- **The pivot as a literal** (91c3e4ac). The pivot was refused as "not false
+  before the entry", which it never is; it is accepted.
+- **Weaken the bound's reason first** (16f37e53). The entries with no cause
+  were of two kinds. In OGR_19 and factor P=283, the bound's reason `Q` held
+  the pivot negated, and adding `c·Q` cancelled the pivot. In
+  Charlotte-mini-24-2, `Q` brought in true literals, whose slack the sum
+  inherits. `Q` implies its bound with its literals that were not false at
+  the bound counted at 1, so weakening them away first leaves that bound
+  unchanged and adds none of their slack. In the proof it is a step of its
+  own: `Q` plus literal axioms.
+- **Substitute again after a reduction** (16f37e53). With `Q` weakened,
+  Charlotte's reason still implied the pivot before division, but a slack
+  term `Q` brought in under a virtual bound was rounded up by the division.
+  The substitution by literals ran only before the reduction; it runs again
+  after one.
+
+On the 923 instances at 16f37e53, against the "both" column of
+`allowance-stalls-20261121-165920-34419f9a-dirty` (05940d42): bounds 61 up,
+61 down, 801 equal (z = 0.00); ticks ×1.010; unresolved 14449 → 13671;
+reductions 7462 → 10207. What is left:
+
+| cause | entries / instances |
+|---|---|
+| depth 2 | 13615 / 104 |
+| over 4096 literals (KE_410_001, KE_610_007, KE_230_000, KE_680_004, n3div36) | 57 / 5 |
+| the bound's reason fails | 6 / 5 |
+
+All 6 of the last are the depth cap inside the bound's own reason (cause
+`DEPTH | REASON_FAILED`, traced on each). So every unresolved entry is past a
+limit. The not-false entries are gone as well; they came from bound reasons
+that held literals true on a contradictory trail, now weakened away.
+
+VeriPB accepts the proofs, at 3·10^9 ticks, on OGR_19 (≥ 19), factor P=283
+(≥ 195), Charlotte-mini-24-2 (≥ 16049), mpe random-net-30-5 network-4 (≥ 7038),
+PB06-30:70:4.5:0.5:100 (≥ −68), PB06-factor P=331 (≥ 246), PB07-6_12
+(≥ 5856), PB06-cc (≥ 1567). Proof sweep (`slack_literals_across_solves`,
+40 tasks, run `weakened-reasons-sweep-20261121-201644-16f37e53`): 303142
+proofs checked, none left unchecked, no failure, no solve stopped by the
+guard. Debug soak with `--slack-literals`, 600 s: dyadic
+seed 57 (163279 runs), rational seed 58 (205897 runs), clean. Bounds change
+with `--slack-literals` only.
+
+**Tick rates with literals** (`experiments/2026-11-21-slack-ticks`):
+vac-calibrate on 10 instances, `--cut-mode always`, with and without
+`--slack-literals`, each pair on one node. ns/tick spread 2.42× with literals,
+2.44× without, both inside the 3× band of `TICKS.md`; literals run at ×1.15
+the ns/tick (geometric mean; at most ×1.97, PB06-domset). Nothing is
+re-priced; the pricing constants went with pricing (fab1aa2a).

@@ -598,6 +598,10 @@ Other queues, not repeated here:
   unresolved entries is not required.** Blocking the rows of a chain
   handles what an unresolved entry leaves behind, so step 3 is judged on
   code removed with bounds unchanged; the count is reported, not a target.
+  Since 16f37e53 the count is split by cause (`cut_unresolved_causes`), and
+  on the corpus every entry left is past the depth cap on literal chains or
+  the 4096-literal cap of the reduction; F2 is accepted (NOTEBOOK.md, "Why
+  reason entries stay unresolved"). Next in the plan: stage G.
 - **Not affected:** the learning stalls. On the corpus they come with no
   unresolved entry, and `main` has them too. The two sweep models were the
   exception, and are fixed.
