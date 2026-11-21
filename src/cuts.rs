@@ -2954,7 +2954,10 @@ fn add_bound_reason(
         }
         None => CutRow::Learned(0),
     };
-    step.extra.push((row, false, i64::try_from(c).ok()?));
+    let c_step = i64::try_from(c).ok()?;
+    if ctx.record {
+        step.extra.push((row, false, c_step));
+    }
     // `c·ŝ + c·(U − ŝ) = c·U`.
     *b = bounded(*b + c.checked_mul(reason.degree)? - c.checked_mul(r.bound)?)?;
     buf.rslacks.swap_remove(i);
@@ -3007,6 +3010,9 @@ fn add_reason_slack(
     buf: &mut CutBuffers,
     b: &mut i128,
 ) -> Option<()> {
+    // Every coefficient of the reason stays within the magnitude analysis
+    // allows, a new term's as well as a merged one's.
+    let g = bounded(g)?;
     let (lb, ub, virtual_ub) = slack_range_before(ctx, t.row, t.bound, end);
     let term = |complement: bool, coeff: i128| ReasonSlack {
         complement,
@@ -3320,12 +3326,14 @@ fn prepare_reason_once(
                 r.coeff = b;
                 step.saturate_row = true;
             }
-            slacks.push(SlackRounding {
-                slack: CutBuffers::slack_ref(r.bits, r.bound),
-                complement: r.complement,
-                before: before as i64,
-                after: r.coeff as i64,
-            });
+            if ctx.record {
+                slacks.push(SlackRounding {
+                    slack: CutBuffers::slack_ref(r.bits, r.bound),
+                    complement: r.complement,
+                    before: before as i64,
+                    after: r.coeff as i64,
+                });
+            }
         }
         if step.saturate_row {
             step.row_saturation = Saturation {
@@ -3488,12 +3496,14 @@ fn prepare_reason_once(
                 r.coeff = degree;
                 step.saturate = true;
             }
-            slacks.push(SlackRounding {
-                slack: CutBuffers::slack_ref(r.bits, r.bound),
-                complement: r.complement,
-                before: before as i64,
-                after: r.coeff as i64,
-            });
+            if ctx.record {
+                slacks.push(SlackRounding {
+                    slack: CutBuffers::slack_ref(r.bits, r.bound),
+                    complement: r.complement,
+                    before: before as i64,
+                    after: r.coeff as i64,
+                });
+            }
         }
         if step.saturate {
             buf.rounded = true;

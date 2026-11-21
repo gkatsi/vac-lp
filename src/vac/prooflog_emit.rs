@@ -461,9 +461,14 @@ pub fn emit_prooflog(
     // Bridge effective-objective coefficients up to the real objective: a
     // positive gap `obj_k − eff_obj_k` by `x_k >= 0`, a negative one (a negative
     // coefficient clamped toward 0) by `~x_k >= 0`, i.e. `−x_k >= −1`, so every
-    // multiplier is non-negative.
-    let add_bridge = |b: &mut PolBuilder, d: &BigInt| {
+    // multiplier is non-negative. A column in `fixed` is skipped: the reduced
+    // rows substitute it out, and the final bound lifts it from 0 to `d·obj_k`
+    // in one step, so bridging it as well would price its gap twice.
+    let add_bridge = |b: &mut PolBuilder, d: &BigInt, fixed: &[Option<bool>]| {
         for k in 0..nv {
+            if fixed.get(k).copied().flatten().is_some() {
+                continue;
+            }
             let gap = obj[k] - eff_obj[k];
             if gap > 0 {
                 let co = [(k, BigInt::from(1))];
@@ -923,7 +928,7 @@ pub fn emit_prooflog(
             &m[i].abs(),
         );
     }
-    add_bridge(&mut b, &d);
+    add_bridge(&mut b, &d, bc_closure);
     // Lift each variable's coefficient to `d·obj_k`. A forced-to-1 variable banks
     // `d·obj_k` on its derived unit `x_k >= 1`; a forced-to-0 one lifts off the
     // trivial `x_k >= 0` (banking nothing, since its column is already reduced

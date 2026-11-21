@@ -80,8 +80,9 @@ pub struct SlackForm {
     pub rhs: i64,
     pub scale: i64,
     /// Whether the form acts only on a slack bound that is explicit (the
-    /// allowance, or a bound on the trail), its learned row propagating what
-    /// the literals of the slack's row imply. It then does not wake on them.
+    /// allowance, or a bound on the trail) or on its own literals once fixed,
+    /// its learned row propagating what the literals of the slack's row imply
+    /// while its own are open. It then does not wake on the slack's row.
     pub explicit_bounds_only: bool,
 }
 
@@ -426,7 +427,17 @@ impl SlackRows {
             self.bound.push(bound);
             max += i128::from(g) * i128::from(bound);
         }
-        if inst.explicit_bounds_only && explicit == 0 {
+        // With every slack bound implied by its row's literals and the
+        // literals open, the learned row over `x` propagates all this form
+        // would. A fixed literal is different: the bound it puts on the slack
+        // (`s ≥ t` from `ℓ = 1` through `s − t·ℓ ≥ 0`) is no consequence of
+        // the row over `x` for unit propagation, and other forms read it.
+        if inst.explicit_bounds_only
+            && explicit == 0
+            && self.terms[inst.terms.clone()]
+                .iter()
+                .all(|&(j, _)| !io.trail.is_fixed(j))
+        {
             return None;
         }
         let rhs = i128::from(inst.rhs);

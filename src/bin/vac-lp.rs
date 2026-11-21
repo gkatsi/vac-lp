@@ -407,7 +407,9 @@ fn write_reformulated_lp(solver: &Solver, out: &mut impl std::io::Write) -> std:
 /// bounds. Every column is declared binary. Without an upper bound the
 /// closure holds only bound-consistency inferences, so the integer optimum is
 /// unchanged. With `user_cuts`, the learned rows go in a `User Cuts`
-/// section instead of `Subject To`. Returns (model rows, learned rows
+/// section instead of `Subject To`, except the rows defining a column a solve
+/// added, which are part of the model and stay in `Subject To` (and are
+/// written whatever `tight_cuts_only` says). Returns (model rows, learned rows
 /// written, live learned rows, fixed columns).
 fn write_mip(
     solver: &Solver,
@@ -468,11 +470,20 @@ fn write_mip(
         write_row(out, format!("c{}", c.0), c)?;
         rows += 1;
     }
-    // A learned row with a zero multiplier contributes nothing to the bound.
+    // The rows defining a column a solve added are part of the model: without
+    // them the column is free. They go with the model rows, whatever their
+    // multiplier.
     let live = solver.live_learned_rows();
-    let learned: Vec<_> = live
+    let (definitions, cuts): (Vec<_>, Vec<_>) = live
         .iter()
         .copied()
+        .partition(|&c| solver.defined_column(c).is_some());
+    for &c in &definitions {
+        write_row(out, format!("l{}", c.0), c)?;
+    }
+    // A learned row with a zero multiplier contributes nothing to the bound.
+    let learned: Vec<_> = cuts
+        .into_iter()
         .filter(|&c| !tight_cuts_only || solver.dual_multiplier(c) != Rational::from(0))
         .collect();
     if user_cuts && !learned.is_empty() {
@@ -502,7 +513,7 @@ fn write_mip(
         writeln!(out, " x{j}")?;
     }
     writeln!(out, "End")?;
-    Ok((rows, learned.len(), live.len(), fixed))
+    Ok((rows, definitions.len() + learned.len(), live.len(), fixed))
 }
 
 /// Write the final dual: one `c<public id> <multiplier>` line per row (box

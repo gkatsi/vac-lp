@@ -12699,3 +12699,69 @@ regression 25/25 on both backends after the re-pin; `oracle_smoke.sh` 8/8.
 
 **Retained.** The relayout part of PERF_FINDINGS item 10 is removed; the
 known-row hashing remains.
+
+## Review of the integer-variables branch before the merge (2026-11-22) — fixes retained
+
+A Codex review of `main...integer-variables` raised eight findings and two
+suspicions. Each was checked against the code; all were real, and each was
+fixed.
+
+- **A caller's row over a column a solve added** (findings 1 and 4). A slack
+  literal's column belongs to the solver: its defining rows are proof-introduced
+  (`red`) and are retired when their source row changes, so a caller row that
+  mentions it, or an incumbent that sets it, could refer to a variable with no
+  meaning in the model. `add_constraint` and `modify_constraint` now reject such
+  a row with `MisuseError::AddedColumn`, so the columns stay internal; an
+  incumbent's value for one is still overwritten by its definition, which is now
+  safe because no caller row constrains it.
+- **MIP export dropped definitions** (finding 2). `--write-mip` filtered every
+  learned row through `--tight-cuts-only` and wrote it under `User Cuts`, so a
+  literal's defining rows could be lost or treated as optional. Definitions
+  (`Solver::defined_column`) are now written under `Subject To` and never
+  filtered; the other learned rows stay cuts.
+- **A slack form returned early with a fixed literal** (finding 3). A form whose
+  bounds are all implicit returned when no explicit bound was set, even if one
+  of its literals was fixed, whose bound on the slack is not a unit consequence
+  of the row over `x`. It now returns early only when no literal is fixed either.
+  This changes `--slack-literals` trajectories; no regression row moved.
+- **Dyadic division overflow** (finding 5). `checked_div_toward_zero` and
+  `checked_div_away_from_zero` computed the quotient shift as `bits + 2` before
+  clamping, which overflows for a precision near `i32::MAX`. The shift is now
+  computed in `i64` and the precision capped at 61 bits (`quotient_shift`).
+- **A blocked row charged an allowance evaluation** (finding 6). The allowance
+  rebuild counted a blocked row as priced although `allowance_of` skips it. The
+  count now excludes it. Ticks change; no regression row moved.
+- **Proof-only records built without proof logging** (finding 7). The F2
+  reduction and the saturation loops pushed reason references and rounding
+  records whether or not the step was recorded; they are now guarded by
+  `ctx.record`, so ordinary solving allocates nothing for them.
+- **`columns_added` was a lifetime count** (finding 8); it is now per solve, as
+  the other `SolveStats` counters are. (`learned_rows` is still a lifetime count,
+  on main too.)
+- **An unbounded divisor in the slack reason** (suspicion 2): `add_reason_slack`
+  now checks its divisor with `bounded()` as the bound reason does.
+- **`decompose_slack` kept the fixings** (suspicion 1). It dropped the learned
+  rows that cite the decomposed row, but not the reduced-cost fixings and the
+  certificate that may cite those rows; `modify_constraint` drops all three. Main
+  has the same omission. A new sweep, `decompose_between_solves`
+  (`tests/prooflog_fuzz.rs`: cuts, upper bound at the optimum, certificate, one
+  row decomposed between two solves), had VeriPB reject 11 of 940 second-solve
+  proofs in 3000 instances. `decompose_slack` now calls
+  `invalidate_fixing_ledger` before dropping the rows; seed 7, 20 000 instances,
+  6489 decompositions, 13 613 proofs checked, none rejected.
+
+The same sweep found an older proof bug, on the first solve and on main too:
+the final bound's `pol` bridges each column's effective objective coefficient
+(lowered by the upper-bound ceiling) up to its real one, and then lifts each
+column fixed by bound consistency from 0 to `d·obj_k`, because the reduced rows
+substitute it out. A fixed column whose coefficient the ceiling had lowered was
+priced twice (`obj + x_k ≥ L` instead of `obj ≥ L`), and VeriPB rejected the
+conclusion. Seven variables, `--cut-mode always --upper-bound 6`, reproduce it.
+The bridge now skips fixed columns.
+
+Acceptance: lint and tests on both backends; regression 25/25 on both backends,
+no row moved; `oracle_smoke.sh` 8/8; VeriPB sweeps, seed 7:
+`prooflog_fuzz_sweep` 50 000 (18 378 ok, 31 622 refuted, no failure),
+`slack_literals_across_solves` 5000 (404 proofs checked),
+`decompose_between_solves` 20 000 as above; debug soak `--flags=--slack-literals`
+600 s, dyadic seed 71 (183 433 runs), rational seed 72 (207 237), clean.

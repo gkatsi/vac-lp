@@ -125,6 +125,10 @@ pub enum MisuseError {
     },
     /// A term references a variable ID that has not been added.
     UnknownVariable { var: VarId },
+    /// A term references a column a solve added (a slack literal or a test
+    /// column). Such a column is defined by rows of the solver's own and is
+    /// not part of the caller's model.
+    AddedColumn { var: VarId },
     /// A constraint ID that names no public row.
     UnknownConstraint { constraint: ConstraintId },
     /// A negative-objective variable was added after reduced-cost fixing. The
@@ -190,6 +194,11 @@ impl std::fmt::Display for MisuseError {
             MisuseError::UnknownVariable { var } => {
                 write!(f, "API misuse: unknown variable {}", var.0)
             }
+            MisuseError::AddedColumn { var } => write!(
+                f,
+                "API misuse: variable {} is a column the solver added; a caller's row may not mention it",
+                var.0
+            ),
             MisuseError::UnknownConstraint { constraint } => {
                 write!(f, "API misuse: unknown constraint {}", constraint.0)
             }
@@ -810,8 +819,10 @@ pub struct Solver {
     table_declared_rows: HashSet<ConstraintId>,
     /// Number of matrix rows each variable occurs in.
     var_degree: Vec<u32>,
-    /// Columns solves have added ([`SolveStats::columns_added`]).
-    columns_added: u64,
+    /// Whether each column was added by a solve (a slack literal or a test
+    /// column) rather than by the caller. Such a column is a function of the
+    /// other columns, defined by its rows; a caller's row may not mention it.
+    added_column: Vec<bool>,
     /// Whether declared tables are propagated as tables (see
     /// [`set_table_propagation`](Self::set_table_propagation)).
     table_propagation: bool,
@@ -903,7 +914,7 @@ impl Solver {
             table_groups: Vec::new(),
             table_declared_rows: HashSet::new(),
             var_degree: Vec::new(),
-            columns_added: 0,
+            added_column: Vec::new(),
             table_propagation: true,
             watched_clauses: true,
             table_options: TableOptions::default(),
@@ -1035,8 +1046,8 @@ impl Solver {
             api_trace_suppression_depth: 0,
             table_groups: Vec::new(),
             table_declared_rows: HashSet::new(),
+            added_column: vec![false; var_degree.len()],
             var_degree,
-            columns_added: 0,
             table_propagation: true,
             watched_clauses: true,
             table_options: TableOptions::default(),
@@ -1144,6 +1155,7 @@ impl Solver {
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
         self.rc.push_variable(obj_coeff);
         self.var_degree.push(0);
+        self.added_column.push(false);
         self.unit_row_for_var.push([None; 2]);
         self.warm_start_dirty = true;
         self.csc_dirty = true;
@@ -1156,8 +1168,20 @@ impl Solver {
     /// A row is stored as a sparse row of distinct columns, so a repeated
     /// variable would occupy two independent entries of the same column and the
     /// propagation and knapsack routines would not read it as one coefficient.
+    ///
+    /// A column a solve added may not be mentioned either: it is defined by
+    /// its rows, and a caller's row over it would make the model, and the
+    /// proof's statement of it, depend on a definition that only the proof
+    /// log introduces.
     fn validate_terms(&self, terms: &[(VarId, i64)]) -> Result<(), MisuseError> {
-        validate_row_terms(terms, self.obj.len() as u32)
+        validate_row_terms(terms, self.obj.len() as u32)?;
+        if let Some(&(var, _)) = terms
+            .iter()
+            .find(|(var, _)| self.added_column[var.0 as usize])
+        {
+            return Err(MisuseError::AddedColumn { var });
+        }
+        Ok(())
     }
 
     /// Add a constraint. Returns its `ConstraintId`.
@@ -1169,7 +1193,8 @@ impl Solver {
     ///
     /// # Errors
     /// [`MisuseError::UnknownVariable`] or [`MisuseError::RepeatedTerm`] if
-    /// `terms` names an unknown variable or names one variable twice.
+    /// `terms` names an unknown variable or names one variable twice, and
+    /// [`MisuseError::AddedColumn`] if it names a column a solve added.
     pub fn add_constraint(
         &mut self,
         terms: &[(VarId, i64)],
@@ -1823,7 +1848,7 @@ impl Solver {
             oracle: vac_stats.oracle,
             conflict_analyses: vac_stats.conflict_analyses,
             learned_rows: self.num_learned_rows() as u64,
-            columns_added: self.columns_added,
+            columns_added: vac_stats.columns_added,
             learned_kinds: vac_stats.learned_kinds,
             learned_shapes: vac_stats.learned_shapes,
             learned_shape_literals: vac_stats.learned_shape_literals,
@@ -2224,6 +2249,16 @@ impl Solver {
             .collect()
     }
 
+    /// The column that learned row `c` defines, if it is a live defining row
+    /// of a column a solve added. Such a row is part of the model, not a cut:
+    /// without it the column is unconstrained.
+    pub fn defined_column(&self, c: ConstraintId) -> Option<VarId> {
+        self.learned_entries
+            .iter()
+            .find(|entry| entry.public == c && entry.live)
+            .and_then(|entry| entry.defines.map(|(j, _)| j))
+    }
+
     /// Number of constraints learned by integer conflict analysis, those kept
     /// for the proof only included.
     pub fn num_learned_constraints(&self) -> usize {
@@ -2348,12 +2383,12 @@ impl Solver {
     fn absorb_column(&mut self, j: VarId) {
         assert_eq!(j.0 as usize, self.obj.len(), "columns join in order");
         self.obj.push(0);
-        self.columns_added += 1;
         if let Some(incumbent) = &mut self.incumbent {
             // Set once its defining rows are in ([`Solver::extend_incumbent`]).
             incumbent.push(false);
         }
         self.var_degree.push(0);
+        self.added_column.push(true);
         self.unit_row_for_var.push([None; 2]);
         self.csc_dirty = true;
     }
@@ -3333,7 +3368,10 @@ impl Solver {
             }
         }
 
-        // Learned rows cite the row as it was.
+        // Learned rows cite the row as it was, and so may the fixings and the
+        // certificate that rest on them: drop all three, as `modify_constraint`
+        // does.
+        self.invalidate_fixing_ledger();
         self.drop_learned_rows(internal_c);
 
         // Modify original constraint: becomes equality, order vars replace slack.
@@ -3401,8 +3439,8 @@ impl Solver {
     /// # Errors
     /// [`MisuseError::UnknownConstraint`] for an out-of-range ID,
     /// [`MisuseError::NotModifiable`] for a derived unit row, or
-    /// [`MisuseError::UnknownVariable`] / [`MisuseError::RepeatedTerm`] for bad
-    /// terms.
+    /// [`MisuseError::UnknownVariable`] / [`MisuseError::RepeatedTerm`] /
+    /// [`MisuseError::AddedColumn`] for bad terms.
     pub fn modify_constraint(
         &mut self,
         c_id: ConstraintId,

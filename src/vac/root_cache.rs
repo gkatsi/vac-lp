@@ -1566,7 +1566,12 @@ impl RootClosureCache {
         let mut literal_reads = 0;
         for i in 0..self.le_allowance.len() {
             let c = ConstraintId(i as u32);
-            if !self.le_suppressed && self.le_span[i] > 0 && rc.rc_slack(c) > azero() {
+            // The rows `allowance_of` evaluates: a blocked row returns first.
+            if !self.le_suppressed
+                && !rc.blocked_constraint(c)
+                && self.le_span[i] > 0
+                && rc.rc_slack(c) > azero()
+            {
                 priced += 1;
             }
             self.le_allowance[i] = self.allowance_of(rc, theta, c, &mut literal_reads);

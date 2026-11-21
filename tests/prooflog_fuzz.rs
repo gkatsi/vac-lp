@@ -523,7 +523,6 @@ fn run_across(
         if before < after {
             out.retired += 1;
         }
-        let columns = s.stats().columns_added;
         let result = s.solve();
         out.solves += 1;
         out.stalled += u64::from(s.stats().learning_stalls > 0);
@@ -536,7 +535,7 @@ fn run_across(
         if round > 0 && before > 0 {
             out.kept += 1;
         }
-        if round > 0 && s.stats().columns_added > columns {
+        if round > 0 && s.stats().columns_added > 0 {
             out.added_later += 1;
         }
         let mut found = literal_definitions(&s, nv);
@@ -683,6 +682,91 @@ fn slack_literals_across_solves() {
         total.reductions,
         total.checked,
         total.unchecked
+    );
+    assert_eq!(failures, 0);
+}
+
+/// One solve, a model row decomposed (`decompose_slack`), and a second solve,
+/// with cuts, an upper bound at the optimum and a certificate: the first
+/// solve's fixings may cite learned rows the decomposition drops. Each proof
+/// checks (`VACLP_FUZZ_VERIPB=1`). Half the instances use `--slack-literals`.
+///
+/// ```text
+/// VACLP_FUZZ_COUNT=20000 VACLP_FUZZ_VERIPB=1 \
+///     cargo test --profile release-debug --test prooflog_fuzz \
+///     decompose_between_solves -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "long-running randomized sweep; run explicitly"]
+fn decompose_between_solves() {
+    use vac_lp::cuts::CutMode;
+    let seed = env_u64("VACLP_FUZZ_SEED", 1).max(1);
+    let count = env_u64("VACLP_FUZZ_COUNT", 2_000);
+    let verify = env_u64("VACLP_FUZZ_VERIPB", 0) != 0;
+    let mut rng = Rng(seed);
+    let (mut decomposed, mut checked, mut failures) = (0u64, 0u64, 0u64);
+    for idx in 0..count {
+        let nv = rng.range(6, 10) as usize;
+        let obj: Vec<i64> = (0..nv).map(|_| rng.range(-2, 9)).collect();
+        let rows: Vec<Constraint> = (0..rng.range(3, 6))
+            .map(|_| gen_row(&mut rng, nv))
+            .collect();
+        let Some(opt) = enumerate_optimum(&obj, &rows) else {
+            continue;
+        };
+        let k = rng.range(0, rows.len() as i64 - 1) as usize;
+        let literals = rng.chance(1, 2);
+        let mut s = Solver::with_budget(100_000_000);
+        let x: Vec<_> = obj.iter().map(|&c| s.add_variable(c).unwrap()).collect();
+        let ids: Vec<_> = rows
+            .iter()
+            .map(|(t, b, eq)| {
+                let t: Vec<_> = t.iter().map(|&(j, a)| (x[j], a)).collect();
+                s.add_constraint(&t, *b, *eq).unwrap()
+            })
+            .collect();
+        s.set_cut_mode(CutMode::Always);
+        s.set_slack_literals(literals);
+        s.set_collect_certificate(true);
+        s.set_upper_bound(r(opt));
+        let (terms, rhs, _) = &rows[k];
+        let max_slack = terms.iter().map(|&(_, a)| a.max(0)).sum::<i64>() - rhs;
+        let mut fail = None;
+        for round in 0..2 {
+            if round == 1 {
+                if max_slack <= 0 || s.decompose_slack(ids[k], max_slack as u32).is_err() {
+                    break;
+                }
+                decomposed += 1;
+            }
+            // The upper bound is the optimum, so no point is below it and the
+            // bound may pass it: only the proof is checked.
+            s.solve();
+            if verify {
+                let (mut opb, mut pbp) = (Vec::new(), Vec::new());
+                if s.write_prooflog(&mut opb, &mut pbp).is_ok() {
+                    match veripb_ok(&opb, &pbp) {
+                        Some(true) => checked += 1,
+                        Some(false) => {
+                            fail = Some(format!("round {round}: veripb rejected"));
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        if let Some(what) = fail {
+            failures += 1;
+            eprintln!(
+                "FAIL #{idx} (seed {seed}): {what}\n    obj {obj:?}\n    rows {rows:?}\n    \
+                 decompose {k}, literals {literals}"
+            );
+        }
+    }
+    eprintln!(
+        "seed={seed} count={count}: {decomposed} decomposed, {checked} proofs checked, \
+         {failures} failures"
     );
     assert_eq!(failures, 0);
 }

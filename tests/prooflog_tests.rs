@@ -7,7 +7,7 @@ use std::process::Command;
 
 use vac_lp::cuts::CutMode;
 use vac_lp::rational::{r, rat};
-use vac_lp::solver::{ProofLogError, Solver};
+use vac_lp::solver::{MisuseError, ProofLogError, Solver};
 use vac_lp::vac::ProofEmitError;
 
 fn add_var(solver: &mut Solver, objective: i64) -> vac_lp::model::VarId {
@@ -2150,6 +2150,71 @@ fn a_logged_solution_assigns_the_slack_bits() {
             assert!(ok, "{mode:?}: veripb must accept the solution:\n{pbp}");
         }
     }
+}
+
+/// A caller's row may not mention a column a solve added: the proof states
+/// the caller's rows in the OPB and introduces the column's definition later,
+/// by redundance, which a row over the column in the OPB would contradict.
+/// `add_constraint` and `modify_constraint` reject it, and keep rejecting it
+/// once the column is retired.
+#[test]
+fn a_row_over_an_added_column_is_rejected() {
+    let mut s = Solver::new();
+    let r_ = s.add_variable(2).unwrap();
+    let q = s.add_variable(1).unwrap();
+    let c0 = s.add_constraint(&[(r_, 4), (q, 1)], 1, false).unwrap();
+    s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
+    s.set_cut_mode(CutMode::Always);
+    s.set_test_columns(2);
+    s.solve();
+    assert!(s.stats().columns_added > 0);
+    let l = vac_lp::model::VarId(2);
+    // Its two defining rows are reported as such (`--write-mip` keeps them in
+    // the model, not among the cuts); no other learned row defines it.
+    let defining = s
+        .live_learned_rows()
+        .into_iter()
+        .filter(|&c| s.defined_column(c) == Some(l))
+        .count();
+    assert_eq!(defining, 2);
+    assert_eq!(
+        s.add_constraint(&[(l, 1)], 1, false),
+        Err(MisuseError::AddedColumn { var: l })
+    );
+    assert_eq!(
+        s.modify_constraint(c0, &[(r_, 4), (q, 1), (l, 1)], 1, false),
+        Err(MisuseError::AddedColumn { var: l })
+    );
+    // Editing the column's source row retires it; it stays off limits.
+    s.modify_constraint(c0, &[(r_, 3), (q, 1)], 1, false)
+        .unwrap();
+    assert!(
+        s.live_learned_rows()
+            .into_iter()
+            .all(|c| s.defined_column(c).is_none())
+    );
+    assert_eq!(
+        s.add_constraint(&[(q, 1), (l, 1)], 1, false),
+        Err(MisuseError::AddedColumn { var: l })
+    );
+}
+
+/// `columns_added` counts the columns of the last solve, as the other
+/// statistics do, not every column solves have added.
+#[test]
+fn columns_added_counts_the_last_solve() {
+    let mut s = Solver::new();
+    let r_ = s.add_variable(2).unwrap();
+    let q = s.add_variable(1).unwrap();
+    s.add_constraint(&[(r_, 4), (q, 1)], 1, false).unwrap();
+    s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
+    s.set_cut_mode(CutMode::Always);
+    s.set_test_columns(2);
+    s.solve();
+    assert!(s.stats().columns_added > 0);
+    s.set_test_columns(0);
+    s.solve();
+    assert_eq!(s.stats().columns_added, 0);
 }
 
 /// An added column is a function of the other columns, so the solver sets

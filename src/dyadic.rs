@@ -56,6 +56,19 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
+/// The left shift of the dividend `num` (widened to `i128`) after which the
+/// integer quotient by `den` has about `bits` significant bits:
+/// `|num| / |den|` has about `len(num) − len(den)` of them. The dividend is
+/// widened, so a long divisor keeps `bits`. `bits` is capped at 61, so the
+/// quotient (at most one bit longer, and one unit more when rounded away
+/// from zero) fits the `i64` base.
+fn quotient_shift(num: i64, den: i64, bits: u32) -> i32 {
+    let len = |b: i64| i64::from(64 - b.unsigned_abs().leading_zeros());
+    let bits = i64::from(bits.min(61));
+    let shift = (bits + len(den) - len(num)).clamp(0, 126 - len(num));
+    shift as i32
+}
+
 impl Dyadic {
     /// Normalize `base · 2^exp` to canonical form, or `None` if the exact value
     /// cannot cross the solver's `Ratio<i64>` interface. Factors all powers of
@@ -212,11 +225,7 @@ impl Dyadic {
         if rhs.base == 0 {
             return None;
         }
-        // |self.base| / |rhs.base| has about len(self) - len(rhs) bits; shift
-        // the dividend so that the integer quotient has `bits` of them.
-        let len = |b: i64| 64 - b.unsigned_abs().leading_zeros() as i32;
-        // The dividend is widened in an `i128`, so a long divisor keeps `bits`.
-        let shift = (bits as i32 + len(rhs.base) - len(self.base)).clamp(0, 126 - len(self.base));
+        let shift = quotient_shift(self.base, rhs.base, bits);
         let num = (self.base as i128) << shift;
         // Integer division truncates toward zero.
         let q = i64::try_from(num / rhs.base as i128).ok()?;
@@ -234,9 +243,7 @@ impl Dyadic {
         if rhs.base == 0 {
             return None;
         }
-        let len = |b: i64| 64 - b.unsigned_abs().leading_zeros() as i32;
-        // The dividend is widened in an `i128`, so a long divisor keeps `bits`.
-        let shift = (bits as i32 + len(rhs.base) - len(self.base)).clamp(0, 126 - len(self.base));
+        let shift = quotient_shift(self.base, rhs.base, bits);
         let num = (self.base as i128) << shift;
         let den = rhs.base as i128;
         let mut q = num / den;
