@@ -79,6 +79,8 @@ pub struct SlackRowStats {
     pub forcings: u64,
     /// Slack bounds pushed.
     pub bounds: u64,
+    /// Bounds their rows' literals imply, put on the trail for a reason.
+    pub implied: u64,
     /// Rows whose slack form the trail that produced them violates.
     pub violated: u64,
 }
@@ -89,6 +91,7 @@ impl SlackRowStats {
         self.conflicts += other.conflicts;
         self.forcings += other.forcings;
         self.bounds += other.bounds;
+        self.implied += other.implied;
         self.violated += other.violated;
     }
 }
@@ -120,6 +123,9 @@ pub struct SlackRows {
     root_mode: bool,
     /// The bound each slack term of the instance running is read at.
     bound: Vec<i64>,
+    /// The bounds it read that the literals of their rows imply and the
+    /// trail does not hold yet: put there before the run propagates.
+    implied: Vec<SlackBound>,
     forced: Vec<(VarId, bool)>,
     raised: Vec<(usize, i64)>,
     stats: SlackRowStats,
@@ -255,6 +261,7 @@ impl SlackRows {
         // explicit.
         let mut explicit = 0u32;
         self.bound.clear();
+        self.implied.clear();
         for (t, &(i, g)) in self.slacks[inst.slacks.clone()].iter().enumerate() {
             // Row `i` violated by its own literals and slack bounds leaves its
             // slack an empty range, and any bound read from it is meaningless.
@@ -286,6 +293,8 @@ impl SlackRows {
                 if g > 0 {
                     ((io.slack.lhs_max(i) - io.slack.residual(i)).max(0), false)
                 } else {
+                    // Below 0 it is weaker than the slack's domain, which the
+                    // trail's lower bound already gives.
                     (io.slack.lhs_min(i) - io.slack.residual(i), false)
                 }
             } else if g > 0 {
@@ -305,6 +314,18 @@ impl SlackRows {
             };
             if set {
                 explicit |= 1 << t;
+            } else if g > 0 && bound < io.trail.slack_ub(i) {
+                self.implied.push(SlackBound {
+                    row: i,
+                    lower: false,
+                    value: bound,
+                });
+            } else if g < 0 && bound > io.trail.slack_lb(i) {
+                self.implied.push(SlackBound {
+                    row: i,
+                    lower: true,
+                    value: bound,
+                });
             }
             self.bound.push(bound);
             max += i128::from(g) * i128::from(bound);
@@ -314,6 +335,7 @@ impl SlackRows {
         }
         let rhs = i128::from(inst.rhs);
         if max < rhs {
+            self.record_implied(io);
             self.stats.conflicts += 1;
             return Some((
                 row,
@@ -362,6 +384,7 @@ impl SlackRows {
         if self.forced.is_empty() && self.raised.is_empty() {
             return None;
         }
+        self.record_implied(io);
         let end = io.trail_end();
         let first = self.first_prop;
         let props = first..first + self.instances.len() as u32;
@@ -404,6 +427,17 @@ impl SlackRows {
             self.wake_slack(i, io.queue);
         }
         None
+    }
+
+    /// Put on the trail the bounds the run read that the literals of their
+    /// rows imply, ahead of what it propagates: every bound a slack form's
+    /// reason reads is then a trail entry before its cutoff, which conflict
+    /// analysis resolves through its reason.
+    fn record_implied(&mut self, io: &mut Io<'_>) {
+        for &bound in &self.implied {
+            io.record_implied_slack(bound);
+        }
+        self.stats.implied += self.implied.len() as u64;
     }
 
     /// Add `λ` times the combination `k·S − Σ_{i ∈ explicit} g_i·row_i` of

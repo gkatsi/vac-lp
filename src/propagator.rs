@@ -169,6 +169,13 @@ impl Io<'_> {
         self.update().tighten_slack(bound, reason);
     }
 
+    /// Put on the trail a bound the literals of the slack's row imply
+    /// ([`DomainUpdate::record_implied_slack`](crate::assign::DomainUpdate::record_implied_slack)).
+    pub fn record_implied_slack(&mut self, bound: crate::trail::SlackBound) {
+        let end = self.trail_end();
+        self.update().record_implied_slack(bound, end);
+    }
+
     /// The trail length, as a reason cutoff.
     #[inline]
     pub fn trail_end(&self) -> u32 {

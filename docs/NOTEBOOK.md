@@ -12267,3 +12267,60 @@ one θ".
 trajectory; check it on the corpus before calling it a cause. Two debug soaks
 with one seed share `target/random-debug-failures/current-<seed>.lp`: give each
 its own seed.
+
+## One source per slack bound in cutting-planes analysis (2026-11-21) — retained
+
+Step 3 of "Slack terms in cutting-planes analysis: fewer special cases"
+(OPEN_THREADS.md). Stage F1 of SLACK_VARIABLES_PLAN.md, lazily: a slack form
+that reads a slack at the bound its row's literals imply, tighter than the
+trail's, records that bound on the trail with the row itself as reason
+(`PropagationKind::Bound`) before it reports a conflict or a deduction. The
+entry wakes nothing, since every reader already takes the tighter of the
+two, and cannot make the row itself propagate (`lhs_max − a_j ≥ lhs_min`).
+Row `i` does not push eagerly and forms do not wake on bound events: no
+watch is saved, and that half of F1 is not done.
+
+Analysis then reads a slack's range on the trail (and the bounds it kept)
+only, and cancels a term through the source of its bound: the slack's
+definition when its own row recorded it, the learned row's form when a
+family pushed it. Gone from `cuts.rs`: the reading of bounds at a past
+position (`value_before`, `mark_slack_rows`, `substitute_at`), the literal
+that states a bound (`asserting_literal`), `expand_slack_terms(_indexed)`,
+`SlackTerms::Expanded`, and the substitutions after the last resolution.
+`cuts.rs` −375 +133; the whole change −381 +247. A `Row` reason reads its
+sides' bounds before its own implied entries
+(`slack_bound_before_from_others`). LP analysis skips the new entries as it
+skips every non-family bound entry.
+
+Default configuration and `--slack-literals` without cuts: bit-identical
+(bounds, ticks) on 5 regression instances. Cut modes are not: the new
+entries change the trail, and retraction is refused while a slack bound is
+on it.
+
+Grid against fab1aa2a (`--slack-literals --cut-mode always`, 3·10^10 ticks,
+923 instances, `experiments/2026-11-21-slack-sources`): bound up 77, down 69
+(z = 0.66), ticks ×1.013 (geometric mean). Unresolved entries 9858 → 11244
+(virtual 9812 → 10778); rows learned 378483 → 409584; cancellations through a
+definition 1899 → 2586, through a bound's reason 792 → 7805; literal
+substitutions 50080 → 43340; 1.05 M implied entries recorded. Budget spent on
+10 instances against 7 (Mildew, two Kemeny, a hexgrid domset in; KE_610 out);
+stalls on 6 against 3, 13 of the 19 on opm2-z9-s14.
+
+Sweep (both backends, VeriPB): 300827 proofs checked, none rejected, none
+unchecked; failures #47734 (seed 114, both backends, the known θ ramp) and,
+new, seed 108 #11166 (dyadic, round 1): it spends 10^8 ticks in solve 1 at
+13.99 without learning, where fab1aa2a converges at 14.48; with 10^9 it
+converges at 14.49. It is "F∅IC does not end after a change, with literals"
+(OPEN_THREADS.md), the feasible kind: the first F∅IC of solve 1 over the
+336 rows takes 9.25·10^8 of the 9.32·10^8 ticks (99.9 % of traced time in
+`foic_pass`), the bound rising 13.96 → 14.10 with gains per 10^8 ticks
+decaying 0.023, 0.020, …, 0.005; the VAC loop after it (38 steps, 33 rows
+learned, 14.10 → 14.49) takes under 10^7. Before the change solve 0 learns
+272 rows rather than 332 and the creep does not happen: trajectory
+(`replay_11166.rs`, `probe_11166.rs`).
+Debug soak with `--slack-literals`, 600 s: 165901 runs dyadic (seed 37),
+171777 rational (seed 38), clean.
+
+**Lesson.** The seed-collision lesson above was not read before the soak: the
+first attempt shared seed 37 across backends and reported 44497 bound
+failures, all of them the other process's instance.

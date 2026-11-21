@@ -640,6 +640,11 @@ F1. **Row `i` pushes its slack's bounds**, for slacks that occur in a learned
    of bounds in the past and the substitution at a literal. This simplifies
    the code and saves the watches; the cases it removes almost never fire, so
    no bound is expected from it.
+   Done lazily (2026-11-21): a form that reads the implied bound records it
+   on the trail with its row as reason; analysis reads the trail only and
+   cancels a term through its bound's source (NOTEBOOK.md, "One source per
+   slack bound"). Rows do not push eagerly and nothing wakes on bound events,
+   so the watches are not saved.
 
 F2. **The reduction** for bounds with a reason. Accepted when no entry is left
    unresolved except past a limit, with the checks of stage V. It matters on

@@ -2054,8 +2054,8 @@ fn main() {
                 let s = &stats.slack_rows;
                 if s.rows > 0 {
                     println!(
-                        "Slack forms: rows={} violated={} conflicts={} forcings={} slack_bounds={}",
-                        s.rows, s.violated, s.conflicts, s.forcings, s.bounds
+                        "Slack forms: rows={} violated={} conflicts={} forcings={} slack_bounds={} implied={}",
+                        s.rows, s.violated, s.conflicts, s.forcings, s.bounds, s.implied
                     );
                 }
                 let r = &stats.retract;
@@ -2307,12 +2307,13 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.learned_shape_literals
         ),
         format!(
-            "\"slack_rows\":[{},{},{},{},{}]",
+            "\"slack_rows\":[{},{},{},{},{},{}]",
             ctx.stats.slack_rows.rows,
             ctx.stats.slack_rows.violated,
             ctx.stats.slack_rows.conflicts,
             ctx.stats.slack_rows.forcings,
-            ctx.stats.slack_rows.bounds
+            ctx.stats.slack_rows.bounds,
+            ctx.stats.slack_rows.implied
         ),
         {
             let r = &ctx.stats.retract;

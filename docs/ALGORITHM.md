@@ -1380,10 +1380,8 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   resolved through that row. A tuple on the trail whose cause comes before its
   own position is read the same way. A value removed for lack of support
   (`DERIVED_SUPPORT`) is then implied by its member row alone and is resolved
-  like a bound propagation; the cover explanation serves LP analysis only. A
-  slack is also substituted at a position when its row holds a tuple that the
-  variable there makes an implicit zero, since that zero tightens the slack's
-  range too. The table shares its tuple index with the analysis
+  like a bound propagation; the cover explanation serves LP analysis only.
+  The table shares its tuple index with the analysis
   (`PropagatorKind::implicit_zeros`) rather than copying it.
 - A row's slack `s = a·x − b` is an integer variable in `[0, U]`,
   `U = Σ max(a, 0) − b` (§9.6). A `<=` side reads an upper bound on it: the
@@ -1403,11 +1401,14 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   neither choice is free when the trail bounds the slack strictly inside its
   range, and either can leave the divided reason no longer forcing its pivot.
   With `--slack-literals` such a reason is prepared again: with terms under a
-  virtual bound replaced by literals, then with terms bounded by their own
-  row's literals replaced by the slack's definition, then with terms under a
-  bound on the trail cancelled with that bound's reason, itself prepared with
-  the slack as pivot so that the slack has coefficient 1. An entry that still
-  fails is left unresolved, the resolvent unchanged, and the walk goes on.
+  virtual bound replaced by literals, then with each term under a bound on
+  the trail cancelled through that bound's source, prepared with the slack as
+  pivot so that the slack has coefficient 1: the slack's definition when the
+  slack's own row recorded the bound (§9.6), the learned row's slack form
+  when a family pushed it. An entry that still fails is left unresolved, the
+  resolvent unchanged, and the walk goes on. Analysis reads a slack's range
+  on the trail only, never the bound its row's literals imply at a past
+  position.
   Saturation reads a
   negative slack coefficient `g` as `|g|·(U − s)`, so it caps it at the degree
   as it caps a negated literal.
@@ -1502,9 +1503,14 @@ more instances end below the LP optimum.
 The slack `s_i = a_i·x − b_i` of an inequality row is a non-negative integer
 variable of propagation and conflict analysis (`src/slack_rows.rs`). Its upper
 bound is the tightest of the bound its row implies through its literals
-(`lhs_max − residual`, never stored), its `<=`-side allowance `u_i` inside the
-theta level (§9.4), and a bound on the trail; its lower bound is the larger of
-0, the implied one and a bound on the trail. With `--slack-literals` a row has
+(`lhs_max − residual`), its `<=`-side allowance `u_i` inside the theta level
+(§9.4), and a bound on the trail; its lower bound is the larger of 0, the
+implied one and a bound on the trail. The implied bound is not maintained: a
+slack form that reads it tighter than the trail's, before it reports a
+conflict or a deduction, records it on the trail with row `i` as its reason.
+That entry wakes nothing (every reader already takes the tighter of the two)
+and can never make row `i` itself propagate, but it gives cutting-planes
+analysis a source to cancel the term through: row `i`'s definition. With `--slack-literals` a row has
 no allowance while a literal `ℓ = [s_i ≥ t]`, `t > u_i`, has its defining row
 `s_i − t·ℓ ≥ 0` blocked: analysis explains `s_i ≤ u_i` by `ℓ` false, and with
 that row blocked nothing reports `ℓ` true against it. Slack bounds share the trail's

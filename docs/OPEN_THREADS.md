@@ -567,6 +567,17 @@ Other queues, not repeated here:
   - the reading of bounds in the past (`slack_range_before`, `substitute_at`,
     `mark_slack_rows`);
   - the check in `resolve_entry` for a bound tighter than its entry.
+
+  **Done (2026-11-21, uncommitted at writing):** F1 lazily (a form records
+  the implied bound it read on the trail, reason its own row) and one
+  cancellation through the bound's source. The reading in the past, the
+  literal's bound and the expansion are gone (`cuts.rs` −375 +133); the
+  tighter-bound check in `resolve_entry` stays. Against fab1aa2a: bounds 77
+  up, 69 down (z = 0.66), ticks ×1.013, unresolved 9858 → 11244, sweep clean
+  but for #47734 and a new budget spent (seed 108 #11166, converges with
+  10^9), soak clean (NOTEBOOK.md, "One source per slack bound"). Not done:
+  row `i` pushing eagerly and forms waking on bound events, the watch saving
+  of F1.
 - **3. One preparation after the first.** `prepare_reason` prepares a reason
   up to four times (`SlackTerms::Kept`, `Literals`, `Expanded`, `Reduced`),
   with an undo between. With one source per term, it becomes the reason as
@@ -593,8 +604,8 @@ Other queues, not repeated here:
 - **Suggested order:**
   1. ~~The pricing ablation above.~~ Done.
   2. ~~Delete pricing.~~ Done, fab1aa2a.
-  3. F1, then one cancellation through the bound's source for the
-     expansion, the literal's bound and the reduction.
+  3. ~~F1, then one cancellation through the bound's source for the
+     expansion, the literal's bound and the reduction.~~ Done (lazy F1).
   4. `prepare_reason` as the reason as read, then one pass.
 
   Compare each step against the commit before it on the 923 instances, the
@@ -884,7 +895,10 @@ literals end at 21.69 against 26.61 without them, before and after the fix
   solve, or ending F∅IC on a run of small gains; either needs the default
   bounds and ticks checked.
 - **Evidence:** the models are in `experiments/2026-11-18-literals-across-solves/`
-  (README).
+  (README). A third (2026-11-21, seed 108 #11166,
+  `experiments/2026-11-21-slack-sources/`): feasible, F∅IC takes 9.25·10^8
+  ticks over 336 rows with decaying gains, 13.96 → 14.10, then the VAC loop
+  converges in under 10^7.
 
 ### Pure-LP mode does not terminate on an infeasible LP
 - **Status:** known, unfixed.

@@ -17,8 +17,8 @@ use crate::propagator::Propagators;
 use crate::queue::PropQueue;
 use crate::sparse::VariableIndex;
 use crate::ticks::TickCounter;
-use crate::ticks::costs::FIX_COLUMN_ALPHA;
-use crate::trail::{Reason, SlackBound, Trail};
+use crate::ticks::costs::{FIX_COLUMN_ALPHA, SLACK_IMPLIED_PUSH_ALPHA};
+use crate::trail::{PropagationKind, Reason, SlackBound, Trail};
 
 /// The state a domain change updates.
 pub(crate) struct DomainUpdate<'a> {
@@ -93,5 +93,27 @@ impl DomainUpdate<'_> {
         let row = bound.row;
         self.trail.push_slack_bound(bound, reason);
         enqueue_bc(self.queue, row);
+    }
+
+    /// Put on the trail a bound that the literals of the slack's own row
+    /// imply, with that row as its reason ([`PropagationKind::Bound`]). Every
+    /// reader of a slack bound reads the tighter of the trail's and the one
+    /// the row's literals imply, so the entry tells no one anything new and
+    /// schedules nothing; it makes the bound one that conflict analysis can
+    /// resolve.
+    #[inline]
+    pub fn record_implied_slack(&mut self, bound: SlackBound, antecedent_end: u32) {
+        crate::charge_span!(
+            self.ticks,
+            SLACK_IMPLIED_PUSH_ALPHA,
+            "slack_implied_push",
+            items = 1
+        );
+        let reason = Reason::Propagated {
+            constraint: bound.row,
+            kind: PropagationKind::Bound,
+            antecedent_end,
+        };
+        self.trail.push_slack_bound(bound, reason);
     }
 }
