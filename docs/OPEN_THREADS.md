@@ -836,7 +836,12 @@ a reason, so the trail satisfies each one and the same conflict comes back.
 Stating those allowances through literals while no step has been taken since
 the last satisfied learned row brings the corpus from 19 stalls on 6
 instances to 3 on 2 (`PB24-KE_410_001`, 1; `judgment-aggregation-...-00049`,
-2), and the proof sweep's from 6 to 3. Those remain to be explained.
+2), and the proof sweep's from 6 to 3. Those two were a trail bound on a
+slack (pushed by a slack form) where the change stated only allowances, and
+a blocked literal row that still read its allowance; stating trail bounds
+through literals too ends both, and the corpus has no stall left. Three
+models of the proof sweep still reach the guard (rational seed 107 #90404,
+seed 110 #31593; dyadic seed 119 #16601).
 
 **Decision open (the user's): is a permanent rule acceptable in place of removing
 the guard or making it an assertion?** The options:

@@ -1329,10 +1329,10 @@ pub(crate) struct CutBuffers {
     pub(crate) literal_substitutions: u64,
     /// Whether the last row learned left the trail satisfying it and no step
     /// has been taken since. The next analysis then states through literals
-    /// the allowances its conflict rests on (`literals_for_allowances`):
+    /// the slack bounds its conflict rests on (`literals_for_slack_bounds`):
     /// kept as slack terms, they are substituted out and the conflict with
     /// them, and the row learned again is satisfied again.
-    pub(crate) allowance_literals: bool,
+    pub(crate) slack_bound_literals: bool,
     /// Reason terms on a slack replaced by the slack's definition, over all
     /// analyses.
     pub(crate) slack_expansions: u64,
@@ -1660,18 +1660,6 @@ impl CutBuffers {
     /// The bounds of row `e`'s slack in the resolvent's past (see
     /// [`slack_range_with`]).
     fn slack_range(&self, ctx: &CutContext<'_>, e: ConstraintId, bound: i128) -> (i128, i128) {
-        let (lb, ub, _) = self.slack_range_virtual(ctx, e, bound);
-        (lb, ub)
-    }
-
-    /// [`Self::slack_range`], and whether the upper bound is the row's
-    /// `≤`-side allowance, a bound with no reason.
-    fn slack_range_virtual(
-        &self,
-        ctx: &CutContext<'_>,
-        e: ConstraintId,
-        bound: i128,
-    ) -> (i128, i128, bool) {
         let trail = ctx.trail;
         let (mut lb, mut ub) = if self.cursor == usize::MAX {
             (trail.slack_lb(e), trail.slack_ub(e))
@@ -1690,7 +1678,8 @@ impl CutBuffers {
                 }
             }
         }
-        slack_range_with(ctx, e, bound, (lb, ub))
+        let (lb, ub, _) = slack_range_with(ctx, e, bound, (lb, ub));
+        (lb, ub)
     }
 
     /// The most the resolvent's left-hand side can be on the trail, each
@@ -1714,18 +1703,19 @@ impl CutBuffers {
         max
     }
 
-    /// Replace each slack term `c·s` of the resolvent, `c > 0`, that reads
-    /// the row's `≤`-side allowance (a bound with no reason) by what a
-    /// literal's row (B) gives, `c·(t−1) + c·(U−t+1)·ℓ` with `ℓ = [s ≥ t]`:
-    /// `c` times the slack's definition `a·x − s ≥ b` and `c` times (B). The
-    /// conflict rests on the allowance; substituting the definition would
-    /// drop it and leave a row the trail does not violate, while the literal
-    /// keeps it. `t` is the least value of `s` with which the rest of the
+    /// Replace each slack term `c·s` of the resolvent, `c > 0`, whose slack
+    /// has an upper bound below its range, by what a literal's row (B) gives,
+    /// `c·(t−1) + c·(U−t+1)·ℓ` with `ℓ = [s ≥ t]`: `c` times the slack's
+    /// definition `a·x − s ≥ b` and `c` times (B). The conflict rests on the
+    /// bound, whether the row's `≤`-side allowance (a bound with no reason)
+    /// or one on the trail (pushed onto the slack, implied by no assignment);
+    /// substituting the definition would drop it and leave a row the trail
+    /// does not violate, while the literal keeps it. `t` is the least value of `s` with which the rest of the
     /// resolvent, at its most, would satisfy it: the row then states how far
     /// the slack must rise, not only that it rises. A term without a usable
     /// literal (depth 2, or the run's not false), or that no value of `s`
     /// would satisfy, is kept. Returns the rows added, with their multipliers.
-    fn literals_for_allowances(
+    fn literals_for_slack_bounds(
         &mut self,
         ctx: &CutContext<'_>,
         read: &mut u64,
@@ -1736,8 +1726,8 @@ impl CutBuffers {
         let mut i = 0;
         while i < self.slacks.len() {
             let t = self.slacks[i];
-            let (_, u, virtual_ub) = self.slack_range_virtual(ctx, t.row, t.bound);
-            if t.coeff <= 0 || !virtual_ub {
+            let (_, u) = self.slack_range(ctx, t.row, t.bound);
+            if t.coeff <= 0 || u >= t.bound {
                 i += 1;
                 continue;
             }
@@ -1747,7 +1737,7 @@ impl CutBuffers {
             let need = ceil_div(self.rhs - rest, t.coeff);
             debug_assert!(
                 need > u,
-                "the resolvent is violated with the term at its allowance"
+                "the resolvent is violated with the term at its bound"
             );
             if need > t.bound {
                 i += 1;
@@ -4516,8 +4506,8 @@ fn resolve(
                 .get(t.row.0 as usize)
                 .is_some_and(|&u| u != NO_LE_SIDE)
     });
-    if ctx.literals.is_some() && buf.allowance_literals {
-        let added = buf.literals_for_allowances(ctx, read)?;
+    if ctx.literals.is_some() && buf.slack_bound_literals {
+        let added = buf.literals_for_slack_bounds(ctx, read)?;
         if ctx.record && !added.is_empty() {
             let derivation = Derivation {
                 conflict: previous,

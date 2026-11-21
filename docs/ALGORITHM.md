@@ -1421,12 +1421,14 @@ the box does not satisfy it outright. Its slack form is kept for propagation
 divided by the gcd again. It is a row every integer solution satisfies, so the bound can
 pass the LP optimum, as bound-consistency forcing already does.
 
-A result can be violated only through a slack held at its allowance (`s ≤ u`,
-a θ-dependent virtual bound with no reason), in which case the trail satisfies
-the learned row and propagation finds the same conflict again. With
+A result can be violated only through an upper bound on a slack: its
+allowance (`s ≤ u`, a θ-dependent virtual bound with no reason), or a bound
+pushed onto the slack on the trail, which bounds unassigned variables jointly.
+The learned row, its slacks substituted out, is then satisfied by the
+assignment, and propagation finds the same conflict again. With
 `--slack-literals`, once a learned row has left the trail satisfying it, and
-until the next EPT step, each later analysis states those allowances through
-literals before it is kept: a term `c·s` (`c > 0`) whose allowance the
+until the next EPT step, each later analysis states those bounds through
+literals before it is kept: a term `c·s` (`c > 0`) whose bound the
 violation needs is replaced, at the least threshold `t` with which the
 resolvent is still violated, by `c(t−1) + c(U−t+1)·[s ≥ t]`, derived from the
 slack's definition and the literal's row `s ≤ (t−1) + (U−t+1)·[s ≥ t]`. The

@@ -2070,7 +2070,7 @@ pub fn vac_with_stats(
                                     }
                                     stats.learned_rows += 1;
                                     learn_stall.1 += 1;
-                                    cut_buffers.allowance_literals |=
+                                    cut_buffers.slack_bound_literals |=
                                         cut_buffers.kind & LearnedKind::VIOLATED == 0;
                                     stats.learned_kinds[cut_buffers.kind as usize] += 1;
                                     let (shape, len) = cut_buffers.shape;
@@ -2344,7 +2344,7 @@ pub fn vac_with_stats(
                     consecutive_discards = 0;
                     continue;
                 }
-                cut_buffers.allowance_literals = false;
+                cut_buffers.slack_bound_literals = false;
                 after_step!(k, capped, conflict_c);
             }
 

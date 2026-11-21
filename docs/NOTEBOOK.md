@@ -12395,3 +12395,27 @@ A first version double-counted the constant moved to the right-hand side in
 the tracked maximum and asked for a threshold ≤ 0 (soak panic, "a threshold
 inside the slack's range"); fixed before the runs above.
 
+## Trail bounds on slacks through literals too (2026-11-21) — retained
+
+The two instances still stalling after the previous change
+(`experiments/2026-11-21-allowance-literals`, "The two stalls left"):
+
+- `PB24-KE_410_001`: three slack terms under a bound `s ≤ 0` that a slack
+  form pushed onto the trail. Not an allowance, so they were kept; the
+  learned row, slacks substituted out, is satisfied by the assignment, since
+  the bound constrains unassigned variables jointly.
+- `judgment-aggregation-...-00049-00000405`: one term on a literal's row at
+  depth 2 whose chain was blocked before the window; a blocked row still
+  reads its allowance.
+
+Stating every slack term with an upper bound below its range through a
+literal (`literals_for_slack_bounds`) ends both (KE_410: −13242.064 →
+−13242.257, ticks 6.8·10^9 → 7.9·10^8; kemeny 496.257 → 496.118). On the 923
+instances against cec7808a: 30 up, 37 down, 856 equal (z = −0.86), ticks
+×1.002, stalls 3 on 2 instances → 0. Also taking a blocked row's virtual `≤`
+side away: 11 up, 13 down against this alone, and it changes allowances
+without `--slack-literals`; not kept. VeriPB checks both instances' proofs;
+debug soak clean (177568 dyadic, 209223 rational). Proof sweep: no proof
+rejected or unchecked; three models still reach the guard (rational seed 107
+#90404, seed 110 #31593, dyadic seed 119 #16601).
+
