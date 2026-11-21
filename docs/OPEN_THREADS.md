@@ -765,10 +765,10 @@ without a gain and none after more. With the guard all three table instances
 and the 7 models end, and their proofs check (`always-4-519` at 1.9375 after
 206 rows, `always-4-755` at 26.45, `always-3-933` at 22.77; #46482 at
 2.7646); on the 10^5 models of seed 1 it engages on exactly those 7 and
-changes no other bound. The guard is temporary: before the branch is
-merged it is removed or turned into an assertion failure, once it is
-understood why the analysis learns the progression (F2 is the candidate
-cause, not yet shown).
+changes no other bound. Since 2026-11-21 debug builds assert that no run
+with `--slack-literals` reaches the guard; the release guard stays, because
+without literals `always-4-755` still reaches it and `main` has the same loop
+(`NOTEBOOK.md`, "The learning-stall guard as an assertion").
 
 With the reduction of F2 the solves of the sweep stopped by the guard fall from
 89 to 7 of 4·10^6 models, but F2 is not the general cause. Diagnosis of
