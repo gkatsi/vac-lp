@@ -281,6 +281,9 @@ pub struct VacStats {
     /// read a virtual bound no literal replaced (`--slack-literals`).
     pub cut_unresolved: u64,
     pub cut_unresolved_virtual: u64,
+    /// The unresolved entries by cause (`cuts::unresolved_cause`, by bit
+    /// index; the last is none of them). An entry can have several.
+    pub cut_unresolved_causes: [u64; crate::cuts::unresolved_cause::COUNT],
     /// Times integer analysis stopped after [`LEARN_STALL_ROWS`] rows learned
     /// without raising the bound, until it rose again.
     pub learning_stalls: u64,
@@ -2167,6 +2170,7 @@ pub fn vac_with_stats(
                 stats.cut_lost_conflicts = cut_buffers.lost_conflicts;
                 stats.cut_unresolved = cut_buffers.unresolved;
                 stats.cut_unresolved_virtual = cut_buffers.unresolved_virtual;
+                stats.cut_unresolved_causes = cut_buffers.unresolved_causes;
                 stats.cut_literal_substitutions = cut_buffers.literal_substitutions;
                 stats.cut_slack_expansions = cut_buffers.slack_expansions;
                 stats.cut_slack_reductions = cut_buffers.slack_reductions;

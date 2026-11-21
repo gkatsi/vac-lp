@@ -1328,6 +1328,11 @@ pub(crate) struct CutBuffers {
     /// virtual bound that no literal replaced.
     pub(crate) unresolved: u64,
     pub(crate) unresolved_virtual: u64,
+    /// Why the rewriting of the reason's slack terms gave up, for the reason
+    /// being prepared (bits of [`unresolved_cause`]), and, over all analyses,
+    /// the entries left unresolved with each cause (an entry can have several).
+    cause: u16,
+    pub(crate) unresolved_causes: [u64; unresolved_cause::COUNT],
     /// Reason terms on a slack replaced by a literal, over all analyses.
     pub(crate) literal_substitutions: u64,
     /// Whether the last row learned left the trail satisfying it and no step
@@ -1746,7 +1751,8 @@ impl CutBuffers {
                 i += 1;
                 continue;
             }
-            let Some((l, link)) = self.slack_literal(ctx, t.row, need, t.bound, end, read) else {
+            let Some((l, link)) = self.slack_literal(ctx, t.row, need, t.bound, end, None, read)
+            else {
                 i += 1;
                 continue;
             };
@@ -1901,11 +1907,12 @@ impl CutBuffers {
     /// replaces a reason's term on `s_e` under the virtual bound `t − 1`,
     /// and its row (B) `s_e ≤ (t−1) + (U−t+1)·ℓ` as a derivation cites it.
     /// The run's literal if it has one and it was false before trail
-    /// position `end`; otherwise one this analysis created, with its two
-    /// rows defined in the proof here. `None` when the run's is not false
-    /// there, a number does not fit, or the literal would be at depth 2
+    /// position `end`, or is `pivot`; otherwise one this analysis created,
+    /// with its two rows defined in the proof here. `None` when the run's is
+    /// neither, a number does not fit, or the literal would be at depth 2
     /// ([`SlackLiterals::depth`]), which also names `e`'s chain in
     /// `family_blocks`.
+    #[allow(clippy::too_many_arguments)]
     fn slack_literal(
         &mut self,
         ctx: &CutContext<'_>,
@@ -1913,6 +1920,7 @@ impl CutBuffers {
         t: i128,
         upper: i128,
         end: usize,
+        pivot: Option<VarId>,
         read: &mut u64,
     ) -> Option<(VarId, CutRow)> {
         let (t, upper) = (i64::try_from(t).ok()?, i64::try_from(upper).ok()?);
@@ -1920,11 +1928,16 @@ impl CutBuffers {
             && l.depth(e) >= 2
         {
             self.family_blocks.push(l.root(e));
+            self.cause |= unresolved_cause::DEPTH;
             return None;
         }
         if let Some(l) = ctx.literals.and_then(|l| l.get(e, t)) {
             let false_before = fixed_before(ctx, l.var, end) && value(ctx, l.var) == Some(false);
-            return false_before.then_some((l.var, CutRow::Row(l.rows[1])));
+            let usable = false_before || pivot == Some(l.var);
+            if !usable {
+                self.cause |= unresolved_cause::NOT_FALSE;
+            }
+            return usable.then_some((l.var, CutRow::Row(l.rows[1])));
         }
         if let Some(n) = self.new_literals.iter().find(|n| n.e == e && n.t == t) {
             return Some((n.var, CutRow::Learned(n.position + 1)));
@@ -2590,9 +2603,14 @@ fn substitute_literals(
     if !buf.rslacks.iter().any(|r| r.virtual_max) {
         return Some(());
     }
-    let p = pivot_weight(pivot, buf)?;
+    let pivot_var = match pivot {
+        Pivot::Lit(j, _) => Some(j),
+        Pivot::Slack(..) => None,
+    };
     let mut i = 0;
     while i < buf.rslacks.len() {
+        // A substitution on the pivot's literal changes its weight.
+        let p = pivot_weight(pivot, buf)?;
         let r = buf.rslacks[i];
         let pivot_term =
             matches!(pivot, Pivot::Slack(t, lower, _) if t == r.row && r.complement != lower);
@@ -2602,15 +2620,24 @@ fn substitute_literals(
             continue;
         }
         let literal = if substitute {
-            buf.slack_literal(ctx, r.row, r.max + 1, r.bound, end, read)
+            buf.slack_literal(ctx, r.row, r.max + 1, r.bound, end, pivot_var, read)
         } else {
             None
         };
-        // The literal joins the reason's term on it, if it has one with the
-        // same sign; with the opposite, the term is kept.
+        // The literal joins the reason's term on it, if it has one: with the
+        // same sign the weights add, with the opposite they cancel through
+        // `ℓ + ~ℓ = 1`. On the pivot only with its sign (`ℓ` forced to 1 by a
+        // reason that read the virtual bound below it): the reason then
+        // forces it without the bound.
         let at = literal.and_then(|(l, _)| buf.lits.iter().position(|&(k, ..)| k == l));
-        let usable = literal.filter(|_| at.is_none_or(|a| buf.lits[a].1 == r.complement));
+        let usable = literal.filter(|&(l, _)| match pivot {
+            Pivot::Lit(j, v) if j == l => r.complement != v,
+            _ => true,
+        });
         let Some((l, link)) = usable else {
+            if literal.is_some() {
+                buf.cause |= unresolved_cause::CLASH;
+            }
             buf.virtual_left = true;
             i += 1;
             continue;
@@ -2618,7 +2645,21 @@ fn substitute_literals(
         let w = bounded(r.coeff.checked_mul(r.bound - r.max)?)?;
         *b = bounded(*b - r.coeff.checked_mul(r.max)?)?;
         match at {
-            Some(a) => buf.lits[a].2 = bounded(buf.lits[a].2 + w)?,
+            Some(a) if buf.lits[a].1 == r.complement => {
+                buf.lits[a].2 = bounded(buf.lits[a].2 + w)?;
+            }
+            Some(a) => {
+                // `w·ℓ + w′·~ℓ = min(w, w′) + |w − w′|` on the heavier side.
+                let held = buf.lits[a].2;
+                *b = bounded(*b - held.min(w))?;
+                if held == w {
+                    buf.lits.swap_remove(a);
+                } else if held > w {
+                    buf.lits[a].2 = held - w;
+                } else {
+                    buf.lits[a] = (l, r.complement, w - held);
+                }
+            }
             None => buf.lits.push((l, r.complement, w)),
         }
         let c = i64::try_from(r.coeff).ok()?;
@@ -2631,12 +2672,49 @@ fn substitute_literals(
     Some(())
 }
 
+/// Why an entry is left unresolved: what stopped the rewriting of a slack
+/// term of its reason (`CutBuffers::unresolved_causes`, by bit index).
+pub mod unresolved_cause {
+    /// Under a virtual bound, the literal would be at depth 2.
+    pub const DEPTH: u16 = 1 << 0;
+    /// Under a virtual bound, the run's literal is not false there.
+    pub const NOT_FALSE: u16 = 1 << 1;
+    /// Under a virtual bound, the literal is the reason's pivot, with the
+    /// other sign.
+    pub const CLASH: u16 = 1 << 2;
+    /// At a bound, no trail entry for it before the position.
+    pub const NO_ENTRY: u16 = 1 << 3;
+    /// At a bound, the trail's bound differs from the one the reason read.
+    pub const STALE: u16 = 1 << 4;
+    /// At a bound, its reason is not a slack definition or a slack form.
+    pub const NO_SOURCE: u16 = 1 << 5;
+    /// The bound's reason, prepared, does not imply the bound.
+    pub const REASON_FAILED: u16 = 1 << 6;
+    /// The bound's reason, prepared, does not hold the slack with
+    /// coefficient 1.
+    pub const NOT_ADDED: u16 = 1 << 7;
+    /// The reduction's limits: depth, terms per reason, literals.
+    pub const LIMIT: u16 = 1 << 8;
+    /// A bound's reason holds the pivot with the other sign, and adding it
+    /// cancelled the pivot's term.
+    pub const PIVOT_LOST: u16 = 1 << 9;
+    /// Every slack term was rewritten, or left as the reason read it without
+    /// losing anything to the division, yet the reason divided does not imply
+    /// the pivot: a bound's reason brought in literals that are not false.
+    pub const NOT_IMPLIED: u16 = 1 << 10;
+    /// The number of counters: the bits above, then the entries with none of
+    /// them.
+    pub const COUNT: usize = 12;
+}
+
 /// How deep [`reduce_slack_terms`] follows a reason of a slack bound that
 /// needs a reduction of its own.
 const REDUCTION_DEPTH: u32 = 8;
-/// The most terms cancelled in one reason, and the most literals a reason
-/// reaches through them, past which the entry is left unresolved.
+/// The most terms cancelled in one reason, past which the entry is left
+/// unresolved.
 const REDUCTIONS_PER_REASON: u32 = 64;
+/// The most literals a reason reaches through the terms it cancels, past
+/// which the entry is left unresolved.
 const REDUCED_REASON_LITERALS: usize = 1 << 12;
 
 /// A reason held while the reason of one of its slack bounds is prepared.
@@ -2692,6 +2770,7 @@ fn reduce_slack_terms(
             },
         )) = ctx.trail.slack_bound_entry_before(r.row, lower, end)
         else {
+            buf.cause |= unresolved_cause::NO_ENTRY;
             i += 1;
             continue;
         };
@@ -2706,12 +2785,18 @@ fn reduce_slack_terms(
             _ => None,
         };
         let Some(input) = input else {
+            buf.cause |= if held != r.max {
+                unresolved_cause::STALE
+            } else {
+                unresolved_cause::NO_SOURCE
+            };
             i += 1;
             continue;
         };
         let definition = matches!(input, ReasonInput::Definition);
         reductions += 1;
         if reductions > REDUCTIONS_PER_REASON {
+            buf.cause |= unresolved_cause::LIMIT;
             break;
         }
         let bound_pivot = Pivot::Slack(r.row, lower, at_bound);
@@ -2723,12 +2808,23 @@ fn reduce_slack_terms(
         let mark = buf.preparation_mark();
         // Whether this reason keeps a term under a virtual bound, not `Q`.
         let virtual_left = buf.virtual_left;
+        let cause = buf.cause;
         let mut prepared = prepare_reason_once(args, SlackTerms::Kept, groups, ctx, buf, read);
-        if depth > 0 && !matches!(prepared, Some(Some(_))) {
-            buf.undo_preparation(&mark);
-            let terms = SlackTerms::Reduced(depth - 1);
-            prepared = prepare_reason_once(args, terms, groups, ctx, buf, read);
+        if !matches!(prepared, Some(Some(_))) {
+            if depth > 0 {
+                buf.undo_preparation(&mark);
+                let terms = SlackTerms::Reduced(depth - 1);
+                prepared = prepare_reason_once(args, terms, groups, ctx, buf, read);
+            } else {
+                buf.cause |= unresolved_cause::LIMIT;
+            }
         }
+        // What stopped the bound's reason is a cause only if it failed.
+        buf.cause = if matches!(prepared, Some(Some(_))) {
+            cause
+        } else {
+            buf.cause | unresolved_cause::REASON_FAILED
+        };
         buf.virtual_left = virtual_left;
         std::mem::swap(&mut buf.lits, &mut lits);
         std::mem::swap(&mut buf.rslacks, &mut rslacks);
@@ -2794,9 +2890,11 @@ fn add_bound_reason(
 ) -> Option<bool> {
     let opposite = |t: &ReasonSlack| t.row == r.row && t.complement != r.complement;
     if rslacks.iter().find(|t| opposite(t)).map(|t| t.coeff) != Some(1) {
+        buf.cause |= unresolved_cause::NOT_ADDED;
         return Some(false);
     }
     if buf.lits.len() + lits.len() > REDUCED_REASON_LITERALS {
+        buf.cause |= unresolved_cause::LIMIT;
         return Some(false);
     }
     let c = r.coeff;
@@ -2973,6 +3071,7 @@ fn prepare_reason(
     if first.is_some() {
         return Some(first);
     }
+    buf.cause = 0;
     if ctx.literals.is_some() {
         let virtual_left = buf.virtual_left;
         let mark = buf.preparation_mark();
@@ -2985,6 +3084,12 @@ fn prepare_reason(
     }
     buf.unresolved += 1;
     buf.unresolved_virtual += u64::from(buf.virtual_left);
+    if buf.cause == 0 {
+        buf.unresolved_causes[unresolved_cause::COUNT - 1] += 1;
+    }
+    for (i, n) in buf.unresolved_causes.iter_mut().enumerate() {
+        *n += u64::from(buf.cause >> i & 1);
+    }
     Some(None)
 }
 
@@ -3186,12 +3291,18 @@ fn prepare_reason_once(
             .lits
             .iter()
             .find(|&&(k, neg, _)| k == j && neg != v)
-            .map(|&(_, _, w)| w)?,
+            .map(|&(_, _, w)| w),
         Pivot::Slack(t, lower, _) => buf
             .rslacks
             .iter()
             .find(|r| r.row == t && r.complement != lower)
-            .map(|r| r.coeff)?,
+            .map(|r| r.coeff),
+    };
+    let Some(p) = p else {
+        if terms != SlackTerms::Kept {
+            buf.cause |= unresolved_cause::PIVOT_LOST;
+        }
+        return None;
     };
     // Weaken the literals the division would round up and that were not
     // false when `e` propagated: dividing then keeps the reason propagating.
@@ -3302,6 +3413,9 @@ fn prepare_reason_once(
         };
         if degree - others < need {
             crate::debug_eprintln!("[CUT] the reason C{} divided does not propagate", e.0);
+            if terms != SlackTerms::Kept && buf.cause == 0 {
+                buf.cause = unresolved_cause::NOT_IMPLIED;
+            }
             buf.rounded = rounded;
             buf.learned_reasons -= u64::from(e.0 >= ctx.first_learned_row);
             return Some(None);

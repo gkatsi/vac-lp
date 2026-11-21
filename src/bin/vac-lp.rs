@@ -2399,6 +2399,10 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.cut_unresolved_virtual
         ),
         format!(
+            "\"cut_unresolved_causes\":{:?}",
+            ctx.stats.cut_unresolved_causes
+        ),
+        format!(
             "\"cut_literal_substitutions\":{},\"cut_slack_expansions\":{},\"cut_slack_reductions\":{}",
             ctx.stats.cut_literal_substitutions,
             ctx.stats.cut_slack_expansions,

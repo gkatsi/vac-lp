@@ -470,6 +470,10 @@ pub struct SolveStats {
     /// read a virtual bound no literal replaced (`--slack-literals`).
     pub cut_unresolved: u64,
     pub cut_unresolved_virtual: u64,
+    /// The unresolved entries by cause
+    /// ([`unresolved_cause`](crate::cuts::unresolved_cause), by bit index; the
+    /// last is none of them). An entry can have several.
+    pub cut_unresolved_causes: [u64; crate::cuts::unresolved_cause::COUNT],
     /// Times integer analysis stopped after
     /// [`LEARN_STALL_ROWS`](crate::cuts::LEARN_STALL_ROWS) rows learned without
     /// raising the bound.
@@ -1830,6 +1834,7 @@ impl Solver {
             cut_lost_conflicts: vac_stats.cut_lost_conflicts,
             cut_unresolved: vac_stats.cut_unresolved,
             cut_unresolved_virtual: vac_stats.cut_unresolved_virtual,
+            cut_unresolved_causes: vac_stats.cut_unresolved_causes,
             learning_stalls: vac_stats.learning_stalls,
             literal_family_blocks: vac_stats.literal_family_blocks,
             cut_literal_substitutions: vac_stats.cut_literal_substitutions,
