@@ -668,6 +668,18 @@ G. **Slack columns**: the single form of "The LP with slack columns". The two
    copies and the family go. `le_allowance` and "allowance" are renamed to the
    virtual bound here. Re-pin the manifests of the cut modes; the default
    configuration's bounds and ticks are unchanged.
+   **Not done (decided 2026-11-21).** The LP is the same either way (`R`
+   substituted is `d·S`), so G's gain is time, and what slack columns in the
+   LP remove, the propagation of `S`, is 0.58 % of the ticks on the
+   923-instance corpus with `--slack-literals --cut-mode always` (median
+   0.05 % per instance, 4 instances at 10 % or more), against a change to the
+   dual state, the step, reduced-cost fixing, the certificate and the proof.
+   The slack-form family costs more, 7.8 % (up to half of a run); its cost is
+   a propagation matter, independent of slack columns: 73 % of it is runs
+   woken by the form's own literals, 1.1 % of them productive, and the
+   wake-ups on the literals of a slack's row, which bound events would
+   replace, are 0.5 % of the ticks (`experiments/2026-11-21-g-estimate`;
+   PERF_FINDINGS.md item 11). The dual side waits for E.
 
 E. (Later.) General integer variables in the model, on G's dual side.
 

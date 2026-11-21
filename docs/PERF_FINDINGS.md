@@ -327,6 +327,23 @@ as the rows have, so most forms need no relayout; hash learned rows with
 FxHash. The rest of that profile is analysis proper (`saturate` 23 %, the
 implicit-zero lookups `implicit_cause` 10 % and `TupleLinks::cause` 6 %).
 
+## 11. Slack forms: wake on fewer of their own literals
+
+The slack-form family (`src/slack_rows.rs`) runs bound consistency on an
+instance whenever any of its literals, or any literal of its slacks' rows, is
+fixed. On the 923-instance PB25/MaxSAT 2024 corpus under `--cut-mode always
+--slack-literals` (3·10^10 ticks, `experiments/2026-11-21-g-estimate`) the
+family takes 7.8 % of all ticks, and 38–54 % on PB24-KE, PB07-fir and
+PB06-cc. Of that, runs woken by the form's own literals are 73 % (5.7 % of all
+ticks) and 1.1 % of them propagate anything; wake-ups by slack-row literals
+alone are 0.5 % of all ticks, pass-start runs 1.4 %. Without
+`--slack-literals`: 3.8 % of all ticks, own-literal runs 77 % of it, 0.7 %
+productive. The substituted copy `S` of the same rows, longer on average,
+costs 0.6 % in bound consistency: the row propagator's gate (item 8) skips
+what the family runs. Options: the same counting gate (`lhs_max − max_abs ≥
+residual` on the form, with slacks at their bounds), or watched literals over
+the form's terms. The gate must also cover a slack whose bound moves.
+
 ## Recommended next experiment
 
 Item 4 — the largest single upper-bound cost, but it now buys bandwidth rather
