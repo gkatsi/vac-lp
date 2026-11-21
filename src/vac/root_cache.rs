@@ -1850,7 +1850,9 @@ impl RootClosureCache {
         c: ConstraintId,
         literal_reads: &mut u64,
     ) -> i64 {
-        if self.le_suppressed {
+        // A blocked row is out of every direction; its slack's virtual bound
+        // would only keep analysis on a chain it was blocked to stop.
+        if self.le_suppressed || rc.blocked_constraint(c) {
             return NO_LE_SIDE;
         }
         let u = le_allowance_at(rc.rc_slack(c), theta, self.le_span[c.0 as usize]);

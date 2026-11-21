@@ -1530,7 +1530,10 @@ and can never make row `i` itself propagate, but it gives cutting-planes
 analysis a source to cancel the term through: row `i`'s definition. With `--slack-literals` a row has
 no allowance while a literal `ℓ = [s_i ≥ t]`, `t > u_i`, has its defining row
 `s_i − t·ℓ ≥ 0` blocked: analysis explains `s_i ≤ u_i` by `ℓ` false, and with
-that row blocked nothing reports `ℓ` true against it. Slack bounds share the trail's
+that row blocked nothing reports `ℓ` true against it. A blocked row has no
+allowance either: it propagates nothing, so nothing reports a trail bound
+`s_i ≥ u_i + 1` against `s_i ≤ u_i`, and analysis would read a bound the trail
+contradicts. Slack bounds share the trail's
 chronology with literals: a slack may be bounded several times, and truncation
 restores the bound each entry replaced. Bound consistency on row `i` reads
 them: the `>=` side tests `a·x >= b + lb_i`, the `<=` side

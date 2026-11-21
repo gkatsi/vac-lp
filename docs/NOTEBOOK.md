@@ -12419,3 +12419,28 @@ debug soak clean (177568 dyadic, 209223 rational). Proof sweep: no proof
 rejected or unchecked; three models still reach the guard (rational seed 107
 #90404, seed 110 #31593, dyadic seed 119 #16601).
 
+## A blocked row has no allowance (2026-11-21) — retained
+
+After 81461177 the corpus reaches the learning-stall guard nowhere, but five
+models of the proof sweep do (dyadic seeds 103 #99341, 118 #10325, 119
+#16601; rational seeds 107 #90404, 110 #31593; found with a temporary edit
+that reports a solve stopped by the guard as a failure, replayed with
+`experiments/2026-11-21-allowance-literals/replay_sweep_stalls.rs`). All five
+have one shape: the learned row keeps one slack term, on a literal's row at
+depth 2 whose chain is blocked; the row still reads its allowance `s ≤ 0`
+while the trail has `s ≥ 1`. A blocked row propagates nothing, so the
+contradiction is never reported, and analysis reads it each time
+(kemeny-00049 had the same shape). Fix: `allowance_of` gives a blocked row no
+`≤`-side allowance, extending the fix of 2026-11-19 ("A blocked row (A) takes
+its slack's virtual bound away") from the slack a literal is on to the
+blocked row's own slack.
+
+- The five models: no stall on either backend.
+- Corpus (with 81461177, `--slack-literals --cut-mode always`): against
+  81461177, 11 up, 13 down, 899 equal (z = −0.41), ticks ×0.998, no stall
+  (the "both" column of `allowance-stalls-20261121-165920-34419f9a-dirty`).
+- Proof sweep: 301429 proofs, none rejected or unchecked, no failure, no
+  solve stopped by the guard (5 before).
+- Regression suites (default configuration): 25/25 on both backends, no bound moved.
+- Debug soak: 177532 dyadic, 215580 rational, clean.
+

@@ -839,9 +839,14 @@ instances to 3 on 2 (`PB24-KE_410_001`, 1; `judgment-aggregation-...-00049`,
 2), and the proof sweep's from 6 to 3. Those two were a trail bound on a
 slack (pushed by a slack form) where the change stated only allowances, and
 a blocked literal row that still read its allowance; stating trail bounds
-through literals too ends both, and the corpus has no stall left. Three
-models of the proof sweep still reach the guard (rational seed 107 #90404,
-seed 110 #31593; dyadic seed 119 #16601).
+through literals too ends both, and the corpus has no stall left. The five
+models of the proof sweep that still reached the guard (dyadic seeds 103
+#99341, 118 #10325, 119 #16601; rational seeds 107 #90404, 110 #31593) had
+kemeny's shape: a blocked literal row at depth 2 reading its allowance `s ≤ 0`
+while the trail had `s ≥ 1`. With a blocked row given no allowance, the
+sweep has none (301429 proofs, none rejected), and nothing on the corpus or in
+the sweep reaches the guard. Turning the guard into an assertion is now
+possible; a debug soak with it would test that.
 
 **Decision open (the user's): is a permanent rule acceptable in place of removing
 the guard or making it an assertion?** The options:
