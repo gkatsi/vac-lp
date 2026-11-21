@@ -2731,8 +2731,8 @@ type SetAsideReason = (Vec<(VarId, bool, i128)>, Vec<ReasonSlack>);
 /// as its pivot, so that it holds the slack with coefficient 1 and implies
 /// exactly that bound, and `c` times it is added for the term `c·ŝ`: the sum
 /// implies what the reason did, without the term
-/// (`docs/SLACK_VARIABLES_PLAN.md`, "The reduction, for a bound with a
-/// reason"). Terms `Q` brings are treated in turn; their bounds are earlier on
+/// (`docs/NOTEBOOK.md`, "The slack-variables plan, closed", "The reduction,
+/// for a bound with a reason"). Terms `Q` brings are treated in turn; their bounds are earlier on
 /// the trail, so this ends. Past the limits the remaining terms are kept.
 /// `None` when the pivot is lost or a value overflows.
 #[allow(clippy::too_many_arguments)]

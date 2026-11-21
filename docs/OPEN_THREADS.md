@@ -7,7 +7,6 @@ When one closes, delete it here and record the outcome in `NOTEBOOK.md`.
 Other queues, not repeated here:
 - `PERF_FINDINGS.md`: untried performance ideas.
 - `BOUND_QUALITY.md` §7: open design questions for the bound-quality directions.
-- `SLACK_VARIABLES_PLAN.md`: the slack-variable stages.
 - `CODE_HEALTH.md`: refactoring not yet done.
 
 ## Bound quality
@@ -423,25 +422,53 @@ Other queues, not repeated here:
 - **Still to measure:** the MaxSAT/PB grid (no tables, so it checks only
   1dc1a763's effect there).
 
-### Slack variables: to the final state
-- **Status:** planned to the final state and measured (2026-11-16), on
-  branch `integer-variables`; stages V0 and V1 done, V2 (pricing the
-  literal) in progress (2026-11-17).
-- **Goal:** slacks as integer columns of the matrix, every bound change a
-  trail entry with a reason, division without losing propagation, and a 0/1
-  literal for a bound that holds only inside a θ level.
-- **Decided:** a row pushes the bounds its literals imply on its slack, for
-  slacks that occur in another row. This is what removes the reading of slack
-  bounds at a past trail position from `cuts.rs`. "The trail holds only what
-  rows did" forbids a ladder of bound literals, not these entries.
-- **Measured:** such bounds are behind 99 % of the trail entries analysis
-  leaves unresolved on PB25 and 85 % on MaxSAT 2024, and need at most 249
-  literals on an instance, so each literal is a column with two defining
-  rows (`NOTEBOOK.md`, "Slack terms that division cannot handle, by corpus").
-- **Also open:** the Grid loss from slack forms on learned rows. The pricing
-  of the literal (a multiplier on its defining row) is partly built: see
-  the plan's stage V2. Fewer special cases in analysis: the next entry.
-- **Evidence:** `SLACK_VARIABLES_PLAN.md`.
+### Slack variables: what is left
+- **Status:** the plan (`SLACK_VARIABLES_PLAN.md`, 16–21 November 2026, deleted) is
+  closed at the merge of `integer-variables`; its stages and derivations are in
+  `NOTEBOOK.md`, "The slack-variables plan, closed", and the solver as built in
+  ALGORITHM.md §9.5–9.6. Slacks are integer variables of propagation and
+  analysis, not columns of the matrix; a virtual bound that division would lose
+  is stated by a 0/1 literal `[s ≥ u+1]` (`--slack-literals`, *Experimental*),
+  and a bound with a reason is cancelled with it (the reduction, F2).
+- **Not done: slack columns (stage G, decided 2026-11-21).** One form per
+  learned row, with a reduced cost per slack, would replace the two copies
+  (`S` in the LP, `R` in the slack-form family). The LP is the same either way
+  (`R` substituted is `d·S`), so the gain is time: the propagation of `S` is
+  0.58 % of the ticks on the 923-instance corpus with `--slack-literals
+  --cut-mode always` (median 0.05 % per instance, 4 instances at 10 % or
+  more), against a change to the dual state, the step, reduced-cost fixing,
+  the certificate and the proof. The slack-form family costs more (7.8 %, up to
+  half of a run), but that is a propagation matter apart from slack columns
+  (`experiments/2026-11-21-g-estimate`; PERF_FINDINGS.md item 11). Reopen it
+  with general integer variables, which need the same dual side, or if `S`
+  grows to a real share of a corpus's ticks.
+- **Bound events (the rest of stage F1).** Row `i` does not push its slack's
+  implied bounds eagerly, and rows wake on the literals of a slack's row, not on
+  bound events; the watches per literal (about 400 watched variables per
+  learned row with slack terms on PB25) are not saved. This is step 2 of "One
+  event path for propagation".
+- **General integer variables in the model (stage E).** Waits for the dual
+  side of slack columns.
+- **Open questions.**
+  - Knapsack fixing and F∅IC read a row with integer terms at its bounds; their
+    own rule for such a term is not worked out.
+  - Whether a negative reduced cost on a slack column is ever worth taking: its
+    upper bound `U_i` is implied by its row, so it adds nothing at the LP
+    optimum. Matters only with slack columns.
+  - The caps of the reduction (the depth of literal chains, the 4096-literal
+    length) are where the remaining unresolved entries are (`NOTEBOOK.md`, "Why
+    reason entries stay unresolved"); they were set, not tuned.
+  - cMIR instead of division (Mexi et al., *Cut-based conflict analysis in
+    mixed integer programming*, INFORMS J. Computing 2025, §4.2), which
+    dominates division. Their §7 shows that with general integers a valid
+    violated inequality may not exist from the reason and conflict alone; they
+    aggregate anyway (72 % success), rescue about 3 % more with cMIR, and fall
+    back to graph-based analysis. Relevant to stage E.
+  - A literal's column stays when the literal is retired (an unused 0/1 column
+    with objective 0); collecting those columns is not done. Keeping literals
+    implicit, as views of the slack's bounds as CP solvers do, is the
+    alternative if a corpus needs far more literals than the at most 249 per
+    instance measured.
 
 ### Slack terms in cutting-planes analysis: fewer special cases
 - **Status:** review of 2026-11-19, of the branch at c615c1d0, checked
@@ -740,9 +767,8 @@ built from it on 2026-11-17) ends the loop on two of them, with higher
 bounds: `always-4-755` 19.98 → 24.35 in 1.5·10^6 ticks, `always-3-933`
 22.21 → 22.91 in 3.4·10^6. On `always-4-519` (only with
 `--perturb-each-level 400 --step-rule interior`) it changes nothing, and
-cannot: the slack bound there has a reason, so it is stage F2 of
-`SLACK_VARIABLES_PLAN.md` ("The reduction, for a bound with a reason"), not
-V1. C18 is `2x1_0 − 3x2_1 + x2_2 − x3_0 − 2x3_1 ≥ 1`, slack range U = 2, and
+cannot: the slack bound there has a reason, so it is the reduction
+of stage F2 (`NOTEBOOK.md`, "The slack-variables plan, closed"), not V1. C18 is `2x1_0 − 3x2_1 + x2_2 − x3_0 − 2x3_1 ≥ 1`, slack range U = 2, and
 a learned row has pushed its slack to `s ≥ 1` (`ŝ = U − s ≤ 1`), under which
 C18 forces both `x1_0 = 1` and `x3_1 = 0`. Preparing either pivot
 (coefficient 2) leaves `2x1_0 + 2~x2_1 + 2~x3_1 + ŝ ≥ 6`, which still forces
@@ -894,10 +920,11 @@ windows). Evaluate a change on the 923-instance comparison
 proof sweep (`experiments/2026-11-18-literals-across-solves/`), the three table
 instances with and without literals, and these five instances.
 
-Also open from the same work: the entries F2 leaves unresolved on the corpus are
-not classified (69 at c615c1d0, 10 under a virtual bound; 89 after the fix, 4
-virtual, 46 of them on one `correlation-clustering` instance;
-`SLACK_VARIABLES_PLAN.md`, F2, is not accepted until they are). The two sweep runs that
+Also open from the same work: the entries F2 left unresolved on the corpus (69
+at c615c1d0, 10 under a virtual bound; 89 after the fix, 4 virtual, 46 of them
+on one `correlation-clustering` instance) have since been classified, all past a
+limit, and F2 accepted (`NOTEBOOK.md`, "Why reason entries stay unresolved").
+The two sweep runs that
 spent their budget in a later solve (dyadic seed 110 #75285, rational seed 119
 #41767) do not fail in the sweep after the fix; not checked why. On `always-4-755`
 literals end at 21.69 against 26.61 without them, before and after the fix
@@ -977,12 +1004,15 @@ literals end at 21.69 against 26.61 without them, before and after the fix
   places, not faults in `queue.rs` (e15079f9, 463911cc, ea15f984, 485412a6,
   72315244). Some of it cannot go: between passes, seeds come and go, and reduced
   costs and `≤` allowances move both ways.
-- **Step 2, typed events (with stage F1 of `SLACK_VARIABLES_PLAN.md`):** add
+- **Step 2, typed events (with the rest of stage F1; "Slack variables: what is
+  left"):** add
   literal false, literal true, lower bound moved and upper bound moved to
   `DomainUpdate` (`src/assign.rs`), and let rows and families subscribe to them.
   Slack bounds then reach other families, which today see only literals
   (`notify_others`, `src/propagator.rs`). Keep rows statically dispatched, with
-  no virtual call in the column walk. The plan's watch thresholds are safe only
+  no virtual call in the column walk. A bound watch that keeps the value the bound must pass
+  before the row can propagate (computed from the row's other terms at its last
+  run, so a move that stops short skips the row in O(1)) is safe only
   while a change to any other term also runs the row, so extend the debug closure
   check to bound events first.
 - **Step 3, one change set per pass (after `integer-variables` is merged):**

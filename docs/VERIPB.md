@@ -239,7 +239,7 @@ and keeps its id; the proof derives it by `rup >= 0`.
 
 A solve may add a column: a 0/1 literal `ℓ` (written `x{j+1}` like any
 column, objective 0) on the slack of model row `e`, defined by learned rows
-(docs/SLACK_VARIABLES_PLAN.md). Each defining row is introduced by redundance
+(ALGORITHM.md §9.5). Each defining row is introduced by redundance
 on `ℓ` alone, `red <row> : x{j+1} -> 0` for the row true at `ℓ = 0` and
 `… -> 1` for the one true at `ℓ = 1`, and cites nothing; VeriPB proves the
 side conditions. So the name must be fresh where the definition is written:

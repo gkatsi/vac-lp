@@ -1,5 +1,5 @@
 //! Literals on the slacks of the model's inequalities
-//! (docs/SLACK_VARIABLES_PLAN.md, stage V): the 0/1 column `ℓ = [s ≥ t]` for
+//! (docs/ALGORITHM.md §9.5): the 0/1 column `ℓ = [s ≥ t]` for
 //! the slack `s = a·x − b` of row `a·x ≥ b`, `s ∈ [0, U]`, defined by
 //!
 //! (A) `a·x − t·ℓ ≥ b`, that is `s ≥ t·ℓ`, which holds at `ℓ = 0`, and

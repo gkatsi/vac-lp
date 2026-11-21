@@ -1,6 +1,6 @@
 //! `--test-columns` (*Tooling*, [`PropagationOptions::test_columns`]): a
-//! test of the columns a run can add (docs/SLACK_VARIABLES_PLAN.md, stage
-//! V0). After a learned row, it adds the literal `ℓ = [s_e ≥ t]` on the slack
+//! test of the columns a run can add (docs/NOTEBOOK.md, "The slack-variables
+//! plan, closed", stage V0). After a learned row, it adds the literal `ℓ = [s_e ≥ t]` on the slack
 //! of the conflicting model row `e`, `t = ⌈U/2⌉`, with its two defining rows;
 //! nothing uses them.
 //!

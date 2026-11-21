@@ -12765,3 +12765,326 @@ no row moved; `oracle_smoke.sh` 8/8; VeriPB sweeps, seed 7:
 `slack_literals_across_solves` 5000 (404 proofs checked),
 `decompose_between_solves` 20 000 as above; debug soak `--flags=--slack-literals`
 600 s, dyadic seed 71 (183 433 runs), rational seed 72 (207 237), clean.
+
+## The slack-variables plan, closed (2026-11-22)
+
+`docs/SLACK_VARIABLES_PLAN.md` (16–21 November 2026) planned slacks as integer
+variables up to a final state: slack columns in the matrix, every bound change a
+trail entry with a reason, rows woken by bound events, division that never costs
+propagation, and a proof over 0/1 variables only. It is deleted at the merge of
+`integer-variables`; what it settled is in ALGORITHM.md §9.5–9.6 and VERIPB.md
+("Slacks in binary", "Columns added during a solve"), what it left open is in
+OPEN_THREADS.md ("Slack variables: what is left"), and this entry keeps the
+stage record and the derivations ALGORITHM.md states only as results.
+
+**Stages.**
+
+- A–D, done: trail entries for slack bounds, rows reading them, learned rows
+  keeping their slacks in a second form (`R`, `src/slack_rows.rs`), the
+  repeated-row guard removed ("Slack variables in cutting-planes analysis").
+- M, done (16 November): "Slack terms that division cannot handle, by corpus".
+  One unresolved case mattered, the reason that, divided, no longer forces its
+  pivot; the bound behind it was mostly virtual (65,434 of 76,532 entries on
+  MaxSAT 2024, 42,003 of 42,285 on PB25), so the virtual-bound literal came
+  before the reduction; keeping slack terms on learned rows raised the bound on
+  131 MaxSAT instances and lowered it on 12 (PB25 89 and 36, Auction 72 and 19);
+  watches per literal were the memory cost (about 400 watched variables per
+  learned row with slack terms on PB25).
+- V0, done (16 November): columns added during a run (`--test-columns`,
+  *Tooling*), with the proof's variable names and the proof tracer growing too.
+- V1, done (17 November): `--slack-literals`, the literal `[s ≥ u+1]` for a
+  slack under a virtual bound, unpriced.
+- V2, built (17–18 November) and removed (20 November, fab1aa2a): pricing the
+  literal, a multiplier on its row (A). Once the slack forms of (A) and (B)
+  propagate the literal from the virtual bound, pricing moved no bound ("Pricing
+  the slack literals: ablation"). The registry kept across solves stayed.
+- F1, done lazily (21 November): a form that reads the implied bound records it
+  on the trail with its row as reason, and analysis reads the trail only ("One
+  source per slack bound"). The eager push and the wake-ups on bound events were
+  not built.
+- F2, accepted (21 November, 16f37e53): the reduction below. On the
+  923-instance corpus every entry left unresolved is past a limit ("Why reason
+  entries stay unresolved").
+- G, not done (decided 21 November): slack columns. The LP is the same either
+  way, and what they would remove, the propagation of `S`, is 0.58 % of the
+  ticks (`experiments/2026-11-21-g-estimate`). OPEN_THREADS.md keeps the
+  decision and what would reopen it, with E (general integer variables).
+
+The rest of this entry is the plan's design argument, kept for the derivations. It
+speaks of the code of 16 November ("today"), when three places in `cuts.rs`
+left a trail entry unresolved because of a slack term: `prepare_reason` (the
+reason, divided, no longer forces its pivot), `resolve_entry` (the resolvent
+reads a tighter slack bound than the entry pushed) and
+`resolve_against_resolvent` (an explanation with slack terms no longer keeps
+the conflict once prepared as a reason). "Virtual bound" is the `≤`-side
+allowance `u_i = ⌈θ/p_i⌉ − 1` of ALGORITHM.md §7.1.
+
+### Division without losing propagation (from the plan)
+
+Over 0/1 literals, division never costs propagation: each literal is either
+falsified (rounding it up is free) or not (weakening it is free). An integer
+slack bounded strictly inside its range breaks this, because one coefficient
+covers both its open units `1..max` and its falsified units `max+1..U`.
+Weakening the whole term also throws the falsified units away. Rounding the
+whole term up also rounds the open ones.
+
+Example: `2x + y + ŝ ≥ 4` with `ŝ ∈ [0, 3]`, the trail bound `ŝ ≤ 2` and y
+open. The row forces x. Weakened, it becomes `2x ≥ 0`; rounded, it becomes
+`x + ŝ ≥ 2`. Neither forces x. In the unary encoding `ŝ = s₁ + s₂ + s₃`, with
+s₃ falsified, weakening y, s₁ and s₂ and then dividing gives `x + s₃ ≥ 1`,
+which does force x. That conclusion has a linear reading in ŝ, but not one
+with the coefficients of the divided row: `x + ŝ ≥ 3` is not implied (x = 1,
+y = 1, ŝ = 1). What is implied is `3x + ŝ ≥ 3`, from `s₃ ≤ ŝ/3`, and in
+general a clause `C ∨ [ŝ ≥ t]` is `t·C + ŝ ≥ t`. That form is not a way
+around the literal: when the literal `[ŝ ≥ t]` has a coefficient `c > 1`, the
+row read at `ŝ ≤ t−1` is short of the row with the literal at 0 by
+`c − ⌈c/t⌉`, and in every case the row again has a slack term bounded
+strictly inside its range, so the next division on it meets the same loss.
+
+**What the literature does.** Mexi et al., *Cut-based conflict analysis in
+mixed integer programming* (INFORMS J. Computing, 2025):
+
+- §6, Algorithm 3. In a mixed binary program, a continuous variable whose
+  bound in the reason is not its global one is first eliminated from the
+  reason with the reason for that bound. Continuous propagation is always
+  tight, so the combination still propagates the pivot (their
+  Proposition 4).
+- §7, general integers. They show that from the reason and conflict
+  constraints alone, a globally valid inequality violated under the trail
+  bounds may not exist (their Figure 3). In practice they aggregate anyway,
+  which succeeds 72% of the time. A heuristic cMIR rescues about 3% of the
+  rest, and otherwise they fall back to graph-based analysis. Their bounds
+  with no reason are branching decisions; ours are the virtual bounds.
+- §4.2 is separate from this plan but relevant: complementing relaxable
+  variables and applying MIR (cMIR) dominates RoundingSat's division.
+
+**The reduction, for a bound with a reason.** Let `E` be the reason of the
+pivot, with a term `r·ŝ` whose bound `ŝ ≤ m` is a trail entry pushed by a row
+`Q` (row `i` itself, or a learned row). §6 extends to integer slacks once `Q`
+is divided first:
+
+1. Write `Q` as `rest − c·ŝ ≥ d`. Weaken its unfalsified non-divisible
+   literals and divide by `c`. This is RoundingSat's reduction with `ŝ` as
+   the pivot.
+2. The result `Q′` has `ŝ` with coefficient 1 and implies exactly `ŝ ≤ m`,
+   with zero slack at `ŝ = m`. Before division `m = ⌊σ/c⌋`, where
+   `σ = rest_max − d` is the most `c·ŝ` can be under the trail. After it, the
+   falsified and divisible terms give `rest′_max − d′ = ⌊σ/c⌋`. The floor is
+   what made integer propagation non-tight, and the division removes it.
+3. `E + r·Q′` eliminates `ŝ` and keeps `E`'s propagation of its pivot
+   exactly. What remains is literals, so dividing by the pivot's coefficient
+   loses nothing.
+
+Details the implementation must cover:
+
+- **Recursion.** If `Q` has an integer term bounded strictly inside its
+  range, that term is eliminated from `Q` first, in the same way. Its bound
+  is earlier on the trail, so the recursion ends. The same preparation
+  applies when the pivot is itself a slack bound, which removes the first of
+  the three unresolved cases.
+- **Row `i` as the reason.** When row `i` pushed the bound, `Q` is the
+  slack's definition, which has coefficient 1 on `ŝ`, and the step is the
+  substitution of the slack.
+- **The pivot in `Q′`.** If the pivot occurs in `Q′` with the opposite sign,
+  part of its coefficient cancels. The combination then still forces the
+  pivot, or, when the pivot cancels entirely, is violated by the trail before
+  the pivot and takes the resolvent's place.
+- **Limits.** The recursion has a cap on depth and on the length of the
+  combined reason. Past the cap or on overflow the entry is left unresolved as
+  today. A virtual bound the recursion reaches takes its literal.
+- **Proof.** `Q′` is a divided row added to another row before a second
+  division. A derivation step today divides once and adds its extra rows
+  undivided, so the prepared reason is a short derivation of its own.
+
+On the example, take `Q: 3w + v − 2ŝ ≥ −5` with w and v false, which pushes
+`ŝ ≤ 2`. Dividing `Q` by 2 gives `2w + v − ŝ ≥ −2`. Then
+`E + Q′ = 2x + y + 2w + v ≥ 2`, which forces x, and dividing by 2 gives
+`x + w + v ≥ 1`, which still forces x.
+
+This puts nothing new on the trail or in the matrix, and introduces no
+literals.
+
+**A virtual bound.** When `m` is the virtual bound `u`, there is no reason to
+resolve with, and the literal `ℓ = [ŝ ≥ u+1]` cannot be avoided. Replacing
+`ŝ` by its upper estimate `u + (U−u)·ℓ` turns the term into a constant and a
+falsified literal, which the division rounds up for free. The learned row
+then contains `ℓ`.
+
+This is the main case, not the rare one: on PB25 and MaxSAT 2024 the bound
+is virtual in 99 % and 85 % of the entries left unresolved (NOTEBOOK.md,
+"Slack terms that division cannot handle, by corpus").
+
+`ℓ` is a 0/1 column of the model, created when an analysis first divides on
+that slack at that bound, with two rows that define it:
+
+`ŝ ≤ u + (U−u)·ℓ`  and  `ŝ ≥ (u+1)·ℓ`,
+
+and an ordering row to each neighbouring literal of the same slack.
+
+- With `ŝ` written as `a·x − b`, both are rows over `x` and `ℓ`. They need no
+  slack column and no special propagator, so this part does not wait for the
+  slack columns.
+- Inside the θ level `ℓ` is virtually fixed to 0 by the ordinary rule, on its
+  reduced cost ("Pricing the literal" below), and analysis treats it as a
+  seed.
+- Thresholds come only from virtual bounds, and only where an analysis
+  divides on the slack. `u` depends on θ and on the slack's reduced cost,
+  which a step can change, so nothing bounds the literals of a slack by the
+  number of θ levels; the count is a measurement. Distinct (slack, bound)
+  pairs on today's trajectory: at most 249 on an instance, median 15 where
+  any is needed, and 2 on the instance with the most unresolved entries.
+- In the proof, `ℓ` is an extension variable and the two rows are introduced
+  by `red` at first use. An ordering row `ℓ_t′ ≤ ℓ_t` (`t′ > t`) is not found
+  by unit propagation from the two rows it follows from, which are opposite
+  inequalities over the same `a·x`: it is derived as the sum of
+  `ŝ ≥ t′·ℓ_t′` and `ŝ ≤ (t−1) + (U−t+1)·ℓ_t`, in which `ŝ` cancels, divided
+  by `t′` and saturated.
+- A learned row containing `ℓ` need not be violated in the LP under the
+  virtual bound. It acts through propagation in the pass that follows, as a
+  learned row that read a virtual bound does today.
+
+**Pricing the literal.** *Removed (2026-11-20).* Since the linearization
+the literal's form (A) forces `ℓ = 0` from the virtual bound, and the
+ablation found that pricing moved no bound (`NOTEBOOK.md`, "Pricing the slack
+literals: ablation"). The literal's multiplier is now only what steps put on
+its row (A), and the allowance is the row's own. The paragraph is kept for
+the derivations it records. Write `ℓ_t = [ŝ ≥ t]`, with its rows
+(A) `ŝ ≥ t·ℓ_t` and (B) `ŝ ≤ (t−1) + (U−t+1)·ℓ_t`. The coefficient `t` in (A)
+stands for the `t` units below the threshold, so no unary decomposition of
+the slack is needed: a slack of any range costs two rows per literal it
+actually gets.
+
+A multiplier `λ` on (A) lowers `rc(ŝ)` by `λ` and gives `ℓ_t` the reduced cost
+`t·λ`. Its right-hand side is 0, so the bound does not change. With slack
+columns this is setting the multiplier of (A); today, where the reduced cost
+of the slack is its row's multiplier and (A) is written over `x`, the same
+step takes `λ` off row `i`.
+
+Once literals hold cost, the virtual bound counts it. `ŝ ≥ t` forces
+`ℓ_t = 1` through (B), so the value `v` costs
+`v·rc(ŝ) + Σ_{t ≤ v} rc0(ℓ_t)`, where `rc0(ℓ_t)` is the cost of `ℓ_t = 1`,
+and the virtual bound is the largest `v` whose cost is below θ. With no
+literal priced this is `⌈θ/rc(ŝ)⌉ − 1`.
+
+Which literal is priced is decided from the slack's whole cost
+`c = rc(ŝ) + Σ_t min(λ_t, rc0(ℓ_t)/t)`, its reduced cost with every
+multiplier that can be moved back counted in, and `u = ⌈θ/c⌉ − 1`. One
+literal carries the cost:
+
+- The lowest existing literal with `t ≥ u+1` gets `λ = θ/t`, the least that
+  fixes it, and the rest stays on the slack. When `t = u+1` that is nearly all
+  of `rc(ŝ)`, and `ŝ ≤ u` then follows from (B) by propagation, with `ℓ_t = 0`
+  as its reason.
+- A higher literal is 0 through the ordering row `ℓ_t′ ≤ ℓ_t` between
+  neighbouring thresholds of the slack, as a propagation. The ordering rows
+  carry no multiplier.
+- A lower literal keeps reduced cost 0 and stays unfixed: reaching it costs
+  less than θ. A learned row that needs it at 0 is not in conflict at this
+  level, which is right, since it was derived under a tighter bound.
+- When no literal sits at `u+1`, pricing the lowest above it loosens the
+  slack's bound to `min(t−1, ⌈θ/(c − θ/t)⌉ − 1)`. The loss is a unit when `t`
+  is `u+2` or far above, and more in between: with θ = 1 and `c = 0.3`,
+  `u = 3`, and `t = 6` leaves the bound at 5. With slack columns no multiplier
+  is needed there: (A) reads `ŝ ≤ u` and propagates `ℓ_t = 0`. Before them,
+  the alternative is to leave the cost on the slack and treat such an `ℓ_t`
+  as virtually false because `t·c ≥ θ` (left open; moot once pricing went).
+- Where the slack has no literal at or above its bound, nothing changes: the
+  virtual bound is a seed, as today.
+
+The multipliers are set when the level's virtual bounds are, and reset when
+the bound moves; both leave the bound unchanged. This is an argument on
+paper, to be checked on instances in stage V. What it needs in detail:
+
+- **At creation.** A literal created during an analysis has reduced cost 0,
+  so the multiplier is moved when it is created, not at the next level:
+  otherwise the learned row that contains it neither conflicts nor
+  propagates for the rest of the level.
+- **Representable steps.** `θ/t` is not dyadic unless `t` is a power of two,
+  and rounding it down leaves `rc(ℓ_t) < θ`. The move is
+  `λ = min(p_i, θ/t rounded up)`; `λ = p_i` still fixes `ℓ_t`, since
+  `t ≥ u+1 = ⌈θ/p_i⌉` gives `t·p_i ≥ θ`.
+- **The slack's bound before slack columns.** Moving `λ` off row `i` loosens
+  the allowance computed from its multiplier. Row `i`'s `≤` side needs no
+  correction: with `ℓ_t` at 0, (B) written over `x` is `a_i·x ≤ b_i + t − 1`,
+  an ordinary row that propagates the same literals. The slack forms of other
+  rows do need one, since until stage G nothing propagates a slack bound from
+  (B): they read the virtual bound as defined above, which counts
+  `rc0(ℓ_t)`, and `t−1` for the lowest `ℓ_t` that propagation made false. The
+  value is kept per slack and updated when a literal of the slack is fixed or
+  repriced, not recomputed at each read.
+- **Analysis of that bound.** A bound `t−1` read from a false `ℓ_t` has the
+  reason (B) with `ℓ_t`, in both analyses, and cutting-planes analysis
+  replaces the reason's slack term through (B) as for a virtual bound. Where
+  `ℓ_t` is virtually false, LP analysis must not take the step through (B)
+  alone: its cap is `rc0(ℓ_t)/(U−t+1)`, against `p_i` for the step on row `i`
+  it stands in for, shorter whenever `t < (U+1)/2`. The step lowers the
+  multiplier of (A) as well, which changes the reduced costs of `x` as
+  lowering row `i`'s does and lowers `rc(ℓ_t)` by `t` per unit, with
+  capacity `E = min(λ_A, rc0(ℓ_t)/t)`. A step moves along one direction, so
+  the two cannot be taken in turn: a candidate direction's weight `w` on row
+  `i` is shared, `w·E/(E+p_i)` on (A) and the rest on row `i`, which keeps
+  the cap `(E+p_i)/w` of the step before the move. The share is applied to
+  each candidate as it is scored, after resolution, which cancels weights
+  against the rows that carry them and would be redirected by a share
+  applied as weights are added. A defining row blocked after a step through
+  it failed to round takes no share. Without the step through (B), the
+  slack's bound counts only `t·E` of `rc0(ℓ_t)`, the part (A) gives back:
+  where other rows over `ℓ_t` have lowered its reduced cost, or (A)'s
+  multiplier has gone, a bound read from the rest would have no step.
+- **The reset.** The priced literal is the lowest with `t ≥ u+1`, for `u`
+  computed from the whole cost `c` above, so the test does not read the
+  multiplier the move itself reduced. Two events change it. A step that
+  lowers `c` raises `u`: a literal with `t ≤ u` has its multiplier moved
+  back. Lowering θ lowers `u`: a lower literal may become the one to price,
+  and the one priced before holds more than `θ/t` and gives the excess back.
+  (If θ is raised, as at the start of a later solve, `u` rises as after a
+  step.) Steps on learned rows that contain `ℓ_t` change `rc(ℓ_t)`, and a
+  step with (A) as a reason changes its multiplier, so a reset moves back
+  `min(λ_A, rc0(ℓ_t)/t)`, not all of `λ`, and may leave the multiplier of (A)
+  positive. That is sound and costs the slack that much of its bound.
+- **Ordinary rows.** (A), (B) and the ordering rows are rows of the model like
+  any other: knapsack fixing, F∅IC and reduced-cost fixing see them as they
+  see a learned row, and so does LP analysis apart from the step above.
+
+**The literal in the model.** It is added during the run that needs it,
+without interrupting it: the solver's per-column state (reduced costs, trail,
+column index, the caches of the VAC loop, the propagators, the names in the
+proof log) grows during a run as its per-row state does when a row is
+learned. It grows in two steps. The analysis that creates `ℓ` adds the
+column to the model state at once (matrix, reduced costs, direction and
+analysis buffers, propagators), with the rows over it. The loop's own
+per-column state (the trail, the closure, the reduced-cost-fixing scan, the
+root cache) takes it in where that pass ends, which is right after: a learned
+row over `ℓ` acts through propagation in the next pass (above), so the
+analysis that adds a column always ends its pass. Until then nothing but the
+creating analysis reads `ℓ`, and it reads `ℓ`'s value (0 inside the level,
+as a seed) from its own record of the literals it created, not from the
+trail. Growing the trail in the middle of a pass is not needed for that and
+would have to break the pass's borrow of it. The cost: a learned row
+violated in the pass that learned it is analysed at once today, and takes one
+more propagation pass when its analysis added a column. A row over `ℓ` is
+rarely violated then, since `ℓ` is unassigned on that pass's trail and the
+row must fail at both its values. To the user a literal and its rows are no
+different from a learned row: the literal takes the next `VarId`, so a later
+`add_variable` gets the one after, and its rows are learned rows. A proof
+tracer is told of the column (`ProofTracer::variable_added`, and its
+counterpart over the C++ bridge) before the first row that mentions it, and
+the defining rows reach it as learned rows whose derivation is a `red` step
+introducing that variable. They stay across solves. When a
+model row changes and the learned rows are dropped, a literal's defining and
+ordering rows are kept, with their multipliers moved back to row `i`: they
+define the literal and follow from no other row. The exceptions are a change
+to row `i` itself (`modify_constraint`, `decompose_slack`), where the rows over
+the old `a_i·x − b_i` no longer describe the slack, and a row `i` that goes
+with the learned rows, a learned row or a defining row of a literal retired in
+turn, whose (A) `a_i·x − t·ℓ ≥ b_i` would still impose the dropped
+`a_i·x ≥ b_i` at either value of `ℓ`. The literal is then retired. Its
+rows are dropped with the learned rows, all of which go, its column stays as
+an unused 0/1 column with objective 0, and its `VarId` is not reused. Removing
+literals no row needs is a possible later garbage collection.
+
+Constraint programming solvers usually keep such a literal implicit, as a
+view of the variable's bounds, to keep the number of variables down. The
+count above says that is not needed here; it stays the alternative if a
+corpus shows otherwise.
+

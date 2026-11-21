@@ -262,7 +262,7 @@ pub struct PropagationOptions {
     /// `U ≥ 1`, at `t = ⌈U/2⌉`, with its two defining rows `s ≥ t·ℓ` and
     /// `s ≤ (t−1) + (U−t+1)·ℓ`. They leave the LP optimum unchanged but move
     /// the trajectory. Exercises columns added during a run
-    /// (SLACK_VARIABLES_PLAN.md, stage V0).
+    /// (NOTEBOOK.md, "The slack-variables plan, closed", stage V0).
     ///
     /// *Tooling*: `--test-columns`.
     pub test_columns: u32,
@@ -270,8 +270,7 @@ pub struct PropagationOptions {
     /// slack bounded by its `≤` side's allowance, when dividing the reason
     /// would lose it, by the literal `ℓ = [s ≥ u+1]` (`u` the bound), a 0/1
     /// column the run adds with its two defining rows `s ≥ (u+1)·ℓ` and
-    /// `s ≤ u + (U−u)·ℓ` (SLACK_VARIABLES_PLAN.md, stage V, without the
-    /// pricing of the literal). The run keeps the literals it added and
+    /// `s ≤ u + (U−u)·ℓ` (ALGORITHM.md §9.5). The run keeps the literals it added and
     /// reuses each at the same bound.
     ///
     /// *Experimental*: `--slack-literals`, off by default.
