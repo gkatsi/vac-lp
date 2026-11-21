@@ -576,6 +576,10 @@ pub mod costs {
     /// Bound consistency on a learned row's slack form: α per literal and
     /// slack term, one trail or slack lookup each. Uncalibrated.
     pub const SLACK_ROWS_SCAN_ALPHA: u64 = 3;
+    /// A slack form's literal sum at the base: α per term summed when the
+    /// base is rebuilt, and per (seed change, form) pair patched. One trail
+    /// or seed lookup and an add each. Uncalibrated.
+    pub const SLACK_ROWS_BASE_ALPHA: u64 = 2;
     /// A slack bound its row's literals imply, put on the trail before a slack
     /// form propagates with it: one trail entry, undone with the pass.
     /// Uncalibrated.

@@ -1553,7 +1553,11 @@ a slack's lower bound `s_t >= ⌈(r − (max R − g_t·ub_t)) / g_t⌉` (`g_t >
 or lowers its upper bound (`g_t < 0`) when that beats its current one. It
 wakes on the literals of `R` and of each slack's row, and on a bound raised on
 one of its slacks; it does not run in the root closure, where `R` deduces
-nothing `S` does not.
+nothing `S` does not. As for a row, the literals' part of `max R` is kept
+incrementally: summed at the base (the root closure and the seeds), patched
+for each seed that changes, and moved by each fixing during a pass. A run then
+reads only the slack terms, and reads the literals only when `max R − r` is
+below the largest `|c_j|`, the only case where one can be forced.
 
 Its explanation is the combination `d·S − Σ g_i·row_i` over the slacks read at
 an explicit bound (the allowance, a trail bound, or the lower bound 0 when the

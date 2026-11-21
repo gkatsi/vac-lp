@@ -27,16 +27,21 @@
 //! are recorded as a mask in the propagation's `data`, so at most
 //! [`MAX_SLACKS`] slack terms per row. Cutting-planes analysis reads `R`
 //! itself ([`SlackFormRef`]).
+//!
+//! As for a row (`ConstraintSlack`), the literals' part of `R`'s maximum is
+//! kept incrementally: at the base, patched for each seed that changes, and on
+//! the trail, moved by each fixing. A run reads its slack terms, and its
+//! literals only when the room `max − rhs` is below the largest `|c|`.
 
 use crate::conflict::{ReasonRows, slack_multiplier};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{ConflictKind, LATE_LEARNED_LEVEL, LEARNED_LEVEL, NO_LE_SIDE};
-use crate::propagator::{Io, PropagatorKind, Registry, Watch, WatchIndex};
+use crate::propagator::{Io, PropagatorKind, Registry, SEED_ONE, SEED_ZERO, Watch, WatchIndex};
 use crate::queue::{PropId, PropQueue};
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
 use crate::ticks::TickCounter;
-use crate::ticks::costs::{SLACK_ROWS_EXPLAIN_ALPHA, SLACK_ROWS_SCAN_ALPHA};
+use crate::ticks::costs::{SLACK_ROWS_BASE_ALPHA, SLACK_ROWS_EXPLAIN_ALPHA, SLACK_ROWS_SCAN_ALPHA};
 use crate::trail::{NO_SLACK_BOUND, PropagationKind, Reason, SlackBound, Trail};
 use crate::vac::VacStats;
 
@@ -45,6 +50,24 @@ pub const MAX_SLACKS: usize = 32;
 
 /// The rule of a forced literal or a raised slack bound.
 const RULE_BOUND: u8 = 0;
+
+/// What the term `c·x` adds to `R`'s maximum with `x` at `value`.
+fn term_max(c: i64, value: Option<bool>) -> i128 {
+    i128::from(match value {
+        Some(true) => c,
+        Some(false) => 0,
+        None => c.max(0),
+    })
+}
+
+/// A variable's value at the base: on the root closure, else its seed.
+fn base_value(root_trail: &Trail, seed: i8, j: VarId) -> Option<bool> {
+    root_trail.value(j).or(match seed {
+        SEED_ONE => Some(true),
+        SEED_ZERO => Some(false),
+        _ => None,
+    })
+}
 
 /// The slack form `R` of a learned row: `Σ c_j x_j + Σ g_i s_i ≥ rhs`, which is
 /// `scale` times the learned row minus `Σ g_i` times the defining equality of
@@ -115,6 +138,27 @@ pub struct SlackRows {
     /// The variables whose fixing wakes each instance: its literals and the
     /// literals of its slacks' rows.
     watched: Vec<VarId>,
+    /// For each entry of `watched`, its instance and its coefficient as a
+    /// term of it, 0 when it is only in a slack's row. A watch's `data` is
+    /// the entry's index.
+    watch_of: Vec<(u32, i64)>,
+    /// For each variable, the instances it is a term of, with its
+    /// coefficient: the sums a change of its seed moves.
+    occ: Vec<Vec<(u32, i64)>>,
+    /// For each instance, its largest `|c|`: with `R`'s maximum at least this
+    /// above `rhs`, no literal can be forced, as for a row
+    /// (`ConstraintSlack`).
+    max_abs: Vec<i64>,
+    /// For each instance, the literal terms' part of `R`'s maximum at the
+    /// base (the root closure and the seeds), valid when `base_ok`. Patched
+    /// for each seed that changes, rebuilt with the base.
+    base_sum: Vec<i128>,
+    base_ok: Vec<bool>,
+    /// For each instance, that part on the trail being propagated, moved by
+    /// each fixing of one of its literals; valid when `sum_ok` (from the
+    /// start of a pass).
+    sum: Vec<i128>,
+    sum_ok: Vec<bool>,
     /// The instance of each learned row, `u32::MAX` for none.
     instance_of_row: Vec<u32>,
     /// `(slack row, instance)`, sorted: the instances a bound on a slack wakes.
@@ -159,6 +203,19 @@ impl SlackRows {
         }
         debug_assert!(form.slacks.iter().all(|&(_, g)| g != 0));
         let k = u32::try_from(self.instances.len()).expect("instances fit in u32");
+        for &(j, c) in &form.terms {
+            let v = j.0 as usize;
+            if self.occ.len() <= v {
+                self.occ.resize_with(v + 1, Vec::new);
+            }
+            self.occ[v].push((k, c));
+        }
+        self.max_abs
+            .push(form.terms.iter().map(|&(_, c)| c.abs()).max().unwrap_or(0));
+        self.base_sum.push(0);
+        self.base_ok.push(false);
+        self.sum.push(0);
+        self.sum_ok.push(false);
         let terms = self.terms.len()..self.terms.len() + form.terms.len();
         self.terms.extend_from_slice(&form.terms);
         let slacks = self.slacks.len()..self.slacks.len() + form.slacks.len();
@@ -181,6 +238,11 @@ impl SlackRows {
             }
         }
         self.watched.truncate(n);
+        self.watch_of.resize(n, (k, 0));
+        for &(j, c) in &form.terms {
+            let m = start + self.watched[start..n].binary_search(&j).expect("watched");
+            self.watch_of[m].1 = c;
+        }
         let r = row.0 as usize;
         if self.instance_of_row.len() <= r {
             self.instance_of_row.resize(r + 1, u32::MAX);
@@ -204,6 +266,17 @@ impl SlackRows {
             Some(&k) if k != u32::MAX => Some(k as usize),
             _ => None,
         }
+    }
+
+    /// A literal of watch entry `m` was fixed to `value`: move its instance's
+    /// sum and wake it.
+    fn wake(&mut self, m: u32, value: bool, queue: &mut PropQueue) {
+        let (k, c) = self.watch_of[m as usize];
+        let k = k as usize;
+        if c != 0 {
+            self.sum[k] += term_max(c, Some(value)) - term_max(c, None);
+        }
+        self.enqueue(k, queue);
     }
 
     fn enqueue(&self, k: usize, queue: &mut PropQueue) {
@@ -235,28 +308,34 @@ impl SlackRows {
         }
     }
 
-    /// Bound consistency on instance `k`.
+    /// Bound consistency on instance `k`. Its literals' part of the maximum
+    /// is read from `sum` when `sum_ok`, else summed afresh.
     fn run(&mut self, k: usize, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
         let inst = &self.instances[k];
         let row = inst.row;
         if io.rc.blocked_constraint(row) {
             return None;
         }
-        let read = (inst.terms.len() + inst.slacks.len()) as u64;
+        let incremental = self.sum_ok[k];
+        let read = if incremental {
+            inst.slacks.len()
+        } else {
+            inst.terms.len() + inst.slacks.len()
+        } as u64;
         crate::charge_span!(
             io.ticks,
             SLACK_ROWS_SCAN_ALPHA * read,
             "slack_rows_scan",
             items = read
         );
-        let mut max: i128 = 0;
-        for &(j, c) in &self.terms[inst.terms.clone()] {
-            max += i128::from(match io.trail.value(j) {
-                Some(true) => c,
-                Some(false) => 0,
-                None => c.max(0),
-            });
-        }
+        let mut max: i128 = if incremental {
+            self.sum[k]
+        } else {
+            self.terms[inst.terms.clone()]
+                .iter()
+                .map(|&(j, c)| term_max(c, io.trail.value(j)))
+                .sum()
+        };
         // The slack terms at the bounds that maximise them, and which are
         // explicit.
         let mut explicit = 0u32;
@@ -349,9 +428,21 @@ impl SlackRows {
         }
         let room = max - rhs;
         self.forced.clear();
-        for &(j, c) in &self.terms[inst.terms.clone()] {
-            if i128::from(c.abs()) > room && !io.trail.is_fixed(j) {
-                self.forced.push((j, c > 0));
+        // No literal can be forced with room for the largest coefficient.
+        if room < i128::from(self.max_abs[k]) {
+            if incremental {
+                let read = inst.terms.len() as u64;
+                crate::charge_span!(
+                    io.ticks,
+                    SLACK_ROWS_SCAN_ALPHA * read,
+                    "slack_rows_scan",
+                    items = read
+                );
+            }
+            for &(j, c) in &self.terms[inst.terms.clone()] {
+                if i128::from(c.abs()) > room && !io.trail.is_fixed(j) {
+                    self.forced.push((j, c > 0));
+                }
             }
         }
         self.raised.clear();
@@ -397,8 +488,8 @@ impl SlackRows {
             };
             io.push(j, value, row, kind, end);
             self.stats.forcings += 1;
-            for w in WatchIndex::run(io.watches.on_var(j), props.clone()) {
-                self.enqueue(w.data as usize, io.queue);
+            for &w in WatchIndex::run(io.watches.on_var(j), props.clone()) {
+                self.wake(w.data, value, io.queue);
             }
         }
         let slacks = self.instances[k].slacks.clone();
@@ -526,19 +617,35 @@ impl PropagatorKind for SlackRows {
                 prop: PropId(self.first_prop + k as u32),
                 data: k as u32,
             };
-            for &j in &self.watched[inst.watched.clone()] {
-                reg.watch(j, w);
+            for m in inst.watched.clone() {
+                reg.watch(
+                    self.watched[m],
+                    Watch {
+                        data: m as u32,
+                        ..w
+                    },
+                );
             }
         }
     }
 
-    fn notify(&mut self, _j: VarId, _value: bool, watches: &[Watch], queue: &mut PropQueue) {
+    fn notify(&mut self, _j: VarId, value: bool, watches: &[Watch], queue: &mut PropQueue) {
         if self.root_mode {
             return;
         }
         for w in watches {
-            self.enqueue(w.data as usize, queue);
+            self.wake(w.data, value, queue);
         }
+    }
+
+    /// The closure the base holds grew.
+    fn root_closure_changed(
+        &mut self,
+        _matrix: &ConstraintMatrix,
+        _root_trail: &Trail,
+        _ticks: &mut TickCounter,
+    ) {
+        self.base_ok.fill(false);
     }
 
     fn report(&self, stats: &mut VacStats) {
@@ -549,17 +656,48 @@ impl PropagatorKind for SlackRows {
     /// with the implied bounds `R` deduces nothing its learned row does not.
     fn begin_root(&mut self, _all: bool, _queue: &mut PropQueue) {
         self.root_mode = true;
+        self.sum_ok.fill(false);
     }
 
-    fn rebuild_base(&mut self, _root_trail: &Trail, _seeds: &[i8], _ticks: &mut TickCounter) {}
+    /// The sums at the base are taken from the trail at the next pass.
+    fn rebuild_base(&mut self, _root_trail: &Trail, _seeds: &[i8], _ticks: &mut TickCounter) {
+        self.base_ok.fill(false);
+    }
 
     fn patch_base(
         &mut self,
-        _changes: &[(VarId, i8)],
-        _root_trail: &Trail,
-        _seeds: &[i8],
-        _ticks: &mut TickCounter,
+        changes: &[(VarId, i8)],
+        root_trail: &Trail,
+        seeds: &[i8],
+        ticks: &mut TickCounter,
     ) {
+        let mut walked = 0u64;
+        for &(j, old) in changes {
+            let new = seeds[j.0 as usize];
+            let Some(occ) = self.occ.get(j.0 as usize) else {
+                continue;
+            };
+            if new == old || occ.is_empty() {
+                continue;
+            }
+            let (was, now) = (
+                base_value(root_trail, old, j),
+                base_value(root_trail, new, j),
+            );
+            if was == now {
+                continue;
+            }
+            walked += occ.len() as u64;
+            for &(k, c) in occ {
+                self.base_sum[k as usize] += term_max(c, now) - term_max(c, was);
+            }
+        }
+        crate::charge_span!(
+            ticks,
+            SLACK_ROWS_BASE_ALPHA * walked,
+            "slack_rows_base_patch",
+            items = walked
+        );
     }
 
     /// Every instance runs once per pass: the seeds are laid down without
@@ -567,15 +705,33 @@ impl PropagatorKind for SlackRows {
     fn begin_pass(
         &mut self,
         _problem: &Problem<'_>,
-        _trail: &Trail,
+        trail: &Trail,
         _le_allowance: &[i64],
-        _ticks: &mut TickCounter,
+        ticks: &mut TickCounter,
         queue: &mut PropQueue,
     ) {
         self.root_mode = false;
+        let mut summed = 0u64;
         for k in 0..self.instances.len() {
+            let terms = &self.terms[self.instances[k].terms.clone()];
+            if !self.base_ok[k] {
+                self.base_sum[k] = terms
+                    .iter()
+                    .map(|&(j, c)| term_max(c, trail.value(j)))
+                    .sum();
+                self.base_ok[k] = true;
+                summed += terms.len() as u64;
+            }
+            self.sum[k] = self.base_sum[k];
+            self.sum_ok[k] = true;
             self.enqueue(k, queue);
         }
+        crate::charge_span!(
+            ticks,
+            SLACK_ROWS_BASE_ALPHA * summed,
+            "slack_rows_base",
+            items = summed
+        );
     }
 
     /// A forcing moves the implied bound of a slack the row reads.
@@ -595,7 +751,11 @@ impl PropagatorKind for SlackRows {
         io: &mut Io<'_>,
     ) -> Option<(ConstraintId, ConflictKind)> {
         let k = self.instance_of(c)?;
-        self.run(k, io)
+        // The trail replayed may not be the one the sum follows.
+        let ok = std::mem::replace(&mut self.sum_ok[k], false);
+        let result = self.run(k, io);
+        self.sum_ok[k] = ok;
+        result
     }
 
     fn explained(&self, _rule: u8) -> bool {

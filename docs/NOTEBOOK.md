@@ -12548,3 +12548,87 @@ vac-calibrate on 10 instances, `--cut-mode always`, with and without
 2.44× without, both inside the 3× band of `TICKS.md`; literals run at ×1.15
 the ns/tick (geometric mean; at most ×1.97, PB06-domset). Nothing is
 re-priced; the pricing constants went with pricing (fab1aa2a).
+
+## Slack forms keep their literal sum (2026-11-21) — retained
+
+PERF_FINDINGS item 11 ("Slack forms: wake on fewer of their own literals")
+read the wake-up measurement of `experiments/2026-11-21-g-estimate` as "73 %
+of the family's ticks are runs woken by the form's own literals". That
+measurement counted a run as own-literal whenever an own literal was among its
+wakes. Nearly every run is in fact the instance's first run of a pass (all
+instances are queued at each pass start): 1.07 M of 1.23 M runs on PB07-fir09,
+212 k of 257 k on PB24-KE_680_004, 128 k of 153 k on PB06-cc (`--slack-literals
+--cut-mode always`, 3·10^9 ticks).
+
+**Two gates rejected (temporary code, not kept; the first is
+`experiments/2026-11-21-slack-sum/wake-gate.diff`).**
+- *A room carried between runs.* After a run that propagated nothing, keep
+  `max − rhs` and lower it by an upper bound on what each later fixing takes
+  (its own term, the slack terms and feasibility margins of the slacks'
+  rows); skip a run while the room covers the largest open `|c|` and the slack
+  terms' need. Sound (a debug check ran every skipped run: none propagated),
+  but it skipped about 1 % of runs and saved 0–0.8 % of ticks: a run seldom
+  comes with a room from earlier in the same pass. Not enqueueing a skipped
+  instance changed the queue order and the trajectory; skipping at dequeue
+  does not.
+- *A room carried across passes,* valid when the instance's base (seeds,
+  allowances, slack bounds, blocking) is unchanged, with the slack need bounded
+  statically by `|g|·min(allowance, U_i)`. Simulated: 1–1.7 % of the
+  pass-start entries skippable. The forms whose base stays the same are the
+  short ones.
+
+**What the cost is.** The forms are long (about 2260 entries a run on
+KE_680_004, 260 on fir09, at most 32 of them slack terms), and every run sums
+all literals afresh, where a row keeps `lhs_max` incrementally. The row gate
+`max − rhs ≥ max_abs` (static largest `|c|`, no sorting: sorted rows were
+rejected in "One column walk per fixing") holds, together with the slack
+terms' need, on 96 % (fir09), 83 % (KE_680_004) and 51 % (PB06-cc) of the
+literal entries runs read, and never on a run that propagates.
+
+**What was built.** Each form keeps its literals' part of `max R` at the base
+(summed at the first pass after `rebuild_base` or a grown closure, patched in
+`patch_base` per seed that changes, through per-variable occurrence lists) and
+on the trail (reset to the base at `begin_pass`, moved by each fixing in
+`notify` and in the family's own forcing loop, since the pushing family is not
+notified). A run reads its slack terms, and its literals only when the room is
+below the largest `|c|`; replay and newly added forms sum afresh. Charge
+points: the scan now prices only what it reads; `SLACK_ROWS_BASE_ALPHA` (2,
+uncalibrated) per term summed or (seed change, form) pair patched. Propagation
+is unchanged; the trajectory moves only through choices that read ticks
+(retraction weighs a pass's replay cost). Temporary debug self-checks
+(incremental sum = full sum at every run; patched base sum = trail sum at every
+pass) held on the three instances above and through the soaks, then were
+removed.
+
+**Measured.**
+- Local, 3·10^9 ticks: fir09 ticks 1.83·10^9 → 1.08·10^9 (−41 %, same
+  trajectory), user cycles (CPU 2, three rounds) 20.9·10^9 → 19.9·10^9 (−5 %);
+  PB06-cc ticks −16 %, cycles −2.5 %; KE_680_004 spends the budget in both,
+  learning 1091 rows instead of 924. On fir09, `SlackRows::run` falls from
+  14.1 % to 3.5 % of cycles and `notify` takes 4.7 %.
+- Corpus grid (923 PB25 and MaxSAT 2024 instances, 3·10^10 ticks,
+  `epyc-9754`; run `slack-sum-20261121-222556-d2353b5c-dirty`):
+
+  | | `--slack-literals` | without |
+  |---|---|---|
+  | bound up / down / equal | 60 / 7 / 856 (z = 6.47) | 42 / 4 / 877 (z = 5.60) |
+  | ticks, geometric mean / total | ×0.989 / ×0.953 | ×0.993 / ×0.983 |
+  | wall, geometric mean (≥ 1 s) | ×0.945 (211) | ×0.999 (191) |
+  | stop reasons | unchanged | unchanged |
+
+  KE_680_004 and KE_610_007 take 0.54–0.57× the ticks and 0.81–0.86× the wall
+  time. Wall times are single cluster runs, with trajectories that differ.
+- Why ticks overstate the gain: the tick model priced the scan far above its
+  cycles, and the per-learned-row relayout (`Registry::finish`,
+  `SlackRows::register`: 44–52 % of fir09's cycles) has no charge point.
+  Without literals fir09 learns 2321 rows instead of 1857 at a higher bound
+  (49075.1 against 49046.0), on 22 % fewer ticks and 1.47× the cycles, the
+  relayout's share growing with the square of the rows. PERF_FINDINGS item 10
+  now carries this.
+
+Acceptance: lint and tests on both backends; debug soak `--flags=--slack-literals`
+600 s, dyadic seed 55 (183 483 runs), rational seed 56 (238 561), clean;
+regression suites 25/25 on both backends. No proof sweep: the propagation and
+its explanations are unchanged.
+
+**Retained.** Item 11 is removed from PERF_FINDINGS.
