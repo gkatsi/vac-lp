@@ -77,7 +77,7 @@ very-long-running.lp.xz	infeasible	29565	1	--upper-bound 29600
 very-long-running.lp.xz	VAC-consistent	30566	1	--upper-bound 40000
 af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	5386498393062067609	556976936880000000	--upper-bound 12
 judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	30319	72	--upper-bound 426
-problem.lp.xz	VAC-consistent	751726959332535437	5082098112000	--upper-bound 148000
+problem.lp.xz	VAC-consistent	1214315834409319121	8209543104000	--upper-bound 148000
 problem.lp.xz	VAC-consistent	263706366514415003	1783192320000	--upper-bound 150000
 problem.lp.xz	VAC-consistent	13226890958831639	89413632000	--upper-bound 200000
 #
