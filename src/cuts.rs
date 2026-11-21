@@ -1349,6 +1349,9 @@ pub(crate) struct CutBuffers {
     pub(crate) slack_reductions: u64,
     /// The reasons set aside while the reason of a slack bound is prepared.
     reduction_pool: Vec<SetAsideReason>,
+    /// The literals weakened out of a slack bound's reason before it is
+    /// added, as literal axioms (`reduce_slack_terms`).
+    weakened: Vec<(VarId, bool, i64)>,
     /// Where each literal of the reason being merged is in `lits`; `u32::MAX`
     /// outside a merge (`add_bound_reason`).
     reason_at: Vec<u32>,
@@ -2829,14 +2832,39 @@ fn reduce_slack_terms(
         std::mem::swap(&mut buf.lits, &mut lits);
         std::mem::swap(&mut buf.rslacks, &mut rslacks);
         let merged = match prepared {
-            Some(Some(reason)) => {
-                let bound_reason = BoundReason {
-                    reason,
-                    lits: &lits,
-                    rslacks: &rslacks,
-                    definition,
-                };
-                add_bound_reason(&r, i, bound_reason, end, ctx, buf, step, b, read)
+            Some(Some(mut reason)) => {
+                // `Q` implies the bound with its literals that were not false
+                // at the bound counted at 1: weakening them away leaves the
+                // bound it implies as it is, and adds none of their slack to
+                // the reason.
+                let mut weakened = std::mem::take(&mut buf.weakened);
+                weakened.clear();
+                let q_end = antecedent_end as usize;
+                *read += lits.len() as u64;
+                let mut fits = true;
+                lits.retain(|&(k, neg, w)| {
+                    let keep = fixed_before(ctx, k, q_end) && self::value(ctx, k) == Some(neg);
+                    if !keep {
+                        reason.degree -= w;
+                        fits &= i64::try_from(w).is_ok_and(|w| {
+                            weakened.push((k, neg, w));
+                            true
+                        });
+                    }
+                    keep
+                });
+                let added = fits.then(|| {
+                    let bound_reason = BoundReason {
+                        reason,
+                        lits: &lits,
+                        rslacks: &rslacks,
+                        weakened: &weakened,
+                        definition,
+                    };
+                    add_bound_reason(&r, i, bound_reason, end, ctx, buf, step, b, read)
+                });
+                buf.weakened = weakened;
+                added?
             }
             _ => {
                 buf.undo_preparation(&mark);
@@ -2862,6 +2890,8 @@ struct BoundReason<'a> {
     reason: Prepared,
     lits: &'a [(VarId, bool, i128)],
     rslacks: &'a [ReasonSlack],
+    /// The literals weakened out of it, as literal axioms.
+    weakened: &'a [(VarId, bool, i64)],
     /// Whether it is the slack's definition.
     definition: bool,
 }
@@ -2879,6 +2909,7 @@ fn add_bound_reason(
         reason,
         lits,
         rslacks,
+        weakened,
         definition,
     }: BoundReason<'_>,
     end: usize,
@@ -2907,7 +2938,19 @@ fn add_bound_reason(
                 ..Derivation::default()
             };
             buf.new_defs.push(((None, Some(derivation)), None));
-            CutRow::Learned(at)
+            if weakened.is_empty() {
+                CutRow::Learned(at)
+            } else {
+                let mut weaken = DerivationStep::of_row(CutRow::Learned(at), false, 1);
+                weaken.axioms.extend_from_slice(weakened);
+                let derivation = Derivation {
+                    steps: vec![weaken],
+                    ..Derivation::default()
+                };
+                buf.new_defs.push(((None, Some(derivation)), None));
+                buf.log_len += 1;
+                CutRow::Learned(at + 1)
+            }
         }
         None => CutRow::Learned(0),
     };
@@ -3250,9 +3293,14 @@ fn prepare_reason_once(
     substitute_literals(pivot, end, substitute, ctx, buf, &mut step, &mut b, read)?;
     let rewrites = buf.slack_expansions + buf.slack_reductions;
     if let SlackTerms::Reduced(depth) = terms {
+        let before = buf.slack_expansions + buf.slack_reductions;
         reduce_slack_terms(
             pivot, end, depth, rules, groups, ctx, buf, &mut step, &mut b, read,
         )?;
+        // The reasons added may bring terms under a virtual bound.
+        if buf.slack_expansions + buf.slack_reductions != before {
+            substitute_literals(pivot, end, substitute, ctx, buf, &mut step, &mut b, read)?;
+        }
     }
     // Saturate the reason as it stands.
     if rules.saturate {
