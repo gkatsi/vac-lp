@@ -872,7 +872,7 @@ pub fn vac_with_stats(
         cert.record(rc, nc, rc_fixed);
     }
 
-    groups.layout(nc, nv);
+    groups.layout(nc, nv, ticks);
     let mut root_cache =
         RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups);
     root_cache.replay_on_fallback = propagation.replay;
@@ -1031,7 +1031,7 @@ pub fn vac_with_stats(
             items = read
         );
         if any {
-            groups.rows_added(nc, nv, true);
+            groups.rows_added(nc, nv, true, ticks);
         }
     }
     let mut queue = groups.new_queue();
@@ -1850,7 +1850,7 @@ pub fn vac_with_stats(
                                 c,
                             );
                         }
-                        if groups.rows_added(nc, nv, false) {
+                        if groups.rows_added(nc, nv, false, ticks) {
                             queue = groups.new_queue();
                             queue.set_learned_last(
                                 propagation.learned_last,
@@ -2067,7 +2067,7 @@ pub fn vac_with_stats(
                                         dir.grow_constraints(nc);
                                         conflict_buffers.grow_constraints(nc);
                                     }
-                                    if groups.rows_added(nc, nv, form_added) {
+                                    if groups.rows_added(nc, nv, form_added, ticks) {
                                         queue = groups.new_queue();
                                     } else {
                                         queue.clear();

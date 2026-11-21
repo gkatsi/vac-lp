@@ -36,7 +36,7 @@
 use crate::conflict::{ReasonRows, slack_multiplier};
 use crate::model::{ConstraintId, Problem, VarId};
 use crate::propagation::{ConflictKind, LATE_LEARNED_LEVEL, LEARNED_LEVEL, NO_LE_SIDE};
-use crate::propagator::{Io, PropagatorKind, Registry, SEED_ONE, SEED_ZERO, Watch, WatchIndex};
+use crate::propagator::{Io, PropagatorKind, Registry, SEED_ONE, SEED_ZERO, Watch};
 use crate::queue::{PropId, PropQueue};
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::sparse::ConstraintMatrix;
@@ -123,7 +123,6 @@ struct Instance {
     row: ConstraintId,
     terms: std::ops::Range<usize>,
     slacks: std::ops::Range<usize>,
-    watched: std::ops::Range<usize>,
     rhs: i64,
     scale: i64,
     explicit_bounds_only: bool,
@@ -142,6 +141,9 @@ pub struct SlackRows {
     /// term of it, 0 when it is only in a slack's row. A watch's `data` is
     /// the entry's index.
     watch_of: Vec<(u32, i64)>,
+    /// For each variable, the entries of `watched` on it: the family keeps
+    /// its own index, so that a new instance needs no new layout.
+    by_var: Vec<Vec<u32>>,
     /// For each variable, the instances it is a term of, with its
     /// coefficient: the sums a change of its seed moves.
     occ: Vec<Vec<(u32, i64)>>,
@@ -239,6 +241,13 @@ impl SlackRows {
         }
         self.watched.truncate(n);
         self.watch_of.resize(n, (k, 0));
+        for m in start..n {
+            let v = self.watched[m].0 as usize;
+            if self.by_var.len() <= v {
+                self.by_var.resize_with(v + 1, Vec::new);
+            }
+            self.by_var[v].push(m as u32);
+        }
         for &(j, c) in &form.terms {
             let m = start + self.watched[start..n].binary_search(&j).expect("watched");
             self.watch_of[m].1 = c;
@@ -252,7 +261,6 @@ impl SlackRows {
             row,
             terms,
             slacks,
-            watched: start..n,
             rhs: form.rhs,
             scale: form.scale,
             explicit_bounds_only: form.explicit_bounds_only,
@@ -265,6 +273,15 @@ impl SlackRows {
         match self.instance_of_row.get(c.0 as usize) {
             Some(&k) if k != u32::MAX => Some(k as usize),
             _ => None,
+        }
+    }
+
+    /// `j` was fixed to `value`: wake the instances watching it.
+    fn wake_var(&mut self, j: VarId, value: bool, queue: &mut PropQueue) {
+        let v = j.0 as usize;
+        for i in 0..self.by_var.get(v).map_or(0, Vec::len) {
+            let m = self.by_var[v][i];
+            self.wake(m, value, queue);
         }
     }
 
@@ -477,8 +494,6 @@ impl SlackRows {
         }
         self.record_implied(io);
         let end = io.trail_end();
-        let first = self.first_prop;
-        let props = first..first + self.instances.len() as u32;
         for f in 0..self.forced.len() {
             let (j, value) = self.forced[f];
             let kind = PropagationKind::Family {
@@ -488,9 +503,7 @@ impl SlackRows {
             };
             io.push(j, value, row, kind, end);
             self.stats.forcings += 1;
-            for &w in WatchIndex::run(io.watches.on_var(j), props.clone()) {
-                self.wake(w.data, value, io.queue);
-            }
+            self.wake_var(j, value, io.queue);
         }
         let slacks = self.instances[k].slacks.clone();
         for r in 0..self.raised.len() {
@@ -611,31 +624,24 @@ impl PropagatorKind for SlackRows {
         self.first_prop = first;
     }
 
-    fn register(&self, reg: &mut Registry) {
-        for (k, inst) in self.instances.iter().enumerate() {
-            let w = Watch {
-                prop: PropId(self.first_prop + k as u32),
-                data: k as u32,
-            };
-            for m in inst.watched.clone() {
-                reg.watch(
-                    self.watched[m],
-                    Watch {
-                        data: m as u32,
-                        ..w
-                    },
-                );
-            }
-        }
+    /// Nothing: the family keeps its own index ([`Self::notified_of_every_fixing`]).
+    fn register(&self, _reg: &mut Registry) {}
+
+    /// Its instances are added during the solve, each into a free PropId.
+    fn notified_of_every_fixing(&self) -> bool {
+        true
     }
 
-    fn notify(&mut self, _j: VarId, value: bool, watches: &[Watch], queue: &mut PropQueue) {
+    /// An eighth of the instances, at least 64.
+    fn spare_props(&self) -> usize {
+        (self.instances.len() / 8).max(64)
+    }
+
+    fn notify(&mut self, j: VarId, value: bool, _watches: &[Watch], queue: &mut PropQueue) {
         if self.root_mode {
             return;
         }
-        for w in watches {
-            self.wake(w.data, value, queue);
-        }
+        self.wake_var(j, value, queue);
     }
 
     /// The closure the base holds grew.

@@ -576,6 +576,13 @@ pub mod costs {
     /// Bound consistency on a learned row's slack form: α per literal and
     /// slack term, one trail or slack lookup each. Uncalibrated.
     pub const SLACK_ROWS_SCAN_ALPHA: u64 = 3;
+    /// Laying out the families' instances again: α per variable (the watch
+    /// index's offsets are cleared and summed) and per PropId laid out.
+    /// Uncalibrated.
+    pub const PROPAGATOR_LAYOUT_ALPHA: u64 = 1;
+    /// The same layout: α per watch registered and bucketed into the index.
+    /// Uncalibrated.
+    pub const PROPAGATOR_WATCH_ALPHA: u64 = 2;
     /// A slack form's literal sum at the base: α per term summed when the
     /// base is rebuilt, and per (seed change, form) pair patched. One trail
     /// or seed lookup and an add each. Uncalibrated.

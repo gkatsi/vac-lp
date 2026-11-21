@@ -12632,3 +12632,70 @@ regression suites 25/25 on both backends. No proof sweep: the propagation and
 its explanations are unchanged.
 
 **Retained.** Item 11 is removed from PERF_FINDINGS.
+
+## Slack forms need no relayout (2026-11-21) — retained
+
+PERF_FINDINGS item 10: every slack form added (one family instance per learned
+row) laid every instance of every family out again and rebuilt the whole watch
+index (`Registry::finish`, `SlackRows::register`, a `memset`), 44–52 % of
+PB07-fir09's cycles, with no charge point.
+
+**What was built.** The slack-form family keeps its own variable → watched-entry
+lists and is notified of every fixing (`notified_of_every_fixing`, as the nested
+family is), so it registers nothing in the shared index; its own forcings wake
+its instances through the same lists. A family may now ask for spare PropIds at
+layout (`spare_props`, allowed only to such families); the slack-form family
+asks for an eighth of its instances, at least 64, as the rows already had. A new
+form takes a spare slot, and the layout is redone only when the spares run out:
+20 layouts on fir09 at 10^9 ticks, against one per form before.
+The relayout has charge points now: `propagator_layout` (1 per variable and
+family PropId) and `propagator_watches` (2 per registered watch; no family
+registers any at present, so it reads 0). Propagation is unchanged.
+
+**Measured.**
+- Local, user cycles on CPU 2, same bounds and trajectory as beb1b2bb:
+
+  | instance | `--slack-literals` | without |
+  |---|---|---|
+  | fir09 | 19.3·10^9 → 8.9·10^9 | 41.6·10^9 → 15.7·10^9 |
+  | PB06-cc | 263·10^6 → 201·10^6 | 160·10^6 → 138·10^6 |
+
+  fir09's ticks rise by 0.03 % (1 077 327 170 → 1 077 607 218), the new charges.
+- Corpus grid (923 PB25 and MaxSAT 2024 instances, 3·10^10 ticks,
+  `epyc-9754`, against beb1b2bb; run `layout-20261121-230339-beb1b2bb-dirty`,
+  `experiments/2026-11-21-layout`):
+
+  | | `--slack-literals` | without |
+  |---|---|---|
+  | bound up / down / equal | 22 / 6 / 895 (z = 3.02) | 8 / 6 / 909 (z = 0.53) |
+  | ticks, geometric mean | ×1.006 | ×1.006 |
+  | wall, geometric mean (> 0.05 s) / total | ×0.943 / ×0.891 | ×0.958 / ×0.909 |
+  | stop reasons | unchanged | unchanged |
+
+  The largest gains: KE_680_004 and mul_8_13 ×0.46–0.47, fir09 ×0.49–0.52,
+  n3div36 ×0.36 (without literals). The bounds move only through ticks: the
+  added layout ticks change which steps retraction prefers to a replay. With
+  the two new constants at 0, the three moved regression rows (ba-rdc4-fibo
+  dyadic; n3div36 and problem.lp `--upper-bound 148000` rational) reproduce
+  their old bounds; all three moved up and are VeriPB-verified and re-pinned.
+- Calibration (`vac-calibrate`, 13 instances, 10^9 ticks, `epyc-9754`; run
+  `layout-calibrate-20261121-232055-beb1b2bb-dirty`): ns/tick per instance
+  3.19–8.45 with literals, 2.80–7.41 without (2.65× both; 2.42× and 2.44×
+  before), inside the 3× band, so no constant is re-priced.
+  `propagator_layout` runs at 0.06–2.9 ns/tick, 0.1–0.7× each instance's
+  average, and at most 2 ms a solve; 1 is the smallest integer price.
+  `SLACK_ROWS_BASE_ALPHA` (2) fits 1.7–8 ns per term where the split is
+  identified, about 0.5–1.2 ticks; `slack_rows_base_patch` fits 7–60 ns per
+  item, but 120–260 ns on KE_680_004 and KE_610_007 (about 0.3 % of their
+  time). Left as they are.
+  The first submission of this job lost every run to a vac-calibrate segfault
+  about 1 s in, on a node where runsolver reported `running on 0 cores` and
+  `sched_setaffinity failed`; the resubmission ran on the same node, with the
+  same report, and succeeded. Cause not found.
+
+Acceptance: lint and tests on both backends; debug soak `--flags=--slack-literals`
+600 s, dyadic seed 65 (176 518 runs), rational seed 66 (183 616), clean;
+regression 25/25 on both backends after the re-pin; `oracle_smoke.sh` 8/8.
+
+**Retained.** The relayout part of PERF_FINDINGS item 10 is removed; the
+known-row hashing remains.
