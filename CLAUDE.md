@@ -313,7 +313,8 @@ solver.solve();                    // continues from prior bound
 The model-building calls are fallible: `add_variable`, `add_constraint`,
 `modify_constraint`, `decompose_slack`, and `try_set_upper_bound` (and
 `ModelBuilder::add_constraint`) return `Result<_, MisuseError>`, reporting a
-violated precondition — a repeated or unknown variable, an unknown or
+violated precondition — a repeated or unknown variable, a column a solve
+added, an unknown or
 non-modifiable constraint, a non-decomposable row, a relaxed upper bound, or a
 negative-objective column added after reduced-cost fixing — rather than
 silently corrupting the model or panicking. Over the C++ bridge these surface as

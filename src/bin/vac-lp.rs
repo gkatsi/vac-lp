@@ -51,6 +51,10 @@
 //!                          nothing (a combination of rows the LP implies)
 //!   --cut-minimize <when>  In cutting-plane analysis, minimize a resolvent that
 //!                          is a clause: off, final (the last one), or step (each)
+//!   --slack-literals       In cutting-plane analysis, replace a slack term under a
+//!                          virtual bound by a literal on the slack, added as a column
+//!   --persistent-chain-blocks  With --slack-literals, keep a blocked chain of
+//!                          literals blocked for the rest of the solve (experimental)
 //!   --learned-rows-first   Propagate learned rows before the model's rows (by
 //!                          default they follow them, except the row just learned)
 //!   --fixpoint-nesting <p> Also detect exact nestings at fixpoints above the root,
@@ -64,6 +68,7 @@
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
 //!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
+//!   --test-columns <n>     Test: add up to n slack-threshold columns during the run (cut modes)
 //!   --no-verify-dual       Disable dual verification (default)
 //!   --output-format <fmt>  text (default) or json
 //!   --trace <path>         Write Perfetto trace to <path>
@@ -402,7 +407,9 @@ fn write_reformulated_lp(solver: &Solver, out: &mut impl std::io::Write) -> std:
 /// bounds. Every column is declared binary. Without an upper bound the
 /// closure holds only bound-consistency inferences, so the integer optimum is
 /// unchanged. With `user_cuts`, the learned rows go in a `User Cuts`
-/// section instead of `Subject To`. Returns (model rows, learned rows
+/// section instead of `Subject To`, except the rows defining a column a solve
+/// added, which are part of the model and stay in `Subject To` (and are
+/// written whatever `tight_cuts_only` says). Returns (model rows, learned rows
 /// written, live learned rows, fixed columns).
 fn write_mip(
     solver: &Solver,
@@ -463,11 +470,20 @@ fn write_mip(
         write_row(out, format!("c{}", c.0), c)?;
         rows += 1;
     }
-    // A learned row with a zero multiplier contributes nothing to the bound.
+    // The rows defining a column a solve added are part of the model: without
+    // them the column is free. They go with the model rows, whatever their
+    // multiplier.
     let live = solver.live_learned_rows();
-    let learned: Vec<_> = live
+    let (definitions, cuts): (Vec<_>, Vec<_>) = live
         .iter()
         .copied()
+        .partition(|&c| solver.defined_column(c).is_some());
+    for &c in &definitions {
+        write_row(out, format!("l{}", c.0), c)?;
+    }
+    // A learned row with a zero multiplier contributes nothing to the bound.
+    let learned: Vec<_> = cuts
+        .into_iter()
         .filter(|&c| !tight_cuts_only || solver.dual_multiplier(c) != Rational::from(0))
         .collect();
     if user_cuts && !learned.is_empty() {
@@ -497,7 +513,7 @@ fn write_mip(
         writeln!(out, " x{j}")?;
     }
     writeln!(out, "End")?;
-    Ok((rows, learned.len(), live.len(), fixed))
+    Ok((rows, definitions.len() + learned.len(), live.len(), fixed))
 }
 
 /// Write the final dual: one `c<public id> <multiplier>` line per row (box
@@ -645,6 +661,9 @@ fn main() {
     let mut table_bitsets = true;
     let mut theta_buckets = true;
     let mut fold_min: Option<usize> = None;
+    let mut test_columns: u32 = 0;
+    let mut slack_literals = false;
+    let mut persistent_chain_blocks = false;
     let mut queue_seed: Option<u64> = Some(vac_lp::vac::DEFAULT_QUEUE_SEED);
     let mut queue_random_pick = false;
     let mut queue_adaptive = false;
@@ -760,6 +779,16 @@ fn main() {
             "--verify-dual" => {
                 verify_dual_each_iteration = true;
             }
+            "--test-columns" => {
+                i += 1;
+                match args.get(i).map(|a| a.parse::<u32>()) {
+                    Some(Ok(n)) => test_columns = n,
+                    _ => {
+                        eprintln!("error: --test-columns requires a count");
+                        process::exit(1);
+                    }
+                }
+            }
             "--no-verify-dual" => {
                 verify_dual_each_iteration = false;
             }
@@ -813,6 +842,8 @@ fn main() {
             }
             "--learn-cuts" => cut_mode = vac_lp::cuts::CutMode::Restart,
             "--no-linear-cuts" => linear_cuts = false,
+            "--slack-literals" => slack_literals = true,
+            "--persistent-chain-blocks" => persistent_chain_blocks = true,
             "--cut-minimize" => {
                 i += 1;
                 let Some(when) = args.get(i).and_then(|m| m.parse().ok()) else {
@@ -1378,6 +1409,12 @@ fn main() {
                 "  --cut-minimize <when> In cutting-plane analysis, minimize a clausal resolvent: off, final (the last), or step (each)"
             );
             eprintln!(
+                "  --slack-literals      In cutting-plane analysis, replace a slack term under a virtual bound by a literal on the slack"
+            );
+            eprintln!(
+                "  --persistent-chain-blocks  With --slack-literals, keep a blocked chain of literals blocked for the rest of the solve (experimental)"
+            );
+            eprintln!(
                 "  --learned-rows-first  Propagate learned rows before the model's rows (by default they follow them, except the row just learned)"
             );
             eprintln!(
@@ -1410,6 +1447,9 @@ fn main() {
                 "  --verify-dual         Verify the dual after every iteration (needs --pure-lp)"
             );
             eprintln!("  --no-verify-dual      Disable dual verification (default)");
+            eprintln!(
+                "  --test-columns <n>    Test: add up to n slack-threshold columns during the run (cut modes)"
+            );
             eprintln!("  --output-format <fmt> text (default) or json");
             eprintln!("  -q, --quiet           Only output the bound value");
             eprintln!("  --verb                Print one line per VAC/F0IC iteration");
@@ -1637,6 +1677,9 @@ fn main() {
     // Build solver from model.
     let mut solver = Solver::from_model_with_budget(model, tick_budget);
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
+    solver.set_test_columns(test_columns);
+    solver.set_slack_literals(slack_literals);
+    solver.set_persistent_chain_blocks(persistent_chain_blocks);
     solver.set_pure_lp(pure_lp);
     solver.set_knapsack_propagation(knapsack_propagation);
     solver.set_cut_mode(cut_mode);
@@ -1993,11 +2036,37 @@ fn main() {
                 if stats.learned_rows > 0 {
                     println!("Learned rows: {}", stats.learned_rows);
                 }
+                if stats.literal_family_blocks > 0 {
+                    println!("Literal chains blocked: {}", stats.literal_family_blocks);
+                }
+                if stats.learning_stalls > 0 {
+                    println!("Learning stalls: {}", stats.learning_stalls);
+                }
+                if stats.columns_added > 0 {
+                    println!("Columns added: {}", stats.columns_added);
+                }
+                if stats.cut_unresolved > 0 || stats.cut_literal_substitutions > 0 {
+                    println!(
+                        "Cut reasons: {} unresolved ({} under a virtual bound), {} slack terms replaced by literals",
+                        stats.cut_unresolved,
+                        stats.cut_unresolved_virtual,
+                        stats.cut_literal_substitutions
+                    );
+                    if stats.cut_slack_expansions + stats.cut_slack_reductions > 0 {
+                        println!(
+                            "Cut reasons: {} slack terms replaced by their definitions, {} cancelled with the reasons of their bounds",
+                            stats.cut_slack_expansions, stats.cut_slack_reductions
+                        );
+                    }
+                }
+                if stats.columns_added > 0 && stats.cut_literal_substitutions > 0 {
+                    println!("Slack literals: {} ordering rows", stats.ordering_rows);
+                }
                 let s = &stats.slack_rows;
                 if s.rows > 0 {
                     println!(
-                        "Slack forms: rows={} violated={} conflicts={} forcings={} slack_bounds={}",
-                        s.rows, s.violated, s.conflicts, s.forcings, s.bounds
+                        "Slack forms: rows={} violated={} conflicts={} forcings={} slack_bounds={} implied={}",
+                        s.rows, s.violated, s.conflicts, s.forcings, s.bounds, s.implied
                     );
                 }
                 let r = &stats.retract;
@@ -2241,6 +2310,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         ),
         format!("\"vac_iterations\":{}", ctx.stats.conflict_analyses),
         format!("\"learned_rows\":{}", ctx.stats.learned_rows),
+        format!("\"columns_added\":{}", ctx.stats.columns_added),
         format!("\"learned_kinds\":{:?}", ctx.stats.learned_kinds),
         format!("\"learned_shapes\":{:?}", ctx.stats.learned_shapes),
         format!(
@@ -2248,12 +2318,13 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.learned_shape_literals
         ),
         format!(
-            "\"slack_rows\":[{},{},{},{},{}]",
+            "\"slack_rows\":[{},{},{},{},{},{}]",
             ctx.stats.slack_rows.rows,
             ctx.stats.slack_rows.violated,
             ctx.stats.slack_rows.conflicts,
             ctx.stats.slack_rows.forcings,
-            ctx.stats.slack_rows.bounds
+            ctx.stats.slack_rows.bounds,
+            ctx.stats.slack_rows.implied
         ),
         {
             let r = &ctx.stats.retract;
@@ -2328,6 +2399,27 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.cut_minimized_literals
         ),
         format!("\"cut_lost_conflicts\":{}", ctx.stats.cut_lost_conflicts),
+        format!("\"cut_unresolved\":{}", ctx.stats.cut_unresolved),
+        format!("\"learning_stalls\":{}", ctx.stats.learning_stalls),
+        format!(
+            "\"literal_family_blocks\":{}",
+            ctx.stats.literal_family_blocks
+        ),
+        format!(
+            "\"cut_unresolved_virtual\":{}",
+            ctx.stats.cut_unresolved_virtual
+        ),
+        format!(
+            "\"cut_unresolved_causes\":{:?}",
+            ctx.stats.cut_unresolved_causes
+        ),
+        format!(
+            "\"cut_literal_substitutions\":{},\"cut_slack_expansions\":{},\"cut_slack_reductions\":{}",
+            ctx.stats.cut_literal_substitutions,
+            ctx.stats.cut_slack_expansions,
+            ctx.stats.cut_slack_reductions
+        ),
+        format!("\"ordering_rows\":{}", ctx.stats.ordering_rows),
         format!(
             "\"cut_explained_prepared\":{}",
             ctx.stats.cut_explained_prepared

@@ -1380,10 +1380,8 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   resolved through that row. A tuple on the trail whose cause comes before its
   own position is read the same way. A value removed for lack of support
   (`DERIVED_SUPPORT`) is then implied by its member row alone and is resolved
-  like a bound propagation; the cover explanation serves LP analysis only. A
-  slack is also substituted at a position when its row holds a tuple that the
-  variable there makes an implicit zero, since that zero tightens the slack's
-  range too. The table shares its tuple index with the analysis
+  like a bound propagation; the cover explanation serves LP analysis only.
+  The table shares its tuple index with the analysis
   (`PropagatorKind::implicit_zeros`) rather than copying it.
 - A row's slack `s = a·x − b` is an integer variable in `[0, U]`,
   `U = Σ max(a, 0) − b` (§9.6). A `<=` side reads an upper bound on it: the
@@ -1401,9 +1399,18 @@ pseudo-Boolean solvers (`src/cuts.rs`):
   `r·(U − max) <= (p − r)·max` for a remainder `r` and the most `max` the
   slack could be, and rounded up by the division otherwise. Unlike a literal's,
   neither choice is free when the trail bounds the slack strictly inside its
-  range, and either can leave the divided reason no longer forcing its pivot;
-  that entry is then left unresolved, the resolvent unchanged, and the walk
-  goes on. Saturation reads a
+  range, and either can leave the divided reason no longer forcing its pivot.
+  With `--slack-literals` such a reason is prepared once more, each term the
+  division would weaken going through its bound's source: a term under a
+  virtual bound is replaced by a literal, a term under a bound on the trail
+  is cancelled with that bound's source, prepared with the slack as
+  pivot so that the slack has coefficient 1: the slack's definition when the
+  slack's own row recorded the bound (§9.6), the learned row's slack form
+  when a family pushed it. An entry that still fails is left unresolved, the
+  resolvent unchanged, and the walk goes on. Analysis reads a slack's range
+  on the trail only, never the bound its row's literals imply at a past
+  position.
+  Saturation reads a
   negative slack coefficient `g` as `|g|·(U − s)`, so it caps it at the degree
   as it caps a negated literal.
 
@@ -1413,6 +1420,22 @@ the box does not satisfy it outright. Its slack form is kept for propagation
 (§9.6); the row is that form with each slack substituted out, saturated and
 divided by the gcd again. It is a row every integer solution satisfies, so the bound can
 pass the LP optimum, as bound-consistency forcing already does.
+
+A result can be violated only through an upper bound on a slack: its
+allowance (`s ≤ u`, a θ-dependent virtual bound with no reason), or a bound
+pushed onto the slack on the trail, which bounds unassigned variables jointly.
+The learned row, its slacks substituted out, is then satisfied by the
+assignment, and propagation finds the same conflict again. With
+`--slack-literals`, once a learned row has left the trail satisfying it, and
+until the next EPT step, each later analysis states those bounds through
+literals before it is kept: a term `c·s` (`c > 0`) whose bound the
+violation needs is replaced, at the least threshold `t` with which the
+resolvent is still violated, by `c(t−1) + c(U−t+1)·[s ≥ t]`, derived from the
+slack's definition and the literal's row `s ≤ (t−1) + (U−t+1)·[s ≥ t]`. The
+literal is false on the trail, so the row is violated on literals alone. Terms
+are kept when `t` exceeds the slack's range or the literal would be true.
+Outside this state slack terms stay, since a learned row's slack form
+propagates bounds onto other rows' slacks.
 
 A result whose derivation rounds nothing (no division leaves a remainder on the
 degree, no saturation lowers a coefficient, and no learned row is resolved) is
@@ -1497,9 +1520,20 @@ more instances end below the LP optimum.
 The slack `s_i = a_i·x − b_i` of an inequality row is a non-negative integer
 variable of propagation and conflict analysis (`src/slack_rows.rs`). Its upper
 bound is the tightest of the bound its row implies through its literals
-(`lhs_max − residual`, never stored), its `<=`-side allowance `u_i` inside the
-theta level (§9.4), and a bound on the trail; its lower bound is the larger of
-0, the implied one and a bound on the trail. Slack bounds share the trail's
+(`lhs_max − residual`), its `<=`-side allowance `u_i` inside the theta level
+(§9.4), and a bound on the trail; its lower bound is the larger of 0, the
+implied one and a bound on the trail. The implied bound is not maintained: a
+slack form that reads it tighter than the trail's, before it reports a
+conflict or a deduction, records it on the trail with row `i` as its reason.
+That entry wakes nothing (every reader already takes the tighter of the two)
+and can never make row `i` itself propagate, but it gives cutting-planes
+analysis a source to cancel the term through: row `i`'s definition. With `--slack-literals` a row has
+no allowance while a literal `ℓ = [s_i ≥ t]`, `t > u_i`, has its defining row
+`s_i − t·ℓ ≥ 0` blocked: analysis explains `s_i ≤ u_i` by `ℓ` false, and with
+that row blocked nothing reports `ℓ` true against it. A blocked row has no
+allowance either: it propagates nothing, so nothing reports a trail bound
+`s_i ≥ u_i + 1` against `s_i ≤ u_i`, and analysis would read a bound the trail
+contradicts. Slack bounds share the trail's
 chronology with literals: a slack may be bounded several times, and truncation
 restores the bound each entry replaced. Bound consistency on row `i` reads
 them: the `>=` side tests `a·x >= b + lb_i`, the `<=` side
@@ -1519,7 +1553,11 @@ a slack's lower bound `s_t >= ⌈(r − (max R − g_t·ub_t)) / g_t⌉` (`g_t >
 or lowers its upper bound (`g_t < 0`) when that beats its current one. It
 wakes on the literals of `R` and of each slack's row, and on a bound raised on
 one of its slacks; it does not run in the root closure, where `R` deduces
-nothing `S` does not.
+nothing `S` does not. As for a row, the literals' part of `max R` is kept
+incrementally: summed at the base (the root closure and the seeds), patched
+for each seed that changes, and moved by each fixing during a pass. A run then
+reads only the slack terms, and reads the literals only when `max R − r` is
+below the largest `|c_j|`, the only case where one can be forced.
 
 Its explanation is the combination `d·S − Σ g_i·row_i` over the slacks read at
 an explicit bound (the allowance, a trail bound, or the lower bound 0 when the

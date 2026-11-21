@@ -4,7 +4,7 @@ Status, 11 November 2026: stage A measured; the clause family is built with
 both sides (stages B and C merged, see "Stages"), behind `--watched-clauses`,
 default off. Branch `watched-propagation`. This document records what the
 literature proposes, what carries over, how it meets the slack-variable design
-(`SLACK_VARIABLES_PLAN.md`), and the stages. `PERF_FINDINGS.md` §8 and
+(ALGORITHM.md §9.5–9.6), and the stages. `PERF_FINDINGS.md` §8 and
 `NOTEBOOK.md`, "Row loads and forcing scans by row kind", hold the
 measurements that motivate it; `NOTEBOOK.md`, "Watched clauses", holds the
 results.
@@ -143,13 +143,12 @@ So:
 
 ## Interaction with slack variables
 
-`SLACK_VARIABLES_PLAN.md` makes the slack `s_i = a_i·x − b_i` of an inequality
+The slack-variable design (ALGORITHM.md §9.6) makes the slack `s_i = a_i·x − b_i` of an inequality
 an integer variable of propagation with bounds from three sources: implied by
 row `i`'s literals, the allowance of the `≤` side inside a θ level, and bounds
-pushed on the trail by a learned row. Stages A–D are in the solver. Stage F
-(division that keeps the reason forcing) is planned; its text is an uncommitted
-edit in the `integer-variables` worktree, which is otherwise an ancestor of
-main.
+pushed on the trail by a learned row. Stage F of that design (division that
+keeps the reason forcing) was later built as the reduction of ALGORITHM.md §9.5
+(`NOTEBOOK.md`, "The slack-variables plan, closed").
 
 **Stage F does not depend on the propagation scheme.** The reduction works on
 reason rows in conflict analysis, scanned at the reason's cutoff; it reads no

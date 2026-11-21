@@ -127,6 +127,20 @@ impl Trail {
         }
     }
 
+    /// Make room for variables up to `num_vars` (columns added during a
+    /// run), all off the trail.
+    pub fn grow_vars(&mut self, num_vars: usize) {
+        assert!(
+            num_vars < BOUND_TAG as usize,
+            "too many variables for the trail"
+        );
+        if num_vars > self.position.len() {
+            self.position.resize(num_vars, NOT_ON_TRAIL);
+            self.assigned.resize(num_vars, UNASSIGNED);
+            self.reason.resize(num_vars, Reason::Virtual);
+        }
+    }
+
     // ── Encoding helpers ──────────────────────────────────────────────────
 
     /// Encode `(var, value)` as a literal integer.
@@ -434,6 +448,61 @@ impl Trail {
             }
         }
         value
+    }
+
+    /// The last bound pushed on row `row`'s slack on that side before trail
+    /// position `end`, with its reason. O(slack bounds pushed).
+    pub fn slack_bound_entry_before(
+        &self,
+        row: ConstraintId,
+        lower: bool,
+        end: usize,
+    ) -> Option<(i64, &Reason)> {
+        self.bounds
+            .iter()
+            .rev()
+            .find(|x| (x.pos as usize) < end && x.bound.row == row && x.bound.lower == lower)
+            .map(|x| (x.bound.value, &x.reason))
+    }
+
+    /// The lower (`lower`) or upper bound on row `row`'s slack before trail
+    /// position `end`, leaving out the bounds the row itself put there (what
+    /// its literals imply, [`Self::is_implied_bound`]). O(slack bounds
+    /// pushed).
+    pub fn slack_bound_before_from_others(
+        &self,
+        row: ConstraintId,
+        lower: bool,
+        end: usize,
+    ) -> i64 {
+        self.bounds
+            .iter()
+            .rev()
+            .find(|x| {
+                (x.pos as usize) < end
+                    && x.bound.row == row
+                    && x.bound.lower == lower
+                    && !Self::is_implied(x)
+            })
+            .map_or(if lower { 0 } else { NO_SLACK_BOUND }, |x| x.bound.value)
+    }
+
+    /// Whether the slack bound at trail position `pos` is one the literals of
+    /// the slack's own row imply, with that row as its reason.
+    pub fn is_implied_bound(&self, pos: usize) -> bool {
+        let code = self.literals[pos];
+        code >= BOUND_TAG && Self::is_implied(&self.bounds[(code - BOUND_TAG) as usize])
+    }
+
+    fn is_implied(x: &BoundEntry) -> bool {
+        matches!(
+            x.reason,
+            Reason::Propagated {
+                constraint,
+                kind: PropagationKind::Bound,
+                ..
+            } if constraint == x.bound.row
+        )
     }
 
     /// Whether any slack bound is on the trail.

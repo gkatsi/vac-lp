@@ -466,3 +466,26 @@ fn cmp_products_orders_values_that_align_outside_i128() {
         std::cmp::Ordering::Equal
     );
 }
+
+/// A precision beyond what the `i64` base holds is capped, not overflowed:
+/// the quotient is as precise as the base allows, and on the right side of
+/// the exact one.
+#[test]
+fn rounded_division_takes_any_precision() {
+    let (one, three) = (Dyadic::from_int(1), Dyadic::from_int(3));
+    let third = Rational::new(1, 3);
+    for bits in [
+        61,
+        62,
+        63,
+        200,
+        i32::MAX as u32,
+        i32::MAX as u32 + 1,
+        u32::MAX,
+    ] {
+        let down = one.checked_div_toward_zero(three, bits).unwrap();
+        let up = one.checked_div_away_from_zero(three, bits).unwrap();
+        assert!(down.to_rational().unwrap() < third, "{bits}");
+        assert!(up.to_rational().unwrap() > third, "{bits}");
+    }
+}

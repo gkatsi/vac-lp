@@ -11686,6 +11686,107 @@ lazily, through `explain()` at sweep time, rather than recorded eagerly.
 Abandoned sweeps have no backoff. The tick differences on WCSP fallbacks are
 unexplained. `clause_begin_kept_pass` is uncharged.
 
+## Slack terms that division cannot handle, by corpus (2026-11-16)
+
+Stage M of `SLACK_VARIABLES_PLAN.md`. Counters only (uncommitted probe,
+`experiments/2026-11-16-slack-probe/probe.diff`), b5f899b7, `--cut-mode
+always`, 3·10^10 ticks, cluster run `slackprobe-20261116-212515`: PB25 (413),
+MaxSAT 2024 (510) and the 147 WCSP instances of the 345-instance sample. All
+1070 runs finished (1053 converged, 13 at the budget, 4 infeasible); 267
+ran no integer analysis. `analyze.py` in the same directory prints the tables.
+
+**Entries left unresolved.** Almost all at one site: the reason, divided, no
+longer forces its pivot (`prepare_reason`). The resolvent reading a tighter
+bound than the entry fired once in the whole run, and an explanation that
+loses the conflict never. A slack bound as the pivot is 172 of 122,295.
+
+| corpus | analyses | with an unresolved entry | entries | reason reads a virtual bound | all bounds have a reason |
+|---|---:|---:|---:|---:|---:|
+| MaxSAT 2024 | 262,584 | 39,902 (15 %) | 76,532 | 65,434 | 11,098 |
+| PB25 | 213,748 | 3,805 (1.8 %) | 42,285 | 42,003 | 282 |
+| Auction | 36,954 | 1,801 (4.9 %) | 2,067 | 1,352 | 715 |
+| SPOT5 | 4,467 | 220 | 265 | 121 | 144 |
+| AMaze | 1,725 | 247 | 497 | 469 | 28 |
+| Grid | 5,891 | 388 | 389 | 8 | 381 |
+| DBN | 7,478 | 247 | 260 | 21 | 239 |
+
+A virtual bound is the `≤`-side bound `s ≤ ⌈θ/p⌉ − 1` of a θ level, which
+has no reason. Grid and DBN are the exception, not the rule: on PB25 and
+MaxSAT the bound is virtual in 99 % and 85 % of the entries. 97 % of the
+analyses with an unresolved entry still learn a row. The entries are
+concentrated: five instances hold 93 % of MaxSAT's virtual ones (one
+`judgment-aggregation` instance 57,442 of 65,434) and 90 % of PB25's
+(`opm2-z7-s2` 20,283, `BA_RDC4 fibo_10` 14,151).
+
+**Literals a virtual bound would need.** Distinct (slack, bound) pairs among
+slack terms whose division is not free: 2,413 on MaxSAT over 79 instances
+(median 15, most 249 on 127 slacks), 1,809 on PB25 over 62 (median 14, most
+150), 817 on Auction over 71 (most 108), under 50 in every other family. The
+instance with 57,442 unresolved entries needs 2 literals. So one column and two
+rows per pair would add at most a few hundred of each to an instance. Counted
+on today's trajectory; rows that contain such literals would change it.
+
+**Slack forms** (learned rows that read a slack bound and are propagated with
+their slack terms): 45 % of learned rows on MaxSAT and PB25, 28 % on Auction,
+14 % on Grid. Bound with forms against a build that keeps only the
+substituted row (`VAC_PROBE_NO_FORMS`), higher / lower: MaxSAT 131 / 12 (mean
++1.0 %), PB25 89 / 36 (+2.1 %), Auction 72 / 19 (+2.5 %), SPOT5 7 / 2
+(+1.9 %), Grid 6 / 4 (+6.5 %), DBN 9 / 1 (+0.05 %), AMaze 3 / 2, Pedigree
+0 / 1. So a learned row the trail does not violate once substituted costs
+most, per instance, on Auction and PB25, and on the most instances on MaxSAT.
+
+**Watches.** The forms watch every literal of their slacks' rows: 24.8 M
+watched variables for 62,420 forms on PB25 (about 400 a form), 5.9 M for
+92,829 on MaxSAT. Their slacks are 31,466 and 35,921 distinct rows, which is
+what two watch lists per slack would hold. A form's run found an implied
+bound of one of its slacks moved once in 14 runs on PB25 and once in 8 on
+MaxSAT (a lower estimate of the trail entries their rows would push, since it
+sees a move only when a form runs).
+
+## Columns added during a run (2026-11-16) — stage V0, retained
+
+Stage V0 of docs/SLACK_VARIABLES_PLAN.md: a run can add a 0/1 column with
+objective 0, and rows over it, and go on. The analysis that adds a column
+adds it to the model state at once (matrix, reduced costs, direction and
+analysis buffers, propagators) and ends its pass; there the loop's
+per-column state (trail, closure, rc-fixing scan, root cache) takes it in,
+so every per-column vector of the loop has one length outside that window,
+and nothing reads the column inside it. A first version grew the loop's
+state at the start of the next pass and made the trail's readers tolerate a
+column past their end; review found a reader it had missed
+(`RcFixScan::new`, after a level that ended before the next pass). The dual
+snapshots that restarts and perturbation restore are given the new columns
+with reduced cost 0, which their rows' multipliers of 0 make exact. After the
+run the solver takes the columns into its model, tells a proof tracer of each
+(`ProofTracer::variable_added`) before the first row that mentions it, and
+sets each in the incumbent to the value its definition forces. The defining
+rows are learned rows stated by their `red` line.
+
+Tested through `--test-columns <n>` (*Tooling*), which adds `[s_e ≥ ⌈U/2⌉]`
+for the conflicting model row after a learned row, used by nothing:
+
+- VeriPB accepts the proofs on `pb06-30-30-4.5` and `n3div36`
+  (`--cut-mode always`, up to 200 columns), and 78885 proofs of random LPs
+  (6599 with columns) under eight cut configurations, three of them with an
+  upper bound and perturbation
+  (`experiments/2026-11-16-test-columns/proof_fuzz.py`).
+- `random_debug.py --flags "--test-columns 6"`, both backends, about 2100
+  instances, clean; again with `--cut-mode always` added to every
+  configuration, which puts columns under the upper-bound and perturbation
+  configurations, clean.
+- With the hook off, bounds and ticks equal `main`'s on three instances in two
+  modes, and `regression.sh` passes 25/25.
+
+Two bugs on `main` turned up on the way. A logged solution (`soli`) was
+rejected once the proof held a slack's binary definition, since it left the
+slack bits unassigned; the line now gives each bit its value at the solution
+(fixed here, with a test). And with `--upper-bound` and a negative objective
+coefficient, `emit_prooflog`'s debug assertion `eff_obj <= obj` fails
+(release builds skip it), with or without cuts; not fixed here.
+
+`ADD_COLUMN_ALPHA` and `GROW_COLUMN_ALPHA` (16 each) are uncalibrated: no
+default run adds a column.
+
 ## False alarms of the table closure check (2026-11-17) — check corrected
 
 `random_debug.py --tables` failed the debug closure check in `closure.rs` on
@@ -11788,6 +11889,8 @@ check): 0 failures in 71003 LP and 70566 clausal runs; with `--tables`,
 inside a single run, where the stall limit does not reach (OPEN_THREADS.md,
 "Endless learning in `--cut-mode always` on table models").
 
+
+
 ## One path for domain changes (2026-11-18) — retained; deferring the enqueue walk not worth building
 
 Three pieces of code applied a fixing (linear rows, `Io::push`, the root
@@ -11827,3 +11930,1161 @@ equal to the unmodified binary on all 11.
 
 At most 2.5%, before paying for the stamp, so it is not worth building. Cut modes
 were not measured. Scripts: `experiments/2026-11-18-domain-update/`.
+
+## Linearizing slack literals (2026-11-18) — retained
+
+Each slack literal `ℓ = [s ≥ t]` now has the slack forms `s − t·ℓ ≥ 0` and
+`(U−t+1)·ℓ − s ≥ −(t−1)`, propagated on explicit bounds only, so a true literal
+under a virtual bound is a conflict rather than a contradiction nobody sees.
+Measured with `--slack-literals --cut-mode always`, 3·10^10 ticks, PB25 and MaxSAT
+2024 (923 instances), against cf93f36d (scripts and data:
+`experiments/2026-11-18-literal-linearization`):
+
+| | before | after |
+|---|---:|---:|
+| reasons unresolved under a virtual bound | 1697 | 432 |
+| reasons unresolved, all | 5554 | 5340 |
+| ticks | 9.14·10^11 | 8.88·10^11 |
+| stopped by the tick budget | 14 | 11 |
+
+Bounds: 780 equal, 64 up, 79 down (sign test z = −1.25), median change of those
+that moved −2.3·10^-5, mean +2.2·10^-3. **The change does what it was for and does
+not move the bound.** About 4900 unresolved reasons remain, none of them from a
+virtual bound: those are the larger target.
+
+Lesson: **do not read a corpus comparison's extremes as effects.** The largest
+losses (up to −10.6%) and gains (up to +24.7%) were rerun under 60 queue seeds with
+every pass varied. None differs (Mann-Whitney |z| ≤ 1.73; the largest gain, on
+`GolombRuler-a3v18-15_c18`, gives P(after beats before) = 0.507). With eight seeds,
+`network-7` seemed 6% lower; 300 seeds gave 0.490.
+
+The sweep with VeriPB (4·10^6 small models, 300278 proofs, none rejected) and the
+gain assertion found four defects, all fixed:
+
+- A literal fixed to 1 at the root kept taking shares of a step, which only cost
+  gain. Its slack is repriced before the pass.
+- Shares applied out of row order shortened a step when one literal's row (A) was
+  another priced literal's slack row.
+- A learned form read a blocked row's slack below 0, and forced what its reason,
+  read at 0, does not imply. The bound is now kept at 0.
+- A form's explanation divided exactly by a coefficient that is rarely a power of
+  2, which aborted LP analysis on the dyadic backend. It now rounds as row
+  resolution does; on a slack, so that the remainder is never positive, since a
+  positive one spends a multiplier that may be 0.
+
+## Expanding slack terms in reasons (2026-11-18) — retained
+
+Of the 5340 reasons `--slack-literals --cut-mode always` left unresolved, 432 were
+under a virtual bound. To see what stopped the rest, every failure on five
+instances (1172 entries, 22 %) was classified. All are learned rows, and every one
+with a literal pivot (1155) propagated before the division by the pivot's
+coefficient and not after it: a slack term rounded away what the pivot needed. Of
+the 1345 terms that lost strength, 73 % were bounded by the literals of the slack's
+own row, 26 % by a lower bound pushed on the trail (88 % of the terms on
+`css-refactoring_wt-londonist`), and 1 % by the virtual bound. None had a literal
+stating its bound.
+
+A term of the first kind can go: `c·s` becomes `c·(a·x − b)`, by adding `c` times
+the slack's definition. Its literals read the same bound, so the reason is as
+strong, and a literal loses nothing in the division. It is a third preparation,
+tried only when the first two leave the entry unresolved, so `--slack-literals` off
+is unchanged. Against 4dc3f4b6, same corpus and budget (923 instances; scripts and
+data: `experiments/2026-11-18-slack-expansion`):
+
+| | before | after |
+|---|---:|---:|
+| reasons unresolved | 5340 | 1265 |
+| under a virtual bound | 432 | 348 |
+| instances with any | 120 | 92 |
+| slack terms expanded | 0 | 2928 |
+| learned rows | 359066 | 355304 |
+| ticks | 8.88·10^11 | 8.80·10^11 |
+| stopped by the tick budget | 11 | 10 |
+
+Bounds: 832 equal, 42 up, 49 down (sign test z = −0.73), mean relative change
++1.1·10^-4. **Three quarters of the unresolved entries go, at no cost in ticks, and
+the bound does not move**, as with the linearization. The extremes (+10.9 %, −5.0 %)
+were not rerun under queue seeds. The sweep with VeriPB (4·10^6 small models, 300255
+proofs, 123585 expansions) rejected none; its one failure is the budget spent in a
+later solve by rational seed 112 #67132, as before the change.
+
+What is left has not been reclassified. `css-refactoring` now has the most (401),
+and terms under a pushed bound are not touched by this change.
+
+## Literal forms ahead of the model's rows (2026-11-18) — retained
+
+With learned rows running after the model's rows, the forms that state what a
+slack literal means ran late too. A row then went on propagating under a virtual
+bound that a literal fixed true already contradicted, and integer analysis could
+not resolve what it propagated: of 94 such failures classified on 12 instances,
+78 had the literal fixed true. The forms acting only on explicit bounds now run
+at the first queue level.
+
+`--slack-literals --cut-mode always`, 3·10^10 ticks, PB25 and MaxSAT 2024 (923
+instances), against 96300abb (`experiments/2026-11-18-literal-form-order`):
+
+| | before | after |
+|---|---:|---:|
+| reasons unresolved | 1265 | 1918 |
+| under a virtual bound | 348 | 4 |
+| slack terms expanded | 2928 | 2303 |
+| learned rows | 355304 | 357759 |
+| ticks | 8.80·10^11 | 8.49·10^11 |
+| stopped by the tick budget | 10 | 10 |
+
+Bounds: 791 equal, 72 up, 60 down (sign test z = 1.04). The virtual-bound failures
+are gone, and the total rises: a 12-instance sample had suggested a fall (458 to
+368), the corpus does not. The rise is in terms under a pushed bound. VeriPB
+accepted all 300277 proofs of the sweep; two runs spent their budget in a later
+solve (dyadic seed 110 #75285, rational seed 119 #41767), not diagnosed.
+
+## Cancelling slack terms with the reasons of their bounds (2026-11-18) — retained
+
+Of 454 unresolved entries classified on 12 instances, each had exactly one term
+the division weakened, and 79 % of them had a lower bound pushed by a learned
+row's slack form. `reduce_slack_terms` is a fourth preparation of such a reason
+(stage F2 of `SLACK_VARIABLES_PLAN.md`): the reason `Q` of the bound is prepared
+with the slack as its pivot, which gives it coefficient 1, and `c` times it is
+added for the term `c·ŝ`. Terms `Q` brings are treated the same way, to depth 8,
+at most 64 cancellations and 4096 literals per reason; none of these limits was
+varied.
+
+`--slack-literals --cut-mode always`, 3·10^10 ticks, 923 instances
+(`experiments/2026-11-18-slack-reduction`, job 3426251; the middle column is the
+run of the previous entry):
+
+| | 96300abb | forms first | + reduction |
+|---|---:|---:|---:|
+| reasons unresolved | 1265 | 1918 | 69 |
+| under a virtual bound | 348 | 4 | 10 |
+| instances with any | 92 | 93 | 21 |
+| terms cancelled | 0 | 0 | 1109 |
+| ticks | 8.80·10^11 | 8.49·10^11 | 8.55·10^11 |
+| stopped by the tick budget | 10 | 10 | 11 |
+| learning stopped by the guard | 17 | 15 | 15 |
+
+Bounds against forms first: 835 equal, 49 up, 39 down (z = 1.07). Against
+96300abb: 785 equal, 76 up, 62 down (z = 1.19). On a 12-instance sample more went
+down than up (6 to 3); the corpus does not bear that out. No queue seeds were run,
+so the largest single changes (−14.7 %, +7.8 %) are not read as effects. Time
+against 96300abb, same job, 202 instances of at least 1 s: geometric mean ratio
+0.88, median 0.93, total 3149 s to 2808 s. A few instances cost far more ticks (5×
+on `PB25-Charlotte-06-2_c24`, 3.8× on a `dalculus` instance).
+
+Proofs: 300592 checked in the sweep, none rejected, none left unchecked, with
+161541 reductions. One budget spent in a later solve (rational seed 119 #41767).
+The sweep's solves stopped by the learning guard fell from 89 to 7.
+
+The 69 entries left have not been classified, so F2's acceptance criterion is not
+yet shown to hold.
+
+## Integer learning against main (2026-11-18)
+
+Branch at 96300abb against `main` at 90b519bd, 923 instances, 3·10^10 ticks, one
+node type, all configurations of an instance in one job
+(`experiments/2026-11-18-learning-vs-main`, job 3423692; before the two entries
+above).
+
+| | same | up | down | z | time ratio, geometric mean (≥ 1 s) |
+|---|---:|---:|---:|---:|---:|
+| no learning, branch vs main | 923 | 0 | 0 | 0 | 0.97 |
+| `always`, branch vs main | 801 | 66 | 56 | 0.91 | 0.90 |
+| `always` + literals vs main `always` | 777 | 69 | 77 | −0.66 | 1.07 |
+| literals vs none, on the branch | 785 | 63 | 75 | −1.02 | 1.19 |
+
+Literals do not yet pay on these corpora: 16 % more ticks than learning without
+them and no bound gain. Learning against no learning raises 404 bounds and lowers
+127, and 80 instances lose more than 1 %, mostly `PB06` and `PB24`; `main`'s
+learning shows the same (78).
+
+## A blocked row (A) takes its slack's virtual bound away (2026-11-19) — retained
+
+In two models of the proof sweep (seed 102 #51490, seed 103 #95160) a row went
+on reading its slack's virtual bound `s ≤ u` while a literal `ℓ = [s ≥ t]`,
+`t > u`, was true: its row (A) `s − t·ℓ ≥ 0` would have reported the conflict
+but was blocked, and the allowance of a priced literal with a blocked (A) falls
+back to the plain virtual bound. Analysis explains `s ≤ u` by `ℓ` false, finds it
+true, and leaves the entry unresolved; the run learned rows until the guard
+stopped it (OPEN_THREADS.md, "Endless learning in `--cut-mode always` on table
+models").
+
+The rule: a row whose allowance is below the threshold of a literal on its slack
+whose (A) is blocked has no virtual `≤` side (`RootClosureCache::allowance_of`),
+and reads only its slack's explicit upper bound, which has a reason. The root
+cache records every literal's (A), not only the priced one's; a step that blocks
+an (A) recomputes its slack row's allowance, and a rounding abandon rebuilds them
+all. Linear rows keep their `≤` side on an explicit bound (a new one wakes the
+`≥` side, which schedules the `≤` side); clauses and nested combinations read
+only the allowance, so they lose that side. Raising the read to `t` instead does
+not work in general: `s ≤ t` has a reason only when `t` is the domain maximum or
+`[s ≥ t+1]` is false. Blocking the whole row works too, but also drops its `≥`
+side and its place in directions. A new tick constant,
+`LE_ALLOWANCE_LITERAL_ALPHA`, prices each literal read; it was not calibrated.
+
+The two models (release-debug, 10^8 ticks):
+
+| model, solve | bound before | bound after | guard | unresolved (virtual) |
+|---|---:|---:|---|---|
+| #51490, 0 | 7.3196 | 7.3757 | 1 → 0 | 597 → 0 |
+| #51490, 1 | 6.9118 | 6.9336 | 0 → 0 | 0 → 0 |
+| #95160, 0 | 15.9926 | 15.9885 | 1 → 0 | 400 → 1 |
+| #95160, 1 | 20.5814 | 20.2548 | 0 → 0 | 0 → 0 |
+
+`--slack-literals --cut-mode always`, 3·10^10 ticks, 923 instances, before
+c615c1d0 and after in one job on one node type
+(`experiments/2026-11-19-blocked-literal-reads`, job 3436054):
+
+| | before | after |
+|---|---:|---:|
+| reasons unresolved | 69 | 89 |
+| under a virtual bound | 10 | 4 |
+| ticks | 8.55·10^11 | 8.63·10^11 |
+| stopped by the tick budget | 11 | 12 |
+| instances where the guard stops learning | 5 | 3 |
+
+Bounds: 820 equal, 49 up, 54 down (z = −0.49); 19 up and 22 down by more than
+10^-3, 4 and 5 by more than 10^-2 (largest −4.6 % on an `mpe` instance, +6.0 % on
+`correlation-clustering Protein4 N400`). No queue seeds were run. The rise in
+unresolved entries is mostly one instance (`correlation-clustering Orl N300`, 1 →
+46, none virtual). The guard no longer engages on `ParametricRBACMaintenance`
+(22986.5 → 22953.9, budget spent both times) or on `judgment-aggregation-00049`
+(497.768 → 497.754); on the three PB instances nothing changes.
+`judgment-aggregation-00051-00000009` now spends the budget (611.844 → 611.858).
+Time was not compared: the grid ran without a warm-up, so the first configuration
+pays the first-run penalty.
+
+The three table instances of `experiments/2026-11-17-endless-learning`, with and
+without literals: no bound changes.
+
+Proofs: 300609 checked in the sweep (`literals_across_solves`, job 3436431), none
+rejected, none left unchecked, no failures; the guard engaged in 1 solve
+(7 before). The test `slack_terms_are_expanded_and_proved` needed a new model: on
+the rational backend its old one no longer expands any term.
+
+## Pricing the slack literals: ablation (2026-11-19) — pricing removed (fab1aa2a)
+
+Step 1 of OPEN_THREADS.md, "Slack terms in cutting-planes analysis: fewer special
+cases": with the literals' forms running at the first queue level, is pricing (moving
+part of a row's multiplier to a literal's row (A)) still needed? The option
+`--no-slack-literal-pricing` (*Ablation*) makes `SlackLiterals::reprice` do nothing,
+give-back included, so a row (A) holds only what steps put on it. Scripts and runs:
+`experiments/2026-11-19-pricing-ablation/`.
+
+923 PB25 and MaxSAT 2024 instances, `--slack-literals --cut-mode always`, 3·10^10
+ticks, one binary (job 3440736), unpriced against priced:
+
+| | priced | unpriced |
+|---|---:|---:|
+| bound up / down / equal | | 77 / 65 / 781 (z = 1.01) |
+| ticks, geometric mean ratio | | 0.967 |
+| unresolved entries (virtual) | 89 (4) | 107 (69) |
+| rows learned | 354379 | 392754 |
+| columns added | 14194 | 27407 |
+| literal substitutions | 37730 | 55064 |
+| instances where the guard engaged | 3 | 3 |
+| budget spent | 12 | 9 |
+
+The 69 virtual entries are spread over 37 instances, at most 5 each.
+
+Proof sweep (`slack_literals_across_solves`, `VACLP_FUZZ_NO_PRICING=1`, job
+3440738): 300767 proofs, none rejected, none left unchecked, the guard engaged in no
+solve. 9 failures, all dyadic, where the priced sweep at the same commit has none: 7
+budgets spent and 2 panics `slack bottleneck forces k=0` (seed 110 #64831 on C10,
+seed 115 #2018 on C27). Both rows have literals on their own slack; C10 is also row
+(A) of another literal. Not diagnosed. The debug soak without pricing (seed 31,
+600 s, both backends, 524932 runs) is clean.
+
+So the bound does not need pricing. The rest of this entry is how the code was
+made not to need it either.
+
+**The `k = 0` panics (2ff37de1).** Not pricing: a rounded resolution of a slack
+bound left −1/2^26 on the row, which put it on `residual_slacks`; a later
+explanation added +11/4 there and the upper bound it read was skipped, leaving a
+positive slack coefficient on a row with multiplier 0. Fixed by skipping only the
+leftover's sign. The grid priced is bit-identical to 976521ca; the panics are gone
+unpriced, the 7 budget failures remain.
+
+**The budget failures: literals on the slacks of literals' rows.** On `s120-5153`
+unpriced, 684 of 1066 literals sit on the slack of another literal's row (A) (40 of
+77 priced). With `ℓ = [s_e ≥ t]`, `s_A = s_e − t·ℓ`, a literal `[s_A ≥ k]` is
+`[s_e ≥ t+k]` only for `k ≥ t`, and two intervals on `s_e` otherwise; at depth `d`
+of a chain, up to `2^d`. Three rules, each run on the grid and both sweeps
+(numbers in the experiments README):
+
+- *No literal on the slack of a row (A) or (B)* (312207f0): all nine replays
+  finish; unresolved entries 89 → 21972 priced (virtual, on 104 instances), the
+  guard engaging in 463 sweep solves instead of 1. Bounds 59 up, 46 down.
+- *Depth cap 1* (16775982): a literal may sit on the slack of a row (A) or (B) of
+  a depth-0 literal, no deeper; a chain that wants depth 2 has its top row and
+  the rows defining literals on it blocked (`set_blocked_constraint`), unless
+  the bound rose by the next analysis. Unresolved 21972 → 5868, guard in 4
+  solves. Bounds against 2ff37de1: 40 up, 41 down.
+- *The rise test reads the level* (7e3a9fd9): a rise counts only above the
+  tolerance and a quarter of the level's average step gain. Bounds 12 up, 11
+  down against 16775982. Two experimental options: `--persistent-chain-blocks`
+  (re-block after the reset at each θ change, restart and perturbation) and
+  `--chains-through-learning` (a learned row that read a literal's row joins its
+  chain). Neither moves the bound beyond noise (z from −1.84 to +1.59 over six
+  configurations); persistent blocks cut unresolved entries by ~3.5×.
+
+A sweep failure under `--chains-through-learning` (seed 103 #92881, "missed
+propagation on row 29") was a blocked row marked quiet: it returned from bound
+consistency having forced nothing, and after the block was cleared the mark kept
+the scan from scheduling it. Fixed in f931b804; regression suite and exact-tick
+tests unchanged.
+
+**Pricing removed (fab1aa2a).** 1240 lines: `conflict::Splits`, repricing, the
+literal's term in `allowance_of`, the give-back, the adoption. Chains through
+learned rows went with it (the option was noise). Grid against f931b804
+unpriced: default 5 up, 0 down, ticks ×1.000, unresolved 9849 → 9858;
+persistent 7 up, 0 down. Against priced: 72 up, 70 down (z = 0.17), ticks
+×0.963. Persistent against default: 25 up, 37 down (z = −1.52), unresolved
+9858 → 2143. Sweeps: default 300781 proofs, none rejected, 2 failures (#47734,
+seed 114, both backends, budget spent); persistent 300802 proofs, 0 failures.
+Debug soak with literals, 600 s, both backends: 417516 runs, clean. The
+regression set's bounds equal f931b804 unpriced except `domset-mw19-19`, equal
+there too under `--no-replay --queue-seed 0`: the varied queue order and
+replay read tick totals, and the removed charges lower them.
+
+**#47734 is a θ ramp, not a cycle, and the persistent sweep's clean run is
+trajectory.** At θ = 5.0·10^-4 each round puts a literal on the slack of the row
+learned the round before, false at cost θ, and the step gains θ: 3.002·θ per
+three rounds over 770 literals, bound 3.889 at the budget, integer optimum 4.
+Persistent blocks diverge at the first θ change, show the same pattern in shorter
+runs, and end at 3.346. Persistent blocks stay experimental.
+
+On 37 traced instances (the 30 adding most columns, the 7 spending the budget),
+steps within 3 % of θ are 5–8 % of steps where literals are many, in runs of 2–11.
+Long runs come where literals play no part: dobutsu-shogi-master-noopt 2192 of
+2519 steps at θ, run 735, with or without literals, and without cutting planes
+238 of 2109, converging; the three RBAC instances that spend the budget, runs
+59–95. Gain/θ across the 37: median 0.25–1.2, p10–p90 roughly 0.1–2;
+dobutsu-shogi 0.75–1.00 with no θ change at all. A run at θ ends mostly on a step
+of another size at the same θ. Open thread: "Long runs of steps of about θ at
+one θ".
+
+**Lessons.** A rule that fixes one sweep model under one option is one
+trajectory; check it on the corpus before calling it a cause. Two debug soaks
+with one seed share `target/random-debug-failures/current-<seed>.lp`: give each
+its own seed.
+
+## One source per slack bound in cutting-planes analysis (2026-11-21) — retained
+
+Step 3 of "Slack terms in cutting-planes analysis: fewer special cases"
+(OPEN_THREADS.md). Stage F1 of SLACK_VARIABLES_PLAN.md, lazily: a slack form
+that reads a slack at the bound its row's literals imply, tighter than the
+trail's, records that bound on the trail with the row itself as reason
+(`PropagationKind::Bound`) before it reports a conflict or a deduction. The
+entry wakes nothing, since every reader already takes the tighter of the
+two, and cannot make the row itself propagate (`lhs_max − a_j ≥ lhs_min`).
+Row `i` does not push eagerly and forms do not wake on bound events: no
+watch is saved, and that half of F1 is not done.
+
+Analysis then reads a slack's range on the trail (and the bounds it kept)
+only, and cancels a term through the source of its bound: the slack's
+definition when its own row recorded it, the learned row's form when a
+family pushed it. Gone from `cuts.rs`: the reading of bounds at a past
+position (`value_before`, `mark_slack_rows`, `substitute_at`), the literal
+that states a bound (`asserting_literal`), `expand_slack_terms(_indexed)`,
+`SlackTerms::Expanded`, and the substitutions after the last resolution.
+`cuts.rs` −375 +133; the whole change −381 +247. A `Row` reason reads its
+sides' bounds before its own implied entries
+(`slack_bound_before_from_others`). LP analysis skips the new entries as it
+skips every non-family bound entry.
+
+Default configuration and `--slack-literals` without cuts: bit-identical
+(bounds, ticks) on 5 regression instances. Cut modes are not: the new
+entries change the trail, and retraction is refused while a slack bound is
+on it.
+
+Grid against fab1aa2a (`--slack-literals --cut-mode always`, 3·10^10 ticks,
+923 instances, `experiments/2026-11-21-slack-sources`): bound up 77, down 69
+(z = 0.66), ticks ×1.013 (geometric mean). Unresolved entries 9858 → 11244
+(virtual 9812 → 10778); rows learned 378483 → 409584; cancellations through a
+definition 1899 → 2586, through a bound's reason 792 → 7805; literal
+substitutions 50080 → 43340; 1.05 M implied entries recorded. Budget spent on
+10 instances against 7 (Mildew, two Kemeny, a hexgrid domset in; KE_610 out);
+stalls on 6 against 3, 13 of the 19 on opm2-z9-s14.
+
+Sweep (both backends, VeriPB): 300827 proofs checked, none rejected, none
+unchecked; failures #47734 (seed 114, both backends, the known θ ramp) and,
+new, seed 108 #11166 (dyadic, round 1): it spends 10^8 ticks in solve 1 at
+13.99 without learning, where fab1aa2a converges at 14.48; with 10^9 it
+converges at 14.49. It is "F∅IC does not end after a change, with literals"
+(OPEN_THREADS.md), the feasible kind: the first F∅IC of solve 1 over the
+336 rows takes 9.25·10^8 of the 9.32·10^8 ticks (99.9 % of traced time in
+`foic_pass`), the bound rising 13.96 → 14.10 with gains per 10^8 ticks
+decaying 0.023, 0.020, …, 0.005; the VAC loop after it (38 steps, 33 rows
+learned, 14.10 → 14.49) takes under 10^7. Before the change solve 0 learns
+272 rows rather than 332 and the creep does not happen: trajectory
+(`replay_11166.rs`, `probe_11166.rs`).
+Debug soak with `--slack-literals`, 600 s: 165901 runs dyadic (seed 37),
+171777 rational (seed 38), clean.
+
+**Lesson.** The seed-collision lesson above was not read before the soak: the
+first attempt shared seed 37 across backends and reported 44497 bound
+failures, all of them the other process's instance.
+
+## The reason as read, then one pass (2026-11-21) — retained (variant B)
+
+Step 4 of "Slack terms in cutting-planes analysis: fewer special cases".
+`prepare_reason` prepared a reason up to three times (`SlackTerms::Kept`,
+`Literals`, `Reduced`). Two readings, against step 3 (003e3e80) on the 923
+instances (`--slack-literals --cut-mode always`, 3·10^10 ticks;
+`experiments/2026-11-21-prepare-once`):
+
+- **B, retained:** the reason as read; only if it loses the pivot, one pass in
+  which virtual-bound terms become literals and trail-bounded terms are
+  cancelled through their source (`Literals` merged into `Reduced`). The
+  reduction's limits keep the remaining terms instead of failing the
+  reason. 914 equal, 5 up, 4 down; ticks ×1.000; unresolved 11244 → 11841.
+  Sweep 300827 proofs, none rejected, failures as at step 3 (#47734, #11166).
+  Soak clean (187233 dyadic, 217540 rational). −28 +19 lines.
+- **A, not kept:** one pass over every term the division would weaken, no
+  attempt as read. 93 up, 87 down (z = 0.45), ticks ×1.004, but columns
+  23271 → 59083, literal substitutions 43340 → 219474, stalls on 12
+  instances against 6. A probe (`probe-A.diff`) shows the pass never loses a
+  reason that resolved as read; on css-refactoring openstreetmap 80 % of its
+  substitutions are in reasons that resolved as read. Where A adds 100 or
+  more columns the bound gains (59 up, 29 down, ticks ×1.88); where it adds
+  none it loses (10 up, 29 down): the learned rows hold literals where they
+  held slack terms, and their forms stop pushing slack bounds (mul_8_11:
+  2488 → 0 slack bounds, 3448 → 61 rows, 39.57 → 34.83).
+
+**Lesson.** A slack term kept in a learned row is not only a weakening
+waiting to be removed: through the row's form it propagates bounds onto other
+rows' slacks, and that cascade is where much of the learning comes from.
+
+## Allowances through literals after a satisfied learned row (2026-11-21) — retained (gated)
+
+The learning stalls left on the corpus (19, on 6 instances, at 609b23c5) come
+from learned rows violated only through slacks held at their allowance
+(`s ≤ u`, a virtual bound without a reason): the trail satisfies the row, the
+loop propagates again and finds the same conflict, and no EPT step is taken
+in between. On KE_610_007 each such row has 42 allowance terms, none with a
+literal; on KE_410_001 8, 4 of them with an existing false literal.
+
+Fix: replace a term `c·s` whose allowance the violation needs by
+`c(t−1) + c(U−t+1)·[s ≥ t]`, `t` the least threshold keeping the resolvent
+violated (`literals_for_allowances`, `src/cuts.rs`). On the 923 instances
+(`--slack-literals --cut-mode always`, 3·10^10 ticks;
+`experiments/2026-11-21-allowance-literals`), against 609b23c5:
+
+| | ungated (every analysis) | gated (retained) |
+|---|---|---|
+| bound up / down / equal | 71 / 283 / 569 (z = −11.27) | 63 / 77 / 783 (z = −1.18) |
+| ticks (geometric mean) | ×1.37 | ×1.002 |
+| columns added (23710 before) | 170256 | 50472 |
+| rows learned (411057) | 733527 | 453538 |
+| learning stalls, instances (19, 6) | 4, 4 | 3, 2 |
+| budget spent (10) | 3 | 8 |
+
+Ungated loses for the reason variant A did ("The reason as read, then one
+pass"): learned rows lose their slack terms, and with them the slack forms
+that pushed bounds onto other rows' slacks (z7-s2 −22853 → −44076 dyadic,
+−48229 rational). Using only literals that already exist leaves the stalls.
+Gated: literals only after a learned row left the trail satisfying it, until
+the next EPT step. Largest gains opm2-z9-s14 (+4998), opm2-z7-s2 (+4145);
+largest drops causal-discovery n7, dalculus, correlation-clustering Orl and
+Protein4. Proof sweep: 301424 proofs, none rejected or unchecked, no failure
+(#47734 and #11166 gone); its solves stopped by the guard 6 → 3. Debug soak:
+dyadic clean; rational's 4 failures (`--step-rule interior`, budget, one
+model) are the same at 609b23c5.
+
+A first version double-counted the constant moved to the right-hand side in
+the tracked maximum and asked for a threshold ≤ 0 (soak panic, "a threshold
+inside the slack's range"); fixed before the runs above.
+
+## Trail bounds on slacks through literals too (2026-11-21) — retained
+
+The two instances still stalling after the previous change
+(`experiments/2026-11-21-allowance-literals`, "The two stalls left"):
+
+- `PB24-KE_410_001`: three slack terms under a bound `s ≤ 0` that a slack
+  form pushed onto the trail. Not an allowance, so they were kept; the
+  learned row, slacks substituted out, is satisfied by the assignment, since
+  the bound constrains unassigned variables jointly.
+- `judgment-aggregation-...-00049-00000405`: one term on a literal's row at
+  depth 2 whose chain was blocked before the window; a blocked row still
+  reads its allowance.
+
+Stating every slack term with an upper bound below its range through a
+literal (`literals_for_slack_bounds`) ends both (KE_410: −13242.064 →
+−13242.257, ticks 6.8·10^9 → 7.9·10^8; kemeny 496.257 → 496.118). On the 923
+instances against cec7808a: 30 up, 37 down, 856 equal (z = −0.86), ticks
+×1.002, stalls 3 on 2 instances → 0. Also taking a blocked row's virtual `≤`
+side away: 11 up, 13 down against this alone, and it changes allowances
+without `--slack-literals`; not kept. VeriPB checks both instances' proofs;
+debug soak clean (177568 dyadic, 209223 rational). Proof sweep: no proof
+rejected or unchecked; three models still reach the guard (rational seed 107
+#90404, seed 110 #31593, dyadic seed 119 #16601).
+
+## A blocked row has no allowance (2026-11-21) — retained
+
+After 81461177 the corpus reaches the learning-stall guard nowhere, but five
+models of the proof sweep do (dyadic seeds 103 #99341, 118 #10325, 119
+#16601; rational seeds 107 #90404, 110 #31593; found with a temporary edit
+that reports a solve stopped by the guard as a failure, replayed with
+`experiments/2026-11-21-allowance-literals/replay_sweep_stalls.rs`). All five
+have one shape: the learned row keeps one slack term, on a literal's row at
+depth 2 whose chain is blocked; the row still reads its allowance `s ≤ 0`
+while the trail has `s ≥ 1`. A blocked row propagates nothing, so the
+contradiction is never reported, and analysis reads it each time
+(kemeny-00049 had the same shape). Fix: `allowance_of` gives a blocked row no
+`≤`-side allowance, extending the fix of 2026-11-19 ("A blocked row (A) takes
+its slack's virtual bound away") from the slack a literal is on to the
+blocked row's own slack.
+
+- The five models: no stall on either backend.
+- Corpus (with 81461177, `--slack-literals --cut-mode always`): against
+  81461177, 11 up, 13 down, 899 equal (z = −0.41), ticks ×0.998, no stall
+  (the "both" column of `allowance-stalls-20261121-165920-34419f9a-dirty`).
+- Proof sweep: 301429 proofs, none rejected or unchecked, no failure, no
+  solve stopped by the guard (5 before).
+- Regression suites (default configuration): 25/25 on both backends, no bound moved.
+- Debug soak: 177532 dyadic, 215580 rational, clean.
+
+
+## The learning-stall guard as an assertion (2026-11-21) — retained
+
+With the three fixes above nothing on the corpus or in the proof sweep reaches
+`LEARN_STALL_ROWS`, so debug builds now assert that no run with
+`--slack-literals` does. The release guard stays: without literals
+`always-4-755` still reaches it, and `main` has the same loop.
+
+The first debug soak with the assertion (dyadic seed 51, 235862 runs) failed
+on two random models, both under `--perturb-on-stall`:
+
+- `51-3199` (7 variables, 4 rows, optimum 1): the assertion fired. It was the
+  count, not the analysis. The count measured rows against the best bound of
+  the run, and a perturbation can lower the bound (`perturb.rs`). After the
+  best bound, each perturbation dropped the bound from 7.94 to about 5
+  (internal objective, offset 7); the run climbed back to 7.6–7.8 with about
+  50 rows learned and perturbed again. Four such climbs made 200 rows. Fix: a
+  perturbation that moves the dual solution (`perturb_level`, `perturb_run`)
+  starts the count again from the bound it leaves. The model then ends after
+  its 6 perturbations, at 1.7·10^7 ticks, with no stall.
+- `51-5961`: ran out of the soak's 10^8 ticks on a feasible model. Not the
+  guard: its longest window without a gain is 150 rows. With literals it is
+  slow: 1.03·10^8 ticks to 26.88 (`--perturb-on-stall 3 --cut-minimize
+  step`), against 3.4·10^5 ticks to 27.0 without literals and 1.6·10^7 ticks
+  to 26.846 at 609b23c5, before the three fixes. `51-3199` also ends lower
+  than at 609b23c5 (0.944 against 0.99999). Not looked into; VAC fixpoints are
+  not unique, and the corpus comparison of the fixes was neutral.
+
+VeriPB accepts the proof of `51-3199` (≥ 1). Debug soak with both changes:
+dyadic seed 53 (276207 runs), rational seed 54 (289655 runs), clean. The
+default configuration does not perturb, so its bounds and ticks are unchanged.
+
+## Why reason entries stay unresolved, and the bound's reason weakened (2026-11-21) — retained
+
+Stage F2 of `SLACK_VARIABLES_PLAN.md` is accepted when every entry left
+unresolved is past a limit. To see which are, each unresolved entry now
+records why, as bits (`unresolved_cause`, `cuts.rs`), counted in
+`cut_unresolved_causes` of the JSON output. On the 109 instances that left
+an entry unresolved (`--slack-literals --cut-mode always`, 3·10^10 ticks;
+`experiments/2026-11-21-unresolved-causes`), at 85dc42a7:
+
+| cause | entries / instances |
+|---|---|
+| depth 2: a literal on the slack of a literal's row | 14289 / 101 |
+| the literal is the pivot, with the other sign | 289 / 31 |
+| the bound's reason not added (all traced: over 4096 literals) | 88 / 5 |
+| the literal is not false before the entry | 55 / 36 |
+| none recorded | 18 / 6 |
+| the bound's reason fails | 2 / 1 |
+
+Four changes:
+
+- **The pivot with the other sign** (91c3e4ac). The literal for a slack term
+  was refused whenever it was the pivot's variable. It is now refused only
+  with the other sign, and a literal met with both signs is merged:
+  `w·ℓ + w′·~ℓ = min(w, w′) + |w − w′|·ℓ′`.
+- **The pivot as a literal** (91c3e4ac). The pivot was refused as "not false
+  before the entry", which it never is; it is accepted.
+- **Weaken the bound's reason first** (16f37e53). The entries with no cause
+  were of two kinds. In OGR_19 and factor P=283, the bound's reason `Q` held
+  the pivot negated, and adding `c·Q` cancelled the pivot. In
+  Charlotte-mini-24-2, `Q` brought in true literals, whose slack the sum
+  inherits. `Q` implies its bound with its literals that were not false at
+  the bound counted at 1, so weakening them away first leaves that bound
+  unchanged and adds none of their slack. In the proof it is a step of its
+  own: `Q` plus literal axioms.
+- **Substitute again after a reduction** (16f37e53). With `Q` weakened,
+  Charlotte's reason still implied the pivot before division, but a slack
+  term `Q` brought in under a virtual bound was rounded up by the division.
+  The substitution by literals ran only before the reduction; it runs again
+  after one.
+
+On the 923 instances at 16f37e53, against the "both" column of
+`allowance-stalls-20261121-165920-34419f9a-dirty` (05940d42): bounds 61 up,
+61 down, 801 equal (z = 0.00); ticks ×1.010; unresolved 14449 → 13671;
+reductions 7462 → 10207. What is left:
+
+| cause | entries / instances |
+|---|---|
+| depth 2 | 13615 / 104 |
+| over 4096 literals (KE_410_001, KE_610_007, KE_230_000, KE_680_004, n3div36) | 57 / 5 |
+| the bound's reason fails | 6 / 5 |
+
+All 6 of the last are the depth cap inside the bound's own reason (cause
+`DEPTH | REASON_FAILED`, traced on each). So every unresolved entry is past a
+limit. The not-false entries are gone as well; they came from bound reasons
+that held literals true on a contradictory trail, now weakened away.
+
+VeriPB accepts the proofs, at 3·10^9 ticks, on OGR_19 (≥ 19), factor P=283
+(≥ 195), Charlotte-mini-24-2 (≥ 16049), mpe random-net-30-5 network-4 (≥ 7038),
+PB06-30:70:4.5:0.5:100 (≥ −68), PB06-factor P=331 (≥ 246), PB07-6_12
+(≥ 5856), PB06-cc (≥ 1567). Proof sweep (`slack_literals_across_solves`,
+40 tasks, run `weakened-reasons-sweep-20261121-201644-16f37e53`): 303142
+proofs checked, none left unchecked, no failure, no solve stopped by the
+guard. Debug soak with `--slack-literals`, 600 s: dyadic
+seed 57 (163279 runs), rational seed 58 (205897 runs), clean. Bounds change
+with `--slack-literals` only.
+
+**Tick rates with literals** (`experiments/2026-11-21-slack-ticks`):
+vac-calibrate on 10 instances, `--cut-mode always`, with and without
+`--slack-literals`, each pair on one node. ns/tick spread 2.42× with literals,
+2.44× without, both inside the 3× band of `TICKS.md`; literals run at ×1.15
+the ns/tick (geometric mean; at most ×1.97, PB06-domset). Nothing is
+re-priced; the pricing constants went with pricing (fab1aa2a).
+
+## Slack forms keep their literal sum (2026-11-21) — retained
+
+PERF_FINDINGS item 11 ("Slack forms: wake on fewer of their own literals")
+read the wake-up measurement of `experiments/2026-11-21-g-estimate` as "73 %
+of the family's ticks are runs woken by the form's own literals". That
+measurement counted a run as own-literal whenever an own literal was among its
+wakes. Nearly every run is in fact the instance's first run of a pass (all
+instances are queued at each pass start): 1.07 M of 1.23 M runs on PB07-fir09,
+212 k of 257 k on PB24-KE_680_004, 128 k of 153 k on PB06-cc (`--slack-literals
+--cut-mode always`, 3·10^9 ticks).
+
+**Two gates rejected (temporary code, not kept; the first is
+`experiments/2026-11-21-slack-sum/wake-gate.diff`).**
+- *A room carried between runs.* After a run that propagated nothing, keep
+  `max − rhs` and lower it by an upper bound on what each later fixing takes
+  (its own term, the slack terms and feasibility margins of the slacks'
+  rows); skip a run while the room covers the largest open `|c|` and the slack
+  terms' need. Sound (a debug check ran every skipped run: none propagated),
+  but it skipped about 1 % of runs and saved 0–0.8 % of ticks: a run seldom
+  comes with a room from earlier in the same pass. Not enqueueing a skipped
+  instance changed the queue order and the trajectory; skipping at dequeue
+  does not.
+- *A room carried across passes,* valid when the instance's base (seeds,
+  allowances, slack bounds, blocking) is unchanged, with the slack need bounded
+  statically by `|g|·min(allowance, U_i)`. Simulated: 1–1.7 % of the
+  pass-start entries skippable. The forms whose base stays the same are the
+  short ones.
+
+**What the cost is.** The forms are long (about 2260 entries a run on
+KE_680_004, 260 on fir09, at most 32 of them slack terms), and every run sums
+all literals afresh, where a row keeps `lhs_max` incrementally. The row gate
+`max − rhs ≥ max_abs` (static largest `|c|`, no sorting: sorted rows were
+rejected in "One column walk per fixing") holds, together with the slack
+terms' need, on 96 % (fir09), 83 % (KE_680_004) and 51 % (PB06-cc) of the
+literal entries runs read, and never on a run that propagates.
+
+**What was built.** Each form keeps its literals' part of `max R` at the base
+(summed at the first pass after `rebuild_base` or a grown closure, patched in
+`patch_base` per seed that changes, through per-variable occurrence lists) and
+on the trail (reset to the base at `begin_pass`, moved by each fixing in
+`notify` and in the family's own forcing loop, since the pushing family is not
+notified). A run reads its slack terms, and its literals only when the room is
+below the largest `|c|`; replay and newly added forms sum afresh. Charge
+points: the scan now prices only what it reads; `SLACK_ROWS_BASE_ALPHA` (2,
+uncalibrated) per term summed or (seed change, form) pair patched. Propagation
+is unchanged; the trajectory moves only through choices that read ticks
+(retraction weighs a pass's replay cost). Temporary debug self-checks
+(incremental sum = full sum at every run; patched base sum = trail sum at every
+pass) held on the three instances above and through the soaks, then were
+removed.
+
+**Measured.**
+- Local, 3·10^9 ticks: fir09 ticks 1.83·10^9 → 1.08·10^9 (−41 %, same
+  trajectory), user cycles (CPU 2, three rounds) 20.9·10^9 → 19.9·10^9 (−5 %);
+  PB06-cc ticks −16 %, cycles −2.5 %; KE_680_004 spends the budget in both,
+  learning 1091 rows instead of 924. On fir09, `SlackRows::run` falls from
+  14.1 % to 3.5 % of cycles and `notify` takes 4.7 %.
+- Corpus grid (923 PB25 and MaxSAT 2024 instances, 3·10^10 ticks,
+  `epyc-9754`; run `slack-sum-20261121-222556-d2353b5c-dirty`):
+
+  | | `--slack-literals` | without |
+  |---|---|---|
+  | bound up / down / equal | 60 / 7 / 856 (z = 6.47) | 42 / 4 / 877 (z = 5.60) |
+  | ticks, geometric mean / total | ×0.989 / ×0.953 | ×0.993 / ×0.983 |
+  | wall, geometric mean (≥ 1 s) | ×0.945 (211) | ×0.999 (191) |
+  | stop reasons | unchanged | unchanged |
+
+  KE_680_004 and KE_610_007 take 0.54–0.57× the ticks and 0.81–0.86× the wall
+  time. Wall times are single cluster runs, with trajectories that differ.
+- Why ticks overstate the gain: the tick model priced the scan far above its
+  cycles, and the per-learned-row relayout (`Registry::finish`,
+  `SlackRows::register`: 44–52 % of fir09's cycles) has no charge point.
+  Without literals fir09 learns 2321 rows instead of 1857 at a higher bound
+  (49075.1 against 49046.0), on 22 % fewer ticks and 1.47× the cycles, the
+  relayout's share growing with the square of the rows. PERF_FINDINGS item 10
+  now carries this.
+
+Acceptance: lint and tests on both backends; debug soak `--flags=--slack-literals`
+600 s, dyadic seed 55 (183 483 runs), rational seed 56 (238 561), clean;
+regression suites 25/25 on both backends. No proof sweep: the propagation and
+its explanations are unchanged.
+
+**Retained.** Item 11 is removed from PERF_FINDINGS.
+
+## Slack forms need no relayout (2026-11-21) — retained
+
+PERF_FINDINGS item 10: every slack form added (one family instance per learned
+row) laid every instance of every family out again and rebuilt the whole watch
+index (`Registry::finish`, `SlackRows::register`, a `memset`), 44–52 % of
+PB07-fir09's cycles, with no charge point.
+
+**What was built.** The slack-form family keeps its own variable → watched-entry
+lists and is notified of every fixing (`notified_of_every_fixing`, as the nested
+family is), so it registers nothing in the shared index; its own forcings wake
+its instances through the same lists. A family may now ask for spare PropIds at
+layout (`spare_props`, allowed only to such families); the slack-form family
+asks for an eighth of its instances, at least 64, as the rows already had. A new
+form takes a spare slot, and the layout is redone only when the spares run out:
+20 layouts on fir09 at 10^9 ticks, against one per form before.
+The relayout has charge points now: `propagator_layout` (1 per variable and
+family PropId) and `propagator_watches` (2 per registered watch; no family
+registers any at present, so it reads 0). Propagation is unchanged.
+
+**Measured.**
+- Local, user cycles on CPU 2, same bounds and trajectory as beb1b2bb:
+
+  | instance | `--slack-literals` | without |
+  |---|---|---|
+  | fir09 | 19.3·10^9 → 8.9·10^9 | 41.6·10^9 → 15.7·10^9 |
+  | PB06-cc | 263·10^6 → 201·10^6 | 160·10^6 → 138·10^6 |
+
+  fir09's ticks rise by 0.03 % (1 077 327 170 → 1 077 607 218), the new charges.
+- Corpus grid (923 PB25 and MaxSAT 2024 instances, 3·10^10 ticks,
+  `epyc-9754`, against beb1b2bb; run `layout-20261121-230339-beb1b2bb-dirty`,
+  `experiments/2026-11-21-layout`):
+
+  | | `--slack-literals` | without |
+  |---|---|---|
+  | bound up / down / equal | 22 / 6 / 895 (z = 3.02) | 8 / 6 / 909 (z = 0.53) |
+  | ticks, geometric mean | ×1.006 | ×1.006 |
+  | wall, geometric mean (> 0.05 s) / total | ×0.943 / ×0.891 | ×0.958 / ×0.909 |
+  | stop reasons | unchanged | unchanged |
+
+  The largest gains: KE_680_004 and mul_8_13 ×0.46–0.47, fir09 ×0.49–0.52,
+  n3div36 ×0.36 (without literals). The bounds move only through ticks: the
+  added layout ticks change which steps retraction prefers to a replay. With
+  the two new constants at 0, the three moved regression rows (ba-rdc4-fibo
+  dyadic; n3div36 and problem.lp `--upper-bound 148000` rational) reproduce
+  their old bounds; all three moved up and are VeriPB-verified and re-pinned.
+- Calibration (`vac-calibrate`, 13 instances, 10^9 ticks, `epyc-9754`; run
+  `layout-calibrate-20261121-232055-beb1b2bb-dirty`): ns/tick per instance
+  3.19–8.45 with literals, 2.80–7.41 without (2.65× both; 2.42× and 2.44×
+  before), inside the 3× band, so no constant is re-priced.
+  `propagator_layout` runs at 0.06–2.9 ns/tick, 0.1–0.7× each instance's
+  average, and at most 2 ms a solve; 1 is the smallest integer price.
+  `SLACK_ROWS_BASE_ALPHA` (2) fits 1.7–8 ns per term where the split is
+  identified, about 0.5–1.2 ticks; `slack_rows_base_patch` fits 7–60 ns per
+  item, but 120–260 ns on KE_680_004 and KE_610_007 (about 0.3 % of their
+  time). Left as they are.
+  The first submission of this job lost every run to a vac-calibrate segfault
+  about 1 s in, on a node where runsolver reported `running on 0 cores` and
+  `sched_setaffinity failed`; the resubmission ran on the same node, with the
+  same report, and succeeded. Cause not found.
+
+Acceptance: lint and tests on both backends; debug soak `--flags=--slack-literals`
+600 s, dyadic seed 65 (176 518 runs), rational seed 66 (183 616), clean;
+regression 25/25 on both backends after the re-pin; `oracle_smoke.sh` 8/8.
+
+**Retained.** The relayout part of PERF_FINDINGS item 10 is removed; the
+known-row hashing remains.
+
+## Review of the integer-variables branch before the merge (2026-11-22) — fixes retained
+
+A Codex review of `main...integer-variables` raised eight findings and two
+suspicions. Each was checked against the code; all were real, and each was
+fixed.
+
+- **A caller's row over a column a solve added** (findings 1 and 4). A slack
+  literal's column belongs to the solver: its defining rows are proof-introduced
+  (`red`) and are retired when their source row changes, so a caller row that
+  mentions it, or an incumbent that sets it, could refer to a variable with no
+  meaning in the model. `add_constraint` and `modify_constraint` now reject such
+  a row with `MisuseError::AddedColumn`, so the columns stay internal; an
+  incumbent's value for one is still overwritten by its definition, which is now
+  safe because no caller row constrains it.
+- **MIP export dropped definitions** (finding 2). `--write-mip` filtered every
+  learned row through `--tight-cuts-only` and wrote it under `User Cuts`, so a
+  literal's defining rows could be lost or treated as optional. Definitions
+  (`Solver::defined_column`) are now written under `Subject To` and never
+  filtered; the other learned rows stay cuts.
+- **A slack form returned early with a fixed literal** (finding 3). A form whose
+  bounds are all implicit returned when no explicit bound was set, even if one
+  of its literals was fixed, whose bound on the slack is not a unit consequence
+  of the row over `x`. It now returns early only when no literal is fixed either.
+  This changes `--slack-literals` trajectories; no regression row moved.
+- **Dyadic division overflow** (finding 5). `checked_div_toward_zero` and
+  `checked_div_away_from_zero` computed the quotient shift as `bits + 2` before
+  clamping, which overflows for a precision near `i32::MAX`. The shift is now
+  computed in `i64` and the precision capped at 61 bits (`quotient_shift`).
+- **A blocked row charged an allowance evaluation** (finding 6). The allowance
+  rebuild counted a blocked row as priced although `allowance_of` skips it. The
+  count now excludes it. Ticks change; no regression row moved.
+- **Proof-only records built without proof logging** (finding 7). The F2
+  reduction and the saturation loops pushed reason references and rounding
+  records whether or not the step was recorded; they are now guarded by
+  `ctx.record`, so ordinary solving allocates nothing for them.
+- **`columns_added` was a lifetime count** (finding 8); it is now per solve, as
+  the other `SolveStats` counters are. (`learned_rows` is still a lifetime count,
+  on main too.)
+- **An unbounded divisor in the slack reason** (suspicion 2): `add_reason_slack`
+  now checks its divisor with `bounded()` as the bound reason does.
+- **`decompose_slack` kept the fixings** (suspicion 1). It dropped the learned
+  rows that cite the decomposed row, but not the reduced-cost fixings and the
+  certificate that may cite those rows; `modify_constraint` drops all three. Main
+  has the same omission. A new sweep, `decompose_between_solves`
+  (`tests/prooflog_fuzz.rs`: cuts, upper bound at the optimum, certificate, one
+  row decomposed between two solves), had VeriPB reject 11 of 940 second-solve
+  proofs in 3000 instances. `decompose_slack` now calls
+  `invalidate_fixing_ledger` before dropping the rows; seed 7, 20 000 instances,
+  6489 decompositions, 13 613 proofs checked, none rejected.
+
+The same sweep found an older proof bug, on the first solve and on main too:
+the final bound's `pol` bridges each column's effective objective coefficient
+(lowered by the upper-bound ceiling) up to its real one, and then lifts each
+column fixed by bound consistency from 0 to `d·obj_k`, because the reduced rows
+substitute it out. A fixed column whose coefficient the ceiling had lowered was
+priced twice (`obj + x_k ≥ L` instead of `obj ≥ L`), and VeriPB rejected the
+conclusion. Seven variables, `--cut-mode always --upper-bound 6`, reproduce it.
+The bridge now skips fixed columns.
+
+Acceptance: lint and tests on both backends; regression 25/25 on both backends,
+no row moved; `oracle_smoke.sh` 8/8; VeriPB sweeps, seed 7:
+`prooflog_fuzz_sweep` 50 000 (18 378 ok, 31 622 refuted, no failure),
+`slack_literals_across_solves` 5000 (404 proofs checked),
+`decompose_between_solves` 20 000 as above; debug soak `--flags=--slack-literals`
+600 s, dyadic seed 71 (183 433 runs), rational seed 72 (207 237), clean.
+
+## The slack-variables plan, closed (2026-11-22)
+
+`docs/SLACK_VARIABLES_PLAN.md` (16–21 November 2026) planned slacks as integer
+variables up to a final state: slack columns in the matrix, every bound change a
+trail entry with a reason, rows woken by bound events, division that never costs
+propagation, and a proof over 0/1 variables only. It is deleted at the merge of
+`integer-variables`; what it settled is in ALGORITHM.md §9.5–9.6 and VERIPB.md
+("Slacks in binary", "Columns added during a solve"), what it left open is in
+OPEN_THREADS.md ("Slack variables: what is left"), and this entry keeps the
+stage record and the derivations ALGORITHM.md states only as results.
+
+**Stages.**
+
+- A–D, done: trail entries for slack bounds, rows reading them, learned rows
+  keeping their slacks in a second form (`R`, `src/slack_rows.rs`), the
+  repeated-row guard removed ("Slack variables in cutting-planes analysis").
+- M, done (16 November): "Slack terms that division cannot handle, by corpus".
+  One unresolved case mattered, the reason that, divided, no longer forces its
+  pivot; the bound behind it was mostly virtual (65,434 of 76,532 entries on
+  MaxSAT 2024, 42,003 of 42,285 on PB25), so the virtual-bound literal came
+  before the reduction; keeping slack terms on learned rows raised the bound on
+  131 MaxSAT instances and lowered it on 12 (PB25 89 and 36, Auction 72 and 19);
+  watches per literal were the memory cost (about 400 watched variables per
+  learned row with slack terms on PB25).
+- V0, done (16 November): columns added during a run (`--test-columns`,
+  *Tooling*), with the proof's variable names and the proof tracer growing too.
+- V1, done (17 November): `--slack-literals`, the literal `[s ≥ u+1]` for a
+  slack under a virtual bound, unpriced.
+- V2, built (17–18 November) and removed (20 November, fab1aa2a): pricing the
+  literal, a multiplier on its row (A). Once the slack forms of (A) and (B)
+  propagate the literal from the virtual bound, pricing moved no bound ("Pricing
+  the slack literals: ablation"). The registry kept across solves stayed.
+- F1, done lazily (21 November): a form that reads the implied bound records it
+  on the trail with its row as reason, and analysis reads the trail only ("One
+  source per slack bound"). The eager push and the wake-ups on bound events were
+  not built.
+- F2, accepted (21 November, 16f37e53): the reduction below. On the
+  923-instance corpus every entry left unresolved is past a limit ("Why reason
+  entries stay unresolved").
+- G, not done (decided 21 November): slack columns. The LP is the same either
+  way, and what they would remove, the propagation of `S`, is 0.58 % of the
+  ticks (`experiments/2026-11-21-g-estimate`). OPEN_THREADS.md keeps the
+  decision and what would reopen it, with E (general integer variables).
+
+The rest of this entry is the plan's design argument, kept for the derivations. It
+speaks of the code of 16 November ("today"), when three places in `cuts.rs`
+left a trail entry unresolved because of a slack term: `prepare_reason` (the
+reason, divided, no longer forces its pivot), `resolve_entry` (the resolvent
+reads a tighter slack bound than the entry pushed) and
+`resolve_against_resolvent` (an explanation with slack terms no longer keeps
+the conflict once prepared as a reason). "Virtual bound" is the `≤`-side
+allowance `u_i = ⌈θ/p_i⌉ − 1` of ALGORITHM.md §7.1.
+
+### Division without losing propagation (from the plan)
+
+Over 0/1 literals, division never costs propagation: each literal is either
+falsified (rounding it up is free) or not (weakening it is free). An integer
+slack bounded strictly inside its range breaks this, because one coefficient
+covers both its open units `1..max` and its falsified units `max+1..U`.
+Weakening the whole term also throws the falsified units away. Rounding the
+whole term up also rounds the open ones.
+
+Example: `2x + y + ŝ ≥ 4` with `ŝ ∈ [0, 3]`, the trail bound `ŝ ≤ 2` and y
+open. The row forces x. Weakened, it becomes `2x ≥ 0`; rounded, it becomes
+`x + ŝ ≥ 2`. Neither forces x. In the unary encoding `ŝ = s₁ + s₂ + s₃`, with
+s₃ falsified, weakening y, s₁ and s₂ and then dividing gives `x + s₃ ≥ 1`,
+which does force x. That conclusion has a linear reading in ŝ, but not one
+with the coefficients of the divided row: `x + ŝ ≥ 3` is not implied (x = 1,
+y = 1, ŝ = 1). What is implied is `3x + ŝ ≥ 3`, from `s₃ ≤ ŝ/3`, and in
+general a clause `C ∨ [ŝ ≥ t]` is `t·C + ŝ ≥ t`. That form is not a way
+around the literal: when the literal `[ŝ ≥ t]` has a coefficient `c > 1`, the
+row read at `ŝ ≤ t−1` is short of the row with the literal at 0 by
+`c − ⌈c/t⌉`, and in every case the row again has a slack term bounded
+strictly inside its range, so the next division on it meets the same loss.
+
+**What the literature does.** Mexi et al., *Cut-based conflict analysis in
+mixed integer programming* (INFORMS J. Computing, 2025):
+
+- §6, Algorithm 3. In a mixed binary program, a continuous variable whose
+  bound in the reason is not its global one is first eliminated from the
+  reason with the reason for that bound. Continuous propagation is always
+  tight, so the combination still propagates the pivot (their
+  Proposition 4).
+- §7, general integers. They show that from the reason and conflict
+  constraints alone, a globally valid inequality violated under the trail
+  bounds may not exist (their Figure 3). In practice they aggregate anyway,
+  which succeeds 72% of the time. A heuristic cMIR rescues about 3% of the
+  rest, and otherwise they fall back to graph-based analysis. Their bounds
+  with no reason are branching decisions; ours are the virtual bounds.
+- §4.2 is separate from this plan but relevant: complementing relaxable
+  variables and applying MIR (cMIR) dominates RoundingSat's division.
+
+**The reduction, for a bound with a reason.** Let `E` be the reason of the
+pivot, with a term `r·ŝ` whose bound `ŝ ≤ m` is a trail entry pushed by a row
+`Q` (row `i` itself, or a learned row). §6 extends to integer slacks once `Q`
+is divided first:
+
+1. Write `Q` as `rest − c·ŝ ≥ d`. Weaken its unfalsified non-divisible
+   literals and divide by `c`. This is RoundingSat's reduction with `ŝ` as
+   the pivot.
+2. The result `Q′` has `ŝ` with coefficient 1 and implies exactly `ŝ ≤ m`,
+   with zero slack at `ŝ = m`. Before division `m = ⌊σ/c⌋`, where
+   `σ = rest_max − d` is the most `c·ŝ` can be under the trail. After it, the
+   falsified and divisible terms give `rest′_max − d′ = ⌊σ/c⌋`. The floor is
+   what made integer propagation non-tight, and the division removes it.
+3. `E + r·Q′` eliminates `ŝ` and keeps `E`'s propagation of its pivot
+   exactly. What remains is literals, so dividing by the pivot's coefficient
+   loses nothing.
+
+Details the implementation must cover:
+
+- **Recursion.** If `Q` has an integer term bounded strictly inside its
+  range, that term is eliminated from `Q` first, in the same way. Its bound
+  is earlier on the trail, so the recursion ends. The same preparation
+  applies when the pivot is itself a slack bound, which removes the first of
+  the three unresolved cases.
+- **Row `i` as the reason.** When row `i` pushed the bound, `Q` is the
+  slack's definition, which has coefficient 1 on `ŝ`, and the step is the
+  substitution of the slack.
+- **The pivot in `Q′`.** If the pivot occurs in `Q′` with the opposite sign,
+  part of its coefficient cancels. The combination then still forces the
+  pivot, or, when the pivot cancels entirely, is violated by the trail before
+  the pivot and takes the resolvent's place.
+- **Limits.** The recursion has a cap on depth and on the length of the
+  combined reason. Past the cap or on overflow the entry is left unresolved as
+  today. A virtual bound the recursion reaches takes its literal.
+- **Proof.** `Q′` is a divided row added to another row before a second
+  division. A derivation step today divides once and adds its extra rows
+  undivided, so the prepared reason is a short derivation of its own.
+
+On the example, take `Q: 3w + v − 2ŝ ≥ −5` with w and v false, which pushes
+`ŝ ≤ 2`. Dividing `Q` by 2 gives `2w + v − ŝ ≥ −2`. Then
+`E + Q′ = 2x + y + 2w + v ≥ 2`, which forces x, and dividing by 2 gives
+`x + w + v ≥ 1`, which still forces x.
+
+This puts nothing new on the trail or in the matrix, and introduces no
+literals.
+
+**A virtual bound.** When `m` is the virtual bound `u`, there is no reason to
+resolve with, and the literal `ℓ = [ŝ ≥ u+1]` cannot be avoided. Replacing
+`ŝ` by its upper estimate `u + (U−u)·ℓ` turns the term into a constant and a
+falsified literal, which the division rounds up for free. The learned row
+then contains `ℓ`.
+
+This is the main case, not the rare one: on PB25 and MaxSAT 2024 the bound
+is virtual in 99 % and 85 % of the entries left unresolved (NOTEBOOK.md,
+"Slack terms that division cannot handle, by corpus").
+
+`ℓ` is a 0/1 column of the model, created when an analysis first divides on
+that slack at that bound, with two rows that define it:
+
+`ŝ ≤ u + (U−u)·ℓ`  and  `ŝ ≥ (u+1)·ℓ`,
+
+and an ordering row to each neighbouring literal of the same slack.
+
+- With `ŝ` written as `a·x − b`, both are rows over `x` and `ℓ`. They need no
+  slack column and no special propagator, so this part does not wait for the
+  slack columns.
+- Inside the θ level `ℓ` is virtually fixed to 0 by the ordinary rule, on its
+  reduced cost ("Pricing the literal" below), and analysis treats it as a
+  seed.
+- Thresholds come only from virtual bounds, and only where an analysis
+  divides on the slack. `u` depends on θ and on the slack's reduced cost,
+  which a step can change, so nothing bounds the literals of a slack by the
+  number of θ levels; the count is a measurement. Distinct (slack, bound)
+  pairs on today's trajectory: at most 249 on an instance, median 15 where
+  any is needed, and 2 on the instance with the most unresolved entries.
+- In the proof, `ℓ` is an extension variable and the two rows are introduced
+  by `red` at first use. An ordering row `ℓ_t′ ≤ ℓ_t` (`t′ > t`) is not found
+  by unit propagation from the two rows it follows from, which are opposite
+  inequalities over the same `a·x`: it is derived as the sum of
+  `ŝ ≥ t′·ℓ_t′` and `ŝ ≤ (t−1) + (U−t+1)·ℓ_t`, in which `ŝ` cancels, divided
+  by `t′` and saturated.
+- A learned row containing `ℓ` need not be violated in the LP under the
+  virtual bound. It acts through propagation in the pass that follows, as a
+  learned row that read a virtual bound does today.
+
+**Pricing the literal.** *Removed (2026-11-20).* Since the linearization
+the literal's form (A) forces `ℓ = 0` from the virtual bound, and the
+ablation found that pricing moved no bound (`NOTEBOOK.md`, "Pricing the slack
+literals: ablation"). The literal's multiplier is now only what steps put on
+its row (A), and the allowance is the row's own. The paragraph is kept for
+the derivations it records. Write `ℓ_t = [ŝ ≥ t]`, with its rows
+(A) `ŝ ≥ t·ℓ_t` and (B) `ŝ ≤ (t−1) + (U−t+1)·ℓ_t`. The coefficient `t` in (A)
+stands for the `t` units below the threshold, so no unary decomposition of
+the slack is needed: a slack of any range costs two rows per literal it
+actually gets.
+
+A multiplier `λ` on (A) lowers `rc(ŝ)` by `λ` and gives `ℓ_t` the reduced cost
+`t·λ`. Its right-hand side is 0, so the bound does not change. With slack
+columns this is setting the multiplier of (A); today, where the reduced cost
+of the slack is its row's multiplier and (A) is written over `x`, the same
+step takes `λ` off row `i`.
+
+Once literals hold cost, the virtual bound counts it. `ŝ ≥ t` forces
+`ℓ_t = 1` through (B), so the value `v` costs
+`v·rc(ŝ) + Σ_{t ≤ v} rc0(ℓ_t)`, where `rc0(ℓ_t)` is the cost of `ℓ_t = 1`,
+and the virtual bound is the largest `v` whose cost is below θ. With no
+literal priced this is `⌈θ/rc(ŝ)⌉ − 1`.
+
+Which literal is priced is decided from the slack's whole cost
+`c = rc(ŝ) + Σ_t min(λ_t, rc0(ℓ_t)/t)`, its reduced cost with every
+multiplier that can be moved back counted in, and `u = ⌈θ/c⌉ − 1`. One
+literal carries the cost:
+
+- The lowest existing literal with `t ≥ u+1` gets `λ = θ/t`, the least that
+  fixes it, and the rest stays on the slack. When `t = u+1` that is nearly all
+  of `rc(ŝ)`, and `ŝ ≤ u` then follows from (B) by propagation, with `ℓ_t = 0`
+  as its reason.
+- A higher literal is 0 through the ordering row `ℓ_t′ ≤ ℓ_t` between
+  neighbouring thresholds of the slack, as a propagation. The ordering rows
+  carry no multiplier.
+- A lower literal keeps reduced cost 0 and stays unfixed: reaching it costs
+  less than θ. A learned row that needs it at 0 is not in conflict at this
+  level, which is right, since it was derived under a tighter bound.
+- When no literal sits at `u+1`, pricing the lowest above it loosens the
+  slack's bound to `min(t−1, ⌈θ/(c − θ/t)⌉ − 1)`. The loss is a unit when `t`
+  is `u+2` or far above, and more in between: with θ = 1 and `c = 0.3`,
+  `u = 3`, and `t = 6` leaves the bound at 5. With slack columns no multiplier
+  is needed there: (A) reads `ŝ ≤ u` and propagates `ℓ_t = 0`. Before them,
+  the alternative is to leave the cost on the slack and treat such an `ℓ_t`
+  as virtually false because `t·c ≥ θ` (left open; moot once pricing went).
+- Where the slack has no literal at or above its bound, nothing changes: the
+  virtual bound is a seed, as today.
+
+The multipliers are set when the level's virtual bounds are, and reset when
+the bound moves; both leave the bound unchanged. This is an argument on
+paper, to be checked on instances in stage V. What it needs in detail:
+
+- **At creation.** A literal created during an analysis has reduced cost 0,
+  so the multiplier is moved when it is created, not at the next level:
+  otherwise the learned row that contains it neither conflicts nor
+  propagates for the rest of the level.
+- **Representable steps.** `θ/t` is not dyadic unless `t` is a power of two,
+  and rounding it down leaves `rc(ℓ_t) < θ`. The move is
+  `λ = min(p_i, θ/t rounded up)`; `λ = p_i` still fixes `ℓ_t`, since
+  `t ≥ u+1 = ⌈θ/p_i⌉` gives `t·p_i ≥ θ`.
+- **The slack's bound before slack columns.** Moving `λ` off row `i` loosens
+  the allowance computed from its multiplier. Row `i`'s `≤` side needs no
+  correction: with `ℓ_t` at 0, (B) written over `x` is `a_i·x ≤ b_i + t − 1`,
+  an ordinary row that propagates the same literals. The slack forms of other
+  rows do need one, since until stage G nothing propagates a slack bound from
+  (B): they read the virtual bound as defined above, which counts
+  `rc0(ℓ_t)`, and `t−1` for the lowest `ℓ_t` that propagation made false. The
+  value is kept per slack and updated when a literal of the slack is fixed or
+  repriced, not recomputed at each read.
+- **Analysis of that bound.** A bound `t−1` read from a false `ℓ_t` has the
+  reason (B) with `ℓ_t`, in both analyses, and cutting-planes analysis
+  replaces the reason's slack term through (B) as for a virtual bound. Where
+  `ℓ_t` is virtually false, LP analysis must not take the step through (B)
+  alone: its cap is `rc0(ℓ_t)/(U−t+1)`, against `p_i` for the step on row `i`
+  it stands in for, shorter whenever `t < (U+1)/2`. The step lowers the
+  multiplier of (A) as well, which changes the reduced costs of `x` as
+  lowering row `i`'s does and lowers `rc(ℓ_t)` by `t` per unit, with
+  capacity `E = min(λ_A, rc0(ℓ_t)/t)`. A step moves along one direction, so
+  the two cannot be taken in turn: a candidate direction's weight `w` on row
+  `i` is shared, `w·E/(E+p_i)` on (A) and the rest on row `i`, which keeps
+  the cap `(E+p_i)/w` of the step before the move. The share is applied to
+  each candidate as it is scored, after resolution, which cancels weights
+  against the rows that carry them and would be redirected by a share
+  applied as weights are added. A defining row blocked after a step through
+  it failed to round takes no share. Without the step through (B), the
+  slack's bound counts only `t·E` of `rc0(ℓ_t)`, the part (A) gives back:
+  where other rows over `ℓ_t` have lowered its reduced cost, or (A)'s
+  multiplier has gone, a bound read from the rest would have no step.
+- **The reset.** The priced literal is the lowest with `t ≥ u+1`, for `u`
+  computed from the whole cost `c` above, so the test does not read the
+  multiplier the move itself reduced. Two events change it. A step that
+  lowers `c` raises `u`: a literal with `t ≤ u` has its multiplier moved
+  back. Lowering θ lowers `u`: a lower literal may become the one to price,
+  and the one priced before holds more than `θ/t` and gives the excess back.
+  (If θ is raised, as at the start of a later solve, `u` rises as after a
+  step.) Steps on learned rows that contain `ℓ_t` change `rc(ℓ_t)`, and a
+  step with (A) as a reason changes its multiplier, so a reset moves back
+  `min(λ_A, rc0(ℓ_t)/t)`, not all of `λ`, and may leave the multiplier of (A)
+  positive. That is sound and costs the slack that much of its bound.
+- **Ordinary rows.** (A), (B) and the ordering rows are rows of the model like
+  any other: knapsack fixing, F∅IC and reduced-cost fixing see them as they
+  see a learned row, and so does LP analysis apart from the step above.
+
+**The literal in the model.** It is added during the run that needs it,
+without interrupting it: the solver's per-column state (reduced costs, trail,
+column index, the caches of the VAC loop, the propagators, the names in the
+proof log) grows during a run as its per-row state does when a row is
+learned. It grows in two steps. The analysis that creates `ℓ` adds the
+column to the model state at once (matrix, reduced costs, direction and
+analysis buffers, propagators), with the rows over it. The loop's own
+per-column state (the trail, the closure, the reduced-cost-fixing scan, the
+root cache) takes it in where that pass ends, which is right after: a learned
+row over `ℓ` acts through propagation in the next pass (above), so the
+analysis that adds a column always ends its pass. Until then nothing but the
+creating analysis reads `ℓ`, and it reads `ℓ`'s value (0 inside the level,
+as a seed) from its own record of the literals it created, not from the
+trail. Growing the trail in the middle of a pass is not needed for that and
+would have to break the pass's borrow of it. The cost: a learned row
+violated in the pass that learned it is analysed at once today, and takes one
+more propagation pass when its analysis added a column. A row over `ℓ` is
+rarely violated then, since `ℓ` is unassigned on that pass's trail and the
+row must fail at both its values. To the user a literal and its rows are no
+different from a learned row: the literal takes the next `VarId`, so a later
+`add_variable` gets the one after, and its rows are learned rows. A proof
+tracer is told of the column (`ProofTracer::variable_added`, and its
+counterpart over the C++ bridge) before the first row that mentions it, and
+the defining rows reach it as learned rows whose derivation is a `red` step
+introducing that variable. They stay across solves. When a
+model row changes and the learned rows are dropped, a literal's defining and
+ordering rows are kept, with their multipliers moved back to row `i`: they
+define the literal and follow from no other row. The exceptions are a change
+to row `i` itself (`modify_constraint`, `decompose_slack`), where the rows over
+the old `a_i·x − b_i` no longer describe the slack, and a row `i` that goes
+with the learned rows, a learned row or a defining row of a literal retired in
+turn, whose (A) `a_i·x − t·ℓ ≥ b_i` would still impose the dropped
+`a_i·x ≥ b_i` at either value of `ℓ`. The literal is then retired. Its
+rows are dropped with the learned rows, all of which go, its column stays as
+an unused 0/1 column with objective 0, and its `VarId` is not reused. Removing
+literals no row needs is a possible later garbage collection.
+
+Constraint programming solvers usually keep such a literal implicit, as a
+view of the variable's bounds, to keep the number of variables down. The
+count above says that is not needed here; it stays the alternative if a
+corpus shows otherwise.
+

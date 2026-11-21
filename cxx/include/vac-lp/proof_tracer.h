@@ -64,6 +64,9 @@ public:
                          rust::Slice<const DerivationStepFfi> steps,
                          rust::Slice<const LiteralAxiomFfi> axioms) = 0;
     virtual void deleted(uint32_t id) { (void)id; }
+    // A column the solver added (a literal x{var+1} defined by learned rows).
+    // It is told before the first learned row that mentions the column.
+    virtual void variable_added(uint32_t var) { (void)var; }
 };
 
 }  // namespace vac_lp

@@ -17,8 +17,8 @@ use crate::conflict::{
 };
 use crate::constraint_slack::ConstraintSlack;
 use crate::cuts::{
-    ClauseMinimization, CutBuffers, CutContext, CutMode, CutRow, LearnedKind, LearnedRows,
-    LoggedRow, analyze_integer, learn_cut, veripb_row,
+    ClauseMinimization, CutBuffers, CutContext, CutMode, CutRow, Derivation, LEARN_STALL_ROWS,
+    LearnedKind, LearnedRow, LearnedRows, LoggedRow, analyze_integer, learn_cut, veripb_row,
 };
 use crate::dyadic::Dyadic;
 use crate::ept::EptStepResult;
@@ -42,21 +42,23 @@ use crate::rational::Rational;
 use crate::rational::{checked_add_wide, checked_mul_wide, checked_sub_wide};
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
+use crate::slack_literals::{SlackLiteral, SlackLiterals, linearization, ordering_row};
 use crate::sparse::{ConstraintMatrix, VariableIndex, build_csc};
 use crate::stamp::StampSet;
 use crate::ticks::{
     TickCounter,
     costs::{
-        BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA, BUCKET_READ_ALPHA, BUCKET_RELIST_ALPHA,
-        CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA, ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA,
-        ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA, F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA,
-        FOLD_BETA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA,
+        ADD_COLUMN_ALPHA, ADD_COLUMN_OBJ_ALPHA, BC_REBUILD_ENQUEUE_ALPHA, BC_REBUILD_RESET_ALPHA,
+        BUCKET_READ_ALPHA, BUCKET_RELIST_ALPHA, CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA,
+        ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA, ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA,
+        F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, GROW_COLUMN_ALPHA,
+        LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA,
         LE_ALLOWANCE_SCAN_ALPHA, PERTURB_AVERAGE_ALPHA, PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA,
         PERTURB_SCAN_ALPHA, QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA,
         RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
         REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA,
-        SEEDED_ROW_SCAN_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
-        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
+        SEEDED_ROW_SCAN_ALPHA, SLACK_LITERAL_FORM_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA,
+        TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -74,6 +76,7 @@ mod rc_fix;
 mod replay;
 mod root_cache;
 mod runs;
+mod test_columns;
 mod verify;
 
 pub use cert::*;
@@ -257,6 +260,8 @@ pub struct VacStats {
     pub conflict_analyses: u64,
     /// Rows learned by integer conflict analysis (§9.5).
     pub learned_rows: u64,
+    /// Columns added during the run.
+    pub columns_added: u64,
     /// Learned rows by kind, indexed by the bits of `cuts::LearnedKind`.
     pub learned_kinds: [u64; 8],
     /// Learned rows that are clauses, cardinality rows, and general rows,
@@ -271,6 +276,29 @@ pub struct VacStats {
     pub learned_reasons_cuts: u64,
     /// Integer conflict analyses whose resolvent stopped being in conflict.
     pub cut_lost_conflicts: u64,
+    /// Entries cutting-planes analysis left unresolved because the reason,
+    /// divided, no longer forced its pivot, and those of them whose reason
+    /// read a virtual bound no literal replaced (`--slack-literals`).
+    pub cut_unresolved: u64,
+    pub cut_unresolved_virtual: u64,
+    /// The unresolved entries by cause (`cuts::unresolved_cause`, by bit
+    /// index; the last is none of them). An entry can have several.
+    pub cut_unresolved_causes: [u64; crate::cuts::unresolved_cause::COUNT],
+    /// Times integer analysis stopped after [`LEARN_STALL_ROWS`] rows learned
+    /// without raising the bound, until it rose again.
+    pub learning_stalls: u64,
+    /// Chains of literals blocked: analysis wanted a literal at depth 2 on
+    /// one, and the bound had not risen by the next analysis.
+    pub literal_family_blocks: u64,
+    /// Reason terms on a slack replaced by a literal (`--slack-literals`).
+    pub cut_literal_substitutions: u64,
+    /// Reason terms on a slack replaced by its definition (`--slack-literals`).
+    pub cut_slack_expansions: u64,
+    /// Reason terms on a slack cancelled with the reason of the slack's bound
+    /// (`--slack-literals`).
+    pub cut_slack_reductions: u64,
+    /// The ordering rows added between literals of one slack.
+    pub ordering_rows: u64,
     /// Explanations read against the resolvent: prepared as a reason, and
     /// added unchanged.
     pub cut_explained_prepared: u64,
@@ -382,6 +410,39 @@ fn rzero() -> Rational {
 #[inline]
 fn azero() -> ActiveScalar {
     <ActiveScalar as Scalar>::zero()
+}
+
+/// A chain of literals that wanted a literal at depth 2 is blocked unless
+/// the bound rose, by the next analysis, by more than the tolerance and by at
+/// least this fraction of the average gain of a step in the theta level.
+const BLOCK_RISE_FRACTION: i64 = 4;
+
+/// Whether a rise of the bound from `before` to `now` counts as progress
+/// for [`BLOCK_RISE_FRACTION`]: more than `tolerance`, and at least
+/// `1/BLOCK_RISE_FRACTION` of the level's average step gain, `(now −
+/// level_entry) / level_steps`. An overflow counts as progress.
+fn block_rise_counts(
+    before: ActiveScalar,
+    now: ActiveScalar,
+    level_entry: Rational,
+    level_steps: i64,
+    tolerance: Rational,
+) -> bool {
+    let now = to_r(now);
+    let Some(rise) = checked_sub_wide(now, to_r(before)) else {
+        return true;
+    };
+    if rise <= tolerance {
+        return false;
+    }
+    if level_steps == 0 {
+        return true;
+    }
+    let scaled = checked_mul_wide(rise, Rational::from(level_steps * BLOCK_RISE_FRACTION));
+    match (scaled, checked_sub_wide(now, level_entry)) {
+        (Some(scaled), Some(gained)) => scaled >= gained,
+        _ => true,
+    }
 }
 
 fn step_gain_is_negligible(rc: &ReducedCosts, entry: Rational, tolerance: Rational) -> bool {
@@ -609,6 +670,7 @@ impl<'a> CutSite<'a> {
         first_learned_row: u32,
         learned: &'a LearnedRows,
         implicit: Option<&'a dyn ImplicitZeros>,
+        literals: Option<&'a SlackLiterals>,
     ) -> CutContext<'a> {
         CutContext {
             rc,
@@ -624,21 +686,33 @@ impl<'a> CutSite<'a> {
             minimize: self.minimize,
             record: learned.record,
             slack_defs: &learned.slack_defs,
+            literals,
         }
     }
 }
 
-/// The model the main loop works on: `problem` with the rows learned so far,
-/// once there are any (§9.5).
-fn current<'a>(
-    grown: &'a Option<(ConstraintMatrix, VariableIndex)>,
-    problem: &Problem<'a>,
-) -> Problem<'a> {
+/// The rows and columns a run added to its model (§9.5): a copy of the
+/// matrix and its column index, made when the first row is learned, and of
+/// the objective, made when the first column is added.
+struct Grown {
+    matrix: ConstraintMatrix,
+    var_index: VariableIndex,
+    /// Empty until a column is added; the model's objective until then.
+    obj: Vec<i64>,
+}
+
+/// The model the main loop works on: `problem` with the rows and columns
+/// added so far, once there are any (§9.5).
+fn current<'a>(grown: &'a Option<Grown>, problem: &Problem<'a>) -> Problem<'a> {
     match grown {
-        Some((matrix, var_index)) => Problem {
-            matrix,
-            var_index,
-            obj: problem.obj,
+        Some(g) => Problem {
+            matrix: &g.matrix,
+            var_index: &g.var_index,
+            obj: if g.obj.is_empty() {
+                problem.obj
+            } else {
+                &g.obj
+            },
             var_names: problem.var_names,
         },
         None => Problem {
@@ -648,6 +722,63 @@ fn current<'a>(
             var_names: problem.var_names,
         },
     }
+}
+
+/// The run's own copy of the model, made on the first row or column added.
+fn grow_model<'g>(grown: &'g mut Option<Grown>, problem: &Problem<'_>) -> &'g mut Grown {
+    grown.get_or_insert_with(|| Grown {
+        matrix: problem.matrix.clone(),
+        var_index: problem.var_index.clone(),
+        obj: Vec::new(),
+    })
+}
+
+/// Append `Σ terms ≥ rhs` to the run's model as a row with multiplier 0, and
+/// tell the families. Returns its id.
+fn push_run_row(
+    grown: &mut Option<Grown>,
+    problem: &Problem<'_>,
+    terms: &[(VarId, i64)],
+    rhs: i64,
+    rc: &mut ReducedCosts,
+    groups: &mut Propagators,
+    ticks: &mut TickCounter,
+) -> ConstraintId {
+    let g = grow_model(grown, problem);
+    let c = ConstraintId(g.matrix.num_constraints() as u32);
+    g.matrix.push_row(terms, rhs, false);
+    let entries = g.var_index.append_row(c, g.matrix.row(c));
+    charge_span!(
+        ticks,
+        CUT_ADD_ROW_ALPHA * entries,
+        "cut_add_row",
+        items = entries
+    );
+    rc.push_constraint();
+    groups.row_learned(c, terms, ticks);
+    c
+}
+
+/// Append a 0/1 column with objective 0 to the run's model and to the dual,
+/// with reduced cost 0. Returns its id.
+fn push_run_column(
+    grown: &mut Option<Grown>,
+    problem: &Problem<'_>,
+    rc: &mut ReducedCosts,
+    ticks: &mut TickCounter,
+) -> VarId {
+    let g = grow_model(grown, problem);
+    if g.obj.len() < problem.obj.len() {
+        g.obj.extend_from_slice(problem.obj);
+        let n = problem.obj.len() as u64;
+        charge_span!(ticks, ADD_COLUMN_OBJ_ALPHA * n, "add_column_obj", items = n);
+    }
+    let j = VarId(g.var_index.num_vars() as u32);
+    g.obj.push(0);
+    g.var_index.push_column();
+    rc.push_variable(0);
+    charge_span!(ticks, ADD_COLUMN_ALPHA, "add_column");
+    j
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -681,11 +812,25 @@ pub fn vac_with_stats(
     let check_every_run = std::env::var_os("VACLP_CHECK_EVERY_RUN").is_some();
     let mut order = QueueOrder::new(&propagation);
     let mut nc = problem.matrix.num_constraints();
-    let nv = problem.var_index.num_vars();
+    // The rows of the model, before any learned row (`--test-columns`).
+    let model_rows = nc.min(groups.first_learned_row() as usize);
+    let mut hook = test_columns::TestColumns::new(propagation.test_columns);
+    // `--slack-literals`: the literals on slacks are `learned.literals`, kept
+    // across solves; the chain positions of the rows defining those an
+    // analysis creates.
+    let slack_literals_on = propagation.slack_literals;
+    let mut defining: Vec<(usize, ConstraintId, VarId, ConstraintId)> = Vec::new();
+    // The ordering rows between a new literal and its neighbours, for the
+    // matrix after the row learned with it.
+    // The literals learned in the pass, for the allowances (`RootClosureCache::add_literal`).
+    let mut literals_added: Vec<(ConstraintId, ConstraintId, i64)> = Vec::new();
+    let mut ordering: Vec<(ConstraintId, VarId, LearnedRow, Derivation<CutRow>)> = Vec::new();
+    let mut ordering_at: Vec<ConstraintId> = Vec::new();
+    let mut nv = problem.var_index.num_vars();
     // Rows learned inside conflict analysis join the matrix during the run
     // (§9.5); the first copies the matrix and its column index here. The
     // propagator families keep the model they were built for, `problem`.
-    let mut grown: Option<(ConstraintMatrix, VariableIndex)> = None;
+    let mut grown: Option<Grown> = None;
 
     // Pure-LP mode: ignore the upper bound, which disables every reduced-cost
     // fixing path (the entry scan, FOIC's fixing, and the per-step fixing are all
@@ -727,13 +872,16 @@ pub fn vac_with_stats(
         cert.record(rc, nc, rc_fixed);
     }
 
-    groups.layout(nc, nv);
+    groups.layout(nc, nv, ticks);
     let mut root_cache =
         RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups);
     root_cache.replay_on_fallback = propagation.replay;
     root_cache.quiet.enabled = propagation.quiet_rows;
     root_cache.quiet.knapsack_runs = knapsack_propagation;
     root_cache.theta_buckets = schedule.theta_buckets;
+    if slack_literals_on {
+        root_cache.set_literals(&learned.literals);
+    }
     let mut out_crisp = out_crisp;
     // The caller's convergence tolerance, floored at zero: a negative one would
     // mean "never stop", which no schedule below is written to survive.
@@ -850,6 +998,42 @@ pub fn vac_with_stats(
             });
         }
     }
+    // Owned rows whose slack an adopted slack form reads, given back to the
+    // linear rows at the start of the next pass.
+    let mut to_release: Vec<ConstraintId> = Vec::new();
+    // The propagators are built for each solve: the literals an earlier solve
+    // added get their `ℓ ⇔ s ≥ t` again.
+    if slack_literals_on && !learned.literals.slacks().is_empty() {
+        crate::trace_scope!("slack_literal_forms");
+        let matrix = problem.matrix;
+        let mut read = 0u64;
+        let mut any = false;
+        for &e in learned.literals.slacks() {
+            if !groups.releasable(e) {
+                continue;
+            }
+            for &(t, l) in learned.literals.literals_of(e) {
+                read += matrix.row_len(l.rows[1]) as u64;
+                let width = matrix.row(l.rows[1]).find(|&(k, _)| k == l.var);
+                let forms = width.and_then(|(_, w)| linearization(e, l.var, t, w));
+                for (form, row) in forms.into_iter().flatten().zip(l.rows) {
+                    any |= groups.add_slack_form(row, &form, matrix);
+                }
+            }
+            if groups.is_owned(e) {
+                to_release.push(e);
+            }
+        }
+        charge_span!(
+            ticks,
+            SLACK_LITERAL_FORM_ALPHA * read,
+            "slack_literal_forms",
+            items = read
+        );
+        if any {
+            groups.rows_added(nc, nv, true, ticks);
+        }
+    }
     let mut queue = groups.new_queue();
     // Rows holding a virtual seed, rebuilt by every pass's enqueue scan.
     // Rows the enqueue scan leaves for the knapsack alone, offered only if the
@@ -955,9 +1139,7 @@ pub fn vac_with_stats(
     let mut conflict_buffers = ConflictBuffers::new(nv, nc);
     let mut cut_buffers = CutBuffers::default();
     let mut cut_chain = Vec::new();
-    // Owned rows whose slack an adopted slack form reads, given back to the
-    // linear rows at the start of the next pass.
-    let mut to_release: Vec<ConstraintId> = Vec::new();
+    let mut literal_forms: Vec<(crate::slack_rows::SlackForm, ConstraintId)> = Vec::new();
     let mut propagation_buffers = PropagationBuffers::default();
     let mut ept_buffers = EptBuffers::default();
     let mut replay = Vec::<ReplayEntry>::new();
@@ -971,6 +1153,19 @@ pub fn vac_with_stats(
 
     runs.begin(rc, stats);
     let mut last_learned: Option<ConstraintId> = None;
+    // The bound when a row was last learned with a gain since, or when a
+    // perturbation last moved the dual solution, and the rows learned since
+    // then (`LEARN_STALL_ROWS`).
+    let mut learn_stall = (rc.delta_zero(), 0u32);
+    // The chains of literals to block (see `literal_family_blocks`), with the
+    // bound when they were named; scratch for a chain's rows.
+    let mut family_blocks: (ActiveScalar, Vec<ConstraintId>) = (rc.delta_zero(), Vec::new());
+    let mut family_rows: Vec<ConstraintId> = Vec::new();
+    let mut to_block: Vec<ConstraintId> = Vec::new();
+    // The chains blocked so far, and whether blocks were cleared since they
+    // were last applied (`persistent_chain_blocks`).
+    let mut chain_roots: Vec<ConstraintId> = Vec::new();
+    let mut reblock_chains = false;
     'run: loop {
         stats.last_run_end = RunEnd::ThetaFloor;
         'levels: while to_r(theta) >= tolerance {
@@ -981,6 +1176,9 @@ pub fn vac_with_stats(
 
             // The bound this theta level starts from, to measure what it gained.
             let level_entry_bound = to_r(rc.delta_zero());
+            // The steps that raised the bound in this level, for
+            // `block_rise_counts`.
+            let mut level_steps: i64 = 0;
             let mut improved = false;
             let mut theta_blocked = false;
             let mut consecutive_discards: u32 = 0;
@@ -992,6 +1190,36 @@ pub fn vac_with_stats(
                 crate::trace_scope!("vac_pass");
                 // The bound this pass starts from, to measure what a step gained.
                 let step_entry_bound = to_r(rc.delta_zero());
+                // Blocks are cleared when theta changes: the chains blocked
+                // before, again (`persistent_chain_blocks`).
+                if std::mem::take(&mut reblock_chains) {
+                    for &root in &chain_roots {
+                        family_rows.clear();
+                        learned.literals.family(root, &mut family_rows);
+                        for &c in &family_rows {
+                            rc.set_blocked_constraint(c, true);
+                        }
+                    }
+                    if !chain_roots.is_empty() {
+                        root_cache.invalidate_virtual_base();
+                    }
+                }
+                for root in to_block.drain(..) {
+                    if rc.blocked_constraint(root) {
+                        continue;
+                    }
+                    if propagation.persistent_chain_blocks && !chain_roots.contains(&root) {
+                        chain_roots.push(root);
+                    }
+                    family_rows.clear();
+                    learned.literals.family(root, &mut family_rows);
+                    for &c in &family_rows {
+                        rc.set_blocked_constraint(c, true);
+                    }
+                    // A blocked row (A) changes its slack's allowance.
+                    root_cache.invalidate_virtual_base();
+                    stats.literal_family_blocks += 1;
+                }
                 stop_past_box!();
                 if ticks.budget_exceeded() {
                     finish!(StopReason::BudgetExhausted);
@@ -1000,7 +1228,7 @@ pub fn vac_with_stats(
                     break 'levels;
                 }
 
-                // Rows learned in the last analysis join the per-row state.
+                debug_assert_eq!(crisp_set.len(), nv, "per-column state is in step");
                 root_cache.add_rows(current(&grown, problem).matrix, groups);
                 for e in to_release.drain(..) {
                     if groups.release(e) {
@@ -1294,8 +1522,11 @@ pub fn vac_with_stats(
                         // row: its bound consistency is inert until the closure
                         // grows, and with no knapsack offer left pending its
                         // knapsack is inert until a reduced cost in it moves.
+                        // A blocked row ran nothing, which says nothing of
+                        // the row once the block is cleared.
                         PropResult::Ok
                             if trail.len() == trail_before
+                                && !rc.blocked_constraint(c_id)
                                 && !queue.contains(bc_prop(c_id, Side::Ge))
                                 && !queue.contains(bc_prop(c_id, Side::Le))
                                 && root.matches(slack, c_id) =>
@@ -1365,7 +1596,7 @@ pub fn vac_with_stats(
                             };
                             verify_dual(
                                 current(&grown, problem).matrix,
-                                problem.obj,
+                                current(&grown, problem).obj,
                                 rc,
                                 &format!("{what} {} k={}", stats.ept_steps, k),
                             );
@@ -1380,6 +1611,7 @@ pub fn vac_with_stats(
                             source,
                         );
                         improved = true;
+                        level_steps += 1;
                         consecutive_discards = 0;
                         if let (Some(ub), Some(scan)) = (upper_bound, rc_fix_scan_state.as_mut()) {
                             scan.after_step(
@@ -1547,84 +1779,330 @@ pub fn vac_with_stats(
                 queue.set_learned_last(propagation.learned_last, u32::MAX);
 
                 // ── Phase 3: Conflict analysis ─────────────────────────────────
+                // The per-column state of the loop takes in the columns the
+                // last analysis added. Only where the pass ends right after:
+                // the trail and the closure are borrowed until then, and a
+                // learned row over a new column propagates in the next pass.
+                macro_rules! sync_columns {
+                    () => {{
+                        let added = nv - crisp_set.len();
+                        if added > 0 {
+                            crate::trace_scope!("grow_columns");
+                            for j in crisp_set.len()..nv {
+                                crisp_set.push(None);
+                                rc_fixed_set.push(None);
+                                if let Some(scan) = rc_fix_scan_state.as_mut() {
+                                    scan.push_column(VarId(j as u32), rc);
+                                }
+                            }
+                            root_cache.add_columns(nv);
+                            runs.columns_added(nv);
+                            charge_span!(
+                                ticks,
+                                GROW_COLUMN_ALPHA * added as u64,
+                                "grow_columns",
+                                items = added as u64
+                            );
+                        }
+                        // The literals learned in the pass, for the allowances.
+                        for (e, a, t) in literals_added.drain(..) {
+                            root_cache.add_literal(e, a, t);
+                        }
+                    }};
+                }
+                // `--test-columns`: a column `ℓ = [s_e ≥ t]` for the slack of
+                // model row `e`, with its two defining rows, each introduced
+                // in the proof by redundance on `ℓ`.
+                macro_rules! test_column {
+                    ($e:expr, $definition:expr) => {{
+                        let (e, definition): (
+                            ConstraintId,
+                            [crate::slack_literals::DefiningRow; 2],
+                        ) = ($e, $definition);
+                        let j = push_run_column(&mut grown, problem, rc, ticks);
+                        debug_assert_eq!(j.0 as usize, nv, "the column defined is the next");
+                        nv += 1;
+                        dir.grow_vars(nv);
+                        conflict_buffers.grow_vars(nv);
+                        groups.columns_added(nv);
+                        learned.add_column(j);
+                        stats.columns_added += 1;
+                        for side in definition {
+                            let c = push_run_row(
+                                &mut grown,
+                                problem,
+                                &side.row.terms,
+                                side.row.rhs,
+                                rc,
+                                groups,
+                                ticks,
+                            );
+                            nc += 1;
+                            dir.grow_constraints(nc);
+                            conflict_buffers.grow_constraints(nc);
+                            learned.add_introduced(
+                                side.row,
+                                crate::cuts::Introduction {
+                                    var: j,
+                                    value: side.value,
+                                },
+                                e,
+                                c,
+                            );
+                        }
+                        if groups.rows_added(nc, nv, false, ticks) {
+                            queue = groups.new_queue();
+                            queue.set_learned_last(
+                                propagation.learned_last,
+                                last_learned.map_or(u32::MAX, |c| c.0),
+                            );
+                        }
+                    }};
+                }
                 // Cutting-planes analysis of this conflict (§9.5): the last
                 // resolvent joins the matrix and the dual as a row, and the
                 // direction is analysed from it as the conflicting row. `None`
                 // when nothing new is learned.
                 macro_rules! integer_analysis {
                     () => {{
-                        let implicit = groups.implicit_zeros();
-                        let cut_ctx = site.context(
-                            rc,
-                            current(&grown, problem),
-                            groups.first_learned_row(),
-                            learned,
-                            implicit.as_deref(),
-                        );
-                        let cut = analyze_integer(
-                            conflict_c,
-                            kind,
-                            &cut_ctx,
-                            &mut cut_buffers,
-                            groups,
-                            ticks,
-                            learned.next_index(),
-                            &mut cut_chain,
-                        );
-                        match cut {
-                            Some(row) if !learned.is_known(&row) => {
-                                let (matrix, var_index) = grown.get_or_insert_with(|| {
-                                    (problem.matrix.clone(), problem.var_index.clone())
-                                });
-                                let c = ConstraintId(matrix.num_constraints() as u32);
-                                matrix.push_row(&row.terms, row.rhs, false);
-                                let entries = var_index.append_row(c, matrix.row(c));
-                                charge_span!(
-                                    ticks,
-                                    CUT_ADD_ROW_ALPHA * entries,
-                                    "cut_add_row",
-                                    items = entries
-                                );
-                                rc.push_constraint();
-                                groups.row_learned(c, &row.terms, ticks);
-                                nc += 1;
-                                dir.grow_constraints(nc);
-                                conflict_buffers.grow_constraints(nc);
-                                // Its slack form, propagated by its own family.
-                                let mut form_added = false;
-                                if let Some(form) = cut_buffers.slack_form.take()
-                                    && groups.add_slack_form(c, &form, matrix)
-                                {
-                                    form_added = true;
-                                    stats.slack_rows.violated +=
-                                        u64::from(cut_buffers.slack_violated);
-                                    // The form reads its slacks' rows: a family
-                                    // owning one gives it back to the rows.
-                                    to_release.extend(
-                                        form.slacks
-                                            .iter()
-                                            .map(|&(e, _)| e)
-                                            .filter(|&e| groups.is_owned(e)),
-                                    );
-                                }
-                                if groups.rows_added(nc, nv, form_added) {
-                                    queue = groups.new_queue();
-                                } else {
-                                    queue.clear();
-                                }
-                                // The new row propagates first in the next
-                                // pass, for the conflict it causes.
-                                queue.set_learned_last(propagation.learned_last, c.0);
-                                learned.add_chain(cut_chain.drain(..), c);
-                                stats.learned_rows += 1;
-                                stats.learned_kinds[cut_buffers.kind as usize] += 1;
-                                let (shape, len) = cut_buffers.shape;
-                                stats.learned_shapes[shape as usize] += 1;
-                                stats.learned_shape_literals[shape as usize] += len;
-                                last_learned = Some(c);
-                                true
+                        let now = rc.delta_zero();
+                        // The chains on which the last analysis wanted a
+                        // literal at depth 2: blocked, with every row defining
+                        // a literal on them, unless the bound rose since by
+                        // enough (`block_rise_counts`).
+                        if !family_blocks.1.is_empty()
+                            && block_rise_counts(
+                                family_blocks.0,
+                                now,
+                                level_entry_bound,
+                                level_steps,
+                                tolerance,
+                            )
+                        {
+                            family_blocks.1.clear();
+                        }
+                        // Blocked when the next pass starts, since the root
+                        // closure is in use until then.
+                        to_block.append(&mut family_blocks.1);
+                        if now > learn_stall.0 {
+                            learn_stall = (now, 0);
+                        }
+                        if learn_stall.1 >= LEARN_STALL_ROWS {
+                            // Rows learned without end, none raising the
+                            // bound: learn none until it rises. Without
+                            // literals on slacks, a row violated only through
+                            // a slack's allowance cannot state it, and the
+                            // analysis can learn a progression of such rows.
+                            // With them it states every slack bound its
+                            // conflict rests on, and no run is known to get
+                            // here.
+                            debug_assert!(
+                                !slack_literals_on || learn_stall.1 > LEARN_STALL_ROWS,
+                                "{LEARN_STALL_ROWS} rows learned with slack literals, none raising the bound"
+                            );
+                            if learn_stall.1 == LEARN_STALL_ROWS {
+                                stats.learning_stalls += 1;
+                                learn_stall.1 += 1;
                             }
-                            _ => false,
+                            false
+                        } else {
+                            let implicit = groups.implicit_zeros();
+                            let cut_ctx = site.context(
+                                rc,
+                                current(&grown, problem),
+                                groups.first_learned_row(),
+                                learned,
+                                implicit.as_deref(),
+                                slack_literals_on.then_some(&learned.literals),
+                            );
+                            let cut = analyze_integer(
+                                conflict_c,
+                                kind,
+                                &cut_ctx,
+                                &mut cut_buffers,
+                                groups,
+                                ticks,
+                                learned.next_index(),
+                                &mut cut_chain,
+                            );
+                            family_blocks.0 = now;
+                            family_blocks.1.append(&mut cut_buffers.family_blocks);
+                            match cut {
+                                Some(row) if !learned.is_known(&row) => {
+                                    // The literals on slacks the analysis created:
+                                    // their columns, then their defining rows,
+                                    // which precede the learned row in the chain.
+                                    defining.clear();
+                                    for literal in cut_buffers.new_literals.drain(..) {
+                                        let j = push_run_column(&mut grown, problem, rc, ticks);
+                                        debug_assert_eq!(
+                                            j, literal.var,
+                                            "the column the analysis named"
+                                        );
+                                        assert!(
+                                            literal.chain_at != usize::MAX,
+                                            "its rows are in the chain"
+                                        );
+                                        nv += 1;
+                                        dir.grow_vars(nv);
+                                        conflict_buffers.grow_vars(nv);
+                                        groups.columns_added(nv);
+                                        learned.add_column(j);
+                                        stats.columns_added += 1;
+                                        let mut rows = [ConstraintId(0); 2];
+                                        for (side, defining_row) in literal.rows.iter().enumerate()
+                                        {
+                                            rows[side] = push_run_row(
+                                                &mut grown,
+                                                problem,
+                                                &defining_row.row.terms,
+                                                defining_row.row.rhs,
+                                                rc,
+                                                groups,
+                                                ticks,
+                                            );
+                                            nc += 1;
+                                            dir.grow_constraints(nc);
+                                            conflict_buffers.grow_constraints(nc);
+                                            defining.push((
+                                                literal.chain_at + side,
+                                                rows[side],
+                                                j,
+                                                literal.e,
+                                            ));
+                                        }
+                                        if let Some(registry) =
+                                            slack_literals_on.then_some(&mut learned.literals)
+                                        {
+                                            let created = SlackLiteral { var: j, rows };
+                                            let width = literal.rows[1]
+                                                .row
+                                                .terms
+                                                .iter()
+                                                .find(|&&(k, _)| k == j)
+                                                .map(|&(_, c)| c);
+                                            literal_forms.extend(
+                                                width
+                                                    .and_then(|w| {
+                                                        linearization(literal.e, j, literal.t, w)
+                                                    })
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .zip(rows),
+                                            );
+                                            let [lower, higher] =
+                                                registry.insert(literal.e, literal.t, created);
+                                            literals_added.push((literal.e, rows[0], literal.t));
+                                            // The ordering rows to its neighbours,
+                                            // through which a false literal makes
+                                            // the higher ones false.
+                                            let this = (literal.t, created);
+                                            if let Some(lower) = lower {
+                                                let (row, derivation) = ordering_row(lower, this);
+                                                ordering.push((literal.e, j, row, derivation));
+                                            }
+                                            if let Some(higher) = higher {
+                                                let (row, derivation) = ordering_row(this, higher);
+                                                ordering.push((
+                                                    literal.e,
+                                                    higher.1.var,
+                                                    row,
+                                                    derivation,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    let c = push_run_row(
+                                        &mut grown, problem, &row.terms, row.rhs, rc, groups, ticks,
+                                    );
+                                    nc += 1;
+                                    dir.grow_constraints(nc);
+                                    conflict_buffers.grow_constraints(nc);
+                                    // Its slack form, propagated by its own family.
+                                    let mut form_added = false;
+                                    if let Some(form) = cut_buffers.slack_form.take()
+                                        && groups.add_slack_form(
+                                            c,
+                                            &form,
+                                            current(&grown, problem).matrix,
+                                        )
+                                    {
+                                        form_added = true;
+                                        stats.slack_rows.violated +=
+                                            u64::from(cut_buffers.slack_violated);
+                                        // The form reads its slacks' rows: a family
+                                        // owning one gives it back to the rows.
+                                        to_release.extend(
+                                            form.slacks
+                                                .iter()
+                                                .map(|&(e, _)| e)
+                                                .filter(|&e| groups.is_owned(e)),
+                                        );
+                                    }
+                                    // The literals' `ℓ ⇔ s ≥ t`, over their slacks.
+                                    for (form, row) in literal_forms.drain(..) {
+                                        let e = form.slacks[0].0;
+                                        if groups.releasable(e)
+                                            && groups.add_slack_form(
+                                                row,
+                                                &form,
+                                                current(&grown, problem).matrix,
+                                            )
+                                        {
+                                            form_added = true;
+                                            if groups.is_owned(e) {
+                                                to_release.push(e);
+                                            }
+                                        }
+                                    }
+                                    // The ordering rows of the literals created,
+                                    // after the row learned with them.
+                                    ordering_at.clear();
+                                    for (_, _, row, _) in &ordering {
+                                        ordering_at.push(push_run_row(
+                                            &mut grown, problem, &row.terms, row.rhs, rc, groups,
+                                            ticks,
+                                        ));
+                                        nc += 1;
+                                        dir.grow_constraints(nc);
+                                        conflict_buffers.grow_constraints(nc);
+                                    }
+                                    if groups.rows_added(nc, nv, form_added, ticks) {
+                                        queue = groups.new_queue();
+                                    } else {
+                                        queue.clear();
+                                    }
+                                    // The new row propagates first in the next
+                                    // pass, for the conflict it causes.
+                                    queue.set_learned_last(propagation.learned_last, c.0);
+                                    learned.add_chain(cut_chain.drain(..), c, &defining);
+                                    for ((e, var, row, derivation), &at) in
+                                        ordering.drain(..).zip(&ordering_at)
+                                    {
+                                        learned.add_derived(row, derivation, at, (var, e));
+                                        stats.ordering_rows += 1;
+                                    }
+                                    stats.learned_rows += 1;
+                                    learn_stall.1 += 1;
+                                    cut_buffers.slack_bound_literals |=
+                                        cut_buffers.kind & LearnedKind::VIOLATED == 0;
+                                    stats.learned_kinds[cut_buffers.kind as usize] += 1;
+                                    let (shape, len) = cut_buffers.shape;
+                                    stats.learned_shapes[shape as usize] += 1;
+                                    stats.learned_shape_literals[shape as usize] += len;
+                                    last_learned = Some(c);
+                                    if let Some(definition) = hook.column_for(
+                                        problem.matrix,
+                                        conflict_c,
+                                        model_rows,
+                                        VarId(nv as u32),
+                                    ) {
+                                        test_column!(conflict_c, definition);
+                                    }
+                                    true
+                                }
+                                _ => false,
+                            }
                         }
                     }};
                 }
@@ -1637,7 +2115,9 @@ pub fn vac_with_stats(
                 // the literal it would force. Propagate the pass again, learned
                 // rows first, for the conflict it causes.
                 if integer_first && integer_analysis!() {
-                    if cut_buffers.kind & LearnedKind::VIOLATED == 0 {
+                    // A row over a new column conflicts in the next pass.
+                    if cut_buffers.kind & LearnedKind::VIOLATED == 0 || crisp_set.len() < nv {
+                        sync_columns!();
                         continue;
                     }
                     conflict_c = last_learned.take().expect("a row was just learned");
@@ -1674,6 +2154,7 @@ pub fn vac_with_stats(
                 {
                     integer_level |= propagation.cuts.fallback_holds_for_level();
                     if integer_analysis!() {
+                        sync_columns!();
                         continue;
                     }
                 }
@@ -1687,6 +2168,12 @@ pub fn vac_with_stats(
                 stats.learned_reasons_lp = diagnostics.learned_reasons;
                 stats.learned_reasons_cuts = cut_buffers.learned_reasons;
                 stats.cut_lost_conflicts = cut_buffers.lost_conflicts;
+                stats.cut_unresolved = cut_buffers.unresolved;
+                stats.cut_unresolved_virtual = cut_buffers.unresolved_virtual;
+                stats.cut_unresolved_causes = cut_buffers.unresolved_causes;
+                stats.cut_literal_substitutions = cut_buffers.literal_substitutions;
+                stats.cut_slack_expansions = cut_buffers.slack_expansions;
+                stats.cut_slack_reductions = cut_buffers.slack_reductions;
                 stats.cut_explained_prepared = cut_buffers.explained_prepared;
                 stats.cut_explained_unchanged = cut_buffers.explained_unchanged;
                 stats.cut_implicit_resolved = cut_buffers.implicit_resolved;
@@ -1700,6 +2187,7 @@ pub fn vac_with_stats(
                             groups.first_learned_row(),
                             learned,
                             implicit.as_deref(),
+                            None,
                         );
                         let first = learned.next_index();
                         if learn_cut(
@@ -1766,6 +2254,7 @@ pub fn vac_with_stats(
                 {
                     integer_level |= propagation.cuts.fallback_holds_for_level();
                     if integer_analysis!() {
+                        sync_columns!();
                         continue;
                     }
                 }
@@ -1795,6 +2284,7 @@ pub fn vac_with_stats(
                                 groups.first_learned_row(),
                                 learned,
                                 implicit.as_deref(),
+                                None,
                             );
                             let first = learned.next_index();
                             if learn_cut(
@@ -1869,6 +2359,7 @@ pub fn vac_with_stats(
                     consecutive_discards = 0;
                     continue;
                 }
+                cut_buffers.slack_bound_literals = false;
                 after_step!(k, capped, conflict_c);
             }
 
@@ -1919,6 +2410,9 @@ pub fn vac_with_stats(
                         cert.record(rc, nc, rc_fixed);
                         rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
                     }
+                    // The move can lower the bound: count rows learned
+                    // without a gain from here.
+                    learn_stall = (rc.delta_zero(), 0);
                     root_cache.wake_all_rows();
                     // The move changed reduced costs outside any step.
                     root_cache.invalidate_virtual_base();
@@ -1943,6 +2437,7 @@ pub fn vac_with_stats(
                 theta = lower;
                 rc.reset_rounding_zero_flags();
                 rc.reset_blocked_constraint_flags();
+                reblock_chains = true;
                 root_cache.clear_le_suppression();
                 if lowering {
                     root_cache.lower_theta(rc, theta, ticks, groups);
@@ -1953,6 +2448,7 @@ pub fn vac_with_stats(
             theta = initial_theta(nv, rc, &crisp_set);
             rc.reset_rounding_zero_flags();
             rc.reset_blocked_constraint_flags();
+            reblock_chains = true;
             root_cache.clear_le_suppression();
             // The seed base is rebuilt when theta changes, which a restart
             // at the theta the run ended at would not do, leaving the `≤`
@@ -1982,10 +2478,12 @@ pub fn vac_with_stats(
                 rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
             }
             if moved > 0 {
+                learn_stall = (rc.delta_zero(), 0);
                 runs.begin_after_move(rc, ticks, stats);
                 theta = initial_theta(nv, rc, &crisp_set);
                 rc.reset_rounding_zero_flags();
                 rc.reset_blocked_constraint_flags();
+                reblock_chains = true;
                 root_cache.clear_le_suppression();
                 root_cache.invalidate_virtual_base();
                 root_cache.wake_all_rows();
@@ -2013,7 +2511,12 @@ pub fn vac_with_stats(
     // re-proven from its own stored multipliers. Collection-only callers (FFI
     // export) skip this self-check and just keep the collected groups.
     if verify_dual_each_iteration && let Some(ub) = upper_bound {
-        verify_rc_fix_certificate(&current(&grown, problem), problem.obj, ub, cert);
+        verify_rc_fix_certificate(
+            &current(&grown, problem),
+            current(&grown, problem).obj,
+            ub,
+            cert,
+        );
     }
 
     // Final dual verification. The identity is checked after every
@@ -2023,7 +2526,7 @@ pub fn vac_with_stats(
     if verify_dual_each_iteration {
         verify_dual(
             current(&grown, problem).matrix,
-            problem.obj,
+            current(&grown, problem).obj,
             rc,
             "converged",
         );

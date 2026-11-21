@@ -4,7 +4,7 @@
 //! Supports incremental use: `add_constraint`, `decompose_slack`,
 //! `modify_constraint`, and repeated `solve()` calls.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -125,6 +125,10 @@ pub enum MisuseError {
     },
     /// A term references a variable ID that has not been added.
     UnknownVariable { var: VarId },
+    /// A term references a column a solve added (a slack literal or a test
+    /// column). Such a column is defined by rows of the solver's own and is
+    /// not part of the caller's model.
+    AddedColumn { var: VarId },
     /// A constraint ID that names no public row.
     UnknownConstraint { constraint: ConstraintId },
     /// A negative-objective variable was added after reduced-cost fixing. The
@@ -190,6 +194,11 @@ impl std::fmt::Display for MisuseError {
             MisuseError::UnknownVariable { var } => {
                 write!(f, "API misuse: unknown variable {}", var.0)
             }
+            MisuseError::AddedColumn { var } => write!(
+                f,
+                "API misuse: variable {} is a column the solver added; a caller's row may not mention it",
+                var.0
+            ),
             MisuseError::UnknownConstraint { constraint } => {
                 write!(f, "API misuse: unknown constraint {}", constraint.0)
             }
@@ -447,6 +456,9 @@ pub struct SolveStats {
     pub conflict_analyses: u64,
     /// Rows learned by integer conflict analysis (§9.5), over the whole solve.
     pub learned_rows: u64,
+    /// Columns the solve added (each a literal defined by learned rows), over
+    /// the whole solve.
+    pub columns_added: u64,
     /// Rows learned in the last VAC run by kind, indexed by the bits of
     /// `cuts::LearnedKind`.
     pub learned_kinds: [u64; 8],
@@ -462,6 +474,31 @@ pub struct SolveStats {
     pub learned_reasons_cuts: u64,
     /// Integer conflict analyses whose resolvent stopped being in conflict.
     pub cut_lost_conflicts: u64,
+    /// Entries cutting-planes analysis left unresolved because the reason,
+    /// divided, no longer forced its pivot, and those of them whose reason
+    /// read a virtual bound no literal replaced (`--slack-literals`).
+    pub cut_unresolved: u64,
+    pub cut_unresolved_virtual: u64,
+    /// The unresolved entries by cause
+    /// ([`unresolved_cause`](crate::cuts::unresolved_cause), by bit index; the
+    /// last is none of them). An entry can have several.
+    pub cut_unresolved_causes: [u64; crate::cuts::unresolved_cause::COUNT],
+    /// Times integer analysis stopped after
+    /// [`LEARN_STALL_ROWS`](crate::cuts::LEARN_STALL_ROWS) rows learned without
+    /// raising the bound.
+    pub learning_stalls: u64,
+    /// Chains of literals blocked for wanting a literal at depth 2
+    /// (`--slack-literals`).
+    pub literal_family_blocks: u64,
+    /// Reason terms on a slack replaced by a literal (`--slack-literals`).
+    pub cut_literal_substitutions: u64,
+    /// Reason terms on a slack replaced by its definition (`--slack-literals`).
+    pub cut_slack_expansions: u64,
+    /// Reason terms on a slack cancelled with the reason of the slack's bound
+    /// (`--slack-literals`).
+    pub cut_slack_reductions: u64,
+    /// Ordering rows between literals of one slack (`--slack-literals`).
+    pub ordering_rows: u64,
     /// Explanations read against the resolvent: prepared as a reason, and
     /// added unchanged.
     pub cut_explained_prepared: u64,
@@ -564,6 +601,9 @@ struct LearnedEntry {
     derivation: Option<Derivation<CutRow>>,
     /// False once removed: the row is then `0 ≥ 0` and is never cited again.
     live: bool,
+    /// For a row that defines a column added during a solve, the column and
+    /// the model row whose slack it reads ([`PendingRow::defines`]).
+    defines: Option<(VarId, ConstraintId)>,
 }
 
 /// High-level VAC solver.
@@ -643,6 +683,12 @@ pub struct Solver {
     queue_random_pick: bool,
     queue_adaptive: bool,
     queue_vary_on_stall: bool,
+    /// See [`PropagationOptions::test_columns`].
+    test_columns: u32,
+    /// See [`PropagationOptions::slack_literals`].
+    slack_literals: bool,
+    /// See [`PropagationOptions::persistent_chain_blocks`].
+    persistent_chain_blocks: bool,
     oracle: OracleOptions,
     /// Geometric floor for the permanent constraint fold behind the wall (§2.2).
     /// `usize::MAX` disables folding (identity working matrix). Defaults to
@@ -773,6 +819,10 @@ pub struct Solver {
     table_declared_rows: HashSet<ConstraintId>,
     /// Number of matrix rows each variable occurs in.
     var_degree: Vec<u32>,
+    /// Whether each column was added by a solve (a slack literal or a test
+    /// column) rather than by the caller. Such a column is a function of the
+    /// other columns, defined by its rows; a caller's row may not mention it.
+    added_column: Vec<bool>,
     /// Whether declared tables are propagated as tables (see
     /// [`set_table_propagation`](Self::set_table_propagation)).
     table_propagation: bool,
@@ -823,6 +873,9 @@ impl Solver {
             queue_random_pick: false,
             queue_adaptive: false,
             queue_vary_on_stall: true,
+            test_columns: 0,
+            slack_literals: false,
+            persistent_chain_blocks: false,
             oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -861,6 +914,7 @@ impl Solver {
             table_groups: Vec::new(),
             table_declared_rows: HashSet::new(),
             var_degree: Vec::new(),
+            added_column: Vec::new(),
             table_propagation: true,
             watched_clauses: true,
             table_options: TableOptions::default(),
@@ -952,6 +1006,9 @@ impl Solver {
             queue_random_pick: false,
             queue_adaptive: false,
             queue_vary_on_stall: true,
+            test_columns: 0,
+            slack_literals: false,
+            persistent_chain_blocks: false,
             oracle: OracleOptions::default(),
             fold_min: DEFAULT_FOLD_MIN,
             objective_offset: 0,
@@ -989,6 +1046,7 @@ impl Solver {
             api_trace_suppression_depth: 0,
             table_groups: Vec::new(),
             table_declared_rows: HashSet::new(),
+            added_column: vec![false; var_degree.len()],
             var_degree,
             table_propagation: true,
             watched_clauses: true,
@@ -1097,6 +1155,7 @@ impl Solver {
             .set_objective_ceiling(self.objective_ceiling().map(from_r));
         self.rc.push_variable(obj_coeff);
         self.var_degree.push(0);
+        self.added_column.push(false);
         self.unit_row_for_var.push([None; 2]);
         self.warm_start_dirty = true;
         self.csc_dirty = true;
@@ -1109,8 +1168,20 @@ impl Solver {
     /// A row is stored as a sparse row of distinct columns, so a repeated
     /// variable would occupy two independent entries of the same column and the
     /// propagation and knapsack routines would not read it as one coefficient.
+    ///
+    /// A column a solve added may not be mentioned either: it is defined by
+    /// its rows, and a caller's row over it would make the model, and the
+    /// proof's statement of it, depend on a definition that only the proof
+    /// log introduces.
     fn validate_terms(&self, terms: &[(VarId, i64)]) -> Result<(), MisuseError> {
-        validate_row_terms(terms, self.obj.len() as u32)
+        validate_row_terms(terms, self.obj.len() as u32)?;
+        if let Some(&(var, _)) = terms
+            .iter()
+            .find(|(var, _)| self.added_column[var.0 as usize])
+        {
+            return Err(MisuseError::AddedColumn { var });
+        }
+        Ok(())
     }
 
     /// Add a constraint. Returns its `ConstraintId`.
@@ -1122,7 +1193,8 @@ impl Solver {
     ///
     /// # Errors
     /// [`MisuseError::UnknownVariable`] or [`MisuseError::RepeatedTerm`] if
-    /// `terms` names an unknown variable or names one variable twice.
+    /// `terms` names an unknown variable or names one variable twice, and
+    /// [`MisuseError::AddedColumn`] if it names a column a solve added.
     pub fn add_constraint(
         &mut self,
         terms: &[(VarId, i64)],
@@ -1698,6 +1770,9 @@ impl Solver {
                     queue_random_pick: self.queue_random_pick,
                     queue_adaptive: self.queue_adaptive,
                     queue_vary_on_stall: self.queue_vary_on_stall,
+                    test_columns: self.test_columns,
+                    slack_literals: self.slack_literals,
+                    persistent_chain_blocks: self.persistent_chain_blocks,
                 },
                 fold_min: self.fold_min,
                 schedule: ScheduleOptions {
@@ -1723,8 +1798,14 @@ impl Solver {
         // Rows learned during the run are already in its dual state; log them
         // before anything reads the model's size.
         let pending = std::mem::take(&mut self.learned.pending);
+        let columns = std::mem::take(&mut self.learned.columns);
         self.restart_learned = pending.iter().any(|p| p.placement == Placement::Restart);
-        self.log_learned(pending);
+        for &(_, j) in &columns {
+            self.absorb_column(j);
+        }
+        debug_assert_eq!(self.rc.num_vars(), self.obj.len());
+        self.log_learned(pending, &columns);
+        self.extend_incumbent(&columns);
 
         // Scalar-backend study: scan the final dual state for dyadic
         // representability (pure measurement; the solve ran on `Ratio<i64>`).
@@ -1767,6 +1848,7 @@ impl Solver {
             oracle: vac_stats.oracle,
             conflict_analyses: vac_stats.conflict_analyses,
             learned_rows: self.num_learned_rows() as u64,
+            columns_added: vac_stats.columns_added,
             learned_kinds: vac_stats.learned_kinds,
             learned_shapes: vac_stats.learned_shapes,
             learned_shape_literals: vac_stats.learned_shape_literals,
@@ -1775,6 +1857,15 @@ impl Solver {
             learned_reasons_lp: vac_stats.learned_reasons_lp,
             learned_reasons_cuts: vac_stats.learned_reasons_cuts,
             cut_lost_conflicts: vac_stats.cut_lost_conflicts,
+            cut_unresolved: vac_stats.cut_unresolved,
+            cut_unresolved_virtual: vac_stats.cut_unresolved_virtual,
+            cut_unresolved_causes: vac_stats.cut_unresolved_causes,
+            learning_stalls: vac_stats.learning_stalls,
+            literal_family_blocks: vac_stats.literal_family_blocks,
+            cut_literal_substitutions: vac_stats.cut_literal_substitutions,
+            cut_slack_expansions: vac_stats.cut_slack_expansions,
+            cut_slack_reductions: vac_stats.cut_slack_reductions,
+            ordering_rows: vac_stats.ordering_rows,
             cut_explained_prepared: vac_stats.cut_explained_prepared,
             cut_explained_unchanged: vac_stats.cut_explained_unchanged,
             cut_implicit_resolved: vac_stats.cut_implicit_resolved,
@@ -1967,6 +2058,9 @@ impl Solver {
     /// probe of a binary search, say — has nothing to log here and should call
     /// [`try_set_upper_bound`](Self::try_set_upper_bound).
     ///
+    /// The columns solves added ([`SolveStats::columns_added`]) are set by
+    /// the solver from the rows that define them, whatever `incumbent` says.
+    ///
     /// The assignment is checked against the model once, here. Afterwards it is
     /// the caller's standing claim: columns the solver introduces are extended
     /// into it, but a row added later that the incumbent violates is not
@@ -1988,6 +2082,14 @@ impl Solver {
             }
             assignment[var.0 as usize] = true;
         }
+        // The columns solves added are functions of the other columns: the
+        // solver sets them, whatever `incumbent` says.
+        let added: Vec<VarId> = self
+            .learned_entries
+            .iter()
+            .filter_map(|e| e.defines.map(|(j, _)| j))
+            .collect();
+        self.define_columns(&mut assignment, added);
         if let Some(row) = self.unsatisfied_row(&assignment) {
             return Err(MisuseError::IncumbentInfeasible { row });
         }
@@ -2147,6 +2249,16 @@ impl Solver {
             .collect()
     }
 
+    /// The column that learned row `c` defines, if it is a live defining row
+    /// of a column a solve added. Such a row is part of the model, not a cut:
+    /// without it the column is unconstrained.
+    pub fn defined_column(&self, c: ConstraintId) -> Option<VarId> {
+        self.learned_entries
+            .iter()
+            .find(|entry| entry.public == c && entry.live)
+            .and_then(|entry| entry.defines.map(|(j, _)| j))
+    }
+
     /// Number of constraints learned by integer conflict analysis, those kept
     /// for the proof only included.
     pub fn num_learned_constraints(&self) -> usize {
@@ -2186,15 +2298,63 @@ impl Solver {
         self.learned_entries.iter().any(|entry| entry.public == c)
     }
 
-    /// Remove every learned row: a model row they may follow from is about to
-    /// change. Each becomes `0 ≥ 0` with multiplier 0, keeping its id; the
-    /// caller rebuilds the matrix and the warm start.
-    fn drop_learned_rows(&mut self) {
-        for entry in &mut self.learned_entries {
-            if !entry.live {
+    /// Remove the learned rows, because model row `edited` changed or was
+    /// decomposed and their derivations cite it as it was. Each becomes
+    /// `0 ≥ 0` with multiplier 0, keeping its id; the caller rebuilds the
+    /// matrix and the warm start. The rows that define a column stay, since
+    /// they follow from no other row, unless they read the slack of a row that
+    /// goes: `edited`, a learned row, or a defining row that goes. The column
+    /// is then retired, an unused column with objective 0 whose id is not
+    /// reused. (Kept, the definition `a·x − t·ℓ ≥ b` of a literal on a dropped
+    /// row would still impose `a·x ≥ b`.)
+    fn drop_learned_rows(&mut self, edited: ConstraintId) {
+        // The internal rows that go, by id: `edited` and every learned row
+        // that defines no column, then the definitions over those, to a
+        // fixpoint.
+        let mut gone = vec![false; self.constraints.len()];
+        gone[edited.0 as usize] = true;
+        for entry in &self.learned_entries {
+            if entry.live
+                && entry.defines.is_none()
+                && let Some(internal) = entry.internal
+            {
+                gone[internal.0 as usize] = true;
+            }
+        }
+        let mut drop = vec![false; self.learned_entries.len()];
+        loop {
+            let mut changed = false;
+            for (k, entry) in self.learned_entries.iter().enumerate() {
+                if !entry.live || drop[k] {
+                    continue;
+                }
+                let goes = match entry.defines {
+                    None => true,
+                    Some((_, e)) => gone.get(e.0 as usize).copied().unwrap_or(false),
+                };
+                if goes {
+                    drop[k] = true;
+                    if let Some(internal) = entry.internal
+                        && !gone[internal.0 as usize]
+                    {
+                        gone[internal.0 as usize] = true;
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (k, entry) in self.learned_entries.iter_mut().enumerate() {
+            if !drop[k] {
                 continue;
             }
             entry.live = false;
+            // A literal whose slack went is retired; its column stays.
+            if let Some((var, _)) = entry.defines {
+                self.learned.literals.retire(var);
+            }
             match entry.internal {
                 Some(internal) => {
                     let data = &mut self.constraints[internal.0 as usize];
@@ -2217,16 +2377,80 @@ impl Solver {
         self.warm_start_dirty = true;
     }
 
+    /// A column added during the solve, which `rc` already holds: the rest
+    /// of the model's per-column state takes it in, as `add_variable` would
+    /// with objective 0.
+    fn absorb_column(&mut self, j: VarId) {
+        assert_eq!(j.0 as usize, self.obj.len(), "columns join in order");
+        self.obj.push(0);
+        if let Some(incumbent) = &mut self.incumbent {
+            // Set once its defining rows are in ([`Solver::extend_incumbent`]).
+            incumbent.push(false);
+        }
+        self.var_degree.push(0);
+        self.added_column.push(true);
+        self.unit_row_for_var.push([None; 2]);
+        self.csc_dirty = true;
+    }
+
+    /// Give the incumbent the value its defining rows force on each column
+    /// the solve added.
+    fn extend_incumbent(&mut self, columns: &[(usize, VarId)]) {
+        if let Some(mut incumbent) = self.incumbent.take() {
+            self.define_columns(&mut incumbent, columns.iter().map(|&(_, j)| j));
+            self.incumbent = Some(incumbent);
+        }
+    }
+
+    /// Set each of `columns` in `assignment` to the value its live defining
+    /// rows force. A column is a function of the slack of a model row, which
+    /// an assignment satisfying that row fixes, so exactly one value
+    /// satisfies its definitions; a retired column, in no row, is 0.
+    fn define_columns(&self, assignment: &mut [bool], columns: impl IntoIterator<Item = VarId>) {
+        let columns: Vec<VarId> = columns.into_iter().collect();
+        let mut definitions: HashMap<VarId, Vec<ConstraintId>> =
+            columns.iter().map(|&j| (j, Vec::new())).collect();
+        for e in self.learned_entries.iter().filter(|e| e.live) {
+            if let (Some((j, _)), Some(c)) = (e.defines, e.internal)
+                && let Some(rows) = definitions.get_mut(&j)
+            {
+                rows.push(c);
+            }
+        }
+        for j in columns {
+            let rows = &definitions[&j];
+            let holds = |assignment: &[bool]| {
+                rows.iter().all(|c| {
+                    let data = &self.constraints[c.0 as usize];
+                    let lhs: i128 = data
+                        .terms
+                        .iter()
+                        .filter(|&&(k, _)| assignment[k.0 as usize])
+                        .map(|&(_, a)| i128::from(a))
+                        .sum();
+                    lhs >= i128::from(data.rhs)
+                })
+            };
+            assignment[j.0 as usize] = false;
+            if !holds(assignment) {
+                assignment[j.0 as usize] = true;
+            }
+        }
+    }
+
     /// Log the constraints a solve learned, in order, under fresh public ids:
     /// add each row to the model (one added during the run already has its
     /// multiplier; one learned to restart with gets multiplier 0), keep each
-    /// proof-only constraint outside it, and tell the proof tracer.
-    fn log_learned(&mut self, pending: Vec<PendingRow>) {
+    /// proof-only constraint outside it, and tell the proof tracer, which
+    /// hears of each added column (`columns`, by the index of the first row
+    /// after it) before the rows that mention it.
+    fn log_learned(&mut self, pending: Vec<PendingRow>, columns: &[(usize, VarId)]) {
         let first = self.learned_entries.len();
         for PendingRow {
             row,
             derivation,
             placement,
+            defines,
         } in pending
         {
             let public = ConstraintId(self.public_to_internal_constraint.len() as u32);
@@ -2271,14 +2495,24 @@ impl Solver {
                 public,
                 derivation,
                 live: true,
+                defines,
             });
         }
-        if self.proof_tracer.is_none() || first == self.learned_entries.len() {
+        if self.proof_tracer.is_none()
+            || (first == self.learned_entries.len() && columns.is_empty())
+        {
             return;
         }
+        let mut columns = columns.iter().peekable();
         let refs = self.internal_row_refs();
         let publics: Vec<ConstraintId> = self.learned_entries.iter().map(|e| e.public).collect();
         for index in first..self.learned_entries.len() {
+            // The columns added before this constraint was learned.
+            while let Some(&(_, j)) = columns.next_if(|&&(at, _)| at <= index - first) {
+                if let Some(tracer) = self.proof_tracer.as_mut() {
+                    tracer.variable_added(j);
+                }
+            }
             let entry = &self.learned_entries[index];
             let derivation = entry
                 .derivation
@@ -2300,6 +2534,11 @@ impl Solver {
             };
             if let Some(tracer) = self.proof_tracer.as_mut() {
                 tracer.learned(&row);
+            }
+        }
+        for &(_, j) in columns {
+            if let Some(tracer) = self.proof_tracer.as_mut() {
+                tracer.variable_added(j);
             }
         }
     }
@@ -2396,6 +2635,31 @@ impl Solver {
 
     pub fn set_queue_vary_on_stall(&mut self, enabled: bool) {
         self.queue_vary_on_stall = enabled;
+    }
+
+    /// Add up to `n` slack-threshold columns, with their defining rows,
+    /// during each solve ([`PropagationOptions::test_columns`]). *Tooling*.
+    /// Like [`Solver::set_cut_mode`] it is not recorded in an API trace,
+    /// though the columns take `VarId`s as learned rows take constraint ids:
+    /// a trace replays to the same ids under the same settings.
+    pub fn set_test_columns(&mut self, n: u32) {
+        self.test_columns = n;
+    }
+
+    /// In cutting-planes analysis during a solve, replace a reason's term on
+    /// a slack under its `≤` side's allowance by a literal on the slack, a
+    /// column the solve adds with its defining rows
+    /// ([`PropagationOptions::slack_literals`]). *Experimental*, off by
+    /// default; not recorded in an API trace, like [`Solver::set_cut_mode`].
+    pub fn set_slack_literals(&mut self, enabled: bool) {
+        self.slack_literals = enabled;
+    }
+
+    /// Keep a blocked chain of literals blocked for the rest of the solve
+    /// ([`PropagationOptions::persistent_chain_blocks`]). *Experimental*, off
+    /// by default; not recorded in an API trace.
+    pub fn set_persistent_chain_blocks(&mut self, enabled: bool) {
+        self.persistent_chain_blocks = enabled;
     }
 
     /// Enable or disable pure-LP mode: solve the raw LP relaxation with no
@@ -3104,8 +3368,11 @@ impl Solver {
             }
         }
 
-        // Learned rows cite the row as it was.
-        self.drop_learned_rows();
+        // Learned rows cite the row as it was, and so may the fixings and the
+        // certificate that rest on them: drop all three, as `modify_constraint`
+        // does.
+        self.invalidate_fixing_ledger();
+        self.drop_learned_rows(internal_c);
 
         // Modify original constraint: becomes equality, order vars replace slack.
         {
@@ -3172,8 +3439,8 @@ impl Solver {
     /// # Errors
     /// [`MisuseError::UnknownConstraint`] for an out-of-range ID,
     /// [`MisuseError::NotModifiable`] for a derived unit row, or
-    /// [`MisuseError::UnknownVariable`] / [`MisuseError::RepeatedTerm`] for bad
-    /// terms.
+    /// [`MisuseError::UnknownVariable`] / [`MisuseError::RepeatedTerm`] /
+    /// [`MisuseError::AddedColumn`] for bad terms.
     pub fn modify_constraint(
         &mut self,
         c_id: ConstraintId,
@@ -3223,8 +3490,8 @@ impl Solver {
             return Ok(());
         }
         self.invalidate_fixing_ledger();
-        self.drop_learned_rows();
         let internal_c = self.public_to_internal_constraint[index].expect("resolved above");
+        self.drop_learned_rows(internal_c);
         // If decomposed, revert: the order/excess vars are removed.
         // Full reset is conservative but safe.
         if self.constraints[internal_c.0 as usize]

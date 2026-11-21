@@ -76,6 +76,7 @@ use crate::scalar::ActiveScalar;
 use crate::sparse::ConstraintMatrix;
 use crate::sparse::VariableIndex;
 use crate::ticks::TickCounter;
+use crate::ticks::costs::{PROPAGATOR_LAYOUT_ALPHA, PROPAGATOR_WATCH_ALPHA};
 use crate::trail::{Entry, Trail};
 use crate::vac::{DualSteps, VacStats};
 
@@ -169,6 +170,13 @@ impl Io<'_> {
         self.update().tighten_slack(bound, reason);
     }
 
+    /// Put on the trail a bound the literals of the slack's row imply
+    /// ([`DomainUpdate::record_implied_slack`](crate::assign::DomainUpdate::record_implied_slack)).
+    pub fn record_implied_slack(&mut self, bound: crate::trail::SlackBound) {
+        let end = self.trail_end();
+        self.update().record_implied_slack(bound, end);
+    }
+
     /// The trail length, as a reason cutoff.
     #[inline]
     pub fn trail_end(&self) -> u32 {
@@ -197,6 +205,15 @@ pub trait PropagatorKind {
 
     /// Number of instances.
     fn num_props(&self) -> usize;
+
+    /// PropIds to hold free after the instances at each layout, for instances
+    /// added later: a family that grows into them needs no new layout. Only
+    /// for a family that keeps its own index
+    /// ([`notified_of_every_fixing`](Self::notified_of_every_fixing)), since
+    /// the shared watch index is built at layout. None by default.
+    fn spare_props(&self) -> usize {
+        0
+    }
 
     /// The family's instances are `first..first + num_props()`. Called once
     /// per solve, before anything is enqueued.
@@ -472,6 +489,11 @@ pub trait PropagatorKind {
     fn row_learned(&mut self, _c: ConstraintId, _terms: &[(VarId, i64)], _ticks: &mut TickCounter) {
     }
 
+    /// Columns were added during the run, up to `num_vars`. They are in none
+    /// of the family's instances, but every hook that takes a variable may now
+    /// be called with one, so per-variable state must cover them.
+    fn columns_added(&mut self, _num_vars: usize) {}
+
     /// Whether [`release`](Self::release) can give rows back.
     fn releasable(&self) -> bool {
         false
@@ -699,8 +721,11 @@ pub struct Families {
     /// whether the instances it was built over have moved.
     generation: u64,
     num_props: usize,
-    /// The family of each instance from `rows_end` on.
+    /// The family of each instance from `rows_end` on, the free PropIds held
+    /// for a family ([`PropagatorKind::spare_props`]) included.
     kind: Vec<u8>,
+    /// The PropIds laid out for each family, its instances and the free ones.
+    capacity: Vec<usize>,
     /// Whether each constraint is owned by some family.
     owned: Vec<bool>,
     /// The family owning each constraint, [`NO_OWNER`] for none.
@@ -746,6 +771,7 @@ impl Propagators {
         let f = &mut self.families;
         f.kinds.push(kind);
         f.first.push(0);
+        f.capacity.push(0);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -755,25 +781,36 @@ impl Propagators {
     /// Lay out the PropIds of `num_rows` linear rows, then of each family, and
     /// build the watch index over `num_vars` variables. Once per solve, before
     /// any queue is built.
-    pub fn layout(&mut self, num_rows: usize, num_vars: usize) {
+    pub fn layout(&mut self, num_rows: usize, num_vars: usize, ticks: &mut TickCounter) {
         self.families.row_capacity = num_rows;
-        self.relayout(num_vars);
+        self.relayout(num_vars, ticks);
     }
 
     /// Take in rows learned up to `num_rows`, and, with `families_grew`, new
     /// instances of some family. Lays the instances out again only when the
-    /// families grew or the rows outgrew the room left for them, which the
-    /// new layout makes an eighth of the rows: the rows come before the
-    /// families, so a row past the room moves every family's instances.
-    /// Returns whether it laid them out again.
-    pub fn rows_added(&mut self, num_rows: usize, num_vars: usize, families_grew: bool) -> bool {
+    /// rows outgrew the room left for them, which the new layout makes an
+    /// eighth of the rows (the rows come before the families, so a row past
+    /// the room moves every family's instances), or a family outgrew its
+    /// free PropIds. Returns whether it laid them out again.
+    pub fn rows_added(
+        &mut self,
+        num_rows: usize,
+        num_vars: usize,
+        families_grew: bool,
+        ticks: &mut TickCounter,
+    ) -> bool {
         let f = &mut self.families;
         if num_rows > f.row_capacity {
             f.row_capacity = num_rows + (num_rows / 8).max(64);
-        } else if !families_grew {
+        } else if !families_grew
+            || f.kinds
+                .iter()
+                .zip(&f.capacity)
+                .all(|(kind, &cap)| kind.num_props() <= cap)
+        {
             return false;
         }
-        self.relayout(num_vars);
+        self.relayout(num_vars, ticks);
         true
     }
 
@@ -783,16 +820,25 @@ impl Propagators {
         self.families.generation
     }
 
-    fn relayout(&mut self, num_vars: usize) {
+    fn relayout(&mut self, num_vars: usize, ticks: &mut TickCounter) {
+        crate::trace_scope!("propagator_layout");
         let f = &mut self.families;
         f.generation += 1;
         let mut next = u32::try_from(ROW_PROPS * f.row_capacity).expect("PropIds must fit in u32");
         f.rows_end = next;
         f.kind.clear();
-        for (k, (kind, first)) in f.kinds.iter_mut().zip(&mut f.first).enumerate() {
+        for (k, ((kind, first), cap)) in f
+            .kinds
+            .iter_mut()
+            .zip(&mut f.first)
+            .zip(&mut f.capacity)
+            .enumerate()
+        {
             *first = next;
             kind.set_first_prop(next);
-            let n = kind.num_props();
+            debug_assert!(kind.spare_props() == 0 || kind.notified_of_every_fixing());
+            let n = kind.num_props() + kind.spare_props();
+            *cap = n;
             f.kind.extend(std::iter::repeat_n(k as u8, n));
             next = next
                 .checked_add(u32::try_from(n).expect("PropIds must fit in u32"))
@@ -800,10 +846,24 @@ impl Propagators {
         }
         f.num_props = next as usize;
 
+        let laid = (num_vars + (f.num_props - f.rows_end as usize)) as u64;
+        crate::charge_span!(
+            ticks,
+            PROPAGATOR_LAYOUT_ALPHA * laid,
+            "propagator_layout",
+            items = laid
+        );
         self.registry.begin(num_vars);
         for kind in &f.kinds {
             kind.register(&mut self.registry);
         }
+        let watches = (self.registry.vars.len() + self.registry.groups.len()) as u64;
+        crate::charge_span!(
+            ticks,
+            PROPAGATOR_WATCH_ALPHA * watches,
+            "propagator_watches",
+            items = watches
+        );
         self.registry.finish(&mut self.index);
     }
 
@@ -1175,6 +1235,14 @@ impl Propagators {
     ) {
         for kind in &mut self.families.kinds {
             kind.row_learned(c, terms, ticks);
+        }
+    }
+
+    /// See [`PropagatorKind::columns_added`]. Call before the rows over the
+    /// new columns are learned.
+    pub fn columns_added(&mut self, num_vars: usize) {
+        for kind in &mut self.families.kinds {
+            kind.columns_added(num_vars);
         }
     }
 

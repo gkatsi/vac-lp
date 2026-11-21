@@ -986,6 +986,14 @@ impl PropagatorKind for WatchedClauses {
         &self.owned
     }
 
+    /// The new columns' literals watch no clause.
+    fn columns_added(&mut self, num_vars: usize) {
+        if self.watches.len() < 2 * num_vars {
+            self.watches.resize_with(2 * num_vars, Vec::new);
+            self.le_occ.resize_with(2 * num_vars, Vec::new);
+        }
+    }
+
     fn num_props(&self) -> usize {
         1
     }

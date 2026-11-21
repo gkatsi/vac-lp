@@ -4,7 +4,8 @@
 use super::*;
 use crate::sparse::build_csc_into;
 use crate::ticks::costs::{
-    RETRACT_KEEP_ALPHA, RETRACT_RECHECK_ALPHA, RETRACT_SWEEP_ALPHA, RETRACT_TAINT_ALPHA,
+    LE_ALLOWANCE_LITERAL_ALPHA, RETRACT_KEEP_ALPHA, RETRACT_RECHECK_ALPHA, RETRACT_SWEEP_ALPHA,
+    RETRACT_TAINT_ALPHA,
 };
 
 /// The root closure's slack, with each row's range taken from it when the
@@ -286,6 +287,14 @@ pub(super) struct RootClosureCache {
     /// leaves the `≤` side nothing to rule out. `i64::MIN` for rows that never
     /// get a `≤` side: equalities, and rows a group propagator owns.
     pub(super) le_span: Vec<i64>,
+    /// Per row, the rows (A) of every literal `[s_i ≥ t]` on its slack, with
+    /// their thresholds; and per row (A), the row of its slack. A row whose
+    /// allowance is below the threshold of a literal with a blocked (A) has
+    /// no virtual `≤` side ([`Self::allowance_of`]).
+    literal_rows: Vec<Vec<(ConstraintId, i64)>>,
+    slack_row_of_literal: Vec<Option<ConstraintId>>,
+    /// Scratch: the slack rows of the rows (A) a step touched.
+    literal_dirty: Vec<ConstraintId>,
     /// Rows whose `≤` side a group propagator owns (see
     /// [`Propagators::owns_le_side`]): the enqueue scan leaves them to it.
     pub(super) le_owned: FixedBitSet,
@@ -439,6 +448,26 @@ impl RootClosureCache {
         self.rows_added = true;
     }
 
+    /// Take in columns added during the run, up to `num_vars`. They are in no
+    /// row the cache has folded, off both trails and unseeded: a new column's
+    /// reduced cost is zero until a step moves it, so the seed base stays
+    /// valid. Call before [`add_rows`](Self::add_rows) for rows over them.
+    pub(super) fn add_columns(&mut self, num_vars: usize) {
+        let old = self.seed_value.len();
+        if num_vars <= old {
+            return;
+        }
+        self.root_trail.grow_vars(num_vars);
+        self.trail.grow_vars(num_vars);
+        self.seed_value.resize(num_vars, 0);
+        self.bc_logged.resize(num_vars, false);
+        self.retract_vars.resize(num_vars);
+        self.buckets.grow(num_vars);
+        for _ in old..num_vars {
+            self.folded_csc.push_column();
+        }
+    }
+
     /// Take back row `c`, which a group propagator has just released
     /// ([`Propagators::release`]): the next pass refolds it into the working
     /// matrix and rebuilds every slack, schedules it like a new row, and
@@ -520,6 +549,9 @@ impl RootClosureCache {
             vbase_theta: None,
             vbase_rc_fixed_len: usize::MAX,
             le_allowance: vec![NO_LE_SIDE; matrix.num_constraints()],
+            literal_rows: Vec::new(),
+            slack_row_of_literal: Vec::new(),
+            literal_dirty: Vec::new(),
             le_changed: Vec::new(),
             le_changed_all: true,
             le_span: (0..matrix.num_constraints())
@@ -1257,14 +1289,16 @@ impl RootClosureCache {
         // The `≤` allowances of rows added since they were last computed.
         let nc = self.le_allowance.len();
         if self.le_fresh < nc {
+            let mut literal_reads = 0;
             for i in self.le_fresh..nc {
                 let c = ConstraintId(i as u32);
-                self.le_allowance[i] = self.allowance_of(rc, theta, c);
+                self.le_allowance[i] = self.allowance_of(rc, theta, c, &mut literal_reads);
                 self.quiet
                     .le_rows
                     .set(i, self.le_allowance[i] != NO_LE_SIDE);
                 self.le_changed.push(c);
             }
+            Self::charge_literal_reads(ticks, literal_reads);
             let rows = (nc - self.le_fresh) as u64;
             charge_span!(
                 ticks,
@@ -1529,16 +1563,23 @@ impl RootClosureCache {
         self.le_fresh = self.le_allowance.len();
         self.le_changed_all = true;
         let mut priced = 0u64;
+        let mut literal_reads = 0;
         for i in 0..self.le_allowance.len() {
             let c = ConstraintId(i as u32);
-            if !self.le_suppressed && self.le_span[i] > 0 && rc.rc_slack(c) > azero() {
+            // The rows `allowance_of` evaluates: a blocked row returns first.
+            if !self.le_suppressed
+                && !rc.blocked_constraint(c)
+                && self.le_span[i] > 0
+                && rc.rc_slack(c) > azero()
+            {
                 priced += 1;
             }
-            self.le_allowance[i] = self.allowance_of(rc, theta, c);
+            self.le_allowance[i] = self.allowance_of(rc, theta, c, &mut literal_reads);
             self.quiet
                 .le_rows
                 .set(i, self.le_allowance[i] != NO_LE_SIDE);
         }
+        Self::charge_literal_reads(ticks, literal_reads);
         charge_span!(
             ticks,
             rows * LE_ALLOWANCE_SCAN_ALPHA,
@@ -1767,19 +1808,35 @@ impl RootClosureCache {
         );
         {
             crate::trace_scope!("le_allowance_patch");
-            for &c in dirty_rows {
+            let mut literal_rows = std::mem::take(&mut self.literal_dirty);
+            literal_rows.clear();
+            // A row (A) blocked by the step can take its slack's virtual
+            // bound away.
+            if !self.slack_row_of_literal.is_empty() {
+                literal_rows.extend(dirty_rows.iter().filter_map(|a| {
+                    self.slack_row_of_literal
+                        .get(a.0 as usize)
+                        .copied()
+                        .flatten()
+                }));
+            }
+            let mut literal_reads = 0;
+            for &c in dirty_rows.iter().chain(&literal_rows) {
                 // A row learned in this pass joins the per-row state at the
                 // next one, which rebuilds the base.
                 if c.0 as usize >= self.le_span.len() {
                     continue;
                 }
-                self.le_allowance[c.0 as usize] = self.allowance_of(rc, theta, c);
+                self.le_allowance[c.0 as usize] =
+                    self.allowance_of(rc, theta, c, &mut literal_reads);
                 self.quiet
                     .le_rows
                     .set(c.0 as usize, self.le_allowance[c.0 as usize] != NO_LE_SIDE);
                 self.le_changed.push(c);
             }
-            let rows = dirty_rows.len() as u64;
+            Self::charge_literal_reads(ticks, literal_reads);
+            let rows = (dirty_rows.len() + literal_rows.len()) as u64;
+            self.literal_dirty = literal_rows;
             charge_span!(
                 ticks,
                 rows * LE_ALLOWANCE_PATCH_ALPHA + LE_ALLOWANCE_PATCH_BETA,
@@ -1796,11 +1853,81 @@ impl RootClosureCache {
         rc: &ReducedCosts,
         theta: ActiveScalar,
         c: ConstraintId,
+        literal_reads: &mut u64,
     ) -> i64 {
-        if self.le_suppressed {
+        // A blocked row is out of every direction; its slack's virtual bound
+        // would only keep analysis on a chain it was blocked to stop.
+        if self.le_suppressed || rc.blocked_constraint(c) {
             return NO_LE_SIDE;
         }
-        le_allowance_at(rc.rc_slack(c), theta, self.le_span[c.0 as usize])
+        let u = le_allowance_at(rc.rc_slack(c), theta, self.le_span[c.0 as usize]);
+        if self.virtual_read_unexplained(rc, c, u, literal_reads) {
+            return NO_LE_SIDE;
+        }
+        u
+    }
+
+    /// Whether row `c`'s virtual bound `s_c ≤ u` may contradict a literal
+    /// `ℓ = [s_c ≥ t]`, `t > u`, whose row (A) is blocked. Analysis explains
+    /// the bound by `ℓ` false, and nothing reports `ℓ` true against it while
+    /// (A) is blocked: the row then reads only its slack's explicit upper
+    /// bound, which has a reason.
+    fn virtual_read_unexplained(
+        &self,
+        rc: &ReducedCosts,
+        c: ConstraintId,
+        u: i64,
+        literal_reads: &mut u64,
+    ) -> bool {
+        if u == NO_LE_SIDE {
+            return false;
+        }
+        let Some(rows) = self.literal_rows.get(c.0 as usize) else {
+            return false;
+        };
+        for &(a, t) in rows {
+            *literal_reads += 1;
+            if u < t && rc.blocked_constraint(a) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Charge the literals [`Self::allowance_of`] read.
+    fn charge_literal_reads(ticks: &mut TickCounter, literal_reads: u64) {
+        if literal_reads > 0 {
+            charge_span!(
+                ticks,
+                literal_reads * LE_ALLOWANCE_LITERAL_ALPHA,
+                "le_allowance_literals",
+                items = literal_reads
+            );
+        }
+    }
+
+    /// Record the literal `[s_c ≥ t]` with row (A) `a`.
+    pub(super) fn add_literal(&mut self, c: ConstraintId, a: ConstraintId, t: i64) {
+        let (i, k) = (c.0 as usize, a.0 as usize);
+        if self.literal_rows.len() <= i {
+            self.literal_rows.resize(i + 1, Vec::new());
+        }
+        self.literal_rows[i].push((a, t));
+        if self.slack_row_of_literal.len() <= k {
+            self.slack_row_of_literal.resize(k + 1, None);
+        }
+        self.slack_row_of_literal[k] = Some(c);
+    }
+
+    /// Record every literal of `registry`, in place of those recorded before.
+    pub(super) fn set_literals(&mut self, registry: &crate::slack_literals::SlackLiterals) {
+        self.literal_rows.iter_mut().for_each(Vec::clear);
+        self.slack_row_of_literal.iter_mut().for_each(|r| *r = None);
+        for &c in registry.slacks() {
+            for &(t, l) in registry.literals_of(c) {
+                self.add_literal(c, l.rows[0], t);
+            }
+        }
     }
 
     /// Switch off every `≤` side until [`Self::clear_le_suppression`]. Returns
@@ -2037,7 +2164,7 @@ impl RootClosureCache {
             let c = ConstraintId(i as u32);
             debug_assert_eq!(
                 allowance,
-                self.allowance_of(rc, *theta, c),
+                self.allowance_of(rc, *theta, c, &mut 0),
                 "le allowance drift at {c:?} (theta={theta})"
             );
         }
@@ -2154,6 +2281,10 @@ pub(super) fn virtual_seed_value(
 /// theta is. [`NO_LE_SIDE`] when nothing is ruled out: a zero multiplier, or an
 /// allowance of at least `span`, the most the row can be exceeded by. Also when
 /// the quotient cannot be formed, which only forgoes deductions.
+/// The allowance of a row with multiplier `p` whose slack has a literal
+/// `[s ≥ t]` of counted cost `literal` (`RootCache::allowance_of`): the value
+/// `v ≥ t` costs `v·p + literal`, a value below `t` costs `v·p`. Falls back to
+/// the allowance without the literal when a cost cannot be formed.
 pub(super) fn le_allowance_at(p: ActiveScalar, theta: ActiveScalar, span: i64) -> i64 {
     use std::cmp::Ordering::Less;
     if span <= 0 || p <= azero() {

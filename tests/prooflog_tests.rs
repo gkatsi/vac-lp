@@ -7,7 +7,7 @@ use std::process::Command;
 
 use vac_lp::cuts::CutMode;
 use vac_lp::rational::{r, rat};
-use vac_lp::solver::{ProofLogError, Solver};
+use vac_lp::solver::{MisuseError, ProofLogError, Solver};
 use vac_lp::vac::ProofEmitError;
 
 fn add_var(solver: &mut Solver, objective: i64) -> vac_lp::model::VarId {
@@ -1465,6 +1465,8 @@ struct Traced {
     /// Each learned row's id and the VeriPB lines deriving it.
     learned: Vec<(vac_lp::model::ConstraintId, Vec<String>)>,
     deleted: Vec<vac_lp::model::ConstraintId>,
+    /// Columns the solve added, with how many rows had been learned before.
+    added: Vec<(vac_lp::model::VarId, usize)>,
 }
 
 struct Recorder(std::rc::Rc<std::cell::RefCell<Traced>>);
@@ -1495,6 +1497,12 @@ impl vac_lp::cuts::ProofTracer for Recorder {
             })
             .expect("every cited row is known");
         traced.learned.push((row.id, lines));
+    }
+
+    fn variable_added(&mut self, j: vac_lp::model::VarId) {
+        let mut traced = self.0.borrow_mut();
+        let before = traced.learned.len();
+        traced.added.push((j, before));
     }
 
     fn deleted(&mut self, id: vac_lp::model::ConstraintId) {
@@ -1635,5 +1643,606 @@ fn prooflog_infeasible_past_the_objective_box() {
     assert!(pbp.contains("conclusion BOUNDS INF INF"), "{pbp}");
     if let Some(ok) = run_veripb(&opb, &pbp) {
         assert!(ok, "veripb must verify:\n{opb}\n---\n{pbp}");
+    }
+}
+
+/// `--test-columns`: a column added during the solve, a literal on a model
+/// row's slack, defined by two learned rows introduced by redundance. The
+/// written proof checks, and a tracer hears of the column before any row that
+/// mentions it, and can check what it is told.
+#[test]
+fn columns_added_during_a_solve_are_proved_and_traced() {
+    for mode in [CutMode::Retry, CutMode::Level, CutMode::Always] {
+        let traced = std::rc::Rc::new(std::cell::RefCell::new(Traced::default()));
+        let mut s = Solver::new();
+        let r_ = s.add_variable(2).unwrap();
+        let q = s.add_variable(1).unwrap();
+        s.add_constraint(&[(r_, 4), (q, 1)], 1, false).unwrap();
+        s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
+        s.set_cut_mode(mode);
+        s.set_test_columns(2);
+        s.set_collect_certificate(true);
+        s.connect_proof_tracer(Box::new(Recorder(traced.clone())));
+        s.solve();
+        let added = s.stats().columns_added;
+        assert!(added >= 1, "{mode:?}: a column is added");
+        assert_eq!(s.num_variables(), 2 + added as usize, "{mode:?}");
+
+        let (opb, pbp, _) = write_proof(&s);
+        assert!(
+            opb.contains("#constraint= 2"),
+            "{mode:?}: definitions are learned"
+        );
+        assert!(pbp.contains(": x3 -> 0"), "{mode:?}:\n{pbp}");
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(ok, "{mode:?}: veripb must verify the proof:\n{pbp}");
+        }
+
+        let traced = traced.borrow();
+        assert_eq!(traced.added.len() as u64, added, "{mode:?}");
+        for &(j, before) in &traced.added {
+            let name = format!("x{} ", j.0 + 1);
+            assert!(
+                traced.learned[..before]
+                    .iter()
+                    .all(|(_, lines)| lines.iter().all(|l| !l.contains(&name))),
+                "{mode:?}: x{} is announced before it is used",
+                j.0 + 1
+            );
+            assert!(
+                traced.learned[before]
+                    .1
+                    .iter()
+                    .any(|l| l.starts_with("red ") && l.contains(&format!(": x{} -> ", j.0 + 1))),
+                "{mode:?}: the next row defines it"
+            );
+        }
+        let lines: Vec<String> = traced.learned.iter().flat_map(|(_, l)| l.clone()).collect();
+        let opb = "* #variable= 2 #constraint= 2\nmin: +2 x1 +1 x2 ;\n+4 x1 +1 x2 >= 1 ;\n-1 x1 -1 x2 >= -1 ;\n";
+        let pbp = format!(
+            "pseudo-Boolean proof version 3.0\nf 2;\n{}\noutput NONE;\nconclusion NONE;\nend pseudo-Boolean proof;\n",
+            lines.join("\n")
+        );
+        if let Some(ok) = run_veripb(opb, &pbp) {
+            assert!(ok, "{mode:?}: veripb must check the traced rows:\n{pbp}");
+        }
+    }
+}
+
+/// Columns announced to a tracer, and the variables of each row it is told
+/// of, in order.
+#[derive(Default)]
+struct Announced {
+    events: Vec<Result<vac_lp::model::VarId, Vec<vac_lp::model::VarId>>>,
+}
+
+struct ColumnRecorder(std::rc::Rc<std::cell::RefCell<Announced>>);
+
+impl vac_lp::cuts::ProofTracer for ColumnRecorder {
+    fn learned(&mut self, row: &vac_lp::cuts::LearnedConstraint<'_>) {
+        let vars = row.terms.iter().map(|&(j, _)| j).collect();
+        self.0.borrow_mut().events.push(Err(vars));
+    }
+
+    fn variable_added(&mut self, j: vac_lp::model::VarId) {
+        self.0.borrow_mut().events.push(Ok(j));
+    }
+}
+
+/// Solve a small model with `--slack-literals --cut-mode always`, check the
+/// bound against the enumerated optimum and the proof with VeriPB, and return
+/// the statistics.
+fn solve_with_slack_literals(
+    obj: &[i64],
+    rows: &[(&[(usize, i64)], i64)],
+) -> vac_lp::solver::SolveStats {
+    let optimum = (0u32..1 << obj.len())
+        .filter(|m| {
+            let at = |j: usize| i64::from(m >> j & 1);
+            rows.iter()
+                .all(|(t, b)| t.iter().map(|&(j, a)| a * at(j)).sum::<i64>() >= *b)
+        })
+        .map(|m| {
+            (0..obj.len())
+                .map(|j| obj[j] * i64::from(m >> j & 1))
+                .sum::<i64>()
+        })
+        .min()
+        .expect("the model is feasible");
+    let mut s = Solver::new();
+    let x: Vec<_> = obj.iter().map(|&c| s.add_variable(c).unwrap()).collect();
+    for (t, b) in rows {
+        let row: Vec<_> = t.iter().map(|&(j, a)| (x[j], a)).collect();
+        s.add_constraint(&row, *b, false).unwrap();
+    }
+    s.set_cut_mode(CutMode::Always);
+    s.set_slack_literals(true);
+    s.set_collect_certificate(true);
+    s.solve();
+    assert!(s.lower_bound() <= r(optimum), "below the optimum");
+    let (opb, pbp, _) = write_proof(&s);
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify the proof:\n{pbp}");
+    }
+    s.stats()
+}
+
+/// A reason that the division by the pivot's coefficient would stop
+/// propagating, because of a slack term bounded by the literals of its own
+/// row, has that term replaced by the slack's definition.
+#[test]
+fn slack_terms_are_expanded_and_proved() {
+    let stats = solve_with_slack_literals(
+        &[9, 9, 7, 1, 4],
+        &[
+            (&[(0, 6), (1, 2), (3, 6)], 7),
+            (&[(0, 4), (1, 5), (2, 6)], 7),
+        ],
+    );
+    assert!(stats.cut_slack_expansions >= 1, "a term is expanded");
+}
+
+/// The same, for a term whose bound a learned row pushed: it is cancelled
+/// with that row, divided by the slack's coefficient.
+#[test]
+fn slack_terms_are_reduced_and_proved() {
+    let stats = solve_with_slack_literals(
+        &[9, 0, 9, 2, 8, 5],
+        &[
+            (&[(0, 2), (5, 3)], 2),
+            (&[(1, -3), (2, -4), (4, 5), (5, 4)], -1),
+            (&[(0, 4), (1, 3), (2, 4), (4, 6)], 8),
+        ],
+    );
+    assert!(stats.cut_slack_reductions >= 1, "a term is reduced");
+}
+
+/// `--slack-literals`: a reason's term on a slack under a virtual bound,
+/// which the division would lose, is replaced by a literal on the slack, a
+/// column the solve adds with its two defining rows. The proof checks, and a
+/// tracer hears of each column before any row that mentions it. Without the
+/// option, nothing is added. (A random LP of `random_debug.py`; optimum 10.)
+#[test]
+fn slack_literals_are_added_proved_and_traced() {
+    for literals in [false, true] {
+        let announced = std::rc::Rc::new(std::cell::RefCell::new(Announced::default()));
+        let mut s = Solver::new();
+        let x: Vec<_> = [2, 3, 1, 8]
+            .iter()
+            .map(|&c| s.add_variable(c).unwrap())
+            .collect();
+        let row = |t: &[(usize, i64)]| -> Vec<_> { t.iter().map(|&(j, a)| (x[j], a)).collect() };
+        s.add_constraint(&row(&[(1, 2), (2, -2), (3, 2), (0, -1)]), 1, true)
+            .unwrap();
+        s.add_constraint(&row(&[(0, 2), (2, 1), (1, 2), (3, -1)]), 0, false)
+            .unwrap();
+        s.add_constraint(&row(&[(3, 3), (2, 1), (0, 1)]), 2, false)
+            .unwrap();
+        s.add_constraint(&row(&[(3, 3), (2, 2), (0, 1), (1, 3)]), 2, false)
+            .unwrap();
+        s.add_constraint(&row(&[(1, -3), (3, -1), (2, -1)]), -4, false)
+            .unwrap();
+        s.set_cut_mode(CutMode::Always);
+        s.set_slack_literals(literals);
+        s.set_collect_certificate(true);
+        s.connect_proof_tracer(Box::new(ColumnRecorder(announced.clone())));
+        s.solve();
+        assert!(s.lower_bound() <= r(10), "{literals}: below the optimum");
+        let stats = s.stats();
+        if !literals {
+            assert_eq!(stats.columns_added, 0);
+            assert_eq!(stats.cut_literal_substitutions, 0);
+            continue;
+        }
+        assert!(stats.columns_added >= 1, "a literal is added");
+        assert!(stats.cut_literal_substitutions >= 1, "a term is replaced");
+        let (opb, pbp, _) = write_proof(&s);
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(ok, "veripb must verify the proof:\n{pbp}");
+        }
+        let mut known = x.len();
+        let mut columns = 0;
+        for event in &announced.borrow().events {
+            match event {
+                Ok(j) => {
+                    assert_eq!(j.0 as usize, known, "columns are announced in order");
+                    known += 1;
+                    columns += 1;
+                }
+                Err(vars) => assert!(
+                    vars.iter().all(|j| (j.0 as usize) < known),
+                    "a row mentions only announced columns: {vars:?}"
+                ),
+            }
+        }
+        assert_eq!(columns, stats.columns_added);
+    }
+}
+
+/// Editing a model row removes the learned rows, except the definitions of
+/// columns on the other rows' slacks: those stay, and the column stays. A
+/// column on the edited row's slack is retired: its definitions go, the
+/// column stays, unused. The next solve's proof checks either way.
+#[test]
+fn editing_a_row_retires_only_the_columns_on_its_slack() {
+    for mode in [CutMode::Retry, CutMode::Level, CutMode::Always] {
+        let traced = std::rc::Rc::new(std::cell::RefCell::new(Traced::default()));
+        let mut s = Solver::new();
+        let r_ = s.add_variable(2).unwrap();
+        let q = s.add_variable(1).unwrap();
+        let c0 = s.add_constraint(&[(r_, 4), (q, 1)], 1, false).unwrap();
+        let c1 = s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
+        s.set_cut_mode(mode);
+        s.set_test_columns(4);
+        s.set_collect_certificate(true);
+        s.connect_proof_tracer(Box::new(Recorder(traced.clone())));
+        s.solve();
+        assert!(s.num_variables() > 2, "{mode:?}: a column is added");
+        // A definition of a column on row 0's slack restates row 0's terms.
+        let definitions: Vec<(vac_lp::model::ConstraintId, bool)> = traced
+            .borrow()
+            .learned
+            .iter()
+            .filter_map(|(id, lines)| {
+                // A column's definition introduces `x3`, `x4`, …; a slack
+                // bit's has a name of its own.
+                let red = lines.iter().find(|l| {
+                    l.starts_with("red ")
+                        && l.rsplit_once(": x").is_some_and(|(_, w)| {
+                            w.split_once(' ')
+                                .and_then(|(k, _)| k.parse::<u32>().ok())
+                                .is_some_and(|k| k >= 3)
+                        })
+                })?;
+                Some((
+                    *id,
+                    red.starts_with("red +4 x1 +1 x2 ") || red.starts_with("red -4 x1 -1 x2 "),
+                ))
+            })
+            .collect();
+        assert!(
+            definitions.iter().all(|&(_, on_row_0)| on_row_0),
+            "{mode:?}: the hook defines columns on row 0's slack"
+        );
+        // Editing row 1 keeps them; editing row 0 retires them.
+        for (edited, terms, rhs, retired) in [
+            (c1, [(r_, -1), (q, -1)], -1, false),
+            (c0, [(r_, 4), (q, 1)], 1, true),
+        ] {
+            let nv = s.num_variables();
+            traced.borrow_mut().deleted.clear();
+            s.modify_constraint(edited, &terms, rhs, false).unwrap();
+            assert_eq!(s.num_variables(), nv, "{mode:?}: the columns stay");
+            let deleted = traced.borrow().deleted.clone();
+            for &(id, _) in &definitions {
+                assert_eq!(
+                    deleted.contains(&id),
+                    retired,
+                    "{mode:?}: definition {id:?} after editing {edited:?}"
+                );
+            }
+            assert!(!deleted.is_empty(), "{mode:?}: the other learned rows go");
+            s.solve();
+            let (opb, pbp, _) = write_proof(&s);
+            if let Some(ok) = run_veripb(&opb, &pbp) {
+                assert!(ok, "{mode:?}: veripb must verify after the edit:\n{pbp}");
+            }
+        }
+    }
+}
+
+/// A literal on the slack of a learned row goes with that row when a model
+/// row is edited: its definition `a·x − t·ℓ ≥ b` still imposes the learned
+/// row `a·x ≥ b`, which the edit may no longer imply. Here the edit relaxes
+/// row 0 to nothing, and the next bound stays at most the new optimum.
+#[test]
+fn editing_a_row_retires_the_literals_on_learned_rows() {
+    let objective = [9, 5, 7, 4, 0, 1, 8];
+    let rows: [(&[(usize, i64)], i64); 3] = [
+        (&[(0, 3), (3, 1), (4, 3), (5, 1), (6, 3)], 8),
+        (&[(3, -2), (5, -1), (6, 2)], 0),
+        (&[(0, -2), (2, -1), (6, 1)], -1),
+    ];
+    let mut s = Solver::new();
+    let x: Vec<_> = objective
+        .iter()
+        .map(|&c| s.add_variable(c).unwrap())
+        .collect();
+    let terms = |t: &[(usize, i64)]| -> Vec<_> { t.iter().map(|&(j, a)| (x[j], a)).collect() };
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|&(t, b)| s.add_constraint(&terms(t), b, false).unwrap())
+        .collect();
+    s.set_cut_mode(CutMode::Always);
+    s.set_slack_literals(true);
+    s.set_collect_certificate(true);
+    s.solve();
+    let row = |s: &Solver, c: vac_lp::model::ConstraintId| {
+        let mut t: Vec<_> = (0..s.constraint_num_terms(c))
+            .map(|i| s.constraint_term(c, i))
+            .collect();
+        t.sort();
+        (t, s.constraint_metadata(c).0)
+    };
+    // The definitions (A) `a·x − t·ℓ ≥ b` whose `a·x ≥ b` is a learned row.
+    let learned = s.live_learned_rows();
+    let on_learned: Vec<_> = learned
+        .iter()
+        .copied()
+        .filter(|&c| {
+            let (t, b) = row(&s, c);
+            let Some(&(lit, _)) = t.iter().find(|&&(v, a)| v.0 as usize >= x.len() && a < 0) else {
+                return false;
+            };
+            let rest: Vec<_> = t.into_iter().filter(|&(v, _)| v != lit).collect();
+            learned
+                .iter()
+                .any(|&l| l != c && row(&s, l) == (rest.clone(), b))
+        })
+        .collect();
+    assert!(
+        !on_learned.is_empty(),
+        "a literal is defined on a learned row's slack"
+    );
+
+    s.modify_constraint(ids[0], &terms(rows[0].0), 0, false)
+        .unwrap();
+    let live = s.live_learned_rows();
+    for c in &on_learned {
+        assert!(
+            !live.contains(c),
+            "definition {c:?} goes with its learned row"
+        );
+    }
+    s.solve();
+    let optimum = (0..1u32 << x.len())
+        .filter(|&m| {
+            rows.iter().enumerate().all(|(i, &(t, b))| {
+                let b = if i == 0 { 0 } else { b };
+                t.iter()
+                    .filter(|&&(j, _)| m >> j & 1 == 1)
+                    .map(|&(_, a)| a)
+                    .sum::<i64>()
+                    >= b
+            })
+        })
+        .map(|m| {
+            (0..x.len())
+                .filter(|&j| m >> j & 1 == 1)
+                .map(|j| objective[j])
+                .sum::<i64>()
+        })
+        .min()
+        .unwrap();
+    assert!(
+        s.lower_bound() <= r(optimum),
+        "bound {} above the optimum {optimum} after the edit",
+        s.lower_bound()
+    );
+    let (opb, pbp, _) = write_proof(&s);
+    if let Some(ok) = run_veripb(&opb, &pbp) {
+        assert!(ok, "veripb must verify after the edit:\n{pbp}");
+    }
+}
+
+/// The literals on slacks stay across solves: a later solve reprices and
+/// reuses them, and defines no second literal at a threshold of a slack that
+/// has one. Each proof checks. (Found by `slack_literals_across_solves` in
+/// `prooflog_fuzz.rs`, seed 1, with a registry made afresh for each solve:
+/// the fourth solve defined again the literal the third had.)
+#[test]
+fn slack_literals_are_kept_across_solves() {
+    let objective = [-1, 4, 5, 9, -1, -1, -1, 6];
+    type Row = (&'static [(usize, i64)], i64);
+    let rows: [Row; 5] = [
+        (&[(0, 2), (2, -1), (6, -3), (7, 3)], 1),
+        (&[(1, -3), (2, -3), (4, -3)], -1),
+        (&[(0, 4), (1, 2), (2, -3), (4, -3)], 2),
+        (&[(0, 2), (7, 3)], 3),
+        (&[(0, -1), (5, 1)], -1),
+    ];
+    let mut s = Solver::new();
+    let x: Vec<_> = objective
+        .iter()
+        .map(|&c| s.add_variable(c).unwrap())
+        .collect();
+    let terms = |t: &[(usize, i64)]| -> Vec<_> { t.iter().map(|&(j, a)| (x[j], a)).collect() };
+    let ids: Vec<_> = rows
+        .iter()
+        .map(|&(t, b)| s.add_constraint(&terms(t), b, false).unwrap())
+        .collect();
+    s.set_cut_mode(CutMode::Always);
+    s.set_slack_literals(true);
+    s.set_collect_certificate(true);
+    // The definitions (A) `a·x − t·ℓ ≥ b` of the live literals on the slacks
+    // of model rows, as `(a, b, t)`: such a row followed by its (B), `−a·x +
+    // u·ℓ ≥ b'` over the same `ℓ`. A learned row with one literal is not one.
+    let shape = |s: &Solver, c| {
+        let mut rest = Vec::new();
+        let mut added = Vec::new();
+        for i in 0..s.constraint_num_terms(c) {
+            let (v, a) = s.constraint_term(c, i);
+            if (v.0 as usize) < x.len() {
+                rest.push((v, a));
+            } else {
+                added.push((v, a));
+            }
+        }
+        rest.sort();
+        match added[..] {
+            [(l, a)] => Some((rest, l, a, s.constraint_metadata(c).0)),
+            _ => None,
+        }
+    };
+    let definitions = |s: &Solver| {
+        let live = s.live_learned_rows();
+        let mut found = Vec::new();
+        for (k, &c) in live.iter().enumerate() {
+            let Some((rest, l, a, b)) = shape(s, c) else {
+                continue;
+            };
+            let Some(&next) = live.get(k + 1) else {
+                continue;
+            };
+            if a >= 0 || next.0 != c.0 + 1 {
+                continue;
+            }
+            let Some((other, m, u, _)) = shape(s, next) else {
+                continue;
+            };
+            let negated: Vec<_> = rest.iter().map(|&(v, y)| (v, -y)).collect();
+            if m == l && u > 0 && other == negated {
+                found.push((rest, b, -a));
+            }
+        }
+        found
+    };
+    let solve = |s: &mut Solver, step: &str| {
+        s.solve();
+        let mut found = definitions(s);
+        let n = found.len();
+        found.sort();
+        found.dedup();
+        assert_eq!(found.len(), n, "{step}: two literals at one threshold");
+        let (opb, pbp, _) = write_proof(s);
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(ok, "{step}: veripb must verify:\n{pbp}");
+        }
+        n
+    };
+    solve(&mut s, "first solve");
+    s.modify_constraint(ids[2], &terms(&[(0, -2), (1, 4), (2, 3), (7, 1)]), 2, false)
+        .unwrap();
+    solve(&mut s, "second solve");
+    s.modify_constraint(
+        ids[1],
+        &terms(&[(1, 1), (2, 2), (3, 4), (5, 4), (7, -3)]),
+        4,
+        false,
+    )
+    .unwrap();
+    assert_eq!(solve(&mut s, "third solve"), 1, "a literal is defined");
+    s.add_constraint(&terms(&[(0, 3), (1, 3), (2, -2), (5, -2)]), 2, false)
+        .unwrap();
+    // It is reused, not defined again.
+    assert_eq!(solve(&mut s, "fourth solve"), 1);
+}
+
+/// A logged solution after a learned row whose derivation defines a slack in
+/// binary: the `soli` line also gives the slack's bits their values at the
+/// solution, which propagating the formula does not fix, so VeriPB accepts it.
+#[test]
+fn a_logged_solution_assigns_the_slack_bits() {
+    for mode in [CutMode::Retry, CutMode::Level, CutMode::Always] {
+        let mut s = Solver::new();
+        let r_ = s.add_variable(2).unwrap();
+        let q = s.add_variable(1).unwrap();
+        s.add_constraint(&[(r_, 4), (q, 1)], 1, false).unwrap();
+        s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
+        s.set_cut_mode(mode);
+        s.set_collect_certificate(true);
+        s.solve();
+        s.try_set_upper_bound_with_incumbent(r(2), &[r_]).unwrap();
+        s.solve();
+        let (opb, pbp, _) = write_proof(&s);
+        assert!(pbp.contains("soli x1 ~x2 "), "{mode:?}:\n{pbp}");
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(ok, "{mode:?}: veripb must accept the solution:\n{pbp}");
+        }
+    }
+}
+
+/// A caller's row may not mention a column a solve added: the proof states
+/// the caller's rows in the OPB and introduces the column's definition later,
+/// by redundance, which a row over the column in the OPB would contradict.
+/// `add_constraint` and `modify_constraint` reject it, and keep rejecting it
+/// once the column is retired.
+#[test]
+fn a_row_over_an_added_column_is_rejected() {
+    let mut s = Solver::new();
+    let r_ = s.add_variable(2).unwrap();
+    let q = s.add_variable(1).unwrap();
+    let c0 = s.add_constraint(&[(r_, 4), (q, 1)], 1, false).unwrap();
+    s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
+    s.set_cut_mode(CutMode::Always);
+    s.set_test_columns(2);
+    s.solve();
+    assert!(s.stats().columns_added > 0);
+    let l = vac_lp::model::VarId(2);
+    // Its two defining rows are reported as such (`--write-mip` keeps them in
+    // the model, not among the cuts); no other learned row defines it.
+    let defining = s
+        .live_learned_rows()
+        .into_iter()
+        .filter(|&c| s.defined_column(c) == Some(l))
+        .count();
+    assert_eq!(defining, 2);
+    assert_eq!(
+        s.add_constraint(&[(l, 1)], 1, false),
+        Err(MisuseError::AddedColumn { var: l })
+    );
+    assert_eq!(
+        s.modify_constraint(c0, &[(r_, 4), (q, 1), (l, 1)], 1, false),
+        Err(MisuseError::AddedColumn { var: l })
+    );
+    // Editing the column's source row retires it; it stays off limits.
+    s.modify_constraint(c0, &[(r_, 3), (q, 1)], 1, false)
+        .unwrap();
+    assert!(
+        s.live_learned_rows()
+            .into_iter()
+            .all(|c| s.defined_column(c).is_none())
+    );
+    assert_eq!(
+        s.add_constraint(&[(q, 1), (l, 1)], 1, false),
+        Err(MisuseError::AddedColumn { var: l })
+    );
+}
+
+/// `columns_added` counts the columns of the last solve, as the other
+/// statistics do, not every column solves have added.
+#[test]
+fn columns_added_counts_the_last_solve() {
+    let mut s = Solver::new();
+    let r_ = s.add_variable(2).unwrap();
+    let q = s.add_variable(1).unwrap();
+    s.add_constraint(&[(r_, 4), (q, 1)], 1, false).unwrap();
+    s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
+    s.set_cut_mode(CutMode::Always);
+    s.set_test_columns(2);
+    s.solve();
+    assert!(s.stats().columns_added > 0);
+    s.set_test_columns(0);
+    s.solve();
+    assert_eq!(s.stats().columns_added, 0);
+}
+
+/// An added column is a function of the other columns, so the solver sets
+/// it in an incumbent, whatever the caller says of it: here 1, since `r = 1`
+/// leaves row 0 a slack of 3, at least the threshold 2. The proof's `soli`
+/// line then checks. The second solve adds more columns while the incumbent
+/// is held, and extends it over them the same way.
+#[test]
+fn an_incumbent_is_extended_over_added_columns() {
+    for mode in [CutMode::Retry, CutMode::Level, CutMode::Always] {
+        let mut s = Solver::new();
+        let r_ = s.add_variable(2).unwrap();
+        let q = s.add_variable(1).unwrap();
+        s.add_constraint(&[(r_, 4), (q, 1)], 1, false).unwrap();
+        s.add_constraint(&[(r_, -1), (q, -1)], -1, false).unwrap();
+        s.set_cut_mode(mode);
+        s.set_test_columns(2);
+        s.set_collect_certificate(true);
+        s.solve();
+        assert!(s.stats().columns_added > 0, "{mode:?}");
+        // The caller leaves x3 at 0; its definition forces 1.
+        s.try_set_upper_bound_with_incumbent(r(2), &[r_])
+            .expect("the solver sets the column itself");
+        s.solve();
+        let (opb, pbp, _) = write_proof(&s);
+        assert!(pbp.contains("soli x1 ~x2 x3 "), "{mode:?}:\n{pbp}");
+        if let Some(ok) = run_veripb(&opb, &pbp) {
+            assert!(ok, "{mode:?}: veripb must accept the solution:\n{pbp}");
+        }
     }
 }

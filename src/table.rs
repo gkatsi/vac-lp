@@ -2014,7 +2014,8 @@ impl TableGroups {
         for &(j, old) in changes {
             let idx = j.0 as usize;
             let new = seeds[idx];
-            let t = self.links.tuple_of_var[idx];
+            // A column added during the run is past the end: it is no tuple.
+            let t = self.links.tuple_of_var.get(idx).copied().unwrap_or(NONE);
             if t != NONE {
                 if new == SEED_ZERO {
                     for i in self.tuple_entry_range(t) {

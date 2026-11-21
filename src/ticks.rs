@@ -237,6 +237,9 @@ pub mod costs {
     pub const LE_ALLOWANCE_PATCH_ALPHA: u64 = 10;
     /// `≤`-side allowance, sparse patch: β per call.
     pub const LE_ALLOWANCE_PATCH_BETA: u64 = 100;
+    /// `≤`-side allowance: α per literal on a row's slack read for a blocked
+    /// row (A) (`--slack-literals`), one scattered read of its block flag.
+    pub const LE_ALLOWANCE_LITERAL_ALPHA: u64 = 2;
     /// Virtual segment application: α per trail entry pushed, patched, or
     /// removed while installing the seed segment.
     pub const VSEED_APPLY_ALPHA: u64 = 2;
@@ -573,6 +576,21 @@ pub mod costs {
     /// Bound consistency on a learned row's slack form: α per literal and
     /// slack term, one trail or slack lookup each. Uncalibrated.
     pub const SLACK_ROWS_SCAN_ALPHA: u64 = 3;
+    /// Laying out the families' instances again: α per variable (the watch
+    /// index's offsets are cleared and summed) and per PropId laid out.
+    /// Uncalibrated.
+    pub const PROPAGATOR_LAYOUT_ALPHA: u64 = 1;
+    /// The same layout: α per watch registered and bucketed into the index.
+    /// Uncalibrated.
+    pub const PROPAGATOR_WATCH_ALPHA: u64 = 2;
+    /// A slack form's literal sum at the base: α per term summed when the
+    /// base is rebuilt, and per (seed change, form) pair patched. One trail
+    /// or seed lookup and an add each. Uncalibrated.
+    pub const SLACK_ROWS_BASE_ALPHA: u64 = 2;
+    /// A slack bound its row's literals imply, put on the trail before a slack
+    /// form propagates with it: one trail entry, undone with the pass.
+    /// Uncalibrated.
+    pub const SLACK_IMPLIED_PUSH_ALPHA: u64 = 2;
     /// Explaining a slack form's propagation: α per row of the combination
     /// added to the direction (the row entries themselves are priced by
     /// conflict analysis). Uncalibrated.
@@ -598,6 +616,21 @@ pub mod costs {
     /// the run: α per entry written, the row's own and those of the columns
     /// moved or compacted to make room. Uncalibrated.
     pub const CUT_ADD_ROW_ALPHA: u64 = 2;
+    /// Adding a 0/1 column during the run to the model's state: its
+    /// objective entry, the column index, the reduced costs, the direction
+    /// and analysis buffers, the propagators. Flat per column. Uncalibrated.
+    pub const ADD_COLUMN_ALPHA: u64 = 16;
+    /// The run's first added column copying the model's objective, which it
+    /// then extends: α per entry copied. Uncalibrated.
+    pub const ADD_COLUMN_OBJ_ALPHA: u64 = 1;
+    /// At the start of a solve (`--slack-literals`), each entry of a literal's
+    /// row (B) read for its coefficient, to give the literal its slack forms.
+    /// α per entry. Uncalibrated.
+    pub const SLACK_LITERAL_FORM_ALPHA: u64 = 1;
+    /// The loop's per-column state taking in the added columns before the
+    /// next pass (closure, trails, rc-fixing scan, root cache), α per column.
+    /// Uncalibrated.
+    pub const GROW_COLUMN_ALPHA: u64 = 16;
     /// Building the oracle's restricted LP: α per matrix entry and column
     /// read. Uncalibrated.
     pub const ORACLE_BUILD_ALPHA: u64 = 2;

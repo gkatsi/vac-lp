@@ -143,6 +143,8 @@ pub trait Scalar:
     /// otherwise rounded toward zero to `bits` significant bits. `Rational`
     /// is exact or `None`, like `checked_div_narrow`.
     fn checked_div_toward_zero(self, rhs: Self, bits: u32) -> Option<Self>;
+    /// As [`Self::checked_div_toward_zero`], rounded away from zero.
+    fn checked_div_away_from_zero(self, rhs: Self, bits: u32) -> Option<Self>;
 }
 
 impl Scalar for Rational {
@@ -284,6 +286,10 @@ impl Scalar for Rational {
     fn checked_div_toward_zero(self, rhs: Self, _bits: u32) -> Option<Self> {
         checked_div(self, rhs).ok()
     }
+    #[inline]
+    fn checked_div_away_from_zero(self, rhs: Self, _bits: u32) -> Option<Self> {
+        checked_div(self, rhs).ok()
+    }
 }
 
 impl Scalar for Dyadic {
@@ -418,6 +424,10 @@ impl Scalar for Dyadic {
     #[inline]
     fn checked_div_toward_zero(self, rhs: Self, bits: u32) -> Option<Self> {
         Dyadic::checked_div_toward_zero(self, rhs, bits)
+    }
+    #[inline]
+    fn checked_div_away_from_zero(self, rhs: Self, bits: u32) -> Option<Self> {
+        Dyadic::checked_div_away_from_zero(self, rhs, bits)
     }
 }
 

@@ -56,6 +56,19 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
+/// The left shift of the dividend `num` (widened to `i128`) after which the
+/// integer quotient by `den` has about `bits` significant bits:
+/// `|num| / |den|` has about `len(num) − len(den)` of them. The dividend is
+/// widened, so a long divisor keeps `bits`. `bits` is capped at 61, so the
+/// quotient (at most one bit longer, and one unit more when rounded away
+/// from zero) fits the `i64` base.
+fn quotient_shift(num: i64, den: i64, bits: u32) -> i32 {
+    let len = |b: i64| i64::from(64 - b.unsigned_abs().leading_zeros());
+    let bits = i64::from(bits.min(61));
+    let shift = (bits + len(den) - len(num)).clamp(0, 126 - len(num));
+    shift as i32
+}
+
 impl Dyadic {
     /// Normalize `base · 2^exp` to canonical form, or `None` if the exact value
     /// cannot cross the solver's `Ratio<i64>` interface. Factors all powers of
@@ -212,14 +225,35 @@ impl Dyadic {
         if rhs.base == 0 {
             return None;
         }
-        // |self.base| / |rhs.base| has about len(self) - len(rhs) bits; shift
-        // the dividend so that the integer quotient has `bits` of them.
-        let len = |b: i64| 64 - b.unsigned_abs().leading_zeros() as i32;
-        let shift = (bits as i32 + len(rhs.base) - len(self.base)).clamp(0, 62);
+        let shift = quotient_shift(self.base, rhs.base, bits);
         let num = (self.base as i128) << shift;
         // Integer division truncates toward zero.
         let q = i64::try_from(num / rhs.base as i128).ok()?;
         Self::from_parts(q, self.exp as i32 - rhs.exp as i32 - shift)
+    }
+
+    /// `self / rhs` rounded away from zero to `bits` significant bits (on the
+    /// grid of [`Self::checked_div_toward_zero`]), or the exact quotient when
+    /// it is dyadic. `None` on division by zero or when the result is not
+    /// representable.
+    pub fn checked_div_away_from_zero(self, rhs: Self, bits: u32) -> Option<Self> {
+        if let Some(q) = self.checked_div(rhs) {
+            return Some(q);
+        }
+        if rhs.base == 0 {
+            return None;
+        }
+        let shift = quotient_shift(self.base, rhs.base, bits);
+        let num = (self.base as i128) << shift;
+        let den = rhs.base as i128;
+        let mut q = num / den;
+        if num % den != 0 {
+            q += if (num < 0) == (den < 0) { 1 } else { -1 };
+        }
+        Self::from_parts(
+            i64::try_from(q).ok()?,
+            self.exp as i32 - rhs.exp as i32 - shift,
+        )
     }
 
     /// Exact conversion to `Ratio<i64>`. Values constructed through the public
@@ -590,5 +624,21 @@ impl Ord for Dyadic {
 impl PartialOrd for Dyadic {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+#[cfg(test)]
+mod rounded_division_tests {
+    use super::Dyadic;
+
+    #[test]
+    fn a_long_divisor_keeps_the_bits_asked_for() {
+        let one_eighth = Dyadic::from_parts(1, -3).unwrap();
+        // Just above 1/4, in 51 significant bits.
+        let divisor = Dyadic::from_parts((1 << 50) + 3, -52).unwrap();
+        let below = one_eighth.checked_div_toward_zero(divisor, 30).unwrap();
+        let above = one_eighth.checked_div_away_from_zero(divisor, 30).unwrap();
+        assert!(below.to_f64() < 0.5 && 0.5 - below.to_f64() < 1e-8);
+        assert_eq!(above.to_f64(), 0.5);
     }
 }

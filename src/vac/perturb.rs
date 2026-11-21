@@ -33,6 +33,7 @@ pub(super) fn restore_best(
 ) -> bool {
     let Some(b) = best else { return false };
     let mut kept = b.rc.clone();
+    pad_columns(&mut kept, rc);
     let fixed = rc_fixed.iter().copied().chain(
         crisp_set
             .iter()
@@ -52,6 +53,16 @@ pub(super) fn restore_best(
     }
     *rc = kept;
     true
+}
+
+/// Give an earlier dual `old` the columns the solve has added since: each
+/// has objective 0 and appears only in rows learned after `old` was taken
+/// (its defining rows and any later row over it), whose multipliers `old`
+/// has as 0, so its reduced cost there is 0.
+fn pad_columns(old: &mut ReducedCosts, now: &ReducedCosts) {
+    while old.num_vars() < now.num_vars() {
+        old.push_variable(0);
+    }
 }
 
 /// Replace `rc` by the midpoint of `other` and `rc`. Both are first given
@@ -81,6 +92,7 @@ pub(super) fn average_duals(
     };
     let mut a = other.clone();
     let mut b = rc.clone();
+    pad_columns(&mut a, &b);
     for (j, v) in fixed() {
         for d in [&mut a, &mut b] {
             if d.fixed_value(j).is_none() {

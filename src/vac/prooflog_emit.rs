@@ -461,9 +461,14 @@ pub fn emit_prooflog(
     // Bridge effective-objective coefficients up to the real objective: a
     // positive gap `obj_k − eff_obj_k` by `x_k >= 0`, a negative one (a negative
     // coefficient clamped toward 0) by `~x_k >= 0`, i.e. `−x_k >= −1`, so every
-    // multiplier is non-negative.
-    let add_bridge = |b: &mut PolBuilder, d: &BigInt| {
+    // multiplier is non-negative. A column in `fixed` is skipped: the reduced
+    // rows substitute it out, and the final bound lifts it from 0 to `d·obj_k`
+    // in one step, so bridging it as well would price its gap twice.
+    let add_bridge = |b: &mut PolBuilder, d: &BigInt, fixed: &[Option<bool>]| {
         for k in 0..nv {
+            if fixed.get(k).copied().flatten().is_some() {
+                continue;
+            }
             let gap = obj[k] - eff_obj[k];
             if gap > 0 {
                 let co = [(k, BigInt::from(1))];
@@ -518,6 +523,11 @@ pub fn emit_prooflog(
     for (index, entry) in learned.iter().enumerate() {
         let id = match entry.derivation {
             None => w.rup(">= 0")?,
+            // A column's definition: the `red` line states the row.
+            Some(derivation) if derivation.introduction.is_some() => {
+                let introduction = derivation.introduction.expect("matched");
+                w.line(&introduction.veripb_line(entry.terms, entry.rhs))?
+            }
             Some(derivation) => {
                 let lines = derivation
                     .veripb_lines(|e, le| match e {
@@ -601,7 +611,8 @@ pub fn emit_prooflog(
         let id = match incumbent {
             Some(assignment) => {
                 logged_solution = true;
-                w.solution_improving(assignment, &BigInt::from(*ubv.numer()))?
+                let bits = slack_bits_at(learned, assignment);
+                w.solution_improving(assignment, &bits, &BigInt::from(*ubv.numer()))?
             }
             None => {
                 let mut body = String::new();
@@ -917,7 +928,7 @@ pub fn emit_prooflog(
             &m[i].abs(),
         );
     }
-    add_bridge(&mut b, &d);
+    add_bridge(&mut b, &d, bc_closure);
     // Lift each variable's coefficient to `d·obj_k`. A forced-to-1 variable banks
     // `d·obj_k` on its derived unit `x_k >= 1`; a forced-to-0 one lifts off the
     // trivial `x_k >= 0` (banking nothing, since its column is already reduced
@@ -1044,4 +1055,41 @@ pub fn emit_prooflog(
         lower_bound: lb,
         infeasible: false,
     })
+}
+
+/// The value of each slack bit the learned constraints introduce, at
+/// `assignment`: the binary encoding of the slack `s = a·x − b` there, with
+/// the weights of [`crate::cuts::slack_bit_weights`] (powers of two below a
+/// top weight `T = U − (2^(m−1) − 1)`). The top bit is set when `s` exceeds
+/// what the bits below can hold, and the rest is `s − T` in binary.
+fn slack_bits_at(learned: &[LoggedRow<'_>], assignment: &[bool]) -> Vec<(String, bool)> {
+    use crate::cuts::BitName;
+    let mut bits = Vec::new();
+    for definition in learned
+        .iter()
+        .filter_map(|entry| entry.derivation?.definition.as_ref())
+        .filter(|definition| !definition.le_side)
+    {
+        let weights = crate::cuts::slack_bit_weights(definition.slack.bound);
+        let Some(&top) = weights.last() else {
+            continue;
+        };
+        let activity: i128 = definition
+            .terms
+            .iter()
+            .filter(|&&(j, _)| assignment[j.0 as usize])
+            .map(|&(_, a)| i128::from(a))
+            .sum();
+        let mut s = activity - i128::from(definition.rhs);
+        let m = weights.len();
+        let top_set = s > (1i128 << (m - 1)) - 1;
+        if top_set {
+            s -= top;
+        }
+        for k in 0..m - 1 {
+            bits.push((definition.slack.bits.bit_name(k), s >> k & 1 == 1));
+        }
+        bits.push((definition.slack.bits.bit_name(m - 1), top_set));
+    }
+    bits
 }

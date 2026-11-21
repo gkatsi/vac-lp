@@ -890,6 +890,30 @@ impl PropagatorKind for NestedRows {
         &[]
     }
 
+    /// The new columns are in no derived row and no equivalence.
+    fn columns_added(&mut self, num_vars: usize) {
+        for start in [
+            &mut self.var_start,
+            &mut self.gen_var_start,
+            &mut self.kept_var_start,
+        ] {
+            if let Some(&end) = start.last()
+                && start.len() < num_vars + 1
+            {
+                start.resize(num_vars + 1, end);
+            }
+        }
+        if !self.acc.is_empty() && self.acc.len() < num_vars {
+            self.acc.resize(num_vars, 0);
+        }
+        for equiv in [&mut self.equiv, &mut self.fixpoint_equiv]
+            .into_iter()
+            .flatten()
+        {
+            equiv.grow_vars(num_vars);
+        }
+    }
+
     /// One instance per row, as a head; with detection at fixpoints, one
     /// more per row for its rows of the pass, and the detection.
     fn num_props(&self) -> usize {

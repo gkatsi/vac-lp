@@ -256,6 +256,33 @@ pub struct PropagationOptions {
     /// *Ablation*: `--no-queue-vary-on-stall`. docs/NOTEBOOK.md, "Queue order:
     /// seeds, random picks, and a switch on stall"; retained.
     pub queue_vary_on_stall: bool,
+    /// After each row cutting-planes analysis learns, while the run has added
+    /// fewer columns than this, add a 0/1 column `ℓ = [s ≥ t]` for the slack
+    /// `s` of the conflicting row, if it is an inequality of the model with
+    /// `U ≥ 1`, at `t = ⌈U/2⌉`, with its two defining rows `s ≥ t·ℓ` and
+    /// `s ≤ (t−1) + (U−t+1)·ℓ`. They leave the LP optimum unchanged but move
+    /// the trajectory. Exercises columns added during a run
+    /// (NOTEBOOK.md, "The slack-variables plan, closed", stage V0).
+    ///
+    /// *Tooling*: `--test-columns`.
+    pub test_columns: u32,
+    /// In cutting-planes analysis during a run, replace a reason's term on a
+    /// slack bounded by its `≤` side's allowance, when dividing the reason
+    /// would lose it, by the literal `ℓ = [s ≥ u+1]` (`u` the bound), a 0/1
+    /// column the run adds with its two defining rows `s ≥ (u+1)·ℓ` and
+    /// `s ≤ u + (U−u)·ℓ` (ALGORITHM.md §9.5). The run keeps the literals it added and
+    /// reuses each at the same bound.
+    ///
+    /// *Experimental*: `--slack-literals`, off by default.
+    pub slack_literals: bool,
+    /// A blocked chain of literals stays blocked for the rest of the solve:
+    /// re-blocked after each theta change, restart and perturbation, which
+    /// clear every block. Off, it is blocked until theta changes, like a row
+    /// rounding blocked.
+    ///
+    /// *Experimental*: `--persistent-chain-blocks`. docs/OPEN_THREADS.md,
+    /// "Slack terms in cutting-planes analysis: fewer special cases".
+    pub persistent_chain_blocks: bool,
 }
 
 /// The default seed of the varied queue order (`PropagationOptions::queue_seed`).
@@ -280,6 +307,9 @@ impl Default for PropagationOptions {
             queue_random_pick: false,
             queue_adaptive: false,
             queue_vary_on_stall: true,
+            test_columns: 0,
+            slack_literals: false,
+            persistent_chain_blocks: false,
         }
     }
 }

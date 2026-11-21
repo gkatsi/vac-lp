@@ -314,18 +314,18 @@ needs the sweep again: `experiments/2026-10-knapsack-off/recheck/deploy.sh`
 with `../summary.txt`, weighing bounds gained against wall time as the
 default-flip decision did.
 
-## 10. Per learned row: the slack-form relayout and the known-row test
+## 10. Per learned row: the known-row test
 
 Item 10 of the previous list (rebuilding the column index per learned row) is
 done (NOTEBOOK.md, "Implicit tuple literals in analysis; learned rows added
-incrementally"). What a learned row still costs, on CELAR scen06 under
+incrementally"), and so is the slack-form relayout (NOTEBOOK.md, "Slack forms
+need no relayout"). What a learned row still costs, on CELAR scen06 under
 `--cut-mode always` (1dc1a763 plus part 2, 2026-11-13, `perf`, one core):
-`Registry::finish` 5.4 % (a slack form is new family instances, so it lays all
-instances out again), `append_row` 2.3 %, and SipHash 1.6 % from
-`LearnedRows::is_known`. Options: give the slack-form family spare instances
-as the rows have, so most forms need no relayout; hash learned rows with
-FxHash. The rest of that profile is analysis proper (`saturate` 23 %, the
-implicit-zero lookups `implicit_cause` 10 % and `TupleLinks::cause` 6 %).
+`append_row` 2.3 %, and SipHash 1.6 % from `LearnedRows::is_known`. Option:
+hash learned rows with FxHash. The rest of that profile is analysis proper
+(`saturate` 23 %, the implicit-zero lookups `implicit_cause` 10 % and
+`TupleLinks::cause` 6 %). Re-profile before taking it up: the relayout's
+5.4 % on that profile is gone.
 
 ## Recommended next experiment
 

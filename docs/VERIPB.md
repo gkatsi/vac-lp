@@ -77,6 +77,14 @@ unchecked: the `.pbp` certifies only the lower bound, not the incumbent upper
 bound, and VeriPB will report unchecked assumptions. Do not add other unchecked
 `a` lines.
 
+With an incumbent (`try_set_upper_bound_with_incumbent`) the proof logs the
+solution instead (`soli`), and VeriPB derives `obj <= ub - 1` from it. VeriPB
+checks the solution against every constraint the proof holds, so the line
+assigns the variables the proof introduced too: each slack bit takes its
+value in the binary encoding of the slack at the solution, and each column a
+solve added takes the value its definition forces, which the solver keeps in
+the incumbent.
+
 ## Proof Shape
 
 The emitted `.opb` is the original LP treated as a 0/1 ILP: `min: obj`, with
@@ -227,6 +235,25 @@ A learned row is removed when a model row is modified or decomposed, since its
 derivation cites the rows as they were. It becomes `0 >= 0` with multiplier 0
 and keeps its id; the proof derives it by `rup >= 0`.
 
+### Columns added during a solve
+
+A solve may add a column: a 0/1 literal `ℓ` (written `x{j+1}` like any
+column, objective 0) on the slack of model row `e`, defined by learned rows
+(ALGORITHM.md §9.5). Each defining row is introduced by redundance
+on `ℓ` alone, `red <row> : x{j+1} -> 0` for the row true at `ℓ = 0` and
+`… -> 1` for the one true at `ℓ = 1`, and cites nothing; VeriPB proves the
+side conditions. So the name must be fresh where the definition is written:
+the OPB leaves the defining rows out (they are learned) and nothing mentions
+`ℓ` before them. The OPB's `#variable=` counts the column; the objective does
+not mention it. A definition outlives an edit of any row but `e`: the edit
+removes the other learned rows, but the definition still holds over the rows
+as they now are. Editing or decomposing `e` retires the column: its
+definitions are removed like any learned row, and the column stays, in no row,
+its id never reused. A column is a function of the others, so the solver
+sets it in an incumbent, whatever a caller's says. The `--test-columns <n>`
+hook (*Tooling*) adds such columns on conflicting rows' slacks, with nothing
+using them, to test this path.
+
 ## Proof tracing
 
 A caller that writes its own proof connects a tracer
@@ -251,6 +278,11 @@ other row.
   `Derivation::has_slacks` tells whether a derivation needs the binary
   encoding; over the C++ bridge such a derivation is flagged `slacks` and only
   `veripb` describes it.
+- A column the solve adds is announced by `ProofTracer::variable_added`
+  (`variable_added(var)` over the C++ bridge) before the first learned row
+  that mentions it; its defining rows follow as learned rows whose
+  derivation is the `red` line ("Columns added during a solve"), flagged
+  `slacks` over the bridge.
 - `LearnedConstraint::veripb_lines` renders the derivation as VeriPB lines,
   given the caller's proof id for each cited row. The steps refer to each
   other by relative ids (`-1`, `-2`, ...), so the lines need only be written
