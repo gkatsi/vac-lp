@@ -38,6 +38,10 @@
 # old bound. The ticks they add change which steps retraction prefers to a
 # replay (docs/NOTEBOOK.md, "Slack forms need no relayout").
 #
+# Re-pinned 2026-11-22 for the EPT step fallback (a step whose exact quotient
+# does not fit Ratio<i64> is taken just below it, not discarded): 3 rows moved,
+# all down, VeriPB-verified (docs/NOTEBOOK.md, "A step that does not fit").
+#
 # Columns (tab-separated):
 #   file              compressed instance under instances/regression/
 #   stop_reason       expected SolveResult: VAC-consistent | infeasible | budget-exhausted
@@ -113,7 +117,7 @@ pebbling-layeredfan-r22.lp.xz	VAC-consistent	8065388235	4194304
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	1025743835	524288	--knapsack
 domset-mw19-18.lp.xz	VAC-consistent	8813372122844181999	72057594037927936
 domset-mw19-18.lp.xz	VAC-consistent	3772791389615680085	36028797018963968	--knapsack
-domset-mw19-19.lp.xz	VAC-consistent	9083217909514226019	72057594037927936
+domset-mw19-19.lp.xz	VAC-consistent	8967306628513356333	72057594037927936
 domset-mw19-19.lp.xz	VAC-consistent	262646187802110873	2251799813685248	--knapsack
 pb06-30-30-4.5.lp.xz	VAC-consistent	-5	2
 pb06-30-30-4.5.lp.xz	VAC-consistent	-6553603	1048576	--knapsack
@@ -121,5 +125,5 @@ n3div36.lp.xz	VAC-consistent	1027268286510245563	2251799813685248
 n3div36.lp.xz	VAC-consistent	2024197442028379251	4503599627370496	--knapsack
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	5573923095	8388608
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6259761145	8388608	--knapsack
-ba-rdc4-fibo.lp.xz	VAC-consistent	-659951734748769	8589934592
-ba-rdc4-fibo.lp.xz	VAC-consistent	-334922808395619	4294967296	--knapsack
+ba-rdc4-fibo.lp.xz	VAC-consistent	-5298313424137469	68719476736
+ba-rdc4-fibo.lp.xz	VAC-consistent	-21434684187597699	274877906944	--knapsack

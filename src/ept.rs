@@ -1431,6 +1431,28 @@ pub fn compute_step_size(
     compute_step_size_with_buffers(dir, rc, ticks, rc_fixed_set, &mut buffers)
 }
 
+/// A positive step as a `Ratio<i64>`: the quotient itself when it fits, and
+/// otherwise a dyadic just below it. The gain along a direction is concave and
+/// rises up to the step the sweep chose, and every cap bounds the step from
+/// above, so a smaller positive step still gains and stays feasible (the step
+/// is rounded down to a dyadic later in any case). `None` when the quotient is
+/// not positive or nothing below it can be formed.
+fn step_below(k: <ActiveScalar as Scalar>::Quotient) -> Option<Rational> {
+    if let Some(r) = ActiveScalar::quotient_to_rational(k) {
+        return Some(r);
+    }
+    // `quotient_approx` is within 3·2^-53 of the quotient, relatively: one
+    // part in 10^15 below it is below the quotient.
+    let x = ActiveScalar::quotient_approx(k) * (1.0 - 1e-15);
+    if x.is_nan() || x <= 0.0 || x >= (1u64 << 62) as f64 {
+        return None;
+    }
+    // The finest power-of-two grid on which the numerator fits in 62 bits.
+    let p = (62 - x.log2().ceil().max(0.0) as i32).clamp(0, 62);
+    let num = (x * (1u64 << p) as f64).floor() as i64;
+    (num > 0).then(|| Rational::new(num, 1i64 << p))
+}
+
 pub fn compute_step_size_with_buffers(
     dir: &Direction,
     rc: &ReducedCosts,
@@ -1737,15 +1759,13 @@ fn representable_step(
                 offenders.join(", ")
             );
         }
-        SweepEnd::Step(k) | SweepEnd::Flat(k, None) => {
-            match ActiveScalar::quotient_to_rational(k) {
-                Some(k) => EptStepResult::Step(k),
-                None => EptStepResult::Discard,
-            }
-        }
+        SweepEnd::Step(k) | SweepEnd::Flat(k, None) => match step_below(k) {
+            Some(k) => EptStepResult::Step(k),
+            None => EptStepResult::Discard,
+        },
         // The midpoint, or the low end when it cannot be formed: every point
         // of the interval attains the same gain.
-        SweepEnd::Flat(lo, Some(hi)) => match ActiveScalar::quotient_to_rational(lo) {
+        SweepEnd::Flat(lo, Some(hi)) => match step_below(lo) {
             Some(lo) => {
                 let mid = ActiveScalar::quotient_to_rational(hi)
                     .and_then(|hi| num_traits::CheckedAdd::checked_add(&lo, &hi))
@@ -1764,7 +1784,7 @@ fn representable_step(
                 let off = num_traits::CheckedMul::checked_mul(&span, &t)?;
                 num_traits::CheckedAdd::checked_add(&lo, &off)
             });
-            match point.or_else(|| ActiveScalar::quotient_to_rational(opt)) {
+            match point.or_else(|| step_below(opt)) {
                 Some(k) => EptStepResult::Step(k),
                 None => EptStepResult::Discard,
             }

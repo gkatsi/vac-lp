@@ -238,3 +238,4 @@ charge if retained.
 - "The slack-variables plan, closed (2026-11-22)": closed: the slack-variables plan; stage record and derivations.
 - "The watched-propagation plan, closed (2026-11-22)": closed: the watched-propagation plan; stage record, literature, design argument.
 - "Open-thread records moved out (2026-11-22)": the dated history of four OPEN_THREADS entries (watched clauses, the Farkas oracle budgets, slack terms in cutting-planes analysis, endless learning), cut there to status and open items.
+- "A step that does not fit Ratio<i64> (2026-11-22) — retained": a step whose exact quotient overflows Ratio<i64> is taken as a dyadic just below it, instead of discarding the direction; 7 of 923 default bounds move (opm2 +11% and +19%, five losses ≤ 1.3%), no wall-time change; 6 manifest rows re-pinned.
