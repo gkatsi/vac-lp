@@ -25,6 +25,11 @@ merge time is a copy, not a reconstruction.
   against vac-lp's 43. It is slow: gm 32 s, and 149 runs reach the 300 s limit.
   A1/A2 are worth building. Cost per fixpoint call is the open question. Next:
   A0 baselines, then A1.
+- 2026-11-22: QP variants on the 371 (NOTEBOOK, "lsq-ascent: row scaling and
+  early direction tries"). Row scaling (1/‖a_i‖) is the reference: median gap
+  closed 0.96, against 0.91 unscaled. Trying the direction every 10 passes is
+  worse, so A2b's pass count needs a sweep. 42 instances still gain nothing:
+  coordinate descent is too inaccurate on near-feasible restricted systems.
 
 ## Part A — a least-squares direction
 
