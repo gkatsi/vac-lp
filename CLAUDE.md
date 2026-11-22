@@ -58,36 +58,14 @@ CI (`.gitlab-ci.yml`, mirrored for GitHub in `.github/workflows/ci.yml`; change
 both together) runs exactly these checks in order: lint → test → bench →
 regression. All must pass before merging.
 
-### Minimizing a failing instance
+### Random tests and minimizing a failing instance
 
-To shrink an LP file that shows a bug (a panic, an assertion, two builds or two
-flags disagreeing on the bound), use `scripts/lp_minimize.py`. It is a delta
-debugger driven by any shell predicate. It deletes rows and terms and shrinks
-coefficients while the predicate keeps exiting 0:
-
-```bash
-scripts/lp_minimize.py --timeout 10 big.lp small.lp -- sh -c \
-    'test "$(target/release/vac-lp {} | grep "^Lower bound")" != \
-          "$(target/release/vac-lp --no-quiet-rows {} | grep "^Lower bound")"'
-```
-
-The predicate should check that the bug is still there, not merely that the run
-fails: a bare `! vac-lp {}` happily shrinks a soundness bug down to a parse
-error. Columns that are in no row are kept unless you pass `--drop-columns`,
-since renumbering them often changes the trajectory. See the script's docstring
-for the details. `tools/api-fuzz --minimize` is the counterpart for API-call
-programs the fuzzer found; it does not take LP files.
-
-`scripts/random_debug.py` generates random small 0/1 LPs and runs builds with
-the `release-debug` profile (debug assertions and overflow checks at release
-speed) under every cut mode and propagation switch. It fails on a panic, a hang,
-or a bound above the enumerated optimum. The scheduled `random-debug` CI job
-runs it on both backends (`target/release-debug`,
-`target/rational/release-debug`); its failures are inputs for
-`lp_minimize.py`. With `--tables` it generates small weighted CSPs with linear
-constraints instead (`.wcsp`, tables beside inequalities), run by the
-scheduled `random-debug-tables` job; `scripts/wcsp_minimize.py` shrinks
-those, with the same command-line form as `lp_minimize.py`.
+`scripts/random_debug.py` runs random small 0/1 LPs (`--tables`: small weighted
+CSPs) under every cut mode and propagation switch with debug assertions;
+`scripts/lp_minimize.py` and `scripts/wcsp_minimize.py` shrink a failing input
+under any shell predicate. **The predicate must check that the bug is still
+there**, not merely that the run fails: a bare `! vac-lp {}` shrinks a soundness
+bug down to a parse error. Usage and examples: `docs/DEBUGGING.md`.
 
 ## Performance work
 
@@ -98,10 +76,12 @@ Three committed documents govern performance work; consult them before starting:
   Re-profile the current binary before choosing: the ordering can drift as the
   solver changes.
 - **`docs/NOTEBOOK.md`** — the historical record of completed investigations,
-  measurements, and *rejected* experiments, plus general lessons. Check it to
-  avoid re-running a dead end. **Update it as findings land** (what was measured,
-  the numbers, and whether the change was retained or reverted), and move any
-  item that graduates out of `docs/PERF_FINDINGS.md`.
+  measurements, and *rejected* experiments: general lessons and a one-line index,
+  with the entries themselves in `docs/notebook/YYYY-MM.md`. Check the index to
+  avoid re-running a dead end. **Record findings as they land** (what was
+  measured, the numbers, and whether the change was retained or reverted) as an
+  entry in the current month's file plus its index line, and move any item that
+  graduates out of `docs/PERF_FINDINGS.md`.
 - **`docs/TICKS.md`** — the tick cost model and its calibration methodology: the rules
   the investigations in `docs/NOTEBOOK.md` produced, distilled. Consult it for any
   work touching `ticks.rs`, `charge_span!`, `trace_scope!`, or `vac-calibrate`.
@@ -141,38 +121,17 @@ time to learn:
 
 ### Cluster runs (Slurm)
 
-For sweeps too large to run locally, `scripts/slurm/deploy.sh` builds a static
-dyadic `vac-lp` (in `target/static`, so `target/release` is untouched),
-uploads it with a runner script and the listed instances, and submits a job
-array; `scripts/slurm/fetch.sh` brings back the finished outputs and can be
-rerun while the job is in progress. A resubmitted array skips instances that
-already finished. Site settings (login host, remote directory, partition)
-come from a config file passed with `--config` or from `VACLP_*` environment
-variables; see `slurm.conf.example`. Keep them out of the repository. Runners
-live in `scripts/slurm/runners/`. Each is called as `runner.sh INSTANCE OUTDIR`.
-`vac-veripb.sh` solves with `--prooflog` and checks the proof with a VeriPB
-binary uploaded with `--tool`, keeping the proof on node-local scratch.
-`vac-highs.sh` times HiGHS's dual simplex on the LP relaxation against vac-lp
-configurations on the same node.
-`vac-grid.sh` runs one instance under every configuration line of a file
-uploaded with `--tool`, after a discarded warm-up run of the first
-configuration (the first run on an instance is 6–8% slower; `WARMUP=0` skips
-it), so give `--time-limit` = (configurations + 1) × limit per configuration.
-`deploy.txt` in each run records the commit, whether the tree
-was dirty, and `vac-lp --version`; a dirty tree also ships its diff. Commit
-before a run that has to be reproducible.
+`scripts/slurm/` deploys a static dyadic build and a runner as a job array and
+fetches the results; `scripts/slurm/README.md` has the workflow, the runners and
+the config. Site settings stay out of the repository. The rules:
 
-A cluster's nodes may differ in CPU, and then the same run takes different
-times on different nodes. Where time matters (a wall-clock limit that can cut
-runs short, or a timing), keep the run on one node type with `--constraint`,
-and compare configurations by a tick budget rather than by a wall-clock limit.
-
-Results do not stay on the cluster. Once a job has left the queue,
-`fetch.sh RUN.env --clean` brings the run home and deletes it remotely.
-Clusters cap the number of files as well as space, and a full quota makes the
-next job's writes fail in its first minute. So a runner writes a few files per
-instance, not one per configuration: `vac-grid.sh` appends every
-configuration's JSON to a single `results.tsv`.
+- Where time matters, keep the run on one node type (`--constraint`) and compare
+  configurations by a tick budget, not a wall-clock limit.
+- Commit before a run that has to be reproducible (`deploy.txt` records the
+  commit; a dirty tree ships its diff).
+- Clusters cap file counts: a runner writes a few files per instance, and
+  `fetch.sh RUN.env --clean` brings each finished run home and deletes it
+  remotely.
 
 ## Algorithm terminology
 
@@ -201,28 +160,18 @@ terminology specific to this codebase, unless necessary to express yourself.
 - **Lower bound**: `delta_zero ≤ IP_opt` always (the integer optimum); it increases
   monotonically. Pure EPT keeps `delta_zero ≤ LP_opt`, but **bound-consistency forcing is
   integer reasoning** — it can round a fractional variable to an integer (e.g. `x≤0.5 ⇒ x=0`)
-  and bank bound *above* the LP optimum. So `delta_zero ≤ LP_opt` holds only without
+  and raise the bound *above* the LP optimum. So `delta_zero ≤ LP_opt` holds only without
   BC-forcing; the general guarantee is `≤ IP_opt`.
-- **Determinism**: tick charges are integer constants; given the same instance, the solver
-  always produces the same output regardless of platform clock. Determinism means *run-to-run
-  reproducibility for a fixed binary*, not stability across code changes. The load-bearing
-  guarantee is: **the same binary, run twice with the same tick budget, stops at exactly the
-  same bound** — something a *CPU-time* budget could never promise, which is the whole reason
-  ticks exist. It is emphatically **not** a guarantee that a source change reproduces the prior
-  trajectory bit-for-bit.
-  - Ticks are a deterministic proxy for true CPU time, so they should stay correlated with it:
-    if a change alters the work performed (adds, removes, or reorders operations), the tick
-    count is *expected* to change to match. Do not preserve a prior tick total by re-inserting
-    work the new code no longer does — update any exact-tick test fixtures to the new values
-    instead.
-  - **Bit-identity across source changes is a convenience, not a requirement.** Aim to preserve
-    it when it's cheap (it keeps the regression corpus a clean diff), but it is fine to make a
-    change that alters the trajectory — different propagation order, a different improving
-    direction, a coarser step, fixings discovered in a different order — *as long as the change
-    is made consciously* and the new bounds are still validated (dual-certified / regression
-    manifest re-derived). Never bend an algorithm to chase a prior bound. When a change is
-    deliberately non-bit-identical, say so and re-pin the affected `expected*.tsv` /
-    exact-tick fixtures to the new values.
+- **Determinism**: tick charges are integer constants, so **the same binary, run twice
+  with the same tick budget, stops at exactly the same bound** — the reason ticks exist.
+  It is not a promise that a source change reproduces the prior trajectory.
+  - A change to the work performed should change the tick count to match; never
+    re-insert work to preserve a prior total.
+  - Bit-identity across source changes is a convenience: keep it when cheap, but a
+    change of trajectory (propagation order, direction, step, fixing order) is fine
+    when made consciously. Say so, validate the new bounds, and re-pin the affected
+    `expected*.tsv` and exact-tick fixtures. Never bend an algorithm to chase a prior
+    bound.
 - **Scalar arithmetic**: the default backend stores exact dyadic values and the
   `--no-default-features` oracle stores exact `Ratio<i64>` values. Checked operations never
   round silently. Non-representable candidates are blocked or abandoned; a positive EPT step
@@ -264,59 +213,24 @@ terminology specific to this codebase, unless necessary to express yourself.
 
 ## Ticks and charge points
 
-`docs/TICKS.md` is the authoritative reference for the tick cost model: what ticks
-guarantee, how to add a charge point, how to read a `vac-calibrate` fit, and how
-to measure a change to the constants. **Read it before adding a charge point,
-changing a cost constant, or quoting a tick measurement.** The rules that catch
-people most often:
+`docs/TICKS.md` is the authoritative reference for the tick cost model. **Read it
+before adding a charge point, changing a cost constant, or quoting a tick
+measurement.** The rules broken most often:
 
-- **One constant prices one kind of work.** Split an `ALPHA` that covers two call
-  sites with different per-item costs.
-- **Charge for work actually performed** — a charge placed before the test that
-  skips the work prices work not done. `docs/TICKS.md` records the one deliberate
-  exception and why it is one.
+- **One constant prices one kind of work**, and **charge for work actually
+  performed** (not before the test that skips it).
 - **Always pass `items =`** to `charge_span!` unless the charge is a flat
-  per-call cost; without it `vac-calibrate` can only recover `n` by dividing by
-  the constant under test.
-- **Mark a region with `trace_scope!`** even before it has a charge point — a
-  region that charges nothing is reported as a gap.
-- **Quote tick counts, not milliseconds.** Ticks are deterministic; a single
-  calibration run at region scale is noise. For a wall-clock change under a few
-  percent, count cycles (`perf stat -e cycles` under `taskset`) rather than
-  timing it — on a loaded machine `hyperfine`'s σ can exceed the effect and
-  invert its sign.
-- **Stop when the budget is a good enough proxy.** What matters is ns/tick
-  agreeing across instances (`vac-calibrate` prints it per instance with the
-  spread); it is 3.0× and serviceable. Individual constants being several times
-  off costs nothing while that holds — fix *shapes*, not values, until an
-  instance falls outside the band.
-- **Read the rate, not only R².** Coverage asks whether a region is charged, R²
-  whether the formula has the right shape, and `ns/tick` whether it has the right
-  scale — they fail independently. `vac-calibrate` flags the last two.
-- **Read a multi-instance rate per trace, not merged.** The merged `ns/tick` is
-  weighted by instance size, so the largest input sets it and a constant correct
-  where it was fitted can still read `MISPRICED`.
-- **Check the backend before trusting a measurement.** `vac-calibrate` prints it;
-  so does `vac-lp --version`. See "Build and test" for why a path is not enough.
+  per-call cost, and mark every region with `trace_scope!`, even before it
+  charges anything.
+- **Quote tick counts, not milliseconds**; for a wall-clock change of a few
+  percent, count cycles (`perf stat -e cycles` under `taskset`).
+- **Fix shapes, not values**: what matters is ns/tick agreeing across instances,
+  read per trace, not merged.
 
-## Incremental usage pattern
+## Incremental usage
 
-```rust
-let mut solver = Solver::new();
-let x = solver.add_variable(1)?;   // warm-start guaranteed
-let c = solver.add_constraint(&[(x, 1)], 1, false)?;
-solver.solve();                    // converge
-solver.add_constraint(...)?;       // incremental: preserves dual state
-solver.solve();                    // continues from prior bound
-```
-
-The model-building calls are fallible: `add_variable`, `add_constraint`,
-`modify_constraint`, `decompose_slack`, and `try_set_upper_bound` (and
-`ModelBuilder::add_constraint`) return `Result<_, MisuseError>`, reporting a
-violated precondition — a repeated or unknown variable, a column a solve
-added, an unknown or
-non-modifiable constraint, a non-decomposable row, a relaxed upper bound, or a
-negative-objective column added after reduced-cost fixing — rather than
-silently corrupting the model or panicking. Over the C++ bridge these surface as
-a thrown `rust::Error`. `decompose_slack` and `modify_constraint` also support
-incremental use; see `solver.rs`.
+`Solver` (`src/solver.rs`) is incremental: rows and columns added between
+`solve()` calls keep the dual state, and the next solve continues from the prior
+bound. The model-building calls return `Result<_, MisuseError>` for a violated
+precondition instead of corrupting the model or panicking; over the C++ bridge
+they throw `rust::Error`.

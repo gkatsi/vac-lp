@@ -1,0 +1,35 @@
+# Cluster runs (Slurm)
+
+For sweeps too large to run locally, `scripts/slurm/deploy.sh` builds a static
+dyadic `vac-lp` (in `target/static`, so `target/release` is untouched),
+uploads it with a runner script and the listed instances, and submits a job
+array; `scripts/slurm/fetch.sh` brings back the finished outputs and can be
+rerun while the job is in progress. A resubmitted array skips instances that
+already finished. Site settings (login host, remote directory, partition)
+come from a config file passed with `--config` or from `VACLP_*` environment
+variables; see `slurm.conf.example`. Keep them out of the repository. Runners
+live in `scripts/slurm/runners/`. Each is called as `runner.sh INSTANCE OUTDIR`.
+`vac-veripb.sh` solves with `--prooflog` and checks the proof with a VeriPB
+binary uploaded with `--tool`, keeping the proof on node-local scratch.
+`vac-highs.sh` times HiGHS's dual simplex on the LP relaxation against vac-lp
+configurations on the same node.
+`vac-grid.sh` runs one instance under every configuration line of a file
+uploaded with `--tool`, after a discarded warm-up run of the first
+configuration (the first run on an instance is 6–8% slower; `WARMUP=0` skips
+it), so give `--time-limit` = (configurations + 1) × limit per configuration.
+`deploy.txt` in each run records the commit, whether the tree
+was dirty, and `vac-lp --version`; a dirty tree also ships its diff. Commit
+before a run that has to be reproducible.
+
+A cluster's nodes may differ in CPU, and then the same run takes different
+times on different nodes. Where time matters (a wall-clock limit that can cut
+runs short, or a timing), keep the run on one node type with `--constraint`,
+and compare configurations by a tick budget rather than by a wall-clock limit.
+
+Results do not stay on the cluster. Once a job has left the queue,
+`fetch.sh RUN.env --clean` brings the run home and deletes it remotely.
+Clusters cap the number of files as well as space, and a full quota makes the
+next job's writes fail in its first minute. So a runner writes a few files per
+instance, not one per configuration: `vac-grid.sh` appends every
+configuration's JSON to a single `results.tsv`.
+
