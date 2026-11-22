@@ -105,6 +105,14 @@ optimum.
      `OracleOptions` choosing the backend (`highs` | `least-squares`).
      Least-squares needs no cargo feature. The comparison with HiGHS is then
      like for like: same sites, same budget, same step computation.
+   - **Stage A2b, a few passes per θ level** (proposed 2026-11-22). Keep one
+     least-squares state for the whole run, warm-started across levels. At
+     each θ level, run a small fixed number of passes on the θ-restricted
+     system and try the direction with the exact step. The aim is not a
+     certificate at every fixpoint. It is to keep nudging the dual towards a
+     better fixpoint at a cost that is a small fraction of the level's
+     propagation. Budget: passes per level, or a tick share of the level.
+     Compare with A2 at the same total ticks.
    - **Stage A3, at a stall,** where `--perturb-on-stall` now moves the dual.
      First try the least-squares direction, at a ladder of ε from the level's
      starting θ downward, halving, the first that gives an improving step. Fall
