@@ -338,8 +338,11 @@ pub struct LoopOptions {
 /// Directions from a feasibility LP at a theta level's fixpoint
 /// (`src/vac/oracle.rs`).
 ///
-/// *Experimental*: `--oracle-directions` (needs the cargo feature `highs`),
-/// `--oracle-min-theta`, `--oracle-max-calls`, `--oracle-certificate`, `--oracle-budget`.
+/// *Experimental*: `--oracle-directions` (with `--oracle-backend highs`, the
+/// default, it needs the cargo feature `highs`), `--oracle-backend`,
+/// `--oracle-min-theta`, `--oracle-max-calls`, `--oracle-certificate`,
+/// `--oracle-budget`, `--oracle-lsq-passes`, `--oracle-lsq-max-passes`, `--oracle-lsq-unscaled`,
+/// `--oracle-lsq-cold`.
 ///
 /// The LP solver's work is charged at a guessed rate per simplex iteration,
 /// so with the oracle on, ticks stay deterministic but are not a realistic
@@ -358,6 +361,31 @@ pub struct OracleOptions {
     /// the solver has spent; each LP gets the iteration limit that keeps it
     /// inside. `None`: no limit.
     pub budget: Option<Rational>,
+    /// What solves the restricted LP.
+    pub backend: OracleBackend,
+    /// Least-squares backend: coordinate-descent passes before the residual
+    /// is first tried as a certificate.
+    pub lsq_passes: u32,
+    /// Least-squares backend: passes per call in all, at most (the passes
+    /// double after each residual that is not a certificate).
+    pub lsq_max_passes: u32,
+    /// Least-squares backend: weight row i by 1/‖a_i‖ (off: *Ablation*).
+    pub lsq_row_scale: bool,
+    /// Least-squares backend: start each call from the previous call's
+    /// values (off: *Ablation*, every call starts at ½ and slack 0).
+    pub lsq_warm: bool,
+}
+
+/// What solves the oracle's restricted LP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OracleBackend {
+    /// HiGHS's dual simplex, whose Farkas ray is the direction (feature `highs`).
+    #[default]
+    Highs,
+    /// Box least squares by projected coordinate descent, whose residual is
+    /// the direction (`src/vac/lsq.rs`). No LP solver; floating point, the
+    /// direction checked exactly as the ray is.
+    LeastSquares,
 }
 
 /// The certificate the oracle takes from an infeasible restricted LP.
@@ -382,6 +410,11 @@ impl Default for OracleOptions {
             max_calls: 1000,
             certificate: OracleCertificate::Ray,
             budget: Some(Rational::from(100)),
+            backend: OracleBackend::Highs,
+            lsq_passes: 100,
+            lsq_max_passes: 100,
+            lsq_row_scale: true,
+            lsq_warm: true,
         }
     }
 }

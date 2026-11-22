@@ -8,6 +8,7 @@ pub mod debug;
 pub mod direction_log;
 pub mod dyadic;
 pub mod ept;
+pub mod feasibility_lp;
 pub mod ffi;
 pub mod flat_probe;
 #[cfg(feature = "highs")]

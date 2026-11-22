@@ -1196,12 +1196,41 @@ fn main() {
                 }
             }
             "--oracle-directions" => {
-                if !cfg!(feature = "highs") {
-                    eprintln!("error: --oracle-directions needs a build with the feature `highs`");
-                    process::exit(1);
-                }
                 oracle.enabled = true;
             }
+            "--oracle-backend" => {
+                i += 1;
+                oracle.backend = match args.get(i).map(String::as_str) {
+                    Some("highs") => vac_lp::vac::OracleBackend::Highs,
+                    Some("least-squares") => vac_lp::vac::OracleBackend::LeastSquares,
+                    _ => {
+                        eprintln!("error: --oracle-backend requires highs or least-squares");
+                        process::exit(1);
+                    }
+                };
+            }
+            "--oracle-lsq-passes" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<u32>().ok()) {
+                    Some(n) if n > 0 => oracle.lsq_passes = n,
+                    _ => {
+                        eprintln!("error: --oracle-lsq-passes requires a positive count");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--oracle-lsq-max-passes" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<u32>().ok()) {
+                    Some(n) if n > 0 => oracle.lsq_max_passes = n,
+                    _ => {
+                        eprintln!("error: --oracle-lsq-max-passes requires a positive count");
+                        process::exit(1);
+                    }
+                }
+            }
+            "--oracle-lsq-unscaled" => oracle.lsq_row_scale = false,
+            "--oracle-lsq-cold" => oracle.lsq_warm = false,
             "--oracle-min-theta" => {
                 i += 1;
                 match args.get(i).and_then(|a| a.parse::<Rational>().ok()) {
@@ -1497,10 +1526,23 @@ fn main() {
             eprintln!(
                 "  --oracle-directions   At each theta level's fixpoint, solve the restricted"
             );
-            eprintln!("                        LP with HiGHS and step along its Farkas ray");
-            eprintln!("                        (experimental; needs the feature `highs`;");
-            eprintln!("                        HiGHS's work is priced by a guess, so ticks");
-            eprintln!("                        are not a realistic CPU-time proxy)");
+            eprintln!("                        LP and step along its Farkas certificate");
+            eprintln!("                        (experimental; the highs backend needs the");
+            eprintln!("                        feature `highs`, and HiGHS's work is priced by");
+            eprintln!("                        a guess, so ticks are not a realistic CPU-time");
+            eprintln!("                        proxy)");
+            eprintln!("  --oracle-backend highs|least-squares  What solves the restricted LP:");
+            eprintln!("                        HiGHS's dual simplex (default) or box least");
+            eprintln!("                        squares by coordinate descent (no LP solver)");
+            eprintln!(
+                "  --oracle-lsq-passes <n>  Least squares: passes before the first try (default 100)"
+            );
+            eprintln!(
+                "  --oracle-lsq-max-passes <n>  Least squares: passes per call, doubling after"
+            );
+            eprintln!("                        each try that is not a certificate (default 100)");
+            eprintln!("  --oracle-lsq-unscaled  Least squares: no 1/|a_i| row weights (ablation)");
+            eprintln!("  --oracle-lsq-cold     Least squares: start each call afresh (ablation)");
             eprintln!("  --oracle-min-theta <q>  Only at theta >= q (default 2^-10)");
             eprintln!("  --oracle-max-calls <n>  At most n LPs per solve (default 1000)");
             eprintln!(
@@ -1698,6 +1740,15 @@ fn main() {
     solver.set_queue_random_pick(queue_random_pick);
     solver.set_queue_adaptive(queue_adaptive);
     solver.set_queue_vary_on_stall(queue_vary_on_stall);
+    if oracle.enabled
+        && oracle.backend == vac_lp::vac::OracleBackend::Highs
+        && !cfg!(feature = "highs")
+    {
+        eprintln!(
+            "error: --oracle-directions with the highs backend needs a build with the feature `highs`"
+        );
+        process::exit(1);
+    }
     solver.set_oracle(oracle);
     solver.set_perturb((perturb_tries > 0 || perturb_level.is_some()).then_some(
         vac_lp::vac::PerturbOptions {
@@ -2363,7 +2414,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         {
             let o = &ctx.stats.oracle;
             format!(
-                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"lp_entries\":{},\"simplex_work\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{}}}",
+                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"lp_entries\":{},\"simplex_work\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{},\"lsq_passes\":{},\"lsq_work\":{},\"lsq_retries\":{}}}",
                 o.calls,
                 o.feasible,
                 o.infeasible,
@@ -2383,7 +2434,10 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
                 o.budget_stops,
                 o.ray_rows,
                 o.ray_lowers,
-                o.ray_equalities
+                o.ray_equalities,
+                o.lsq_passes,
+                o.lsq_work,
+                o.lsq_retries
             )
         },
         format!(

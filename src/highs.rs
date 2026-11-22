@@ -146,38 +146,7 @@ const SIMPLEX_DUAL: HighsInt = 1;
 /// stays infeasible (a deletion filter), so the result is irreducible.
 const IIS_FROM_RAY_IRREDUCIBLE: HighsInt = 1 + 4;
 
-/// An LP `min cost·x`, `row_lower ≤ A x ≤ row_upper`, `col_lower ≤ x ≤
-/// col_upper`. `A` is stored by rows (`start` indexes rows) unless `colwise`.
-/// A feasibility LP leaves `cost` empty. The caller fills the vectors and
-/// reuses them.
-#[derive(Default)]
-pub struct FeasibilityLp {
-    pub colwise: bool,
-    pub cost: Vec<f64>,
-    pub col_lower: Vec<f64>,
-    pub col_upper: Vec<f64>,
-    pub row_lower: Vec<f64>,
-    pub row_upper: Vec<f64>,
-    pub row_start: Vec<HighsInt>,
-    pub index: Vec<HighsInt>,
-    pub value: Vec<f64>,
-    /// Stop the simplex after this many iterations (`Outcome::IterationLimit`).
-    pub iteration_limit: Option<u64>,
-}
-
-impl FeasibilityLp {
-    pub fn clear(&mut self) {
-        self.cost.clear();
-        self.col_lower.clear();
-        self.col_upper.clear();
-        self.row_lower.clear();
-        self.row_upper.clear();
-        self.row_start.clear();
-        self.index.clear();
-        self.value.clear();
-        self.iteration_limit = None;
-    }
-}
+pub use crate::feasibility_lp::FeasibilityLp;
 
 /// What HiGHS found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

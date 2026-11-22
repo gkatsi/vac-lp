@@ -655,6 +655,14 @@ pub mod costs {
     pub const fn oracle_simplex_ticks(work: u64) -> u64 {
         work.div_ceil(ORACLE_SIMPLEX_ITEMS_PER_TICK)
     }
+    /// The oracle's least-squares backend, each call: α per matrix entry and
+    /// row of the restricted LP, for the row weights, the transpose and the
+    /// starting residual. Uncalibrated.
+    pub const LSQ_SETUP_ALPHA: u64 = 3;
+    /// One coordinate-descent pass of the least-squares backend: α per matrix
+    /// entry and row of the restricted LP (each column's gradient and update,
+    /// each slack's update). Uncalibrated.
+    pub const LSQ_PASS_ALPHA: u64 = 2;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

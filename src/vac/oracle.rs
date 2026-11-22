@@ -10,17 +10,22 @@
 //! takes it through the usual step computation. The ray comes from a floating
 //! point solver; it is rounded to integer weights and the direction is rebuilt
 //! and checked exactly, so nothing about the bound depends on the LP solver.
+//!
+//! Two backends solve the restricted LP (`OracleBackend`): HiGHS's dual
+//! simplex, whose Farkas ray is the certificate, and box least squares by
+//! coordinate descent (`lsq.rs`), whose residual is. Both hand a ray, one
+//! weight per LP row, to the same rounding, rebuild and margin check.
 
 // Without HiGHS the oracle never runs, and most of this is unused.
 #![cfg_attr(not(feature = "highs"), allow(dead_code))]
 
+use super::lsq::{LeastSquares, LsqInput};
 #[cfg(feature = "highs")]
 use super::options::OracleCertificate;
-use super::options::OracleOptions;
+use super::options::{OracleBackend, OracleOptions};
 use crate::conflict::Direction;
-use crate::model::ConstraintId;
-#[cfg(feature = "highs")]
-use crate::model::VarId;
+use crate::feasibility_lp::FeasibilityLp;
+use crate::model::{ConstraintId, VarId};
 use crate::propagation::NO_LE_SIDE;
 use crate::reduced_costs::ReducedCosts;
 use crate::scalar::{ActiveScalar, Scalar};
@@ -64,6 +69,13 @@ pub struct OracleStats {
     /// weight on an inequality), and how many use an equality.
     pub ray_lowers: u64,
     pub ray_equalities: u64,
+    /// Least-squares backend: coordinate-descent passes, and passes ×
+    /// matrix entries of the restricted LP.
+    pub lsq_passes: u64,
+    pub lsq_work: u64,
+    /// Least-squares backend: calls continued because the residual was not
+    /// yet a certificate.
+    pub lsq_retries: u64,
 }
 
 impl OracleStats {
@@ -97,16 +109,18 @@ pub struct Oracle {
     cols: Vec<Col>,
     /// Matrix row of each LP row.
     rows: Vec<ConstraintId>,
-    #[cfg(feature = "highs")]
-    lp: crate::highs::FeasibilityLp,
+    /// Model column of each free column.
+    free_vars: Vec<VarId>,
+    lp: FeasibilityLp,
     /// The least-L1 certificate LP, and its solution.
     #[cfg(feature = "highs")]
-    l1: crate::highs::FeasibilityLp,
+    l1: FeasibilityLp,
     l1_solution: Vec<f64>,
     /// Rows of an irreducible infeasible subset, as LP row indices.
     iis: Vec<i32>,
     ray: Vec<f64>,
     weights: Vec<(ConstraintId, i64)>,
+    lsq: LeastSquares,
 }
 
 /// Fractional bits kept when the ray is rounded to integer weights.
@@ -141,8 +155,7 @@ impl Oracle {
     }
 
     /// Solve the restricted LP at `site`; on infeasibility, write the direction
-    /// its ray gives into `dir` and return true.
-    #[cfg(feature = "highs")]
+    /// its certificate gives into `dir` and return true.
     pub fn direction(
         &mut self,
         opts: &OracleOptions,
@@ -151,12 +164,72 @@ impl Oracle {
         ticks: &mut TickCounter,
         stats: &mut OracleStats,
     ) -> bool {
-        use crate::charge_span;
-        use crate::highs::Outcome;
-        use crate::ticks::costs::ORACLE_BUILD_ALPHA;
         crate::trace_scope!("oracle");
         self.calls += 1;
         stats.calls += 1;
+        self.restrict(site, ticks, stats);
+        let found = match opts.backend {
+            OracleBackend::Highs => {
+                if !self.highs_ray(opts, ticks, stats) {
+                    return false;
+                }
+                // HiGHS's sign convention for the ray is not ours to rely on:
+                // try both and keep the one that is a valid certificate.
+                self.build(site, 1.0, dir) || self.build(site, -1.0, dir)
+            }
+            OracleBackend::LeastSquares => {
+                // The residual's signs are ours: a positive weight raises a
+                // multiplier. A residual that is not yet a certificate gets
+                // more passes from where it stopped, twice as many each time,
+                // up to `lsq_max_passes` in all.
+                let (mut passes, mut used, mut warm) = (opts.lsq_passes, 0u32, opts.lsq_warm);
+                loop {
+                    match self.lsq_ray(opts, site, passes, warm, ticks, stats) {
+                        None => return false,
+                        Some(done) => used = used.saturating_add(done),
+                    }
+                    if self.build(site, 1.0, dir) {
+                        break true;
+                    }
+                    if used >= opts.lsq_max_passes {
+                        break false;
+                    }
+                    stats.lsq_retries += 1;
+                    passes = passes.saturating_mul(2).min(opts.lsq_max_passes - used);
+                    warm = true;
+                }
+            }
+        };
+        if !found {
+            stats.no_direction += 1;
+            return false;
+        }
+        stats.directions += 1;
+        stats.note_rows(self.weights.len());
+        let matrix = site.matrix;
+        if self
+            .weights
+            .iter()
+            .any(|&(c, w)| w < 0 && !matrix.is_equality(c))
+        {
+            stats.ray_lowers += 1;
+        }
+        if self.weights.iter().any(|&(c, _)| matrix.is_equality(c)) {
+            stats.ray_equalities += 1;
+        }
+        true
+    }
+
+    /// Build the restricted LP at `site` into `self.lp`: the closure and
+    /// theta's fixings substituted out, rows the box satisfies left out.
+    fn restrict(
+        &mut self,
+        site: &OracleSite<'_>,
+        ticks: &mut TickCounter,
+        stats: &mut OracleStats,
+    ) {
+        use crate::charge_span;
+        use crate::ticks::costs::ORACLE_BUILD_ALPHA;
         let OracleSite {
             matrix,
             rc,
@@ -165,6 +238,7 @@ impl Oracle {
             le_allowance,
         } = *site;
         let nv = rc.num_vars();
+        self.free_vars.clear();
 
         // Columns: the closure and theta's fixings are substituted out.
         self.cols.clear();
@@ -180,6 +254,7 @@ impl Oracle {
             };
             let col = match col {
                 Col::Free(_) => {
+                    self.free_vars.push(v);
                     num_free += 1;
                     Col::Free(num_free - 1)
                 }
@@ -239,7 +314,18 @@ impl Oracle {
         charge_span!(ticks, build, "oracle_build", items = entries + nv as u64);
         self.spent += build;
         stats.ticks += build;
+    }
 
+    /// Solve `self.lp` with HiGHS; on infeasibility, its certificate is in
+    /// `self.ray` and the result is true.
+    #[cfg(feature = "highs")]
+    fn highs_ray(
+        &mut self,
+        opts: &OracleOptions,
+        ticks: &mut TickCounter,
+        stats: &mut OracleStats,
+    ) -> bool {
+        use crate::highs::Outcome;
         let want_iis = opts.certificate == OracleCertificate::Irreducible;
         let left = self.budget_left(opts, ticks);
         let Some(outcome) = run_lp(
@@ -270,29 +356,74 @@ impl Oracle {
             OracleCertificate::LeastL1 => self.sparse_certificate(opts, ticks, stats),
             OracleCertificate::Irreducible => self.irreducible_certificate(opts, ticks, stats),
         }
-
-        // HiGHS's sign convention for the ray is not ours to rely on: try both
-        // and keep the one that is a valid certificate.
-        let found = [1.0, -1.0]
-            .into_iter()
-            .any(|sign| self.build(site, sign, dir));
-        if !found {
-            stats.no_direction += 1;
-            return false;
-        }
-        stats.directions += 1;
-        stats.note_rows(self.weights.len());
-        if self
-            .weights
-            .iter()
-            .any(|&(c, w)| w < 0 && !matrix.is_equality(c))
-        {
-            stats.ray_lowers += 1;
-        }
-        if self.weights.iter().any(|&(c, _)| matrix.is_equality(c)) {
-            stats.ray_equalities += 1;
-        }
         true
+    }
+
+    #[cfg(not(feature = "highs"))]
+    fn highs_ray(&mut self, _: &OracleOptions, _: &mut TickCounter, _: &mut OracleStats) -> bool {
+        false
+    }
+
+    /// Run at most `passes` least-squares passes on `self.lp` under the
+    /// budget, from the last call's point if `warm`. When the residual is not
+    /// zero, it is in `self.ray` and the result is the passes run; `None`
+    /// when the budget cannot pay for a pass or the residual is zero.
+    fn lsq_ray(
+        &mut self,
+        opts: &OracleOptions,
+        site: &OracleSite<'_>,
+        passes: u32,
+        warm: bool,
+        ticks: &mut TickCounter,
+        stats: &mut OracleStats,
+    ) -> Option<u32> {
+        use crate::charge_span;
+        use crate::ticks::costs::{LSQ_PASS_ALPHA, LSQ_SETUP_ALPHA};
+        crate::trace_scope!("oracle_lsq");
+        let entries = self.lp.index.len() as u64;
+        let rows = self.lp.row_lower.len() as u64;
+        let setup = LSQ_SETUP_ALPHA * (entries + rows);
+        let per_pass = (LSQ_PASS_ALPHA * (entries + rows)).max(1);
+        let passes = match self.budget_left(opts, ticks) {
+            None => u64::from(passes),
+            Some(l) if l <= setup + per_pass => {
+                stats.budget_skips += 1;
+                return None;
+            }
+            Some(l) => u64::from(passes).min((l - setup) / per_pass),
+        };
+        let out = self.lsq.solve(
+            &LsqInput {
+                lp: &self.lp,
+                free_vars: &self.free_vars,
+                rows: &self.rows,
+                num_vars: site.rc.num_vars(),
+                num_rows: site.matrix.num_constraints(),
+                row_scale: opts.lsq_row_scale,
+                warm,
+            },
+            passes,
+            &mut self.ray,
+        );
+        charge_span!(ticks, setup, "oracle_lsq_setup", items = entries + rows);
+        let work = out.passes * (entries + rows);
+        let cost = setup + LSQ_PASS_ALPHA * work;
+        charge_span!(
+            ticks,
+            LSQ_PASS_ALPHA * work,
+            "oracle_lsq_pass",
+            items = work
+        );
+        self.spent += cost;
+        stats.ticks += cost;
+        stats.lsq_passes += out.passes;
+        stats.lsq_work += work;
+        if out.feasible {
+            stats.feasible += 1;
+            return None;
+        }
+        stats.infeasible += 1;
+        Some(out.passes as u32)
     }
 
     /// Replace the simplex ray with a certificate of least L1 norm, which
@@ -469,18 +600,6 @@ impl Oracle {
         for (k, &r) in self.iis.iter().enumerate() {
             self.ray[r as usize] = self.l1_solution[k];
         }
-    }
-
-    #[cfg(not(feature = "highs"))]
-    pub fn direction(
-        &mut self,
-        _opts: &OracleOptions,
-        _site: &OracleSite<'_>,
-        _dir: &mut Direction,
-        _ticks: &mut TickCounter,
-        _stats: &mut OracleStats,
-    ) -> bool {
-        false
     }
 
     /// Round `sign` times the ray to integer weights, drop the ones an

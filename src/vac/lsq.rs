@@ -1,0 +1,369 @@
+//! The oracle's least-squares backend (*Experimental*, `--oracle-backend
+//! least-squares`): a Farkas certificate of the restricted LP without an LP
+//! solver.
+//!
+//! The restricted LP (`oracle.rs`) asks for `x ∈ [0,1]^F` with
+//! `lower_r ≤ a_r·x ≤ upper_r` per row. With a slack `s_r ∈ [0, upper_r −
+//! lower_r]` (unbounded where the row has no upper side, 0 on an equality),
+//! that is `lower + s − A x = 0`. The backend minimises
+//!
+//!   ‖W (lower + s − A x)‖²   over the box,
+//!
+//! W the diagonal of row weights (`1/‖a_r‖`, or 1). If the minimum is not
+//! zero, the residual `R` at the minimiser separates `W·lower` from the image
+//! of the box (projection theorem), so `W R` is a certificate: a nonnegative
+//! weight on every row without an upper side, the sign convention of the
+//! simplex ray. The solve is approximate: projected coordinate descent,
+//! Gauss–Seidel over the free columns, then the exact slack updates, for a
+//! fixed number of passes, warm-started from the previous call. Its residual
+//! is handed on as the ray, and the oracle's exact rebuild and margin check
+//! decide whether it is a direction. An inaccurate solve costs ticks, never
+//! soundness.
+//!
+//! The method and its measurements: `docs/LAGRANGIAN_DIRECTION_PLAN.md` and the
+//! `lsq-ascent` baseline.
+
+use crate::feasibility_lp::FeasibilityLp;
+use crate::model::{ConstraintId, VarId};
+
+/// The backend's state: the warm start, by model column and row, and buffers
+/// reused from call to call.
+#[derive(Default)]
+pub struct LeastSquares {
+    /// Each model column's last value, ½ before its first call.
+    x_var: Vec<f64>,
+    /// Each model row's last slack, unscaled, 0 before its first call.
+    s_row: Vec<f64>,
+    x: Vec<f64>,
+    s: Vec<f64>,
+    /// The slack's upper bound, scaled.
+    u: Vec<f64>,
+    w: Vec<f64>,
+    /// The scaled right-hand side (`lower`).
+    b: Vec<f64>,
+    res: Vec<f64>,
+    /// The restricted matrix by columns, scaled.
+    col_start: Vec<usize>,
+    col_row: Vec<u32>,
+    col_val: Vec<f64>,
+    cn2: Vec<f64>,
+    fill: Vec<usize>,
+}
+
+/// What a call did.
+pub struct LsqOutcome {
+    /// Passes run.
+    pub passes: u64,
+    /// The residual is zero: the restricted LP is (nearly) feasible.
+    pub feasible: bool,
+}
+
+/// What one call reads: the restricted LP and how its columns and rows map
+/// to the model's.
+pub struct LsqInput<'a> {
+    pub lp: &'a FeasibilityLp,
+    /// Model column of each free column.
+    pub free_vars: &'a [VarId],
+    /// Model row of each LP row.
+    pub rows: &'a [ConstraintId],
+    pub num_vars: usize,
+    pub num_rows: usize,
+    pub row_scale: bool,
+    pub warm: bool,
+}
+
+impl LeastSquares {
+    /// Run at most `passes` passes on `input`'s restricted LP and write the
+    /// residual, as weights per LP row, into `ray`.
+    pub fn solve(&mut self, input: &LsqInput<'_>, passes: u64, ray: &mut Vec<f64>) -> LsqOutcome {
+        let lp = input.lp;
+        let (nf, nr) = (lp.col_lower.len(), lp.row_lower.len());
+        let entries = lp.index.len();
+        if self.x_var.len() < input.num_vars {
+            self.x_var.resize(input.num_vars, 0.5);
+        }
+        if self.s_row.len() < input.num_rows {
+            self.s_row.resize(input.num_rows, 0.0);
+        }
+        let row_end = |r: usize| lp.row_start.get(r + 1).map_or(entries, |&e| e as usize);
+
+        // Row weights, scaled right-hand sides and slack bounds.
+        self.w.clear();
+        self.b.clear();
+        self.u.clear();
+        self.s.clear();
+        for r in 0..nr {
+            let span = lp.row_start[r] as usize..row_end(r);
+            let n2: f64 = lp.value[span].iter().map(|a| a * a).sum();
+            let w = if input.row_scale && n2 > 0.0 {
+                1.0 / n2.sqrt()
+            } else {
+                1.0
+            };
+            let (lo, up) = (lp.row_lower[r], lp.row_upper[r]);
+            let u = if up.is_infinite() {
+                f64::INFINITY
+            } else {
+                (up - lo).max(0.0) * w
+            };
+            self.w.push(w);
+            self.b.push(lo * w);
+            self.u.push(u);
+            let s = if input.warm {
+                self.s_row[input.rows[r].0 as usize] * w
+            } else {
+                0.0
+            };
+            self.s.push(s.clamp(0.0, u));
+        }
+
+        // The matrix by columns.
+        self.col_start.clear();
+        self.col_start.resize(nf + 1, 0);
+        for &k in &lp.index {
+            self.col_start[k as usize + 1] += 1;
+        }
+        for k in 0..nf {
+            self.col_start[k + 1] += self.col_start[k];
+        }
+        self.fill.clear();
+        self.fill.extend_from_slice(&self.col_start[..nf]);
+        self.col_row.clear();
+        self.col_row.resize(entries, 0);
+        self.col_val.clear();
+        self.col_val.resize(entries, 0.0);
+        for r in 0..nr {
+            for e in lp.row_start[r] as usize..row_end(r) {
+                let k = lp.index[e] as usize;
+                let at = self.fill[k];
+                self.col_row[at] = r as u32;
+                self.col_val[at] = lp.value[e] * self.w[r];
+                self.fill[k] += 1;
+            }
+        }
+        self.cn2.clear();
+        self.cn2.extend((0..nf).map(|k| {
+            self.col_val[self.col_start[k]..self.col_start[k + 1]]
+                .iter()
+                .map(|a| a * a)
+                .sum::<f64>()
+        }));
+
+        // The start, and its residual.
+        self.x.clear();
+        self.x.extend(input.free_vars.iter().map(|v| {
+            if input.warm {
+                self.x_var[v.0 as usize]
+            } else {
+                0.5
+            }
+        }));
+        self.res.clear();
+        self.res
+            .extend(self.b.iter().zip(&self.s).map(|(b, s)| b + s));
+        for k in 0..nf {
+            let xk = self.x[k];
+            for e in self.col_start[k]..self.col_start[k + 1] {
+                self.res[self.col_row[e] as usize] -= self.col_val[e] * xk;
+            }
+        }
+
+        let tiny = |res: &[f64], b: &[f64], w: &[f64]| {
+            res.iter()
+                .zip(b.iter().zip(w))
+                .all(|(r, (b, w))| r.abs() <= 1e-12 * (w + b.abs()))
+        };
+        let mut done = 0;
+        while done < passes {
+            if tiny(&self.res, &self.b, &self.w) {
+                break;
+            }
+            self.pass(lp);
+            done += 1;
+        }
+
+        // Save the warm start.
+        for (k, v) in input.free_vars.iter().enumerate() {
+            self.x_var[v.0 as usize] = self.x[k];
+        }
+        for (r, c) in input.rows.iter().enumerate() {
+            self.s_row[c.0 as usize] = self.s[r] / self.w[r];
+        }
+
+        // The residual projected onto the cone of certificates: a row without
+        // an upper side takes no negative weight (its slack would absorb it),
+        // and entries below a relative 1e-12 are rounding.
+        ray.clear();
+        let mut any = false;
+        for r in 0..nr {
+            let v = self.res[r];
+            let keep = v.abs() > 1e-12 * (self.w[r] + self.b[r].abs())
+                && !(v < 0.0 && self.u[r].is_infinite());
+            ray.push(if keep { self.w[r] * v } else { 0.0 });
+            any |= keep;
+        }
+        LsqOutcome {
+            passes: done,
+            feasible: !any,
+        }
+    }
+
+    /// One pass: each free column's exact minimiser along its coordinate,
+    /// clamped to [0,1]; then each slack's.
+    fn pass(&mut self, lp: &FeasibilityLp) {
+        let nf = self.x.len();
+        for k in 0..nf {
+            if self.cn2[k] == 0.0 {
+                continue;
+            }
+            let span = self.col_start[k]..self.col_start[k + 1];
+            let mut g = 0.0;
+            for e in span.clone() {
+                g += self.col_val[e] * self.res[self.col_row[e] as usize];
+            }
+            let xn = (self.x[k] + g / self.cn2[k]).clamp(0.0, 1.0);
+            let dx = xn - self.x[k];
+            if dx != 0.0 {
+                self.x[k] = xn;
+                for e in span {
+                    self.res[self.col_row[e] as usize] -= self.col_val[e] * dx;
+                }
+            }
+        }
+        for r in 0..lp.row_lower.len() {
+            let u = self.u[r];
+            if u == 0.0 {
+                continue;
+            }
+            let sn = (self.s[r] - self.res[r]).clamp(0.0, u);
+            self.res[r] += sn - self.s[r];
+            self.s[r] = sn;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A row of a test LP: its terms (free column, coefficient), lower and
+    /// upper side.
+    type Row<'a> = (&'a [(i32, f64)], f64, f64);
+
+    fn lp(rows: &[Row<'_>], free: usize) -> FeasibilityLp {
+        let mut lp = FeasibilityLp::default();
+        lp.col_lower.resize(free, 0.0);
+        lp.col_upper.resize(free, 1.0);
+        for (terms, lo, up) in rows {
+            lp.row_start.push(lp.index.len() as i32);
+            for &(k, a) in *terms {
+                lp.index.push(k);
+                lp.value.push(a);
+            }
+            lp.row_lower.push(*lo);
+            lp.row_upper.push(*up);
+        }
+        lp
+    }
+
+    fn run(lp: &FeasibilityLp, passes: u64, row_scale: bool) -> (LsqOutcome, Vec<f64>) {
+        let free: Vec<VarId> = (0..lp.col_lower.len() as u32).map(VarId).collect();
+        let rows: Vec<ConstraintId> = (0..lp.row_lower.len() as u32).map(ConstraintId).collect();
+        let mut ls = LeastSquares::default();
+        let mut ray = vec![];
+        let out = ls.solve(
+            &LsqInput {
+                lp,
+                free_vars: &free,
+                rows: &rows,
+                num_vars: free.len(),
+                num_rows: rows.len(),
+                row_scale,
+                warm: true,
+            },
+            passes,
+            &mut ray,
+        );
+        (out, ray)
+    }
+
+    /// The best the box can do against `ray`, less its right-hand side: the
+    /// margin is positive when the ray certifies infeasibility.
+    fn margin(lp: &FeasibilityLp, ray: &[f64]) -> f64 {
+        let mut best = vec![0.0; lp.col_lower.len()];
+        let mut rhs = 0.0;
+        for (r, &y) in ray.iter().enumerate() {
+            let end = lp
+                .row_start
+                .get(r + 1)
+                .map_or(lp.index.len(), |&e| e as usize);
+            for e in lp.row_start[r] as usize..end {
+                best[lp.index[e] as usize] += y * lp.value[e];
+            }
+            if y > 0.0 {
+                rhs += y * lp.row_lower[r];
+            } else if y < 0.0 {
+                rhs += y * lp.row_upper[r];
+            }
+        }
+        rhs - best.iter().map(|c: &f64| c.max(0.0)).sum::<f64>()
+    }
+
+    #[test]
+    fn a_feasible_system_has_a_vanishing_residual() {
+        // x0 + x1 ≥ 1, x0 − x1 = 0: x = (½, ½).
+        let lp = lp(
+            &[
+                (&[(0, 1.0), (1, 1.0)], 1.0, f64::INFINITY),
+                (&[(0, 1.0), (1, -1.0)], 0.0, 0.0),
+            ],
+            2,
+        );
+        for scale in [false, true] {
+            let (out, ray) = run(&lp, 200, scale);
+            assert!(out.feasible, "residual {ray:?}");
+        }
+    }
+
+    #[test]
+    fn an_infeasible_system_gives_a_certificate() {
+        // x0 + x1 ≥ 3 over [0,1]²: no point; x0 + x1 + x2 ≥ 2, x0 + x1 ≤ 0.
+        let a = lp(&[(&[(0, 1.0), (1, 1.0)], 3.0, f64::INFINITY)], 2);
+        let b = lp(
+            &[
+                (&[(0, 1.0), (1, 1.0), (2, 1.0)], 2.0, f64::INFINITY),
+                (&[(0, 1.0), (1, 1.0)], 0.0, 0.0),
+            ],
+            3,
+        );
+        for lp in [a, b] {
+            for scale in [false, true] {
+                let (out, ray) = run(&lp, 200, scale);
+                assert!(!out.feasible);
+                assert!(margin(&lp, &ray) > 0.0, "ray {ray:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn warm_start_carries_over() {
+        let lp = lp(&[(&[(0, 1.0), (1, 1.0)], 3.0, f64::INFINITY)], 2);
+        let free = [VarId(0), VarId(1)];
+        let rows = [ConstraintId(0)];
+        let input = LsqInput {
+            lp: &lp,
+            free_vars: &free,
+            rows: &rows,
+            num_vars: 2,
+            num_rows: 1,
+            row_scale: true,
+            warm: true,
+        };
+        let mut ls = LeastSquares::default();
+        let mut ray = vec![];
+        ls.solve(&input, 5, &mut ray);
+        assert_eq!(ls.x_var, vec![1.0, 1.0]);
+        let out = ls.solve(&input, 5, &mut ray);
+        assert!(!out.feasible);
+    }
+}

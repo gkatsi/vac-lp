@@ -68,6 +68,7 @@ mod buckets;
 mod cert;
 mod closure;
 mod foic;
+mod lsq;
 mod options;
 mod oracle;
 mod perturb;
