@@ -435,8 +435,10 @@ pub mod costs {
 
     // ── Watched clauses (docs/ALGORITHM.md §7.1, "Clauses") ────────────────
     //
-    // Uncalibrated: set from the per-entry constants of the row propagator
-    // until a `vac-calibrate` fit says otherwise.
+    // Fitted with `vac-calibrate`: the watch, search, base and index constants
+    // on five MaxSAT/PB instances (docs/NOTEBOOK.md, "Watched clauses",
+    // calibration), the `≤`-side constants refitted on nine (2026-11-15,
+    // "Retracting instead of replaying", ticks).
 
     /// A watcher visited when its literal is made false: α per watcher, a
     /// trail lookup of its blocker and, past it, a load of the clause's watches.
