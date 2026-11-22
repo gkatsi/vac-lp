@@ -239,3 +239,4 @@ charge if retained.
 - "The watched-propagation plan, closed (2026-11-22)": closed: the watched-propagation plan; stage record, literature, design argument.
 - "Open-thread records moved out (2026-11-22)": the dated history of four OPEN_THREADS entries (watched clauses, the Farkas oracle budgets, slack terms in cutting-planes analysis, endless learning), cut there to status and open items.
 - "Schwing's ε-descent with an inexact QP, against vac-lp, toulbar2 and HiGHS on evalgm (2026-11-22)": measured: the minimum-norm direction by coordinate descent matches the exact QP and reaches the LP optimum as often as vac-lp (1786 / 1784 of 1814), 25× slower; ahead on Matching and ChineseChars.
+- "Steepest ε-ascent from vac-lp's fixpoint, on PB25 and MSE24 (2026-11-22)": measured (floating-point baseline lsq-ascent): from vac-lp's dual where it stops below the LP, median 0.90 of the gap closed, within 1e-3 on 178 of 371 (vac-lp 43); gm 32 s against 0.12 s.

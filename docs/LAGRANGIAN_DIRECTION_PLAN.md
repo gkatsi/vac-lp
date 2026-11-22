@@ -18,6 +18,13 @@ merge time is a copy, not a reconstruction.
   Schwing et al.'s ε-descent on dcBP with the QP solved approximately
   (`NOTEBOOK.md`, "Schwing's ε-descent with an inexact QP"). Nothing has been
   built in vac-lp. Next: the floating-point baseline (A−1).
+- 2026-11-22: A−1 done (`ca-for-vac/lsq-ascent`; NOTEBOOK, "Steepest ε-ascent
+  from vac-lp's fixpoint, on PB25 and MSE24"). It started from vac-lp's dual on
+  the 371 instances where vac-lp stops VAC-consistent below the LP optimum.
+  There it closes a median 0.90 of the gap, and gets within 1e-3 on 178,
+  against vac-lp's 43. It is slow: gm 32 s, and 149 runs reach the 300 s limit.
+  A1/A2 are worth building. Cost per fixpoint call is the open question. Next:
+  A0 baselines, then A1.
 
 ## Part A — a least-squares direction
 
