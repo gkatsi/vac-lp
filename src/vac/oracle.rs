@@ -104,6 +104,8 @@ enum Col {
 #[derive(Default)]
 pub struct Oracle {
     calls: u32,
+    /// The solve's step count at the last call within a level.
+    tried_at: Option<u64>,
     /// Ticks charged for the oracle so far.
     spent: u64,
     cols: Vec<Col>,
@@ -142,6 +144,30 @@ impl Oracle {
             && self.calls < opts.max_calls
             && super::to_r(theta) >= opts.min_theta
             && self.budget_left(opts, ticks) != Some(0)
+    }
+
+    /// Whether to call the oracle within a level, before its fixpoint, after
+    /// `level_steps` steps at it (`ept_steps` in the whole solve): every
+    /// `opts.every` steps, once per step count, under the same limits as at
+    /// a fixpoint.
+    pub fn due_within_level(
+        &mut self,
+        opts: &OracleOptions,
+        theta: ActiveScalar,
+        level_steps: i64,
+        ept_steps: u64,
+        ticks: &TickCounter,
+    ) -> bool {
+        let every = i64::from(opts.every);
+        if every == 0
+            || level_steps == 0
+            || level_steps % every != 0
+            || self.tried_at == Some(ept_steps)
+        {
+            return false;
+        }
+        self.tried_at = Some(ept_steps);
+        self.applies(opts, theta, ticks)
     }
 
     /// Ticks the oracle may still spend under `opts.budget`: that multiple of

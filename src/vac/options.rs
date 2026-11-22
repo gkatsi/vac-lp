@@ -341,7 +341,7 @@ pub struct LoopOptions {
 /// *Experimental*: `--oracle-directions` (with `--oracle-backend highs`, the
 /// default, it needs the cargo feature `highs`), `--oracle-backend`,
 /// `--oracle-min-theta`, `--oracle-max-calls`, `--oracle-certificate`,
-/// `--oracle-budget`, `--oracle-lsq-passes`, `--oracle-lsq-max-passes`, `--oracle-lsq-unscaled`,
+/// `--oracle-budget`, `--oracle-every`, `--oracle-lsq-passes`, `--oracle-lsq-max-passes`, `--oracle-lsq-unscaled`,
 /// `--oracle-lsq-cold`.
 ///
 /// The LP solver's work is charged at a guessed rate per simplex iteration,
@@ -363,6 +363,10 @@ pub struct OracleOptions {
     pub budget: Option<Rational>,
     /// What solves the restricted LP.
     pub backend: OracleBackend,
+    /// Also call the oracle within a level, before its fixpoint, after every
+    /// this many steps at the level, in place of that pass's conflict
+    /// analysis when it gives a step. 0: only at fixpoints. *Experimental*.
+    pub every: u32,
     /// Least-squares backend: coordinate-descent passes before the residual
     /// is first tried as a certificate.
     pub lsq_passes: u32,
@@ -411,6 +415,7 @@ impl Default for OracleOptions {
             certificate: OracleCertificate::Ray,
             budget: Some(Rational::from(100)),
             backend: OracleBackend::Highs,
+            every: 0,
             lsq_passes: 100,
             lsq_max_passes: 100,
             lsq_row_scale: true,

@@ -1684,71 +1684,92 @@ pub fn vac_with_stats(
                         );
                     }};
                 }
-                if conflict.is_none() {
-                    // A fixpoint: propagation finds no conflict at this theta.
-                    // The oracle may still find the restricted LP infeasible.
-                    if oracle.applies(&oracle_opts, theta, ticks)
-                        && oracle.direction(
-                            &oracle_opts,
-                            &OracleSite {
-                                matrix: current(&grown, problem).matrix,
+                // An oracle direction, taken through the usual step. On a step
+                // the iteration ends (`continue`). `$discard` runs when the
+                // step computation gives the direction up, `$abandon` when the
+                // step cannot be applied; either may diverge.
+                macro_rules! oracle_step {
+                    ($due:expr, $discard:block, $abandon:block) => {{
+                        if $due
+                            && oracle.direction(
+                                &oracle_opts,
+                                &OracleSite {
+                                    matrix: current(&grown, problem).matrix,
+                                    rc,
+                                    theta,
+                                    crisp: &crisp_set,
+                                    le_allowance,
+                                },
+                                &mut dir,
+                                ticks,
+                                &mut stats.oracle,
+                            )
+                        {
+                            let step = match compute_step_size_with_buffers(
+                                &dir,
                                 rc,
-                                theta,
-                                crisp: &crisp_set,
-                                le_allowance,
-                            },
-                            &mut dir,
-                            ticks,
-                            &mut stats.oracle,
-                        )
-                    {
-                        let (k, capped) = match compute_step_size_with_buffers(
-                            &dir,
-                            rc,
-                            ticks,
-                            &crisp_set,
-                            &mut ept_buffers,
-                        ) {
-                            EptStepResult::Step(k) => (k, false),
-                            EptStepResult::HeadroomCappedStep {
-                                applied_k,
-                                headroom_cap,
-                                target_k,
-                            } => {
-                                prepare_headroom_capped_effects(
-                                    &dir,
+                                ticks,
+                                &crisp_set,
+                                &mut ept_buffers,
+                            ) {
+                                EptStepResult::Step(k) => Some((k, false)),
+                                EptStepResult::HeadroomCappedStep {
                                     applied_k,
                                     headroom_cap,
                                     target_k,
-                                    rc,
-                                    &crisp_set,
-                                    &mut ept_buffers,
-                                );
-                                (applied_k, true)
+                                } => {
+                                    prepare_headroom_capped_effects(
+                                        &dir,
+                                        applied_k,
+                                        headroom_cap,
+                                        target_k,
+                                        rc,
+                                        &crisp_set,
+                                        &mut ept_buffers,
+                                    );
+                                    Some((applied_k, true))
+                                }
+                                EptStepResult::Infeasible => {
+                                    cert.record_farkas_ray(&dir, nc);
+                                    finish!(StopReason::Infeasible(
+                                        InfeasibilitySource::ElementaryProjection
+                                    ));
+                                }
+                                EptStepResult::Discard => {
+                                    stats.oracle.discarded += 1;
+                                    None
+                                }
+                            };
+                            match step {
+                                None => $discard,
+                                Some((k, capped)) => {
+                                    if !apply_ept_with_buffers(
+                                        &dir,
+                                        k,
+                                        rc,
+                                        ticks,
+                                        &crisp_set,
+                                        &mut ept_buffers,
+                                    ) {
+                                        stats.oracle.abandoned += 1;
+                                        root_cache.invalidate_virtual_base();
+                                        $abandon
+                                    } else {
+                                        stats.oracle.steps += 1;
+                                        after_step!(k, capped, ORACLE_DIRECTION);
+                                        continue;
+                                    }
+                                }
                             }
-                            EptStepResult::Infeasible => {
-                                cert.record_farkas_ray(&dir, nc);
-                                finish!(StopReason::Infeasible(
-                                    InfeasibilitySource::ElementaryProjection
-                                ));
-                            }
-                            EptStepResult::Discard => {
-                                stats.oracle.discarded += 1;
-                                order.no_conflict();
-                                break;
-                            }
-                        };
-                        if !apply_ept_with_buffers(&dir, k, rc, ticks, &crisp_set, &mut ept_buffers)
-                        {
-                            stats.oracle.abandoned += 1;
-                            root_cache.invalidate_virtual_base();
-                            order.no_conflict();
-                            break;
                         }
-                        stats.oracle.steps += 1;
-                        after_step!(k, capped, ORACLE_DIRECTION);
-                        continue;
-                    }
+                    }};
+                }
+                if conflict.is_none() {
+                    // A fixpoint: propagation finds no conflict at this theta.
+                    // The oracle may still find the restricted LP infeasible.
+                    // A direction that gives no step ends the level, as no
+                    // direction does.
+                    oracle_step!(oracle.applies(&oracle_opts, theta, ticks), {}, {});
                     order.no_conflict();
                     // VAC-consistent at this theta level.
                     break;
@@ -1759,6 +1780,24 @@ pub fn vac_with_stats(
                 if !kept {
                     replay_spent = Some(ticks.elapsed() - pass_start);
                 }
+                // Within the level, before its fixpoint: an oracle direction
+                // every few steps (`OracleOptions::every`), in place of this
+                // conflict's analysis when it gives a step.
+                oracle_step!(
+                    oracle.due_within_level(
+                        &oracle_opts,
+                        theta,
+                        level_steps,
+                        stats.ept_steps,
+                        ticks
+                    ),
+                    {},
+                    {
+                        // Nothing was applied; propagate again rather than
+                        // analyse this conflict over the invalidated base.
+                        continue;
+                    }
+                );
                 let (mut conflict_c, mut kind) = conflict.unwrap();
                 // From here on the pass only reads the trail.
                 let trail: &Trail = trail;

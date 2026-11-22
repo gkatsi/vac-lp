@@ -1219,6 +1219,16 @@ fn main() {
                     }
                 }
             }
+            "--oracle-every" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<u32>().ok()) {
+                    Some(n) => oracle.every = n,
+                    None => {
+                        eprintln!("error: --oracle-every requires a count");
+                        process::exit(1);
+                    }
+                }
+            }
             "--oracle-lsq-max-passes" => {
                 i += 1;
                 match args.get(i).and_then(|a| a.parse::<u32>().ok()) {
@@ -1534,6 +1544,8 @@ fn main() {
             eprintln!("  --oracle-backend highs|least-squares  What solves the restricted LP:");
             eprintln!("                        HiGHS's dual simplex (default) or box least");
             eprintln!("                        squares by coordinate descent (no LP solver)");
+            eprintln!("  --oracle-every <k>    Also call the oracle within a level, every k steps");
+            eprintln!("                        (default 0: only at a level's fixpoint)");
             eprintln!(
                 "  --oracle-lsq-passes <n>  Least squares: passes before the first try (default 100)"
             );
