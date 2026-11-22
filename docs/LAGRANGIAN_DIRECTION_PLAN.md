@@ -190,7 +190,17 @@ both of those moves at equal ticks.
     the box is the slope test's own pass, and it can stop as soon as the
     oracle's vertex has a positive margin.
   - Its dense corral solve may be expensive.
-  - Parked: those gaps are mostly small, and the goal is the large ones.
+  - Gap sizes (`experiments/2026-11-22-lsq-qp-variants/gaps.txt`): of the 42,
+    22 are below 1e-2 relative, 14 between 1e-2 and 0.1, and 6 at or above 0.1.
+    The 6 are three correlation clustering (0.22–0.40), two CSG (0.11, 0.15)
+    and ns1769397 (0.33).
+  - Over all 128 stalls with a gap of at least 0.1, row-scaled lsq-ascent
+    closes less than half on 25. Most of those hit the 300 s limit (correlation
+    clustering, CSG, causal discovery, af-synthesis), so speed limits them, not
+    only QP accuracy. Only ns1769397 and two correlation-clustering instances
+    stop "converged" with no gain, which is the case an exact QP would fix.
+  - Parked: an exact QP would help at most 3 of the 128 large gaps. Revisit if
+    A2 stalls on the same instances.
 - **Warm start.** Keep x across calls at the same site, the way dcBP keeps its
   beliefs, or restart from ½ each time?
 - **ε at fixpoints.** Use the level's θ, as the oracle does, or a larger ε?
