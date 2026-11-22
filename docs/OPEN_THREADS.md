@@ -2,7 +2,10 @@
 
 Lines of work that were started, measured or decided on, and left open. Each
 entry says where it stands, where the evidence is, and what would move it.
-When one closes, delete it here and record the outcome in `NOTEBOOK.md`.
+When one closes, delete it here and record the outcome in `NOTEBOOK.md` (an entry
+in `notebook/YYYY-MM.md` and its index line). An entry holds where the thread
+stands, where the evidence is and what would move it, in about ten lines; the
+dated history of the measurements belongs in the notebook.
 
 Other queues, not repeated here:
 - `PERF_FINDINGS.md`: untried performance ideas.
@@ -23,67 +26,16 @@ Other queues, not repeated here:
   with a positive multiplier left.
 
 ### Watched clauses
-- **Status:** the default since 2026-11-14 (`--no-watched-clauses` turns
-  it off): on MaxSAT 2018 at the committed code, 0.68× time per iteration at
-  equal bounds, bounds 255 up / 181 down (`NOTEBOOK.md`, "Near and watched
-  clauses as the default"). Built on branch `watched-propagation`;
-  `NOTEBOOK.md`, "Watched clauses". 0.26× time
-  on MaxSAT 2024, 0.58× on PB25; bounds move both ways. Under
-  `--cut-mode always`, with clauses released to the rows when a learned slack
-  form reads them: 0.63× / 0.72×, bounds still move both ways. `CLAUSE_*`
-  calibrated.
-  On all 245 instances where watched ends lower, both sides of every watched
-  clause are closed at every quiet fixpoint (`release-debug` closure check):
-  the moves are other fixpoints, not lost propagation.
-- **Review, 2026-11-13** (`NOTEBOOK.md`, "Review of the watched-propagation
-  branch"): no bug found, and a soak with `--watched-clauses` after the
-  incremental learned rows is clean. The time ratios above mix speed with
-  trajectory: at equal bounds 0.87× on PB25 and 0.39× (sum; 0.64× per
-  iteration) on MaxSAT, 0.83× / 0.85× under cuts. The sweeps predate the
-  calibration and the cut fixes. On ebay a third of the watched run was the
-  `≤` index rebuilt and rechecked at every pass.
-- **`≤` index kept across passes, 2026-11-15** (`NOTEBOOK.md`, "The `≤`
-  index of the watched clauses kept across passes"): same trajectory, ebay
-  −9% cycles. The variant that checks only the clauses pending under the base
-  was rejected: on MaxSAT 2024 and PB25 by default 67 bounds up, 158 down
-  (integer 23 / 103), even under cuts.
-- **Counted rows re-profiled, 2026-11-15** (`NOTEBOOK.md`, "Counted rows
-  re-profiled; the restart's undo chosen by columns"): under 8% of cycles on
-  10 of the 11 longest PB25/MaxSAT 2024 runs, so the enqueue test is parked
-  (`PERF_FINDINGS.md` §8, with a trigger). The restart now copies the slack
-  snapshot when the columns to undo outweigh the rows: autocorr −17%
-  cycles per iteration, insurance −5%. The watched clauses are 40–60% of
-  cycles on most of those runs; `WatchedClauses::replay` alone 7–23%.
-- **Replay sized, 2026-11-15:** each pass re-derives 94–99.9% of the
-  previous trail, but keeps its order only briefly where the trail is long;
-  retracting the dependents of what a step changed is recorded as a
-  direction (`PERF_FINDINGS.md` §3).
-- **Rerun on the committed code, 2026-11-15** (`NOTEBOOK.md`, "Watched
-  clauses against counted rows, rerun on the committed code"): summed time
-  over converged pairs 0.26× on MaxSAT 2024 and 0.57× on PB25 by default,
-  0.32× / 0.83× under cuts; ticks per iteration 0.59× / 0.84× and 0.61× /
-  1.02×. Bounds by default 135 up / 76 down on MaxSAT, 52 / 77 on PB25;
-  under cuts 71 / 76 and 60 / 70.
-- **One column walk per fixing, 2026-11-15** (`NOTEBOOK.md`, "One column
-  walk per fixing"): rejected. A gate on each side's margin passes on 160.4 M
-  of the 166.1 M (fixing, row) visits that can open a side on autocorr
-  (333.8 M visits in all), where the queue's duplicate check
-  collapses them to 31.6 M enqueues; +16% cycles there. Branch
-  `single-walk` (stashed). Watched PB propagation is the untested
-  alternative (`PERF_FINDINGS.md` §8).
-- **Review of the above, 2026-11-15** (`NOTEBOOK.md`, "The single column
-  walk reviewed; the trail that survives a step sized"): the rejection
-  stands, but an exact gate passes on 96% of those visits too, and only 338
-  of 19.5 k enqueued rows per pass are dequeued before the conflict. A PB
-  solver's row propagation can move a few percent outside autocorr. The
-  larger cost is re-deriving the trail: 51–100% of a pass's literals are
-  still forced after the step on ten of eleven long runs (`≥` sides only).
-  Keeping the trail is the direction (now built: "Retraction" below). Probes in
-  worktrees `single-walk-eval` and `main-eval`, uncommitted there; diffs in
-  `experiments/2026-11-15-single-walk-eval/`.
-- **Next:** `--knapsack` with watched clauses drops the knapsack level on
-  owned clauses without saying so.
-
+- **Status:** the default since 2026-11-14 (`--no-watched-clauses` turns it
+  off). Bounds move both ways; the moves are other fixpoints (the closure check
+  passes at every quiet fixpoint where watched ends lower). On the committed
+  code, summed time over converged pairs 0.26× on MaxSAT 2024 and 0.57× on
+  PB25. The watched clauses are 40–60% of cycles on the long runs,
+  `WatchedClauses::replay` alone 7–23%. `NOTEBOOK.md`, "Watched clauses" and
+  the entries after it; the thread's dated record in "Open-thread records moved
+  out (2026-11-22)".
+- **Next:** `--knapsack` with watched clauses drops the knapsack level on owned
+  clauses without saying so.
 ### Retraction (keeping the trail across a step)
 - **Status:** the default since 2026-11-15 (`--no-retract` turns it off;
   `NOTEBOOK.md`, "Retracting instead of replaying"). On PB25 + MaxSAT 2024,
@@ -164,60 +116,21 @@ Other queues, not repeated here:
   of it on mitre once restarts are uncapped; see the oracle thread below).
 
 ### The Farkas oracle and the tick budgets
-- **Status:** the loss without a step fixed 2026-11-07; two budget questions
-  open.
-- **Fixed:** restarts were budgeted on all ticks, the oracle's included, so a
-  restarted run that called the oracle was abandoned or capped before VAC had
-  used its share. They are now budgeted on the solver's ticks less the
-  oracle's (`runs.rs`, `solver_ticks`). domset-mw19-18/19 and PB06 factor
-  131·277 now stop at the bounds they reach without the oracle; n3div36 rises
-  to 553.47 (VeriPB-verified). `NOTEBOOK.md`, "The oracle and the restart
-  budget".
+- **Status:** restarts are budgeted on the solver's ticks less the oracle's
+  (fixed 2026-11-07), and HiGHS is priced per matrix entry (2.8× per
+  instance, at worst 7× under). Whether the oracle earns a place is open: at
+  about 10 minutes with budget 10, +93/−28 on MaxSAT 2024, +126/−10 on PB25,
+  +100/−7 on the RoundingSat dumps, at 5× the wall time. `NOTEBOOK.md`, "The
+  oracle at about 10 minutes, with HiGHS priced per entry", "Tuning the
+  oracle: budget and minimum θ"; the thread's dated record in "Open-thread
+  records moved out (2026-11-22)".
 - **Open:**
-  - HiGHS time per priced unit still varies with the dual state: under the
-    near/watched default (2026-11-14) the oracle smoke row ba-rdc4-fibo takes
-    449 s for 3·10^9 ticks (95 % the oracle's, `HEkkDualRow::choosePossible`
-    and `chooseFinal` lead the profile) against 73 s with
-    `--no-watched-clauses`, at about the same iteration count: each
-    iteration costs 6× more, consistent with dual degeneracy (not checked).
-    The row now runs at 1.5·10^9 ticks (55 s, 3 oracle steps).
-  - The restart cap (5 × the first run) stops oracle runs that still gain:
-    mitre reaches −67 636 capped and 4 912 uncapped (LP optimum 7 652), in
-    2.4·10^10 ticks of which 97 % are the oracle's.
-  - `--oracle-budget 100` lets the oracle take 99 % of the budget before the
-    first run ends: PB06-30:70 stops at −74.75 against −60.65 for the first
-    run without the oracle and −36.43 with restarts.
-  - Tuning sweep (2026-11-08): budget 10 keeps most of budget 100's gains on
-    PB25 and the RS dumps with a p90 run length 6–7× shorter; on MaxSAT 2024
-    the oracle loses as often as it gains. The oracle's ticks are priced
-    about 5× too high against wall time (1.2 against 6.2 ns/tick), so the
-    tick budget starves oracle runs. Recalibrated 2026-11-08 (60 per entry,
-    ½ per iteration × size; error 11× → 3.4×, `NOTEBOOK.md`, "Recalibrating
-    the oracle's ticks"). At about 10 minutes (1.2·10^11 ticks) the oracle
-    gains more and loses less than at 3·10^10, budget 10 about as well as
-    100, but 104–149 oracle runs exceed 1 500 s: on some instances HiGHS's
-    time per iteration is ~40× the price (PB07-matrix_5x3_6). Refitted from
-    per-call timings: iterations × matrix entries (15 per entry, ½ per
-    iteration × entry), 2.8× per instance and at worst 7× under, against 83×
-    before (`NOTEBOOK.md`, "A cost model for HiGHS from its calls"). Rerun at 10
-    minutes: oracle ns/tick over the solver's is now 0.7 geometric, at worst
-    6.6× (was 28×); killed runs 104 → 64 (q10), 149 → 113 (q100), most because
-    1.2·10^11 ticks exceeds 1 500 s at those instances' own rate. The budget
-    now bounds HiGHS about as well as it bounds the solver. Against HiGHS on
-    the same node (`NOTEBOOK.md`, "HiGHS against vac-lp, with and without the
-    oracle and cuts, on one node"): without cuts the oracle brings 46 of the
-    400 instances below the LP optimum to it and leaves 344 below, and on those
-    HiGHS reaches the optimum sooner at p90; with cuts it lifts 62 of 201, and
-    its p90 time is 1.8× HiGHS's (vac-lp without it: 0.2×). Against the LP
-    optimum with its own learned rows and fixings, a run with cuts is at it
-    on about 60 % of instances; the oracle halves the mean gap (0.14 → 0.06)
-    and learns stronger rows on 130 instances, weaker on 45 (`NOTEBOOK.md`,
-    "The bound against the LP optimum with the run's own learned rows"). Open: whether the
-    oracle earns a place (q10: +93/−28 MaxSAT, +126/−10 PB25, +100/−7 RS dumps,
-    at 5× the wall time). `NOTEBOOK.md`, "The oracle at about 10 minutes, with
-    HiGHS priced per entry", "The oracle at about 10 minutes". `NOTEBOOK.md`,
-    "Tuning the oracle: budget and minimum θ".
-
+  - HiGHS time per priced unit still varies with the dual state (ba-rdc4-fibo:
+    6× per iteration under watched clauses, likely dual degeneracy, not checked).
+  - The restart cap (5 × the first run) stops oracle runs that still gain
+    (mitre −67 636 capped, 4 912 uncapped, LP optimum 7 652).
+  - `--oracle-budget 100` lets the oracle take 99% of the budget before the
+    first run ends (PB06-30:70).
 ### Learned rows get priority for one pass only
 - **Status:** a loss in restart mode, seen and not fixed.
 - **Problem:** the newest learned row propagates ahead of the model's rows
@@ -471,188 +384,22 @@ Other queues, not repeated here:
     instance measured.
 
 ### Slack terms in cutting-planes analysis: fewer special cases
-- **Status:** review of 2026-11-19, of the branch at c615c1d0, checked
-  against the code at 48f77e57. Steps 1 and 2 done (2026-11-20): pricing is
-  removed (fab1aa2a), with three rules on chains of literals
-  (`NOTEBOOK.md`, "Pricing the slack literals: ablation"). Next: step 3
-  (F1, then one cancellation), compared against fab1aa2a on the 923
-  instances, the proof sweep and the debug soak. The θ-ramp experiment
-  ("Long runs of steps of about θ at one θ") goes on `main`, apart from
-  this branch, so as not to move the baselines of step 3.
-  The question: can the cases added for slack terms in reasons
-  (stages V1 and V2, the linearization, the expansion, F2) be fewer?
-- **What cannot be simpler.** A slack term that the division by the pivot's
-  coefficient would weaken needs one of two things. Under a virtual bound,
-  which has no reason, it needs the literal `[s ≥ u+1]` as a seed. Under a
-  bound with a reason, it needs cancelling with that reason (Mexi et al. 2025,
-  §6). That is two cases.
-- **1. Pricing may be redundant since the linearization (2026-11-18).**
-  Pricing (V2) was added because in V1 a learned row over an open `ℓ` did not
-  conflict. Now:
-  - the form of (A), `s − t·ℓ ≥ 0`, reads the virtual bound as an explicit
-    bound (`SlackRows::run`) and forces `ℓ = 0`, at the first queue level;
-  - cutting-planes analysis takes `ℓ` as a seed from the allowance, not from
-    its reduced cost (`CutContext::virtually_false`);
-  - LP analysis can explain `ℓ = 0` through (A) and row `i`'s `≤` side at its
-    virtual bound. That direction moves multiplier from row `i` to (A) within
-    the step, which is the move pricing makes ahead of it. For a coefficient
-    `c` of `ℓ` in the conflicting row its cap is `t·p_i/c`, against `t·λ/c`,
-    `λ ≤ p_i`, when the literal is priced.
-
-  What pricing costs: the slack's cost is held by two multipliers, and every
-  reader of its virtual bound has to add them. That is `conflict::Splits` and
-  `assert_shares_lose_no_gain`; repricing on a θ change, after a step and for
-  a literal fixed to 1; the literal's term in `RootCache::allowance_of`; the
-  give-back when a literal is retired and at each solve; and the exceptions
-  for `rc0(ℓ) > 0` and for a blocked (A). Defects found in this layer: the
-  soak's three `k = 0` panics, the `--verify-dual` failure, the column the
-  root cache queued twice, and two of the four of the linearization sweep.
-  Possibly also the cause of the defect of "Endless learning in `--cut-mode
-  always` on table models" (the two sweep models), not traced: shares put
-  values of up to 30 significant bits on (A), a rounding failure blocks the
-  row that introduced the column (`block_rounding_introducers`), and a
-  blocked form does not run. The defect itself is fixed (2026-11-19) whatever
-  blocks (A).
-
-  Caveat: literal forms are added only for rows `groups.releasable` accepts,
-  and only when `linearization` fits its numbers; a literal without them
-  has no form to force it.
-
-  Test: no repricing at all, not only `price` returning `None`. `reprice`
-  gives back the multiplier of every literal's (A) before it prices, and
-  under the ablation that multiplier is what LP-analysis directions put on
-  (A): the move of the third point above, which repricing would undo on
-  each θ change, after a step and at each solve. With `reprice` doing
-  nothing, `priced_reachable` is false, the allowance is the row's own and
-  `Splits` holds nothing, so the rest of the layer is off with it. The
-  ablation is an option, so that one binary runs both.
-
-  **Result (2026-11-19, `--no-slack-literal-pricing`; `NOTEBOOK.md`,
-  "Pricing the slack literals: ablation").** Bounds do not move (77 up, 65
-  down, z = 1.01) and ticks fall 3 %, but virtual unresolved entries rise
-  from 4 to 69 and the columns added double. The proof sweep finds 9 failures
-  that pricing does not have, all dyadic: 7 budgets spent and 2 `k = 0`
-  panics, each on a row with literals on its own slack. Not explained: the
-  guess is a literal propagated false by its form, whose reason reads the
-  row's virtual bound, staying on the trail after a step took that row's
-  multiplier to 0 (with pricing the literal is fixed by its reduced cost
-  instead). Before the layer can go, the panics need a cause; the replays
-  are in `experiments/2026-11-19-pricing-ablation/`. *Since:* the panics
-  were not pricing but a rounded resolution's leftover (2ff37de1); the budget
-  failures were chains of literals on literals' rows, handled by the rules
-  below; and the layer is gone (fab1aa2a: grid 5 up, 0 down against the
-  ablation, 72 up, 70 down against priced, ticks ×0.963; sweep and soak
-  clean except #47734, next point).
-
-  **The cascade (2026-11-19).** Without pricing, analysis puts literals on
-  the slacks of other literals' rows (A): on `s120-5153`, 684 of 1066
-  literals, against 40 of 77 priced. Such a literal is not a threshold on a
-  model row's slack. With `ℓ1 = [s_e ≥ t]` and `s_A1 = s_e − t·ℓ1`:
-  - for `k ≥ t`, `[s_A1 ≥ k] ⇔ [s_e ≥ t+k]`, a literal on `s_e` shifted by
-    `t` (405 of the 684);
-  - for `k < t`, `[s_A1 ≥ k]` is `k ≤ s_e ≤ t−1 or s_e ≥ t+k`, two
-    intervals (279 of the 684): `[s_e ≥ k] − ℓ1 + [s_e ≥ t+k]`.
-
-  Agreed (the user's): no literal on the slack of a row (A) or (B). For
-  `k ≥ t`, map the term to `ℓ' = [s_e ≥ t+k]`, linked to `s_A1` by
-  `s_A1 ≤ (k−1) + (U−t−k+1)·ℓ'` and `s_A1 ≥ k·ℓ'`. These are valid at every
-  0/1 point but are not a nonnegative combination of the defining rows (`ℓ1`
-  is open where 85 % of these terms are read). They are derived by `pbc`:
-  assume the negation, add `ℓ'`'s row (B), divide by `t` to get `ℓ1 = 0`,
-  contradict through the ordering row and `ℓ1`'s row (B). VeriPB deletes a
-  subproof's lines when it ends. Each link row is derived once, when the
-  mapping is made, kept as a learned row (a certificate cites rows), and
-  removed with `ℓ1`'s and `ℓ'`'s definitions when `e` is edited or
-  decomposed. For `k < t`, keep the term for now, and count the unresolved
-  entries that leaves.
-
-  **Done instead (2026-11-20):** no literal on the slack of a row (A) or (B)
-  (312207f0), then the user's depth cap 1 with blocks on a chain that wants
-  depth 2 (16775982), the rise test reading a quarter of the level's average
-  gain (7e3a9fd9). Unresolved entries on the 923 instances: 9858 at
-  fab1aa2a (89 priced before the rules). `--persistent-chain-blocks`
-  (*Experimental*) cuts them to 2143 with bounds 25 up, 37 down; it also
-  ends the one remaining sweep failure, #47734, but by trajectory: #47734 is
-  a θ ramp ("Long runs of steps of about θ at one θ"), not a cycle of
-  blocks. The link rows of the shifted literal are not built.
-
-  **Wanted: a plain cutting-planes derivation of the link rows.** A brute
-  search (one combination of the defining rows and bound axioms, multipliers
-  ≤ 3, one division) finds one for `(U, t, k) = (5, 2, 3)`, `(B1 + B')/2`,
-  and none for `(5, 2, 2)`, `(7, 3, 3)`, `(9, 3, 4)`. A general derivation
-  with a fixed number of `pol` steps would replace the `pbc` and its
-  subproof.
-- **2. Expansion and reduction are one operation.** `expand_slack_terms` is
-  `reduce_slack_terms` with `Q` the slack's definition, which has
-  coefficient 1 on `s` and implies exactly the bound its row's literals imply
-  (the plan's "Row `i` as the reason"). A term at a bound a literal states
-  (`asserting_literal`) is the reduction with `Q` the literal's form. The
-  three are separate code only because a bound implied by its row's literals
-  is not a trail entry: stage F1 is not done. Do F1 before F2 is accepted,
-  and a term has two sources: a virtual bound (the literal) and a trail entry
-  (its reason). This also removes:
-  - the reading of bounds in the past (`slack_range_before`, `substitute_at`,
-    `mark_slack_rows`);
-  - the check in `resolve_entry` for a bound tighter than its entry.
-
-  **Done (2026-11-21, uncommitted at writing):** F1 lazily (a form records
-  the implied bound it read on the trail, reason its own row) and one
-  cancellation through the bound's source. The reading in the past, the
-  literal's bound and the expansion are gone (`cuts.rs` −375 +133); the
-  tighter-bound check in `resolve_entry` stays. Against fab1aa2a: bounds 77
-  up, 69 down (z = 0.66), ticks ×1.013, unresolved 9858 → 11244, sweep clean
-  but for #47734 and a new budget spent (seed 108 #11166, converges with
-  10^9), soak clean (NOTEBOOK.md, "One source per slack bound"). Not done:
-  row `i` pushing eagerly and forms waking on bound events, the watch saving
-  of F1.
-- **3. One preparation after the first.** `prepare_reason` prepares a reason
-  up to four times (`SlackTerms::Kept`, `Literals`, `Expanded`, `Reduced`),
-  with an undo between. With one source per term, it becomes the reason as
-  read, then one pass that removes each term the division would weaken
-  through that term's source. The order of the four was not measured. It was
-  there to keep `--slack-literals` off unchanged, which the test on
-  `ctx.literals` already does. Not bit-identical with literals: `Kept`
-  wins today whenever the divided reason still implies the pivot, weakened
-  or not, and one pass over every term the division weakens changes those
-  learned rows too.
-- **The criterion behind the cases.** Each case was accepted because
-  unresolved entries fell (5340, 1265, 1918, 69 on the 923 instances). Bounds
-  did not move in any of those comparisons (sign test z from −1.25 to 1.19),
-  and literals cost 16–19 % more ticks than learning without them with no
-  gain in bound (`NOTEBOOK.md`, "Integer learning against main"). An
-  unresolved entry is not unsound: the learned row stays valid and violated,
-  with one propagated literal kept. **Decided (the user's, 2026-11-21): zero
-  unresolved entries is not required.** Blocking the rows of a chain
-  handles what an unresolved entry leaves behind, so step 3 is judged on
-  code removed with bounds unchanged; the count is reported, not a target.
-  Since 16f37e53 the count is split by cause (`cut_unresolved_causes`), and
-  on the corpus every entry left is past the depth cap on literal chains or
-  the 4096-literal cap of the reduction; F2 is accepted (NOTEBOOK.md, "Why
-  reason entries stay unresolved"). Next in the plan: stage G.
-- **Not affected:** the learning stalls. On the corpus they come with no
-  unresolved entry, and `main` has them too. The two sweep models were the
-  exception, and are fixed.
-- **Suggested order:**
-  1. ~~The pricing ablation above.~~ Done.
-  2. ~~Delete pricing.~~ Done, fab1aa2a.
-  3. ~~F1, then one cancellation through the bound's source for the
-     expansion, the literal's bound and the reduction.~~ Done (lazy F1).
-  4. ~~`prepare_reason` as the reason as read, then one pass.~~ Done
-     (2026-11-21) as the reason as read and, only if it loses the pivot, one
-     pass for virtual and trail-bounded terms together. One pass over every
-     weakened term without the attempt as read (variant A) was measured and
-     not kept: it trades slack terms of learned rows for literals, gaining
-     where many literals are new (59 up, 29 down, ticks ×1.88) and losing
-     where none are (10 up, 29 down), since the rows' forms stop pushing
-     slack bounds (NOTEBOOK.md, "The reason as read, then one pass").
-
-  The steps are done. They removed less than hoped: the three operations
-  are one, but the attempt with the terms as read stays.
-
-  Compare each step against the commit before it on the 923 instances, the
-  proof sweep and the debug soak, counting unresolved entries and rows
-  learned.
-
+- **Status:** the four steps are done (2026-11-19 to 21): pricing removed
+  (fab1aa2a), F1 lazily with one cancellation through a bound's source, and
+  `prepare_reason` as the reason as read and then one pass. Zero unresolved
+  entries is not required (decided 2026-11-21); every entry left on the
+  corpus is past a cap of the reduction. `NOTEBOOK.md`, "Pricing the slack
+  literals: ablation" through "Why reason entries stay unresolved"; the
+  thread's full record in "Open-thread records moved out (2026-11-22)".
+- **Open:**
+  - No literal on the slack of a row (A) or (B). For `k ≥ t`, mapping the term
+    to the shifted literal `[s_e ≥ t+k]` needs two link rows, derived by `pbc`;
+    not built. Wanted: a plain cutting-planes derivation of them (a brute
+    search finds one for `(U, t, k) = (5, 2, 3)` only).
+  - `--persistent-chain-blocks` (*Experimental*) cuts unresolved entries 9858
+    → 2143 with bounds 25 up, 37 down; not adopted.
+  - Eager F1 (row `i` pushing its implied bounds, forms woken on bound events)
+    is step 2 of "One event path for propagation".
 ### Early stop on the distance to the next integer
 - **Status:** idea.
 - **What:** with an integer objective, stop when `⌈δ_∅⌉ − δ_∅ ≫ θ`.
@@ -742,194 +489,27 @@ indicators, inequalities over them) would let the fuzzer replay and minimize
 such failures, and check their proofs.
 
 ### Endless learning in `--cut-mode always` on table models
-On three of about 3900 `random_debug.py --tables` instances (seeds 3 and 4),
-`--cut-mode always` learns rows without end while the bound stays where it
-is: 730 learned rows at 10^7 ticks, 2730 at 10^8, the same bound; one ran
-10^9 ticks through 9 theta levels. Without cuts they finish in 1.4·10^4–1.2·10^5
-ticks. It is the shape the restart mode had (NOTEBOOK.md, "Restart mode
-learned rows without end", where the rows learned were the previous one plus
-a fixed row), but inside one run, where `RESTART_STALL_ROUNDS` does not
-reach. The instances and failing flags are in
-`experiments/2026-11-17-endless-learning/`.
-
-Looked at 2026-11-17 (`--debug`). All three follow the same progression as the
-restart mode: each round learns the previous row plus a fixed row; on
-`always-4-519` the k-th row is `−k x6 − x8 + x20 + x23 ≥ 0`. In each round
-the conflict is a row's `≤` side under its allowance (an `Overshoot`, a
-virtual bound), the newest learned row is a reason, and a reason "divided
-does not propagate" twice and is left unresolved. 98–99% of the rows are
-`ROUNDED | HYPOTHESIS` (`learned_kinds[3]`): their derivation keeps a slack
-under a virtual bound, and once it is substituted out the trail does not
-violate them.
-
-The `--slack-literals` stage of the `integer-variables` worktree (uncommitted,
-built from it on 2026-11-17) ends the loop on two of them, with higher
-bounds: `always-4-755` 19.98 → 24.35 in 1.5·10^6 ticks, `always-3-933`
-22.21 → 22.91 in 3.4·10^6. On `always-4-519` (only with
-`--perturb-each-level 400 --step-rule interior`) it changes nothing, and
-cannot: the slack bound there has a reason, so it is the reduction
-of stage F2 (`NOTEBOOK.md`, "The slack-variables plan, closed"), not V1. C18 is `2x1_0 − 3x2_1 + x2_2 − x3_0 − 2x3_1 ≥ 1`, slack range U = 2, and
-a learned row has pushed its slack to `s ≥ 1` (`ŝ = U − s ≤ 1`), under which
-C18 forces both `x1_0 = 1` and `x3_1 = 0`. Preparing either pivot
-(coefficient 2) leaves `2x1_0 + 2~x2_1 + 2~x3_1 + ŝ ≥ 6`, which still forces
-it; dividing loses that either way: weakening `ŝ` gives
-`x1_0 + ~x2_1 + ~x3_1 ≥ 2`, rounding it up gives
-`x1_0 + ~x2_1 + ~x3_1 + ŝ ≥ 3`, and with the other pivot open neither forces
-anything. Both entries are left unresolved by design, and the conflict on C18
-learns the next row of the progression. F2 would cancel `ŝ` with the divided
-reason of `s ≥ 1` (here a learned row, so the recursion is needed) and leave
-only literals, which divide without loss.
-
-Guarded 2026-11-18 (`integer-variables`): a run that learns
-`LEARN_STALL_ROWS` = 200 rows by integer analysis without raising the bound
-learns none until it rises (`learning_stalls` in the statistics). The
-sweep `slack_literals_across_solves` had found the same progression on 7 of
-10^5 small models with `--slack-literals` (one solve, 10 columns:
-#46482 of seed 1, which stayed at 2.4359 for 10^8 ticks). In 2·10^5 of these
-models, with and without the flag, one run gained after 95 rows learned
-without a gain and none after more. With the guard all three table instances
-and the 7 models end, and their proofs check (`always-4-519` at 1.9375 after
-206 rows, `always-4-755` at 26.45, `always-3-933` at 22.77; #46482 at
-2.7646); on the 10^5 models of seed 1 it engages on exactly those 7 and
-changes no other bound. Since 2026-11-21 debug builds assert that no run
-with `--slack-literals` reaches the guard; the release guard stays, because
-without literals `always-4-755` still reaches it and `main` has the same loop
-(`NOTEBOOK.md`, "The learning-stall guard as an assertion").
-
-With the reduction of F2 the solves of the sweep stopped by the guard fall from
-89 to 7 of 4·10^6 models, but F2 is not the general cause. Diagnosis of
-2026-11-18, at c615c1d0 (instrumentation, replays and scripts:
-`experiments/2026-11-18-learning-stalls/`).
-
-`main` has the loop too and has no guard. At 90b519bd the three table instances
-keep their bound from 10^7 to 10^9 ticks while learning 742 → 8479, 730 → 9098 and
-1536 → 16730 rows. On the branch with `--slack-literals` all three now finish
-without reaching the guard, with no entry unresolved (5·10^5 to 2·10^6 ticks);
-without literals they still reach it.
-
-What a run does in its 200 rows without a gain:
-
-| where | conflict rows | learned rows | unresolved per row |
-|---|---|---|---|
-| 2 sweep models (found in 9·10^5, seed 102 #51490, seed 103 #95160) | 1 | previous row + one fixed row | 2–3, all virtual |
-| 3 table instances, no literals | 1 | the same (`always-4-755`: 2 distinct steps) | 2; virtual on two, not on `always-4-519` |
-| `ParametricRBACMaintenance`, 3 windows | 1 | the same, one fixed step | 0 |
-| `PB24-KE_610_007`, 3 windows | 1 | 4 distinct steps in two, 199 in the third | 0 |
-| `PB11-opm2-z9-s14`, 2 windows | 1 | 17–18 distinct steps | 0 |
-| `PB24-opm2-z7-s2`, 6 windows | 1 | 52 distinct steps in one, 199 in five | 0 |
-| `judgment-aggregation-...-00049-00000405`, 1 window | 64 | all different, 72 new literals: not a loop | 0 |
-
-So on the corpus the stalls come with no unresolved entry at all. In 14 of its 15
-windows one conflict row is analysed again and again, each time giving a row that
-is new (`is_known` does not catch it) and does not raise the bound. Why the
-analysis produces these rows, and why the direction from them gains nothing, is
-**not explained**.
-
-**A defect, in the two sweep models.** The literal `ℓ = [s ≥ 2]` is true on the
-trail while a row goes on reading `s ≤ 1`, its virtual bound. Form (A),
-`s − 2ℓ ≥ 0`, would report that as a conflict, but its row is blocked, and
-`SlackRows::run` returns at once for a blocked row. `substitute_literals` then
-finds the literal true where it needs it false (`slack_literal` gives `None`), so
-the entry stays unresolved. The block is, by elimination, from
-`block_rounding_introducers`, after an EPT step abandoned for rounding: the
-other two sites that block a row in these models did not fire, and this one was
-not traced directly. Blocks clear when θ falls, and θ does not fall while each
-conflict yields a learned row, so the state persists until the guard stops
-learning.
-
-**Fixed 2026-11-19** (option 1 below; `NOTEBOOK.md`, "A blocked row (A) takes
-its slack's virtual bound away"). A row whose `≤`-side allowance is below the
-threshold of a literal on its slack whose (A) is blocked has no virtual `≤`
-side, and reads only its slack's explicit upper bound. Both models finish
-without the guard; on the corpus the guard engages on 3 instances instead of
-5 (the three PB instances, unchanged), and in the proof sweep on 1 solve
-instead of 7.
-
-**Without the guard** (`--slack-literals --cut-mode always`, 3·10^10 ticks):
-
-| instance | bound, guard | bound, no guard | rows without a gain at the end, no guard |
-|---|---:|---:|---:|
-| `PB11-opm2-z9-s14` | −66242.8 | −68700.5 | 515 (budget) |
-| `PB24-KE_610_007` | −26891.6 | −26929.9 | 459 (budget) |
-| `PB24-opm2-z7-s2` | −21362.2 | −21585.6 | 557 (budget); windows of 441, 262, 201 ended in a gain |
-| `ParametricRBACMaintenance` | 22986.5 | 22974.8 | 835 (budget) |
-| `judgment-aggregation` | 497.768 | 497.750 | finishes; a window of 497 ended in a gain |
-
-The guard gives the better bound on all five, without queue seeds. Long windows
-can end in a gain, so these runs are not shown to be endless, only unfinished at
-the budget, and an assertion on the present count would fire on legitimate runs.
-
-**Cause found 2026-11-21** for the PB instances (`NOTEBOOK.md`, "Allowances
-through literals after a satisfied learned row"): the learned rows are
-violated only through slacks held at their allowance, a virtual bound without
-a reason, so the trail satisfies each one and the same conflict comes back.
-Stating those allowances through literals while no step has been taken since
-the last satisfied learned row brings the corpus from 19 stalls on 6
-instances to 3 on 2 (`PB24-KE_410_001`, 1; `judgment-aggregation-...-00049`,
-2), and the proof sweep's from 6 to 3. Those two were a trail bound on a
-slack (pushed by a slack form) where the change stated only allowances, and
-a blocked literal row that still read its allowance; stating trail bounds
-through literals too ends both, and the corpus has no stall left. The five
-models of the proof sweep that still reached the guard (dyadic seeds 103
-#99341, 118 #10325, 119 #16601; rational seeds 107 #90404, 110 #31593) had
-kemeny's shape: a blocked literal row at depth 2 reading its allowance `s ≤ 0`
-while the trail had `s ≥ 1`. With a blocked row given no allowance, the
-sweep has none (301429 proofs, none rejected), and nothing on the corpus or in
-the sweep reaches the guard.
-
-**With literals, an assertion (2026-11-21).** Debug builds assert that no run
-with `--slack-literals` reaches the guard. The soak found one that did, under
-`--perturb-on-stall`, and it was the count: a perturbation lowers the bound,
-and the rows learned while climbing back counted against the best bound
-before it. A perturbation that moves the dual solution now starts the count
-again (`NOTEBOOK.md`, "The learning-stall guard as an assertion"). **Without
-literals the guard stays** in all builds: `always-4-755` still reaches it, and
-`main` has the loop with no guard. What is left of this thread is that case,
-and the options below apply to it only.
-
-**Decision open (the user's): is a permanent rule acceptable in place of removing
-the guard or making it an assertion?** The options:
-
-1. *Fix the defect above.* Done 2026-11-19, as a variant of (a): with (A)
-   blocked, the row loses its virtual `≤` read, not its whole `≤` side. A
-   read raised to the threshold `t` would have no reason unless `t` is the
-   slack's domain maximum or `[s ≥ t+1]` is false; the explicit bound always
-   has one. Blocking row `i` whole, the first proposal, works too but loses its
-   `≥` side and its place in directions.
-2. *Replace the global count by a rule on the pattern* (recommended, untested):
-   stop learning from a conflict row that recurs at the same θ without a gain, so
-   the level can end and θ fall. It is per conflict row, reset on a gain and on a
-   change of θ. It is not an assertion, because these repeats are behaviour of the
-   analysis that `main` shares. The limit needs measuring, since windows up to 497
-   rows ended in a gain; `judgment-aggregation` should not trigger it. The table
-   instances without literals would stop through this rule too.
-3. *Explain the rows, aiming at an assertion.* Take `ParametricRBACMaintenance`
-   (one fixed step, nothing unresolved) and find which entries give the step, why
-   the row does not reduce to the step alone, and why its direction gains nothing.
-   Only this route can show that the state is unreachable. It may also end in a
-   fix to the analysis that makes options 2 and 4 unnecessary.
-4. *Keep the count as it is*, documented as a permanent limit. Cheapest; it already
-   beats no guard on these five, but it stops all learning for the run until the
-   bound rises, including on the non-loop `judgment-aggregation`.
-
-Suggested order: 3 for a bounded time, then 2 if the rows are not explained.
-`ParametricRBACMaintenance` no longer reaches the guard since the fix (its bound
-went 22986.5 → 22953.9), so take `PB24-KE_610_007` (4 distinct steps in two
-windows). Evaluate a change on the 923-instance comparison
-(`experiments/2026-11-18-slack-reduction/`, against the commit before it), the
-proof sweep (`experiments/2026-11-18-literals-across-solves/`), the three table
-instances with and without literals, and these five instances.
-
-Also open from the same work: the entries F2 left unresolved on the corpus (69
-at c615c1d0, 10 under a virtual bound; 89 after the fix, 4 virtual, 46 of them
-on one `correlation-clustering` instance) have since been classified, all past a
-limit, and F2 accepted (`NOTEBOOK.md`, "Why reason entries stay unresolved").
-The two sweep runs that
-spent their budget in a later solve (dyadic seed 110 #75285, rational seed 119
-#41767) do not fail in the sweep after the fix; not checked why. On `always-4-755`
-literals end at 21.69 against 26.61 without them, before and after the fix
-(`always-3-933`: 22.9996 against 22.999999), not explained.
-
+- **Status:** a run that learns `LEARN_STALL_ROWS` = 200 rows by integer
+  analysis without raising the bound learns none until it rises. With
+  `--slack-literals` nothing on the corpus or in the proof sweep reaches it,
+  and debug builds assert so (2026-11-21). **Without literals the guard
+  stays:** `always-4-755` (`random_debug.py --tables`) still reaches it, and
+  `main` has the loop. The stalls on the corpus came with no unresolved entry:
+  one conflict row analysed again and again, each time giving a new row that
+  does not raise the bound; why is not explained. `NOTEBOOK.md`, "Allowances
+  through literals after a satisfied learned row", "The learning-stall guard as
+  an assertion"; the thread's full record, with the diagnosis tables, in
+  "Open-thread records moved out (2026-11-22)". Instances:
+  `experiments/2026-11-17-endless-learning/`, `2026-11-18-learning-stalls/`.
+- **Decision open (the user's):** is a permanent rule acceptable in place of
+  the guard? Options: (2) stop learning from a conflict row that recurs at the
+  same θ without a gain (recommended, untested; windows of up to 497 rows have
+  ended in a gain, so the limit needs measuring); (3) explain the rows on an
+  instance without literals, aiming at an assertion; (4) keep the count as a
+  documented limit. Suggested: 3 for a bounded time, then 2.
+- **Unexplained leftovers:** two sweep runs that spent their budget in a later
+  solve (dyadic seed 110 #75285, rational seed 119 #41767) no longer fail;
+  on `always-4-755` literals end at 21.69 against 26.61 without them.
 ### Memory on very large MaxSAT instances
 - **Status:** open.
 - **What:** 9 MSE18 instances with ≥ 17 M clauses run out of memory at
