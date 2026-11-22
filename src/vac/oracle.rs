@@ -76,6 +76,11 @@ pub struct OracleStats {
     /// Least-squares backend: calls continued because the residual was not
     /// yet a certificate.
     pub lsq_retries: u64,
+    /// Stalls at which the threshold ladder was tried, the thresholds tried
+    /// in all, and the stalls at which it gave a step.
+    pub stall_ladders: u64,
+    pub stall_rungs: u64,
+    pub stall_steps: u64,
 }
 
 impl OracleStats {
@@ -106,6 +111,8 @@ pub struct Oracle {
     calls: u32,
     /// The solve's step count at the last call within a level.
     tried_at: Option<u64>,
+    /// Stalls at which the threshold ladder has been tried.
+    stalls: u32,
     /// Ticks charged for the oracle so far.
     spent: u64,
     cols: Vec<Col>,
@@ -168,6 +175,26 @@ impl Oracle {
         }
         self.tried_at = Some(ept_steps);
         self.applies(opts, theta, ticks)
+    }
+
+    /// Whether to call the oracle at a level's fixpoint.
+    pub fn at_fixpoint(
+        &self,
+        opts: &OracleOptions,
+        theta: ActiveScalar,
+        ticks: &TickCounter,
+    ) -> bool {
+        opts.at_fixpoints && self.applies(opts, theta, ticks)
+    }
+
+    /// Whether to try the threshold ladder at this stall
+    /// (`OracleOptions::stall_tries`); counts it.
+    pub fn stall_due(&mut self, opts: &OracleOptions) -> bool {
+        if !opts.enabled || self.stalls >= opts.stall_tries {
+            return false;
+        }
+        self.stalls += 1;
+        true
     }
 
     /// Ticks the oracle may still spend under `opts.budget`: that multiple of

@@ -1552,6 +1552,47 @@ impl RootClosureCache {
     }
 
     /// Recompute every row's `≤` allowance at `theta`.
+    /// The `≤`-side allowance of every row at `theta`, into `out`, leaving
+    /// the working allowances alone: for a restricted problem at a threshold
+    /// other than the solve's.
+    pub(super) fn allowances_at(
+        &self,
+        rc: &ReducedCosts,
+        theta: ActiveScalar,
+        out: &mut Vec<i64>,
+        ticks: &mut TickCounter,
+    ) {
+        crate::trace_scope!("le_allowance_at");
+        let rows = self.le_span.len() as u64;
+        let mut priced = 0u64;
+        let mut literal_reads = 0;
+        out.clear();
+        for i in 0..self.le_span.len() {
+            let c = ConstraintId(i as u32);
+            if !self.le_suppressed
+                && !rc.blocked_constraint(c)
+                && self.le_span[i] > 0
+                && rc.rc_slack(c) > azero()
+            {
+                priced += 1;
+            }
+            out.push(self.allowance_of(rc, theta, c, &mut literal_reads));
+        }
+        Self::charge_literal_reads(ticks, literal_reads);
+        charge_span!(
+            ticks,
+            rows * LE_ALLOWANCE_SCAN_ALPHA,
+            "le_allowance_scan",
+            items = rows
+        );
+        charge_span!(
+            ticks,
+            priced * LE_ALLOWANCE_EVAL_ALPHA,
+            "le_allowance_eval",
+            items = priced
+        );
+    }
+
     fn rebuild_le_allowance(
         &mut self,
         rc: &ReducedCosts,

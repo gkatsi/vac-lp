@@ -1229,6 +1229,17 @@ fn main() {
                     }
                 }
             }
+            "--oracle-no-fixpoints" => oracle.at_fixpoints = false,
+            "--oracle-at-stall" => {
+                i += 1;
+                match args.get(i).and_then(|a| a.parse::<u32>().ok()) {
+                    Some(n) => oracle.stall_tries = n,
+                    None => {
+                        eprintln!("error: --oracle-at-stall requires a count");
+                        process::exit(1);
+                    }
+                }
+            }
             "--oracle-lsq-max-passes" => {
                 i += 1;
                 match args.get(i).and_then(|a| a.parse::<u32>().ok()) {
@@ -1544,6 +1555,12 @@ fn main() {
             eprintln!("  --oracle-backend highs|least-squares  What solves the restricted LP:");
             eprintln!("                        HiGHS's dual simplex (default) or box least");
             eprintln!("                        squares by coordinate descent (no LP solver)");
+            eprintln!(
+                "  --oracle-at-stall <n> Where the restarts end, before any perturbation, try"
+            );
+            eprintln!("                        the oracle at thresholds halving from the largest");
+            eprintln!("                        reduced cost; at most n stalls (default 0)");
+            eprintln!("  --oracle-no-fixpoints No oracle call at a level's fixpoint");
             eprintln!("  --oracle-every <k>    Also call the oracle within a level, every k steps");
             eprintln!("                        (default 0: only at a level's fixpoint)");
             eprintln!(
@@ -2426,7 +2443,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         {
             let o = &ctx.stats.oracle;
             format!(
-                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"lp_entries\":{},\"simplex_work\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{},\"lsq_passes\":{},\"lsq_work\":{},\"lsq_retries\":{}}}",
+                "\"oracle\":{{\"calls\":{},\"feasible\":{},\"infeasible\":{},\"unknown\":{},\"no_direction\":{},\"directions\":{},\"steps\":{},\"discarded\":{},\"abandoned\":{},\"simplex_iterations\":{},\"lp_entries\":{},\"simplex_work\":{},\"refined\":{},\"refine_fallback\":{},\"ticks\":{},\"budget_skips\":{},\"budget_stops\":{},\"ray_rows\":{:?},\"ray_lowers\":{},\"ray_equalities\":{},\"lsq_passes\":{},\"lsq_work\":{},\"lsq_retries\":{},\"stall_ladders\":{},\"stall_rungs\":{},\"stall_steps\":{}}}",
                 o.calls,
                 o.feasible,
                 o.infeasible,
@@ -2449,7 +2466,10 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
                 o.ray_equalities,
                 o.lsq_passes,
                 o.lsq_work,
-                o.lsq_retries
+                o.lsq_retries,
+                o.stall_ladders,
+                o.stall_rungs,
+                o.stall_steps
             )
         },
         format!(

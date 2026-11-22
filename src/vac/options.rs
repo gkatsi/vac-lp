@@ -341,7 +341,7 @@ pub struct LoopOptions {
 /// *Experimental*: `--oracle-directions` (with `--oracle-backend highs`, the
 /// default, it needs the cargo feature `highs`), `--oracle-backend`,
 /// `--oracle-min-theta`, `--oracle-max-calls`, `--oracle-certificate`,
-/// `--oracle-budget`, `--oracle-every`, `--oracle-lsq-passes`, `--oracle-lsq-max-passes`, `--oracle-lsq-unscaled`,
+/// `--oracle-budget`, `--oracle-every`, `--oracle-at-stall`, `--oracle-no-fixpoints`, `--oracle-lsq-passes`, `--oracle-lsq-max-passes`, `--oracle-lsq-unscaled`,
 /// `--oracle-lsq-cold`.
 ///
 /// The LP solver's work is charged at a guessed rate per simplex iteration,
@@ -367,6 +367,15 @@ pub struct OracleOptions {
     /// this many steps at the level, in place of that pass's conflict
     /// analysis when it gives a step. 0: only at fixpoints. *Experimental*.
     pub every: u32,
+    /// Where the restarts would end the solve, before any perturbation, try
+    /// the oracle at a ladder of thresholds, from the largest reduced cost
+    /// down, halving, to `min_theta`; the first direction that gives a step
+    /// is taken and the schedule runs again from there. At most this many
+    /// stalls. 0: off. *Experimental*.
+    pub stall_tries: u32,
+    /// Call the oracle at each level's fixpoint (off: only within levels and
+    /// at stalls, as configured). *Experimental*.
+    pub at_fixpoints: bool,
     /// Least-squares backend: coordinate-descent passes before the residual
     /// is first tried as a certificate.
     pub lsq_passes: u32,
@@ -416,6 +425,8 @@ impl Default for OracleOptions {
             budget: Some(Rational::from(100)),
             backend: OracleBackend::Highs,
             every: 0,
+            stall_tries: 0,
+            at_fixpoints: true,
             lsq_passes: 100,
             lsq_max_passes: 100,
             lsq_row_scale: true,

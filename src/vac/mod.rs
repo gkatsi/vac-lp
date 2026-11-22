@@ -1145,6 +1145,8 @@ pub fn vac_with_stats(
     let mut ept_buffers = EptBuffers::default();
     let mut replay = Vec::<ReplayEntry>::new();
     let mut oracle = Oracle::default();
+    // The `≤`-side allowances at a threshold of the stall ladder.
+    let mut stall_allowance: Vec<i64> = Vec::new();
     let mut replay_pending = false;
     // The row of the conflict the last step came from (`retract`).
     let mut last_conflict_row: Option<ConstraintId> = None;
@@ -1769,7 +1771,7 @@ pub fn vac_with_stats(
                     // The oracle may still find the restricted LP infeasible.
                     // A direction that gives no step ends the level, as no
                     // direction does.
-                    oracle_step!(oracle.applies(&oracle_opts, theta, ticks), {}, {});
+                    oracle_step!(oracle.at_fixpoint(&oracle_opts, theta, ticks), {}, {});
                     order.no_conflict();
                     // VAC-consistent at this theta level.
                     break;
@@ -2496,8 +2498,105 @@ pub fn vac_with_stats(
             root_cache.invalidate_virtual_base();
             continue 'run;
         }
-        // The restarts would end the solve here: move the dual solution and
-        // run again from there.
+        // The restarts would end the solve here. First a direction from the
+        // oracle, at a ladder of thresholds from the largest reduced cost
+        // down (`OracleOptions::stall_tries`): the restricted problem at a
+        // threshold above the one the run ended at frees more columns.
+        if oracle.stall_due(&oracle_opts) {
+            crate::trace_scope!("oracle_stall");
+            stats.oracle.stall_ladders += 1;
+            let mut eps = initial_theta(nv, rc, &crisp_set);
+            let mut stepped = false;
+            while eps > azero() && oracle.applies(&oracle_opts, eps, ticks) {
+                stats.oracle.stall_rungs += 1;
+                root_cache.allowances_at(rc, eps, &mut stall_allowance, ticks);
+                if oracle.direction(
+                    &oracle_opts,
+                    &OracleSite {
+                        matrix: current(&grown, problem).matrix,
+                        rc,
+                        theta: eps,
+                        crisp: &crisp_set,
+                        le_allowance: &stall_allowance,
+                    },
+                    &mut dir,
+                    ticks,
+                    &mut stats.oracle,
+                ) {
+                    let step = match compute_step_size_with_buffers(
+                        &dir,
+                        rc,
+                        ticks,
+                        &crisp_set,
+                        &mut ept_buffers,
+                    ) {
+                        EptStepResult::Step(k) => Some((k, false)),
+                        EptStepResult::HeadroomCappedStep {
+                            applied_k,
+                            headroom_cap,
+                            target_k,
+                        } => {
+                            prepare_headroom_capped_effects(
+                                &dir,
+                                applied_k,
+                                headroom_cap,
+                                target_k,
+                                rc,
+                                &crisp_set,
+                                &mut ept_buffers,
+                            );
+                            Some((applied_k, true))
+                        }
+                        EptStepResult::Infeasible => {
+                            cert.record_farkas_ray(&dir, nc);
+                            finish!(StopReason::Infeasible(
+                                InfeasibilitySource::ElementaryProjection
+                            ));
+                        }
+                        EptStepResult::Discard => {
+                            stats.oracle.discarded += 1;
+                            None
+                        }
+                    };
+                    if let Some((k, capped)) = step {
+                        if apply_ept_with_buffers(&dir, k, rc, ticks, &crisp_set, &mut ept_buffers)
+                        {
+                            if capped {
+                                apply_prepared_headroom_capped_effects(rc, &ept_buffers);
+                            }
+                            stats.oracle.steps += 1;
+                            stats.ept_steps += 1;
+                            stepped = true;
+                            break;
+                        }
+                        stats.oracle.abandoned += 1;
+                        rc.reset_rounding_zero_flags();
+                    }
+                }
+                match eps.checked_div_int(2) {
+                    Some(e) => eps = e,
+                    None => break,
+                }
+            }
+            if stepped {
+                stats.oracle.stall_steps += 1;
+                if upper_bound.is_some() {
+                    cert.record(rc, nc, rc_fixed);
+                    rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
+                }
+                learn_stall = (rc.delta_zero(), 0);
+                runs.begin_after_move(rc, ticks, stats);
+                theta = initial_theta(nv, rc, &crisp_set);
+                rc.reset_rounding_zero_flags();
+                rc.reset_blocked_constraint_flags();
+                reblock_chains = true;
+                root_cache.clear_le_suppression();
+                root_cache.invalidate_virtual_base();
+                root_cache.wake_all_rows();
+                continue 'run;
+            }
+        }
+        // Then move the dual solution and run again from there.
         if let Some(moved) = runs.perturb_run(
             current(&grown, problem).matrix,
             rc,
