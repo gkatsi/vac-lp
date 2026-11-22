@@ -73,6 +73,14 @@ dcBP gets to 2.7e-3. The main targets are MaxSAT and PB, not evalgm. A0 must
 first find the instances there where vac-lp stops VAC-consistent below the LP
 optimum.
 
+**What counts as success.** The project trades bound for speed. The direction
+is meant to close the *large* gaps where vac-lp stalls far below the LP
+optimum, at a small multiple of vac-lp's ticks. Reaching the LP optimum is
+welcome but is not the goal, the same as for `--perturb-on-stall` and the
+Farkas oracle. Measure bound gained per tick, and the large gaps (above 10%
+relative) closed within a small tick multiple of the plain run. Compare with
+both of those moves at equal ticks.
+
 ### Design
 
 1. **Solver** (`src/vac/lsq.rs`, new; floating point; buffers kept in a struct
@@ -172,9 +180,17 @@ optimum.
 
 ### Open design questions (decide by measurement)
 
-- **Row scaling.** Weighting row i by `1/‖a_i‖²` changes the metric of the
-  minimum norm. The direction stays an ascent direction. Without scaling, long
-  or large-coefficient rows dominate the norm, which matters on PB.
+- **Row scaling.** Weighting row i by `1/‖a_i‖` changes the metric of the
+  minimum norm. The direction stays an ascent direction. In lsq-ascent it is
+  the better variant (median gap closed 0.96 against 0.91) but loses on the
+  PB06 wnq family. Start with it, and keep the unscaled metric as an option.
+- **An exact QP for near-feasible systems.** 42 of the 371 stalls gain nothing:
+  coordinate descent cannot get the slope's sign right near feasibility.
+  - Wolfe's min-norm-point algorithm would fix that. Its linear oracle over
+    the box is the slope test's own pass, and it can stop as soon as the
+    oracle's vertex has a positive margin.
+  - Its dense corral solve may be expensive.
+  - Parked: those gaps are mostly small, and the goal is the large ones.
 - **Warm start.** Keep x across calls at the same site, the way dcBP keeps its
   beliefs, or restart from ½ each time?
 - **ε at fixpoints.** Use the level's θ, as the oracle does, or a larger ε?
