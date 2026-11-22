@@ -173,7 +173,11 @@ Other queues, not repeated here:
   (MaxSAT, WCSP) cannot hit it.
 
 ### A Lagrangian step as a direction
-- **Status:** idea, unmeasured (2026-11-08).
+- **Status:** direction measured in a baseline (2026-11-22), not in vac-lp.
+  An approximate minimum-norm ε-superdifferential point, by block coordinate
+  descent from the relative interior with the line search as acceptance test,
+  matches Schwing's exact QP and reaches the LP optimum on evalgm as often as
+  vac-lp (`NOTEBOOK.md`, "Schwing's ε-descent with an inexact QP").
 - **What:** the reduced costs and row multipliers define a reformulation of
   the instance. One iteration of a Lagrangian method on it (relax the rows,
   minimize over the box at the current multipliers, take the subgradient,
@@ -183,6 +187,13 @@ Other queues, not repeated here:
 - **Note:** at a fixpoint many reduced costs are 0, so the minimizer and the
   subgradient depend on how ties are broken; that choice is the design
   question.
+- **Next:** in vac-lp, at a stall: the near-ties (|rc| < θ) span a box; minimise
+  the rows' squared violation over it by projected coordinate descent from
+  x = ½. Accept the direction by the existing exact sweep. Compare against
+  `--perturb-on-stall` and `--oracle-directions` on PB25 and MSE24, and on
+  Matching / ChineseChars, where dcbp-cd beats vac-lp. The analytic-centre
+  step rule (with the dual slacks in the barrier) is a separate item, after
+  the interior split above.
 
 ### Lowering a multiplier ("two-sided F∅IC")
 - **Status:** idea, unmeasured.
