@@ -433,7 +433,7 @@ pub mod costs {
     /// against the reason of its removal.
     pub const TABLE_EXPLAIN_ALPHA: u64 = 4;
 
-    // ── Watched clauses (docs/WATCHED_PROPAGATION_PLAN.md) ───────────────────
+    // ── Watched clauses (docs/ALGORITHM.md §7.1, "Clauses") ────────────────
     //
     // Uncalibrated: set from the per-entry constants of the row propagator
     // until a `vac-calibrate` fit says otherwise.

@@ -240,8 +240,9 @@ by row kind"; 16 instances, so a first reading and not a corpus result):
 Next: watched clauses for rows with unit coefficients and degree 1, counting
 for the rest. What the watched rows still have to answer is listed above (the
 knapsack filter, the `<=` side, the per-pass enqueue scan).
-`WATCHED_PROPAGATION_PLAN.md` has the plan, the papers' proposals in more
-detail, and what bounds on slack variables need from a watched clause.
+`NOTEBOOK.md`, "The watched-propagation plan, closed", has the papers'
+proposals in more detail and what bounds on slack variables need from a
+watched clause.
 
 **Built, 11 November 2026; the default since 14 November** (0.68× time per
 iteration at equal bounds on MaxSAT 2018, `NOTEBOOK.md`, "Near and watched
@@ -286,6 +287,13 @@ the closure, hence the bounds, unchanged:
   true in a row with no `≤` side. Each such row would still have to carry
   its `≤` allowance and slack bounds when it has them. **Trigger:** a
   corpus where counted rows dominate, or search with backtracking.
+- **Running sums in the layout of SAT 2024 — parked, same trigger.** One
+  contiguous array of `lhs_max − max_abs − residual` per row in place of the
+  three sums, read before anything of the row, with the coefficient in the
+  column entry; Nieuwenhuis et al. load the row on 6% of visits that way.
+  Whether it pays here depends on how often the `≤` side and the slack readers
+  need the three sums separately. Counted rows are under 9% of cycles on most
+  long runs (above), so not before the trigger.
 - ~~**Undo by copy more often**~~: done 2026-11-15 (same entry). The restart
   copies the snapshot when the column entries to undo outweigh the rows;
   autocorr −17% cycles per iteration, insurance −5%.

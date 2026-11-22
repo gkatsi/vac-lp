@@ -10242,8 +10242,8 @@ bounds with and without bitsets.
 
 ## Watched clauses (2026-11-11)
 
-`WATCHED_PROPAGATION_PLAN.md` stages A–C, branch `watched-propagation` (base
-b5b0dd36), behind `--watched-clauses` (`Solver::set_watched_clauses`,
+`WATCHED_PROPAGATION_PLAN.md` (deleted; "The watched-propagation plan,
+closed") stages A–C, branch `watched-propagation` (base b5b0dd36), behind `--watched-clauses` (`Solver::set_watched_clauses`,
 *Experimental*, default off). A family (`src/clauses.rs`) owns every input
 inequality with unit coefficients and degree 1 and propagates both its sides;
 the rows are emptied in the working matrix, so the running sums no longer
@@ -13088,3 +13088,107 @@ view of the variable's bounds, to keep the number of variables down. The
 count above says that is not needed here; it stays the alternative if a
 corpus shows otherwise.
 
+
+## The watched-propagation plan, closed (2026-11-22)
+
+`docs/WATCHED_PROPAGATION_PLAN.md` (10–14 November 2026) planned watched
+propagation of rows after the measurements of "Row loads and forcing scans by
+row kind". It is deleted; what it built is in ALGORITHM.md §7.1 ("Clauses"),
+the measurements are in "Watched clauses" and the entries after it, and what
+it left open is in PERF_FINDINGS.md §8 (the layout of the running sums, the
+largest unfixed coefficient, watched PB rows, all parked) and OPEN_THREADS.md
+("Watched clauses": the knapsack level on owned clauses). This entry keeps the
+stage record, the reading of the literature and the design argument.
+
+**Stages.**
+
+- A, done (11 November): what reads a clause besides its `≥` side ("Watched
+  clauses", stage A). Decided option 2 below.
+- B and C, built together (11 November), the default since 14 November: the
+  clause family with both sides. Stage B alone (`≥` side only) left the bound
+  well below the default (dalc 828.7 M against 933.5 M), so C was built with it.
+- D, not built: the running sums in the layout of SAT 2024 (below). Parked in
+  PERF_FINDINGS.md §8: counted rows are under 9% of cycles on nine of eleven
+  long runs.
+- E, not built: the largest unfixed coefficient as the forcing bound. Parked in
+  PERF_FINDINGS.md §8: on autocorr an exact gate still passes 96% of the
+  visits that can open a side ("The single column walk reviewed").
+
+The plan's three open questions: the knapsack requirement `residual − lhs_min`
+is not read for owned clauses at all (the knapsack level does not see them;
+OPEN_THREADS.md); the enqueue scan at the start of a pass became the start check
+of the `≤` index; exactly-one rows on weighted CSP input stay with running sums
+(under 2% of time).
+
+### The literature (from the plan)
+
+Notation: a row `Σ a_i l_i ≥ b` over literals, coefficients positive and sorted
+in descending order; `slack = Σ_{l_i not false} a_i − b`. The row is violated
+when `slack < 0` and forces `l_i` when `slack < a_i`.
+
+- **Devriendt, CP 2020** (*Watched Propagation of 0-1 Integer Linear
+  Constraints*; not read, as the papers below describe it). Keep a set `W` of
+  non-false literals with `Σ_W a_i ≥ b + a_1`; while it holds the row neither
+  fails nor forces. Only a watched literal made false triggers work: extend `W`,
+  else check for violation, else scan for forced literals. `a_1` is the fixed
+  largest coefficient: no maintenance, at the price of scans that force nothing.
+  Scans restart where they stopped unless a backjump occurred; a failed search
+  for watches is skipped until a backjump. Clauses and cardinality rows are
+  handled apart, with `b + 1` watches.
+- **Nieuwenhuis, Oliveras, Rodríguez-Carbonell, Zhao, SAT 2024**
+  (*Speeding up Pseudo-Boolean Propagation*, LIPIcs.SAT.2024.22; the journal
+  version, Artificial Intelligence, December 2025, not read). Variants replay
+  one run's log of decisions, learned rows and restarts, so a few percent in
+  propagation is measurable. For running sums, the occurrence entry holds the
+  row's kind, the literal's index and its coefficient, and one contiguous array
+  holds `slack − a_1` per row: the row is loaded on 6.3% of visits (median
+  1.3%), and backtracking touches only the array. Watches gain less from the
+  same layout. Circular search for a replacement watch helps. RoundingSat's
+  hybrid takes the shortest sorted prefix whose watch slack reaches `a_1` and
+  keeps running sums when the share outside it is below a threshold (0.9 on the
+  improved code); after the improvements watches and running sums are
+  comparable, and the hybrid beats the better of the two per instance.
+- **Müßig and Johannsen, Pragmatics of SAT 2025** (*Improving Watched
+  Pseudo-Boolean Propagation with Significant Literals*, CEUR-WS vol. 4008).
+  `a_1` is replaced by the largest coefficient among literals that are
+  unassigned or not significant (a pointer into the sorted row, reset on a
+  backjump). Small gains on the 2024 competition (280 → 282, 213 → 214), larger
+  on knapsack (314 → 319); best on input rows only, since learned rows have
+  evenly spread coefficients. The skip-until-backjump optimization is unsound
+  with a moving bound. The hybrid mode and the LP integration lost instances.
+- **Müßig and Johannsen, arXiv 2511.21417** (*New Hybrid Heuristics for
+  Pseudo-Boolean Propagation*). RoundingSat's hybrid rule (running sums when
+  the watch set would hold at least 30% of the row) replaced by `a_1 > c` or
+  `a_1 > c + a_2`; on the 206 PB25 instances with a coefficient of at least 100,
+  `c = 500` and `1000` are clearly faster (solved 96–97 against 96; pure
+  watches 91, pure running sums 92). With all coefficients under 100 the rules
+  never fire.
+
+### What carried over, and why
+
+Three differences from a search solver decided it. The trail is rolled back at
+the end of every pass, so a watched row saves the undo, which was half of the
+row loads. Clauses hold 2.4–3.5 literals after the root fixings, so a watch is
+hit on most falsifications: the saving is the undo, the literals made true and
+the visits that force nothing. And the running sums have readers besides the
+forcing test:
+
+| reader | what it needs | where |
+|---|---|---|
+| `≤` side | the number of true literals against `1 + u_i` | `propagation.rs`, `SCAN_LE` |
+| `≥` side with a raised `lb_i` | "at least `1 + lb_i`": `lb_i + 2` watches | `side_bounds` |
+| implied bounds of `s_i` | `lhs_max − residual`, `lhs_min − residual` in O(1) | `slack_rows.rs`, `cuts.rs` |
+| knapsack witness | `residual − lhs_min` | `knapsack_witness_holds` |
+
+Three ways to serve them were considered: (1) watch only the clauses with no
+finite allowance and no slack term in a learned row, (2) watch every clause's
+`≥` side and count true literals where an allowance is finite, (3) a watched
+cardinality row with a movable degree. Stage A found finite allowances on
+0.2–11.9% of `≥` visits and slack bounds on ≈0%, so (2) was built. (1) cannot
+work anyway: ownership is static per solve (an owned row is emptied in the
+working matrix) while the allowance moves with every step. Slack forms over a
+clause read its running sums, so the family releases such a clause to the
+linear rows; rows with slack terms keep running sums, since a slack bounded
+strictly inside its range is neither false nor free. General watched rows
+(Devriendt) were not planned: the papers put them level with running sums once
+both are done carefully, and every reader above would need an answer from them.

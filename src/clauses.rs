@@ -1,4 +1,4 @@
-//! Clauses propagated with two watched literals (docs/WATCHED_PROPAGATION_PLAN.md).
+//! Clauses propagated with two watched literals (docs/ALGORITHM.md §7.1, "Clauses").
 //!
 //! A *clause* is an inequality row with unit coefficients whose degree is 1:
 //! `Σ_{j∈P} x_j − Σ_{j∈N} x_j ≥ 1 − |N|`, the disjunction of the literals
