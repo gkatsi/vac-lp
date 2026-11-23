@@ -345,13 +345,20 @@ quarter of instances it has added nothing by then. Traces of four slow starts
 slow starts, so the shares are not corpus averages) show where it goes:
 
 - **Nested-row detection, 37% of traced time** (`nested_index` 0.53 s,
-  `nested_search` 1.03 s), and it found no pair on three of the four. Options: a
-  cheap test for candidate pairs before building the index, or detection on
-  demand rather than up front.
+  `nested_search` 1.03 s), and it found no pair on three of the four. Over the
+  whole run (plain, 923 instances) it forces anything on 45: 537 find no pair,
+  341 find pairs that never force, 81 exhaust the budget (NOTEBOOK.md, "SRMP,
+  read for F∅IC; how often nested-row detection pays"). Options, in order:
+  detection on demand (at the first θ level that gains nothing, not before
+  the first pass; check bounds on the 45); a slack pre-test on heads before
+  indexing (a derived row forces only if `S` is nearly tight over what `T`
+  leaves out; count how many of the 341 it skips); a budget sized from the
+  first pass's ticks.
 - **The first F∅IC pass, 22%**, adding little or nothing on these clause-heavy
   instances, where one row alone seldom raises the bound (3.5 M row visits, each
   with a knapsack call). Options: visit only rows touching a column with a
-  nonzero cost, or end the pass early when a prefix gains nothing.
+  nonzero cost, or end the pass early when a prefix gains nothing. Ending F∅IC
+  in general is OPEN_THREADS.md, "F∅IC: a cheap start, not a solver".
 - **An uncharged `vac` self region, 10% (0.45 s on one trace)**: `vac-calibrate`
   flags it UNBILLED, so the tick budget does not see it. Find the work and give
   it a charge point.

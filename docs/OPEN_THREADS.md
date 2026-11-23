@@ -294,7 +294,47 @@ Other queues, not repeated here:
   mean gain stays within a band around θ. Determinism holds as long as the
   trigger reads bounds and step counts, not time. Measure bound and ticks on
   the 923 instances and evalgm; the budget-spent instances above are the
-  first targets.
+  first targets. The trigger is one client of "Switching on the rate of
+  gain" below.
+
+### Switching on the rate of gain (a controller)
+- **Status:** idea, 2026-11-23. Needed by the three threads around it.
+- **What:** each loop (an F∅IC pass, a VAC iteration, a θ level, an oracle
+  call) reports its gain and ticks to one policy object (beside `RunControl`),
+  which ends the loop or hands over to another when its rate declines. Cases:
+  F∅IC long after it stops paying (bound-log slow starts; "F∅IC does not end
+  after a change"); runs of steps of about θ ("Long runs" above), where the
+  oracle or a θ change may pay more; `--oracle-at-stall 20`, a hand-tuned
+  special case.
+- **Hard part:** what to compare a rate with. Rates have no scale across
+  instances and the gap is unknown; an idle loop's rate goes stale; θ
+  changes, learning and fixing pay later, not in the step that makes them.
+- **Next:** first a rule needing no alternative's rate: end a loop when its
+  recent gain per tick falls below a fraction of its own early rate. Clients
+  in order: ending F∅IC, the oracle trigger, the θ runs. Decisions read ticks
+  and bounds only, so runs stay deterministic. Judge by gap closed at equal
+  wall time on PB25 + MSE24 and evalgm.
+
+### F∅IC: a cheap start, not a solver
+- **Status:** idea, 2026-11-23. F∅IC was meant as a quick gain before VAC
+  (like EDAC in toulbar2), but it is coordinate ascent to its own fixpoint
+  (35 passes on IS17, 9·10^8 ticks on #11166).
+- **Options:** (a) simplify: one or two passes, or until the controller above
+  says stop; (b) use SRMP's ideas (NOTEBOOK.md, "SRMP, read for F∅IC"): row
+  order by variable order, alternating direction each pass, and, when a
+  row's optimum is an interval (same bound, different reduced costs), the
+  point leaving most cost on variables the rows still to come read, e.g.
+  score `Σ_j (later rows containing j)·rc_j`. Free, since the bound does not
+  change; unlike `--step-rule interior` it reads the order. SRMP proper also
+  stops short of a row's optimum; the midpoint rule's loss on IS17 argues
+  against that.
+- **Weigh against yielding to VAC:** SRMP's fixpoints are VAC's kind (arc
+  consistency of the argmin relations), so (b) can only reach the same kind
+  of fixpoint sooner; the question is when to hand over, which is (a) and the
+  controller. Graph-model structure is no argument for (b): the rule is the
+  same on rows and tables.
+- **Next:** (b) against current F∅IC at 1, 2, 5 passes and equal ticks, then
+  the whole solve with VAC after each; PB25 + MSE24 and the evalgm families.
 
 ### Nested-support rows: dynamic detection
 - **Status:** the structural version is on by default (bc37d7dd).
