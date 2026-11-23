@@ -135,4 +135,7 @@ fn cost_constants_nonzero() {
     assert!(costs::LSQ_SETUP_ALPHA > 0);
     assert!(costs::LSQ_PASS_ALPHA > 0);
     assert!(costs::LSQ_FINISH_ALPHA > 0);
+    assert!(costs::ORACLE_ROUND_ALPHA > 0);
+    assert!(costs::ORACLE_REBUILD_ALPHA > 0);
+    assert!(costs::ORACLE_MARGIN_ALPHA > 0);
 }

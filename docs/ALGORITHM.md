@@ -463,7 +463,10 @@ least-squares call the pass count, that keeps it inside, and a call the
 budget cannot pay for is skipped.
 
 **Ticks.** The restriction is charged per matrix entry and column read
-(`ORACLE_BUILD_ALPHA`). HiGHS's work cannot be metered; it is priced from the
+(`ORACLE_BUILD_ALPHA`), and each certificate's rounding per LP row
+(`ORACLE_ROUND_ALPHA`), its exact rebuild per entry of the weighted rows
+(`ORACLE_REBUILD_ALPHA`) and its margin test per column of the direction
+(`ORACLE_MARGIN_ALPHA`). HiGHS's work cannot be metered; it is priced from the
 iteration count it reports, at rates fitted to its wall time
 (`docs/TICKS.md`). The least-squares backend is our own code and is charged
 like the rest of the solver: setup per matrix entry and row

@@ -42,8 +42,9 @@ merge time is a copy, not a reconstruction.
   direction at a stall (A3)").
 - 2026-11-23: ALGORITHM.md §6.6 describes the oracle and both backends. The
   least-squares ticks split into three regions and calibrated
-  (`LSQ_SETUP_ALPHA` 3 → 7; NOTEBOOK, "Calibrating the least-squares
-  oracle's ticks"). Running on the cluster: the oracle with `--cut-mode
+  (`LSQ_SETUP_ALPHA` 3 → 7), and the certificate's rounding, rebuild and
+  margin test, uncharged until then, priced (NOTEBOOK, "Calibrating the
+  least-squares oracle's ticks"). Running on the cluster: the oracle with `--cut-mode
   always`, each bound against the LP of the model plus that run's own learned
   rows (`experiments/2026-11-23-lsq-learning`). Next: that analysis, then A4.
   Before A4: the evalgm part of A0, and A1's randomised comparison with HiGHS.
@@ -223,9 +224,6 @@ both of those moves at equal ticks.
 - **ε at fixpoints.** Use the level's θ, as the oracle does, or a larger ε?
 - **Cost cap.** Is a budget multiple, like the oracle's, the right control, or a
   pass count per call?
-- **Unbilled certificate work.** The `oracle` region's self time runs at
-  2.4–4× the trace's average: the rounding, exact rebuild and margin test of
-  each certificate charge nothing. Price them per direction entry.
 - **Restricted-problem reuse.** Building the restricted system each call costs
   O(nonzeros). The oracle pays the same; share the builder.
 
@@ -296,6 +294,5 @@ Decide these after the rows are settled.
 - [ ] Every new option labelled *Ablation* / *Experimental* / *Tooling* in
       `options.rs`; default configuration's bounds and ticks unchanged unless
       a default changed on purpose (then re-pinned, and said so).
-- [x] `docs/TICKS.md` updated for the new charge points (2026-11-23; redo if
-      the certificate work gets a charge).
+- [x] `docs/TICKS.md` updated for the new charge points (2026-11-23).
 - [ ] This file deleted.

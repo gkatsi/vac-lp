@@ -634,8 +634,24 @@ pub mod costs {
     /// Uncalibrated.
     pub const GROW_COLUMN_ALPHA: u64 = 16;
     /// Building the oracle's restricted LP: α per matrix entry and column
-    /// read. Uncalibrated.
+    /// read (`oracle_restrict`). Measured 2026-11-23 at 1.1–2.0× its trace's
+    /// average on five instances under the least-squares oracle (NOTEBOOK.md,
+    /// "Calibrating the least-squares oracle's ticks"); left at 2. Also
+    /// prices the least-L1 certificate LP's build (`oracle_sparse_build`),
+    /// which was not measured.
     pub const ORACLE_BUILD_ALPHA: u64 = 2;
+    /// Rounding an oracle certificate to integer weights: α per row of the
+    /// restricted LP (`oracle_round`). Calibrated with the next two, on the
+    /// same traces: 2.4–12× the average at 1, 0.81–1.58× at 3 (4.4× on one
+    /// trace where the region totals 1 ms).
+    pub const ORACLE_ROUND_ALPHA: u64 = 3;
+    /// Building the direction from the weighted rows in exact arithmetic:
+    /// α per matrix entry of those rows (`oracle_rebuild`). 1.9–3.2× the
+    /// average at 4 (10.5–11.3 ns per entry, R² ≥ 0.98), 0.80–1.29× at 10.
+    pub const ORACLE_REBUILD_ALPHA: u64 = 10;
+    /// The certificate's floating-point margin test: α per column of the
+    /// direction and per weight (`oracle_margin`). 0.80–1.38× the average.
+    pub const ORACLE_MARGIN_ALPHA: u64 = 2;
     /// Each LP handed to HiGHS: α per matrix entry, for loading, scaling and
     /// the first factorization. With `ORACLE_SIMPLEX_ITEMS_PER_TICK`, a
     /// deterministic guess at HiGHS's time, not a measurement of our code:

@@ -46,7 +46,9 @@ limits.
 **The least-squares backend is not a guess** (`--oracle-backend
 least-squares`, ALGORITHM.md §6.6). It is our own code and is charged like
 the rest of the solver, in three regions under `oracle_lsq`: setup, passes and
-finish, each with its own constant and an `items =` count. They were
+finish, each with its own constant and an `items =` count. So is the work
+both backends share: the restriction and each certificate's rounding, exact
+rebuild and margin test. They were
 calibrated with `vac-calibrate` on traces where the oracle takes most of the
 time (NOTEBOOK.md, "Calibrating the least-squares oracle's ticks"), so ticks
 stay a proxy for time with it on. On a CPU where its dense floating-point

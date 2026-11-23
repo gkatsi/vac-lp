@@ -228,7 +228,8 @@ impl Oracle {
                 }
                 // HiGHS's sign convention for the ray is not ours to rely on:
                 // try both and keep the one that is a valid certificate.
-                self.build(site, 1.0, dir) || self.build(site, -1.0, dir)
+                self.build(site, 1.0, dir, ticks, stats)
+                    || self.build(site, -1.0, dir, ticks, stats)
             }
             OracleBackend::LeastSquares => {
                 // The residual's signs are ours: a positive weight raises a
@@ -241,7 +242,7 @@ impl Oracle {
                         None => return false,
                         Some(done) => used = used.saturating_add(done),
                     }
-                    if self.build(site, 1.0, dir) {
+                    if self.build(site, 1.0, dir, ticks, stats) {
                         break true;
                     }
                     if used >= opts.lsq_max_passes {
@@ -283,6 +284,7 @@ impl Oracle {
     ) {
         use crate::charge_span;
         use crate::ticks::costs::ORACLE_BUILD_ALPHA;
+        crate::trace_scope!("oracle_restrict");
         let OracleSite {
             matrix,
             rc,
@@ -673,71 +675,112 @@ impl Oracle {
     /// inequality cannot take, and build the direction. True if the result
     /// is a certificate for the restricted problem: some multiple of it gains
     /// bound before any column at its cheap value starts to cost.
-    fn build(&mut self, site: &OracleSite<'_>, sign: f64, dir: &mut Direction) -> bool {
+    ///
+    /// Three phases, each in its own region and charged for what it did:
+    /// the rounding per LP row, the exact rebuild per matrix entry of the
+    /// weighted rows, the margin test per column of the direction and weight.
+    fn build(
+        &mut self,
+        site: &OracleSite<'_>,
+        sign: f64,
+        dir: &mut Direction,
+        ticks: &mut TickCounter,
+        stats: &mut OracleStats,
+    ) -> bool {
+        use crate::charge_span;
+        use crate::ticks::costs::{ORACLE_MARGIN_ALPHA, ORACLE_REBUILD_ALPHA, ORACLE_ROUND_ALPHA};
         let matrix = site.matrix;
-        let max = self.ray.iter().fold(0.0f64, |m, y| m.max(y.abs()));
-        if max <= 0.0 || !max.is_finite() {
-            return false;
-        }
-        let scale = f64::from(1u32 << RAY_BITS) / max;
-        self.weights.clear();
-        for (r, &y) in self.ray.iter().enumerate() {
-            let w = (sign * y * scale).round();
-            if w == 0.0 {
-                continue;
+
+        let rounded = {
+            crate::trace_scope!("oracle_round");
+            let rows = self.ray.len() as u64;
+            let max = self.ray.iter().fold(0.0f64, |m, y| m.max(y.abs()));
+            self.weights.clear();
+            if max > 0.0 && max.is_finite() {
+                let scale = f64::from(1u32 << RAY_BITS) / max;
+                for (r, &y) in self.ray.iter().enumerate() {
+                    let w = (sign * y * scale).round();
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let c = self.rows[r];
+                    let lowers = w < 0.0 && !matrix.is_equality(c);
+                    // A negative weight on an inequality uses its `≤` side.
+                    if lowers
+                        && site
+                            .le_allowance
+                            .get(c.0 as usize)
+                            .copied()
+                            .unwrap_or(NO_LE_SIDE)
+                            == NO_LE_SIDE
+                    {
+                        continue;
+                    }
+                    self.weights.push((c, w as i64));
+                }
             }
-            let c = self.rows[r];
-            let lowers = w < 0.0 && !matrix.is_equality(c);
-            // A negative weight on an inequality uses its `≤` side.
-            if lowers
-                && site
-                    .le_allowance
-                    .get(c.0 as usize)
-                    .copied()
-                    .unwrap_or(NO_LE_SIDE)
-                    == NO_LE_SIDE
-            {
-                continue;
-            }
-            self.weights.push((c, w as i64));
-        }
-        if self.weights.is_empty() {
+            let cost = ORACLE_ROUND_ALPHA * rows;
+            charge_span!(ticks, cost, "oracle_round", items = rows);
+            self.spent += cost;
+            stats.ticks += cost;
+            !self.weights.is_empty()
+        };
+        if !rounded {
             return false;
         }
 
-        dir.reset();
-        for &(c, w) in &self.weights {
-            let w = ActiveScalar::from(w);
-            for (j, a) in matrix.row(c) {
-                let Some(v) = w
-                    .checked_mul_narrow(ActiveScalar::from(a))
-                    .and_then(|t| dir.coeff(j).checked_add_narrow(t))
-                else {
-                    return false;
+        let built = {
+            crate::trace_scope!("oracle_rebuild");
+            dir.reset();
+            let mut entries = 0u64;
+            let mut ok = true;
+            'rows: for &(c, w) in &self.weights {
+                let w = ActiveScalar::from(w);
+                for (j, a) in matrix.row(c) {
+                    entries += 1;
+                    let Some(v) = w
+                        .checked_mul_narrow(ActiveScalar::from(a))
+                        .and_then(|t| dir.coeff(j).checked_add_narrow(t))
+                    else {
+                        ok = false;
+                        break 'rows;
+                    };
+                    dir.set_coeff(j, v);
+                }
+                let side = if matrix.is_equality(c) {
+                    dir.add_eq_weight(c, w).is_ok()
+                } else {
+                    dir.add_slack_coeff(c, -w).is_ok()
                 };
-                dir.set_coeff(j, v);
+                let Some(rhs) = w
+                    .checked_mul_narrow(ActiveScalar::from(matrix.rhs(c)))
+                    .and_then(|t| dir.rhs.checked_add_narrow(t))
+                else {
+                    ok = false;
+                    break;
+                };
+                if !side {
+                    ok = false;
+                    break;
+                }
+                dir.rhs = rhs;
             }
-            let ok = if matrix.is_equality(c) {
-                dir.add_eq_weight(c, w).is_ok()
-            } else {
-                dir.add_slack_coeff(c, -w).is_ok()
-            };
-            let Some(rhs) = w
-                .checked_mul_narrow(ActiveScalar::from(matrix.rhs(c)))
-                .and_then(|t| dir.rhs.checked_add_narrow(t))
-            else {
-                return false;
-            };
-            if !ok {
-                return false;
-            }
-            dir.rhs = rhs;
+            let cost = ORACLE_REBUILD_ALPHA * entries;
+            charge_span!(ticks, cost, "oracle_rebuild", items = entries);
+            self.spent += cost;
+            stats.ticks += cost;
+            ok
+        };
+        if !built {
+            return false;
         }
 
         // The margin over the restricted box, in floating point: the best the
         // free columns and the `≤`-side excesses can do must fall short of the
         // right-hand side. The step computation decides exactly.
+        crate::trace_scope!("oracle_margin");
         let mut best = 0.0f64;
+        let support = dir.dirty_vars().len() as u64;
         for &j in dir.dirty_vars() {
             let c = Scalar::to_f64(dir.coeff(j));
             match self.cols[j.0 as usize] {
@@ -752,6 +795,11 @@ impl Oracle {
                 best += (-w) as f64 * u as f64;
             }
         }
+        let items = support + self.weights.len() as u64;
+        let cost = ORACLE_MARGIN_ALPHA * items;
+        charge_span!(ticks, cost, "oracle_margin", items = items);
+        self.spent += cost;
+        stats.ticks += cost;
         best < Scalar::to_f64(dir.rhs)
     }
 }
