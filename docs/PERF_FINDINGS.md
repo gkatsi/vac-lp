@@ -335,6 +335,34 @@ hash learned rows with FxHash. The rest of that profile is analysis proper
 `TupleLinks::cause` 6 %). Re-profile before taking it up: the relayout's
 5.4 % on that profile is gone.
 
+## 11. The work before the first bound change
+
+On PB25 + MSE24 (bound-against-time logs, `--bound-log` on the
+lagrangian-direction branch, 2026-11-23), plain's first logged bound change comes
+at 66% of its solve time on the median instance (55% of its ticks), and on a
+quarter of instances it has added nothing by then. Traces of four slow starts
+(correlation-clustering, metro, synplicate, PB12 ped3; 0.3–4 s each, chosen for
+slow starts, so the shares are not corpus averages) show where it goes:
+
+- **Nested-row detection, 37% of traced time** (`nested_index` 0.53 s,
+  `nested_search` 1.03 s), and it found no pair on three of the four. Options: a
+  cheap test for candidate pairs before building the index, or detection on
+  demand rather than up front.
+- **The first F∅IC pass, 22%**, adding little or nothing on these clause-heavy
+  instances, where one row alone seldom raises the bound (3.5 M row visits, each
+  with a knapsack call). Options: visit only rows touching a column with a
+  nonzero cost, or end the pass early when a prefix gains nothing.
+- **An uncharged `vac` self region, 10% (0.45 s on one trace)**: `vac-calibrate`
+  flags it UNBILLED, so the tick budget does not see it. Find the work and give
+  it a charge point.
+
+Remaining setup (CSC build, watched clauses, pass preparation) is about 9%; VAC
+proper (theta levels) 19%, which makes almost all of the gain. Smaller, for
+reporting rather than speed: the bound is not reported during an F∅IC pass, so
+progress plots show it as one step at the pass's end.
+Measure each against the whole corpus, not these four: on instances where F∅IC
+or nested rows do raise the bound, cutting them moves bounds.
+
 ## Recommended next experiment
 
 Item 4 — the largest single upper-bound cost, but it now buys bandwidth rather
