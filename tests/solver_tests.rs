@@ -1163,3 +1163,36 @@ fn converged_closure_includes_rc_fixings_after_the_last_pass() {
         assert_eq!(s.crisp_closure()[var.0 as usize], Some(value), "{var:?}");
     }
 }
+
+/// The least-squares oracle with a pass count of 0, which the API accepts and
+/// the CLI does not: every batch still runs at least one pass, so the retry
+/// loop ends (it once doubled 0 forever on a residual that was no
+/// certificate).
+#[test]
+fn least_squares_oracle_with_zero_passes_terminates() {
+    let mut s = Solver::new();
+    let x0 = add_var(&mut s, 1);
+    let x1 = add_var(&mut s, 2);
+    let x2 = add_var(&mut s, 3);
+    s.add_constraint(&[(x0, 1), (x1, 1), (x2, 1)], 1, false)
+        .unwrap();
+    s.add_constraint(&[(x0, 1), (x1, 1)], 1, false).unwrap();
+    s.add_constraint(&[(x1, 1), (x2, 1)], 1, false).unwrap();
+    s.set_oracle(vac_lp::vac::OracleOptions {
+        enabled: true,
+        backend: vac_lp::vac::OracleBackend::LeastSquares,
+        at_fixpoints: true,
+        stall_tries: 5,
+        lsq_passes: 0,
+        lsq_max_passes: 4,
+        budget: None,
+        ..Default::default()
+    });
+    let result = s.solve();
+    assert!(
+        matches!(result, SolveResult::VACConsistent),
+        "got {result:?}"
+    );
+    assert!(s.lower_bound() >= r(2));
+    assert!(s.stats().oracle.calls > 0, "the oracle was never called");
+}

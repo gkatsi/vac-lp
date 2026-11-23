@@ -2626,9 +2626,10 @@ impl Solver {
     /// order from then on (docs/BOUND_QUALITY.md §8.5). On by default; off, every
     /// pass runs in the varied order. Needs restarts. No effect without a
     /// seed.
-    /// Solve a feasibility LP at theta-level fixpoints and use its Farkas ray
-    /// as a direction ([`OracleOptions`]). *Experimental*; the oracle needs
-    /// the cargo feature `highs` and does nothing without it.
+    /// Directions from the Farkas certificate of the LP restricted at a
+    /// theta level's fixpoint or at a stall ([`OracleOptions`]). The default
+    /// HiGHS backend needs the cargo feature `highs` and does nothing without
+    /// it; the least-squares backend needs no feature.
     pub fn set_oracle(&mut self, oracle: OracleOptions) {
         self.oracle = oracle;
     }

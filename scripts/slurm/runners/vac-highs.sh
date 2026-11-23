@@ -30,7 +30,7 @@ case "$inst" in
   *.gz) gzip -dc "$inst" >"$work/model.lp" ;;
   *) cp "$inst" "$work/model.lp" ;;
 esac
-offset=$(sed -n 's/.*objective offset: *\(-\?[0-9]*\).*/\1/p' "$work/model.lp" | head -1)
+offset=$(sed -n 's/.*objective offset:\? *\(-\?[0-9]*\).*/\1/p' "$work/model.lp" | head -1)
 for presolve in on off; do
   id="highs-presolve-$presolve"
   done_run "$id" && continue

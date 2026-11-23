@@ -467,7 +467,10 @@ can be overridden by a later one.
 reach at most 100 times those the rest of the solve has spent
 (`--oracle-budget`); each HiGHS call gets the iteration limit, and each
 least-squares call the pass count, that keeps it inside, and a call the
-budget cannot pay for is skipped.
+budget cannot pay for is skipped. The certificate's rounding, rebuild and
+margin test come after the solve and are not reserved, so a call may overrun
+the cap by their cost. The allowances computed for a stall's thresholds count
+as the oracle's.
 
 **Ticks.** The restriction is charged per matrix entry and column read
 (`ORACLE_BUILD_ALPHA`), and each certificate's rounding per LP row
@@ -476,8 +479,8 @@ budget cannot pay for is skipped.
 (`ORACLE_MARGIN_ALPHA`). HiGHS's work cannot be metered; it is priced from the
 iteration count it reports, at rates fitted to its wall time
 (`docs/TICKS.md`). The least-squares backend is our own code and is charged
-like the rest of the solver: setup per matrix entry and row
-(`LSQ_SETUP_ALPHA`), each pass per matrix entry and row (`LSQ_PASS_ALPHA`),
+like the rest of the solver: setup per matrix entry, row and free column
+(`LSQ_SETUP_ALPHA`), each pass the same (`LSQ_PASS_ALPHA`),
 and the end of the call per free column and row (`LSQ_FINISH_ALPHA`).
 
 Measurements: NOTEBOOK.md, from "The Farkas oracle by least squares, on the

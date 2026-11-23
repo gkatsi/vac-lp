@@ -43,7 +43,7 @@ highs_lp() { # id program
   local id=$1 lp=$2 start status wall json offset rows
   done_run "$id" && return
   [[ -s "$lp" ]] || { printf '%s\tno-program\tnull\n' "$id" >>"$out/results.tsv"; return; }
-  offset=$(sed -n '1s/.*objective offset: *\(-\?[0-9]*\).*/\1/p' "$lp")
+  offset=$(sed -n '1s/.*objective offset:\? *\(-\?[0-9]*\).*/\1/p' "$lp")
   rows=$(learned_rows "$lp")
   printf 'threads = 1\nsolve_relaxation = true\ntime_limit = %s\nlog_file = %s\n' \
     "$lp_limit" "$work/highs-file.log" >"$work/options.txt"

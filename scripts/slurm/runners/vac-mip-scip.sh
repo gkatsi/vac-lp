@@ -35,7 +35,7 @@ since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.3f", b - a }'; }
 
 "$BIN_DIR/vac-lp" --pure-lp --tick-budget 1 -q --write-mip "$work/orig.lp" "$inst" \
   >/dev/null 2>"$logs/orig-export.err"
-offset=$(sed -n '1s/.*objective offset \(-\?[0-9]*\).*/\1/p' "$work/orig.lp")
+offset=$(sed -n '1s/.*objective offset:\? *\(-\?[0-9]*\).*/\1/p' "$work/orig.lp")
 
 start=$(now)
 timeout "$vac_limit" "$BIN_DIR/vac-lp" --output-format json --verb "${vac_flags[@]}" \

@@ -38,9 +38,18 @@ for config in "${configs[@]}"; do
     oracle=$(grep -o '"oracle":{[^}]*}' "$work/out.json")
     steps=$(grep -o '"steps":[0-9]*' <<<"$oracle" | cut -d: -f2)
     bound=$(grep -o '"lower_bound_decimal":"[^"]*"' "$work/out.json" | cut -d'"' -f4)
-    verdict=$(veripb "$work/p.opb" "$work/p.pbp" 2>&1 | grep '^s ' || true)
-    echo "$name [$config]: bound $bound, oracle steps $steps, veripb: $verdict"
-    [[ $verdict == "s VERIFIED"* ]] || { echo "VeriPB did not verify the proof" >&2; exit 1; }
+    # The proof must conclude the solver's bound rounded up: VeriPB exits 0
+    # and states exactly that lower bound (a proof that concludes nothing, or
+    # a truncated one, also prints `s VERIFIED ...`).
+    num=$(grep -o '"lower_bound":{"num":-\?[0-9]*' "$work/out.json" | grep -o -- '-\?[0-9]*$')
+    den=$(grep -o '"lower_bound":{[^}]*"den":[0-9]*' "$work/out.json" | grep -o '[0-9]*$')
+    ceil=$((num / den)); ((num % den != 0 && num > 0)) && ceil=$((ceil + 1))
+    status=0
+    out=$(veripb "$work/p.opb" "$work/p.pbp" 2>&1) || status=$?
+    verdict=$(grep '^s ' <<<"$out" || true)
+    echo "$name [$config]: bound $bound, oracle steps $steps, veripb (exit $status): $verdict"
+    [[ $status == 0 && $verdict == "s VERIFIED BOUNDS $ceil <= obj <= "* ]] ||
+      { echo "VeriPB did not verify the bound $ceil" >&2; exit 1; }
     total_steps=$((total_steps + steps))
   done
   ((total_steps > 0)) || { echo "the oracle took no step on any instance [$config]" >&2; exit 1; }

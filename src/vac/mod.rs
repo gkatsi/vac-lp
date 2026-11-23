@@ -2490,8 +2490,15 @@ pub fn vac_with_stats(
             let mut eps = initial_theta(nv, rc, &crisp_set);
             let mut stepped = false;
             while eps > azero() && oracle.applies(&oracle_opts, eps, ticks) {
+                // A rung that crossed the solve's tick budget or deadline ends
+                // the ladder, as the budget ends any other phase.
+                if ticks.budget_exceeded() {
+                    finish!(StopReason::BudgetExhausted);
+                }
                 stats.oracle.stall_rungs += 1;
+                let before = ticks.elapsed();
                 root_cache.allowances_at(rc, eps, &mut stall_allowance, ticks);
+                oracle.charge_own(ticks.elapsed() - before, &mut stats.oracle);
                 if oracle.direction(
                     &oracle_opts,
                     &OracleSite {
@@ -2548,6 +2555,54 @@ pub fn vac_with_stats(
                             }
                             stats.oracle.steps += 1;
                             stats.ept_steps += 1;
+                            // The bookkeeping of any accepted step (`after_step!`)
+                            // that applies outside a theta level.
+                            let k_f64 = *k.numer() as f64 / *k.denom() as f64;
+                            if !groups.is_empty() {
+                                groups.direction_applied(&dir, k_f64);
+                            }
+                            if Dyadic::from_rational_exact(k).is_none() {
+                                stats.nondyadic_steps += 1;
+                            }
+                            if verify_dual_each_iteration {
+                                verify_dual(
+                                    current(&grown, problem).matrix,
+                                    current(&grown, problem).obj,
+                                    rc,
+                                    &format!("oracle stall step {} k={}", stats.ept_steps, k),
+                                );
+                            }
+                            crate::direction_log::record(
+                                &dir,
+                                stats.ept_steps,
+                                stats.restarts,
+                                eps.to_f64(),
+                                k_f64,
+                                rc.delta_zero().to_f64(),
+                                ORACLE_DIRECTION,
+                            );
+                            if let (Some(ub), Some(scan)) =
+                                (upper_bound, rc_fix_scan_state.as_mut())
+                            {
+                                scan.after_step(
+                                    rc,
+                                    ub,
+                                    dir.dirty_vars(),
+                                    &crisp_set,
+                                    &mut RcFixSink {
+                                        set: &mut rc_fixed_set,
+                                        list: rc_fixed,
+                                    },
+                                    ticks,
+                                );
+                                cert.record(rc, nc, rc_fixed);
+                            }
+                            on_event(VacEvent::Step {
+                                bound: to_r(rc.delta_zero()),
+                                theta: to_r(eps),
+                                ticks: ticks.elapsed(),
+                                num_fixed: rc_fixed.len(),
+                            });
                             stepped = true;
                             break;
                         }
@@ -2560,12 +2615,11 @@ pub fn vac_with_stats(
                     None => break,
                 }
             }
+            if !stepped && ticks.budget_exceeded() {
+                finish!(StopReason::BudgetExhausted);
+            }
             if stepped {
                 stats.oracle.stall_steps += 1;
-                if upper_bound.is_some() {
-                    cert.record(rc, nc, rc_fixed);
-                    rc_fix_scan_state = Some(RcFixScan::new(nv, rc, &rc_fixed_set));
-                }
                 learn_stall = (rc.delta_zero(), 0);
                 runs.begin_after_move(rc, ticks, stats);
                 theta = initial_theta(nv, rc, &crisp_set);

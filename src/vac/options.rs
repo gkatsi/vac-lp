@@ -365,7 +365,8 @@ pub struct OracleOptions {
     pub certificate: OracleCertificate,
     /// The oracle may spend at most this multiple of the ticks the rest of
     /// the solver has spent; each LP gets the iteration limit that keeps it
-    /// inside. `None`: no limit.
+    /// inside. The certificate's rounding, rebuild and margin test are not
+    /// reserved, so one call may overrun it by their cost. `None`: no limit.
     pub budget: Option<Rational>,
     /// What solves the restricted LP.
     pub backend: OracleBackend,

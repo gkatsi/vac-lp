@@ -1551,12 +1551,24 @@ pub(crate) fn structural_step(
         // runs out, and overshoot into negative reduced costs. Give the
         // direction up instead. (Only the `Rational` backend, which divides
         // here, can fail.)
+        // Negation is checked: on the `Rational` backend a numerator of
+        // `i64::MIN` has no negative (a dyadic's odd base always does).
         let (budget, abs_c) = if c_j > azero() {
             // Breakpoint where rc1(j) is exhausted.
-            (if s < azero() { -s } else { azero() }, c_j)
+            let budget = if s < azero() {
+                let Some(b) = azero().checked_sub(s) else {
+                    return SweepEnd::Discard;
+                };
+                b
+            } else {
+                azero()
+            };
+            (budget, c_j)
         } else {
             // c_j < 0: gain |c_j| per unit of k until rc0(j) is exhausted.
-            let abs_c = -c_j;
+            let Some(abs_c) = azero().checked_sub(c_j) else {
+                return SweepEnd::Discard;
+            };
             let Some(next_slope) = slope.add(abs_c) else {
                 return SweepEnd::Discard;
             };

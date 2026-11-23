@@ -112,6 +112,8 @@ use vac_lp::wcsp::{EncodeOptions, encode_local_polytope, is_wcsp_path, parse_wcs
 /// `--bound-log`: lines at geometrically spaced tick counts.
 struct BoundLog {
     out: std::io::BufWriter<std::fs::File>,
+    /// The first write error, reported at the end.
+    error: Option<std::io::Error>,
     ticks: u64,
     next: u64,
     /// A weighted CSP's arity-0 cost, part of the printed bound.
@@ -122,7 +124,13 @@ impl BoundLog {
     fn write(&mut self, secs: f64, bound: &Rational) {
         let b = add_rounding_down(*bound, self.offset);
         let b = *b.numer() as f64 / *b.denom() as f64;
-        let _ = writeln!(self.out, "{secs:.6}\t{}\t{b:.17e}", self.ticks);
+        // Each line is flushed, so a run killed by a time limit keeps every
+        // sample written so far (a few hundred lines per solve).
+        if self.error.is_none() {
+            let res = writeln!(self.out, "{secs:.6}\t{}\t{b:.17e}", self.ticks)
+                .and_then(|()| self.out.flush());
+            self.error = res.err();
+        }
         self.next = self
             .ticks
             .saturating_add(self.ticks / 20)
@@ -1921,6 +1929,7 @@ fn main() {
                 let _ = writeln!(w, "# time_secs\tticks\tbound");
                 BoundLog {
                     out: w,
+                    error: None,
                     ticks: 0,
                     next: 0,
                     offset: objective_offset,
@@ -1981,7 +1990,7 @@ fn main() {
         let end = solver.lower_bound();
         log.ticks = solver.ticks_elapsed();
         log.write(solver.stats().elapsed.as_secs_f64(), &end);
-        if let Err(e) = log.out.flush() {
+        if let Some(e) = log.error.take().or_else(|| log.out.flush().err()) {
             eprintln!("error: writing the bound log: {e}");
             process::exit(1);
         }

@@ -171,6 +171,14 @@ impl Oracle {
         true
     }
 
+    /// Count `t` ticks of work done for the oracle outside [`Self::direction`]
+    /// (the allowances at a stall's threshold) as the oracle's own, so that
+    /// they do not raise its allowance.
+    pub fn charge_own(&mut self, t: u64, stats: &mut OracleStats) {
+        self.spent += t;
+        stats.ticks += t;
+    }
+
     /// Ticks the oracle may still spend under `opts.budget`: that multiple of
     /// the ticks spent outside it, less what it has spent.
     fn budget_left(&self, opts: &OracleOptions, ticks: &TickCounter) -> Option<u64> {
@@ -210,22 +218,34 @@ impl Oracle {
                 // multiplier. A residual that is not yet a certificate gets
                 // more passes from where it stopped, twice as many each time,
                 // up to `lsq_max_passes` in all.
-                let (mut passes, mut used, mut warm) = (opts.lsq_passes, 0u32, opts.lsq_warm);
-                loop {
+                // Every batch runs at least one pass and the first is within
+                // the cap too, so the loop ends (the library API, unlike the
+                // CLI, accepts a pass count of 0).
+                let max = opts.lsq_max_passes.max(1);
+                let (mut passes, mut used, mut warm) =
+                    (opts.lsq_passes.clamp(1, max), 0u32, opts.lsq_warm);
+                let found = loop {
                     match self.lsq_ray(opts, site, passes, warm, ticks, stats) {
                         None => return false,
+                        Some(0) => break false,
                         Some(done) => used = used.saturating_add(done),
                     }
                     if self.build(site, 1.0, dir, ticks, stats) {
                         break true;
                     }
-                    if used >= opts.lsq_max_passes {
+                    if used >= max {
                         break false;
                     }
                     stats.lsq_retries += 1;
-                    passes = passes.saturating_mul(2).min(opts.lsq_max_passes - used);
+                    passes = passes.saturating_mul(2).min(max - used);
                     warm = true;
+                };
+                // Infeasible once a certificate is confirmed: a residual that
+                // is not one may be an unfinished solve of a feasible system.
+                if found {
+                    stats.infeasible += 1;
                 }
+                found
             }
         };
         if !found {
@@ -412,12 +432,14 @@ impl Oracle {
         let entries = self.lp.index.len() as u64;
         let rows = self.lp.row_lower.len() as u64;
         let free = self.free_vars.len() as u64;
-        let setup = LSQ_SETUP_ALPHA * (entries + rows);
-        let per_pass = (LSQ_PASS_ALPHA * (entries + rows)).max(1);
+        // Setup and every pass also walk each free column, empty or not.
+        let size = entries + rows + free;
+        let setup = LSQ_SETUP_ALPHA * size;
+        let per_pass = (LSQ_PASS_ALPHA * size).max(1);
         let finish = LSQ_FINISH_ALPHA * (free + rows);
         let passes = match self.budget_left(opts, ticks) {
             None => u64::from(passes),
-            Some(l) if l <= setup + finish + per_pass => {
+            Some(l) if l < setup + finish + per_pass => {
                 stats.budget_skips += 1;
                 return None;
             }
@@ -435,12 +457,12 @@ impl Oracle {
         {
             crate::trace_scope!("oracle_lsq_setup");
             self.lsq.prepare(&input);
-            charge_span!(ticks, setup, "oracle_lsq_setup", items = entries + rows);
+            charge_span!(ticks, setup, "oracle_lsq_setup", items = size);
         }
         let done = {
             crate::trace_scope!("oracle_lsq_passes");
             let done = self.lsq.run(input.lp, passes);
-            let work = done * (entries + rows);
+            let work = done * size;
             charge_span!(
                 ticks,
                 LSQ_PASS_ALPHA * work,
@@ -455,7 +477,7 @@ impl Oracle {
             charge_span!(ticks, finish, "oracle_lsq_finish", items = free + rows);
             feasible
         };
-        let work = done * (entries + rows);
+        let work = done * size;
         let cost = setup + LSQ_PASS_ALPHA * work + finish;
         self.spent += cost;
         stats.ticks += cost;
@@ -465,7 +487,6 @@ impl Oracle {
             stats.feasible += 1;
             return None;
         }
-        stats.infeasible += 1;
         Some(done as u32)
     }
 

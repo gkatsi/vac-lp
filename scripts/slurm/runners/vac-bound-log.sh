@@ -10,7 +10,8 @@
 #                       `highs` {model_status, objective, time_secs, wall, offset}
 #   OUTDIR/bounds.tsv   "<id>\t<time_secs>\t<ticks>\t<bound>"; ticks are empty
 #                       for `highs`. vac-lp's lines are --bound-log's; HiGHS's
-#                       are dual phase-2 lines with no dual infeasibility, time
+#                       are dual phase-2 lines with no dual infeasibility, kept
+#                       only when HiGHS ends Optimal or at its time limit, time
 #                       from its first line after the file is read (vac-lp's
 #                       time also excludes reading), bound with `offset` added.
 #   runner.sh INSTANCE OUTDIR      (BIN_DIR from deploy.sh)
@@ -55,7 +56,7 @@ if ! done_run highs; then
   "$BIN_DIR/vac-lp" --pure-lp --tick-budget 1 -q --write-mip "$work/orig.mip.lp" "$inst" >/dev/null 2>&1
   sed -E 's/^ (x[0-9]+) = [01]$/ 0 <= \1 <= 1/' "$work/orig.mip.lp" >"$work/orig.lp"
   rm -f "$work/orig.mip.lp"
-  offset=$(sed -n '1s/.*objective offset: *\(-\?[0-9]*\).*/\1/p' "$work/orig.lp")
+  offset=$(sed -n '1s/.*objective offset:\? *\(-\?[0-9]*\).*/\1/p' "$work/orig.lp")
   printf '%s\n' 'threads = 1' 'solve_relaxation = true' 'simplex_strategy = 1' \
     'dual_simplex_cost_perturbation_multiplier = 0' 'log_dev_level = 1' \
     "time_limit = $lp_limit" "log_file = $work/highs-file.log" >"$work/options.txt"
@@ -66,11 +67,15 @@ if ! done_run highs; then
   awk -v start="$start" -v off="${offset:-0}" -v id=highs -v res="$out/results.tsv" -v bl="$out/bounds.tsv" '
     { t = $1; $1 = ""; sub(/^ /, "") }
     !t0 && /^Coefficient ranges/ { t0 = t }
-    /^DuPh2 / && t0 && !/Du: [1-9]/ { printf "%s\t%.6f\t\t%.17g\n", id, t - t0, $3 + off >>bl }
+    /^DuPh2 / && t0 && !/Du: [1-9]/ { n++; bt[n] = t - t0; bv[n] = $3 + off }
     /^Model status/ { s = $0; sub(/^[^:]*: */, "", s); sub(/ +$/, "", s); tend = t }
     /^Objective value/ { o = $0; sub(/^[^:]*: */, "", o); gsub(/ /, "", o) }
     END {
       if (!t0) t0 = start
+      # A phase-2 objective is a bound only if HiGHS ends optimal or at its
+      # time limit; a numerical failure logs values that are no bound.
+      if (s == "Optimal" || s == "Time limit reached")
+        for (i = 1; i <= n; i++) printf "%s\t%.6f\t\t%.17g\n", id, bt[i], bv[i] >>bl
       if (s == "Optimal" && o != "")
         printf "%s\t%.6f\t\t%.17g\n", id, tend - t0, o + off >>bl
       printf "%s\t%s\t{\"model_status\":\"%s\",\"objective\":%s,\"time_secs\":%.6f,\"wall\":%.3f,\"offset\":%s}\n",

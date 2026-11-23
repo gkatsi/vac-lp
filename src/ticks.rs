@@ -671,17 +671,18 @@ pub mod costs {
     pub const fn oracle_simplex_ticks(work: u64) -> u64 {
         work.div_ceil(ORACLE_SIMPLEX_ITEMS_PER_TICK)
     }
-    /// The oracle's least-squares backend, each call: α per matrix entry and
-    /// row of the restricted LP, for the row weights, the transpose and the
-    /// starting residual (`oracle_lsq_setup`). Calibrated 2026-11-23 with
+    /// The oracle's least-squares backend, each call: α per matrix entry, row
+    /// and free column of the restricted LP, for the row weights, the
+    /// transpose and the starting residual (`oracle_lsq_setup`). Free columns
+    /// counted since 2026-11-23: setup walks each, empty or not. Calibrated 2026-11-23 with
     /// `vac-calibrate` on five PB25/MSE24 instances under the least-squares
     /// oracle: 1.6–3.9× its trace's average at α = 3 (R² 0.96 over all five),
     /// 0.69–1.64× at 7 (NOTEBOOK.md, "Calibrating the least-squares oracle's
     /// ticks").
     pub const LSQ_SETUP_ALPHA: u64 = 7;
     /// One coordinate-descent pass of the least-squares backend: α per matrix
-    /// entry and row of the restricted LP (each column's gradient and update,
-    /// each slack's update; `oracle_lsq_passes`). Calibrated as
+    /// entry, row and free column of the restricted LP (each column's
+    /// gradient and update, each slack's update; `oracle_lsq_passes`). Calibrated as
     /// `LSQ_SETUP_ALPHA`: 0.67–1.09× the trace's average, left at 2.
     pub const LSQ_PASS_ALPHA: u64 = 2;
     /// The least-squares backend's end of call: α per free column and row of
