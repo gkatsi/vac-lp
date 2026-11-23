@@ -534,6 +534,11 @@ such failures, and check their proofs.
   ended in a gain, so the limit needs measuring); (3) explain the rows on an
   instance without literals, aiming at an assertion; (4) keep the count as a
   documented limit. Suggested: 3 for a bounded time, then 2.
+- **On evalgm (2026-11-23):** with `--cut-mode always`, 10 of 21
+  ProteinFolding, 9 of 37 ObjectDetection and 1 CELAR run hit 300 s before
+  3·10^10 ticks (about 110 s: the ticks underprice this learning by more
+  than 2.5×) or 15 GB; with `--learn-lsq` 10, 4 and 1. `NOTEBOOK.md`, "The
+  least-squares oracle on evalgm, and merging it".
 - **Unexplained leftovers:** two sweep runs that spent their budget in a later
   solve (dyadic seed 110 #75285, rational seed 119 #41767) no longer fail;
   on `always-4-755` literals end at 21.69 against 26.61 without them.
