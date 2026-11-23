@@ -2321,7 +2321,7 @@ fn main() {
                         100.0 * stats.nondyadic_steps as f64 / stats.ept_steps as f64
                     };
                     println!(
-                        "Dyadic study: non-dyadic steps {}/{} ({:.2}%), rc {}/{} ({:.2}%), slacks {}/{} ({:.2}%), bound dyadic: {}",
+                        "Dyadic study: non-dyadic steps {}/{} ({:.2}%), rc {}/{} ({:.2}%), slacks {}/{} ({:.2}%), bound dyadic: {}, bound roundings: {}",
                         stats.nondyadic_steps,
                         stats.ept_steps,
                         step_pct,
@@ -2332,6 +2332,7 @@ fn main() {
                         stats.total_slacks,
                         pct(stats.nondyadic_slacks, stats.total_slacks),
                         stats.bound_is_dyadic,
+                        stats.bound_roundings,
                     );
                 }
                 if matches!(result, SolveResult::VACConsistent) {

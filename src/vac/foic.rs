@@ -609,21 +609,29 @@ pub(super) fn apply_constraint_ept(
     if total_dz_increment < zero && !allow_loss {
         return false;
     }
-    let new_delta_zero = match checked_add_wide(to_r(rc.delta_zero()), total_dz_increment) {
-        Some(v) => v,
-        None => overflow!(),
+    // The increment as a backend value, rounded down to the bound's grid
+    // when it is not representable as it stands; `bound_plus` rounds the sum
+    // the same way when it does not fit. Either only lowers δ_∅.
+    let grid = crate::reduced_costs::grid_bits(
+        rc.delta_zero().abs_upper_f64() + total_dz_increment.to_f64().abs(),
+    );
+    let Some(increment) = ActiveScalar::from_rational(total_dz_increment)
+        .or_else(|| ActiveScalar::floor_rational_to_grid(total_dz_increment, grid))
+    else {
+        overflow!();
+    };
+    let Some(new_delta_zero) = rc.bound_plus(increment) else {
+        overflow!();
     };
 
     // Reject if the new bound would exceed the headroom limit.
-    if new_delta_zero > rc_safe_max || new_delta_zero < -rc_safe_max {
+    let bound = to_r(new_delta_zero.value());
+    if bound > rc_safe_max || bound < -rc_safe_max {
         overflow!();
     }
-    let Some(new_delta_zero) = ActiveScalar::from_rational(new_delta_zero) else {
-        overflow!();
-    };
 
     // ── All checks passed — apply: δ_∅ first, then per-variable ─────────
-    rc.set_delta_zero(new_delta_zero);
+    rc.set_bound(new_delta_zero);
     rc.set_rc_slack(c_id, new_slack);
     for (j, new_s, new_unit) in fixed_updates {
         rc.set_signed(j, new_s);

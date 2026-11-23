@@ -15,9 +15,9 @@
 # 524.0 to 571.3; domset-mw19-19 and ba-rdc4-fibo down), VeriPB-verified
 # (docs/NOTEBOOK.md, "A step that does not fit").
 ba-rdc4-fibo.lp.xz	budget-exhausted	-5385231391468475	68719476736	--oracle-directions --tick-budget 1500000000
-domset-mw19-18.lp.xz	VAC-consistent	8813372122844181999	72057594037927936	--oracle-directions --tick-budget 3000000000
-domset-mw19-19.lp.xz	VAC-consistent	8967306628513356333	72057594037927936	--oracle-directions --tick-budget 3000000000
-n3div36.lp.xz	VAC-consistent	5145797328647004687	9007199254740992	--oracle-directions --tick-budget 3000000000
+domset-mw19-18.lp.xz	VAC-consistent	4406686062861399431	36028797018963968	--oracle-directions --tick-budget 3000000000
+domset-mw19-19.lp.xz	VAC-consistent	138699229374966303	1125899906842624	--oracle-directions --tick-budget 3000000000
+n3div36.lp.xz	VAC-consistent	80428895794745297	140737488355328	--oracle-directions --tick-budget 3000000000
 pb06-30-30-4.5.lp.xz	VAC-consistent	6640975	2097152	--oracle-directions --tick-budget 3000000000
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	5573923095	8388608	--oracle-directions --tick-budget 3000000000
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	8065388235	4194304	--oracle-directions --tick-budget 3000000000

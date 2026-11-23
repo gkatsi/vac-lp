@@ -181,6 +181,9 @@ terminology specific to this codebase, unless necessary to express yourself.
   `--no-default-features` oracle stores exact `Ratio<i64>` values. Checked operations never
   round silently. Non-representable candidates are blocked or abandoned; a positive EPT step
   may be rounded downward to a representable dyadic step without violating feasibility.
+  δ_∅ alone may be rounded **down** when an exact update would not fit
+  (`ReducedCosts::bound_plus`); the dual still proves the exact value, and under
+  `--verify-dual` the amount taken off is tracked exactly and checked.
 
 ## Coding conventions
 

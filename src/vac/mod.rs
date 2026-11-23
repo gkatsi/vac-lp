@@ -806,6 +806,8 @@ pub fn vac_with_stats(
         schedule,
         oracle: oracle_opts,
     } = opts;
+    // Exact tracking of what rounding takes off the bound, for the checks.
+    rc.set_track_bound_loss(verify_dual_each_iteration);
     let knapsack_propagation = propagation.knapsack;
     // Debug builds: check the rows' closure after every propagator run, not
     // only at the end of each pass (`check_pass_closure`). Slow.

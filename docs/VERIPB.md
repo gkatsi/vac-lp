@@ -125,8 +125,12 @@ The `.pbp` mirrors the data the VAC solver actually produced:
 `ReducedCosts` remains the source of truth for dual state. In addition to the
 original-row multipliers it maintains the derived unit-row multiplier for every
 fixed variable. The reported bound is the exact value of this complete
-certificate; proof rendering may still reduce rows algebraically when producing
-compact VeriPB steps.
+certificate, or lies below it when an update of δ_∅ was rounded down (an
+exact sum that does not fit is rounded to a coarser grid,
+`ReducedCosts::bound_plus`). The final `pol` is rebuilt from the multipliers,
+so it derives the exact value and the conclusion states the weaker
+`ceil(δ_∅)`. Proof rendering may still reduce rows algebraically when
+producing compact VeriPB steps.
 
 ## Integer Bounds and Folding
 

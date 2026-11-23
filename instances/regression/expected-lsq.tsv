@@ -10,15 +10,15 @@
 # column as well (they walk every one), so the four budget-exhausted rows
 # moved; all four VeriPB-verified.
 ba-rdc4-fibo.lp.xz	budget-exhausted	-662792936199869	8589934592	--oracle-directions --oracle-backend least-squares --tick-budget 3000000000
-ba-rdc4-fibo.lp.xz	budget-exhausted	-162021494222022445	2199023255552	--learn-lsq --tick-budget 3000000000
-domset-mw19-18.lp.xz	VAC-consistent	8813372122844181999	72057594037927936	--oracle-directions --oracle-backend least-squares --tick-budget 3000000000
-domset-mw19-18.lp.xz	VAC-consistent	5076209882750452589	36028797018963968	--learn-lsq --tick-budget 3000000000
-domset-mw19-19.lp.xz	VAC-consistent	8967306628513356333	72057594037927936	--oracle-directions --oracle-backend least-squares --tick-budget 3000000000
-domset-mw19-19.lp.xz	VAC-consistent	4944758363360202677	36028797018963968	--learn-lsq --tick-budget 3000000000
-n3div36.lp.xz	VAC-consistent	5024597944949853931	9007199254740992	--oracle-directions --oracle-backend least-squares --tick-budget 3000000000
+ba-rdc4-fibo.lp.xz	budget-exhausted	-2530932278340061	34359738368	--learn-lsq --tick-budget 3000000000
+domset-mw19-18.lp.xz	VAC-consistent	4406686062861399431	36028797018963968	--oracle-directions --oracle-backend least-squares --tick-budget 3000000000
+domset-mw19-18.lp.xz	VAC-consistent	83635457599957381	562949953421312	--learn-lsq --tick-budget 3000000000
+domset-mw19-19.lp.xz	VAC-consistent	138699229374966303	1125899906842624	--oracle-directions --oracle-backend least-squares --tick-budget 3000000000
+domset-mw19-19.lp.xz	VAC-consistent	80608913341368319	562949953421312	--learn-lsq --tick-budget 3000000000
+n3div36.lp.xz	VAC-consistent	10043699851197839	17592186044416	--oracle-directions --oracle-backend least-squares --tick-budget 3000000000
 n3div36.lp.xz	budget-exhausted	8561912739744643727	18014398509481984	--learn-lsq --tick-budget 3000000000
 pb06-30-30-4.5.lp.xz	VAC-consistent	43800243970531	8796093022208	--oracle-directions --oracle-backend least-squares --tick-budget 3000000000
-pb06-30-30-4.5.lp.xz	VAC-consistent	-627592404727105	2251799813685248	--learn-lsq --tick-budget 3000000000
+pb06-30-30-4.5.lp.xz	budget-exhausted	84817866711481	35184372088832	--learn-lsq --tick-budget 3000000000
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	5573923095	8388608	--oracle-directions --oracle-backend least-squares --tick-budget 3000000000
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	131188530066547679	140737488355328	--learn-lsq --tick-budget 3000000000
 pebbling-layeredfan-r22.lp.xz	VAC-consistent	8065388235	4194304	--oracle-directions --oracle-backend least-squares --tick-budget 3000000000

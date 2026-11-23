@@ -1817,6 +1817,18 @@ first candidate is prechecked before the coarsest step, which then needs no
 precheck of its own. A precheck that passes leaves its updates buffered, and the
 step is applied by writing them, without a second pass over the direction.
 
+The cap bounds the step, not what the step adds to δ_∅: that sum carries the
+reduced costs' own exponents and those of fractional row coefficients, so δ_∅
+can still reach the bottom of its significand (on domset-mw19-18, 63 bits at
+`2^-55`). An update of δ_∅ whose exact sum does not fit is then rounded down:
+δ_∅ and the increment are each floored to the grid `2^-p` that a bound of this
+magnitude leaves room for (`p = 61 − bitlen(|δ_∅|) − 4`), and added. This only
+lowers δ_∅, by under `2^(1−p)` per rounding; the dual proves the exact value.
+Without it every later step whose gain has a finer exponent fails its precheck
+at any step size, and each such step runs the full representable-step search
+(up to some 200 prechecks) before it is discarded. The text output's
+`bound roundings` counts them.
+
 ### 10.3 Candidate Scoring
 
 Conflict analysis compares candidates with the actual step-size computation,

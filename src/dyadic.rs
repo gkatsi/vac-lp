@@ -120,6 +120,23 @@ impl Dyadic {
         Self { base: 1, exp: 0 }
     }
 
+    /// The largest multiple of `2^exp` that is `<= self` (rounding toward
+    /// negative infinity); `self` when it already lies on that grid. `None`
+    /// when the result is not representable.
+    pub fn floor_to_exp(self, exp: i16) -> Option<Self> {
+        if self.base == 0 || self.exp >= exp {
+            return Some(self);
+        }
+        let shift = (i32::from(exp) - i32::from(self.exp)) as u32;
+        // An arithmetic shift right is a floor division by `2^shift`.
+        let base = if shift >= 64 {
+            if self.base < 0 { -1 } else { 0 }
+        } else {
+            self.base >> shift
+        };
+        Self::from_parts(base, i32::from(exp))
+    }
+
     /// Canonical odd (or zero) significand.
     #[inline]
     pub fn base(self) -> i64 {

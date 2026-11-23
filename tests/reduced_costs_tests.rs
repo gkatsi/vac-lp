@@ -219,3 +219,61 @@ fn ept_multiple_vars_accumulate_delta() {
     rc.apply_ept_variable(VarId(1), r(-2)); // gain, delta=+2
     assert_eq!(rc.delta_zero(), r(0));
 }
+
+// ── Rounding the bound ───────────────────────────────────────────────────────
+
+fn big(x: vac_lp::scalar::ActiveScalar) -> num_rational::BigRational {
+    #[allow(unused_imports)] // inherent on the dyadic backend
+    use vac_lp::scalar::Scalar;
+    let q = x.to_rational().unwrap();
+    num_rational::BigRational::new((*q.numer()).into(), (*q.denom()).into())
+}
+
+#[test]
+fn floor_to_grid_rounds_toward_negative_infinity() {
+    use vac_lp::scalar::Scalar;
+    assert_eq!(rat(3, 4).floor_to_grid(1), Some(rat(1, 2)));
+    assert_eq!(rat(-1, 4).floor_to_grid(1), Some(rat(-1, 2)));
+    assert_eq!(rat(-1, 4).floor_to_grid(2), Some(rat(-1, 4)));
+    assert_eq!(r(5).floor_to_grid(0), Some(r(5)));
+}
+
+#[test]
+fn bound_plus_is_exact_when_the_sum_fits() {
+    let mut rc = ReducedCosts::new(&[], 0);
+    rc.set_track_bound_loss(true);
+    rc.set_delta_zero(r(1));
+    let u = rc.bound_plus(rat(1, 2)).unwrap();
+    assert!(!u.rounded());
+    rc.set_bound(u);
+    assert_eq!(rc.delta_zero(), rat(3, 2));
+    assert_eq!(rc.bound_roundings(), 0);
+    assert!(rc.bound_loss().is_some_and(num_traits::Zero::is_zero));
+}
+
+/// A bound with a full significand cannot take a finer increment exactly (on
+/// either backend): the sum is rounded down to the bound's grid, and the
+/// amount taken off is tracked exactly while asked for.
+#[test]
+fn bound_plus_rounds_down_and_tracks_the_loss() {
+    let full = rat((1i64 << 61) - 1, 1i64 << 40);
+    let inc = rat(1, 1i64 << 50);
+    let mut rc = ReducedCosts::new(&[], 0);
+    rc.set_track_bound_loss(true);
+    rc.set_delta_zero(full);
+    let u = rc.bound_plus(inc).unwrap();
+    assert!(u.rounded());
+    assert!(u.value() <= full);
+    rc.set_bound(u);
+    assert_eq!(rc.bound_roundings(), 1);
+    let loss = rc.bound_loss().unwrap().clone();
+    assert!(loss > num_traits::Zero::zero());
+    assert_eq!(big(rc.delta_zero()) + loss, big(full) + big(inc));
+
+    // Untracked, the loss becomes unknown rather than computed.
+    let mut rc = ReducedCosts::new(&[], 0);
+    rc.set_delta_zero(full);
+    let u = rc.bound_plus(inc).unwrap();
+    rc.set_bound(u);
+    assert!(rc.bound_loss().is_none());
+}

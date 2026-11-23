@@ -97,14 +97,27 @@ pub(super) fn verify_dual(matrix: &ConstraintMatrix, obj: &[i64], rc: &ReducedCo
     }
     bound -= neg_obj_offset;
 
+    //    δ_∅ is rounded down where the exact sum does not fit, and the dual
+    //    proves `δ_∅ + loss`. The loss is exact while tracked; a rounding
+    //    while it was not leaves only `δ_∅ <= bound`.
     let dz = to_big(rc.delta_zero());
-    assert!(
-        dz == bound,
-        "[{label}] bound mismatch: delta_zero={}, but dual bound={} (diff={})",
-        dz,
-        bound,
-        &dz - &bound,
-    );
+    match rc.bound_loss() {
+        Some(loss) => assert!(
+            &dz + loss == bound,
+            "[{label}] bound mismatch: delta_zero={}, rounding loss={}, but dual bound={} (diff={})",
+            dz,
+            loss,
+            bound,
+            &dz + loss - &bound,
+        ),
+        None => assert!(
+            dz <= bound,
+            "[{label}] bound above the dual's: delta_zero={}, dual bound={} (diff={})",
+            dz,
+            bound,
+            &dz - &bound,
+        ),
+    }
 
     // 3. Dual sign: rc_slack[i] >= 0 for inequality constraints.
     for i_raw in 0..nc {

@@ -16,6 +16,8 @@ use crate::model::{ConstraintId, VarId};
 // import looks unused there.
 #[allow(unused_imports)]
 use crate::scalar::{ActiveScalar, Scalar};
+use num_bigint::BigInt;
+use num_rational::BigRational;
 
 #[derive(Clone)]
 pub struct ReducedCosts {
@@ -48,6 +50,58 @@ pub struct ReducedCosts {
     /// Optional objective ceiling used to clamp objective coefficients before
     /// they are converted into signed reduced costs.
     objective_ceiling: Option<ActiveScalar>,
+    /// How far δ_∅ lies below the bound the dual proves, exactly: the sum of
+    /// what the updates [`bound_plus`](Self::bound_plus) rounded down took off.
+    /// Kept only while `track_bound_loss` is set (the dual is being verified);
+    /// a rounding while it is not makes it unknown (`None`).
+    bound_loss: Option<BigRational>,
+    /// Whether a rounding updates `bound_loss` (arbitrary-precision arithmetic)
+    /// rather than marking it unknown.
+    track_bound_loss: bool,
+    /// How many updates of δ_∅ were rounded down.
+    bound_roundings: u64,
+}
+
+/// Bits of growth the bound keeps room for: a bound of magnitude `m` is kept
+/// on a grid no finer than `2^-(61 − bitlen(m) − BOUND_GROWTH_BITS)`.
+pub(crate) const BOUND_GROWTH_BITS: u32 = 4;
+
+/// The finest grid, as a power-of-two exponent `p` (grid `2^-p`), on which a
+/// value of magnitude `magnitude` keeps its significand within `i64::MAX / 4`
+/// with [`BOUND_GROWTH_BITS`] to spare.
+pub(crate) fn grid_bits(magnitude: f64) -> u32 {
+    let bits = if magnitude >= 1.0 {
+        magnitude.log2().floor() as u32 + 1
+    } else {
+        0
+    };
+    61u32.saturating_sub(bits + BOUND_GROWTH_BITS)
+}
+
+/// A new value for δ_∅ from [`ReducedCosts::bound_plus`], committed with
+/// [`ReducedCosts::set_bound`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundUpdate {
+    value: ActiveScalar,
+    /// The exact terms `(δ_∅, increment)` when `value` is their sum rounded
+    /// down; `None` when it is the exact sum.
+    rounded_from: Option<(ActiveScalar, ActiveScalar)>,
+}
+
+impl BoundUpdate {
+    pub fn value(self) -> ActiveScalar {
+        self.value
+    }
+    pub fn rounded(self) -> bool {
+        self.rounded_from.is_some()
+    }
+}
+
+fn to_big(x: ActiveScalar) -> BigRational {
+    let r = x
+        .to_rational()
+        .expect("a stored dual value converts to Ratio<i64>");
+    BigRational::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()))
 }
 
 impl ReducedCosts {
@@ -78,6 +132,9 @@ impl ReducedCosts {
             blocked_constraint: vec![false; num_constraints],
             blocked_list: Vec::new(),
             objective_ceiling,
+            bound_loss: Some(<BigRational as num_traits::Zero>::zero()),
+            track_bound_loss: false,
+            bound_roundings: 0,
         }
     }
 
@@ -136,6 +193,79 @@ impl ReducedCosts {
 
     pub fn delta_zero(&self) -> ActiveScalar {
         self.delta_zero
+    }
+
+    /// How far δ_∅ lies below the bound the dual proves, exactly (zero unless
+    /// an update was rounded down), or `None` when an update was rounded while
+    /// it was not tracked. `verify_dual` checks `δ_∅ + bound_loss` against the
+    /// dual's value.
+    pub fn bound_loss(&self) -> Option<&BigRational> {
+        self.bound_loss.as_ref()
+    }
+
+    /// Track [`bound_loss`](Self::bound_loss) through roundings, for a solve
+    /// that verifies the dual.
+    pub fn set_track_bound_loss(&mut self, track: bool) {
+        self.track_bound_loss = track;
+    }
+
+    /// How many updates of δ_∅ were rounded down.
+    pub fn bound_roundings(&self) -> u64 {
+        self.bound_roundings
+    }
+
+    /// δ_∅ plus `inc`, to commit with [`set_bound`](Self::set_bound).
+    ///
+    /// Exact whenever the sum is representable. When it is not, both terms are
+    /// rounded down to the grid a bound of this size leaves room for
+    /// ([`grid_bits`]), then added. Rounding down only lowers δ_∅: the dual
+    /// still proves the exact value (the final proof is rebuilt from the
+    /// multipliers), and δ_∅ stays below it by exactly [`bound_loss`]. Without
+    /// it, a δ_∅ whose significand is full — reduced costs and learned rows
+    /// carry exponents finer than any step, so δ_∅ drifts to the bottom of its
+    /// range — rejects every later step whose gain has a finer exponent, at any
+    /// step size. `None` when even the rounded sum does not fit.
+    ///
+    /// [`bound_loss`]: Self::bound_loss
+    pub fn bound_plus(&self, inc: ActiveScalar) -> Option<BoundUpdate> {
+        if let Some(value) = self.delta_zero.checked_add(inc) {
+            return Some(BoundUpdate {
+                value,
+                rounded_from: None,
+            });
+        }
+        let p = grid_bits(self.delta_zero.abs_upper_f64() + inc.abs_upper_f64());
+        let value = self
+            .delta_zero
+            .floor_to_grid(p)?
+            .checked_add(inc.floor_to_grid(p)?)?;
+        Some(BoundUpdate {
+            value,
+            rounded_from: Some((self.delta_zero, inc)),
+        })
+    }
+
+    /// Commit a value from [`bound_plus`](Self::bound_plus). While the loss
+    /// is tracked, a rounded one adds what it took off to
+    /// [`bound_loss`](Self::bound_loss), exactly (arbitrary precision, on a
+    /// rounding only); otherwise the loss becomes unknown.
+    pub fn set_bound(&mut self, update: BoundUpdate) {
+        self.delta_zero = update.value;
+        if let Some((old, inc)) = update.rounded_from {
+            self.bound_roundings += 1;
+            self.bound_loss = match self.bound_loss.take() {
+                Some(loss) if self.track_bound_loss => {
+                    Some(loss + to_big(old) + to_big(inc) - to_big(update.value))
+                }
+                _ => None,
+            };
+        }
+    }
+
+    /// Set the rounding loss outright, for a state built from others (a
+    /// perturbation's midpoint) or recomputed from the dual (a warm start).
+    pub fn set_bound_loss(&mut self, loss: Option<BigRational>) {
+        self.bound_loss = loss;
     }
 
     pub fn rounding_zero(&self, j: VarId) -> bool {
@@ -270,16 +400,16 @@ impl ReducedCosts {
         } else {
             s.checked_sub(banked)
         };
-        let (Some(new_rc), Some(new_multiplier), Some(new_delta_zero)) = (
+        let (Some(new_rc), Some(new_multiplier), Some(bound)) = (
             moved,
             self.unit_multiplier[j.0 as usize].checked_add(banked),
-            self.delta_zero.checked_add(banked),
+            self.bound_plus(banked),
         ) else {
             return ActiveScalar::zero();
         };
         self.rc[j.0 as usize] = new_rc;
         self.unit_multiplier[j.0 as usize] = new_multiplier;
-        self.delta_zero = new_delta_zero;
+        self.set_bound(bound);
         banked
     }
 

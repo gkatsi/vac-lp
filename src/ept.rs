@@ -10,7 +10,7 @@ use crate::charge_span;
 use crate::conflict::Direction;
 use crate::model::{ConstraintId, VarId};
 use crate::rational::{Rational, checked_add_wide, checked_div_wide};
-use crate::reduced_costs::ReducedCosts;
+use crate::reduced_costs::{BoundUpdate, ReducedCosts};
 use crate::scalar::{ActiveScalar, Scalar};
 use crate::ticks::{
     TickCounter,
@@ -473,7 +473,7 @@ pub struct EptBuffers {
     /// last precheck passed. Any precheck clears it first, so it names the step
     /// of the updates actually in the buffers; `apply_ept_with_buffers` writes
     /// them without a second pass when it is asked for that step.
-    armed: Option<(Rational, ActiveScalar)>,
+    armed: Option<(Rational, BoundUpdate)>,
     /// Direction entries prechecked since the counter was last taken, for the
     /// caller to charge (see [`EptBuffers::take_prechecked`]).
     prechecked: u64,
@@ -493,25 +493,16 @@ impl EptBuffers {
     }
 }
 
-/// Bits of growth the bound keeps room for under [`magnitude_ceiling`].
-const BOUND_GROWTH_BITS: u32 = 4;
-
 /// The finest step precision the current bound leaves room for.
 ///
 /// A step with denominator `2^p` leaves the bound on that grid, where a dyadic
 /// value keeps a significand of `|δ_∅| · 2^p`. To keep that within
 /// `i64::MAX / 4`, `p` is held to `61 − bitlen(|δ_∅|)`, less
-/// [`BOUND_GROWTH_BITS`] for the bound to grow into. Without it a bound near
+/// [`BOUND_GROWTH_BITS`](crate::reduced_costs::BOUND_GROWTH_BITS) for the bound to grow into. Without it a bound near
 /// `2^36` filled its significand at `p = 27`, and one near `2^22` at `p = 41`,
 /// and every later step was rejected.
 pub(crate) fn magnitude_ceiling(rc: &ReducedCosts) -> u32 {
-    let magnitude = rc.delta_zero().abs_upper_f64();
-    let bits = if magnitude >= 1.0 {
-        magnitude.log2().floor() as u32 + 1
-    } else {
-        0
-    };
-    61u32.saturating_sub(bits + BOUND_GROWTH_BITS)
+    crate::reduced_costs::grid_bits(rc.delta_zero().abs_upper_f64())
 }
 
 /// The absolute exponent ceiling of the finest-step rule at the current bound:
@@ -545,9 +536,9 @@ pub enum EptStepResult {
     Infeasible,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum EptPrecheckResult {
-    Ok { new_delta_zero: ActiveScalar },
+    Ok { new_delta_zero: BoundUpdate },
     VariableOverflow,
     NonVariableOverflow,
 }
@@ -890,10 +881,10 @@ fn precheck_ept_with_buffers(
         dz_increment = new_dz;
     }
 
-    let Some(new_delta_zero) = rc.delta_zero().checked_add(dz_increment) else {
+    let Some(new_delta_zero) = rc.bound_plus(dz_increment) else {
         return EptPrecheckResult::NonVariableOverflow;
     };
-    if new_delta_zero > rc_limit || new_delta_zero < neg_rc_limit {
+    if new_delta_zero.value() > rc_limit || new_delta_zero.value() < neg_rc_limit {
         return EptPrecheckResult::NonVariableOverflow;
     }
 
@@ -2005,14 +1996,14 @@ pub fn apply_ept_with_buffers(
 /// Write the updates a passed precheck left in `buffers`. Values are set
 /// directly rather than with `+=` / `add_delta_zero` because `Ratio<i64>`
 /// arithmetic can overflow internally even when the reduced result fits in i64.
-fn write_prechecked(rc: &mut ReducedCosts, buffers: &EptBuffers, new_delta_zero: ActiveScalar) {
+fn write_prechecked(rc: &mut ReducedCosts, buffers: &EptBuffers, new_delta_zero: BoundUpdate) {
     for &(j, new_s) in &buffers.var_updates {
         rc.set_signed(j, new_s);
     }
     for &(j, new_unit) in &buffers.unit_updates {
         rc.set_unit_multiplier(j, new_unit);
     }
-    rc.set_delta_zero(new_delta_zero);
+    rc.set_bound(new_delta_zero);
     for &(i, new_slack) in &buffers.slack_updates {
         rc.set_rc_slack(i, new_slack);
     }

@@ -148,7 +148,14 @@ pub(super) fn average_duals(
         }
         out.set_rc_slack(i, mid(ya, yb)?);
     }
-    out.set_delta_zero(mid(a.delta_zero(), b.delta_zero())?.checked_add(gap)?);
+    // Each endpoint lies below the bound its dual proves by its loss, so the
+    // midpoint lies below the midpoint's by the mean of the two.
+    out.set_bound_loss(match (a.bound_loss(), b.bound_loss()) {
+        (Some(la), Some(lb)) => Some((la + lb) / num_rational::BigRational::from_integer(2.into())),
+        _ => None,
+    });
+    out.set_delta_zero(mid(a.delta_zero(), b.delta_zero())?);
+    out.set_bound(out.bound_plus(gap)?);
     if moved > 0 {
         *rc = out;
     }

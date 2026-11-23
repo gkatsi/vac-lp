@@ -565,6 +565,9 @@ pub struct SolveStats {
     pub total_slacks: usize,
     /// Whether the final lower bound `δ_∅` is dyadic-representable.
     pub bound_is_dyadic: bool,
+    /// Updates of the bound rounded down because the exact sum did not fit
+    /// (`ReducedCosts::bound_plus`); the bound the dual proves is higher.
+    pub bound_roundings: u64,
 }
 
 struct ConstraintData {
@@ -1902,6 +1905,7 @@ impl Solver {
             nondyadic_slacks,
             total_slacks,
             bound_is_dyadic,
+            bound_roundings: self.rc.bound_roundings(),
         };
         self.fixed_literals = rc_fixed;
         // Append rather than replace: this solve recorded groups only for the
@@ -3618,6 +3622,8 @@ impl Solver {
             self.rc.set_signed(VarId(j_idx as u32), from_r(*slot));
         }
         self.rc.set_delta_zero(from_r(delta_zero));
+        // Recomputed from the dual, so exact.
+        self.rc.set_bound_loss(Some(num_traits::Zero::zero()));
         self.rc.reset_rounding_zero_flags();
         self.rc.reset_blocked_constraint_flags();
         self.warm_start_dirty = false;

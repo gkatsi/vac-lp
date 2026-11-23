@@ -94,6 +94,12 @@ pub trait Scalar:
     /// dyadic step, which keeps the applied reduced-cost updates dyadic.
     /// `target_k` is assumed positive.
     fn coarsen_step_toward_zero(target_k: Rational) -> Rational;
+    /// The largest multiple of `2^-p` that is `<= self` (`p` capped at 62);
+    /// `self` when it already lies on that grid. It only lowers a value, so it
+    /// is how a lower bound is rounded (`ReducedCosts::bound_plus`).
+    fn floor_to_grid(self, p: u32) -> Option<Self>;
+    /// The largest multiple of `2^-p` that is `<= r`, as a backend value.
+    fn floor_rational_to_grid(r: Rational, p: u32) -> Option<Self>;
 
     fn checked_add(self, rhs: Self) -> Option<Self>;
     fn checked_sub(self, rhs: Self) -> Option<Self>;
@@ -145,6 +151,15 @@ pub trait Scalar:
     fn checked_div_toward_zero(self, rhs: Self, bits: u32) -> Option<Self>;
     /// As [`Self::checked_div_toward_zero`], rounded away from zero.
     fn checked_div_away_from_zero(self, rhs: Self, bits: u32) -> Option<Self>;
+}
+
+/// The largest multiple of `2^-p` that is `<= r` (`p` capped at 62), or
+/// `None` when its numerator does not fit `i64`.
+fn floor_rational_to_grid(r: Rational, p: u32) -> Option<Rational> {
+    let p = p.min(62);
+    let scaled = i128::from(*r.numer()) << p;
+    let q = scaled.div_euclid(i128::from(*r.denom()));
+    Some(Rational::new(i64::try_from(q).ok()?, 1i64 << p))
 }
 
 impl Scalar for Rational {
@@ -213,6 +228,12 @@ impl Scalar for Rational {
     #[inline]
     fn coarsen_step_toward_zero(target_k: Rational) -> Rational {
         target_k
+    }
+    fn floor_to_grid(self, p: u32) -> Option<Self> {
+        floor_rational_to_grid(self, p)
+    }
+    fn floor_rational_to_grid(r: Rational, p: u32) -> Option<Self> {
+        floor_rational_to_grid(r, p)
     }
     #[inline]
     fn checked_add(self, rhs: Self) -> Option<Self> {
@@ -340,6 +361,12 @@ impl Scalar for Dyadic {
     #[inline]
     fn from_rational(r: Rational) -> Option<Self> {
         Dyadic::from_rational_exact(r)
+    }
+    fn floor_to_grid(self, p: u32) -> Option<Self> {
+        self.floor_to_exp(-(p.min(62) as i16))
+    }
+    fn floor_rational_to_grid(r: Rational, p: u32) -> Option<Self> {
+        Dyadic::from_rational_exact(floor_rational_to_grid(r, p)?)
     }
     fn coarsen_step_toward_zero(target_k: Rational) -> Rational {
         let zero = <Rational as Zero>::zero();
