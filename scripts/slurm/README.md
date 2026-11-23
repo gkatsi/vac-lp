@@ -17,6 +17,9 @@ configurations on the same node.
 uploaded with `--tool`, after a discarded warm-up run of the first
 configuration (the first run on an instance is 6–8% slower; `WARMUP=0` skips
 it), so give `--time-limit` = (configurations + 1) × limit per configuration.
+`vac-bound-log.sh` runs the same grid with `--bound-log` and then HiGHS's
+dual simplex, cost perturbation off, with its log stamped line by line: the
+bound against time for every configuration and for HiGHS, in one `bounds.tsv`.
 `deploy.txt` in each run records the commit, whether the tree
 was dirty, and `vac-lp --version`; a dirty tree also ships its diff. Commit
 before a run that has to be reproducible.

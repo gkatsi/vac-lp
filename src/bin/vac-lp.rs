@@ -73,6 +73,8 @@
 //!   --output-format <fmt>  text (default) or json
 //!   --trace <path>         Write Perfetto trace to <path>
 //!   --direction-log <path> Write every applied direction to <path>, one line per step
+//!   --bound-log <path>     Tooling: write the bound against time to <path>: a line at
+//!                          the start, the first pass, each time the ticks grow 5%, and the end
 //!   -q, --quiet            Only output the bound value
 //!   --verb                 Print progress: one line per VAC theta-level pass
 //!   --print-solution       Print duals / reduced costs / fixed literals
@@ -93,6 +95,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::process;
 
+use std::io::Write as _;
 use vac_lp::debug::set_debug_output_enabled;
 use vac_lp::lp_parser::{
     ParseWarnings, detect_input_format, parse_cli_input, read_lp_file, write_lp,
@@ -102,6 +105,27 @@ use vac_lp::rational::{Rational, add_rounding_down};
 use vac_lp::solver::{IterPhase, SolveResult, SolveStats, Solver};
 use vac_lp::table::TableExplanation;
 use vac_lp::wcsp::{EncodeOptions, encode_local_polytope, is_wcsp_path, parse_wcsp};
+
+/// `--bound-log`: lines at geometrically spaced tick counts.
+struct BoundLog {
+    out: std::io::BufWriter<std::fs::File>,
+    ticks: u64,
+    next: u64,
+    /// A weighted CSP's arity-0 cost, part of the printed bound.
+    offset: Rational,
+}
+
+impl BoundLog {
+    fn write(&mut self, secs: f64, bound: &Rational) {
+        let b = add_rounding_down(*bound, self.offset);
+        let b = *b.numer() as f64 / *b.denom() as f64;
+        let _ = writeln!(self.out, "{secs:.6}\t{}\t{b:.17e}", self.ticks);
+        self.next = self
+            .ticks
+            .saturating_add(self.ticks / 20)
+            .max(self.ticks + 1);
+    }
+}
 
 fn format_rational_decimal(r: &Rational) -> String {
     const SCALE: i128 = 1_000_000;
@@ -642,6 +666,7 @@ fn main() {
     let mut verbose = false;
     let mut trace_path: Option<String> = None;
     let mut direction_log_path: Option<String> = None;
+    let mut bound_log_path: Option<String> = None;
     let mut verify_dual_each_iteration = false;
     let mut pure_lp = false;
     let mut knapsack_propagation = false;
@@ -1074,6 +1099,14 @@ fn main() {
                     process::exit(1);
                 }
                 direction_log_path = Some(args[i].clone());
+            }
+            "--bound-log" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --bound-log requires a path");
+                    process::exit(1);
+                }
+                bound_log_path = Some(args[i].clone());
             }
             "--trace" => {
                 i += 1;
@@ -1614,6 +1647,10 @@ fn main() {
                 "  --write-dual <path>   After solving, write row multipliers and reduced costs"
             );
             eprintln!(
+                "  --bound-log <path>    Write the bound against time: a line at the start, the first pass,"
+            );
+            eprintln!("                        each time the ticks grow 5%, and at the end");
+            eprintln!(
                 "  --write-mip <path>    After solving, write the model, the learned rows and the"
             );
             eprintln!("                        root fixings as a 0/1 program in .lp format");
@@ -1864,10 +1901,46 @@ fn main() {
         step_random_power,
     );
 
+    // The bound against time, for anytime plots: "time_secs ticks bound",
+    // a line at the start and at the first event, then each time the ticks (summed over
+    // restarts) reach 1.05 times those of the last line, and at the end.
+    let mut bound_log = bound_log_path
+        .as_ref()
+        .map(|p| match std::fs::File::create(p) {
+            Ok(f) => {
+                let mut w = std::io::BufWriter::new(f);
+                let _ = writeln!(w, "# time_secs\tticks\tbound");
+                BoundLog {
+                    out: w,
+                    ticks: 0,
+                    next: 0,
+                    offset: objective_offset,
+                }
+            }
+            Err(e) => {
+                eprintln!("error: cannot write {p}: {e}");
+                process::exit(1);
+            }
+        });
+    if let Some(log) = bound_log.as_mut() {
+        // The bound before any work: with every multiplier zero, the sum of
+        // the negative objective coefficients.
+        log.write(0.0, &solver.lower_bound());
+        log.next = 0;
+    }
     let mut iter_num = 0u64;
     let solve_start = std::time::Instant::now();
-    let result = if verbose {
+    let result = if verbose || bound_log.is_some() {
         solver.solve_verbose(|info| {
+            if let Some(log) = bound_log.as_mut() {
+                log.ticks += info.ticks_delta;
+                if log.ticks >= log.next {
+                    log.write(solve_start.elapsed().as_secs_f64(), &info.bound);
+                }
+            }
+            if !verbose {
+                return;
+            }
             iter_num += 1;
             let phase = match info.phase {
                 IterPhase::Foic => "f0ic",
@@ -1894,6 +1967,16 @@ fn main() {
     } else {
         solver.solve()
     };
+    if let Some(mut log) = bound_log {
+        // The final bound, at the solve's own elapsed time.
+        let end = solver.lower_bound();
+        log.ticks = solver.ticks_elapsed();
+        log.write(solver.stats().elapsed.as_secs_f64(), &end);
+        if let Err(e) = log.out.flush() {
+            eprintln!("error: writing the bound log: {e}");
+            process::exit(1);
+        }
+    }
 
     if direction_log_path.is_some()
         && let Err(e) = vac_lp::direction_log::finish()
