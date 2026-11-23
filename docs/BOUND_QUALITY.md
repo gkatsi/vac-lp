@@ -1093,6 +1093,14 @@ deferred. Expected gains: Grid (Ising grids, the textbook frustrated case),
 Max-2-SAT-like MaxSAT, CELAR and SPOT5. NOTEBOOK.md already lists probing at
 fixpoints for PB06-30.
 
+Division alone does not reach these cycles. On the local polytope every model
+row is an equality, so propagation from 0/1 fixings is LP-implied and a
+conflict is an LP conflict; a frustrated cycle passes arc consistency and
+gives no conflict at all. On evalgm 92–100% of learned rows round nothing,
+against 44% rounded on MaxSAT 2024, where clauses round through their
+fractional `≤`-side allowance (NOTEBOOK.md, "Why division rarely fires on the
+local polytope", 2026-11-23). Probing is what would supply the conflict.
+
 ### 8.5 Why VAC stops at poor fixpoints
 
 What is known (NOTEBOOK.md, "Minimizing conflicts, and the learned row that
