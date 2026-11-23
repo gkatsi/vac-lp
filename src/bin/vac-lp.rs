@@ -44,6 +44,9 @@
 //!   --fixpoint-nesting-equivalent  With --fixpoint-nesting, nest modulo those equivalences
 //!   --learn-cuts           Learn cutting planes from conflicts with no LP direction,
 //!                          restarting with each (same as --cut-mode restart)
+//!   --learn-lsq            Learning with the least-squares direction at stalls: --cut-mode
+//!                          always --oracle-directions --oracle-backend least-squares
+//!                          --oracle-no-fixpoints --oracle-at-stall 20 (later flags override)
 //!   --cut-mode <m>         When to learn cutting planes: off, restart, retry (after
 //!                          the LP analysis fails, inside it), level (as retry, then
 //!                          first until the threshold changes) or always
@@ -693,9 +696,8 @@ fn main() {
     let mut queue_random_pick = false;
     let mut queue_adaptive = false;
     let mut queue_vary_on_stall = true;
-    // Experimental: directions from the oracle LP at fixpoints
-    // (`--oracle-directions`, `--oracle-min-theta`, `--oracle-max-calls`,
-    // `--oracle-certificate`, `--oracle-budget`).
+    // Directions from the restricted LP at fixpoints and stalls
+    // (`--oracle-*`, `--learn-lsq`; labels in `OracleOptions`).
     let mut oracle = vac_lp::vac::OracleOptions::default();
     let mut perturb_tries: u32 = 0;
     let mut perturb_mode = vac_lp::vac::PerturbMode::Random;
@@ -1231,6 +1233,15 @@ fn main() {
             "--oracle-directions" => {
                 oracle.enabled = true;
             }
+            "--learn-lsq" => {
+                // Learning with the least-squares direction at stalls: the
+                // flags below, set here so that a later one overrides them.
+                cut_mode = vac_lp::cuts::CutMode::Always;
+                oracle.enabled = true;
+                oracle.backend = vac_lp::vac::OracleBackend::LeastSquares;
+                oracle.at_fixpoints = false;
+                oracle.stall_tries = 20;
+            }
             "--oracle-backend" => {
                 i += 1;
                 oracle.backend = match args.get(i).map(String::as_str) {
@@ -1248,16 +1259,6 @@ fn main() {
                     Some(n) if n > 0 => oracle.lsq_passes = n,
                     _ => {
                         eprintln!("error: --oracle-lsq-passes requires a positive count");
-                        process::exit(1);
-                    }
-                }
-            }
-            "--oracle-every" => {
-                i += 1;
-                match args.get(i).and_then(|a| a.parse::<u32>().ok()) {
-                    Some(n) => oracle.every = n,
-                    None => {
-                        eprintln!("error: --oracle-every requires a count");
                         process::exit(1);
                     }
                 }
@@ -1486,6 +1487,15 @@ fn main() {
                 "  --cut-mode <m>        When to learn cutting planes: off, restart, retry, level or always"
             );
             eprintln!(
+                "  --learn-lsq           Learning with the least-squares direction at stalls: --cut-mode"
+            );
+            eprintln!(
+                "                        always --oracle-directions --oracle-backend least-squares"
+            );
+            eprintln!(
+                "                        --oracle-no-fixpoints --oracle-at-stall 20 (later flags override)"
+            );
+            eprintln!(
                 "  --no-linear-cuts      Do not learn a cutting plane whose derivation rounds nothing"
             );
             eprintln!(
@@ -1594,7 +1604,6 @@ fn main() {
             eprintln!("                        the oracle at thresholds halving from the largest");
             eprintln!("                        reduced cost; at most n stalls (default 0)");
             eprintln!("  --oracle-no-fixpoints No oracle call at a level's fixpoint");
-            eprintln!("  --oracle-every <k>    Also call the oracle within a level, every k steps");
             eprintln!("                        (default 0: only at a level's fixpoint)");
             eprintln!(
                 "  --oracle-lsq-passes <n>  Least squares: passes before the first try (default 100)"

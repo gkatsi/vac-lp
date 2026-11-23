@@ -1782,24 +1782,6 @@ pub fn vac_with_stats(
                 if !kept {
                     replay_spent = Some(ticks.elapsed() - pass_start);
                 }
-                // Within the level, before its fixpoint: an oracle direction
-                // every few steps (`OracleOptions::every`), in place of this
-                // conflict's analysis when it gives a step.
-                oracle_step!(
-                    oracle.due_within_level(
-                        &oracle_opts,
-                        theta,
-                        level_steps,
-                        stats.ept_steps,
-                        ticks
-                    ),
-                    {},
-                    {
-                        // Nothing was applied; propagate again rather than
-                        // analyse this conflict over the invalidated base.
-                        continue;
-                    }
-                );
                 let (mut conflict_c, mut kind) = conflict.unwrap();
                 // From here on the pass only reads the trail.
                 let trail: &Trail = trail;

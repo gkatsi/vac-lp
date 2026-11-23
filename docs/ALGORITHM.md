@@ -373,7 +373,7 @@ cycle, so it would otherwise run to the tick budget. A dual that approaches a
 finite value below `U` instead still does (NOTEBOOK.md, "Stopping at the
 objective's range").
 
-### 6.6 Directions from the Restricted LP (*Experimental*)
+### 6.6 Directions from the Restricted LP
 
 Off by default (`--oracle-directions`; `OracleOptions`, `src/vac/oracle.rs`).
 At a `theta` level's fixpoint, propagation finds no conflict in the problem
@@ -442,9 +442,6 @@ checked, including steps that lower a multiplier).
 - **At each level's fixpoint** (on with the oracle; `--oracle-no-fixpoints`
   turns it off). A direction that gives no step ends the level, as no
   direction does.
-- **Within a level** (`--oracle-every k`, off by default): after every `k`
-  steps at a level, in place of that pass's conflict analysis when it gives a
-  step.
 - **At a stall** (`--oracle-at-stall n`, off by default): where the restarts
   would end the solve, before any perturbation of the dual solution. The
   restricted LP is tried at a ladder of thresholds, from the largest reduced
@@ -453,6 +450,16 @@ checked, including steps that lower a multiplier).
   more columns. The first direction that gives a step is taken and the
   schedule runs again from there, as after a perturbation. At most `n`
   stalls.
+
+**Recommended with learning** (`--learn-lsq`): `--cut-mode always
+--oracle-directions --oracle-backend least-squares --oracle-no-fixpoints
+--oracle-at-stall 20`, the least-squares oracle at stalls only, with learned
+rows (§9.5) in the restricted LP. On the PB and MaxSAT corpora it reaches the
+bound of learning alone in about the same time, and a higher one given more
+(docs/NOTEBOOK.md, "The bound against time, with learning and the
+least-squares oracle"). The oracle stays off by default: without learning it
+trades time for bound on the same corpora. Each flag set by `--learn-lsq`
+can be overridden by a later one.
 
 **Limits.** The oracle runs only at thresholds of at least `2^-10`
 (`--oracle-min-theta`): below that, a direction gains little more than

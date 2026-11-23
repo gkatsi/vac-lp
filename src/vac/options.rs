@@ -8,6 +8,8 @@
 //!   the paper's tables use.
 //! - *Experimental*: an alternative that is off by default, with where
 //!   docs/NOTEBOOK.md measured it and what it concluded.
+//! - *Supported*: off by default, but a configuration CI checks as it checks
+//!   the default (bounds pinned, proofs verified by VeriPB). Kept.
 //! - *Tooling*: checks and diagnostics; no effect on the bound.
 
 use super::*;
@@ -194,8 +196,9 @@ pub struct PropagationOptions {
     pub retract: bool,
     /// When integer conflict analysis learns cutting planes (§9.5).
     ///
-    /// *Experimental*, off by default (`--cut-mode`, `--learn-cuts`).
-    /// docs/NOTEBOOK.md, "Integer conflict analysis on the corpora".
+    /// *Supported*, off by default (`--cut-mode`, `--learn-cuts`,
+    /// `--learn-lsq`). docs/NOTEBOOK.md, "Integer conflict analysis on the
+    /// corpora".
     pub cuts: CutMode,
     /// Whether it also learns a row whose derivation rounds nothing, a
     /// non-negative combination of the model's rows that the LP implies.
@@ -338,11 +341,13 @@ pub struct LoopOptions {
 /// Directions from a feasibility LP at a theta level's fixpoint
 /// (`src/vac/oracle.rs`).
 ///
-/// *Experimental*: `--oracle-directions` (with `--oracle-backend highs`, the
+/// *Supported*: `--oracle-directions` (with `--oracle-backend highs`, the
 /// default, it needs the cargo feature `highs`), `--oracle-backend`,
-/// `--oracle-min-theta`, `--oracle-max-calls`, `--oracle-certificate`,
-/// `--oracle-budget`, `--oracle-every`, `--oracle-at-stall`, `--oracle-no-fixpoints`, `--oracle-lsq-passes`, `--oracle-lsq-max-passes`, `--oracle-lsq-unscaled`,
-/// `--oracle-lsq-cold`.
+/// `--oracle-min-theta`, `--oracle-max-calls`, `--oracle-budget`,
+/// `--oracle-at-stall`, `--oracle-no-fixpoints`, `--oracle-lsq-passes`,
+/// `--oracle-lsq-max-passes`, and `--learn-lsq` (learning with the
+/// least-squares direction at stalls). *Experimental*: `--oracle-certificate`.
+/// *Ablation*: `--oracle-lsq-unscaled`, `--oracle-lsq-cold`.
 ///
 /// The LP solver's work is charged at a guessed rate per simplex iteration,
 /// so with the oracle on, ticks stay deterministic but are not a realistic
@@ -356,6 +361,7 @@ pub struct OracleOptions {
     /// LPs solved per solve, at most.
     pub max_calls: u32,
     /// Which certificate of infeasibility becomes the direction.
+    /// *Experimental* beyond the default ray.
     pub certificate: OracleCertificate,
     /// The oracle may spend at most this multiple of the ticks the rest of
     /// the solver has spent; each LP gets the iteration limit that keeps it
@@ -363,18 +369,14 @@ pub struct OracleOptions {
     pub budget: Option<Rational>,
     /// What solves the restricted LP.
     pub backend: OracleBackend,
-    /// Also call the oracle within a level, before its fixpoint, after every
-    /// this many steps at the level, in place of that pass's conflict
-    /// analysis when it gives a step. 0: only at fixpoints. *Experimental*.
-    pub every: u32,
     /// Where the restarts would end the solve, before any perturbation, try
     /// the oracle at a ladder of thresholds, from the largest reduced cost
     /// down, halving, to `min_theta`; the first direction that gives a step
     /// is taken and the schedule runs again from there. At most this many
-    /// stalls. 0: off. *Experimental*.
+    /// stalls. 0: off. *Supported*.
     pub stall_tries: u32,
-    /// Call the oracle at each level's fixpoint (off: only within levels and
-    /// at stalls, as configured). *Experimental*.
+    /// Call the oracle at each level's fixpoint (off: only at stalls, as
+    /// configured). *Supported*.
     pub at_fixpoints: bool,
     /// Least-squares backend: coordinate-descent passes before the residual
     /// is first tried as a certificate.
@@ -424,7 +426,6 @@ impl Default for OracleOptions {
             certificate: OracleCertificate::Ray,
             budget: Some(Rational::from(100)),
             backend: OracleBackend::Highs,
-            every: 0,
             stall_tries: 0,
             at_fixpoints: true,
             lsq_passes: 100,

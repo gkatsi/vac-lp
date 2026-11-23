@@ -185,6 +185,21 @@ oracle:
     - cargo build --release -p vac-lp --bin vac-lp --features highs --target-dir target/highs
     - ./scripts/oracle_smoke.sh target/highs/release/vac-lp
 
+# The least-squares oracle needs no feature, so the default dyadic build runs
+# it: at fixpoints, and as --learn-lsq (learning with the oracle at stalls).
+# oracle_smoke.sh checks the proofs with VeriPB, fails if the oracle takes no
+# step, and pins the bounds (instances/regression/expected-lsq.tsv).
+oracle-lsq:
+  stage: regression
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq g++ git-lfs xz-utils
+    - git lfs install
+    - git lfs pull
+    - !reference [.veripb, script]
+  script:
+    - cargo build --release -p vac-lp --bin vac-lp
+    - ./scripts/oracle_smoke.sh target/release/vac-lp least-squares
+
 # ── Soak (scheduled long fuzz campaign) ───────────────────────────────────────
 #
 # A long incremental-API fuzz campaign (docs/FUZZING.md §12 stage 5), run only from a

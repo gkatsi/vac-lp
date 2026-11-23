@@ -42,11 +42,16 @@ set `MANIFEST`. `build_ffi_driver.sh` and `build_ffi_api_driver.sh` follow the
 same rule: with `CARGO_FEATURE_ARGS=--no-default-features` they build from and
 write to `target/rational`.
 
-The Farkas oracle (`--oracle-directions`) needs the `highs` feature, which
-links a static HiGHS from `HIGHS_LIB_DIR` (`scripts/build_highs.sh` builds one
-and prints the directory). Build it into `target/highs`, never `target/release`;
+The Farkas oracle (`--oracle-directions`) with its default HiGHS backend needs
+the `highs` feature, which links a static HiGHS from `HIGHS_LIB_DIR`
+(`scripts/build_highs.sh` builds one and prints the directory). Build it into
+`target/highs`, never `target/release`;
 `scripts/oracle_smoke.sh target/highs/release/vac-lp` is the CI check (VeriPB on
-its proofs, bounds pinned in `instances/regression/expected-oracle.tsv`).
+its proofs, bounds pinned in `instances/regression/expected-oracle.tsv`). The
+least-squares backend (`--oracle-backend least-squares`, and `--learn-lsq`,
+the recommended learning configuration) needs no feature:
+`scripts/oracle_smoke.sh target/release/vac-lp least-squares` is its CI check
+(bounds in `instances/regression/expected-lsq.tsv`).
 
 **The binary says which backend it is** — `vac-lp --version`, a `Backend:` line
 on every text run, and a `"backend"` field in the JSON. `vac-calibrate` prints
@@ -185,7 +190,7 @@ terminology specific to this codebase, unless necessary to express yourself.
 - A new solver option enters through an option struct (`LoopOptions` and the structs it
   holds, `src/vac/options.rs`) and is read by a policy object (`QueueOrder`, `RunControl` in
   `src/vac/runs.rs`, a `CutMode` method), never as a new parameter of `vac_with_stats` or a
-  new option test in the loop body. Label it *Ablation*, *Experimental* or *Tooling* in its
+  new option test in the loop body. Label it *Ablation*, *Experimental*, *Supported* or *Tooling* in its
   documentation (see `options.rs`), and check that the default configuration's bounds and
   tick counts are unchanged.
 - Newtypes `VarId(u32)` and `ConstraintId(u32)` are used everywhere; never pass bare integers

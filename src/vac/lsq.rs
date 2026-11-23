@@ -20,7 +20,8 @@
 //! decide whether it is a direction. An inaccurate solve costs ticks, never
 //! soundness.
 //!
-//! The method and its measurements: `docs/LAGRANGIAN_DIRECTION_PLAN.md` and the
+//! The method: `docs/ALGORITHM.md` §6.6; its measurements: `docs/NOTEBOOK.md`
+//! ("The Farkas oracle by least squares" and the entries after it) and the
 //! `lsq-ascent` baseline.
 
 use crate::feasibility_lp::FeasibilityLp;

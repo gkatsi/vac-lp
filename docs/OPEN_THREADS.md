@@ -78,6 +78,17 @@ Other queues, not repeated here:
   is a candidate default for cut mode. Otherwise find what the midpoint
   gives the learned rows (fewer reduced costs at exactly zero, hence other
   conflicts?) and whether a cheaper perturbation gives the same.
+- **Then: the analytic centre** (not started). Instead of the midpoint of a
+  flat optimum, maximise `Σ_i log y_i(k) + Σ_{j ∈ support} log |rc_j(k)|` over
+  the step interval: it keeps as many multipliers and reduced costs as
+  possible away from zero, which is what the interior rule is for. No reduced
+  cost changes sign inside the interval, so the maximiser is unique; a few
+  Newton or bisection iterations over the support; any dyadic strictly inside
+  gives the same bound. Worth doing only for the half of the split that
+  carries the gains, as `--step-rule analytic-centre`, on the same corpora
+  plus MSE18 cluster expansion (watch F∅IC pass counts: interior made it
+  creep there). Unweighted first; the block version (the centre of a block's
+  whole optimal face) is an interior-point method and out of scope.
 
 ### A check for missed propagation
 - **Status:** built (2026-11-14), in debug builds and in the soak
@@ -172,28 +183,33 @@ Other queues, not repeated here:
   large-coefficient reason in the conflict. Small-coefficient corpora
   (MaxSAT, WCSP) cannot hit it.
 
-### A Lagrangian step as a direction
-- **Status:** direction measured in a baseline (2026-11-22), not in vac-lp.
-  An approximate minimum-norm ε-superdifferential point, by block coordinate
-  descent from the relative interior with the line search as acceptance test,
-  matches Schwing's exact QP and reaches the LP optimum on evalgm as often as
-  vac-lp (`NOTEBOOK.md`, "Schwing's ε-descent with an inexact QP").
-- **What:** the reduced costs and row multipliers define a reformulation of
-  the instance. One iteration of a Lagrangian method on it (relax the rows,
-  minimize over the box at the current multipliers, take the subgradient,
-  i.e. the rows' violations at that minimizer) gives a direction in the
-  multipliers. If it improves the bound, follow it; if not, it is no worse
-  than the random perturbations used now to leave a fixpoint.
-- **Note:** at a fixpoint many reduced costs are 0, so the minimizer and the
-  subgradient depend on how ties are broken; that choice is the design
-  question.
-- **Next:** in vac-lp, at a stall: the near-ties (|rc| < θ) span a box; minimise
-  the rows' squared violation over it by projected coordinate descent from
-  x = ½. Accept the direction by the existing exact sweep. Compare against
-  `--perturb-on-stall` and `--oracle-directions` on PB25 and MSE24, and on
-  Matching / ChineseChars, where dcbp-cd beats vac-lp. The analytic-centre
-  step rule (with the dual slacks in the barrier) is a separate item, after
-  the interior split above.
+### The least-squares direction: what is left
+- **Status:** built and merged (2026-11-23) as `--oracle-backend
+  least-squares` (ALGORITHM.md §6.6): the Farkas oracle's certificate as the
+  residual of a box-constrained least-squares problem, solved by projected
+  coordinate descent. Off by default; `--learn-lsq` (learning, with the
+  oracle at stalls) is the recommended learning configuration. `NOTEBOOK.md`,
+  "The Farkas oracle by least squares", "The least-squares direction at a
+  stall (A3)", "The least-squares oracle with learning", "The bound against
+  time, with learning and the least-squares oracle".
+- **Open:**
+  - *An exact QP for near-feasible systems* (parked). Coordinate descent gets
+    the slope's sign wrong near feasibility: 42 of 371 stalls gain nothing in
+    the baseline. Wolfe's min-norm-point algorithm would fix it (its linear
+    oracle over the box is the margin test's pass), but of the 128 stalls with
+    a gap of at least 0.1 it would help at most 3 (ns1769397, two correlation
+    clustering); the rest are limited by speed.
+    `experiments/2026-11-22-lsq-qp-variants/gaps.txt`.
+  - *Warm start and ε.* Calls warm-start from the previous call's values
+    (`--oracle-lsq-cold` is the ablation), at the level's θ; neither a
+    per-site warm start (as dcBP keeps beliefs) nor a larger ε was measured.
+  - *Sharing the restriction.* Each call builds the restricted system in
+    O(nonzeros), as the HiGHS backend does; the two builders could be one.
+  - *Tables as a native block.* The direction reaches tables through their
+    indicator rows. Whether an exact simplex projection per table (as in dcBP)
+    beats coordinate descent on the indicator columns, and how it fits the
+    table propagator (§7.5, tuple indicators have no working-matrix column),
+    is open.
 
 ### Lowering a multiplier ("two-sided F∅IC")
 - **Status:** idea, unmeasured.
