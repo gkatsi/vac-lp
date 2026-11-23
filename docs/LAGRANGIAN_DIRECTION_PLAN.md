@@ -44,9 +44,10 @@ merge time is a copy, not a reconstruction.
   least-squares ticks split into three regions and calibrated
   (`LSQ_SETUP_ALPHA` 3 → 7), and the certificate's rounding, rebuild and
   margin test, uncharged until then, priced (NOTEBOOK, "Calibrating the
-  least-squares oracle's ticks"). Running on the cluster: the oracle with `--cut-mode
-  always`, each bound against the LP of the model plus that run's own learned
-  rows (`experiments/2026-11-23-lsq-learning`). Next: that analysis, then A4.
+  least-squares oracle's ticks"). With `--cut-mode always`
+  the oracle compounds with learning: more instances above the LP, rows that
+  lift it further, rarely below `always` (NOTEBOOK, "The least-squares oracle
+  with learning"). Next: A4.
   Before A4: the evalgm part of A0, and A1's randomised comparison with HiGHS.
 
 ## Part A — a least-squares direction
