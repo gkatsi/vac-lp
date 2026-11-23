@@ -50,14 +50,6 @@ pub struct LeastSquares {
     fill: Vec<usize>,
 }
 
-/// What a call did.
-pub struct LsqOutcome {
-    /// Passes run.
-    pub passes: u64,
-    /// The residual is zero: the restricted LP is (nearly) feasible.
-    pub feasible: bool,
-}
-
 /// What one call reads: the restricted LP and how its columns and rows map
 /// to the model's.
 pub struct LsqInput<'a> {
@@ -74,8 +66,20 @@ pub struct LsqInput<'a> {
 
 impl LeastSquares {
     /// Run at most `passes` passes on `input`'s restricted LP and write the
-    /// residual, as weights per LP row, into `ray`.
-    pub fn solve(&mut self, input: &LsqInput<'_>, passes: u64, ray: &mut Vec<f64>) -> LsqOutcome {
+    /// residual, as weights per LP row, into `ray`: [`Self::prepare`],
+    /// [`Self::run`] and [`Self::finish`] in turn. Returns whether the
+    /// residual is zero.
+    #[cfg(test)]
+    pub fn solve(&mut self, input: &LsqInput<'_>, passes: u64, ray: &mut Vec<f64>) -> bool {
+        self.prepare(input);
+        self.run(input.lp, passes);
+        self.finish(input, ray)
+    }
+
+    /// Set up a call on `input`'s restricted LP: the row weights, scaled
+    /// right-hand sides and slack bounds, the matrix by columns, and the
+    /// starting point and its residual. O(entries + rows + free columns).
+    pub fn prepare(&mut self, input: &LsqInput<'_>) {
         let lp = input.lp;
         let (nf, nr) = (lp.col_lower.len(), lp.row_lower.len());
         let entries = lp.index.len();
@@ -167,7 +171,11 @@ impl LeastSquares {
                 self.res[self.col_row[e] as usize] -= self.col_val[e] * xk;
             }
         }
+    }
 
+    /// Run at most `passes` passes from the prepared point, stopping early
+    /// once the residual vanishes. Returns the passes run.
+    pub fn run(&mut self, lp: &FeasibilityLp, passes: u64) -> u64 {
         let tiny = |res: &[f64], b: &[f64], w: &[f64]| {
             res.iter()
                 .zip(b.iter().zip(w))
@@ -181,7 +189,14 @@ impl LeastSquares {
             self.pass(lp);
             done += 1;
         }
+        done
+    }
 
+    /// Save the warm start and write the residual, projected onto the cone
+    /// of certificates, into `ray`. Returns whether it is zero (the
+    /// restricted LP nearly feasible). O(free columns + rows).
+    pub fn finish(&mut self, input: &LsqInput<'_>, ray: &mut Vec<f64>) -> bool {
+        let nr = input.lp.row_lower.len();
         // Save the warm start.
         for (k, v) in input.free_vars.iter().enumerate() {
             self.x_var[v.0 as usize] = self.x[k];
@@ -202,10 +217,7 @@ impl LeastSquares {
             ray.push(if keep { self.w[r] * v } else { 0.0 });
             any |= keep;
         }
-        LsqOutcome {
-            passes: done,
-            feasible: !any,
-        }
+        !any
     }
 
     /// One pass: each free column's exact minimiser along its coordinate,
@@ -266,7 +278,7 @@ mod tests {
         lp
     }
 
-    fn run(lp: &FeasibilityLp, passes: u64, row_scale: bool) -> (LsqOutcome, Vec<f64>) {
+    fn run(lp: &FeasibilityLp, passes: u64, row_scale: bool) -> (bool, Vec<f64>) {
         let free: Vec<VarId> = (0..lp.col_lower.len() as u32).map(VarId).collect();
         let rows: Vec<ConstraintId> = (0..lp.row_lower.len() as u32).map(ConstraintId).collect();
         let mut ls = LeastSquares::default();
@@ -321,7 +333,7 @@ mod tests {
         );
         for scale in [false, true] {
             let (out, ray) = run(&lp, 200, scale);
-            assert!(out.feasible, "residual {ray:?}");
+            assert!(out, "residual {ray:?}");
         }
     }
 
@@ -339,7 +351,7 @@ mod tests {
         for lp in [a, b] {
             for scale in [false, true] {
                 let (out, ray) = run(&lp, 200, scale);
-                assert!(!out.feasible);
+                assert!(!out);
                 assert!(margin(&lp, &ray) > 0.0, "ray {ray:?}");
             }
         }
@@ -364,6 +376,6 @@ mod tests {
         ls.solve(&input, 5, &mut ray);
         assert_eq!(ls.x_var, vec![1.0, 1.0]);
         let out = ls.solve(&input, 5, &mut ray);
-        assert!(!out.feasible);
+        assert!(!out);
     }
 }

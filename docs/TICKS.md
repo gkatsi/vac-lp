@@ -26,9 +26,9 @@ Two consequences bound every use of them:
   to match. Never re-insert work the new code does not do in order to preserve a
   prior total; re-pin the fixtures instead. See `CLAUDE.md`, "Determinism".
 
-### Ticks with the Farkas oracle are a guess
+### Ticks with the HiGHS oracle are a guess
 
-`--oracle-directions` (cargo feature `highs`) hands LPs to HiGHS, whose work
+`--oracle-directions` with the `highs` backend hands LPs to HiGHS, whose work
 we cannot meter. The run stays deterministic: HiGHS's simplex is deterministic
 with one thread, and the oracle charges, per LP, `ORACLE_SETUP_ALPHA` per
 matrix entry plus one tick per `ORACLE_SIMPLEX_ITEMS_PER_TICK` simplex
@@ -42,6 +42,17 @@ ticks are not a realistic proxy for CPU time**: compare such runs by wall time,
 and do not use them to calibrate anything else. The prices also set the
 oracle's own budget (`--oracle-budget`), which turns them into iteration
 limits.
+
+**The least-squares backend is not a guess** (`--oracle-backend
+least-squares`, ALGORITHM.md §6.6). It is our own code and is charged like
+the rest of the solver, in three regions under `oracle_lsq`: setup, passes and
+finish, each with its own constant and an `items =` count. They were
+calibrated with `vac-calibrate` on traces where the oracle takes most of the
+time (NOTEBOOK.md, "Calibrating the least-squares oracle's ticks"), so ticks
+stay a proxy for time with it on. On a CPU where its dense floating-point
+passes run faster than the rest of the solver, they are not: one cluster
+CPU type ran such runs at 1.3–1.5 ns/tick against 3.3–3.7 for the rest.
+Compare oracle runs by wall time there.
 
 ## The two instruments
 

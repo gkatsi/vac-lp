@@ -30,6 +30,23 @@ merge time is a copy, not a reconstruction.
   closed 0.96, against 0.91 unscaled. Trying the direction every 10 passes is
   worse, so A2b's pass count needs a sweep. 42 instances still gain nothing:
   coordinate descent is too inaccurate on near-feasible restricted systems.
+- 2026-11-22: A2 built as `--oracle-backend least-squares` (172fc014). At 100
+  passes it closes a mean 0.47 of the gap on the 368 stalls at 4.8× plain's
+  wall time, as much as HiGHS in a third of the time (NOTEBOOK, "The Farkas
+  oracle by least squares", "Least-squares passes at fixpoints and within
+  levels"). A2b as `--oracle-every`: it adds little and lowers 41–77 other
+  fixpoints.
+- 2026-11-22: A3 built as `--oracle-at-stall n` (27aa8718). 20 stalls alone
+  close 0.50 at 5.8× and lower no other fixpoint; with A2, 0.61 at 8×.
+  Perturbation after the ladder adds nothing (NOTEBOOK, "The least-squares
+  direction at a stall (A3)").
+- 2026-11-23: ALGORITHM.md §6.6 describes the oracle and both backends. The
+  least-squares ticks split into three regions and calibrated
+  (`LSQ_SETUP_ALPHA` 3 → 7; NOTEBOOK, "Calibrating the least-squares
+  oracle's ticks"). Running on the cluster: the oracle with `--cut-mode
+  always`, each bound against the LP of the model plus that run's own learned
+  rows (`experiments/2026-11-23-lsq-learning`). Next: that analysis, then A4.
+  Before A4: the evalgm part of A0, and A1's randomised comparison with HiGHS.
 
 ## Part A — a least-squares direction
 
@@ -206,6 +223,9 @@ both of those moves at equal ticks.
 - **ε at fixpoints.** Use the level's θ, as the oracle does, or a larger ε?
 - **Cost cap.** Is a budget multiple, like the oracle's, the right control, or a
   pass count per call?
+- **Unbilled certificate work.** The `oracle` region's self time runs at
+  2.4–4× the trace's average: the rounding, exact rebuild and margin test of
+  each certificate charge nothing. Price them per direction entry.
 - **Restricted-problem reuse.** Building the restricted system each call costs
   O(nonzeros). The oracle pays the same; share the builder.
 
@@ -276,5 +296,6 @@ Decide these after the rows are settled.
 - [ ] Every new option labelled *Ablation* / *Experimental* / *Tooling* in
       `options.rs`; default configuration's bounds and ticks unchanged unless
       a default changed on purpose (then re-pinned, and said so).
-- [ ] `docs/TICKS.md` updated for the new charge points.
+- [x] `docs/TICKS.md` updated for the new charge points (2026-11-23; redo if
+      the certificate work gets a charge).
 - [ ] This file deleted.

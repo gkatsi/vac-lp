@@ -657,12 +657,23 @@ pub mod costs {
     }
     /// The oracle's least-squares backend, each call: α per matrix entry and
     /// row of the restricted LP, for the row weights, the transpose and the
-    /// starting residual. Uncalibrated.
-    pub const LSQ_SETUP_ALPHA: u64 = 3;
+    /// starting residual (`oracle_lsq_setup`). Calibrated 2026-11-23 with
+    /// `vac-calibrate` on five PB25/MSE24 instances under the least-squares
+    /// oracle: 1.6–3.9× its trace's average at α = 3 (R² 0.96 over all five),
+    /// 0.69–1.64× at 7 (NOTEBOOK.md, "Calibrating the least-squares oracle's
+    /// ticks").
+    pub const LSQ_SETUP_ALPHA: u64 = 7;
     /// One coordinate-descent pass of the least-squares backend: α per matrix
     /// entry and row of the restricted LP (each column's gradient and update,
-    /// each slack's update). Uncalibrated.
+    /// each slack's update; `oracle_lsq_passes`). Calibrated as
+    /// `LSQ_SETUP_ALPHA`: 0.67–1.09× the trace's average, left at 2.
     pub const LSQ_PASS_ALPHA: u64 = 2;
+    /// The least-squares backend's end of call: α per free column and row of
+    /// the restricted LP (the warm start saved, the residual projected into
+    /// the ray; `oracle_lsq_finish`). Calibrated as `LSQ_SETUP_ALPHA`:
+    /// 0.42–1.17× the trace's average at α = 2 and 1.06–2.69× at α = 1, so
+    /// 2. About 0.1% of the oracle's time.
+    pub const LSQ_FINISH_ALPHA: u64 = 2;
 }
 
 /// Deterministic tick counter for budget-bounded solving.

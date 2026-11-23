@@ -431,52 +431,66 @@ impl Oracle {
         stats: &mut OracleStats,
     ) -> Option<u32> {
         use crate::charge_span;
-        use crate::ticks::costs::{LSQ_PASS_ALPHA, LSQ_SETUP_ALPHA};
+        use crate::ticks::costs::{LSQ_FINISH_ALPHA, LSQ_PASS_ALPHA, LSQ_SETUP_ALPHA};
         crate::trace_scope!("oracle_lsq");
         let entries = self.lp.index.len() as u64;
         let rows = self.lp.row_lower.len() as u64;
+        let free = self.free_vars.len() as u64;
         let setup = LSQ_SETUP_ALPHA * (entries + rows);
         let per_pass = (LSQ_PASS_ALPHA * (entries + rows)).max(1);
+        let finish = LSQ_FINISH_ALPHA * (free + rows);
         let passes = match self.budget_left(opts, ticks) {
             None => u64::from(passes),
-            Some(l) if l <= setup + per_pass => {
+            Some(l) if l <= setup + finish + per_pass => {
                 stats.budget_skips += 1;
                 return None;
             }
-            Some(l) => u64::from(passes).min((l - setup) / per_pass),
+            Some(l) => u64::from(passes).min((l - setup - finish) / per_pass),
         };
-        let out = self.lsq.solve(
-            &LsqInput {
-                lp: &self.lp,
-                free_vars: &self.free_vars,
-                rows: &self.rows,
-                num_vars: site.rc.num_vars(),
-                num_rows: site.matrix.num_constraints(),
-                row_scale: opts.lsq_row_scale,
-                warm,
-            },
-            passes,
-            &mut self.ray,
-        );
-        charge_span!(ticks, setup, "oracle_lsq_setup", items = entries + rows);
-        let work = out.passes * (entries + rows);
-        let cost = setup + LSQ_PASS_ALPHA * work;
-        charge_span!(
-            ticks,
-            LSQ_PASS_ALPHA * work,
-            "oracle_lsq_pass",
-            items = work
-        );
+        let input = LsqInput {
+            lp: &self.lp,
+            free_vars: &self.free_vars,
+            rows: &self.rows,
+            num_vars: site.rc.num_vars(),
+            num_rows: site.matrix.num_constraints(),
+            row_scale: opts.lsq_row_scale,
+            warm,
+        };
+        {
+            crate::trace_scope!("oracle_lsq_setup");
+            self.lsq.prepare(&input);
+            charge_span!(ticks, setup, "oracle_lsq_setup", items = entries + rows);
+        }
+        let done = {
+            crate::trace_scope!("oracle_lsq_passes");
+            let done = self.lsq.run(input.lp, passes);
+            let work = done * (entries + rows);
+            charge_span!(
+                ticks,
+                LSQ_PASS_ALPHA * work,
+                "oracle_lsq_pass",
+                items = work
+            );
+            done
+        };
+        let feasible = {
+            crate::trace_scope!("oracle_lsq_finish");
+            let feasible = self.lsq.finish(&input, &mut self.ray);
+            charge_span!(ticks, finish, "oracle_lsq_finish", items = free + rows);
+            feasible
+        };
+        let work = done * (entries + rows);
+        let cost = setup + LSQ_PASS_ALPHA * work + finish;
         self.spent += cost;
         stats.ticks += cost;
-        stats.lsq_passes += out.passes;
+        stats.lsq_passes += done;
         stats.lsq_work += work;
-        if out.feasible {
+        if feasible {
             stats.feasible += 1;
             return None;
         }
         stats.infeasible += 1;
-        Some(out.passes as u32)
+        Some(done as u32)
     }
 
     /// Replace the simplex ray with a certificate of least L1 norm, which

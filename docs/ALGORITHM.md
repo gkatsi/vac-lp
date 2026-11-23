@@ -373,6 +373,106 @@ cycle, so it would otherwise run to the tick budget. A dual that approaches a
 finite value below `U` instead still does (NOTEBOOK.md, "Stopping at the
 objective's range").
 
+### 6.6 Directions from the Restricted LP (*Experimental*)
+
+Off by default (`--oracle-directions`; `OracleOptions`, `src/vac/oracle.rs`).
+At a `theta` level's fixpoint, propagation finds no conflict in the problem
+restricted by `theta`:
+
+- each column whose reduced cost is at least `theta` is fixed at its cheap
+  value, and the crisp closure is fixed;
+- each inequality may exceed its right-hand side by its `≤`-side allowance
+  (§7.1), and an inequality without a `≤` side by any amount.
+
+Propagation is incomplete, so this restricted LP can still be infeasible. A
+Farkas certificate of its infeasibility is a non-negative combination of rows
+(a negative weight only on a row with a `≤` side, or an equality) that no
+point of the restricted box satisfies: exactly what conflict analysis (§9)
+builds. The oracle finds one with a floating-point solver and hands it to the
+usual step computation (§10) as a direction.
+
+**The restricted LP.** Fixed columns are substituted out; the free columns
+keep the box `[0, 1]`. A row becomes `lower ≤ a·x ≤ upper` over the free
+columns: `lower` is its right-hand side less the fixed columns' share, and
+`upper` is `lower` plus the allowance (`+∞` without a `≤` side, `lower` on an
+equality). A row the box satisfies whatever the free columns do is left out.
+Learned rows (§9.5) are in the matrix the oracle reads, so with learning on,
+the restricted LP includes them.
+
+**Two backends** (`--oracle-backend`) give a certificate as one weight per
+row:
+
+- **`highs`** (cargo feature `highs`): HiGHS's dual simplex on the restricted
+  LP, single thread; on infeasibility its Farkas ray. The ray's sign convention
+  is HiGHS's, so both signs are tried. Optionally the certificate of least L1
+  norm (a second LP) or of an irreducible infeasible subset
+  (`--oracle-certificate`).
+- **`least-squares`** (no LP solver; `src/vac/lsq.rs`): with a slack
+  `s_r ∈ [0, upper_r − lower_r]` per row, minimise `‖W (lower + s − A x)‖²`
+  over `x ∈ [0, 1]^F` and the slacks, `W` the diagonal of row weights
+  `1/‖a_r‖` (`--oracle-lsq-unscaled`: 1). A zero minimum means the restricted
+  LP is feasible. Otherwise the residual `R` at the minimiser separates `W·lower`
+  from the image of the box (projection theorem), so `W R` is a certificate,
+  the one of least norm in the metric `W`: the steepest-ascent direction of
+  the Lagrangian dual over the columns within `theta` of a tie. A row without a
+  `≤` side has an unbounded slack, which absorbs any negative residual, so the
+  signs come out as the step computation needs them.
+
+  The minimisation is approximate: projected coordinate descent, one exact
+  minimisation per free column along its coordinate (clamped to `[0, 1]`),
+  then one per slack, per pass, with the residual updated incrementally. A
+  call runs `--oracle-lsq-passes` passes (default 100); a residual that is
+  not yet a certificate gets more passes from where it stopped, twice as many
+  each time, up to `--oracle-lsq-max-passes` in all (default 100). Each call
+  starts from the previous call's values of the same columns and rows
+  (`--oracle-lsq-cold`: from `x = ½`, `s = 0`).
+
+**From certificate to direction.** Either backend's weights are scaled so the
+largest is `2^20`, rounded to integers, and a negative weight on an inequality
+without a `≤` side is dropped. The direction is then built exactly from the
+rows, and a floating-point margin test keeps it only if the best the free
+columns and the allowances can do falls short of its right-hand side. The step
+computation decides exactly; an inaccurate certificate costs ticks, never
+soundness. The direction is an ordinary row combination taken through the
+usual step, so proof logging needs nothing new (VeriPB verified the runs
+checked, including steps that lower a multiplier).
+
+**Where it runs.**
+
+- **At each level's fixpoint** (on with the oracle; `--oracle-no-fixpoints`
+  turns it off). A direction that gives no step ends the level, as no
+  direction does.
+- **Within a level** (`--oracle-every k`, off by default): after every `k`
+  steps at a level, in place of that pass's conflict analysis when it gives a
+  step.
+- **At a stall** (`--oracle-at-stall n`, off by default): where the restarts
+  would end the solve, before any perturbation of the dual solution. The
+  restricted LP is tried at a ladder of thresholds, from the largest reduced
+  cost down, halving, to the minimum below, each with the `≤`-side allowances
+  computed at that threshold. A higher threshold than the run ended at frees
+  more columns. The first direction that gives a step is taken and the
+  schedule runs again from there, as after a perturbation. At most `n`
+  stalls.
+
+**Limits.** The oracle runs only at thresholds of at least `2^-10`
+(`--oracle-min-theta`): below that, a direction gains little more than
+`theta`. At most 1000 calls per solve (`--oracle-max-calls`). Its ticks may
+reach at most 100 times those the rest of the solve has spent
+(`--oracle-budget`); each HiGHS call gets the iteration limit, and each
+least-squares call the pass count, that keeps it inside, and a call the
+budget cannot pay for is skipped.
+
+**Ticks.** The restriction is charged per matrix entry and column read
+(`ORACLE_BUILD_ALPHA`). HiGHS's work cannot be metered; it is priced from the
+iteration count it reports, at rates fitted to its wall time
+(`docs/TICKS.md`). The least-squares backend is our own code and is charged
+like the rest of the solver: setup per matrix entry and row
+(`LSQ_SETUP_ALPHA`), each pass per matrix entry and row (`LSQ_PASS_ALPHA`),
+and the end of the call per free column and row (`LSQ_FINISH_ALPHA`).
+
+Measurements: NOTEBOOK.md, from "The Farkas oracle by least squares, on the
+368 stalls" to "The least-squares direction at a stall (A3)".
+
 ## 7. Propagation
 
 Propagation on a constraint has two logically distinct parts.
