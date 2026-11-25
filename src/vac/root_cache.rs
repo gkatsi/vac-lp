@@ -895,7 +895,7 @@ impl RootClosureCache {
         // a few dense columns can cost more than every row. The slack
         // counts the column entries the pass applied; the count is a
         // price, and either branch is exact.
-        let nc = self.slack.num_constraints() as u64;
+        let nc = self.slack.stored_rows() as u64;
         let copy_cost = nc * SLACK_RESTORE_ALPHA;
         let undo_cost = self
             .slack
@@ -1378,8 +1378,7 @@ impl RootClosureCache {
             let scanned = self.seed_value.len() as u64;
             charge_span!(
                 ticks,
-                self.slack.num_constraints() as u64 * SLACK_RESTORE_ALPHA
-                    + scanned * VSEED_APPLY_ALPHA,
+                self.slack.stored_rows() as u64 * SLACK_RESTORE_ALPHA + scanned * VSEED_APPLY_ALPHA,
                 "virtual_seeds_rebuild",
                 items = scanned
             );
@@ -1545,7 +1544,7 @@ impl RootClosureCache {
         }
         charge_span!(
             ticks,
-            nc * SLACK_RESTORE_ALPHA
+            self.vbase_slack.stored_rows() as u64 * SLACK_RESTORE_ALPHA
                 + nv as u64 * VSEED_EVAL_ALPHA
                 + seeded_columns * FIX_COLUMN_ALPHA
                 + compared * SEEDED_ROW_SCAN_ALPHA,

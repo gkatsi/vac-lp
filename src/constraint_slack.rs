@@ -39,6 +39,13 @@ use crate::sparse::{ConstraintMatrix, VariableIndex};
 use crate::trail::Trail;
 
 /// Per-constraint integer slack scalars, maintained incrementally.
+///
+/// A row that is empty with right-hand side 0 has every scalar 0, and no
+/// column entry reaches it, so they stay 0. When such rows are at least half of
+/// all rows (rows a dedicated propagator owns are emptied in the working
+/// matrix), the scalars are stored by *slot*: `slot[i]` is row `i`'s position
+/// in the arrays, and every such row shares slot 0, which holds zeros.
+/// Otherwise the arrays are indexed by row.
 pub struct ConstraintSlack {
     /// `rhs_i − Σ_{fixed to 1} a_{ij}`.
     residual: Vec<i64>,
@@ -59,6 +66,12 @@ pub struct ConstraintSlack {
     base_lhs_max: Vec<i64>,
     /// The empty-trail base state of `lhs_min`.
     base_lhs_min: Vec<i64>,
+    /// Whether the arrays are indexed through `slot`.
+    compact: bool,
+    /// Per row, its slot, when `compact`; empty otherwise.
+    slot: Vec<u32>,
+    /// Number of rows.
+    rows: usize,
     /// Column entries applied by `on_fix` less those reversed by `on_unfix`
     /// (wrapping), since the last reset. The difference between two readings
     /// prices undoing the fixings made in between; it informs a choice only,
@@ -66,55 +79,34 @@ pub struct ConstraintSlack {
     entries: u64,
 }
 
+/// `(rhs, Σ a⁺, Σ a⁻, max |a|)` of row `c`.
+fn row_statics(matrix: &ConstraintMatrix, c: ConstraintId) -> (i64, i64, i64, i64) {
+    let (mut lmax, mut lmin, mut mabs) = (0i64, 0i64, 0i64);
+    for (_, a) in matrix.row(c) {
+        if a > 0 {
+            lmax += a;
+        } else if a < 0 {
+            lmin += a;
+        }
+        mabs = mabs.max(a.abs());
+    }
+    (matrix.rhs(c), lmax, lmin, mabs)
+}
+
+/// Whether row `c` needs a slot of its own: it has an entry or a nonzero
+/// right-hand side.
+fn tracked(matrix: &ConstraintMatrix, c: ConstraintId) -> bool {
+    matrix.row_len(c) > 0 || matrix.rhs(c) != 0
+}
+
 impl ConstraintSlack {
     /// Build the slack state for an **empty trail** (no variables fixed).
     ///
-    /// Computes the static `max_pos` and the base scalars by one pass over the
+    /// Computes the static `max_abs` and the base scalars by one pass over the
     /// matrix. Callers that start from a non-empty trail should follow with
     /// [`rebuild_from_trail`](Self::rebuild_from_trail) or replay `on_fix`.
     pub fn new(matrix: &ConstraintMatrix) -> Self {
         Self::build(matrix, true)
-    }
-
-    fn build(matrix: &ConstraintMatrix, keeps_base: bool) -> Self {
-        let nc = matrix.num_constraints();
-        let mut residual = vec![0i64; nc];
-        let mut lhs_max = vec![0i64; nc];
-        let mut lhs_min = vec![0i64; nc];
-        let mut max_abs = vec![0i64; nc];
-
-        for i in 0..nc {
-            let c = ConstraintId(i as u32);
-            residual[i] = matrix.rhs(c);
-            let (mut lmax, mut lmin, mut mabs) = (0i64, 0i64, 0i64);
-            for (_, a) in matrix.row(c) {
-                if a > 0 {
-                    lmax += a;
-                } else if a < 0 {
-                    lmin += a;
-                }
-                let abs = a.abs();
-                if abs > mabs {
-                    mabs = abs;
-                }
-            }
-            lhs_max[i] = lmax;
-            lhs_min[i] = lmin;
-            max_abs[i] = mabs;
-        }
-
-        let base = |v: &Vec<i64>| if keeps_base { v.clone() } else { Vec::new() };
-        Self {
-            keeps_base,
-            base_residual: base(&residual),
-            base_lhs_max: base(&lhs_max),
-            base_lhs_min: base(&lhs_min),
-            residual,
-            lhs_max,
-            lhs_min,
-            max_abs,
-            entries: 0,
-        }
     }
 
     /// [`new`](Self::new) without the empty-trail base: such a state is set
@@ -126,10 +118,29 @@ impl ConstraintSlack {
         Self::build(matrix, false)
     }
 
+    fn build(matrix: &ConstraintMatrix, keeps_base: bool) -> Self {
+        let mut slack = Self {
+            residual: Vec::new(),
+            lhs_max: Vec::new(),
+            lhs_min: Vec::new(),
+            max_abs: Vec::new(),
+            keeps_base,
+            base_residual: Vec::new(),
+            base_lhs_max: Vec::new(),
+            base_lhs_min: Vec::new(),
+            compact: false,
+            slot: Vec::new(),
+            rows: 0,
+            entries: 0,
+        };
+        slack.recompute_static_from(matrix);
+        slack
+    }
+
     /// Recompute the static base (`base_residual`/`base_lhs_max`/`base_lhs_min`
     /// and `max_abs`) from `matrix` in place, and reset the live
     /// `residual`/`lhs_max`/`lhs_min` to that fresh base. O(nnz), reusing all
-    /// buffers.
+    /// buffers. Chooses the layout (by row or by slot) afresh.
     ///
     /// Used after a "fold behind the wall" rewrites the working matrix: the
     /// folded matrix's per-row RHS already absorbs the below-wall fixings, so
@@ -139,36 +150,49 @@ impl ConstraintSlack {
     /// must reflect the folded rows (root and working alike).
     pub fn recompute_static_from(&mut self, matrix: &ConstraintMatrix) {
         let nc = matrix.num_constraints();
-        self.residual.clear();
-        self.residual.resize(nc, 0);
-        self.lhs_max.clear();
-        self.lhs_max.resize(nc, 0);
-        self.lhs_min.clear();
-        self.lhs_min.resize(nc, 0);
-        self.max_abs.clear();
-        self.max_abs.resize(nc, 0);
+        let kept = (0..nc as u32)
+            .filter(|&i| tracked(matrix, ConstraintId(i)))
+            .count();
+        self.rows = nc;
+        self.compact = nc > 0 && 2 * kept <= nc;
         self.entries = 0;
-
+        self.slot.clear();
+        for v in [
+            &mut self.residual,
+            &mut self.lhs_max,
+            &mut self.lhs_min,
+            &mut self.max_abs,
+        ] {
+            v.clear();
+        }
+        if self.compact {
+            self.slot.reserve(nc);
+            self.push_values(0, 0, 0, 0);
+        }
         for i in 0..nc {
             let c = ConstraintId(i as u32);
-            self.residual[i] = matrix.rhs(c);
-            let (mut lmax, mut lmin, mut mabs) = (0i64, 0i64, 0i64);
-            for (_, a) in matrix.row(c) {
-                if a > 0 {
-                    lmax += a;
-                } else if a < 0 {
-                    lmin += a;
-                }
-                let abs = a.abs();
-                if abs > mabs {
-                    mabs = abs;
+            if self.compact && !tracked(matrix, c) {
+                self.slot.push(0);
+                continue;
+            }
+            if self.compact {
+                self.slot.push(self.residual.len() as u32);
+            }
+            let (rhs, lmax, lmin, mabs) = row_statics(matrix, c);
+            self.push_values(rhs, lmax, lmin, mabs);
+        }
+        if self.compact {
+            for v in [
+                &mut self.residual,
+                &mut self.lhs_max,
+                &mut self.lhs_min,
+                &mut self.max_abs,
+            ] {
+                if v.capacity() > 2 * v.len() {
+                    v.shrink_to_fit();
                 }
             }
-            self.lhs_max[i] = lmax;
-            self.lhs_min[i] = lmin;
-            self.max_abs[i] = mabs;
         }
-
         if self.keeps_base {
             self.base_residual.clear();
             self.base_residual.extend_from_slice(&self.residual);
@@ -179,6 +203,13 @@ impl ConstraintSlack {
         }
     }
 
+    fn push_values(&mut self, residual: i64, lhs_max: i64, lhs_min: i64, max_abs: i64) {
+        self.residual.push(residual);
+        self.lhs_max.push(lhs_max);
+        self.lhs_min.push(lhs_min);
+        self.max_abs.push(max_abs);
+    }
+
     /// Track row `c` of `matrix`, the next one, with `value` giving the
     /// variables fixed in this state. O(row length).
     pub fn push_row(
@@ -187,17 +218,18 @@ impl ConstraintSlack {
         c: ConstraintId,
         value: impl Fn(VarId) -> Option<bool>,
     ) {
-        debug_assert_eq!(c.0 as usize, self.residual.len());
-        let rhs = matrix.rhs(c);
-        let (mut lmax, mut lmin, mut mabs) = (0i64, 0i64, 0i64);
+        debug_assert_eq!(c.0 as usize, self.rows);
+        self.rows += 1;
+        if self.compact {
+            if !tracked(matrix, c) {
+                self.slot.push(0);
+                return;
+            }
+            self.slot.push(self.residual.len() as u32);
+        }
+        let (rhs, lmax, lmin, mabs) = row_statics(matrix, c);
         let (mut residual, mut live_max, mut live_min) = (rhs, 0i64, 0i64);
         for (j, a) in matrix.row(c) {
-            if a > 0 {
-                lmax += a;
-            } else if a < 0 {
-                lmin += a;
-            }
-            mabs = mabs.max(a.abs());
             match value(j) {
                 Some(true) => residual -= a,
                 Some(false) => {}
@@ -218,25 +250,40 @@ impl ConstraintSlack {
 
     /// Number of constraints tracked.
     pub fn num_constraints(&self) -> usize {
+        self.rows
+    }
+
+    /// Length of the arrays: what a copy or a reset of this state touches.
+    pub fn stored_rows(&self) -> usize {
         self.residual.len()
+    }
+
+    /// Position of row `c` in the arrays.
+    #[inline]
+    fn at(&self, c: ConstraintId) -> usize {
+        if self.compact {
+            self.slot[c.0 as usize] as usize
+        } else {
+            c.0 as usize
+        }
     }
 
     /// `residual[c]`.
     #[inline]
     pub fn residual(&self, c: ConstraintId) -> i64 {
-        self.residual[c.0 as usize]
+        self.residual[self.at(c)]
     }
 
     /// `lhs_max[c]`.
     #[inline]
     pub fn lhs_max(&self, c: ConstraintId) -> i64 {
-        self.lhs_max[c.0 as usize]
+        self.lhs_max[self.at(c)]
     }
 
     /// `lhs_min[c]`.
     #[inline]
     pub fn lhs_min(&self, c: ConstraintId) -> i64 {
-        self.lhs_min[c.0 as usize]
+        self.lhs_min[self.at(c)]
     }
 
     /// `lhs_max[c] − lhs_min[c]`, wrapping. Fixing a variable only lowers
@@ -245,7 +292,7 @@ impl ConstraintSlack {
     /// ranges lies in `[0, 2^64)`, where wrapping is exact.
     #[inline]
     pub fn lhs_range(&self, c: ConstraintId) -> i64 {
-        let i = c.0 as usize;
+        let i = self.at(c);
         self.lhs_max[i].wrapping_sub(self.lhs_min[i])
     }
 
@@ -255,7 +302,7 @@ impl ConstraintSlack {
     /// lb`, so none fires once `lhs_max − max_abs ≥ residual + lb`.
     #[inline]
     pub fn max_side_redundant(&self, c: ConstraintId, lb: i64) -> bool {
-        let i = c.0 as usize;
+        let i = self.at(c);
         self.lhs_max[i] - self.max_abs[i] >= self.residual[i] + lb
     }
 
@@ -265,11 +312,11 @@ impl ConstraintSlack {
     /// `lhs_min + max_abs ≤ residual + allowance`.
     #[inline]
     pub fn min_side_redundant(&self, c: ConstraintId, allowance: i64) -> bool {
-        let i = c.0 as usize;
+        let i = self.at(c);
         self.lhs_min[i] + self.max_abs[i] <= self.residual[i].saturating_add(allowance)
     }
 
-    /// Reset every constraint to the empty-trail base state, O(num_constraints).
+    /// Reset every constraint to the empty-trail base state, O(stored rows).
     pub fn reset_to_empty(&mut self) {
         assert!(self.keeps_base, "a slack without its base cannot reset");
         self.residual.copy_from_slice(&self.base_residual);
@@ -286,6 +333,7 @@ impl ConstraintSlack {
     /// `max_pos` is shared and left untouched.
     pub fn restore_from(&mut self, other: &ConstraintSlack) {
         debug_assert_eq!(self.residual.len(), other.residual.len());
+        debug_assert!(self.compact == other.compact && self.slot == other.slot);
         self.residual.copy_from_slice(&other.residual);
         self.lhs_max.copy_from_slice(&other.lhs_max);
         self.lhs_min.copy_from_slice(&other.lhs_min);
@@ -303,15 +351,15 @@ impl ConstraintSlack {
     #[inline]
     pub fn on_fix(&mut self, csc: &VariableIndex, j: VarId, value: bool) {
         self.entries = self.entries.wrapping_add(csc.degree(j));
-        for (c, a) in csc.constraints_of_with_coeff(j) {
-            let i = c.0 as usize;
-            if value {
-                self.residual[i] -= a;
+        if self.compact {
+            for (c, a) in csc.constraints_of_with_coeff(j) {
+                let i = self.slot[c.0 as usize] as usize;
+                debug_assert_ne!(i, 0, "a column entry in a row without a slot");
+                self.apply(i, a, value, 1);
             }
-            if a > 0 {
-                self.lhs_max[i] -= a;
-            } else {
-                self.lhs_min[i] -= a;
+        } else {
+            for (c, a) in csc.constraints_of_with_coeff(j) {
+                self.apply(c.0 as usize, a, value, 1);
             }
         }
     }
@@ -320,16 +368,31 @@ impl ConstraintSlack {
     #[inline]
     pub fn on_unfix(&mut self, csc: &VariableIndex, j: VarId, value: bool) {
         self.entries = self.entries.wrapping_sub(csc.degree(j));
-        for (c, a) in csc.constraints_of_with_coeff(j) {
-            let i = c.0 as usize;
-            if value {
-                self.residual[i] += a;
+        if self.compact {
+            for (c, a) in csc.constraints_of_with_coeff(j) {
+                let i = self.slot[c.0 as usize] as usize;
+                debug_assert_ne!(i, 0, "a column entry in a row without a slot");
+                self.apply(i, a, value, -1);
             }
-            if a > 0 {
-                self.lhs_max[i] += a;
-            } else {
-                self.lhs_min[i] += a;
+        } else {
+            for (c, a) in csc.constraints_of_with_coeff(j) {
+                self.apply(c.0 as usize, a, value, -1);
             }
+        }
+    }
+
+    /// Subtract (`sign` 1) or add back (`sign` −1) entry `a` of a variable set
+    /// to `value`, at position `i`.
+    #[inline(always)]
+    fn apply(&mut self, i: usize, a: i64, value: bool, sign: i64) {
+        let d = sign * a;
+        if value {
+            self.residual[i] -= d;
+        }
+        if a > 0 {
+            self.lhs_max[i] -= d;
+        } else {
+            self.lhs_min[i] -= d;
         }
     }
 
@@ -376,9 +439,9 @@ impl ConstraintSlack {
         for i in 0..self.num_constraints() {
             let c = ConstraintId(i as u32);
             let (r, lmax, lmin) = Self::recompute_one(matrix, trail, c);
-            debug_assert_eq!(self.residual[i], r, "residual drift at {c:?}");
-            debug_assert_eq!(self.lhs_max[i], lmax, "lhs_max drift at {c:?}");
-            debug_assert_eq!(self.lhs_min[i], lmin, "lhs_min drift at {c:?}");
+            debug_assert_eq!(self.residual(c), r, "residual drift at {c:?}");
+            debug_assert_eq!(self.lhs_max(c), lmax, "lhs_max drift at {c:?}");
+            debug_assert_eq!(self.lhs_min(c), lmin, "lhs_min drift at {c:?}");
         }
     }
 }
