@@ -737,10 +737,13 @@ fn current<'a>(grown: &'a Option<Grown>, problem: &Problem<'a>) -> Problem<'a> {
 
 /// The run's own copy of the model, made on the first row or column added.
 fn grow_model<'g>(grown: &'g mut Option<Grown>, problem: &Problem<'_>) -> &'g mut Grown {
-    grown.get_or_insert_with(|| Grown {
-        matrix: problem.matrix.clone(),
-        var_index: problem.var_index.clone(),
-        obj: Vec::new(),
+    grown.get_or_insert_with(|| {
+        crate::trace_scope!("grow_model_clone");
+        Grown {
+            matrix: problem.matrix.clone(),
+            var_index: problem.var_index.clone(),
+            obj: Vec::new(),
+        }
     })
 }
 
@@ -887,8 +890,10 @@ pub fn vac_with_stats(
     }
 
     groups.layout(nc, nv, ticks);
-    let mut root_cache =
-        RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups);
+    let mut root_cache = {
+        crate::trace_scope!("root_cache_new");
+        RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups)
+    };
     root_cache.replay_on_fallback = propagation.replay;
     root_cache.quiet.enabled = propagation.quiet_rows;
     root_cache.quiet.knapsack_runs = knapsack_propagation;

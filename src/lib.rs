@@ -15,6 +15,8 @@ pub mod flat_probe;
 pub mod highs;
 pub mod knapsack;
 pub mod lp_parser;
+#[cfg(feature = "mem-profile")]
+pub mod memprof;
 pub mod model;
 pub mod nested;
 pub mod prooflog;

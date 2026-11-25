@@ -508,6 +508,11 @@ impl RootClosureCache {
         let mut folded_matrix = ConstraintMatrix::empty();
         folded_matrix.fold_below_wall_masked_into(matrix, &[], groups.owned_rows());
         let folded_csc = build_csc(&folded_matrix, num_vars);
+        #[cfg(feature = "mem-profile")]
+        {
+            crate::memprof::note("folded matrix (CSR)", folded_matrix.heap_bytes());
+            crate::memprof::note("folded column index (CSC)", folded_csc.heap_bytes());
+        }
         Self {
             root_trail: Trail::new(num_vars),
             trail: Trail::new(num_vars),
@@ -855,6 +860,11 @@ impl RootClosureCache {
             groups.owned_rows(),
         );
         build_csc_into(&mut self.folded_csc, &self.folded_matrix, nv);
+        #[cfg(feature = "mem-profile")]
+        {
+            crate::memprof::note("folded matrix (CSR)", self.folded_matrix.heap_bytes());
+            crate::memprof::note("folded column index (CSC)", self.folded_csc.heap_bytes());
+        }
         // `restore_from` does not carry `max_abs`, so refresh the static base
         // (incl. `max_abs`) on every slack whose forcing-scan gate reads the
         // folded rows. The residual/lhs are reset to the folded base = full

@@ -262,16 +262,15 @@ fn parse_lp_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Par
 
     // We accumulate multi-word section headers specially; store pending obj/constraint text.
     // Each entry carries the 1-based source line number for error reporting.
-    let mut pending_obj_lines: Vec<(String, usize)> = Vec::new();
-    let mut pending_constraint_lines: Vec<(String, usize)> = Vec::new();
-    let mut pending_bound_lines: Vec<(String, usize)> = Vec::new();
-    let mut pending_binary_lines: Vec<String> = Vec::new();
+    // The lines borrow from `input`: a copy of each would double the text.
+    let mut pending_obj_lines: Vec<(&str, usize)> = Vec::new();
+    let mut pending_constraint_lines: Vec<(&str, usize)> = Vec::new();
+    let mut pending_bound_lines: Vec<(&str, usize)> = Vec::new();
+    let mut pending_binary_lines: Vec<&str> = Vec::new();
 
-    let lines: Vec<&str> = input.lines().collect();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i].trim();
-        i += 1;
+    for (index, line) in input.lines().enumerate() {
+        let line = line.trim();
+        let i = index + 1;
 
         if line.is_empty() || line.starts_with('\\') {
             continue; // skip blank lines and comments
@@ -326,16 +325,16 @@ fn parse_lp_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Par
         match section {
             Section::None => {} // ignore
             Section::Objective => {
-                pending_obj_lines.push((line.to_string(), i));
+                pending_obj_lines.push((line, i));
             }
             Section::SubjectTo => {
-                pending_constraint_lines.push((line.to_string(), i));
+                pending_constraint_lines.push((line, i));
             }
             Section::Bounds => {
-                pending_bound_lines.push((line.to_string(), i));
+                pending_bound_lines.push((line, i));
             }
             Section::Binary => {
-                pending_binary_lines.push(line.to_string());
+                pending_binary_lines.push(line);
             }
         }
     }
@@ -361,34 +360,36 @@ fn parse_lp_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Par
     // Join continuation lines: a new constraint starts only when the current
     // accumulated group is complete (contains an operator) AND the new line
     // carries a label. Otherwise the new line is a continuation.
-    let mut constraint_groups: Vec<(String, usize)> = Vec::new();
+    // Each group is parsed as soon as it is complete, through one buffer.
     let mut current_group = String::new();
     let mut current_line_num = 0usize;
-    for (line, line_num) in &pending_constraint_lines {
+    let mut parse_group = |group: &str, line_num: usize| -> Result<(), ParseError> {
+        let rc = parse_constraint(strip_label(group), &mut var_order, &mut var_map)
+            .map_err(|e| e.with_line(line_num))?;
+        raw_constraints.push(rc);
+        Ok(())
+    };
+    for &(line, line_num) in &pending_constraint_lines {
         let complete = current_group.contains(">=")
             || current_group.contains("<=")
             || current_group.contains('=');
         if !current_group.is_empty() && complete {
-            constraint_groups.push((current_group.clone(), current_line_num));
-            current_group = line.clone();
-            current_line_num = *line_num;
+            parse_group(&current_group, current_line_num)?;
+            current_group.clear();
+            current_group.push_str(line);
+            current_line_num = line_num;
         } else if current_group.is_empty() {
-            current_group = line.clone();
-            current_line_num = *line_num;
+            current_group.push_str(line);
+            current_line_num = line_num;
         } else {
             current_group.push(' ');
             current_group.push_str(line);
         }
     }
     if !current_group.is_empty() {
-        constraint_groups.push((current_group, current_line_num));
+        parse_group(&current_group, current_line_num)?;
     }
-    for (group, line_num) in &constraint_groups {
-        let line = strip_label(group);
-        let rc = parse_constraint(line, &mut var_order, &mut var_map)
-            .map_err(|e| e.with_line(*line_num))?;
-        raw_constraints.push(rc);
-    }
+    drop(pending_constraint_lines);
 
     // ── Parse bounds ─────────────────────────────────────────────────────────
     let mut bounds: HashMap<String, ExplicitBounds> = HashMap::new();

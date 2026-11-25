@@ -28,6 +28,14 @@ pub struct RcFixGroup {
     pub(super) fixed: Vec<(VarId, bool)>,
 }
 
+#[cfg(feature = "mem-profile")]
+impl RcFixGroup {
+    /// Heap bytes of the snapshotted multipliers.
+    pub fn heap_bytes(&self) -> usize {
+        crate::memprof::vec_bytes(&self.slack) + crate::memprof::vec_bytes(&self.unit)
+    }
+}
+
 impl RcFixGroup {
     /// Length of the multiplier vector (one entry per constraint).
     pub fn num_multipliers(&self) -> usize {

@@ -272,6 +272,14 @@ impl Detector {
         }
     }
 
+    /// Free the index and the search's buffers, keeping the configuration.
+    /// Each detection rebuilds them from scratch, and detection is rare, so
+    /// holding them between detections only costs memory: on large models the
+    /// index is as large as the matrix it was built from.
+    pub fn release(&mut self) {
+        *self = Self::new(self.num_vars, std::mem::take(&mut self.excluded));
+    }
+
     /// Rebuild `out` for `matrix` read through the closure on `root_trail`.
     pub fn detect(
         &mut self,

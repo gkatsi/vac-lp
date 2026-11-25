@@ -40,6 +40,31 @@ pub struct ConstraintMatrix {
 /// adds a row after the existing ones by moving a full column to the end of
 /// the arrays with room to grow, and compacts once moved-out space exceeds
 /// the live entries.
+#[cfg(feature = "mem-profile")]
+impl ConstraintMatrix {
+    /// Heap bytes held (capacity).
+    pub fn heap_bytes(&self) -> usize {
+        use crate::memprof::vec_bytes;
+        vec_bytes(&self.row_start)
+            + vec_bytes(&self.col_idx)
+            + vec_bytes(&self.coeff)
+            + vec_bytes(&self.rhs)
+            + vec_bytes(&self.is_equality)
+    }
+}
+
+#[cfg(feature = "mem-profile")]
+impl VariableIndex {
+    /// Heap bytes held (capacity).
+    pub fn heap_bytes(&self) -> usize {
+        use crate::memprof::vec_bytes;
+        vec_bytes(&self.col)
+            + vec_bytes(&self.cap_end)
+            + vec_bytes(&self.row_idx)
+            + vec_bytes(&self.coeff)
+    }
+}
+
 #[derive(Clone)]
 pub struct VariableIndex {
     /// `col[j] = [start, end]`: the range in `row_idx` for variable `j`.
@@ -173,6 +198,34 @@ impl ConstraintMatrix {
         self.is_equality.push(is_equality);
     }
 
+    /// Replace row `i` with `terms` (zero coefficients dropped), `rhs` and
+    /// `is_equality`, keeping every row's index. Costs the entries after the
+    /// row: the entries are moved, and the later rows' offsets shifted.
+    pub fn replace_row(
+        &mut self,
+        i: ConstraintId,
+        terms: &[(VarId, i64)],
+        rhs: i64,
+        is_equality: bool,
+    ) {
+        let r = i.0 as usize;
+        let start = self.row_start[r] as usize;
+        let end = self.row_start[r + 1] as usize;
+        let kept = terms.iter().filter(|&&(_, c)| c != 0);
+        self.col_idx
+            .splice(start..end, kept.clone().map(|&(v, _)| v.0));
+        self.coeff.splice(start..end, kept.map(|&(_, c)| c));
+        let new_end =
+            self.col_idx.len() - (self.row_start[self.row_start.len() - 1] as usize - end);
+        if new_end != end {
+            for k in &mut self.row_start[r + 1..] {
+                *k = (*k as usize + new_end - end) as u32;
+            }
+        }
+        self.rhs[r] = rhs;
+        self.is_equality[r] = is_equality;
+    }
+
     /// Rebuild `self` as `original` with every variable `j` for which
     /// `crisp[j].is_some()` removed from each row — the "permanent constraint
     /// fold behind the wall". A `Some(true)` (fixed-to-1) variable folds its
@@ -249,6 +302,20 @@ impl ConstraintMatrix {
         self.row_start.push(self.col_idx.len() as u32);
         self.rhs.push(rhs);
         self.is_equality.push(original.is_equality(c));
+    }
+
+    /// The column of every stored entry, row after row.
+    pub fn col_indices(&self) -> &[u32] {
+        &self.col_idx
+    }
+
+    /// Release the spare capacity of every buffer.
+    pub fn shrink_to_fit(&mut self) {
+        self.row_start.shrink_to_fit();
+        self.col_idx.shrink_to_fit();
+        self.coeff.shrink_to_fit();
+        self.rhs.shrink_to_fit();
+        self.is_equality.shrink_to_fit();
     }
 
     /// Number of constraints.

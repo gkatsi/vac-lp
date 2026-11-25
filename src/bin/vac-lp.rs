@@ -1708,6 +1708,7 @@ fn main() {
     };
 
     // Read and parse input file.
+    let parse_scope = vac_lp::trace::SpanGuard::new("read_and_parse");
     if verbose {
         eprintln!("reading {input_path} ...");
     }
@@ -1822,8 +1823,14 @@ fn main() {
         }
     }
 
+    drop(parse_scope);
     // Build solver from model.
-    let mut solver = Solver::from_model_with_budget(model, tick_budget);
+    let mut solver = {
+        vac_lp::trace_scope!("solver_build");
+        Solver::from_model_with_budget(model, tick_budget)
+    };
+    #[cfg(feature = "mem-profile")]
+    solver.memprof_notes();
     solver.set_verify_dual_each_iteration(verify_dual_each_iteration);
     solver.set_test_columns(test_columns);
     solver.set_slack_literals(slack_literals);
@@ -2418,6 +2425,11 @@ fn main() {
     }
     #[cfg(feature = "highs")]
     vac_lp::highs::flush_call_log();
+    #[cfg(feature = "mem-profile")]
+    {
+        solver.memprof_notes();
+        vac_lp::memprof::report();
+    }
 }
 
 struct JsonOutputContext<'a> {

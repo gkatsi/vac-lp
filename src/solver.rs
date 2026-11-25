@@ -380,6 +380,27 @@ pub enum SolveResult {
 /// them opposite the column's unary reduced cost, making `δ_∅` under-report
 /// the bound its own ledger supports. They are recognized as box bounds and
 /// never enter the matrix; tighter singleton rows remain real constraints.
+/// Replace row `c` of `matrix`, keeping `var_degree` (each variable's
+/// number of rows) in step.
+fn replace_model_row(
+    matrix: &mut ConstraintMatrix,
+    var_degree: &mut [u32],
+    c: ConstraintId,
+    terms: &[(VarId, i64)],
+    rhs: i64,
+    is_equality: bool,
+) {
+    for (var, _) in matrix.row(c) {
+        var_degree[var.0 as usize] -= 1;
+    }
+    matrix.replace_row(c, terms, rhs, is_equality);
+    for &(var, coefficient) in terms {
+        if coefficient != 0 {
+            var_degree[var.0 as usize] += 1;
+        }
+    }
+}
+
 fn implied_by_unit_box(terms: &[(VarId, i64)], rhs: i64, is_equality: bool) -> bool {
     if is_equality {
         return false;
@@ -574,21 +595,59 @@ pub struct SolveStats {
     pub bound_roundings: u64,
 }
 
-struct ConstraintData {
-    terms: Vec<(VarId, i64)>,
-    rhs: i64,
-    is_equality: bool,
-    decomposition: Option<Decomposition>,
+#[cfg(feature = "mem-profile")]
+impl Solver {
+    /// Record the heap sizes of the solver's model-sized fields.
+    pub fn memprof_notes(&self) {
+        use crate::memprof::{note, vec_bytes};
+        // A small heap block carries about 16 bytes of allocator overhead.
+        let per_alloc = 16;
+        note(
+            "public box rows",
+            vec_bytes(&self.public_box_row) + self.box_rows.heap_bytes(),
+        );
+        note(
+            "variable names",
+            vec_bytes(&self.var_names)
+                + self
+                    .var_names
+                    .iter()
+                    .map(|n| {
+                        if n.capacity() == 0 {
+                            0
+                        } else {
+                            n.capacity() + per_alloc
+                        }
+                    })
+                    .sum::<usize>(),
+        );
+        note("original matrix (CSR)", self.matrix.heap_bytes());
+        note(
+            "public/internal id maps",
+            vec_bytes(&self.public_to_internal_constraint)
+                + vec_bytes(&self.public_model_constraints)
+                + vec_bytes(&self.public_unit_constraint)
+                + vec_bytes(&self.unit_row_for_var),
+        );
+        note(
+            "objective and per-variable",
+            vec_bytes(&self.obj)
+                + vec_bytes(&self.var_degree)
+                + vec_bytes(&self.added_column)
+                + vec_bytes(&self.bc_closure),
+        );
+        note(
+            "certificate groups",
+            self.certificate
+                .iter()
+                .map(|g| g.heap_bytes())
+                .sum::<usize>(),
+        );
+    }
 }
 
-/// Content of a caller-passed row recognized as implied by the implicit
-/// `[0, 1]` box and therefore never materialized in the matrix. Retained so
-/// the public ID stays inspectable and modifiable.
-struct IgnoredBoxRow {
-    terms: Vec<(VarId, i64)>,
-    rhs: i64,
-    is_equality: bool,
-}
+/// `public_box_row` entry of a public ID with no row in `box_rows`.
+const NO_BOX_ROW: u32 = u32::MAX;
 
 #[allow(dead_code)]
 struct Decomposition {
@@ -631,8 +690,8 @@ pub const RESTART_STALL_ROUNDS: u32 = 50;
 pub struct Solver {
     /// Objective coefficients for each Boolean variable.
     obj: Vec<i64>,
-    /// Constraint data for both exposed and hidden internal constraints.
-    constraints: Vec<ConstraintData>,
+    /// The slack decomposition of each decomposed model row, by internal row.
+    decompositions: HashMap<ConstraintId, Decomposition>,
     /// CSR representation of the constraint matrix, kept up-to-date on every
     /// structural change. The CSC (`VariableIndex`) is derived from this at
     /// solve time when `csc_dirty` is true.
@@ -786,7 +845,12 @@ pub struct Solver {
     /// Certificate-only unit row represented by each public constraint ID.
     public_unit_constraint: Vec<Option<(VarId, bool)>>,
     /// Ignored box-bound row represented by each public constraint ID.
-    public_box_constraint: Vec<Option<IgnoredBoxRow>>,
+    /// Per public ID, its row in `box_rows`, or [`NO_BOX_ROW`].
+    public_box_row: Vec<u32>,
+    /// Rows kept outside the matrix: caller-passed rows implied by the
+    /// implicit `[0, 1]` box (kept so the public ID stays inspectable and
+    /// modifiable), and an empty row for each proof-only learned constraint.
+    box_rows: ConstraintMatrix,
     /// Stable unit-row ID for each variable once it becomes fixed.
     unit_row_for_var: Vec<[Option<ConstraintId>; 2]>,
     /// New fixing events produced by the most recent solve, in derivation order.
@@ -858,7 +922,7 @@ impl Solver {
     pub fn with_budget(budget: u64) -> Self {
         Self {
             obj: Vec::new(),
-            constraints: Vec::new(),
+            decompositions: HashMap::new(),
             matrix: ConstraintMatrix::empty(),
             csc_dirty: false,
             rc: ReducedCosts::new(&[], 0),
@@ -911,7 +975,8 @@ impl Solver {
             public_to_internal_constraint: Vec::new(),
             public_model_constraints: Vec::new(),
             public_unit_constraint: Vec::new(),
-            public_box_constraint: Vec::new(),
+            public_box_row: Vec::new(),
+            box_rows: ConstraintMatrix::empty(),
             unit_row_for_var: Vec::new(),
             fixing_events: Vec::new(),
             var_names: Vec::new(),
@@ -950,49 +1015,41 @@ impl Solver {
             var_index: _,
         } = model;
         let num_public = matrix.num_constraints();
-        let mut constraints: Vec<ConstraintData> = Vec::new();
         let mut kept_matrix = ConstraintMatrix::empty();
+        let mut box_rows = ConstraintMatrix::empty();
         let mut public_to_internal = Vec::with_capacity(num_public);
         let mut public_model = Vec::with_capacity(num_public);
-        let mut public_box: Vec<Option<IgnoredBoxRow>> = Vec::with_capacity(num_public);
+        let mut public_box = Vec::with_capacity(num_public);
+        let mut terms = Vec::new();
         for i in 0..num_public {
             let c_id = ConstraintId(i as u32);
-            let terms: Vec<_> = matrix.row(c_id).collect();
+            terms.clear();
+            terms.extend(matrix.row(c_id));
             let rhs = matrix.rhs(c_id);
             let is_equality = matrix.is_equality(c_id);
             if implied_by_unit_box(&terms, rhs, is_equality) {
                 public_to_internal.push(None);
-                public_box.push(Some(IgnoredBoxRow {
-                    terms,
-                    rhs,
-                    is_equality,
-                }));
+                public_box.push(box_rows.num_constraints() as u32);
+                box_rows.push_row(&terms, rhs, is_equality);
                 continue;
             }
-            public_box.push(None);
-            let internal_id = ConstraintId(constraints.len() as u32);
+            public_box.push(NO_BOX_ROW);
+            let internal_id = ConstraintId(kept_matrix.num_constraints() as u32);
             kept_matrix.push_row(&terms, rhs, is_equality);
-            constraints.push(ConstraintData {
-                terms,
-                rhs,
-                is_equality,
-                decomposition: None,
-            });
             public_to_internal.push(Some(internal_id));
             public_model.push(c_id);
         }
-        let num_internal = constraints.len();
+        drop(matrix);
+        kept_matrix.shrink_to_fit();
+        box_rows.shrink_to_fit();
+        let num_internal = kept_matrix.num_constraints();
         let mut var_degree = vec![0u32; obj.len()];
-        for cd in &constraints {
-            for &(var, coefficient) in &cd.terms {
-                if coefficient != 0 {
-                    var_degree[var.0 as usize] += 1;
-                }
-            }
+        for &j in kept_matrix.col_indices() {
+            var_degree[j as usize] += 1;
         }
         Self {
             obj: obj.clone(),
-            constraints,
+            decompositions: HashMap::new(),
             matrix: kept_matrix,
             csc_dirty: true,
             rc: ReducedCosts::new(&obj, num_internal),
@@ -1045,7 +1102,8 @@ impl Solver {
             public_to_internal_constraint: public_to_internal,
             public_model_constraints: public_model,
             public_unit_constraint: vec![None; num_public],
-            public_box_constraint: public_box,
+            public_box_row: public_box,
+            box_rows,
             unit_row_for_var: vec![[None; 2]; obj.len()],
             fixing_events: Vec::new(),
             var_names,
@@ -1224,11 +1282,9 @@ impl Solver {
         if implied_by_unit_box(terms, rhs, is_equality) {
             self.public_to_internal_constraint.push(None);
             self.public_unit_constraint.push(None);
-            self.public_box_constraint.push(Some(IgnoredBoxRow {
-                terms: terms.to_vec(),
-                rhs,
-                is_equality,
-            }));
+            self.public_box_row
+                .push(self.box_rows.num_constraints() as u32);
+            self.box_rows.push_row(terms, rhs, is_equality);
             // An ignored box row never reaches the proof, but the rule stays
             // uniform: every public model edit marks, so "was the model edited
             // after the last solve?" needs no per-row reasoning to answer.
@@ -1237,7 +1293,7 @@ impl Solver {
         }
         self.public_to_internal_constraint.push(None);
         self.public_unit_constraint.push(None);
-        self.public_box_constraint.push(None);
+        self.public_box_row.push(NO_BOX_ROW);
         self.materialize_public_row(id, terms, rhs, is_equality);
         Ok(id)
     }
@@ -1250,23 +1306,10 @@ impl Solver {
         rhs: i64,
         is_equality: bool,
     ) {
-        let internal_id = ConstraintId(self.constraints.len() as u32);
-        self.constraints.push(ConstraintData {
-            terms: terms.to_vec(),
-            rhs,
-            is_equality,
-            decomposition: None,
-        });
-        self.matrix.push_row(terms, rhs, is_equality);
-        for &(var, coefficient) in terms {
-            if coefficient != 0 {
-                self.var_degree[var.0 as usize] += 1;
-            }
-        }
+        let internal_id = self.push_model_row(terms, rhs, is_equality);
         self.rc.push_constraint();
         self.public_to_internal_constraint[id.0 as usize] = Some(internal_id);
         self.public_model_constraints.push(id);
-        self.csc_dirty = true;
         self.model_edited_since_solve = true;
     }
 
@@ -1412,7 +1455,7 @@ impl Solver {
             ));
         }
         let arity = marginal_rows.len() as u64;
-        owned.resize(self.constraints.len(), false);
+        owned.resize(self.matrix.num_constraints(), false);
         let mut internal = Vec::with_capacity(marginal_rows.len());
         let mut in_group = HashSet::new();
         let mut value_vars = HashSet::new();
@@ -1426,19 +1469,18 @@ impl Solver {
                     return Err(invalid(Some(c), "not a model row"));
                 };
                 let ic = *ic;
-                let cd = &self.constraints[ic.0 as usize];
-                if cd.decomposition.is_some() {
+                if self.decompositions.contains_key(&ic) {
                     return Err(invalid(Some(c), "the row is decomposed"));
                 }
                 if owned[ic.0 as usize] || !in_group.insert(ic) {
                     return Err(invalid(Some(c), "the row is listed twice"));
                 }
-                if !cd.is_equality || cd.rhs != 0 {
+                if !self.matrix.is_equality(ic) || self.matrix.rhs(ic) != 0 {
                     return Err(invalid(Some(c), "not an equality with right-hand side 0"));
                 }
                 let mut value_var = None;
-                *scanned += cd.terms.len() as u64;
-                for &(var, coefficient) in &cd.terms {
+                *scanned += self.matrix.row_len(ic) as u64;
+                for (var, coefficient) in self.matrix.row(ic) {
                     match coefficient {
                         0 => {}
                         -1 if value_var.is_none() => value_var = Some(var),
@@ -1600,7 +1642,15 @@ impl Solver {
             crate::trace_scope!("warm_start_revalidate");
             self.revalidate_warm_start_if_needed(&effective_obj, &mut ticks);
         }
-        let var_index = build_csc(&self.matrix, self.obj.len());
+        let var_index = {
+            crate::trace_scope!("build_csc");
+            build_csc(&self.matrix, self.obj.len())
+        };
+        #[cfg(feature = "mem-profile")]
+        {
+            crate::memprof::note("original matrix (CSR)", self.matrix.heap_bytes());
+            crate::memprof::note("original column index (CSC)", var_index.heap_bytes());
+        }
         self.csc_dirty = false;
         let mut propagators = Propagators::empty();
         if self.table_propagation && !self.table_groups.is_empty() {
@@ -1665,6 +1715,8 @@ impl Solver {
                 .map_or(self.matrix.num_constraints(), |c| c.0 as usize);
             let clauses =
                 crate::clauses::WatchedClauses::new(&self.matrix, self.obj.len(), rows_end, &taken);
+            #[cfg(feature = "mem-profile")]
+            crate::memprof::note("watched clauses", clauses.heap_bytes());
             let nnz = self.matrix.nnz() as u64;
             charge_span!(
                 ticks,
@@ -1691,7 +1743,7 @@ impl Solver {
                 .learned_entries
                 .iter()
                 .find_map(|entry| entry.internal)
-                .unwrap_or(ConstraintId(self.constraints.len() as u32));
+                .unwrap_or(ConstraintId(self.matrix.num_constraints() as u32));
             propagators.set_first_learned_row(first);
         }
         // From here on the bound and duals describe the model as it stands now.
@@ -2132,19 +2184,19 @@ impl Solver {
 
     /// The first internal row `assignment` does not satisfy, if any.
     fn unsatisfied_row(&self, assignment: &[bool]) -> Option<u32> {
-        self.constraints
-            .iter()
-            .position(|row| {
-                let lhs: i64 = row
-                    .terms
-                    .iter()
+        (0..self.matrix.num_constraints() as u32)
+            .map(ConstraintId)
+            .position(|c| {
+                let lhs: i64 = self
+                    .matrix
+                    .row(c)
                     .filter(|(var, _)| assignment[var.0 as usize])
-                    .map(|(_, coefficient)| *coefficient)
+                    .map(|(_, coefficient)| coefficient)
                     .sum();
-                if row.is_equality {
-                    lhs != row.rhs
+                if self.matrix.is_equality(c) {
+                    lhs != self.matrix.rhs(c)
                 } else {
-                    lhs < row.rhs
+                    lhs < self.matrix.rhs(c)
                 }
             })
             .map(|row| row as u32)
@@ -2299,12 +2351,12 @@ impl Solver {
     /// The row each internal row is to the caller: a public constraint (a
     /// model row or a learned row) or a chain equality of a decomposed one.
     fn internal_row_refs(&self) -> Vec<Option<RowRef>> {
-        let mut refs = vec![None; self.constraints.len()];
+        let mut refs = vec![None; self.matrix.num_constraints()];
         for (public, internal) in self.public_to_internal_constraint.iter().enumerate() {
             let Some(internal) = internal else { continue };
             let constraint = ConstraintId(public as u32);
             refs[internal.0 as usize] = Some(RowRef::Constraint(constraint));
-            if let Some(decomposition) = &self.constraints[internal.0 as usize].decomposition {
+            if let Some(decomposition) = self.decompositions.get(internal) {
                 for (index, chain) in decomposition.chain_constraints.iter().enumerate() {
                     refs[chain.0 as usize] = Some(RowRef::DecompositionChain { constraint, index });
                 }
@@ -2330,7 +2382,7 @@ impl Solver {
         // The internal rows that go, by id: `edited` and every learned row
         // that defines no column, then the definitions over those, to a
         // fixpoint.
-        let mut gone = vec![false; self.constraints.len()];
+        let mut gone = vec![false; self.matrix.num_constraints()];
         gone[edited.0 as usize] = true;
         for entry in &self.learned_entries {
             if entry.live
@@ -2376,15 +2428,25 @@ impl Solver {
             }
             match entry.internal {
                 Some(internal) => {
-                    let data = &mut self.constraints[internal.0 as usize];
-                    data.terms.clear();
-                    data.rhs = 0;
+                    let equality = self.matrix.is_equality(internal);
+                    replace_model_row(
+                        &mut self.matrix,
+                        &mut self.var_degree,
+                        internal,
+                        &[],
+                        0,
+                        equality,
+                    );
+                    self.csc_dirty = true;
+                    self.model_edited_since_solve = true;
                     self.rc.set_rc_slack(internal, ActiveScalar::from(0));
                 }
                 None => {
-                    if let Some(row) = &mut self.public_box_constraint[entry.public.0 as usize] {
-                        row.terms.clear();
-                        row.rhs = 0;
+                    let b = self.public_box_row[entry.public.0 as usize];
+                    if b != NO_BOX_ROW {
+                        let b = ConstraintId(b);
+                        let equality = self.box_rows.is_equality(b);
+                        self.box_rows.replace_row(b, &[], 0, equality);
                     }
                 }
             }
@@ -2440,14 +2502,13 @@ impl Solver {
             let rows = &definitions[&j];
             let holds = |assignment: &[bool]| {
                 rows.iter().all(|c| {
-                    let data = &self.constraints[c.0 as usize];
-                    let lhs: i128 = data
-                        .terms
-                        .iter()
-                        .filter(|&&(k, _)| assignment[k.0 as usize])
-                        .map(|&(_, a)| i128::from(a))
+                    let lhs: i128 = self
+                        .matrix
+                        .row(*c)
+                        .filter(|&(k, _)| assignment[k.0 as usize])
+                        .map(|(_, a)| i128::from(a))
                         .sum();
-                    lhs >= i128::from(data.rhs)
+                    lhs >= i128::from(self.matrix.rhs(*c))
                 })
             };
             assignment[j.0 as usize] = false;
@@ -2477,35 +2538,21 @@ impl Solver {
             let internal = match placement {
                 Placement::ProofOnly => {
                     self.public_to_internal_constraint.push(None);
-                    self.public_box_constraint.push(Some(IgnoredBoxRow {
-                        terms: Vec::new(),
-                        rhs: 0,
-                        is_equality: false,
-                    }));
+                    self.public_box_row
+                        .push(self.box_rows.num_constraints() as u32);
+                    self.box_rows.push_row(&[], 0, false);
                     None
                 }
                 Placement::Restart | Placement::Row(_) => {
                     let row = row.expect("a row of the model has terms");
-                    let id = ConstraintId(self.constraints.len() as u32);
+                    let id = ConstraintId(self.matrix.num_constraints() as u32);
                     match placement {
                         Placement::Row(c) => debug_assert_eq!(c, id, "rows join in order"),
                         _ => self.rc.push_constraint(),
                     }
                     self.public_to_internal_constraint.push(Some(id));
-                    self.public_box_constraint.push(None);
-                    self.matrix.push_row(&row.terms, row.rhs, false);
-                    for &(var, coefficient) in &row.terms {
-                        if coefficient != 0 {
-                            self.var_degree[var.0 as usize] += 1;
-                        }
-                    }
-                    self.constraints.push(ConstraintData {
-                        terms: row.terms,
-                        rhs: row.rhs,
-                        is_equality: false,
-                        decomposition: None,
-                    });
-                    self.csc_dirty = true;
+                    self.public_box_row.push(NO_BOX_ROW);
+                    self.push_model_row(&row.terms, row.rhs, false);
                     Some(id)
                 }
             };
@@ -2542,7 +2589,6 @@ impl Solver {
                     CutRow::Learned(k) => RowRef::Constraint(publics[k]),
                 });
             let (terms, rhs) = self.learned_terms(entry);
-            let terms = terms.to_vec();
             let public = entry.public;
             let row = LearnedConstraint {
                 id: public,
@@ -2563,19 +2609,16 @@ impl Solver {
     }
 
     /// The terms and right-hand side of a learned constraint.
-    fn learned_terms(&self, entry: &LearnedEntry) -> (&[(VarId, i64)], i64) {
-        match entry.internal {
-            Some(c) => {
-                let data = &self.constraints[c.0 as usize];
-                (&data.terms, data.rhs)
-            }
+    fn learned_terms(&self, entry: &LearnedEntry) -> (Vec<(VarId, i64)>, i64) {
+        let (rows, c) = match entry.internal {
+            Some(c) => (&self.matrix, c),
             None => {
-                let row = self.public_box_constraint[entry.public.0 as usize]
-                    .as_ref()
-                    .expect("a proof-only constraint keeps its row");
-                (&row.terms, row.rhs)
+                let b = self.public_box_row[entry.public.0 as usize];
+                assert_ne!(b, NO_BOX_ROW, "a proof-only constraint keeps its row");
+                (&self.box_rows, ConstraintId(b))
             }
-        }
+        };
+        (rows.row(c).collect(), rows.rhs(c))
     }
 
     /// Enable or disable guided replay (enabled by default). Replay reruns the
@@ -2879,9 +2922,9 @@ impl Solver {
         let internal = (*self
             .public_to_internal_constraint
             .get(constraint.0 as usize)?)?;
-        let chain = *self.constraints[internal.0 as usize]
-            .decomposition
-            .as_ref()?
+        let chain = *self
+            .decompositions
+            .get(&internal)?
             .chain_constraints
             .get(chain_index)?;
         Some(group.multiplier(chain.0 as usize))
@@ -2971,20 +3014,25 @@ impl Solver {
             return Err(ProofLogError::ModelEditedSinceSolve);
         }
         // A removed row is `0 ≥ 0` and needs no derivation.
+        let learned_rows: Vec<_> = self
+            .learned_entries
+            .iter()
+            .map(|entry| self.learned_terms(entry))
+            .collect();
         let learned: Option<Vec<LoggedRow<'_>>> = self
             .learned_entries
             .iter()
-            .map(|entry| {
+            .zip(&learned_rows)
+            .map(|(entry, (terms, rhs))| {
                 let derivation = match (&entry.derivation, entry.live) {
                     (_, false) => None,
                     (Some(d), true) => Some(d),
                     (None, true) => return None,
                 };
-                let (terms, rhs) = self.learned_terms(entry);
                 Some(LoggedRow {
                     row: entry.internal,
                     terms,
-                    rhs,
+                    rhs: *rhs,
                     derivation,
                 })
             })
@@ -3138,7 +3186,7 @@ impl Solver {
         let Some(internal_c) = self.public_to_internal_constraint[c_id.0 as usize] else {
             return Vec::new();
         };
-        match &self.constraints[internal_c.0 as usize].decomposition {
+        match self.decompositions.get(&internal_c) {
             Some(decomposition) => decomposition
                 .chain_constraints
                 .iter()
@@ -3154,7 +3202,7 @@ impl Solver {
             .get(c_id.0 as usize)
             .copied()
             .flatten()
-            .and_then(|internal| self.constraints[internal.0 as usize].decomposition.as_ref())
+            .and_then(|internal| self.decompositions.get(&internal))
             .map_or(0, |decomposition| decomposition.chain_constraints.len())
     }
 
@@ -3165,9 +3213,9 @@ impl Solver {
         chain_index: usize,
     ) -> Option<Rational> {
         let internal = (*self.public_to_internal_constraint.get(c_id.0 as usize)?)?;
-        let chain = *self.constraints[internal.0 as usize]
-            .decomposition
-            .as_ref()?
+        let chain = *self
+            .decompositions
+            .get(&internal)?
             .chain_constraints
             .get(chain_index)?;
         Some(to_r(self.rc.rc_slack(chain)))
@@ -3224,12 +3272,9 @@ impl Solver {
     pub fn constraint_metadata(&self, constraint: ConstraintId) -> (i64, bool) {
         let index = constraint.0 as usize;
         match self.public_to_internal_constraint[index] {
-            Some(internal) => {
-                let row = &self.constraints[internal.0 as usize];
-                (row.rhs, row.is_equality)
-            }
-            None => match &self.public_box_constraint[index] {
-                Some(row) => (row.rhs, row.is_equality),
+            Some(internal) => (self.matrix.rhs(internal), self.matrix.is_equality(internal)),
+            None => match self.box_row(constraint) {
+                Some(b) => (self.box_rows.rhs(b), self.box_rows.is_equality(b)),
                 None => {
                     let (_, value) = self.public_unit_constraint[index]
                         .expect("certificate-only row has unit metadata");
@@ -3243,9 +3288,9 @@ impl Solver {
     pub fn constraint_num_terms(&self, constraint: ConstraintId) -> usize {
         let index = constraint.0 as usize;
         match self.public_to_internal_constraint[index] {
-            Some(internal) => self.constraints[internal.0 as usize].terms.len(),
-            None => match &self.public_box_constraint[index] {
-                Some(row) => row.terms.len(),
+            Some(internal) => self.matrix.row_len(internal),
+            None => match self.box_row(constraint) {
+                Some(b) => self.box_rows.row_len(b),
                 None => {
                     self.public_unit_constraint[index]
                         .expect("certificate-only row has unit metadata");
@@ -3259,9 +3304,15 @@ impl Solver {
     pub fn constraint_term(&self, constraint: ConstraintId, index: usize) -> (VarId, i64) {
         let constraint_index = constraint.0 as usize;
         match self.public_to_internal_constraint[constraint_index] {
-            Some(internal) => self.constraints[internal.0 as usize].terms[index],
-            None => match &self.public_box_constraint[constraint_index] {
-                Some(row) => row.terms[index],
+            Some(internal) => self
+                .matrix
+                .row_entry(internal, index)
+                .expect("term index in range"),
+            None => match self.box_row(constraint) {
+                Some(b) => self
+                    .box_rows
+                    .row_entry(b, index)
+                    .expect("term index in range"),
                 None => {
                     assert_eq!(index, 0, "unit rows contain exactly one term");
                     let (var, value) = self.public_unit_constraint[constraint_index]
@@ -3324,21 +3375,25 @@ impl Solver {
                     reason: "it is a learned row",
                 });
             }
-            let cd = &self.constraints[internal_c.0 as usize];
-            if cd.is_equality {
+            if self.matrix.is_equality(internal_c) {
                 return Err(MisuseError::RowNotDecomposable {
                     constraint: c_id,
                     reason: "it is an equality constraint",
                 });
             }
-            if cd.decomposition.is_some() {
+            if self.decompositions.contains_key(&internal_c) {
                 return Err(MisuseError::RowNotDecomposable {
                     constraint: c_id,
                     reason: "it is already decomposed",
                 });
             }
-            let max_slack =
-                (cd.terms.iter().map(|&(_, c)| c.max(0)).sum::<i64>() - cd.rhs).max(0) as u32;
+            let max_slack = (self
+                .matrix
+                .row(internal_c)
+                .map(|(_, c)| c.max(0))
+                .sum::<i64>()
+                - self.matrix.rhs(internal_c))
+            .max(0) as u32;
             if n < max_slack {
                 return Err(MisuseError::InvalidDecomposition {
                     constraint: c_id,
@@ -3378,14 +3433,13 @@ impl Solver {
         // because the incumbent satisfies the row and `n` covers its maximum
         // slack, so this always extends rather than failing.
         if let Some(incumbent) = &self.incumbent {
-            let cd = &self.constraints[internal_c.0 as usize];
-            let slack: i64 = cd
-                .terms
-                .iter()
+            let slack: i64 = self
+                .matrix
+                .row(internal_c)
                 .filter(|(var, _)| incumbent[var.0 as usize])
-                .map(|(_, coefficient)| *coefficient)
+                .map(|(_, coefficient)| coefficient)
                 .sum::<i64>()
-                - cd.rhs;
+                - self.matrix.rhs(internal_c);
             let incumbent = self.incumbent.as_mut().expect("checked just above");
             for (index, var) in order_vars.iter().enumerate() {
                 incumbent[var.0 as usize] = (index as i64) < slack;
@@ -3403,11 +3457,10 @@ impl Solver {
 
         // Modify original constraint: becomes equality, order vars replace slack.
         {
-            let cd = &mut self.constraints[internal_c.0 as usize];
-            cd.is_equality = true;
-            for &ov in &order_vars {
-                cd.terms.push((ov, -1));
-            }
+            let mut terms: Vec<_> = self.matrix.row(internal_c).collect();
+            terms.extend(order_vars.iter().map(|&ov| (ov, -1)));
+            let rhs = self.matrix.rhs(internal_c);
+            self.set_model_row(internal_c, &terms, rhs, true);
         }
 
         // Add chain constraints o_k - e_k = o_{k+1}.
@@ -3422,26 +3475,22 @@ impl Solver {
             })
             .collect();
         for terms in &chain_terms {
-            let chain_id = ConstraintId(self.constraints.len() as u32);
+            let chain_id = self.push_model_row(terms, 0, true);
             chain_constraints.push(chain_id);
-            self.constraints.push(ConstraintData {
-                terms: terms.clone(),
-                rhs: 0,
-                is_equality: true,
-                decomposition: None,
-            });
             self.rc.push_constraint();
         }
 
         // Record decomposition.
-        self.constraints[internal_c.0 as usize].decomposition = Some(Decomposition {
-            order_vars: order_vars.clone(),
-            excess_vars: excess_vars.clone(),
-            chain_constraints,
-        });
+        self.decompositions.insert(
+            internal_c,
+            Decomposition {
+                order_vars: order_vars.clone(),
+                excess_vars: excess_vars.clone(),
+                chain_constraints,
+            },
+        );
 
-        // Rebuild CSR (constraint data changed); set inherited dual on order vars.
-        self.rebuild_matrix();
+        // Set the inherited dual on the order vars.
         for &ov in &order_vars {
             self.rc.set_signed(ov, -old_rc_slack);
         }
@@ -3489,8 +3538,7 @@ impl Solver {
         // Reject a derived unit row or a learned row before recording, so a
         // rejected call never lands in the API trace and every persisted record
         // stays replayable.
-        if (self.public_to_internal_constraint[index].is_none()
-            && self.public_box_constraint[index].is_none())
+        if (self.public_to_internal_constraint[index].is_none() && self.box_row(c_id).is_none())
             || self.is_learned(c_id)
         {
             return Err(MisuseError::NotModifiable { constraint: c_id });
@@ -3503,15 +3551,13 @@ impl Solver {
         });
         if self.public_to_internal_constraint[index].is_none() {
             // Resolved above to a box row (the derived-unit case already returned).
+            let b = self.box_row(c_id).expect("resolved above");
             if implied_by_unit_box(terms, rhs, is_equality) {
-                self.public_box_constraint[index] = Some(IgnoredBoxRow {
-                    terms: terms.to_vec(),
-                    rhs,
-                    is_equality,
-                });
+                self.box_rows.replace_row(b, terms, rhs, is_equality);
                 self.model_edited_since_solve = true;
             } else {
-                self.public_box_constraint[index] = None;
+                self.box_rows.replace_row(b, &[], 0, false);
+                self.public_box_row[index] = NO_BOX_ROW;
                 self.materialize_public_row(c_id, terms, rhs, is_equality);
             }
             return Ok(());
@@ -3521,13 +3567,9 @@ impl Solver {
         self.drop_learned_rows(internal_c);
         // If decomposed, revert: the order/excess vars are removed.
         // Full reset is conservative but safe.
-        if self.constraints[internal_c.0 as usize]
-            .decomposition
-            .is_some()
-        {
+        if self.decompositions.remove(&internal_c).is_some() {
             // Remove vars added by decomposition (all vars after original count).
             // For simplicity, do a full reset of rc state.
-            self.constraints[internal_c.0 as usize].decomposition = None;
             // Remove chain constraints (they were appended at the end).
             // Truncate back to the state before decomposition is complex;
             // for now we do a state reset. Structural cleanup of chain
@@ -3535,37 +3577,61 @@ impl Solver {
             let effective_obj = self.effective_objective();
             self.rc = ReducedCosts::new_with_ceiling(
                 &effective_obj,
-                self.constraints.len(),
+                self.matrix.num_constraints(),
                 self.objective_ceiling().map(from_r),
             );
         }
 
-        let cd = &mut self.constraints[internal_c.0 as usize];
-        cd.terms = terms.to_vec();
-        cd.rhs = rhs;
-        cd.is_equality = is_equality;
-
-        self.rebuild_matrix();
+        self.set_model_row(internal_c, terms, rhs, is_equality);
         self.warm_start_dirty = true;
         Ok(())
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
 
-    /// Rebuild the CSR from `self.constraints` (used after modify/decompose).
-    fn rebuild_matrix(&mut self) {
-        self.matrix = ConstraintMatrix::empty();
-        self.var_degree.iter_mut().for_each(|degree| *degree = 0);
-        for cd in &self.constraints {
-            self.matrix.push_row(&cd.terms, cd.rhs, cd.is_equality);
-            for &(var, coefficient) in &cd.terms {
-                if coefficient != 0 {
-                    self.var_degree[var.0 as usize] += 1;
-                }
+    /// Append an internal row to the matrix and count its variables'
+    /// occurrences.
+    fn push_model_row(
+        &mut self,
+        terms: &[(VarId, i64)],
+        rhs: i64,
+        is_equality: bool,
+    ) -> ConstraintId {
+        let id = ConstraintId(self.matrix.num_constraints() as u32);
+        self.matrix.push_row(terms, rhs, is_equality);
+        for &(var, coefficient) in terms {
+            if coefficient != 0 {
+                self.var_degree[var.0 as usize] += 1;
             }
         }
         self.csc_dirty = true;
+        id
+    }
+
+    /// Replace internal row `c` of the matrix (used by modify/decompose).
+    fn set_model_row(
+        &mut self,
+        c: ConstraintId,
+        terms: &[(VarId, i64)],
+        rhs: i64,
+        is_equality: bool,
+    ) {
+        replace_model_row(
+            &mut self.matrix,
+            &mut self.var_degree,
+            c,
+            terms,
+            rhs,
+            is_equality,
+        );
+        self.csc_dirty = true;
         self.model_edited_since_solve = true;
+    }
+
+    /// The row in `box_rows` of public ID `c`, if it has one.
+    fn box_row(&self, c: ConstraintId) -> Option<ConstraintId> {
+        let b = self.public_box_row[c.0 as usize];
+        (b != NO_BOX_ROW).then_some(ConstraintId(b))
     }
 
     fn ensure_unit_constraint(&mut self, var: VarId, value: bool) -> (ConstraintId, bool) {
@@ -3576,7 +3642,7 @@ impl Solver {
         let id = ConstraintId(self.public_to_internal_constraint.len() as u32);
         self.public_to_internal_constraint.push(None);
         self.public_unit_constraint.push(Some((var, value)));
-        self.public_box_constraint.push(None);
+        self.public_box_row.push(NO_BOX_ROW);
         self.unit_row_for_var[var.0 as usize][value_index] = Some(id);
         (id, true)
     }
@@ -3619,7 +3685,7 @@ impl Solver {
                 .collect();
             self.rc = ReducedCosts::new_with_ceiling(
                 effective_obj,
-                self.constraints.len(),
+                self.matrix.num_constraints(),
                 self.objective_ceiling().map(from_r),
             );
             // A failed dual warm-start reconstruction may discard row
@@ -3882,7 +3948,7 @@ impl Solver {
         let effective_obj = self.effective_objective();
         self.rc = ReducedCosts::new_with_ceiling(
             &effective_obj,
-            self.constraints.len(),
+            self.matrix.num_constraints(),
             self.objective_ceiling().map(from_r),
         );
     }
@@ -3909,12 +3975,9 @@ mod tests {
 
         let (order_vars, excess_vars) = s.decompose_slack(c0, 2).unwrap();
         let internal_c = s.public_to_internal_constraint[c0.0 as usize].unwrap();
-        let decomp = s.constraints[internal_c.0 as usize]
-            .decomposition
-            .as_ref()
-            .unwrap();
+        let decomp = &s.decompositions[&internal_c];
         let chain = decomp.chain_constraints[0];
-        let terms = &s.constraints[chain.0 as usize].terms;
+        let terms = &s.matrix.row(chain).collect::<Vec<_>>();
 
         assert_eq!(
             terms,
@@ -3946,10 +4009,7 @@ mod tests {
 
         let chain = s.decomposition_chain_multipliers(c0);
         let internal_c = s.public_to_internal_constraint[c0.0 as usize].unwrap();
-        let expected: Vec<_> = s.constraints[internal_c.0 as usize]
-            .decomposition
-            .as_ref()
-            .unwrap()
+        let expected: Vec<_> = s.decompositions[&internal_c]
             .chain_constraints
             .iter()
             .map(|&id| to_r(s.rc.rc_slack(id)))
@@ -3999,7 +4059,6 @@ mod tests {
         assert_eq!(s.public_to_internal_constraint.len(), num_public);
         // Only the kept model row: the `[0, 1]` domain is implicit, so the
         // recognized box rows leave nothing behind in the working matrix.
-        assert_eq!(s.constraints.len(), 1);
         assert_eq!(s.matrix.num_constraints(), 1);
         assert_eq!(s.num_constraints(), 1);
         assert_eq!(s.dual_multiplier(ConstraintId(1)), Rational::from(0));

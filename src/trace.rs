@@ -30,18 +30,28 @@ pub use tracing_impl::{
 /// `return`) leaves the trace's slice nesting balanced.
 pub struct SpanGuard {
     name: &'static str,
+    #[cfg(feature = "mem-profile")]
+    mem: Option<crate::memprof::Entry>,
 }
 
 impl SpanGuard {
     pub fn new(name: &'static str) -> Self {
         record_span_begin(name);
-        Self { name }
+        Self {
+            name,
+            #[cfg(feature = "mem-profile")]
+            mem: Some(crate::memprof::enter()),
+        }
     }
 }
 
 impl Drop for SpanGuard {
     fn drop(&mut self) {
         record_span_end(self.name);
+        #[cfg(feature = "mem-profile")]
+        if let Some(e) = self.mem.take() {
+            crate::memprof::exit(self.name, e);
+        }
     }
 }
 

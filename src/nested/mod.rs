@@ -642,6 +642,7 @@ impl NestedRows {
             &mut self.found,
             &mut stats,
         );
+        self.detector.release();
         self.stats.fixpoint_detections += 1;
         let g = self.num_gens;
         if self.gens.len() <= g {
@@ -1010,6 +1011,9 @@ impl PropagatorKind for NestedRows {
         self.index_heads();
         if self.limits.fixpoint_percent > 0 {
             self.detector.save_supports(&mut self.base);
+        }
+        self.detector.release();
+        if self.limits.fixpoint_percent > 0 {
             if let Some(fe) = &mut self.fixpoint_equiv {
                 fe.prepare_from(&self.base);
             }

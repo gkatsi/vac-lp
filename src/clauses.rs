@@ -185,6 +185,24 @@ enum State {
 }
 
 /// The family. See the module documentation.
+#[cfg(feature = "mem-profile")]
+impl WatchedClauses {
+    /// Heap bytes held (capacity) by the clause store and its watch lists.
+    pub fn heap_bytes(&self) -> usize {
+        use crate::memprof::vec_bytes;
+        vec_bytes(&self.owned)
+            + vec_bytes(&self.row)
+            + vec_bytes(&self.clause_of_row)
+            + vec_bytes(&self.released)
+            + vec_bytes(&self.start)
+            + vec_bytes(&self.lits)
+            + vec_bytes(&self.watches)
+            + self.watches.iter().map(vec_bytes).sum::<usize>()
+            + vec_bytes(&self.le_occ)
+            + self.le_occ.iter().map(vec_bytes).sum::<usize>()
+    }
+}
+
 #[derive(Default)]
 pub struct WatchedClauses {
     owned: Vec<bool>,

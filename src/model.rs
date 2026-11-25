@@ -5,7 +5,7 @@
 //! variables, and produces a `Model` containing the CSR/CSC indices.
 
 use crate::solver::MisuseError;
-use crate::sparse::{self, ConstraintEntry, ConstraintMatrix, VariableIndex};
+use crate::sparse::{self, ConstraintMatrix, VariableIndex};
 
 /// Identifier for a 0/1 variable. Indices are contiguous starting at 0.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -56,22 +56,26 @@ pub struct Model {
 /// b.add_constraint(&[(x, 1), (y, 1)], 1, false); // x + y >= 1
 /// let model = b.build();
 /// ```
-#[derive(Default)]
 pub struct ModelBuilder {
     obj: Vec<i64>,
-    constraints: Vec<ConstraintEntry>,
+    rows: ConstraintMatrix,
 }
 
-fn has_explicit_domain_row(entry: &ConstraintEntry) -> Option<(VarId, bool)> {
-    if entry.is_equality {
+impl Default for ModelBuilder {
+    fn default() -> Self {
+        Self {
+            obj: Vec::new(),
+            rows: ConstraintMatrix::empty(),
+        }
+    }
+}
+
+fn has_explicit_domain_row(rows: &ConstraintMatrix, c: ConstraintId) -> Option<(VarId, bool)> {
+    if rows.is_equality(c) || rows.row_len(c) != 1 {
         return None;
     }
-    let mut nonzero = entry.vars.iter().filter(|(_, c)| *c != 0);
-    let &(var, coeff) = nonzero.next()?;
-    if nonzero.next().is_some() {
-        return None;
-    }
-    match (coeff, entry.rhs) {
+    let (var, coeff) = rows.row_entry(c, 0)?;
+    match (coeff, rows.rhs(c)) {
         (1, 0) => Some((var, true)),
         (-1, -1) => Some((var, false)),
         _ => None,
@@ -113,12 +117,8 @@ impl ModelBuilder {
         is_equality: bool,
     ) -> Result<ConstraintId, MisuseError> {
         crate::solver::validate_row_terms(terms, self.obj.len() as u32)?;
-        let id = ConstraintId(self.constraints.len() as u32);
-        self.constraints.push(ConstraintEntry {
-            vars: terms.to_vec(),
-            rhs,
-            is_equality,
-        });
+        let id = ConstraintId(self.rows.num_constraints() as u32);
+        self.rows.push_row(terms, rhs, is_equality);
         Ok(id)
     }
 
@@ -129,11 +129,11 @@ impl ModelBuilder {
     /// they are available to propagation and dual reasoning.
     pub fn build(self) -> Model {
         let num_vars = self.obj.len();
-        let mut constraints = self.constraints;
+        let mut rows = self.rows;
         let mut has_lower = vec![false; num_vars];
         let mut has_upper = vec![false; num_vars];
-        for entry in &constraints {
-            if let Some((var, lower)) = has_explicit_domain_row(entry) {
+        for c in 0..rows.num_constraints() {
+            if let Some((var, lower)) = has_explicit_domain_row(&rows, ConstraintId(c as u32)) {
                 if lower {
                     has_lower[var.0 as usize] = true;
                 } else {
@@ -144,22 +144,17 @@ impl ModelBuilder {
         for idx in 0..num_vars {
             let var = VarId(idx as u32);
             if !has_lower[idx] {
-                constraints.push(ConstraintEntry {
-                    vars: vec![(var, 1)],
-                    rhs: 0,
-                    is_equality: false,
-                });
+                rows.push_row(&[(var, 1)], 0, false);
             }
             if !has_upper[idx] {
-                constraints.push(ConstraintEntry {
-                    vars: vec![(var, -1)],
-                    rhs: -1,
-                    is_equality: false,
-                });
+                rows.push_row(&[(var, -1)], -1, false);
             }
         }
-        let num_constraints = constraints.len();
-        let (matrix, var_index) = sparse::build(&constraints, num_vars);
+        drop((has_lower, has_upper));
+        rows.shrink_to_fit();
+        let num_constraints = rows.num_constraints();
+        let var_index = sparse::build_csc(&rows, num_vars);
+        let matrix = rows;
         Model {
             matrix,
             var_index,

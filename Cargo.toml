@@ -22,6 +22,10 @@ dyadic = []
 # Links HiGHS (static library in `$HIGHS_LIB_DIR`) for the Farkas oracle
 # (`--oracle-directions`). Experimental; off by default.
 highs = []
+# Heap accounting by trace region and named structure (`src/memprof.rs`),
+# printed to stderr at exit. Tooling: replaces the global allocator with a
+# counting one, so it stays out of every measured build.
+mem-profile = []
 
 [dependencies]
 flate2 = "1"

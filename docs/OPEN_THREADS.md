@@ -602,13 +602,27 @@ such failures, and check their proofs.
 - **What:** 9 MSE18 instances with ≥ 17 M clauses run out of memory at
   24 GB. D&W solves them in about 70 s.
 - **Cause:** the solver's own structures. Measured 2026-11-25 on 11 of them
-  at 128 GB: without nested-row detection the peaks are still 14–38 GB;
-  detection adds 2.5–7.3 GB (`NOTEBOOK.md`, "Nested-row detection: memory,
-  and a cheaper search"). The parser part is fixed.
-- **Next:** a per-structure breakdown after setup. Candidates: the original
-  matrix and its column index (`i64` coefficients, nearly all ±1, held twice),
-  the folded copy, the watched-clause store (a second copy of the clauses),
-  and the clone made for learning (`vac/mod.rs`).
+  at 128 GB with `--features mem-profile` (`NOTEBOOK.md`, "Where the memory
+  goes on the largest MaxSAT instances"): the row copy, the detection index
+  and the parser's copies are gone; peaks are now 13–33 GiB.
+- **Next:** the per-row arrays allocated when the root closure cache is set
+  up (up to 11.8 GiB on EA04; the folded matrix is 0.8 of it). Then the
+  original matrix and its column index (3.9 GiB on EA04; the proposals to
+  let propagators own their rows and to fold in place, see "Model edits that
+  keep deductions valid"), the watched clauses (2.5), the ID maps (1.3).
+
+### Model edits that keep deductions valid
+- **Status:** agreed direction, 2026-11-25; not started.
+- **What:** `decompose_slack` turns `Σ a x ≥ b` into `Σ a x − Σ o_k = b`
+  with `o_k ≥ 0`: every solution extends, so every deduction stays valid, yet
+  it clears the fixing ledger and drops learned rows because they cite the row
+  as it was. The old row is the new equality plus the bounds on the `o_k`, so
+  citations can be rewritten instead. `modify_constraint` can relax a row, so
+  the root closure can shrink between solves; restrict it to rows that imply
+  the old one, or remove it.
+- **Why:** with both, the root closure only grows across solves, and the
+  model can be folded in place (one matrix instead of the original and the
+  folded copy; see "Memory on very large MaxSAT instances").
 
 ### F∅IC does not end after a change, with literals
 - **Status:** seen 2026-11-18 on `integer-variables`, put off; not caused by
