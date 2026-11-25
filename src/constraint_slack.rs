@@ -49,6 +49,10 @@ pub struct ConstraintSlack {
     /// Static: largest absolute coefficient `max_j |a_{ij}|` in each row (0 if
     /// the row is empty). Gates the forcing scan.
     max_abs: Vec<i64>,
+    /// Whether the three `base_*` arrays are kept. A state that is only ever
+    /// restored from another ([`restore_from`](Self::restore_from)), never
+    /// reset to empty, does without them ([`new_without_base`](Self::new_without_base)).
+    keeps_base: bool,
     /// The empty-trail base state of `residual`, for O(num_constraints) reset.
     base_residual: Vec<i64>,
     /// The empty-trail base state of `lhs_max`.
@@ -69,6 +73,10 @@ impl ConstraintSlack {
     /// matrix. Callers that start from a non-empty trail should follow with
     /// [`rebuild_from_trail`](Self::rebuild_from_trail) or replay `on_fix`.
     pub fn new(matrix: &ConstraintMatrix) -> Self {
+        Self::build(matrix, true)
+    }
+
+    fn build(matrix: &ConstraintMatrix, keeps_base: bool) -> Self {
         let nc = matrix.num_constraints();
         let mut residual = vec![0i64; nc];
         let mut lhs_max = vec![0i64; nc];
@@ -95,16 +103,27 @@ impl ConstraintSlack {
             max_abs[i] = mabs;
         }
 
+        let base = |v: &Vec<i64>| if keeps_base { v.clone() } else { Vec::new() };
         Self {
-            base_residual: residual.clone(),
-            base_lhs_max: lhs_max.clone(),
-            base_lhs_min: lhs_min.clone(),
+            keeps_base,
+            base_residual: base(&residual),
+            base_lhs_max: base(&lhs_max),
+            base_lhs_min: base(&lhs_min),
             residual,
             lhs_max,
             lhs_min,
             max_abs,
             entries: 0,
         }
+    }
+
+    /// [`new`](Self::new) without the empty-trail base: such a state is set
+    /// only by [`restore_from`](Self::restore_from), by `on_fix` / `on_unfix`
+    /// and by [`recompute_static_from`](Self::recompute_static_from), and
+    /// cannot [`reset_to_empty`](Self::reset_to_empty). Saves three `i64` per
+    /// row.
+    pub fn new_without_base(matrix: &ConstraintMatrix) -> Self {
+        Self::build(matrix, false)
     }
 
     /// Recompute the static base (`base_residual`/`base_lhs_max`/`base_lhs_min`
@@ -150,12 +169,14 @@ impl ConstraintSlack {
             self.max_abs[i] = mabs;
         }
 
-        self.base_residual.clear();
-        self.base_residual.extend_from_slice(&self.residual);
-        self.base_lhs_max.clear();
-        self.base_lhs_max.extend_from_slice(&self.lhs_max);
-        self.base_lhs_min.clear();
-        self.base_lhs_min.extend_from_slice(&self.lhs_min);
+        if self.keeps_base {
+            self.base_residual.clear();
+            self.base_residual.extend_from_slice(&self.residual);
+            self.base_lhs_max.clear();
+            self.base_lhs_max.extend_from_slice(&self.lhs_max);
+            self.base_lhs_min.clear();
+            self.base_lhs_min.extend_from_slice(&self.lhs_min);
+        }
     }
 
     /// Track row `c` of `matrix`, the next one, with `value` giving the
@@ -184,9 +205,11 @@ impl ConstraintSlack {
                 None => live_min += a,
             }
         }
-        self.base_residual.push(rhs);
-        self.base_lhs_max.push(lmax);
-        self.base_lhs_min.push(lmin);
+        if self.keeps_base {
+            self.base_residual.push(rhs);
+            self.base_lhs_max.push(lmax);
+            self.base_lhs_min.push(lmin);
+        }
         self.max_abs.push(mabs);
         self.residual.push(residual);
         self.lhs_max.push(live_max);
@@ -248,6 +271,7 @@ impl ConstraintSlack {
 
     /// Reset every constraint to the empty-trail base state, O(num_constraints).
     pub fn reset_to_empty(&mut self) {
+        assert!(self.keeps_base, "a slack without its base cannot reset");
         self.residual.copy_from_slice(&self.base_residual);
         self.lhs_max.copy_from_slice(&self.base_lhs_max);
         self.lhs_min.copy_from_slice(&self.base_lhs_min);
