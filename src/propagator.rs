@@ -241,6 +241,17 @@ pub trait PropagatorKind {
     ) {
     }
 
+    /// A run of the θ schedule ended; the root closure is the one the
+    /// families last saw. Whether the family added rows no run has used.
+    fn run_ended(
+        &mut self,
+        _matrix: &ConstraintMatrix,
+        _root_trail: &Trail,
+        _ticks: &mut TickCounter,
+    ) -> bool {
+        false
+    }
+
     /// Add the family's counters to the solve's statistics.
     fn report(&self, _stats: &mut VacStats) {}
 
@@ -1251,6 +1262,20 @@ impl Propagators {
         for kind in &mut self.families.kinds {
             kind.direction_applied(dir, step);
         }
+    }
+
+    /// A run of the θ schedule ended. Whether a family added rows.
+    pub fn run_ended(
+        &mut self,
+        matrix: &ConstraintMatrix,
+        root_trail: &Trail,
+        ticks: &mut TickCounter,
+    ) -> bool {
+        let mut added = false;
+        for kind in &mut self.families.kinds {
+            added |= kind.run_ended(matrix, root_trail, ticks);
+        }
+        added
     }
 
     /// The root closure was first built, or grew.

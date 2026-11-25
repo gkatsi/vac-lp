@@ -175,6 +175,13 @@ impl RunControl {
         self.restart.is_some()
     }
 
+    /// Whether [`restart`](Self::restart) may start another run after the
+    /// one that just ended: restarts are on and the run was neither abandoned
+    /// nor stopped by the cap.
+    pub(super) fn may_restart(&self, stats: &VacStats) -> bool {
+        self.restart.is_some() && !matches!(stats.last_run_end, RunEnd::Abandoned | RunEnd::Capped)
+    }
+
     /// The first run starts here.
     pub(super) fn begin(&mut self, rc: &ReducedCosts, stats: &VacStats) {
         self.entry = to_r(rc.delta_zero());
@@ -286,10 +293,10 @@ impl RunControl {
         stats: &mut VacStats,
         order: &mut QueueOrder,
     ) -> bool {
-        let Some(r) = self
-            .restart
-            .filter(|_| !matches!(stats.last_run_end, RunEnd::Abandoned | RunEnd::Capped))
-        else {
+        if !self.may_restart(stats) {
+            return false;
+        }
+        let Some(r) = self.restart else {
             return false;
         };
         let min_gain = r.min_gain.unwrap_or(self.tolerance);

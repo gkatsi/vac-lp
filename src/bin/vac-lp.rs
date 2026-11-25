@@ -38,6 +38,8 @@
 //!   --no-table-bitsets     Test the supports of binary tables tuple by tuple
 //!   --no-theta-buckets     Read every column when theta is lowered
 //!   --no-nested-rows       Do not propagate rows derived from nested supports
+//!   --nested-defer         Experimental: detect nested rows at the root at the end
+//!                          of the first run, not before F∅IC
 //!   --count-near-nesting   Also count row pairs one or two literals short of nesting
 //!   --near-nesting <m>     Also derive rows from pairs up to m literals short of nesting
 //!   --merge-equivalent     Also merge rows modulo the equivalences of exact two-literal rows
@@ -868,6 +870,11 @@ fn main() {
             "--count-near-nesting" => {
                 if let Some(limits) = nested_rows.as_mut() {
                     limits.count_near = true;
+                }
+            }
+            "--nested-defer" => {
+                if let Some(limits) = nested_rows.as_mut() {
+                    limits.defer_root = true;
                 }
             }
             "--near-nesting" => {
@@ -2468,11 +2475,12 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         format!("\"perturb_averages\":{}", ctx.stats.perturb_averages),
         format!("\"level_perturbations\":{}", ctx.stats.level_perturbations),
         format!("\"restarts\":{}", ctx.stats.restarts),
+        format!("\"earned_runs\":{}", ctx.stats.earned_runs),
         format!("\"abandoned_restarts\":{}", ctx.stats.abandoned_restarts),
         format!("\"restart_capped\":{}", ctx.stats.restart_capped),
         format!("\"last_run_end\":\"{}\"", ctx.stats.last_run_end.as_str()),
         format!(
-            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{},\"fixpoint_detections\":{},\"fixpoint_productive\":{},\"fixpoint_capped\":{},\"fixpoint_skipped\":{},\"fixpoint_stalled\":{},\"fixpoint_rows\":{},\"fixpoint_reductions\":{},\"fixpoint_removed\":{},\"fixpoint_unused\":{},\"fixpoint_kept\":{},\"fixpoint_equiv_rows\":{},\"fixpoint_equiv_failed\":{},\"fixpoint_forcings\":{},\"fixpoint_conflicts\":{},\"fixpoint_ticks\":{},\"equiv_short_rows\":{},\"equiv_rebuilds\":{},\"equiv_classes\":{},\"equiv_rows\":{},\"equiv_contradictions\":{},\"equiv_forcings\":{},\"equiv_conflicts\":{}}}",
+            "\"nested\":{{\"pairs\":{},\"rows\":{},\"heads\":{},\"detections\":{},\"skipped_detections\":{},\"budget_exhausted\":{},\"near_one\":{},\"near_two\":{},\"near_pairs\":{},\"near_budget_exhausted\":{},\"forcings\":{},\"conflicts\":{},\"fixpoint_detections\":{},\"fixpoint_productive\":{},\"fixpoint_capped\":{},\"fixpoint_skipped\":{},\"fixpoint_stalled\":{},\"fixpoint_rows\":{},\"fixpoint_reductions\":{},\"fixpoint_removed\":{},\"fixpoint_unused\":{},\"fixpoint_kept\":{},\"fixpoint_equiv_rows\":{},\"fixpoint_equiv_failed\":{},\"fixpoint_forcings\":{},\"fixpoint_conflicts\":{},\"fixpoint_ticks\":{},\"root_ticks\":{},\"equiv_short_rows\":{},\"equiv_rebuilds\":{},\"equiv_classes\":{},\"equiv_rows\":{},\"equiv_contradictions\":{},\"equiv_forcings\":{},\"equiv_conflicts\":{}}}",
             ctx.stats.nested.pairs,
             ctx.stats.nested.combinations,
             ctx.stats.nested.heads,
@@ -2500,6 +2508,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
             ctx.stats.nested.fixpoint_forcings,
             ctx.stats.nested.fixpoint_conflicts,
             ctx.stats.nested.fixpoint_ticks,
+            ctx.stats.nested.root_ticks,
             ctx.stats.nested.equiv_short_rows,
             ctx.stats.nested.equiv_rebuilds,
             ctx.stats.nested.equiv_classes,

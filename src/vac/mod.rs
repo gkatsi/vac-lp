@@ -256,6 +256,9 @@ pub struct VacStats {
     pub level_perturbations: u64,
     /// Times the theta schedule was rerun from its initial level.
     pub restarts: u64,
+    /// Runs earned by rows a propagator family added at a run's end, where
+    /// the solve would otherwise have ended (`DetectLimits::defer_root`).
+    pub earned_runs: u64,
     /// Restarted runs abandoned for using their tick budget without raising
     /// the bound. At most one per solve.
     pub abandoned_restarts: u64,
@@ -939,6 +942,11 @@ pub fn vac_with_stats(
         match root_cache.prepare_pass(problem, rc, ticks, rc_fixed, &mut crisp_set, groups) {
             Ok(root_len) => {
                 groups.root_closure_changed(problem.matrix, &root_cache.root_trail, ticks);
+                // Without restarts no run follows the first, so a detection
+                // held for its end (`DetectLimits::defer_root`) runs now.
+                if !runs.restarts() {
+                    groups.run_ended(problem.matrix, &root_cache.root_trail, ticks);
+                }
                 Some(root_len)
             }
             // Conflict returns skip the tail that hands `bc_log` to the certificate
@@ -2480,6 +2488,11 @@ pub fn vac_with_stats(
                 }
             }
         }
+        // Work held for a run's end is done only if another run may use it.
+        // Rows it adds serve the runs that follow anyway; if none would, they
+        // earn one of their own, after the stall oracle and the perturbations.
+        let rows_added = runs.may_restart(stats)
+            && groups.run_ended(problem.matrix, &root_cache.root_trail, ticks);
         if runs.restart(rc, ticks, stats, &mut order) {
             theta = initial_theta(nv, rc, &crisp_set);
             rc.reset_rounding_zero_flags();
@@ -2676,6 +2689,18 @@ pub fn vac_with_stats(
                 root_cache.wake_all_rows();
                 continue 'run;
             }
+        }
+        if rows_added {
+            stats.earned_runs += 1;
+            runs.begin_after_move(rc, ticks, stats);
+            theta = initial_theta(nv, rc, &crisp_set);
+            rc.reset_rounding_zero_flags();
+            rc.reset_blocked_constraint_flags();
+            reblock_chains = true;
+            root_cache.clear_le_suppression();
+            root_cache.invalidate_virtual_base();
+            root_cache.wake_all_rows();
+            continue 'run;
         }
         break;
     }

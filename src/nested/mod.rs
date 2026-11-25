@@ -111,6 +111,9 @@ pub struct NestedStats {
     pub fixpoint_forcings: u64,
     pub fixpoint_conflicts: u64,
     pub fixpoint_ticks: u64,
+    /// Ticks used by the detections at the root (each time the root closure
+    /// grows), the index of heads included.
+    pub root_ticks: u64,
     pub fixpoint_capped: u64,
     pub fixpoint_skipped: u64,
     pub fixpoint_stalled: u64,
@@ -157,6 +160,7 @@ impl NestedStats {
         self.fixpoint_forcings += other.fixpoint_forcings;
         self.fixpoint_conflicts += other.fixpoint_conflicts;
         self.fixpoint_ticks += other.fixpoint_ticks;
+        self.root_ticks += other.root_ticks;
         self.fixpoint_capped += other.fixpoint_capped;
         self.fixpoint_skipped += other.fixpoint_skipped;
         self.fixpoint_stalled += other.fixpoint_stalled;
@@ -203,6 +207,10 @@ pub struct NestedRows {
     notified: u64,
     /// Ticks spent in detection this solve.
     detect_ticks: u64,
+    /// With [`DetectLimits::defer_root`]: a root detection is waiting for the
+    /// end of the first run, and whether it has come.
+    root_pending: bool,
+    root_released: bool,
     stats: NestedStats,
     /// Detection at fixpoints ([`DetectLimits::fixpoint_percent`]): the rows
     /// read through the root closure, the keys of the combinations found at
@@ -335,6 +343,8 @@ impl NestedRows {
             forced: Vec::new(),
             notified: 0,
             detect_ticks: 0,
+            root_pending: false,
+            root_released: false,
             stats: NestedStats::default(),
             base: Supports::default(),
             root_keys: HashSet::new(),
@@ -951,12 +961,30 @@ impl PropagatorKind for NestedRows {
         }
     }
 
+    fn run_ended(
+        &mut self,
+        matrix: &ConstraintMatrix,
+        root_trail: &Trail,
+        ticks: &mut TickCounter,
+    ) -> bool {
+        if !std::mem::take(&mut self.root_pending) {
+            return false;
+        }
+        self.root_released = true;
+        self.root_closure_changed(matrix, root_trail, ticks);
+        !self.rows.is_empty()
+    }
+
     fn root_closure_changed(
         &mut self,
         matrix: &ConstraintMatrix,
         root_trail: &Trail,
         ticks: &mut TickCounter,
     ) {
+        if self.limits.defer_root && !self.root_released {
+            self.root_pending = true;
+            return;
+        }
         if let Some(equiv) = &mut self.equiv {
             equiv.prepare(matrix, ticks, &mut self.stats);
         }
@@ -1004,8 +1032,9 @@ impl PropagatorKind for NestedRows {
             "nested_index_heads",
             items = entries
         );
+        stats.root_ticks = ticks.elapsed() - start;
         self.stats.add(&stats);
-        self.detect_ticks += ticks.elapsed() - start;
+        self.detect_ticks += stats.root_ticks;
     }
 
     fn report(&self, stats: &mut VacStats) {

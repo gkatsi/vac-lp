@@ -91,6 +91,21 @@ pub struct DetectLimits {
     /// has used at most this percentage of the solve's ticks. The first
     /// detection always runs.
     pub redetect_percent: u64,
+    /// Detect at the root only once the first run of the θ schedule ends,
+    /// and only if another run may follow, instead of before F∅IC. The rows
+    /// serve the runs that follow anyway; only when the solve would end
+    /// there, after the stall oracle and the perturbations, do they earn a
+    /// run of their own. The bound starts to move without paying for
+    /// detection first, and a solve that ends within its first run never
+    /// pays for it.
+    ///
+    /// *Experimental*, off by default (`--nested-defer`). docs/NOTEBOOK.md,
+    /// "Nested-row detection at the root: its cost, and deferring it": root
+    /// detection is a median 22–27 % of the ticks on PB25 and MSE24, and
+    /// deferring it reaches a share of the gap in 0.31–0.46 of the time, but
+    /// loses the bound where the rows force only in the first run. The
+    /// default is to be settled by the final ablation runs.
+    pub defer_root: bool,
     /// Also merge rows modulo the equivalences that exact two-literal rows
     /// state (docs/ALGORITHM.md §7.7).
     ///
@@ -124,6 +139,7 @@ impl Default for DetectLimits {
             fixpoint_cap: 100,
             fixpoint_cap_growth: 15,
             redetect_percent: 1,
+            defer_root: false,
             merge_equivalent: false,
             fixpoint_equivalent: false,
         }

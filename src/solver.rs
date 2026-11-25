@@ -439,6 +439,8 @@ pub struct SolveStats {
     pub restarts: u64,
     /// Restarted runs abandoned for using their tick budget without raising
     /// the bound.
+    /// Runs earned by rows found at a run's end (see `VacStats`).
+    pub earned_runs: u64,
     pub abandoned_restarts: u64,
     /// Whether the restarts ended at [`RestartOptions::max_ratio`].
     pub restart_capped: bool,
@@ -1853,6 +1855,7 @@ impl Solver {
             perturb_averages: vac_stats.perturb_averages,
             level_perturbations: vac_stats.level_perturbations,
             restarts: vac_stats.restarts,
+            earned_runs: vac_stats.earned_runs,
             abandoned_restarts: vac_stats.abandoned_restarts,
             restart_capped: vac_stats.restart_capped,
             last_run_end: vac_stats.last_run_end,

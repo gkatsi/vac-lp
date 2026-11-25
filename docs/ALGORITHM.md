@@ -1124,8 +1124,13 @@ row forces alone. With `S` a tight `Σ_{j=1}^{12} x_j = 3` and `T` the row
 is a *derived row*. They form one propagator family (§7.4) that owns no rows.
 
 **Detection** (`nested::detect`) runs once the root closure is known, and again
-whenever it grows. Each row's literal support gets a 128-bit signature, one
-hashed bit per literal. Each literal has a column of `(signature, row)` pairs
+whenever it grows. With `--nested-defer` (experimental) the first detection
+waits for the end of the first run of the θ schedule, if another run may
+follow (restarts: §7.4): the rows serve the runs that follow anyway, and earn
+one more run only when the solve would end there, after the stall oracle and
+the perturbations. The bound then moves before detection is paid for, but
+rows that would force only in the first run never do. Each row's literal
+support gets a 128-bit signature, one hashed bit per literal. Each literal has a column of `(signature, row)` pairs
 sorted by signature. For a row `T`, the column of its rarest literal is
 scanned. A row whose signature lacks a bit of `T`'s is skipped, and the rest
 are checked exactly. The search stops at a work limit proportional to the

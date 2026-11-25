@@ -336,6 +336,22 @@ Other queues, not repeated here:
 - **Evidence:** `NOTEBOOK.md`, "Rows derived from nested supports";
   `BOUND_QUALITY.md` §7.
 
+### Nested-row detection: when (a default for the paper's ablations)
+- **Status:** root detection costs a median 22–27 % of the ticks on PB25 and
+  MSE24. `--nested-defer` (experimental, off) holds it until the first run
+  ends and reaches any share of the gap 2.5–3× sooner in every mode, with the
+  final runtime at or below plain's; but where the rows force only in the
+  first run it ends where no nested rows end (spot5 1405/1407.log under
+  `--learn-lsq`, −10 %; pb06-30-30-4.5 under the HiGHS oracle, 3.17 → 1.50).
+  `NOTEBOOK.md`, "Nested-row detection at the root: its cost, and deferring
+  it".
+- **Decide:** in the final ablation runs. Version 3 (an earned run only where
+  the solve would end) has not had a cluster run; run it with them.
+- **Also open:** `--learn-lsq` mostly stops on its 20-stall cap, the oracle's
+  tick budget or the 100-pass limit of a least-squares call, not the tick
+  budget; the last two stop the stall ladder before its low rungs, where a
+  bound below the LP optimum (PB15eval-sep5.5) must have a direction.
+
 ### Clique rows
 - **Status:** the prototype works; nothing is in the solver yet.
 - **Prototype:** `experiments/2026-10-directions/cliques/`; NOTEBOOK

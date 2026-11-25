@@ -348,9 +348,13 @@ slow starts, so the shares are not corpus averages) show where it goes:
   `nested_search` 1.03 s), and it found no pair on three of the four. Over the
   whole run (plain, 923 instances) it forces anything on 45: 537 find no pair,
   341 find pairs that never force, 81 exhaust the budget (NOTEBOOK.md, "SRMP,
-  read for F∅IC; how often nested-row detection pays"). Options, in order:
-  detection on demand (at the first θ level that gains nothing, not before
-  the first pass; check bounds on the 45); a slack pre-test on heads before
+  read for F∅IC; how often nested-row detection pays"). Across PB25 and MSE24
+  it is a median 26–27 % of the ticks. Detection at the end of the first run
+  (`--nested-defer`, experimental) reaches a share of the gap in 0.32–0.42 of
+  the time with the final bounds kept (NOTEBOOK.md, "Nested-row detection at
+  the root: its cost, and deferring it"), in every mode; but where the rows
+  force only in the first run it equals no nested rows. Off by default; the
+  final ablation runs decide. Untried: a slack pre-test on heads before
   indexing (a derived row forces only if `S` is nearly tight over what `T`
   leaves out; count how many of the 341 it skips); a budget sized from the
   first pass's ticks.
