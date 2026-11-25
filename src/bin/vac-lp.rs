@@ -70,6 +70,10 @@
 //!   --fixpoint-cap-growth <n>  Raise that cap by n at each reduction (default 15)
 //!   --pure-lp              Solve the raw LP relaxation: no rc-fixing, no BC-forcing
 //!   --fold-min <N>         Constraint-fold geometric floor (0 = disable fold; default: 64)
+//!   --foic-rounds <N>      Experimental: at most N rounds of F∅IC per call (1 = every row
+//!                          once, 0 = none; default: to its fixpoint)
+//!   --no-foic-skip-costless  Ablation: F∅IC also solves rows whose columns all have
+//!                          zero reduced cost (by default skipped: they cannot gain)
 //!   --verify-dual          Verify the dual after every iteration (needs --pure-lp)
 //!   --test-columns <n>     Test: add up to n slack-threshold columns during the run (cut modes)
 //!   --no-verify-dual       Disable dual verification (default)
@@ -708,6 +712,7 @@ fn main() {
     // (`--oracle-*`, `--learn-lsq`; labels in `OracleOptions`).
     let mut oracle = vac_lp::vac::OracleOptions::default();
     let mut perturb_tries: u32 = 0;
+    let mut foic_opts = vac_lp::vac::FoicOptions::default();
     let mut perturb_mode = vac_lp::vac::PerturbMode::Random;
     let mut perturb_loss_ppm: u32 = 1000;
     let mut perturb_grid: u32 = 10;
@@ -994,6 +999,17 @@ fn main() {
             }
             "--no-queue-vary-on-stall" => {
                 queue_vary_on_stall = false;
+            }
+            "--foic-rounds" => {
+                i += 1;
+                let Some(n) = args.get(i).and_then(|a| a.parse::<u32>().ok()) else {
+                    eprintln!("error: --foic-rounds requires a non-negative integer");
+                    process::exit(1);
+                };
+                foic_opts.max_rounds = Some(n);
+            }
+            "--no-foic-skip-costless" => {
+                foic_opts.skip_costless = false;
             }
             "--perturb-on-stall"
             | "--perturb-loss-ppm"
@@ -1833,6 +1849,7 @@ fn main() {
         process::exit(1);
     }
     solver.set_oracle(oracle);
+    solver.set_foic(foic_opts);
     solver.set_perturb((perturb_tries > 0 || perturb_level.is_some()).then_some(
         vac_lp::vac::PerturbOptions {
             tries: perturb_tries,
@@ -1962,6 +1979,7 @@ fn main() {
             iter_num += 1;
             let phase = match info.phase {
                 IterPhase::Foic => "f0ic",
+                IterPhase::FoicStep => "frow",
                 IterPhase::VacStep => "step",
                 IterPhase::Vac => "vac ",
             };

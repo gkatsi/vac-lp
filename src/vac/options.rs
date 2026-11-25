@@ -336,6 +336,48 @@ pub struct LoopOptions {
     pub fold_min: usize,
     pub schedule: ScheduleOptions,
     pub oracle: OracleOptions,
+    pub foic: FoicOptions,
+}
+
+/// How far F∅IC, the row-by-row ascent before the main loop, is run
+/// (docs/OPEN_THREADS.md, "F∅IC: a cheap start, not a solver").
+///
+/// The default runs it to its fixpoint and skips the rows that cannot gain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoicOptions {
+    /// Rounds per F∅IC call; `None` runs to the fixpoint. The first round
+    /// visits every row once, each later one the rows a step of the round
+    /// before woke; in the last round a step wakes nothing. 0 skips F∅IC.
+    /// The calls after the root closure (rows woken by new fixings) get the
+    /// same number of rounds each.
+    ///
+    /// *Experimental*: `--foic-rounds N`.
+    pub max_rounds: Option<u32>,
+    /// Skip, without a knapsack, a row on which every column has zero
+    /// reduced cost and whose multiplier cannot be lowered (an equality, or
+    /// a zero slack reduced cost): its best step gains nothing. F∅IC's result
+    /// is unchanged; it saves the knapsack (9–13 % sooner to a share of the
+    /// gap on PB25, MSE24 and GeomSurf-7: docs/NOTEBOOK.md, "F∅IC rounds and
+    /// rows that cannot gain").
+    ///
+    /// On by default. *Ablation*: `--no-foic-skip-costless`.
+    pub skip_costless: bool,
+}
+
+impl Default for FoicOptions {
+    fn default() -> Self {
+        Self {
+            max_rounds: None,
+            skip_costless: true,
+        }
+    }
+}
+
+impl FoicOptions {
+    /// Whether a step in round `round` (from 1) may wake rows for the next.
+    pub fn wakes_after(&self, round: u32) -> bool {
+        self.max_rounds.is_none_or(|m| round < m)
+    }
 }
 
 /// Directions from a feasibility LP at a theta level's fixpoint
@@ -446,6 +488,7 @@ impl Default for LoopOptions {
             fold_min: DEFAULT_FOLD_MIN,
             schedule: ScheduleOptions::default(),
             oracle: OracleOptions::default(),
+            foic: FoicOptions::default(),
         }
     }
 }

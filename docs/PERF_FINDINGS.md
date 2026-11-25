@@ -356,9 +356,11 @@ slow starts, so the shares are not corpus averages) show where it goes:
   first pass's ticks.
 - **The first F∅IC pass, 22%**, adding little or nothing on these clause-heavy
   instances, where one row alone seldom raises the bound (3.5 M row visits, each
-  with a knapsack call). Options: visit only rows touching a column with a
-  nonzero cost, or end the pass early when a prefix gains nothing. Ending F∅IC
-  in general is OPEN_THREADS.md, "F∅IC: a cheap start, not a solver".
+  with a knapsack call). Skipping rows whose columns all have zero reduced
+  cost is the default since 2026-11-25 (9–13 % sooner to a share of the gap
+  on PB25, MSE24 and GeomSurf-7; NOTEBOOK.md, "F∅IC rounds and rows that
+  cannot gain"). Ending the pass early when a prefix gains nothing is
+  untried.
 - **An uncharged `vac` self region, 10% (0.45 s on one trace)**: `vac-calibrate`
   flags it UNBILLED, so the tick budget does not see it. Find the work and give
   it a charge point.

@@ -267,7 +267,10 @@ its own dual improvements (§7.4; for tables, directional arc consistency,
 §7.5). The solver then applies single-constraint dual improvements in the style
 of F∅IC:
 
-- each constraint's continuous knapsack relaxation is solved
+- each constraint's continuous knapsack relaxation is solved, except on a row
+  whose free columns all have zero reduced cost and whose multiplier cannot be
+  lowered (an equality, or a zero slack reduced cost): there the row's dual is
+  `t·R − max(t, 0)·W` with `0 ≤ R ≤ W` for a feasible row, and no step gains
 - when an improving EPT exists, the dual is updated and the lower bound rises
 - each row is an instance on the propagation queue, at a level above every
   propagating family; every row is scheduled once, in `ConstraintId` order

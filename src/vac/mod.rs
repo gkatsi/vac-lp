@@ -52,13 +52,14 @@ use crate::ticks::{
         BUCKET_READ_ALPHA, BUCKET_RELIST_ALPHA, CUT_ADD_ROW_ALPHA, DUAL_STEP_ALPHA,
         ENQUEUE_SCAN_ALPHA, ENQUEUE_WITNESS_ALPHA, ENQUEUE_WORD_ALPHA, F0IC_CONSTRAINT_BETA,
         F0IC_WAKE_ALPHA, FIX_COLUMN_ALPHA, FOLD_ALPHA, FOLD_BETA, GROW_COLUMN_ALPHA,
-        LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA, LE_ALLOWANCE_PATCH_BETA,
-        LE_ALLOWANCE_SCAN_ALPHA, PERTURB_AVERAGE_ALPHA, PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA,
-        PERTURB_SCAN_ALPHA, QUEUE_SHUFFLE_ALPHA, QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA,
-        RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA, RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA,
-        REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA, ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA,
-        SEEDED_ROW_SCAN_ALPHA, SLACK_LITERAL_FORM_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA,
-        TRAIL_POP_ALPHA, VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
+        KNAPSACK_INERT_ALPHA, LE_ALLOWANCE_EVAL_ALPHA, LE_ALLOWANCE_PATCH_ALPHA,
+        LE_ALLOWANCE_PATCH_BETA, LE_ALLOWANCE_SCAN_ALPHA, PERTURB_AVERAGE_ALPHA,
+        PERTURB_KEEP_ALPHA, PERTURB_ROW_ALPHA, PERTURB_SCAN_ALPHA, QUEUE_SHUFFLE_ALPHA,
+        QUIET_WAKE_ALPHA, RC_FIX_COLUMN_ALPHA, RC_FIX_FULL_ALPHA, RC_FIX_GATE_ALPHA,
+        RC_FIX_GATE_BETA, REPLAY_ALPHA, REPLAY_BETA, REPLAY_COLLECT_ALPHA, ROOT_RANGE_ALPHA,
+        ROOT_RANGE_PATCH_ALPHA, SEED_ROW_COUNT_ALPHA, SEEDED_ROW_SCAN_ALPHA,
+        SLACK_LITERAL_FORM_ALPHA, SLACK_RESTORE_ALPHA, THETA_SCAN_ALPHA, TRAIL_POP_ALPHA,
+        VSEED_APPLY_ALPHA, VSEED_EVAL_ALPHA, VSEED_PATCH_ALPHA, VSEED_SORT_ALPHA,
     },
 };
 use crate::trail::{Entry, PropagationKind, Reason, Trail};
@@ -103,6 +104,12 @@ use verify::*;
 pub enum VacEvent {
     /// An F∅IC pass completed and improved the bound.
     Foic {
+        bound: Rational,
+        ticks: u64,
+        num_fixed: usize,
+    },
+    /// An F∅IC step on one row raised the bound.
+    FoicStep {
         bound: Rational,
         ticks: u64,
         num_fixed: usize,
@@ -805,6 +812,7 @@ pub fn vac_with_stats(
         fold_min,
         schedule,
         oracle: oracle_opts,
+        foic: foic_opts,
     } = opts;
     // Exact tracking of what rounding takes off the bound, for the checks.
     rc.set_track_bound_loss(verify_dual_each_iteration);
@@ -1070,6 +1078,7 @@ pub fn vac_with_stats(
         &mut queue,
         true,
         tolerance,
+        foic_opts,
         stats,
         cert,
     );
@@ -1121,6 +1130,7 @@ pub fn vac_with_stats(
             &mut queue,
             false,
             tolerance,
+            foic_opts,
             stats,
             cert,
         );
@@ -3042,6 +3052,7 @@ mod tests {
                 &mut Vec::new(),
                 &mut Vec::new(),
                 &mut KnapsackBuffers::default(),
+                false,
             )
         });
 

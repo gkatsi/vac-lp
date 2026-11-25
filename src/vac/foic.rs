@@ -52,6 +52,7 @@ pub fn foic(
         &mut queue,
         true,
         DEFAULT_TOLERANCE,
+        FoicOptions::default(),
         &mut VacStats::default(),
         &mut CertLog::new(false),
     );
@@ -92,11 +93,12 @@ pub fn foic_with_stats(
     queue: &mut PropQueue,
     schedule_all: bool,
     tolerance: Rational,
+    opts: FoicOptions,
     stats: &mut VacStats,
     cert: &mut CertLog,
 ) {
     crate::trace_scope!("foic_pass");
-    if ticks.budget_exceeded() {
+    if ticks.budget_exceeded() || opts.max_rounds == Some(0) {
         return;
     }
     if schedule_all {
@@ -105,6 +107,7 @@ pub fn foic_with_stats(
         }
     }
     let mut round_left = queue.len();
+    let mut round = 1u32;
     let mut improved = false;
     let mut vars = Vec::new();
     let mut knapsack_buffers = KnapsackBuffers::default();
@@ -124,6 +127,7 @@ pub fn foic_with_stats(
             rc_fixed,
             &mut vars,
             &mut knapsack_buffers,
+            opts.skip_costless,
         ) {
             improved = true;
             // `rc` is a consistent dual here: this constraint's δ_∅/slacks are
@@ -133,11 +137,16 @@ pub fn foic_with_stats(
             if exceeds_box(rc, objective_box) {
                 return;
             }
+            on_event(VacEvent::FoicStep {
+                bound: to_r(rc.delta_zero()),
+                ticks: ticks.elapsed(),
+                num_fixed: rc_fixed.len(),
+            });
             // An unrepresentable gain counts as real progress, as in
             // `step_gain_is_negligible`.
             let moved = checked_add_wide(to_r(rc.delta_zero()), -to_r(entry))
                 .is_none_or(|gain| gain > tolerance);
-            if moved {
+            if moved && opts.wakes_after(round) {
                 let mut visited = 0u64;
                 for (j, _) in matrix.row(c_id) {
                     if crisp_set.get(j.0 as usize).copied().flatten().is_some() {
@@ -196,6 +205,7 @@ pub fn foic_with_stats(
             return;
         }
         round_left = queue.len();
+        round += 1;
     }
 }
 
@@ -292,6 +302,7 @@ pub(super) fn foic_row(
     rc_fixed: &mut Vec<(VarId, bool)>,
     vars: &mut Vec<KnapsackVar>,
     knapsack_buffers: &mut KnapsackBuffers,
+    skip_costless: bool,
 ) -> bool {
     // A row whose step was rejected as not representable stays blocked
     // until the next theta decrease. Rebuilding its knapsack would only
@@ -307,15 +318,14 @@ pub(super) fn foic_row(
     // constant, so we subtract that from the residual instead.
     let mut residual = ActiveScalar::from(matrix.rhs(c_id));
     vars.clear();
+    let mut costless = true;
     for (j, a_j) in matrix.row(c_id) {
         if let Some(v) = crisp_set.get(j.0 as usize).copied().flatten() {
             residual -= ActiveScalar::from(a_j) * ActiveScalar::from(v as i64);
         } else {
-            vars.push(KnapsackVar {
-                id: j,
-                a_j,
-                c_j: rc.knapsack_cost(j),
-            });
+            let c_j = rc.knapsack_cost(j);
+            costless &= c_j == <ActiveScalar as Scalar>::zero();
+            vars.push(KnapsackVar { id: j, a_j, c_j });
         }
     }
 
@@ -325,6 +335,19 @@ pub(super) fn foic_row(
     } else {
         Some(rc.rc_slack(c_id))
     };
+
+    // With every cost zero the row's dual is `t·R − max(t, 0)·W` over the
+    // free columns' weight `W` (after complementing), and a feasible row has
+    // `0 ≤ R ≤ W`: no step `t ≥ 0` gains. Only lowering a positive
+    // multiplier on a row with `R < 0` could, so such rows are kept.
+    if skip_costless
+        && costless
+        && rc_slack_opt.is_none_or(|s| s == <ActiveScalar as Scalar>::zero())
+    {
+        let n = vars.len() as u64;
+        charge_span!(ticks, KNAPSACK_INERT_ALPHA * n, "f0ic_costless", items = n);
+        return false;
+    }
 
     let step = solve_knapsack_with_buffers(vars, rc_slack_opt, residual, ticks, knapsack_buffers);
     crate::flat_probe::count(crate::flat_probe::last_knapsack());

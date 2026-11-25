@@ -333,6 +333,8 @@ fn rzero() -> Rational {
 pub enum IterPhase {
     /// F∅IC preprocessing pass.
     Foic,
+    /// F∅IC step on one row, within a pass.
+    FoicStep,
     /// EPT step applied inside the VAC inner loop.
     VacStep,
     /// VAC outer theta-level pass completed.
@@ -715,6 +717,8 @@ pub struct Solver {
     restart: Option<RestartOptions>,
     /// Off by default; see [`set_perturb`](Self::set_perturb).
     perturb: Option<crate::vac::PerturbOptions>,
+    /// See [`set_foic`](Self::set_foic).
+    foic: crate::vac::FoicOptions,
     /// Whether to collect per-fixing dual certificates during `solve()` for
     /// export. Independent of `verify_dual_each_iteration`: collection is cheap
     /// (a multiplier snapshot per fixing event), the per-iteration verify is not.
@@ -887,6 +891,7 @@ impl Solver {
             theta_buckets: true,
             restart: DEFAULT_RESTART,
             perturb: None,
+            foic: crate::vac::FoicOptions::default(),
             collect_certificate: false,
             certificate_complete: false,
             certificate_gap: false,
@@ -1020,6 +1025,7 @@ impl Solver {
             theta_buckets: true,
             restart: DEFAULT_RESTART,
             perturb: None,
+            foic: crate::vac::FoicOptions::default(),
             collect_certificate: false,
             certificate_complete: false,
             certificate_gap: false,
@@ -1725,6 +1731,11 @@ impl Solver {
                         ticks: t,
                         num_fixed,
                     } => (IterPhase::Foic, bound, rzero(), t, num_fixed),
+                    VacEvent::FoicStep {
+                        bound,
+                        ticks: t,
+                        num_fixed,
+                    } => (IterPhase::FoicStep, bound, rzero(), t, num_fixed),
                     VacEvent::Step {
                         bound,
                         theta,
@@ -1786,6 +1797,7 @@ impl Solver {
                     perturb: self.perturb,
                 },
                 oracle: self.oracle,
+                foic: self.foic,
             },
             &mut vac_stats,
             &mut cert,
@@ -2769,6 +2781,13 @@ impl Solver {
     /// dual solution reached. Needs restarts. Off by default.
     pub fn set_perturb(&mut self, perturb: Option<crate::vac::PerturbOptions>) {
         self.perturb = perturb;
+    }
+
+    /// How far F∅IC runs before the main loop ([`crate::vac::FoicOptions`]).
+    /// *Experimental*; the default runs it to its fixpoint. Not recorded in
+    /// an API trace.
+    pub fn set_foic(&mut self, foic: crate::vac::FoicOptions) {
+        self.foic = foic;
     }
 
     /// The restart policy in force.

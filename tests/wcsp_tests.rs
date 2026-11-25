@@ -609,7 +609,7 @@ fn foic_bound(text: &str, tables: bool) -> Rational {
     let mut bound = Rational::from(0);
     let mut in_foic = true;
     solver.solve_verbose(|info| {
-        if in_foic && matches!(info.phase, IterPhase::Foic) {
+        if in_foic && matches!(info.phase, IterPhase::Foic | IterPhase::FoicStep) {
             bound = info.bound;
         } else {
             in_foic = false;

@@ -316,25 +316,17 @@ Other queues, not repeated here:
   wall time on PB25 + MSE24 and evalgm.
 
 ### F∅IC: a cheap start, not a solver
-- **Status:** idea, 2026-11-23. F∅IC was meant as a quick gain before VAC
-  (like EDAC in toulbar2), but it is coordinate ascent to its own fixpoint
-  (35 passes on IS17, 9·10^8 ticks on #11166).
-- **Options:** (a) simplify: one or two passes, or until the controller above
-  says stop; (b) use SRMP's ideas (NOTEBOOK.md, "SRMP, read for F∅IC"): row
-  order by variable order, alternating direction each pass, and, when a
-  row's optimum is an interval (same bound, different reduced costs), the
-  point leaving most cost on variables the rows still to come read, e.g.
-  score `Σ_j (later rows containing j)·rc_j`. Free, since the bound does not
-  change; unlike `--step-rule interior` it reads the order. SRMP proper also
-  stops short of a row's optimum; the midpoint rule's loss on IS17 argues
-  against that.
-- **Weigh against yielding to VAC:** SRMP's fixpoints are VAC's kind (arc
-  consistency of the argmin relations), so (b) can only reach the same kind
-  of fixpoint sooner; the question is when to hand over, which is (a) and the
-  controller. Graph-model structure is no argument for (b): the rule is the
-  same on rows and tables.
-- **Next:** (b) against current F∅IC at 1, 2, 5 passes and equal ticks, then
-  the whole solve with VAC after each; PB25 + MSE24 and the evalgm families.
+- **Status:** measured 2026-11-25 (NOTEBOOK.md, "F∅IC rounds and rows that
+  cannot gain"). F∅IC gains in 0–1 rounds on the median instance, so capping
+  its rounds (`--foic-rounds`) saves 1–5 % of the time to a share of the gap;
+  skipping rows whose columns all have zero reduced cost
+  (F∅IC's result unchanged; the default since 2026-11-25) saves 9–13 %. SRMP's
+  order and choice among a row's optimal multipliers (option (b) of
+  2026-11-23) are not worth building for the slow start: F∅IC is not where
+  its time goes.
+- **Next:** nothing on F∅IC itself. The long F∅IC runs that started this thread (35 passes on IS17, 9·10^8 ticks on
+  #11166) are outliers; `--foic-rounds` or the rate-of-gain controller covers
+  them.
 
 ### Nested-support rows: dynamic detection
 - **Status:** the structural version is on by default (bc37d7dd).
