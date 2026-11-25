@@ -32,7 +32,7 @@ use crate::ticks::TickCounter;
 use crate::ticks::costs::{
     NESTED_CHAIN_ALPHA, NESTED_CONTAIN_ALPHA, NESTED_INDEX_ALPHA, NESTED_LOOKUP_ALPHA,
     NESTED_NEAR_CHAIN_ALPHA, NESTED_NEAR_CONTAIN_ALPHA, NESTED_NEAR_LOOKUP_ALPHA,
-    NESTED_NEAR_SEARCH_ALPHA, NESTED_SEARCH_ALPHA,
+    NESTED_NEAR_SEARCH_ALPHA, NESTED_RAREST_ALPHA, NESTED_SEARCH_ALPHA,
 };
 use crate::trail::Trail;
 use std::ops::Range;
@@ -558,10 +558,11 @@ impl Detector {
             let len = len_t as u32;
             let min_size = len + 1 - max_missing.min(len_t) as u32;
             rarest.clear();
-            for &l in &self.lits[self.support(t)] {
-                let base = self.column(l).start;
-                let column = &self.col[self.column(l)];
-                probes += u64::from(usize::BITS - column.len().leading_zeros());
+            // The candidates of a literal's column, as two ranges.
+            let candidates = |column: Range<usize>, probes: &mut u64| {
+                let base = column.start;
+                let column = &self.col[column];
+                *probes += u64::from(usize::BITS - column.len().leading_zeros());
                 let longer = base + column.partition_point(|&(size, _, _)| size < min_size);
                 let same = if near {
                     longer..longer
@@ -571,11 +572,71 @@ impl Detector {
                     base + from..base + to
                 };
                 let end = base + column.len();
-                rarest.push((same.len() + end - longer, l, same, longer..end));
+                (same.len() + end - longer, same, longer..end)
+            };
+            if near {
+                // Every one of the `m + 1` columns searched must be a rarest
+                // by its candidates: the near pairs are taken from all of them.
+                for &l in &self.lits[self.support(t)] {
+                    let (count, same, longer) = candidates(self.column(l), &mut probes);
+                    rarest.push((count, l, same, longer));
+                }
+                rarest.sort_unstable_by_key(|&(count, l, _, _)| (count, l));
+                rarest.truncate(max_missing + 1);
+            } else {
+                // Every superset of `T` is in each of `T`'s columns, so any
+                // one finds them all: take the column with the fewest rows
+                // longer than `T`, and of those the smallest literal.
+                // Choosing by column length alone can pick a column of many
+                // longer rows and spend the budget on their containment tests
+                // before any pair is found (PB15eval). The tie-break matters
+                // for time: consecutive rows tend to share their smallest
+                // literal, so its column stays in cache (protein_ins: 1.7 s
+                // against 1.2 s with the shortest column among the tied). The
+                // rows of `T`'s size and signature (identical supports) are
+                // few and left out of the count; only the chosen column gets
+                // the searches that find them.
+                //
+                // The smallest literal's count `b` is the bound to beat, and
+                // only a smaller count beats it. The longer rows end a column,
+                // so one probe at `len − b` rejects a column with `b` or more
+                // of them, and only a column that passes is searched, over its
+                // last `b` entries.
+                let longer = |column: &[(u32, u128, u32)], probes: &mut u64| {
+                    *probes += u64::from(usize::BITS - column.len().leading_zeros());
+                    column.len() - column.partition_point(|&(size, _, _)| size < min_size)
+                };
+                let support = self.support(t);
+                let first = self.lits[support.clone()]
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or(0);
+                let mut best = (longer(&self.col[self.column(first)], &mut probes), first);
+                for &l in &self.lits[support] {
+                    if best.0 == 0 {
+                        break;
+                    }
+                    let column = &self.col[self.column(l)];
+                    if l == first || column.len() < best.0 {
+                        if l != first {
+                            // Shorter than `b`: fewer longer rows for certain.
+                            best = (longer(column, &mut probes), l);
+                        }
+                        continue;
+                    }
+                    probes += 1;
+                    let tail = &column[column.len() - best.0..];
+                    if tail[0].0 >= min_size {
+                        continue;
+                    }
+                    best = (longer(tail, &mut probes), l);
+                }
+                let l = best.1;
+                let (count, same, longer) = candidates(self.column(l), &mut probes);
+                rarest.push((count, l, same, longer));
             }
             lookups += len_t as u64;
-            rarest.sort_unstable_by_key(|&(count, l, _, _)| (count, l));
-            rarest.truncate(max_missing + 1);
             self.seen.clear();
             let mut supersets = 0usize;
             let mut near_supersets = 0usize;
@@ -592,12 +653,20 @@ impl Detector {
                         continue;
                     }
                     let mut matched = 0usize;
-                    for i in self.support(s) {
+                    let support = self.support(s);
+                    let mut read = 0usize;
+                    for i in support.clone() {
                         if self.in_query.contains(self.lits[i] as usize) {
                             matched += 1;
                         }
+                        read += 1;
+                        // An exact search stops once every literal of `T` is
+                        // found, or once too few entries remain to find them.
+                        if !near && (matched == len_t || support.end - i - 1 < len_t - matched) {
+                            break;
+                        }
                     }
-                    tested += self.support(s).len() as u64;
+                    tested += read as u64;
                     let missing = len_t - matched;
                     match missing {
                         0 if !near && rank == 0 && supersets < limits.max_supersets => {
@@ -628,6 +697,12 @@ impl Detector {
             }
         }
         if max_missing == 0 {
+            crate::charge_span!(
+                ticks,
+                NESTED_RAREST_ALPHA * lookups,
+                "nested_rarest",
+                items = lookups
+            );
             crate::charge_span!(
                 ticks,
                 NESTED_LOOKUP_ALPHA * probes,

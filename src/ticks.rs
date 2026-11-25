@@ -519,24 +519,29 @@ pub mod costs {
     /// Uncalibrated.
     pub const DUAL_STEP_ALPHA: u64 = 20;
     /// Nested-support detection, indexing: α per row entry turned into a
-    /// literal of a closure-reduced support, and per row. Calibrated on six
-    /// instances (docs/NOTEBOOK.md, nested supports), as are the four below.
-    pub const NESTED_INDEX_ALPHA: u64 = 12;
-    /// Nested-support detection, search: α per probe of the binary searches
-    /// that look a queried row's literals up in their columns, three per
-    /// literal, counted as `⌊log₂ len⌋ + 1` for a column of length `len`.
-    /// Mostly cache misses.
-    pub const NESTED_LOOKUP_ALPHA: u64 = 5;
+    /// literal of a closure-reduced support, and per row. Calibrated on 15
+    /// MaxSAT and PB instances against F∅IC's rate in the same traces
+    /// (docs/NOTEBOOK.md, "Nested-row detection: cheaper search"), as are the
+    /// five below; 2.1–4.0 ns per tick before, by instance.
+    pub const NESTED_INDEX_ALPHA: u64 = 32;
+    /// Nested-support detection, search: α per literal of a queried row whose
+    /// column is considered: its length read, against the best column so far.
+    pub const NESTED_RAREST_ALPHA: u64 = 1;
+    /// Nested-support detection, search: α per probe, of the binary searches
+    /// in a column (counted as `⌊log₂ len⌋ + 1` for a column of length `len`)
+    /// and of the single probes that reject a column. Mostly cache misses,
+    /// and most of the search's time: a joint fit puts nearly all of it here.
+    pub const NESTED_LOOKUP_ALPHA: u64 = 14;
     /// Nested-support detection, search: α per column entry read and its
     /// signature compared. The reads stream.
     pub const NESTED_SEARCH_ALPHA: u64 = 1;
     /// Nested-support detection, search: α per support entry of a candidate
     /// superset tested for membership in the queried row. From 0.5 to 5 ns
     /// with the cache footprint of the rows tested.
-    pub const NESTED_CONTAIN_ALPHA: u64 = 2;
+    pub const NESTED_CONTAIN_ALPHA: u64 = 1;
     /// Nested-support detection, chains: α per entry of a remainder updated
     /// or emitted as a derived row.
-    pub const NESTED_CHAIN_ALPHA: u64 = 2;
+    pub const NESTED_CHAIN_ALPHA: u64 = 5;
     /// Near-pair search (`--near-nesting`): α per literal of a queried row
     /// looked up in its column. One binary search where the exact search does
     /// three, but the first pays the cache misses: 22–30 ns against 35–41.

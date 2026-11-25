@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The bound against time, for anytime plots. Runs vac-lp once per line of
-# GRID, as vac-grid.sh does ("<id> <TAB> <vac-lp flags>", a discarded warm-up
+# GRID, as vac-grid.sh does ("<id> <TAB> <vac-lp flags> [<TAB> <binary>]", the
+# optional binary another vac-lp uploaded with --tool; a discarded warm-up
 # first), each with --bound-log; then HiGHS's dual simplex on the LP
 # relaxation (the model alone, written by vac-lp --pure-lp, fixings freed),
 # single thread, cost perturbation off so that every phase-2 objective with no
@@ -32,16 +33,16 @@ cd "$work" || exit 2
 done_run() { grep -q "^$1	" "$out/results.tsv" 2>/dev/null; }
 
 while IFS= read -r line; do
-  id=$(cut -sf1 <<<"$line") flags=$(cut -sf2 <<<"$line")
+  id=$(cut -sf1 <<<"$line") flags=$(cut -sf2 <<<"$line") bin=$(cut -sf3 <<<"$line")
   [[ -z "$id" || "$id" == \#* ]] && continue
   done_run "$id" && continue
   read -r -a f <<<"$flags"
   if [[ "$warmup" == 1 ]]; then
     warmup=0
-    timeout "$limit" "$BIN_DIR/vac-lp" --output-format json "${f[@]}" "${extra[@]}" "$inst" >/dev/null 2>&1
+    timeout "$limit" "$BIN_DIR/${bin:-vac-lp}" --output-format json "${f[@]}" "${extra[@]}" "$inst" >/dev/null 2>&1
   fi
   rm -f "$work/log"
-  json=$(timeout "$limit" "$BIN_DIR/vac-lp" --output-format json "${f[@]}" "${extra[@]}" \
+  json=$(timeout "$limit" "$BIN_DIR/${bin:-vac-lp}" --output-format json "${f[@]}" "${extra[@]}" \
     --bound-log "$work/log" "$inst" 2>"$work/err" | tail -1)
   status=${PIPESTATUS[0]}
   if [[ -s "$work/err" ]]; then

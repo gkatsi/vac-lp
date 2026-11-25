@@ -102,9 +102,14 @@ Other queues, not repeated here:
   detection, nesting modulo equivalences still costs ×1.16 wall time for 131
   better integer bounds of 1 259 (26 worse). The cost is in the first
   detections themselves.
-- **Next:** profile a detection on an instance where it finds nothing, and
-  see what an incremental detection (rows read through new fixings only)
-  would save.
+- **Done 2026-11-25:** the search is cheaper: one column searched per row,
+  ranked by its rows longer than the queried row, with one probe against the
+  best so far; 0.83 / 0.85 of base's final runtime on PB25 / MSE24
+  (`NOTEBOOK.md`, "Nested-row detection: memory, and a cheaper search").
+- **Next:** on protein_ins (2.6 M binary rows, columns of ~1000) the search
+  is still the cost, and the index is about as much again. Left to try: find
+  identical supports by hashing instead of column searches, and an
+  incremental detection (rows read through new fixings only).
 
 ### Clause minimization in conflict analysis
 - **Status:** built (`--cut-minimize step|final`, experimental, uncommitted
@@ -344,7 +349,9 @@ Other queues, not repeated here:
   first run it ends where no nested rows end (spot5 1405/1407.log under
   `--learn-lsq`, −10 %; pb06-30-30-4.5 under the HiGHS oracle, 3.17 → 1.50).
   `NOTEBOOK.md`, "Nested-row detection at the root: its cost, and deferring
-  it".
+  it". The cheaper search (2026-11-25) cuts detection's ticks to about 0.6
+  of what they were; the share above was measured before it. Deferral may
+  matter again under branch and bound, so the option stays.
 - **Decide:** in the final ablation runs. Version 3 (an earned run only where
   the solve would end) has not had a cluster run; run it with them.
 - **Also open:** `--learn-lsq` mostly stops on its 20-stall cap, the oracle's
@@ -594,8 +601,14 @@ such failures, and check their proofs.
 - **Status:** open.
 - **What:** 9 MSE18 instances with ≥ 17 M clauses run out of memory at
   24 GB. D&W solves them in about 70 s.
-- **Cause:** the solver's own matrix copies (working, folded, CSC). The
-  parser part is fixed.
+- **Cause:** the solver's own structures. Measured 2026-11-25 on 11 of them
+  at 128 GB: without nested-row detection the peaks are still 14–38 GB;
+  detection adds 2.5–7.3 GB (`NOTEBOOK.md`, "Nested-row detection: memory,
+  and a cheaper search"). The parser part is fixed.
+- **Next:** a per-structure breakdown after setup. Candidates: the original
+  matrix and its column index (`i64` coefficients, nearly all ±1, held twice),
+  the folded copy, the watched-clause store (a second copy of the clauses),
+  and the clone made for learning (`vac/mod.rs`).
 
 ### F∅IC does not end after a change, with literals
 - **Status:** seen 2026-11-18 on `integer-variables`, put off; not caused by

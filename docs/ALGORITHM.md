@@ -1130,10 +1130,16 @@ follow (restarts: §7.4): the rows serve the runs that follow anyway, and earn
 one more run only when the solve would end there, after the stall oracle and
 the perturbations. The bound then moves before detection is paid for, but
 rows that would force only in the first run never do. Each row's literal
-support gets a 128-bit signature, one hashed bit per literal. Each literal has a column of `(signature, row)` pairs
-sorted by signature. For a row `T`, the column of its rarest literal is
-scanned. A row whose signature lacks a bit of `T`'s is skipped, and the rest
-are checked exactly. The search stops at a work limit proportional to the
+support gets a 128-bit signature, one hashed bit per literal. Each literal has
+a column of `(size, signature, row)` entries sorted by support size, then
+signature. Every superset of a row `T` is in each of `T`'s columns, so one
+column is scanned: the one with the fewest rows longer than `T`, ties going to
+the smallest literal, whose column consecutive rows tend to share. The
+longer rows end a column, so a single probe rejects a column with at least as
+many as the best so far. Only the longer rows, and those of `T`'s size and
+signature, are scanned. A row whose signature lacks a bit of `T`'s is skipped,
+and the rest are checked exactly, stopping once every literal of `T` is
+matched or too few entries remain. The search stops at a work limit proportional to the
 number of matrix entries. Rows owned by another family are left out.
 
 **Chains.** For a head `S` with nested rows `T_1, …`, the remainder

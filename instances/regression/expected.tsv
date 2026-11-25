@@ -63,6 +63,11 @@
 # VeriPB-verified. F∅IC's result is unchanged; the saved ticks make the run
 # end at the restart's tick cap (docs/NOTEBOOK.md, "F∅IC rounds and rows that
 # cannot gain"). The `--knapsack` row does not move.
+# Re-pinned 2026-11-25 again for a cheaper nested-row search and its
+# recalibrated tick costs: both ba-rdc4-fibo rows moved up (by 4e-10 and
+# 1.5e-9 relative), VeriPB-verified. Bounds under `--no-restart` are
+# unchanged; the first run's ticks, which set the restart cap, are not
+# (docs/NOTEBOOK.md, "Nested-row detection: cheaper search").
 #
 very-long-running.lp.xz	VAC-consistent	30566	1
 af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	325025895285	34359738368
@@ -131,5 +136,5 @@ n3div36.lp.xz	VAC-consistent	1027268286510245563	2251799813685248
 n3div36.lp.xz	VAC-consistent	2024197442028379251	4503599627370496	--knapsack
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	5573923095	8388608
 pebbling-layeredfan-down-r10.lp.xz	VAC-consistent	6259761145	8388608	--knapsack
-ba-rdc4-fibo.lp.xz	VAC-consistent	-5298313424164349	68719476736
-ba-rdc4-fibo.lp.xz	VAC-consistent	-21434684187597699	274877906944	--knapsack
+ba-rdc4-fibo.lp.xz	VAC-consistent	-5298313424137469	68719476736
+ba-rdc4-fibo.lp.xz	VAC-consistent	-21434684070342019	274877906944	--knapsack
