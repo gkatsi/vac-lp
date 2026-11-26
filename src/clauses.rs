@@ -200,7 +200,7 @@ impl WatchedClauses {
         let cap: usize = self.watches.iter().map(|w| w.capacity()).sum();
         note_count("clauses: watchers held", held);
         note_count("clauses: watcher capacity", cap);
-        note("  clauses: <= occurrence lists", lists(&self.le_occ));
+        note("  clauses: <= occurrence lists", self.le_occ.heap_bytes());
         note(
             "  clauses: literals",
             vec_bytes(&self.lits) + vec_bytes(&self.start),
@@ -217,6 +217,39 @@ impl WatchedClauses {
         );
         note_count("clauses: clauses", self.row.len());
         note_count("clauses: literals", self.lits.len());
+        let mut by_len = [0usize; 5];
+        for k in 0..self.row.len() {
+            let (s, e) = self.span(k);
+            by_len[match e - s {
+                0 | 1 => 0,
+                2 => 1,
+                3 => 2,
+                4..=8 => 3,
+                _ => 4,
+            }] += 1;
+        }
+        note_count("clauses: of length 1", by_len[0]);
+        note_count("clauses: of length 2", by_len[1]);
+        note_count("clauses: of length 3", by_len[2]);
+        note_count("clauses: of length 4-8", by_len[3]);
+        note_count("clauses: of length > 8", by_len[4]);
+        fn nonempty<T>(v: &[Vec<T>]) -> usize {
+            v.iter().filter(|l| l.capacity() > 0).count()
+        }
+        note_count("clauses: watch lists allocated", nonempty(&self.watches));
+        note_count(
+            "clauses: <= entries held",
+            self.le_occ
+                .lit
+                .iter()
+                .map(|&l| self.le_occ.get(l).len())
+                .sum(),
+        );
+        note_count(
+            "clauses: <= entry capacity",
+            self.le_occ.lists.iter().map(Vec::capacity).sum(),
+        );
+        note_count("clauses: <= lists allocated", nonempty(&self.le_occ.lists));
     }
 
     /// Heap bytes held (capacity) by the clause store and its watch lists.
@@ -230,8 +263,91 @@ impl WatchedClauses {
             + vec_bytes(&self.lits)
             + vec_bytes(&self.watches)
             + self.watches.iter().map(vec_bytes).sum::<usize>()
-            + vec_bytes(&self.le_occ)
-            + self.le_occ.iter().map(vec_bytes).sum::<usize>()
+            + self.le_occ.heap_bytes()
+    }
+}
+
+/// The `≤` index: per literal, the indexed clauses containing it, in clause
+/// order. Few literals ever have a list, so each literal holds only a slot
+/// (4 bytes) into the lists of those that do; a list emptied by
+/// [`clear`](Self::clear) keeps its buffer for the next literal given that
+/// slot.
+#[derive(Default)]
+struct LeIndex {
+    /// The list of each literal in `lists`, `NONE` for none.
+    slot: Vec<u32>,
+    /// The lists in use are the first `lit.len()`; the rest are spare.
+    lists: Vec<Vec<u32>>,
+    /// The literal of each list in use.
+    lit: Vec<Lit>,
+}
+
+impl LeIndex {
+    fn new(num_lits: usize) -> Self {
+        Self {
+            slot: vec![NONE; num_lits],
+            ..Self::default()
+        }
+    }
+
+    fn grow(&mut self, num_lits: usize) {
+        if self.slot.len() < num_lits {
+            self.slot.resize(num_lits, NONE);
+        }
+    }
+
+    #[inline]
+    fn get(&self, l: Lit) -> &[u32] {
+        match self.slot[l as usize] {
+            NONE => &[],
+            i => &self.lists[i as usize],
+        }
+    }
+
+    /// The list of `l`, given one if it has none.
+    fn get_mut(&mut self, l: Lit) -> &mut Vec<u32> {
+        let mut i = self.slot[l as usize];
+        if i == NONE {
+            i = self.lit.len() as u32;
+            self.slot[l as usize] = i;
+            self.lit.push(l);
+            if self.lists.len() < self.lit.len() {
+                self.lists.push(Vec::new());
+            }
+        }
+        &mut self.lists[i as usize]
+    }
+
+    /// Take the list of `l` out, to be given back by [`put`](Self::put).
+    fn take(&mut self, l: Lit) -> Vec<u32> {
+        match self.slot[l as usize] {
+            NONE => Vec::new(),
+            i => std::mem::take(&mut self.lists[i as usize]),
+        }
+    }
+
+    fn put(&mut self, l: Lit, list: Vec<u32>) {
+        let i = self.slot[l as usize];
+        if i != NONE {
+            self.lists[i as usize] = list;
+        }
+    }
+
+    fn clear(&mut self) {
+        for (i, &l) in self.lit.iter().enumerate() {
+            self.slot[l as usize] = NONE;
+            self.lists[i].clear();
+        }
+        self.lit.clear();
+    }
+
+    #[cfg(feature = "mem-profile")]
+    fn heap_bytes(&self) -> usize {
+        use crate::memprof::vec_bytes;
+        vec_bytes(&self.slot)
+            + vec_bytes(&self.lit)
+            + vec_bytes(&self.lists)
+            + self.lists.iter().map(vec_bytes).sum::<usize>()
     }
 }
 
@@ -289,10 +405,8 @@ pub struct WatchedClauses {
     /// Clauses with a finite allowance, and their number.
     le_live: Vec<bool>,
     le_live_count: usize,
-    /// The indexed clauses containing each literal, in clause order; the
-    /// literals with a non-empty list are in `le_touched`.
-    le_occ: Vec<Vec<u32>>,
-    le_touched: Vec<Lit>,
+    /// The indexed clauses containing each literal, in clause order.
+    le_occ: LeIndex,
     /// The index is to be rebuilt from the rows with an allowance, and every
     /// one of them checked, at the start of the next pass.
     le_rebuild: bool,
@@ -330,7 +444,7 @@ impl WatchedClauses {
             owned: vec![false; nc],
             clause_of_row: vec![NONE; nc],
             watches: vec![Vec::new(); 2 * num_vars],
-            le_occ: vec![Vec::new(); 2 * num_vars],
+            le_occ: LeIndex::new(2 * num_vars),
             start: vec![0],
             init: true,
             ..Self::default()
@@ -616,10 +730,10 @@ impl WatchedClauses {
 
     /// Check the `≤` side of every clause containing `l`, just made true.
     fn le_visit(&mut self, l: Lit, io: &mut Io<'_>) -> Option<(ConstraintId, ConflictKind)> {
-        if !self.le_active || self.le_occ[l as usize].is_empty() {
+        if !self.le_active || self.le_occ.get(l).is_empty() {
             return None;
         }
-        let list = std::mem::take(&mut self.le_occ[l as usize]);
+        let list = self.le_occ.take(l);
         let mut read = 0u64;
         let mut conflict = None;
         for &k in &list {
@@ -628,7 +742,7 @@ impl WatchedClauses {
                 break;
             }
         }
-        self.le_occ[l as usize] = list;
+        self.le_occ.put(l, list);
         crate::charge_span!(io.ticks, CLAUSE_LE_ALPHA * read, "clause_le", items = read);
         conflict
     }
@@ -715,7 +829,7 @@ impl WatchedClauses {
     /// Queue for the start check the indexed clauses from `min` on that
     /// contain `l`. Returns the entries read.
     fn le_seed_heap(&mut self, l: Lit, min: u32) -> u64 {
-        let list = &self.le_occ[l as usize];
+        let list = self.le_occ.get(l);
         let from = list.partition_point(|&k| k < min);
         for &k in &list[from..] {
             if self.le_seen.insert(k as usize) {
@@ -742,10 +856,7 @@ impl WatchedClauses {
         let (s, e) = self.span(k as usize);
         for i in s..e {
             let l = self.lits[i];
-            let list = &mut self.le_occ[l as usize];
-            if list.is_empty() {
-                self.le_touched.push(l);
-            }
+            let list = self.le_occ.get_mut(l);
             match list.last() {
                 Some(&last) if last > k => {
                     let at = list.partition_point(|&x| x < k);
@@ -759,10 +870,10 @@ impl WatchedClauses {
 
     /// Empty the index.
     fn le_clear_index(&mut self) {
-        for &l in &self.le_touched {
-            self.le_occ[l as usize].clear();
-        }
-        self.le_touched.clear();
+        // The index is largest just before it is emptied.
+        #[cfg(feature = "mem-profile")]
+        self.memprof_parts();
+        self.le_occ.clear();
         for &k in &self.le_indexed_list {
             self.le_indexed[k as usize] = false;
             self.le_live[k as usize] = false;
@@ -1040,7 +1151,7 @@ impl PropagatorKind for WatchedClauses {
     fn columns_added(&mut self, num_vars: usize) {
         if self.watches.len() < 2 * num_vars {
             self.watches.resize_with(2 * num_vars, Vec::new);
-            self.le_occ.resize_with(2 * num_vars, Vec::new);
+            self.le_occ.grow(2 * num_vars);
         }
     }
 
@@ -1131,11 +1242,12 @@ impl PropagatorKind for WatchedClauses {
                 // The clauses of the literal it makes true may now hold
                 // `1 + u` true under the base.
                 if !self.le_rebuild {
-                    for b in 0..self.le_occ[(l ^ 1) as usize].len() {
-                        let k = self.le_occ[(l ^ 1) as usize][b];
+                    let n = self.le_occ.get(l ^ 1).len();
+                    for b in 0..n {
+                        let k = self.le_occ.get(l ^ 1)[b];
                         self.le_pend(k);
                     }
-                    walked += self.le_occ[(l ^ 1) as usize].len() as u64;
+                    walked += n as u64;
                 }
             }
         }
@@ -1215,9 +1327,10 @@ impl PropagatorKind for WatchedClauses {
             self.recheck.push(w.clause);
         }
         if self.le_active && !self.le_rebuild {
-            self.retract_le_walked += self.le_occ[f as usize].len() as u64;
-            for b in 0..self.le_occ[f as usize].len() {
-                let k = self.le_occ[f as usize][b];
+            let n = self.le_occ.get(f).len();
+            self.retract_le_walked += n as u64;
+            for b in 0..n {
+                let k = self.le_occ.get(f)[b];
                 self.le_pend(k);
             }
         }
@@ -1243,7 +1356,7 @@ impl PropagatorKind for WatchedClauses {
     fn retract_cost(&self, j: VarId, value: bool) -> u64 {
         let f = falsified(j, value);
         let le = if self.le_active && !self.le_rebuild {
-            self.le_occ[f as usize].len()
+            self.le_occ.get(f).len()
         } else {
             0
         };

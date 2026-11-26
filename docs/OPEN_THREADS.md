@@ -616,7 +616,9 @@ such failures, and check their proofs.
   finish is not yet run.
 - **Next:** run the 9 at 24 GB. Then, by the peak: on pa-2 / pa-3 the `vac`
   body (9.4 GiB above its entry), with the watched clauses' per-literal
-  lists (3.8 GiB at build, before the lists fill); on EA04 the
+  lists (38.5 M watchers in room for 142 M on pa-2: reserve exactly when the
+  lists are first built) and the 8–11 M unit clauses of pa-2 / pa-3, which
+  need no watch at all; on EA04 the
   detection index. Then the original matrix and its column index (3.9 GiB
   on EA04; the proposals to let propagators own their rows and to fold in
   place, see "Model edits that keep deductions valid").
