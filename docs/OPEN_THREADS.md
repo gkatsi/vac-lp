@@ -605,10 +605,11 @@ such failures, and check their proofs.
   at 128 GB with `--features mem-profile` (`NOTEBOOK.md`, "Where the memory
   goes on the largest MaxSAT instances"): the row copy, the detection index
   and the parser's copies are gone; peaks are now 13–33 GiB.
-- **Next:** the rest of the per-row arrays allocated when the root closure
-  cache is set up (up to 11.8 GiB on EA04 before the slack trackers lost
-  their base and their owned rows; protein_ins 0.572 → 0.206 GiB; not yet
-  re-measured on the 11), then the
+- **Since:** the slack trackers and the detection index shrank (2026-11-26):
+  peak heap 9.3–24.7 GiB; EA04 23.5 GiB (RSS 21.5); pa-2 24.7 and pa-3
+  23.5 GiB are the two left above 24 GB, their peak outside detection.
+- **Next:** find where pa-2 and pa-3 peak; their variable names (1.5 GiB)
+  and ID maps (2.2 GiB). Then the
   original matrix and its column index (3.9 GiB on EA04; the proposals to
   let propagators own their rows and to fold in place, see "Model edits that
   keep deductions valid"), the watched clauses (2.5), the ID maps (1.3).

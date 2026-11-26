@@ -132,6 +132,8 @@ the config. Site settings stay out of the repository. The rules:
 
 - Where time matters, keep the run on one node type (`--constraint`) and compare
   configurations by a tick budget, not a wall-clock limit.
+- The second run of a pair on a node is 1–5% faster than the first, warm-up or
+  not. Compare timings over an alternating grid (A-B-A-B), never A-B alone.
 - Commit before a run that has to be reproducible (`deploy.txt` records the
   commit; a dirty tree ships its diff).
 - Clusters cap file counts: a runner writes a few files per instance, and

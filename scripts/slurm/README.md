@@ -17,6 +17,12 @@ configurations on the same node.
 uploaded with `--tool`, after a discarded warm-up run of the first
 configuration (the first run on an instance is 6–8% slower; `WARMUP=0` skips
 it), so give `--time-limit` = (configurations + 1) × limit per configuration.
+Even after the warm-up, the second run of a pair is 1–5% faster than the first
+(`docs/notebook/2026-10.md`, "Run order on the cluster"), enough to fake a
+result of that size. To compare two builds or settings by time, alternate
+them in the grid, A-B-A-B (each line its own id, e.g. `base`, `new`, `base2`,
+`new2`), and compare per build over both positions; A-B alone is biased
+towards B.
 `vac-bound-log.sh` runs the same grid with `--bound-log` and then HiGHS's
 dual simplex, cost perturbation off, with its log stamped line by line: the
 bound against time for every configuration and for HiGHS, in one `bounds.tsv`.

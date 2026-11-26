@@ -60,13 +60,15 @@ elif ((all)); then
   ssh "$remote" "tar -C $rdir -cf - ." | tar -xf - -C "$dest"
 else
   # Finished instance dirs only: a running one would arrive half-written.
-  ssh "$remote" "cd $rdir && { ls -d outputs/*/done 2>/dev/null | sed 's|/done\$||'; echo slurm/logs; echo instances.tsv; echo deploy.txt; } |
+  # slurm/logs appears only once a task has started.
+  ssh "$remote" "cd $rdir && { ls -d outputs/*/done 2>/dev/null | sed 's|/done\$||'; for p in slurm/logs instances.tsv deploy.txt; do [ -e \$p ] && echo \$p; done; } |
     tar -cf - -T -" | tar -xf - -C "$dest"
 fi
 
 total=$(wc -l <"$dest/instances.tsv")
-done_n=$(find "$dest/outputs" -mindepth 2 -maxdepth 2 -name done 2>/dev/null | wc -l)
-failed=$(grep -L '^status=0$' "$dest"/outputs/*/done 2>/dev/null | wc -l)
+# Before any task finishes there is no outputs/: none done, none failed.
+done_n=$({ find "$dest/outputs" -mindepth 2 -maxdepth 2 -name done 2>/dev/null || true; } | wc -l)
+failed=$({ grep -L '^status=0$' "$dest"/outputs/*/done 2>/dev/null || true; } | wc -l)
 printf '%s: %d/%d finished, %d non-zero status -> %s\n' "$run_name" "$done_n" "$total" "$failed" "$dest" >&2
 
 if ((clean)); then

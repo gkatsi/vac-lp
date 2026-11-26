@@ -222,9 +222,13 @@ pub struct Detector {
     degree: Vec<i64>,
     reduced_rhs: Vec<i64>,
     equality: Vec<bool>,
-    /// Literal columns of `(support size, signature, row)`, sorted.
+    /// Literal columns of `(support size, row, folded signature)`, sorted by
+    /// support size, folded signature ([`fold`]) and row, all in the entry:
+    /// 16 bytes instead of 32 with the full signature, which is read from
+    /// `sig` only for a candidate the fold does not reject. The index has an
+    /// entry per literal occurrence of the model.
     col_start: Vec<u32>,
-    col: Vec<(u32, u128, u32)>,
+    col: Vec<(u32, u32, u64)>,
     /// `T`'s literals, while it is the query.
     in_query: StampSet<u32>,
     seen: StampSet<u32>,
@@ -250,6 +254,13 @@ fn lit(j: VarId, a: i64) -> u32 {
 
 fn bit(l: u32) -> u128 {
     1u128 << ((u64::from(l).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 57)
+}
+
+/// A signature folded to 64 bits, the OR of its halves. A folded bit `T`
+/// has and `S` lacks is at least one full bit `T` has and `S` lacks, so the
+/// folded count of `T`'s bits missing from `S` never exceeds the full count.
+fn fold(sig: u128) -> u64 {
+    (sig as u64) | ((sig >> 64) as u64)
 }
 
 fn gcd(mut a: i64, mut b: i64) -> i64 {
@@ -491,13 +502,13 @@ impl Detector {
         for r in 0..nc {
             for &l in &self.lits[self.start[r] as usize..self.start[r + 1] as usize] {
                 let size = self.start[r + 1] - self.start[r];
-                self.col[fill[l as usize] as usize] = (size, self.sig[r], r as u32);
+                self.col[fill[l as usize] as usize] = (size, r as u32, fold(self.sig[r]));
                 fill[l as usize] += 1;
             }
         }
         for l in 0..2 * nv as u32 {
             let column = self.column(l);
-            self.col[column].sort_unstable();
+            self.col[column].sort_unstable_by_key(|&(size, r, f)| (size, f, r));
         }
         let entries = self.lits.len() as u64;
         crate::charge_span!(
@@ -559,6 +570,7 @@ impl Detector {
                 self.in_query.insert(self.lits[i] as usize);
             }
             let sig_t = self.sig[t];
+            let fold_t = fold(sig_t);
             // The candidates in each column: rows with `T`'s support size and
             // signature, then the longer rows. Counting near pairs, every row
             // that could miss up to `max_missing` of `T`'s literals and add one.
@@ -575,8 +587,10 @@ impl Detector {
                 let same = if near {
                     longer..longer
                 } else {
-                    let from = column.partition_point(|&(size, sig, _)| (size, sig) < (len, sig_t));
-                    let to = column.partition_point(|&(size, sig, _)| (size, sig) <= (len, sig_t));
+                    // The rows of `T`'s size and fold: those of `T`'s
+                    // signature and, rarely, others the search skips.
+                    let from = column.partition_point(|&(size, _, f)| (size, f) < (len, fold_t));
+                    let to = column.partition_point(|&(size, _, f)| (size, f) <= (len, fold_t));
                     base + from..base + to
                 };
                 let end = base + column.len();
@@ -610,7 +624,7 @@ impl Detector {
                 // so one probe at `len − b` rejects a column with `b` or more
                 // of them, and only a column that passes is searched, over its
                 // last `b` entries.
-                let longer = |column: &[(u32, u128, u32)], probes: &mut u64| {
+                let longer = |column: &[(u32, u32, u64)], probes: &mut u64| {
                     *probes += u64::from(usize::BITS - column.len().leading_zeros());
                     column.len() - column.partition_point(|&(size, _, _)| size < min_size)
                 };
@@ -652,10 +666,19 @@ impl Detector {
                 let column = same.clone().chain(longer.clone());
                 work += (same.len() + longer.len()) as u64;
                 for k in column {
-                    let (_, sig_s, s) = self.col[k];
+                    let (_, s, fold_s) = self.col[k];
                     let s = s as usize;
+                    // A row of `T`'s size and fold but another signature is
+                    // no candidate, and is not counted as one.
+                    if same.contains(&k) && self.sig[s] != sig_t {
+                        work -= 1;
+                        continue;
+                    }
+                    // The folded test rejects only what the full one would,
+                    // and needs no read outside the column.
                     if s == t
-                        || (sig_t & !sig_s).count_ones() as usize > max_missing
+                        || (fold_t & !fold_s).count_ones() as usize > max_missing
+                        || (sig_t & !self.sig[s]).count_ones() as usize > max_missing
                         || !self.seen.insert(s)
                     {
                         continue;
