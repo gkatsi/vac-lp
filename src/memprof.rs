@@ -138,6 +138,7 @@ struct Region {
 struct Book {
     regions: HashMap<&'static str, Region>,
     notes: Vec<(&'static str, usize)>,
+    counts: Vec<(&'static str, usize)>,
     /// Region bookkeeping allocates; this keeps it out of its own counts.
     busy: bool,
 }
@@ -204,6 +205,20 @@ pub fn note(name: &'static str, bytes: usize) {
     });
 }
 
+/// Record a count that goes with the named structures (entries, items); the
+/// largest of each is kept.
+pub fn note_count(name: &'static str, n: usize) {
+    BOOK.with(|b| {
+        let mut b = b.borrow_mut();
+        b.busy = true;
+        match b.counts.iter_mut().find(|(c, _)| *c == name) {
+            Some((_, v)) => *v = (*v).max(n),
+            None => b.counts.push((name, n)),
+        }
+        b.busy = false;
+    });
+}
+
 /// Heap bytes of a `Vec`'s buffer.
 pub fn vec_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity() * std::mem::size_of::<T>()
@@ -245,6 +260,12 @@ pub fn report() {
         eprintln!("memprof: structures (largest size recorded)");
         for (name, bytes) in &b.notes {
             eprintln!("memprof:   {:32} {}", name, gib(*bytes as f64));
+        }
+        if !b.counts.is_empty() {
+            eprintln!("memprof: counts (largest recorded)");
+            for (name, n) in &b.counts {
+                eprintln!("memprof:   {:32} {:>12}", name, n);
+            }
         }
         let mut rs: Vec<_> = b.regions.iter().collect();
         rs.sort_by_key(|(_, r)| std::cmp::Reverse(r.peak));

@@ -18,6 +18,81 @@ pub struct VarId(pub u32);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct ConstraintId(pub u32);
 
+/// Variable names stored end to end: one buffer, and the end of each name in
+/// it. A `String` per name costs 24 bytes and an allocation besides the
+/// name; this costs 4 bytes. An empty name, or one that would take the
+/// buffer past `u32::MAX` bytes, is stored empty and read as missing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VarNames {
+    bytes: String,
+    ends: Vec<u32>,
+}
+
+static NO_NAMES: VarNames = VarNames {
+    bytes: String::new(),
+    ends: Vec::new(),
+};
+
+impl VarNames {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A list with no names, for a [`Problem`] that has none.
+    pub fn empty() -> &'static VarNames {
+        &NO_NAMES
+    }
+
+    /// The number of names, missing ones included.
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Append the name of the next variable.
+    pub fn push(&mut self, name: &str) {
+        if (self.bytes.len() + name.len()) as u64 <= u64::from(u32::MAX) {
+            self.bytes.push_str(name);
+        }
+        self.ends.push(self.bytes.len() as u32);
+    }
+
+    /// The name of variable `j`, if it has one.
+    pub fn get(&self, j: usize) -> Option<&str> {
+        let end = *self.ends.get(j)? as usize;
+        let start = if j == 0 { 0 } else { self.ends[j - 1] as usize };
+        (end > start).then(|| &self.bytes[start..end])
+    }
+
+    /// The names in variable order, `""` for a missing one.
+    pub fn iter(&self) -> impl Iterator<Item = &str> + '_ {
+        (0..self.len()).map(|j| self.get(j).unwrap_or(""))
+    }
+
+    pub fn shrink_to_fit(&mut self) {
+        self.bytes.shrink_to_fit();
+        self.ends.shrink_to_fit();
+    }
+
+    /// Heap bytes held (capacity).
+    pub fn heap_bytes(&self) -> usize {
+        self.bytes.capacity() + self.ends.capacity() * std::mem::size_of::<u32>()
+    }
+}
+
+impl<S: AsRef<str>> FromIterator<S> for VarNames {
+    fn from_iter<I: IntoIterator<Item = S>>(names: I) -> Self {
+        let mut out = Self::new();
+        for name in names {
+            out.push(name.as_ref());
+        }
+        out
+    }
+}
+
 /// Read-only view of a problem instance, bundling the three non-mutable
 /// inputs that travel together through the VAC algorithm.
 pub struct Problem<'a> {
@@ -28,7 +103,7 @@ pub struct Problem<'a> {
     /// Objective coefficients (indexed by VarId).
     pub obj: &'a [i64],
     /// Original variable names from the LP file (empty when not available).
-    pub var_names: &'a [String],
+    pub var_names: &'a VarNames,
 }
 
 /// The built model: constraint matrix plus associated metadata.
@@ -42,7 +117,7 @@ pub struct Model {
     /// Number of constraints.
     pub num_constraints: usize,
     /// Original variable names in declaration order (empty when built from ModelBuilder directly).
-    pub var_names: Vec<String>,
+    pub var_names: VarNames,
 }
 
 /// Builder for constructing a `Model` incrementally.
@@ -153,7 +228,7 @@ impl ModelBuilder {
                 obj: self.obj,
                 num_vars,
                 num_constraints,
-                var_names: Vec::new(),
+                var_names: VarNames::new(),
             };
         }
         let mut has_lower = vec![false; num_vars];
@@ -187,7 +262,7 @@ impl ModelBuilder {
             obj: self.obj,
             num_vars,
             num_constraints,
-            var_names: Vec::new(),
+            var_names: VarNames::new(),
         }
     }
 }

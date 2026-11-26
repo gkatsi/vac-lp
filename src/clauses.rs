@@ -187,6 +187,38 @@ enum State {
 /// The family. See the module documentation.
 #[cfg(feature = "mem-profile")]
 impl WatchedClauses {
+    /// Record the heap held by each part, and the watchers' count, with
+    /// [`crate::memprof::note`].
+    pub fn memprof_parts(&self) {
+        use crate::memprof::{note, note_count, vec_bytes};
+        fn lists<T>(v: &Vec<Vec<T>>) -> usize {
+            vec_bytes(v) + v.iter().map(vec_bytes).sum::<usize>()
+        }
+        note("  clauses: watch lists", lists(&self.watches));
+        note("  clauses: watch list headers", vec_bytes(&self.watches));
+        let held: usize = self.watches.iter().map(|w| w.len()).sum();
+        let cap: usize = self.watches.iter().map(|w| w.capacity()).sum();
+        note_count("clauses: watchers held", held);
+        note_count("clauses: watcher capacity", cap);
+        note("  clauses: <= occurrence lists", lists(&self.le_occ));
+        note(
+            "  clauses: literals",
+            vec_bytes(&self.lits) + vec_bytes(&self.start),
+        );
+        note(
+            "  clauses: per row and clause",
+            vec_bytes(&self.owned)
+                + vec_bytes(&self.row)
+                + vec_bytes(&self.clause_of_row)
+                + vec_bytes(&self.released)
+                + vec_bytes(&self.in_pending_base)
+                + vec_bytes(&self.le_indexed)
+                + vec_bytes(&self.le_live),
+        );
+        note_count("clauses: clauses", self.row.len());
+        note_count("clauses: literals", self.lits.len());
+    }
+
     /// Heap bytes held (capacity) by the clause store and its watch lists.
     pub fn heap_bytes(&self) -> usize {
         use crate::memprof::vec_bytes;
@@ -1028,6 +1060,9 @@ impl PropagatorKind for WatchedClauses {
 
     fn report(&self, stats: &mut VacStats) {
         stats.clauses.add(&self.stats);
+        // The watch lists fill during the solve: record them again here.
+        #[cfg(feature = "mem-profile")]
+        self.memprof_parts();
     }
 
     #[inline]

@@ -617,13 +617,13 @@ fn export_closure(
 fn report_discard(
     dir: &Direction,
     rc: &ReducedCosts,
-    var_names: &[String],
+    var_names: &crate::model::VarNames,
 ) -> (usize, Vec<String>) {
     let zero = rzero();
     let vn = |j: VarId| -> String {
         var_names
             .get(j.0 as usize)
-            .cloned()
+            .map(str::to_string)
             .unwrap_or_else(|| format!("x{}", j.0))
     };
     let bottleneck_vars: Vec<_> = dir
@@ -2809,7 +2809,7 @@ mod replay_tests {
             matrix: &model.matrix,
             var_index: &model.var_index,
             obj: &model.obj,
-            var_names: &[],
+            var_names: crate::model::VarNames::empty(),
         };
         let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
         let replay = [ReplayEntry {
@@ -2894,7 +2894,7 @@ mod replay_tests {
             matrix: &model.matrix,
             var_index: &model.var_index,
             obj: &model.obj,
-            var_names: &[],
+            var_names: crate::model::VarNames::empty(),
         };
         let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
         let replay = [
@@ -2970,7 +2970,7 @@ mod replay_tests {
             matrix: &model.matrix,
             var_index: &model.var_index,
             obj: &model.obj,
-            var_names: &[],
+            var_names: crate::model::VarNames::empty(),
         };
         let rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());
         let mut trail = Trail::new(model.num_vars);

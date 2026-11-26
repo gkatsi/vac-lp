@@ -48,7 +48,7 @@ End
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut rc,
@@ -1131,7 +1131,10 @@ ENDATA
     let (model, w) = parse_cli_input(mps, InputFormat::Mps, true).unwrap();
     assert!(w.indicators_linearized);
     // Variable order: x1, x2, then y (registered in INDICATORS).
-    assert_eq!(model.var_names, vec!["x1", "x2", "y"]);
+    assert_eq!(
+        model.var_names.iter().collect::<Vec<_>>(),
+        vec!["x1", "x2", "y"]
+    );
     // The indicator constraint is row 0; `<=` is stored negated as `>=`.
     assert_eq!(model.matrix.rhs(ConstraintId(0)), -2);
     assert_eq!(

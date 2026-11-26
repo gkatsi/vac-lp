@@ -46,7 +46,7 @@ fn undershoot_conflict_all_fixed_zero() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -88,7 +88,7 @@ fn undershoot_conflict_partially_fixed() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -130,7 +130,7 @@ fn overshoot_conflict_equality() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -170,7 +170,7 @@ fn inequality_lhs_min_exceeds_residual_is_not_conflict() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -206,7 +206,7 @@ fn force_positive_coeff_to_one() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -244,7 +244,7 @@ fn simultaneous_forcings_preserve_discovery_order() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -281,7 +281,7 @@ fn force_positive_coeff_to_zero_overshoot() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -318,7 +318,7 @@ fn contradiction_with_trail_is_conflict() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -355,7 +355,7 @@ fn knapsack_forces_expensive_var_to_zero() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -391,7 +391,7 @@ fn knapsack_forces_cheap_var_to_one() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -428,7 +428,7 @@ fn knapsack_does_not_force_on_mixed_sign_zero_balance() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -468,7 +468,7 @@ fn forced_vars_constraints_enqueued() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -512,7 +512,7 @@ fn knapsack_lp_conflict_when_y_c_exceeds_rc_slack() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -558,7 +558,7 @@ fn lp_dual_conflict_fires_when_a_sub_theta_price_covers_theta() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -601,7 +601,7 @@ fn lp_dual_conflict_declines_when_the_banked_bound_is_under_theta() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -630,7 +630,7 @@ fn knapsack_step_off_leaves_the_lp_dual_conflict_undetected() {
     let problem = Problem {
         matrix: &model.matrix,
         var_index: &model.var_index,
-        var_names: &[],
+        var_names: vac_lp::model::VarNames::empty(),
         obj: &model.obj,
     };
     let mut trail = Trail::new(2);
@@ -673,7 +673,7 @@ fn propagate_le_side_of_cover(allowance: i64, fix_x1: bool) -> (PropResult, Trai
     let problem = Problem {
         matrix: &model.matrix,
         var_index: &model.var_index,
-        var_names: &[],
+        var_names: vac_lp::model::VarNames::empty(),
         obj: &model.obj,
     };
     let mut trail = Trail::new(3);
@@ -769,7 +769,7 @@ fn ticks_charged_for_propagation() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -807,7 +807,7 @@ fn satisfied_constraint_no_conflict() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -853,7 +853,7 @@ fn lp_rc_forcing_suppressed_when_y_c_within_theta() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -901,7 +901,7 @@ fn lp_dual_conflict_fires_below_the_current_multiplier() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -943,7 +943,7 @@ fn lp_rc_forcing_active_without_theta_gate() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -984,7 +984,7 @@ fn equality_within_row_cascade_reaches_fixpoint() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -1027,7 +1027,7 @@ fn equality_cascade_exposes_conflict() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut trail,
@@ -1081,7 +1081,7 @@ fn knapsack_offers_at(
     let problem = Problem {
         matrix: &model.matrix,
         var_index: &model.var_index,
-        var_names: &[],
+        var_names: vac_lp::model::VarNames::empty(),
         obj: &model.obj,
     };
     let mut rc = ReducedCosts::new(&model.obj, model.matrix.num_constraints());

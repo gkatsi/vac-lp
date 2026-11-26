@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 
-use crate::model::{Model, ModelBuilder};
+use crate::model::{Model, ModelBuilder, VarNames};
 
 /// Read an LP instance from `path`, transparently decompressing based on the
 /// file extension:
@@ -255,7 +255,7 @@ fn parse_lp_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Par
     let mut integrality_warning = false;
 
     // Variable name → index (insertion order).
-    let mut var_order: Vec<String> = Vec::new();
+    let mut var_order = VarNames::new();
     let mut var_map: HashMap<String, usize> = HashMap::new();
 
     let mut section = Section::None;
@@ -392,12 +392,12 @@ fn parse_lp_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Par
     drop(pending_constraint_lines);
 
     // ── Parse bounds ─────────────────────────────────────────────────────────
-    let mut bounds: HashMap<String, ExplicitBounds> = HashMap::new();
+    let mut bounds: HashMap<usize, ExplicitBounds> = HashMap::new();
     for (line, line_num) in &pending_bound_lines {
         let line = strip_label(line);
         let parsed = parse_bound(line, &mut var_order, &mut var_map);
-        let (var_name, lower, upper) = parsed.map_err(|e| e.with_line(*line_num))?;
-        let entry = bounds.entry(var_name).or_default();
+        let (var, lower, upper) = parsed.map_err(|e| e.with_line(*line_num))?;
+        let entry = bounds.entry(var).or_default();
         if let Some(lb) = lower {
             entry.lower = Some(entry.lower.map_or(lb, |prev| prev.max(lb)));
             entry.has_lower = true;
@@ -413,7 +413,7 @@ fn parse_lp_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Par
         for word in line.split_whitespace() {
             if !var_map.contains_key(word) {
                 var_map.insert(word.to_string(), var_order.len());
-                var_order.push(word.to_string());
+                var_order.push(word);
             }
         }
     }
@@ -438,8 +438,8 @@ struct AssembledProblem {
     minimize: bool,
     obj_terms: Vec<(i64, usize)>,
     raw_constraints: Vec<RawConstraint>,
-    var_order: Vec<String>,
-    bounds: HashMap<String, ExplicitBounds>,
+    var_order: VarNames,
+    bounds: HashMap<usize, ExplicitBounds>,
     integrality_warning: bool,
     indicators_linearized: bool,
     /// When true, restrict out-of-`[0,1]` variable bounds to `[0,1]` (and warn)
@@ -454,7 +454,7 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
         minimize,
         obj_terms,
         raw_constraints,
-        var_order,
+        mut var_order,
         bounds,
         integrality_warning,
         indicators_linearized,
@@ -519,8 +519,8 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
     }
 
     let mut normalized_bounds: Vec<NormalizedBounds> = Vec::with_capacity(nv);
-    for name in &var_order {
-        let normalized = normalize_bounds(bounds.get(name), clamp)
+    for (idx, name) in var_order.iter().enumerate() {
+        let normalized = normalize_bounds(bounds.get(&idx), clamp)
             .map_err(|e| ParseError::Syntax(format!("bounds for {}: {}", name, e)))?;
         normalized_bounds.push(normalized);
     }
@@ -538,14 +538,15 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
     }
 
     let mut model = b.build_without_domain_rows();
+    var_order.shrink_to_fit();
     model.var_names = var_order;
     let mut missing_bounds_vars: Vec<String> = Vec::new();
     let mut non_boolean_bounds_vars: Vec<String> = Vec::new();
     for (idx, name) in model.var_names.iter().enumerate() {
         match normalized_bounds[idx].warning {
             BoundsWarning::None => {}
-            BoundsWarning::Missing => missing_bounds_vars.push(name.clone()),
-            BoundsWarning::NonBoolean => non_boolean_bounds_vars.push(name.clone()),
+            BoundsWarning::Missing => missing_bounds_vars.push(name.to_string()),
+            BoundsWarning::NonBoolean => non_boolean_bounds_vars.push(name.to_string()),
         }
     }
     Ok((
@@ -578,9 +579,9 @@ fn parse_mps_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Pa
     let mut minimize = true;
     let mut integrality_warning = false;
 
-    let mut var_order: Vec<String> = Vec::new();
+    let mut var_order = VarNames::new();
     let mut var_map: HashMap<String, usize> = HashMap::new();
-    let mut bounds: HashMap<String, ExplicitBounds> = HashMap::new();
+    let mut bounds: HashMap<usize, ExplicitBounds> = HashMap::new();
 
     // Rows in declaration order, plus name -> index for the constraint rows.
     let mut rows: Vec<MpsRow> = Vec::new();
@@ -792,7 +793,7 @@ fn parse_mps_impl(input: &str, clamp: bool) -> Result<(Model, ParseWarnings), Pa
                 }
                 let btype = fields[0].to_ascii_uppercase();
                 let col = fields[2];
-                ensure_var_registered(col, &mut var_order, &mut var_map);
+                let col = register_var(col, &mut var_order, &mut var_map);
                 let value = fields
                     .get(3)
                     .map(|s| parse_mps_int(s).map_err(|e| e.with_line(line_num)))
@@ -968,13 +969,13 @@ fn mps_named_entries<'a>(
 /// Apply a single MPS BOUNDS entry to the explicit-bounds map.
 fn apply_mps_bound(
     btype: &str,
-    col: &str,
+    col: usize,
     value: Option<i64>,
-    bounds: &mut HashMap<String, ExplicitBounds>,
+    bounds: &mut HashMap<usize, ExplicitBounds>,
 ) -> Result<(), ParseError> {
     let need_value =
         || value.ok_or_else(|| ParseError::Syntax(format!("bound {} requires a value", btype)));
-    let entry = bounds.entry(col.to_string()).or_default();
+    let entry = bounds.entry(col).or_default();
     match btype {
         "UP" | "UI" => {
             let v = need_value()?;
@@ -1238,7 +1239,7 @@ fn strip_label(s: &str) -> &str {
 /// Parse a constraint line "terms >= rhs" / "<= rhs" / "= rhs".
 fn parse_constraint(
     s: &str,
-    var_order: &mut Vec<String>,
+    var_order: &mut VarNames,
     var_map: &mut HashMap<String, usize>,
 ) -> Result<RawConstraint, ParseError> {
     let (lhs_str, op, rhs_str) = if let Some(p) = s.find(">=") {
@@ -1273,7 +1274,7 @@ fn parse_bound_number(s: &str) -> Result<i64, ParseError> {
 /// The index of `var_name`, registering it first if it is new.
 fn register_var(
     var_name: &str,
-    var_order: &mut Vec<String>,
+    var_order: &mut VarNames,
     var_map: &mut HashMap<String, usize>,
 ) -> usize {
     if let Some(&j) = var_map.get(var_name) {
@@ -1281,27 +1282,15 @@ fn register_var(
     }
     let j = var_order.len();
     var_map.insert(var_name.to_string(), j);
-    var_order.push(var_name.to_string());
+    var_order.push(var_name);
     j
-}
-
-fn ensure_var_registered(
-    var_name: &str,
-    var_order: &mut Vec<String>,
-    var_map: &mut HashMap<String, usize>,
-) -> String {
-    if !var_map.contains_key(var_name) {
-        var_map.insert(var_name.to_string(), var_order.len());
-        var_order.push(var_name.to_string());
-    }
-    var_name.to_string()
 }
 
 fn parse_bound(
     s: &str,
-    var_order: &mut Vec<String>,
+    var_order: &mut VarNames,
     var_map: &mut HashMap<String, usize>,
-) -> Result<(String, Option<i64>, Option<i64>), ParseError> {
+) -> Result<(usize, Option<i64>, Option<i64>), ParseError> {
     let mut normalized = String::with_capacity(s.len() + 8);
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0usize;
@@ -1329,36 +1318,36 @@ fn parse_bound(
     let tokens: Vec<&str> = normalized.split_whitespace().collect();
     match tokens.as_slice() {
         [var, free] if free.eq_ignore_ascii_case("free") => {
-            let var_name = ensure_var_registered(var, var_order, var_map);
+            let var_name = register_var(var, var_order, var_map);
             Ok((var_name, None, None))
         }
         [lo, "<=", var, "<=", hi] => {
             let lower = parse_bound_number(lo)?;
             let upper = parse_bound_number(hi)?;
-            let var_name = ensure_var_registered(var, var_order, var_map);
+            let var_name = register_var(var, var_order, var_map);
             Ok((var_name, Some(lower), Some(upper)))
         }
         [lhs, "<=", rhs] => {
             if let Ok(lower) = parse_bound_number(lhs) {
-                let var_name = ensure_var_registered(rhs, var_order, var_map);
+                let var_name = register_var(rhs, var_order, var_map);
                 return Ok((var_name, Some(lower), None));
             }
             let upper = parse_bound_number(rhs)?;
-            let var_name = ensure_var_registered(lhs, var_order, var_map);
+            let var_name = register_var(lhs, var_order, var_map);
             Ok((var_name, None, Some(upper)))
         }
         [lhs, ">=", rhs] => {
             if let Ok(upper) = parse_bound_number(lhs) {
-                let var_name = ensure_var_registered(rhs, var_order, var_map);
+                let var_name = register_var(rhs, var_order, var_map);
                 return Ok((var_name, None, Some(upper)));
             }
             let lower = parse_bound_number(rhs)?;
-            let var_name = ensure_var_registered(lhs, var_order, var_map);
+            let var_name = register_var(lhs, var_order, var_map);
             Ok((var_name, Some(lower), None))
         }
         [var, "=", val] => {
             let bound = parse_bound_number(val)?;
-            let var_name = ensure_var_registered(var, var_order, var_map);
+            let var_name = register_var(var, var_order, var_map);
             Ok((var_name, Some(bound), Some(bound)))
         }
         _ => Err(ParseError::Syntax(format!("unsupported bound: {}", s))),
@@ -1475,7 +1464,7 @@ fn normalize_bounds(
 /// Parse a linear expression string into `(coeff, var_name)` pairs.
 fn parse_terms(
     s: &str,
-    var_order: &mut Vec<String>,
+    var_order: &mut VarNames,
     var_map: &mut HashMap<String, usize>,
 ) -> Result<Vec<(i64, usize)>, ParseError> {
     let mut terms = Vec::new();
@@ -1555,7 +1544,7 @@ pub fn write_lp(model: &Model, comment: &[String], out: &mut impl io::Write) -> 
         model
             .var_names
             .get(j)
-            .cloned()
+            .map(str::to_string)
             .unwrap_or_else(|| format!("x{j}"))
     };
     let write_terms = |out: &mut dyn io::Write, terms: &mut dyn Iterator<Item = (VarId, i64)>| {

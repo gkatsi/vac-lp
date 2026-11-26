@@ -72,7 +72,7 @@ fn setup_worked_example() -> (ReducedCosts, Direction, vac_lp::model::Constraint
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
     (rc, dir, c0)
 }
@@ -128,7 +128,7 @@ fn setup_bottleneck() -> (ReducedCosts, Direction) {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
     (rc, dir)
 }
@@ -167,7 +167,7 @@ fn negative_coeff_projection_gain() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
     // Direction: c_x0=-1, c_x1=1, eq_weight[e0]=-1, rhs=1.
 
@@ -215,7 +215,7 @@ fn infeasible_when_unbounded() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
     // c_x=1, R=3 → infeasible (slope stays at 2 after all breakpoints)
 
@@ -466,7 +466,7 @@ fn rc_fixed_literals_shift_effective_rhs_in_step_size_and_ept() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
 
     let rc_fixed_set = vec![Some(true), None];

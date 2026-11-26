@@ -843,7 +843,7 @@ fn propagate_constraint_inner(
         ctx.problem
             .var_names
             .get(j.0 as usize)
-            .cloned()
+            .map(str::to_string)
             .unwrap_or_else(|| format!("x{}", j.0))
     };
     apply_forcings(
@@ -954,7 +954,7 @@ pub fn propagate_bounds_side(
         ctx.problem
             .var_names
             .get(j.0 as usize)
-            .cloned()
+            .map(str::to_string)
             .unwrap_or_else(|| format!("x{}", j.0))
     };
     let before = ctx.trail.len();
@@ -1092,7 +1092,7 @@ pub fn propagate_knapsack_split_with_buffers(
         ctx.problem
             .var_names
             .get(j.0 as usize)
-            .cloned()
+            .map(str::to_string)
             .unwrap_or_else(|| format!("x{}", j.0))
     };
     apply_forcings(
@@ -1124,7 +1124,7 @@ fn build_constraint_debug_str(
         problem
             .var_names
             .get(j.0 as usize)
-            .cloned()
+            .map(str::to_string)
             .unwrap_or_else(|| format!("x{}", j.0))
     };
     for (idx, (k, a)) in matrix.row(c_id).enumerate() {

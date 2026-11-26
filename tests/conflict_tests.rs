@@ -44,7 +44,7 @@ fn worked_example_undershoot_no_resolution() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
@@ -90,7 +90,7 @@ fn overshoot_equality_no_resolution() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
@@ -145,7 +145,7 @@ fn resolution_against_inequality() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
@@ -194,7 +194,7 @@ fn a_negative_rhs_with_a_positive_margin_is_still_a_direction() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Ok));
@@ -236,7 +236,7 @@ fn abort_when_the_margin_is_nonpositive() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Abort));
@@ -284,7 +284,7 @@ fn abort_on_overflow() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
 
     assert!(matches!(result, ConflictAnalysisResult::Abort));
@@ -324,7 +324,7 @@ fn ticks_charged_for_resolution() {
         theta,
         &mut dir,
         &mut t,
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
     assert!(t.elapsed() > 0);
 }
@@ -359,7 +359,7 @@ fn direction_reset_clears_state() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
     assert_eq!(dir.coeff(x[0]), r(1));
 
@@ -373,7 +373,7 @@ fn direction_reset_clears_state() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
     assert_eq!(dir.rhs, r(1));
     assert_eq!(dir.coeff(x[0]), r(1));
@@ -408,7 +408,7 @@ fn dirty_lists_populated() {
         theta,
         &mut dir,
         &mut ticks(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
 
     // dirty_vars contains x0 and x1 (coeff != 0 after analysis)

@@ -545,14 +545,14 @@ pub fn encode_local_polytope(
     }
 
     let mut builder = ModelBuilder::new();
-    let mut var_names = Vec::new();
+    let mut var_names = crate::model::VarNames::new();
     let mut value_vars = Vec::with_capacity(n);
     for (v, costs) in unary.iter().enumerate() {
         let vars: Vec<VarId> = costs
             .iter()
             .enumerate()
             .map(|(a, &cost)| {
-                var_names.push(format!("x{v}_{a}"));
+                var_names.push(&format!("x{v}_{a}"));
                 builder.add_variable(if cost >= top { 0 } else { cost })
             })
             .collect();
@@ -576,7 +576,7 @@ pub fn encode_local_polytope(
             .iter()
             .enumerate()
             .map(|(i, &cost)| {
-                var_names.push(format!("y{index}_{i}"));
+                var_names.push(&format!("y{index}_{i}"));
                 builder.add_variable(cost)
             })
             .collect();

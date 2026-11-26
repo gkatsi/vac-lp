@@ -647,7 +647,7 @@ pub(crate) struct ConflictContext<'a> {
     pub(crate) seeds_end: usize,
     pub(crate) rc_fixed_set: &'a [Option<bool>],
     pub(crate) ticks: &'a mut TickCounter,
-    pub(crate) var_names: &'a [String],
+    pub(crate) var_names: &'a crate::model::VarNames,
     /// Group propagators, which explain their propagations on the trail.
     pub(crate) groups: &'a mut Propagators,
 }
@@ -873,7 +873,7 @@ pub fn analyze_conflict(
     theta: ActiveScalar,
     dir: &mut Direction,
     ticks: &mut TickCounter,
-    var_names: &[String],
+    var_names: &crate::model::VarNames,
 ) -> ConflictAnalysisResult {
     let mut groups = Propagators::empty();
     let mut ctx = ConflictContext {
@@ -932,7 +932,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     let vname = |j: VarId| -> String {
         var_names
             .get(j.0 as usize)
-            .cloned()
+            .map(str::to_string)
             .unwrap_or_else(|| format!("x{}", j.0))
     };
     let format_direction = |dir: &Direction| -> String {

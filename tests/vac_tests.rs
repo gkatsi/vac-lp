@@ -26,7 +26,7 @@ fn worked_example_delta_zero_is_one() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut rc,
@@ -76,7 +76,7 @@ fn infeasible_returns_infeasible() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut rc,
@@ -111,7 +111,7 @@ fn budget_exhaustion_stops_early() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut rc,
@@ -145,7 +145,7 @@ fn deterministic_output() {
             &Problem {
                 matrix: &model.matrix,
                 var_index: &model.var_index,
-                var_names: &[],
+                var_names: vac_lp::model::VarNames::empty(),
                 obj: &model.obj,
             },
             &mut rc,
@@ -177,7 +177,7 @@ fn two_independent_constraints() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut rc,
@@ -211,7 +211,7 @@ fn theta_halving_increases_bound() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut rc,
@@ -253,7 +253,7 @@ fn stops_early_when_no_costs_below_theta() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut rc,
@@ -335,7 +335,7 @@ fn consecutive_variable_breakpoint_discards() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut rc,
@@ -376,7 +376,7 @@ fn step_events_emitted_after_each_ept() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut rc,
@@ -431,7 +431,7 @@ fn root_unit_weakening_restores_nonzero_step() {
         &Problem {
             matrix: &model.matrix,
             var_index: &model.var_index,
-            var_names: &[],
+            var_names: vac_lp::model::VarNames::empty(),
             obj: &model.obj,
         },
         &mut rc,

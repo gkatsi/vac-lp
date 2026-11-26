@@ -600,27 +600,11 @@ impl Solver {
     /// Record the heap sizes of the solver's model-sized fields.
     pub fn memprof_notes(&self) {
         use crate::memprof::{note, vec_bytes};
-        // A small heap block carries about 16 bytes of allocator overhead.
-        let per_alloc = 16;
         note(
             "public box rows",
             vec_bytes(&self.public_box_row) + self.box_rows.heap_bytes(),
         );
-        note(
-            "variable names",
-            vec_bytes(&self.var_names)
-                + self
-                    .var_names
-                    .iter()
-                    .map(|n| {
-                        if n.capacity() == 0 {
-                            0
-                        } else {
-                            n.capacity() + per_alloc
-                        }
-                    })
-                    .sum::<usize>(),
-        );
+        note("variable names", self.var_names.heap_bytes());
         note("original matrix (CSR)", self.matrix.heap_bytes());
         note(
             "public/internal id maps",
@@ -896,7 +880,7 @@ pub struct Solver {
     /// Events returned by an earlier solve are not repeated.
     fixing_events: Vec<FixingEvent>,
     /// Optional names for public variables (from LP parser).
-    var_names: Vec<String>,
+    var_names: crate::model::VarNames,
     /// True when a structural constraint edit requires warm-start revalidation
     /// before the next `solve()`.
     warm_start_dirty: bool,
@@ -1018,7 +1002,7 @@ impl Solver {
             box_rows: ConstraintMatrix::empty(),
             unit_row_for_var: Vec::new(),
             fixing_events: Vec::new(),
-            var_names: Vec::new(),
+            var_names: crate::model::VarNames::new(),
             warm_start_dirty: false,
             model_edited_since_solve: false,
             last_result: SolveResult::VACConsistent,
@@ -1229,7 +1213,7 @@ impl Solver {
     /// Set variable names for debug output (e.g. from the LP parser).
     /// `names[j]` is the name of `VarId(j as u32)`.
     pub fn set_var_names(&mut self, names: Vec<String>) {
-        self.var_names = names;
+        self.var_names = names.iter().collect();
     }
 
     /// Add a variable with the implicit Boolean domain `x ∈ [0, 1]`.
@@ -1753,7 +1737,10 @@ impl Solver {
             let clauses =
                 crate::clauses::WatchedClauses::new(&self.matrix, self.obj.len(), rows_end, &taken);
             #[cfg(feature = "mem-profile")]
-            crate::memprof::note("watched clauses", clauses.heap_bytes());
+            {
+                crate::memprof::note("watched clauses", clauses.heap_bytes());
+                clauses.memprof_parts();
+            }
             let nnz = self.matrix.nnz() as u64;
             charge_span!(
                 ticks,
@@ -4114,7 +4101,7 @@ mod tests {
             obj: vec![1],
             num_vars: 1,
             num_constraints: 1,
-            var_names: Vec::new(),
+            var_names: crate::model::VarNames::new(),
         };
 
         let mut s = Solver::from_model_with_budget(model, u64::MAX);

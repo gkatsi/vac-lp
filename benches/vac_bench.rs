@@ -229,7 +229,7 @@ fn bench_conflict_analysis(c: &mut Criterion) {
             r(1),
             &mut dir,
             &mut TickCounter::unlimited(),
-            &[],
+            vac_lp::model::VarNames::empty(),
         );
         assert!(
             matches!(result, ConflictAnalysisResult::Ok),
@@ -254,7 +254,7 @@ fn bench_conflict_analysis(c: &mut Criterion) {
                     black_box(r(1)),
                     &mut dir,
                     &mut ticks,
-                    &[],
+                    vac_lp::model::VarNames::empty(),
                 )
             });
         });
@@ -300,7 +300,7 @@ fn build_wide_direction(n: usize) -> StepSizeFixture {
         r(1),
         &mut dir,
         &mut TickCounter::unlimited(),
-        &[],
+        vac_lp::model::VarNames::empty(),
     );
 
     StepSizeFixture {
