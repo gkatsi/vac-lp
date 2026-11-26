@@ -1221,28 +1221,42 @@ impl TableGroups {
             self.clear_value_bit(j);
             self.clear_tuple_bits(j);
         }
-        for w in watches {
-            if queue.is_running(w.prop) {
-                continue;
-            }
-            let g = w.prop.0 - self.first_prop;
-            if w.data == TUPLE_WATCH {
-                self.enqueue_group(g, queue);
-                if value {
+        // One loop per value, with the mode read once: written as a single
+        // loop, the compiler may test `value` at every watch and reload the
+        // mode after every `enqueue_group`, which cost 3 % more instructions
+        // on an ObjectDetection model when an unrelated change made it stop
+        // doing this itself.
+        let root_mode = self.root_mode;
+        if value {
+            for w in watches {
+                if queue.is_running(w.prop) {
+                    continue;
+                }
+                let g = w.prop.0 - self.first_prop;
+                if w.data == TUPLE_WATCH {
+                    self.enqueue_group(g, queue);
                     let t = self.links.tuple_of_var[j.0 as usize];
                     self.pending[g as usize].push(t | TUPLE_BIT);
                     self.pending_ones[g as usize] += 1;
+                } else if root_mode || !self.group_derived[g as usize] {
+                    self.enqueue_group(g, queue);
+                } else if self.has_observed(w.data) {
+                    self.enqueue_group(g, queue);
+                    self.pending[g as usize].push(w.data | ONE_BIT);
                 }
-            } else if !value {
+            }
+        } else {
+            for w in watches {
+                if queue.is_running(w.prop) {
+                    continue;
+                }
+                let g = w.prop.0 - self.first_prop;
                 self.enqueue_group(g, queue);
-                if self.root_mode || !self.group_derived[g as usize] || self.has_observed(w.data) {
+                if w.data != TUPLE_WATCH
+                    && (root_mode || !self.group_derived[g as usize] || self.has_observed(w.data))
+                {
                     self.pending[g as usize].push(w.data);
                 }
-            } else if self.root_mode || !self.group_derived[g as usize] {
-                self.enqueue_group(g, queue);
-            } else if self.has_observed(w.data) {
-                self.enqueue_group(g, queue);
-                self.pending[g as usize].push(w.data | ONE_BIT);
             }
         }
     }
