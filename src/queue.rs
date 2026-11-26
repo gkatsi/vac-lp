@@ -57,14 +57,19 @@ pub struct PropQueue {
     /// makes `clear` O(1); the array is the same byte per instance the flag
     /// was.
     member: StampSet<u8>,
-    /// The stale occurrence count of each instance that has one. Few
-    /// instances have one at a time, so a map holds them rather than four
-    /// bytes per instance; it is read only where `has_stale` says the count
-    /// is nonzero, and emptied by [`clear`](Self::clear).
+    /// The stale occurrence count of each instance that has more than one.
+    /// Few instances have one at a time, so a map holds them rather than
+    /// four bytes per instance; it is read only where `multi_stale` says the
+    /// count is above one, and emptied by [`clear`](Self::clear).
     stale: StaleCounts,
     /// One bit per instance, set while its stale count is nonzero: read at
     /// every pop.
     has_stale: Vec<u64>,
+    /// One bit per instance, set while its stale count is above one. A count
+    /// of one, by far the most common, is the `has_stale` bit alone: going
+    /// through the map for it cost 2.7 % of the cycles on a WCSP model that
+    /// cancels instances at every pass.
+    multi_stale: Vec<u64>,
     /// The instances whose `has_stale` bit was set this generation, so that
     /// `clear` resets only theirs.
     stale_touched: Vec<u32>,
@@ -95,6 +100,7 @@ impl PropQueue {
             + self.member.heap_bytes()
             + self.stale.capacity() * (std::mem::size_of::<(u32, u32)>() + 1)
             + vec_bytes(&self.has_stale)
+            + vec_bytes(&self.multi_stale)
             + vec_bytes(&self.stale_touched)
     }
 }
@@ -112,6 +118,7 @@ impl PropQueue {
             member: StampSet::new(num_props),
             stale: StaleCounts::default(),
             has_stale: vec![0; num_props.div_ceil(64)],
+            multi_stale: vec![0; num_props.div_ceil(64)],
             stale_touched: Vec::new(),
             queued: 0,
             running: NO_RUN,
@@ -119,12 +126,6 @@ impl PropQueue {
             learned_last: false,
             promoted: u32::MAX,
         }
-    }
-
-    /// Stale occurrences recorded for `index`.
-    #[inline]
-    fn stale_count(&self, index: usize) -> u32 {
-        self.stale.get(&(index as u32)).copied().unwrap_or(0)
     }
 
     /// Whether `index` has a stale count, without a bounds check: `dequeue`
@@ -138,15 +139,6 @@ impl PropQueue {
         // holds `num_props.div_ceil(64)` words and is never resized.
         let word = unsafe { *self.has_stale.get_unchecked(index >> 6) };
         word >> (index & 63) & 1 != 0
-    }
-
-    #[inline]
-    fn set_stale_count(&mut self, index: usize, count: u32) {
-        if count == 0 {
-            self.stale.remove(&(index as u32));
-        } else {
-            self.stale.insert(index as u32, count);
-        }
     }
 
     /// Enqueue `p` at `level`. No-op if already in the queue.
@@ -173,16 +165,19 @@ impl PropQueue {
         let index = p.0 as usize;
         if self.member.contains(index) {
             self.member.remove(index);
-            let count = if self.has_stale(index) {
-                self.stale_count(index)
-                    .checked_add(1)
-                    .expect("propagation queue stale count overflow")
-            } else {
-                self.has_stale[index >> 6] |= 1 << (index & 63);
+            let (word, bit) = (index >> 6, 1u64 << (index & 63));
+            if !self.has_stale(index) {
+                self.has_stale[word] |= bit;
                 self.stale_touched.push(index as u32);
-                1
-            };
-            self.set_stale_count(index, count);
+            } else if self.multi_stale[word] & bit == 0 {
+                self.multi_stale[word] |= bit;
+                self.stale.insert(index as u32, 2);
+            } else {
+                let count = self.stale.get_mut(&(index as u32)).expect("counted");
+                *count = count
+                    .checked_add(1)
+                    .expect("propagation queue stale count overflow");
+            }
             self.queued -= 1;
         }
     }
@@ -265,11 +260,18 @@ impl PropQueue {
     #[cold]
     #[inline(never)]
     fn skip_stale(&mut self, index: usize) {
-        let stale = self.stale_count(index);
-        if stale == 1 {
-            self.has_stale[index >> 6] &= !(1 << (index & 63));
+        let (word, bit) = (index >> 6, 1u64 << (index & 63));
+        if self.multi_stale[word] & bit == 0 {
+            self.has_stale[word] &= !bit;
+            return;
         }
-        self.set_stale_count(index, stale - 1);
+        let key = index as u32;
+        let count = self.stale.get_mut(&key).expect("counted");
+        *count -= 1;
+        if *count == 1 {
+            self.stale.remove(&key);
+            self.multi_stale[word] &= !bit;
+        }
     }
 
     /// Start running idempotent instance `p`, which has just been dequeued:
@@ -372,6 +374,7 @@ impl PropQueue {
         debug_assert_eq!(self.running, NO_RUN, "cleared while an instance runs");
         for &i in &self.stale_touched {
             self.has_stale[i as usize >> 6] = 0;
+            self.multi_stale[i as usize >> 6] = 0;
         }
         self.stale_touched.clear();
         if !self.stale.is_empty() {
