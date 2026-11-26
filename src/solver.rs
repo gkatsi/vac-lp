@@ -1377,7 +1377,7 @@ impl Solver {
             }
         }
         let degree = |var: VarId| self.var_degree[var.0 as usize] as u64;
-        self.resolve_table_group(marginal_rows, &degree, &mut Vec::new(), &mut 0)?;
+        self.resolve_table_group(marginal_rows, &degree, None, &mut 0)?;
         self.record_api_call(TraceRecord::DeclareTableGroup {
             positions: marginal_rows
                 .iter()
@@ -1459,12 +1459,15 @@ impl Solver {
     /// Check a table declaration against the current rows and translate it to
     /// internal row IDs. `degree(y)` counts the matrix rows of `y`. `owned`
     /// (indexed by internal row) marks rows claimed by earlier groups; the
-    /// group's rows are marked on success.
+    /// group's rows are marked on success. Without it (checking one
+    /// declaration as it is made) nothing is sized by the model: a buffer of
+    /// one flag per row for each declaration made building a model of many
+    /// tables quadratic.
     fn resolve_table_group(
         &self,
         marginal_rows: &[Vec<ConstraintId>],
         degree: &dyn Fn(VarId) -> u64,
-        owned: &mut Vec<bool>,
+        mut owned: Option<&mut Vec<bool>>,
         scanned: &mut u64,
     ) -> Result<Vec<Vec<ConstraintId>>, MisuseError> {
         let invalid = |constraint: Option<ConstraintId>, reason: &'static str| {
@@ -1477,7 +1480,9 @@ impl Solver {
             ));
         }
         let arity = marginal_rows.len() as u64;
-        owned.resize(self.matrix.num_constraints(), false);
+        if let Some(owned) = owned.as_deref_mut() {
+            owned.resize(self.matrix.num_constraints(), false);
+        }
         let mut internal = Vec::with_capacity(marginal_rows.len());
         let mut in_group = HashSet::new();
         let mut value_vars = HashSet::new();
@@ -1493,7 +1498,7 @@ impl Solver {
                 if self.decompositions.contains_key(&ic) {
                     return Err(invalid(Some(c), "the row is decomposed"));
                 }
-                if owned[ic.0 as usize] || !in_group.insert(ic) {
+                if owned.as_deref().is_some_and(|o| o[ic.0 as usize]) || !in_group.insert(ic) {
                     return Err(invalid(Some(c), "the row is listed twice"));
                 }
                 if !self.matrix.is_equality(ic) || self.matrix.rhs(ic) != 0 {
@@ -1562,8 +1567,8 @@ impl Solver {
             }
             internal.push(position);
         }
-        for rows in &internal {
-            for &ic in rows {
+        if let Some(owned) = owned {
+            for &ic in internal.iter().flatten() {
                 owned[ic.0 as usize] = true;
             }
         }
@@ -1686,7 +1691,7 @@ impl Solver {
                 .iter()
                 .filter_map(|group| {
                     let resolved = self
-                        .resolve_table_group(group, &degree, &mut owned, &mut scanned)
+                        .resolve_table_group(group, &degree, Some(&mut owned), &mut scanned)
                         .ok()?;
                     if !self.has_normalization_rows(&resolved, &var_index, &mut scanned) {
                         // Leave the rows to the row propagators.
