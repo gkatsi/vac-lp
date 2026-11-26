@@ -1657,7 +1657,7 @@ impl Solver {
         let mut ticks = TickCounter::new(self.budget).with_deadline(self.deadline);
         let effective_obj = {
             crate::trace_scope!("effective_objective");
-            self.effective_objective()
+            crate::mem_built!("solve: effective objective", self.effective_objective())
         };
         {
             crate::trace_scope!("warm_start_revalidate");
@@ -1718,11 +1718,14 @@ impl Solver {
         if let Some(limits) = self.nested_rows {
             let mut owned = propagators.owned_rows().to_vec();
             owned.resize(self.matrix.num_constraints(), false);
-            propagators.push(Box::new(NestedRows::new(
-                self.matrix.num_constraints(),
-                self.obj.len(),
-                &owned,
-                limits,
+            propagators.push(Box::new(crate::mem_built!(
+                "solve: nested rows (built)",
+                NestedRows::new(
+                    self.matrix.num_constraints(),
+                    self.obj.len(),
+                    &owned,
+                    limits
+                )
             )));
         }
         if self.watched_clauses {
@@ -1755,7 +1758,10 @@ impl Solver {
         // Rows learned inside conflict analysis keep their slacks, propagated
         // by a family of their own.
         if self.cut_mode.in_analysis() {
-            propagators.push(Box::new(SlackRows::new()));
+            propagators.push(Box::new(crate::mem_built!(
+                "solve: slack rows",
+                SlackRows::new()
+            )));
         }
         self.learned.record = self.collect_certificate || self.proof_tracer.is_some();
         self.learned.first_index = self.learned_entries.len();
@@ -1784,13 +1790,16 @@ impl Solver {
         let objective_ceiling = self.objective_ceiling();
         let mut prev_bound = add_rounding_down(to_r(self.rc.delta_zero()), bound_offset);
         let mut prev_ticks = 0u64;
-        let mut rc_fixed = self.fixed_literals.clone();
+        let mut rc_fixed = crate::mem_built!("solve: fixed literals", self.fixed_literals.clone());
         let existing_rc_fixings = rc_fixed.len();
         let mut vac_stats = VacStats::default();
         // Collect per-fixing certificates when requested (or implied by the
         // per-iteration dual verification, which re-checks them at termination).
         let collecting = self.verify_dual_each_iteration || self.collect_certificate;
-        let mut cert = CertLog::with_recorded_prefix(collecting, existing_rc_fixings);
+        let mut cert = crate::mem_built!(
+            "solve: certificate log",
+            CertLog::with_recorded_prefix(collecting, existing_rc_fixings)
+        );
         let problem = Problem {
             matrix: &self.matrix,
             var_index: &var_index,

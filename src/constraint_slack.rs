@@ -99,6 +99,21 @@ fn tracked(matrix: &ConstraintMatrix, c: ConstraintId) -> bool {
     matrix.row_len(c) > 0 || matrix.rhs(c) != 0
 }
 
+#[cfg(feature = "mem-profile")]
+impl ConstraintSlack {
+    pub fn heap_bytes(&self) -> usize {
+        use crate::memprof::vec_bytes;
+        vec_bytes(&self.residual)
+            + vec_bytes(&self.lhs_max)
+            + vec_bytes(&self.lhs_min)
+            + vec_bytes(&self.max_abs)
+            + vec_bytes(&self.base_residual)
+            + vec_bytes(&self.base_lhs_max)
+            + vec_bytes(&self.base_lhs_min)
+            + vec_bytes(&self.slot)
+    }
+}
+
 impl ConstraintSlack {
     /// Build the slack state for an **empty trail** (no variables fixed).
     ///

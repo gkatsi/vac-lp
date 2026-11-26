@@ -45,6 +45,13 @@ impl<T: Stamp> Default for StampSet<T> {
     }
 }
 
+#[cfg(feature = "mem-profile")]
+impl<T: Stamp> StampSet<T> {
+    pub fn heap_bytes(&self) -> usize {
+        crate::memprof::vec_bytes(&self.stamp)
+    }
+}
+
 impl<T: Stamp> StampSet<T> {
     pub fn new(n: usize) -> Self {
         Self {

@@ -857,10 +857,10 @@ pub fn vac_with_stats(
     let upper_bound = if pure_lp { None } else { upper_bound };
     // The objective's range over the box: a bound past it proves infeasibility,
     // with or without an upper bound.
-    let obj_box = objective_box(problem.obj);
+    let obj_box = crate::mem_built!("vac: objective box", objective_box(problem.obj));
 
     // Build rc_fixed_set from the incoming rc_fixed list.
-    let mut rc_fixed_set: Vec<Option<bool>> = vec![None; nv];
+    let mut rc_fixed_set: Vec<Option<bool>> = crate::mem_built!("vac: fixed set", vec![None; nv]);
     for &(j, v) in rc_fixed.iter() {
         rc_fixed_set[j.0 as usize] = Some(v);
     }
@@ -872,7 +872,7 @@ pub fn vac_with_stats(
     // re-fixing an already-BC-forced literal (see `rc_fix_candidate`). Declared
     // before the entry scan (where it is still all-`None`: no closure exists
     // until `prepare_pass` below) so every scan takes the same context.
-    let mut crisp_set: Vec<Option<bool>> = vec![None; nv];
+    let mut crisp_set: Vec<Option<bool>> = crate::mem_built!("vac: crisp set", vec![None; nv]);
 
     if let Some(ub) = upper_bound {
         rc_fix_scan(
@@ -889,7 +889,7 @@ pub fn vac_with_stats(
         cert.record(rc, nc, rc_fixed);
     }
 
-    groups.layout(nc, nv, ticks);
+    crate::mem_built!("vac: propagator layout", groups.layout(nc, nv, ticks));
     let mut root_cache = {
         crate::trace_scope!("root_cache_new");
         RootClosureCache::new(problem.matrix, nv, pure_lp, fold_min, cert.enabled, groups)
@@ -906,7 +906,10 @@ pub fn vac_with_stats(
     // mean "never stop", which no schedule below is written to survive.
     let tolerance = schedule.tolerance.max(rzero());
     let theta_divisor = schedule.theta_divisor.max(2);
-    let mut runs = RunControl::new(&schedule, tolerance, nv);
+    let mut runs = crate::mem_built!(
+        "vac: run control",
+        RunControl::new(&schedule, tolerance, nv)
+    );
     macro_rules! finish {
         ($reason:expr) => {{
             if restore_best(&runs.best, rc, rc_fixed, &crisp_set) {
@@ -1058,7 +1061,7 @@ pub fn vac_with_stats(
             groups.rows_added(nc, nv, true, ticks);
         }
     }
-    let mut queue = groups.new_queue();
+    let mut queue = crate::mem_built!("vac: queue", groups.new_queue());
     // Rows holding a virtual seed, rebuilt by every pass's enqueue scan.
     // Rows the enqueue scan leaves for the knapsack alone, offered only if the
     // pass drains its queue without a conflict.
@@ -1155,14 +1158,18 @@ pub fn vac_with_stats(
 
     // Candidate columns plus the gate bound for the per-step rc-fixing scan
     // (§3.4). Seeded *after* FOIC, which has already mutated `rc`/`rc_fixed_set`.
-    let mut rc_fix_scan_state = upper_bound.map(|_| RcFixScan::new(nv, rc, &rc_fixed_set));
+    let mut rc_fix_scan_state = crate::mem_built!(
+        "vac: rc-fixing scan",
+        upper_bound.map(|_| RcFixScan::new(nv, rc, &rc_fixed_set))
+    );
 
     // Auto-select initial theta: max rc side over all vars.
     let mut theta = initial_theta(nv, rc, &crisp_set);
 
     // Pre-allocate reusable structures.
-    let mut dir = Direction::new(nv, nc);
-    let mut conflict_buffers = ConflictBuffers::new(nv, nc);
+    let mut dir = crate::mem_built!("vac: direction", Direction::new(nv, nc));
+    let mut conflict_buffers =
+        crate::mem_built!("vac: conflict buffers", ConflictBuffers::new(nv, nc));
     let mut cut_buffers = CutBuffers::default();
     let mut cut_chain = Vec::new();
     let mut literal_forms: Vec<(crate::slack_rows::SlackForm, ConstraintId)> = Vec::new();
@@ -1198,6 +1205,11 @@ pub fn vac_with_stats(
         stats.last_run_end = RunEnd::ThetaFloor;
         'levels: while to_r(theta) >= tolerance {
             crate::trace_scope!("theta_level");
+            #[cfg(feature = "mem-profile")]
+            {
+                root_cache.memprof_parts();
+                crate::memprof::note("reduced costs", rc.heap_bytes());
+            }
             if ticks.budget_exceeded() {
                 finish!(StopReason::BudgetExhausted);
             }

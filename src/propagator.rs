@@ -1285,9 +1285,11 @@ impl Propagators {
         root_trail: &Trail,
         ticks: &mut TickCounter,
     ) {
-        for kind in &mut self.families.kinds {
-            kind.root_closure_changed(matrix, root_trail, ticks);
-        }
+        crate::mem_built!("families: kept by a root-closure change", {
+            for kind in &mut self.families.kinds {
+                kind.root_closure_changed(matrix, root_trail, ticks);
+            }
+        });
     }
 
     /// Add every family's counters to `stats`.

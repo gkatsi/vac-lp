@@ -68,6 +68,23 @@ const NO_RUN: u32 = u32::MAX;
 const STALE_COUNT_MASK: u32 = 0x00ff_ffff;
 const STALE_GEN_SHIFT: u32 = 24;
 
+#[cfg(feature = "mem-profile")]
+impl PropQueue {
+    pub fn heap_bytes(&self) -> usize {
+        use crate::memprof::vec_bytes;
+        vec_bytes(&self.levels)
+            + self
+                .levels
+                .iter()
+                .map(|l| vec_bytes(&l.fifo))
+                .sum::<usize>()
+            + self.member.heap_bytes()
+            + vec_bytes(&self.stale)
+            + vec_bytes(&self.has_stale)
+            + vec_bytes(&self.stale_touched)
+    }
+}
+
 impl PropQueue {
     /// A queue over instances `0..num_props` with `num_levels` levels.
     pub fn new(num_props: usize, num_levels: usize) -> Self {

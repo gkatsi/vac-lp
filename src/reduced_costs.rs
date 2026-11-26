@@ -104,6 +104,21 @@ fn to_big(x: ActiveScalar) -> BigRational {
     BigRational::new(BigInt::from(*r.numer()), BigInt::from(*r.denom()))
 }
 
+#[cfg(feature = "mem-profile")]
+impl ReducedCosts {
+    pub fn heap_bytes(&self) -> usize {
+        use crate::memprof::vec_bytes;
+        vec_bytes(&self.rc)
+            + vec_bytes(&self.rc_slack)
+            + vec_bytes(&self.fixed_value)
+            + vec_bytes(&self.unit_multiplier)
+            + vec_bytes(&self.rounding_zero)
+            + vec_bytes(&self.rounding_zero_list)
+            + vec_bytes(&self.blocked_constraint)
+            + vec_bytes(&self.blocked_list)
+    }
+}
+
 impl ReducedCosts {
     /// Initialise from objective coefficients and constraint count.
     ///

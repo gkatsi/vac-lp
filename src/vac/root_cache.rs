@@ -425,6 +425,68 @@ fn le_owned_rows(nc: usize, groups: &Propagators) -> FixedBitSet {
     set
 }
 
+#[cfg(feature = "mem-profile")]
+impl RootClosureCache {
+    /// Record the heap held by each part with [`crate::memprof::note`].
+    pub(super) fn memprof_parts(&self) {
+        use crate::memprof::{note, vec_bytes};
+        let bits = |b: &FixedBitSet| b.len().div_ceil(8);
+        note(
+            "  root cache: trails",
+            self.root_trail.heap_bytes() + self.trail.heap_bytes(),
+        );
+        note("  root cache: root slack", self.root_slack.heap_bytes());
+        note("  root cache: working slack", self.slack.heap_bytes());
+        note(
+            "  root cache: seed-base slack",
+            self.vbase_slack.heap_bytes(),
+        );
+        note("  root cache: queue", self.queue.heap_bytes());
+        note(
+            "  root cache: quiet rows",
+            self.quiet.knapsack.heap_bytes()
+                + self.quiet.bc.heap_bytes()
+                + bits(&self.quiet.pending)
+                + bits(&self.quiet.le_rows),
+        );
+        note(
+            "  root cache: per-row arrays",
+            vec_bytes(&self.root_range)
+                + vec_bytes(&self.le_allowance)
+                + vec_bytes(&self.le_span)
+                + bits(&self.seeded_rows)
+                + bits(&self.le_owned)
+                + self.retract_rows.heap_bytes()
+                + vec_bytes(&self.explained_cache),
+        );
+        note(
+            "  root cache: per-variable arrays",
+            vec_bytes(&self.seed_value)
+                + self.retract_vars.heap_bytes()
+                + vec_bytes(&self.detached)
+                + vec_bytes(&self.kept_before)
+                + vec_bytes(&self.bc_logged)
+                + vec_bytes(&self.slack_row_of_literal)
+                + vec_bytes(&self.literal_rows)
+                + self.literal_rows.iter().map(vec_bytes).sum::<usize>(),
+        );
+        note("  root cache: theta buckets", self.buckets.heap_bytes());
+        note(
+            "  root cache: lists",
+            vec_bytes(&self.retracted)
+                + vec_bytes(&self.reseeded)
+                + vec_bytes(&self.virtual_changes)
+                + vec_bytes(&self.group_changes)
+                + vec_bytes(&self.le_changed)
+                + vec_bytes(&self.lowered)
+                + vec_bytes(&self.released_rows)
+                + vec_bytes(&self.fallback_replay)
+                + vec_bytes(&self.bc_log)
+                + vec_bytes(&self.literal_dirty),
+        );
+    }
+}
+
 impl RootClosureCache {
     /// Take in the rows appended to `matrix` since the cache last saw it (rows
     /// learned during the run, §9.5): size the per-row state for them, and

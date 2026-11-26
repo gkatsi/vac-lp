@@ -110,6 +110,20 @@ fn assigned_byte(value: bool) -> u8 {
     if value { TRUE } else { FALSE }
 }
 
+#[cfg(feature = "mem-profile")]
+impl Trail {
+    pub fn heap_bytes(&self) -> usize {
+        use crate::memprof::vec_bytes;
+        vec_bytes(&self.literals)
+            + vec_bytes(&self.bounds)
+            + vec_bytes(&self.slack_lb)
+            + vec_bytes(&self.slack_ub)
+            + vec_bytes(&self.position)
+            + vec_bytes(&self.assigned)
+            + vec_bytes(&self.reason)
+    }
+}
+
 impl Trail {
     pub fn new(num_vars: usize) -> Self {
         assert!(

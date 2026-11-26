@@ -17,6 +17,20 @@ pub mod knapsack;
 pub mod lp_parser;
 #[cfg(feature = "mem-profile")]
 pub mod memprof;
+
+/// Evaluate `$e`, and under `mem-profile` note as `$name` the heap it left
+/// allocated (live after less live before).
+#[macro_export]
+macro_rules! mem_built {
+    ($name:expr, $e:expr) => {{
+        #[cfg(feature = "mem-profile")]
+        let __before = $crate::memprof::live();
+        let __value = $e;
+        #[cfg(feature = "mem-profile")]
+        $crate::memprof::note($name, $crate::memprof::live().saturating_sub(__before));
+        __value
+    }};
+}
 pub mod model;
 pub mod nested;
 pub mod prooflog;

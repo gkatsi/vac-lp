@@ -39,6 +39,16 @@ pub(super) struct MagnitudeBuckets {
     pushed: usize,
 }
 
+#[cfg(feature = "mem-profile")]
+impl MagnitudeBuckets {
+    pub(super) fn heap_bytes(&self) -> usize {
+        use crate::memprof::vec_bytes;
+        vec_bytes(&self.key)
+            + vec_bytes(&self.lists)
+            + self.lists.iter().map(vec_bytes).sum::<usize>()
+    }
+}
+
 impl MagnitudeBuckets {
     /// Empty every bucket, for a build of `nv` columns through [`Self::insert`].
     pub(super) fn clear(&mut self, nv: usize) {

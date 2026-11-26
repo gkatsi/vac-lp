@@ -193,6 +193,11 @@ pub fn exit(name: &'static str, e: Entry) {
 }
 
 /// Record the heap size of a named structure; the largest of each is kept.
+/// Bytes live now.
+pub fn live() -> usize {
+    LIVE.load(Relaxed)
+}
+
 pub fn note(name: &'static str, bytes: usize) {
     BOOK.with(|b| {
         let mut b = b.borrow_mut();
