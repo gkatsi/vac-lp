@@ -1,6 +1,28 @@
 //! The propagation queue: one FIFO per priority level.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
 use crate::stamp::StampSet;
+
+/// Hashes an instance index by one multiplication: the keys are dense
+/// integers, and the map is read only for instances `has_stale` flags.
+#[derive(Default)]
+struct IndexHasher(u64);
+
+impl Hasher for IndexHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _bytes: &[u8]) {
+        unreachable!("only u32 keys are hashed")
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type StaleCounts = HashMap<u32, u32, BuildHasherDefault<IndexHasher>>;
 
 /// A propagator instance: one filtering algorithm on one constraint. PropIds
 /// are laid out afresh at every solve and never stored across one.
@@ -35,15 +57,13 @@ pub struct PropQueue {
     /// makes `clear` O(1); the array is the same byte per instance the flag
     /// was.
     member: StampSet<u8>,
-    /// Stale occurrence count in the low 24 bits, tagged in the top 8 with the
-    /// generation of `member` it belongs to, which is never 0. A word left
-    /// behind by an earlier generation reads as zero, so it retires with the
-    /// stamps. Read only where `has_stale` says the count is nonzero.
-    stale: Vec<u32>,
-    /// One bit per instance, set while its stale count is nonzero in this
-    /// generation. Few instances have one at a time, and `stale` is four bytes
-    /// per instance, so on a large instance reading it at every pop misses the
-    /// cache almost every time; this array is a 32nd of its size.
+    /// The stale occurrence count of each instance that has one. Few
+    /// instances have one at a time, so a map holds them rather than four
+    /// bytes per instance; it is read only where `has_stale` says the count
+    /// is nonzero, and emptied by [`clear`](Self::clear).
+    stale: StaleCounts,
+    /// One bit per instance, set while its stale count is nonzero: read at
+    /// every pop.
     has_stale: Vec<u64>,
     /// The instances whose `has_stale` bit was set this generation, so that
     /// `clear` resets only theirs.
@@ -62,12 +82,6 @@ pub struct PropQueue {
 
 const NO_RUN: u32 = u32::MAX;
 
-/// Low bits of a `stale` word: the count. 16.7 M cancellations of one
-/// instance between two clears, against a `u32`'s 4.3 G — a bound the
-/// `assert` below still checks rather than assumes.
-const STALE_COUNT_MASK: u32 = 0x00ff_ffff;
-const STALE_GEN_SHIFT: u32 = 24;
-
 #[cfg(feature = "mem-profile")]
 impl PropQueue {
     pub fn heap_bytes(&self) -> usize {
@@ -79,7 +93,7 @@ impl PropQueue {
                 .map(|l| vec_bytes(&l.fifo))
                 .sum::<usize>()
             + self.member.heap_bytes()
-            + vec_bytes(&self.stale)
+            + self.stale.capacity() * (std::mem::size_of::<(u32, u32)>() + 1)
             + vec_bytes(&self.has_stale)
             + vec_bytes(&self.stale_touched)
     }
@@ -96,7 +110,7 @@ impl PropQueue {
             levels: (0..num_levels).map(|_| Level::default()).collect(),
             nonempty: 0,
             member: StampSet::new(num_props),
-            stale: vec![0; num_props],
+            stale: StaleCounts::default(),
             has_stale: vec![0; num_props.div_ceil(64)],
             stale_touched: Vec::new(),
             queued: 0,
@@ -107,22 +121,17 @@ impl PropQueue {
         }
     }
 
-    /// Stale occurrences recorded for `index` in the current generation.
+    /// Stale occurrences recorded for `index`.
     #[inline]
     fn stale_count(&self, index: usize) -> u32 {
-        let word = self.stale[index];
-        if (word >> STALE_GEN_SHIFT) as u8 == self.member.current() {
-            word & STALE_COUNT_MASK
-        } else {
-            0
-        }
+        self.stale.get(&(index as u32)).copied().unwrap_or(0)
     }
 
     /// Whether `index` has a stale count, without a bounds check: `dequeue`
     /// tests it at every pop.
     #[inline]
     fn has_stale(&self, index: usize) -> bool {
-        debug_assert!(index < self.stale.len());
+        debug_assert!(index < 64 * self.has_stale.len());
         // SAFETY: `index` names an instance, which is below `num_props`: it was
         // inserted into `member`, whose bounds-checked array has `num_props`
         // entries, before any occurrence of it entered a FIFO. `has_stale`
@@ -133,7 +142,11 @@ impl PropQueue {
 
     #[inline]
     fn set_stale_count(&mut self, index: usize, count: u32) {
-        self.stale[index] = ((self.member.current() as u32) << STALE_GEN_SHIFT) | count;
+        if count == 0 {
+            self.stale.remove(&(index as u32));
+        } else {
+            self.stale.insert(index as u32, count);
+        }
     }
 
     /// Enqueue `p` at `level`. No-op if already in the queue.
@@ -161,16 +174,14 @@ impl PropQueue {
         if self.member.contains(index) {
             self.member.remove(index);
             let count = if self.has_stale(index) {
-                self.stale_count(index) + 1
+                self.stale_count(index)
+                    .checked_add(1)
+                    .expect("propagation queue stale count overflow")
             } else {
                 self.has_stale[index >> 6] |= 1 << (index & 63);
                 self.stale_touched.push(index as u32);
                 1
             };
-            assert!(
-                count <= STALE_COUNT_MASK,
-                "propagation queue stale count overflow"
-            );
             self.set_stale_count(index, count);
             self.queued -= 1;
         }
@@ -300,14 +311,6 @@ impl PropQueue {
         self.queued
     }
 
-    /// Drain the queue and reset all flags, in O(1) per level.
-    ///
-    /// Retiring the generation invalidates every stamp and stale count at once,
-    /// so nothing per instance is touched. Only the wrap needs the arrays
-    /// zeroed, and it arrives once per 255 clears: an amortised 5/255 of a byte
-    /// per instance per clear, far below what any cost constant could express,
-    /// which is why this carries no charge point (`docs/TICKS.md`, "Charge for work
-    /// actually performed").
     /// Rows from `c` on are learned rows.
     pub fn set_first_learned_row(&mut self, c: u32) {
         self.first_learned_row = c;
@@ -350,6 +353,15 @@ impl PropQueue {
         n
     }
 
+    /// Drain the queue and reset all flags, in O(1) per level.
+    ///
+    /// Retiring the generation invalidates every stamp at once, so nothing
+    /// per instance is touched; the stale counts are as many as there are
+    /// instances with one. Only the stamps' wrap needs the array zeroed, and
+    /// it arrives once per 255 clears: an amortised 1/255 of a byte per
+    /// instance per clear, far below what any cost constant could express,
+    /// which is why this carries no charge point (`docs/TICKS.md`, "Charge for
+    /// work actually performed").
     pub fn clear(&mut self) {
         for level in &mut self.levels {
             level.fifo.clear();
@@ -362,9 +374,10 @@ impl PropQueue {
             self.has_stale[i as usize >> 6] = 0;
         }
         self.stale_touched.clear();
-        if self.member.clear() {
-            self.stale.fill(0);
+        if !self.stale.is_empty() {
+            self.stale.clear();
         }
+        self.member.clear();
     }
 }
 
