@@ -182,6 +182,7 @@ impl Direction {
     }
 
     /// Copy only the active entries from `other`, reusing the dense buffers.
+    #[cfg(test)]
     pub fn copy_from_active(&mut self, other: &Direction) {
         if std::ptr::eq(self, other) {
             return;
@@ -384,12 +385,86 @@ fn damages_current_direction(trail: &Trail, j: VarId, c_j: ActiveScalar) -> bool
 /// A candidate's score and its structural step.
 type Scored = (f64, SweepEnd);
 
+/// The active entries of a [`Direction`], in its dirty-list order: a copy
+/// whose size is the direction's support, not the model's.
+struct SavedDirection {
+    rhs: ActiveScalar,
+    /// Variable, coefficient, and the row that introduced it.
+    vars: Vec<(VarId, ActiveScalar, u32)>,
+    slacks: Vec<(ConstraintId, ActiveScalar)>,
+    eq_weights: Vec<(ConstraintId, ActiveScalar)>,
+}
+
+impl Default for SavedDirection {
+    fn default() -> Self {
+        Self {
+            rhs: ActiveScalar::zero(),
+            vars: Vec::new(),
+            slacks: Vec::new(),
+            eq_weights: Vec::new(),
+        }
+    }
+}
+
+impl SavedDirection {
+    /// Save the non-zero entries of `d`.
+    fn save(&mut self, d: &Direction) {
+        let zero = ActiveScalar::zero();
+        self.rhs = d.rhs;
+        self.vars.clear();
+        self.slacks.clear();
+        self.eq_weights.clear();
+        for &j in &d.dirty_vars {
+            let value = d.coeff[j.0 as usize];
+            if value != zero {
+                self.vars.push((j, value, d.introduced_by[j.0 as usize]));
+            }
+        }
+        for &i in &d.dirty_slacks {
+            let value = d.slack_coeff[i.0 as usize];
+            if value != zero {
+                self.slacks.push((i, value));
+            }
+        }
+        for &i in &d.dirty_eq_weights {
+            let value = d.eq_weight[i.0 as usize];
+            if value != zero {
+                self.eq_weights.push((i, value));
+            }
+        }
+    }
+
+    /// Make `d` the saved direction: what a dense copy of its active entries
+    /// would hold, dirty lists included.
+    fn restore(&self, d: &mut Direction) {
+        d.reset();
+        d.rhs = self.rhs;
+        for &(j, value, by) in &self.vars {
+            d.coeff[j.0 as usize] = value;
+            d.introduced_by[j.0 as usize] = by;
+            d.in_dirty[j.0 as usize] = true;
+            d.dirty_vars.push(j);
+        }
+        for &(i, value) in &self.slacks {
+            d.slack_coeff[i.0 as usize] = value;
+            d.dirty_slacks.push(i);
+        }
+        for &(i, value) in &self.eq_weights {
+            d.eq_weight[i.0 as usize] = value;
+            d.dirty_eq_weights.push(i);
+        }
+        d.nonzero_vars = self.vars.len();
+        d.nonzero_slacks = self.slacks.len();
+        d.nonzero_eq_weights = self.eq_weights.len();
+    }
+}
+
 pub(crate) struct ConflictBuffers {
     /// Preserves the first candidate (the pre-resolution direction) across the
     /// resolution loop, which mutates the working direction into the second
     /// candidate, so that selection can swap the winner back into the working
     /// direction.
-    snapshot: Direction,
+    snapshot: SavedDirection,
     /// The candidate being scored, gathered, and the first candidate's while
     /// the resolution loop builds the second (kept with `snapshot`).
     vars: DirectionVars,
@@ -465,9 +540,9 @@ impl CandidateStats {
 }
 
 impl ConflictBuffers {
-    pub(crate) fn new(num_vars: usize, num_constraints: usize) -> Self {
+    pub(crate) fn new(num_vars: usize, _num_constraints: usize) -> Self {
         Self {
-            snapshot: Direction::new(num_vars, num_constraints),
+            snapshot: SavedDirection::default(),
             vars: DirectionVars::default(),
             snapshot_vars: DirectionVars::default(),
             sweep: SweepBuffers::default(),
@@ -481,13 +556,10 @@ impl ConflictBuffers {
     }
 
     /// Make room for `num_constraints` constraints (rows added during a run).
-    pub(crate) fn grow_constraints(&mut self, num_constraints: usize) {
-        self.snapshot.grow_constraints(num_constraints);
-    }
+    pub(crate) fn grow_constraints(&mut self, _num_constraints: usize) {}
 
     /// Make room for `num_vars` variables (columns added during a run).
     pub(crate) fn grow_vars(&mut self, num_vars: usize) {
-        self.snapshot.grow_vars(num_vars);
         self.marked.resize(num_vars);
     }
 
@@ -563,15 +635,15 @@ impl ConflictBuffers {
         Some((score, step))
     }
 
-    /// Place the winning candidate in `dir` and the runner-up in `snapshot`,
-    /// returning the winning score.
+    /// Place the winning candidate in `dir`, returning the winning score.
     ///
     /// Conflict analysis produces at most two candidates: the first is preserved
     /// in `snapshot` (the resolution loop having mutated the working direction
     /// into the second, which is left in `dir`). The winner is selected by
     /// strictly-greater score, so a tie keeps the first candidate — matching the
-    /// previous selection order. Swapping rather than copying leaves the winner
-    /// in `dir` without an extra active-support copy of either candidate.
+    /// previous selection order. The snapshot holds only the first candidate's
+    /// support, and restoring it costs that support; a dense second direction
+    /// would cost 16 bytes per variable and two per row.
     fn select_candidate(
         &mut self,
         dir: &mut Direction,
@@ -602,7 +674,7 @@ impl ConflictBuffers {
                 } else {
                     counts.unresolved += 1;
                 }
-                std::mem::swap(dir, &mut self.snapshot);
+                self.snapshot.restore(dir);
                 std::mem::swap(&mut self.vars, &mut self.snapshot_vars);
                 Some(first)
             }
@@ -614,7 +686,7 @@ impl ConflictBuffers {
                 } else {
                     // First wins; swap it into `dir`.
                     counts.both_pre += 1;
-                    std::mem::swap(dir, &mut self.snapshot);
+                    self.snapshot.restore(dir);
                     std::mem::swap(&mut self.vars, &mut self.snapshot_vars);
                     Some(first)
                 }
@@ -1208,7 +1280,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     let score_first = buffers.score_candidate(dir, rc, rc_fixed_set, ticks);
     if score_first.is_some() {
         crate::trace_scope!("ca_snapshot");
-        buffers.snapshot.copy_from_active(dir);
+        buffers.snapshot.save(dir);
         std::mem::swap(&mut buffers.vars, &mut buffers.snapshot_vars);
     }
 
@@ -1612,7 +1684,7 @@ pub(crate) fn analyze_conflict_with_buffers(
     drop(_resolution_scope);
 
     // Score the second candidate (the resolved direction, now in `dir`) and
-    // place the winner in `dir`, leaving the runner-up in `snapshot`.
+    // place the winner in `dir`.
     // Without resolution the working direction is still the first candidate,
     // already scored above.
     let score_second = if resolution_progress {
@@ -1810,7 +1882,7 @@ mod tests {
         first.rhs = r(1);
         first.set_coeff_with_source(VarId(0), r(1), None);
         let score_first = buffers.score_candidate(&first, &rc, &[None], &mut ticks);
-        buffers.snapshot.copy_from_active(&first);
+        buffers.snapshot.save(&first);
 
         // Second candidate: the resolved direction, left in the working `dir`.
         let mut dir = Direction::new(1, 0);
@@ -1838,7 +1910,7 @@ mod tests {
         first.rhs = r(1);
         first.set_coeff_with_source(VarId(0), r(1), None);
         let score_first = buffers.score_candidate(&first, &rc, &[None], &mut ticks);
-        buffers.snapshot.copy_from_active(&first);
+        buffers.snapshot.save(&first);
 
         // `x_0 ≥ -5`: satisfied by every point of the box, so no step along it
         // can gain bound.
