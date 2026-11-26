@@ -598,7 +598,10 @@ such failures, and check their proofs.
   solve (dyadic seed 110 #75285, rational seed 119 #41767) no longer fail;
   on `always-4-755` literals end at 21.69 against 26.61 without them.
 ### Memory on very large MaxSAT instances
-- **Status:** open.
+- **Status:** resolved 2026-11-26: all 11 instances outside
+  `mse18-fits.txt` now solve under the 23552 MB cap of the MSE18 runs
+  (mse18-24gb-20261126-154124; peak RSS 6.3–17.2 GiB, all VAC-consistent).
+  What is below stays as the record of where memory goes.
 - **What:** 9 MSE18 instances with ≥ 17 M clauses run out of memory at
   24 GB. D&W solves them in about 70 s.
 - **Cause:** the solver's own structures. Measured 2026-11-25 on 11 of them
@@ -614,7 +617,12 @@ such failures, and check their proofs.
   below 21 GiB RSS (pa-2 20.1, EA04 20.0); with the names end to end, below
   18.1 (pa-2 17.2, EA04 18.0). Whether the 9 that ran out at 24 GB now
   finish is not yet run.
-- **Next:** run the 9 at 24 GB. Then, by the peak: on pa-2 / pa-3 the `vac`
+- **Result:** at 23552 MB, 900 s, default configuration, all 11 end
+  VAC-consistent. The converter, which peaked at 16–27 GB and ran under the
+  same cap in the earlier runs, now streams (`wcnf2lp.py`, 27 MB on pa-2).
+  Reading the LP is now most of the wall time on the largest: pa-2 283 s
+  wall for 96 s of solve, EA04 116 for 32.
+- **If more is needed:** by the peak: on pa-2 / pa-3 the `vac`
   body (9.4 GiB above its entry), with the watch lists' per-literal `Vec`
   headers (1.48 GiB on pa-2; unit clauses and list slack are done); on EA04
   the
