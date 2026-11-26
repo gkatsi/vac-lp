@@ -18,6 +18,7 @@ use crate::model::{ConstraintId, VarId};
 use crate::scalar::{ActiveScalar, Scalar};
 use num_bigint::BigInt;
 use num_rational::BigRational;
+use std::collections::BTreeMap;
 
 #[derive(Clone)]
 pub struct ReducedCosts {
@@ -28,9 +29,12 @@ pub struct ReducedCosts {
     /// Value fixed for each variable, when a derived unit row has been
     /// materialized in the certificate ledger.
     fixed_value: Vec<Option<bool>>,
-    /// Multiplier of the derived unit row for each fixed variable.  The row is
-    /// `-x_j >= 0` for `false` and `x_j >= 1` for `true`.
-    unit_multiplier: Vec<ActiveScalar>,
+    /// Multiplier of the derived unit row of each fixed variable whose
+    /// multiplier is non-zero; a fixed variable not listed has multiplier 0.
+    /// The row is `-x_j >= 0` for `false` and `x_j >= 1` for `true`. Few
+    /// fixings ever carry one (a handful per instance), so a map rather than
+    /// 16 bytes per variable.
+    unit_multiplier: BTreeMap<u32, ActiveScalar>,
     /// Global lower bound δ_∅.
     delta_zero: ActiveScalar,
     /// Set when a variable should be ignored for the remainder of the current
@@ -111,11 +115,23 @@ impl ReducedCosts {
         vec_bytes(&self.rc)
             + vec_bytes(&self.rc_slack)
             + vec_bytes(&self.fixed_value)
-            + vec_bytes(&self.unit_multiplier)
+            + self.unit_multiplier.len() * std::mem::size_of::<(u32, ActiveScalar)>()
             + vec_bytes(&self.rounding_zero)
             + vec_bytes(&self.rounding_zero_list)
             + vec_bytes(&self.blocked_constraint)
             + vec_bytes(&self.blocked_list)
+    }
+
+    /// How many variables are fixed, and how many carry a non-zero unit
+    /// multiplier.
+    pub fn memprof_parts(&self) {
+        use crate::memprof::note_count;
+        note_count("rc: variables", self.rc.len());
+        note_count(
+            "rc: fixed",
+            self.fixed_value.iter().filter(|v| v.is_some()).count(),
+        );
+        note_count("rc: unit multiplier non-zero", self.unit_multiplier.len());
     }
 }
 
@@ -140,7 +156,7 @@ impl ReducedCosts {
                 .collect(),
             rc_slack: vec![ActiveScalar::zero(); num_constraints],
             fixed_value: vec![None; obj.len()],
-            unit_multiplier: vec![ActiveScalar::zero(); obj.len()],
+            unit_multiplier: BTreeMap::new(),
             delta_zero: ActiveScalar::zero(),
             rounding_zero: vec![false; obj.len()],
             rounding_zero_list: Vec::new(),
@@ -325,8 +341,7 @@ impl ReducedCosts {
     }
 
     pub fn unit_multiplier(&self, j: VarId) -> Option<ActiveScalar> {
-        self.fixed_value(j)
-            .map(|_| self.unit_multiplier[j.0 as usize])
+        self.fixed_value(j).map(|_| self.multiplier_of(j))
     }
 
     // ── Incremental growth ────────────────────────────────────────────────────
@@ -340,7 +355,6 @@ impl ReducedCosts {
         )));
         self.rounding_zero.push(false);
         self.fixed_value.push(None);
-        self.unit_multiplier.push(ActiveScalar::zero());
     }
 
     pub fn num_constraints(&self) -> usize {
@@ -365,7 +379,23 @@ impl ReducedCosts {
 
     pub fn set_unit_multiplier(&mut self, j: VarId, value: ActiveScalar) {
         debug_assert!(self.fixed_value(j).is_some());
-        self.unit_multiplier[j.0 as usize] = value;
+        self.store_multiplier(j, value);
+    }
+
+    /// The unit multiplier of `j`, fixed or not: 0 unless stored.
+    fn multiplier_of(&self, j: VarId) -> ActiveScalar {
+        self.unit_multiplier
+            .get(&j.0)
+            .copied()
+            .unwrap_or_else(ActiveScalar::zero)
+    }
+
+    fn store_multiplier(&mut self, j: VarId, value: ActiveScalar) {
+        if value == ActiveScalar::zero() {
+            self.unit_multiplier.remove(&j.0);
+        } else {
+            self.unit_multiplier.insert(j.0, value);
+        }
     }
 
     /// Materialize the derived unit row for `x_j = value` without changing the
@@ -417,13 +447,13 @@ impl ReducedCosts {
         };
         let (Some(new_rc), Some(new_multiplier), Some(bound)) = (
             moved,
-            self.unit_multiplier[j.0 as usize].checked_add(banked),
+            self.multiplier_of(j).checked_add(banked),
             self.bound_plus(banked),
         ) else {
             return ActiveScalar::zero();
         };
         self.rc[j.0 as usize] = new_rc;
-        self.unit_multiplier[j.0 as usize] = new_multiplier;
+        self.store_multiplier(j, new_multiplier);
         self.set_bound(bound);
         banked
     }
@@ -454,7 +484,7 @@ impl ReducedCosts {
 
     pub fn clear_fixing_rows(&mut self) {
         self.fixed_value.fill(None);
-        self.unit_multiplier.fill(ActiveScalar::zero());
+        self.unit_multiplier.clear();
     }
 
     /// Reset all rounding-zero flags (called on θ decrease).

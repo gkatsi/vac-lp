@@ -1209,6 +1209,7 @@ pub fn vac_with_stats(
             {
                 root_cache.memprof_parts();
                 crate::memprof::note("reduced costs", rc.heap_bytes());
+                rc.memprof_parts();
             }
             if ticks.budget_exceeded() {
                 finish!(StopReason::BudgetExhausted);
