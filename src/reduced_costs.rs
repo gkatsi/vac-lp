@@ -18,7 +18,6 @@ use crate::model::{ConstraintId, VarId};
 use crate::scalar::{ActiveScalar, Scalar};
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use std::collections::BTreeMap;
 
 #[derive(Clone)]
 pub struct ReducedCosts {
@@ -29,12 +28,13 @@ pub struct ReducedCosts {
     /// Value fixed for each variable, when a derived unit row has been
     /// materialized in the certificate ledger.
     fixed_value: Vec<Option<bool>>,
-    /// Multiplier of the derived unit row of each fixed variable whose
-    /// multiplier is non-zero; a fixed variable not listed has multiplier 0.
-    /// The row is `-x_j >= 0` for `false` and `x_j >= 1` for `true`. Few
-    /// fixings ever carry one (a handful per instance), so a map rather than
-    /// 16 bytes per variable.
-    unit_multiplier: BTreeMap<u32, ActiveScalar>,
+    /// Multiplier of the derived unit row of each fixed variable. The row is
+    /// `-x_j >= 0` for `false` and `x_j >= 1` for `true`. Empty until the
+    /// first non-zero multiplier, every entry 0 until then: on MaxSAT models
+    /// none or a handful ever is, while WCSP models can give most fixed
+    /// variables one (38 780 of 54 930 on an ObjectDetection model, where a
+    /// map of them cost 2.6 % of the cycles).
+    unit_multiplier: Vec<ActiveScalar>,
     /// Global lower bound δ_∅.
     delta_zero: ActiveScalar,
     /// Set when a variable should be ignored for the remainder of the current
@@ -115,7 +115,7 @@ impl ReducedCosts {
         vec_bytes(&self.rc)
             + vec_bytes(&self.rc_slack)
             + vec_bytes(&self.fixed_value)
-            + self.unit_multiplier.len() * std::mem::size_of::<(u32, ActiveScalar)>()
+            + vec_bytes(&self.unit_multiplier)
             + vec_bytes(&self.rounding_zero)
             + vec_bytes(&self.rounding_zero_list)
             + vec_bytes(&self.blocked_constraint)
@@ -131,7 +131,13 @@ impl ReducedCosts {
             "rc: fixed",
             self.fixed_value.iter().filter(|v| v.is_some()).count(),
         );
-        note_count("rc: unit multiplier non-zero", self.unit_multiplier.len());
+        note_count(
+            "rc: unit multiplier non-zero",
+            self.unit_multiplier
+                .iter()
+                .filter(|&&m| m != ActiveScalar::zero())
+                .count(),
+        );
     }
 }
 
@@ -156,7 +162,7 @@ impl ReducedCosts {
                 .collect(),
             rc_slack: vec![ActiveScalar::zero(); num_constraints],
             fixed_value: vec![None; obj.len()],
-            unit_multiplier: BTreeMap::new(),
+            unit_multiplier: Vec::new(),
             delta_zero: ActiveScalar::zero(),
             rounding_zero: vec![false; obj.len()],
             rounding_zero_list: Vec::new(),
@@ -355,6 +361,9 @@ impl ReducedCosts {
         )));
         self.rounding_zero.push(false);
         self.fixed_value.push(None);
+        if !self.unit_multiplier.is_empty() {
+            self.unit_multiplier.push(ActiveScalar::zero());
+        }
     }
 
     pub fn num_constraints(&self) -> usize {
@@ -385,17 +394,20 @@ impl ReducedCosts {
     /// The unit multiplier of `j`, fixed or not: 0 unless stored.
     fn multiplier_of(&self, j: VarId) -> ActiveScalar {
         self.unit_multiplier
-            .get(&j.0)
+            .get(j.0 as usize)
             .copied()
             .unwrap_or_else(ActiveScalar::zero)
     }
 
     fn store_multiplier(&mut self, j: VarId, value: ActiveScalar) {
-        if value == ActiveScalar::zero() {
-            self.unit_multiplier.remove(&j.0);
-        } else {
-            self.unit_multiplier.insert(j.0, value);
+        if self.unit_multiplier.is_empty() {
+            if value == ActiveScalar::zero() {
+                return;
+            }
+            self.unit_multiplier
+                .resize(self.rc.len(), ActiveScalar::zero());
         }
+        self.unit_multiplier[j.0 as usize] = value;
     }
 
     /// Materialize the derived unit row for `x_j = value` without changing the
@@ -484,7 +496,7 @@ impl ReducedCosts {
 
     pub fn clear_fixing_rows(&mut self) {
         self.fixed_value.fill(None);
-        self.unit_multiplier.clear();
+        self.unit_multiplier.fill(ActiveScalar::zero());
     }
 
     /// Reset all rounding-zero flags (called on θ decrease).
