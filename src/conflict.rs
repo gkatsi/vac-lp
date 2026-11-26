@@ -39,7 +39,9 @@ pub struct Direction {
     coeff: Vec<ActiveScalar>,
     /// Dense slack coefficient array indexed by ConstraintId.
     slack_coeff: Vec<ActiveScalar>,
-    /// Dense equality resolution weight indexed by ConstraintId.
+    /// Dense equality resolution weight indexed by ConstraintId; empty until
+    /// the first weight on an equality, so a model without one does not pay
+    /// 16 bytes per row for it.
     eq_weight: Vec<ActiveScalar>,
     /// Right-hand side.
     pub rhs: ActiveScalar,
@@ -77,7 +79,7 @@ impl Direction {
         Self {
             coeff: vec![zero; num_vars],
             slack_coeff: vec![zero; num_constraints],
-            eq_weight: vec![zero; num_constraints],
+            eq_weight: Vec::new(),
             rhs: zero,
             dirty_vars: Vec::new(),
             in_dirty: vec![false; num_vars],
@@ -94,7 +96,9 @@ impl Direction {
     pub fn grow_constraints(&mut self, num_constraints: usize) {
         let zero = ActiveScalar::zero();
         self.slack_coeff.resize(num_constraints, zero);
-        self.eq_weight.resize(num_constraints, zero);
+        if !self.eq_weight.is_empty() {
+            self.eq_weight.resize(num_constraints, zero);
+        }
     }
 
     /// Make room for `num_vars` variables (columns added during a run).
@@ -130,7 +134,10 @@ impl Direction {
     /// Equality resolution weight for constraint `i`.
     #[inline]
     pub fn eq_weight(&self, i: ConstraintId) -> ActiveScalar {
-        self.eq_weight[i.0 as usize]
+        self.eq_weight
+            .get(i.0 as usize)
+            .copied()
+            .unwrap_or_else(ActiveScalar::zero)
     }
 
     /// Variables with possibly non-zero coefficients. Duplicate-free (each
@@ -189,7 +196,10 @@ impl Direction {
         }
         debug_assert_eq!(self.coeff.len(), other.coeff.len());
         debug_assert_eq!(self.slack_coeff.len(), other.slack_coeff.len());
-        debug_assert_eq!(self.eq_weight.len(), other.eq_weight.len());
+        if !other.eq_weight.is_empty() && self.eq_weight.is_empty() {
+            self.eq_weight
+                .resize(self.slack_coeff.len(), ActiveScalar::zero());
+        }
 
         self.reset();
         self.rhs = other.rhs;
@@ -264,6 +274,10 @@ impl Direction {
         i: ConstraintId,
         delta: ActiveScalar,
     ) -> Result<(), crate::rational::Overflow> {
+        if self.eq_weight.is_empty() {
+            self.eq_weight
+                .resize(self.slack_coeff.len(), ActiveScalar::zero());
+        }
         let old = self.eq_weight[i.0 as usize];
         let new_val = old
             .checked_add_narrow(delta)
