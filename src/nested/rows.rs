@@ -125,6 +125,14 @@ impl DerivedRows {
         }
     }
 
+    /// Free the head index of an empty set of rows: it is as long as the
+    /// model has rows. [`clear`](Self::clear) restores it.
+    pub fn release_if_empty(&mut self) {
+        if self.combinations.is_empty() {
+            *self = Self::default();
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.combinations.len()
     }

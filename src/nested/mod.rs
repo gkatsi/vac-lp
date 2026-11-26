@@ -186,6 +186,7 @@ impl NestedStats {
 pub struct NestedRows {
     limits: DetectLimits,
     num_rows: usize,
+    num_vars: usize,
     first_prop: u32,
     /// In the root closure nothing runs: the `≤` sides do not exist there.
     root_mode: bool,
@@ -199,7 +200,8 @@ pub struct NestedRows {
     /// and the members of one derived row with its two-literal rows.
     fixpoint_equiv: Option<Equivalences>,
     members_buf: Vec<rows::Weighted>,
-    /// Heads whose derived rows contain each variable, `var_heads[var_start[j]..]`.
+    /// Heads whose derived rows contain each variable, `var_heads[var_start[j]..]`;
+    /// `var_start` is empty while there are no derived rows.
     var_start: Vec<u32>,
     var_heads: Vec<u32>,
     forced: Vec<(VarId, bool, Side)>,
@@ -323,22 +325,35 @@ fn index_by_var<'a>(
 impl NestedRows {
     /// The family over a model of `num_rows` rows and `num_vars` variables,
     /// leaving out the rows in `owned` that another family propagates.
+    ///
+    /// Nothing sized by the model is allocated here that a run without
+    /// derived rows would not use: the head indexes are built by the first
+    /// detection that finds a row, and the fixpoint stores only when
+    /// detection at fixpoints is on.
     pub fn new(num_rows: usize, num_vars: usize, owned: &[bool], limits: DetectLimits) -> Self {
+        let fixpoint_index = |nv: usize| {
+            if limits.fixpoint_percent > 0 {
+                vec![0; nv + 1]
+            } else {
+                Vec::new()
+            }
+        };
         Self {
             limits,
             num_rows,
+            num_vars,
             first_prop: 0,
             root_mode: true,
             detector: Detector::new(num_vars, owned.to_vec()),
-            rows: DerivedRows::empty(num_rows),
+            rows: DerivedRows::default(),
             equiv: limits
                 .merge_equivalent
                 .then(|| Equivalences::new(num_vars, owned.to_vec())),
-            equiv_rows: DerivedRows::empty(num_rows),
+            equiv_rows: DerivedRows::default(),
             fixpoint_equiv: (limits.fixpoint_equivalent && limits.fixpoint_percent > 0)
                 .then(|| Equivalences::new(num_vars, owned.to_vec())),
             members_buf: Vec::new(),
-            var_start: vec![0; num_vars + 1],
+            var_start: Vec::new(),
             var_heads: Vec::new(),
             forced: Vec::new(),
             notified: 0,
@@ -352,15 +367,15 @@ impl NestedRows {
             gens: Vec::new(),
             gen_activity: Vec::new(),
             num_gens: 0,
-            gen_var_start: vec![0; num_vars + 1],
+            gen_var_start: fixpoint_index(num_vars),
             gen_var_heads: Vec::new(),
-            kept: DerivedRows::empty(num_rows),
+            kept: DerivedRows::default(),
             kept_activity: Vec::new(),
-            kept_var_start: vec![0; num_vars + 1],
+            kept_var_start: fixpoint_index(num_vars),
             kept_var_heads: Vec::new(),
             index_pairs: Vec::new(),
-            found: DerivedRows::empty(num_rows),
-            merged: DerivedRows::empty(num_rows),
+            found: DerivedRows::default(),
+            merged: DerivedRows::default(),
             order: Vec::new(),
             acc: if limits.fixpoint_percent > 0 {
                 vec![0; num_vars]
@@ -765,6 +780,14 @@ impl NestedRows {
 
     /// Index the heads by the variables of their derived rows.
     fn index_heads(&mut self) {
+        self.rows.release_if_empty();
+        self.equiv_rows.release_if_empty();
+        if self.rows.is_empty() && self.equiv_rows.is_empty() {
+            self.var_start = Vec::new();
+            self.var_heads = Vec::new();
+            return;
+        }
+        self.var_start.resize(self.num_vars + 1, 0);
         index_by_var(
             [&self.rows, &self.equiv_rows].into_iter(),
             &mut self.var_start,
@@ -903,6 +926,7 @@ impl PropagatorKind for NestedRows {
 
     /// The new columns are in no derived row and no equivalence.
     fn columns_added(&mut self, num_vars: usize) {
+        self.num_vars = self.num_vars.max(num_vars);
         for start in [
             &mut self.var_start,
             &mut self.gen_var_start,
