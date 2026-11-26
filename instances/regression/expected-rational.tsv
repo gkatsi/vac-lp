@@ -93,7 +93,8 @@ problem.lp.xz	VAC-consistent	886847	6
 #
 very-long-running.lp.xz	infeasible	29565	1	--upper-bound 29600
 very-long-running.lp.xz	VAC-consistent	30566	1	--upper-bound 40000
-af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	22452567297390847	2251799813685248	--upper-bound 12
+# Re-pinned 2026-11-26 with expected.tsv: root-satisfied clauses unwatched.
+af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	5444883213142913	562949953421312	--upper-bound 12
 judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	30319	72	--upper-bound 426
 problem.lp.xz	VAC-consistent	81317341054365953	549755813888	--upper-bound 148000
 problem.lp.xz	VAC-consistent	263706366514415003	1783192320000	--upper-bound 150000
