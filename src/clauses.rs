@@ -397,6 +397,8 @@ pub struct WatchedClauses {
     base_settled: bool,
     /// Watches are to be chosen afresh against the trail of the next run.
     init: bool,
+    /// The watch lists have been sized once by `rewatch_all`.
+    watches_sized: bool,
     /// The `≤` side; see "The `≤` side" in the module documentation.
     /// Clauses in the index (`le_indexed` as a set and as a list): a superset
     /// of those with a finite allowance.
@@ -536,11 +538,31 @@ impl WatchedClauses {
     /// Choose every clause's watches afresh under `value` and rebuild the
     /// watch lists. Returns the clauses left in state `Unit` or `Violated`
     /// in `pending_base`.
-    fn rewatch_all(&mut self, value: impl Fn(VarId) -> Option<bool> + Copy) -> u64 {
+    ///
+    /// `root` is the root closure. A clause of one literal true there gets no
+    /// watcher: the root closure only grows until the watches are next chosen
+    /// afresh, so the literal is never made false, and its watcher would
+    /// never be visited.
+    ///
+    /// The first time, the lists are sized exactly before they are filled: a
+    /// list grown from empty gets room for four watchers, and most hold one
+    /// or two. The watchers are pushed in the same order either way.
+    fn rewatch_all(
+        &mut self,
+        value: impl Fn(VarId) -> Option<bool> + Copy,
+        root: impl Fn(VarId) -> Option<bool> + Copy,
+    ) -> u64 {
         for list in &mut self.watches {
             list.clear();
         }
         self.clear_pending_base();
+        let size = !self.watches_sized;
+        self.watches_sized = true;
+        let mut count: Vec<u32> = if size {
+            vec![0; self.watches.len()]
+        } else {
+            Vec::new()
+        };
         let mut searched = 0u64;
         for k in 0..self.row.len() {
             if self.released[k] {
@@ -560,22 +582,15 @@ impl WatchedClauses {
                     }
                 }
             }
-            let a = self.lits[s];
-            if e - s == 1 {
-                self.watches[a as usize].push(Watcher {
-                    clause: k as u32,
-                    blocker: a,
-                });
+            if size {
+                if let Some(a) = self.watch_lits(k, root) {
+                    count[a.0 as usize] += 1;
+                    if let Some(b) = a.1 {
+                        count[b as usize] += 1;
+                    }
+                }
             } else {
-                let b = self.lits[s + 1];
-                self.watches[a as usize].push(Watcher {
-                    clause: k as u32,
-                    blocker: b,
-                });
-                self.watches[b as usize].push(Watcher {
-                    clause: k as u32,
-                    blocker: a,
-                });
+                self.push_watchers(k, root);
             }
             let true_watch = (0..placed.min(e - s)).any(|w| {
                 lit_value(self.lits[s + w], value(lit_var(self.lits[s + w]))) == Some(true)
@@ -585,7 +600,48 @@ impl WatchedClauses {
                 self.add_pending_base(k);
             }
         }
+        if size {
+            for (list, &n) in self.watches.iter_mut().zip(&count) {
+                list.reserve_exact(n as usize);
+            }
+            drop(count);
+            for k in 0..self.row.len() {
+                if !self.released[k] {
+                    self.push_watchers(k, root);
+                }
+            }
+        }
         searched
+    }
+
+    /// The literals clause `k` watches, as placed by
+    /// [`rewatch_all`](Self::rewatch_all): none for a clause of one literal
+    /// true under `root`, one for another clause of one literal.
+    #[inline]
+    fn watch_lits(
+        &self,
+        k: usize,
+        root: impl Fn(VarId) -> Option<bool>,
+    ) -> Option<(Lit, Option<Lit>)> {
+        let (s, e) = self.span(k);
+        let a = self.lits[s];
+        if e - s == 1 {
+            (lit_value(a, root(lit_var(a))) != Some(true)).then_some((a, None))
+        } else {
+            Some((a, Some(self.lits[s + 1])))
+        }
+    }
+
+    fn push_watchers(&mut self, k: usize, root: impl Fn(VarId) -> Option<bool>) {
+        let clause = k as u32;
+        match self.watch_lits(k, root) {
+            None => {}
+            Some((a, None)) => self.watches[a as usize].push(Watcher { clause, blocker: a }),
+            Some((a, Some(b))) => {
+                self.watches[a as usize].push(Watcher { clause, blocker: b });
+                self.watches[b as usize].push(Watcher { clause, blocker: a });
+            }
+        }
     }
 
     fn clear_pending_base(&mut self) {
@@ -1034,7 +1090,13 @@ impl WatchedClauses {
             crate::trace_scope!("clause_init");
             self.init = false;
             let trail: &Trail = io.trail;
-            let searched = self.rewatch_all(|j| trail.value(j));
+            // In root mode the trail is the root closure; a first run outside
+            // it (pure LP, no closure) is a working pass.
+            let root_mode = self.root_mode;
+            let searched = self.rewatch_all(
+                |j| trail.value(j),
+                |j| if root_mode { trail.value(j) } else { None },
+            );
             crate::charge_span!(
                 io.ticks,
                 CLAUSE_BASE_ALPHA * searched,
@@ -1198,7 +1260,10 @@ impl PropagatorKind for WatchedClauses {
 
     fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
         crate::trace_scope!("clause_base");
-        let searched = self.rewatch_all(|j| base_value(root_trail, seeds, j));
+        let searched = self.rewatch_all(
+            |j| base_value(root_trail, seeds, j),
+            |j| root_trail.value(j),
+        );
         self.le_rebuild = true;
         self.base_settled = false;
         // The watches are chosen afresh against the base. Without a root
