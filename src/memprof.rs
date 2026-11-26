@@ -9,15 +9,76 @@
 //! Single-threaded attribution: regions nest on one thread, and the
 //! high-water mark is saved on entry and restored, raised, on exit, so a
 //! region's peak counts its nested regions too.
+//!
+//! The open regions are also kept on a stack of atomics (the allocator cannot
+//! use the thread-local book), and each time the heap reaches a new peak the
+//! stack is copied, with the live bytes at each region's entry: [`report`]
+//! prints where the peak was reached and how much each enclosing region had
+//! added by then.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::Relaxed};
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static HIGH: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+/// Deepest region nesting recorded; deeper regions are counted but not named.
+const MAX_DEPTH: usize = 64;
+
+/// A region on the stack: its name (pointer and length of a `&'static str`)
+/// and the live bytes at its entry.
+struct Frame {
+    ptr: AtomicPtr<u8>,
+    len: AtomicUsize,
+    live: AtomicUsize,
+}
+
+#[allow(clippy::declare_interior_mutable_const)]
+const FRAME: Frame = Frame {
+    ptr: AtomicPtr::new(std::ptr::null_mut()),
+    len: AtomicUsize::new(0),
+    live: AtomicUsize::new(0),
+};
+
+/// Open regions, innermost last, and their number (may exceed `MAX_DEPTH`).
+static STACK: [Frame; MAX_DEPTH] = [FRAME; MAX_DEPTH];
+static DEPTH: AtomicUsize = AtomicUsize::new(0);
+/// The stack when the heap last reached a new peak.
+static PEAK_STACK: [Frame; MAX_DEPTH] = [FRAME; MAX_DEPTH];
+static PEAK_DEPTH: AtomicUsize = AtomicUsize::new(0);
+/// The region that ended last, and its copy when the heap reached its peak:
+/// where the peak falls in code no inner region covers.
+static LAST_EXIT: Frame = FRAME;
+static PEAK_LAST_EXIT: Frame = FRAME;
+
+fn copy_frame(from: &Frame, to: &Frame) {
+    to.ptr.store(from.ptr.load(Relaxed), Relaxed);
+    to.len.store(from.len.load(Relaxed), Relaxed);
+    to.live.store(from.live.load(Relaxed), Relaxed);
+}
+
+/// Record the open regions as those of the peak.
+#[cold]
+fn snapshot_peak() {
+    let depth = DEPTH.load(Relaxed);
+    for i in 0..depth.min(MAX_DEPTH) {
+        copy_frame(&STACK[i], &PEAK_STACK[i]);
+    }
+    PEAK_DEPTH.store(depth, Relaxed);
+    copy_frame(&LAST_EXIT, &PEAK_LAST_EXIT);
+}
+
+fn frame_name(f: &Frame) -> &'static str {
+    let ptr = f.ptr.load(Relaxed);
+    if ptr.is_null() {
+        return "?";
+    }
+    // SAFETY: `ptr`/`len` were stored together from a `&'static str`.
+    unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, f.len.load(Relaxed))) }
+}
 
 pub struct Counting;
 
@@ -25,7 +86,9 @@ pub struct Counting;
 fn grow(n: usize) {
     let live = LIVE.fetch_add(n, Relaxed) + n;
     HIGH.fetch_max(live, Relaxed);
-    PEAK.fetch_max(live, Relaxed);
+    if PEAK.fetch_max(live, Relaxed) < live {
+        snapshot_peak();
+    }
 }
 
 // SAFETY: forwards to `System` and only counts.
@@ -89,8 +152,15 @@ pub struct Entry {
     high: usize,
 }
 
-pub fn enter() -> Entry {
+pub fn enter(name: &'static str) -> Entry {
     let live = LIVE.load(Relaxed);
+    let depth = DEPTH.fetch_add(1, Relaxed);
+    if depth < MAX_DEPTH {
+        let f = &STACK[depth];
+        f.ptr.store(name.as_ptr() as *mut u8, Relaxed);
+        f.len.store(name.len(), Relaxed);
+        f.live.store(live, Relaxed);
+    }
     Entry {
         live,
         high: HIGH.swap(live, Relaxed),
@@ -98,7 +168,11 @@ pub fn enter() -> Entry {
 }
 
 pub fn exit(name: &'static str, e: Entry) {
+    DEPTH.fetch_sub(1, Relaxed);
     let live = LIVE.load(Relaxed);
+    LAST_EXIT.ptr.store(name.as_ptr() as *mut u8, Relaxed);
+    LAST_EXIT.len.store(name.len(), Relaxed);
+    LAST_EXIT.live.store(live, Relaxed);
     let high = HIGH.load(Relaxed);
     HIGH.fetch_max(e.high, Relaxed);
     BOOK.with(|b| {
@@ -147,6 +221,26 @@ pub fn report() {
             "memprof: peak heap {}, live at report {}",
             gib(PEAK.load(Relaxed) as f64),
             gib(LIVE.load(Relaxed) as f64)
+        );
+        let peak = PEAK.load(Relaxed);
+        let depth = PEAK_DEPTH.load(Relaxed);
+        eprintln!("memprof: regions open at the peak     live at entry    added by peak");
+        for f in PEAK_STACK.iter().take(depth.min(MAX_DEPTH)) {
+            let live = f.live.load(Relaxed);
+            eprintln!(
+                "memprof:   {:32} {} {}",
+                frame_name(f),
+                gib(live as f64),
+                gib(peak.saturating_sub(live) as f64)
+            );
+        }
+        if depth > MAX_DEPTH {
+            eprintln!("memprof:   ({} deeper regions)", depth - MAX_DEPTH);
+        }
+        eprintln!(
+            "memprof:   after {} ended, live then {}",
+            frame_name(&PEAK_LAST_EXIT),
+            gib(PEAK_LAST_EXIT.live.load(Relaxed) as f64)
         );
         eprintln!("memprof: structures (largest size recorded)");
         for (name, bytes) in &b.notes {

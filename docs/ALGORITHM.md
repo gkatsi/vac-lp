@@ -42,9 +42,10 @@ The `[0, 1]` domain is never materialized as matrix rows. Every routine that
 reads a column — propagation slacks, the knapsack, step sizing — has the
 Boolean domain built into its arithmetic, so a row asserting it would be
 redundant. Rows implied by the unit box (`x >= 0`, `-x >= -1`, or looser),
-whether written by the caller or produced by LP parsing, are recognized and
-ignored: they keep their public ID and report a zero dual multiplier. Tighter
-single-variable rows remain ordinary constraints.
+when written by the caller, are recognized and ignored: they keep their public
+ID and report a zero dual multiplier. The LP and WCSP readers do not produce
+them: a bound within `[0, 1]` adds no row (`ModelBuilder::build_without_domain_rows`).
+Tighter single-variable rows remain ordinary constraints.
 
 This is why the working matrix can be much smaller than the model as written:
 on a MaxSAT-derived instance the two domain rows per column would otherwise be

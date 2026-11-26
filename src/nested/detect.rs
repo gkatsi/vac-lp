@@ -321,14 +321,15 @@ impl Detector {
         self.detect_indexed(limits, budget, ticks, out, stats);
     }
 
-    /// Copy the supports of the last [`detect`](Self::detect) into `base`:
-    /// the rows read through the root closure.
-    pub fn save_supports(&self, base: &mut Supports) {
-        base.start.clone_from(&self.start);
-        base.lits.clone_from(&self.lits);
-        base.mags.clone_from(&self.mags);
-        base.rhs.clone_from(&self.reduced_rhs);
-        base.equality.clone_from(&self.equality);
+    /// Move the supports of the last [`detect`](Self::detect) into `base`:
+    /// the rows read through the root closure. The detector keeps no copy;
+    /// the next detection rebuilds them.
+    pub fn save_supports(&mut self, base: &mut Supports) {
+        std::mem::swap(&mut base.start, &mut self.start);
+        std::mem::swap(&mut base.lits, &mut self.lits);
+        std::mem::swap(&mut base.mags, &mut self.mags);
+        std::mem::swap(&mut base.rhs, &mut self.reduced_rhs);
+        std::mem::swap(&mut base.equality, &mut self.equality);
     }
 
     /// Rebuild `out` with the exact nestings of the rows in `base` read

@@ -128,8 +128,34 @@ impl ModelBuilder {
     /// `x >= 0` and `-x >= -1`. Missing rows are appended automatically so
     /// they are available to propagation and dual reasoning.
     pub fn build(self) -> Model {
+        self.build_inner(true)
+    }
+
+    /// Build the model without appending the domain rows `x >= 0` and
+    /// `-x >= -1`, for a caller that gives the model to a
+    /// [`Solver`](crate::solver::Solver): the solver keeps the implicit
+    /// `[0, 1]` box itself, and a row implied by it never enters its matrix,
+    /// so such rows would only take memory and public IDs.
+    pub fn build_without_domain_rows(self) -> Model {
+        self.build_inner(false)
+    }
+
+    fn build_inner(self, domain_rows: bool) -> Model {
         let num_vars = self.obj.len();
         let mut rows = self.rows;
+        if !domain_rows {
+            rows.shrink_to_fit();
+            let num_constraints = rows.num_constraints();
+            let var_index = sparse::build_csc(&rows, num_vars);
+            return Model {
+                matrix: rows,
+                var_index,
+                obj: self.obj,
+                num_vars,
+                num_constraints,
+                var_names: Vec::new(),
+            };
+        }
         let mut has_lower = vec![false; num_vars];
         let mut has_upper = vec![false; num_vars];
         for c in 0..rows.num_constraints() {

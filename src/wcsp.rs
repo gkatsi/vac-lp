@@ -648,7 +648,7 @@ pub fn encode_local_polytope(
         linear_rows.push(add_row(&mut builder, &terms, c.capacity, false));
     }
 
-    let mut model = builder.build();
+    let mut model = builder.build_without_domain_rows();
     model.var_names = var_names;
     Ok((
         model,

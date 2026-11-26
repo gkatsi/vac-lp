@@ -40,7 +40,7 @@ impl SpanGuard {
         Self {
             name,
             #[cfg(feature = "mem-profile")]
-            mem: Some(crate::memprof::enter()),
+            mem: Some(crate::memprof::enter(name)),
         }
     }
 }

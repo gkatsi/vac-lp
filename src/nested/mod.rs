@@ -1008,11 +1008,12 @@ impl PropagatorKind for NestedRows {
             &mut self.rows,
             &mut stats,
         );
-        self.index_heads();
         if self.limits.fixpoint_percent > 0 {
             self.detector.save_supports(&mut self.base);
         }
+        // Free the detector's index before the head index is built.
         self.detector.release();
+        self.index_heads();
         if self.limits.fixpoint_percent > 0 {
             if let Some(fe) = &mut self.fixpoint_equiv {
                 fe.prepare_from(&self.base);

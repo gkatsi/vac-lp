@@ -608,11 +608,17 @@ such failures, and check their proofs.
 - **Since:** the slack trackers and the detection index shrank (2026-11-26):
   peak heap 9.3–24.7 GiB; EA04 23.5 GiB (RSS 21.5); pa-2 24.7 and pa-3
   23.5 GiB are the two left above 24 GB, their peak outside detection.
-- **Next:** find where pa-2 and pa-3 peak; their variable names (1.5 GiB)
-  and ID maps (2.2 GiB). Then the
-  original matrix and its column index (3.9 GiB on EA04; the proposals to
-  let propagators own their rows and to fold in place, see "Model edits that
-  keep deductions valid"), the watched clauses (2.5), the ID maps (1.3).
+- **Since (2026-11-26):** no domain rows from the readers, smaller ID maps,
+  no per-solve copy of the names, detection's supports moved
+  (`NOTEBOOK.md`, "Where the peak is, and four structures off it"): all 11
+  below 21 GiB RSS (pa-2 20.1, EA04 20.0). Whether the 9 that ran out at
+  24 GB now finish is not yet run.
+- **Next:** run the 9 at 24 GB. Then, by the peak: on pa-2 / pa-3 the `vac`
+  body (9.4 GiB above its entry), with the watched clauses' per-literal
+  lists (3.8 GiB in all) and the names (1.5, one string each); on EA04 the
+  detection index. Then the original matrix and its column index (3.9 GiB
+  on EA04; the proposals to let propagators own their rows and to fold in
+  place, see "Model edits that keep deductions valid").
 
 ### Model edits that keep deductions valid
 - **Status:** agreed direction, 2026-11-25; not started.

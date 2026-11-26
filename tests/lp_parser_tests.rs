@@ -37,7 +37,7 @@ End
 ";
     let (model, _warning) = parse_lp(input).unwrap();
     assert_eq!(model.num_vars, 3);
-    assert_eq!(model.num_constraints, 7);
+    assert_eq!(model.num_constraints, 1);
     assert_eq!(model.obj, vec![1, 1, 1]);
     let rc = ReducedCosts::new(&model.obj, model.num_constraints);
     // After vac: delta_zero should be 1
@@ -186,7 +186,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 3);
+    assert_eq!(model.num_constraints, 1);
 }
 
 // ── Multiple constraints ──────────────────────────────────────────────────────
@@ -207,7 +207,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 6);
+    assert_eq!(model.num_constraints, 2);
 }
 
 // ── Error: float coefficient rejected ────────────────────────────────────────
@@ -320,17 +320,8 @@ End
         "expected bounds warning, got: {:?}",
         warning
     );
-    assert_eq!(model.num_constraints, 5);
-    assert_eq!(model.matrix.rhs(ConstraintId(1)), 0);
-    assert_eq!(
-        model.matrix.row(ConstraintId(1)).collect::<Vec<_>>(),
-        vec![(VarId(0), 1)]
-    );
-    assert_eq!(model.matrix.rhs(ConstraintId(2)), -1);
-    assert_eq!(
-        model.matrix.row(ConstraintId(2)).collect::<Vec<_>>(),
-        vec![(VarId(0), -1)]
-    );
+    // The bounds it adds are the [0, 1] box, which needs no row.
+    assert_eq!(model.num_constraints, 1);
 }
 
 #[test]
@@ -468,8 +459,13 @@ End
         "did not expect non-boolean warning, got: {:?}",
         warning
     );
+    // Only the upper bound is not implied by the box: -x1 >= 0.
+    assert_eq!(model.num_constraints, 2);
     assert_eq!(model.matrix.rhs(ConstraintId(1)), 0);
-    assert_eq!(model.matrix.rhs(ConstraintId(2)), 0);
+    assert_eq!(
+        model.matrix.row(ConstraintId(1)).collect::<Vec<_>>(),
+        vec![(VarId(0), -1)]
+    );
 }
 
 #[test]
@@ -492,8 +488,13 @@ End
         "did not expect non-boolean warning, got: {:?}",
         warning
     );
+    // Only the lower bound is not implied by the box: x1 >= 1.
+    assert_eq!(model.num_constraints, 2);
     assert_eq!(model.matrix.rhs(ConstraintId(1)), 1);
-    assert_eq!(model.matrix.rhs(ConstraintId(2)), -1);
+    assert_eq!(
+        model.matrix.row(ConstraintId(1)).collect::<Vec<_>>(),
+        vec![(VarId(0), 1)]
+    );
 }
 
 #[test]
@@ -519,8 +520,8 @@ End
             .contains("Normalizing all user variables"),
         "expected normalization warning under --clamp"
     );
-    assert_eq!(model.matrix.rhs(ConstraintId(1)), 0);
-    assert_eq!(model.matrix.rhs(ConstraintId(2)), -1);
+    // Clamped to the [0, 1] box, which needs no row.
+    assert_eq!(model.num_constraints, 1);
 }
 
 #[test]
@@ -575,8 +576,13 @@ Bounds
 End
 ";
     let (model, _warning) = parse_lp(input).unwrap();
+    // Only the upper bound is not implied by the box: -x1 >= 0.
+    assert_eq!(model.num_constraints, 2);
     assert_eq!(model.matrix.rhs(ConstraintId(1)), 0);
-    assert_eq!(model.matrix.rhs(ConstraintId(2)), 0);
+    assert_eq!(
+        model.matrix.row(ConstraintId(1)).collect::<Vec<_>>(),
+        vec![(VarId(0), -1)]
+    );
 }
 
 #[test]
@@ -637,7 +643,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 7, "should add canonical bounds");
+    assert_eq!(model.num_constraints, 1, "no rows for the [0, 1] box");
     assert_eq!(model.num_vars, 3);
     assert_eq!(model.matrix.rhs(ConstraintId(0)), 1);
     let row: Vec<_> = model.matrix.row(ConstraintId(0)).collect();
@@ -663,7 +669,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 10, "should add canonical bounds");
+    assert_eq!(model.num_constraints, 2, "no rows for the [0, 1] box");
 }
 
 /// Constraint without a label, split across lines.
@@ -683,7 +689,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 5);
+    assert_eq!(model.num_constraints, 1);
     let row: Vec<_> = model.matrix.row(ConstraintId(0)).collect();
     assert_eq!(row.len(), 2);
 }
@@ -730,7 +736,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 6);
+    assert_eq!(model.num_constraints, 2);
 }
 
 // ── New unlabeled constraint after a complete constraint ──────────────────────
@@ -755,7 +761,7 @@ Binary
 End
 ";
     let (model, _) = parse_lp(input).unwrap();
-    assert_eq!(model.num_constraints, 8);
+    assert_eq!(model.num_constraints, 2);
     assert_eq!(model.matrix.rhs(ConstraintId(1)), 1);
     let row: Vec<_> = model.matrix.row(ConstraintId(1)).collect();
     assert_eq!(row.len(), 2);
@@ -1206,8 +1212,8 @@ INDICATORS
 ENDATA
 ";
     let (model, _) = parse_mps(mps).unwrap();
-    // Only the per-variable [0,1] bound rows remain: 3 vars * 2 = 6.
-    assert_eq!(model.num_constraints, 6);
+    // No row remains: bounds within the [0, 1] box add none.
+    assert_eq!(model.num_constraints, 0);
 }
 
 /// An equality indicator linearizes into both a `<=` and a `>=` big-M row.
@@ -1228,8 +1234,8 @@ INDICATORS
 ENDATA
 ";
     let (model, _) = parse_mps(mps).unwrap();
-    // Two indicator rows + 3 vars * 2 bound rows.
-    assert_eq!(model.num_constraints, 2 + 6);
+    // Two indicator rows; bounds within the [0, 1] box add none.
+    assert_eq!(model.num_constraints, 2);
 }
 
 #[test]

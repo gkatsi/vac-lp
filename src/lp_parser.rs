@@ -525,14 +525,19 @@ fn assemble_model(p: AssembledProblem) -> Result<(Model, ParseWarnings), ParseEr
         normalized_bounds.push(normalized);
     }
     for (idx, normalized) in normalized_bounds.iter().enumerate() {
+        // A bound the `[0, 1]` box already implies needs no row.
         let var = crate::model::VarId(idx as u32);
-        b.add_constraint(&[(var, 1)], normalized.effective.lower, false)
-            .expect("single-term bound row is always valid");
-        b.add_constraint(&[(var, -1)], -normalized.effective.upper, false)
-            .expect("single-term bound row is always valid");
+        if normalized.effective.lower > 0 {
+            b.add_constraint(&[(var, 1)], normalized.effective.lower, false)
+                .expect("single-term bound row is always valid");
+        }
+        if normalized.effective.upper < 1 {
+            b.add_constraint(&[(var, -1)], -normalized.effective.upper, false)
+                .expect("single-term bound row is always valid");
+        }
     }
 
-    let mut model = b.build();
+    let mut model = b.build_without_domain_rows();
     model.var_names = var_order;
     let mut missing_bounds_vars: Vec<String> = Vec::new();
     let mut non_boolean_bounds_vars: Vec<String> = Vec::new();
