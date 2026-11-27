@@ -86,6 +86,10 @@ use crate::trail::{PropagationKind, Trail};
 use crate::vac::VacStats;
 
 const NONE: u32 = u32::MAX;
+/// [`WatchedClauses::fold_root`] runs once the occurrences of the variables
+/// the root closure fixed since the last one reach `1 / FOLD_FRACTION` of the
+/// literal array.
+const FOLD_FRACTION: u64 = 8;
 /// The rule of every propagation: bound consistency on the clause, which
 /// conflict analysis resolves through the row.
 const RULE_UNIT: u8 = 0;
@@ -147,6 +151,17 @@ pub struct ClauseStats {
     /// Clauses given back to the linear rows when a learned slack form read
     /// their slack.
     pub released: u64,
+    /// Clauses satisfied at the root, left out of the watch lists, and the
+    /// literals false at the root deleted from the clauses.
+    pub root_satisfied: u64,
+    pub root_false_lits: u64,
+    /// Clauses satisfied at the root with multiplier 0, all of whose
+    /// literals were deleted: neither side can propagate for the rest of
+    /// the solve.
+    pub root_inert: u64,
+    /// Inert clauses that later got a `≤` side anyway (a dual put back by
+    /// `--perturb-on-stall`); theirs is left unpropagated.
+    pub inert_revived: u64,
 }
 
 impl ClauseStats {
@@ -162,6 +177,10 @@ impl ClauseStats {
         self.le_forcings += o.le_forcings;
         self.le_conflicts += o.le_conflicts;
         self.released += o.released;
+        self.root_satisfied += o.root_satisfied;
+        self.root_false_lits += o.root_false_lits;
+        self.root_inert += o.root_inert;
+        self.inert_revived += o.inert_revived;
     }
 }
 
@@ -211,6 +230,8 @@ impl WatchedClauses {
                 + vec_bytes(&self.row)
                 + vec_bytes(&self.clause_of_row)
                 + vec_bytes(&self.released)
+                + vec_bytes(&self.root_sat)
+                + vec_bytes(&self.occurrences)
                 + vec_bytes(&self.in_pending_base)
                 + vec_bytes(&self.le_indexed)
                 + vec_bytes(&self.le_live),
@@ -260,6 +281,8 @@ impl WatchedClauses {
             + vec_bytes(&self.clause_of_row)
             + vec_bytes(&self.released)
             + vec_bytes(&self.start)
+            + vec_bytes(&self.root_sat)
+            + vec_bytes(&self.occurrences)
             + vec_bytes(&self.lits)
             + vec_bytes(&self.watches)
             + self.watches.iter().map(vec_bytes).sum::<usize>()
@@ -361,10 +384,26 @@ pub struct WatchedClauses {
     /// Clauses given back to the linear rows ([`PropagatorKind::release`]).
     /// Their watchers are dropped when met.
     released: Vec<bool>,
-    /// Literals of clause `k` are `lits[start[k]..start[k + 1]]`; its watches
-    /// are the first two.
+    /// Literals of clause `k` are `lits[start[k]..start[k + 1]]`, stored
+    /// contiguously in clause order; its watches are the first two. Literals
+    /// false at the root are deleted and the array compacted
+    /// ([`fold_root`](Self::fold_root)).
     start: Vec<u32>,
     lits: Vec<Lit>,
+    /// Clauses satisfied at the root: never watched, since the root closure
+    /// only grows during the life of this family (it is built afresh for each
+    /// solve). Their `≤` sides are still propagated.
+    root_sat: Vec<bool>,
+    /// The root closure grew since its new literals were last counted.
+    root_dirty: bool,
+    /// Occurrences of each variable in the clauses, as built.
+    occurrences: Vec<u32>,
+    /// The root closure's length when its literals were last counted.
+    counted_root_len: usize,
+    /// Occurrences of the variables the root closure fixed since the last
+    /// [`fold_root`](Self::fold_root): a bound on the literals it would
+    /// delete plus the clauses it would find satisfied.
+    fold_pending: u64,
     /// Watchers of each literal. An entry whose clause no longer watches the
     /// literal is dropped when met.
     watches: Vec<Vec<Watcher>>,
@@ -464,6 +503,11 @@ impl WatchedClauses {
             }
             f.start.push(f.lits.len() as u32);
         }
+        f.occurrences = vec![0; num_vars];
+        for &l in &f.lits {
+            f.occurrences[lit_var(l).0 as usize] += 1;
+        }
+        f.root_sat = vec![false; f.row.len()];
         f.in_pending_base = vec![false; f.row.len()];
         f.released = vec![false; f.row.len()];
         f.le_indexed = vec![false; f.row.len()];
@@ -482,6 +526,75 @@ impl WatchedClauses {
     #[inline]
     fn span(&self, k: usize) -> (usize, usize) {
         (self.start[k] as usize, self.start[k + 1] as usize)
+    }
+
+    /// Delete from every clause its literals false at the root, unless
+    /// fewer than two would remain in a clause not satisfied there (one the
+    /// closure leaves short of two free literals, which is blocked), and mark
+    /// the clauses satisfied at the root, which get no watches. The literal
+    /// array is compacted in the same sweep. The root closure only grows
+    /// while this family lives, so a deleted literal can never become
+    /// non-false again.
+    ///
+    /// A clause satisfied at the root whose multiplier is 0 loses all its
+    /// literals. Its `≥` side never propagates, so it never enters a
+    /// conflict, and the Farkas oracle leaves out of its LP a row its fixed
+    /// columns satisfy that has no `≤` side; only a direction raises a
+    /// multiplier, so this one stays 0, and the `≤` side never opens.
+    /// (Perturbation can put back a dual in which it was positive;
+    /// `inert_revived` counts those, whose `≤` side then goes
+    /// unpropagated, a loss of propagation only.)
+    ///
+    /// Run with the watch lists about to be rebuilt: it moves the literals
+    /// they point into. Returns the literals read.
+    fn fold_root(&mut self, root_trail: &Trail, rc: &ReducedCosts) -> u64 {
+        let mut read = self.lits.len() as u64;
+        let mut w = 0usize;
+        let mut s = 0usize;
+        for k in 0..self.row.len() {
+            let e = self.start[k + 1] as usize;
+            self.start[k] = w as u32;
+            let mut sat = false;
+            let mut false_count = 0;
+            if !self.released[k] {
+                for &l in &self.lits[s..e] {
+                    match lit_value(l, root_trail.value(lit_var(l))) {
+                        Some(true) => sat = true,
+                        Some(false) => false_count += 1,
+                        None => {}
+                    }
+                }
+            }
+            if sat && !self.root_sat[k] {
+                self.root_sat[k] = true;
+                self.stats.root_satisfied += 1;
+            }
+            // A multiplier read, priced as a literal's.
+            read += self.root_sat[k] as u64;
+            if self.root_sat[k]
+                && rc.rc_slack(self.row[k]) <= <ActiveScalar as crate::scalar::Scalar>::zero()
+            {
+                if e > s {
+                    self.stats.root_inert += 1;
+                }
+            } else if false_count > 0 && (sat || e - s - false_count >= 2) {
+                for i in s..e {
+                    let l = self.lits[i];
+                    if lit_value(l, root_trail.value(lit_var(l))) != Some(false) {
+                        self.lits[w] = l;
+                        w += 1;
+                    }
+                }
+                self.stats.root_false_lits += false_count as u64;
+            } else {
+                self.lits.copy_within(s..e, w);
+                w += e - s;
+            }
+            s = e;
+        }
+        self.start[self.row.len()] = w as u32;
+        self.lits.truncate(w);
+        read
     }
 
     /// Move each false watch of clause `k` to a literal that is not false
@@ -565,7 +678,7 @@ impl WatchedClauses {
         };
         let mut searched = 0u64;
         for k in 0..self.row.len() {
-            if self.released[k] {
+            if self.released[k] || self.root_sat[k] {
                 continue;
             }
             let (s, e) = self.span(k);
@@ -606,7 +719,7 @@ impl WatchedClauses {
             }
             drop(count);
             for k in 0..self.row.len() {
-                if !self.released[k] {
+                if !self.released[k] && !self.root_sat[k] {
                     self.push_watchers(k, root);
                 }
             }
@@ -939,6 +1052,12 @@ impl WatchedClauses {
     }
 
     fn le_set_live(&mut self, k: u32, live: bool) {
+        if live && self.root_sat[k as usize] {
+            let (s, e) = self.span(k as usize);
+            if s == e {
+                self.stats.inert_revived += 1;
+            }
+        }
         if self.le_live[k as usize] != live {
             self.le_live[k as usize] = live;
             if live {
@@ -1225,6 +1344,15 @@ impl PropagatorKind for WatchedClauses {
         self.first_prop = first;
     }
 
+    fn root_closure_changed(
+        &mut self,
+        _matrix: &ConstraintMatrix,
+        _root_trail: &Trail,
+        _ticks: &mut TickCounter,
+    ) {
+        self.root_dirty = true;
+    }
+
     fn register(&self, _reg: &mut Registry) {}
 
     fn notified_of_every_fixing(&self) -> bool {
@@ -1258,8 +1386,44 @@ impl PropagatorKind for WatchedClauses {
         }
     }
 
-    fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
+    fn rebuild_base(
+        &mut self,
+        root_trail: &Trail,
+        seeds: &[i8],
+        rc: &ReducedCosts,
+        ticks: &mut TickCounter,
+    ) {
         crate::trace_scope!("clause_base");
+        if self.root_dirty {
+            self.root_dirty = false;
+            crate::trace_scope!("clause_fold_count");
+            let mut counted = 0u64;
+            for (j, _) in root_trail.entries_from(self.counted_root_len) {
+                counted += 1;
+                self.fold_pending += u64::from(self.occurrences[j.0 as usize]);
+            }
+            self.counted_root_len = root_trail.len();
+            crate::charge_span!(
+                ticks,
+                CLAUSE_BASE_ALPHA * counted,
+                "clause_fold_count",
+                items = counted
+            );
+            // Compact once the root closure may have made an eighth of the
+            // literal array deletable; a smaller fold costs a full sweep for
+            // little.
+            if self.fold_pending * FOLD_FRACTION >= self.lits.len() as u64 {
+                self.fold_pending = 0;
+                crate::trace_scope!("clause_fold_root");
+                let read = self.fold_root(root_trail, rc);
+                crate::charge_span!(
+                    ticks,
+                    CLAUSE_BASE_ALPHA * read,
+                    "clause_fold_root",
+                    items = read
+                );
+            }
+        }
         let searched = self.rewatch_all(
             |j| base_value(root_trail, seeds, j),
             |j| root_trail.value(j),
@@ -1544,7 +1708,7 @@ impl PropagatorKind for WatchedClauses {
 
     fn check_root_closure(&self, _matrix: &ConstraintMatrix, trail: &Trail, rc: &ReducedCosts) {
         for k in 0..self.row.len() {
-            if self.released[k] || rc.blocked_constraint(self.row[k]) {
+            if self.released[k] || self.root_sat[k] || rc.blocked_constraint(self.row[k]) {
                 continue;
             }
             let (s, e) = self.span(k);
@@ -1581,7 +1745,13 @@ impl PropagatorKind for WatchedClauses {
         };
         let mut searched = 0u64;
         let trail: &Trail = io.trail;
-        let state = self.rewatch(k, |j| trail.value(j), &mut searched);
+        // A clause satisfied at the root has no watches, and only its `≤`
+        // side can propagate.
+        let state = if self.root_sat[k] {
+            State::Watched
+        } else {
+            self.rewatch(k, |j| trail.value(j), &mut searched)
+        };
         let start = self.queue.len();
         let mut conflict = self.settle(k, state, io);
         if conflict.is_none() {

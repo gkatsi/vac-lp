@@ -1614,7 +1614,7 @@ impl RootClosureCache {
             items = nv as u64
         );
         if !groups.is_empty() {
-            groups.rebuild_base(&self.root_trail, &self.seed_value, ticks);
+            groups.rebuild_base(&self.root_trail, &self.seed_value, rc, ticks);
         }
         self.rebuild_le_allowance(rc, theta, ticks);
         self.vbase_valid = true;

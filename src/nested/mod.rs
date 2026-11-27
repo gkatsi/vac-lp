@@ -1074,7 +1074,14 @@ impl PropagatorKind for NestedRows {
         self.root_mode = true;
     }
 
-    fn rebuild_base(&mut self, _root_trail: &Trail, _seeds: &[i8], _ticks: &mut TickCounter) {}
+    fn rebuild_base(
+        &mut self,
+        _root_trail: &Trail,
+        _seeds: &[i8],
+        _rc: &crate::reduced_costs::ReducedCosts,
+        _ticks: &mut TickCounter,
+    ) {
+    }
 
     /// Credit each row found at a fixpoint that explained part of `dir` with
     /// the multiplier mass the step moved through its rows: per row, the
