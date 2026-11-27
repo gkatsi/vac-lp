@@ -148,8 +148,7 @@ pub struct ClauseStats {
     /// their slack.
     pub released: u64,
     /// Clauses satisfied at the root, left out of the watch lists, and the
-    /// literals false at the root left out of the others, at the last base
-    /// rebuild.
+    /// literals false at the root deleted from the clauses.
     pub root_satisfied: u64,
     pub root_false_lits: u64,
 }
@@ -210,7 +209,7 @@ impl WatchedClauses {
         note("  clauses: <= occurrence lists", self.le_occ.heap_bytes());
         note(
             "  clauses: literals",
-            vec_bytes(&self.lits) + vec_bytes(&self.start) + vec_bytes(&self.end),
+            vec_bytes(&self.lits) + vec_bytes(&self.start),
         );
         note(
             "  clauses: per row and clause",
@@ -268,7 +267,6 @@ impl WatchedClauses {
             + vec_bytes(&self.clause_of_row)
             + vec_bytes(&self.released)
             + vec_bytes(&self.start)
-            + vec_bytes(&self.end)
             + vec_bytes(&self.root_sat)
             + vec_bytes(&self.lits)
             + vec_bytes(&self.watches)
@@ -371,21 +369,18 @@ pub struct WatchedClauses {
     /// Clauses given back to the linear rows ([`PropagatorKind::release`]).
     /// Their watchers are dropped when met.
     released: Vec<bool>,
-    /// Literals of clause `k` are `lits[start[k]..end[k]]`; its watches are
-    /// the first two. Between `end[k]` and `start[k + 1]` are its literals
-    /// false at the root ([`fold_root`](Self::fold_root)).
+    /// Literals of clause `k` are `lits[start[k]..start[k + 1]]`, stored
+    /// contiguously in clause order; its watches are the first two. Literals
+    /// false at the root are deleted and the array compacted
+    /// ([`fold_root`](Self::fold_root)).
     start: Vec<u32>,
-    end: Vec<u32>,
     lits: Vec<Lit>,
     /// Clauses satisfied at the root: never watched, since the root closure
-    /// only grows within a solve. Their `≤` sides are still propagated.
+    /// only grows during the life of this family (it is built afresh for each
+    /// solve). Their `≤` sides are still propagated.
     root_sat: Vec<bool>,
     /// The root closure grew since [`fold_root`](Self::fold_root) last ran.
     root_dirty: bool,
-    /// Some clause is folded: `set_first_prop` has to undo it.
-    root_folded: bool,
-    /// Literals false at the root of the clause being folded.
-    fold_scratch: Vec<Lit>,
     /// Watchers of each literal. An entry whose clause no longer watches the
     /// literal is dropped when met.
     watches: Vec<Vec<Watcher>>,
@@ -484,7 +479,6 @@ impl WatchedClauses {
                 f.lits.push(2 * j.0 + (a < 0) as u32);
             }
             f.start.push(f.lits.len() as u32);
-            f.end.push(f.lits.len() as u32);
         }
         f.root_sat = vec![false; f.row.len()];
         f.in_pending_base = vec![false; f.row.len()];
@@ -504,78 +498,58 @@ impl WatchedClauses {
 
     #[inline]
     fn span(&self, k: usize) -> (usize, usize) {
-        (self.start[k] as usize, self.end[k] as usize)
+        (self.start[k] as usize, self.start[k + 1] as usize)
     }
 
-    /// Leave out of the watches every clause satisfied at the root, and
-    /// move the literals false at the root of each other clause past its
-    /// end, unless fewer than two would remain (a clause the closure leaves
-    /// short of two free literals, which is blocked). Run with the watch
-    /// lists about to be rebuilt: it reorders the literals they point into.
-    /// Returns the literals read.
+    /// Delete from every clause its literals false at the root, unless
+    /// fewer than two would remain in a clause not satisfied there (one the
+    /// closure leaves short of two free literals, which is blocked), and mark
+    /// the clauses satisfied at the root, which get no watches. The literal
+    /// array is compacted in the same sweep. The root closure only grows
+    /// while this family lives, so a deleted literal can never become
+    /// non-false again. Run with the watch lists about to be rebuilt: it
+    /// moves the literals they point into. Returns the literals read.
     fn fold_root(&mut self, root_trail: &Trail) -> u64 {
         self.root_dirty = false;
-        let mut read = 0u64;
+        let read = self.lits.len() as u64;
+        let mut w = 0usize;
+        let mut s = 0usize;
         for k in 0..self.row.len() {
-            if self.released[k] || self.root_sat[k] {
-                continue;
-            }
-            let (s, e) = self.span(k);
-            read += (e - s) as u64;
+            let e = self.start[k + 1] as usize;
+            self.start[k] = w as u32;
             let mut sat = false;
             let mut false_count = 0;
-            for &l in &self.lits[s..e] {
-                match lit_value(l, root_trail.value(lit_var(l))) {
-                    Some(true) => {
-                        sat = true;
-                        break;
+            if !self.released[k] {
+                for &l in &self.lits[s..e] {
+                    match lit_value(l, root_trail.value(lit_var(l))) {
+                        Some(true) => sat = true,
+                        Some(false) => false_count += 1,
+                        None => {}
                     }
-                    Some(false) => false_count += 1,
-                    None => {}
                 }
             }
-            if sat {
+            if sat && !self.root_sat[k] {
                 self.root_sat[k] = true;
-                self.root_folded = true;
                 self.stats.root_satisfied += 1;
-                continue;
             }
-            if false_count == 0 || e - s - false_count < 2 {
-                continue;
-            }
-            // Stable: the literals kept stay in their order.
-            self.fold_scratch.clear();
-            let mut kept = s;
-            for i in s..e {
-                let l = self.lits[i];
-                if lit_value(l, root_trail.value(lit_var(l))) == Some(false) {
-                    self.fold_scratch.push(l);
-                } else {
-                    self.lits[kept] = l;
-                    kept += 1;
+            if false_count > 0 && (sat || e - s - false_count >= 2) {
+                for i in s..e {
+                    let l = self.lits[i];
+                    if lit_value(l, root_trail.value(lit_var(l))) != Some(false) {
+                        self.lits[w] = l;
+                        w += 1;
+                    }
                 }
+                self.stats.root_false_lits += false_count as u64;
+            } else {
+                self.lits.copy_within(s..e, w);
+                w += e - s;
             }
-            self.lits[kept..e].copy_from_slice(&self.fold_scratch);
-            self.end[k] = kept as u32;
-            self.root_folded = true;
-            self.stats.root_false_lits += false_count as u64;
+            s = e;
         }
+        self.start[self.row.len()] = w as u32;
+        self.lits.truncate(w);
         read
-    }
-
-    /// Undo [`fold_root`](Self::fold_root): a new solve starts from another
-    /// root closure.
-    fn unfold_root(&mut self) {
-        if !self.root_folded {
-            return;
-        }
-        self.root_folded = false;
-        self.root_sat.fill(false);
-        for k in 0..self.row.len() {
-            self.end[k] = self.start[k + 1];
-        }
-        self.stats.root_satisfied = 0;
-        self.stats.root_false_lits = 0;
     }
 
     /// Move each false watch of clause `k` to a literal that is not false
@@ -1317,8 +1291,6 @@ impl PropagatorKind for WatchedClauses {
 
     fn set_first_prop(&mut self, first: u32) {
         self.first_prop = first;
-        self.unfold_root();
-        self.root_dirty = false;
     }
 
     fn root_closure_changed(
