@@ -4050,27 +4050,31 @@ fn resolvent_degree(buf: &CutBuffers) -> Option<i128> {
     (degree > 0).then_some(degree)
 }
 
-/// The clausal reason of the trail literal on `j` (§9.5): a smallest set,
-/// chosen greedily, of the literals of its reason row that were false before
-/// the row propagated `j` and that alone make the row propagate it. Taken by
-/// decreasing coefficient, literals at the resolvent's degree first among equals, so
-/// that a literal the propagation did not need never enters (in `3x + 3y + z
-/// + w ≥ 5`, `x = 0` alone forces `y`). Appends the variables of the set to
-/// `out` (each literal is the false one of its variable) and returns the row
-/// and whether it is its `≤` side, or `None` when the side is an inequality's
-/// `≤` side or the row alone does not propagate `j`. A row a propagator owns
-/// is read like any other: `ctx.matrix` keeps it in full, and a propagator
-/// records the trail end at its fixing as a row does, so the test that the
-/// row alone propagates `j` holds for its fixings too.
-fn clausal_reason(
+/// The reason row of the trail literal on `j`, as [`Minimizer::clausal_reason`]
+/// reads it: the row and whether it is its `≤` side, what the literals left
+/// out of a clausal reason may sum to at most, and the range in
+/// [`Minimizer::reason_lits`] of the row's literals fixed before it
+/// propagated `j`. `None` when the side is an inequality's `≤` side, or `j`
+/// has no reason row. It reads only the trail, which the analysis does not
+/// change, so it is read once per analysis.
+#[derive(Clone, Copy, Debug)]
+struct ReasonRow {
+    row: ConstraintId,
+    le: bool,
+    excess: i128,
+    start: u32,
+    len: u32,
+}
+
+/// Read the reason row of `j` (see [`ReasonRow`]), appending its literals
+/// fixed before it propagated `j` to `lits`, heaviest first, then by variable:
+/// each with its weight and the value that makes it false.
+fn reason_row(
     j: VarId,
-    degree: i128,
     ctx: &CutContext<'_>,
-    buf: &CutBuffers,
-    scratch: &mut Vec<(i128, bool, VarId)>,
-    out: &mut Vec<VarId>,
+    lits: &mut Vec<(i128, VarId, bool)>,
     read: &mut u64,
-) -> Option<(ConstraintId, bool)> {
+) -> Option<ReasonRow> {
     // An implicit zero propagates from its cause, through the cause's row,
     // unless a propagator pushed it to the trail first.
     let pos = placed(ctx, j)?.0?;
@@ -4096,10 +4100,9 @@ fn clausal_reason(
     if side < 0 && !matrix.is_equality(e) {
         return None;
     }
-    let end = antecedent_end;
     let mut b = side * i128::from(matrix.rhs(e));
     let mut others = 0i128;
-    scratch.clear();
+    let start = lits.len();
     for (k, a) in matrix.row(e) {
         let d = side * i128::from(a);
         if d < 0 {
@@ -4109,22 +4112,18 @@ fn clausal_reason(
             continue;
         }
         others += d.abs();
-        if fixed_before(ctx, k, end) && buf.known(ctx, k) == Some(d < 0) {
-            scratch.push((d.abs(), at_degree(ctx, buf, k, degree), k));
+        if fixed_before(ctx, k, antecedent_end) {
+            lits.push((d.abs(), k, d < 0));
         }
     }
-    // The literals left out of the set must fall short of the degree.
-    let excess = others - b;
-    scratch.sort_unstable_by(|x, y| y.0.cmp(&x.0).then(y.1.cmp(&x.1)).then(x.2.cmp(&y.2)));
-    let mut sum = 0i128;
-    for &(w, _, k) in scratch.iter() {
-        if sum > excess {
-            break;
-        }
-        sum += w;
-        out.push(k);
-    }
-    (sum > excess).then_some((e, side < 0))
+    lits[start..].sort_unstable_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+    Some(ReasonRow {
+        row: e,
+        le: side < 0,
+        excess: others - b,
+        start: start as u32,
+        len: (lits.len() - start) as u32,
+    })
 }
 
 /// A literal whose clausal reason the search is reading: its variable, where
@@ -4170,6 +4169,12 @@ pub(crate) struct Minimizer {
     /// as they did is not read again.
     status: Vec<u8>,
     statused: StampSet<u32>,
+    /// The reason row of each variable in `reasoned` (`None`: it has none),
+    /// read once per analysis.
+    reason_rows: Vec<Option<ReasonRow>>,
+    reasoned: StampSet<u32>,
+    /// The literals of the reason rows read, ranges of [`ReasonRow`].
+    reason_lits: Vec<(i128, VarId, bool)>,
     /// The literals a row could imply false, with their weights.
     implied: Vec<(VarId, i128)>,
     /// The degree of the resolvent being minimized.
@@ -4182,6 +4187,8 @@ impl Minimizer {
     /// Forget what the row pass read, for a new analysis.
     fn begin_analysis(&mut self) {
         self.statused.clear();
+        self.reasoned.clear();
+        self.reason_lits.clear();
     }
 
     fn reset(&mut self, num_vars: usize) {
@@ -4192,6 +4199,10 @@ impl Minimizer {
             self.in_reason.resize(num_vars);
             self.reason_of
                 .resize(num_vars, (0, 0, ConstraintId(u32::MAX), false));
+        }
+        if self.reason_rows.len() < num_vars {
+            self.reason_rows.resize(num_vars, None);
+            self.reasoned.resize(num_vars);
         }
         self.redundant.clear();
         self.failed.clear();
@@ -4208,6 +4219,59 @@ impl Minimizer {
         self.reason_of[frame.var.0 as usize] = (start, len, row.0, row.1);
         self.redundant.insert(frame.var.0 as usize);
         self.arena.truncate(frame.start);
+    }
+
+    /// The clausal reason of the trail literal on `j` (§9.5): a smallest set,
+    /// chosen greedily, of the literals of its reason row that were false
+    /// before the row propagated `j` and that alone make the row propagate it.
+    /// Taken by decreasing coefficient, literals at the resolvent's degree
+    /// first among equals, then by variable, so that a literal the propagation
+    /// did not need never enters (in `3x + 3y + z + w ≥ 5`, `x = 0` alone
+    /// forces `y`). Appends the variables of the set to `arena` (each literal
+    /// is the false one of its variable) and returns the row and whether it is
+    /// its `≤` side, or `None` when the side is an inequality's `≤` side or
+    /// the row alone does not propagate `j`. A row a propagator owns is read
+    /// like any other: `ctx.matrix` keeps it in full, and a propagator records
+    /// the trail end at its fixing as a row does, so the test that the row
+    /// alone propagates `j` holds for its fixings too. The row is read once
+    /// per analysis ([`ReasonRow`]); which of its literals are false in the
+    /// resolvent's past, and which are at its degree, is read at each call.
+    fn clausal_reason(
+        &mut self,
+        j: VarId,
+        ctx: &CutContext<'_>,
+        buf: &CutBuffers,
+        read: &mut u64,
+    ) -> Option<(ConstraintId, bool)> {
+        let i = j.0 as usize;
+        if self.reasoned.insert(i) {
+            self.reason_rows[i] = reason_row(j, ctx, &mut self.reason_lits, read);
+        }
+        let r = self.reason_rows[i]?;
+        let lits = &self.reason_lits[r.start as usize..(r.start + r.len) as usize];
+        let mut sum = 0i128;
+        let mut at = 0;
+        // By groups of equal weight: those at the degree, then the others.
+        while at < lits.len() && sum <= r.excess {
+            let w = lits[at].0;
+            let end = at + lits[at..].iter().take_while(|x| x.0 == w).count();
+            *read += (end - at) as u64;
+            for first in [true, false] {
+                for &(_, k, falsified_by) in &lits[at..end] {
+                    if sum > r.excess {
+                        break;
+                    }
+                    if buf.known(ctx, k) == Some(falsified_by)
+                        && at_degree(ctx, buf, k, self.degree) == first
+                    {
+                        sum += w;
+                        self.arena.push(k);
+                    }
+                }
+            }
+            at = end;
+        }
+        (sum > r.excess).then_some((r.row, r.le))
     }
 
     /// Whether the trail literal on `top` is redundant in the resolvent: every
@@ -4231,15 +4295,7 @@ impl Minimizer {
         self.arena.clear();
         self.stack.clear();
         self.rows.clear();
-        match clausal_reason(
-            top,
-            self.degree,
-            ctx,
-            buf,
-            &mut self.scratch,
-            &mut self.arena,
-            read,
-        ) {
+        match self.clausal_reason(top, ctx, buf, read) {
             Some(row) => self.rows.push(row),
             None => {
                 self.failed.insert(top.0 as usize);
@@ -4267,15 +4323,7 @@ impl Minimizer {
             let row = if self.failed.contains(k.0 as usize) || trail_rank(ctx, k).is_none() {
                 None
             } else {
-                clausal_reason(
-                    k,
-                    self.degree,
-                    ctx,
-                    buf,
-                    &mut self.scratch,
-                    &mut self.arena,
-                    read,
-                )
+                self.clausal_reason(k, ctx, buf, read)
             };
             match row {
                 Some(row) => {
