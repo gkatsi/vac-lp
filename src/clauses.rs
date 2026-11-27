@@ -86,6 +86,10 @@ use crate::trail::{PropagationKind, Trail};
 use crate::vac::VacStats;
 
 const NONE: u32 = u32::MAX;
+/// [`WatchedClauses::fold_root`] runs once the occurrences of the variables
+/// the root closure fixed since the last one reach `1 / FOLD_FRACTION` of the
+/// literal array.
+const FOLD_FRACTION: u64 = 8;
 /// The rule of every propagation: bound consistency on the clause, which
 /// conflict analysis resolves through the row.
 const RULE_UNIT: u8 = 0;
@@ -227,6 +231,7 @@ impl WatchedClauses {
                 + vec_bytes(&self.clause_of_row)
                 + vec_bytes(&self.released)
                 + vec_bytes(&self.root_sat)
+                + vec_bytes(&self.occurrences)
                 + vec_bytes(&self.in_pending_base)
                 + vec_bytes(&self.le_indexed)
                 + vec_bytes(&self.le_live),
@@ -277,6 +282,7 @@ impl WatchedClauses {
             + vec_bytes(&self.released)
             + vec_bytes(&self.start)
             + vec_bytes(&self.root_sat)
+            + vec_bytes(&self.occurrences)
             + vec_bytes(&self.lits)
             + vec_bytes(&self.watches)
             + self.watches.iter().map(vec_bytes).sum::<usize>()
@@ -388,8 +394,16 @@ pub struct WatchedClauses {
     /// only grows during the life of this family (it is built afresh for each
     /// solve). Their `≤` sides are still propagated.
     root_sat: Vec<bool>,
-    /// The root closure grew since [`fold_root`](Self::fold_root) last ran.
+    /// The root closure grew since its new literals were last counted.
     root_dirty: bool,
+    /// Occurrences of each variable in the clauses, as built.
+    occurrences: Vec<u32>,
+    /// The root closure's length when its literals were last counted.
+    counted_root_len: usize,
+    /// Occurrences of the variables the root closure fixed since the last
+    /// [`fold_root`](Self::fold_root): a bound on the literals it would
+    /// delete plus the clauses it would find satisfied.
+    fold_pending: u64,
     /// Watchers of each literal. An entry whose clause no longer watches the
     /// literal is dropped when met.
     watches: Vec<Vec<Watcher>>,
@@ -489,6 +503,10 @@ impl WatchedClauses {
             }
             f.start.push(f.lits.len() as u32);
         }
+        f.occurrences = vec![0; num_vars];
+        for &l in &f.lits {
+            f.occurrences[lit_var(l).0 as usize] += 1;
+        }
         f.root_sat = vec![false; f.row.len()];
         f.in_pending_base = vec![false; f.row.len()];
         f.released = vec![false; f.row.len()];
@@ -530,7 +548,6 @@ impl WatchedClauses {
     /// Run with the watch lists about to be rebuilt: it moves the literals
     /// they point into. Returns the literals read.
     fn fold_root(&mut self, root_trail: &Trail, rc: &ReducedCosts) -> u64 {
-        self.root_dirty = false;
         let mut read = self.lits.len() as u64;
         let mut w = 0usize;
         let mut s = 0usize;
@@ -1378,14 +1395,34 @@ impl PropagatorKind for WatchedClauses {
     ) {
         crate::trace_scope!("clause_base");
         if self.root_dirty {
-            crate::trace_scope!("clause_fold_root");
-            let read = self.fold_root(root_trail, rc);
+            self.root_dirty = false;
+            crate::trace_scope!("clause_fold_count");
+            let mut counted = 0u64;
+            for (j, _) in root_trail.entries_from(self.counted_root_len) {
+                counted += 1;
+                self.fold_pending += u64::from(self.occurrences[j.0 as usize]);
+            }
+            self.counted_root_len = root_trail.len();
             crate::charge_span!(
                 ticks,
-                CLAUSE_BASE_ALPHA * read,
-                "clause_fold_root",
-                items = read
+                CLAUSE_BASE_ALPHA * counted,
+                "clause_fold_count",
+                items = counted
             );
+            // Compact once the root closure may have made an eighth of the
+            // literal array deletable; a smaller fold costs a full sweep for
+            // little.
+            if self.fold_pending * FOLD_FRACTION >= self.lits.len() as u64 {
+                self.fold_pending = 0;
+                crate::trace_scope!("clause_fold_root");
+                let read = self.fold_root(root_trail, rc);
+                crate::charge_span!(
+                    ticks,
+                    CLAUSE_BASE_ALPHA * read,
+                    "clause_fold_root",
+                    items = read
+                );
+            }
         }
         let searched = self.rewatch_all(
             |j| base_value(root_trail, seeds, j),

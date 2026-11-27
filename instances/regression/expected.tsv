@@ -101,10 +101,7 @@ problem.lp.xz	VAC-consistent	591693	4
 #
 very-long-running.lp.xz	infeasible	29565	1	--upper-bound 29600
 very-long-running.lp.xz	VAC-consistent	30566	1	--upper-bound 40000
-# Re-pinned 2026-11-26: clauses satisfied at the root are no longer watched;
-# the ticks saved move this run's tick-driven decisions, 9.971 -> 9.672
-# (VeriPB-verified, 10 <= obj, as before).
-af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	1329323342787	137438953472	--upper-bound 12
+af-synthesis-stb-50-200-5.lp.xz	VAC-consistent	342598987951	34359738368	--upper-bound 12
 judgment-aggregation-kemeny-00043.lp.xz	VAC-consistent	1808598797873	4294967296	--upper-bound 426
 problem.lp.xz	VAC-consistent	81316867455198749	549755813888	--upper-bound 148000
 problem.lp.xz	VAC-consistent	81301483020597365	549755813888	--upper-bound 150000
