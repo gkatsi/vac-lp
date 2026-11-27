@@ -4135,12 +4135,24 @@ struct Frame {
     cursor: usize,
 }
 
+/// A failure nothing can lift ([`Minimizer::blocker`]).
+const NO_BLOCKER: u32 = u32::MAX;
+
 /// Reusable state of clause minimization.
 #[derive(Default)]
 pub(crate) struct Minimizer {
     /// Variables whose literal is redundant, or is not, for the clause at hand.
     redundant: StampSet<u32>,
     failed: StampSet<u32>,
+    /// Literals found not redundant earlier in the analysis, and for each the
+    /// literal that stopped its search (`NO_BLOCKER`: none can let it
+    /// through). A literal of the walk's past keeps its reason, so the failure
+    /// stands while that literal is neither at the degree nor redundant
+    /// ([`Minimizer::still_fails`]).
+    held: StampSet<u32>,
+    blocker: Vec<u32>,
+    /// The literals [`Minimizer::still_fails`] passed through.
+    chain: Vec<VarId>,
     /// Variables queued for removal.
     queued: StampSet<u32>,
     /// The clausal reason of the variable being removed.
@@ -4186,6 +4198,7 @@ pub(crate) struct Minimizer {
 impl Minimizer {
     /// Forget what the row pass read, for a new analysis.
     fn begin_analysis(&mut self) {
+        self.held.clear();
         self.statused.clear();
         self.reasoned.clear();
         self.reason_lits.clear();
@@ -4199,6 +4212,10 @@ impl Minimizer {
             self.in_reason.resize(num_vars);
             self.reason_of
                 .resize(num_vars, (0, 0, ConstraintId(u32::MAX), false));
+        }
+        if self.held.len() < num_vars {
+            self.held.resize(num_vars);
+            self.blocker.resize(num_vars, NO_BLOCKER);
         }
         if self.reason_rows.len() < num_vars {
             self.reason_rows.resize(num_vars, None);
@@ -4274,6 +4291,53 @@ impl Minimizer {
         (sum > r.excess).then_some((r.row, r.le))
     }
 
+    /// Record that `var`'s search stopped at `blocker`.
+    fn hold(&mut self, var: VarId, blocker: u32) {
+        self.held.insert(var.0 as usize);
+        self.blocker[var.0 as usize] = blocker;
+    }
+
+    /// Whether an earlier failure of `var` in this analysis still stands: the
+    /// literal that stopped its search is not at the degree, and itself still
+    /// fails, or has nothing that can let it through. The search keeps the
+    /// clausal reason it read then, so another reason the row could give now
+    /// is not tried. Blockers lie earlier on the trail, so the chain ends.
+    fn still_fails(
+        &mut self,
+        var: VarId,
+        ctx: &CutContext<'_>,
+        buf: &CutBuffers,
+        read: &mut u64,
+    ) -> bool {
+        self.chain.clear();
+        let mut v = var;
+        let stands = loop {
+            if self.failed.contains(v.0 as usize) {
+                break true;
+            }
+            if !self.held.contains(v.0 as usize) {
+                break false;
+            }
+            self.chain.push(v);
+            let b = self.blocker[v.0 as usize];
+            if b == NO_BLOCKER {
+                break true;
+            }
+            *read += 1;
+            let b = VarId(b);
+            if at_degree(ctx, buf, b, self.degree) || self.redundant.contains(b.0 as usize) {
+                break false;
+            }
+            v = b;
+        };
+        if stands {
+            for &v in &self.chain {
+                self.failed.insert(v.0 as usize);
+            }
+        }
+        stands
+    }
+
     /// Whether the trail literal on `top` is redundant in the resolvent: every
     /// literal of its clausal reason is a false literal of the resolvent at its
     /// degree, or redundant itself, as in MiniSat's recursive minimization
@@ -4289,7 +4353,7 @@ impl Minimizer {
         if self.redundant.contains(top.0 as usize) {
             return true;
         }
-        if self.failed.contains(top.0 as usize) {
+        if self.still_fails(top, ctx, buf, read) {
             return false;
         }
         self.arena.clear();
@@ -4299,6 +4363,7 @@ impl Minimizer {
             Some(row) => self.rows.push(row),
             None => {
                 self.failed.insert(top.0 as usize);
+                self.hold(top, NO_BLOCKER);
                 return false;
             }
         }
@@ -4320,10 +4385,17 @@ impl Minimizer {
                 continue;
             }
             let start = self.arena.len();
-            let row = if self.failed.contains(k.0 as usize) || trail_rank(ctx, k).is_none() {
+            let row = if trail_rank(ctx, k).is_none() {
+                self.hold(k, NO_BLOCKER);
+                None
+            } else if self.still_fails(k, ctx, buf, read) {
                 None
             } else {
-                self.clausal_reason(k, ctx, buf, read)
+                let row = self.clausal_reason(k, ctx, buf, read);
+                if row.is_none() {
+                    self.hold(k, NO_BLOCKER);
+                }
+                row
             };
             match row {
                 Some(row) => {
@@ -4336,8 +4408,12 @@ impl Minimizer {
                 }
                 None => {
                     self.failed.insert(k.0 as usize);
-                    for f in &self.stack {
-                        self.failed.insert(f.var.0 as usize);
+                    let mut blocker = k;
+                    for i in (0..self.stack.len()).rev() {
+                        let f = self.stack[i].var;
+                        self.failed.insert(f.0 as usize);
+                        self.hold(f, blocker.0);
+                        blocker = f;
                     }
                     self.arena.clear();
                     self.stack.clear();
