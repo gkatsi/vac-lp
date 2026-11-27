@@ -4170,6 +4170,8 @@ pub(crate) struct Minimizer {
     /// The literals through whose rows [`remove_through_rows`] looks, and
     /// the row sides it has read.
     candidates: Vec<VarId>,
+    /// The false literals of the resolvent at its degree, the other way in.
+    at_degree: Vec<VarId>,
     rows_seen: StampSet<u32>,
     /// For each row side in `weighed` (`2e`, `2e + 1` for the `≤` side of
     /// equality `e`), the weight its literals that are false literals of
@@ -4593,6 +4595,8 @@ fn remove_through_rows(
         m.recheck.resize(n);
     }
     m.candidates.clear();
+    m.at_degree.clear();
+    let (mut through_changed, mut through_degree) = (0u64, 0u64);
     *read += buf.dirty.len() as u64;
     for i in 0..buf.dirty.len() {
         let k = buf.dirty[i];
@@ -4604,18 +4608,35 @@ fn remove_through_rows(
         let before = m.status_of(k);
         if now != before {
             m.restatus(ctx, k, before, now, read);
+        }
+        if now != before || m.recheck.contains(k.0 as usize) {
             m.candidates.push(k);
-        } else if m.recheck.contains(k.0 as usize) {
-            m.candidates.push(k);
+            through_changed += 2 * ctx.var_index.degree(k);
+        }
+        if now == STATUS_POSITIVE_AT_DEGREE || now == STATUS_NEGATIVE_AT_DEGREE {
+            m.at_degree.push(k);
+            through_degree += ctx.var_index.degree(k);
         }
     }
     m.recheck.clear();
+    // A row that can remove has weight, so it holds a false literal of the
+    // resolvent at its degree with the resolvent's sign: the rows through
+    // those literals, on that side, are also all the rows that can. The
+    // pass takes the shorter list of columns.
+    let changed = through_changed < through_degree;
+    if !changed {
+        std::mem::swap(&mut m.candidates, &mut m.at_degree);
+    }
     for c in 0..m.candidates.len() {
         let t = m.candidates[c];
+        let negative = buf.coeff[t.0 as usize] < 0;
         *read += ctx.var_index.degree(t);
-        for (e, _) in ctx.var_index.constraints_of_with_coeff(t) {
+        for (e, a) in ctx.var_index.constraints_of_with_coeff(t) {
             for side in [1i128, -1] {
                 if side < 0 && !matrix.is_equality(e) {
+                    continue;
+                }
+                if !changed && negative != (side * i128::from(a) < 0) {
                     continue;
                 }
                 let key = 2 * e.0 as usize + usize::from(side < 0);
