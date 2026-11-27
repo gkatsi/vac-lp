@@ -4013,8 +4013,6 @@ fn false_in_resolvent(ctx: &CutContext<'_>, buf: &CutBuffers, k: VarId) -> bool 
     c != 0 && buf.known(ctx, k) == Some(c < 0)
 }
 
-/// A status no literal has: the next row pass rereads the rows through it.
-const STATUS_STALE: u8 = u8::MAX;
 /// The statuses of a false literal at the resolvent's degree.
 const STATUS_POSITIVE_AT_DEGREE: u8 = 2;
 const STATUS_NEGATIVE_AT_DEGREE: u8 = 4;
@@ -4172,9 +4170,22 @@ pub(crate) struct Minimizer {
     /// The literals through whose rows [`remove_through_rows`] looks, and
     /// the row sides it has read.
     candidates: Vec<VarId>,
-    /// The false literals of the resolvent at its degree, the other way in.
-    at_degree: Vec<VarId>,
     rows_seen: StampSet<u32>,
+    /// For each row side in `weighed` (`2e`, `2e + 1` for the `≤` side of
+    /// equality `e`), the weight its literals that are false literals of
+    /// the resolvent at its degree, with the resolvent's sign, hold of it,
+    /// as `status` reads them; the others hold 0. Kept with `status`.
+    weight: Vec<i128>,
+    weighed: StampSet<u32>,
+    /// For each row side in `sides_read`, what its other literals can spare
+    /// above its degree (`Σ|a| − b`) and its largest coefficient: a row
+    /// whose held weight and largest coefficient do not exceed what it can
+    /// spare implies no literal. Read once per analysis.
+    spare: Vec<(i128, i128)>,
+    sides_read: StampSet<u32>,
+    /// Variables a removal changed: the next pass reads the rows through
+    /// them.
+    recheck: StampSet<u32>,
     /// What [`remove_through_rows`] last read of each literal of the
     /// resolvent ([`row_status`]), for the variables in `statused`; the
     /// others read 0. Kept for one analysis: a row whose literals all read
@@ -4198,6 +4209,9 @@ pub(crate) struct Minimizer {
 impl Minimizer {
     /// Forget what the row pass read, for a new analysis.
     fn begin_analysis(&mut self) {
+        self.weighed.clear();
+        self.sides_read.clear();
+        self.recheck.clear();
         self.held.clear();
         self.statused.clear();
         self.reasoned.clear();
@@ -4459,6 +4473,84 @@ fn minimize(
     along_rows
 }
 
+/// What a literal of status `status` ([`row_status`]) holds of a row side
+/// in which its coefficient is `d`: `|d|` when it is a false literal of the
+/// resolvent at its degree with the row's sign, else 0.
+fn held_weight(status: u8, d: i128) -> i128 {
+    let same = match status {
+        STATUS_POSITIVE_AT_DEGREE => d > 0,
+        STATUS_NEGATIVE_AT_DEGREE => d < 0,
+        _ => false,
+    };
+    if same { d.abs() } else { 0 }
+}
+
+impl Minimizer {
+    /// The status the row pass last recorded for `k` in this analysis (0
+    /// when none), recording it.
+    fn status_of(&mut self, k: VarId) -> u8 {
+        if self.statused.insert(k.0 as usize) {
+            self.status[k.0 as usize] = 0;
+        }
+        self.status[k.0 as usize]
+    }
+
+    /// Record that `k`'s status went from `before` to `now`, in the held
+    /// weight of every row side through it.
+    fn restatus(&mut self, ctx: &CutContext<'_>, k: VarId, before: u8, now: u8, read: &mut u64) {
+        self.status[k.0 as usize] = now;
+        let at = |s| s == STATUS_POSITIVE_AT_DEGREE || s == STATUS_NEGATIVE_AT_DEGREE;
+        if !at(before) && !at(now) {
+            return;
+        }
+        *read += ctx.var_index.degree(k);
+        for (e, a) in ctx.var_index.constraints_of_with_coeff(k) {
+            for side in [1i128, -1] {
+                if side < 0 && !ctx.matrix.is_equality(e) {
+                    continue;
+                }
+                let d = side * i128::from(a);
+                let delta = held_weight(now, d) - held_weight(before, d);
+                if delta != 0 {
+                    let i = 2 * e.0 as usize + usize::from(side < 0);
+                    if self.weighed.insert(i) {
+                        self.weight[i] = 0;
+                    }
+                    self.weight[i] += delta;
+                }
+            }
+        }
+    }
+
+    /// What side `side` of row `e` can spare above its degree, and its
+    /// largest coefficient ([`Minimizer::spare`]).
+    fn spare(
+        &mut self,
+        ctx: &CutContext<'_>,
+        e: ConstraintId,
+        side: i128,
+        read: &mut u64,
+    ) -> (i128, i128) {
+        let i = 2 * e.0 as usize + usize::from(side < 0);
+        if self.sides_read.insert(i) {
+            let matrix = ctx.matrix;
+            *read += matrix.row_len(e) as u64;
+            let mut b = side * i128::from(matrix.rhs(e));
+            let (mut total, mut largest) = (0i128, 0i128);
+            for (_, a) in matrix.row(e) {
+                let d = side * i128::from(a);
+                if d < 0 {
+                    b -= d;
+                }
+                total += d.abs();
+                largest = largest.max(d.abs());
+            }
+            self.spare[i] = (total - b, largest);
+        }
+        self.spare[i]
+    }
+}
+
 /// Remove, one at a time, each false literal `ℓ` of the resolvent that some
 /// row implies false from false literals of the
 /// resolvent at its degree: the row's literal on `ℓ`'s variable is the true
@@ -4476,27 +4568,31 @@ fn remove_through_rows(
     let matrix = ctx.matrix;
     let degree = m.degree;
     let mut any = false;
-    if m.rows_seen.len() < 2 * matrix.num_constraints() {
-        m.rows_seen.resize(2 * matrix.num_constraints());
+    let sides = 2 * matrix.num_constraints();
+    if m.rows_seen.len() < sides {
+        m.rows_seen.resize(sides);
+        m.weighed.resize(sides);
+        m.weight.resize(sides, 0);
+        m.sides_read.resize(sides);
+        m.spare.resize(sides, (0, 0));
     }
     m.rows_seen.clear();
-    // A row that removes a literal holds false literals of the resolvent at
-    // its degree, with the resolvent's sign: the rows through those
-    // literals, on that side, are all the rows that can. And what a row can
-    // remove depends only on the status of its literals in the resolvent
-    // (`row_status`): a row none of whose literals changed status since the
-    // last pass of this analysis reads as it did then, and removed nothing
-    // then, or a literal it removed would have changed. So the rows through
-    // the literals whose status changed, on both sides, are also all the
-    // rows that can. The pass takes the shorter list of columns.
+    // What a row can remove depends only on the status of its literals in
+    // the resolvent (`row_status`): a row none of whose literals changed
+    // status since the last pass of this analysis reads as it did then, and
+    // removed nothing then, or the literals of that removal would be
+    // rechecked. So the rows through the literals whose status changed are
+    // all the rows that can. Of those, a row reads in full only when what
+    // its literals at the degree hold of it, kept up to date as statuses
+    // change, and its largest coefficient exceed what it can spare: else it
+    // implies no literal.
     let n = ctx.crisp.len();
     if m.status.len() < n {
         m.status.resize(n, 0);
         m.statused.resize(n);
+        m.recheck.resize(n);
     }
     m.candidates.clear();
-    m.at_degree.clear();
-    let (mut through_changed, mut through_degree) = (0u64, 0u64);
     *read += buf.dirty.len() as u64;
     for i in 0..buf.dirty.len() {
         let k = buf.dirty[i];
@@ -4505,40 +4601,38 @@ fn remove_through_rows(
             continue;
         }
         let now = row_status(ctx, buf, k, degree);
-        let before = if m.statused.insert(k.0 as usize) {
-            0
-        } else {
-            m.status[k.0 as usize]
-        };
+        let before = m.status_of(k);
         if now != before {
-            m.status[k.0 as usize] = now;
+            m.restatus(ctx, k, before, now, read);
             m.candidates.push(k);
-            through_changed += 2 * ctx.var_index.degree(k);
-        }
-        if now == STATUS_POSITIVE_AT_DEGREE || now == STATUS_NEGATIVE_AT_DEGREE {
-            m.at_degree.push(k);
-            through_degree += ctx.var_index.degree(k);
+        } else if m.recheck.contains(k.0 as usize) {
+            m.candidates.push(k);
         }
     }
-    let changed = through_changed < through_degree;
-    if !changed {
-        std::mem::swap(&mut m.candidates, &mut m.at_degree);
-    }
+    m.recheck.clear();
     for c in 0..m.candidates.len() {
         let t = m.candidates[c];
-        let negative = buf.coeff[t.0 as usize] < 0;
         *read += ctx.var_index.degree(t);
-        for (e, a) in ctx.var_index.constraints_of_with_coeff(t) {
+        for (e, _) in ctx.var_index.constraints_of_with_coeff(t) {
             for side in [1i128, -1] {
                 if side < 0 && !matrix.is_equality(e) {
                     continue;
                 }
-                // Through a literal at the degree, only the side on which
-                // the row's literal is the resolvent's.
-                if !changed && negative != (side * i128::from(a) < 0) {
+                let key = 2 * e.0 as usize + usize::from(side < 0);
+                if !m.rows_seen.insert(key) {
                     continue;
                 }
-                if !m.rows_seen.insert(2 * e.0 as usize + usize::from(side < 0)) {
+                *read += 1;
+                let held_now = if m.weighed.contains(key) {
+                    m.weight[key]
+                } else {
+                    0
+                };
+                if held_now == 0 {
+                    continue;
+                }
+                let (spare, largest) = m.spare(ctx, e, side, read);
+                if held_now + largest <= spare {
                     continue;
                 }
                 *read += matrix.row_len(e) as u64;
@@ -4621,9 +4715,15 @@ fn remove_through_rows(
                 debug_assert_eq!(buf.coeff[l.0 as usize], 0, "the literal must cancel");
                 // The rows read after this removal read these literals as it
                 // left them: the next pass rereads the rows through them.
-                for k in std::iter::once(l).chain(m.arena.iter().copied()) {
-                    m.statused.insert(k.0 as usize);
-                    m.status[k.0 as usize] = STATUS_STALE;
+                for i in 0..=m.arena.len() {
+                    let k = if i == 0 { l } else { m.arena[i - 1] };
+                    if ctx.is_new(k) {
+                        continue;
+                    }
+                    let before = m.status_of(k);
+                    let now = row_status(ctx, buf, k, degree);
+                    m.restatus(ctx, k, before, now, read);
+                    m.recheck.insert(k.0 as usize);
                 }
                 if ctx.record {
                     steps.push(clause_step(ctx, e, side < 0, l, times, &m.in_reason, read));
