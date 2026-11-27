@@ -597,6 +597,17 @@ such failures, and check their proofs.
 - **Unexplained leftovers:** two sweep runs that spent their budget in a later
   solve (dyadic seed 110 #75285, rational seed 119 #41767) no longer fail;
   on `always-4-755` literals end at 21.69 against 26.61 without them.
+
+### `random_debug.py --tables --seed 18` times out on one instance
+- **Status:** seen 2026-11-26. 2–3 timeouts, all on instance 18-103 under
+  `--cut-mode always`. With `VACLP_CHECK_EVERY_RUN` the debug build takes
+  30.2 s against the script's 30 s limit; f04bad47 takes 30.3 s, so it
+  predates the memory changes and passes or fails on timing. No check trips
+  and no bound is wrong. `notebook/2026-11.md`, "Side finding" after the WCSP
+  memory fixes.
+- **Next:** either give that configuration a longer timeout, or find where
+  the 30 s go (the check after every run, or learning as in the entry above)
+  and decide that a run this long is sometimes acceptable.
 ### Memory on very large MaxSAT instances
 - **Status:** resolved 2026-11-26: all 11 instances outside
   `mse18-fits.txt` now solve under the 23552 MB cap of the MSE18 runs
