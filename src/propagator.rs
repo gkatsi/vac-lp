@@ -265,8 +265,14 @@ pub trait PropagatorKind {
     fn begin_root(&mut self, all: bool, queue: &mut PropQueue);
 
     /// Rebuild the base over the root closure and the virtual seeds (indexed by
-    /// variable, [`SEED_ONE`]/[`SEED_ZERO`]/0).
-    fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter);
+    /// variable, [`SEED_ONE`]/[`SEED_ZERO`]/0). `rc` is the current dual.
+    fn rebuild_base(
+        &mut self,
+        root_trail: &Trail,
+        seeds: &[i8],
+        rc: &ReducedCosts,
+        ticks: &mut TickCounter,
+    );
 
     /// Patch the base for the variables whose seed changed, given with their
     /// previous seed; `seeds` holds the new ones.
@@ -1016,9 +1022,15 @@ impl Propagators {
         }
     }
 
-    pub fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
+    pub fn rebuild_base(
+        &mut self,
+        root_trail: &Trail,
+        seeds: &[i8],
+        rc: &ReducedCosts,
+        ticks: &mut TickCounter,
+    ) {
         for kind in &mut self.families.kinds {
-            kind.rebuild_base(root_trail, seeds, ticks);
+            kind.rebuild_base(root_trail, seeds, rc, ticks);
         }
     }
 

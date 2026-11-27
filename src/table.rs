@@ -3330,7 +3330,13 @@ impl PropagatorKind for TableGroups {
         TableGroups::begin_root(self, all, queue)
     }
 
-    fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
+    fn rebuild_base(
+        &mut self,
+        root_trail: &Trail,
+        seeds: &[i8],
+        _rc: &ReducedCosts,
+        ticks: &mut TickCounter,
+    ) {
         TableGroups::rebuild_base(self, root_trail, seeds, ticks)
     }
 

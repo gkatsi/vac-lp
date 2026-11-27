@@ -677,7 +677,13 @@ impl PropagatorKind for SlackRows {
     }
 
     /// The sums at the base are taken from the trail at the next pass.
-    fn rebuild_base(&mut self, _root_trail: &Trail, _seeds: &[i8], _ticks: &mut TickCounter) {
+    fn rebuild_base(
+        &mut self,
+        _root_trail: &Trail,
+        _seeds: &[i8],
+        _rc: &crate::reduced_costs::ReducedCosts,
+        _ticks: &mut TickCounter,
+    ) {
         self.base_ok.fill(false);
     }
 

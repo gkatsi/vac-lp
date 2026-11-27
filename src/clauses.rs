@@ -151,6 +151,13 @@ pub struct ClauseStats {
     /// literals false at the root deleted from the clauses.
     pub root_satisfied: u64,
     pub root_false_lits: u64,
+    /// Clauses satisfied at the root with multiplier 0, all of whose
+    /// literals were deleted: neither side can propagate for the rest of
+    /// the solve.
+    pub root_inert: u64,
+    /// Inert clauses that later got a `≤` side anyway (a dual put back by
+    /// `--perturb-on-stall`); theirs is left unpropagated.
+    pub inert_revived: u64,
 }
 
 impl ClauseStats {
@@ -168,6 +175,8 @@ impl ClauseStats {
         self.released += o.released;
         self.root_satisfied += o.root_satisfied;
         self.root_false_lits += o.root_false_lits;
+        self.root_inert += o.root_inert;
+        self.inert_revived += o.inert_revived;
     }
 }
 
@@ -507,11 +516,22 @@ impl WatchedClauses {
     /// the clauses satisfied at the root, which get no watches. The literal
     /// array is compacted in the same sweep. The root closure only grows
     /// while this family lives, so a deleted literal can never become
-    /// non-false again. Run with the watch lists about to be rebuilt: it
-    /// moves the literals they point into. Returns the literals read.
-    fn fold_root(&mut self, root_trail: &Trail) -> u64 {
+    /// non-false again.
+    ///
+    /// A clause satisfied at the root whose multiplier is 0 loses all its
+    /// literals. Its `≥` side never propagates, so it never enters a
+    /// conflict, and the Farkas oracle leaves out of its LP a row its fixed
+    /// columns satisfy that has no `≤` side; only a direction raises a
+    /// multiplier, so this one stays 0, and the `≤` side never opens.
+    /// (Perturbation can put back a dual in which it was positive;
+    /// `inert_revived` counts those, whose `≤` side then goes
+    /// unpropagated, a loss of propagation only.)
+    ///
+    /// Run with the watch lists about to be rebuilt: it moves the literals
+    /// they point into. Returns the literals read.
+    fn fold_root(&mut self, root_trail: &Trail, rc: &ReducedCosts) -> u64 {
         self.root_dirty = false;
-        let read = self.lits.len() as u64;
+        let mut read = self.lits.len() as u64;
         let mut w = 0usize;
         let mut s = 0usize;
         for k in 0..self.row.len() {
@@ -532,7 +552,15 @@ impl WatchedClauses {
                 self.root_sat[k] = true;
                 self.stats.root_satisfied += 1;
             }
-            if false_count > 0 && (sat || e - s - false_count >= 2) {
+            // A multiplier read, priced as a literal's.
+            read += self.root_sat[k] as u64;
+            if self.root_sat[k]
+                && rc.rc_slack(self.row[k]) <= <ActiveScalar as crate::scalar::Scalar>::zero()
+            {
+                if e > s {
+                    self.stats.root_inert += 1;
+                }
+            } else if false_count > 0 && (sat || e - s - false_count >= 2) {
                 for i in s..e {
                     let l = self.lits[i];
                     if lit_value(l, root_trail.value(lit_var(l))) != Some(false) {
@@ -1007,6 +1035,12 @@ impl WatchedClauses {
     }
 
     fn le_set_live(&mut self, k: u32, live: bool) {
+        if live && self.root_sat[k as usize] {
+            let (s, e) = self.span(k as usize);
+            if s == e {
+                self.stats.inert_revived += 1;
+            }
+        }
         if self.le_live[k as usize] != live {
             self.le_live[k as usize] = live;
             if live {
@@ -1335,11 +1369,17 @@ impl PropagatorKind for WatchedClauses {
         }
     }
 
-    fn rebuild_base(&mut self, root_trail: &Trail, seeds: &[i8], ticks: &mut TickCounter) {
+    fn rebuild_base(
+        &mut self,
+        root_trail: &Trail,
+        seeds: &[i8],
+        rc: &ReducedCosts,
+        ticks: &mut TickCounter,
+    ) {
         crate::trace_scope!("clause_base");
         if self.root_dirty {
             crate::trace_scope!("clause_fold_root");
-            let read = self.fold_root(root_trail);
+            let read = self.fold_root(root_trail, rc);
             crate::charge_span!(
                 ticks,
                 CLAUSE_BASE_ALPHA * read,
@@ -1631,7 +1671,7 @@ impl PropagatorKind for WatchedClauses {
 
     fn check_root_closure(&self, _matrix: &ConstraintMatrix, trail: &Trail, rc: &ReducedCosts) {
         for k in 0..self.row.len() {
-            if self.released[k] || rc.blocked_constraint(self.row[k]) {
+            if self.released[k] || self.root_sat[k] || rc.blocked_constraint(self.row[k]) {
                 continue;
             }
             let (s, e) = self.span(k);

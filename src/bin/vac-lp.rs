@@ -2302,7 +2302,7 @@ fn main() {
                 let w = &stats.clauses;
                 if w.clauses > 0 {
                     println!(
-                        "Watched clauses: clauses={} visits={} moves={} forcings={} conflicts={} base_visits={} le_clauses={} le_checks={} le_forcings={} le_conflicts={} released={} root_satisfied={} root_false_lits={}",
+                        "Watched clauses: clauses={} visits={} moves={} forcings={} conflicts={} base_visits={} le_clauses={} le_checks={} le_forcings={} le_conflicts={} released={} root_satisfied={} root_false_lits={} root_inert={} inert_revived={}",
                         w.clauses,
                         w.visits,
                         w.moves,
@@ -2315,7 +2315,9 @@ fn main() {
                         w.le_conflicts,
                         w.released,
                         w.root_satisfied,
-                        w.root_false_lits
+                        w.root_false_lits,
+                        w.root_inert,
+                        w.inert_revived
                     );
                 }
                 println!(
@@ -2569,7 +2571,7 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
         {
             let w = &ctx.stats.clauses;
             format!(
-                "\"watched_clauses\":[{},{},{},{},{},{},{},{},{},{},{},{},{}]",
+                "\"watched_clauses\":[{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}]",
                 w.clauses,
                 w.visits,
                 w.moves,
@@ -2582,7 +2584,9 @@ fn print_json(ctx: &JsonOutputContext<'_>) {
                 w.le_conflicts,
                 w.released,
                 w.root_satisfied,
-                w.root_false_lits
+                w.root_false_lits,
+                w.root_inert,
+                w.inert_revived
             )
         },
         {
