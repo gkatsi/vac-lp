@@ -210,7 +210,10 @@ pub struct PropagationOptions {
     /// clause: removes each literal whose clausal reason (a greedy smallest
     /// set of its reason row's false literals that propagates it) lies in the
     /// clause or is itself removable, as MiniSat minimizes learned clauses
-    /// (§9.5). Never, on the last resolvent, or after each resolution step.
+    /// (§9.5), and each literal some row implies false from literals at the
+    /// degree. Never, on the last resolvent, or after each resolution step,
+    /// with or without the pass through rows (`step-reasons` reads only the
+    /// recorded reasons).
     ///
     /// *Experimental*, off by default (`--cut-minimize`).
     pub cut_minimize: ClauseMinimization,

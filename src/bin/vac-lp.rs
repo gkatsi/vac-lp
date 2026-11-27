@@ -55,7 +55,8 @@
 //!   --no-linear-cuts       Do not learn a cutting plane whose derivation rounds
 //!                          nothing (a combination of rows the LP implies)
 //!   --cut-minimize <when>  In cutting-plane analysis, minimize a resolvent that
-//!                          is a clause: off, final (the last one), or step (each)
+//!                          is a clause: off, final (the last one), step (each),
+//!                          or step-reasons (each, along recorded reasons only)
 //!   --slack-literals       In cutting-plane analysis, replace a slack term under a
 //!                          virtual bound by a literal on the slack, added as a column
 //!   --persistent-chain-blocks  With --slack-literals, keep a blocked chain of
@@ -894,7 +895,7 @@ fn main() {
             "--cut-minimize" => {
                 i += 1;
                 let Some(when) = args.get(i).and_then(|m| m.parse().ok()) else {
-                    eprintln!("error: --cut-minimize requires off, final, or step");
+                    eprintln!("error: --cut-minimize requires off, final, step, or step-reasons");
                     process::exit(1);
                 };
                 cut_minimize = when;
@@ -1530,7 +1531,7 @@ fn main() {
                 "  --no-linear-cuts      Do not learn a cutting plane whose derivation rounds nothing"
             );
             eprintln!(
-                "  --cut-minimize <when> In cutting-plane analysis, minimize a clausal resolvent: off, final (the last), or step (each)"
+                "  --cut-minimize <when> In cutting-plane analysis, minimize a clausal resolvent: off, final (the last), step (each), or step-reasons (each, along recorded reasons only)"
             );
             eprintln!(
                 "  --slack-literals      In cutting-plane analysis, replace a slack term under a virtual bound by a literal on the slack"

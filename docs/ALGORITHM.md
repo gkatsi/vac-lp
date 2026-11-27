@@ -1656,6 +1656,33 @@ learns rows several generations deep: the bound goes higher above the LP on
 some graphical models (MRF/Grid, CFN/Auction), at several times the work, and
 more instances end below the LP optimum.
 
+**Minimization** (`--cut-minimize`, experimental, off by default) removes false
+literals from the resolvent, as SAT solvers minimize a learned clause, in two
+ways. The clausal reason of a propagated literal is a greedy smallest set of
+its reason row's false literals that alone make the row propagate it, taken by
+decreasing coefficient. Along recorded reasons, a false literal is removed
+when every literal of its clausal reason is a false literal at the resolvent's
+degree or is removable itself (a depth-first search with memoization). Through
+rows, a false literal is removed when any row, not necessarily its reason,
+implies it false from false literals of the resolvent at its degree. Each
+removal adds the clause made of the literal and its clausal reason, derived
+from the row by weakening the other literals, dividing and saturating: the
+resolvent loses the literal and nothing else, and the proof log needs nothing
+new.
+
+`final` minimizes the last resolvent only and finds almost nothing: by then
+the walk has resolved every literal that has a reason, and the literals left
+have none. `step` minimizes after every resolution step, both ways;
+`step-reasons` does so along recorded reasons only. A literal removed during
+the walk is resolved through its clausal reason instead of its full reason row,
+so the walk continues from a different resolvent. Most removals are along
+reasons, but the few through rows can carry the bound gain, and they cost more:
+each pass reads every row through a literal at the degree. A pass after the
+first need only read the rows through the literals whose status (false, sign,
+at the degree) changed since the previous pass, since what a row can remove
+depends on nothing else; it reads whichever of the two sets of rows has fewer
+entries.
+
 ### 9.6 Learned Rows over Slacks
 
 The slack `s_i = a_i·x − b_i` of an inequality row is a non-negative integer

@@ -168,6 +168,16 @@ pub enum ClauseMinimization {
     Final,
     /// Every resolvent, after each resolution step.
     Step,
+    /// Every resolvent, after each resolution step, along recorded reasons
+    /// only: without the pass through the rows of the literals at the degree.
+    StepReasons,
+}
+
+impl ClauseMinimization {
+    /// Whether every resolvent is minimized, after each resolution step.
+    pub fn each_step(self) -> bool {
+        matches!(self, Self::Step | Self::StepReasons)
+    }
 }
 
 impl std::str::FromStr for ClauseMinimization {
@@ -177,8 +187,9 @@ impl std::str::FromStr for ClauseMinimization {
             "off" => Ok(Self::Off),
             "final" => Ok(Self::Final),
             "step" => Ok(Self::Step),
+            "step-reasons" => Ok(Self::StepReasons),
             _ => Err(format!(
-                "unknown clause minimization '{s}' (off, final, step)"
+                "unknown clause minimization '{s}' (off, final, step, step-reasons)"
             )),
         }
     }
@@ -1549,6 +1560,7 @@ impl CutBuffers {
         self.kept_bounds.clear();
         self.implicit.clear();
         self.filed = 0;
+        self.minimizer.begin_analysis();
     }
 
     /// File the implicit zeros among the variables the resolvent gained
@@ -4001,6 +4013,24 @@ fn false_in_resolvent(ctx: &CutContext<'_>, buf: &CutBuffers, k: VarId) -> bool 
     c != 0 && buf.known(ctx, k) == Some(c < 0)
 }
 
+/// A status no literal has: the next row pass rereads the rows through it.
+const STATUS_STALE: u8 = u8::MAX;
+/// The statuses of a false literal at the resolvent's degree.
+const STATUS_POSITIVE_AT_DEGREE: u8 = 2;
+const STATUS_NEGATIVE_AT_DEGREE: u8 = 4;
+
+/// What the row pass of minimization reads of `k`: 0 unless the resolvent's
+/// literal on it is false; else its sign (1 for `x_k`, 3 for its negation),
+/// plus 1 when its coefficient is at least `degree`.
+fn row_status(ctx: &CutContext<'_>, buf: &CutBuffers, k: VarId, degree: i128) -> u8 {
+    if !false_in_resolvent(ctx, buf, k) {
+        return 0;
+    }
+    let c = buf.coeff[k.0 as usize];
+    let base = if c > 0 { 1 } else { 3 };
+    base + u8::from(c.abs() >= degree)
+}
+
 /// Whether the resolvent's literal on `k` is false and its coefficient is at
 /// least `degree`: adding to it changes nothing once saturated.
 fn at_degree(ctx: &CutContext<'_>, buf: &CutBuffers, k: VarId, degree: i128) -> bool {
@@ -4131,7 +4161,15 @@ pub(crate) struct Minimizer {
     /// The literals through whose rows [`remove_through_rows`] looks, and
     /// the row sides it has read.
     candidates: Vec<VarId>,
+    /// The false literals of the resolvent at its degree, the other way in.
+    at_degree: Vec<VarId>,
     rows_seen: StampSet<u32>,
+    /// What [`remove_through_rows`] last read of each literal of the
+    /// resolvent ([`row_status`]), for the variables in `statused`; the
+    /// others read 0. Kept for one analysis: a row whose literals all read
+    /// as they did is not read again.
+    status: Vec<u8>,
+    statused: StampSet<u32>,
     /// The literals a row could imply false, with their weights.
     implied: Vec<(VarId, i128)>,
     /// The degree of the resolvent being minimized.
@@ -4141,6 +4179,11 @@ pub(crate) struct Minimizer {
 }
 
 impl Minimizer {
+    /// Forget what the row pass read, for a new analysis.
+    fn begin_analysis(&mut self) {
+        self.statused.clear();
+    }
+
     fn reset(&mut self, num_vars: usize) {
         if self.redundant.len() < num_vars {
             self.redundant.resize(num_vars);
@@ -4282,6 +4325,9 @@ fn minimize(
     m.degree = degree;
     let along_reasons = minimize_with(&mut m, ctx, buf, steps, read);
     let along_rows = along_reasons.and_then(|r| {
+        if ctx.minimize == ClauseMinimization::StepReasons {
+            return Some(r);
+        }
         let s = remove_through_rows(&mut m, ctx, buf, steps, read)?;
         Some(r | s)
     });
@@ -4311,16 +4357,48 @@ fn remove_through_rows(
     }
     m.rows_seen.clear();
     // A row that removes a literal holds false literals of the resolvent at
-    // its degree, with the resolvent's sign: it is reached through one of
-    // them, on that side.
+    // its degree, with the resolvent's sign: the rows through those
+    // literals, on that side, are all the rows that can. And what a row can
+    // remove depends only on the status of its literals in the resolvent
+    // (`row_status`): a row none of whose literals changed status since the
+    // last pass of this analysis reads as it did then, and removed nothing
+    // then, or a literal it removed would have changed. So the rows through
+    // the literals whose status changed, on both sides, are also all the
+    // rows that can. The pass takes the shorter list of columns.
+    let n = ctx.crisp.len();
+    if m.status.len() < n {
+        m.status.resize(n, 0);
+        m.statused.resize(n);
+    }
     m.candidates.clear();
+    m.at_degree.clear();
+    let (mut through_changed, mut through_degree) = (0u64, 0u64);
     *read += buf.dirty.len() as u64;
     for i in 0..buf.dirty.len() {
         let k = buf.dirty[i];
         // A column this analysis created is in no row of the index yet.
-        if !ctx.is_new(k) && at_degree(ctx, buf, k, degree) {
-            m.candidates.push(k);
+        if ctx.is_new(k) {
+            continue;
         }
+        let now = row_status(ctx, buf, k, degree);
+        let before = if m.statused.insert(k.0 as usize) {
+            0
+        } else {
+            m.status[k.0 as usize]
+        };
+        if now != before {
+            m.status[k.0 as usize] = now;
+            m.candidates.push(k);
+            through_changed += 2 * ctx.var_index.degree(k);
+        }
+        if now == STATUS_POSITIVE_AT_DEGREE || now == STATUS_NEGATIVE_AT_DEGREE {
+            m.at_degree.push(k);
+            through_degree += ctx.var_index.degree(k);
+        }
+    }
+    let changed = through_changed < through_degree;
+    if !changed {
+        std::mem::swap(&mut m.candidates, &mut m.at_degree);
     }
     for c in 0..m.candidates.len() {
         let t = m.candidates[c];
@@ -4328,7 +4406,12 @@ fn remove_through_rows(
         *read += ctx.var_index.degree(t);
         for (e, a) in ctx.var_index.constraints_of_with_coeff(t) {
             for side in [1i128, -1] {
-                if (side < 0 && !matrix.is_equality(e)) || negative != (side * i128::from(a) < 0) {
+                if side < 0 && !matrix.is_equality(e) {
+                    continue;
+                }
+                // Through a literal at the degree, only the side on which
+                // the row's literal is the resolvent's.
+                if !changed && negative != (side * i128::from(a) < 0) {
                     continue;
                 }
                 if !m.rows_seen.insert(2 * e.0 as usize + usize::from(side < 0)) {
@@ -4365,6 +4448,11 @@ fn remove_through_rows(
                     } else {
                         m.implied.push((k, d.abs()));
                     }
+                }
+                // A row that removes a literal holds false literals of the
+                // resolvent at its degree, with the resolvent's sign.
+                if held == 0 {
+                    continue;
                 }
                 // The first literal the row implies false.
                 let Some(&(l, d_l)) = m.implied.iter().find(|&&(_, d)| held > total - d - b) else {
@@ -4407,6 +4495,12 @@ fn remove_through_rows(
                 }
                 buf.add_reason(times, 1)?;
                 debug_assert_eq!(buf.coeff[l.0 as usize], 0, "the literal must cancel");
+                // The rows read after this removal read these literals as it
+                // left them: the next pass rereads the rows through them.
+                for k in std::iter::once(l).chain(m.arena.iter().copied()) {
+                    m.statused.insert(k.0 as usize);
+                    m.status[k.0 as usize] = STATUS_STALE;
+                }
                 if ctx.record {
                     steps.push(clause_step(ctx, e, side < 0, l, times, &m.in_reason, read));
                 }
@@ -4610,7 +4704,7 @@ fn resolve(
         let mut steps = std::mem::take(&mut pending);
         steps.extend(implicit);
         steps.extend(resolved_here.into_iter().flatten());
-        if ctx.minimize == ClauseMinimization::Step {
+        if ctx.minimize.each_step() {
             minimize(ctx, buf, &mut steps, read)?;
             debug_assert!(
                 buf.conflicting(ctx, read),
