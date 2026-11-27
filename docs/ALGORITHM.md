@@ -552,7 +552,20 @@ of them would: those that may hold `1 + u` true literals under the base, and
 those holding a literal made true since. Its
 forcings are of kind `Bound`, as for the `<=` side of any row. A learned row's
 slack form reads the running sums of its rows, so a clause it reads is released
-to the linear rows for the rest of the solve. The knapsack level (`--knapsack`)
+to the linear rows for the rest of the solve.
+
+The clauses are stored as one array of literals, clause after clause. The
+family lives for one solve, during which the root closure only grows, so the
+array is compacted over it: literals false at the root are deleted, and a
+clause satisfied at the root gets no watches. If its multiplier is 0 as well,
+it loses all its literals: its `>=` side never propagates, so it never enters
+a conflict or a direction (the Farkas oracle leaves such a row out of its LP),
+and its multiplier, hence its `<=` side, stays 0. A dual put back by
+perturbation is the one exception, counted as `inert_revived`; such a clause
+then goes unpropagated. The compaction is one sweep over the array, run with a
+base rebuild once the occurrences of the variables the root closure fixed since
+the last one reach an eighth of the array, a bound on what it would remove.
+The knapsack level (`--knapsack`)
 does not see clauses the family owns. The watches gain no bound on their own;
 they change the order of propagation, hence the fixpoint, and make an
 iteration cheaper (NOTEBOOK.md, "Watched clauses").
