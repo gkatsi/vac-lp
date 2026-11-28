@@ -1222,6 +1222,8 @@ pub(crate) struct CutContext<'a> {
     /// The literals on slacks the run has added, when the analysis may add
     /// them ([`PropagationOptions::slack_literals`](crate::vac::options::PropagationOptions::slack_literals)).
     pub(crate) literals: Option<&'a SlackLiterals>,
+    /// The memo of [`placed`], begun for this context.
+    pub(crate) placements: &'a Placements,
 }
 
 impl CutContext<'_> {
@@ -1453,13 +1455,6 @@ pub(crate) struct CutBuffers {
     /// literals only when the second exceeds it.
     neg_sum: i128,
     max_abs: i128,
-    /// Where each variable is fixed ([`placed`]) and its implicit zero's first
-    /// cause ([`implicit_cause`]), as this analysis first read them: both
-    /// read only the trail, which an analysis does not change, and on table
-    /// models each search a tuple's causes. Valid when their stamp is
-    /// `placements_stamp`.
-    placements: Vec<std::cell::Cell<PlacedMemo>>,
-    placements_stamp: u32,
     /// Clause minimization's state.
     pub(crate) minimizer: Minimizer,
     /// A propagator's explanation of the entry being resolved.
@@ -1610,14 +1605,6 @@ impl CutBuffers {
         self.rhs = 0;
         self.neg_sum = 0;
         self.max_abs = 0;
-        if self.placements.len() < num_vars {
-            self.placements.resize(num_vars, Default::default());
-        }
-        self.placements_stamp = self.placements_stamp.wrapping_add(1);
-        if self.placements_stamp == 0 {
-            self.placements.fill(Default::default());
-            self.placements_stamp = 1;
-        }
         self.derivation = None;
         self.explained.clear();
         self.saturation = Saturation::default();
@@ -1742,70 +1729,13 @@ impl CutBuffers {
     /// that falsifies it. The walk resolves the later of the two where it
     /// passes it, the trail entry as any other and the zero at its cause
     /// ([`Self::file_implicit`]).
-    /// [`placed`], read once per analysis on models with implicit zeros.
-    fn placed(&self, ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
-        // Without implicit zeros the lookup is cheaper than the memo.
-        let Some(slot) = self
-            .placements
-            .get(j.0 as usize)
-            .filter(|_| ctx.implicit.is_some())
-        else {
-            return placed(ctx, j);
-        };
-        let mut m = slot.get();
-        if m.stamp != self.placements_stamp {
-            m = PlacedMemo {
-                stamp: self.placements_stamp,
-                ..PlacedMemo::default()
-            };
-        }
-        if m.bits & PlacedMemo::PLACED == 0 {
-            let p = placed(ctx, j);
-            m.bits |= PlacedMemo::PLACED;
-            if let Some((pos, v)) = p {
-                m.bits |= PlacedMemo::SOME | if v { PlacedMemo::TRUE } else { 0 };
-                m.pos = PlacedMemo::pack(pos);
-            }
-            slot.set(m);
-        }
-        (m.bits & PlacedMemo::SOME != 0)
-            .then(|| (PlacedMemo::unpack(m.pos), m.bits & PlacedMemo::TRUE != 0))
-    }
-
-    /// Where the first cause of `j`'s implicit zero is ([`implicit_cause`]),
-    /// read once per analysis.
-    fn implicit_at(&self, ctx: &CutContext<'_>, j: VarId) -> Option<Option<usize>> {
-        let Some(slot) = self.placements.get(j.0 as usize) else {
-            return implicit_cause(ctx, j).map(|(at, ..)| at);
-        };
-        let mut m = slot.get();
-        if m.stamp != self.placements_stamp {
-            m = PlacedMemo {
-                stamp: self.placements_stamp,
-                ..PlacedMemo::default()
-            };
-        }
-        if m.bits & PlacedMemo::CAUSE == 0 {
-            let at = implicit_cause(ctx, j).map(|(at, ..)| at);
-            m.bits |= PlacedMemo::CAUSE;
-            if let Some(at) = at {
-                m.bits |= PlacedMemo::CAUSE_SOME;
-                m.cause = PlacedMemo::pack(at);
-            }
-            slot.set(m);
-        }
-        (m.bits & PlacedMemo::CAUSE_SOME != 0).then(|| PlacedMemo::unpack(m.cause))
-    }
-
     fn known(&self, ctx: &CutContext<'_>, j: VarId) -> Option<bool> {
-        let (pos, v) = self.placed(ctx, j)?;
+        let (pos, v) = placed(ctx, j)?;
         let on_trail = pos.is_none_or(|pos| pos < self.cursor) || self.kept.contains(j.0 as usize);
         if !v || pos.is_none() || ctx.implicit.is_none() {
             return on_trail.then_some(v);
         }
-        let zero = self
-            .implicit_at(ctx, j)
-            .is_some_and(|at| at.is_none_or(|at| at < self.cursor));
+        let zero = implicit_at(ctx, j).is_some_and(|at| at.is_none_or(|at| at < self.cursor));
         match (on_trail, zero) {
             (true, true) => Some(self.coeff[j.0 as usize] < 0),
             (true, false) => Some(true),
@@ -2608,6 +2538,54 @@ impl PlacedMemo {
     }
 }
 
+/// Where each variable is fixed ([`placed`]) and its implicit zero's first
+/// cause ([`implicit_cause`]), as an analysis first read them. Both read
+/// only the trail, which a [`CutContext`] holds fixed, and on table models
+/// each searches a tuple's causes; so each context begins a new memo
+/// ([`Placements::begin`]). A slot is valid when its stamp is `stamp`.
+#[derive(Default)]
+pub(crate) struct Placements {
+    slots: Vec<std::cell::Cell<PlacedMemo>>,
+    stamp: std::cell::Cell<u32>,
+}
+
+impl Placements {
+    /// Makes room for `num_vars` columns.
+    pub(crate) fn reserve(&mut self, num_vars: usize) {
+        if self.slots.len() < num_vars {
+            self.slots.resize(num_vars, Default::default());
+        }
+    }
+
+    /// Forgets every memo, for a new context.
+    pub(crate) fn begin(&self) {
+        let stamp = self.stamp.get().wrapping_add(1);
+        if stamp == 0 {
+            self.slots.iter().for_each(|m| m.set(PlacedMemo::default()));
+        }
+        self.stamp.set(stamp.max(1));
+    }
+
+    #[inline]
+    fn slot(&self, j: VarId) -> Option<&std::cell::Cell<PlacedMemo>> {
+        self.slots.get(j.0 as usize)
+    }
+
+    /// The memo in `slot`, empty when an earlier context wrote it.
+    #[inline]
+    fn read(&self, slot: &std::cell::Cell<PlacedMemo>) -> PlacedMemo {
+        let m = slot.get();
+        if m.stamp == self.stamp.get() {
+            m
+        } else {
+            PlacedMemo {
+                stamp: self.stamp.get(),
+                ..PlacedMemo::default()
+            }
+        }
+    }
+}
+
 /// Where `j` is fixed, and to what: its trail position, `None` below the
 /// wall. An implicit zero ([`ImplicitZeros`]) is placed with its first cause
 /// at 0, right after it, or on the trail if a propagator pushed it there
@@ -2617,6 +2595,36 @@ impl PlacedMemo {
 /// whole level.
 #[inline]
 fn placed(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
+    // Without implicit zeros the lookup is cheaper than the memo.
+    if ctx.implicit.is_none() {
+        return placed_on_trail(ctx, j);
+    }
+    placed_memoized(ctx, j)
+}
+
+/// [`placed`] on a model with implicit zeros, read once per analysis.
+#[inline(never)]
+fn placed_memoized(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
+    let Some(slot) = ctx.placements.slot(j) else {
+        return placed_on_trail(ctx, j);
+    };
+    let mut m = ctx.placements.read(slot);
+    if m.bits & PlacedMemo::PLACED == 0 {
+        let p = placed_on_trail(ctx, j);
+        m.bits |= PlacedMemo::PLACED;
+        if let Some((pos, v)) = p {
+            m.bits |= PlacedMemo::SOME | if v { PlacedMemo::TRUE } else { 0 };
+            m.pos = PlacedMemo::pack(pos);
+        }
+        slot.set(m);
+    }
+    (m.bits & PlacedMemo::SOME != 0)
+        .then(|| (PlacedMemo::unpack(m.pos), m.bits & PlacedMemo::TRUE != 0))
+}
+
+/// [`placed`], read from the trail and the implicit zeros' causes.
+#[inline]
+fn placed_on_trail(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
     if ctx.is_new(j) {
         return Some((None, false));
     }
@@ -2630,7 +2638,7 @@ fn placed(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
     if ctx.implicit.is_none() {
         return Some((Some(on_trail?), ctx.trail.value(j)?));
     }
-    let implicit = || implicit_cause(ctx, j).map(|(pos, ..)| pos);
+    let implicit = || implicit_at(ctx, j);
     match on_trail {
         Some(pos) if ctx.trail.value(j) == Some(false) => {
             let first = implicit().map_or(Some(pos), |p| p.map(|p| p.min(pos)));
@@ -2639,6 +2647,25 @@ fn placed(ctx: &CutContext<'_>, j: VarId) -> Option<(Option<usize>, bool)> {
         Some(pos) => Some((Some(pos), ctx.trail.value(j)?)),
         None => implicit().map(|pos| (pos, false)),
     }
+}
+
+/// Where the first cause of `j`'s implicit zero is fixed
+/// ([`implicit_cause`]), read once per analysis.
+fn implicit_at(ctx: &CutContext<'_>, j: VarId) -> Option<Option<usize>> {
+    let Some(slot) = ctx.placements.slot(j) else {
+        return implicit_cause(ctx, j).map(|(at, ..)| at);
+    };
+    let mut m = ctx.placements.read(slot);
+    if m.bits & PlacedMemo::CAUSE == 0 {
+        let at = implicit_cause(ctx, j).map(|(at, ..)| at);
+        m.bits |= PlacedMemo::CAUSE;
+        if let Some(at) = at {
+            m.bits |= PlacedMemo::CAUSE_SOME;
+            m.cause = PlacedMemo::pack(at);
+        }
+        slot.set(m);
+    }
+    (m.bits & PlacedMemo::CAUSE_SOME != 0).then(|| PlacedMemo::unpack(m.cause))
 }
 
 /// For `j` off the trail, its first cause at 0 ([`ImplicitZeros`]): where

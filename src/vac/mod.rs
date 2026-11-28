@@ -18,7 +18,8 @@ use crate::conflict::{
 use crate::constraint_slack::ConstraintSlack;
 use crate::cuts::{
     ClauseMinimization, CutBuffers, CutContext, CutMode, CutRow, Derivation, LEARN_STALL_ROWS,
-    LearnedKind, LearnedRow, LearnedRows, LoggedRow, analyze_integer, learn_cut, veripb_row,
+    LearnedKind, LearnedRow, LearnedRows, LoggedRow, Placements, analyze_integer, learn_cut,
+    veripb_row,
 };
 use crate::dyadic::Dyadic;
 use crate::ept::EptStepResult;
@@ -671,9 +672,12 @@ struct CutSite<'a> {
     walk_from: usize,
     linear: bool,
     minimize: ClauseMinimization,
+    /// The memo of where variables are fixed, sized for `crisp`.
+    placements: &'a Placements,
 }
 
 impl<'a> CutSite<'a> {
+    /// The analysis context, with a new memo of where variables are fixed.
     fn context(
         self,
         rc: &'a ReducedCosts,
@@ -683,6 +687,7 @@ impl<'a> CutSite<'a> {
         implicit: Option<&'a dyn ImplicitZeros>,
         literals: Option<&'a SlackLiterals>,
     ) -> CutContext<'a> {
+        self.placements.begin();
         CutContext {
             rc,
             matrix: problem.matrix,
@@ -698,6 +703,7 @@ impl<'a> CutSite<'a> {
             record: learned.record,
             slack_defs: &learned.slack_defs,
             literals,
+            placements: self.placements,
         }
     }
 }
@@ -1171,6 +1177,7 @@ pub fn vac_with_stats(
     let mut conflict_buffers =
         crate::mem_built!("vac: conflict buffers", ConflictBuffers::new(nv, nc));
     let mut cut_buffers = CutBuffers::default();
+    let mut placements = Placements::default();
     let mut cut_chain = Vec::new();
     let mut literal_forms: Vec<(crate::slack_rows::SlackForm, ConstraintId)> = Vec::new();
     let mut propagation_buffers = PropagationBuffers::default();
@@ -1823,6 +1830,7 @@ pub fn vac_with_stats(
                 let (mut conflict_c, mut kind) = conflict.unwrap();
                 // From here on the pass only reads the trail.
                 let trail: &Trail = trail;
+                placements.reserve(crisp_set.len());
                 let site = CutSite {
                     trail,
                     crisp: &crisp_set,
@@ -1830,6 +1838,7 @@ pub fn vac_with_stats(
                     walk_from: root_len.max(replay_start),
                     linear: propagation.linear_cuts,
                     minimize: propagation.cut_minimize,
+                    placements: &placements,
                 };
                 stats.conflict_analyses += 1;
                 if last_learned == Some(conflict_c) {

@@ -139,9 +139,12 @@ Other queues, not repeated here:
   learning schemes.
 - **Open, cost:** the row pass's fitted per-call cost was the per-entry cost
   of locating tuple indicators, now memoized (`NOTEBOOK.md`, "Implicit-zero
-  lookups read once per analysis"). Still open: 1UBI under `step` runs at
-  about twice `off`'s ns/tick (5.8 against 3.0), and the short-run overhead
-  (10–27 %) is not yet re-measured.
+  lookups read once per analysis", and its successor on the analysis
+  context). Still open: on protein design the reasons pass costs 21.9 ns
+  per entry against a 4-tick price (4× the trace's average on 2TRX), and
+  the row pass still fits poorly (R² 0.26). Re-calibrate both on the
+  current binary before re-pricing. The short-run overhead (10–27 %) has not
+  been re-measured.
 - **Open, bound:** where `none` exhausts the budget, `step` loses bound more
   often than it gains (plain 2 up / 4 down MaxSAT, 1 / 4 PB; lsq 7 / 16,
   8 / 12). Not explained: fewer iterations within the budget, or weaker rows.
