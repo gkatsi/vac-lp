@@ -335,6 +335,16 @@ hash learned rows with FxHash. The rest of that profile is analysis proper
 `TupleLinks::cause` 6 %). Re-profile before taking it up: the relayout's
 5.4 % on that profile is gone.
 
+On ProteinDesign 1UBI.13p.19aa (rows of about 265k literals, 2026-11-28,
+after saturation stopped rereading the resolvent) SipHash is 3.4 %: 1.5 % on
+`contains`, 1.6 % rehashing as the set grows, each hash reading every term.
+The set also holds a full copy of each row (about 4 MB each there; see
+OPEN_THREADS.md, "Memory per learned row"). Option: keep a 64-bit fast hash
+per row with the row's location (pending entry or matrix row), and compare
+terms only on a hash match. The rest of that profile: the table propagator
+(`remove_observed` 13 %, `set_tuple_bits` 6 %), `TupleLinks::cause` 7 %,
+`finish` 4 %, `implicit_cause` 3 %.
+
 ## 11. The work before the first bound change
 
 On PB25 + MSE24 (bound-against-time logs, `--bound-log` on the

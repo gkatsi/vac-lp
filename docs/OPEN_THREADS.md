@@ -112,8 +112,8 @@ Other queues, not repeated here:
   incremental detection (rows read through new fixings only).
 
 ### Clause minimization in conflict analysis
-- **Status:** built (`--cut-minimize step|final`, experimental, uncommitted
-  2026-11-07); replaces `--cut-implications`. Corpus sweep: `step` 187 up /
+- **Status:** built (`--cut-minimize step|final`, experimental, on main;
+  since 2026-11-07); replaces `--cut-implications`. Corpus sweep: `step` 187 up /
   167 down against `always` (150 / 101 rounded up), ×1.18 ticks
   (`NOTEBOOK.md`, "Implications in cutting-planes analysis").
 - **What:** the `--cut-implications` gain on PB09 was learned-clause
@@ -130,6 +130,22 @@ Other queues, not repeated here:
   propagation at all, now that the gain is not merging; why VAC stops so far
   below the LP optimum on PB06 and PB24 (`--oracle-directions` closes most
   of it on mitre once restarts are uncapped; see the oracle thread below).
+- **Since (2026-11-28):** priced per entry (`cut_minimize_reasons`,
+  `cut_minimize_rows`) and run against `none` on both corpora, plain and
+  `--learn-lsq` (`NOTEBOOK.md`, "Minimization against none at the
+  recalibrated ticks"): on completed runs bounds rise about three times as
+  often as they fall; ≥ 2 s runs take 0.91–0.94× the time except plain PB
+  (1.05); short runs cost 10–27 %; per iteration 1.18–1.26× under both
+  learning schemes.
+- **Open, cost:** the row pass has a fixed cost of about 1.3–1.4 µs per call
+  that its per-entry charge does not express (R² 0.37); likely most of the
+  short-run overhead. Find what it is (setup, a clear, an allocation) and
+  remove or charge it.
+- **Open, bound:** where `none` exhausts the budget, `step` loses bound more
+  often than it gains (plain 2 up / 4 down MaxSAT, 1 / 4 PB; lsq 7 / 16,
+  8 / 12). Not explained: fewer iterations within the budget, or weaker rows.
+- **Decision pending:** whether `step` becomes the default, with or without
+  `--learn-lsq`. It costs the same per iteration under both.
 
 ### The Farkas oracle and the tick budgets
 - **Status:** restarts are budgeted on the solver's ticks less the oracle's
@@ -640,6 +656,27 @@ such failures, and check their proofs.
   detection index. Then the original matrix and its column index (3.9 GiB
   on EA04; the proposals to let propagators own their rows and to fold in
   place, see "Model edits that keep deductions valid").
+
+### Memory per learned row on long directions
+- **What:** ProteinDesign 1UBI.13p.19aa under `--cut-mode always` learns rows
+  of about 265k literals and peaks at 18.0 GB for 618 rows in 3·10¹⁰ ticks
+  (9.3 GB for 256 before saturation got cheaper): about 14 MB per learned
+  row, a 12 GB cap kills it (`NOTEBOOK.md`, "Saturation without a pass for
+  the degree").
+- **Known part:** `LearnedRows::seen` keeps a full copy of every learned row
+  (about 4 MB each there); see `PERF_FINDINGS.md` §10.
+- **Next:** measure with `--features mem-profile` where the rest goes (the
+  matrix row and its column index, the pending chain and its derivation,
+  propagator state per row), then decide what a learned row may cost.
+
+### Integer analysis overruns the tick budget
+- **What:** BA_RDC4 (`--cut-mode always --cut-minimize step`) stops at
+  3.7·10⁹ ticks against a 10⁹ budget: 5 524 analyses of about 670k ticks
+  each (`NOTEBOOK.md`, "Ticks of integer conflict analysis: minimization
+  priced apart", after merging main). The budget is not tested between them,
+  or not where analysis is charged.
+- **Next:** find where the loop tests the budget against where analysis
+  charges, and test it after each analysis.
 
 ### Model edits that keep deductions valid
 - **Status:** agreed direction, 2026-11-25; not started.
