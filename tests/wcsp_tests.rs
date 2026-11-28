@@ -1055,3 +1055,32 @@ fn tables_fixing_tuples_update_the_learned_rows_containing_them() {
     }
     assert!(learned > 0, "no case learned a row");
 }
+
+/// A column added during the solve (a literal on a slack) that the root
+/// closure then fixes: the clause propagator's root fold counts the
+/// occurrences of every variable the closure fixes, and its count array was
+/// not grown with the columns, so the fold indexed past it and panicked, in
+/// release builds too. Found by `random_debug.py --tables` (seed 33,
+/// instance 186), 2026-11-28; the run is that of `--upper-bound 37
+/// --perturb-each-level 100 --cut-mode always --slack-literals`.
+#[test]
+fn a_new_column_fixed_by_the_root_closure_is_counted() {
+    let text = std::fs::read_to_string("instances/fixtures/new-column-root-fold.wcsp").unwrap();
+    let wcsp = parse_wcsp(&text).unwrap();
+    let (model, _) = encode_local_polytope(&wcsp, EncodeOptions::default()).unwrap();
+    let mut s = Solver::from_model_with_budget(model, 100_000_000);
+    s.set_cut_mode(vac_lp::cuts::CutMode::Always);
+    s.set_slack_literals(true);
+    s.set_perturb(Some(vac_lp::vac::PerturbOptions {
+        tries: 0,
+        mode: vac_lp::vac::PerturbMode::Random,
+        loss_ppm: 1000,
+        grid_bits: 10,
+        seed: vac_lp::vac::DEFAULT_QUEUE_SEED,
+        level_loss_pct: Some(100),
+        average: false,
+    }));
+    s.set_upper_bound(Rational::from(37));
+    assert_eq!(s.solve(), SolveResult::VACConsistent);
+    assert!(s.lower_bound() <= Rational::from(37));
+}

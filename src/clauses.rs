@@ -1334,6 +1334,11 @@ impl PropagatorKind for WatchedClauses {
             self.watches.resize_with(2 * num_vars, Vec::new);
             self.le_occ.grow(2 * num_vars);
         }
+        // The root fold counts the occurrences of every variable the root
+        // closure fixes, new columns included.
+        if self.occurrences.len() < num_vars {
+            self.occurrences.resize(num_vars, 0);
+        }
     }
 
     fn num_props(&self) -> usize {
