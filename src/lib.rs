@@ -17,6 +17,7 @@ pub mod knapsack;
 pub mod lp_parser;
 #[cfg(feature = "mem-profile")]
 pub mod memprof;
+pub mod oracle_log;
 
 /// Evaluate `$e`, and under `mem-profile` note as `$name` the heap it left
 /// allocated (live after less live before).

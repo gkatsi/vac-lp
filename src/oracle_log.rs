@@ -1,0 +1,90 @@
+//! Diagnostic log of the oracle's calls, one line per call, for either
+//! backend.
+//!
+//! Off unless [`set_output`] names a file (`vac-lp --oracle-log PATH`).
+//! Each line is tab-separated: the solve's ticks when the call ended, the
+//! ladder (stalls tried so far; 0 at a level's fixpoint), the rung within it
+//! (0 at a fixpoint), θ, the bound, the columns θ fixes, the free columns,
+//! rows and entries of the restricted problem, the rows whose bounds in it
+//! differ from the previous call's (entering or leaving included), a
+//! fingerprint of that problem
+//! (equal fingerprints within a ladder: the same problem), least-squares
+//! passes run, whether a direction came back, and the call's ticks. Lines
+//! are flushed as written: the runs worth reading are often the ones cut
+//! short.
+
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+thread_local! {
+    static OUT: RefCell<Option<BufWriter<File>>> = const { RefCell::new(None) };
+}
+
+/// Log every oracle call to `path`, replacing the file.
+pub fn set_output(path: &Path) -> std::io::Result<()> {
+    let mut f = BufWriter::new(File::create(path)?);
+    writeln!(
+        f,
+        "# ticks\tladder\trung\ttheta\tbound\tfixed_by_theta\tfree\trows\tentries\trows_changed\tfingerprint\tpasses\tdirection\tcall_ticks"
+    )?;
+    OUT.with(|o| *o.borrow_mut() = Some(f));
+    Ok(())
+}
+
+/// Whether a log is open: what only the log reads is computed only then.
+pub fn enabled() -> bool {
+    OUT.with(|o| o.borrow().is_some())
+}
+
+/// Flush and close the log.
+pub fn finish() -> std::io::Result<()> {
+    OUT.with(|o| o.borrow_mut().take().map_or(Ok(()), |mut f| f.flush()))
+}
+
+/// One oracle call.
+pub struct OracleCall {
+    pub ticks: u64,
+    pub ladder: u32,
+    pub rung: u32,
+    pub theta: f64,
+    pub bound: f64,
+    pub fixed_by_theta: usize,
+    pub free: usize,
+    pub rows: usize,
+    pub entries: usize,
+    pub rows_changed: usize,
+    pub fingerprint: u64,
+    pub passes: u32,
+    pub direction: bool,
+    pub call_ticks: u64,
+}
+
+/// Record one call; without an output it returns after one thread-local
+/// read.
+pub fn record(c: &OracleCall) {
+    OUT.with(|o| {
+        let mut o = o.borrow_mut();
+        let Some(f) = o.as_mut() else { return };
+        let _ = writeln!(
+            f,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:016x}\t{}\t{}\t{}",
+            c.ticks,
+            c.ladder,
+            c.rung,
+            c.theta,
+            c.bound,
+            c.fixed_by_theta,
+            c.free,
+            c.rows,
+            c.entries,
+            c.rows_changed,
+            c.fingerprint,
+            c.passes,
+            u8::from(c.direction),
+            c.call_ticks
+        );
+        let _ = f.flush();
+    });
+}

@@ -1760,6 +1760,7 @@ pub fn vac_with_stats(
                                     theta,
                                     crisp: &crisp_set,
                                     le_allowance,
+                                    rung: 0,
                                 },
                                 &mut dir,
                                 ticks,
@@ -2565,6 +2566,7 @@ pub fn vac_with_stats(
             stats.oracle.stall_ladders += 1;
             let mut eps = initial_theta(nv, rc, &crisp_set);
             let mut stepped = false;
+            let mut rung_index = 0u32;
             while eps > azero() && oracle.applies(&oracle_opts, eps, ticks) {
                 // A rung that crossed the solve's tick budget or deadline ends
                 // the ladder, as the budget ends any other phase.
@@ -2572,6 +2574,7 @@ pub fn vac_with_stats(
                     finish!(StopReason::BudgetExhausted);
                 }
                 stats.oracle.stall_rungs += 1;
+                rung_index += 1;
                 let before = ticks.elapsed();
                 root_cache.allowances_at(rc, eps, &mut stall_allowance, ticks);
                 oracle.charge_own(ticks.elapsed() - before, &mut stats.oracle);
@@ -2583,6 +2586,7 @@ pub fn vac_with_stats(
                         theta: eps,
                         crisp: &crisp_set,
                         le_allowance: &stall_allowance,
+                        rung: rung_index,
                     },
                     &mut dir,
                     ticks,

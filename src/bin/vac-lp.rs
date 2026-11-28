@@ -84,6 +84,8 @@
 //!   --output-format <fmt>  text (default) or json
 //!   --trace <path>         Write Perfetto trace to <path>
 //!   --direction-log <path> Write every applied direction to <path>, one line per step
+//!   --oracle-log <path>    Tooling: write every oracle call to <path>, one line per call
+//!                          (ladder, rung, theta, restricted problem size, result)
 //!   --bound-log <path>     Tooling: write the bound against time to <path>: a line at
 //!                          the start, the first pass, each time the ticks grow 5%, and the end
 //!   -q, --quiet            Only output the bound value
@@ -685,6 +687,7 @@ fn main() {
     let mut verbose = false;
     let mut trace_path: Option<String> = None;
     let mut direction_log_path: Option<String> = None;
+    let mut oracle_log_path: Option<String> = None;
     let mut bound_log_path: Option<String> = None;
     let mut verify_dual_each_iteration = false;
     let mut pure_lp = false;
@@ -1145,6 +1148,14 @@ fn main() {
                     process::exit(1);
                 }
                 direction_log_path = Some(args[i].clone());
+            }
+            "--oracle-log" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --oracle-log requires a path");
+                    process::exit(1);
+                }
+                oracle_log_path = Some(args[i].clone());
             }
             "--bound-log" => {
                 i += 1;
@@ -1945,6 +1956,12 @@ fn main() {
         solver.set_objective_offset(polytope.as_ref().map_or(0, |p| p.objective_offset));
     }
 
+    if let Some(ref p) = oracle_log_path
+        && let Err(e) = vac_lp::oracle_log::set_output(std::path::Path::new(p))
+    {
+        eprintln!("error: cannot write {p}: {e}");
+        process::exit(1);
+    }
     if let Some(ref p) = direction_log_path
         && let Err(e) = vac_lp::direction_log::set_output(std::path::Path::new(p))
     {
@@ -2066,6 +2083,12 @@ fn main() {
         }
     }
 
+    if oracle_log_path.is_some()
+        && let Err(e) = vac_lp::oracle_log::finish()
+    {
+        eprintln!("error: writing the oracle log: {e}");
+        process::exit(1);
+    }
     if direction_log_path.is_some()
         && let Err(e) = vac_lp::direction_log::finish()
     {

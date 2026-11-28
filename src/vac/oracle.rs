@@ -128,6 +128,9 @@ pub struct Oracle {
     ray: Vec<f64>,
     weights: Vec<(ConstraintId, i64)>,
     lsq: LeastSquares,
+    /// The oracle log's view of the previous call: each row's bounds in the
+    /// restricted problem (NaN: left out). Filled only while logging.
+    logged_bounds: Vec<(f64, f64)>,
 }
 
 /// Fractional bits kept when the ray is rounded to integer weights.
@@ -140,6 +143,9 @@ pub struct OracleSite<'a> {
     pub theta: ActiveScalar,
     pub crisp: &'a [Option<bool>],
     pub le_allowance: &'a [i64],
+    /// The rung of the stall ladder this call is on, from 1; 0 at a level's
+    /// fixpoint. Read only by the call log.
+    pub rung: u32,
 }
 
 impl Oracle {
@@ -202,7 +208,92 @@ impl Oracle {
         crate::trace_scope!("oracle");
         self.calls += 1;
         stats.calls += 1;
+        let (start, passes_before) = (ticks.elapsed(), stats.lsq_passes);
         self.restrict(site, ticks, stats);
+        let found = self.solve_restricted(opts, site, dir, ticks, stats);
+        if crate::oracle_log::enabled() {
+            self.log_call(site, found, start, stats.lsq_passes - passes_before, ticks);
+        }
+        found
+    }
+
+    /// One line of the oracle log ([`crate::oracle_log`]) for the call just
+    /// made.
+    fn log_call(
+        &mut self,
+        site: &OracleSite<'_>,
+        found: bool,
+        start: u64,
+        passes: u64,
+        ticks: &TickCounter,
+    ) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut fixed_by_theta = 0usize;
+        for (j, col) in self.cols.iter().enumerate() {
+            match col {
+                Col::Fixed(b) => {
+                    if site.crisp.get(j).copied().flatten().is_none() {
+                        fixed_by_theta += 1;
+                    }
+                    (j, *b).hash(&mut h);
+                }
+                Col::Free(_) => {}
+            }
+        }
+        let nc = site.matrix.num_constraints();
+        let first = self.logged_bounds.len() != nc;
+        let mut bounds = vec![(f64::NAN, f64::NAN); nc];
+        for (i, c) in self.rows.iter().enumerate() {
+            (
+                c.0,
+                self.lp.row_lower[i].to_bits(),
+                self.lp.row_upper[i].to_bits(),
+            )
+                .hash(&mut h);
+            bounds[c.0 as usize] = (self.lp.row_lower[i], self.lp.row_upper[i]);
+        }
+        let same = |a: (f64, f64), b: (f64, f64)| {
+            a.0.to_bits() == b.0.to_bits() && a.1.to_bits() == b.1.to_bits()
+        };
+        let rows_changed = if first {
+            self.rows.len()
+        } else {
+            bounds
+                .iter()
+                .zip(&self.logged_bounds)
+                .filter(|&(&a, &b)| !same(a, b))
+                .count()
+        };
+        self.logged_bounds = bounds;
+        crate::oracle_log::record(&crate::oracle_log::OracleCall {
+            ticks: ticks.elapsed(),
+            ladder: if site.rung > 0 { self.stalls } else { 0 },
+            rung: site.rung,
+            theta: super::to_r(site.theta).to_f64(),
+            bound: site.rc.delta_zero().to_f64(),
+            fixed_by_theta,
+            free: self.free_vars.len(),
+            rows: self.rows.len(),
+            entries: self.lp.index.len(),
+            rows_changed,
+            fingerprint: h.finish(),
+            passes: u32::try_from(passes).unwrap_or(u32::MAX),
+            direction: found,
+            call_ticks: ticks.elapsed() - start,
+        });
+    }
+
+    /// Solve the restricted problem built by [`Self::restrict`]; on
+    /// infeasibility, write the direction into `dir` and return true.
+    fn solve_restricted(
+        &mut self,
+        opts: &OracleOptions,
+        site: &OracleSite<'_>,
+        dir: &mut Direction,
+        ticks: &mut TickCounter,
+        stats: &mut OracleStats,
+    ) -> bool {
         let found = match opts.backend {
             OracleBackend::Highs => {
                 if !self.highs_ray(opts, ticks, stats) {
@@ -285,6 +376,7 @@ impl Oracle {
             theta,
             crisp,
             le_allowance,
+            ..
         } = *site;
         let nv = rc.num_vars();
         self.free_vars.clear();
