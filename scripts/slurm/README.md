@@ -19,10 +19,12 @@ configuration (the first run on an instance is 6–8% slower; `WARMUP=0` skips
 it), so give `--time-limit` = (configurations + 1) × limit per configuration.
 Even after the warm-up, the second run of a pair is 1–5% faster than the first
 (`docs/notebook/2026-10.md`, "Run order on the cluster"), enough to fake a
-result of that size. To compare two builds or settings by time, alternate
-them in the grid, A-B-A-B (each line its own id, e.g. `base`, `new`, `base2`,
-`new2`), and compare per build over both positions; A-B alone is biased
-towards B.
+result of that size. To compare two builds or settings by time, mirror
+them in the grid, A-B-B-A (each line its own id, e.g. `base`, `new`, `new2`,
+`base2`; with more settings, A-B-C-C-B-A), and compare per build over both
+positions. A-B alone is biased towards B, and so is A-B-A-B, where B runs one
+slot later than A in each pair; mirroring cancels a constant drift per slot
+(`docs/notebook/2026-11.md`, "WCSP slowdown of the five memory changes").
 `vac-bound-log.sh` runs the same grid with `--bound-log` and then HiGHS's
 dual simplex, cost perturbation off, with its log stamped line by line: the
 bound against time for every configuration and for HiGHS, in one `bounds.tsv`.

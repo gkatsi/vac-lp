@@ -618,22 +618,28 @@ pub mod costs {
     pub const EQUIV_FIXPOINT_SCAN_ALPHA: u64 = 2;
     /// Integer conflict analysis: α per entry of the conflicting row, of each
     /// reason resolved, and of each surplus substituted back. Fitted jointly
-    /// with saturation on 8 MaxSAT / PB instances under `--cut-mode always`
-    /// (10.5–12.1 ns per entry, runs averaging 1.9–2.2 ns/tick).
-    pub const CUT_ALPHA: u64 = 5;
-    /// Minimizing the resolvent along clausal reasons (`--cut-minimize`):
-    /// α per entry read, of the reasons and of the failures kept. Fitted on
-    /// the same instances under `--cut-minimize step`: 6.7 ns per entry.
-    pub const CUT_MINIMIZE_REASONS_ALPHA: u64 = 4;
+    /// with `CUT_TRAIL_ALPHA` and `CUT_SATURATE_ALPHA` on 8 MaxSAT / PB
+    /// instances under `--cut-mode always`: 11.9 ns per entry, runs averaging
+    /// 2.0 ns/tick.
+    pub const CUT_ALPHA: u64 = 6;
+    /// The walk of integer conflict analysis down the trail: α per entry
+    /// passed, resolved or kept (the implicit zeros it files, the test whether
+    /// the entry resolves, keeping it). Every entry above the walk's start is
+    /// passed whatever is resolved, as `CA_TRAIL_SCAN_ALPHA` prices for the
+    /// LP analysis. Fitted: 17.4 ns per entry.
+    pub const CUT_TRAIL_ALPHA: u64 = 9;
     /// Saturating the resolvent in integer conflict analysis, after each
     /// resolution step: α per entry of the resolvent and of its slacks, for
-    /// the two passes together (1.0–1.2 ns per entry and pass; a price per
-    /// pass would be half a tick).
+    /// the two passes together (1.8 ns per entry; a price per pass would be
+    /// half a tick).
     pub const CUT_SATURATE_ALPHA: u64 = 1;
+    /// Minimizing the resolvent along clausal reasons (`--cut-minimize`):
+    /// α per entry read, of the reasons and of the failures kept. Refitted
+    /// after the merge below.
+    pub const CUT_MINIMIZE_REASONS_ALPHA: u64 = 4;
     /// Minimizing the resolvent through its rows (`--cut-minimize step`): α
-    /// per entry read, of the rows and of the columns walked. Fitted on the
-    /// same instances: 5.0 ns per entry, with a per-call intercept the
-    /// formula does not express (R² 0.34).
+    /// per entry read, of the rows and of the columns walked. Refitted after
+    /// the merge below.
     pub const CUT_MINIMIZE_ROWS_ALPHA: u64 = 3;
     /// Adding a row learned inside conflict analysis to a column index during
     /// the run: α per entry written, the row's own and those of the columns

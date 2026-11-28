@@ -64,6 +64,7 @@ use crate::stamp::StampSet;
 use crate::ticks::TickCounter;
 use crate::ticks::costs::{
     CUT_ALPHA, CUT_MINIMIZE_REASONS_ALPHA, CUT_MINIMIZE_ROWS_ALPHA, CUT_SATURATE_ALPHA,
+    CUT_TRAIL_ALPHA,
 };
 use crate::trail::{Entry, NO_SLACK_BOUND, PropagationKind, Reason, Trail};
 
@@ -1396,6 +1397,9 @@ pub(crate) struct CutBuffers {
     /// `dirty` have been looked at.
     implicit: std::collections::BinaryHeap<(usize, u32, u32, u32)>,
     filed: usize,
+    /// Trail entries the walk has passed in this analysis, resolved or kept:
+    /// priced apart from the rows read (`CUT_TRAIL_ALPHA`).
+    walked: u64,
     /// Entries of the resolvent and of its slacks saturation has read in this
     /// analysis, once per saturation for its two passes: priced apart from the
     /// rows read (`CUT_SATURATE_ALPHA`).
@@ -1566,6 +1570,7 @@ impl CutBuffers {
         self.kept_bounds.clear();
         self.implicit.clear();
         self.filed = 0;
+        self.walked = 0;
         self.saturated = 0;
         self.minimizer.begin_analysis();
     }
@@ -3769,6 +3774,8 @@ pub(crate) fn learn_cut(
         result
     );
     crate::charge_span!(ticks, CUT_ALPHA * read, "integer_analysis", items = read);
+    let walked = buf.walked;
+    crate::charge_span!(ticks, CUT_TRAIL_ALPHA * walked, "cut_trail", items = walked);
     let saturated = buf.saturated;
     crate::charge_span!(
         ticks,
@@ -3806,6 +3813,7 @@ fn derive(
     let from = ctx.walk_from.min(ctx.trail.len());
     let positions = (from..ctx.trail.len()).rev().map(Some);
     for at in positions.chain(std::iter::once(None)) {
+        buf.walked += 1;
         buf.cursor = at.map_or(from, |pos| pos + 1);
         buf.file_implicit(ctx, read);
         buf.resolve_implicit_at(at.unwrap_or(from), at.is_none(), ctx, &mut steps, read)?;
@@ -4018,6 +4026,8 @@ pub(crate) fn analyze_integer(
         result
     );
     crate::charge_span!(ticks, CUT_ALPHA * read, "integer_analysis", items = read);
+    let walked = buf.walked;
+    crate::charge_span!(ticks, CUT_TRAIL_ALPHA * walked, "cut_trail", items = walked);
     let saturated = buf.saturated;
     crate::charge_span!(
         ticks,
@@ -4962,6 +4972,7 @@ fn resolve(
     let from = ctx.walk_from.min(ctx.trail.len());
     let positions = (from..ctx.trail.len()).rev().map(Some);
     for at in positions.chain(std::iter::once(None)) {
+        buf.walked += 1;
         buf.cursor = at.map_or(from, |pos| pos + 1);
         // The implicit zeros the entry caused follow it: resolved first.
         buf.file_implicit(ctx, read);

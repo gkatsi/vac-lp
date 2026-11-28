@@ -501,7 +501,14 @@ impl RootClosureCache {
         self.le_span
             .extend((old..nc).map(|i| le_span(matrix, ConstraintId(i as u32), groups)));
         self.le_allowance.resize(nc, NO_LE_SIDE);
-        self.le_owned = le_owned_rows(nc, groups);
+        // Families own rows only from their setup, and a release clears its
+        // bit (`release_row`): only the new rows need testing.
+        self.le_owned.grow(nc);
+        for i in old..nc {
+            if groups.owns_le_side(ConstraintId(i as u32)) {
+                self.le_owned.insert(i);
+            }
+        }
         self.quiet.resize(nc);
         if self.queue_generation != groups.layout_generation() {
             self.queue = groups.new_queue();
